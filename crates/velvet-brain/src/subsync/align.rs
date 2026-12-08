@@ -202,7 +202,12 @@ pub fn align_with(ext: &[i64], reference: &[i64], params: Params) -> Verdict {
     let denom = capacity as f64;
     let budget = Budget::new();
     let reference_clock: Vec<f64> = reference.iter().map(|&r| r as f64).collect();
-    let scan = PairScan { ext: &ext, reference: &reference, clock: &reference_clock, budget: &budget };
+    let scan = PairScan {
+        ext: &ext,
+        reference: &reference,
+        clock: &reference_clock,
+        budget: &budget,
+    };
     let mut pairs = Vec::with_capacity(capacity);
     scan.matches(Model::IDENTITY, &mut pairs);
     let identity_score = pairs.len() as f64 / denom;
@@ -218,7 +223,14 @@ pub fn align_with(ext: &[i64], reference: &[i64], params: Params) -> Verdict {
     for &(num, den) in &RATIOS {
         let ratio = f64::from(num) / f64::from(den);
         votes.iter_mut().for_each(|v| *v = 0);
-        vote(&ext, &reference_clock, packed.as_deref(), ratio, &mut votes, &budget);
+        vote(
+            &ext,
+            &reference_clock,
+            packed.as_deref(),
+            ratio,
+            &mut votes,
+            &budget,
+        );
         if budget.exhausted() {
             return Verdict::Rejected("too dense to time");
         }
@@ -493,7 +505,12 @@ impl PairScan<'_> {
     /// Each external start takes the nearest still-unused reference start after
     /// the previous match, within the tolerance. Returns the visits charged.
     fn matches(&self, model: Model, out: &mut Vec<Pair>) -> usize {
-        let Self { ext, reference, clock, budget } = *self;
+        let Self {
+            ext,
+            reference,
+            clock,
+            budget,
+        } = *self;
         let before = budget.0.get();
         out.clear();
         let mut lo = 0usize;
@@ -543,7 +560,13 @@ fn median(values: &mut [f64]) -> f64 {
     if len % 2 == 1 {
         *middle
     } else {
-        (lower.iter().copied().max_by(f64::total_cmp).expect("nonempty lower half") + *middle) / 2.0
+        (lower
+            .iter()
+            .copied()
+            .max_by(f64::total_cmp)
+            .expect("nonempty lower half")
+            + *middle)
+            / 2.0
     }
 }
 
@@ -600,7 +623,10 @@ mod tests {
         let packed = pack_reference(&reference);
         let reference: Vec<_> = reference.into_iter().map(|r| r as f64).collect();
         let ratios = RATIOS.map(|(num, den)| f64::from(num) / f64::from(den));
-        for ratio in ratios.into_iter().chain([1.0f64.next_down(), 1.0f64.next_up()]) {
+        for ratio in ratios
+            .into_iter()
+            .chain([1.0f64.next_down(), 1.0f64.next_up()])
+        {
             let mut expected = vec![0; BINS];
             let mut visits = 0;
             let window = WINDOW_MS as f64;
@@ -621,7 +647,14 @@ mod tests {
             }
             let budget = Budget::new();
             let mut actual = vec![0; BINS];
-            vote(starts, &reference, packed.as_deref(), ratio, &mut actual, &budget);
+            vote(
+                starts,
+                &reference,
+                packed.as_deref(),
+                ratio,
+                &mut actual,
+                &budget,
+            );
             assert_eq!(actual, expected, "ratio {ratio}");
             assert_eq!(budget.0.get(), MAX_PAIR_VISITS - visits);
         }
@@ -888,7 +921,10 @@ mod tests {
         // vote window, so an unbounded aligner would visit billions of pairs.
         let ext: Vec<i64> = (0..MAX_CUES as i64).collect();
         let reference: Vec<i64> = (0..MAX_CUES as i64).map(|t| t + 1_800).collect();
-        assert_eq!(align(&ext, &reference), Verdict::Rejected("too dense to time"));
+        assert_eq!(
+            align(&ext, &reference),
+            Verdict::Rejected("too dense to time")
+        );
     }
 
     #[test]

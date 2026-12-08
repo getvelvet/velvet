@@ -18,8 +18,8 @@ use url::Url;
 use velvet_proto::{DiagnosticsReport, SetupTokenResponse};
 
 use super::{
-    BrainClient, Output, absolute, init::advertise_urls, is_loopback, local_admin_token,
-    local_url, qr, response_json, service,
+    BrainClient, Output, absolute, init::advertise_urls, is_loopback, local_admin_token, local_url,
+    qr, response_json, service,
 };
 use crate::config::{self, BrainConfig, CliOptions};
 
@@ -232,7 +232,8 @@ pub(super) async fn run(cli: &CliOptions, options: SetupOptions) -> Result<Outpu
 
     // Service-managed setup requires the Brain to be reachable AND a setup link minted.
     // `--no-service` intentionally succeeds in scaffold-only mode when Brain isn't running yet.
-    let failed = !options.no_service && (service_failed || !brain_reachable || setup_token.is_none());
+    let failed =
+        !options.no_service && (service_failed || !brain_reachable || setup_token.is_none());
 
     let payload = json!({
         "config_path": config_path,
@@ -272,7 +273,8 @@ fn service_unit_matches_config(unit_path: &Path, config_path: &Path) -> bool {
     let Some(extracted) = extract_service_config_arg(&text) else {
         return false;
     };
-    let extracted_abs = absolute(Path::new(&extracted)).unwrap_or_else(|_| PathBuf::from(&extracted));
+    let extracted_abs =
+        absolute(Path::new(&extracted)).unwrap_or_else(|_| PathBuf::from(&extracted));
     if cfg!(windows) {
         extracted_abs
             .to_string_lossy()
@@ -516,8 +518,7 @@ pub(super) fn validate_local_setup_url(
     {
         bail!("brain returned an unexpected setup URL shape");
     }
-    let valid_token = setup.token.len() == 64
-        && setup.token.bytes().all(|b| b.is_ascii_hexdigit());
+    let valid_token = setup.token.len() == 64 && setup.token.bytes().all(|b| b.is_ascii_hexdigit());
     let fragment = url.fragment().unwrap_or_default();
     let expected_a = format!("setup?token={}", setup.token);
     let expected_b = format!("setup&token={}", setup.token);
@@ -623,7 +624,10 @@ fn open_url_in_browser(raw_url: &str) -> Result<()> {
             )
         };
         if (res as isize) <= 32 {
-            bail!("ShellExecuteW failed to open browser (code {})", res as isize);
+            bail!(
+                "ShellExecuteW failed to open browser (code {})",
+                res as isize
+            );
         }
         Ok(())
     }
@@ -653,12 +657,20 @@ fn format_human_summary(
     lines.push(format!(
         "  config:    {} ({})",
         config_path.display(),
-        if created_config { "created" } else { "existing" }
+        if created_config {
+            "created"
+        } else {
+            "existing"
+        }
     ));
     lines.push(format!(
         "  secrets:   {} ({})",
         secrets_path.display(),
-        if created_secrets { "created" } else { "existing" }
+        if created_secrets {
+            "created"
+        } else {
+            "existing"
+        }
     ));
     lines.push(format!("  data:      {}", brain.data_dir.display()));
     lines.push(format!("  plugins:   {}", brain.plugins_dir.display()));
@@ -678,13 +690,14 @@ fn format_human_summary(
     lines.push(format!("  service:   {service_line}"));
     lines.push(format!(
         "  brain:     {}",
-        if brain_reachable { "ready" } else { "not reachable" }
+        if brain_reachable {
+            "ready"
+        } else {
+            "not reachable"
+        }
     ));
     if ffmpeg.available {
-        let ver = ffmpeg
-            .version
-            .as_deref()
-            .unwrap_or("installed");
+        let ver = ffmpeg.version.as_deref().unwrap_or("installed");
         lines.push(format!("  ffmpeg:    available ({ver})"));
     } else {
         lines.push(format!(

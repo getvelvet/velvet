@@ -97,13 +97,12 @@ pub(crate) fn is_valid_windows_component(name: &str) -> bool {
 
 fn is_reserved_dos_device_name(name: &str) -> bool {
     // Win32 checks the stem before the first dot (and strips trailing spaces before the dot).
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(' ');
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
     let rest = upper
@@ -218,7 +217,9 @@ fn split_normalized_windows(raw: &str) -> Option<(String, Vec<String>)> {
     let (root, rest) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let drive = format!("{}:", (bytes[0] as char).to_ascii_lowercase());
         let after = &trimmed[2..];
-        let after = after.strip_prefix('\\').or_else(|| after.strip_prefix('/'))?;
+        let after = after
+            .strip_prefix('\\')
+            .or_else(|| after.strip_prefix('/'))?;
         (drive, after)
     } else if trimmed.starts_with("Volume{") {
         let (vol, after) = match trimmed.split_once('\\') {
@@ -245,9 +246,7 @@ fn split_normalized_windows(raw: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn path_starts_with_ci(path: &(String, Vec<String>), prefix: &(String, Vec<String>)) -> bool {
-    path.0 == prefix.0
-        && path.1.len() >= prefix.1.len()
-        && path.1[..prefix.1.len()] == prefix.1[..]
+    path.0 == prefix.0 && path.1.len() >= prefix.1.len() && path.1[..prefix.1.len()] == prefix.1[..]
 }
 
 /// Case-insensitive, segment-boundary overlap test between two Windows paths.
@@ -439,14 +438,26 @@ mod tests {
         assert!(is_protected_windows_path(r"c:\windows\System32", &env));
         assert!(is_protected_windows_path(r"\\?\C:\Windows", &env));
         assert!(is_protected_windows_path(r"C:\Program Files\Velvet", &env));
-        assert!(is_protected_windows_path(r"C:\Program Files (x86)\Foo", &env));
+        assert!(is_protected_windows_path(
+            r"C:\Program Files (x86)\Foo",
+            &env
+        ));
         assert!(is_protected_windows_path(r"C:\ProgramData\Velvet", &env));
         assert!(is_protected_windows_path(r"C:\Users", &env));
         assert!(is_protected_windows_path(r"C:\Users\alice", &env));
-        assert!(is_protected_windows_path(r"C:\Users\alice\AppData\Local\Velvet", &env));
-        assert!(is_protected_windows_path(r"C:\Users\other\AppData\Roaming\Secret", &env));
+        assert!(is_protected_windows_path(
+            r"C:\Users\alice\AppData\Local\Velvet",
+            &env
+        ));
+        assert!(is_protected_windows_path(
+            r"C:\Users\other\AppData\Roaming\Secret",
+            &env
+        ));
         assert!(is_protected_windows_path(r"D:\$Recycle.Bin", &env));
-        assert!(is_protected_windows_path(r"E:\System Volume Information", &env));
+        assert!(is_protected_windows_path(
+            r"E:\System Volume Information",
+            &env
+        ));
         assert!(is_protected_windows_path(r"D:\Backup\.ssh", &env));
 
         assert!(!is_protected_windows_path(r"D:\", &env));

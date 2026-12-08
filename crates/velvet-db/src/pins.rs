@@ -219,7 +219,10 @@ mod serde_json_value {
     wire_enum!(CurationTier, FileDefect, NumberingScheme, PinScope);
 }
 
-async fn pin_tx<T>(conn: &crate::WriteConn<'_>, work: impl Future<Output = Result<T>>) -> Result<T> {
+async fn pin_tx<T>(
+    conn: &crate::WriteConn<'_>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
     conn.execute("BEGIN IMMEDIATE", ()).await?;
     match work.await {
         Ok(value) => {

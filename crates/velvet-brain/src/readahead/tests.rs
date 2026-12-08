@@ -232,7 +232,9 @@ async fn serve_throttled_connection(
             let b: u64 = if b.is_empty() {
                 total_size - 1
             } else {
-                b.parse::<u64>().unwrap_or(total_size - 1).min(total_size - 1)
+                b.parse::<u64>()
+                    .unwrap_or(total_size - 1)
+                    .min(total_size - 1)
             };
             (a, b, true)
         } else {
@@ -294,7 +296,9 @@ async fn serve_throttled_connection(
                 return;
             }
             sent += chunk_len as u64;
-            stats.bytes_sent.fetch_add(chunk_len as u64, Ordering::Relaxed);
+            stats
+                .bytes_sent
+                .fetch_add(chunk_len as u64, Ordering::Relaxed);
 
             if !mid_delayed
                 && let Some((after_bytes, delay)) = plan.mid_delay_after
@@ -345,7 +349,12 @@ async fn benchmark_parallel_4x_beats_40mbps_single_socket_zero_stalls_on_85mbps_
         ..Default::default()
     };
     let svc_1 = Arc::new(ReadAheadService::new(cfg_1, upstream_1));
-    let spec_1 = Arc::new(UpstreamSpec::new(url_1, Vec::new(), true, Some("torbox".into())));
+    let spec_1 = Arc::new(UpstreamSpec::new(
+        url_1,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane_1 = svc_1.create_lane(spec_1, None);
     let mut stream_1 = svc_1
         .start_stream(lane_1, 0, burst_bytes - 1, total_size, false)
@@ -371,13 +380,23 @@ async fn benchmark_parallel_4x_beats_40mbps_single_socket_zero_stalls_on_85mbps_
     let mbps_1 = (got_1 as f64 * 8.0) / (elapsed_1.as_secs_f64() * 1_000_000.0);
     drop(stream_1);
     assert_eq!(got_1, burst_bytes);
-    assert_eq!(svc_1.global_budget().used_bytes(), 0, "single-socket RAM must drop to 0");
+    assert_eq!(
+        svc_1.global_budget().used_bytes(),
+        0,
+        "single-socket RAM must drop to 0"
+    );
     assert!(
         stats_1.tcp_accepts.load(Ordering::Acquire) <= 2,
         "1-worker keep-alive should open at most 1 unpinned + 1 pinned socket across 24 chunks"
     );
-    assert!(stalls_1 >= 1, "single 40 Mbps socket must stall on 85 Mbps burst (mbps={mbps_1:.1})");
-    assert!(mbps_1 < 55.0, "single socket must stay near 40 Mbps cap, got {mbps_1:.1} Mbps");
+    assert!(
+        stalls_1 >= 1,
+        "single 40 Mbps socket must stall on 85 Mbps burst (mbps={mbps_1:.1})"
+    );
+    assert!(
+        mbps_1 < 55.0,
+        "single socket must stay near 40 Mbps cap, got {mbps_1:.1} Mbps"
+    );
     srv_1.abort();
 
     // 2. Parallel 4-socket candidate (4 workers)
@@ -392,7 +411,12 @@ async fn benchmark_parallel_4x_beats_40mbps_single_socket_zero_stalls_on_85mbps_
         ..Default::default()
     };
     let svc_4 = Arc::new(ReadAheadService::new(cfg_4, upstream_4));
-    let spec_4 = Arc::new(UpstreamSpec::new(url_4, Vec::new(), true, Some("torbox".into())));
+    let spec_4 = Arc::new(UpstreamSpec::new(
+        url_4,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane_4 = svc_4.create_lane(spec_4, None);
     let mut stream_4 = svc_4
         .start_stream(lane_4, 0, burst_bytes - 1, total_size, false)
@@ -454,7 +478,10 @@ async fn benchmark_parallel_4x_beats_40mbps_single_socket_zero_stalls_on_85mbps_
     eprintln!("[readahead-bench] {report}");
 
     assert_eq!(got_4, burst_bytes);
-    assert_eq!(stalls_4, 0, "4x parallel read-ahead must sustain 85 Mbps VBR burst with 0 stalls");
+    assert_eq!(
+        stalls_4, 0,
+        "4x parallel read-ahead must sustain 85 Mbps VBR burst with 0 stalls"
+    );
     assert!(
         peak_conns_4 >= 3,
         "HTTP/1.1 pool must open distinct concurrent TCP sockets for parallel workers; peak={peak_conns_4}, accepts={accepts_4}"
@@ -572,7 +599,13 @@ async fn eof_cues_probe_bypasses_without_thrashing_active_ring() {
     );
     // Suffix range -> BypassProbe
     assert_eq!(
-        classify_request(total - 1024 * 1024, Some(total - 1), Some(total), true, true),
+        classify_request(
+            total - 1024 * 1024,
+            Some(total - 1),
+            Some(total),
+            true,
+            true
+        ),
         RequestClass::BypassProbe
     );
     // Open-ended near-EOF tail probe while main body active -> BypassProbe
@@ -675,7 +708,10 @@ async fn eof_cues_probe_bypasses_without_thrashing_active_ring() {
     }
 
     // Main generation was NOT cancelled or re-anchored!
-    assert_eq!(svc.readahead().metrics().reanchors.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        svc.readahead().metrics().reanchors.load(Ordering::Relaxed),
+        0
+    );
     assert!(
         svc.readahead()
             .metrics()
@@ -711,7 +747,12 @@ async fn true_seek_cancels_stale_generation_and_reanchors_immediately() {
         ..Default::default()
     };
     let svc = Arc::new(ReadAheadService::new(cfg, upstream));
-    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let spec = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane = svc.create_lane(spec, None);
 
     let mut s1 = svc
@@ -726,9 +767,18 @@ async fn true_seek_cancels_stale_generation_and_reanchors_immediately() {
     let seek_off = 32 * 1024 * 1024u64;
     let seek_len = 2 * 1024 * 1024u64;
     let mut s2 = svc
-        .start_stream(lane.clone(), seek_off, seek_off + seek_len - 1, total_size, true)
+        .start_stream(
+            lane.clone(),
+            seek_off,
+            seek_off + seek_len - 1,
+            total_size,
+            true,
+        )
         .unwrap();
-    assert!(gen1.is_stopped(), "true seek must synchronously cancel superseded generation");
+    assert!(
+        gen1.is_stopped(),
+        "true seek must synchronously cancel superseded generation"
+    );
     assert_eq!(svc.metrics().reanchors.load(Ordering::Relaxed), 1);
 
     let mut got = 0u64;
@@ -750,7 +800,10 @@ async fn etag_mismatch_and_total_mismatch_handled_safely() {
     let mut baseline = EntityBaseline::default();
     let mut h1 = HeaderMap::new();
     h1.insert(header::ETAG, HeaderValue::from_static("\"abc\""));
-    h1.insert(header::CONTENT_RANGE, HeaderValue::from_static("bytes 0-99/1000"));
+    h1.insert(
+        header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes 0-99/1000"),
+    );
     baseline.record_from_headers(1000, &h1);
 
     // Matching 206 passes.
@@ -758,7 +811,10 @@ async fn etag_mismatch_and_total_mismatch_handled_safely() {
 
     // Wrong start/end -> InvalidContentRange
     let mut h_off = HeaderMap::new();
-    h_off.insert(header::CONTENT_RANGE, HeaderValue::from_static("bytes 1-99/1000"));
+    h_off.insert(
+        header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes 1-99/1000"),
+    );
     assert_eq!(
         baseline.verify_partial(&h_off, 0, 99, None),
         Err(UpstreamFault::InvalidContentRange)
@@ -766,7 +822,10 @@ async fn etag_mismatch_and_total_mismatch_handled_safely() {
 
     // Different total -> TotalMismatch (hard integrity fault!)
     let mut h_tot = HeaderMap::new();
-    h_tot.insert(header::CONTENT_RANGE, HeaderValue::from_static("bytes 0-99/2000"));
+    h_tot.insert(
+        header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes 0-99/2000"),
+    );
     assert_eq!(
         baseline.verify_partial(&h_tot, 0, 99, None),
         Err(UpstreamFault::TotalMismatch)
@@ -775,7 +834,10 @@ async fn etag_mismatch_and_total_mismatch_handled_safely() {
     // Different strong ETag with same total -> ValidatorMismatch (soft fallback!)
     let mut h_etag = HeaderMap::new();
     h_etag.insert(header::ETAG, HeaderValue::from_static("\"xyz\""));
-    h_etag.insert(header::CONTENT_RANGE, HeaderValue::from_static("bytes 0-99/1000"));
+    h_etag.insert(
+        header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes 0-99/1000"),
+    );
     assert_eq!(
         baseline.verify_partial(&h_etag, 0, 99, None),
         Err(UpstreamFault::ValidatorMismatch)
@@ -784,7 +846,10 @@ async fn etag_mismatch_and_total_mismatch_handled_safely() {
     // Weak ETag is ignored (not treated as strong validator).
     let mut h_weak = HeaderMap::new();
     h_weak.insert(header::ETAG, HeaderValue::from_static("W/\"weak\""));
-    h_weak.insert(header::CONTENT_RANGE, HeaderValue::from_static("bytes 0-99/1000"));
+    h_weak.insert(
+        header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes 0-99/1000"),
+    );
     assert!(baseline.verify_partial(&h_weak, 0, 99, None).is_ok());
 
     // 2. Live server ETag flip trips FallbackReason::ValidatorMismatch
@@ -807,7 +872,12 @@ async fn etag_mismatch_and_total_mismatch_handled_safely() {
         ..Default::default()
     };
     let svc = Arc::new(ReadAheadService::new(cfg, upstream));
-    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let spec = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane = svc.create_lane(spec, None);
     let mut stream = svc
         .start_stream(lane.clone(), 0, total_size - 1, total_size, false)
@@ -821,7 +891,10 @@ async fn etag_mismatch_and_total_mismatch_handled_safely() {
         }
     }
     assert!(saw_err, "ETag flip must abort stitched stream cleanly");
-    assert_eq!(lane.fallback_reason(), Some(FallbackReason::ValidatorMismatch));
+    assert_eq!(
+        lane.fallback_reason(),
+        Some(FallbackReason::ValidatorMismatch)
+    );
     drop(stream);
     assert_eq!(svc.global_budget().used_bytes(), 0);
     srv.abort();
@@ -848,16 +921,34 @@ async fn http_200_on_range_marks_range_unsupported_without_draining() {
         ..Default::default()
     };
     let svc = Arc::new(ReadAheadService::new(cfg, upstream));
-    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let spec = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane = svc.create_lane(spec, None);
     let mut stream = svc
-        .start_stream(lane.clone(), 1024 * 1024, 2 * 1024 * 1024 - 1, total_size, false)
+        .start_stream(
+            lane.clone(),
+            1024 * 1024,
+            2 * 1024 * 1024 - 1,
+            total_size,
+            false,
+        )
         .unwrap();
 
     let res = stream.next_chunk().await.unwrap();
     assert!(res.is_err());
-    assert_eq!(lane.fallback_reason(), Some(FallbackReason::RangeUnsupported));
-    assert_eq!(stats.bytes_sent.load(Ordering::Relaxed), 0, "must not drain 200 OK body");
+    assert_eq!(
+        lane.fallback_reason(),
+        Some(FallbackReason::RangeUnsupported)
+    );
+    assert_eq!(
+        stats.bytes_sent.load(Ordering::Relaxed),
+        0,
+        "must not drain 200 OK body"
+    );
     drop(stream);
     assert_eq!(svc.global_budget().used_bytes(), 0);
     srv.abort();
@@ -885,7 +976,12 @@ async fn rate_limit_429_respects_retry_after_clamps_to_one_worker_and_circuits_o
         ..Default::default()
     };
     let svc = Arc::new(ReadAheadService::new(cfg, upstream));
-    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let spec = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane = svc.create_lane(spec, None);
     let mut stream = svc
         .start_stream(lane.clone(), 0, total_size - 1, total_size, false)
@@ -899,11 +995,21 @@ async fn rate_limit_429_respects_retry_after_clamps_to_one_worker_and_circuits_o
         got += c.len() as u64;
     }
     assert_eq!(got, total_size);
-    assert!(t0.elapsed() >= Duration::from_millis(900), "must honor Retry-After: 1s");
-    assert!(lane.is_clamped_to_one(), "429 must clamp session to 1 worker");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(900),
+        "must honor Retry-After: 1s"
+    );
+    assert!(
+        lane.is_clamped_to_one(),
+        "429 must clamp session to 1 worker"
+    );
     assert_eq!(stats.status_429.load(Ordering::Relaxed), 1);
     assert_eq!(svc.metrics().rate_limits_429.load(Ordering::Relaxed), 1);
-    assert_eq!(lane.fallback_reason(), None, "single 429 should degrade cleanly without aborting");
+    assert_eq!(
+        lane.fallback_reason(),
+        None,
+        "single 429 should degrade cleanly without aborting"
+    );
 
     // 2nd distinct 429 event (past 1s burst merge window) opens session circuit breaker!
     assert!(lane.record_session_429(Instant::now() + Duration::from_secs(2)));
@@ -937,7 +1043,12 @@ async fn expired_link_403_has_zero_retry_storm_and_marks_upstream_gone() {
         ..Default::default()
     };
     let svc = Arc::new(ReadAheadService::new(cfg, upstream));
-    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let spec = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane = svc.create_lane(spec, None);
     let mut stream = svc
         .start_stream(lane.clone(), 0, total_size - 1, total_size, false)
@@ -979,7 +1090,12 @@ async fn stalled_frontier_worker_recovers_via_bounded_hedge() {
         ..Default::default()
     };
     let svc = Arc::new(ReadAheadService::new(cfg, upstream));
-    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let spec = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane = svc.create_lane(spec, None);
     let mut stream = svc
         .start_stream(lane, 0, total_size - 1, total_size, false)
@@ -1025,7 +1141,12 @@ async fn truncated_body_preserves_verified_prefix_and_retries_remainder() {
         ..Default::default()
     };
     let svc = Arc::new(ReadAheadService::new(cfg, upstream));
-    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let spec = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane = svc.create_lane(spec, None);
     let mut stream = svc
         .start_stream(lane, 0, total_size - 1, total_size, false)
@@ -1196,12 +1317,18 @@ async fn security_ssrf_redaction_strict_config_and_provider_caps() {
         Some("realdebrid".into()),
     );
     let dbg = format!("{spec:?}");
-    assert!(!dbg.contains(sentinel), "UpstreamSpec Debug leaked secret: {dbg}");
+    assert!(
+        !dbg.contains(sentinel),
+        "UpstreamSpec Debug leaked secret: {dbg}"
+    );
 
     // 3. Strict mode parsing & safe opt-in defaults
     assert_eq!(ReadAheadConfig::default().mode, ReadAheadMode::Off);
     assert_eq!(ReadAheadMode::parse_strict("off"), Some(ReadAheadMode::Off));
-    assert_eq!(ReadAheadMode::parse_strict("auto"), Some(ReadAheadMode::Auto));
+    assert_eq!(
+        ReadAheadMode::parse_strict("auto"),
+        Some(ReadAheadMode::Auto)
+    );
     assert_eq!(ReadAheadMode::parse_strict("on"), Some(ReadAheadMode::On));
     assert_eq!(ReadAheadMode::parse_strict("typo"), None);
     assert_eq!(ReadAheadMode::parse_strict("enabled"), None);
@@ -1216,18 +1343,31 @@ async fn security_ssrf_redaction_strict_config_and_provider_caps() {
     assert_eq!(cfg.effective_workers_for_provider(Some("realdebrid")), 2);
     assert_eq!(cfg.effective_workers_for_provider(Some("premiumize")), 2);
     assert_eq!(cfg.effective_workers_for_provider(Some("alldebrid")), 2);
-    assert_eq!(cfg.effective_workers_for_provider(Some("custom_unknown")), 1);
+    assert_eq!(
+        cfg.effective_workers_for_provider(Some("custom_unknown")),
+        1
+    );
     assert_eq!(cfg.effective_workers_for_provider(None), 1);
     cfg.provider_max_workers.insert("realdebrid".into(), 3);
     assert_eq!(cfg.effective_workers_for_provider(Some("realdebrid")), 3);
     cfg.provider_max_workers.insert("torbox".into(), 99);
-    assert_eq!(cfg.normalized().effective_workers_for_provider(Some("torbox")), 4);
+    assert_eq!(
+        cfg.normalized()
+            .effective_workers_for_provider(Some("torbox")),
+        4
+    );
 
     // 5. Strict Content-Range & Retry-After parsing
-    assert!(parse_content_range_strict(Some(&HeaderValue::from_static("bytes 0-99/100"))).is_some());
+    assert!(
+        parse_content_range_strict(Some(&HeaderValue::from_static("bytes 0-99/100"))).is_some()
+    );
     assert!(parse_content_range_strict(Some(&HeaderValue::from_static("bytes */100"))).is_none());
-    assert!(parse_content_range_strict(Some(&HeaderValue::from_static("bytes 0-100/100"))).is_none());
-    assert!(parse_content_range_strict(Some(&HeaderValue::from_static("bytes 50-10/100"))).is_none());
+    assert!(
+        parse_content_range_strict(Some(&HeaderValue::from_static("bytes 0-100/100"))).is_none()
+    );
+    assert!(
+        parse_content_range_strict(Some(&HeaderValue::from_static("bytes 50-10/100"))).is_none()
+    );
     assert_eq!(
         parse_retry_after(Some(&HeaderValue::from_static("7"))),
         Some(Duration::from_secs(7))
@@ -1273,8 +1413,18 @@ readahead_workers = 4
     assert_eq!(loaded.readahead.mode, ReadAheadMode::Auto);
     assert_eq!(loaded.readahead.source, ReadAheadConfigSource::Config);
     assert_eq!(loaded.readahead.auto_bitrate_mbps, 30);
-    assert_eq!(loaded.readahead.effective_workers_for_provider(Some("realdebrid")), 2);
-    assert_eq!(loaded.readahead.effective_workers_for_provider(Some("torbox")), 4);
+    assert_eq!(
+        loaded
+            .readahead
+            .effective_workers_for_provider(Some("realdebrid")),
+        2
+    );
+    assert_eq!(
+        loaded
+            .readahead
+            .effective_workers_for_provider(Some("torbox")),
+        4
+    );
     let _ = std::fs::remove_dir_all(dir);
 
     // 7. Unknown keys in [playback.readahead] are rejected (deny_unknown_fields)
@@ -1316,7 +1466,12 @@ async fn pinned_url_refuses_3xx_redirect_and_downgrades_cleanly() {
         ..Default::default()
     };
     let svc = Arc::new(ReadAheadService::new(cfg, upstream));
-    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let spec = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane = svc.create_lane(spec, None);
     let mut stream = svc
         .start_stream(lane.clone(), 0, total_size - 1, total_size, false)
@@ -1330,7 +1485,10 @@ async fn pinned_url_refuses_3xx_redirect_and_downgrades_cleanly() {
         }
     }
     assert!(saw_err);
-    assert_eq!(lane.fallback_reason(), Some(FallbackReason::RedirectRefused));
+    assert_eq!(
+        lane.fallback_reason(),
+        Some(FallbackReason::RedirectRefused)
+    );
     drop(stream);
     assert_eq!(svc.global_budget().used_bytes(), 0);
     srv.abort();
@@ -1352,7 +1510,12 @@ async fn seek_transfers_stream_permit_at_max_streams_one() {
         ..Default::default()
     };
     let svc = Arc::new(ReadAheadService::new(cfg, upstream));
-    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let spec = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane = svc.create_lane(spec, None);
 
     let mut s1 = svc
@@ -1376,7 +1539,13 @@ async fn seek_transfers_stream_permit_at_max_streams_one() {
     // Seek on the SAME lane while s1 is still open MUST reuse its permit (never fail admission!).
     let seek_off = 8 * 1024 * 1024u64;
     let mut s2 = svc
-        .start_stream(lane.clone(), seek_off, seek_off + 512 * 1024 - 1, total_size, true)
+        .start_stream(
+            lane.clone(),
+            seek_off,
+            seek_off + 512 * 1024 - 1,
+            total_size,
+            true,
+        )
         .expect("seek on already-admitted lane must transfer its max_streams permit");
     assert_eq!(svc.metrics().active_streams.load(Ordering::Acquire), 1);
 
@@ -1409,7 +1578,11 @@ fn hedge_publishes_prefix_then_fails_releases_slot_cleanly_without_stranding() {
     use crate::readahead::ring::{MemoryBudget, PushOutcome, Slot, SlotStatus, StreamBudget};
 
     let global = Arc::new(MemoryBudget::new(8 * 1024 * 1024));
-    let stream = Arc::new(StreamBudget::new(global.clone(), 4 * 1024 * 1024, 1024 * 1024));
+    let stream = Arc::new(StreamBudget::new(
+        global.clone(),
+        4 * 1024 * 1024,
+        1024 * 1024,
+    ));
     let slot = Slot::new(0, 0, 1024 * 1024 - 1);
     let t0 = Instant::now();
 
@@ -1422,14 +1595,23 @@ fn hedge_publishes_prefix_then_fails_releases_slot_cleanly_without_stranding() {
 
     // Hedge attempt 2 publishes a 64 KiB prefix, then exits with a fault!
     let res = slot.push_fragment(2, 0, axum::body::Bytes::from(vec![0xAA; 64 * 1024]), t0);
-    assert!(matches!(res, PushOutcome::Accepted { accepted: 65536, .. }));
+    assert!(matches!(
+        res,
+        PushOutcome::Accepted {
+            accepted: 65536,
+            ..
+        }
+    ));
     let (released_after_hedge, _, _) = slot.release_for_retry(2, None, false);
     assert!(!released_after_hedge, "primary attempt 1 is still live");
     assert_eq!(slot.status(), SlotStatus::InFlight);
 
     // Now primary attempt 1 exits too -> slot MUST transition cleanly to Pending at next_publish!
     let (released_after_primary, _, _) = slot.release_for_retry(1, None, false);
-    assert!(released_after_primary, "last attempt exiting must release slot for retry");
+    assert!(
+        released_after_primary,
+        "last attempt exiting must release slot for retry"
+    );
     assert_eq!(slot.status(), SlotStatus::Pending);
     assert_eq!(slot.next_publish(), 64 * 1024);
 
@@ -1458,7 +1640,10 @@ async fn speculative_backoff_does_not_block_later_slots_or_evict_waiting_consume
         panic!("second claim must be speculative");
     };
     assert_eq!(speculative.try_claim(2, start, &budget, false), Some(CHUNK));
-    assert_eq!(speculative.retry_transient(2, start, None, false), Some(false));
+    assert_eq!(
+        speculative.retry_transient(2, start, None, false),
+        Some(false)
+    );
     assert_eq!(
         generation.pick_next_work(4 * CHUNK, true).unwrap().0.index,
         2
@@ -1525,7 +1710,12 @@ async fn shutdown_wakes_waiting_body_immediately_without_hanging() {
         ..Default::default()
     };
     let svc = Arc::new(ReadAheadService::new(cfg, upstream));
-    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let spec = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane = svc.create_lane(spec, None);
     let mut stream = svc
         .start_stream(lane, 0, total_size - 1, total_size, false)
@@ -1559,7 +1749,10 @@ async fn cross_origin_pin_refuses_custom_headers_and_pin_epoch_coalesces() {
         .await
         .unwrap();
     spec_custom.set_pinned(cross_url.clone());
-    assert!(spec_custom.pinned().is_none(), "must not pin cross-origin with custom headers");
+    assert!(
+        spec_custom.pinned().is_none(),
+        "must not pin cross-origin with custom headers"
+    );
 
     // Standard Authorization header allows pin with cross_origin=true (stripped on pinned fetch).
     let spec_auth = UpstreamSpec::new(
@@ -1569,11 +1762,16 @@ async fn cross_origin_pin_refuses_custom_headers_and_pin_epoch_coalesces() {
         Some("realdebrid".into()),
     );
     spec_auth.set_pinned(cross_url);
-    let pinned = spec_auth.pinned().expect("auth-only cross-origin pin allowed");
+    let pinned = spec_auth
+        .pinned()
+        .expect("auth-only cross-origin pin allowed");
     assert!(pinned.cross_origin);
     let epoch = pinned.epoch;
     assert!(spec_auth.clear_pinned_if_epoch(epoch));
-    assert!(!spec_auth.clear_pinned_if_epoch(epoch), "second clear for same epoch must return false");
+    assert!(
+        !spec_auth.clear_pinned_if_epoch(epoch),
+        "second clear for same epoch must return false"
+    );
 }
 
 #[tokio::test]
@@ -1600,7 +1798,12 @@ async fn slow_cold_start_ttfb_does_not_fire_premature_seek_hedge() {
     };
     assert_eq!(cfg.hedge_delay_ms, 1200);
     let svc = Arc::new(ReadAheadService::new(cfg, upstream));
-    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let spec = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("torbox".into()),
+    ));
     let lane = svc.create_lane(spec, None);
     let mut stream = svc
         .start_stream(lane, 0, total_size - 1, total_size, true)
@@ -1655,7 +1858,10 @@ async fn paused_lane_releases_provider_worker_share_for_active_tv() {
     ));
     let lane_a = svc.create_lane(spec_a, None);
     let lane_b = svc.create_lane(spec_b, None);
-    assert!(Arc::ptr_eq(&lane_a.provider_limiter, &lane_b.provider_limiter));
+    assert!(Arc::ptr_eq(
+        &lane_a.provider_limiter,
+        &lane_b.provider_limiter
+    ));
 
     let mut stream_a = svc
         .start_stream(lane_a.clone(), 0, total_size - 1, total_size, false)

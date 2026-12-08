@@ -90,7 +90,9 @@ impl BrainState {
             require_auth: self.config.require_auth,
             scraper_plugin_installed: installed("scraper"),
             debrid_plugin_installed: installed("debrid"),
-            setup_token_required: self.setup_ever_completed() || self.config.require_auth || !needs_setup,
+            setup_token_required: self.setup_ever_completed()
+                || self.config.require_auth
+                || !needs_setup,
             setup_unlocked: false,
             brain_name: Some(self.config.name.clone()),
             lan_url: Some(self.pairing_info().lan_url),
@@ -625,9 +627,7 @@ fn authorized_token(
     let expires_at = token
         .expires_in
         .filter(|secs| *secs > 0 && *secs <= 365 * 24 * 3600)
-        .map(|secs| {
-            (chrono::Utc::now() + chrono::Duration::seconds(secs as i64)).to_rfc3339()
-        });
+        .map(|secs| (chrono::Utc::now() + chrono::Duration::seconds(secs as i64)).to_rfc3339());
     Ok(AuthorizedToken {
         access_token,
         refresh_token,

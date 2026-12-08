@@ -169,12 +169,16 @@ pub(crate) enum Access {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reject {
     /// A symlink, directory, device, or anything else that is not a plain file.
+    #[cfg(unix)]
     NotRegularFile,
     /// Owned by another user.
+    #[cfg(unix)]
     Owner,
     /// Readable or writable by group or others.
+    #[cfg(unix)]
     Mode,
     /// More than one hard link.
+    #[cfg(unix)]
     Links,
     /// Too short or too long to be an artifact.
     Size,
@@ -399,9 +403,7 @@ impl ArtifactCache {
                 continue;
             };
             if name.contains(TMP_MARKER) {
-                let age = meta
-                    .modified
-                    .and_then(|at| now.duration_since(at).ok());
+                let age = meta.modified.and_then(|at| now.duration_since(at).ok());
                 if age.is_some_and(|age| age >= TMP_GRACE) {
                     let _ = private::unlink_at(&self.dir_handle, &name);
                 }
@@ -446,11 +448,7 @@ fn validate_header(header: &[u8], key: &[u8; 32], file_len: u64) -> Result<usize
     if stored_key != key {
         return Err(Reject::Key);
     }
-    let payload_len = u64::from_le_bytes(
-        payload_len_bytes
-            .try_into()
-            .map_err(|_| Reject::Format)?,
-    );
+    let payload_len = u64::from_le_bytes(payload_len_bytes.try_into().map_err(|_| Reject::Format)?);
     let expected_total = payload_len
         .checked_add((HEADER_LEN + MAC_LEN) as u64)
         .ok_or(Reject::Size)?;
@@ -602,9 +600,8 @@ mod private {
 
     #[cfg(unix)]
     fn c_name(name: &str) -> io::Result<std::ffi::CString> {
-        std::ffi::CString::new(name).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid path component")
-        })
+        std::ffi::CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path component"))
     }
 
     #[cfg(unix)]
@@ -722,11 +719,8 @@ mod private {
         use std::os::unix::io::{AsRawFd, FromRawFd};
 
         let cname = c_name(name)?;
-        let flags = libc::O_WRONLY
-            | libc::O_CREAT
-            | libc::O_EXCL
-            | libc::O_NOFOLLOW
-            | libc::O_CLOEXEC;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: `dir.fd` is a valid directory fd and `cname` is NUL-terminated.
         let raw_fd = unsafe { libc::openat(dir.fd.as_raw_fd(), cname.as_ptr(), flags, 0o600) };
         if raw_fd < 0 {
@@ -886,7 +880,10 @@ mod private {
             if secs < 0 {
                 return None;
             }
-            SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs as u64, nanos.clamp(0, 999_999_999) as u32))
+            SystemTime::UNIX_EPOCH.checked_add(Duration::new(
+                secs as u64,
+                nanos.clamp(0, 999_999_999) as u32,
+            ))
         };
         Ok(EntryMeta {
             len: st.st_size.max(0) as u64,

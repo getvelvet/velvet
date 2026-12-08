@@ -43,7 +43,14 @@ fn at(minute: i64) -> DateTime<Utc> {
 #[tokio::test]
 async fn rating_migration_preserves_the_timestamp_and_rejects_a_delayed_score() {
     let (db, path) = open("ratings-withdrawal").await;
-    let work = db.create_work(&WorkRecord::new(EntityKind::Movie, WorkDomain::Movie, "Film")).await.unwrap();
+    let work = db
+        .create_work(&WorkRecord::new(
+            EntityKind::Movie,
+            WorkDomain::Movie,
+            "Film",
+        ))
+        .await
+        .unwrap();
     {
         let conn = db.lock_conn().await.unwrap();
         conn.execute_batch(
@@ -53,16 +60,24 @@ async fn rating_migration_preserves_the_timestamp_and_rejects_a_delayed_score() 
                  source TEXT NOT NULL, score_100 INTEGER NOT NULL, votes INTEGER,
                  observed_at TEXT NOT NULL, PRIMARY KEY (work_id, source)
              );",
-        ).await.unwrap();
-        write_work_rating(&conn, work, "anilist", Some(86), &at(1).to_rfc3339()).await.unwrap();
+        )
+        .await
+        .unwrap();
+        write_work_rating(&conn, work, "anilist", Some(86), &at(1).to_rfc3339())
+            .await
+            .unwrap();
     }
     drop(db);
     let db = VelvetDb::open(&path).await.unwrap();
     assert_eq!(db.work_rating(work, "anilist").await.unwrap(), Some(86));
     {
         let conn = db.lock_conn().await.unwrap();
-        write_work_rating(&conn, work, "anilist", None, &at(3).to_rfc3339()).await.unwrap();
-        write_work_rating(&conn, work, "anilist", Some(90), &at(2).to_rfc3339()).await.unwrap();
+        write_work_rating(&conn, work, "anilist", None, &at(3).to_rfc3339())
+            .await
+            .unwrap();
+        write_work_rating(&conn, work, "anilist", Some(90), &at(2).to_rfc3339())
+            .await
+            .unwrap();
         let mut rows = conn.query(
             "SELECT score_100, observed_at FROM work_ratings WHERE work_id = ?1 AND source = 'anilist'",
             (work,),
@@ -238,15 +253,28 @@ async fn schema_stamp_detects_ddl_on_an_already_migrated_database() {
     let (db, path) = open("schema-stamp").await;
     {
         let conn = db.lock_conn().await.unwrap();
-        let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version").await.unwrap();
+        let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version")
+            .await
+            .unwrap();
         assert_eq!(Some(stamp), crate::schema_stamp(&conn).await.unwrap());
-        conn.execute("DROP INDEX idx_work_titles_norm", ()).await.unwrap();
+        conn.execute("DROP INDEX idx_work_titles_norm", ())
+            .await
+            .unwrap();
         assert_ne!(Some(stamp), crate::schema_stamp(&conn).await.unwrap());
     }
     let db = VelvetDb::open(&path).await.unwrap();
-    assert_eq!(scalar(&db, "SELECT count(*) FROM sqlite_schema WHERE name='idx_work_titles_norm'").await, 1);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM sqlite_schema WHERE name='idx_work_titles_norm'"
+        )
+        .await,
+        1
+    );
     let conn = db.lock_conn().await.unwrap();
-    let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version").await.unwrap();
+    let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version")
+        .await
+        .unwrap();
     assert_eq!(Some(stamp), crate::schema_stamp(&conn).await.unwrap());
     cleanup(&path);
 }
@@ -3718,7 +3746,14 @@ async fn search_snapshot_tracks_commits_across_handles_and_ignores_rollbacks() {
     let (a, path) = open("search-snapshot").await;
     let b = VelvetDb::open(&path).await.unwrap();
     let dune = new_work(&a, EntityKind::Movie, WorkDomain::Movie, "The Dune", None).await;
-    new_work(&a, EntityKind::Movie, WorkDomain::Movie, "Desert Dune", None).await;
+    new_work(
+        &a,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "Desert Dune",
+        None,
+    )
+    .await;
     for query in ["dune", "the dune", "des du", "dun", "desertdune", "?!"] {
         assert_eq!(
             b.search_works(query, None, 8).await.unwrap(),
@@ -3733,10 +3768,13 @@ async fn search_snapshot_tracks_commits_across_handles_and_ignores_rollbacks() {
         let conn = a.lock_conn().await.unwrap();
         conn.execute("BEGIN IMMEDIATE", ()).await.unwrap();
         conn.execute("UPDATE works SET year = 2042 WHERE work_id = ?1", (dune,))
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(b.search_works("dune", None, 8).await.unwrap(), before);
         conn.execute("ROLLBACK", ()).await.unwrap();
-        crate::run_pragma(&conn, "PRAGMA wal_checkpoint(TRUNCATE)").await.unwrap();
+        crate::run_pragma(&conn, "PRAGMA wal_checkpoint(TRUNCATE)")
+            .await
+            .unwrap();
     }
     assert_eq!(b.search_works("dune", None, 8).await.unwrap(), before);
     let mut work = a.get_work(dune).await.unwrap().unwrap();
@@ -3745,7 +3783,10 @@ async fn search_snapshot_tracks_commits_across_handles_and_ignores_rollbacks() {
     a.update_work(&work).await.unwrap();
     assert_eq!(b.search_works("dune", None, 8).await.unwrap().len(), 1);
     let hits = b.search_works("moon", None, 8).await.unwrap();
-    assert_eq!((hits[0].work.work_id, hits[0].work.year), (dune, Some(2042)));
+    assert_eq!(
+        (hits[0].work.work_id, hits[0].work.year),
+        (dune, Some(2042))
+    );
     cleanup(&path);
 }
 
@@ -3798,8 +3839,10 @@ async fn limits_above_the_cap_never_downgrade_exact_matches() {
 // ---------------------------------------------------------------------------
 
 mod wave3a {
-    use velvet_proto::lenses::{CreditEvidence, CreditRole, EvidenceAlias, EvidenceIds, WorkEvidence, WorkRef};
     use velvet_proto::ConnectionRole;
+    use velvet_proto::lenses::{
+        CreditEvidence, CreditRole, EvidenceAlias, EvidenceIds, WorkEvidence, WorkRef,
+    };
 
     use super::*;
 
@@ -3833,7 +3876,13 @@ mod wave3a {
         }
     }
 
-    fn credit(tmdb: u64, role: CreditRole, entity: &str, name: &str, ordinal: u32) -> CreditEvidence {
+    fn credit(
+        tmdb: u64,
+        role: CreditRole,
+        entity: &str,
+        name: &str,
+        ordinal: u32,
+    ) -> CreditEvidence {
         CreditEvidence {
             subject: WorkRef {
                 primary: EvidenceAlias {
@@ -3873,21 +3922,90 @@ mod wave3a {
         let works: Vec<WorkEvidence> = films.iter().map(|(id, t, y)| film_ev(*id, t, *y)).collect();
         let mut credits = Vec::new();
         for (id, _, _) in &films[..4] {
-            credits.push(credit(*id, CreditRole::Director, VILLENEUVE, "Denis Villeneuve", 0));
+            credits.push(credit(
+                *id,
+                CreditRole::Director,
+                VILLENEUVE,
+                "Denis Villeneuve",
+                0,
+            ));
         }
-        credits.push(credit(335984, CreditRole::Composer, ZIMMER, "Hans Zimmer", 0));
-        credits.push(credit(438631, CreditRole::Composer, ZIMMER, "Hans Zimmer", 0));
-        credits.push(credit(693134, CreditRole::Composer, ZIMMER, "Hans Zimmer", 0));
-        credits.push(credit(335984, CreditRole::Cinematographer, DEAKINS, "Roger Deakins", 0));
-        credits.push(credit(438631, CreditRole::Studio, LEGENDARY, "Legendary Pictures", 0));
-        credits.push(credit(693134, CreditRole::Studio, LEGENDARY, "Legendary Pictures", 0));
-        credits.push(credit(438631, CreditRole::Collection, DUNE, "Dune Collection", 0));
-        credits.push(credit(693134, CreditRole::Collection, DUNE, "Dune Collection", 0));
+        credits.push(credit(
+            335984,
+            CreditRole::Composer,
+            ZIMMER,
+            "Hans Zimmer",
+            0,
+        ));
+        credits.push(credit(
+            438631,
+            CreditRole::Composer,
+            ZIMMER,
+            "Hans Zimmer",
+            0,
+        ));
+        credits.push(credit(
+            693134,
+            CreditRole::Composer,
+            ZIMMER,
+            "Hans Zimmer",
+            0,
+        ));
+        credits.push(credit(
+            335984,
+            CreditRole::Cinematographer,
+            DEAKINS,
+            "Roger Deakins",
+            0,
+        ));
+        credits.push(credit(
+            438631,
+            CreditRole::Studio,
+            LEGENDARY,
+            "Legendary Pictures",
+            0,
+        ));
+        credits.push(credit(
+            693134,
+            CreditRole::Studio,
+            LEGENDARY,
+            "Legendary Pictures",
+            0,
+        ));
+        credits.push(credit(
+            438631,
+            CreditRole::Collection,
+            DUNE,
+            "Dune Collection",
+            0,
+        ));
+        credits.push(credit(
+            693134,
+            CreditRole::Collection,
+            DUNE,
+            "Dune Collection",
+            0,
+        ));
         // A one-off composer: never a connection (fewer than two titles).
-        credits.push(credit(329865, CreditRole::Composer, "tmdb:person:1", "Jóhann Jóhannsson", 0));
+        credits.push(credit(
+            329865,
+            CreditRole::Composer,
+            "tmdb:person:1",
+            "Jóhann Jóhannsson",
+            0,
+        ));
         // Writers and cast stay in the graph but never get a searchable name.
-        credits.push(credit(438631, CreditRole::Writer, "tmdb:person:2", "Eric Roth", 1));
-        let report = db.import_evidence("tmdb", &works, &credits, &[]).await.unwrap();
+        credits.push(credit(
+            438631,
+            CreditRole::Writer,
+            "tmdb:person:2",
+            "Eric Roth",
+            1,
+        ));
+        let report = db
+            .import_evidence("tmdb", &works, &credits, &[])
+            .await
+            .unwrap();
         assert_eq!(report.created, 5);
         assert_eq!(report.edges as usize, credits.len());
         let mut ids = HashMap::new();
@@ -3915,10 +4033,25 @@ mod wave3a {
         assert_eq!(
             got,
             [
-                (ConnectionRole::DirectedBy, "Denis Villeneuve", 4, "DIRECTED BY"),
+                (
+                    ConnectionRole::DirectedBy,
+                    "Denis Villeneuve",
+                    4,
+                    "DIRECTED BY"
+                ),
                 (ConnectionRole::ScoredBy, "Hans Zimmer", 3, "MUSIC BY"),
-                (ConnectionRole::ProducedBy, "Legendary Pictures", 2, "STUDIO"),
-                (ConnectionRole::InCollection, "Dune Collection", 2, "PART OF"),
+                (
+                    ConnectionRole::ProducedBy,
+                    "Legendary Pictures",
+                    2,
+                    "STUDIO"
+                ),
+                (
+                    ConnectionRole::InCollection,
+                    "Dune Collection",
+                    2,
+                    "PART OF"
+                ),
             ]
         );
 
@@ -3927,19 +4060,35 @@ mod wave3a {
         let arrival = db.work_connections(ids["Arrival"]).await.unwrap();
         assert_eq!(arrival.len(), 1);
         assert_eq!(arrival[0].role, ConnectionRole::DirectedBy);
-        db.set_entity_provider_titles(EdgeNodeKind::Person, "tmdb:person:1", "Jóhann Jóhannsson", 14)
-            .await
-            .unwrap();
+        db.set_entity_provider_titles(
+            EdgeNodeKind::Person,
+            "tmdb:person:1",
+            "Jóhann Jóhannsson",
+            14,
+        )
+        .await
+        .unwrap();
         let arrival = db.work_connections(ids["Arrival"]).await.unwrap();
         assert_eq!(
-            arrival.iter().map(|c| (c.role, c.titles)).collect::<Vec<_>>(),
-            [(ConnectionRole::DirectedBy, 4), (ConnectionRole::ScoredBy, 14)]
+            arrival
+                .iter()
+                .map(|c| (c.role, c.titles))
+                .collect::<Vec<_>>(),
+            [
+                (ConnectionRole::DirectedBy, 4),
+                (ConnectionRole::ScoredBy, 14)
+            ]
         );
 
         // Cinematographers never take a strip slot.
         let br = db.work_connections(ids["Blade Runner 2049"]).await.unwrap();
         assert!(br.iter().all(|c| c.role != ConnectionRole::ShotBy));
-        assert!(db.work_connections(ids["The Fellowship of the Ring"]).await.unwrap().is_empty());
+        assert!(
+            db.work_connections(ids["The Fellowship of the Ring"])
+                .await
+                .unwrap()
+                .is_empty()
+        );
         cleanup(&path);
     }
 
@@ -3952,10 +4101,18 @@ mod wave3a {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!((wall.role, wall.name.as_str()), (ConnectionRole::DirectedBy, "Denis Villeneuve"));
+        assert_eq!(
+            (wall.role, wall.name.as_str()),
+            (ConnectionRole::DirectedBy, "Denis Villeneuve")
+        );
         let mut got: Vec<i64> = wall.works.iter().map(|w| w.work_id).collect();
         got.sort_unstable();
-        let mut want = vec![ids["Arrival"], ids["Blade Runner 2049"], ids["Dune"], ids["Dune: Part Two"]];
+        let mut want = vec![
+            ids["Arrival"],
+            ids["Blade Runner 2049"],
+            ids["Dune"],
+            ids["Dune: Part Two"],
+        ];
         want.sort_unstable();
         assert_eq!(got, want);
 
@@ -3966,16 +4123,22 @@ mod wave3a {
             .unwrap();
         assert_eq!(deakins.works.len(), 1);
         // A studio role on a person is a mismatch, and unknown nodes are None.
-        assert!(db
-            .connection_members(EdgeNodeKind::Person, VILLENEUVE, Some(ConnectionRole::ProducedBy))
+        assert!(
+            db.connection_members(
+                EdgeNodeKind::Person,
+                VILLENEUVE,
+                Some(ConnectionRole::ProducedBy)
+            )
             .await
             .unwrap()
-            .is_none());
-        assert!(db
-            .connection_members(EdgeNodeKind::Person, "tmdb:person:999999", None)
-            .await
-            .unwrap()
-            .is_none());
+            .is_none()
+        );
+        assert!(
+            db.connection_members(EdgeNodeKind::Person, "tmdb:person:999999", None)
+                .await
+                .unwrap()
+                .is_none()
+        );
         cleanup(&path);
     }
 
@@ -3986,7 +4149,10 @@ mod wave3a {
 
         let hits = db.recall("villeneuve", 12).await.unwrap();
         let lead = &hits.entities[0];
-        assert_eq!(lead.label, "Director \u{b7} Denis Villeneuve \u{2014} 4 titles");
+        assert_eq!(
+            lead.label,
+            "Director \u{b7} Denis Villeneuve \u{2014} 4 titles"
+        );
         assert_eq!(lead.id, VILLENEUVE);
         assert_eq!(hits.works.len(), 4, "his films follow the hop");
         assert!(hits.works.iter().all(|w| w.via == RecallVia::Entity));
@@ -3995,13 +4161,22 @@ mod wave3a {
 
         let hits = db.recall("deakins", 12).await.unwrap();
         assert_eq!(hits.entities[0].role, ConnectionRole::ShotBy);
-        assert_eq!(hits.entities[0].label, "Cinematographer \u{b7} Roger Deakins");
+        assert_eq!(
+            hits.entities[0].label,
+            "Cinematographer \u{b7} Roger Deakins"
+        );
         let hits = db.recall("legend", 12).await.unwrap();
         assert_eq!(hits.entities[0].label, "Studio \u{b7} Legendary Pictures");
         let hits = db.recall("hans zim", 12).await.unwrap();
         assert_eq!(hits.entities[0].id, ZIMMER);
         // Writers have no searchable name.
-        assert!(db.recall("eric roth", 12).await.unwrap().entities.is_empty());
+        assert!(
+            db.recall("eric roth", 12)
+                .await
+                .unwrap()
+                .entities
+                .is_empty()
+        );
 
         // Title matches lead, then entity works.
         let hits = db.recall("dune", 12).await.unwrap();
@@ -4036,16 +4211,40 @@ mod wave3a {
         .unwrap();
         let hits = db.recall("found fam", 12).await.unwrap();
         assert_eq!(hits.works.len(), 1);
-        assert_eq!((hits.works[0].work.work_id, hits.works[0].via), (fellowship, RecallVia::Tag));
-        assert!(db.recall("wizard falls", 12).await.unwrap().works.is_empty());
+        assert_eq!(
+            (hits.works[0].work.work_id, hits.works[0].via),
+            (fellowship, RecallVia::Tag)
+        );
+        assert!(
+            db.recall("wizard falls", 12)
+                .await
+                .unwrap()
+                .works
+                .is_empty()
+        );
         let other = VelvetDb::open(&path).await.unwrap();
-        for query in ["Villeneuve", "Denis Vi", "denisvilleneuve", "deakins", "legend", "dune", "found fam", "wizard falls", "!?"] {
+        for query in [
+            "Villeneuve",
+            "Denis Vi",
+            "denisvilleneuve",
+            "deakins",
+            "legend",
+            "dune",
+            "found fam",
+            "wizard falls",
+            "!?",
+        ] {
             for limit in [0, 1, 3, 12] {
-                assert_eq!(other.recall(query, limit).await.unwrap(), db.recall_sql(query, limit).await.unwrap(), "{query}/{limit}");
+                assert_eq!(
+                    other.recall(query, limit).await.unwrap(),
+                    db.recall_sql(query, limit).await.unwrap(),
+                    "{query}/{limit}"
+                );
             }
         }
         db.set_entity_provider_titles(EdgeNodeKind::Person, VILLENEUVE, "Denis Villeneuve", 42)
-            .await.unwrap();
+            .await
+            .unwrap();
         let hops = other.recall("villeneuve", 12).await.unwrap().entities;
         assert_eq!(hops[0].titles, 42);
         cleanup(&path);
@@ -4067,12 +4266,16 @@ mod wave3a {
         {
             let conn = db.conn.lock().await;
             conn.execute("DELETE FROM entity_names", ()).await.unwrap();
-            conn.execute("DELETE FROM entity_name_tokens", ()).await.unwrap();
+            conn.execute("DELETE FROM entity_name_tokens", ())
+                .await
+                .unwrap();
         }
         drop(db);
         let db = VelvetDb::open(&path).await.unwrap();
         assert_eq!(
-            db.entity_name(EdgeNodeKind::Person, VILLENEUVE).await.unwrap(),
+            db.entity_name(EdgeNodeKind::Person, VILLENEUVE)
+                .await
+                .unwrap(),
             Some(("Denis Villeneuve".to_string(), 0))
         );
         assert_eq!(db.recall("denis", 5).await.unwrap().entities.len(), 1);
@@ -4104,15 +4307,27 @@ mod wave3a {
                 .unwrap();
                 reindex_tokens(&conn, id).await.unwrap();
                 if id <= 97 {
-                    graph::tx_upsert_entity_name(&conn, EdgeNodeKind::Person, &person, &format!("Director Number{id}"))
-                        .await
-                        .unwrap();
+                    graph::tx_upsert_entity_name(
+                        &conn,
+                        EdgeNodeKind::Person,
+                        &person,
+                        &format!("Director Number{id}"),
+                    )
+                    .await
+                    .unwrap();
                 }
             }
             conn.execute("COMMIT", ()).await.unwrap();
         }
         let _ = db.recall("director", 12).await.unwrap();
-        let queries = ["director number4", "feature 12", "number9", "featu", "dir", "villeneuve"];
+        let queries = [
+            "director number4",
+            "feature 12",
+            "number9",
+            "featu",
+            "dir",
+            "villeneuve",
+        ];
         let mut samples = Vec::new();
         for _ in 0..3 {
             for q in queries {
@@ -4125,7 +4340,10 @@ mod wave3a {
                 }
                 assert!(hits.works.len() <= 12 && hits.entities.len() <= MAX_RECALL_HOPS);
                 if q != "villeneuve" {
-                    assert!(!hits.works.is_empty() || !hits.entities.is_empty(), "{q} recalled nothing");
+                    assert!(
+                        !hits.works.is_empty() || !hits.entities.is_empty(),
+                        "{q} recalled nothing"
+                    );
                 }
             }
         }
@@ -4148,22 +4366,37 @@ mod wave3a {
 async fn reference_identity(db: &VelvetDb, q: &IdentityQuery) -> IdentityMatch {
     let mut work = None;
     if let Some(tmdb) = q.tmdb {
-        work = db.resolve_work_id("tmdb", q.entity, &tmdb.to_string(), q.hint).await.unwrap();
+        work = db
+            .resolve_work_id("tmdb", q.entity, &tmdb.to_string(), q.hint)
+            .await
+            .unwrap();
     }
     if let Some(imdb) = q.imdb.as_deref() {
-        let imdb_work = db.resolve_work_id("imdb", q.entity, imdb, q.hint).await.unwrap();
+        let imdb_work = db
+            .resolve_work_id("imdb", q.entity, imdb, q.hint)
+            .await
+            .unwrap();
         if work.is_some() && imdb_work.is_some() && work != imdb_work {
-            return IdentityMatch { conflict: true, ..IdentityMatch::default() };
+            return IdentityMatch {
+                conflict: true,
+                ..IdentityMatch::default()
+            };
         }
         work = work.or(imdb_work);
     }
     if work.is_none()
         && let Some(tvdb) = q.tvdb
     {
-        work = db.resolve_work_id("tvdb", q.entity, &tvdb.to_string(), q.hint).await.unwrap();
+        work = db
+            .resolve_work_id("tvdb", q.entity, &tvdb.to_string(), q.hint)
+            .await
+            .unwrap();
     }
     if work.is_none() && q.tmdb.is_none() && q.imdb.is_none() {
-        let found = db.local_title_works(&q.title, q.domain, q.year).await.unwrap();
+        let found = db
+            .local_title_works(&q.title, q.domain, q.year)
+            .await
+            .unwrap();
         if found.len() == 1 {
             work = Some(found[0]);
         }
@@ -4185,12 +4418,18 @@ async fn reference_identity(db: &VelvetDb, q: &IdentityQuery) -> IdentityMatch {
             let first = ids.next()?;
             ids.all(|id| id == first).then_some(first)
         };
-        tmdb = tmdb.or_else(|| unambiguous("tmdb").and_then(|s| s.parse().ok().filter(|&n: &i64| n > 0)));
+        tmdb = tmdb
+            .or_else(|| unambiguous("tmdb").and_then(|s| s.parse().ok().filter(|&n: &i64| n > 0)));
         if imdb.is_none() {
             imdb = unambiguous("imdb").map(str::to_owned);
         }
     }
-    IdentityMatch { work_id: work, tmdb, imdb, conflict: false }
+    IdentityMatch {
+        work_id: work,
+        tmdb,
+        imdb,
+        conflict: false,
+    }
 }
 
 #[tokio::test]
@@ -4199,14 +4438,54 @@ async fn batched_identity_resolution_matches_per_item_rules() {
     let mut film = WorkRecord::new(EntityKind::Movie, WorkDomain::Movie, "Bench Film");
     film.year = Some(2001);
     let film = db.create_work(&film).await.unwrap();
-    let other = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Other Film", None).await;
-    let twin_a = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Twin Title", None).await;
-    let _twin_b = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Twin Title", None).await;
+    let other = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "Other Film",
+        None,
+    )
+    .await;
+    let twin_a = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "Twin Title",
+        None,
+    )
+    .await;
+    let _twin_b = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "Twin Title",
+        None,
+    )
+    .await;
     let show = new_work(&db, EntityKind::Series, WorkDomain::Tv, "Bench Show", None).await;
-    let cour1 = new_work(&db, EntityKind::Cour, WorkDomain::Anime, "Bench Anime", Some(12)).await;
-    let cour2 = new_work(&db, EntityKind::Cour, WorkDomain::Anime, "Bench Anime 2", Some(12)).await;
+    let cour1 = new_work(
+        &db,
+        EntityKind::Cour,
+        WorkDomain::Anime,
+        "Bench Anime",
+        Some(12),
+    )
+    .await;
+    let cour2 = new_work(
+        &db,
+        EntityKind::Cour,
+        WorkDomain::Anime,
+        "Bench Anime 2",
+        Some(12),
+    )
+    .await;
     let span = |s, a, b| {
-        Some(AliasSpan { season: Some(s), ep_start: Some(a), ep_end: Some(b), work_ep_start: None })
+        Some(AliasSpan {
+            season: Some(s),
+            ep_start: Some(a),
+            ep_end: Some(b),
+            work_ep_start: None,
+        })
     };
     let mut spanned1 = EntityAlias::new("tmdb", "tv", "900", cour1);
     spanned1.span = span(1, 1, 12);
@@ -4231,8 +4510,14 @@ async fn batched_identity_resolution_matches_per_item_rules() {
     )
     .await;
 
-    let q = |entity: &'static str, domain: &'static str, tmdb: Option<i64>, imdb: Option<&str>,
-             tvdb: Option<i64>, title: &str, year: Option<i64>, hint: Option<(u16, u32)>| IdentityQuery {
+    let q = |entity: &'static str,
+             domain: &'static str,
+             tmdb: Option<i64>,
+             imdb: Option<&str>,
+             tvdb: Option<i64>,
+             title: &str,
+             year: Option<i64>,
+             hint: Option<(u16, u32)>| IdentityQuery {
         entity,
         domain,
         tmdb,
@@ -4243,22 +4528,139 @@ async fn batched_identity_resolution_matches_per_item_rules() {
         hint: hint.map(|(s, e)| EpisodeHint::new(Some(s), Some(e))),
     };
     let base = vec![
-        q("movie", "movie", Some(500), None, None, "Whatever", None, None),
-        q("movie", "movie", None, Some("TT0000500"), None, "Whatever", None, None),
-        q("movie", "movie", Some(500), Some("tt0000999"), None, "Bench Film", None, None),
-        q("movie", "movie", Some(500), Some("tt0000500"), None, "Bench Film", None, None),
-        q("movie", "movie", None, None, None, "Bench Film", Some(2001), None),
-        q("movie", "movie", None, None, None, "Bench Film", Some(1999), None),
+        q(
+            "movie",
+            "movie",
+            Some(500),
+            None,
+            None,
+            "Whatever",
+            None,
+            None,
+        ),
+        q(
+            "movie",
+            "movie",
+            None,
+            Some("TT0000500"),
+            None,
+            "Whatever",
+            None,
+            None,
+        ),
+        q(
+            "movie",
+            "movie",
+            Some(500),
+            Some("tt0000999"),
+            None,
+            "Bench Film",
+            None,
+            None,
+        ),
+        q(
+            "movie",
+            "movie",
+            Some(500),
+            Some("tt0000500"),
+            None,
+            "Bench Film",
+            None,
+            None,
+        ),
+        q(
+            "movie",
+            "movie",
+            None,
+            None,
+            None,
+            "Bench Film",
+            Some(2001),
+            None,
+        ),
+        q(
+            "movie",
+            "movie",
+            None,
+            None,
+            None,
+            "Bench Film",
+            Some(1999),
+            None,
+        ),
         q("movie", "movie", None, None, None, "Twin Title", None, None),
-        q("movie", "movie", None, Some("tt0000777"), None, "Other Film", None, None),
-        q("movie", "movie", Some(999_999), None, None, "Bench Film", Some(2001), None),
-        q("tv", "tv", Some(700), None, None, "Bench Show", None, Some((1, 1))),
+        q(
+            "movie",
+            "movie",
+            None,
+            Some("tt0000777"),
+            None,
+            "Other Film",
+            None,
+            None,
+        ),
+        q(
+            "movie",
+            "movie",
+            Some(999_999),
+            None,
+            None,
+            "Bench Film",
+            Some(2001),
+            None,
+        ),
+        q(
+            "tv",
+            "tv",
+            Some(700),
+            None,
+            None,
+            "Bench Show",
+            None,
+            Some((1, 1)),
+        ),
         q("tv", "tv", None, None, Some(800), "Nope", None, None),
         q("tv", "tv", Some(123), None, Some(800), "Nope", None, None),
-        q("tv", "anime", Some(900), None, None, "Bench Anime", None, Some((2, 3))),
-        q("tv", "anime", Some(900), None, None, "Bench Anime", None, Some((1, 5))),
-        q("tv", "anime", Some(900), None, None, "Bench Anime", None, None),
-        q("movie", "movie", Some(700), None, None, "Bench Show", None, None),
+        q(
+            "tv",
+            "anime",
+            Some(900),
+            None,
+            None,
+            "Bench Anime",
+            None,
+            Some((2, 3)),
+        ),
+        q(
+            "tv",
+            "anime",
+            Some(900),
+            None,
+            None,
+            "Bench Anime",
+            None,
+            Some((1, 5)),
+        ),
+        q(
+            "tv",
+            "anime",
+            Some(900),
+            None,
+            None,
+            "Bench Anime",
+            None,
+            None,
+        ),
+        q(
+            "movie",
+            "movie",
+            Some(700),
+            None,
+            None,
+            "Bench Show",
+            None,
+            None,
+        ),
     ];
     // Repeat past one lock chunk to cover chunking and in-chunk dedup.
     let queries: Vec<_> = base.iter().cycle().take(base.len() * 40).cloned().collect();
@@ -4268,7 +4670,11 @@ async fn batched_identity_resolution_matches_per_item_rules() {
         assert_eq!(got, &reference_identity(&db, q).await, "{q:?}");
     }
     assert_eq!(batched[0].work_id, Some(film));
-    assert_eq!(batched[1].tmdb, Some(500), "imdb hit fills tmdb from the confirmed alias");
+    assert_eq!(
+        batched[1].tmdb,
+        Some(500),
+        "imdb hit fills tmdb from the confirmed alias"
+    );
     assert!(batched[2].conflict);
     assert_eq!(batched[4].work_id, Some(film));
     assert_eq!(batched[6].work_id, None, "ambiguous title never guesses");

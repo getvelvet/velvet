@@ -90,10 +90,21 @@ async fn install_plugin(
     let state_for_op = state.clone();
     let url = request.url;
     let outcome = tokio::spawn(async move {
-        install_remote_live(&state_for_op, &url, explicit_sha256, InstallPolicy::HttpSetup).await
+        install_remote_live(
+            &state_for_op,
+            &url,
+            explicit_sha256,
+            InstallPolicy::HttpSetup,
+        )
+        .await
     })
     .await
-    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "plugin install task failed"))?
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "plugin install task failed",
+        )
+    })?
     .map_err(map_install_error)?;
 
     tracing::info!(
@@ -117,7 +128,12 @@ async fn delete_plugin(
         remove_plugin_live(&state_for_op, &id_for_op, InstallPolicy::HttpSetup).await
     })
     .await
-    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "plugin removal task failed"))?
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "plugin removal task failed",
+        )
+    })?
     .map_err(map_install_error)?;
 
     tracing::info!(plugin_id = %id, filename = %filename, "plugin removed via setup API");

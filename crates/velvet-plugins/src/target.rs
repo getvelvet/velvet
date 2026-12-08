@@ -97,6 +97,7 @@ impl ScrapeTarget {
     /// True when one provider coordinate cannot serve both IMDb and TMDb
     /// ids (a v2 scrape query carries a single one for all its keys).
     pub fn tmdb_numbering_differs(&self) -> bool {
-        self.tmdb_episode.is_some_and(|tmdb| Some(tmdb) != self.provider_episode())
+        self.tmdb_episode
+            .is_some_and(|tmdb| Some(tmdb) != self.provider_episode())
     }
 }

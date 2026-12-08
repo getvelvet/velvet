@@ -137,7 +137,11 @@ struct Ctx<'a> {
 /// Backend used for full blocks: `0` scalar, `1` AVX2, `2` NEON.
 #[doc(hidden)]
 pub fn etc2_backend_id(force_scalar: bool) -> u8 {
-    if !force_scalar && simd::available() { simd::BACKEND_ID } else { 0 }
+    if !force_scalar && simd::available() {
+        simd::BACKEND_ID
+    } else {
+        0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +198,8 @@ pub fn etc2_level_count(width: u32, height: u32, mipmaps: bool) -> u8 {
 }
 
 pub fn etc2_level_bytes(width: u32, height: u32) -> Option<usize> {
-    if width == 0 || height == 0 || width > MAX_ARTWORK_DIMENSION || height > MAX_ARTWORK_DIMENSION {
+    if width == 0 || height == 0 || width > MAX_ARTWORK_DIMENSION || height > MAX_ARTWORK_DIMENSION
+    {
         return None;
     }
     let bx = usize::try_from(width.div_ceil(4)).ok()?;
@@ -203,7 +208,8 @@ pub fn etc2_level_bytes(width: u32, height: u32) -> Option<usize> {
 }
 
 pub fn etc2_payload_len(width: u32, height: u32, levels: u8) -> Option<usize> {
-    if width == 0 || height == 0 || width > MAX_ARTWORK_DIMENSION || height > MAX_ARTWORK_DIMENSION {
+    if width == 0 || height == 0 || width > MAX_ARTWORK_DIMENSION || height > MAX_ARTWORK_DIMENSION
+    {
         return None;
     }
     let max_levels = etc2_level_count(width, height, true);
@@ -564,11 +570,8 @@ fn pack_planar(o: [u32; 3], h: [u32; 3], v: [u32; 3]) -> [u8; 8] {
         hi |= 7 << 13;
     }
 
-    let lo: u32 = ((gh & 127) << 25)
-        | ((bh & 63) << 19)
-        | ((rv & 63) << 13)
-        | ((gv & 127) << 6)
-        | (bv & 63);
+    let lo: u32 =
+        ((gh & 127) << 25) | ((bh & 63) << 19) | ((rv & 63) << 13) | ((gv & 127) << 6) | (bv & 63);
     (((hi as u64) << 32) | (lo as u64)).to_be_bytes()
 }
 
@@ -776,10 +779,17 @@ mod simd {
         unreachable!()
     }
     // The two entry points have the shape every backend gives them.
-    pub(super) unsafe fn search(block: &Block, planar: (super::Planar, i64), ctx: &mut super::Ctx) -> [u8; 8] {
+    pub(super) unsafe fn search(
+        block: &Block,
+        planar: (super::Planar, i64),
+        ctx: &mut super::Ctx,
+    ) -> [u8; 8] {
         super::search_modes(super::Tile::Simd(block), planar, ctx)
     }
-    pub(super) unsafe fn encode_pair(rows: [&[[u8; 3]; 8]; 4], ctx: &mut super::Ctx) -> [[u8; 8]; 2] {
+    pub(super) unsafe fn encode_pair(
+        rows: [&[[u8; 3]; 8]; 4],
+        ctx: &mut super::Ctx,
+    ) -> [[u8; 8]; 2] {
         // SAFETY: never called, because `available()` is `false`.
         unsafe {
             let [first, second] = Block::pair(rows);
@@ -830,7 +840,11 @@ fn subblock_mean(pixels: &[[u8; 3]; 16], mask: u16, coords: &[(usize, usize); 8]
     if n == 0 {
         return [0, 0, 0];
     }
-    [(sum[0] + n / 2) / n, (sum[1] + n / 2) / n, (sum[2] + n / 2) / n]
+    [
+        (sum[0] + n / 2) / n,
+        (sum[1] + n / 2) / n,
+        (sum[2] + n / 2) / n,
+    ]
 }
 
 /// Quantized planar endpoints `[origin, horizontal, vertical]`, each `[R6, G7, B6]`.
@@ -915,7 +929,8 @@ fn try_planar(pixels: &[[u8; 3]; 16], mask: u16) -> (Planar, i64) {
     let mut co = [0i32; 3];
     let mut ch_v = [0i32; 3];
     let mut cv_v = [0i32; 3];
-    let det = s1 * (sxx * syy - sxy * sxy) - sx * (sx * syy - sxy * sy) + sy * (sx * sxy - sxx * sy);
+    let det =
+        s1 * (sxx * syy - sxy * sxy) - sx * (sx * syy - sxy * sy) + sy * (sx * sxy - sxx * sy);
     if det.abs() > 1e-6 {
         let inv = 1.0 / det;
         let a00 = (sxx * syy - sxy * sxy) * inv;
@@ -956,8 +971,16 @@ fn try_planar(pixels: &[[u8; 3]; 16], mask: u16) -> (Planar, i64) {
     let mut err = 0i64;
     for i in 0..16 {
         if (mask & (1u16 << i)) != 0 {
-            let a = [i32::from(pixels[i][0]), i32::from(pixels[i][1]), i32::from(pixels[i][2])];
-            let b = [i32::from(dec[i][0]), i32::from(dec[i][1]), i32::from(dec[i][2])];
+            let a = [
+                i32::from(pixels[i][0]),
+                i32::from(pixels[i][1]),
+                i32::from(pixels[i][2]),
+            ];
+            let b = [
+                i32::from(dec[i][0]),
+                i32::from(dec[i][1]),
+                i32::from(dec[i][2]),
+            ];
             err += pixel_err(a, b);
         }
     }
@@ -1047,10 +1070,14 @@ fn th_endpoints(pixels: &[[u8; 3]; 16], mask: u16, iterations: u8) -> [[u32; 3];
             }
             let p = [i32::from(px[0]), i32::from(px[1]), i32::from(px[2])];
             if pixel_err(p, c_lo) <= pixel_err(p, c_hi) {
-                for ch in 0..3 { s0[ch] += p[ch]; }
+                for ch in 0..3 {
+                    s0[ch] += p[ch];
+                }
                 n0 += 1;
             } else {
-                for ch in 0..3 { s1[ch] += p[ch]; }
+                for ch in 0..3 {
+                    s1[ch] += p[ch];
+                }
                 n1 += 1;
             }
         }
@@ -1081,9 +1108,17 @@ fn try_th_modes(
         for (d_idx, &d) in DISTANCE_TABLE.iter().enumerate() {
             let pal = [
                 [clamp_u8(e1[0]), clamp_u8(e1[1]), clamp_u8(e1[2])],
-                [clamp_u8(e2[0] + d), clamp_u8(e2[1] + d), clamp_u8(e2[2] + d)],
+                [
+                    clamp_u8(e2[0] + d),
+                    clamp_u8(e2[1] + d),
+                    clamp_u8(e2[2] + d),
+                ],
                 [clamp_u8(e2[0]), clamp_u8(e2[1]), clamp_u8(e2[2])],
-                [clamp_u8(e2[0] - d), clamp_u8(e2[1] - d), clamp_u8(e2[2] - d)],
+                [
+                    clamp_u8(e2[0] - d),
+                    clamp_u8(e2[1] - d),
+                    clamp_u8(e2[2] - d),
+                ],
             ];
             let (err, lo) = eval_palette_4(pixels, mask, pal);
             if err < best_err {
@@ -1107,10 +1142,26 @@ fn try_th_modes(
             let e1 = [extend_4to8(p1[0]), extend_4to8(p1[1]), extend_4to8(p1[2])];
             let e2 = [extend_4to8(p2[0]), extend_4to8(p2[1]), extend_4to8(p2[2])];
             let pal = [
-                [clamp_u8(e1[0] + d), clamp_u8(e1[1] + d), clamp_u8(e1[2] + d)],
-                [clamp_u8(e1[0] - d), clamp_u8(e1[1] - d), clamp_u8(e1[2] - d)],
-                [clamp_u8(e2[0] + d), clamp_u8(e2[1] + d), clamp_u8(e2[2] + d)],
-                [clamp_u8(e2[0] - d), clamp_u8(e2[1] - d), clamp_u8(e2[2] - d)],
+                [
+                    clamp_u8(e1[0] + d),
+                    clamp_u8(e1[1] + d),
+                    clamp_u8(e1[2] + d),
+                ],
+                [
+                    clamp_u8(e1[0] - d),
+                    clamp_u8(e1[1] - d),
+                    clamp_u8(e1[2] - d),
+                ],
+                [
+                    clamp_u8(e2[0] + d),
+                    clamp_u8(e2[1] + d),
+                    clamp_u8(e2[2] + d),
+                ],
+                [
+                    clamp_u8(e2[0] - d),
+                    clamp_u8(e2[1] - d),
+                    clamp_u8(e2[2] - d),
+                ],
             ];
             let (err, lo) = eval_palette_4(pixels, mask, pal);
             if err < best_err {
@@ -1123,15 +1174,54 @@ fn try_th_modes(
     best_blk.map(|blk| (blk, best_err))
 }
 
-const SUB_LEFT: [(usize, usize); 8] = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 2), (1, 3)];
-const SUB_RIGHT: [(usize, usize); 8] = [(2, 0), (2, 1), (2, 2), (2, 3), (3, 0), (3, 1), (3, 2), (3, 3)];
-const SUB_TOP: [(usize, usize); 8] = [(0, 0), (1, 0), (2, 0), (3, 0), (0, 1), (1, 1), (2, 1), (3, 1)];
-const SUB_BOT: [(usize, usize); 8] = [(0, 2), (1, 2), (2, 2), (3, 2), (0, 3), (1, 3), (2, 3), (3, 3)];
+const SUB_LEFT: [(usize, usize); 8] = [
+    (0, 0),
+    (0, 1),
+    (0, 2),
+    (0, 3),
+    (1, 0),
+    (1, 1),
+    (1, 2),
+    (1, 3),
+];
+const SUB_RIGHT: [(usize, usize); 8] = [
+    (2, 0),
+    (2, 1),
+    (2, 2),
+    (2, 3),
+    (3, 0),
+    (3, 1),
+    (3, 2),
+    (3, 3),
+];
+const SUB_TOP: [(usize, usize); 8] = [
+    (0, 0),
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (0, 1),
+    (1, 1),
+    (2, 1),
+    (3, 1),
+];
+const SUB_BOT: [(usize, usize); 8] = [
+    (0, 2),
+    (1, 2),
+    (2, 2),
+    (3, 2),
+    (0, 3),
+    (1, 3),
+    (2, 3),
+    (3, 3),
+];
 
 /// Encode one 4x4 RGB block (row-major) into an 8-byte ETC2 RGB8 block.
 /// `mask` has bit `y * 4 + x` set for in-bounds pixels (0xFFFF for interior blocks).
 pub fn encode_block(pixels: &[[u8; 3]; 16], mask: u16) -> [u8; 8] {
-    let ctx = &mut Ctx { tuning: &Etc2Tuning::DEFAULT, stats: &mut Etc2Stats::default() };
+    let ctx = &mut Ctx {
+        tuning: &Etc2Tuning::DEFAULT,
+        stats: &mut Etc2Stats::default(),
+    };
     if simd::available() {
         return encode_block_impl::<true>(pixels, mask, ctx);
     }
@@ -1140,7 +1230,11 @@ pub fn encode_block(pixels: &[[u8; 3]; 16], mask: u16) -> [u8; 8] {
 
 /// `SIMD` may only be `true` after `simd::available()` returned `true`.
 /// Partially masked blocks always take the portable path.
-fn encode_block_impl<const SIMD: bool>(pixels: &[[u8; 3]; 16], mask: u16, ctx: &mut Ctx) -> [u8; 8] {
+fn encode_block_impl<const SIMD: bool>(
+    pixels: &[[u8; 3]; 16],
+    mask: u16,
+    ctx: &mut Ctx,
+) -> [u8; 8] {
     if mask != u16::MAX {
         return search_scalar(pixels, mask, try_planar(pixels, mask), ctx);
     }
@@ -1166,7 +1260,12 @@ enum Tile<'a> {
 /// The one portable instance of the search. The SIMD instance is
 /// `simd::search`, compiled with the backend's CPU features enabled.
 #[inline(never)]
-fn search_scalar(pixels: &[[u8; 3]; 16], mask: u16, planar: (Planar, i64), ctx: &mut Ctx) -> [u8; 8] {
+fn search_scalar(
+    pixels: &[[u8; 3]; 16],
+    mask: u16,
+    planar: (Planar, i64),
+    ctx: &mut Ctx,
+) -> [u8; 8] {
     search_modes(Tile::Portable(pixels, mask), planar, ctx)
 }
 
@@ -1184,7 +1283,8 @@ fn search_modes(
 ) -> [u8; 8] {
     // `None` is the planar fit, which is only packed if it survives.
     let mut best_blk = None;
-    let pack_best = |blk: Option<[u8; 8]>| blk.unwrap_or_else(|| pack_planar(origin, horizontal, vertical));
+    let pack_best =
+        |blk: Option<[u8; 8]>| blk.unwrap_or_else(|| pack_planar(origin, horizontal, vertical));
     let tuning = ctx.tuning;
     let n = match tile {
         Tile::Portable(_, mask) => i64::from(mask.count_ones()),
@@ -1203,11 +1303,18 @@ fn search_modes(
     } else {
         &MODIFIER_TABLES[..]
     };
-    let orientations = [(false, (&SUB_LEFT, &SUB_RIGHT)), (true, (&SUB_TOP, &SUB_BOT))];
+    let orientations = [
+        (false, (&SUB_LEFT, &SUB_RIGHT)),
+        (true, (&SUB_TOP, &SUB_BOT)),
+    ];
     let splits = orientations.map(|(flip, (s0, s1))| match tile {
-        Tile::Portable(pixels, mask) => {
-            (None, [subblock_mean(pixels, mask, s0), subblock_mean(pixels, mask, s1)])
-        }
+        Tile::Portable(pixels, mask) => (
+            None,
+            [
+                subblock_mean(pixels, mask, s0),
+                subblock_mean(pixels, mask, s1),
+            ],
+        ),
         Tile::Simd(block) => {
             // SAFETY: a `Tile::Simd` only exists after `simd::available()`.
             let (halves, means) = unsafe { block.split(flip) };
@@ -1235,7 +1342,9 @@ fn search_modes(
         }
         let eval = |second, base| match (tile, split) {
             // SAFETY: halves only exist after `simd::available()`.
-            (_, Some(halves)) => unsafe { simd::subblock(halves, flip, second, base, tables.len()) },
+            (_, Some(halves)) => unsafe {
+                simd::subblock(halves, flip, second, base, tables.len())
+            },
             (Tile::Portable(pixels, mask), None) => {
                 eval_subblock(pixels, mask, if second { s1 } else { s0 }, base, tables)
             }
@@ -1260,14 +1369,26 @@ fn search_modes(
         let r1 = quant_5(m0[0]) as i32;
         let g1 = quant_5(m0[1]) as i32;
         let b1 = quant_5(m0[2]) as i32;
-        let want = [quant_5(m1[0]) as i32 - r1, quant_5(m1[1]) as i32 - g1, quant_5(m1[2]) as i32 - b1];
+        let want = [
+            quant_5(m1[0]) as i32 - r1,
+            quant_5(m1[1]) as i32 - g1,
+            quant_5(m1[2]) as i32 - b1,
+        ];
         let [dr, dg, db] = want.map(|d| d.clamp(-4, 3));
         let r2 = r1 + dr;
         let g2 = g1 + dg;
         let b2 = b1 + db;
         if (0..=31).contains(&r2) && (0..=31).contains(&g2) && (0..=31).contains(&b2) {
-            let c1 = [extend_5to8(r1 as u32), extend_5to8(g1 as u32), extend_5to8(b1 as u32)];
-            let c2 = [extend_5to8(r2 as u32), extend_5to8(g2 as u32), extend_5to8(b2 as u32)];
+            let c1 = [
+                extend_5to8(r1 as u32),
+                extend_5to8(g1 as u32),
+                extend_5to8(b1 as u32),
+            ];
+            let c2 = [
+                extend_5to8(r2 as u32),
+                extend_5to8(g2 as u32),
+                extend_5to8(b2 as u32),
+            ];
             ctx.stats.pair_evals += 1;
             let (cw1, cw2, total, selectors) = eval_pair(c1, c2, best_err);
             if total < best_err {
@@ -1292,7 +1413,9 @@ fn search_modes(
             }
             // Unclamped 5-bit endpoints are at least as fine as the 4-bit pair.
             let unclamped = want == [dr, dg, db];
-            if unclamped && (tuning.skip_individual == 1 || (tuning.skip_individual == 2 && !narrow)) {
+            if unclamped
+                && (tuning.skip_individual == 1 || (tuning.skip_individual == 2 && !narrow))
+            {
                 continue;
             }
         }
@@ -1347,11 +1470,20 @@ fn search_modes(
 
 /// Encodes one RGB8 level (`width * height * 3` bytes) into tightly packed ETC2 RGB8 blocks.
 pub fn encode_level_into(rgb: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> Result<()> {
-    let ctx = &mut Ctx { tuning: &Etc2Tuning::DEFAULT, stats: &mut Etc2Stats::default() };
+    let ctx = &mut Ctx {
+        tuning: &Etc2Tuning::DEFAULT,
+        stats: &mut Etc2Stats::default(),
+    };
     encode_level_ctx(rgb, width, height, out, ctx)
 }
 
-fn encode_level_ctx(rgb: &[u8], width: u32, height: u32, out: &mut Vec<u8>, ctx: &mut Ctx) -> Result<()> {
+fn encode_level_ctx(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+    ctx: &mut Ctx,
+) -> Result<()> {
     let w = width as usize;
     let h = height as usize;
     if w.checked_mul(h).and_then(|px| px.checked_mul(3)) != Some(rgb.len()) {
@@ -1370,7 +1502,13 @@ fn encode_level_ctx(rgb: &[u8], width: u32, height: u32, out: &mut Vec<u8>, ctx:
 }
 
 /// `SIMD` may only be `true` after `simd::available()` returned `true`.
-fn encode_tiles<const SIMD: bool>(rgb: &[[u8; 3]], w: usize, h: usize, out: &mut Vec<u8>, ctx: &mut Ctx) {
+fn encode_tiles<const SIMD: bool>(
+    rgb: &[[u8; 3]],
+    w: usize,
+    h: usize,
+    out: &mut Vec<u8>,
+    ctx: &mut Ctx,
+) {
     let append_edge = |x: usize, y: usize, out: &mut Vec<u8>, ctx: &mut Ctx| {
         let mut tile = [[0; 3]; 16];
         let (nx, ny) = ((w - x).min(4), (h - y).min(4));
@@ -1455,11 +1593,20 @@ fn downsample_impl<const SIMD: bool>(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u3
         } else {
             0
         };
-        let filter = |a, b, c, d| ((u16::from(a) + u16::from(b) + u16::from(c) + u16::from(d) + 2) >> 2) as u8;
-        for (x, pixel) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate().skip(start) {
+        let filter = |a, b, c, d| {
+            ((u16::from(a) + u16::from(b) + u16::from(c) + u16::from(d) + 2) >> 2) as u8
+        };
+        for (x, pixel) in dst
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .skip(start)
+        {
             let a = x * 6;
             let b = (a + 3).min(stride - 3);
-            *pixel = std::array::from_fn(|c| filter(top[a + c], top[b + c], bot[a + c], bot[b + c]));
+            *pixel =
+                std::array::from_fn(|c| filter(top[a + c], top[b + c], bot[a + c], bot[b + c]));
         }
     }
     (dst, nw, nh)
@@ -1483,7 +1630,8 @@ pub fn build_container_tuned(
 ) -> Result<Vec<u8>> {
     let ctx = &mut Ctx { tuning, stats };
     let levels = etc2_level_count(width, height, mipmaps);
-    let payload_len = etc2_payload_len(width, height, levels).context("invalid ETC2 container size")?;
+    let payload_len =
+        etc2_payload_len(width, height, levels).context("invalid ETC2 container size")?;
     let w16 = u16::try_from(width).context("ETC2 width exceeds u16")?;
     let h16 = u16::try_from(height).context("ETC2 height exceeds u16")?;
     let payload_u32 = u32::try_from(payload_len).context("ETC2 payload exceeds u32")?;
@@ -1533,9 +1681,15 @@ pub fn container_from_artwork_bytes(bytes: &[u8], variant: ArtworkVariant) -> Re
 mod tests {
     use super::*;
 
-    fn encode_with<const SIMD: bool>(pixels: &[[u8; 3]; 16], tuning: &Etc2Tuning) -> ([u8; 8], Etc2Stats) {
+    fn encode_with<const SIMD: bool>(
+        pixels: &[[u8; 3]; 16],
+        tuning: &Etc2Tuning,
+    ) -> ([u8; 8], Etc2Stats) {
         let mut stats = Etc2Stats::default();
-        let ctx = &mut Ctx { tuning, stats: &mut stats };
+        let ctx = &mut Ctx {
+            tuning,
+            stats: &mut stats,
+        };
         (encode_block_impl::<SIMD>(pixels, u16::MAX, ctx), stats)
     }
 
@@ -1555,11 +1709,20 @@ mod tests {
         };
         for i in 0..2048 {
             let base: [u8; 3] = std::array::from_fn(|_| next());
-            let pixels = std::array::from_fn(|_| base.map(|c| {
-                if i % 2 == 0 { next() } else { c.saturating_add_signed((next() % 21) as i8 - 10) }
-            }));
+            let pixels = std::array::from_fn(|_| {
+                base.map(|c| {
+                    if i % 2 == 0 {
+                        next()
+                    } else {
+                        c.saturating_add_signed((next() % 21) as i8 - 10)
+                    }
+                })
+            });
             for tuning in [Etc2Tuning::DEFAULT, Etc2Tuning::LEGACY] {
-                assert_eq!(encode_with::<true>(&pixels, &tuning), encode_with::<false>(&pixels, &tuning));
+                assert_eq!(
+                    encode_with::<true>(&pixels, &tuning),
+                    encode_with::<false>(&pixels, &tuning)
+                );
             }
             if i % 7 == 0 {
                 let other = std::array::from_fn(|_| [next(), next(), next()]);
@@ -1606,7 +1769,8 @@ mod tests {
             }
             let a = center.map(|c| (c + next() % 17 - 8).clamp(0, 255));
             let b = center.map(|c| (c + next() % 17 - 8).clamp(0, 255));
-            let pixels = std::array::from_fn(|_| center.map(|c| (c + next() % 63 - 31).clamp(0, 255) as u8));
+            let pixels =
+                std::array::from_fn(|_| center.map(|c| (c + next() % 63 - 31).clamp(0, 255) as u8));
             // SAFETY: backend support was checked above.
             let block = unsafe { simd::Block::new(&pixels) };
             for (flip, s0, s1) in [(false, &SUB_LEFT, &SUB_RIGHT), (true, &SUB_TOP, &SUB_BOT)] {
@@ -1619,10 +1783,21 @@ mod tests {
                 // The general scorer must agree on any table range and any
                 // base, including ones far from the pixels and clipped ones.
                 for count in [2, 5, 8] {
-                    for base in [a, b, a.map(|c| 255 - c), [next(), next(), next()], [0, 255, next()]] {
+                    for base in [
+                        a,
+                        b,
+                        a.map(|c| 255 - c),
+                        [next(), next(), next()],
+                        [0, 255, next()],
+                    ] {
                         for (second, coords) in [(false, s0), (true, s1)] {
-                            let expected =
-                                eval_subblock(&pixels, u16::MAX, coords, base, &MODIFIER_TABLES[..count]);
+                            let expected = eval_subblock(
+                                &pixels,
+                                u16::MAX,
+                                coords,
+                                base,
+                                &MODIFIER_TABLES[..count],
+                            );
                             // SAFETY: backend support was checked above.
                             let got = unsafe {
                                 simd::subblock(&block.split(flip).0, flip, second, base, count)
@@ -1643,15 +1818,28 @@ mod tests {
         for w in 1..20 {
             for h in [1, 4, 5, 9] {
                 let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 73 + i / 7) as u8).collect();
-                assert_eq!(downsample_impl::<true>(&rgb, w, h), downsample_impl::<false>(&rgb, w, h));
+                assert_eq!(
+                    downsample_impl::<true>(&rgb, w, h),
+                    downsample_impl::<false>(&rgb, w, h)
+                );
                 for replicate_edges in [false, true] {
-                    let tuning = Etc2Tuning { replicate_edges, ..Etc2Tuning::DEFAULT };
-                    let (mut simd_stats, mut scalar_stats) = (Etc2Stats::default(), Etc2Stats::default());
+                    let tuning = Etc2Tuning {
+                        replicate_edges,
+                        ..Etc2Tuning::DEFAULT
+                    };
+                    let (mut simd_stats, mut scalar_stats) =
+                        (Etc2Stats::default(), Etc2Stats::default());
                     let (mut vector, mut scalar) = (Vec::new(), Vec::new());
                     let pixels = rgb.as_chunks::<3>().0;
-                    let ctx = &mut Ctx { tuning: &tuning, stats: &mut simd_stats };
+                    let ctx = &mut Ctx {
+                        tuning: &tuning,
+                        stats: &mut simd_stats,
+                    };
                     encode_tiles::<true>(pixels, w as usize, h as usize, &mut vector, ctx);
-                    let ctx = &mut Ctx { tuning: &tuning, stats: &mut scalar_stats };
+                    let ctx = &mut Ctx {
+                        tuning: &tuning,
+                        stats: &mut scalar_stats,
+                    };
                     encode_tiles::<false>(pixels, w as usize, h as usize, &mut scalar, ctx);
                     assert_eq!(vector, scalar);
                     assert_eq!(simd_stats, scalar_stats);
@@ -1678,7 +1866,12 @@ mod tests {
         // would drag the fitted plane towards black inside the image.
         let (w, h) = (5u32, 6u32);
         let colour = [200u8, 120, 40];
-        let rgb: Vec<u8> = colour.iter().copied().cycle().take((w * h * 3) as usize).collect();
+        let rgb: Vec<u8> = colour
+            .iter()
+            .copied()
+            .cycle()
+            .take((w * h * 3) as usize)
+            .collect();
         let decoded = decode_level(&encode_level(&rgb, w, h).unwrap(), w, h).unwrap();
         for pixel in decoded.as_chunks::<3>().0 {
             for c in 0..3 {
@@ -1703,7 +1896,11 @@ mod tests {
         let mut grad = [[0u8; 3]; 16];
         for y in 0..4 {
             for x in 0..4 {
-                grad[y * 4 + x] = [(20 + x * 40) as u8, (40 + y * 45) as u8, (80 + x * 20 + y * 15) as u8];
+                grad[y * 4 + x] = [
+                    (20 + x * 40) as u8,
+                    (40 + y * 45) as u8,
+                    (80 + x * 20 + y * 15) as u8,
+                ];
             }
         }
         let ([o, h, v], p_err) = try_planar(&grad, 0xFFFF);
@@ -1719,7 +1916,10 @@ mod tests {
         let db = sign_extend_3((hi >> 8) & 7);
         assert!((0..=31).contains(&(r_base + dr)));
         assert!((0..=31).contains(&(g_base + dg)));
-        assert!(!(0..=31).contains(&(b_base + db)), "planar must overflow B+dB");
+        assert!(
+            !(0..=31).contains(&(b_base + db)),
+            "planar must overflow B+dB"
+        );
 
         // T-mode bit-packing overflow invariant across all 4-bit color combinations (sampled)
         for r1 in [0u32, 3, 7, 12, 15] {
@@ -1728,7 +1928,10 @@ mod tests {
                     let t_blk = pack_t([r1, g1, b1], [15 - r1, 15 - g1, 15 - b1], 3, 0x000C_000A);
                     let thi = u32::from_be_bytes(t_blk[0..4].try_into().unwrap());
                     let tr = ((thi >> 27) & 31) as i32 + sign_extend_3((thi >> 24) & 7);
-                    assert!(!(0..=31).contains(&tr), "T-mode must overflow R+dR for r1={r1}");
+                    assert!(
+                        !(0..=31).contains(&tr),
+                        "T-mode must overflow R+dR for r1={r1}"
+                    );
                     let dec = decode_block(t_blk);
                     let d = DISTANCE_TABLE[3];
                     // bit 0 = (0,0): msb=0, lsb=0 -> palette[0] = c1
@@ -1766,9 +1969,17 @@ mod tests {
         }
         let container = build_container(&rgb, w, h, true).unwrap();
         let hdr = parse_container_header(&container).expect("valid VET2 header");
-        assert_eq!((hdr.width, hdr.height, hdr.levels, hdr.payload_len), (300, 450, 9, 90_912));
+        assert_eq!(
+            (hdr.width, hdr.height, hdr.levels, hdr.payload_len),
+            (300, 450, 9, 90_912)
+        );
         let l0_len = etc2_level_bytes(w, h).unwrap();
-        let decoded = decode_level(&container[ETC2_HEADER_BYTES..ETC2_HEADER_BYTES + l0_len], w, h).unwrap();
+        let decoded = decode_level(
+            &container[ETC2_HEADER_BYTES..ETC2_HEADER_BYTES + l0_len],
+            w,
+            h,
+        )
+        .unwrap();
         let mse: f64 = rgb
             .iter()
             .zip(decoded.iter())
@@ -1779,7 +1990,10 @@ mod tests {
             .sum::<f64>()
             / (rgb.len() as f64);
         let psnr = 10.0 * (255.0_f64 * 255.0 / mse.max(1e-9)).log10();
-        assert!(psnr > 42.0, "smooth gradient PSNR should exceed 42 dB, got {psnr:.2}");
+        assert!(
+            psnr > 42.0,
+            "smooth gradient PSNR should exceed 42 dB, got {psnr:.2}"
+        );
         assert!(parse_container_header(&container[..container.len() - 1]).is_none());
     }
 }

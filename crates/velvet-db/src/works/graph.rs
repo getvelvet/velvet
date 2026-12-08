@@ -29,9 +29,9 @@ use velvet_proto::{
 };
 
 use super::api::fetch_works;
-use super::text::{normalize_title, title_tokens};
 #[cfg(test)]
 use super::text::{TitleForm, prefix_successor, query_terms, whole_title_token};
+use super::text::{normalize_title, title_tokens};
 use super::{MatchTier, VelvetDb, col_i64, col_opt_i64, col_text, int, text};
 
 pub(crate) const GRAPH_SCHEMA: &str = r#"
@@ -186,7 +186,10 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
         tx_upsert_entity_name(conn, kind, id, name).await?;
     }
     if !named.is_empty() {
-        tracing::info!(names = named.len(), "backfilled entity names from credit edges");
+        tracing::info!(
+            names = named.len(),
+            "backfilled entity names from credit edges"
+        );
     }
     Ok(())
 }

@@ -154,7 +154,10 @@ pub(super) fn extract_release_tar_gz(bytes: &[u8], pkg_root: &str) -> Result<Ext
     let plugins_prefix = format!("{pkg_root}/plugins/");
 
     for (index, entry) in archive.entries()?.raw(true).enumerate() {
-        ensure!(index < MAX_ARCHIVE_ENTRIES, "release archive has too many entries");
+        ensure!(
+            index < MAX_ARCHIVE_ENTRIES,
+            "release archive has too many entries"
+        );
         let entry = entry.context("corrupt tar entry")?;
         let kind = entry.header().entry_type();
         // macOS BSD `tar` emits PAX `x` headers for `com.apple.provenance` / xattrs.
@@ -279,8 +282,8 @@ pub(super) fn extract_release_tar_gz(bytes: &[u8], pkg_root: &str) -> Result<Ext
         "release archive exceeds {MAX_UNPACKED_BYTES} unpacked bytes"
     );
 
-    let primary_binary = primary_binary
-        .with_context(|| format!("release archive is missing {expected_bin}"))?;
+    let primary_binary =
+        primary_binary.with_context(|| format!("release archive is missing {expected_bin}"))?;
 
     Ok(ExtractedRelease {
         primary_binary,
@@ -355,8 +358,14 @@ pub(super) fn extract_release_zip(bytes: &[u8], pkg_root: &str) -> Result<Extrac
 
     let mut cursor = cd_offset;
     for _ in 0..total_entries {
-        ensure!(cursor + 46 <= cd_end, "truncated zip central directory entry");
-        ensure!(read_u32_le(bytes, cursor)? == CD_SIG, "corrupt zip central directory signature");
+        ensure!(
+            cursor + 46 <= cd_end,
+            "truncated zip central directory entry"
+        );
+        ensure!(
+            read_u32_le(bytes, cursor)? == CD_SIG,
+            "corrupt zip central directory signature"
+        );
 
         let version_made_by = read_u16_le(bytes, cursor + 4)?;
         let flags = read_u16_le(bytes, cursor + 8)?;
@@ -370,7 +379,10 @@ pub(super) fn extract_release_zip(bytes: &[u8], pkg_root: &str) -> Result<Extrac
         let external_attr = read_u32_le(bytes, cursor + 38)?;
         let local_offset = read_u32_le(bytes, cursor + 42)? as usize;
 
-        ensure!((flags & 0x0001) == 0, "encrypted zip entries are not supported");
+        ensure!(
+            (flags & 0x0001) == 0,
+            "encrypted zip entries are not supported"
+        );
         // Reject Unix symlinks encoded in external file attributes (version_made_by host == 3).
         let unix_mode = (external_attr >> 16) & 0o170000;
         if (version_made_by >> 8) == 3 && unix_mode == 0o120000 {
@@ -380,7 +392,10 @@ pub(super) fn extract_release_zip(bytes: &[u8], pkg_root: &str) -> Result<Extrac
         let name_start = cursor + 46;
         let name_end = name_start + name_len;
         let entry_end = name_end + extra_len + comment_len;
-        ensure!(entry_end <= cd_end, "truncated zip central directory metadata");
+        ensure!(
+            entry_end <= cd_end,
+            "truncated zip central directory metadata"
+        );
         let name = std::str::from_utf8(&bytes[name_start..name_end])
             .context("zip entry name must be UTF-8")?;
         cursor = entry_end;
@@ -436,7 +451,10 @@ pub(super) fn extract_release_zip(bytes: &[u8], pkg_root: &str) -> Result<Extrac
         );
 
         // Read & verify Local File Header matches Central Directory before decompressing.
-        ensure!(local_offset + 30 <= cd_offset, "corrupt zip local header offset");
+        ensure!(
+            local_offset + 30 <= cd_offset,
+            "corrupt zip local header offset"
+        );
         ensure!(
             read_u32_le(bytes, local_offset)? == LFH_SIG,
             "corrupt zip local file header signature"
@@ -490,8 +508,7 @@ pub(super) fn extract_release_zip(bytes: &[u8], pkg_root: &str) -> Result<Extrac
                 let mut decoder = DeflateDecoder::new(Cursor::new(compressed));
                 let out = read_exact_bounded(&mut decoder, uncomp_size, effective_cap)?;
                 ensure!(
-                    decoder.total_out() == uncomp_size
-                        && decoder.total_in() == comp_size as u64,
+                    decoder.total_out() == uncomp_size && decoder.total_in() == comp_size as u64,
                     "deflate zip stream length mismatch"
                 );
                 out
@@ -545,8 +562,8 @@ pub(super) fn extract_release_zip(bytes: &[u8], pkg_root: &str) -> Result<Extrac
         "zip central directory has trailing unparsed bytes"
     );
 
-    let primary_binary = primary_binary
-        .with_context(|| format!("release zip archive is missing {expected_bin}"))?;
+    let primary_binary =
+        primary_binary.with_context(|| format!("release zip archive is missing {expected_bin}"))?;
 
     Ok(ExtractedRelease {
         primary_binary,
@@ -707,8 +724,14 @@ pub(crate) fn extract_plugin_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8
 
     let mut cursor = cd_offset;
     for _ in 0..total_entries {
-        ensure!(cursor + 46 <= cd_end, "truncated zip central directory entry");
-        ensure!(read_u32_le(bytes, cursor)? == CD_SIG, "corrupt zip central directory signature");
+        ensure!(
+            cursor + 46 <= cd_end,
+            "truncated zip central directory entry"
+        );
+        ensure!(
+            read_u32_le(bytes, cursor)? == CD_SIG,
+            "corrupt zip central directory signature"
+        );
 
         let version_made_by = read_u16_le(bytes, cursor + 4)?;
         let flags = read_u16_le(bytes, cursor + 8)?;
@@ -722,7 +745,10 @@ pub(crate) fn extract_plugin_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8
         let external_attr = read_u32_le(bytes, cursor + 38)?;
         let local_offset = read_u32_le(bytes, cursor + 42)? as usize;
 
-        ensure!((flags & 0x0001) == 0, "encrypted zip entries are not supported");
+        ensure!(
+            (flags & 0x0001) == 0,
+            "encrypted zip entries are not supported"
+        );
         let unix_mode = (external_attr >> 16) & 0o170000;
         if (version_made_by >> 8) == 3 && unix_mode == 0o120000 {
             bail!("symlinks are not permitted in plugin zip");
@@ -731,7 +757,10 @@ pub(crate) fn extract_plugin_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8
         let name_start = cursor + 46;
         let name_end = name_start + name_len;
         let entry_end = name_end + extra_len + comment_len;
-        ensure!(entry_end <= cd_end, "truncated zip central directory metadata");
+        ensure!(
+            entry_end <= cd_end,
+            "truncated zip central directory metadata"
+        );
         let name = std::str::from_utf8(&bytes[name_start..name_end])
             .context("zip entry name must be UTF-8")?;
         cursor = entry_end;
@@ -767,7 +796,10 @@ pub(crate) fn extract_plugin_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8
             "plugin {leaf} exceeds size limit"
         );
 
-        ensure!(local_offset + 30 <= cd_offset, "corrupt zip local header offset");
+        ensure!(
+            local_offset + 30 <= cd_offset,
+            "corrupt zip local header offset"
+        );
         ensure!(
             read_u32_le(bytes, local_offset)? == LFH_SIG,
             "corrupt zip local file header signature"
@@ -896,8 +928,13 @@ fn is_apple_double_entry(norm: &str, pkg_root: &str) -> bool {
         return true;
     }
     if let Some(rest) = norm.strip_prefix(&format!("{pkg_root}/")) {
-        return !rest.split('/').any(|s| s.is_empty() || s == "." || s == "..")
-            && rest.rsplit('/').next().is_some_and(|leaf| leaf.starts_with("._"));
+        return !rest
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+            && rest
+                .rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.starts_with("._"));
     }
     false
 }
@@ -908,8 +945,8 @@ fn is_apple_double_entry(norm: &str, pkg_root: &str) -> bool {
 fn validate_pax_metadata_only<R: Read>(entry: tar::Entry<'_, R>) -> Result<()> {
     const MAX_PAX_BYTES: u64 = 16 * 1024;
     let size = entry.size();
-    let data = read_exact_bounded(entry, size, MAX_PAX_BYTES)
-        .context("PAX header exceeds size limit")?;
+    let data =
+        read_exact_bounded(entry, size, MAX_PAX_BYTES).context("PAX header exceeds size limit")?;
     let mut pos = 0usize;
     while pos < data.len() {
         let rest = &data[pos..];
@@ -1061,7 +1098,13 @@ mod tests {
 
         // Path traversal / slash fails
         let bad = format!("{digest_a}  ../velvet-brain-aarch64-apple-darwin.tar.gz\n");
-        assert!(parse_sha256sums(bad.as_bytes(), "../velvet-brain-aarch64-apple-darwin.tar.gz").is_err());
+        assert!(
+            parse_sha256sums(
+                bad.as_bytes(),
+                "../velvet-brain-aarch64-apple-darwin.tar.gz"
+            )
+            .is_err()
+        );
 
         // Non-ASCII line must return Err (never panic on UTF-8 byte boundary!)
         let non_ascii = "€".repeat(30);
@@ -1127,11 +1170,36 @@ mod tests {
     fn tar_gz_extracts_allowlisted_files_and_rejects_traversal_and_duplicates() {
         let root = "velvet-brain-aarch64-apple-darwin";
         let archive = build_tar_gz(&[
-            (&format!("{root}/velvet-brain"), tar::EntryType::Regular, b"FAKE-BIN", None),
-            (&format!("{root}/velvet"), tar::EntryType::Symlink, b"", Some("velvet-brain")),
-            (&format!("{root}/VERSION"), tar::EntryType::Regular, b"0.2.0\n", None),
-            (&format!("{root}/plugins/tmdb.component.wasm"), tar::EntryType::Regular, b"\0asm\x0d\x00\x01\x00", None),
-            (&format!("{root}/README.md"), tar::EntryType::Regular, b"ignored", None),
+            (
+                &format!("{root}/velvet-brain"),
+                tar::EntryType::Regular,
+                b"FAKE-BIN",
+                None,
+            ),
+            (
+                &format!("{root}/velvet"),
+                tar::EntryType::Symlink,
+                b"",
+                Some("velvet-brain"),
+            ),
+            (
+                &format!("{root}/VERSION"),
+                tar::EntryType::Regular,
+                b"0.2.0\n",
+                None,
+            ),
+            (
+                &format!("{root}/plugins/tmdb.component.wasm"),
+                tar::EntryType::Regular,
+                b"\0asm\x0d\x00\x01\x00",
+                None,
+            ),
+            (
+                &format!("{root}/README.md"),
+                tar::EntryType::Regular,
+                b"ignored",
+                None,
+            ),
         ]);
         let extracted = extract_release_tar_gz(&archive, root).unwrap();
         assert_eq!(extracted.primary_binary, b"FAKE-BIN");
@@ -1141,15 +1209,35 @@ mod tests {
 
         // Duplicate binary rejected
         let dup = build_tar_gz(&[
-            (&format!("{root}/velvet-brain"), tar::EntryType::Regular, b"A", None),
-            (&format!("{root}/velvet-brain"), tar::EntryType::Regular, b"B", None),
+            (
+                &format!("{root}/velvet-brain"),
+                tar::EntryType::Regular,
+                b"A",
+                None,
+            ),
+            (
+                &format!("{root}/velvet-brain"),
+                tar::EntryType::Regular,
+                b"B",
+                None,
+            ),
         ]);
         assert!(extract_release_tar_gz(&dup, root).is_err());
 
         // Unexpected symlink rejected
         let bad_link = build_tar_gz(&[
-            (&format!("{root}/velvet-brain"), tar::EntryType::Regular, b"A", None),
-            (&format!("{root}/evil"), tar::EntryType::Symlink, b"", Some("/etc/passwd")),
+            (
+                &format!("{root}/velvet-brain"),
+                tar::EntryType::Regular,
+                b"A",
+                None,
+            ),
+            (
+                &format!("{root}/evil"),
+                tar::EntryType::Symlink,
+                b"",
+                Some("/etc/passwd"),
+            ),
         ]);
         assert!(extract_release_tar_gz(&bad_link, root).is_err());
     }
@@ -1227,7 +1315,12 @@ mod tests {
             (&format!("{root}/velvet-brain.exe"), b"MZ-MAIN", true, 0),
             (&format!("{root}/velvet-brainw.exe"), b"MZ-GUI", true, 0),
             (&format!("{root}/VERSION"), b"0.2.0\r\n", false, 0),
-            (&format!("{root}/plugins/tmdb.component.wasm"), b"\0asm\x0d\x00\x01\x00", true, 0),
+            (
+                &format!("{root}/plugins/tmdb.component.wasm"),
+                b"\0asm\x0d\x00\x01\x00",
+                true,
+                0,
+            ),
             (&format!("{root}/LICENSE"), b"AGPL", true, 0),
         ]);
         let extracted = extract_release_zip(&zip, root).unwrap();
@@ -1244,9 +1337,12 @@ mod tests {
         assert!(extract_release_zip(&dup, root).is_err());
 
         // Unix symlink attribute rejected
-        let sym = build_zip(&[
-            (&format!("{root}/velvet-brain.exe"), b"A", false, 0o120777 << 16),
-        ]);
+        let sym = build_zip(&[(
+            &format!("{root}/velvet-brain.exe"),
+            b"A",
+            false,
+            0o120777 << 16,
+        )]);
         assert!(extract_release_zip(&sym, root).is_err());
 
         // Zip slip rejected
@@ -1258,23 +1354,54 @@ mod tests {
     fn plugin_tar_and_zip_extract_components_and_block_traversal_symlinks_and_dupes() {
         let valid_wasm = b"\0asm\x0d\x00\x01\x00";
         let tar = build_tar_gz(&[
-            ("pack/nyaa.component.wasm", tar::EntryType::Regular, valid_wasm, None),
-            ("pack/._nyaa.component.wasm", tar::EntryType::Regular, b"appledouble", None),
-            ("__MACOSX/pack/._nyaa.component.wasm", tar::EntryType::Regular, b"appledouble", None),
+            (
+                "pack/nyaa.component.wasm",
+                tar::EntryType::Regular,
+                valid_wasm,
+                None,
+            ),
+            (
+                "pack/._nyaa.component.wasm",
+                tar::EntryType::Regular,
+                b"appledouble",
+                None,
+            ),
+            (
+                "__MACOSX/pack/._nyaa.component.wasm",
+                tar::EntryType::Regular,
+                b"appledouble",
+                None,
+            ),
             ("pack/README.md", tar::EntryType::Regular, b"docs", None),
         ]);
         let extracted = extract_plugin_tar_gz(&tar).unwrap();
         assert_eq!(extracted.len(), 1);
-        assert_eq!(extracted.get("nyaa.component.wasm").map(Vec::as_slice), Some(&valid_wasm[..]));
+        assert_eq!(
+            extracted.get("nyaa.component.wasm").map(Vec::as_slice),
+            Some(&valid_wasm[..])
+        );
 
-        let bad_tar_link = build_tar_gz(&[
-            ("pack/nyaa.component.wasm", tar::EntryType::Symlink, b"", Some("/etc/passwd")),
-        ]);
+        let bad_tar_link = build_tar_gz(&[(
+            "pack/nyaa.component.wasm",
+            tar::EntryType::Symlink,
+            b"",
+            Some("/etc/passwd"),
+        )]);
         assert!(extract_plugin_tar_gz(&bad_tar_link).is_err());
 
         let bad_tar_dup = build_tar_gz(&[
-            ("a/nyaa.component.wasm", tar::EntryType::Regular, valid_wasm, None),
-            ("b/nyaa.component.wasm", tar::EntryType::Regular, valid_wasm, None),
+            (
+                "a/nyaa.component.wasm",
+                tar::EntryType::Regular,
+                valid_wasm,
+                None,
+            ),
+            (
+                "b/nyaa.component.wasm",
+                tar::EntryType::Regular,
+                valid_wasm,
+                None,
+            ),
         ]);
         assert!(extract_plugin_tar_gz(&bad_tar_dup).is_err());
 
@@ -1285,14 +1412,16 @@ mod tests {
         ]);
         let zip_out = extract_plugin_zip(&zip).unwrap();
         assert_eq!(zip_out.len(), 1);
-        assert_eq!(zip_out.get("nyaa.component.wasm").map(Vec::as_slice), Some(&valid_wasm[..]));
+        assert_eq!(
+            zip_out.get("nyaa.component.wasm").map(Vec::as_slice),
+            Some(&valid_wasm[..])
+        );
 
         let bad_zip_slip = build_zip(&[("../nyaa.component.wasm", valid_wasm, false, 0)]);
         assert!(extract_plugin_zip(&bad_zip_slip).is_err());
 
-        let bad_zip_symlink = build_zip(&[
-            ("nyaa.component.wasm", valid_wasm, false, 0o120777 << 16),
-        ]);
+        let bad_zip_symlink =
+            build_zip(&[("nyaa.component.wasm", valid_wasm, false, 0o120777 << 16)]);
         assert!(extract_plugin_zip(&bad_zip_symlink).is_err());
 
         let bad_zip_dup = build_zip(&[

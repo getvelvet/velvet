@@ -43,11 +43,11 @@ use velvet_proto::{
     SetupAdaptersResponse, StreamCandidate, StreamResolveRequest,
 };
 
+pub(crate) use proxy::media_routes;
 pub use proxy::{
     AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterTickets, AdapterUrl,
     TicketScope,
 };
-pub(crate) use proxy::media_routes;
 pub use sync::ScrobbleEvent;
 
 use crate::BrainState;
@@ -264,7 +264,13 @@ pub(crate) fn compute_scope_key(secret: &AdapterSecret) -> String {
             h.update(host.to_ascii_lowercase().as_bytes());
         }
         h.update(b":");
-        h.update(parsed.port_or_known_default().unwrap_or(0).to_string().as_bytes());
+        h.update(
+            parsed
+                .port_or_known_default()
+                .unwrap_or(0)
+                .to_string()
+                .as_bytes(),
+        );
         if secret.kind == AdapterKind::Webdav {
             h.update(parsed.path().trim_end_matches('/').as_bytes());
         }
@@ -429,7 +435,8 @@ impl AdaptersService {
 
     pub fn bump_generation(&self, id: &str) {
         if let Some(rt) = self.runtimes.read().unwrap().get(id) {
-            rt.generation.store(self.alloc_generation(), Ordering::Release);
+            rt.generation
+                .store(self.alloc_generation(), Ordering::Release);
             self.byte_truth.purge_adapter(id);
         }
     }
@@ -564,7 +571,11 @@ impl AdaptersService {
         for (id, secret) in entries {
             let scope = scopes.get(&id);
             let mut info = describe_one(&id, &secret, scope);
-            if probe && secret.enabled && secret.problem.is_none() && info.status != ProviderStatus::Invalid {
+            if probe
+                && secret.enabled
+                && secret.problem.is_none()
+                && info.status != ProviderStatus::Invalid
+            {
                 let device_id = self.device_id_for(&id);
                 match adapter_impl(secret.kind)
                     .probe(&self.http, &secret, &device_id)
@@ -785,7 +796,10 @@ pub(crate) fn variant_uid_from_candidate_id(id: &str) -> Option<&str> {
 
 pub(crate) fn is_candidate(candidate: &StreamCandidate) -> bool {
     variant_uid_from_candidate_id(&candidate.id).is_some()
-        && candidate.info_hash.as_deref().is_some_and(|h| h.starts_with("adp:"))
+        && candidate
+            .info_hash
+            .as_deref()
+            .is_some_and(|h| h.starts_with("adp:"))
         && candidate.file_idx == Some(0)
         && candidate.direct_url.is_none()
 }
@@ -993,7 +1007,10 @@ impl BrainState {
             {
                 return Ok(None);
             }
-            return Ok(Some(media_item_from_adapter(&item, AdaptivePalette::default())));
+            return Ok(Some(media_item_from_adapter(
+                &item,
+                AdaptivePalette::default(),
+            )));
         }
         let Some((prefix, rest)) = id.split_once(':') else {
             return Ok(None);
@@ -1012,7 +1029,10 @@ impl BrainState {
         else {
             return Ok(None);
         };
-        Ok(Some(media_item_from_adapter(&item, AdaptivePalette::default())))
+        Ok(Some(media_item_from_adapter(
+            &item,
+            AdaptivePalette::default(),
+        )))
     }
 
     /// Build a `SeriesDetailResponse` from live adapter inventory when TMDb is unavailable.
@@ -1152,7 +1172,10 @@ impl BrainState {
 
 pub(crate) fn admin_routes() -> Router<Arc<BrainState>> {
     Router::new()
-        .route("/api/v1/setup/adapters", get(list_adapters).post(update_adapter))
+        .route(
+            "/api/v1/setup/adapters",
+            get(list_adapters).post(update_adapter),
+        )
         .route("/api/v1/setup/adapters/validate", post(validate_adapter))
         .route("/api/v1/setup/adapters/{id}/sync", post(trigger_sync))
         .route("/api/v1/adapters/revoke", post(revoke_ticket))
@@ -1171,7 +1194,9 @@ fn invalid_adapter(message: impl std::fmt::Display) -> ApiError {
         StatusCode::BAD_REQUEST,
         "INVALID_ADAPTER",
         message,
-        Some("Use an https server URL over HTTP setup. LAN servers are added on the brain host with `velvet-brain adapter add --allow-private-network`."),
+        Some(
+            "Use an https server URL over HTTP setup. LAN servers are added on the brain host with `velvet-brain adapter add --allow-private-network`.",
+        ),
     )
 }
 
@@ -1183,9 +1208,7 @@ fn checked_adapter_id(raw: &str) -> Result<String, ApiError> {
         ));
     }
     if is_reserved_adapter_id(id) {
-        return Err(invalid_adapter(
-            "adapter id is reserved; choose another id",
-        ));
+        return Err(invalid_adapter("adapter id is reserved; choose another id"));
     }
     Ok(id.to_owned())
 }
@@ -1229,7 +1252,8 @@ async fn update_adapter(
     State(state): State<Arc<BrainState>>,
     payload: Result<Json<SetupAdapterUpdateRequest>, JsonRejection>,
 ) -> Result<Json<SetupAdapterUpdateResponse>, ApiError> {
-    let Json(req) = payload.map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid JSON request body"))?;
+    let Json(req) =
+        payload.map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid JSON request body"))?;
     let persist = req.persist;
 
     if req.clear {
@@ -1241,7 +1265,9 @@ async fn update_adapter(
                 StatusCode::CONFLICT,
                 "ADAPTER_MANAGED_ON_HOST",
                 "this adapter is managed on the brain host",
-                Some("Edit secrets.toml or VELVET_ADAPTER_* on the brain host, or run `velvet-brain adapter remove`."),
+                Some(
+                    "Edit secrets.toml or VELVET_ADAPTER_* on the brain host, or run `velvet-brain adapter remove`.",
+                ),
             ));
         }
         let state_for_write = state.clone();
@@ -1308,12 +1334,17 @@ async fn update_adapter(
     let existing = explicit_id
         .as_deref()
         .and_then(|id| state.adapters.configured(id));
-    if existing.as_ref().is_some_and(AdapterSecret::managed_on_host) {
+    if existing
+        .as_ref()
+        .is_some_and(AdapterSecret::managed_on_host)
+    {
         return Err(coded_error(
             StatusCode::CONFLICT,
             "ADAPTER_MANAGED_ON_HOST",
             "this adapter is managed on the brain host",
-            Some("Edit secrets.toml or VELVET_ADAPTER_* on the brain host, or use `velvet-brain adapter`."),
+            Some(
+                "Edit secrets.toml or VELVET_ADAPTER_* on the brain host, or use `velvet-brain adapter`.",
+            ),
         ));
     }
 
@@ -1365,24 +1396,20 @@ async fn update_adapter(
         };
         let target_changed = origin_changed || prev.kind != kind;
         if target_changed {
-            let has_fresh_creds = req
-                .token
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty())
+            let has_fresh_creds = req.token.as_deref().is_some_and(|t| !t.trim().is_empty())
                 || req
                     .username
                     .as_deref()
                     .is_some_and(|u| !u.trim().is_empty())
-                || req
-                    .password
-                    .as_deref()
-                    .is_some_and(|p| !p.is_empty());
+                || req.password.as_deref().is_some_and(|p| !p.is_empty());
             if !has_fresh_creds {
                 return Err(coded_error(
                     StatusCode::CONFLICT,
                     "ADAPTER_REAUTH_REQUIRED",
                     "re-enter credentials when changing an adapter's server or root path",
-                    Some("Provide fresh credentials in the same request, or create a new adapter entry."),
+                    Some(
+                        "Provide fresh credentials in the same request, or create a new adapter entry.",
+                    ),
                 ));
             }
             // Drop all prior credentials and identity pins before probing the new target.
@@ -1417,7 +1444,10 @@ async fn update_adapter(
         if libs.len() > 64 {
             return Err(invalid_adapter("too many library filters (max 64)"));
         }
-        next_secret.libraries = libs.into_iter().filter_map(|l| sanitize_label(&l)).collect();
+        next_secret.libraries = libs
+            .into_iter()
+            .filter_map(|l| sanitize_label(&l))
+            .collect();
     }
     if let Some(sync_ws) = req.sync_watch_state {
         next_secret.sync_watch_state = sync_ws;
@@ -1577,7 +1607,8 @@ async fn validate_adapter(
     State(state): State<Arc<BrainState>>,
     payload: Result<Json<SetupAdapterValidateRequest>, JsonRejection>,
 ) -> Result<Json<SetupAdapterValidateResponse>, ApiError> {
-    let Json(req) = payload.map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid JSON request body"))?;
+    let Json(req) =
+        payload.map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid JSON request body"))?;
     if !state.allow_addon_probe() {
         return Err(coded_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1689,7 +1720,11 @@ async fn revoke_ticket(
     let Some(adapter_id) = adapter_id_from_uid(&req.uid) else {
         return StatusCode::NOT_FOUND;
     };
-    if state.adapters.tickets.revoke(adapter_id, &req.uid, &req.ticket) {
+    if state
+        .adapters
+        .tickets
+        .revoke(adapter_id, &req.uid, &req.ticket)
+    {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
@@ -1716,7 +1751,11 @@ pub(crate) fn parse_positive_i64(raw: &str) -> Option<i64> {
 pub(crate) fn normalize_container(container: Option<&str>, filename: &str) -> String {
     let raw = container
         .map(|s| s.split(',').next().unwrap_or(s).trim().to_ascii_lowercase())
-        .or_else(|| filename.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()))
+        .or_else(|| {
+            filename
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+        })
         .unwrap_or_default();
     match raw.as_str() {
         "mkv" | "matroska" | "webm" => "mkv".into(),

@@ -46,7 +46,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::Semaphore;
-use velvet_proto::{Audience, SubtitleOrigin, SubtitleRole, WatchAudioTrack, WatchSession, WatchSubtitle};
+use velvet_proto::{
+    Audience, SubtitleOrigin, SubtitleRole, WatchAudioTrack, WatchSession, WatchSubtitle,
+};
 
 use crate::preflight::cues::CueIndex;
 use crate::preflight::mkv::subblocks::{
@@ -96,7 +98,10 @@ const REAP_EVERY: Duration = Duration::from_secs(5);
 /// The relay dispatches by the origin the Brain resolved.
 #[derive(Clone)]
 pub(crate) enum SourceOrigin {
-    Http { url: String, headers: Vec<(String, String)> },
+    Http {
+        url: String,
+        headers: Vec<(String, String)>,
+    },
     Local(Arc<crate::local::stream::LocalSource>),
     Adapter {
         source: Arc<crate::adapters::AdapterSource>,
@@ -148,7 +153,15 @@ impl SourceRecord {
         file_key: Option<i64>,
         media: (Option<String>, Option<u16>, Option<u16>),
     ) -> Self {
-        Self::from_origin(source_id, SourceOrigin::Http { url, headers }, filename, size_bytes, info_hash, file_key, media)
+        Self::from_origin(
+            source_id,
+            SourceOrigin::Http { url, headers },
+            filename,
+            size_bytes,
+            info_hash,
+            file_key,
+            media,
+        )
     }
 
     pub(crate) fn from_origin(
@@ -206,7 +219,10 @@ impl SourceRecord {
 
     pub(crate) fn adapter(
         &self,
-    ) -> Option<(&Arc<crate::adapters::AdapterSource>, &Arc<crate::adapters::AdaptersService>)> {
+    ) -> Option<(
+        &Arc<crate::adapters::AdapterSource>,
+        &Arc<crate::adapters::AdaptersService>,
+    )> {
         match &self.origin {
             SourceOrigin::Adapter { source, adapters } => Some((source, adapters)),
             SourceOrigin::Http { .. } | SourceOrigin::Local(_) => None,
@@ -227,7 +243,11 @@ impl SourceRecord {
             return container;
         }
         // Unprobed handoffs keep their filename-based content type.
-        let name = self.filename.as_deref().unwrap_or_else(|| self.url()).to_ascii_lowercase();
+        let name = self
+            .filename
+            .as_deref()
+            .unwrap_or_else(|| self.url())
+            .to_ascii_lowercase();
         let name = name.split('?').next().unwrap_or_default();
         if name.ends_with(".mp4") || name.ends_with(".m4v") || name.ends_with(".mov") {
             Container::Mp4
@@ -299,12 +319,16 @@ struct ScratchGuard(Option<PathBuf>);
 
 impl ScratchGuard {
     fn path(&self) -> &Path {
-        self.0.as_deref().expect("an armed scratch guard holds its path")
+        self.0
+            .as_deref()
+            .expect("an armed scratch guard holds its path")
     }
 
     /// The slot owns the directory from here on.
     fn disarm(mut self) -> PathBuf {
-        self.0.take().expect("an armed scratch guard holds its path")
+        self.0
+            .take()
+            .expect("an armed scratch guard holds its path")
     }
 }
 
@@ -395,7 +419,13 @@ pub(crate) struct SessionSubEntry {
 
 impl SessionSubEntry {
     pub(crate) fn is_default(&self) -> bool {
-        matches!(self.kind, SessionSubKind::Embedded { is_default: true, .. })
+        matches!(
+            self.kind,
+            SessionSubKind::Embedded {
+                is_default: true,
+                ..
+            }
+        )
     }
 }
 
@@ -419,7 +449,10 @@ impl SessionSubs {
 }
 
 pub(crate) fn language_display_name(code: Option<&str>) -> String {
-    match code.and_then(crate::subtitles::normalize_lang_code).as_deref() {
+    match code
+        .and_then(crate::subtitles::normalize_lang_code)
+        .as_deref()
+    {
         Some("en") => "English".into(),
         Some("ja") => "Japanese".into(),
         Some("es") => "Spanish".into(),
@@ -493,7 +526,11 @@ pub(crate) fn seed_embedded_subtitles(cue_index: Option<&CueIndex>) -> SessionSu
             .title
             .as_deref()
             .map(str::trim)
-            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case(&label) && !t.eq_ignore_ascii_case(&lang_name))
+            .filter(|t| {
+                !t.is_empty()
+                    && !t.eq_ignore_ascii_case(&label)
+                    && !t.eq_ignore_ascii_case(&lang_name)
+            })
             .map(str::to_owned);
         let id = subs.next_id();
         subs.entries.push(SessionSubEntry {
@@ -516,7 +553,11 @@ pub(crate) fn seed_embedded_subtitles(cue_index: Option<&CueIndex>) -> SessionSu
 }
 
 /// Convert an external/local subtitle into a session-stable entry with assigned `id`.
-pub(crate) fn make_external_sub_entry(id: u32, sub: velvet_proto::ExternalSubtitle, is_local: bool) -> SessionSubEntry {
+pub(crate) fn make_external_sub_entry(
+    id: u32,
+    sub: velvet_proto::ExternalSubtitle,
+    is_local: bool,
+) -> SessionSubEntry {
     let norm_lang = crate::subtitles::normalize_lang_code(&sub.language);
     let role = if sub.hearing_impaired {
         SubtitleRole::Sdh
@@ -614,7 +655,10 @@ pub(crate) fn display_ordered_subtitles_with_url(
     });
     // Guarantee all embedded tracks survive the 24-track cap even if providers return many tracks.
     let mut chosen: Vec<&SessionSubEntry> = Vec::with_capacity(ranked.len().min(24));
-    let embedded_count = ranked.iter().filter(|e| e.origin == SubtitleOrigin::Embedded).count();
+    let embedded_count = ranked
+        .iter()
+        .filter(|e| e.origin == SubtitleOrigin::Embedded)
+        .count();
     let mut non_embedded_budget = 24usize.saturating_sub(embedded_count.min(24));
     for e in ranked {
         if chosen.len() >= 24 {
@@ -686,11 +730,12 @@ pub(crate) fn compute_auto_subtitle(
             .map(|e| e.id);
     }
 
-    let has_default_embedded_full = entries
-        .iter()
-        .any(|e| e.origin == SubtitleOrigin::Embedded && e.role == SubtitleRole::Full && e.is_default());
+    let has_default_embedded_full = entries.iter().any(|e| {
+        e.origin == SubtitleOrigin::Embedded && e.role == SubtitleRole::Full && e.is_default()
+    });
     let wants_foreign_subs = audio_is_known_foreign
-        || (audio_lang.is_none() && (preferred_subtitle_lang.is_some() || has_default_embedded_full));
+        || (audio_lang.is_none()
+            && (preferred_subtitle_lang.is_some() || has_default_embedded_full));
     if !wants_foreign_subs {
         return None;
     }
@@ -712,9 +757,7 @@ pub(crate) fn compute_auto_subtitle(
     let untagged_full: Vec<&SessionSubEntry> = entries
         .iter()
         .filter(|e| {
-            e.origin == SubtitleOrigin::Embedded
-                && e.role == SubtitleRole::Full
-                && e.lang.is_none()
+            e.origin == SubtitleOrigin::Embedded && e.role == SubtitleRole::Full && e.lang.is_none()
         })
         .collect();
     if untagged_full.len() == 1 {
@@ -823,7 +866,10 @@ pub struct Session {
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Session").field("sid", &self.sid).field("cap", &"<redacted>").finish()
+        f.debug_struct("Session")
+            .field("sid", &self.sid)
+            .field("cap", &"<redacted>")
+            .finish()
     }
 }
 
@@ -879,12 +925,21 @@ impl Session {
     }
 
     fn is_event(&self) -> bool {
-        matches!(self.lane(), Lane::Remux { playlist: PlaylistKind::Event, .. })
+        matches!(
+            self.lane(),
+            Lane::Remux {
+                playlist: PlaylistKind::Event,
+                ..
+            }
+        )
     }
 
     /// Move an event playlist's zero while the caller holds the generation and plan locks.
     fn set_event_position(&self, at: f64) {
-        let at = self.meta.duration_secs.map_or(at, |d| at.min((d - 1.0).max(0.0)));
+        let at = self
+            .meta
+            .duration_secs
+            .map_or(at, |d| at.min((d - 1.0).max(0.0)));
         *self.start_secs.lock().unwrap() = at;
         *self.offset_secs.lock().unwrap() = at;
     }
@@ -1016,9 +1071,9 @@ impl Session {
         let q = self.media_query_for(revision);
         let base = format!("/api/v1/watch/{}", self.sid);
         let (url, playlist) = match plan.lane {
-            Lane::Direct { via: lanes::DirectVia::Cdn }
-                if self.source.local().is_none() && self.source.adapter().is_none() =>
-            {
+            Lane::Direct {
+                via: lanes::DirectVia::Cdn,
+            } if self.source.local().is_none() && self.source.adapter().is_none() => {
                 (Some(self.source.url().to_owned()), None)
             }
             Lane::Direct { .. } => (Some(format!("{base}/file{q}")), None),
@@ -1031,7 +1086,13 @@ impl Session {
             ),
             _ => (None, None),
         };
-        let night = matches!(plan.lane, Lane::Remux { audio: AudioPlan::Aac { night: true }, .. });
+        let night = matches!(
+            plan.lane,
+            Lane::Remux {
+                audio: AudioPlan::Aac { night: true },
+                ..
+            }
+        );
         let (subtitles, auto_subtitle) = {
             let mut subs = self.subtitles.lock().unwrap();
             let list = display_ordered_subtitles(
@@ -1087,7 +1148,10 @@ impl Session {
             episode: self.meta.episode,
             idle_secs: IDLE_TEARDOWN.as_secs(),
             offset_secs: match plan.lane {
-                Lane::Remux { playlist: PlaylistKind::Event, .. } => self.offset_secs(),
+                Lane::Remux {
+                    playlist: PlaylistKind::Event,
+                    ..
+                } => self.offset_secs(),
                 _ => 0.0,
             },
         };
@@ -1360,7 +1424,11 @@ impl WatchService {
         let Some(track) = src.cue_index.tracks.get(track_slot) else {
             anyhow::bail!("embedded subtitle track slot out of range");
         };
-        let key = (src.source.source_id.clone(), track.sub.track_idx, window_idx);
+        let key = (
+            src.source.source_id.clone(),
+            track.sub.track_idx,
+            window_idx,
+        );
         let cell = self.sub_window_cache.lock().unwrap().get_or_insert(key);
         let window = cell
             .get_or_try_init(|| async {
@@ -1417,7 +1485,8 @@ impl WatchService {
                     .await?
                 };
                 let mut total_bytes = 0usize;
-                let mut capped = Vec::with_capacity(extracted.events.len().min(MAX_SUB_WINDOW_EVENTS));
+                let mut capped =
+                    Vec::with_capacity(extracted.events.len().min(MAX_SUB_WINDOW_EVENTS));
                 let mut truncated = extracted.budget_exceeded;
                 for ev in extracted.events {
                     if capped.len() >= MAX_SUB_WINDOW_EVENTS
@@ -1459,7 +1528,12 @@ impl WatchService {
             return;
         };
         let start_window = ((session.start_secs().max(0.0) as u64) / SUB_WINDOW_SECS) as u32;
-        self.prewarm_embedded_source_window(session.source.clone(), cue_index, track_slot, start_window);
+        self.prewarm_embedded_source_window(
+            session.source.clone(),
+            cue_index,
+            track_slot,
+            start_window,
+        );
     }
 
     pub(crate) fn prewarm_embedded_source_window(
@@ -1475,7 +1549,9 @@ impl WatchService {
                 source: &source,
                 cue_index: &cue_index,
             };
-            let _ = svc.extract_embedded_window(sub_src, track_slot, window_idx).await;
+            let _ = svc
+                .extract_embedded_window(sub_src, track_slot, window_idx)
+                .await;
         });
     }
 
@@ -1518,7 +1594,9 @@ impl WatchService {
                 .active_runtime(&adapter_src.adapter_id)
                 .is_some_and(|(_, g)| g == adapter_src.generation);
         }
-        proxy::validate_upstream(source.url(), self.allows_private()).await.is_ok()
+        proxy::validate_upstream(source.url(), self.allows_private())
+            .await
+            .is_ok()
     }
 
     fn startup_deadline(&self) -> Duration {
@@ -1532,7 +1610,10 @@ impl WatchService {
 
     /// `ffmpeg`, probed once (at boot via [`Self::probe`]).
     pub async fn ffmpeg(&self) -> Option<&FfmpegInfo> {
-        self.ffmpeg.get_or_init(supervisor::probe_ffmpeg).await.as_ref()
+        self.ffmpeg
+            .get_or_init(supervisor::probe_ffmpeg)
+            .await
+            .as_ref()
     }
 
     pub async fn probe(&self) -> Option<String> {
@@ -1541,7 +1622,10 @@ impl WatchService {
 
     /// Already-probed state without waiting (diagnostics).
     pub fn ffmpeg_version(&self) -> Option<String> {
-        self.ffmpeg.get().and_then(|f| f.as_ref()).map(|f| f.version.clone())
+        self.ffmpeg
+            .get()
+            .and_then(|f| f.as_ref())
+            .map(|f| f.version.clone())
     }
 
     #[doc(hidden)]
@@ -1553,7 +1637,10 @@ impl WatchService {
         let mut sources = self.sources.lock().unwrap();
         sources.retain(|_, s| s.registered.elapsed() < SOURCE_TTL);
         if sources.len() >= MAX_SOURCES
-            && let Some(oldest) = sources.iter().min_by_key(|(_, s)| s.registered).map(|(k, _)| k.clone())
+            && let Some(oldest) = sources
+                .iter()
+                .min_by_key(|(_, s)| s.registered)
+                .map(|(k, _)| k.clone())
         {
             sources.remove(&oldest);
         }
@@ -1568,7 +1655,8 @@ impl WatchService {
         let probe = Arc::new(probe);
         let mut probed = self.probed.lock().unwrap();
         if probed.len() >= MAX_SOURCES {
-            let live: std::collections::HashSet<String> = self.sources.lock().unwrap().keys().cloned().collect();
+            let live: std::collections::HashSet<String> =
+                self.sources.lock().unwrap().keys().cloned().collect();
             probed.retain(|k, _| live.contains(k));
         }
         probed.insert(source_id.to_string(), probe.clone());
@@ -1586,14 +1674,23 @@ impl WatchService {
 
     /// The newest remembered source for a title unit (an older TV that reports no
     /// `playback_id` in its state).
-    pub fn source_for_media(&self, title_key: &str, season: Option<u16>, episode: Option<u16>) -> Option<SourceRecord> {
+    pub fn source_for_media(
+        &self,
+        title_key: &str,
+        season: Option<u16>,
+        episode: Option<u16>,
+    ) -> Option<SourceRecord> {
         self.sources
             .lock()
             .unwrap()
             .values()
             .filter(|s| s.registered.elapsed() < SOURCE_TTL)
             .filter(|s| {
-                s.media_id.as_deref().map(velvet_db::canonical_history_key).as_deref() == Some(title_key)
+                s.media_id
+                    .as_deref()
+                    .map(velvet_db::canonical_history_key)
+                    .as_deref()
+                    == Some(title_key)
                     && s.season == season
                     && s.episode == episode
             })
@@ -1602,13 +1699,22 @@ impl WatchService {
     }
 
     /// Other remembered prints of the same title unit (sibling candidates).
-    pub fn sources_for_unit(&self, title_key: &str, season: Option<u16>, episode: Option<u16>) -> Vec<SourceRecord> {
+    pub fn sources_for_unit(
+        &self,
+        title_key: &str,
+        season: Option<u16>,
+        episode: Option<u16>,
+    ) -> Vec<SourceRecord> {
         self.sources
             .lock()
             .unwrap()
             .values()
             .filter(|s| {
-                s.media_id.as_deref().map(velvet_db::canonical_history_key).as_deref() == Some(title_key)
+                s.media_id
+                    .as_deref()
+                    .map(velvet_db::canonical_history_key)
+                    .as_deref()
+                    == Some(title_key)
                     && s.season == season
                     && s.episode == episode
             })
@@ -1665,7 +1771,10 @@ impl WatchService {
             };
             if cache.len() >= MAX_CANDIDATES
                 && !cache.contains_key(&key)
-                && let Some(oldest) = cache.iter().min_by_key(|(_, e)| e.recorded).map(|(k, _)| k.clone())
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, e)| e.recorded)
+                    .map(|(k, _)| k.clone())
             {
                 cache.remove(&oldest);
             }
@@ -1723,7 +1832,8 @@ impl WatchService {
         let now = Instant::now();
         let mut keys = self.start_keys.lock().unwrap();
         keys.retain(|_, entry| {
-            matches!(entry.state, StartKeyState::InFlight(_)) || now.duration_since(entry.created) < SESSION_TTL
+            matches!(entry.state, StartKeyState::InFlight(_))
+                || now.duration_since(entry.created) < SESSION_TTL
         });
         if let Some(entry) = keys.get(&map_key) {
             if entry.payload_hash != payload_hash {
@@ -1783,7 +1893,13 @@ impl WatchService {
     pub fn create_session(&self, new: NewSession) -> Result<Arc<Session>> {
         let sid = uuid::Uuid::new_v4().simple().to_string();
         let segments = match (&new.keyframes_ms, &new.plan.lane) {
-            (Some(kf), Lane::Remux { playlist: PlaylistKind::Vod, .. }) => new
+            (
+                Some(kf),
+                Lane::Remux {
+                    playlist: PlaylistKind::Vod,
+                    ..
+                },
+            ) => new
                 .meta
                 .duration_secs
                 .and_then(|d| hls::segments_from_keyframes(kf, (d * 1000.0) as u64)),
@@ -1791,7 +1907,10 @@ impl WatchService {
         };
         let mut plan = new.plan;
         // No usable keyframe grid: an honest growing playlist instead.
-        if let Lane::Remux { playlist: playlist @ PlaylistKind::Vod, .. } = &mut plan.lane
+        if let Lane::Remux {
+            playlist: playlist @ PlaylistKind::Vod,
+            ..
+        } = &mut plan.lane
             && segments.is_none()
         {
             *playlist = PlaylistKind::Event;
@@ -1799,7 +1918,17 @@ impl WatchService {
         let start_secs = new.start_secs.max(0.0);
         // An event playlist's zero is the start point from the outset, so subtitles fetched
         // before the first generation are already on its timeline.
-        let offset = if matches!(plan.lane, Lane::Remux { playlist: PlaylistKind::Event, .. }) { start_secs } else { 0.0 };
+        let offset = if matches!(
+            plan.lane,
+            Lane::Remux {
+                playlist: PlaylistKind::Event,
+                ..
+            }
+        ) {
+            start_secs
+        } else {
+            0.0
+        };
         let seeded_subs = seed_embedded_subtitles(new.cue_index.as_deref());
         let session = Arc::new(Session {
             sid: sid.clone(),
@@ -1899,7 +2028,12 @@ impl WatchService {
     ) -> Result<bool, WatchError> {
         let track = audio_index
             .map(|index| {
-                session.source.audio_tracks.iter().find(|track| track.index == index).ok_or(WatchError::InvalidAudioIndex)
+                session
+                    .source
+                    .audio_tracks
+                    .iter()
+                    .find(|track| track.index == index)
+                    .ok_or(WatchError::InvalidAudioIndex)
             })
             .transpose()?;
         // The same lock guards spawning and seeking. Once an old generation is discarded,
@@ -1907,12 +2041,18 @@ impl WatchService {
         let mut slot = session.slot.lock().await;
         let (video, playlist, night) = {
             let plan = session.plan.lock().unwrap();
-            let Lane::Remux { video, audio, playlist } = plan.lane.lane else {
+            let Lane::Remux {
+                video,
+                audio,
+                playlist,
+            } = plan.lane.lane
+            else {
                 return Err(WatchError::AudioSwitchUnavailable);
             };
             let was_night = matches!(audio, AudioPlan::Aac { night: true });
             let night = night.unwrap_or(was_night);
-            if track.is_none_or(|track| Some(track.index) == plan.audio_index) && night == was_night {
+            if track.is_none_or(|track| Some(track.index) == plan.audio_index) && night == was_night
+            {
                 return Ok(false);
             }
             if audio == AudioPlan::None {
@@ -1930,9 +2070,23 @@ impl WatchService {
         }
         // Stereo AAC-LC works in either browser playback mode, including after a
         // switch to a source codec that cannot be copied.
-        plan.lane.lane = Lane::Remux { video, audio: AudioPlan::Aac { night }, playlist };
-        let lead = plan.lane.truth.split(" · ").next().filter(|s| !s.is_empty()).unwrap_or("Same print");
-        let suffix = if night { "Night mix" } else { "Stereo for headphones" };
+        plan.lane.lane = Lane::Remux {
+            video,
+            audio: AudioPlan::Aac { night },
+            playlist,
+        };
+        let lead = plan
+            .lane
+            .truth
+            .split(" · ")
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Same print");
+        let suffix = if night {
+            "Night mix"
+        } else {
+            "Stereo for headphones"
+        };
         plan.lane.truth = format!("{lead} · {suffix}");
         if let Some(mime) = plan.lane.mime.as_mut()
             && let Some((video, _)) = mime.split_once(',')
@@ -1950,8 +2104,15 @@ impl WatchService {
         Ok(true)
     }
 
-    pub async fn set_night_mix(&self, session: &Arc<Session>, night: bool, position_secs: Option<f64>) -> bool {
-        self.set_audio(session, Some(night), None, position_secs).await.unwrap_or(false)
+    pub async fn set_night_mix(
+        &self,
+        session: &Arc<Session>,
+        night: bool,
+        position_secs: Option<f64>,
+    ) -> bool {
+        self.set_audio(session, Some(night), None, position_secs)
+            .await
+            .unwrap_or(false)
     }
 
     /// End a session now: relays cancelled, claim gate closed, child reaped, debrid lease released, scratch removed, capability dead.
@@ -1984,7 +2145,13 @@ impl WatchService {
         if let Some(reaper) = self.reaper.lock().unwrap().take() {
             reaper.abort();
         }
-        let sessions: Vec<_> = self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
         for session in sessions {
             session.revoke_tickets();
             session.cancel_relays();
@@ -2005,7 +2172,9 @@ impl WatchService {
         *slot = Some(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(REAP_EVERY).await;
-                let Some(service) = service.upgrade() else { return };
+                let Some(service) = service.upgrade() else {
+                    return;
+                };
                 service.reap_once().await;
             }
         }));
@@ -2084,7 +2253,8 @@ impl WatchService {
         let service = Arc::downgrade(self);
         self.loopback
             .get_or_try_init(|| async move {
-                let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+                let listener =
+                    tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
                 let addr = listener.local_addr()?;
                 let app = routes::loopback_router(service);
                 tokio::spawn(async move {
@@ -2098,7 +2268,8 @@ impl WatchService {
 
     /// The loopback token check (constant time) for the internal relay.
     pub(crate) fn loopback_session(&self, sid: &str, token: &str) -> Option<Arc<Session>> {
-        self.session(sid).filter(|s| constant_eq(token, &s.loop_token))
+        self.session(sid)
+            .filter(|s| constant_eq(token, &s.loop_token))
     }
 
     /// Path of VOD segment `n` (or the init segment, `None`), starting or replacing a
@@ -2107,8 +2278,13 @@ impl WatchService {
     /// a child this request started that exits without writing the file fails it at once,
     /// and one still without it when the deadline passes (an init segment alone included)
     /// is killed, reaped and discarded with the request.
-    pub async fn vod_file(self: &Arc<Self>, session: &Arc<Session>, segment: Option<usize>) -> Result<PathBuf, WatchError> {
-        self.vod_file_at_revision(session, segment, session.revision()).await
+    pub async fn vod_file(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        segment: Option<usize>,
+    ) -> Result<PathBuf, WatchError> {
+        self.vod_file_at_revision(session, segment, session.revision())
+            .await
     }
 
     async fn vod_file_at_revision(
@@ -2141,7 +2317,8 @@ impl WatchService {
                     };
                     // Segments appear only once renamed into place; the init segment is
                     // complete once the first media segment is.
-                    let ready = regular_file(&file) && (segment.is_some() || highest_segment(&dir).is_some());
+                    let ready = regular_file(&file)
+                        && (segment.is_some() || highest_segment(&dir).is_some());
                     if ready {
                         if let Some(n) = segment {
                             prune_segments_behind(segments, &dir, n);
@@ -2182,7 +2359,8 @@ impl WatchService {
                 // that is past its own deadline without media (or stopped making progress)
                 // is dead: it goes, and this request starts clean on its own clock.
                 if spawned_gen.is_none()
-                    && (self.stalled(&slot, Output::Media) || self.vod_progress_stalled(session, &slot))
+                    && (self.stalled(&slot, Output::Media)
+                        || self.vod_progress_stalled(session, &slot))
                 {
                     discard_generation(&mut slot).await;
                     session.set_paced(false);
@@ -2235,7 +2413,8 @@ impl WatchService {
                     return Err(WatchError::Timeout);
                 }
             }
-            let nap = Duration::from_millis(80).min(deadline.saturating_duration_since(Instant::now()));
+            let nap =
+                Duration::from_millis(80).min(deadline.saturating_duration_since(Instant::now()));
             if !nap.is_zero() {
                 tokio::time::sleep(nap).await;
             }
@@ -2246,11 +2425,19 @@ impl WatchService {
     /// snapshot (or an empty event playlist) and never starts `ffmpeg`: polling a paused
     /// player must not wake the remux. Only [`Self::reposition`] unparks it. The park is
     /// checked under the slot lock, the same lock the reaper parks under.
-    pub async fn event_playlist(self: &Arc<Self>, session: &Arc<Session>) -> Result<(u32, String), WatchError> {
-        self.event_playlist_at_revision(session, session.revision()).await
+    pub async fn event_playlist(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+    ) -> Result<(u32, String), WatchError> {
+        self.event_playlist_at_revision(session, session.revision())
+            .await
     }
 
-    async fn event_playlist_at_revision(self: &Arc<Self>, session: &Arc<Session>, revision: u32) -> Result<(u32, String), WatchError> {
+    async fn event_playlist_at_revision(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        revision: u32,
+    ) -> Result<(u32, String), WatchError> {
         let Some((generation, _, raw)) = self.event_generation(session, revision).await? else {
             return Ok(session
                 .last_playlist
@@ -2264,8 +2451,14 @@ impl WatchService {
 
     /// The current event generation's directory, started on first use (same deadline and
     /// one-fresh-child rule as [`Self::vod_file`]). A parked session has none.
-    pub async fn event_dir(self: &Arc<Self>, session: &Arc<Session>) -> Result<(u32, PathBuf), WatchError> {
-        self.event_generation(session, session.revision()).await?.map(|(generation, dir, _)| (generation, dir)).ok_or(WatchError::NotFound)
+    pub async fn event_dir(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+    ) -> Result<(u32, PathBuf), WatchError> {
+        self.event_generation(session, session.revision())
+            .await?
+            .map(|(generation, dir, _)| (generation, dir))
+            .ok_or(WatchError::NotFound)
     }
 
     /// [`Self::event_dir`], or `None` for a parked session (never a respawn).
@@ -2310,7 +2503,8 @@ impl WatchService {
                     return Ok(Some((slot.generation, dir, raw)));
                 }
                 if Instant::now() >= deadline {
-                    if spawned_gen == Some(slot.generation) || self.stalled(&slot, Output::Playlist) {
+                    if spawned_gen == Some(slot.generation) || self.stalled(&slot, Output::Playlist)
+                    {
                         discard_generation(&mut slot).await;
                     }
                     return Err(WatchError::Timeout);
@@ -2329,7 +2523,8 @@ impl WatchService {
                     }
                 }
                 if Instant::now() >= deadline {
-                    if spawned_gen == Some(slot.generation) || self.stalled(&slot, Output::Playlist) {
+                    if spawned_gen == Some(slot.generation) || self.stalled(&slot, Output::Playlist)
+                    {
                         discard_generation(&mut slot).await;
                     }
                     return Err(WatchError::Timeout);
@@ -2339,7 +2534,8 @@ impl WatchService {
                     return Err(WatchError::Timeout);
                 }
             }
-            let nap = Duration::from_millis(80).min(deadline.saturating_duration_since(Instant::now()));
+            let nap =
+                Duration::from_millis(80).min(deadline.saturating_duration_since(Instant::now()));
             if !nap.is_zero() {
                 tokio::time::sleep(nap).await;
             }
@@ -2347,7 +2543,12 @@ impl WatchService {
     }
 
     /// A finished segment of event generation `generation`, if it is still the current one.
-    pub async fn event_file(&self, session: &Arc<Session>, generation: u32, segment: Option<u32>) -> Result<PathBuf, WatchError> {
+    pub async fn event_file(
+        &self,
+        session: &Arc<Session>,
+        generation: u32,
+        segment: Option<u32>,
+    ) -> Result<PathBuf, WatchError> {
         let deadline = Instant::now() + self.startup_deadline();
         loop {
             {
@@ -2398,7 +2599,8 @@ impl WatchService {
 
     /// The generation's deadline passed and it still has not written its first output.
     fn stalled(&self, slot: &GenSlot, output: Output) -> bool {
-        slot.due.is_some_and(|due| Instant::now() >= due) && slot.dir.as_deref().is_some_and(|d| !output.written(d))
+        slot.due.is_some_and(|due| Instant::now() >= due)
+            && slot.dir.as_deref().is_some_and(|d| !output.written(d))
     }
 
     /// An unpaused VOD generation that has produced no new segment for an entire startup
@@ -2426,13 +2628,21 @@ impl WatchService {
             let plan = session.plan.lock().unwrap();
             (plan.lane.lane, plan.audio_index, plan.audio_channels)
         };
-        let Lane::Remux { video, audio, playlist } = lane else {
+        let Lane::Remux {
+            video,
+            audio,
+            playlist,
+        } = lane
+        else {
             return Err(WatchError::NotFound);
         };
         if *self.stopping.borrow() {
             return Err(WatchError::Failed);
         }
-        if due.checked_duration_since(Instant::now()).is_none_or(|left| left.is_zero()) {
+        if due
+            .checked_duration_since(Instant::now())
+            .is_none_or(|left| left.is_zero())
+        {
             return Err(WatchError::Timeout);
         }
         discard_generation(slot).await;
@@ -2467,13 +2677,22 @@ impl WatchService {
         let argv = supervisor::remux_argv(&args);
         // Recompute remaining budget after tearing down the old generation and binding
         // loopback so waiting for a permit can never run past `due` or start FFmpeg late.
-        let Some(left) = due.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) else {
+        let Some(left) = due
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
             return Err(WatchError::Timeout);
         };
         let wait = left.min(Duration::from_secs(2));
         let child = supervisor::spawn(&info, &argv, &self.permits, wait, scratch.path())
             .await
-            .map_err(|err| if err.busy { WatchError::Busy } else { WatchError::Failed })?;
+            .map_err(|err| {
+                if err.busy {
+                    WatchError::Busy
+                } else {
+                    WatchError::Failed
+                }
+            })?;
         slot.child = Some(child);
         slot.dir = Some(scratch.disarm());
         slot.start_segment = start;
@@ -2494,10 +2713,15 @@ async fn lock_slot_until<'a>(
     if let Ok(guard) = slot.try_lock() {
         return Ok(guard);
     }
-    let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+    let Some(left) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
         return Err(WatchError::Timeout);
     };
-    tokio::time::timeout(left, slot.lock()).await.map_err(|_| WatchError::Timeout)
+    tokio::time::timeout(left, slot.lock())
+        .await
+        .map_err(|_| WatchError::Timeout)
 }
 
 /// Update the last-observed progress timestamp whenever `highest` advances.
@@ -2563,7 +2787,11 @@ fn prune_segments_behind(segments: &[hls::Segment], dir: &Path, at: usize) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(n) = name.to_str().and_then(|s| s.strip_suffix(".m4s")).and_then(|s| s.parse::<usize>().ok()) else {
+        let Some(n) = name
+            .to_str()
+            .and_then(|s| s.strip_suffix(".m4s"))
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
             continue;
         };
         if n < at
@@ -2616,7 +2844,11 @@ impl Session {
 
     pub(crate) async fn generation_for_tests(&self) -> (u32, Option<PathBuf>, Option<u32>) {
         let slot = self.slot.lock().await;
-        (slot.generation, slot.dir.clone(), slot.child.as_ref().and_then(Supervised::pid))
+        (
+            slot.generation,
+            slot.dir.clone(),
+            slot.child.as_ref().and_then(Supervised::pid),
+        )
     }
 
     pub(crate) fn dir_for_tests(&self) -> &Path {
@@ -2652,7 +2884,9 @@ async fn discard_generation(slot: &mut GenSlot) -> bool {
 }
 
 async fn read_event_playlist(dir: &Path) -> Result<String, WatchError> {
-    let raw = read_scratch(dir.join("index.m3u8")).await.map_err(|_| WatchError::Timeout)?;
+    let raw = read_scratch(dir.join("index.m3u8"))
+        .await
+        .map_err(|_| WatchError::Timeout)?;
     String::from_utf8(raw).map_err(|_| WatchError::Failed)
 }
 
@@ -2670,7 +2904,11 @@ fn scratch_stats(dir: &Path) -> Option<(usize, u64)> {
     let mut bytes = 0u64;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name();
-        if let Some(n) = name.to_str().and_then(|s| s.strip_suffix(".m4s")).and_then(|s| s.parse::<usize>().ok()) {
+        if let Some(n) = name
+            .to_str()
+            .and_then(|s| s.strip_suffix(".m4s"))
+            .and_then(|s| s.parse::<usize>().ok())
+        {
             highest = Some(highest.map_or(n, |cur| cur.max(n)));
             if let Ok(meta) = entry.metadata() {
                 bytes = bytes.saturating_add(meta.len());
@@ -2736,7 +2974,10 @@ fn read_anchored(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::os::unix::ffi::OsStrExt;
 
     let (root, [session, generation, name]) = scratch_components(path)?;
-    let c = |raw: &[u8]| CString::new(raw).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"));
+    let c = |raw: &[u8]| {
+        CString::new(raw)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))
+    };
     let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let root_path = c(root.as_os_str().as_bytes())?;
     // SAFETY: a plain `open(2)` of a NUL-terminated path; the fd is owned right after.
@@ -2758,14 +2999,23 @@ fn read_anchored(path: &Path) -> std::io::Result<Vec<u8>> {
     }
     let file_name = c(name.as_bytes())?;
     // SAFETY: as above; the file itself is never followed through a link either.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), file_name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            file_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: fresh descriptor, owned by the `File`.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
     }
     let mut body = Vec::new();
     file.read_to_end(&mut body)?;
@@ -2814,7 +3064,11 @@ fn read_anchored(path: &Path) -> std::io::Result<Vec<u8>> {
     }
     let mut dir = unsafe { std::fs::File::from_raw_handle(root_h as _) };
 
-    let nt_rel = |parent: &std::fs::File, comp: &std::ffi::OsStr, access: u32, opts: u32| -> std::io::Result<std::fs::File> {
+    let nt_rel = |parent: &std::fs::File,
+                  comp: &std::ffi::OsStr,
+                  access: u32,
+                  opts: u32|
+     -> std::io::Result<std::fs::File> {
         let mut wide: Vec<u16> = comp.encode_wide().collect();
         let byte_len = u16::try_from(wide.len().saturating_mul(2))
             .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "name too long"))?;
@@ -2894,11 +3148,18 @@ fn read_anchored(path: &Path) -> std::io::Result<Vec<u8>> {
 #[cfg(not(any(unix, windows)))]
 fn read_anchored(path: &Path) -> std::io::Result<Vec<u8>> {
     let (root, [session, generation, _]) = scratch_components(path)?;
-    let linked = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(true);
+    let linked = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+    };
     let session_dir = root.join(session);
     let generation_dir = session_dir.join(generation);
     if linked(&session_dir) || linked(&generation_dir) || !regular_file(path) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a scratch file"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a scratch file",
+        ));
     }
     std::fs::read(path)
 }

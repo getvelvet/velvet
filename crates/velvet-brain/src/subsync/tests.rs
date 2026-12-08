@@ -267,7 +267,11 @@ async fn a_late_subtitle_is_served_on_the_files_own_clock() {
     let requests = cdn.requests.lock().unwrap().clone();
     assert_eq!(
         requests,
-        [(0, 65_535), (cues_at, cues_at + 11), (cues_at + 12, file_len - 1)]
+        [
+            (0, 65_535),
+            (cues_at, cues_at + 11),
+            (cues_at + 12, file_len - 1)
+        ]
     );
 
     // Frozen: a second fetch reports and serves the same, without touching the file.
@@ -289,7 +293,14 @@ async fn a_late_subtitle_is_served_on_the_files_own_clock() {
     // shifted by the model frozen for the old ones.
     let replaced = srt(&dialogue(41, 480)).into_bytes();
     let changed = service
-        .serve(&prober, &id, FILE, PEER, "application/x-subrip", replaced.clone())
+        .serve(
+            &prober,
+            &id,
+            FILE,
+            PEER,
+            "application/x-subrip",
+            replaced.clone(),
+        )
         .await;
     assert_eq!(changed.body, replaced);
     assert_eq!(
@@ -360,7 +371,14 @@ async fn synced_and_unrelated_subtitles_are_served_untouched() {
     let body = srt(&reference).into_bytes();
     let id = service.issue(HASH, 0, PEER, english()).unwrap();
     let served = service
-        .serve(&prober, &id, FILE, PEER, "application/x-subrip", body.clone())
+        .serve(
+            &prober,
+            &id,
+            FILE,
+            PEER,
+            "application/x-subrip",
+            body.clone(),
+        )
         .await;
     assert_eq!(served.status.state, "unchanged");
     assert_eq!(served.body, body, "an in-sync subtitle is byte-identical");
@@ -368,7 +386,14 @@ async fn synced_and_unrelated_subtitles_are_served_untouched() {
     let other = srt(&dialogue(777, 380)).into_bytes();
     let id = service.issue(HASH, 0, PEER, english()).unwrap();
     let served = service
-        .serve(&prober, &id, FILE, PEER, "application/x-subrip", other.clone())
+        .serve(
+            &prober,
+            &id,
+            FILE,
+            PEER,
+            "application/x-subrip",
+            other.clone(),
+        )
         .await;
     assert_eq!(served.status.state, "unavailable");
     assert_eq!(served.body, other);
@@ -411,10 +436,23 @@ async fn an_unanswering_file_degrades_within_the_deadline() {
     let hits = cdn.hits.load(Ordering::SeqCst);
     let retry = service.issue(HASH, 0, PEER, english()).unwrap();
     let again = service
-        .serve(&Prober::for_local_testing(), &retry, FILE, PEER, "application/x-subrip", body.clone())
+        .serve(
+            &Prober::for_local_testing(),
+            &retry,
+            FILE,
+            PEER,
+            "application/x-subrip",
+            body.clone(),
+        )
         .await;
-    assert_eq!(again.status, SyncStatus::unavailable("file did not answer in time"));
-    assert!(cdn.hits.load(Ordering::SeqCst) > hits, "the second lease re-read the file");
+    assert_eq!(
+        again.status,
+        SyncStatus::unavailable("file did not answer in time")
+    );
+    assert!(
+        cdn.hits.load(Ordering::SeqCst) > hits,
+        "the second lease re-read the file"
+    );
 }
 
 #[tokio::test]
@@ -432,7 +470,14 @@ async fn a_cancelled_read_never_holds_an_index_slot() {
             let (service, body) = (service.clone(), body.clone());
             tokio::spawn(async move {
                 service
-                    .serve(&Prober::for_local_testing(), &id, FILE, PEER, "application/x-subrip", body)
+                    .serve(
+                        &Prober::for_local_testing(),
+                        &id,
+                        FILE,
+                        PEER,
+                        "application/x-subrip",
+                        body,
+                    )
                     .await
             })
         };
@@ -442,12 +487,19 @@ async fn a_cancelled_read_never_holds_an_index_slot() {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(service.state.lock().unwrap().indexes.map.len(), 1, "in flight, pinned");
+        assert_eq!(
+            service.state.lock().unwrap().indexes.map.len(),
+            1,
+            "in flight, pinned"
+        );
         // The viewer's fetch goes away mid-read (Media3 cancelled, the TV moved on).
         task.abort();
         assert!(task.await.err().is_some_and(|e| e.is_cancelled()));
         let state = service.state.lock().unwrap();
-        assert!(state.indexes.map.is_empty(), "an abandoned read is removed at once");
+        assert!(
+            state.indexes.map.is_empty(),
+            "an abandoned read is removed at once"
+        );
         assert!(state.indexes.order.is_empty());
     }
 }
@@ -467,7 +519,14 @@ async fn a_source_switch_never_reuses_the_old_files_clock() {
     service.remember_stream(HASH, 0, PEER, &url_a, &[]);
     let first = service.issue(HASH, 0, PEER, english()).unwrap();
     let on_a = service
-        .serve(&prober, &first, FILE, PEER, "application/x-subrip", body.clone())
+        .serve(
+            &prober,
+            &first,
+            FILE,
+            PEER,
+            "application/x-subrip",
+            body.clone(),
+        )
         .await;
     assert_eq!(on_a.status.offset_ms, Some(-1_800), "{:?}", on_a.status);
 
@@ -478,8 +537,16 @@ async fn a_source_switch_never_reuses_the_old_files_clock() {
         .serve(&prober, &second, FILE, PEER, "application/x-subrip", body)
         .await;
     assert_eq!(on_b.status.offset_ms, Some(1_200), "{:?}", on_b.status);
-    assert_eq!(cdn_b.hits.load(Ordering::SeqCst), 3, "the new file's own Cues were read");
-    assert_eq!(cdn_a.hits.load(Ordering::SeqCst), 3, "the old file was not touched again");
+    assert_eq!(
+        cdn_b.hits.load(Ordering::SeqCst),
+        3,
+        "the new file's own Cues were read"
+    );
+    assert_eq!(
+        cdn_a.hits.load(Ordering::SeqCst),
+        3,
+        "the old file was not touched again"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -492,11 +559,17 @@ async fn the_freshest_play_picks_the_stream_key() {
     tokio::time::advance(Duration::from_secs(60)).await;
     service.remember_stream(HASH, explicit.1, PEER, "http://127.0.0.1:9/new.mkv", &[]);
     let keys = vec![episode.clone(), explicit.clone()];
-    assert_eq!(service.freshest_stream_key(keys.clone(), PEER), Some(explicit.clone()));
+    assert_eq!(
+        service.freshest_stream_key(keys.clone(), PEER),
+        Some(explicit.clone())
+    );
     // And the other way round: the episode-key play is the newer one.
     tokio::time::advance(Duration::from_secs(60)).await;
     service.remember_stream(HASH, episode.1, PEER, "http://127.0.0.1:9/newer.mkv", &[]);
-    assert_eq!(service.freshest_stream_key(keys.clone(), PEER), Some(episode));
+    assert_eq!(
+        service.freshest_stream_key(keys.clone(), PEER),
+        Some(episode)
+    );
     assert_eq!(service.freshest_stream_key(keys, OTHER_TV), None);
 }
 
@@ -558,13 +631,31 @@ async fn leases_need_a_remembered_lan_stream_and_expire() {
     assert_eq!(service.issue(HASH, 0, OTHER_TV, english()), None);
     assert!(service.covers(&id, FILE, PEER));
     assert!(!service.covers(&id, FILE, OTHER_TV));
-    let mapped = Some(IpAddr::V6(std::net::Ipv4Addr::new(192, 168, 1, 20).to_ipv6_mapped()));
-    assert!(service.covers(&id, FILE, mapped), "an IPv4-mapped address is the same peer");
+    let mapped = Some(IpAddr::V6(
+        std::net::Ipv4Addr::new(192, 168, 1, 20).to_ipv6_mapped(),
+    ));
+    assert!(
+        service.covers(&id, FILE, mapped),
+        "an IPv4-mapped address is the same peer"
+    );
     assert_eq!(service.redemption(&id, FILE, PEER), Redemption::Covered);
-    assert_eq!(service.redemption(&id, FILE, OTHER_TV), Redemption::WrongPeer);
-    assert_eq!(service.redemption(&id, FILE, None), Redemption::WrongPeer, "an unknown peer holds nothing");
-    assert_eq!(service.redemption(&id, "other.srt", PEER), Redemption::Unknown);
-    assert_eq!(service.redemption(&"0".repeat(32), FILE, PEER), Redemption::Unknown);
+    assert_eq!(
+        service.redemption(&id, FILE, OTHER_TV),
+        Redemption::WrongPeer
+    );
+    assert_eq!(
+        service.redemption(&id, FILE, None),
+        Redemption::WrongPeer,
+        "an unknown peer holds nothing"
+    );
+    assert_eq!(
+        service.redemption(&id, "other.srt", PEER),
+        Redemption::Unknown
+    );
+    assert_eq!(
+        service.redemption(&"0".repeat(32), FILE, PEER),
+        Redemption::Unknown
+    );
     // Status is the issuing TV's alone.
     assert!(service.status(&id, PEER).is_some());
     assert_eq!(service.status(&id, OTHER_TV), None);
@@ -572,7 +663,14 @@ async fn leases_need_a_remembered_lan_stream_and_expire() {
     assert!(service.status(&id, mapped).is_some());
     let body = srt(&dialogue(23, 50)).into_bytes();
     let served = service
-        .serve(&Prober::for_local_testing(), &id, FILE, OTHER_TV, "application/x-subrip", body.clone())
+        .serve(
+            &Prober::for_local_testing(),
+            &id,
+            FILE,
+            OTHER_TV,
+            "application/x-subrip",
+            body.clone(),
+        )
         .await;
     assert_eq!(served.status, SyncStatus::unavailable("lease expired"));
     assert_eq!(served.body, body);
@@ -652,7 +750,10 @@ fn references_prefer_full_dialogue_text_in_the_subtitles_language() {
             mk(sub(4, SubCodec::Srt, "eng", true, false, None), cues(40)),
             mk(sub(5, SubCodec::Srt, "fre", false, false, None), cues(700)),
             mk(sub(6, SubCodec::Srt, "eng", false, true, None), cues(800)),
-            mk(sub(7, SubCodec::Srt, "eng", false, false, Some("Commentary")), cues(600)),
+            mk(
+                sub(7, SubCodec::Srt, "eng", false, false, Some("Commentary")),
+                cues(600),
+            ),
             mk(sub(8, SubCodec::Ass, "eng", false, false, None), cues(650)),
             mk(sub(9, SubCodec::Srt, "eng", false, false, None), cues(10)),
         ],

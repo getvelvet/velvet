@@ -1044,9 +1044,16 @@ fn the_print_names_the_release_and_only_claims_what_was_read() {
         Some("4K · Dolby Vision · TrueHD 7.1 · Remux")
     );
     // An SDR 10-bit encode names its bit depth in the dynamic-range slot.
-    let anime = score("[Grp] Show - 01 [1080p HEVC 10bit AAC 2.0].mkv", &fire, &room, &plain());
+    let anime = score(
+        "[Grp] Show - 01 [1080p HEVC 10bit AAC 2.0].mkv",
+        &fire,
+        &room,
+        &plain(),
+    );
     assert_eq!(
-        Why(anime.why).print(None, PrintEvidence::default()).as_deref(),
+        Why(anime.why)
+            .print(None, PrintEvidence::default())
+            .as_deref(),
         Some("1080p · 10-bit · AAC 2.0")
     );
     // Read from the file: the measured profile and bitrate.
@@ -1086,7 +1093,11 @@ fn a_verified_print_never_carries_release_name_range_or_bit_depth() {
     let fire = fire_tv();
     let room = movie();
     let tokens = |print: Option<String>| -> Vec<String> {
-        print.unwrap_or_default().split(" · ").map(str::to_string).collect()
+        print
+            .unwrap_or_default()
+            .split(" · ")
+            .map(str::to_string)
+            .collect()
     };
     let read = |hdr: Option<TruthHdr>, dv_profile: Option<u8>, bit_depth: u8| {
         PrintEvidence::from_truth(Some(&ContainerTruth {
@@ -1100,19 +1111,42 @@ fn a_verified_print_never_carries_release_name_range_or_bit_depth() {
     };
 
     // (a) The container recorded HDR10; the release name says HDR10+.
-    let plus = Why(score("Film.2160p.WEB-DL.HDR10+.HEVC.DDP5.1", &fire, &room, &plain()).why | 1);
+    let plus = Why(score(
+        "Film.2160p.WEB-DL.HDR10+.HEVC.DDP5.1",
+        &fire,
+        &room,
+        &plain(),
+    )
+    .why | 1);
     let print = tokens(plus.print(None, read(Some(TruthHdr::Hdr10), None, 10)));
     assert!(print.contains(&"HDR10".to_string()), "{print:?}");
     assert!(!print.contains(&"HDR10+".to_string()), "{print:?}");
 
     // (b) A measured P7; the release name says FEL.
-    let fel = Why(score("Film.2160p.BluRay.REMUX.DV.P7.FEL.HEVC.TrueHD.7.1", &fire, &room, &plain()).why | 1);
+    let fel = Why(score(
+        "Film.2160p.BluRay.REMUX.DV.P7.FEL.HEVC.TrueHD.7.1",
+        &fire,
+        &room,
+        &plain(),
+    )
+    .why | 1);
     let print = tokens(fel.print(None, read(Some(TruthHdr::DvHdr10), Some(7), 10)));
     assert!(print.contains(&"Dolby Vision P7".to_string()), "{print:?}");
-    assert!(print.iter().all(|t| !t.contains("FEL") && !t.contains("MEL")), "{print:?}");
+    assert!(
+        print
+            .iter()
+            .all(|t| !t.contains("FEL") && !t.contains("MEL")),
+        "{print:?}"
+    );
 
     // (c) A partial SDR probe that never read the bit depth; the release name says 10bit.
-    let tagged = Why(score("[Grp] Show - 01 [1080p HEVC 10bit AAC 2.0].mkv", &fire, &room, &plain()).why | 1);
+    let tagged = Why(score(
+        "[Grp] Show - 01 [1080p HEVC 10bit AAC 2.0].mkv",
+        &fire,
+        &room,
+        &plain(),
+    )
+    .why | 1);
     let print = tokens(tagged.print(None, read(Some(TruthHdr::Sdr), None, 0)));
     assert!(!print.contains(&"10-bit".to_string()), "{print:?}");
     // ...and only a bit depth the container reported earns it (10-bit vs 12-bit exact).
@@ -1122,8 +1156,14 @@ fn a_verified_print_never_carries_release_name_range_or_bit_depth() {
     assert!(print12.contains(&"12-bit".to_string()), "{print12:?}");
     assert!(!print12.contains(&"10-bit".to_string()), "{print12:?}");
     let print12_unknown = tokens(tagged.print(None, read(None, None, 12)));
-    assert!(print12_unknown.contains(&"12-bit".to_string()), "{print12_unknown:?}");
-    assert!(!print12_unknown.contains(&"10-bit".to_string()), "{print12_unknown:?}");
+    assert!(
+        print12_unknown.contains(&"12-bit".to_string()),
+        "{print12_unknown:?}"
+    );
+    assert!(
+        !print12_unknown.contains(&"10-bit".to_string()),
+        "{print12_unknown:?}"
+    );
     // The resolution is the container's too: its 2160 tier, not the name's 1080p.
     assert_eq!(print.first().map(String::as_str), Some("4K"));
 }
@@ -1140,7 +1180,9 @@ fn print_displays_1440p_for_unverified_and_verified_releases() {
         &plain(),
     );
     assert_eq!(
-        Why(named.why).print(None, PrintEvidence::default()).as_deref(),
+        Why(named.why)
+            .print(None, PrintEvidence::default())
+            .as_deref(),
         Some("1440p · DD+ 5.1 · WEB-DL")
     );
     let scoped = score(
@@ -1150,7 +1192,9 @@ fn print_displays_1440p_for_unverified_and_verified_releases() {
         &plain(),
     );
     assert_eq!(
-        Why(scoped.why).print(None, PrintEvidence::default()).as_deref(),
+        Why(scoped.why)
+            .print(None, PrintEvidence::default())
+            .as_deref(),
         Some("1440p · DD+ 5.1 · WEB-DL")
     );
 
@@ -1166,7 +1210,11 @@ fn print_displays_1440p_for_unverified_and_verified_releases() {
     let mut signals = plain();
     signals.truth = Some(truth);
     signals.measured_kbps = Some(14_600);
-    let mut candidates = vec![candidate(0, "Feature.2024.1080p.WEB-DL.HEVC.DDP5.1", 10 * GB)];
+    let mut candidates = vec![candidate(
+        0,
+        "Feature.2024.1080p.WEB-DL.HEVC.DDP5.1",
+        10 * GB,
+    )];
     rank_candidates_v2(&mut candidates, &fire, &room, &[signals]);
     assert_eq!(
         candidates[0].print.as_deref(),
@@ -1183,7 +1231,11 @@ fn batch_ranking_does_not_trust_fallback_duration_for_link_veto() {
         duration_secs: 0,
         duration_trusted: true,
     };
-    let mut candidates = vec![candidate(0, "Feature.2024.2160p.BluRay.REMUX.HEVC", 200 * GB)];
+    let mut candidates = vec![candidate(
+        0,
+        "Feature.2024.2160p.BluRay.REMUX.HEVC",
+        200 * GB,
+    )];
     rank_candidates_v2(&mut candidates, &fire, &room, &[plain()]);
     assert_eq!(candidates[0].veto & VETO_OVER_LINK, 0);
 }
@@ -1558,18 +1610,39 @@ fn local_disk_keeps_the_device_link_cap_and_hardware_vetoes() {
         ..fire_tv()
     };
     let title = "Feature.720p.WEB-DL.AVC";
-    let local = CandidateSignals { is_local: true, ..plain() };
+    let local = CandidateSignals {
+        is_local: true,
+        ..plain()
+    };
     let local_score = score_release_v2(title, None, 120 * GB, 0, true, &caps, &movie(), &local);
     let remote_score = score_release_v2(title, None, 120 * GB, 0, true, &caps, &movie(), &plain());
     assert_eq!(remote_score.veto & VETO_OVER_LINK, VETO_OVER_LINK);
     assert_eq!(local_score.veto, remote_score.veto);
     let prepared = crate::prepare_release(title, None);
     let prepared_caps = prepare_caps(&caps);
-    let prepared_score = score_prepared_v2(&prepared, 120 * GB, 0, true, &prepared_caps, &movie(), &local);
+    let prepared_score = score_prepared_v2(
+        &prepared,
+        120 * GB,
+        0,
+        true,
+        &prepared_caps,
+        &movie(),
+        &local,
+    );
     assert_eq!(prepared_score.veto & VETO_OVER_LINK, VETO_OVER_LINK);
-    assert_eq!(ScoreResult { key: (1 << 35) - 1, ..Default::default() }.compat_score(), 1 << 30);
+    assert_eq!(
+        ScoreResult {
+            key: (1 << 35) - 1,
+            ..Default::default()
+        }
+        .compat_score(),
+        1 << 30
+    );
 
-    let truth = ContainerTruth { height: 720, ..mkv_truth() };
+    let truth = ContainerTruth {
+        height: 720,
+        ..mkv_truth()
+    };
     let mut prints = [
         candidate(0, title, 120 * GB),
         candidate(1, title, 120 * GB),
@@ -1580,18 +1653,43 @@ fn local_disk_keeps_the_device_link_cap_and_hardware_vetoes() {
     ];
     prints[1].provider = "local".into();
     prints[1].seeders = 0;
-    let unsupported = CandidateSignals { truth: Some(truth), ..local.clone() };
-    let mut signals = vec![plain(), local.clone(), unsupported, local.clone(), local.clone(), local];
+    let unsupported = CandidateSignals {
+        truth: Some(truth),
+        ..local.clone()
+    };
+    let mut signals = vec![
+        plain(),
+        local.clone(),
+        unsupported,
+        local.clone(),
+        local.clone(),
+        local,
+    ];
     signals[4].legacy_container = true;
     rank_candidates_v2(&mut prints, &caps, &movie(), &signals);
     let print = |id: &str| prints.iter().find(|c| c.id == id).unwrap();
     assert_eq!(prints[0].id, "5");
     assert_eq!(print("1").veto & VETO_OVER_LINK, VETO_OVER_LINK);
-    assert!(print("5").provenance.as_deref().unwrap().starts_with("Local disk"));
+    assert!(
+        print("5")
+            .provenance
+            .as_deref()
+            .unwrap()
+            .starts_with("Local disk")
+    );
     assert_eq!(print("0").veto & VETO_OVER_LINK, VETO_OVER_LINK);
-    assert_eq!(print("2").veto & VETO_CODEC_UNSUPPORTED, VETO_CODEC_UNSUPPORTED);
-    assert_eq!(print("3").veto & VETO_HI10P_NO_HW_DECODE, VETO_HI10P_NO_HW_DECODE);
-    assert_eq!(print("4").veto & VETO_LEGACY_CONTAINER, VETO_LEGACY_CONTAINER);
+    assert_eq!(
+        print("2").veto & VETO_CODEC_UNSUPPORTED,
+        VETO_CODEC_UNSUPPORTED
+    );
+    assert_eq!(
+        print("3").veto & VETO_HI10P_NO_HW_DECODE,
+        VETO_HI10P_NO_HW_DECODE
+    );
+    assert_eq!(
+        print("4").veto & VETO_LEGACY_CONTAINER,
+        VETO_LEGACY_CONTAINER
+    );
 }
 
 #[test]
@@ -1601,13 +1699,25 @@ fn movie_upscale_tags_lose_to_native_masters_and_preserve_real_4k() {
     // Upscale tag recognition: AI Enhanced / AI Upscale / AIUpscale / 2160p-up / 4K-up.
     for (title, expect_upscale) in [
         ("Perfect Blue (1997) 2160p HDR Ai Enhanced -Mesc.mkv", true),
-        ("Neon Genesis Evangelion - 2160p HDR Ai Upscale -Mesc.mkv", true),
-        ("Princess.Mononoke.1997.2160p-up.BRRip.x265.Flac-bodhmall.mkv", true),
+        (
+            "Neon Genesis Evangelion - 2160p HDR Ai Upscale -Mesc.mkv",
+            true,
+        ),
+        (
+            "Princess.Mononoke.1997.2160p-up.BRRip.x265.Flac-bodhmall.mkv",
+            true,
+        ),
         ("Film.2004.4K-up.HDR10.x265.mkv", true),
         ("Film.2004.2160p.AIUpscale.x265.mkv", true),
         ("Up.2009.2160p.UHD.BluRay.HDR10.x265.mkv", false),
-        ("Film.2020.2160p.UHD.BluRay.Enhanced.Edition.HEVC.mkv", false),
-        ("A.I. Artificial Intelligence (2001) 2160p UHD BluRay HDR10.mkv", false),
+        (
+            "Film.2020.2160p.UHD.BluRay.Enhanced.Edition.HEVC.mkv",
+            false,
+        ),
+        (
+            "A.I. Artificial Intelligence (2001) 2160p UHD BluRay HDR10.mkv",
+            false,
+        ),
     ] {
         let parsed = KernelRelease::parse(title, None);
         assert_eq!(
@@ -1627,7 +1737,8 @@ fn movie_upscale_tags_lose_to_native_masters_and_preserve_real_4k() {
     );
 
     // End of Evangelion: native 1080p BD beats 2160p HDR AI Upscale.
-    let eoe_fake = "Neon Genesis Evangelion - The End of Evangelion - 2160p HDR Ai Upscale -Mesc.mkv";
+    let eoe_fake =
+        "Neon Genesis Evangelion - The End of Evangelion - 2160p HDR Ai Upscale -Mesc.mkv";
     let eoe_bd = "End.of.Evangelion.1997.1080p.BluRay.HEVC.FLAC5.1.DD5.1.MULTi-BachiHaws.mkv";
     assert!(
         score(eoe_bd, &fire, &movie(), &plain()).key
@@ -1639,13 +1750,22 @@ fn movie_upscale_tags_lose_to_native_masters_and_preserve_real_4k() {
     let mono_dv = "Princess.Mononoke.1997.2160p.UHD.BluRay.DV.x265.10bit.TrueHD.5.1-ParkHD.mkv";
     let mono_bd = "Princess.Mononoke.1997.BluRay.1080p.HEVC.10bit.DTS.GOA.mkv";
     let mono_up = "Princess.Mononoke.1997.2160p-up.BRRip.x265.Flac-bodhmall.mkv";
-    assert!(score(mono_dv, &fire, &movie(), &plain()).key > score(mono_bd, &fire, &movie(), &plain()).key);
-    assert!(score(mono_bd, &fire, &movie(), &plain()).key > score(mono_up, &fire, &movie(), &plain()).key);
+    assert!(
+        score(mono_dv, &fire, &movie(), &plain()).key
+            > score(mono_bd, &fire, &movie(), &plain()).key
+    );
+    assert!(
+        score(mono_bd, &fire, &movie(), &plain()).key
+            > score(mono_up, &fire, &movie(), &plain()).key
+    );
 
     // Real 4K DV anime movies stay above 1080p Blu-rays in Domain::Movie.
     let suzume_dv = "Suzume.2022.2160p.WTCH.WEB-DL.DDP5.1.DV.HDR.H.265-VARYG.mkv";
     let suzume_bd = "Suzume.2022.1080p.BluRay.HEVC.DD5.1.mkv";
-    assert!(score(suzume_dv, &fire, &movie(), &plain()).key > score(suzume_bd, &fire, &movie(), &plain()).key);
+    assert!(
+        score(suzume_dv, &fire, &movie(), &plain()).key
+            > score(suzume_bd, &fire, &movie(), &plain()).key
+    );
 
     // Verified unfit language triggers VETO_NO_TARGET_SUB_OR_AUDIO in both paths.
     let unfit_name = CandidateSignals {
@@ -1653,7 +1773,12 @@ fn movie_upscale_tags_lose_to_native_masters_and_preserve_real_4k() {
         lang_unfit: true,
         ..plain()
     };
-    let res_name = score("Howl.2004.2160p.HDR.Ac3.5.1.h265.mkv", &fire, &movie(), &unfit_name);
+    let res_name = score(
+        "Howl.2004.2160p.HDR.Ac3.5.1.h265.mkv",
+        &fire,
+        &movie(),
+        &unfit_name,
+    );
     assert_eq!(res_name.veto, VETO_NO_TARGET_SUB_OR_AUDIO);
     assert_eq!(res_name.compat_score(), i32::MIN);
 
@@ -1667,7 +1792,12 @@ fn movie_upscale_tags_lose_to_native_masters_and_preserve_real_4k() {
         }),
         ..plain()
     };
-    let res_truth = score("Howl.2004.2160p.HDR.Ac3.5.1.h265.mkv", &fire, &movie(), &unfit_truth);
+    let res_truth = score(
+        "Howl.2004.2160p.HDR.Ac3.5.1.h265.mkv",
+        &fire,
+        &movie(),
+        &unfit_truth,
+    );
     assert_eq!(res_truth.veto, VETO_NO_TARGET_SUB_OR_AUDIO);
     assert_eq!(res_truth.compat_score(), i32::MIN);
 }
@@ -1678,20 +1808,42 @@ fn suspected_upscale_demotes_sourceless_4k_only_when_no_real_4k_master_exists() 
     // 1080p-only movie pool (Howl's Moving Castle shape): NAHOM WEEBDL and sourceless 4K HDR
     // lose to real 1080p Blu-rays without being vetoed.
     let mut howl = [
-        candidate(0, "Howl's.Moving.Castle.2004.4K.HDR.2160p WEEBDL Ita Eng Jap x265-NAHOM.mkv", 14 * GB),
-        candidate(1, "Howl's.Moving.Castle.2004.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-FraMeSToR.mkv", 26 * GB),
-        candidate(2, "Howl's.Moving.Castle.2004.1080p.BluRay.x264.DD5.1-EbP.mkv", 12 * GB),
+        candidate(
+            0,
+            "Howl's.Moving.Castle.2004.4K.HDR.2160p WEEBDL Ita Eng Jap x265-NAHOM.mkv",
+            14 * GB,
+        ),
+        candidate(
+            1,
+            "Howl's.Moving.Castle.2004.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-FraMeSToR.mkv",
+            26 * GB,
+        ),
+        candidate(
+            2,
+            "Howl's.Moving.Castle.2004.1080p.BluRay.x264.DD5.1-EbP.mkv",
+            12 * GB,
+        ),
     ];
     let sigs = vec![plain(); howl.len()];
     rank_candidates_v2(&mut howl, &fire, &movie(), &sigs);
-    assert_ne!(howl[0].id, "0", "sourceless 4K WEEBDL must lose to real 1080p Blu-rays");
+    assert_ne!(
+        howl[0].id, "0",
+        "sourceless 4K WEEBDL must lose to real 1080p Blu-rays"
+    );
     let nahom = howl.iter().find(|c| c.id == "0").unwrap();
-    assert_eq!(nahom.veto, 0, "suspected upscale demotes rather than vetoes");
+    assert_eq!(
+        nahom.veto, 0,
+        "suspected upscale demotes rather than vetoes"
+    );
 
     // Real 4K movie pool (Akira shape): presence of a real UHD BluRay Remux suppresses
     // suspected_upscale so real 4K stays on top.
     let mut akira = [
-        candidate(0, "Akira.1988.2160p.UHD.BluRay.REMUX.DV.HDR.HEVC.TrueHD.5.1-FraMeSToR.mkv", 55 * GB),
+        candidate(
+            0,
+            "Akira.1988.2160p.UHD.BluRay.REMUX.DV.HDR.HEVC.TrueHD.5.1-FraMeSToR.mkv",
+            55 * GB,
+        ),
         candidate(1, "Akira.1988.1080p.BluRay.REMUX.AVC.DD5.1.mkv", 22 * GB),
         candidate(2, "Akira.1988.1080p.BluRay.x264.DD5.1.mkv", 10 * GB),
     ];
@@ -1713,11 +1865,24 @@ fn optical_spdif_gates_lpcm_native_on_stereo_channels() {
         "Film.2020.1080p.BluRay.x264.LPCM.mkv",
     ] {
         let s = score(stereo_title, &fire, &movie(), &plain());
-        assert_eq!(s.optical_badge(), OpticalAudioBadge::OpticalNative, "{stereo_title}");
+        assert_eq!(
+            s.optical_badge(),
+            OpticalAudioBadge::OpticalNative,
+            "{stereo_title}"
+        );
         assert_eq!(audio_fit(s), 7, "{stereo_title}");
-        let legacy = crate::KernelRelease::parse(stereo_title, None)
-            .score(10 * GB, 10, true, &DeviceProfile::fire_tv_aftdct31("opt"), 7200);
-        assert_eq!(legacy.1, OpticalAudioBadge::OpticalNative, "legacy {stereo_title}");
+        let legacy = crate::KernelRelease::parse(stereo_title, None).score(
+            10 * GB,
+            10,
+            true,
+            &DeviceProfile::fire_tv_aftdct31("opt"),
+            7200,
+        );
+        assert_eq!(
+            legacy.1,
+            OpticalAudioBadge::OpticalNative,
+            "legacy {stereo_title}"
+        );
     }
 
     for multi_title in [
@@ -1728,24 +1893,67 @@ fn optical_spdif_gates_lpcm_native_on_stereo_channels() {
         "Film.2020.1080p.BluRay.LPCM.x264.5.1.mkv",
     ] {
         let s = score(multi_title, &fire, &movie(), &plain());
-        assert_eq!(s.optical_badge(), OpticalAudioBadge::OpticalDownmix, "{multi_title}");
+        assert_eq!(
+            s.optical_badge(),
+            OpticalAudioBadge::OpticalDownmix,
+            "{multi_title}"
+        );
         assert_eq!(audio_fit(s), 3, "{multi_title}");
         // eARC still scores multichannel LPCM at the top lossless tier (7).
-        assert_eq!(audio_fit(score(multi_title, &hdmi, &movie(), &plain())), 7, "eARC {multi_title}");
-        let legacy = crate::KernelRelease::parse(multi_title, None)
-            .score(10 * GB, 10, true, &DeviceProfile::fire_tv_aftdct31("opt"), 7200);
-        assert_eq!(legacy.1, OpticalAudioBadge::OpticalDownmix, "legacy {multi_title}");
+        assert_eq!(
+            audio_fit(score(multi_title, &hdmi, &movie(), &plain())),
+            7,
+            "eARC {multi_title}"
+        );
+        let legacy = crate::KernelRelease::parse(multi_title, None).score(
+            10 * GB,
+            10,
+            true,
+            &DeviceProfile::fire_tv_aftdct31("opt"),
+            7200,
+        );
+        assert_eq!(
+            legacy.1,
+            OpticalAudioBadge::OpticalDownmix,
+            "legacy {multi_title}"
+        );
     }
 
     // Multichannel LPCM cannot act as an optical compatibility track for TrueHD.
-    let truehd_pcm51 = score("Film.2020.2160p.BluRay.REMUX.TrueHD.7.1.LPCM.5.1.mkv", &fire, &movie(), &plain());
-    assert_eq!(truehd_pcm51.optical_badge(), OpticalAudioBadge::OpticalHeavy);
-    let truehd_pcm20 = score("Film.2020.2160p.BluRay.REMUX.TrueHD.7.1.LPCM.2.0.mkv", &fire, &movie(), &plain());
-    assert_eq!(truehd_pcm20.optical_badge(), OpticalAudioBadge::OpticalNative);
+    let truehd_pcm51 = score(
+        "Film.2020.2160p.BluRay.REMUX.TrueHD.7.1.LPCM.5.1.mkv",
+        &fire,
+        &movie(),
+        &plain(),
+    );
+    assert_eq!(
+        truehd_pcm51.optical_badge(),
+        OpticalAudioBadge::OpticalHeavy
+    );
+    let truehd_pcm20 = score(
+        "Film.2020.2160p.BluRay.REMUX.TrueHD.7.1.LPCM.2.0.mkv",
+        &fire,
+        &movie(),
+        &plain(),
+    );
+    assert_eq!(
+        truehd_pcm20.optical_badge(),
+        OpticalAudioBadge::OpticalNative
+    );
 
     // Anime optical scoring: LPCM 2.0 beats LPCM 5.1.
-    let anime_20 = score("[G] Show - 01 [1080p BD HEVC LPCM 2.0]", &fire, &anime(AudioMode::Sub), &plain());
-    let anime_51 = score("[G] Show - 01 [1080p BD HEVC LPCM 5.1]", &fire, &anime(AudioMode::Sub), &plain());
+    let anime_20 = score(
+        "[G] Show - 01 [1080p BD HEVC LPCM 2.0]",
+        &fire,
+        &anime(AudioMode::Sub),
+        &plain(),
+    );
+    let anime_51 = score(
+        "[G] Show - 01 [1080p BD HEVC LPCM 5.1]",
+        &fire,
+        &anime(AudioMode::Sub),
+        &plain(),
+    );
     assert!(anime_20.key > anime_51.key);
     assert_eq!(anime_20.optical_badge(), OpticalAudioBadge::OpticalNative);
     assert_eq!(anime_51.optical_badge(), OpticalAudioBadge::OpticalDownmix);
@@ -1785,19 +1993,59 @@ fn optical_spdif_gates_lpcm_native_on_stereo_channels() {
     // must clear OPTICAL_COMPAT so Optical gets OpticalDownmix (fit 3) and eARC
     // keeps PCM 5.1/7.1 at lossless fit 7 (not downgraded to AC-3 fit 5).
     for (title, filename, expected_ch) in [
-        ("Film 2020 1080p BluRay 5.1", "Film.2020.1080p.BluRay.LPCM.mkv", "5.1"),
-        ("Film 2020 1080p BluRay LPCM", "Film.2020.1080p.BluRay.5.1.mkv", "5.1"),
-        ("Film 2020 1080p BluRay LPCM 7.1", "Film.2020.1080p.BluRay.LPCM.mkv", "7.1"),
+        (
+            "Film 2020 1080p BluRay 5.1",
+            "Film.2020.1080p.BluRay.LPCM.mkv",
+            "5.1",
+        ),
+        (
+            "Film 2020 1080p BluRay LPCM",
+            "Film.2020.1080p.BluRay.5.1.mkv",
+            "5.1",
+        ),
+        (
+            "Film 2020 1080p BluRay LPCM 7.1",
+            "Film.2020.1080p.BluRay.LPCM.mkv",
+            "7.1",
+        ),
     ] {
-        let opt = score_release_v2(title, Some(filename), 10 * GB, 10, true, &fire, &movie(), &plain());
-        assert_eq!(opt.optical_badge(), OpticalAudioBadge::OpticalDownmix, "{title} / {filename}");
+        let opt = score_release_v2(
+            title,
+            Some(filename),
+            10 * GB,
+            10,
+            true,
+            &fire,
+            &movie(),
+            &plain(),
+        );
+        assert_eq!(
+            opt.optical_badge(),
+            OpticalAudioBadge::OpticalDownmix,
+            "{title} / {filename}"
+        );
         assert_eq!(audio_fit(opt), 3, "optical fit for {title} / {filename}");
         let opt_why = Why(opt.why);
-        assert_eq!((opt_why.audio(), opt_why.channels()), (Some(WhyAudio::Pcm), Some(expected_ch)));
+        assert_eq!(
+            (opt_why.audio(), opt_why.channels()),
+            (Some(WhyAudio::Pcm), Some(expected_ch))
+        );
 
-        let earc_res = score_release_v2(title, Some(filename), 10 * GB, 10, true, &hdmi, &movie(), &plain());
+        let earc_res = score_release_v2(
+            title,
+            Some(filename),
+            10 * GB,
+            10,
+            true,
+            &hdmi,
+            &movie(),
+            &plain(),
+        );
         assert_eq!(audio_fit(earc_res), 7, "eARC fit for {title} / {filename}");
         let earc_why = Why(earc_res.why);
-        assert_eq!((earc_why.audio(), earc_why.channels()), (Some(WhyAudio::Pcm), Some(expected_ch)));
+        assert_eq!(
+            (earc_why.audio(), earc_why.channels()),
+            (Some(WhyAudio::Pcm), Some(expected_ch))
+        );
     }
 }

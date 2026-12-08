@@ -22,7 +22,9 @@ use std::sync::Arc;
 use chrono::{NaiveDate, Utc};
 use serde_json::json;
 use velvet_proto::works::{EntityKind, WorkStatus};
-use velvet_proto::{MarkWatchedRequest, MarkWatchedResponse, MediaKind, WatchProgress, WatchedScope};
+use velvet_proto::{
+    MarkWatchedRequest, MarkWatchedResponse, MediaKind, WatchProgress, WatchedScope,
+};
 
 use crate::BrainState;
 
@@ -51,7 +53,10 @@ fn bad(message: impl Into<String>) -> WatchedError {
 
 type Unit = (Option<u16>, Option<u16>);
 
-pub(crate) async fn mark(state: &Arc<BrainState>, request: MarkWatchedRequest) -> Result<MarkWatchedResponse, WatchedError> {
+pub(crate) async fn mark(
+    state: &Arc<BrainState>,
+    request: MarkWatchedRequest,
+) -> Result<MarkWatchedResponse, WatchedError> {
     let media_id = request.media_id.trim().to_string();
     if media_id.is_empty() {
         return Err(bad("media_id must not be empty"));
@@ -76,12 +81,32 @@ pub(crate) async fn mark(state: &Arc<BrainState>, request: MarkWatchedRequest) -
             (Some(season), Some(episode)) => vec![(Some(season), Some(episode))],
             _ => return Err(bad("episode scope needs season and episode")),
         },
-        WatchedScope::Season => season_units(state, &request, &media_id, show, resolved_work).await?,
+        WatchedScope::Season => {
+            season_units(state, &request, &media_id, show, resolved_work).await?
+        }
     };
     let response = if request.watched {
-        mark_units(state, &media_id, request.kind, &title, request.scope, resolved_work, &units).await?
+        mark_units(
+            state,
+            &media_id,
+            request.kind,
+            &title,
+            request.scope,
+            resolved_work,
+            &units,
+        )
+        .await?
     } else {
-        unmark_units(state, &media_id, request.kind, &title, request.scope, resolved_work, &units).await?
+        unmark_units(
+            state,
+            &media_id,
+            request.kind,
+            &title,
+            request.scope,
+            resolved_work,
+            &units,
+        )
+        .await?
     };
     // Non-blocking opt-in outbound watched-state sync to Jellyfin/Plex adapters.
     // Enqueue as one batch job so a full-season mark never overflows the scrobble queue.
@@ -109,7 +134,11 @@ async fn season_units(
     work: Option<i64>,
 ) -> Result<Vec<Unit>, WatchedError> {
     if !request.episodes.is_empty() {
-        let mut units: Vec<Unit> = request.episodes.iter().map(|e| (Some(e.season), Some(e.episode))).collect();
+        let mut units: Vec<Unit> = request
+            .episodes
+            .iter()
+            .map(|e| (Some(e.season), Some(e.episode)))
+            .collect();
         units.sort_unstable();
         units.dedup();
         return Ok(units);
@@ -138,7 +167,10 @@ async fn season_units(
         (None, Some(work_id)) => aired_work_units(state, work_id).await?,
         (None, None) => return Err(bad("season scope needs episodes or a show/work id")),
     };
-    Ok(episodes.into_iter().map(|e| (Some(season), Some(e))).collect())
+    Ok(episodes
+        .into_iter()
+        .map(|e| (Some(season), Some(e)))
+        .collect())
 }
 
 /// TMDb show id of a `series:` / `anime:` / `tv:` / `show:` media id.
@@ -175,9 +207,15 @@ async fn work_target(
 }
 
 /// Episodes of a TMDb season that have aired (dated today or earlier).
-async fn aired_tmdb_episodes(state: &BrainState, tmdb_id: u64, season: u16) -> Result<Vec<u16>, WatchedError> {
+async fn aired_tmdb_episodes(
+    state: &BrainState,
+    tmdb_id: u64,
+    season: u16,
+) -> Result<Vec<u16>, WatchedError> {
     if !state.has_secret("tmdb") {
-        return Err(WatchedError::Upstream("TMDb API key is required to resolve a season".into()));
+        return Err(WatchedError::Upstream(
+            "TMDb API key is required to resolve a season".into(),
+        ));
     }
     let detail = crate::series::load_season_detail(state, tmdb_id, season)
         .await
@@ -207,7 +245,8 @@ async fn aired_work_units(state: &BrainState, work_id: i64) -> Result<Vec<u16>, 
         .get_work(work_id)
         .await?
         .ok_or_else(|| WatchedError::NotFound(format!("work {work_id} not found")))?;
-    let single = matches!(work.entity_kind, EntityKind::Movie | EntityKind::Special) && work.episode_count.unwrap_or(1) <= 1;
+    let single = matches!(work.entity_kind, EntityKind::Movie | EntityKind::Special)
+        && work.episode_count.unwrap_or(1) <= 1;
     if single {
         return Ok(vec![1]);
     }
@@ -215,14 +254,19 @@ async fn aired_work_units(state: &BrainState, work_id: i64) -> Result<Vec<u16>, 
     let aired = if work.status == Some(WorkStatus::Upcoming) {
         Some(0)
     } else if work.status == Some(WorkStatus::Releasing)
-        && let Some(next) = schedule.as_ref().and_then(|s| s.next_episode).filter(|&n| n >= 1)
+        && let Some(next) = schedule
+            .as_ref()
+            .and_then(|s| s.next_episode)
+            .filter(|&n| n >= 1)
     {
         Some(next - 1)
     } else {
         work.episode_count
     };
     let aired = aired.ok_or_else(|| bad("this work's episode count is unknown; send episodes"))?;
-    Ok((1..=aired.min(MAX_EPISODES as u32)).filter_map(|e| u16::try_from(e).ok()).collect())
+    Ok((1..=aired.min(MAX_EPISODES as u32))
+        .filter_map(|e| u16::try_from(e).ok())
+        .collect())
 }
 
 async fn mark_units(
@@ -235,7 +279,11 @@ async fn mark_units(
     units: &[Unit],
 ) -> Result<MarkWatchedResponse, WatchedError> {
     if units.is_empty() {
-        return Ok(MarkWatchedResponse { ok: true, watched: true, updated: 0 });
+        return Ok(MarkWatchedResponse {
+            ok: true,
+            watched: true,
+            updated: 0,
+        });
     }
     let now = Utc::now();
     // Always land strictly after any recent history tombstone so a large season
@@ -278,7 +326,11 @@ async fn mark_units(
         );
         after_write(state, newest).await;
     }
-    Ok(MarkWatchedResponse { ok: true, watched: true, updated: usize::try_from(updated).unwrap_or(usize::MAX) })
+    Ok(MarkWatchedResponse {
+        ok: true,
+        watched: true,
+        updated: usize::try_from(updated).unwrap_or(usize::MAX),
+    })
 }
 
 async fn unmark_units(
@@ -300,7 +352,11 @@ async fn unmark_units(
             .max_by_key(|row| (row.season, row.episode))
             .expect("deleted is non-empty");
         let (season, episode) = (representative.season, representative.episode);
-        let title = if title.is_empty() { representative.title.clone() } else { title.to_string() };
+        let title = if title.is_empty() {
+            representative.title.clone()
+        } else {
+            title.to_string()
+        };
         broadcast_progress(
             state,
             &WatchProgress {
@@ -316,12 +372,26 @@ async fn unmark_units(
                 last_played: Utc::now(),
             },
         );
-        broadcast_watched_changed(state, media_id, kind, scope, false, work_id, season, episode, deleted.len());
+        broadcast_watched_changed(
+            state,
+            media_id,
+            kind,
+            scope,
+            false,
+            work_id,
+            season,
+            episode,
+            deleted.len(),
+        );
         if scope == WatchedScope::Title && state.db.title_watch_progress(media_id).is_empty() {
             state.hub.broadcast_history_removed(media_id);
         }
     }
-    Ok(MarkWatchedResponse { ok: true, watched: false, updated: deleted.len() })
+    Ok(MarkWatchedResponse {
+        ok: true,
+        watched: false,
+        updated: deleted.len(),
+    })
 }
 
 /// `watch_progress` to every connected screen (TVs and phones alike).
@@ -402,7 +472,10 @@ mod tests {
     use tokio::sync::mpsc::Receiver;
     use velvet_proto::works::{WorkDomain, WorkRecord};
 
-    async fn server(require_auth: bool, tmdb: bool) -> (String, Arc<BrainState>, tempfile::TempDir) {
+    async fn server(
+        require_auth: bool,
+        tmdb: bool,
+    ) -> (String, Arc<BrainState>, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
         let state = Arc::new(
             BrainState::new(
@@ -454,7 +527,10 @@ mod tests {
     /// Next `watch_progress` broadcast a screen received.
     async fn next_progress(rx: &mut Receiver<String>) -> Value {
         loop {
-            let raw = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+            let raw = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
             let event: Value = serde_json::from_str(&raw).unwrap();
             // Connecting also delivers `device_list`; only progress matters here.
             if event["type"] == "watch_progress" {
@@ -464,8 +540,12 @@ mod tests {
     }
 
     fn episodes_of(state: &BrainState, media_id: &str) -> Vec<(Option<u16>, Option<u16>, bool)> {
-        let mut rows: Vec<_> =
-            state.db.title_watch_progress(media_id).into_iter().map(|r| (r.season, r.episode, r.watched)).collect();
+        let mut rows: Vec<_> = state
+            .db
+            .title_watch_progress(media_id)
+            .into_iter()
+            .map(|r| (r.season, r.episode, r.watched))
+            .collect();
         rows.sort_unstable();
         rows
     }
@@ -501,31 +581,58 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(cache, "private, no-store");
         assert_eq!(body, json!({ "ok": true, "watched": true, "updated": 1 }));
-        let stored = state.db.watch_progress("movie:603", None, None).await.unwrap().unwrap();
+        let stored = state
+            .db
+            .watch_progress("movie:603", None, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(stored.watched && stored.percent == 100.0 && stored.duration_secs == Some(1.0));
         for rx in [&mut phone, &mut tv] {
             let progress = next_progress(rx).await;
-            assert_eq!((progress["media_id"].as_str(), progress["watched"].as_bool()), (Some("movie:603"), Some(true)));
+            assert_eq!(
+                (progress["media_id"].as_str(), progress["watched"].as_bool()),
+                (Some("movie:603"), Some(true))
+            );
         }
 
-        let (status, body, _) =
-            post(&base, json!({ "media_id": "movie:603", "kind": "movie", "watched": false, "scope": "title" })).await;
+        let (status, body, _) = post(
+            &base,
+            json!({ "media_id": "movie:603", "kind": "movie", "watched": false, "scope": "title" }),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({ "ok": true, "watched": false, "updated": 1 }));
-        assert!(state.db.latest_media_progress("movie:603", MediaKind::Movie).await.unwrap().is_none());
+        assert!(
+            state
+                .db
+                .latest_media_progress("movie:603", MediaKind::Movie)
+                .await
+                .unwrap()
+                .is_none()
+        );
         for rx in [&mut phone, &mut tv] {
             let progress = next_progress(rx).await;
             assert_eq!(progress["watched"], false);
             assert_eq!(progress["percent"], 0.0);
             assert_eq!(progress["position_secs"], 0.0);
-            assert_eq!(progress["title"], "The Matrix", "the stored title fills an empty request title");
+            assert_eq!(
+                progress["title"], "The Matrix",
+                "the stored title fills an empty request title"
+            );
         }
         // Unmarking again is a harmless no-op; marking again works (no tombstone).
-        let (_, body, _) =
-            post(&base, json!({ "media_id": "movie:603", "kind": "movie", "watched": false, "scope": "title" })).await;
+        let (_, body, _) = post(
+            &base,
+            json!({ "media_id": "movie:603", "kind": "movie", "watched": false, "scope": "title" }),
+        )
+        .await;
         assert_eq!(body["updated"], 0);
-        let (_, body, _) =
-            post(&base, json!({ "media_id": "movie:603", "kind": "movie", "watched": true, "scope": "title" })).await;
+        let (_, body, _) = post(
+            &base,
+            json!({ "media_id": "movie:603", "kind": "movie", "watched": true, "scope": "title" }),
+        )
+        .await;
         assert_eq!(body["updated"], 1);
     }
 
@@ -541,14 +648,23 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK);
         }
-        assert_eq!(episodes_of(&state, "series:1399"), [(Some(1), Some(1), true), (Some(1), Some(2), true)]);
+        assert_eq!(
+            episodes_of(&state, "series:1399"),
+            [(Some(1), Some(1), true), (Some(1), Some(2), true)]
+        );
         let (_, body, _) = post(
             &base,
             json!({ "media_id": "anime:1399", "kind": "anime", "watched": false, "scope": "episode", "season": 1, "episode": 1 }),
         )
         .await;
-        assert_eq!(body["updated"], 1, "any alias spelling of the show unmarks its row");
-        assert_eq!(episodes_of(&state, "series:1399"), [(Some(1), Some(2), true)]);
+        assert_eq!(
+            body["updated"], 1,
+            "any alias spelling of the show unmarks its row"
+        );
+        assert_eq!(
+            episodes_of(&state, "series:1399"),
+            [(Some(1), Some(2), true)]
+        );
         let series = state.db.series_watch_progress(1399).await.unwrap();
         assert_eq!(series.len(), 1);
     }
@@ -565,10 +681,17 @@ mod tests {
         .await;
         assert_eq!(body, json!({ "ok": true, "watched": true, "updated": 3 }));
         let progress = next_progress(&mut phone).await;
-        assert_eq!(progress["episode"], 3, "the latest episode is the one broadcast");
+        assert_eq!(
+            progress["episode"], 3,
+            "the latest episode is the one broadcast"
+        );
         let rows = state.db.title_watch_progress("anime:500");
         let newest = rows.iter().max_by_key(|r| r.last_played).unwrap();
-        assert_eq!(newest.episode, Some(3), "timestamps rise with episode order");
+        assert_eq!(
+            newest.episode,
+            Some(3),
+            "timestamps rise with episode order"
+        );
         // Another season's row survives a season unmark.
         post(&base, json!({ "media_id": "anime:500", "kind": "anime", "watched": true, "scope": "episode", "season": 2, "episode": 1 })).await;
         let (_, body, _) =
@@ -586,7 +709,11 @@ mod tests {
             { "season_number": 2, "episode_number": 3, "air_date": "2999-01-01" },
             { "season_number": 2, "episode_number": 4 }
         ]});
-        state.db.kv_set("tmdb:tv:1399:s:2", &season.to_string()).await.unwrap();
+        state
+            .db
+            .kv_set("tmdb:tv:1399:s:2", &season.to_string())
+            .await
+            .unwrap();
         let (status, body, _) = post(
             &base,
             json!({ "media_id": "series:1399", "kind": "series", "title": "Show", "watched": true, "scope": "season", "season": 2 }),
@@ -594,7 +721,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["updated"], 2, "only aired episodes");
-        assert_eq!(episodes_of(&state, "series:1399"), [(Some(2), Some(1), true), (Some(2), Some(2), true)]);
+        assert_eq!(
+            episodes_of(&state, "series:1399"),
+            [(Some(2), Some(1), true), (Some(2), Some(2), true)]
+        );
         let (_, body, _) =
             post(&base, json!({ "media_id": "series:1399", "kind": "series", "watched": false, "scope": "season", "season": 2 })).await;
         assert_eq!(body["updated"], 2);
@@ -621,15 +751,28 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["updated"], 12);
-        let units = crate::anime::fetch_work_units(&state, work_id, 1, 100).await.unwrap();
+        let units = crate::anime::fetch_work_units(&state, work_id, 1, 100)
+            .await
+            .unwrap();
         assert_eq!(units.units.len(), 12);
-        assert!(units.units.iter().all(|u| u.progress.as_ref().is_some_and(|p| p.watched)), "work units read the marks");
+        assert!(
+            units
+                .units
+                .iter()
+                .all(|u| u.progress.as_ref().is_some_and(|p| p.watched)),
+            "work units read the marks"
+        );
 
         let (_, body, _) =
             post(&base, json!({ "media_id": media_id, "kind": "anime", "watched": false, "scope": "season", "work_id": work_id })).await;
         assert_eq!(body["updated"], 12);
-        let units = crate::anime::fetch_work_units(&state, work_id, 1, 100).await.unwrap();
-        assert!(units.units.iter().all(|u| u.progress.is_none()), "unmark clears the projection too");
+        let units = crate::anime::fetch_work_units(&state, work_id, 1, 100)
+            .await
+            .unwrap();
+        assert!(
+            units.units.iter().all(|u| u.progress.is_none()),
+            "unmark clears the projection too"
+        );
 
         // A releasing cour stops before its next episode.
         let mut airing = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Airing");
@@ -651,23 +794,46 @@ mod tests {
     async fn validation_and_auth_refuse_bad_marks_privately() {
         let (base, state, _root) = server(false, false).await;
         for (body, why) in [
-            (json!({ "media_id": "  ", "kind": "movie", "watched": true, "scope": "title" }), "blank media id"),
-            (json!({ "media_id": "series:1", "kind": "series", "watched": true, "scope": "episode", "season": 1 }), "no episode"),
-            (json!({ "media_id": "series:1", "kind": "series", "watched": true, "scope": "title" }), "series title"),
-            (json!({ "media_id": "movie:1", "kind": "movie", "watched": true, "scope": "season" }), "season without anything"),
-            (json!({ "media_id": "x".repeat(300), "kind": "movie", "watched": true, "scope": "title" }), "long id"),
+            (
+                json!({ "media_id": "  ", "kind": "movie", "watched": true, "scope": "title" }),
+                "blank media id",
+            ),
+            (
+                json!({ "media_id": "series:1", "kind": "series", "watched": true, "scope": "episode", "season": 1 }),
+                "no episode",
+            ),
+            (
+                json!({ "media_id": "series:1", "kind": "series", "watched": true, "scope": "title" }),
+                "series title",
+            ),
+            (
+                json!({ "media_id": "movie:1", "kind": "movie", "watched": true, "scope": "season" }),
+                "season without anything",
+            ),
+            (
+                json!({ "media_id": "x".repeat(300), "kind": "movie", "watched": true, "scope": "title" }),
+                "long id",
+            ),
         ] {
             let (status, _, cache) = post(&base, body).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{why}");
             assert_eq!(cache, "private, no-store", "{why}");
         }
-        let (status, _, cache) = post(&base, json!({ "media_id": "movie:1", "kind": "movie", "watched": true, "scope": "cour" })).await;
+        let (status, _, cache) = post(
+            &base,
+            json!({ "media_id": "movie:1", "kind": "movie", "watched": true, "scope": "cour" }),
+        )
+        .await;
         assert!(status.is_client_error());
-        assert_eq!(cache, "private, no-store", "extractor rejections are private too");
+        assert_eq!(
+            cache, "private, no-store",
+            "extractor rejections are private too"
+        );
         assert!(state.db.title_watch_progress("movie:1").is_empty());
 
         let (auth_base, auth_state, _auth_root) = server(true, false).await;
-        let mark = json!({ "media_id": "movie:9", "kind": "movie", "watched": true, "scope": "title" });
+        let mark =
+            json!({ "media_id": "movie:9", "kind": "movie", "watched": true, "scope": "title" });
         let (status, _, _) = post(&auth_base, mark.clone()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         let code = auth_state.pairing_info().pair_code;
@@ -690,6 +856,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(auth_state.db.watch_progress("movie:9", None, None).await.unwrap().is_some_and(|p| p.watched));
+        assert!(
+            auth_state
+                .db
+                .watch_progress("movie:9", None, None)
+                .await
+                .unwrap()
+                .is_some_and(|p| p.watched)
+        );
     }
 }

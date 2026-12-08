@@ -41,7 +41,9 @@ impl std::fmt::Display for XmlError {
             Self::DepthExceeded => write!(f, "XML nesting depth exceeded"),
             Self::LimitExceeded(what) => write!(f, "XML limit exceeded: {what}"),
             Self::InvalidSyntax(msg) => write!(f, "invalid XML syntax: {msg}"),
-            Self::InvalidEntity => write!(f, "invalid or disallowed XML character/entity reference"),
+            Self::InvalidEntity => {
+                write!(f, "invalid or disallowed XML character/entity reference")
+            }
             Self::DuplicateAttribute => write!(f, "duplicate XML attribute"),
             Self::UnboundPrefix => write!(f, "unbound XML namespace prefix"),
             Self::MismatchedTag => write!(f, "mismatched XML closing tag"),
@@ -240,7 +242,9 @@ pub fn parse_xml(raw: &[u8]) -> Result<XmlNode, XmlError> {
                     break;
                 }
                 if pos == before_ws {
-                    return Err(XmlError::InvalidSyntax("missing whitespace before attribute"));
+                    return Err(XmlError::InvalidSyntax(
+                        "missing whitespace before attribute",
+                    ));
                 }
                 let attr_name = read_name(src, &mut pos)?.to_owned();
                 skip_ws(bytes, &mut pos);
@@ -355,7 +359,9 @@ pub fn parse_xml(raw: &[u8]) -> Result<XmlNode, XmlError> {
                 }
                 frame.node.text.push_str(&decoded);
             } else if !chunk.trim().is_empty() {
-                return Err(XmlError::InvalidSyntax("character data outside root element"));
+                return Err(XmlError::InvalidSyntax(
+                    "character data outside root element",
+                ));
             }
         }
     }
@@ -465,11 +471,15 @@ fn extract_decl_encoding(decl: &str) -> Result<Option<String>, XmlError> {
     };
     let rest = rest.trim_start();
     let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') else {
-        return Err(XmlError::InvalidSyntax("malformed XML declaration encoding"));
+        return Err(XmlError::InvalidSyntax(
+            "malformed XML declaration encoding",
+        ));
     };
     let rest = &rest[1..];
     let Some(end) = rest.find(quote) else {
-        return Err(XmlError::InvalidSyntax("unterminated XML declaration encoding"));
+        return Err(XmlError::InvalidSyntax(
+            "unterminated XML declaration encoding",
+        ));
     };
     Ok(Some(rest[..end].to_owned()))
 }
@@ -596,10 +606,7 @@ mod tests {
             parse_xml(b"<a x='1' x='2'/>"),
             Err(XmlError::DuplicateAttribute)
         ));
-        assert!(matches!(
-            parse_xml(b"<u:a/>"),
-            Err(XmlError::UnboundPrefix)
-        ));
+        assert!(matches!(parse_xml(b"<u:a/>"), Err(XmlError::UnboundPrefix)));
         let mut deep = String::new();
         for _ in 0..=MAX_XML_DEPTH {
             deep.push_str("<a>");

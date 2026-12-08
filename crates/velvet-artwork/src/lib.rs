@@ -3,14 +3,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow};
+/// Re-exported so dependents can build images for tests without their own dep.
+pub use image;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{
     DynamicImage, ExtendedColorType, ImageEncoder, RgbImage, RgbaImage, imageops::FilterType,
 };
 use sha2::{Digest, Sha256};
-/// Re-exported so dependents can build images for tests without their own dep.
-pub use image;
 use velvet_proto::AdaptivePalette;
 use velvet_proto::net::is_public_ip;
 
@@ -21,7 +21,11 @@ mod jpeg_stream;
 #[cfg(target_arch = "x86_64")]
 mod packed_rgb;
 mod resample;
-#[cfg(all(target_os = "linux", target_env = "gnu", not(target_feature = "crt-static")))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    not(target_feature = "crt-static")
+))]
 mod turbojpeg;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,7 +181,13 @@ pub fn frame_backdrop(img: &DynamicImage, width: u32, height: u32) -> DynamicIma
         return resample::fill(img, width, height);
     };
     let (fw, fh) = layout.foreground;
-    let fg = resample::window(img, (fw, fh), (0, 0, fw, fh.min(height)), FilterType::Lanczos3).into_rgb8();
+    let fg = resample::window(
+        img,
+        (fw, fh),
+        (0, 0, fw, fh.min(height)),
+        FilterType::Lanczos3,
+    )
+    .into_rgb8();
     let (sw, sh) = layout.ambient_source();
     let small = resample::exact(img, sw, sh, FilterType::Triangle).into_rgb8();
     layout.compose(&fg, &small)
@@ -200,9 +210,14 @@ impl BackdropLayout {
             let bottom = (band_h as f32 * 0.22).clamp(8.0, 72.0);
             let hidden = band_h.saturating_sub(bottom.ceil() as u32);
             Some(Self {
-                canvas: (width, height), foreground: (width, band_h),
+                canvas: (width, height),
+                foreground: (width, band_h),
                 ambient_window: (0, hidden, width, height - hidden),
-                left: 0, feather: Feather { bottom, ..Feather::NONE },
+                left: 0,
+                feather: Feather {
+                    bottom,
+                    ..Feather::NONE
+                },
             })
         } else {
             let fg_h = ((height as f32 * PORTRAIT_OVERSCALE).round() as u32).max(1);
@@ -211,9 +226,14 @@ impl BackdropLayout {
             let soft = (fg_w as f32 * 0.16).clamp(16.0, 96.0);
             let visible = left + fg_w.min(soft.ceil() as u32);
             Some(Self {
-                canvas: (width, height), foreground: (fg_w, fg_h),
+                canvas: (width, height),
+                foreground: (fg_w, fg_h),
                 ambient_window: (0, 0, visible, height),
-                left, feather: Feather { left: soft, ..Feather::NONE },
+                left,
+                feather: Feather {
+                    left: soft,
+                    ..Feather::NONE
+                },
             })
         }
     }
@@ -237,23 +257,39 @@ pub fn frame_landscape(img: &DynamicImage, width: u32, height: u32) -> DynamicIm
     if aspect >= BACKDROP_PORTRAIT_MAX_ASPECT {
         return resample::fill(img, width, height);
     }
-    let scale = (width as f32 / img.width().max(1) as f32).max(height as f32 / img.height().max(1) as f32);
+    let scale =
+        (width as f32 / img.width().max(1) as f32).max(height as f32 / img.height().max(1) as f32);
     let scaled_w = ((img.width() as f32 * scale).ceil() as u32).max(width);
     let scaled_h = ((img.height() as f32 * scale).ceil() as u32).max(height);
     let x = (scaled_w - width) / 2;
     let y = ((scaled_h - height) as f32 * LANDSCAPE_PORTRAIT_TOP_BIAS).round() as u32;
-    resample::window(img, (scaled_w, scaled_h), (x, y, width, height), FilterType::Lanczos3)
+    resample::window(
+        img,
+        (scaled_w, scaled_h),
+        (x, y, width, height),
+        FilterType::Lanczos3,
+    )
 }
 
 /// Heavily blurred, darkened stretch of the source: the palette matches the
 /// art organically and there are never hard letterbox bars. Luma is capped
 /// and the result leans toward warm Mineral Obsidian, so pale art can never
 /// read as a neutral gray band.
-fn ambient_canvas(small: &RgbImage, (width, height): (u32, u32), (x, y, w, h): (u32, u32, u32, u32)) -> RgbImage {
+fn ambient_canvas(
+    small: &RgbImage,
+    (width, height): (u32, u32),
+    (x, y, w, h): (u32, u32, u32, u32),
+) -> RgbImage {
     // Heavy blur at 1/10 scale: a bright detail stretched to full height
     // must read as a soft glow, never a streak.
     let blurred = image::imageops::fast_blur(small, 9.0);
-    let mut ambient = resample::window(&DynamicImage::ImageRgb8(blurred), (width, height), (x, y, w, h), FilterType::Triangle).into_rgb8();
+    let mut ambient = resample::window(
+        &DynamicImage::ImageRgb8(blurred),
+        (width, height),
+        (x, y, w, h),
+        FilterType::Triangle,
+    )
+    .into_rgb8();
     ambient::tint(&mut ambient);
     if (w, h) == (width, height) {
         return ambient;
@@ -261,7 +297,9 @@ fn ambient_canvas(small: &RgbImage, (width, height): (u32, u32), (x, y, w, h): (
     let mut canvas = RgbImage::new(width, height);
     if w != 0 && h != 0 {
         let rows: &mut [u8] = canvas.as_mut();
-        for (dst, src) in rows.chunks_exact_mut(width as usize * 3).skip(y as usize)
+        for (dst, src) in rows
+            .chunks_exact_mut(width as usize * 3)
+            .skip(y as usize)
             .zip(ambient.as_raw().chunks_exact(w as usize * 3))
         {
             let start = x as usize * 3;
@@ -281,12 +319,23 @@ struct Feather {
 }
 
 impl Feather {
-    const NONE: Feather = Feather { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 };
+    const NONE: Feather = Feather {
+        left: 0.0,
+        right: 0.0,
+        top: 0.0,
+        bottom: 0.0,
+    };
 }
 
 /// Alpha-composite `fg` onto `canvas` at (`left`, `top`), clipped to the
 /// canvas, with a smoothstep feather on each edge.
-fn composite_feathered(canvas: &mut RgbImage, fg: &RgbImage, left: u32, top: u32, feather: Feather) {
+fn composite_feathered(
+    canvas: &mut RgbImage,
+    fg: &RgbImage,
+    left: u32,
+    top: u32,
+    feather: Feather,
+) {
     fn ramp(dist: f32, width: f32) -> f32 {
         if width <= 0.0 {
             return 1.0;
@@ -306,19 +355,29 @@ fn composite_feathered(canvas: &mut RgbImage, fg: &RgbImage, left: u32, top: u32
     let a_left = |x: usize| ramp(x as f32 + 0.5, feather.left);
     let a_right = |x: usize| ramp(fw as f32 - x as f32 - 0.5, feather.right);
     let horizontal_alpha: Vec<_> = (0..visible_w).map(|x| (a_left(x), a_right(x))).collect();
-    let opaque_start = (0..visible_w).find(|&x| a_left(x) == 1.0).unwrap_or(visible_w);
-    let opaque_end = (opaque_start..visible_w).rev().find(|&x| a_right(x) == 1.0)
+    let opaque_start = (0..visible_w)
+        .find(|&x| a_left(x) == 1.0)
+        .unwrap_or(visible_w);
+    let opaque_end = (opaque_start..visible_w)
+        .rev()
+        .find(|&x| a_right(x) == 1.0)
         .map_or(opaque_start, |x| x + 1);
-    for (y, (dst, src)) in canvas_rows.chunks_exact_mut(cw as usize * 3).skip(top as usize)
-        .zip(fg.as_raw().chunks_exact(fw as usize * 3)).take(visible_h).enumerate()
+    for (y, (dst, src)) in canvas_rows
+        .chunks_exact_mut(cw as usize * 3)
+        .skip(top as usize)
+        .zip(fg.as_raw().chunks_exact(fw as usize * 3))
+        .take(visible_h)
+        .enumerate()
     {
-        let ay = ramp(y as f32 + 0.5, feather.top) * ramp(fh as f32 - y as f32 - 0.5, feather.bottom);
+        let ay =
+            ramp(y as f32 + 0.5, feather.top) * ramp(fh as f32 - y as f32 - 0.5, feather.bottom);
         let dst = &mut dst[start..start + visible_w * 3];
         let src = &src[..visible_w * 3];
         let mut blend = |lo: usize, hi: usize| {
             let dp = dst[lo * 3..hi * 3].as_chunks_mut::<3>().0;
             let sp = src[lo * 3..hi * 3].as_chunks::<3>().0;
-            for (&(al, ar), (dp, sp)) in horizontal_alpha[lo..hi].iter().zip(dp.iter_mut().zip(sp)) {
+            for (&(al, ar), (dp, sp)) in horizontal_alpha[lo..hi].iter().zip(dp.iter_mut().zip(sp))
+            {
                 let a = ay * al * ar;
                 for (d, &s) in dp.iter_mut().zip(sp) {
                     let blended = f32::from(s) * a + f32::from(*d) * (1.0 - a);
@@ -350,9 +409,16 @@ pub fn artwork_cache_key(variant: ArtworkVariant, url: &str) -> String {
 
 fn artwork_cache_key_bytes(variant: ArtworkVariant, url: &str) -> Vec<u8> {
     let mut key = url.as_bytes().to_vec();
-    let reframed = matches!(variant, ArtworkVariant::Backdrop | ArtworkVariant::Landscape);
+    let reframed = matches!(
+        variant,
+        ArtworkVariant::Backdrop | ArtworkVariant::Landscape
+    );
     if reframed && !is_tmdb_image_url(url) {
-        key.extend_from_slice(if variant == ArtworkVariant::Backdrop { b"#velvet-backdrop-" } else { b"#velvet-landscape-" });
+        key.extend_from_slice(if variant == ArtworkVariant::Backdrop {
+            b"#velvet-backdrop-"
+        } else {
+            b"#velvet-landscape-"
+        });
         key.extend_from_slice(BACKDROP_FRAMING_VERSION.as_bytes());
     }
     key
@@ -360,8 +426,10 @@ fn artwork_cache_key_bytes(variant: ArtworkVariant, url: &str) -> Vec<u8> {
 
 fn is_tmdb_image_url(url: &str) -> bool {
     reqwest::Url::parse(url).ok().is_some_and(|u| {
-        u.host_str()
-            .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("image.tmdb.org"))
+        u.host_str().is_some_and(|h| {
+            h.trim_end_matches('.')
+                .eq_ignore_ascii_case("image.tmdb.org")
+        })
     })
 }
 
@@ -370,7 +438,11 @@ fn is_tmdb_image_url(url: &str) -> bool {
 /// `{sha256}.webp` either way; serve with [`sniff_content_type`].
 pub fn encode_artwork(img: &DynamicImage, variant: ArtworkVariant) -> Result<Vec<u8>> {
     if variant.is_opaque() {
-        #[cfg(all(target_os = "linux", target_env = "gnu", not(target_feature = "crt-static")))]
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            not(target_feature = "crt-static")
+        ))]
         if let Some(rgb) = img.as_rgb8()
             && let Some(jpeg) = turbojpeg::encode420(rgb, OPAQUE_JPEG_QUALITY)
         {
@@ -405,7 +477,12 @@ pub fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
     }
     let mut out = Vec::new();
     JpegEncoder::new_with_quality(&mut out, quality)
-        .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
+        .write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            ExtendedColorType::Rgb8,
+        )
         .context("failed to encode JPEG")?;
     Ok(out)
 }
@@ -456,8 +533,12 @@ pub enum CachedProbe {
 /// integrity (JPEG EOI / RIFF size / PNG IEND), and header-only dimensions.
 pub fn inspect_cached_artwork(path: &Path, variant: ArtworkVariant) -> CachedProbe {
     use std::io::{BufReader, Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else { return CachedProbe::Invalid };
-    let Ok(file_len) = file.metadata().map(|m| m.len()) else { return CachedProbe::Invalid };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return CachedProbe::Invalid;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return CachedProbe::Invalid;
+    };
     if file_len < 12 {
         return CachedProbe::Invalid;
     }
@@ -488,9 +569,13 @@ pub fn inspect_cached_artwork(path: &Path, variant: ArtworkVariant) -> CachedPro
             riff_size >= 4 && file_len >= 8 + riff_size
         }
         "image/png" => {
-            const IEND: [u8; 12] = [0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+            const IEND: [u8; 12] = [
+                0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+            ];
             let mut tail = [0u8; 12];
-            file.seek(SeekFrom::End(-12)).is_ok() && file.read_exact(&mut tail).is_ok() && tail == IEND
+            file.seek(SeekFrom::End(-12)).is_ok()
+                && file.read_exact(&mut tail).is_ok()
+                && tail == IEND
         }
         _ => false,
     };
@@ -521,7 +606,10 @@ pub fn is_legacy_bytes(bytes: &[u8], variant: ArtworkVariant) -> bool {
 fn read_magic(path: &Path) -> Option<[u8; 12]> {
     use std::io::Read;
     let mut magic = [0u8; 12];
-    std::fs::File::open(path).ok()?.read_exact(&mut magic).ok()?;
+    std::fs::File::open(path)
+        .ok()?
+        .read_exact(&mut magic)
+        .ok()?;
     Some(magic)
 }
 
@@ -532,7 +620,8 @@ pub fn upgrade_legacy_artwork(path: &Path, variant: ArtworkVariant) -> Result<Op
     if !is_legacy_artwork(path, variant) {
         return Ok(None);
     }
-    let bytes = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     upgrade_legacy_bytes(path, variant, &bytes).map(|out| out.map(|(dims, _)| dims))
 }
 
@@ -579,7 +668,11 @@ fn memo_key(path: &Path) -> u64 {
 
 /// Dimensions of a cached file this process already verified (or wrote).
 pub fn known_cached(path: &Path) -> Option<(u32, u32)> {
-    verified_memo().lock().unwrap_or_else(|e| e.into_inner()).get(&memo_key(path)).copied()
+    verified_memo()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&memo_key(path))
+        .copied()
 }
 
 fn remember_cached(path: &Path, dims: (u32, u32)) {
@@ -593,7 +686,10 @@ fn remember_cached(path: &Path, dims: (u32, u32)) {
 /// Drop a memo entry, e.g. when the artwork route finds the file missing
 /// (someone cleared the cache dir) so the next prewarm re-downloads it.
 pub fn forget_cached(path: &Path) {
-    verified_memo().lock().unwrap_or_else(|e| e.into_inner()).remove(&memo_key(path));
+    verified_memo()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&memo_key(path));
 }
 
 /// Outcome of [`sweep_legacy_artwork`].
@@ -618,13 +714,25 @@ pub fn sweep_legacy_artwork(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> LegacySweepStats {
     let mut queue = Vec::new();
-    for variant in [ArtworkVariant::Poster, ArtworkVariant::Landscape, ArtworkVariant::Backdrop] {
+    for variant in [
+        ArtworkVariant::Poster,
+        ArtworkVariant::Landscape,
+        ArtworkVariant::Backdrop,
+    ] {
         let dir = data_dir.join("artwork").join(variant.as_str());
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            if name.ends_with(".webp") && !name.starts_with('.') && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if name.ends_with(".webp")
+                && !name.starts_with('.')
+                && entry.file_type().is_ok_and(|t| t.is_file())
+            {
                 queue.push((variant, path));
             }
         }
@@ -638,7 +746,9 @@ pub fn sweep_legacy_artwork(
                     if cancelled() {
                         return;
                     }
-                    let Some((variant, path)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+                    let Some((variant, path)) =
+                        queue.lock().unwrap_or_else(|e| e.into_inner()).pop()
+                    else {
                         return;
                     };
                     let outcome = if is_legacy_artwork(&path, variant) {
@@ -647,7 +757,9 @@ pub fn sweep_legacy_artwork(
                             std::fs::read(&path)
                                 .map_err(anyhow::Error::from)
                                 .and_then(|bytes| upgrade_legacy_bytes(&path, variant, &bytes))
-                                .map(|out| (before, out.map_or(before, |(_, jpeg)| jpeg.len() as u64))),
+                                .map(|out| {
+                                    (before, out.map_or(before, |(_, jpeg)| jpeg.len() as u64))
+                                }),
                         )
                     } else {
                         None
@@ -704,13 +816,18 @@ pub fn evict_cache_to_budget(cache_dir: &Path, max_bytes: u64) -> CacheEvictionS
     let mut sizes: HashMap<PathBuf, u64> = HashMap::new();
     let mut total_bytes: u64 = 0;
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             if !entry.file_type().is_ok_and(|t| t.is_file()) {
                 continue;
             }
             let path = entry.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
             if name.starts_with('.') || (!name.ends_with(".webp") && !name.ends_with(".etc2")) {
                 continue;
             }
@@ -832,8 +949,12 @@ pub fn cache_image_bytes(
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("artwork cache path has no parent: {}", path.display()))?;
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create artwork cache directory {}", parent.display()))?;
+    std::fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "failed to create artwork cache directory {}",
+            parent.display()
+        )
+    })?;
     let (width, height) = if let Some(jpeg) = jpeg_stream::passthrough(bytes, variant) {
         write_artwork_source_atomic(&path, &jpeg)?;
         variant.target_size()
@@ -844,7 +965,13 @@ pub fn cache_image_bytes(
         (resized.width(), resized.height())
     };
     remember_cached(&path, (width, height));
-    Ok(CachedArtwork { variant, sha256: hash, path, width, height })
+    Ok(CachedArtwork {
+        variant,
+        sha256: hash,
+        path,
+        width,
+        height,
+    })
 }
 
 /// Fast O(1) integrity + header-dimension probe for a cached artwork file
@@ -880,8 +1007,12 @@ pub fn cache_image(
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("artwork cache path has no parent: {}", path.display()))?;
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create artwork cache directory {}", parent.display()))?;
+    std::fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "failed to create artwork cache directory {}",
+            parent.display()
+        )
+    })?;
     let resized = pre_size(img, variant);
     let encoded = encode_artwork(&resized, variant)?;
     write_artwork_source_atomic(&path, &encoded)?;
@@ -942,8 +1073,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)
         .with_context(|| format!("failed to write temporary artwork {}", tmp.display()))?;
     drop(file);
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("failed to commit {}", path.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("failed to commit {}", path.display()))?;
     guard.0 = None;
     Ok(())
 }
@@ -972,7 +1102,11 @@ pub fn decode_limited(bytes: &[u8]) -> Result<DynamicImage> {
 /// Fast RGB8 decode for lazy ETC2 sibling generation (TurboJPEG on Linux GNU,
 /// falling back to the bounded Rust decoder).
 pub(crate) fn decode_rgb8_for_etc2(bytes: &[u8]) -> Result<RgbImage> {
-    #[cfg(all(target_os = "linux", target_env = "gnu", not(target_feature = "crt-static")))]
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        not(target_feature = "crt-static")
+    ))]
     if bytes.starts_with(&[0xFF, 0xD8])
         && let Ok(reader) =
             image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
@@ -1054,20 +1188,28 @@ pub async fn fetch_and_cache(
     let path = artwork_cache_path(data_dir, variant, &hash);
     // Already verified by this process: zero syscalls.
     if let Some((width, height)) = known_cached(&path) {
-        return Ok(CachedArtwork { variant, sha256: hash, path, width, height });
+        return Ok(CachedArtwork {
+            variant,
+            sha256: hash,
+            path,
+            width,
+            height,
+        });
     }
     {
         // One open: header + container integrity (no full pixel decode);
         // legacy lossless opaque files get a one-time local transcode.
         // Missing, corrupt or truncated files fall through to re-fetch.
         let probe_path = path.clone();
-        let dims = tokio::task::spawn_blocking(move || match inspect_cached_artwork(&probe_path, variant) {
-            CachedProbe::Valid(w, h) => {
-                remember_cached(&probe_path, (w, h));
-                Some((w, h))
+        let dims = tokio::task::spawn_blocking(move || {
+            match inspect_cached_artwork(&probe_path, variant) {
+                CachedProbe::Valid(w, h) => {
+                    remember_cached(&probe_path, (w, h));
+                    Some((w, h))
+                }
+                CachedProbe::Legacy => upgrade_legacy_artwork(&probe_path, variant).ok().flatten(),
+                CachedProbe::Invalid => None,
             }
-            CachedProbe::Legacy => upgrade_legacy_artwork(&probe_path, variant).ok().flatten(),
-            CachedProbe::Invalid => None,
         })
         .await
         .context("artwork cache probe task panicked")?;
@@ -1101,7 +1243,12 @@ pub async fn download_capped(
         .await
         .map_err(|err| anyhow!("failed to fetch artwork: {}", err.without_url()))?
         .error_for_status()
-        .map_err(|err| anyhow!("artwork fetch returned an error status: {}", err.without_url()))?;
+        .map_err(|err| {
+            anyhow!(
+                "artwork fetch returned an error status: {}",
+                err.without_url()
+            )
+        })?;
     if response
         .content_length()
         .is_some_and(|len| len > cap as u64)
@@ -1272,9 +1419,14 @@ fn paint_demo_image(
 }
 
 pub fn extract_adaptive_palette_from_path(path: &Path) -> Result<AdaptivePalette> {
-    let bytes = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     if let Some(rgb) = jpeg_stream::dc_thumbnail(&bytes) {
-        return Ok(palette_from_pixels(rgb.width(), rgb.height(), rgb.as_raw().as_chunks::<3>().0));
+        return Ok(palette_from_pixels(
+            rgb.width(),
+            rgb.height(),
+            rgb.as_raw().as_chunks::<3>().0,
+        ));
     }
     let img = decode_limited(&bytes)
         .with_context(|| format!("failed to decode cached artwork {}", path.display()))?;
@@ -1283,11 +1435,21 @@ pub fn extract_adaptive_palette_from_path(path: &Path) -> Result<AdaptivePalette
 
 pub fn extract_adaptive_palette(img: &DynamicImage) -> AdaptivePalette {
     match img {
-        DynamicImage::ImageRgb8(rgb) => palette_from_pixels(rgb.width(), rgb.height(), rgb.as_raw().as_chunks::<3>().0),
-        DynamicImage::ImageRgba8(rgba) => palette_from_pixels(rgba.width(), rgba.height(), rgba.as_raw().as_chunks::<4>().0),
+        DynamicImage::ImageRgb8(rgb) => {
+            palette_from_pixels(rgb.width(), rgb.height(), rgb.as_raw().as_chunks::<3>().0)
+        }
+        DynamicImage::ImageRgba8(rgba) => palette_from_pixels(
+            rgba.width(),
+            rgba.height(),
+            rgba.as_raw().as_chunks::<4>().0,
+        ),
         other => {
             let rgba = other.to_rgba8();
-            palette_from_pixels(rgba.width(), rgba.height(), rgba.as_raw().as_chunks::<4>().0)
+            palette_from_pixels(
+                rgba.width(),
+                rgba.height(),
+                rgba.as_raw().as_chunks::<4>().0,
+            )
         }
     }
 }
@@ -1316,14 +1478,19 @@ fn vibrance_table() -> &'static [f32; VIBRANCE_SIZE] {
                 } else {
                     (max - min) / (max + min)
                 };
-                *weights.next().unwrap() = (0.12 + s).powi(2) * (1.0 - (l - 0.52).abs() * 0.72).max(0.16);
+                *weights.next().unwrap() =
+                    (0.12 + s).powi(2) * (1.0 - (l - 0.52).abs() * 0.72).max(0.16);
             }
         }
         table
     })
 }
 
-fn palette_from_pixels<const C: usize>(width: u32, height: u32, pixels: &[[u8; C]]) -> AdaptivePalette {
+fn palette_from_pixels<const C: usize>(
+    width: u32,
+    height: u32,
+    pixels: &[[u8; C]],
+) -> AdaptivePalette {
     if width == 0 || height == 0 {
         return AdaptivePalette::default();
     }
@@ -1333,7 +1500,11 @@ fn palette_from_pixels<const C: usize>(width: u32, height: u32, pixels: &[[u8; C
     // Dense lookup, sparse accumulators: zero denotes an untouched bin.
     let mut slots = [0u16; 4096];
     let mut buckets = Vec::<Bucket>::new();
-    for row in pixels.chunks_exact(width as usize).take(height as usize).step_by(step as usize) {
+    for row in pixels
+        .chunks_exact(width as usize)
+        .take(height as usize)
+        .step_by(step as usize)
+    {
         for px in row.iter().step_by(step as usize) {
             if C == 4 && px[3] < 128 {
                 continue;
@@ -1399,7 +1570,11 @@ fn palette_from_pixels<const C: usize>(width: u32, height: u32, pixels: &[[u8; C
     let black_contrast = contrast_ratio([18, 16, 14], focus_rgb);
     let on_focus_rgb = if white_contrast.max(black_contrast) < 4.5 {
         // The two tinted text colors leave a narrow WCAG contrast gap.
-        if relative_luminance(focus_rgb) >= 0.179 { [0; 3] } else { [255; 3] }
+        if relative_luminance(focus_rgb) >= 0.179 {
+            [0; 3]
+        } else {
+            [255; 3]
+        }
     } else if white_contrast >= black_contrast {
         [242, 239, 234]
     } else {
@@ -1609,9 +1784,14 @@ mod tests {
     fn standard_backdrops_keep_the_exact_fill_path() {
         let src = photo_like(1920, 1080);
         let framed = pre_size(&src, ArtworkVariant::Backdrop).to_rgb8();
-        let fill = src.resize_to_fill(1280, 720, FilterType::Lanczos3).to_rgb8();
+        let fill = src
+            .resize_to_fill(1280, 720, FilterType::Lanczos3)
+            .to_rgb8();
         assert_eq!(framed.dimensions(), (1280, 720));
-        assert!(framed.as_raw() == fill.as_raw(), "16:9 backdrops must be byte-identical to resize_to_fill");
+        assert!(
+            framed.as_raw() == fill.as_raw(),
+            "16:9 backdrops must be byte-identical to resize_to_fill"
+        );
         // 2.35:1 scope and 4:3 stay on the fill path too.
         for (w, h) in [(2350, 1000), (1600, 1200)] {
             let s = photo_like(w, h);
@@ -1640,18 +1820,36 @@ mod tests {
         let left = framed.get_pixel(12, band_mid).0;
         let right = framed.get_pixel(1267, band_mid).0;
         assert!(left[0] > 180 && left[1] < 80, "left marker kept: {left:?}");
-        assert!(right[1] > 170 && right[0] < 80, "right marker kept: {right:?}");
+        assert!(
+            right[1] > 170 && right[0] < 80,
+            "right marker kept: {right:?}"
+        );
         let center = framed.get_pixel(640, band_mid);
-        assert!(center.0[2] > 160, "banner body at full strength: {:?}", center.0);
+        assert!(
+            center.0[2] > 160,
+            "banner body at full strength: {:?}",
+            center.0
+        );
         // No top feather (the shader's top vignette handles it): row 1 is banner.
-        assert!(framed.get_pixel(640, 1).0[2] > 160, "top row is banner, not canvas");
+        assert!(
+            framed.get_pixel(640, 1).0[2] > 160,
+            "top row is banner, not canvas"
+        );
         // The bottom edge feathers into the canvas; below it is deep obsidian ambient.
         let edge = luma(*framed.get_pixel(640, band_h - 2));
         assert!(edge < luma(*center), "bottom edge feathers ({edge})");
         for y in [band_h + 40, 500, 715] {
             let px = framed.get_pixel(640, y);
-            assert!(luma(*px) <= AMBIENT_MAX_LUMA + 2.0, "ambient at y={y} is obsidian-dark: {:?}", px.0);
-            assert!(px.0.iter().any(|&c| c > 2), "ambient is a tint, not a black bar: {:?}", px.0);
+            assert!(
+                luma(*px) <= AMBIENT_MAX_LUMA + 2.0,
+                "ambient at y={y} is obsidian-dark: {:?}",
+                px.0
+            );
+            assert!(
+                px.0.iter().any(|&c| c > 2),
+                "ambient is a tint, not a black bar: {:?}",
+                px.0
+            );
         }
     }
 
@@ -1665,11 +1863,21 @@ mod tests {
         for y in [500, 715] {
             let px = *framed.get_pixel(640, y);
             let l = luma(px);
-            assert!(l <= AMBIENT_MAX_LUMA + 1.0, "y={y}: ambient luma {l} must stay near obsidian");
+            assert!(
+                l <= AMBIENT_MAX_LUMA + 1.0,
+                "y={y}: ambient luma {l} must stay near obsidian"
+            );
             let [r, _, b] = px.0;
-            assert!(i32::from(b) - i32::from(r) <= 2, "never a cool gray cast even from blue-white art: {:?}", px.0);
+            assert!(
+                i32::from(b) - i32::from(r) <= 2,
+                "never a cool gray cast even from blue-white art: {:?}",
+                px.0
+            );
         }
-        assert!(luma(*framed.get_pixel(640, 120)) > 200.0, "the banner itself is untouched");
+        assert!(
+            luma(*framed.get_pixel(640, 120)) > 200.0,
+            "the banner itself is untouched"
+        );
     }
 
     #[test]
@@ -1682,15 +1890,25 @@ mod tests {
         let left_edge = 1280 - fg_w;
         // Flush right: the art reaches the canvas edge (no dead gutter), head kept at the top.
         let head = framed.get_pixel(1270, 6).0;
-        assert!(head[0] > 180 && head[1] < 80, "head kept at the top right: {head:?}");
+        assert!(
+            head[0] > 180 && head[1] < 80,
+            "head kept at the top right: {head:?}"
+        );
         let body = luma(*framed.get_pixel(1100, 360));
         // Scaled past full height: the very bottom of the cover is cropped, never the head.
         let bottom = framed.get_pixel(1100, 715).0;
-        assert!(bottom[2] > 160, "lower body (not the green feet band) at the bottom: {bottom:?}");
+        assert!(
+            bottom[2] > 160,
+            "lower body (not the green feet band) at the bottom: {bottom:?}"
+        );
         // The hero's title column stays on the dark ambient canvas.
         for x in [40, 300, 520] {
             let px = framed.get_pixel(x, 360);
-            assert!(luma(*px) < body * 0.5, "text zone x={x} is ambient: {:?}", px.0);
+            assert!(
+                luma(*px) < body * 0.5,
+                "text zone x={x} is ambient: {:?}",
+                px.0
+            );
         }
         // Soft left edge into the canvas.
         assert!(luma(*framed.get_pixel(left_edge + 1, 360)) < body * 0.6);
@@ -1706,19 +1924,34 @@ mod tests {
         // Portrait with a red "face" stripe at 15–25% height: a center crop misses it.
         let mut img = RgbImage::new(460, 690);
         for (_, y, px) in img.enumerate_pixels_mut() {
-            *px = if (103..173).contains(&y) { image::Rgb([230, 20, 20]) } else { image::Rgb([40, 60, 200]) };
+            *px = if (103..173).contains(&y) {
+                image::Rgb([230, 20, 20])
+            } else {
+                image::Rgb([40, 60, 200])
+            };
         }
         let img = DynamicImage::ImageRgb8(img);
         let framed = pre_size(&img, ArtworkVariant::Landscape).to_rgb8();
         assert_eq!(framed.dimensions(), (640, 360));
-        assert!((0..120).any(|y| framed.get_pixel(320, y).0[0] > 180), "face stripe in frame");
+        assert!(
+            (0..120).any(|y| framed.get_pixel(320, y).0[0] > 180),
+            "face stripe in frame"
+        );
         let centered = img.resize_to_fill(640, 360, FilterType::Lanczos3).to_rgb8();
-        assert!(!(0..360).any(|y| centered.get_pixel(320, y).0[0] > 180), "a center crop would lose it");
+        assert!(
+            !(0..360).any(|y| centered.get_pixel(320, y).0[0] > 180),
+            "a center crop would lose it"
+        );
         // 16:9 stills keep the exact centered fill.
         let still = photo_like(1280, 720);
         assert!(
-            pre_size(&still, ArtworkVariant::Landscape).to_rgb8().as_raw()
-                == still.resize_to_fill(640, 360, FilterType::Lanczos3).to_rgb8().as_raw()
+            pre_size(&still, ArtworkVariant::Landscape)
+                .to_rgb8()
+                .as_raw()
+                == still
+                    .resize_to_fill(640, 360, FilterType::Lanczos3)
+                    .to_rgb8()
+                    .as_raw()
         );
     }
 
@@ -1726,14 +1959,38 @@ mod tests {
     fn non_tmdb_backdrop_and_landscape_keys_carry_the_framing_version() {
         let tmdb = "https://image.tmdb.org/t/p/original/abc.jpg";
         let banner = "https://s4.anilist.co/file/anilistcdn/media/anime/banner/154587.jpg";
-        assert_eq!(artwork_cache_key(ArtworkVariant::Backdrop, tmdb), sha256_hex(tmdb.as_bytes()));
-        assert_eq!(artwork_cache_key(ArtworkVariant::Landscape, tmdb), sha256_hex(tmdb.as_bytes()));
-        assert_eq!(artwork_cache_key(ArtworkVariant::Poster, banner), sha256_hex(banner.as_bytes()));
+        assert_eq!(
+            artwork_cache_key(ArtworkVariant::Backdrop, tmdb),
+            sha256_hex(tmdb.as_bytes())
+        );
+        assert_eq!(
+            artwork_cache_key(ArtworkVariant::Landscape, tmdb),
+            sha256_hex(tmdb.as_bytes())
+        );
+        assert_eq!(
+            artwork_cache_key(ArtworkVariant::Poster, banner),
+            sha256_hex(banner.as_bytes())
+        );
         let busted = artwork_cache_key(ArtworkVariant::Backdrop, banner);
-        assert_ne!(busted, sha256_hex(banner.as_bytes()), "stale AniList crops regenerate");
-        assert_ne!(artwork_cache_key(ArtworkVariant::Landscape, banner), sha256_hex(banner.as_bytes()));
-        assert_ne!(artwork_cache_key(ArtworkVariant::Landscape, banner), busted, "variants never share a key");
-        assert_eq!(busted, artwork_cache_key(ArtworkVariant::Backdrop, banner), "stable");
+        assert_ne!(
+            busted,
+            sha256_hex(banner.as_bytes()),
+            "stale AniList crops regenerate"
+        );
+        assert_ne!(
+            artwork_cache_key(ArtworkVariant::Landscape, banner),
+            sha256_hex(banner.as_bytes())
+        );
+        assert_ne!(
+            artwork_cache_key(ArtworkVariant::Landscape, banner),
+            busted,
+            "variants never share a key"
+        );
+        assert_eq!(
+            busted,
+            artwork_cache_key(ArtworkVariant::Backdrop, banner),
+            "stable"
+        );
         assert!(BACKDROP_FRAMING_VERSION.ends_with("v3"));
     }
 
@@ -1774,9 +2031,17 @@ mod tests {
                 let fx = x as f32 / width as f32;
                 let fy = y as f32 / height as f32;
                 let wave = ((fx * 18.0).sin() * (fy * 11.0).cos()) * 40.0;
-                let edge = if ((x / 37) + (y / 53)) % 5 == 0 { 50.0 } else { 0.0 };
+                let edge = if ((x / 37) + (y / 53)) % 5 == 0 {
+                    50.0
+                } else {
+                    0.0
+                };
                 let px = |base: f32| (base + wave + edge + grain).clamp(0.0, 255.0) as u8;
-                img.put_pixel(x, y, image::Rgb([px(40.0 + fx * 160.0), px(30.0 + fy * 120.0), px(90.0)]));
+                img.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([px(40.0 + fx * 160.0), px(30.0 + fy * 120.0), px(90.0)]),
+                );
             }
         }
         DynamicImage::ImageRgb8(img)
@@ -1785,7 +2050,11 @@ mod tests {
     #[test]
     fn opaque_variants_encode_jpeg_q84_and_clearlogo_keeps_lossless_alpha_webp() {
         let source = photo_like(1600, 900);
-        for variant in [ArtworkVariant::Poster, ArtworkVariant::Landscape, ArtworkVariant::Backdrop] {
+        for variant in [
+            ArtworkVariant::Poster,
+            ArtworkVariant::Landscape,
+            ArtworkVariant::Backdrop,
+        ] {
             let sized = pre_size(&source, variant);
             let jpeg = encode_artwork(&sized, variant).unwrap();
             let webp = encode_webp(&sized).unwrap();
@@ -1802,21 +2071,40 @@ mod tests {
 
         let mut logo = RgbaImage::new(600, 200);
         for (x, _, px) in logo.enumerate_pixels_mut() {
-            *px = if x % 3 == 0 { image::Rgba([250, 250, 250, 255]) } else { image::Rgba([0, 0, 0, 0]) };
+            *px = if x % 3 == 0 {
+                image::Rgba([250, 250, 250, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            };
         }
-        let encoded = encode_artwork(&DynamicImage::ImageRgba8(logo), ArtworkVariant::Clearlogo).unwrap();
+        let encoded =
+            encode_artwork(&DynamicImage::ImageRgba8(logo), ArtworkVariant::Clearlogo).unwrap();
         assert_eq!(sniff_content_type(&encoded), "image/webp");
         let back = decode_limited(&encoded).unwrap().to_rgba8();
-        assert_eq!(back.get_pixel(1, 0).0[3], 0, "clearlogo transparency survives");
-        assert_eq!(back.get_pixel(0, 0).0, [250, 250, 250, 255], "clearlogo is lossless");
+        assert_eq!(
+            back.get_pixel(1, 0).0[3],
+            0,
+            "clearlogo transparency survives"
+        );
+        assert_eq!(
+            back.get_pixel(0, 0).0,
+            [250, 250, 250, 255],
+            "clearlogo is lossless"
+        );
     }
 
     #[test]
     fn sniff_content_type_reads_magic_bytes() {
         assert_eq!(sniff_content_type(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
-        assert_eq!(sniff_content_type(b"RIFF\x10\x00\x00\x00WEBPVP8L"), "image/webp");
+        assert_eq!(
+            sniff_content_type(b"RIFF\x10\x00\x00\x00WEBPVP8L"),
+            "image/webp"
+        );
         assert_eq!(sniff_content_type(b"\x89PNG\r\n\x1a\n...."), "image/png");
-        assert_eq!(sniff_content_type(b"RIFF\x10\x00\x00\x00WAVE"), "application/octet-stream");
+        assert_eq!(
+            sniff_content_type(b"RIFF\x10\x00\x00\x00WAVE"),
+            "application/octet-stream"
+        );
         assert_eq!(sniff_content_type(b""), "application/octet-stream");
     }
 
@@ -1826,16 +2114,27 @@ mod tests {
         let client = public_artwork_client().unwrap();
         let url = "https://image.tmdb.org/t/p/original/velvet-test-hit.jpg";
         // Warm JPEG hit: served from the header, no network (host never resolves in tests).
-        let cached = cache_image(&dir, ArtworkVariant::Backdrop, url.as_bytes(), &photo_like(1600, 900)).unwrap();
+        let cached = cache_image(
+            &dir,
+            ArtworkVariant::Backdrop,
+            url.as_bytes(),
+            &photo_like(1600, 900),
+        )
+        .unwrap();
         let started = std::time::Instant::now();
         for _ in 0..50 {
-            let hit = fetch_and_cache(&client, &dir, ArtworkVariant::Backdrop, url).await.unwrap();
+            let hit = fetch_and_cache(&client, &dir, ArtworkVariant::Backdrop, url)
+                .await
+                .unwrap();
             assert_eq!((hit.width, hit.height), (1280, 720));
             assert_eq!(hit.path, cached.path);
         }
         let per_hit = started.elapsed() / 50;
         if std::env::var_os("VELVET_PERF_GATES").is_some() {
-            assert!(per_hit < std::time::Duration::from_millis(5), "cache hit took {per_hit:?}");
+            assert!(
+                per_hit < std::time::Duration::from_millis(5),
+                "cache hit took {per_hit:?}"
+            );
         }
 
         // Legacy lossless WebP backdrop at the same path: transcoded to JPEG in place.
@@ -1846,7 +2145,9 @@ mod tests {
         // they are never in the verified memo: model a fresh start.
         forget_cached(&cached.path);
         assert!(is_legacy_artwork(&cached.path, ArtworkVariant::Backdrop));
-        let hit = fetch_and_cache(&client, &dir, ArtworkVariant::Backdrop, url).await.unwrap();
+        let hit = fetch_and_cache(&client, &dir, ArtworkVariant::Backdrop, url)
+            .await
+            .unwrap();
         assert_eq!((hit.width, hit.height), (1280, 720));
         let upgraded = std::fs::read(&cached.path).unwrap();
         assert_eq!(sniff_content_type(&upgraded), "image/jpeg");
@@ -1858,10 +2159,16 @@ mod tests {
 
         // Corrupt cached file falls through to a (validated) re-fetch.
         let bad_url = "https://127.0.0.1/corrupt.png";
-        let bad_path = artwork_cache_path(&dir, ArtworkVariant::Poster, &sha256_hex(bad_url.as_bytes()));
+        let bad_path = artwork_cache_path(
+            &dir,
+            ArtworkVariant::Poster,
+            &sha256_hex(bad_url.as_bytes()),
+        );
         std::fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
         std::fs::write(&bad_path, [0xFF, 0xD8, 0x00]).unwrap();
-        let err = fetch_and_cache(&client, &dir, ArtworkVariant::Poster, bad_url).await.unwrap_err();
+        let err = fetch_and_cache(&client, &dir, ArtworkVariant::Poster, bad_url)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("IP literal"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1869,19 +2176,43 @@ mod tests {
     #[test]
     fn single_open_probe_classifies_valid_legacy_and_invalid_files() {
         let dir = temp_dir("inspect");
-        let jpeg = cache_image(&dir, ArtworkVariant::Poster, b"inspect-poster", &photo_like(600, 900)).unwrap();
-        assert_eq!(inspect_cached_artwork(&jpeg.path, ArtworkVariant::Poster), CachedProbe::Valid(300, 450));
-        let logo = cache_image(&dir, ArtworkVariant::Clearlogo, b"inspect-logo", &photo_like(600, 200)).unwrap();
+        let jpeg = cache_image(
+            &dir,
+            ArtworkVariant::Poster,
+            b"inspect-poster",
+            &photo_like(600, 900),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_cached_artwork(&jpeg.path, ArtworkVariant::Poster),
+            CachedProbe::Valid(300, 450)
+        );
+        let logo = cache_image(
+            &dir,
+            ArtworkVariant::Clearlogo,
+            b"inspect-logo",
+            &photo_like(600, 200),
+        )
+        .unwrap();
         assert_eq!(
             inspect_cached_artwork(&logo.path, ArtworkVariant::Clearlogo),
             CachedProbe::Valid(logo.width, logo.height)
         );
         // The same lossless WebP stored for an opaque variant is legacy.
-        assert_eq!(inspect_cached_artwork(&logo.path, ArtworkVariant::Backdrop), CachedProbe::Legacy);
+        assert_eq!(
+            inspect_cached_artwork(&logo.path, ArtworkVariant::Backdrop),
+            CachedProbe::Legacy
+        );
         let bytes = std::fs::read(&jpeg.path).unwrap();
         std::fs::write(&jpeg.path, &bytes[..bytes.len() - 40]).unwrap();
-        assert_eq!(inspect_cached_artwork(&jpeg.path, ArtworkVariant::Poster), CachedProbe::Invalid);
-        assert_eq!(inspect_cached_artwork(&dir.join("missing.webp"), ArtworkVariant::Poster), CachedProbe::Invalid);
+        assert_eq!(
+            inspect_cached_artwork(&jpeg.path, ArtworkVariant::Poster),
+            CachedProbe::Invalid
+        );
+        assert_eq!(
+            inspect_cached_artwork(&dir.join("missing.webp"), ArtworkVariant::Poster),
+            CachedProbe::Invalid
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1890,12 +2221,20 @@ mod tests {
         let dir = temp_dir("memo");
         let client = public_artwork_client().unwrap();
         let url = "https://image.tmdb.org/t/p/w500/velvet-memo.jpg";
-        let cached = cache_image(&dir, ArtworkVariant::Poster, url.as_bytes(), &photo_like(600, 900)).unwrap();
+        let cached = cache_image(
+            &dir,
+            ArtworkVariant::Poster,
+            url.as_bytes(),
+            &photo_like(600, 900),
+        )
+        .unwrap();
         assert_eq!(known_cached(&cached.path), Some((300, 450)));
         // Remove the file behind the memo's back: a warm hit must not notice
         // (it performs no stat/open at all).
         std::fs::remove_file(&cached.path).unwrap();
-        let hit = fetch_and_cache(&client, &dir, ArtworkVariant::Poster, url).await.unwrap();
+        let hit = fetch_and_cache(&client, &dir, ArtworkVariant::Poster, url)
+            .await
+            .unwrap();
         assert_eq!((hit.width, hit.height), (300, 450));
         // Once forgotten (the artwork route does this on a 404), it re-validates.
         forget_cached(&cached.path);
@@ -1908,16 +2247,32 @@ mod tests {
         let dir = temp_dir("sweep");
         let frame = |v: ArtworkVariant| pre_size(&photo_like(1400, 900), v);
         let mut legacy_paths = Vec::new();
-        for (i, variant) in [ArtworkVariant::Poster, ArtworkVariant::Landscape, ArtworkVariant::Backdrop].into_iter().enumerate() {
-            let path = artwork_cache_path(&dir, variant, &sha256_hex(format!("legacy-{i}").as_bytes()));
+        for (i, variant) in [
+            ArtworkVariant::Poster,
+            ArtworkVariant::Landscape,
+            ArtworkVariant::Backdrop,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path =
+                artwork_cache_path(&dir, variant, &sha256_hex(format!("legacy-{i}").as_bytes()));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, encode_webp(&frame(variant)).unwrap()).unwrap();
             legacy_paths.push((variant, path));
         }
         let png = artwork_cache_path(&dir, ArtworkVariant::Poster, &sha256_hex(b"legacy-png"));
-        frame(ArtworkVariant::Poster).save_with_format(&png, image::ImageFormat::Png).unwrap();
+        frame(ArtworkVariant::Poster)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
         legacy_paths.push((ArtworkVariant::Poster, png));
-        let jpeg = cache_image(&dir, ArtworkVariant::Poster, b"already-jpeg", &photo_like(600, 900)).unwrap();
+        let jpeg = cache_image(
+            &dir,
+            ArtworkVariant::Poster,
+            b"already-jpeg",
+            &photo_like(600, 900),
+        )
+        .unwrap();
         let jpeg_before = std::fs::read(&jpeg.path).unwrap();
         let logo = artwork_cache_path(&dir, ArtworkVariant::Clearlogo, &sha256_hex(b"logo"));
         std::fs::create_dir_all(logo.parent().unwrap()).unwrap();
@@ -1932,10 +2287,21 @@ mod tests {
         for (variant, path) in &legacy_paths {
             let bytes = std::fs::read(path).unwrap();
             assert_eq!(sniff_content_type(&bytes), "image/jpeg", "{variant:?}");
-            assert_eq!(inspect_cached_artwork(path, *variant), CachedProbe::Valid(variant.target_size().0, variant.target_size().1));
+            assert_eq!(
+                inspect_cached_artwork(path, *variant),
+                CachedProbe::Valid(variant.target_size().0, variant.target_size().1)
+            );
         }
-        assert_eq!(std::fs::read(&jpeg.path).unwrap(), jpeg_before, "JPEGs are left alone");
-        assert_eq!(std::fs::read(&logo).unwrap(), logo_bytes, "clearlogos are never transcoded");
+        assert_eq!(
+            std::fs::read(&jpeg.path).unwrap(),
+            jpeg_before,
+            "JPEGs are left alone"
+        );
+        assert_eq!(
+            std::fs::read(&logo).unwrap(),
+            logo_bytes,
+            "clearlogos are never transcoded"
+        );
         for variant in ["poster", "landscape", "backdrop"] {
             let leftovers: Vec<_> = std::fs::read_dir(dir.join("artwork").join(variant))
                 .unwrap()
@@ -1945,8 +2311,14 @@ mod tests {
             assert!(leftovers.is_empty(), "temp files left behind in {variant}");
         }
         // Second pass is a no-op; a cancelled sweep does nothing.
-        assert_eq!(sweep_legacy_artwork(&dir, 2, std::time::Duration::ZERO, &|| false).converted, 0);
-        assert_eq!(sweep_legacy_artwork(&dir, 2, std::time::Duration::ZERO, &|| true).scanned, 0);
+        assert_eq!(
+            sweep_legacy_artwork(&dir, 2, std::time::Duration::ZERO, &|| false).converted,
+            0
+        );
+        assert_eq!(
+            sweep_legacy_artwork(&dir, 2, std::time::Duration::ZERO, &|| true).scanned,
+            0
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1954,9 +2326,15 @@ mod tests {
     fn palette_from_rgb8_matches_rgba_path() {
         let img = photo_like(320, 480);
         let rgba = DynamicImage::ImageRgba8(img.to_rgba8());
-        assert_eq!(extract_adaptive_palette(&img), extract_adaptive_palette(&rgba));
+        assert_eq!(
+            extract_adaptive_palette(&img),
+            extract_adaptive_palette(&rgba)
+        );
         let luma = DynamicImage::ImageLuma8(img.to_luma8());
-        assert_eq!(extract_adaptive_palette(&luma), extract_adaptive_palette(&DynamicImage::ImageRgba8(luma.to_rgba8())));
+        assert_eq!(
+            extract_adaptive_palette(&luma),
+            extract_adaptive_palette(&DynamicImage::ImageRgba8(luma.to_rgba8()))
+        );
     }
 
     #[test]
@@ -1973,7 +2351,8 @@ mod tests {
             .write_image(img.to_rgba8().as_raw(), 600, 900, ExtendedColorType::Rgba8)
             .unwrap();
 
-        let repaired = cache_image_bytes(&dir, ArtworkVariant::Poster, b"corrupt-key", &buf).unwrap();
+        let repaired =
+            cache_image_bytes(&dir, ArtworkVariant::Poster, b"corrupt-key", &buf).unwrap();
         assert_eq!(repaired.path, path);
         let decoded = open_cached(&path).expect("corrupt cache entry should be replaced");
         assert_eq!((decoded.width(), decoded.height()), (300, 450));
@@ -2034,7 +2413,11 @@ mod tests {
             let path = artwork_cache_path(&dir, variant, &hash);
             assert!(path.exists(), "missing {}", path.display());
             let bytes = std::fs::read(&path).unwrap();
-            let expected = if variant.is_opaque() { "image/jpeg" } else { "image/webp" };
+            let expected = if variant.is_opaque() {
+                "image/jpeg"
+            } else {
+                "image/webp"
+            };
             assert_eq!(sniff_content_type(&bytes), expected, "{variant:?}");
             let decoded = open_cached(&path).unwrap();
             assert!(decoded.width() <= variant.target_size().0);
@@ -2070,7 +2453,10 @@ mod tests {
         let metadata = reqwest::Url::parse("https://169.254.169.254/").unwrap();
         assert!(redirect_allowed(&good, 1));
         assert!(redirect_allowed(&good, 3));
-        assert!(!redirect_allowed(&good, 4), "more than 3 redirect hops must stop");
+        assert!(
+            !redirect_allowed(&good, 4),
+            "more than 3 redirect hops must stop"
+        );
         assert!(!redirect_allowed(&downgrade, 1));
         assert!(!redirect_allowed(&metadata, 1));
     }
@@ -2100,7 +2486,10 @@ mod tests {
             let mut req = [0u8; 1024];
             let _ = sock.read(&mut req).await;
             let head = if advertise_length {
-                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
             } else {
                 "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
             };
@@ -2132,9 +2521,14 @@ mod tests {
     async fn fetch_and_cache_refuses_unsafe_urls_before_any_request() {
         let dir = temp_dir("ssrf");
         let client = public_artwork_client().unwrap();
-        let err = fetch_and_cache(&client, &dir, ArtworkVariant::Poster, "https://127.0.0.1/x.png")
-            .await
-            .unwrap_err();
+        let err = fetch_and_cache(
+            &client,
+            &dir,
+            ArtworkVariant::Poster,
+            "https://127.0.0.1/x.png",
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("IP literal"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2224,11 +2618,24 @@ mod tests {
         assert_eq!(stats.files_evicted, 2);
         assert_eq!((stats.bytes_before, stats.bytes_after), (3000, 1000));
         assert!(!p_old.exists());
-        assert!(!p_etc2.exists(), "sibling .etc2 must be evicted with its .webp");
+        assert!(
+            !p_etc2.exists(),
+            "sibling .etc2 must be evicted with its .webp"
+        );
         assert!(p_new.exists());
-        assert!(hidden_tmp.exists(), "hidden temp files must never be evicted");
-        assert!(non_artwork.exists(), "non-artwork files must never be evicted");
-        assert_eq!(known_cached(&p_old), None, "evicted webp must be dropped from verified memo");
+        assert!(
+            hidden_tmp.exists(),
+            "hidden temp files must never be evicted"
+        );
+        assert!(
+            non_artwork.exists(),
+            "non-artwork files must never be evicted"
+        );
+        assert_eq!(
+            known_cached(&p_old),
+            None,
+            "evicted webp must be dropped from verified memo"
+        );
         assert_eq!(known_cached(&p_new), Some((1280, 720)));
 
         let _ = std::fs::remove_dir_all(dir);

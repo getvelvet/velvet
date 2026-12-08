@@ -187,7 +187,10 @@ pub fn tmdb_serves_shelves(plugins: &velvet_plugins::PluginHost) -> bool {
 }
 
 fn version_at_least(version: &str, min: (u64, u64, u64)) -> bool {
-    let nums: Vec<u64> = version.split('.').map_while(|part| part.trim().parse().ok()).collect();
+    let nums: Vec<u64> = version
+        .split('.')
+        .map_while(|part| part.trim().parse().ok())
+        .collect();
     let at = |i: usize| nums.get(i).copied().unwrap_or(0);
     !nums.is_empty() && (at(0), at(1), at(2)) >= min
 }
@@ -204,8 +207,18 @@ fn build_discovery_catalog() -> DiscoveryCatalog {
     let cats = vec![
         // Movies — Curated Lists. Tonight's time lenses lead (Wave 3A); the
         // TV relabels "Ends Before" from its own Lights out setting.
-        cat("tonight:ends_before:movies", "Ends Before 11 PM", "list", "movies"),
-        cat("tonight:under95:movies", "Under 95 Minutes", "list", "movies"),
+        cat(
+            "tonight:ends_before:movies",
+            "Ends Before 11 PM",
+            "list",
+            "movies",
+        ),
+        cat(
+            "tonight:under95:movies",
+            "Under 95 Minutes",
+            "list",
+            "movies",
+        ),
         cat("trending_movies", "Trending Now", "list", "movies"),
         cat("popular_movies", "Popular Movies", "list", "movies"),
         cat("boxoffice_movies", "Box Office Top 10", "list", "movies"),
@@ -246,7 +259,12 @@ fn build_discovery_catalog() -> DiscoveryCatalog {
         cat("studio:movie:420", "Marvel Studios", "studio", "movies"),
         cat("studio:movie:1", "Lucasfilm", "studio", "movies"),
         // TV Shows — Curated Lists (Tonight's miniseries lens leads).
-        cat("tonight:miniseries:tv", "One-Weekend Miniseries", "list", "tv"),
+        cat(
+            "tonight:miniseries:tv",
+            "One-Weekend Miniseries",
+            "list",
+            "tv",
+        ),
         cat("trending_tv", "Trending Shows", "list", "tv"),
         cat("popular_tv", "Popular Shows", "list", "tv"),
         cat("top_rated_tv", "Top Rated Shows", "list", "tv"),
@@ -340,7 +358,10 @@ pub async fn fetch_feed_page(
     if matches!(feed, "history_movies" | "history_tv" | "history_anime") {
         return fetch_history_feed_page(state, feed, &section, page).await;
     }
-    if matches!(feed, "saved_all" | "saved_movies" | "saved_tv" | "saved_anime") {
+    if matches!(
+        feed,
+        "saved_all" | "saved_movies" | "saved_tv" | "saved_anime"
+    ) {
         return crate::saved::fetch_saved_feed_page(state, feed, &section, page).await;
     }
     let is_boxoffice = feed.eq_ignore_ascii_case("boxoffice_movies");
@@ -358,17 +379,20 @@ pub async fn fetch_feed_page(
     let cache_key = format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{page}");
     // Deserialized pages are memoized in memory; `brain_kv` is the durable
     // copy (first read after a restart).
-    let cached = match state.cached_feed_page(&cache_key) {
-        Some(hit) => Some(hit),
-        None => match state.db.kv_get_with_updated_at(&cache_key).await {
-            Ok(Some((raw, updated_at))) => serde_json::from_str::<CachedFeedPage>(&raw).ok().map(|page_data| {
-                let page_data = Arc::new(page_data);
-                state.remember_feed_page(&cache_key, page_data.clone(), updated_at);
-                (page_data, updated_at)
-            }),
-            _ => None,
-        },
-    };
+    let cached =
+        match state.cached_feed_page(&cache_key) {
+            Some(hit) => Some(hit),
+            None => match state.db.kv_get_with_updated_at(&cache_key).await {
+                Ok(Some((raw, updated_at))) => serde_json::from_str::<CachedFeedPage>(&raw)
+                    .ok()
+                    .map(|page_data| {
+                        let page_data = Arc::new(page_data);
+                        state.remember_feed_page(&cache_key, page_data.clone(), updated_at);
+                        (page_data, updated_at)
+                    }),
+                _ => None,
+            },
+        };
     let (has_more, mut items) = match cached {
         Some((page_data, updated_at)) => {
             if !velvet_db::is_fresh(updated_at, chrono::Utc::now(), feed_page_ttl_secs(feed)) {
@@ -433,7 +457,9 @@ async fn fetch_history_feed_page(
             } else if velvet_db::is_native_media_id(&item.id) {
                 Some((idx, item.id.clone(), item.kind, None))
             } else {
-                item.ids.tmdb.map(|tmdb_id| (idx, item.id.clone(), item.kind, Some(tmdb_id)))
+                item.ids
+                    .tmdb
+                    .map(|tmdb_id| (idx, item.id.clone(), item.kind, Some(tmdb_id)))
             }
         })
         .collect();
@@ -515,7 +541,10 @@ async fn build_feed_page(
     }
     // Serve and cache the merged rows so previously hydrated fields (Anime
     // kind, clearlogos, IMDb ids, ...) survive bare feed entries.
-    if let Ok(merged) = state.db.upsert_catalog_items_observed(&items, observed_at).await
+    if let Ok(merged) = state
+        .db
+        .upsert_catalog_items_observed(&items, observed_at)
+        .await
         && merged.len() == items.len()
     {
         items = merged;
@@ -579,9 +608,11 @@ async fn fill_missing_art(state: &Arc<BrainState>, items: Vec<MediaItem>) -> Vec
             Ok(Some(cached)) if cached.poster_path.is_some() && cached.backdrop_path.is_some() => {
                 Some(cached)
             }
-            _ => state
-                .hydrate_media_item(&item.id, item.kind, item.ids.tmdb)
-                .await,
+            _ => {
+                state
+                    .hydrate_media_item(&item.id, item.kind, item.ids.tmdb)
+                    .await
+            }
         };
         if let Some(source) = source {
             item.poster_path = item.poster_path.or(source.poster_path);
@@ -710,7 +741,10 @@ pub async fn fetch_series_detail(
         .filter(|s| raw_seasons.iter().any(|x| x.season_number as u16 == *s))
         .or_else(|| raw_seasons.first().map(|s| s.season_number as u16))
         .unwrap_or(1);
-    let poster_sources = raw_seasons.iter().map(|s| s.poster_path.clone()).collect::<Vec<_>>();
+    let poster_sources = raw_seasons
+        .iter()
+        .map(|s| s.poster_path.clone())
+        .collect::<Vec<_>>();
     let season_posters = futures::stream::iter(poster_sources.into_iter().map(|source| {
         let fallback = item.poster_path.clone();
         async move {
@@ -742,7 +776,8 @@ pub async fn fetch_series_detail(
             load_season_detail(state, tmdb_id, active_season).await?
         };
         Ok::<_, anyhow::Error>(
-            season_episodes_with_progress(state, tmdb_id, active_season, &all_progress, detail).await,
+            season_episodes_with_progress(state, tmdb_id, active_season, &all_progress, detail)
+                .await,
         )
     };
     let (season_posters, season_resp) = tokio::join!(season_posters, active_episodes);
@@ -762,18 +797,19 @@ pub async fn fetch_series_detail(
             .and_then(|p| p.episode);
         seasons.push(SeasonSummary {
             season_number: snum,
-            name: s
-                .name
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| {
-                    if snum == 0 {
-                        "Specials".into()
-                    } else {
-                        format!("Season {snum}")
-                    }
-                }),
+            name: s.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+                if snum == 0 {
+                    "Specials".into()
+                } else {
+                    format!("Season {snum}")
+                }
+            }),
             // A wrestling season overview can name champions: never shipped.
-            overview: if wrestling_show.is_some() { String::new() } else { s.overview.unwrap_or_default() },
+            overview: if wrestling_show.is_some() {
+                String::new()
+            } else {
+                s.overview.unwrap_or_default()
+            },
             air_date: s.air_date.filter(|d| !d.trim().is_empty()),
             episode_count: s.episode_count.unwrap_or(0),
             poster_path,
@@ -802,7 +838,9 @@ pub async fn fetch_series_detail(
                     load_season_detail(state, tmdb_id, next).await
                 }
             };
-            detail.map(|detail| bare_episodes(detail, next, &all_progress)).unwrap_or_default()
+            detail
+                .map(|detail| bare_episodes(detail, next, &all_progress))
+                .unwrap_or_default()
         }
         None => Vec::new(),
     };
@@ -810,10 +848,20 @@ pub async fn fetch_series_detail(
     let next_up = if wrestling_show.is_some() {
         crate::wrestling::next_up(&season_resp.episodes)
     } else {
-        compute_next_up(&season_resp.episodes, &all_progress, &seasons, &next_season_episodes)
+        compute_next_up(
+            &season_resp.episodes,
+            &all_progress,
+            &seasons,
+            &next_season_episodes,
+        )
     };
 
-    crate::anime_enrich::refresh_crosswalk_ratings(state, std::slice::from_mut(&mut item), Some(state)).await;
+    crate::anime_enrich::refresh_crosswalk_ratings(
+        state,
+        std::slice::from_mut(&mut item),
+        Some(state),
+    )
+    .await;
     if wrestling_show.is_some() {
         crate::wrestling::tag_genre(&mut item);
     }
@@ -871,7 +919,9 @@ async fn season_episodes_with_progress(
         .episodes
         .iter()
         .map(|ep| match ep.still_path.as_deref() {
-            Some(p) if !p.is_empty() && wrestling_show.is_none() => Some(format!("{TMDB_IMG}/w780{p}")),
+            Some(p) if !p.is_empty() && wrestling_show.is_none() => {
+                Some(format!("{TMDB_IMG}/w780{p}"))
+            }
             _ => None,
         })
         .collect();
@@ -882,20 +932,21 @@ async fn season_episodes_with_progress(
         .collect();
     let eager = eager_still_window(&episode_keys, &progress_map, EAGER_STILL_LIMIT);
     let mut stills: Vec<Option<String>> = vec![None; still_urls.len()];
-    let eager_jobs = eager.clone().filter_map(|idx| still_urls[idx].clone().map(|url| (idx, url)));
-    let eager_paths: Vec<(usize, Option<String>)> = futures::stream::iter(eager_jobs.map(
-        |(idx, url)| async move {
+    let eager_jobs = eager
+        .clone()
+        .filter_map(|idx| still_urls[idx].clone().map(|url| (idx, url)));
+    let eager_paths: Vec<(usize, Option<String>)> =
+        futures::stream::iter(eager_jobs.map(|(idx, url)| async move {
             (
                 idx,
                 state
                     .cache_remote_artwork_path(ArtworkVariant::Landscape, &url)
                     .await,
             )
-        },
-    ))
-    .buffer_unordered(STILL_CONCURRENCY)
-    .collect()
-    .await;
+        }))
+        .buffer_unordered(STILL_CONCURRENCY)
+        .collect()
+        .await;
     for (idx, path) in eager_paths {
         stills[idx] = path;
     }
@@ -926,7 +977,9 @@ async fn season_episodes_with_progress(
     crate::trakt_ratings::backfill(
         state,
         tmdb_id,
-        episodes.iter_mut().map(|ep| ((ep.season, ep.episode), &mut ep.rating)),
+        episodes
+            .iter_mut()
+            .map(|ep| ((ep.season, ep.episode), &mut ep.rating)),
     )
     .await;
     if let Some(show) = wrestling_show {
@@ -995,9 +1048,11 @@ pub(crate) fn eager_still_window(
     if episodes.len() <= limit {
         return 0..episodes.len();
     }
-    let last_touched = episodes
-        .iter()
-        .rposition(|key| progress.get(key).is_some_and(|p| p.watched || p.percent > 1.0));
+    let last_touched = episodes.iter().rposition(|key| {
+        progress
+            .get(key)
+            .is_some_and(|p| p.watched || p.percent > 1.0)
+    });
     let anchor = match last_touched {
         Some(idx) => {
             let in_progress = progress.get(&episodes[idx]).is_some_and(|p| !p.watched);
@@ -1059,7 +1114,10 @@ fn next_season_needed(
         return None;
     }
     let last_s = active_episodes.first().map(|e| e.season)?;
-    if !all_progress.iter().any(|p| p.season == Some(last_s) && p.watched) {
+    if !all_progress
+        .iter()
+        .any(|p| p.season == Some(last_s) && p.watched)
+    {
         return None;
     }
     seasons
@@ -1139,7 +1197,11 @@ fn compute_next_up(
             .iter()
             .filter(|ep| ep.season == next_season)
             .find(|ep| !ep.progress.as_ref().is_some_and(|p| p.watched))
-            .or_else(|| next_season_episodes.iter().find(|ep| ep.season == next_season));
+            .or_else(|| {
+                next_season_episodes
+                    .iter()
+                    .find(|ep| ep.season == next_season)
+            });
         if let Some(ep) = pick {
             let resume = ep
                 .progress
@@ -1291,7 +1353,11 @@ pub(crate) async fn cached_episode_air_date(
     season: u16,
     episode: u16,
 ) -> Option<NaiveDate> {
-    let raw = state.db.kv_get(&season_cache_key(tmdb_id, season)).await.ok()??;
+    let raw = state
+        .db
+        .kv_get(&season_cache_key(tmdb_id, season))
+        .await
+        .ok()??;
     let detail: TmdbSeasonDetail = serde_json::from_str(&raw).ok()?;
     let ep = detail
         .episodes
@@ -1443,11 +1509,7 @@ pub(crate) fn ledger_covers(ledger: &AirLedger, anchor_season: u16) -> bool {
     ledger_covers_at(ledger, anchor_season, Utc::now())
 }
 
-pub(crate) fn ledger_covers_at(
-    ledger: &AirLedger,
-    anchor_season: u16,
-    now: DateTime<Utc>,
-) -> bool {
+pub(crate) fn ledger_covers_at(ledger: &AirLedger, anchor_season: u16, now: DateTime<Utc>) -> bool {
     if ledger
         .seasons
         .last()
@@ -1621,7 +1683,9 @@ pub async fn refresh_up_next_index(state: &BrainState) {
             let now = Utc::now();
             // Saved wrestling progress is never indexed while the section is off.
             let wrestling = state.wrestling_enabled();
-            candidates.retain(|(tmdb_id, _, _)| !crate::wrestling::show_fetch_blocked(wrestling, *tmdb_id));
+            candidates.retain(|(tmdb_id, _, _)| {
+                !crate::wrestling::show_fetch_blocked(wrestling, *tmdb_id)
+            });
             futures::stream::iter(candidates)
                 .for_each_concurrent(4, |(tmdb_id, anchor, _)| async move {
                     let stale =
@@ -1658,8 +1722,15 @@ fn show_ttl_secs(raw: &str) -> u64 {
     let status: TmdbShowStatus = serde_json::from_str(raw).unwrap_or_default();
     let ended = matches!(status.status.as_deref(), Some("Ended" | "Canceled"))
         && status.in_production != Some(true)
-        && status.next_episode_to_air.as_ref().is_none_or(|v| v.is_null());
-    if ended { TMDB_TTL_SETTLED_SECS } else { TMDB_TTL_LIVE_SECS }
+        && status
+            .next_episode_to_air
+            .as_ref()
+            .is_none_or(|v| v.is_null());
+    if ended {
+        TMDB_TTL_SETTLED_SECS
+    } else {
+        TMDB_TTL_LIVE_SECS
+    }
 }
 
 /// Seasons with blank, future or recent (< 60 days) air dates refresh every
@@ -1678,7 +1749,10 @@ fn season_ttl_at(raw: &str, today: chrono::NaiveDate) -> u64 {
                 .unwrap_or(true),
         }
     };
-    if dates.episodes.is_empty() || recent(&dates.air_date) || dates.episodes.iter().any(|e| recent(&e.air_date)) {
+    if dates.episodes.is_empty()
+        || recent(&dates.air_date)
+        || dates.episodes.iter().any(|e| recent(&e.air_date))
+    {
         TMDB_TTL_LIVE_SECS
     } else {
         TMDB_TTL_SETTLED_SECS
@@ -1858,17 +1932,30 @@ mod tests {
     #[tokio::test]
     async fn ranking_runtime_uses_requested_cached_episode() {
         let (state, dir) = test_state("rank-runtime", None).await;
-        state.db.kv_set(
-            &season_cache_key(9, 1),
-            r#"{"episodes":[
+        state
+            .db
+            .kv_set(
+                &season_cache_key(9, 1),
+                r#"{"episodes":[
                 {"episode_number":1,"runtime":22},
                 {"episode_number":2,"runtime":0},
                 {"episode_number":3,"season_number":2,"runtime":99},
                 {"episode_number":4,"season_number":1,"runtime":45}
             ]}"#,
-        ).await.unwrap();
-        for (episode, expected) in [(1, Some(1320)), (2, None), (3, None), (4, Some(2700)), (5, None)] {
-            assert_eq!(cached_episode_runtime_secs(&state, 9, 1, episode).await, expected);
+            )
+            .await
+            .unwrap();
+        for (episode, expected) in [
+            (1, Some(1320)),
+            (2, None),
+            (3, None),
+            (4, Some(2700)),
+            (5, None),
+        ] {
+            assert_eq!(
+                cached_episode_runtime_secs(&state, 9, 1, episode).await,
+                expected
+            );
         }
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1933,7 +2020,9 @@ mod tests {
         let mut ledger = AirLedger::new(&show, r#"{"status":"Returning Series"}"#, stale_at);
         // Zero-episode announced placeholder season is excluded so season 3 is loaded directly.
         assert_eq!(ledger.seasons, vec![1, 3]);
-        ledger.loaded.push((3, vec![(1, Some("2026-01-01".into()))]));
+        ledger
+            .loaded
+            .push((3, vec![(1, Some("2026-01-01".into()))]));
         // Season gap (anchor = 2 between [1, 3]): covered once season 3 is loaded (no heartbeat storm).
         assert!(ledger_covers_at(&ledger, 2, now));
         // Anchor beyond last known season on a stale ledger triggers discovery.
@@ -2045,22 +2134,45 @@ mod tests {
         ];
 
         // In-progress episode 2 wins
-        let eps = vec![ep(1, 1, true, 100.0, 2400.0), ep(1, 2, false, 45.0, 1080.0), ep(1, 3, false, 0.0, 0.0)];
+        let eps = vec![
+            ep(1, 1, true, 100.0, 2400.0),
+            ep(1, 2, false, 45.0, 1080.0),
+            ep(1, 3, false, 0.0, 0.0),
+        ];
         let next = compute_next_up(&eps, &[], &seasons, &[]).unwrap();
         assert_eq!((next.season, next.episode, next.is_resume), (1, 2, true));
 
         // Watched 1 & 2 -> Next Up is episode 3
-        let eps2 = vec![ep(1, 1, true, 100.0, 2400.0), ep(1, 2, true, 100.0, 2400.0), ep(1, 3, false, 0.0, 0.0)];
+        let eps2 = vec![
+            ep(1, 1, true, 100.0, 2400.0),
+            ep(1, 2, true, 100.0, 2400.0),
+            ep(1, 3, false, 0.0, 0.0),
+        ];
         let next2 = compute_next_up(&eps2, &[], &seasons, &[]).unwrap();
-        assert_eq!((next2.season, next2.episode, next2.is_resume), (1, 3, false));
+        assert_eq!(
+            (next2.season, next2.episode, next2.is_resume),
+            (1, 3, false)
+        );
     }
 
     #[test]
     fn discovery_catalog_covers_movies_tv_anime_genres_and_lists() {
         let cat = discovery_catalog();
-        assert!(cat.categories.iter().any(|c| c.id == "genre:movie:53" && c.label == "Thriller"));
-        assert!(cat.categories.iter().any(|c| c.id == "boxoffice_movies" && c.group == "list"));
-        assert!(cat.categories.iter().any(|c| c.section == "tv" && c.group == "genre"));
+        assert!(
+            cat.categories
+                .iter()
+                .any(|c| c.id == "genre:movie:53" && c.label == "Thriller")
+        );
+        assert!(
+            cat.categories
+                .iter()
+                .any(|c| c.id == "boxoffice_movies" && c.group == "list")
+        );
+        assert!(
+            cat.categories
+                .iter()
+                .any(|c| c.section == "tv" && c.group == "genre")
+        );
         assert!(cat.categories.iter().any(|c| c.section == "anime"));
     }
 
@@ -2126,30 +2238,61 @@ mod tests {
         // Brand marks the TV may set in capitals; everything else is title case.
         const CAPS_MARKS: [&str; 6] = ["A24", "NEON", "HBO", "FX", "AMC", "BBC"];
         let mut seen_ids = HashSet::new();
-        for c in discovery_catalog().categories.iter().filter(|c| is_tmdb_only_group(&c.group)) {
+        for c in discovery_catalog()
+            .categories
+            .iter()
+            .filter(|c| is_tmdb_only_group(&c.group))
+        {
             let (prefix, section) = match c.group.as_str() {
                 "studio" => ("studio:movie:", "movies"),
                 _ => ("network:tv:", "tv"),
             };
             assert_eq!(c.section, section, "{}", c.id);
-            let ids: Vec<&str> = c.id.strip_prefix(prefix).expect("shelf prefix").split('|').collect();
+            let ids: Vec<&str> =
+                c.id.strip_prefix(prefix)
+                    .expect("shelf prefix")
+                    .split('|')
+                    .collect();
             assert!((1..=4).contains(&ids.len()), "{}: 1..=4 ids", c.id);
             for id in &ids {
                 assert!(
-                    !id.is_empty() && id.len() <= 9 && id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('0'),
+                    !id.is_empty()
+                        && id.len() <= 9
+                        && id.bytes().all(|b| b.is_ascii_digit())
+                        && !id.starts_with('0'),
                     "{}: `{id}` is not a canonical TMDb id",
                     c.id
                 );
-                assert!(seen_ids.insert(format!("{}:{id}", c.group)), "{}: id {id} on two shelves", c.id);
+                assert!(
+                    seen_ids.insert(format!("{}:{id}", c.group)),
+                    "{}: id {id} on two shelves",
+                    c.id
+                );
             }
             assert!(!is_unknown_shelf_feed(&c.id), "{}", c.id);
-            assert!(c.label.chars().all(|ch| (' '..='\u{17F}').contains(&ch)), "{}: outside the TV atlas", c.label);
-            let shouting = c.label.chars().filter(|ch| ch.is_ascii_alphabetic()).count() > 1
+            assert!(
+                c.label.chars().all(|ch| (' '..='\u{17F}').contains(&ch)),
+                "{}: outside the TV atlas",
+                c.label
+            );
+            let shouting = c
+                .label
+                .chars()
+                .filter(|ch| ch.is_ascii_alphabetic())
+                .count()
+                > 1
                 && c.label.chars().all(|ch| !ch.is_ascii_lowercase());
-            assert!(!shouting || CAPS_MARKS.contains(&c.label.as_str()), "{}: no ALL-CAPS labels", c.label);
+            assert!(
+                !shouting || CAPS_MARKS.contains(&c.label.as_str()),
+                "{}: no ALL-CAPS labels",
+                c.label
+            );
             assert_eq!(feed_meta(&c.id), (c.label.clone(), c.section.clone()));
         }
-        assert_eq!(feed_meta("studio:movie:41077"), ("A24".into(), "movies".into()));
+        assert_eq!(
+            feed_meta("studio:movie:41077"),
+            ("A24".into(), "movies".into())
+        );
         assert_eq!(feed_meta("network:tv:49|3186"), ("HBO".into(), "tv".into()));
     }
 
@@ -2158,7 +2301,12 @@ mod tests {
         let full = discovery_catalog();
         assert!(std::ptr::eq(served_discovery_catalog(true), full));
         let without = served_discovery_catalog(false);
-        assert!(without.categories.iter().all(|c| !is_tmdb_only_group(&c.group)));
+        assert!(
+            without
+                .categories
+                .iter()
+                .all(|c| !is_tmdb_only_group(&c.group))
+        );
         let expected: Vec<&str> = full
             .categories
             .iter()
@@ -2171,7 +2319,9 @@ mod tests {
         for cat in [full, without] {
             for (id, section) in [("popular_movies", "movies"), ("popular_tv", "tv")] {
                 assert!(
-                    cat.categories.iter().any(|c| c.id == id && c.group == "list" && c.section == section),
+                    cat.categories
+                        .iter()
+                        .any(|c| c.id == id && c.group == "list" && c.section == section),
                     "{id} must stay in {section} Lists"
                 );
             }
@@ -2202,10 +2352,19 @@ mod tests {
             assert!(is_unknown_shelf_feed(bad), "{bad}");
         }
         assert!(!is_unknown_shelf_feed("tmdb/trending_movies"));
-        for ok in ["studio:movie:41077", "network:tv:4|332|3|100", "genre:movie:53", "popular_tv", "lens:studio:569"] {
+        for ok in [
+            "studio:movie:41077",
+            "network:tv:4|332|3|100",
+            "genre:movie:53",
+            "popular_tv",
+            "lens:studio:569",
+        ] {
             assert!(!is_unknown_shelf_feed(ok), "{ok}");
         }
-        assert_eq!(feed_page_ttl_secs("studio:movie:41077"), SHELF_FEED_TTL_SECS);
+        assert_eq!(
+            feed_page_ttl_secs("studio:movie:41077"),
+            SHELF_FEED_TTL_SECS
+        );
         assert_eq!(feed_page_ttl_secs("network:tv:213"), SHELF_FEED_TTL_SECS);
         assert_eq!(feed_page_ttl_secs("trending_movies"), FEED_PAGE_TTL_SECS);
     }
@@ -2230,10 +2389,20 @@ mod tests {
     #[tokio::test]
     async fn unknown_shelf_feed_never_reaches_plugins_or_the_cache() {
         let (state, dir) = test_state("unknown-shelf", Some("k")).await;
-        let err = fetch_feed_page(&state, "studio:movie:999999", 1).await.unwrap_err();
-        assert!(err.to_string().contains("unknown studio or network shelf"), "{err}");
+        let err = fetch_feed_page(&state, "studio:movie:999999", 1)
+            .await
+            .unwrap_err();
         assert!(
-            state.db.kv_get_with_updated_at(&format!("{FEED_PAGE_CACHE_VERSION}:studio:movie:999999:1")).await.unwrap().is_none()
+            err.to_string().contains("unknown studio or network shelf"),
+            "{err}"
+        );
+        assert!(
+            state
+                .db
+                .kv_get_with_updated_at(&format!("{FEED_PAGE_CACHE_VERSION}:studio:movie:999999:1"))
+                .await
+                .unwrap()
+                .is_none()
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2263,7 +2432,8 @@ mod tests {
             },
         ];
         let s1 = vec![ep(1, 1, true, 100.0, 2400.0), ep(1, 2, true, 100.0, 2400.0)];
-        let all_progress: Vec<WatchProgress> = s1.iter().filter_map(|e| e.progress.clone()).collect();
+        let all_progress: Vec<WatchProgress> =
+            s1.iter().filter_map(|e| e.progress.clone()).collect();
         assert_eq!(next_season_needed(&s1, &all_progress, &seasons), Some(2));
 
         let mut s2e1 = ep(2, 1, false, 40.0, 960.0);
@@ -2290,24 +2460,38 @@ mod tests {
 
     #[test]
     fn tmdb_cache_ttls_depend_on_airing_state() {
-        assert_eq!(show_ttl_secs(r#"{"status":"Ended","in_production":false,"next_episode_to_air":null}"#), TMDB_TTL_SETTLED_SECS);
-        assert_eq!(show_ttl_secs(r#"{"status":"Returning Series","in_production":true}"#), TMDB_TTL_LIVE_SECS);
+        assert_eq!(
+            show_ttl_secs(r#"{"status":"Ended","in_production":false,"next_episode_to_air":null}"#),
+            TMDB_TTL_SETTLED_SECS
+        );
+        assert_eq!(
+            show_ttl_secs(r#"{"status":"Returning Series","in_production":true}"#),
+            TMDB_TTL_LIVE_SECS
+        );
         assert_eq!(show_ttl_secs("not json"), TMDB_TTL_LIVE_SECS);
         let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
         let old = r#"{"air_date":"2019-01-01","episodes":[{"air_date":"2019-01-01"},{"air_date":"2019-02-01"}]}"#;
         assert_eq!(season_ttl_at(old, today), TMDB_TTL_SETTLED_SECS);
-        let airing = r#"{"air_date":"2026-11-22","episodes":[{"air_date":"2026-11-22"},{"air_date":""}]}"#;
+        let airing =
+            r#"{"air_date":"2026-11-22","episodes":[{"air_date":"2026-11-22"},{"air_date":""}]}"#;
         assert_eq!(season_ttl_at(airing, today), TMDB_TTL_LIVE_SECS);
-        let blank = r#"{"air_date":"2019-01-01","episodes":[{"air_date":"2019-01-01"},{"air_date":null}]}"#;
+        let blank =
+            r#"{"air_date":"2019-01-01","episodes":[{"air_date":"2019-01-01"},{"air_date":null}]}"#;
         assert_eq!(season_ttl_at(blank, today), TMDB_TTL_LIVE_SECS);
     }
 
-    async fn test_state(name: &str, tmdb_key: Option<&str>) -> (Arc<BrainState>, std::path::PathBuf) {
+    async fn test_state(
+        name: &str,
+        tmdb_key: Option<&str>,
+    ) -> (Arc<BrainState>, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("velvet-series-{name}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-series-{name}-{}-{nanos}",
+            std::process::id()
+        ));
         let config = crate::config::BrainConfig {
             bind_addr: "127.0.0.1:0".into(),
             data_dir: dir.clone(),
@@ -2318,7 +2502,10 @@ mod tests {
             tmdb_api_key: tmdb_key.map(str::to_string),
             ..Default::default()
         };
-        (Arc::new(BrainState::new(config, secrets).await.unwrap()), dir)
+        (
+            Arc::new(BrainState::new(config, secrets).await.unwrap()),
+            dir,
+        )
     }
 
     fn progress_at(season: u16, episode: u16, watched: bool, percent: f32) -> WatchProgress {
@@ -2351,7 +2538,10 @@ mod tests {
         }
         let w = eager_still_window(&keys, &watched, EAGER_STILL_LIMIT);
         assert_eq!(w.len(), 24);
-        assert!(w.contains(&900), "index 900 = episode 901 must be eager: {w:?}");
+        assert!(
+            w.contains(&900),
+            "index 900 = episode 901 must be eager: {w:?}"
+        );
         assert_eq!(w.start, 896);
 
         // In-progress episode 1200 anchors on itself; the tail clamps to the end.
@@ -2360,43 +2550,70 @@ mod tests {
         assert!(eager_still_window(&keys, &resume, EAGER_STILL_LIMIT).contains(&1199));
         let mut last = HashMap::new();
         last.insert((1, 1500), progress_at(1, 1500, false, 40.0));
-        assert_eq!(eager_still_window(&keys, &last, EAGER_STILL_LIMIT), 1476..1500);
+        assert_eq!(
+            eager_still_window(&keys, &last, EAGER_STILL_LIMIT),
+            1476..1500
+        );
     }
 
     #[tokio::test]
     async fn mega_season_opens_fast_with_eager_cap_and_deferred_still_urls() {
         let (state, dir) = test_state("mega", Some("test-key")).await;
         let episodes: Vec<serde_json::Value> = (1..=1500)
-            .map(|e| serde_json::json!({
-                "season_number": 1,
-                "episode_number": e,
-                "name": format!("Episode {e}"),
-                "air_date": "1979-04-02",
-                "still_path": format!("/still-{e}.jpg"),
-            }))
+            .map(|e| {
+                serde_json::json!({
+                    "season_number": 1,
+                    "episode_number": e,
+                    "name": format!("Episode {e}"),
+                    "air_date": "1979-04-02",
+                    "still_path": format!("/still-{e}.jpg"),
+                })
+            })
             .collect();
-        let season_json = serde_json::json!({"name": "Season 1", "air_date": "1979-04-02", "episodes": episodes});
-        state.db.kv_set("tmdb:tv:9:s:1", &season_json.to_string()).await.unwrap();
+        let season_json =
+            serde_json::json!({"name": "Season 1", "air_date": "1979-04-02", "episodes": episodes});
+        state
+            .db
+            .kv_set("tmdb:tv:9:s:1", &season_json.to_string())
+            .await
+            .unwrap();
         // Pre-cache only the eager window's stills: any network fetch would fail the timing.
-        let img = velvet_artwork::image::DynamicImage::ImageRgb8(velvet_artwork::image::RgbImage::new(64, 36));
+        let img = velvet_artwork::image::DynamicImage::ImageRgb8(
+            velvet_artwork::image::RgbImage::new(64, 36),
+        );
         for e in 1..=EAGER_STILL_LIMIT {
             let url = format!("{TMDB_IMG}/w780/still-{e}.jpg");
-            velvet_artwork::cache_image(&state.config.data_dir, ArtworkVariant::Landscape, url.as_bytes(), &img).unwrap();
+            velvet_artwork::cache_image(
+                &state.config.data_dir,
+                ArtworkVariant::Landscape,
+                url.as_bytes(),
+                &img,
+            )
+            .unwrap();
         }
 
         let started = std::time::Instant::now();
         let resp = fetch_season_episodes(&state, 9, 1).await.unwrap();
         let elapsed = started.elapsed();
         if std::env::var_os("VELVET_PERF_GATES").is_some() {
-            assert!(elapsed < std::time::Duration::from_secs(1), "1,500-episode season took {elapsed:?}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(1),
+                "1,500-episode season took {elapsed:?}"
+            );
         }
         assert_eq!(resp.episodes.len(), 1500);
-        assert!(resp.episodes.iter().all(|ep| ep.still_path.is_some()), "every episode gets a still URL");
+        assert!(
+            resp.episodes.iter().all(|ep| ep.still_path.is_some()),
+            "every episode gets a still URL"
+        );
         let expected = format!(
             "/api/v1/artwork/landscape/{}.webp",
             velvet_artwork::sha256_hex(format!("{TMDB_IMG}/w780/still-1500.jpg").as_bytes())
         );
-        assert_eq!(resp.episodes[1499].still_path.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            resp.episodes[1499].still_path.as_deref(),
+            Some(expected.as_str())
+        );
         // Deferred (uncached) stills are registered for fetch-through.
         let pending = state.pending_artwork.lock().unwrap().len();
         assert_eq!(pending, 1500 - EAGER_STILL_LIMIT);
@@ -2441,14 +2658,24 @@ mod tests {
         };
         let page = CachedFeedPage {
             has_more: true,
-            items: vec![make("movie:1", MediaKind::Movie), make("anime:9", MediaKind::Anime)],
+            items: vec![
+                make("movie:1", MediaKind::Movie),
+                make("anime:9", MediaKind::Anime),
+            ],
         };
         state
             .db
-            .kv_set(&format!("{FEED_PAGE_CACHE_VERSION}:trending_anime:1"), &serde_json::to_string(&page).unwrap())
+            .kv_set(
+                &format!("{FEED_PAGE_CACHE_VERSION}:trending_anime:1"),
+                &serde_json::to_string(&page).unwrap(),
+            )
             .await
             .unwrap();
-        state.db.upsert_watch_progress(&progress_at(1, 3, false, 40.0)).await.unwrap();
+        state
+            .db
+            .upsert_watch_progress(&progress_at(1, 3, false, 40.0))
+            .await
+            .unwrap();
 
         // No catalog plugins are loaded: a live fetch would error, so this is a cache hit.
         let started = std::time::Instant::now();
@@ -2459,7 +2686,10 @@ mod tests {
         assert!(resp.has_more);
         assert_eq!(resp.items.len(), 2);
         assert!(resp.items[0].progress.is_none());
-        assert_eq!(resp.items[1].progress.as_ref().and_then(|p| p.episode), Some(3));
+        assert_eq!(
+            resp.items[1].progress.as_ref().and_then(|p| p.episode),
+            Some(3)
+        );
         assert!(fetch_feed_page(&state, "trending_movies", 1).await.is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2481,23 +2711,44 @@ mod tests {
         // The build path (what reaches the 12 h cache and the catalog) never blanks the score.
         let mut built = vec![card.clone()];
         crate::anime_enrich::unify_anime_cards_for_cache(&state, &mut built, Some(&state)).await;
-        assert_eq!((built[0].rating, built[0].rating_source), (Some(7.9), Some(RatingSource::Tmdb)));
+        assert_eq!(
+            (built[0].rating, built[0].rating_source),
+            (Some(7.9), Some(RatingSource::Tmdb))
+        );
 
         let key = format!("{FEED_PAGE_CACHE_VERSION}:trending_anime:1");
-        let page = CachedFeedPage { has_more: false, items: built };
-        state.db.kv_set(&key, &serde_json::to_string(&page).unwrap()).await.unwrap();
+        let page = CachedFeedPage {
+            has_more: false,
+            items: built,
+        };
+        state
+            .db
+            .kv_set(&key, &serde_json::to_string(&page).unwrap())
+            .await
+            .unwrap();
 
         // Read path, crosswalk undecided: pending (no score yet).
         let pending = fetch_feed_page(&state, "trending_anime", 1).await.unwrap();
-        assert_eq!((pending.items[0].rating, pending.items[0].rating_source), (None, Some(RatingSource::Anilist)));
+        assert_eq!(
+            (pending.items[0].rating, pending.items[0].rating_source),
+            (None, Some(RatingSource::Anilist))
+        );
         // ...while the cached copy still holds TMDb's number.
-        let cached: CachedFeedPage = serde_json::from_str(&state.db.kv_get(&key).await.unwrap().unwrap()).unwrap();
+        let cached: CachedFeedPage =
+            serde_json::from_str(&state.db.kv_get(&key).await.unwrap().unwrap()).unwrap();
         assert_eq!(cached.items[0].rating, Some(7.9));
 
         // AniList confirmed no match: the TMDb score is the one to show.
-        state.db.kv_set("anime:xwalk:tmdb:777", "none").await.unwrap();
+        state
+            .db
+            .kv_set("anime:xwalk:tmdb:777", "none")
+            .await
+            .unwrap();
         let missed = fetch_feed_page(&state, "trending_anime", 1).await.unwrap();
-        assert_eq!((missed.items[0].rating, missed.items[0].rating_source), (Some(7.9), Some(RatingSource::Tmdb)));
+        assert_eq!(
+            (missed.items[0].rating, missed.items[0].rating_source),
+            (Some(7.9), Some(RatingSource::Tmdb))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2545,9 +2796,15 @@ mod tests {
     async fn history_feeds_bypass_brain_kv_and_memory_cache_and_paginate() {
         use chrono::TimeZone;
 
-        assert_eq!(feed_meta("history_movies"), ("History".into(), "movies".into()));
+        assert_eq!(
+            feed_meta("history_movies"),
+            ("History".into(), "movies".into())
+        );
         assert_eq!(feed_meta("history_tv"), ("History".into(), "tv".into()));
-        assert_eq!(feed_meta("history_anime"), ("History".into(), "anime".into()));
+        assert_eq!(
+            feed_meta("history_anime"),
+            ("History".into(), "anime".into())
+        );
 
         let (state, dir) = test_state("history-feeds", None).await;
 
@@ -2669,8 +2926,14 @@ mod tests {
             format!("{FEED_PAGE_CACHE_VERSION}:history_anime:1"),
             format!("{FEED_PAGE_CACHE_VERSION}:history_movies:2"),
         ] {
-            assert!(state.db.kv_get(&key).await.unwrap().is_none(), "{key} must not be cached in brain_kv");
-            assert!(state.cached_feed_page(&key).is_none(), "{key} must not be memoized");
+            assert!(
+                state.db.kv_get(&key).await.unwrap().is_none(),
+                "{key} must not be cached in brain_kv"
+            );
+            assert!(
+                state.cached_feed_page(&key).is_none(),
+                "{key} must not be memoized"
+            );
         }
 
         // Remove immediately reflects on live history_tv fetch.
@@ -2679,7 +2942,11 @@ mod tests {
         assert!(tv_after.items.is_empty());
 
         // Restore immediately brings it back.
-        state.restore_history(&removed.removal_id).await.unwrap().unwrap();
+        state
+            .restore_history(&removed.removal_id)
+            .await
+            .unwrap()
+            .unwrap();
         let tv_restored = fetch_feed_page(&state, "history_tv", 1).await.unwrap();
         assert_eq!(tv_restored.items.len(), 1);
         assert_eq!(tv_restored.items[0].id, "series:501");

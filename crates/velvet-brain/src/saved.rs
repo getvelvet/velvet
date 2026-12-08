@@ -159,7 +159,12 @@ pub(crate) async fn fetch_saved_wrestling_feed_page(
     let page = page.max(1);
     let (mut items, has_more) = state
         .db
-        .saved_items_filtered("all", page, SAVED_PAGE_SIZE, crate::wrestling::is_wrestling_item)
+        .saved_items_filtered(
+            "all",
+            page,
+            SAVED_PAGE_SIZE,
+            crate::wrestling::is_wrestling_item,
+        )
         .await?;
     for item in &mut items {
         item.overview = String::new();
@@ -382,7 +387,10 @@ mod tests {
         // Ensure saved_* feeds were never written to brain_kv.
         let kv_hit = state
             .db
-            .kv_get_with_updated_at(&format!("{}:saved_all:1", crate::series::FEED_PAGE_CACHE_VERSION))
+            .kv_get_with_updated_at(&format!(
+                "{}:saved_all:1",
+                crate::series::FEED_PAGE_CACHE_VERSION
+            ))
             .await
             .unwrap();
         assert!(kv_hit.is_none());

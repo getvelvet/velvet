@@ -27,15 +27,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use tokio::sync::watch;
 use velvet_proto::MediaKind;
 
 use crate::ScrapeTarget;
 use crate::addons::{
-    AddonError, LenientStr, ManifestProbe, NetworkScope, StremioAddon, StremioTarget, drain_map, drain_seq,
-    fetch_manifest, lenient_visitor, stremio_target,
+    AddonError, LenientStr, ManifestProbe, NetworkScope, StremioAddon, StremioTarget, drain_map,
+    drain_seq, fetch_manifest, lenient_visitor, stremio_target,
 };
 use crate::transport::HttpTransport;
 
@@ -98,7 +98,10 @@ pub(crate) struct ResourceRule {
 
 impl ResourceRule {
     pub(crate) fn accepts(&self, kind: &str, id: &str) -> bool {
-        self.types.as_ref().is_none_or(|types| types.iter().any(|t| t == kind)) && self.prefixes.accepts(id)
+        self.types
+            .as_ref()
+            .is_none_or(|types| types.iter().any(|t| t == kind))
+            && self.prefixes.accepts(id)
     }
 }
 
@@ -128,14 +131,18 @@ pub(crate) struct ManifestCaps {
 pub(crate) fn accepts_stream(caps: Option<&ManifestCaps>, pair: &StremioTarget) -> bool {
     match caps {
         None => pair.id.starts_with("tt"),
-        Some(caps) => caps.stream.as_ref().is_some_and(|rules| rules.accepts(pair.kind, &pair.id)),
+        Some(caps) => caps
+            .stream
+            .as_ref()
+            .is_some_and(|rules| rules.accepts(pair.kind, &pair.id)),
     }
 }
 
 /// Whether an addon takes `pair` for subtitles. Subtitles need positive
 /// evidence: an addon whose manifest is unknown is never sent `/subtitles/`.
 pub(crate) fn accepts_subtitles(caps: Option<&ManifestCaps>, pair: &StremioTarget) -> bool {
-    caps.and_then(|caps| caps.subtitles.as_ref()).is_some_and(|rules| rules.accepts(pair.kind, &pair.id))
+    caps.and_then(|caps| caps.subtitles.as_ref())
+        .is_some_and(|rules| rules.accepts(pair.kind, &pair.id))
 }
 
 // ---------------------------------------------------------------------------
@@ -183,7 +190,10 @@ impl<'de> Deserialize<'de> for WireToken {
 }
 
 /// Up to `max` distinct valid tokens of a list, plus how many elements it had.
-fn collect_tokens<'de, A: SeqAccess<'de>>(mut seq: A, max: usize) -> Result<(Vec<String>, usize), A::Error> {
+fn collect_tokens<'de, A: SeqAccess<'de>>(
+    mut seq: A,
+    max: usize,
+) -> Result<(Vec<String>, usize), A::Error> {
     let mut tokens: Vec<String> = Vec::new();
     let mut elements = 0usize;
     loop {
@@ -277,7 +287,11 @@ impl<'de> Deserialize<'de> for WirePrefixes {
             }
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
                 let (prefixes, elements) = collect_tokens(seq, MAX_PREFIXES)?;
-                Ok(Some(if elements > 0 && prefixes.is_empty() { Prefixes::Malformed } else { Prefixes::List(prefixes) }))
+                Ok(Some(if elements > 0 && prefixes.is_empty() {
+                    Prefixes::Malformed
+                } else {
+                    Prefixes::List(prefixes)
+                }))
             }
         }
         d.deserialize_any(V).map(WirePrefixes)
@@ -326,14 +340,25 @@ impl<'de> Deserialize<'de> for WireEntry {
                 Ok(None)
             }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(resource(v).map(|r| (r, WireRule { types: None, prefixes: None })))
+                Ok(resource(v).map(|r| {
+                    (
+                        r,
+                        WireRule {
+                            types: None,
+                            prefixes: None,
+                        },
+                    )
+                }))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
                 drain_seq(seq).map(|_| None)
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut name = None;
-                let mut rule = WireRule { types: None, prefixes: None };
+                let mut rule = WireRule {
+                    types: None,
+                    prefixes: None,
+                };
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "name" => name = map.next_value::<LenientStr>()?.0,
@@ -362,14 +387,25 @@ pub(crate) struct WireResources {
 impl WireResources {
     /// Resolve inheritance: an entry's own `types` / `idPrefixes` win, absent
     /// ones take the top-level value; no `idPrefixes` anywhere is `Omitted`.
-    pub(crate) fn resolve(&self, top_types: Option<&[String]>, top_prefixes: Option<&Prefixes>) -> ManifestCaps {
+    pub(crate) fn resolve(
+        &self,
+        top_types: Option<&[String]>,
+        top_prefixes: Option<&Prefixes>,
+    ) -> ManifestCaps {
         let resolve = |entries: &Option<Vec<WireRule>>| {
             entries.as_ref().map(|entries| {
                 let mut rules: Vec<ResourceRule> = Vec::with_capacity(entries.len());
                 for entry in entries {
                     let rule = ResourceRule {
-                        types: entry.types.clone().or_else(|| top_types.map(<[String]>::to_vec)),
-                        prefixes: entry.prefixes.clone().or_else(|| top_prefixes.cloned()).unwrap_or(Prefixes::Omitted),
+                        types: entry
+                            .types
+                            .clone()
+                            .or_else(|| top_types.map(<[String]>::to_vec)),
+                        prefixes: entry
+                            .prefixes
+                            .clone()
+                            .or_else(|| top_prefixes.cloned())
+                            .unwrap_or(Prefixes::Omitted),
                     };
                     if !rules.contains(&rule) {
                         rules.push(rule);
@@ -378,7 +414,10 @@ impl WireResources {
                 ResourceCaps { rules }
             })
         };
-        ManifestCaps { stream: resolve(&self.stream), subtitles: resolve(&self.subtitles) }
+        ManifestCaps {
+            stream: resolve(&self.stream),
+            subtitles: resolve(&self.subtitles),
+        }
     }
 }
 
@@ -410,7 +449,9 @@ impl<'de> Deserialize<'de> for MaybeResources {
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut out = WireResources::default();
                 while let Some(WireEntry(entry)) = seq.next_element()? {
-                    let Some((resource, rule)) = entry else { continue };
+                    let Some((resource, rule)) = entry else {
+                        continue;
+                    };
                     let rules = match resource {
                         Resource::Stream => out.stream.get_or_insert_with(Vec::new),
                         Resource::Subtitles => out.subtitles.get_or_insert_with(Vec::new),
@@ -451,12 +492,16 @@ pub(crate) struct Candidates {
 impl Candidates {
     /// The first pair the addon's stream resource accepts.
     pub(crate) fn for_streams(&self, caps: Option<&ManifestCaps>) -> Option<&Candidate> {
-        self.pairs.iter().find(|pair| accepts_stream(caps, &pair.target))
+        self.pairs
+            .iter()
+            .find(|pair| accepts_stream(caps, &pair.target))
     }
 
     /// The first pair the addon's subtitles resource accepts.
     pub(crate) fn for_subtitles(&self, caps: Option<&ManifestCaps>) -> Option<&Candidate> {
-        self.pairs.iter().find(|pair| accepts_subtitles(caps, &pair.target))
+        self.pairs
+            .iter()
+            .find(|pair| accepts_subtitles(caps, &pair.target))
     }
 
     /// How a scrape treats an addon whose manifest is not cached: an IMDb
@@ -489,10 +534,18 @@ pub(crate) fn candidates(target: &ScrapeTarget) -> Result<Candidates, AddonError
     let mut has_id = false;
     let provider_episode = target.provider_episode();
     let movie = provider_episode.is_none() && target.kind == MediaKind::Movie;
-    match stremio_target(target.ids.imdb.as_deref(), target.kind, target.season, target.episode) {
+    match stremio_target(
+        target.ids.imdb.as_deref(),
+        target.kind,
+        target.season,
+        target.episode,
+    ) {
         Ok(pair) => {
             let episode = pair.kind == "series";
-            out.pairs.push(Candidate { target: pair, episode });
+            out.pairs.push(Candidate {
+                target: pair,
+                episode,
+            });
             out.imdb = true;
             has_id = true;
         }
@@ -500,18 +553,37 @@ pub(crate) fn candidates(target: &ScrapeTarget) -> Result<Candidates, AddonError
         Err(_) => {}
     }
     let anime = &target.anime;
-    for (namespace, id) in [("kitsu", anime.kitsu), ("anilist", anime.anilist), ("mal", anime.mal), ("anidb", anime.anidb)] {
-        let Some(id) = id.filter(|id| *id > 0) else { continue };
+    for (namespace, id) in [
+        ("kitsu", anime.kitsu),
+        ("anilist", anime.anilist),
+        ("mal", anime.mal),
+        ("anidb", anime.anidb),
+    ] {
+        let Some(id) = id.filter(|id| *id > 0) else {
+            continue;
+        };
         has_id = true;
         if movie {
             for kind in ["movie", "anime"] {
-                out.pairs.push(Candidate { target: StremioTarget { kind, id: format!("{namespace}:{id}") }, episode: false });
+                out.pairs.push(Candidate {
+                    target: StremioTarget {
+                        kind,
+                        id: format!("{namespace}:{id}"),
+                    },
+                    episode: false,
+                });
             }
             out.anime = true;
         } else if let Some(episode) = target.relative_episode.filter(|ep| *ep > 0) {
             for kind in ["series", "anime"] {
-                let pair = StremioTarget { kind, id: format!("{namespace}:{id}:{episode}") };
-                out.pairs.push(Candidate { target: pair, episode: true });
+                let pair = StremioTarget {
+                    kind,
+                    id: format!("{namespace}:{id}:{episode}"),
+                };
+                out.pairs.push(Candidate {
+                    target: pair,
+                    episode: true,
+                });
             }
             out.anime = true;
         }
@@ -521,12 +593,19 @@ pub(crate) fn candidates(target: &ScrapeTarget) -> Result<Candidates, AddonError
         // TMDb's own numbering, never coordinates remapped for IMDb.
         match target.tmdb_coordinates() {
             Some((season, episode)) => out.pairs.push(Candidate {
-                target: StremioTarget { kind: "series", id: format!("tmdb:{tmdb}:{season}:{episode}") },
+                target: StremioTarget {
+                    kind: "series",
+                    id: format!("tmdb:{tmdb}:{season}:{episode}"),
+                },
                 episode: true,
             }),
-            None if movie => {
-                out.pairs.push(Candidate { target: StremioTarget { kind: "movie", id: format!("tmdb:{tmdb}") }, episode: false })
-            }
+            None if movie => out.pairs.push(Candidate {
+                target: StremioTarget {
+                    kind: "movie",
+                    id: format!("tmdb:{tmdb}"),
+                },
+                episode: false,
+            }),
             None => {}
         }
     }
@@ -552,13 +631,19 @@ pub(crate) struct CapsKey {
 
 impl std::fmt::Debug for CapsKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CapsKey").field("id", &self.id).finish_non_exhaustive()
+        f.debug_struct("CapsKey")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 
 impl CapsKey {
     pub(crate) fn of(addon: &StremioAddon) -> Self {
-        Self { id: addon.id.clone(), base: addon.url.secret_str().to_string(), scope: addon.scope }
+        Self {
+            id: addon.id.clone(),
+            base: addon.url.secret_str().to_string(),
+            scope: addon.scope,
+        }
     }
 }
 
@@ -598,7 +683,12 @@ impl CacheState {
     fn slot(&mut self, key: &CapsKey) -> &mut Slot {
         if !self.slots.contains_key(key) {
             self.next_epoch += 1;
-            let slot = Slot { epoch: self.next_epoch, good: None, failed_at: None, refreshing: None };
+            let slot = Slot {
+                epoch: self.next_epoch,
+                good: None,
+                failed_at: None,
+                refreshing: None,
+            };
             self.slots.insert(key.clone(), slot);
         }
         self.slots.get_mut(key).expect("slot was just inserted")
@@ -624,7 +714,10 @@ impl CapsCache {
     }
 
     pub(crate) fn with_clock(clock: Clock) -> Self {
-        Self { state: Mutex::default(), clock }
+        Self {
+            state: Mutex::default(),
+            clock,
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
@@ -649,23 +742,36 @@ impl CapsCache {
     ///
     /// Fetches run on a detached task: dropping this future (a caller's
     /// timeout) never cancels a fetch other callers wait for.
-    pub(crate) async fn caps<F>(self: &Arc<Self>, key: &CapsKey, cold: Cold, fetch: F) -> Option<Arc<ManifestCaps>>
+    pub(crate) async fn caps<F>(
+        self: &Arc<Self>,
+        key: &CapsKey,
+        cold: Cold,
+        fetch: F,
+    ) -> Option<Arc<ManifestCaps>>
     where
         F: FnOnce() -> BoxFuture<'static, FetchResult>,
     {
         let wait = {
             let mut state = self.lock();
-            if !state.live.contains(key) || (cold == Cold::Fallback && !state.slots.contains_key(key)) {
+            if !state.live.contains(key)
+                || (cold == Cold::Fallback && !state.slots.contains_key(key))
+            {
                 return None;
             }
             let now = (self.clock)();
             let slot = state.slot(key);
-            let fresh = slot.good.as_ref().is_some_and(|(_, at)| now.saturating_duration_since(*at) < CAPS_TTL);
-            let failed_recently = slot.failed_at.is_some_and(|at| now.saturating_duration_since(at) < FAILURE_TTL);
+            let fresh = slot
+                .good
+                .as_ref()
+                .is_some_and(|(_, at)| now.saturating_duration_since(*at) < CAPS_TTL);
+            let failed_recently = slot
+                .failed_at
+                .is_some_and(|at| now.saturating_duration_since(at) < FAILURE_TTL);
             if !fresh && !failed_recently && slot.refreshing.is_none() {
                 let (done, receiver) = watch::channel(());
                 slot.refreshing = Some(receiver);
-                let (cache, key, epoch, fetching) = (self.clone(), key.clone(), slot.epoch, fetch());
+                let (cache, key, epoch, fetching) =
+                    (self.clone(), key.clone(), slot.epoch, fetch());
                 tokio::spawn(async move {
                     let result = fetching.await;
                     if let Err(err) = &result {
@@ -679,7 +785,9 @@ impl CapsCache {
                 return Some(caps.clone());
             }
             match (cold, failed_recently) {
-                (Cold::Wait(limit), false) => slot.refreshing.clone().map(|receiver| (receiver, limit)),
+                (Cold::Wait(limit), false) => {
+                    slot.refreshing.clone().map(|receiver| (receiver, limit))
+                }
                 _ => None,
             }
         };
@@ -692,7 +800,10 @@ impl CapsCache {
     /// Positive caps for `key` without refreshing anything.
     pub(crate) fn peek(&self, key: &CapsKey) -> Option<Arc<ManifestCaps>> {
         let state = self.lock();
-        state.slots.get(key).and_then(|slot| slot.good.as_ref().map(|(caps, _)| caps.clone()))
+        state
+            .slots
+            .get(key)
+            .and_then(|slot| slot.good.as_ref().map(|(caps, _)| caps.clone()))
     }
 
     /// Start a probe of a configured addon: the generation its result may
@@ -708,7 +819,9 @@ impl CapsCache {
     pub(crate) fn publish(&self, key: &CapsKey, epoch: u64, result: FetchResult, background: bool) {
         let now = (self.clock)();
         let mut state = self.lock();
-        let Some(slot) = state.slots.get_mut(key).filter(|slot| slot.epoch == epoch) else { return };
+        let Some(slot) = state.slots.get_mut(key).filter(|slot| slot.epoch == epoch) else {
+            return;
+        };
         if background {
             slot.refreshing = None;
         }
@@ -744,7 +857,13 @@ pub(crate) async fn caps_for(
     transport: &Arc<dyn HttpTransport>,
     cold: Cold,
 ) -> Option<Arc<ManifestCaps>> {
-    cache.caps(&CapsKey::of(addon), cold, manifest_fetch(addon.clone(), transport.clone())).await
+    cache
+        .caps(
+            &CapsKey::of(addon),
+            cold,
+            manifest_fetch(addon.clone(), transport.clone()),
+        )
+        .await
 }
 
 /// Probe a configured addon's manifest and publish what it says into the
@@ -775,7 +894,9 @@ mod tests {
     use velvet_proto::ExternalIds;
 
     fn manifest(json: &str) -> Option<ManifestCaps> {
-        serde_json::from_str::<crate::addons::WireManifest>(json).unwrap().caps()
+        serde_json::from_str::<crate::addons::WireManifest>(json)
+            .unwrap()
+            .caps()
     }
 
     fn caps(json: &str) -> ManifestCaps {
@@ -783,7 +904,10 @@ mod tests {
     }
 
     fn pair(kind: &'static str, id: &str) -> StremioTarget {
-        StremioTarget { kind, id: id.to_string() }
+        StremioTarget {
+            kind,
+            id: id.to_string(),
+        }
     }
 
     fn stream_accepts(caps: &ManifestCaps, kind: &'static str, id: &str) -> bool {
@@ -801,8 +925,16 @@ mod tests {
             let c = caps(json);
             let rule = &c.stream.as_ref().unwrap().rules;
             assert_eq!(rule.len(), 1, "{json}");
-            assert_eq!(rule[0].types.as_deref(), Some(&["movie".to_string(), "series".to_string()][..]), "{json}");
-            assert_eq!(rule[0].prefixes, Prefixes::List(vec!["tt".into(), "kitsu".into()]), "{json}");
+            assert_eq!(
+                rule[0].types.as_deref(),
+                Some(&["movie".to_string(), "series".to_string()][..]),
+                "{json}"
+            );
+            assert_eq!(
+                rule[0].prefixes,
+                Prefixes::List(vec!["tt".into(), "kitsu".into()]),
+                "{json}"
+            );
             assert!(c.subtitles.is_none());
         }
         // A long-form entry's own fields win; absent ones inherit.
@@ -811,9 +943,21 @@ mod tests {
                 "types":["series","anime"],"idPrefixes":["tt"]}"#,
         );
         let stream = &c.stream.unwrap().rules[0];
-        assert_eq!((stream.types.clone(), stream.prefixes.clone()), (Some(vec!["series".into(), "anime".into()]), Prefixes::List(vec!["kitsu:".into()])));
+        assert_eq!(
+            (stream.types.clone(), stream.prefixes.clone()),
+            (
+                Some(vec!["series".into(), "anime".into()]),
+                Prefixes::List(vec!["kitsu:".into()])
+            )
+        );
         let subs = &c.subtitles.unwrap().rules[0];
-        assert_eq!((subs.types.clone(), subs.prefixes.clone()), (Some(vec!["movie".into()]), Prefixes::List(vec!["tt".into()])));
+        assert_eq!(
+            (subs.types.clone(), subs.prefixes.clone()),
+            (
+                Some(vec!["movie".into()]),
+                Prefixes::List(vec!["tt".into()])
+            )
+        );
     }
 
     #[test]
@@ -824,11 +968,19 @@ mod tests {
         );
         assert!(stream_accepts(&c, "movie", "tt0133093"));
         assert!(stream_accepts(&c, "anime", "kitsu:7442:6"));
-        assert!(!stream_accepts(&c, "anime", "tt0133093"), "no single clause admits (anime, tt)");
+        assert!(
+            !stream_accepts(&c, "anime", "tt0133093"),
+            "no single clause admits (anime, tt)"
+        );
         assert!(!stream_accepts(&c, "movie", "kitsu:7442"));
-        assert!(!stream_accepts(&c, "series", "tt0944947:1:2"), "series is in no clause");
+        assert!(
+            !stream_accepts(&c, "series", "tt0944947:1:2"),
+            "series is in no clause"
+        );
         // A string entry plus a long-form one: two clauses.
-        let c = caps(r#"{"resources":["stream",{"name":"stream","idPrefixes":["mal:"]}],"types":["series"]}"#);
+        let c = caps(
+            r#"{"resources":["stream",{"name":"stream","idPrefixes":["mal:"]}],"types":["series"]}"#,
+        );
         assert_eq!(c.stream.as_ref().unwrap().rules.len(), 2);
         assert!(stream_accepts(&c, "series", "tt1:1:1") && stream_accepts(&c, "series", "mal:5:1"));
         assert!(!stream_accepts(&c, "movie", "tt1"));
@@ -837,22 +989,58 @@ mod tests {
     #[test]
     fn empty_omitted_and_malformed_prefixes_and_types() {
         let empty = caps(r#"{"resources":["stream"],"idPrefixes":[]}"#);
-        assert_eq!(empty.stream.as_ref().unwrap().rules[0].prefixes, Prefixes::List(vec![]));
-        assert!(!stream_accepts(&empty, "movie", "tt0133093"), "an explicit [] matches nothing (Stremio core)");
+        assert_eq!(
+            empty.stream.as_ref().unwrap().rules[0].prefixes,
+            Prefixes::List(vec![])
+        );
+        assert!(
+            !stream_accepts(&empty, "movie", "tt0133093"),
+            "an explicit [] matches nothing (Stremio core)"
+        );
         let omitted = caps(r#"{"resources":["stream"]}"#);
-        assert_eq!(omitted.stream.as_ref().unwrap().rules[0].prefixes, Prefixes::Omitted);
+        assert_eq!(
+            omitted.stream.as_ref().unwrap().rules[0].prefixes,
+            Prefixes::Omitted
+        );
         assert!(stream_accepts(&omitted, "movie", "tt0133093"));
-        assert!(!stream_accepts(&omitted, "series", "kitsu:1:1"), "omitted narrows to tt (Stremio: unrestricted)");
-        for malformed in [r#""tt""#, "7", "{}", "true", r#"[5, "", "x y", "0123456789abcdef0123456789abcdef0"]"#] {
-            let c = caps(&format!(r#"{{"resources":["stream"],"idPrefixes":{malformed}}}"#));
-            assert_eq!(c.stream.as_ref().unwrap().rules[0].prefixes, Prefixes::Malformed, "{malformed}");
-            assert!(stream_accepts(&c, "movie", "tt1") && !stream_accepts(&c, "movie", "kitsu:1"), "{malformed}");
+        assert!(
+            !stream_accepts(&omitted, "series", "kitsu:1:1"),
+            "omitted narrows to tt (Stremio: unrestricted)"
+        );
+        for malformed in [
+            r#""tt""#,
+            "7",
+            "{}",
+            "true",
+            r#"[5, "", "x y", "0123456789abcdef0123456789abcdef0"]"#,
+        ] {
+            let c = caps(&format!(
+                r#"{{"resources":["stream"],"idPrefixes":{malformed}}}"#
+            ));
+            assert_eq!(
+                c.stream.as_ref().unwrap().rules[0].prefixes,
+                Prefixes::Malformed,
+                "{malformed}"
+            );
+            assert!(
+                stream_accepts(&c, "movie", "tt1") && !stream_accepts(&c, "movie", "kitsu:1"),
+                "{malformed}"
+            );
         }
         // null is absent (inherits), invalid elements are dropped, duplicates merge.
-        let c = caps(r#"{"resources":[{"name":"stream","idPrefixes":null}],"idPrefixes":["kitsu",7,"kitsu","tt"]}"#);
-        assert_eq!(c.stream.unwrap().rules[0].prefixes, Prefixes::List(vec!["kitsu".into(), "tt".into()]));
+        let c = caps(
+            r#"{"resources":[{"name":"stream","idPrefixes":null}],"idPrefixes":["kitsu",7,"kitsu","tt"]}"#,
+        );
+        assert_eq!(
+            c.stream.unwrap().rules[0].prefixes,
+            Prefixes::List(vec!["kitsu".into(), "tt".into()])
+        );
         // Types: [] matches nothing, malformed / null mean no restriction.
-        assert!(!stream_accepts(&caps(r#"{"resources":["stream"],"types":[]}"#), "movie", "tt1"));
+        assert!(!stream_accepts(
+            &caps(r#"{"resources":["stream"],"types":[]}"#),
+            "movie",
+            "tt1"
+        ));
         for open in [r#""movie""#, "null", "[1, 2]", "{}"] {
             let c = caps(&format!(r#"{{"resources":["stream"],"types":{open}}}"#));
             assert_eq!(c.stream.as_ref().unwrap().rules[0].types, None, "{open}");
@@ -873,32 +1061,65 @@ mod tests {
             .map(|i| {
                 let prefixes: Vec<String> = (0..100).map(|p| format!("\"p{i}-{p}\"")).collect();
                 let types: Vec<String> = (0..100).map(|t| format!("\"t{t}\"")).collect();
-                format!(r#"{{"name":"stream","idPrefixes":[{}],"types":[{}]}}"#, prefixes.join(","), types.join(","))
+                format!(
+                    r#"{{"name":"stream","idPrefixes":[{}],"types":[{}]}}"#,
+                    prefixes.join(","),
+                    types.join(",")
+                )
             })
             .collect();
         let c = caps(&format!(r#"{{"resources":[{}]}}"#, entries.join(",")));
         let rules = c.stream.unwrap().rules;
         assert_eq!(rules.len(), MAX_RULES);
-        assert!(rules.iter().all(|r| matches!(&r.prefixes, Prefixes::List(l) if l.len() == MAX_PREFIXES)));
-        assert!(rules.iter().all(|r| r.types.as_ref().is_some_and(|t| t.len() == MAX_TYPES)));
+        assert!(
+            rules
+                .iter()
+                .all(|r| matches!(&r.prefixes, Prefixes::List(l) if l.len() == MAX_PREFIXES))
+        );
+        assert!(
+            rules
+                .iter()
+                .all(|r| r.types.as_ref().is_some_and(|t| t.len() == MAX_TYPES))
+        );
         // Repeated identical entries collapse into one clause.
-        let c = caps(&format!(r#"{{"resources":[{}]}}"#, vec![r#""stream""#; 1000].join(",")));
+        let c = caps(&format!(
+            r#"{{"resources":[{}]}}"#,
+            vec![r#""stream""#; 1000].join(",")
+        ));
         assert_eq!(c.stream.unwrap().rules.len(), 1);
     }
 
-    fn target(imdb: Option<&str>, kind: MediaKind, season: Option<u16>, episode: Option<u16>) -> ScrapeTarget {
-        let ids = ExternalIds { tmdb: Some(1429), imdb: imdb.map(str::to_string), trakt: None };
+    fn target(
+        imdb: Option<&str>,
+        kind: MediaKind,
+        season: Option<u16>,
+        episode: Option<u16>,
+    ) -> ScrapeTarget {
+        let ids = ExternalIds {
+            tmdb: Some(1429),
+            imdb: imdb.map(str::to_string),
+            trakt: None,
+        };
         ScrapeTarget::new(&ids, kind, "x", None, season, episode)
     }
 
     fn ids(c: &Candidates) -> Vec<String> {
-        c.pairs.iter().map(|p| format!("{}/{}", p.target.kind, p.target.id)).collect()
+        c.pairs
+            .iter()
+            .map(|p| format!("{}/{}", p.target.kind, p.target.id))
+            .collect()
     }
 
     #[test]
     fn candidates_prefer_tt_then_anime_ids_then_tmdb() {
         let mut t = target(Some("tt2560140"), MediaKind::Anime, Some(1), Some(30));
-        t.anime = AnimeIds { kitsu: Some(7442), anilist: Some(16498), mal: None, anidb: Some(9541), tvdb: Some(267440) };
+        t.anime = AnimeIds {
+            kitsu: Some(7442),
+            anilist: Some(16498),
+            mal: None,
+            anidb: Some(9541),
+            tvdb: Some(267440),
+        };
         t.relative_episode = Some(6);
         let c = candidates(&t).unwrap();
         assert_eq!(
@@ -921,48 +1142,91 @@ mod tests {
         t.ids.imdb = None;
         let c = candidates(&t).unwrap();
         assert_eq!(ids(&c)[0], "series/kitsu:7442:6");
-        assert_eq!(c.cold_policy(Duration::from_secs(6)), Cold::Wait(Duration::from_millis(1_500)));
-        assert_eq!(c.cold_policy(Duration::from_millis(900)), Cold::Wait(Duration::from_millis(300)));
+        assert_eq!(
+            c.cold_policy(Duration::from_secs(6)),
+            Cold::Wait(Duration::from_millis(1_500))
+        );
+        assert_eq!(
+            c.cold_policy(Duration::from_millis(900)),
+            Cold::Wait(Duration::from_millis(300))
+        );
 
         // An episode request never emits a bare anime id.
         t.relative_episode = None;
         assert_eq!(ids(&candidates(&t).unwrap()), ["series/tmdb:1429:1:30"]);
         t.ids.tmdb = None;
-        assert_eq!(candidates(&t), Err(AddonError::NeedsEpisode), "ids exist, but no episode in their numbering");
+        assert_eq!(
+            candidates(&t),
+            Err(AddonError::NeedsEpisode),
+            "ids exist, but no episode in their numbering"
+        );
 
         // Coordinates remapped for IMDb stay with the `tt` id; the TMDb id
         // keeps TMDb's own numbering.
         let mut remapped = target(Some("tt2560140"), MediaKind::Anime, Some(2), Some(5));
         remapped.tmdb_episode = Some((1, 30));
-        assert_eq!(ids(&candidates(&remapped).unwrap()), ["series/tt2560140:2:5", "series/tmdb:1429:1:30"]);
+        assert_eq!(
+            ids(&candidates(&remapped).unwrap()),
+            ["series/tt2560140:2:5", "series/tmdb:1429:1:30"]
+        );
 
         // Anime films: movie, then anime, with no episode part.
         let mut film = target(None, MediaKind::Movie, None, None);
         film.anime.mal = Some(28851);
-        assert_eq!(ids(&candidates(&film).unwrap()), ["movie/mal:28851", "anime/mal:28851", "movie/tmdb:1429"]);
+        assert_eq!(
+            ids(&candidates(&film).unwrap()),
+            ["movie/mal:28851", "anime/mal:28851", "movie/tmdb:1429"]
+        );
     }
 
     #[test]
     fn candidates_keep_the_imdb_fast_path_and_reject_bad_ids() {
         let c = candidates(&target(Some("tt0133093"), MediaKind::Movie, None, None)).unwrap();
         assert_eq!(ids(&c), ["movie/tt0133093", "movie/tmdb:1429"]);
-        assert_eq!(c.cold_policy(Duration::from_secs(5)), Cold::Refresh, "IMDb targets never wait; a TMDb id is learned for");
+        assert_eq!(
+            c.cold_policy(Duration::from_secs(5)),
+            Cold::Refresh,
+            "IMDb targets never wait; a TMDb id is learned for"
+        );
         let mut imdb_only = target(Some("tt0133093"), MediaKind::Movie, None, None);
         imdb_only.ids.tmdb = None;
         let c = candidates(&imdb_only).unwrap();
-        assert_eq!(c.cold_policy(Duration::from_secs(5)), Cold::Fallback, "a sole IMDb id never fetches or waits");
+        assert_eq!(
+            c.cold_policy(Duration::from_secs(5)),
+            Cold::Fallback,
+            "a sole IMDb id never fetches or waits"
+        );
         let mut bad = target(Some("tt1/../../admin"), MediaKind::Movie, None, None);
         bad.ids.tmdb = None;
         assert_eq!(candidates(&bad), Err(AddonError::MissingId));
-        assert_eq!(candidates(&target(Some("tt1"), MediaKind::Series, None, None)), Err(AddonError::NeedsEpisode));
+        assert_eq!(
+            candidates(&target(Some("tt1"), MediaKind::Series, None, None)),
+            Err(AddonError::NeedsEpisode)
+        );
         let mut zero = target(None, MediaKind::Movie, None, None);
         zero.ids.tmdb = Some(0);
         zero.anime.kitsu = Some(0);
-        assert_eq!(candidates(&zero), Err(AddonError::MissingId), "zero ids are not ids");
-        for pair in candidates(&target(Some("tt0944947"), MediaKind::Series, Some(1), Some(2))).unwrap().pairs {
-            assert!(pair.target.id.split(':').all(|part| part.bytes().all(|b| b.is_ascii_digit())
-                || part == "tmdb"
-                || part.strip_prefix("tt").is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()))));
+        assert_eq!(
+            candidates(&zero),
+            Err(AddonError::MissingId),
+            "zero ids are not ids"
+        );
+        for pair in candidates(&target(
+            Some("tt0944947"),
+            MediaKind::Series,
+            Some(1),
+            Some(2),
+        ))
+        .unwrap()
+        .pairs
+        {
+            assert!(pair.target.id.split(':').all(|part| {
+                part.bytes().all(|b| b.is_ascii_digit())
+                    || part == "tmdb"
+                    || part
+                        .strip_prefix("tt")
+                        .is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()))
+            }));
         }
     }
 
@@ -974,11 +1238,22 @@ mod tests {
         let c = candidates(&t).unwrap();
         assert_eq!(c.for_streams(None).unwrap().target.id, "tt2560140:1:30");
         assert!(c.for_subtitles(None).is_none());
-        let kitsu_only = caps(r#"{"resources":["stream","subtitles"],"types":["anime"],"idPrefixes":["kitsu:"]}"#);
-        assert_eq!(c.for_streams(Some(&kitsu_only)).unwrap().target, pair("anime", "kitsu:7442:6"));
-        assert_eq!(c.for_subtitles(Some(&kitsu_only)).unwrap().target, pair("anime", "kitsu:7442:6"));
+        let kitsu_only = caps(
+            r#"{"resources":["stream","subtitles"],"types":["anime"],"idPrefixes":["kitsu:"]}"#,
+        );
+        assert_eq!(
+            c.for_streams(Some(&kitsu_only)).unwrap().target,
+            pair("anime", "kitsu:7442:6")
+        );
+        assert_eq!(
+            c.for_subtitles(Some(&kitsu_only)).unwrap().target,
+            pair("anime", "kitsu:7442:6")
+        );
         let subtitles_only = caps(r#"{"resources":["subtitles"]}"#);
-        assert!(c.for_streams(Some(&subtitles_only)).is_none(), "no stream resource: never scraped");
+        assert!(
+            c.for_streams(Some(&subtitles_only)).is_none(),
+            "no stream resource: never scraped"
+        );
     }
 
     // -- cache -------------------------------------------------------------
@@ -990,10 +1265,14 @@ mod tests {
 
     impl TestClock {
         fn new() -> Arc<Self> {
-            Arc::new(Self { base: Instant::now(), offset_ms: AtomicU64::new(0) })
+            Arc::new(Self {
+                base: Instant::now(),
+                offset_ms: AtomicU64::new(0),
+            })
         }
         fn advance(&self, by: Duration) {
-            self.offset_ms.fetch_add(by.as_millis() as u64, Ordering::SeqCst);
+            self.offset_ms
+                .fetch_add(by.as_millis() as u64, Ordering::SeqCst);
         }
         fn now(&self) -> Instant {
             self.base + Duration::from_millis(self.offset_ms.load(Ordering::SeqCst))
@@ -1006,7 +1285,11 @@ mod tests {
     }
 
     fn key(id: &str) -> CapsKey {
-        CapsKey { id: id.into(), base: format!("https://{id}.example.com/SECRET"), scope: NetworkScope::Public }
+        CapsKey {
+            id: id.into(),
+            base: format!("https://{id}.example.com/SECRET"),
+            scope: NetworkScope::Public,
+        }
     }
 
     fn kitsu_caps() -> ManifestCaps {
@@ -1044,27 +1327,65 @@ mod tests {
         cache.retain([k.clone()]);
         let calls = Arc::new(AtomicUsize::new(0));
         // Cold, waiting caller: gets the fetched caps.
-        let got = cache.caps(&k, Cold::Wait(Duration::from_secs(1)), fetcher(&calls, Duration::ZERO, Ok(kitsu_caps()))).await;
+        let got = cache
+            .caps(
+                &k,
+                Cold::Wait(Duration::from_secs(1)),
+                fetcher(&calls, Duration::ZERO, Ok(kitsu_caps())),
+            )
+            .await;
         assert_eq!(got.as_deref(), Some(&kitsu_caps()));
         // Fresh: no fetch.
-        let got = cache.caps(&k, Cold::Fallback, fetcher(&calls, Duration::ZERO, Err(AddonError::Network))).await;
+        let got = cache
+            .caps(
+                &k,
+                Cold::Fallback,
+                fetcher(&calls, Duration::ZERO, Err(AddonError::Network)),
+            )
+            .await;
         assert!(got.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // Stale: served immediately, refreshed in the background; the
         // refresh fails and the last good caps stay.
         clock.advance(CAPS_TTL + Duration::from_secs(1));
-        let got = cache.caps(&k, Cold::Fallback, fetcher(&calls, Duration::ZERO, Err(AddonError::Network))).await;
-        assert_eq!(got.as_deref(), Some(&kitsu_caps()), "stale caps are served while revalidating");
+        let got = cache
+            .caps(
+                &k,
+                Cold::Fallback,
+                fetcher(&calls, Duration::ZERO, Err(AddonError::Network)),
+            )
+            .await;
+        assert_eq!(
+            got.as_deref(),
+            Some(&kitsu_caps()),
+            "stale caps are served while revalidating"
+        );
         settle().await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(cache.peek(&k).as_deref(), Some(&kitsu_caps()), "a failed refresh keeps the last good caps");
+        assert_eq!(
+            cache.peek(&k).as_deref(),
+            Some(&kitsu_caps()),
+            "a failed refresh keeps the last good caps"
+        );
         // The failure is not retried for FAILURE_TTL, then it is.
-        cache.caps(&k, Cold::Fallback, fetcher(&calls, Duration::ZERO, Err(AddonError::Network))).await;
+        cache
+            .caps(
+                &k,
+                Cold::Fallback,
+                fetcher(&calls, Duration::ZERO, Err(AddonError::Network)),
+            )
+            .await;
         settle().await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         clock.advance(FAILURE_TTL);
         let fresh = caps(r#"{"resources":["stream"],"idPrefixes":["tt","kitsu"]}"#);
-        cache.caps(&k, Cold::Fallback, fetcher(&calls, Duration::ZERO, Ok(fresh.clone()))).await;
+        cache
+            .caps(
+                &k,
+                Cold::Fallback,
+                fetcher(&calls, Duration::ZERO, Ok(fresh.clone())),
+            )
+            .await;
         settle().await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(cache.peek(&k).as_deref(), Some(&fresh));
@@ -1078,14 +1399,37 @@ mod tests {
         cache.retain([k.clone()]);
         let calls = Arc::new(AtomicUsize::new(0));
         let wait = Cold::Wait(Duration::from_secs(1));
-        assert!(cache.caps(&k, wait, fetcher(&calls, Duration::ZERO, Err(AddonError::Status(404)))).await.is_none());
+        assert!(
+            cache
+                .caps(
+                    &k,
+                    wait,
+                    fetcher(&calls, Duration::ZERO, Err(AddonError::Status(404)))
+                )
+                .await
+                .is_none()
+        );
         // Within FAILURE_TTL: no fetch and no wait.
         let started = Instant::now();
-        assert!(cache.caps(&k, wait, fetcher(&calls, Duration::from_secs(5), Ok(kitsu_caps()))).await.is_none());
+        assert!(
+            cache
+                .caps(
+                    &k,
+                    wait,
+                    fetcher(&calls, Duration::from_secs(5), Ok(kitsu_caps()))
+                )
+                .await
+                .is_none()
+        );
         assert!(started.elapsed() < Duration::from_millis(100));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         clock.advance(FAILURE_TTL + Duration::from_secs(1));
-        assert!(cache.caps(&k, wait, fetcher(&calls, Duration::ZERO, Ok(kitsu_caps()))).await.is_some());
+        assert!(
+            cache
+                .caps(&k, wait, fetcher(&calls, Duration::ZERO, Ok(kitsu_caps())))
+                .await
+                .is_some()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
@@ -1098,7 +1442,11 @@ mod tests {
         // The first caller gives up long before the fetch answers.
         let first = tokio::time::timeout(
             Duration::from_millis(20),
-            cache.caps(&k, Cold::Wait(Duration::from_secs(5)), fetcher(&calls, Duration::from_millis(200), Ok(kitsu_caps()))),
+            cache.caps(
+                &k,
+                Cold::Wait(Duration::from_secs(5)),
+                fetcher(&calls, Duration::from_millis(200), Ok(kitsu_caps())),
+            ),
         )
         .await;
         assert!(first.is_err(), "the caller was cancelled mid-wait");
@@ -1107,7 +1455,13 @@ mod tests {
             let cache = cache.clone();
             let (k, calls) = (k.clone(), calls.clone());
             tokio::spawn(async move {
-                cache.caps(&k, Cold::Wait(Duration::from_secs(1)), fetcher(&calls, Duration::ZERO, Err(AddonError::Network))).await
+                cache
+                    .caps(
+                        &k,
+                        Cold::Wait(Duration::from_secs(1)),
+                        fetcher(&calls, Duration::ZERO, Err(AddonError::Network)),
+                    )
+                    .await
             })
         });
         for waiter in futures::future::join_all(waiters).await {
@@ -1117,13 +1471,31 @@ mod tests {
         // A plain IMDb lookup never creates an entry for an unknown addon.
         let other = key("other");
         cache.retain([k.clone(), other.clone()]);
-        assert!(cache.caps(&other, Cold::Fallback, fetcher(&calls, Duration::ZERO, Ok(kitsu_caps()))).await.is_none());
+        assert!(
+            cache
+                .caps(
+                    &other,
+                    Cold::Fallback,
+                    fetcher(&calls, Duration::ZERO, Ok(kitsu_caps()))
+                )
+                .await
+                .is_none()
+        );
         settle().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(cache.peek(&other).is_none());
         // ...but a refresh-mode lookup fetches in the background without waiting.
         let started = Instant::now();
-        assert!(cache.caps(&other, Cold::Refresh, fetcher(&calls, Duration::from_millis(50), Ok(kitsu_caps()))).await.is_none());
+        assert!(
+            cache
+                .caps(
+                    &other,
+                    Cold::Refresh,
+                    fetcher(&calls, Duration::from_millis(50), Ok(kitsu_caps()))
+                )
+                .await
+                .is_none()
+        );
         assert!(started.elapsed() < Duration::from_millis(40));
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(cache.peek(&other).is_some());
@@ -1137,7 +1509,11 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let _ = tokio::time::timeout(
             Duration::from_millis(10),
-            cache.caps(&k, Cold::Wait(Duration::from_secs(1)), fetcher(&calls, Duration::from_millis(100), Ok(kitsu_caps()))),
+            cache.caps(
+                &k,
+                Cold::Wait(Duration::from_secs(1)),
+                fetcher(&calls, Duration::from_millis(100), Ok(kitsu_caps())),
+            ),
         )
         .await;
         // Removed, then configured again with the same URL while the old
@@ -1145,7 +1521,10 @@ mod tests {
         cache.retain([]);
         cache.retain([k.clone()]);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(cache.peek(&k).is_none(), "a late fetch never repopulates a removed addon");
+        assert!(
+            cache.peek(&k).is_none(),
+            "a late fetch never repopulates a removed addon"
+        );
         // Probes publish into the current generation only.
         let epoch = cache.begin(&k).unwrap();
         cache.retain([]);

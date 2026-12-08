@@ -54,7 +54,10 @@ struct MockTransport {
 
 impl MockTransport {
     fn new(handler: impl Fn(&OutboundRequest) -> OutboundResponse + Send + Sync + 'static) -> Self {
-        Self { handler: Arc::new(handler), log: Arc::default() }
+        Self {
+            handler: Arc::new(handler),
+            log: Arc::default(),
+        }
     }
 }
 
@@ -84,7 +87,9 @@ fn xml_resp(xml: &str) -> OutboundResponse {
 
 #[tokio::test]
 async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_429() {
-    let Some(staged) = stage(&[("dist", "anilist")]) else { return };
+    let Some(staged) = stage(&[("dist", "anilist")]) else {
+        return;
+    };
     let frieren_node = json!({
         "id": 154587,
         "idMal": 52991,
@@ -168,11 +173,13 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
             }))
         } else if query.contains("streamingEpisodes") {
             assert_eq!(body["variables"]["id"], 154587);
-            json_resp(json!({ "data": { "Media": { "id": 154587, "streamingEpisodes": [
+            json_resp(
+                json!({ "data": { "Media": { "id": 154587, "streamingEpisodes": [
                 { "title": "Episode 2 - It Didn't Have to Be Magic...", "thumbnail": "https://img1.ak.crunchyroll.com/i/b.jpg" },
                 { "title": "Episode 1 - The Journey's End", "thumbnail": "https://img1.ak.crunchyroll.com/i/a.jpg" },
                 { "title": "Episode 3", "thumbnail": "http://insecure.example/c.jpg" }
-            ] } } }))
+            ] } } }),
+            )
         } else if query.contains("Studio(id") {
             assert_eq!(body["variables"]["id"], 569);
             json_resp(json!({ "data": { "Studio": { "name": "MAPPA", "media": {
@@ -214,16 +221,22 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
         }
     });
 
-    let host = PluginHost::load_with_options(&staged.0, SecretConfig::default(), Arc::new(mock), None)
-        .await
-        .unwrap();
-    assert!(host.evidence_provider_ids().contains(&"anilist".to_string()));
+    let host =
+        PluginHost::load_with_options(&staged.0, SecretConfig::default(), Arc::new(mock), None)
+            .await
+            .unwrap();
+    assert!(
+        host.evidence_provider_ids()
+            .contains(&"anilist".to_string())
+    );
 
     // 1. Seasonal lens with cursor
     let (page, _) = host
         .evidence(
             "anilist",
-            &EvidenceOp::ReadLens { lens: "seasonal:2023:fall".into() },
+            &EvidenceOp::ReadLens {
+                lens: "seasonal:2023:fall".into(),
+            },
             &EvidencePageRequest::default(),
         )
         .await;
@@ -240,7 +253,11 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
     assert_eq!(w.status, Some(WorkStatus::Releasing));
     assert_eq!(w.title, "Frieren: Beyond Journey's End");
     assert_eq!(w.next_airing_episode, Some(12));
-    assert!(w.tags.iter().any(|t| t.slug == "iyashikei" && !t.spoiler && t.rank == 88));
+    assert!(
+        w.tags
+            .iter()
+            .any(|t| t.slug == "iyashikei" && !t.spoiler && t.rank == 88)
+    );
     assert!(w.tags.iter().any(|t| t.slug == "time-skip" && t.spoiler));
     // Every lens card carries its main animation studio (non-animation studios skipped).
     assert_eq!(page.credits.len(), 1, "{:?}", page.credits);
@@ -251,39 +268,71 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
 
     // 1b. Studio catalog lens: anime works of one studio, adult titles dropped.
     let (studio, _) = host
-        .evidence("anilist", &EvidenceOp::ReadLens { lens: "studio:569".into() }, &EvidencePageRequest::default())
+        .evidence(
+            "anilist",
+            &EvidenceOp::ReadLens {
+                lens: "studio:569".into(),
+            },
+            &EvidencePageRequest::default(),
+        )
         .await;
     let studio = studio.unwrap();
     assert_eq!(studio.works.len(), 1);
     assert_eq!(studio.works[0].ids.anilist, Some(154587));
     // Its own main studio plus the queried studio, so the local studio lens always finds it.
-    let studio_ids: Vec<&str> = studio.credits.iter().map(|c| c.entity_id.as_str()).collect();
+    let studio_ids: Vec<&str> = studio
+        .credits
+        .iter()
+        .map(|c| c.entity_id.as_str())
+        .collect();
     assert_eq!(studio_ids, ["anilist:studio:11", "anilist:studio:569"]);
     assert!(studio.has_more && studio.next_cursor.is_some());
 
     // 1c. Brain-private streaming episodes: numbered, titled, https thumbnails only.
     let (eps, _) = host
-        .evidence("anilist", &EvidenceOp::ReadLens { lens: "episodes:154587".into() }, &EvidencePageRequest::default())
+        .evidence(
+            "anilist",
+            &EvidenceOp::ReadLens {
+                lens: "episodes:154587".into(),
+            },
+            &EvidencePageRequest::default(),
+        )
         .await;
     let eps = eps.unwrap();
     assert_eq!(eps.works.len(), 3);
     let number = |w: &velvet_proto::lenses::WorkEvidence| {
-        w.aliases.iter().find(|a| a.namespace == "anilist_episode").and_then(|a| a.span.as_ref()?.ep_start)
+        w.aliases
+            .iter()
+            .find(|a| a.namespace == "anilist_episode")
+            .and_then(|a| a.span.as_ref()?.ep_start)
     };
-    assert_eq!(eps.works.iter().map(number).collect::<Vec<_>>(), [Some(2), Some(1), Some(3)]);
+    assert_eq!(
+        eps.works.iter().map(number).collect::<Vec<_>>(),
+        [Some(2), Some(1), Some(3)]
+    );
     assert_eq!(eps.works[1].title, "The Journey's End");
     assert_eq!(eps.works[0].title, "It Didn't Have to Be Magic...");
     assert_eq!(eps.works[2].title, "Episode 3");
-    assert_eq!(eps.works[1].poster_url.as_deref(), Some("https://img1.ak.crunchyroll.com/i/a.jpg"));
+    assert_eq!(
+        eps.works[1].poster_url.as_deref(),
+        Some("https://img1.ak.crunchyroll.com/i/a.jpg")
+    );
     assert_eq!(eps.works[2].poster_url, None);
-    assert!(eps.works.iter().all(|w| w.kind == EntityKind::Extra && w.ids.anilist == Some(154587)));
+    assert!(
+        eps.works
+            .iter()
+            .all(|w| w.kind == EntityKind::Extra && w.ids.anilist == Some(154587))
+    );
 
     // 2. Lookup with HTML-stripped overview
     let (lookup, _) = host
         .evidence(
             "anilist",
             &EvidenceOp::Lookup {
-                ids: EvidenceIds { anilist: Some(154587), ..Default::default() },
+                ids: EvidenceIds {
+                    anilist: Some(154587),
+                    ..Default::default()
+                },
                 kind: Some(MediaKind::Anime),
             },
             &EvidencePageRequest::default(),
@@ -302,7 +351,10 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
         .evidence(
             "anilist",
             &EvidenceOp::Relations {
-                ids: EvidenceIds { anilist: Some(154587), ..Default::default() },
+                ids: EvidenceIds {
+                    anilist: Some(154587),
+                    ..Default::default()
+                },
                 kind: Some(MediaKind::Anime),
             },
             &EvidencePageRequest::default(),
@@ -318,7 +370,10 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
         .evidence(
             "anilist",
             &EvidenceOp::Credits {
-                ids: EvidenceIds { anilist: Some(154587), ..Default::default() },
+                ids: EvidenceIds {
+                    anilist: Some(154587),
+                    ..Default::default()
+                },
                 kind: Some(MediaKind::Anime),
             },
             &EvidencePageRequest::default(),
@@ -326,22 +381,41 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
         .await;
     let creds = creds.unwrap();
     assert_eq!(creds.credits.len(), 3);
-    assert!(creds.credits.iter().any(|c| c.role == CreditRole::Studio && c.name == "Madhouse"));
-    assert!(creds.credits.iter().any(|c| c.role == CreditRole::Director && c.name == "Keiichiro Saito"));
-    assert!(creds.credits.iter().any(|c| c.role == CreditRole::Composer && c.name == "Evan Call"));
+    assert!(
+        creds
+            .credits
+            .iter()
+            .any(|c| c.role == CreditRole::Studio && c.name == "Madhouse")
+    );
+    assert!(
+        creds
+            .credits
+            .iter()
+            .any(|c| c.role == CreditRole::Director && c.name == "Keiichiro Saito")
+    );
+    assert!(
+        creds
+            .credits
+            .iter()
+            .any(|c| c.role == CreditRole::Composer && c.name == "Evan Call")
+    );
 
     // 5. Typed 429 rate-limit propagation
     rate_limit.store(1, Ordering::SeqCst);
     let (limited, _) = host
         .evidence(
             "anilist",
-            &EvidenceOp::ReadLens { lens: "airing".into() },
+            &EvidenceOp::ReadLens {
+                lens: "airing".into(),
+            },
             &EvidencePageRequest::default(),
         )
         .await;
     assert_eq!(
         limited.unwrap_err(),
-        EvidenceFailure::RateLimited { retry_after: Some(Duration::from_secs(42)) }
+        EvidenceFailure::RateLimited {
+            retry_after: Some(Duration::from_secs(42))
+        }
     );
 }
 
@@ -413,9 +487,10 @@ async fn seadex_and_nyaa_v2_scrapers_fuse_curation_and_block_private_hashes() {
         other => panic!("unexpected host: {other:?}"),
     });
 
-    let host = PluginHost::load_with_options(&staged.0, SecretConfig::default(), Arc::new(mock), None)
-        .await
-        .unwrap();
+    let host =
+        PluginHost::load_with_options(&staged.0, SecretConfig::default(), Arc::new(mock), None)
+            .await
+            .unwrap();
     let mut target = ScrapeTarget::new(
         &ExternalIds::default(),
         MediaKind::Anime,
@@ -424,19 +499,35 @@ async fn seadex_and_nyaa_v2_scrapers_fuse_curation_and_block_private_hashes() {
         None,
         None,
     );
-    target.anime = AnimeIds { anilist: Some(154587), ..Default::default() };
+    target.anime = AnimeIds {
+        anilist: Some(154587),
+        ..Default::default()
+    };
     target.relative_episode = Some(8);
 
     // Zero TMDb / zero IMDb — pure AniList + TitleQuery scrape!
     let result = host.scrape_all_target_numbered(&target).await;
-    assert_eq!(result.candidates.len(), 2, "private/redacted SeaDex entries must be dropped and shared hash deduped");
-    let fused = result.hints.get(shared_hash).expect("shared hash must have fused hints");
+    assert_eq!(
+        result.candidates.len(),
+        2,
+        "private/redacted SeaDex entries must be dropped and shared hash deduped"
+    );
+    let fused = result
+        .hints
+        .get(shared_hash)
+        .expect("shared hash must have fused hints");
     assert_eq!(fused.curation.as_deref(), Some("best"));
     assert!(fused.dual_audio);
     assert_eq!(fused.release_group.as_deref(), Some("Judas"));
 
-    let nyaa_only = result.hints.get(nyaa_only_hash).expect("nyaa-only hash hints");
-    assert_eq!(nyaa_only.curation, None, "non-SeaDex plugins cannot claim curation");
+    let nyaa_only = result
+        .hints
+        .get(nyaa_only_hash)
+        .expect("nyaa-only hash hints");
+    assert_eq!(
+        nyaa_only.curation, None,
+        "non-SeaDex plugins cannot claim curation"
+    );
     assert_eq!(nyaa_only.release_group.as_deref(), Some("SubsPlease"));
 
     let shared_cand = result
@@ -444,12 +535,19 @@ async fn seadex_and_nyaa_v2_scrapers_fuse_curation_and_block_private_hashes() {
         .iter()
         .find(|c| c.info_hash.as_deref() == Some(shared_hash))
         .unwrap();
-    assert_eq!(shared_cand.seeders, 412, "merged duplicate must carry Nyaa seeders");
+    assert_eq!(
+        shared_cand.seeders, 412,
+        "merged duplicate must carry Nyaa seeders"
+    );
     assert_eq!(shared_cand.release_group.as_deref(), Some("Judas"));
 
     // Non-anime Movie/TV scrape MUST NOT invoke nyaa or seadex at all!
     let western_movie = ScrapeTarget::new(
-        &ExternalIds { tmdb: Some(693134), imdb: Some("tt15239678".into()), trakt: None },
+        &ExternalIds {
+            tmdb: Some(693134),
+            imdb: Some("tt15239678".into()),
+            trakt: None,
+        },
         MediaKind::Movie,
         "Dune: Part Two",
         Some(2024),
@@ -457,7 +555,10 @@ async fn seadex_and_nyaa_v2_scrapers_fuse_curation_and_block_private_hashes() {
         None,
     );
     let western = host.scrape_all_target_numbered(&western_movie).await;
-    assert!(western.candidates.is_empty(), "nyaa/seadex must never scrape non-anime movies");
+    assert!(
+        western.candidates.is_empty(),
+        "nyaa/seadex must never scrape non-anime movies"
+    );
 }
 
 #[tokio::test]
@@ -472,7 +573,8 @@ async fn seadex_curation_spoof_by_renamed_component_and_nyaa_wrong_episode_are_b
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let tmp = Staged(std::env::temp_dir().join(format!("velvet-spoof-{}-{nonce}", std::process::id())));
+    let tmp =
+        Staged(std::env::temp_dir().join(format!("velvet-spoof-{}-{nonce}", std::process::id())));
     std::fs::create_dir_all(&tmp.0).unwrap();
     // Copy seadex.component.wasm under a non-canonical filename so the guest still claims
     // `meta.id = "seadex"` and emits `curation-hint: "seadex:best"` — host must strip curation!
@@ -555,7 +657,10 @@ async fn seadex_curation_spoof_by_renamed_component_and_nyaa_wrong_episode_are_b
         None,
         None,
     );
-    target.anime = AnimeIds { anilist: Some(154587), ..Default::default() };
+    target.anime = AnimeIds {
+        anilist: Some(154587),
+        ..Default::default()
+    };
     target.relative_episode = Some(8);
 
     let result = host.scrape_all_target_numbered(&target).await;
@@ -568,23 +673,51 @@ async fn seadex_curation_spoof_by_renamed_component_and_nyaa_wrong_episode_are_b
         "9999999999999999999999999999999999999999",
     ] {
         assert!(
-            result.candidates.iter().all(|c| c.info_hash.as_deref() != Some(blocked)),
+            result
+                .candidates
+                .iter()
+                .all(|c| c.info_hash.as_deref() != Some(blocked)),
             "hash {blocked} must never survive an episode 08 scrape"
         );
     }
     // Missing tracker entry must be rejected by SeaDex.
     assert!(
-        result.candidates.iter().all(|c| c.info_hash.as_deref() != Some("4444444444444444444444444444444444444444")),
+        result
+            .candidates
+            .iter()
+            .all(|c| c.info_hash.as_deref() != Some("4444444444444444444444444444444444444444")),
         "SeaDex entry without explicit public tracker must be dropped"
     );
     // CDATA must NOT entity-decode `&amp;`!
-    let ep8 = result.candidates.iter().find(|c| c.info_hash.as_deref() == Some(h_ep8)).unwrap();
-    assert!(ep8.raw_title.contains("&amp;"), "CDATA text must remain literal: {}", ep8.raw_title);
+    let ep8 = result
+        .candidates
+        .iter()
+        .find(|c| c.info_hash.as_deref() == Some(h_ep8))
+        .unwrap();
+    assert!(
+        ep8.raw_title.contains("&amp;"),
+        "CDATA text must remain literal: {}",
+        ep8.raw_title
+    );
     // SeaDex-only candidate must not fabricate resolution or source tags.
-    let spoof_cand = result.candidates.iter().find(|c| c.info_hash.as_deref() == Some(h_spoof)).unwrap();
-    assert!(!spoof_cand.raw_title.contains("1080p") && !spoof_cand.raw_title.contains("BluRay"), "{}", spoof_cand.raw_title);
+    let spoof_cand = result
+        .candidates
+        .iter()
+        .find(|c| c.info_hash.as_deref() == Some(h_spoof))
+        .unwrap();
+    assert!(
+        !spoof_cand.raw_title.contains("1080p") && !spoof_cand.raw_title.contains("BluRay"),
+        "{}",
+        spoof_cand.raw_title
+    );
     // Spoofed component filename must NEVER be granted curation trust even though guest claimed `meta.id = "seadex"`.
     let spoof_hints = result.hints.get(h_spoof).expect("spoof hash hints");
-    assert_eq!(spoof_hints.curation, None, "non-canonical component filename must not assert SeaDex curation");
-    assert!(!spoof_hints.dual_audio, "non-canonical component filename must not assert dualAudio curation");
+    assert_eq!(
+        spoof_hints.curation, None,
+        "non-canonical component filename must not assert SeaDex curation"
+    );
+    assert!(
+        !spoof_hints.dual_audio,
+        "non-canonical component filename must not assert dualAudio curation"
+    );
 }

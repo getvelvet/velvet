@@ -135,12 +135,20 @@ mod tests {
         let url = "http://192.168.1.50:7420/remote#setup?token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let plain = render_terminal_qr(url, false).unwrap();
         let lines: Vec<&str> = plain.lines().collect();
-        assert!(lines.len() >= 18 && lines.len() <= 35, "unexpected height: {}", lines.len());
+        assert!(
+            lines.len() >= 18 && lines.len() <= 35,
+            "unexpected height: {}",
+            lines.len()
+        );
 
         let width = lines[0].chars().count();
         assert!(width >= 37, "expected >= 37 modules wide, got {width}");
         for line in &lines {
-            assert_eq!(line.chars().count(), width, "all rows must have identical width");
+            assert_eq!(
+                line.chars().count(),
+                width,
+                "all rows must have identical width"
+            );
             assert!(
                 line.chars().all(|c| matches!(c, '█' | '▀' | '▄' | ' ')),
                 "unexpected character in plain QR"
@@ -193,7 +201,10 @@ mod tests {
         assert!(svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg""#));
         assert!(svg.contains(r##"fill="#F2EFEA""##));
         assert!(svg.contains(r##"fill="#0A0908""##));
-        assert!(svg.contains("M4,4h7v1h-7z"), "top-left finder bar starts after 4-module quiet zone");
+        assert!(
+            svg.contains("M4,4h7v1h-7z"),
+            "top-left finder bar starts after 4-module quiet zone"
+        );
         assert!(svg.ends_with("</svg>"));
         assert_ne!(
             svg,

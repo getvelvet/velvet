@@ -414,7 +414,7 @@ def check_discovery_catalog_parity() -> None:
     # Only active rows count: a commented-out row must read as drift, not as a match.
     rs_body = strip_comments(rs_block.group(1))
     zig_body = strip_comments(zig_block.group(1))
-    rs_cats = re.findall(r'\bcat\("([^"]+)",\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]+)"\)', rs_body)
+    rs_cats = re.findall(r'\bcat\(\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]+)",?\s*\)', rs_body)
     zig_cats = re.findall(
         r'\.id = "([^"]+)",\s*\.label = "([^"]+)",\s*\.group = "([^"]+)",\s*\.section = "([^"]+)"',
         zig_body,

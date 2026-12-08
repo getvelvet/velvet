@@ -52,7 +52,10 @@ impl std::fmt::Display for LibraryEditError {
             Self::AlreadyExists(id) => write!(f, "local library '{id}' already exists"),
             Self::NotFound(id) => write!(f, "local library '{id}' was not found"),
             Self::LimitReached => {
-                write!(f, "at most {MAX_LOCAL_LIBRARIES} local libraries are supported")
+                write!(
+                    f,
+                    "at most {MAX_LOCAL_LIBRARIES} local libraries are supported"
+                )
             }
             Self::Storage(msg) => f.write_str(msg),
         }
@@ -87,8 +90,7 @@ pub(crate) fn validate_library_id(id: &str) -> Result<&str, LibraryEditError> {
         .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     if !first_ok
         || trimmed.len() > MAX_LIBRARY_ID_LEN
-        || !bytes
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        || !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
     {
         return Err(LibraryEditError::InvalidInput(format!(
             "library id must be 1-{MAX_LIBRARY_ID_LEN} lowercase letters, digits, hyphens, or underscores starting with a letter or digit"
@@ -124,7 +126,9 @@ pub(crate) fn validate_library_path_raw(raw: &str) -> Result<PathBuf, LibraryEdi
     Ok(PathBuf::from(trimmed))
 }
 
-pub(crate) fn validate_sentinel_raw(raw: Option<String>) -> Result<Option<String>, LibraryEditError> {
+pub(crate) fn validate_sentinel_raw(
+    raw: Option<String>,
+) -> Result<Option<String>, LibraryEditError> {
     let Some(s) = raw else {
         return Ok(None);
     };
@@ -183,7 +187,10 @@ pub(crate) fn slugify_library_id(name: &str, existing: &[LocalLibraryConfig]) ->
             return candidate;
         }
     }
-    format!("library-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+    format!(
+        "library-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    )
 }
 
 /// Resolve a configured `velvet.toml` path (following a symlink alias if one
@@ -225,9 +232,9 @@ pub(crate) fn commit_toml_edit(
         Ok(raw) => {
             let text = String::from_utf8(raw.clone())
                 .map_err(|_| LibraryEditError::Storage("velvet.toml is not valid UTF-8".into()))?;
-            let parsed = text
-                .parse::<toml_edit::DocumentMut>()
-                .map_err(|_| LibraryEditError::Storage("velvet.toml has invalid TOML syntax".into()))?;
+            let parsed = text.parse::<toml_edit::DocumentMut>().map_err(|_| {
+                LibraryEditError::Storage("velvet.toml has invalid TOML syntax".into())
+            })?;
             (Some(raw), parsed)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => (None, toml_edit::DocumentMut::new()),
@@ -238,8 +245,9 @@ pub(crate) fn commit_toml_edit(
         }
     };
 
-    let current = parse_libraries_from_doc(&doc)
-        .map_err(|e| LibraryEditError::Storage(format!("invalid local_libraries in velvet.toml: {e}")))?;
+    let current = parse_libraries_from_doc(&doc).map_err(|e| {
+        LibraryEditError::Storage(format!("invalid local_libraries in velvet.toml: {e}"))
+    })?;
 
     let affected = match op {
         TomlOp::Add(cfg) => {
@@ -483,6 +491,8 @@ fn ensure_regular_or_missing(path: &Path) -> Result<(), LibraryEditError> {
             "config path is not a regular file".into(),
         )),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(LibraryEditError::Storage(format!("stat config failed: {e}"))),
+        Err(e) => Err(LibraryEditError::Storage(format!(
+            "stat config failed: {e}"
+        ))),
     }
 }

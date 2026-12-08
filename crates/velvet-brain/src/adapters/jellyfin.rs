@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::http::Method;
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use velvet_artwork::ArtworkVariant;
@@ -23,9 +23,9 @@ use velvet_proto::{AdapterKind, MediaKind};
 
 use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl};
 use super::{
-    AdapterProbeResult, RawAdapterItem, RawAdapterVariant, RawWatchObservation,
-    clamp_str, normalize_audio_codec, normalize_container, normalize_sub_codec,
-    normalize_video_codec, parse_positive_i64,
+    AdapterProbeResult, RawAdapterItem, RawAdapterVariant, RawWatchObservation, clamp_str,
+    normalize_audio_codec, normalize_container, normalize_sub_codec, normalize_video_codec,
+    parse_positive_i64,
 };
 use crate::preflight::{AudioTrackJson, EVIDENCE_HDR, EVIDENCE_TRACKS_COMPLETE, SubTrackJson};
 
@@ -36,14 +36,19 @@ const MAX_ITEMS: usize = 50_000;
 const TICKS_PER_SEC: f64 = 10_000_000.0;
 const TICKS_PER_MS: i64 = 10_000;
 
-fn auth_headers(secret: &AdapterSecret, device_id: &str) -> Result<Vec<(String, String)>, AdapterError> {
+fn auth_headers(
+    secret: &AdapterSecret,
+    device_id: &str,
+) -> Result<Vec<(String, String)>, AdapterError> {
     let token = secret
         .token
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .ok_or(AdapterError::Unauthorized)?;
-    if token.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
+    if token
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
         || device_id
             .bytes()
             .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
@@ -273,8 +278,8 @@ pub async fn authenticate_by_name(
         #[serde(default)]
         server_id: Option<String>,
     }
-    let reply: AuthReply =
-        serde_json::from_slice(&resp.body).map_err(|_| AdapterError::NotAServer(AdapterKind::Jellyfin))?;
+    let reply: AuthReply = serde_json::from_slice(&resp.body)
+        .map_err(|_| AdapterError::NotAServer(AdapterKind::Jellyfin))?;
     if reply.access_token.trim().is_empty() || !valid_jellyfin_id(&reply.user.id) {
         return Err(AdapterError::NotAServer(AdapterKind::Jellyfin));
     }
@@ -288,7 +293,12 @@ async fn resolve_user_id(
     headers: &[(String, String)],
     timeout: Duration,
 ) -> Result<String, AdapterError> {
-    if let Some(uid) = secret.user_id.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+    if let Some(uid) = secret
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
         if !valid_jellyfin_id(uid) {
             return Err(AdapterError::InvalidResponse);
         }
@@ -341,8 +351,8 @@ async fn resolve_user_id(
     if !(200..300).contains(&resp.status) {
         return Err(AdapterError::Status(resp.status));
     }
-    let users: Vec<JellyfinUser> =
-        serde_json::from_slice(&resp.body).map_err(|_| AdapterError::NotAServer(AdapterKind::Jellyfin))?;
+    let users: Vec<JellyfinUser> = serde_json::from_slice(&resp.body)
+        .map_err(|_| AdapterError::NotAServer(AdapterKind::Jellyfin))?;
     let active: Vec<JellyfinUser> = users
         .into_iter()
         .filter(|u| !u.policy.as_ref().is_some_and(|p| p.is_disabled) && valid_jellyfin_id(&u.id))
@@ -389,7 +399,8 @@ pub async fn probe(
         return Err(AdapterError::Unauthorized);
     }
     let info: SystemInfo = if (200..300).contains(&resp.status) {
-        serde_json::from_slice(&resp.body).map_err(|_| AdapterError::NotAServer(AdapterKind::Jellyfin))?
+        serde_json::from_slice(&resp.body)
+            .map_err(|_| AdapterError::NotAServer(AdapterKind::Jellyfin))?
     } else {
         let pub_url = base.join_segments(&["System", "Info", "Public"], &[])?;
         let pub_resp = http
@@ -480,8 +491,7 @@ async fn fetch_views(
         .collect())
 }
 
-type SeriesProviderMap =
-    HashMap<String, (Option<i64>, Option<String>, Option<i64>, Vec<String>)>;
+type SeriesProviderMap = HashMap<String, (Option<i64>, Option<String>, Option<i64>, Vec<String>)>;
 
 pub async fn sync_inventory(
     http: &AdapterHttp,
@@ -515,7 +525,10 @@ pub async fn sync_inventory(
                     "configured Jellyfin library was not found on server",
                 ));
             };
-            if !selected.iter().any(|existing: &Option<String>| existing.as_deref() == Some(id)) {
+            if !selected
+                .iter()
+                .any(|existing: &Option<String>| existing.as_deref() == Some(id))
+            {
                 selected.push(Some(id.clone()));
             }
         }
@@ -598,7 +611,11 @@ pub async fn sync_inventory(
             timeout,
             parent_id: parent_id.as_deref(),
             slots,
-            enable_user_data: if secret.import_watch_state { "true" } else { "false" },
+            enable_user_data: if secret.import_watch_state {
+                "true"
+            } else {
+                "false"
+            },
         };
         let query = &query;
         // Pages are requested ahead (tagged with their StartIndex) but consumed
@@ -626,7 +643,8 @@ pub async fn sync_inventory(
                     continue;
                 }
                 added_this_page += 1;
-                if let Some(converted) = convert_item(item, &series_providers, secret.import_watch_state)
+                if let Some(converted) =
+                    convert_item(item, &series_providers, secret.import_watch_state)
                 {
                     raw_items.push(converted);
                     if raw_items.len() >= MAX_ITEMS {
@@ -683,7 +701,10 @@ impl ItemsQuery<'_> {
         let mut query = vec![
             ("Recursive", "true"),
             ("IncludeItemTypes", "Movie,Episode"),
-            ("Fields", "ProviderIds,MediaSources,MediaStreams,Path,Overview,Genres,DateCreated"),
+            (
+                "Fields",
+                "ProviderIds,MediaSources,MediaStreams,Path,Overview,Genres,DateCreated",
+            ),
             ("EnableUserData", self.enable_user_data),
             ("StartIndex", start_s.as_str()),
             ("Limit", limit_s.as_str()),
@@ -691,7 +712,9 @@ impl ItemsQuery<'_> {
         if let Some(pid) = self.parent_id {
             query.push(("ParentId", pid));
         }
-        let url = self.base.join_segments(&["Users", self.user_id, "Items"], &query)?;
+        let url = self
+            .base
+            .join_segments(&["Users", self.user_id, "Items"], &query)?;
         let _slot = self.slots.acquire().await;
         let resp = self
             .http
@@ -1190,7 +1213,8 @@ pub async fn report_progress(
     // resume position for the resolved Jellyfin user.
     let timeout = Duration::from_millis(adapter_timeout_ms(secret.timeout_ms));
     if let Ok(user_id) = resolve_user_id(http, &base, secret, &headers, timeout).await
-        && let Ok(ud_url) = base.join_segments(&["Users", &user_id, "Items", upstream_id, "UserData"], &[])
+        && let Ok(ud_url) =
+            base.join_segments(&["Users", &user_id, "Items", upstream_id, "UserData"], &[])
         && let Ok(ud_body) = serde_json::to_vec(&json!({
             "PlaybackPositionTicks": ticks,
         }))
@@ -1233,7 +1257,11 @@ pub async fn set_watched(
         .execute_capped(
             secret.scope(),
             AdapterRequest {
-                method: if watched { Method::POST } else { Method::DELETE },
+                method: if watched {
+                    Method::POST
+                } else {
+                    Method::DELETE
+                },
                 url,
                 headers,
                 body: None,

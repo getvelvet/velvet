@@ -35,7 +35,8 @@ pub(crate) async fn title_works_conn(
         .await?;
     let mut ids = Vec::new();
     while let Some(row) = rows.next().await? {
-        if row.get::<i64>(2)? != 0 || crate::works::normalize_title(&row.get::<String>(1)?) == norm {
+        if row.get::<i64>(2)? != 0 || crate::works::normalize_title(&row.get::<String>(1)?) == norm
+        {
             ids.push(row.get(0)?);
             if ids.len() == 2 {
                 break;
@@ -88,7 +89,11 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
         }
     }
     drop(columns);
-    conn.execute("ALTER TABLE local_libraries ADD COLUMN sentinel_stamp TEXT", ()).await?;
+    conn.execute(
+        "ALTER TABLE local_libraries ADD COLUMN sentinel_stamp TEXT",
+        (),
+    )
+    .await?;
     Ok(())
 }
 
@@ -716,9 +721,12 @@ impl VelvetDb {
         missing: &[String],
     ) -> Result<()> {
         let fail_after = self.local_scan_fail_limit();
-        self.bulk_write_tx("failed to commit local inventory", async |conn: &Connection| {
-            write_scan(conn, fail_after, libraries, updates, missing).await
-        })
+        self.bulk_write_tx(
+            "failed to commit local inventory",
+            async |conn: &Connection| {
+                write_scan(conn, fail_after, libraries, updates, missing).await
+            },
+        )
         .await
     }
 }
@@ -730,7 +738,8 @@ const UPSERT_LIBRARY: &str = "INSERT INTO local_libraries
      root_dev=excluded.root_dev, root_ino=excluded.root_ino, status=excluded.status,
      last_scan_at=excluded.last_scan_at, scan_ms=excluded.scan_ms,
      sentinel_stamp=excluded.sentinel_stamp";
-const VACATE_PATH: &str = "UPDATE local_files SET rel_path='/' || file_id, missing_since=COALESCE(missing_since,?4)
+const VACATE_PATH: &str =
+    "UPDATE local_files SET rel_path='/' || file_id, missing_since=COALESCE(missing_since,?4)
      WHERE (file_id=?1 AND (library_id!=?2 OR rel_path!=?3))
         OR (library_id=?2 AND rel_path=?3 AND file_id!=?1)";
 const UPSERT_FILE: &str = "INSERT INTO local_files VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,NULL,?18)
@@ -786,7 +795,12 @@ async fn write_scan(
         let f = &update.file;
         conn.prepare_cached(VACATE_PATH)
             .await?
-            .execute((f.file_id.as_str(), f.library_id.as_str(), f.rel_path.as_str(), now.as_str()))
+            .execute((
+                f.file_id.as_str(),
+                f.library_id.as_str(),
+                f.rel_path.as_str(),
+                now.as_str(),
+            ))
             .await?;
     }
     for (written, update) in updates.iter().enumerate() {
@@ -795,9 +809,26 @@ async fn write_scan(
         let r = f.revision;
         conn.prepare_cached(UPSERT_FILE)
             .await?
-            .execute(params![f.file_id.as_str(), f.uid.as_str(), f.library_id.as_str(), f.rel_path.as_str(),
-                r.dev,r.ino,r.size_bytes,r.mtime_ns,f.os_hash.as_deref(),f.probed_fp,f.media_kind.as_str(),
-                f.title.as_str(),f.year,f.tmdb_id,f.imdb_id.as_deref(),f.work_id,f.match_state,now.as_str()])
+            .execute(params![
+                f.file_id.as_str(),
+                f.uid.as_str(),
+                f.library_id.as_str(),
+                f.rel_path.as_str(),
+                r.dev,
+                r.ino,
+                r.size_bytes,
+                r.mtime_ns,
+                f.os_hash.as_deref(),
+                f.probed_fp,
+                f.media_kind.as_str(),
+                f.title.as_str(),
+                f.year,
+                f.tmdb_id,
+                f.imdb_id.as_deref(),
+                f.work_id,
+                f.match_state,
+                now.as_str()
+            ])
             .await?;
         conn.prepare_cached(DELETE_FILE_UNITS)
             .await?
@@ -877,7 +908,12 @@ mod tests {
                 uid: format!("loc:{n:03}"),
                 library_id: "lib".into(),
                 rel_path: format!("Show/{label}.S01E{n:02}.mkv"),
-                revision: FileRevision { dev: 1, ino: n + 10, size_bytes: 1 << 20, mtime_ns: 7 },
+                revision: FileRevision {
+                    dev: 1,
+                    ino: n + 10,
+                    size_bytes: 1 << 20,
+                    mtime_ns: 7,
+                },
                 os_hash: Some(format!("{label}{n:012}")),
                 probed_fp: 1,
                 media_kind: "series".into(),
@@ -889,7 +925,11 @@ mod tests {
                 match_state: 1,
                 missing_since: None,
             },
-            units: vec![LocalUnit { season: 1, episode: n, abs_episode: None }],
+            units: vec![LocalUnit {
+                season: 1,
+                episode: n,
+                abs_episode: None,
+            }],
             sidecars: sidecars
                 .iter()
                 .map(|p| LocalSidecar {
@@ -907,7 +947,9 @@ mod tests {
         }
     }
 
-    async fn snapshot(db: &VelvetDb) -> Vec<(String, String, Option<String>, Option<String>, usize)> {
+    async fn snapshot(
+        db: &VelvetDb,
+    ) -> Vec<(String, String, Option<String>, Option<String>, usize)> {
         let sidecars = db.local_sidecar_inventory().await.unwrap();
         let mut out: Vec<_> = db
             .local_inventory()
@@ -934,12 +976,18 @@ mod tests {
         let missing: Vec<String> = (1..=5).map(|n| format!("f{n:03}")).collect();
         for fail_after in [0, 1, 32] {
             db.set_local_scan_failpoint(Some(fail_after));
-            assert!(db.apply_local_scan(&[library()], &next, &missing).await.is_err());
+            assert!(
+                db.apply_local_scan(&[library()], &next, &missing)
+                    .await
+                    .is_err()
+            );
             db.set_local_scan_failpoint(None);
             assert_eq!(snapshot(&db).await, before);
         }
 
-        db.apply_local_scan(&[library()], &next, &missing).await.unwrap();
+        db.apply_local_scan(&[library()], &next, &missing)
+            .await
+            .unwrap();
         let after = snapshot(&db).await;
         assert_eq!(after.iter().filter(|f| f.3.is_none()).count(), 55);
         let renamed = after.iter().find(|f| f.0 == "f020").unwrap();

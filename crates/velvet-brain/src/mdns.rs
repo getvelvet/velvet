@@ -231,10 +231,22 @@ mod tests {
 
     #[test]
     fn normalize_friendly_host_accepts_velvet_and_conflict_suffixes_only() {
-        assert_eq!(normalize_friendly_host("velvet.local."), Some("velvet.local".into()));
-        assert_eq!(normalize_friendly_host("VELVET.LOCAL"), Some("velvet.local".into()));
-        assert_eq!(normalize_friendly_host("velvet-2.local."), Some("velvet-2.local".into()));
-        assert_eq!(normalize_friendly_host("velvet-12.local"), Some("velvet-12.local".into()));
+        assert_eq!(
+            normalize_friendly_host("velvet.local."),
+            Some("velvet.local".into())
+        );
+        assert_eq!(
+            normalize_friendly_host("VELVET.LOCAL"),
+            Some("velvet.local".into())
+        );
+        assert_eq!(
+            normalize_friendly_host("velvet-2.local."),
+            Some("velvet-2.local".into())
+        );
+        assert_eq!(
+            normalize_friendly_host("velvet-12.local"),
+            Some("velvet-12.local".into())
+        );
         for bad in [
             "",
             "attacker.local",

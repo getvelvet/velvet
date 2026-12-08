@@ -15,8 +15,8 @@ use tokio::task::JoinSet;
 use super::clock;
 use super::ring::{BodyLease, Generation, PopOutcome, PushOutcome, Slot};
 use super::{
-    FallbackReason, PlaybackLane, ReadAheadMetrics, ReadAheadMode, ReadAheadService,
-    UpstreamFault, ValidatedUpstream,
+    FallbackReason, PlaybackLane, ReadAheadMetrics, ReadAheadMode, ReadAheadService, UpstreamFault,
+    ValidatedUpstream,
 };
 
 const SPECULATIVE_HEADER_TIMEOUT: Duration = Duration::from_secs(5);

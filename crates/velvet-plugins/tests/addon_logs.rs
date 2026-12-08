@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::json;
-use velvet_plugins::{AddonSecret, HttpTransport, OutboundRequest, OutboundResponse, PluginHost, SecretConfig};
+use velvet_plugins::{
+    AddonSecret, HttpTransport, OutboundRequest, OutboundResponse, PluginHost, SecretConfig,
+};
 use velvet_proto::{ExternalIds, MediaKind, ProviderStatus};
 
 const ADDON_SECRET: &str = "eyJkZWJyaWRBcGlLZXkiOiJTRUNSRVQtUkQta2V5LTk5In0";
@@ -21,8 +23,13 @@ struct MockTransport {
 }
 
 impl MockTransport {
-    fn new(handler: impl Fn(&OutboundRequest) -> (u64, u16, Vec<u8>) + Send + Sync + 'static) -> Self {
-        Self { handler: Arc::new(handler), log: Arc::default() }
+    fn new(
+        handler: impl Fn(&OutboundRequest) -> (u64, u16, Vec<u8>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            handler: Arc::new(handler),
+            log: Arc::default(),
+        }
     }
     fn requests(&self) -> Vec<OutboundRequest> {
         self.log.lock().unwrap().clone()
@@ -35,17 +42,27 @@ impl HttpTransport for MockTransport {
         let (delay, status, body) = (self.handler)(&req);
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(delay)).await;
-            Ok(OutboundResponse { status, headers: Vec::new(), body })
+            Ok(OutboundResponse {
+                status,
+                headers: Vec::new(),
+                body,
+            })
         })
     }
 }
 
 fn addon(url: &str) -> AddonSecret {
-    AddonSecret { url: url.into(), ..Default::default() }
+    AddonSecret {
+        url: url.into(),
+        ..Default::default()
+    }
 }
 
 fn assert_no_addon_secret(label: &str, text: &str) {
-    assert!(!text.contains(ADDON_SECRET), "{label} leaked the addon URL secret: {text}");
+    assert!(
+        !text.contains(ADDON_SECRET),
+        "{label} leaked the addon URL secret: {text}"
+    );
 }
 
 /// Collects everything written by `tracing` while installed.
@@ -80,39 +97,86 @@ async fn addon_failures_and_config_problems_never_log_urls() {
     let dir = std::env::temp_dir().join(format!("velvet-addon-logs-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mock = MockTransport::new(|req| match req.url.host_str() {
-        Some("down.example.com") => (0, 500, format!("{{\"error\":\"bad key {ADDON_SECRET}\"}}").into_bytes()),
+        Some("down.example.com") => (
+            0,
+            500,
+            format!("{{\"error\":\"bad key {ADDON_SECRET}\"}}").into_bytes(),
+        ),
         Some("junk.example.com") => (0, 200, format!("not json {ADDON_SECRET}").into_bytes()),
         Some("slow.example.com") => (3_000, 200, json!({"streams": []}).to_string().into_bytes()),
         _ => (0, 404, b"{}".to_vec()),
     });
     let secrets = SecretConfig {
         addons: [
-                ("down", addon(&format!("https://down.example.com/{ADDON_SECRET}"))),
-                ("junk", addon(&format!("https://junk.example.com/{ADDON_SECRET}"))),
-                ("slow", AddonSecret { timeout_ms: Some(500), ..addon(&format!("https://slow.example.com/{ADDON_SECRET}")) }),
-                // Config problems: plain http without opt-in, loopback, a query, an IP literal.
-                ("plain", addon(&format!("http://plain.example.com/{ADDON_SECRET}"))),
-                ("loop", addon(&format!("https://127.0.0.1/{ADDON_SECRET}"))),
-                ("query", addon(&format!("https://q.example.com/x?key={ADDON_SECRET}"))),
-                ("lan", addon(&format!("https://192.168.1.4:8443/{ADDON_SECRET}"))),
+            (
+                "down",
+                addon(&format!("https://down.example.com/{ADDON_SECRET}")),
+            ),
+            (
+                "junk",
+                addon(&format!("https://junk.example.com/{ADDON_SECRET}")),
+            ),
+            (
+                "slow",
+                AddonSecret {
+                    timeout_ms: Some(500),
+                    ..addon(&format!("https://slow.example.com/{ADDON_SECRET}"))
+                },
+            ),
+            // Config problems: plain http without opt-in, loopback, a query, an IP literal.
+            (
+                "plain",
+                addon(&format!("http://plain.example.com/{ADDON_SECRET}")),
+            ),
+            ("loop", addon(&format!("https://127.0.0.1/{ADDON_SECRET}"))),
+            (
+                "query",
+                addon(&format!("https://q.example.com/x?key={ADDON_SECRET}")),
+            ),
+            (
+                "lan",
+                addon(&format!("https://192.168.1.4:8443/{ADDON_SECRET}")),
+            ),
         ]
         .into_iter()
         .map(|(id, a)| (id.to_string(), a))
         .collect(),
         ..Default::default()
     };
-    let host = PluginHost::load_from_dir_with_transport(&dir, secrets, Arc::new(mock.clone())).await.unwrap();
-    let ids = ExternalIds { imdb: Some("tt0133093".into()), ..Default::default() };
-    let streams = host.scrape_all(&ids, MediaKind::Movie, "x", None, None, None).await;
+    let host = PluginHost::load_from_dir_with_transport(&dir, secrets, Arc::new(mock.clone()))
+        .await
+        .unwrap();
+    let ids = ExternalIds {
+        imdb: Some("tt0133093".into()),
+        ..Default::default()
+    };
+    let streams = host
+        .scrape_all(&ids, MediaKind::Movie, "x", None, None, None)
+        .await;
     assert!(streams.is_empty());
     let probed = host.probe_addons().await;
-    let hosts: Vec<String> = mock.requests().iter().map(|r| r.url.host_str().unwrap().to_string()).collect();
-    assert!(hosts.iter().all(|h| ["down.example.com", "junk.example.com", "slow.example.com"].contains(&h.as_str())), "{hosts:?}");
+    let hosts: Vec<String> = mock
+        .requests()
+        .iter()
+        .map(|r| r.url.host_str().unwrap().to_string())
+        .collect();
+    assert!(
+        hosts.iter().all(
+            |h| ["down.example.com", "junk.example.com", "slow.example.com"].contains(&h.as_str())
+        ),
+        "{hosts:?}"
+    );
     drop(_guard);
 
     let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-    assert!(logs.contains("custom addon skipped") && logs.contains("scraper failed"), "{logs}");
-    assert!(logs.contains("down: HTTP 500") && logs.contains("timed out after 500 ms"), "{logs}");
+    assert!(
+        logs.contains("custom addon skipped") && logs.contains("scraper failed"),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("down: HTTP 500") && logs.contains("timed out after 500 ms"),
+        "{logs}"
+    );
     assert_no_addon_secret("logs", &logs);
     assert_no_addon_secret("probe listing", &serde_json::to_string(&probed).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
@@ -177,18 +241,34 @@ async fn manifest_and_subtitle_paths_never_log_addon_urls() {
     });
     let secrets = SecretConfig {
         addons: [
-            ("anime", addon(&format!("https://anime.example.com/{ADDON_SECRET}"))),
-            ("down", addon(&format!("https://down.example.com/{ADDON_SECRET}"))),
-            ("junk", addon(&format!("https://junk.example.com/{ADDON_SECRET}"))),
+            (
+                "anime",
+                addon(&format!("https://anime.example.com/{ADDON_SECRET}")),
+            ),
+            (
+                "down",
+                addon(&format!("https://down.example.com/{ADDON_SECRET}")),
+            ),
+            (
+                "junk",
+                addon(&format!("https://junk.example.com/{ADDON_SECRET}")),
+            ),
         ]
         .into_iter()
         .map(|(id, a)| (id.to_string(), a))
         .collect(),
         ..Default::default()
     };
-    let host = PluginHost::load_from_dir_with_transport(&dir, secrets, Arc::new(mock.clone())).await.unwrap();
-    let ids = ExternalIds { tmdb: Some(1429), imdb: None, trakt: None };
-    let mut kitsu = velvet_plugins::ScrapeTarget::new(&ids, MediaKind::Anime, "x", None, Some(1), Some(30));
+    let host = PluginHost::load_from_dir_with_transport(&dir, secrets, Arc::new(mock.clone()))
+        .await
+        .unwrap();
+    let ids = ExternalIds {
+        tmdb: Some(1429),
+        imdb: None,
+        trakt: None,
+    };
+    let mut kitsu =
+        velvet_plugins::ScrapeTarget::new(&ids, MediaKind::Anime, "x", None, Some(1), Some(30));
     kitsu.anime.kitsu = Some(8671);
     kitsu.relative_episode = Some(6);
     // Cold manifests (one good, one failing, one junk), then a kitsu scrape
@@ -200,25 +280,48 @@ async fn manifest_and_subtitle_paths_never_log_addon_urls() {
     let found = host.addon_subtitles(&kitsu, &["en".to_string()]).await;
     assert_eq!(found.len(), 3);
     let source = host.addon_subtitle_source();
-    let clean = host.fetch_addon_subtitle(&found[0].ticket).await.unwrap().unwrap();
+    let clean = host
+        .fetch_addon_subtitle(&found[0].ticket)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!source.reveals_secret(&clean), "an ordinary file is served");
-    let failed = host.fetch_addon_subtitle(&found[1].ticket).await.unwrap_err();
-    let echoed = host.fetch_addon_subtitle(&found[2].ticket).await.unwrap().unwrap();
-    assert!(source.reveals_secret(&echoed), "a successful download that echoes the addon config is flagged");
+    let failed = host
+        .fetch_addon_subtitle(&found[1].ticket)
+        .await
+        .unwrap_err();
+    let echoed = host
+        .fetch_addon_subtitle(&found[2].ticket)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        source.reveals_secret(&echoed),
+        "a successful download that echoes the addon config is flagged"
+    );
     let probed = host.probe_addons().await;
     // Let detached manifest tasks finish logging.
     tokio::time::sleep(Duration::from_millis(50)).await;
     drop(_guard);
 
     let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-    for expected in ["addon manifest refresh failed", "addon subtitle fetch failed", "scraper failed", "HTTP 500"] {
+    for expected in [
+        "addon manifest refresh failed",
+        "addon subtitle fetch failed",
+        "scraper failed",
+        "HTTP 500",
+    ] {
         assert!(logs.contains(expected), "missing {expected:?}: {logs}");
     }
     assert_no_addon_secret("logs", &logs);
     assert_no_addon_secret("subtitles", &format!("{found:?}"));
     assert_no_addon_secret("subtitle fetch error", &format!("{failed} {failed:?}"));
     assert_no_addon_secret("probe listing", &serde_json::to_string(&probed).unwrap());
-    let kitsu_paths = mock.requests().iter().filter(|r| r.url.path().ends_with("/stream/series/kitsu:8671:6.json")).count();
+    let kitsu_paths = mock
+        .requests()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/stream/series/kitsu:8671:6.json"))
+        .count();
     assert!(kitsu_paths >= 1, "the kitsu pair was used");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -270,10 +270,9 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         .addons
         .iter()
         .any(|a| !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing));
-    let adapter_configured = diagnostics
-        .adapters
-        .iter()
-        .any(|a| a.enabled && !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing));
+    let adapter_configured = diagnostics.adapters.iter().any(|a| {
+        a.enabled && !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing)
+    });
     let local_only = !external_brain
         && (config.has_local_libraries() || adapter_configured)
         && !diagnostics.needs_setup;
@@ -742,7 +741,13 @@ async fn offline(
         // (never written or collected), so this does not recompile every
         // plugin next to a running brain.
         let artifact_cache = crate::plugin_cache_dir(&config.data_dir);
-        match PluginHost::load_from_dir_inspecting(&config.plugins_dir, &artifact_cache, SecretConfig::default()).await {
+        match PluginHost::load_from_dir_inspecting(
+            &config.plugins_dir,
+            &artifact_cache,
+            SecretConfig::default(),
+        )
+        .await
+        {
             Ok(host) => host
                 .loaded_plugins()
                 .into_iter()
@@ -779,9 +784,9 @@ async fn offline(
         ));
     }
     let adapters = crate::adapters::describe_adapters(&secrets.adapters);
-    let has_enabled_adapter = adapters
-        .iter()
-        .any(|a| a.enabled && !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing));
+    let has_enabled_adapter = adapters.iter().any(|a| {
+        a.enabled && !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing)
+    });
     let (lan_url, tailscale_url) = advertise_urls(config);
     Ok((
         DiagnosticsReport {
@@ -849,7 +854,10 @@ async fn check_windows_firewall(
     };
     match status {
         FirewallStatus::Blocked => {
-            let app_hint = apps.first().map(String::as_str).unwrap_or("velvet-brain.exe");
+            let app_hint = apps
+                .first()
+                .map(String::as_str)
+                .unwrap_or("velvet-brain.exe");
             steps.insert(
                 0,
                 format!(
@@ -974,7 +982,8 @@ mod tests {
             FirewallStatus::Allowed
         );
 
-        let inactive = r"    {3}    REG_SZ    v2.31|Action=Allow|Active=FALSE|Dir=In|Protocol=6|LPort=7420|";
+        let inactive =
+            r"    {3}    REG_SZ    v2.31|Action=Allow|Active=FALSE|Dir=In|Protocol=6|LPort=7420|";
         assert_eq!(
             classify_firewall_rules(inactive, 7420, &apps),
             FirewallStatus::NoRule

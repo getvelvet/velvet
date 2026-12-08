@@ -217,7 +217,10 @@ pub(crate) fn sddl_dir_is_safe(sddl: &str, user_sid: &str) -> bool {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn sddl_rights_allow_write(rights: &str) -> bool {
     // Hex access mask (e.g. 0x1201bf): reject if any write/delete/DAC/owner/generic-write/all bits set.
-    if let Some(hex_str) = rights.strip_prefix("0x").or_else(|| rights.strip_prefix("0X")) {
+    if let Some(hex_str) = rights
+        .strip_prefix("0x")
+        .or_else(|| rights.strip_prefix("0X"))
+    {
         let Ok(mask) = u32::from_str_radix(hex_str, 16) else {
             return true;
         };
@@ -454,8 +457,8 @@ mod windows_impl {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle,
-        GetFileType, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+        OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 

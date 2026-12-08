@@ -196,11 +196,12 @@ pub(crate) fn validate_libraries(
         }
         #[cfg(windows)]
         {
-            let raw = path
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("invalid UTF-8 root for local library {}", cfg.id))?;
-            windows_policy::parse_windows_root(raw)
-                .map_err(|reason| anyhow::anyhow!("invalid root for local library {}: {reason}", cfg.id))?;
+            let raw = path.to_str().ok_or_else(|| {
+                anyhow::anyhow!("invalid UTF-8 root for local library {}", cfg.id)
+            })?;
+            windows_policy::parse_windows_root(raw).map_err(|reason| {
+                anyhow::anyhow!("invalid root for local library {}: {reason}", cfg.id)
+            })?;
             ensure!(
                 !windows_policy::is_protected_windows_path(raw, &win_env)
                     && !windows_policy::overlaps_any_protected(raw, protected),
@@ -545,10 +546,7 @@ impl BrainState {
             .cloned()
     }
 
-    fn local_config_with_lease(
-        &self,
-        id: &str,
-    ) -> Option<(LocalLibraryConfig, Arc<LibraryLease>)> {
+    fn local_config_with_lease(&self, id: &str) -> Option<(LocalLibraryConfig, Arc<LibraryLease>)> {
         let guard = self.local.libraries.read().unwrap();
         let cfg = guard
             .configs
@@ -566,9 +564,7 @@ impl BrainState {
 
     pub(crate) fn allow_preflight_test(&self) -> bool {
         let now = Instant::now();
-        let cutoff = now
-            .checked_sub(Duration::from_secs(60))
-            .unwrap_or(now);
+        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
         let mut ring = self.local.test_rate.lock().unwrap();
         while ring.front().is_some_and(|t| *t < cutoff) {
             ring.pop_front();
@@ -696,7 +692,12 @@ impl BrainState {
             && (!force || active.force)
             && scope_covered_by(&scope, &active.scope)
         {
-            return (active.receipt.clone(), active.job_id.clone(), "running", true);
+            return (
+                active.receipt.clone(),
+                active.job_id.clone(),
+                "running",
+                true,
+            );
         }
 
         // If a pending batch already exists, merge into it (single-flight).
@@ -727,7 +728,9 @@ impl BrainState {
             let state = self.clone();
             let first_job = job_id.clone();
             tokio::spawn(async move {
-                state.run_scan_worker(first_job, scope, current_gen, force, done).await;
+                state
+                    .run_scan_worker(first_job, scope, current_gen, force, done)
+                    .await;
             });
         } else {
             sched.pending = Some(PendingScanBatch {
@@ -1065,11 +1068,7 @@ impl BrainState {
         let _edit = self.local.edit_lock.lock().await;
         let id_for_toml = id.clone();
         let (lock_file, snapshot) = tokio::task::spawn_blocking(move || {
-            commit_toml_edit(
-                &config_path,
-                &protected,
-                TomlOp::Remove { id: id_for_toml },
-            )
+            commit_toml_edit(&config_path, &protected, TomlOp::Remove { id: id_for_toml })
         })
         .await
         .map_err(|_| LibraryEditError::Storage("config edit task failed".into()))??;
@@ -1337,8 +1336,10 @@ pub(crate) async fn reconcile_local_libraries_on_startup(
     configured: &[LocalLibraryConfig],
 ) -> Result<()> {
     let existing = db.local_libraries().await?;
-    let existing_map: HashMap<&str, &velvet_db::local::LocalLibrary> =
-        existing.iter().map(|l| (l.library_id.as_str(), l)).collect();
+    let existing_map: HashMap<&str, &velvet_db::local::LocalLibrary> = existing
+        .iter()
+        .map(|l| (l.library_id.as_str(), l))
+        .collect();
     let cfg_map: HashMap<&str, &LocalLibraryConfig> =
         configured.iter().map(|c| (c.id.as_str(), c)).collect();
 

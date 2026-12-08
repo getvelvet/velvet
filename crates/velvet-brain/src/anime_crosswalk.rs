@@ -102,7 +102,10 @@ pub(crate) struct TmdbShowLite {
 
 impl TmdbShowLite {
     fn year(&self) -> Option<u16> {
-        self.first_air_date.as_deref().and_then(|d| d.get(..4)).and_then(|y| y.parse().ok())
+        self.first_air_date
+            .as_deref()
+            .and_then(|d| d.get(..4))
+            .and_then(|y| y.parse().ok())
     }
 
     /// Regular seasons (`season_number >= 1`) with their episode counts, ascending.
@@ -111,7 +114,12 @@ impl TmdbShowLite {
             .seasons
             .iter()
             .filter(|s| s.season_number >= 1)
-            .filter_map(|s| Some((u16::try_from(s.season_number).ok()?, s.episode_count.unwrap_or(0))))
+            .filter_map(|s| {
+                Some((
+                    u16::try_from(s.season_number).ok()?,
+                    s.episode_count.unwrap_or(0),
+                ))
+            })
             .collect();
         v.sort_unstable();
         v
@@ -136,7 +144,10 @@ pub(crate) struct CourShape {
 
 /// Episodic main-line formats (the only works a TMDb TV show can link onto).
 pub(crate) const fn is_episodic(kind: EntityKind) -> bool {
-    matches!(kind, EntityKind::Cour | EntityKind::Series | EntityKind::Ona | EntityKind::Short)
+    matches!(
+        kind,
+        EntityKind::Cour | EntityKind::Series | EntityKind::Ona | EntityKind::Short
+    )
 }
 
 /// Lay TMDb regular seasons (`(season_number, episode_count)`, ascending)
@@ -163,7 +174,10 @@ pub(crate) fn lay_spans(seasons: &[(u16, u32)], cours: &[CourShape]) -> Vec<(i64
             break;
         }
         let remaining: u64 = u64::from(seasons[s_idx].1.saturating_sub(offset))
-            + seasons[s_idx + 1..].iter().map(|(_, c)| u64::from(*c)).sum::<u64>();
+            + seasons[s_idx + 1..]
+                .iter()
+                .map(|(_, c)| u64::from(*c))
+                .sum::<u64>();
         let trailing = cours[i + 1..].iter().all(|c| c.episodes.is_none());
         let episodes = match cour.episodes {
             // Airing past TMDb's listing: lay it like an unknown-length cour.
@@ -179,7 +193,9 @@ pub(crate) fn lay_spans(seasons: &[(u16, u32)], cours: &[CourShape]) -> Vec<(i64
                 let mut work_ep = 1u32;
                 let mut spans = Vec::new();
                 while left > 0 {
-                    let Some(&(season, season_eps)) = seasons.get(s_idx) else { break 'cours };
+                    let Some(&(season, season_eps)) = seasons.get(s_idx) else {
+                        break 'cours;
+                    };
                     if season_eps <= offset {
                         break 'cours;
                     }
@@ -251,19 +267,35 @@ fn year_score(found: Option<u16>, wanted: Option<u16>) -> Option<i32> {
 /// show. Requires an exact folded title match on any AniList title, a
 /// first-air year within one (when both are known) and an episodic format:
 /// films, OVAs, specials, franchises and extras are rejected outright.
-pub(crate) fn score_candidate(hit: &WorkEvidence, wanted_titles: &[String], year: Option<u16>) -> Option<i32> {
+pub(crate) fn score_candidate(
+    hit: &WorkEvidence,
+    wanted_titles: &[String],
+    year: Option<u16>,
+) -> Option<i32> {
     let kind_score = match hit.kind {
         EntityKind::Cour | EntityKind::Series => 20,
         EntityKind::Ona | EntityKind::Short => 10,
-        EntityKind::Movie | EntityKind::Ova | EntityKind::Special | EntityKind::Franchise | EntityKind::Extra => {
+        EntityKind::Movie
+        | EntityKind::Ova
+        | EntityKind::Special
+        | EntityKind::Franchise
+        | EntityKind::Extra => {
             return None;
         }
     };
-    let wanted: Vec<String> = wanted_titles.iter().map(|t| fold_title(t)).filter(|t| !t.is_empty()).collect();
+    let wanted: Vec<String> = wanted_titles
+        .iter()
+        .map(|t| fold_title(t))
+        .filter(|t| !t.is_empty())
+        .collect();
     if wanted.is_empty() {
         return None;
     }
-    let mut titles: Vec<(TitleKind, String)> = hit.titles.iter().map(|t| (t.kind, fold_title(&t.title))).collect();
+    let mut titles: Vec<(TitleKind, String)> = hit
+        .titles
+        .iter()
+        .map(|t| (t.kind, fold_title(&t.title)))
+        .collect();
     titles.push((TitleKind::En, fold_title(&hit.title)));
     let best_title = titles
         .iter()
@@ -297,8 +329,11 @@ pub(crate) fn score_movie_candidate(
     if wanted.is_empty() {
         return None;
     }
-    let mut titles: Vec<(TitleKind, String)> =
-        hit.titles.iter().map(|t| (t.kind, fold_title(&t.title))).collect();
+    let mut titles: Vec<(TitleKind, String)> = hit
+        .titles
+        .iter()
+        .map(|t| (t.kind, fold_title(&t.title)))
+        .collect();
     titles.push((TitleKind::En, fold_title(&hit.title)));
     let best_title = titles
         .iter()
@@ -350,16 +385,39 @@ struct TmdbTvSearch {
 /// `None` = not the same show. Needs an exact folded `name` / `original_name`,
 /// a year within one, and the TMDb Animation genre (16): a Japanese live-action
 /// adaptation with the same title and year is never linked.
-pub(crate) fn score_tmdb_hit(hit: &TmdbTvHit, wanted_titles: &[String], year: Option<u16>) -> Option<i32> {
-    let wanted: Vec<String> = wanted_titles.iter().map(|t| fold_title(t)).filter(|t| !t.is_empty()).collect();
-    let name = hit.name.as_deref().map(fold_title).filter(|t| wanted.contains(t)).map(|_| 40);
-    let original = hit.original_name.as_deref().map(fold_title).filter(|t| wanted.contains(t)).map(|_| 36);
+pub(crate) fn score_tmdb_hit(
+    hit: &TmdbTvHit,
+    wanted_titles: &[String],
+    year: Option<u16>,
+) -> Option<i32> {
+    let wanted: Vec<String> = wanted_titles
+        .iter()
+        .map(|t| fold_title(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let name = hit
+        .name
+        .as_deref()
+        .map(fold_title)
+        .filter(|t| wanted.contains(t))
+        .map(|_| 40);
+    let original = hit
+        .original_name
+        .as_deref()
+        .map(fold_title)
+        .filter(|t| wanted.contains(t))
+        .map(|_| 36);
     let title_score = name.max(original)?;
     if !hit.genre_ids.contains(&16) {
         return None;
     }
-    let japanese = hit.original_language.as_deref() == Some("ja") || hit.origin_country.iter().any(|c| c == "JP");
-    let found_year = hit.first_air_date.as_deref().and_then(|d| d.get(..4)).and_then(|y| y.parse().ok());
+    let japanese = hit.original_language.as_deref() == Some("ja")
+        || hit.origin_country.iter().any(|c| c == "JP");
+    let found_year = hit
+        .first_air_date
+        .as_deref()
+        .and_then(|d| d.get(..4))
+        .and_then(|y| y.parse().ok());
     let score = title_score + year_score(found_year, year)? + if japanese { 20 } else { 10 };
     (score >= MIN_MATCH_SCORE).then_some(score)
 }
@@ -381,7 +439,8 @@ fn anilist_key(anilist_id: u64) -> String {
 async fn cached_decision(state: &BrainState, key: &str) -> Option<Option<u64>> {
     let (value, updated_at) = state.db.kv_get_with_updated_at(key).await.ok().flatten()?;
     if value == XWALK_NONE {
-        return velvet_db::is_fresh(updated_at, Utc::now(), XWALK_NEGATIVE_TTL_SECS).then_some(None);
+        return velvet_db::is_fresh(updated_at, Utc::now(), XWALK_NEGATIVE_TTL_SECS)
+            .then_some(None);
     }
     let id = value.parse::<u64>().ok().filter(|&n| n > 0)?;
     velvet_db::is_fresh(updated_at, Utc::now(), XWALK_POSITIVE_TTL_SECS).then_some(Some(id))
@@ -400,7 +459,11 @@ pub(crate) async fn tmdb_show_lite(state: &BrainState, tmdb_id: u64) -> Option<T
     }
     // No TMDb key (or TMDb down): the cached catalog copy still knows the
     // English title and year, enough for a strict title match.
-    for id in [format!("anime:{tmdb_id}"), format!("series:{tmdb_id}"), format!("tv:{tmdb_id}")] {
+    for id in [
+        format!("anime:{tmdb_id}"),
+        format!("series:{tmdb_id}"),
+        format!("tv:{tmdb_id}"),
+    ] {
         if let Ok(Some(item)) = state.db.get_catalog_item(&id).await {
             return Some(TmdbShowLite {
                 name: Some(item.title),
@@ -416,15 +479,30 @@ pub(crate) async fn tmdb_show_lite(state: &BrainState, tmdb_id: u64) -> Option<T
 /// AniList search for a TMDb show (its English and original names).
 /// `background` searches use the reserved-capacity limiter so they never
 /// starve interactive requests.
-async fn search_anilist_for(state: &BrainState, show: &TmdbShowLite, background: bool) -> XwalkSearch {
-    if !state.plugins.evidence_provider_ids().iter().any(|id| id == "anilist") {
+async fn search_anilist_for(
+    state: &BrainState,
+    show: &TmdbShowLite,
+    background: bool,
+) -> XwalkSearch {
+    if !state
+        .plugins
+        .evidence_provider_ids()
+        .iter()
+        .any(|id| id == "anilist")
+    {
         return XwalkSearch::Retryable;
     }
     let year = show.year();
     let mut queries: Vec<String> = Vec::new();
-    for t in [show.name.as_deref(), show.original_name.as_deref()].into_iter().flatten() {
+    for t in [show.name.as_deref(), show.original_name.as_deref()]
+        .into_iter()
+        .flatten()
+    {
         let t = t.trim();
-        if !t.is_empty() && t.len() <= 200 && !queries.iter().any(|q| fold_title(q) == fold_title(t)) {
+        if !t.is_empty()
+            && t.len() <= 200
+            && !queries.iter().any(|q| fold_title(q) == fold_title(t))
+        {
             queries.push(t.to_string());
         }
     }
@@ -439,10 +517,17 @@ async fn search_anilist_for(state: &BrainState, show: &TmdbShowLite, background:
             retryable = true;
             break;
         }
-        let op = velvet_plugins::EvidenceOp::Search { query: query.clone(), kind: Some(MediaKind::Anime) };
+        let op = velvet_plugins::EvidenceOp::Search {
+            query: query.clone(),
+            kind: Some(MediaKind::Anime),
+        };
         let (res, _) = state
             .plugins
-            .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
+            .evidence(
+                "anilist",
+                &op,
+                &velvet_plugins::EvidencePageRequest::default(),
+            )
             .await;
         match res {
             Ok(page) => {
@@ -491,7 +576,11 @@ async fn search_tmdb_for(state: &BrainState, titles: &[String], year: Option<u16
         state
             .tmdb_get_text(
                 "/search/tv",
-                &[("query", query.as_str()), ("include_adult", "false"), ("language", "en-US")],
+                &[
+                    ("query", query.as_str()),
+                    ("include_adult", "false"),
+                    ("language", "en-US"),
+                ],
             )
             .await
             .ok()
@@ -522,7 +611,11 @@ async fn search_tmdb_for(state: &BrainState, titles: &[String], year: Option<u16
 /// prequels before sequels), skipping films, OVAs, specials and recaps.
 async fn main_cours_from(state: &BrainState, start_work: i64) -> Vec<CourShape> {
     let Ok(spine) = state.db.franchise_spine(start_work).await else {
-        return vec![CourShape { work_id: start_work, episodes: None, releasing: false }];
+        return vec![CourShape {
+            work_id: start_work,
+            episodes: None,
+            releasing: false,
+        }];
     };
     let mut started = false;
     let mut out = Vec::new();
@@ -547,7 +640,11 @@ async fn main_cours_from(state: &BrainState, start_work: i64) -> Vec<CourShape> 
         }
     }
     if out.is_empty() {
-        out.push(CourShape { work_id: start_work, episodes: None, releasing: false });
+        out.push(CourShape {
+            work_id: start_work,
+            episodes: None,
+            releasing: false,
+        });
     }
     out
 }
@@ -557,12 +654,22 @@ async fn main_cours_from(state: &BrainState, start_work: i64) -> Vec<CourShape> 
 /// OVA-only franchise has no TMDb TV show to link).
 async fn franchise_root_cour(state: &BrainState, work_id: i64) -> Option<i64> {
     let spine = state.db.franchise_spine(work_id).await.ok()?;
-    spine.entries.iter().find(|e| is_episodic(e.work.entity_kind)).map(|e| e.work.work_id)
+    spine
+        .entries
+        .iter()
+        .find(|e| is_episodic(e.work.entity_kind))
+        .map(|e| e.work.work_id)
 }
 
 /// True when `work_id` is an episodic main-line work.
 async fn work_is_episodic(state: &BrainState, work_id: i64) -> bool {
-    state.db.get_work(work_id).await.ok().flatten().is_some_and(|w| is_episodic(w.entity_kind))
+    state
+        .db
+        .get_work(work_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|w| is_episodic(w.entity_kind))
 }
 
 fn spans_key(tmdb_id: u64) -> String {
@@ -571,7 +678,12 @@ fn spans_key(tmdb_id: u64) -> String {
 
 /// The spine root a linked TMDb show starts on, from its spans stamp.
 async fn linked_root(state: &BrainState, tmdb_id: u64) -> Option<i64> {
-    let (value, _) = state.db.kv_get_with_updated_at(&spans_key(tmdb_id)).await.ok().flatten()?;
+    let (value, _) = state
+        .db
+        .kv_get_with_updated_at(&spans_key(tmdb_id))
+        .await
+        .ok()
+        .flatten()?;
     value.trim_end_matches(SPANS_WHOLE_SUFFIX).parse().ok()
 }
 
@@ -612,7 +724,12 @@ fn crosswalk_alias(tmdb_id: u64, work_id: i64, span: Option<AliasSpan>) -> Entit
 /// The spans stamp is marked fresh only when real spans exist; a whole-show
 /// fallback is stamped `:whole` and retried after [`XWALK_SPANS_RETRY_SECS`].
 /// Callers hold [`BrainState::crosswalk_write`].
-pub(crate) async fn reconcile_links(state: &BrainState, tmdb_id: u64, show: Option<&TmdbShowLite>, root_work: i64) {
+pub(crate) async fn reconcile_links(
+    state: &BrainState,
+    tmdb_id: u64,
+    show: Option<&TmdbShowLite>,
+    root_work: i64,
+) {
     let cours = main_cours_from(state, root_work).await;
     let seasons = show.map(TmdbShowLite::regular_seasons).unwrap_or_default();
     let laid = lay_spans(&seasons, &cours);
@@ -630,26 +747,43 @@ pub(crate) async fn reconcile_links(state: &BrainState, tmdb_id: u64, show: Opti
     } else if existing.iter().any(|a| a.span.is_some()) {
         // TMDb seasons unknown right now: keep the spans we have, and retry
         // soon rather than calling them fresh.
-        let _ = state.db.kv_set(&spans_key(tmdb_id), &format!("{root_work}{SPANS_WHOLE_SUFFIX}")).await;
+        let _ = state
+            .db
+            .kv_set(
+                &spans_key(tmdb_id),
+                &format!("{root_work}{SPANS_WHOLE_SUFFIX}"),
+            )
+            .await;
         return;
     } else {
         vec![(root_work, None)]
     };
     let mut all_written = true;
     for &(work_id, span) in &desired {
-        if let Err(err) = state.db.upsert_alias(&crosswalk_alias(tmdb_id, work_id, span)).await {
+        if let Err(err) = state
+            .db
+            .upsert_alias(&crosswalk_alias(tmdb_id, work_id, span))
+            .await
+        {
             all_written = false;
             tracing::debug!(tmdb_id, work_id, error = %err, "crosswalk alias write failed");
         }
     }
     if all_written {
         for alias in &existing {
-            if !desired.iter().any(|(w, s)| *w == alias.work_id && *s == alias.span) {
+            if !desired
+                .iter()
+                .any(|(w, s)| *w == alias.work_id && *s == alias.span)
+            {
                 let _ = state.db.delete_alias(alias.alias_id).await;
             }
         }
     }
-    let stamp = if whole_only || !all_written { format!("{root_work}{SPANS_WHOLE_SUFFIX}") } else { root_work.to_string() };
+    let stamp = if whole_only || !all_written {
+        format!("{root_work}{SPANS_WHOLE_SUFFIX}")
+    } else {
+        root_work.to_string()
+    };
     let _ = state.db.kv_set(&spans_key(tmdb_id), &stamp).await;
 }
 
@@ -658,11 +792,20 @@ pub(crate) async fn reconcile_links(state: &BrainState, tmdb_id: u64, show: Opti
 /// whole-show fallback exists, or — with `missing_span` — when the cour being
 /// opened has no span yet. The last two retry on the short throttle. Never
 /// blocks behind another refresh of the same show.
-async fn refresh_links_if_stale(state: &BrainState, tmdb_id: u64, root_work: i64, missing_span: bool) {
+async fn refresh_links_if_stale(
+    state: &BrainState,
+    tmdb_id: u64,
+    root_work: i64,
+    missing_span: bool,
+) {
     let key = spans_key(tmdb_id);
     if let Ok(Some((value, updated_at))) = state.db.kv_get_with_updated_at(&key).await {
         let whole = value.ends_with(SPANS_WHOLE_SUFFIX);
-        let ttl = if whole || missing_span { XWALK_SPANS_RETRY_SECS } else { XWALK_SPANS_TTL_SECS };
+        let ttl = if whole || missing_span {
+            XWALK_SPANS_RETRY_SECS
+        } else {
+            XWALK_SPANS_TTL_SECS
+        };
         if velvet_db::is_fresh(updated_at, Utc::now(), ttl) {
             return;
         }
@@ -685,7 +828,11 @@ async fn refresh_links_if_stale(state: &BrainState, tmdb_id: u64, root_work: i64
 /// first use. `None` when AniList has no strict match (or is unavailable):
 /// callers fall back to the legacy TMDb series view. `background` callers
 /// (shelf score warming) search with the reserved-capacity limiter.
-pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64, background: bool) -> Option<i64> {
+pub(crate) async fn link_tmdb_show(
+    state: &BrainState,
+    tmdb_id: u64,
+    background: bool,
+) -> Option<i64> {
     if tmdb_id == 0 {
         return None;
     }
@@ -693,7 +840,13 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64, background:
     let linked = |found: HashMap<String, i64>| found.get(&media_id).copied();
     // Only episodic works resolve here (the db filters films / OVAs), so a
     // poisoned link onto a non-episodic work is ignored and re-resolved.
-    if let Some(wid) = state.db.native_work_ids_for_media(&[media_id.as_str()]).await.ok().and_then(linked) {
+    if let Some(wid) = state
+        .db
+        .native_work_ids_for_media(&[media_id.as_str()])
+        .await
+        .ok()
+        .and_then(linked)
+    {
         let root = linked_root(state, tmdb_id).await.unwrap_or(wid);
         refresh_links_if_stale(state, tmdb_id, root, false).await;
         return Some(wid);
@@ -703,7 +856,12 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64, background:
         SingleFlight::Leader(guard) => guard,
         SingleFlight::Follower(waiter) => {
             wait_for_leader(waiter).await;
-            return state.db.native_work_ids_for_media(&[media_id.as_str()]).await.ok().and_then(linked);
+            return state
+                .db
+                .native_work_ids_for_media(&[media_id.as_str()])
+                .await
+                .ok()
+                .and_then(linked);
         }
     };
     let cached = cached_decision(state, &key).await;
@@ -733,7 +891,9 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64, background:
             // year), even when the franchise has earlier entries.
             let root = match cached_root {
                 Some((_, root)) => root,
-                None => crate::anime::hydrate_anilist_work_for(state, anilist_id, background).await?,
+                None => {
+                    crate::anime::hydrate_anilist_work_for(state, anilist_id, background).await?
+                }
             };
             if !work_is_episodic(state, root).await {
                 return None;
@@ -812,7 +972,10 @@ async fn tmdb_movie_lite(
     let mut lang = fallback_lang.map(str::to_owned);
     let mut genres: Vec<TmdbMovieGenreLite> = fallback_genres
         .iter()
-        .map(|name| TmdbMovieGenreLite { id: 0, name: name.clone() })
+        .map(|name| TmdbMovieGenreLite {
+            id: 0,
+            name: name.clone(),
+        })
         .collect();
 
     if let Ok(Some(item)) = state.db.get_catalog_item(&format!("movie:{tmdb_id}")).await {
@@ -858,7 +1021,13 @@ async fn tmdb_movie_lite(
         if let Ok(raw) = state.tmdb_get_text(&path, &[("language", "en-US")]).await
             && let Ok(mut movie) = serde_json::from_str::<TmdbMovieLite>(&raw)
         {
-            if movie.title.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            if movie
+                .title
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
                 movie.title = title;
             }
             if movie.release_date.is_none()
@@ -885,7 +1054,12 @@ async fn search_anilist_movie_for(
     movie: &TmdbMovieLite,
     background: bool,
 ) -> XwalkSearch {
-    if !state.plugins.evidence_provider_ids().iter().any(|id| id == "anilist") {
+    if !state
+        .plugins
+        .evidence_provider_ids()
+        .iter()
+        .any(|id| id == "anilist")
+    {
         return XwalkSearch::Retryable;
     }
     let year = movie.year();
@@ -919,7 +1093,11 @@ async fn search_anilist_movie_for(
         };
         let (res, _) = state
             .plugins
-            .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
+            .evidence(
+                "anilist",
+                &op,
+                &velvet_plugins::EvidencePageRequest::default(),
+            )
             .await;
         match res {
             Ok(page) => {
@@ -958,7 +1136,11 @@ async fn work_is_movie(state: &BrainState, work_id: i64) -> bool {
 }
 
 pub(crate) async fn tmdb_movie_work(state: &BrainState, tmdb_id: u64) -> Option<i64> {
-    match state.db.scrape_resolve_work("tmdb", "movie", &tmdb_id.to_string(), None).await {
+    match state
+        .db
+        .scrape_resolve_work("tmdb", "movie", &tmdb_id.to_string(), None)
+        .await
+    {
         Ok(Some(velvet_db::Resolution::Resolved(resolved))) => Some(resolved.work_id),
         _ => None,
     }
@@ -1004,7 +1186,8 @@ pub(crate) async fn link_tmdb_movie(
     if let Some(al) = cached.flatten() {
         if let Some(wid) = existing_work {
             cached_work = Some((al, wid));
-        } else if let Some(wid) = crate::anime::hydrate_anilist_work_for(state, al, background).await
+        } else if let Some(wid) =
+            crate::anime::hydrate_anilist_work_for(state, al, background).await
             && work_is_movie(state, wid).await
         {
             cached_work = Some((al, wid));
@@ -1014,8 +1197,14 @@ pub(crate) async fn link_tmdb_movie(
         Some((al, _)) => XwalkSearch::Found(al),
         None => {
             let movie = tmdb_movie_lite(
-                state, tmdb_id, fallback_title, fallback_year, fallback_lang, fallback_genres,
-            ).await?;
+                state,
+                tmdb_id,
+                fallback_title,
+                fallback_year,
+                fallback_lang,
+                fallback_genres,
+            )
+            .await?;
             search_anilist_movie_for(state, &movie, background).await
         }
     };
@@ -1026,7 +1215,9 @@ pub(crate) async fn link_tmdb_movie(
                 // AniList alias: attach the confirmed AniList alias in-place so `tmdb:movie`
                 // stays uniquely resolved and preserves existing history/pins.
                 let _write = state.crosswalk_write.lock().await;
-                let resolve_write = state.prefetch.begin_movie_alias_write(tmdb_id, anilist_id, wid);
+                let resolve_write = state
+                    .prefetch
+                    .begin_movie_alias_write(tmdb_id, anilist_id, wid);
                 let _ = state.db.kv_set(&key, &anilist_id.to_string()).await;
                 let mut alias = EntityAlias::new("anilist", "anime", anilist_id.to_string(), wid);
                 alias.confidence = LINK_CONFIDENCE;
@@ -1041,13 +1232,17 @@ pub(crate) async fn link_tmdb_movie(
             }
             let work_id = match cached_work {
                 Some((_, wid)) => wid,
-                None => crate::anime::hydrate_anilist_work_for(state, anilist_id, background).await?,
+                None => {
+                    crate::anime::hydrate_anilist_work_for(state, anilist_id, background).await?
+                }
             };
             if !work_is_movie(state, work_id).await {
                 return None;
             }
             let _write = state.crosswalk_write.lock().await;
-            let resolve_write = state.prefetch.begin_movie_alias_write(tmdb_id, anilist_id, work_id);
+            let resolve_write = state
+                .prefetch
+                .begin_movie_alias_write(tmdb_id, anilist_id, work_id);
             let _ = state.db.kv_set(&key, &anilist_id.to_string()).await;
             let mut alias = EntityAlias::new("tmdb", "movie", tmdb_id.to_string(), work_id);
             alias.confidence = LINK_CONFIDENCE;
@@ -1101,7 +1296,12 @@ async fn reverse_target(state: &BrainState, work_id: i64) -> Option<ReverseTarge
         return None;
     }
     let spine = state.db.franchise_spine(work_id).await.ok()?;
-    let root = spine.entries.iter().find(|e| is_episodic(e.work.entity_kind))?.work.work_id;
+    let root = spine
+        .entries
+        .iter()
+        .find(|e| is_episodic(e.work.entity_kind))?
+        .work
+        .work_id;
     // Walk backward from the requested cour so a spine `A -> B -> C` where A
     // and B have distinct TMDb shows refreshes B's show for unspanned C.
     if let Some(pos) = spine.entries.iter().position(|e| e.work.work_id == work_id) {
@@ -1115,7 +1315,10 @@ async fn reverse_target(state: &BrainState, work_id: i64) -> Option<ReverseTarge
             }
         }
     }
-    Some(ReverseTarget::Search(ReverseRoot { work: root, anilist: anilist_id_of(state, root).await? }))
+    Some(ReverseTarget::Search(ReverseRoot {
+        work: root,
+        anilist: anilist_id_of(state, root).await?,
+    }))
 }
 
 #[derive(PartialEq, Eq)]
@@ -1127,7 +1330,10 @@ struct ReverseQuery {
 impl ReverseQuery {
     async fn load(state: &BrainState, root: i64) -> Option<Self> {
         let work = state.db.get_work(root).await.ok().flatten()?;
-        Some(Self { titles: search_titles(state, root).await, year: work.year })
+        Some(Self {
+            titles: search_titles(state, root).await,
+            year: work.year,
+        })
     }
 
     async fn search(&self, state: &BrainState) -> XwalkSearch {
@@ -1144,16 +1350,28 @@ pub(crate) struct PreparedReverseSearch {
     result: XwalkSearch,
 }
 
-pub(crate) async fn prepare_reverse_search(state: &BrainState, work_id: i64) -> Option<PreparedReverseSearch> {
-    let ReverseTarget::Search(root) = reverse_target(state, work_id).await? else { return None };
+pub(crate) async fn prepare_reverse_search(
+    state: &BrainState,
+    work_id: i64,
+) -> Option<PreparedReverseSearch> {
+    let ReverseTarget::Search(root) = reverse_target(state, work_id).await? else {
+        return None;
+    };
     let key = anilist_key(root.anilist);
-    let SingleFlight::Leader(guard) = crate::anime::enter_single_flight(state, &key) else { return None };
+    let SingleFlight::Leader(guard) = crate::anime::enter_single_flight(state, &key) else {
+        return None;
+    };
     if cached_decision(state, &key).await.is_some() {
         return None;
     }
     let query = ReverseQuery::load(state, root.work).await?;
     let result = query.search(state).await;
-    Some(PreparedReverseSearch { root, guard, query, result })
+    Some(PreparedReverseSearch {
+        root,
+        guard,
+        query,
+        result,
+    })
 }
 
 pub(crate) async fn finish_reverse_link(
@@ -1186,7 +1404,12 @@ pub(crate) async fn finish_reverse_link(
     let anilist_root = root.anilist;
     let key = anilist_key(anilist_root);
     let (_guard, preliminary) = match prepared.filter(|p| p.root == root) {
-        Some(PreparedReverseSearch { guard, query, result, .. }) => (guard, Some((query, result))),
+        Some(PreparedReverseSearch {
+            guard,
+            query,
+            result,
+            ..
+        }) => (guard, Some((query, result))),
         None => match crate::anime::enter_single_flight(state, &key) {
             SingleFlight::Leader(guard) => (guard, None),
             SingleFlight::Follower(waiter) => {
@@ -1224,12 +1447,19 @@ pub(crate) async fn finish_reverse_link(
             // both claim one TMDb show.
             let _write = state.crosswalk_write.lock().await;
             if foreign_link(state, tmdb, root).await.is_some() {
-                tracing::debug!(tmdb, work_id, "TMDb show already linked to another franchise");
+                tracing::debug!(
+                    tmdb,
+                    work_id,
+                    "TMDb show already linked to another franchise"
+                );
                 let _ = state.db.kv_set(&key, XWALK_NONE).await;
                 return None;
             }
             let _ = state.db.kv_set(&key, &tmdb.to_string()).await;
-            let _ = state.db.kv_set(&tmdb_key(tmdb), &anilist_root.to_string()).await;
+            let _ = state
+                .db
+                .kv_set(&tmdb_key(tmdb), &anilist_root.to_string())
+                .await;
             reconcile_links(state, tmdb, show.as_ref(), root).await;
             Some(tmdb)
         }
@@ -1289,7 +1519,10 @@ pub(crate) async fn forward_decision(state: &BrainState, tmdb_id: u64) -> Option
 
 /// Is `tmdb_id` cooling down after a retryable background link?
 fn forward_cooling(state: &BrainState, tmdb_id: u64, now: std::time::Instant) -> bool {
-    let mut map = state.xwalk_forward_cooldown.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = state
+        .xwalk_forward_cooldown
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     match map.get(&tmdb_id) {
         Some(at) if now.duration_since(*at) < FORWARD_WARM_COOLDOWN => true,
         Some(_) => {
@@ -1302,7 +1535,10 @@ fn forward_cooling(state: &BrainState, tmdb_id: u64, now: std::time::Instant) ->
 
 fn note_forward_retryable(state: &BrainState, tmdb_id: u64) {
     let now = std::time::Instant::now();
-    let mut map = state.xwalk_forward_cooldown.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = state
+        .xwalk_forward_cooldown
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if map.len() >= FORWARD_COOLDOWN_CAP {
         map.retain(|_, at| now.duration_since(*at) < FORWARD_WARM_COOLDOWN);
         if map.len() >= FORWARD_COOLDOWN_CAP {
@@ -1420,7 +1656,9 @@ pub(crate) async fn uncovered_legacy_tmdb_ids(
                 .get(key)
                 .into_iter()
                 .flatten()
-                .filter(|a| a.provenance == CROSSWALK_PROVENANCE && a.state == AliasState::Confirmed)
+                .filter(|a| {
+                    a.provenance == CROSSWALK_PROVENANCE && a.state == AliasState::Confirmed
+                })
                 .any(|a| span_unit(a.span.as_ref(), season, episode).is_some());
             (!covered).then_some(tmdb_id)
         })
@@ -1436,11 +1674,19 @@ pub(crate) async fn resolve_tmdb_anime(state: &BrainState, tmdb_id: u64) -> Opti
     linked_work_for_progress(state, tmdb_id, root).await
 }
 
-pub(crate) async fn linked_work_for_progress(state: &BrainState, tmdb_id: u64, root: i64) -> Option<i64> {
+pub(crate) async fn linked_work_for_progress(
+    state: &BrainState,
+    tmdb_id: u64,
+    root: i64,
+) -> Option<i64> {
     let Some((season, episode)) = newest_legacy_row(state, tmdb_id).await else {
         return Some(root);
     };
-    let aliases = state.db.aliases_for_external("tmdb", "tv", &tmdb_id.to_string()).await.ok()?;
+    let aliases = state
+        .db
+        .aliases_for_external("tmdb", "tv", &tmdb_id.to_string())
+        .await
+        .ok()?;
     aliases
         .iter()
         .filter(|a| a.provenance == CROSSWALK_PROVENANCE && a.state == AliasState::Confirmed)
@@ -1461,7 +1707,10 @@ pub(crate) fn unit_tmdb_coords(span: Option<&AliasSpan>, unit: u32) -> Option<(u
         None => Some((1, unit)),
         Some(s) => {
             let wstart = s.work_ep_start.unwrap_or(1);
-            let ep = s.ep_start.unwrap_or(1).checked_add(unit.checked_sub(wstart)?)?;
+            let ep = s
+                .ep_start
+                .unwrap_or(1)
+                .checked_add(unit.checked_sub(wstart)?)?;
             if s.ep_end.is_some_and(|end| ep > end) {
                 return None;
             }
@@ -1473,25 +1722,47 @@ pub(crate) fn unit_tmdb_coords(span: Option<&AliasSpan>, unit: u32) -> Option<(u
 /// TMDb coordinates of a unit across all of a work's spans (multi-season
 /// entries have one span per TMDb season).
 pub(crate) fn unit_tmdb_coords_any(spans: &[Option<AliasSpan>], unit: u32) -> Option<(u16, u32)> {
-    spans.iter().find_map(|s| unit_tmdb_coords(s.as_ref(), unit))
+    spans
+        .iter()
+        .find_map(|s| unit_tmdb_coords(s.as_ref(), unit))
 }
 
 /// The confirmed TMDb TV link of one work, preferring an explicit span.
-pub(crate) async fn tmdb_link_for_work(state: &BrainState, work_id: i64) -> Option<(u64, Option<AliasSpan>)> {
+pub(crate) async fn tmdb_link_for_work(
+    state: &BrainState,
+    work_id: i64,
+) -> Option<(u64, Option<AliasSpan>)> {
     state
         .db
         .get_aliases_for_work(work_id)
         .await
         .ok()?
         .into_iter()
-        .filter(|a| a.namespace == "tmdb" && a.entity_kind == "tv" && a.state == AliasState::Confirmed)
-        .min_by_key(|a| (a.span.is_none(), a.span.and_then(|s| s.season), a.span.and_then(|s| s.ep_start), a.alias_id))
-        .and_then(|a| Some((a.external_id.parse::<u64>().ok().filter(|&n| n > 0)?, a.span)))
+        .filter(|a| {
+            a.namespace == "tmdb" && a.entity_kind == "tv" && a.state == AliasState::Confirmed
+        })
+        .min_by_key(|a| {
+            (
+                a.span.is_none(),
+                a.span.and_then(|s| s.season),
+                a.span.and_then(|s| s.ep_start),
+                a.alias_id,
+            )
+        })
+        .and_then(|a| {
+            Some((
+                a.external_id.parse::<u64>().ok().filter(|&n| n > 0)?,
+                a.span,
+            ))
+        })
 }
 
 /// Every confirmed span of a work's TMDb TV link (one per TMDb season for
 /// long-running entries), for unit → TMDb episode mapping.
-pub(crate) async fn tmdb_spans_for_work(state: &BrainState, work_id: i64) -> Option<(u64, Vec<Option<AliasSpan>>)> {
+pub(crate) async fn tmdb_spans_for_work(
+    state: &BrainState,
+    work_id: i64,
+) -> Option<(u64, Vec<Option<AliasSpan>>)> {
     let (tmdb, _) = tmdb_link_for_work(state, work_id).await?;
     let spans = state
         .db
@@ -1514,7 +1785,10 @@ pub(crate) async fn tmdb_spans_for_work(state: &BrainState, work_id: i64) -> Opt
 /// (rows renumbered to `season = 1, episode = unit`, normalized at the 88%
 /// anime threshold). Only crosswalk spans are trusted; see
 /// [`velvet_db::Database::legacy_overlay`].
-pub(crate) async fn legacy_overlay(state: &BrainState, work_ids: &[i64]) -> HashMap<i64, HashMap<u32, WatchProgress>> {
+pub(crate) async fn legacy_overlay(
+    state: &BrainState,
+    work_ids: &[i64],
+) -> HashMap<i64, HashMap<u32, WatchProgress>> {
     state.db.legacy_overlay(work_ids).await.unwrap_or_default()
 }
 
@@ -1530,18 +1804,21 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let origin = axum::Router::new().route("/movie/17", axum::routing::get({
-            let calls = calls.clone();
-            move || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                async {
-                    axum::Json(serde_json::json!({
-                        "title": "Fixture", "original_language": "ja",
-                        "genres": [{"id": 16, "name": "Animation"}],
-                    }))
+        let origin = axum::Router::new().route(
+            "/movie/17",
+            axum::routing::get({
+                let calls = calls.clone();
+                move || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async {
+                        axum::Json(serde_json::json!({
+                            "title": "Fixture", "original_language": "ja",
+                            "genres": [{"id": 16, "name": "Animation"}],
+                        }))
+                    }
                 }
-            }
-        }));
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
@@ -1550,10 +1827,26 @@ mod tests {
 
         // Without an AniList plugin the lookup is retryable, but concurrent
         // callers still coalesce into a single TMDb metadata request.
-        let link = || link_tmdb_movie(&state, 17, None, "Fixture", Some(2020), Some("ja"), &[], false, None);
+        let link = || {
+            link_tmdb_movie(
+                &state,
+                17,
+                None,
+                "Fixture",
+                Some(2020),
+                Some("ja"),
+                &[],
+                false,
+                None,
+            )
+        };
         assert_eq!(tokio::join!(link(), link()), (None, None));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        state.db.kv_set(&tmdb_movie_key(17), XWALK_NONE).await.unwrap();
+        state
+            .db
+            .kv_set(&tmdb_movie_key(17), XWALK_NONE)
+            .await
+            .unwrap();
         assert_eq!(link().await, None);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         server.abort();
@@ -1601,14 +1894,23 @@ mod tests {
         spawn_forward_link_warm(&state, vec![1, 1, 0, 2, 3]);
         assert!(!state.try_begin_job("xwalk-forward:1"), "first show warms");
         assert!(!state.try_begin_job("xwalk-forward:2"), "second show warms");
-        assert!(state.try_begin_job("xwalk-forward:3"), "a third waits for the next response");
+        assert!(
+            state.try_begin_job("xwalk-forward:3"),
+            "a third waits for the next response"
+        );
         state.end_job("xwalk-forward:3");
-        assert!(state.try_begin_job("xwalk-forward:0"), "id 0 is never warmed");
+        assert!(
+            state.try_begin_job("xwalk-forward:0"),
+            "id 0 is never warmed"
+        );
         state.end_job("xwalk-forward:0");
 
         let (keyless, _root) = warm_state(None).await;
         spawn_forward_link_warm(&keyless, vec![9]);
-        assert!(keyless.try_begin_job("xwalk-forward:9"), "no TMDb key: nothing starts");
+        assert!(
+            keyless.try_begin_job("xwalk-forward:9"),
+            "no TMDb key: nothing starts"
+        );
     }
 
     #[tokio::test]
@@ -1617,22 +1919,32 @@ mod tests {
         spawn_forward_link_warm(&state, vec![777]);
         wait_job_done(&state, "xwalk-forward:777").await;
         assert!(
-            state.xwalk_forward_cooldown.lock().unwrap().contains_key(&777),
+            state
+                .xwalk_forward_cooldown
+                .lock()
+                .unwrap()
+                .contains_key(&777),
             "an offline link is retryable and cools down"
         );
-        assert_eq!(forward_decision(&state, 777).await, None, "a retryable link never caches a miss");
+        assert_eq!(
+            forward_decision(&state, 777).await,
+            None,
+            "a retryable link never caches a miss"
+        );
         // Cooling down: the next response does not start it again.
         spawn_forward_link_warm(&state, vec![777]);
         assert!(state.try_begin_job("xwalk-forward:777"));
         state.end_job("xwalk-forward:777");
         // The cooldown lapses.
-        state
-            .xwalk_forward_cooldown
-            .lock()
-            .unwrap()
-            .insert(777, std::time::Instant::now() - FORWARD_WARM_COOLDOWN - Duration::from_secs(1));
+        state.xwalk_forward_cooldown.lock().unwrap().insert(
+            777,
+            std::time::Instant::now() - FORWARD_WARM_COOLDOWN - Duration::from_secs(1),
+        );
         spawn_forward_link_warm(&state, vec![777]);
-        assert!(!state.try_begin_job("xwalk-forward:777"), "warms again after the cooldown");
+        assert!(
+            !state.try_begin_job("xwalk-forward:777"),
+            "warms again after the cooldown"
+        );
         wait_job_done(&state, "xwalk-forward:777").await;
 
         // A confirmed miss is skipped without a search and never cools down.
@@ -1640,23 +1952,47 @@ mod tests {
         assert_eq!(forward_decision(&state, 888).await, Some(None));
         spawn_forward_link_warm(&state, vec![888]);
         wait_job_done(&state, "xwalk-forward:888").await;
-        assert!(!state.xwalk_forward_cooldown.lock().unwrap().contains_key(&888));
+        assert!(
+            !state
+                .xwalk_forward_cooldown
+                .lock()
+                .unwrap()
+                .contains_key(&888)
+        );
     }
 
     fn cour(work_id: i64, episodes: Option<u32>) -> CourShape {
-        CourShape { work_id, episodes, releasing: false }
+        CourShape {
+            work_id,
+            episodes,
+            releasing: false,
+        }
     }
 
     fn airing(work_id: i64, episodes: u32) -> CourShape {
-        CourShape { work_id, episodes: Some(episodes), releasing: true }
+        CourShape {
+            work_id,
+            episodes: Some(episodes),
+            releasing: true,
+        }
     }
 
     fn span(season: u16, start: u32, end: u32) -> AliasSpan {
-        AliasSpan { season: Some(season), ep_start: Some(start), ep_end: Some(end), work_ep_start: Some(1) }
+        AliasSpan {
+            season: Some(season),
+            ep_start: Some(start),
+            ep_end: Some(end),
+            work_ep_start: Some(1),
+        }
     }
 
     fn span_w(season: u16, start: u32, end: Option<u32>, work_ep_start: u32) -> AliasSpan {
-        AliasSpan { season: Some(season), ep_start: Some(start), ep_end: end, work_ep_start: Some(work_ep_start) }
+        AliasSpan {
+            season: Some(season),
+            ep_start: Some(start),
+            ep_end: end,
+            work_ep_start: Some(work_ep_start),
+        }
     }
 
     #[test]
@@ -1668,8 +2004,18 @@ mod tests {
 
     #[test]
     fn one_tmdb_season_per_cour() {
-        let spans = lay_spans(&[(1, 12), (2, 12), (3, 13)], &[cour(7, Some(12)), cour(8, Some(12)), cour(9, Some(13))]);
-        assert_eq!(spans, vec![(7, span(1, 1, 12)), (8, span(2, 1, 12)), (9, span(3, 1, 13))]);
+        let spans = lay_spans(
+            &[(1, 12), (2, 12), (3, 13)],
+            &[cour(7, Some(12)), cour(8, Some(12)), cour(9, Some(13))],
+        );
+        assert_eq!(
+            spans,
+            vec![
+                (7, span(1, 1, 12)),
+                (8, span(2, 1, 12)),
+                (9, span(3, 1, 13))
+            ]
+        );
     }
 
     #[test]
@@ -1677,16 +2023,27 @@ mod tests {
         // One AniList entry (Naruto Shippuden-style) across three TMDb seasons.
         assert_eq!(
             lay_spans(&[(1, 3), (2, 4), (3, 5)], &[cour(1, Some(12))]),
-            vec![(1, span_w(1, 1, Some(3), 1)), (1, span_w(2, 1, Some(4), 4)), (1, span_w(3, 1, Some(5), 8))]
+            vec![
+                (1, span_w(1, 1, Some(3), 1)),
+                (1, span_w(2, 1, Some(4), 4)),
+                (1, span_w(3, 1, Some(5), 8))
+            ]
         );
         // A long entry ending mid-season hands the rest of that season to the next cour.
         assert_eq!(
             lay_spans(&[(1, 3), (2, 4)], &[cour(1, Some(5)), cour(2, Some(2))]),
-            vec![(1, span_w(1, 1, Some(3), 1)), (1, span_w(2, 1, Some(2), 4)), (2, span_w(2, 3, Some(4), 1))]
+            vec![
+                (1, span_w(1, 1, Some(3), 1)),
+                (1, span_w(2, 1, Some(2), 4)),
+                (2, span_w(2, 3, Some(4), 1))
+            ]
         );
         // Units map back through the right season span.
         let spans: Vec<Option<AliasSpan>> =
-            lay_spans(&[(1, 3), (2, 4), (3, 5)], &[cour(1, Some(12))]).into_iter().map(|(_, s)| Some(s)).collect();
+            lay_spans(&[(1, 3), (2, 4), (3, 5)], &[cour(1, Some(12))])
+                .into_iter()
+                .map(|(_, s)| Some(s))
+                .collect();
         assert_eq!(unit_tmdb_coords_any(&spans, 3), Some((1, 3)));
         assert_eq!(unit_tmdb_coords_any(&spans, 4), Some((2, 1)));
         assert_eq!(unit_tmdb_coords_any(&spans, 12), Some((3, 5)));
@@ -1697,15 +2054,28 @@ mod tests {
     #[test]
     fn airing_cours_stay_open_ended_and_mismatches_never_guess() {
         // Second cour longer than what is left of TMDb: no span for it.
-        assert_eq!(lay_spans(&[(1, 24)], &[cour(1, Some(12)), cour(2, Some(13))]), vec![(1, span(1, 1, 12))]);
+        assert_eq!(
+            lay_spans(&[(1, 24)], &[cour(1, Some(12)), cour(2, Some(13))]),
+            vec![(1, span(1, 1, 12))]
+        );
         // A still-airing last cour claims the rest, open-ended so new episodes keep mapping.
         let airing = lay_spans(&[(1, 28), (2, 10)], &[cour(1, Some(28)), cour(2, None)]);
-        assert_eq!(airing, vec![(1, span(1, 1, 28)), (2, span_w(2, 1, None, 1))]);
-        assert_eq!(span_unit(Some(&airing[1].1), 2, 14), Some(14), "episode 14 aired after the link");
+        assert_eq!(
+            airing,
+            vec![(1, span(1, 1, 28)), (2, span_w(2, 1, None, 1))]
+        );
+        assert_eq!(
+            span_unit(Some(&airing[1].1), 2, 14),
+            Some(14),
+            "episode 14 aired after the link"
+        );
         let mid = lay_spans(&[(1, 10)], &[cour(1, Some(6)), cour(2, None)]);
         assert_eq!(mid, vec![(1, span(1, 1, 6)), (2, span_w(1, 7, None, 1))]);
         // An unknown-count cour followed by a counted one can't be placed.
-        assert_eq!(lay_spans(&[(1, 12), (2, 12)], &[cour(1, None), cour(2, Some(12))]), vec![]);
+        assert_eq!(
+            lay_spans(&[(1, 12), (2, 12)], &[cour(1, None), cour(2, Some(12))]),
+            vec![]
+        );
         assert!(lay_spans(&[], &[cour(1, Some(12))]).is_empty());
         assert!(lay_spans(&[(1, 12)], &[cour(1, Some(24))]).is_empty());
     }
@@ -1715,36 +2085,64 @@ mod tests {
         // AniList plans 12 episodes for the airing cour; TMDb lists 5 so far.
         let laid = lay_spans(&[(1, 28), (2, 5)], &[cour(1, Some(28)), airing(2, 12)]);
         assert_eq!(laid, vec![(1, span(1, 1, 28)), (2, span_w(2, 1, None, 1))]);
-        assert_eq!(span_unit(Some(&laid[1].1), 2, 9), Some(9), "episode 9 airs after the link");
+        assert_eq!(
+            span_unit(Some(&laid[1].1), 2, 9),
+            Some(9),
+            "episode 9 airs after the link"
+        );
         // Same shape but finished: a count mismatch never guesses.
-        assert_eq!(lay_spans(&[(1, 28), (2, 5)], &[cour(1, Some(28)), cour(2, Some(12))]), vec![(1, span(1, 1, 28))]);
+        assert_eq!(
+            lay_spans(&[(1, 28), (2, 5)], &[cour(1, Some(28)), cour(2, Some(12))]),
+            vec![(1, span(1, 1, 28))]
+        );
         // A releasing cour that fits what TMDb lists keeps its closed span.
-        assert_eq!(lay_spans(&[(1, 12)], &[airing(1, 12)]), vec![(1, span(1, 1, 12))]);
+        assert_eq!(
+            lay_spans(&[(1, 12)], &[airing(1, 12)]),
+            vec![(1, span(1, 1, 12))]
+        );
         // Only the trailing cour may run open-ended.
-        assert_eq!(lay_spans(&[(1, 5)], &[airing(1, 12), cour(2, Some(12))]), vec![]);
+        assert_eq!(
+            lay_spans(&[(1, 5)], &[airing(1, 12), cour(2, Some(12))]),
+            vec![]
+        );
     }
 
     #[test]
     fn spans_round_trip_tmdb_numbering() {
         let s2 = span(1, 29, 38);
-        assert_eq!(span_unit(Some(&s2), 1, 30), Some(2), "TMDb S1E30 is cour 2 episode 2");
+        assert_eq!(
+            span_unit(Some(&s2), 1, 30),
+            Some(2),
+            "TMDb S1E30 is cour 2 episode 2"
+        );
         assert_eq!(span_unit(Some(&s2), 1, 28), None);
         assert_eq!(span_unit(Some(&s2), 2, 30), None);
         assert_eq!(unit_tmdb_coords(Some(&s2), 2), Some((1, 30)));
         assert_eq!(unit_tmdb_coords(Some(&s2), 11), None);
         let s1 = span(1, 1, 28);
-        assert_eq!(span_unit(Some(&s1), 1, 3), Some(3), "TMDb S1E03 is cour 1 episode 3");
+        assert_eq!(
+            span_unit(Some(&s1), 1, 3),
+            Some(3),
+            "TMDb S1E03 is cour 1 episode 3"
+        );
         assert_eq!(span_unit(None, 1, 5), Some(5));
         assert_eq!(span_unit(None, 2, 5), None);
     }
 
     fn hit(id: u64, title: &str, romaji: &str, year: u16, kind: EntityKind) -> WorkEvidence {
         WorkEvidence {
-            ids: EvidenceIds { anilist: Some(id), ..Default::default() },
+            ids: EvidenceIds {
+                anilist: Some(id),
+                ..Default::default()
+            },
             kind,
             domain: WorkDomain::Anime,
             title: title.into(),
-            titles: vec![EvidenceTitle { kind: TitleKind::Romaji, lang: None, title: romaji.into() }],
+            titles: vec![EvidenceTitle {
+                kind: TitleKind::Romaji,
+                lang: None,
+                title: romaji.into(),
+            }],
             year: Some(year),
             runtime_mins: None,
             episode_count: Some(28),
@@ -1767,33 +2165,101 @@ mod tests {
 
     #[test]
     fn candidates_need_an_exact_title_close_year_and_episodic_format() {
-        let wanted = vec!["Frieren: Beyond Journey's End".to_string(), "葬送のフリーレン".to_string()];
-        let good = hit(1, "Frieren: Beyond Journey’s End", "Sousou no Frieren", 2023, EntityKind::Cour);
+        let wanted = vec![
+            "Frieren: Beyond Journey's End".to_string(),
+            "葬送のフリーレン".to_string(),
+        ];
+        let good = hit(
+            1,
+            "Frieren: Beyond Journey’s End",
+            "Sousou no Frieren",
+            2023,
+            EntityKind::Cour,
+        );
         assert!(score_candidate(&good, &wanted, Some(2023)).is_some());
-        assert!(score_candidate(&good, &wanted, Some(2024)).is_some(), "year within one");
-        assert!(score_candidate(&good, &wanted, Some(2019)).is_none(), "wrong year");
-        let other = hit(2, "Frieren: Mini Anime", "Sousou no Frieren: Mini", 2023, EntityKind::Cour);
-        assert!(score_candidate(&other, &wanted, Some(2023)).is_none(), "no partial matches");
+        assert!(
+            score_candidate(&good, &wanted, Some(2024)).is_some(),
+            "year within one"
+        );
+        assert!(
+            score_candidate(&good, &wanted, Some(2019)).is_none(),
+            "wrong year"
+        );
+        let other = hit(
+            2,
+            "Frieren: Mini Anime",
+            "Sousou no Frieren: Mini",
+            2023,
+            EntityKind::Cour,
+        );
+        assert!(
+            score_candidate(&other, &wanted, Some(2023)).is_none(),
+            "no partial matches"
+        );
         let native = hit(3, "Frieren", "葬送のフリーレン", 2023, EntityKind::Cour);
-        assert!(score_candidate(&native, &wanted, Some(2023)).is_some(), "native title matches TMDb original_name");
+        assert!(
+            score_candidate(&native, &wanted, Some(2023)).is_some(),
+            "native title matches TMDb original_name"
+        );
         for kind in [EntityKind::Movie, EntityKind::Ova, EntityKind::Special] {
             let same_title = hit(4, "Frieren: Beyond Journey's End", "x", 2023, kind);
-            assert!(score_candidate(&same_title, &wanted, Some(2023)).is_none(), "{kind:?} is never a TV show");
+            assert!(
+                score_candidate(&same_title, &wanted, Some(2023)).is_none(),
+                "{kind:?} is never a TV show"
+            );
         }
     }
 
     #[test]
     fn movie_candidates_require_movie_format_exact_title_and_close_year() {
-        let wanted = vec!["Howl's Moving Castle".to_string(), "ハウルの動く城".to_string()];
-        let good = hit(431, "Howl’s Moving Castle", "Hauru no Ugoku Shiro", 2004, EntityKind::Movie);
+        let wanted = vec![
+            "Howl's Moving Castle".to_string(),
+            "ハウルの動く城".to_string(),
+        ];
+        let good = hit(
+            431,
+            "Howl’s Moving Castle",
+            "Hauru no Ugoku Shiro",
+            2004,
+            EntityKind::Movie,
+        );
         assert!(score_movie_candidate(&good, &wanted, Some(2004)).is_some());
-        assert!(score_movie_candidate(&good, &wanted, Some(2005)).is_some(), "year within one");
-        assert!(score_movie_candidate(&good, &wanted, Some(2010)).is_none(), "wrong year");
-        let partial = hit(432, "Howl's Moving Castle: Making Of", "x", 2004, EntityKind::Movie);
-        assert!(score_movie_candidate(&partial, &wanted, Some(2004)).is_none(), "no partial matches");
-        for kind in [EntityKind::Cour, EntityKind::Series, EntityKind::Ova, EntityKind::Special] {
-            let wrong_kind = hit(433, "Howl's Moving Castle", "Hauru no Ugoku Shiro", 2004, kind);
-            assert!(score_movie_candidate(&wrong_kind, &wanted, Some(2004)).is_none(), "{kind:?} is never a movie");
+        assert!(
+            score_movie_candidate(&good, &wanted, Some(2005)).is_some(),
+            "year within one"
+        );
+        assert!(
+            score_movie_candidate(&good, &wanted, Some(2010)).is_none(),
+            "wrong year"
+        );
+        let partial = hit(
+            432,
+            "Howl's Moving Castle: Making Of",
+            "x",
+            2004,
+            EntityKind::Movie,
+        );
+        assert!(
+            score_movie_candidate(&partial, &wanted, Some(2004)).is_none(),
+            "no partial matches"
+        );
+        for kind in [
+            EntityKind::Cour,
+            EntityKind::Series,
+            EntityKind::Ova,
+            EntityKind::Special,
+        ] {
+            let wrong_kind = hit(
+                433,
+                "Howl's Moving Castle",
+                "Hauru no Ugoku Shiro",
+                2004,
+                kind,
+            );
+            assert!(
+                score_movie_candidate(&wrong_kind, &wanted, Some(2004)).is_none(),
+                "{kind:?} is never a movie"
+            );
         }
     }
 
@@ -1802,7 +2268,11 @@ mod tests {
         let tied: HashMap<u64, i32> = [(1, 90), (2, 90)].into();
         assert_eq!(unique_best(&tied), None);
         assert_eq!(decide(&tied, true, false), XwalkSearch::NotFound);
-        assert_eq!(decide(&tied, true, true), XwalkSearch::Retryable, "an incomplete tie is never a cached miss");
+        assert_eq!(
+            decide(&tied, true, true),
+            XwalkSearch::Retryable,
+            "an incomplete tie is never a cached miss"
+        );
         let clear: HashMap<u64, i32> = [(1, 90), (2, 60)].into();
         assert_eq!(decide(&clear, true, false), XwalkSearch::Found(1));
         assert_eq!(
@@ -1812,14 +2282,25 @@ mod tests {
         );
         let none = HashMap::new();
         assert_eq!(decide(&none, true, false), XwalkSearch::NotFound);
-        assert_eq!(decide(&none, true, true), XwalkSearch::Retryable, "a failed query may have matched");
-        assert_eq!(decide(&none, false, true), XwalkSearch::Retryable, "429 / no slot never caches a miss");
+        assert_eq!(
+            decide(&none, true, true),
+            XwalkSearch::Retryable,
+            "a failed query may have matched"
+        );
+        assert_eq!(
+            decide(&none, false, true),
+            XwalkSearch::Retryable,
+            "429 / no slot never caches a miss"
+        );
         assert_eq!(decide(&none, false, false), XwalkSearch::Retryable);
     }
 
     #[test]
     fn tmdb_hits_need_title_year_and_the_animation_genre() {
-        let titles = vec!["Dragon Ball Super: Beerus".to_string(), "Dragon Ball Daima".to_string()];
+        let titles = vec![
+            "Dragon Ball Super: Beerus".to_string(),
+            "Dragon Ball Daima".to_string(),
+        ];
         let anime = TmdbTvHit {
             id: 1,
             name: Some("Dragon Ball Super: Beerus".into()),
@@ -1829,20 +2310,40 @@ mod tests {
             ..Default::default()
         };
         assert!(score_tmdb_hit(&anime, &titles, Some(2025)).is_some());
-        let live_action_jp = TmdbTvHit { genre_ids: vec![18], origin_country: vec!["JP".into()], ..anime_clone(&anime) };
+        let live_action_jp = TmdbTvHit {
+            genre_ids: vec![18],
+            origin_country: vec!["JP".into()],
+            ..anime_clone(&anime)
+        };
         assert!(
             score_tmdb_hit(&live_action_jp, &titles, Some(2025)).is_none(),
             "a Japanese live-action adaptation is never linked"
         );
-        let animated_us = TmdbTvHit { original_language: Some("en".into()), ..anime_clone(&anime) };
-        assert!(score_tmdb_hit(&animated_us, &titles, Some(2025)).is_some(), "TMDb Animation genre is the signal");
+        let animated_us = TmdbTvHit {
+            original_language: Some("en".into()),
+            ..anime_clone(&anime)
+        };
         assert!(
-            score_tmdb_hit(&anime, &titles, Some(2025)) > score_tmdb_hit(&animated_us, &titles, Some(2025)),
+            score_tmdb_hit(&animated_us, &titles, Some(2025)).is_some(),
+            "TMDb Animation genre is the signal"
+        );
+        assert!(
+            score_tmdb_hit(&anime, &titles, Some(2025))
+                > score_tmdb_hit(&animated_us, &titles, Some(2025)),
             "Japanese animation outranks a same-titled western cartoon"
         );
-        assert!(score_tmdb_hit(&anime, &titles, Some(2019)).is_none(), "wrong year");
-        let other = TmdbTvHit { name: Some("Dragon Ball".into()), ..anime_clone(&anime) };
-        assert!(score_tmdb_hit(&other, &titles, Some(2025)).is_none(), "exact titles only");
+        assert!(
+            score_tmdb_hit(&anime, &titles, Some(2019)).is_none(),
+            "wrong year"
+        );
+        let other = TmdbTvHit {
+            name: Some("Dragon Ball".into()),
+            ..anime_clone(&anime)
+        };
+        assert!(
+            score_tmdb_hit(&other, &titles, Some(2025)).is_none(),
+            "exact titles only"
+        );
     }
 
     fn anime_clone(h: &TmdbTvHit) -> TmdbTvHit {

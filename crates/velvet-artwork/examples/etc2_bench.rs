@@ -41,8 +41,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use velvet_artwork::etc2::{
-    ETC2_HEADER_BYTES, Etc2Stats, Etc2Tuning, build_container, build_container_tuned,
-    decode_level, etc2_backend_id, etc2_level_bytes, parse_container_header,
+    ETC2_HEADER_BYTES, Etc2Stats, Etc2Tuning, build_container, build_container_tuned, decode_level,
+    etc2_backend_id, etc2_level_bytes, parse_container_header,
 };
 
 const PRIMARY_FNV: u64 = 0xcc82_d7e9_f0ae_ef2c;
@@ -103,38 +103,263 @@ const fn s(
 }
 
 const PRIMARY: [Spec; 20] = [
-    s("type_p_ivory_obsidian", Arch::Type, POSTER, 101, (256, 0), 3, 0, 1),
-    s("type_p_red_black", Arch::Type, POSTER, 102, (0, 256), 2, 1, 0),
-    s("type_p_yellow_blue", Arch::Type, POSTER, 103, (181, 181), 4, 2, 1),
-    s("type_l_white_teal", Arch::Type, LANDSCAPE, 104, (256, 0), 3, 3, 1),
-    s("type_b_title_card", Arch::Type, BACKDROP, 105, (222, 128), 2, 0, 2),
+    s(
+        "type_p_ivory_obsidian",
+        Arch::Type,
+        POSTER,
+        101,
+        (256, 0),
+        3,
+        0,
+        1,
+    ),
+    s(
+        "type_p_red_black",
+        Arch::Type,
+        POSTER,
+        102,
+        (0, 256),
+        2,
+        1,
+        0,
+    ),
+    s(
+        "type_p_yellow_blue",
+        Arch::Type,
+        POSTER,
+        103,
+        (181, 181),
+        4,
+        2,
+        1,
+    ),
+    s(
+        "type_l_white_teal",
+        Arch::Type,
+        LANDSCAPE,
+        104,
+        (256, 0),
+        3,
+        3,
+        1,
+    ),
+    s(
+        "type_b_title_card",
+        Arch::Type,
+        BACKDROP,
+        105,
+        (222, 128),
+        2,
+        0,
+        2,
+    ),
     s("grain_p_noir", Arch::Grain, POSTER, 201, (256, 0), 5, 0, 1),
-    s("grain_l_teal_orange", Arch::Grain, LANDSCAPE, 202, (181, 181), 8, 1, 0),
-    s("grain_l_sodium", Arch::Grain, LANDSCAPE, 203, (0, 256), 3, 2, 0),
-    s("grain_b_night", Arch::Grain, BACKDROP, 204, (222, 128), 6, 0, 1),
-    s("grain_b_fog", Arch::Grain, BACKDROP, 205, (256, 0), 10, 3, 1),
-    s("anime_p_primaries", Arch::Anime, POSTER, 301, (181, 181), 5, 0, 1),
-    s("anime_p_pastel", Arch::Anime, POSTER, 302, (0, 256), 7, 1, 1),
-    s("anime_l_action", Arch::Anime, LANDSCAPE, 303, (222, -128), 6, 2, 0),
-    s("anime_l_sunset", Arch::Anime, LANDSCAPE, 304, (256, 0), 4, 3, 1),
-    s("anime_b_keyart", Arch::Anime, BACKDROP, 305, (128, 222), 5, 0, 2),
+    s(
+        "grain_l_teal_orange",
+        Arch::Grain,
+        LANDSCAPE,
+        202,
+        (181, 181),
+        8,
+        1,
+        0,
+    ),
+    s(
+        "grain_l_sodium",
+        Arch::Grain,
+        LANDSCAPE,
+        203,
+        (0, 256),
+        3,
+        2,
+        0,
+    ),
+    s(
+        "grain_b_night",
+        Arch::Grain,
+        BACKDROP,
+        204,
+        (222, 128),
+        6,
+        0,
+        1,
+    ),
+    s(
+        "grain_b_fog",
+        Arch::Grain,
+        BACKDROP,
+        205,
+        (256, 0),
+        10,
+        3,
+        1,
+    ),
+    s(
+        "anime_p_primaries",
+        Arch::Anime,
+        POSTER,
+        301,
+        (181, 181),
+        5,
+        0,
+        1,
+    ),
+    s(
+        "anime_p_pastel",
+        Arch::Anime,
+        POSTER,
+        302,
+        (0, 256),
+        7,
+        1,
+        1,
+    ),
+    s(
+        "anime_l_action",
+        Arch::Anime,
+        LANDSCAPE,
+        303,
+        (222, -128),
+        6,
+        2,
+        0,
+    ),
+    s(
+        "anime_l_sunset",
+        Arch::Anime,
+        LANDSCAPE,
+        304,
+        (256, 0),
+        4,
+        3,
+        1,
+    ),
+    s(
+        "anime_b_keyart",
+        Arch::Anime,
+        BACKDROP,
+        305,
+        (128, 222),
+        5,
+        0,
+        2,
+    ),
     s("bokeh_p_amber", Arch::Bokeh, POSTER, 401, (0, 256), 6, 0, 1),
-    s("bokeh_l_city", Arch::Bokeh, LANDSCAPE, 402, (181, 181), 9, 1, 1),
-    s("bokeh_l_dawn", Arch::Bokeh, LANDSCAPE, 403, (256, 0), 3, 2, 0),
-    s("bokeh_b_neon_rain", Arch::Bokeh, BACKDROP, 404, (222, 128), 12, 3, 2),
+    s(
+        "bokeh_l_city",
+        Arch::Bokeh,
+        LANDSCAPE,
+        402,
+        (181, 181),
+        9,
+        1,
+        1,
+    ),
+    s(
+        "bokeh_l_dawn",
+        Arch::Bokeh,
+        LANDSCAPE,
+        403,
+        (256, 0),
+        3,
+        2,
+        0,
+    ),
+    s(
+        "bokeh_b_neon_rain",
+        Arch::Bokeh,
+        BACKDROP,
+        404,
+        (222, 128),
+        12,
+        3,
+        2,
+    ),
     s("bokeh_b_sky", Arch::Bokeh, BACKDROP, 405, (0, 256), 2, 2, 1),
 ];
 
 /// Held-out: disjoint seeds, palettes 4..=5, orientations and frequencies not used above.
 const HELDOUT: [Spec; 8] = [
-    s("ho_type_p_mint_plum", Arch::Type, POSTER, 9101, (111, 231), 5, 4, 1),
-    s("ho_type_l_orange_ink", Arch::Type, LANDSCAPE, 9102, (-181, 181), 2, 5, 0),
-    s("ho_grain_p_green", Arch::Grain, POSTER, 9201, (-128, 222), 7, 4, 0),
-    s("ho_grain_b_magenta", Arch::Grain, BACKDROP, 9202, (111, 231), 2, 5, 2),
-    s("ho_anime_l_cyber", Arch::Anime, LANDSCAPE, 9301, (-222, 128), 8, 4, 1),
-    s("ho_anime_b_forest", Arch::Anime, BACKDROP, 9302, (64, 248), 3, 5, 1),
-    s("ho_bokeh_p_violet", Arch::Bokeh, POSTER, 9401, (248, 64), 14, 4, 0),
-    s("ho_bokeh_l_ember", Arch::Bokeh, LANDSCAPE, 9402, (-111, 231), 5, 5, 1),
+    s(
+        "ho_type_p_mint_plum",
+        Arch::Type,
+        POSTER,
+        9101,
+        (111, 231),
+        5,
+        4,
+        1,
+    ),
+    s(
+        "ho_type_l_orange_ink",
+        Arch::Type,
+        LANDSCAPE,
+        9102,
+        (-181, 181),
+        2,
+        5,
+        0,
+    ),
+    s(
+        "ho_grain_p_green",
+        Arch::Grain,
+        POSTER,
+        9201,
+        (-128, 222),
+        7,
+        4,
+        0,
+    ),
+    s(
+        "ho_grain_b_magenta",
+        Arch::Grain,
+        BACKDROP,
+        9202,
+        (111, 231),
+        2,
+        5,
+        2,
+    ),
+    s(
+        "ho_anime_l_cyber",
+        Arch::Anime,
+        LANDSCAPE,
+        9301,
+        (-222, 128),
+        8,
+        4,
+        1,
+    ),
+    s(
+        "ho_anime_b_forest",
+        Arch::Anime,
+        BACKDROP,
+        9302,
+        (64, 248),
+        3,
+        5,
+        1,
+    ),
+    s(
+        "ho_bokeh_p_violet",
+        Arch::Bokeh,
+        POSTER,
+        9401,
+        (248, 64),
+        14,
+        4,
+        0,
+    ),
+    s(
+        "ho_bokeh_l_ember",
+        Arch::Bokeh,
+        LANDSCAPE,
+        9402,
+        (-111, 231),
+        5,
+        5,
+        1,
+    ),
 ];
 
 type C = [i32; 3];
@@ -257,10 +482,7 @@ fn stroke(img: &mut Img, a: (i32, i32), b: (i32, i32), r: i32, c: C) {
             let mut hit = 0;
             for sy in [3, 8, 13] {
                 for sx in [3, 8, 13] {
-                    let (px, py) = (
-                        i64::from(x * 16 + sx - a.0),
-                        i64::from(y * 16 + sy - a.1),
-                    );
+                    let (px, py) = (i64::from(x * 16 + sx - a.0), i64::from(y * 16 + sy - a.1));
                     let t = px * dx + py * dy;
                     let inside = if t <= 0 || len2 == 0 {
                         px * px + py * py <= r2
@@ -373,7 +595,12 @@ const WORDS: [&[u8]; 8] = [
 const TYPE_PAL: [[C; 4]; 6] = [
     [[242, 239, 234], [10, 9, 8], [28, 25, 23], [92, 20, 32]],
     [[214, 24, 30], [0, 0, 0], [22, 4, 6], [240, 240, 240]],
-    [[250, 214, 40], [12, 32, 110], [30, 70, 170], [255, 255, 255]],
+    [
+        [250, 214, 40],
+        [12, 32, 110],
+        [30, 70, 170],
+        [255, 255, 255],
+    ],
     [[255, 255, 255], [8, 70, 78], [20, 120, 124], [250, 180, 60]],
     [[170, 240, 205], [48, 14, 56], [84, 30, 92], [255, 235, 160]],
     [[255, 140, 20], [14, 16, 30], [36, 40, 66], [230, 230, 250]],
@@ -407,7 +634,15 @@ fn gen_type(sp: Spec) -> Img {
         let word = WORDS[((sp.seed + line) as usize) % WORDS.len()];
         let cell = (unit * (9 - 2 * line as i32).max(2)) / 2;
         let ink = if line % 3 == 2 { pal[3] } else { pal[0] };
-        text(&mut img, word, unit * 4, y, cell, (cell * 2 / 5).max(8), ink);
+        text(
+            &mut img,
+            word,
+            unit * 4,
+            y,
+            cell,
+            (cell * 2 / 5).max(8),
+            ink,
+        );
         y += cell * 8;
     }
     // Billing block: many rows of tiny condensed credits near the bottom.
@@ -610,7 +845,12 @@ fn gen_anime(sp: Spec) -> Img {
 const BOKEH_PAL: [[C; 4]; 6] = [
     [[20, 8, 4], [120, 60, 14], [250, 190, 90], [255, 220, 150]],
     [[6, 10, 30], [30, 40, 100], [120, 60, 140], [255, 200, 240]],
-    [[40, 60, 120], [250, 170, 130], [255, 240, 200], [255, 255, 255]],
+    [
+        [40, 60, 120],
+        [250, 170, 130],
+        [255, 240, 200],
+        [255, 255, 255],
+    ],
     [[2, 4, 12], [10, 40, 60], [200, 30, 120], [60, 230, 250]],
     [[14, 4, 40], [90, 30, 160], [220, 150, 250], [250, 230, 255]],
     [[8, 2, 0], [150, 30, 4], [250, 120, 20], [255, 210, 120]],
@@ -952,12 +1192,7 @@ fn describe(t: &Etc2Tuning) -> String {
 ///
 /// Timing passes are interleaved across candidates and the fastest pass of
 /// each is reported, so a burst of background load cannot favour one row.
-fn compare_rows(
-    primary: &Corpus,
-    heldout: &Corpus,
-    rows: &[(String, Etc2Tuning)],
-    samples: usize,
-) {
+fn compare_rows(primary: &Corpus, heldout: &Corpus, rows: &[(String, Etc2Tuning)], samples: usize) {
     let mut best_ms = vec![f64::MAX; rows.len()];
     for round in 0..=samples {
         for ((_, tuning), best) in rows.iter().zip(&mut best_ms) {
@@ -1199,10 +1434,7 @@ fn main() {
         println!("METRIC burst20_best_ms={:.2}", best.0);
         println!("METRIC burst20_best_k={}", best.1);
     }
-    println!(
-        "METRIC backend_id={}",
-        etc2_backend_id(tuning.force_scalar)
-    );
+    println!("METRIC backend_id={}", etc2_backend_id(tuning.force_scalar));
     println!("METRIC pair_evals={}", eval.stats.pair_evals);
     println!("METRIC th_blocks={}", eval.stats.th_blocks);
     println!("METRIC container_fnv={:016x}", eval.container_fnv);

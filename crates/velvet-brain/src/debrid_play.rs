@@ -28,11 +28,7 @@ pub(crate) enum RouteOrigin {
 
 impl RouteOrigin {
     pub(crate) fn from_peer(lan: bool, peer: Option<IpAddr>) -> Self {
-        if lan {
-            Self::Lan
-        } else {
-            Self::Remote(peer)
-        }
+        if lan { Self::Lan } else { Self::Remote(peer) }
     }
 
     pub(crate) fn is_lan(self) -> bool {
@@ -408,7 +404,11 @@ mod tests {
                 .reserve("realdebrid", RouteOrigin::Remote(Some(ip_b)))
                 .is_err()
         );
-        assert!(routes.reserve("realdebrid", RouteOrigin::Remote(None)).is_err());
+        assert!(
+            routes
+                .reserve("realdebrid", RouteOrigin::Remote(None))
+                .is_err()
+        );
         routes.release(lease_a);
 
         // Forwarded / unknown remote peer never shares even with another unknown remote peer.
@@ -416,7 +416,11 @@ mod tests {
             .reserve("realdebrid", RouteOrigin::Remote(None))
             .unwrap()
             .commit(&viewer(), None, false);
-        assert!(routes.reserve("realdebrid", RouteOrigin::Remote(None)).is_err());
+        assert!(
+            routes
+                .reserve("realdebrid", RouteOrigin::Remote(None))
+                .is_err()
+        );
         // Lease-free stop without a direct peer IP cannot clear a forwarded lease.
         routes.progress(RouteOrigin::Remote(None), &viewer(), true);
         assert!(routes.reserve("realdebrid", RouteOrigin::Lan).is_err());
@@ -452,7 +456,10 @@ mod tests {
     fn legacy_stop_clears_only_oldest_matching_direct_peer_lease() {
         let routes = DebridRoutes::default();
         let peer: IpAddr = "192.168.1.50".parse().unwrap();
-        let v = Viewer { peer: Some(peer), ..viewer() };
+        let v = Viewer {
+            peer: Some(peer),
+            ..viewer()
+        };
         let _older = routes
             .reserve("realdebrid", RouteOrigin::Lan)
             .unwrap()
@@ -464,8 +471,16 @@ mod tests {
             .commit(&v, None, false);
         routes.progress(RouteOrigin::Lan, &v, true);
         // Newer session still holds the route until it stops too.
-        assert!(routes.reserve("realdebrid", RouteOrigin::Remote(None)).is_err());
+        assert!(
+            routes
+                .reserve("realdebrid", RouteOrigin::Remote(None))
+                .is_err()
+        );
         routes.release(newer);
-        assert!(routes.reserve("realdebrid", RouteOrigin::Remote(None)).is_ok());
+        assert!(
+            routes
+                .reserve("realdebrid", RouteOrigin::Remote(None))
+                .is_ok()
+        );
     }
 }

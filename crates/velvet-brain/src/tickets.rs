@@ -123,7 +123,10 @@ mod tests {
             .unwrap();
 
         // Ticket minted with None rejects browser origin, succeeds with None.
-        assert_eq!(tickets.consume(&first, Some("http://localhost:7420"), now), None);
+        assert_eq!(
+            tickets.consume(&first, Some("http://localhost:7420"), now),
+            None
+        );
         assert_eq!(
             tickets.consume(&first, None, now),
             Some(ConsumedTicket {
@@ -135,7 +138,10 @@ mod tests {
         assert_eq!(tickets.consume(&first, None, now), None);
 
         // Wrong or missing origin fails without consuming.
-        assert_eq!(tickets.consume(&second, Some("https://evil.example"), now), None);
+        assert_eq!(
+            tickets.consume(&second, Some("https://evil.example"), now),
+            None
+        );
         assert_eq!(tickets.consume(&second, None, now), None);
         assert_eq!(
             tickets.consume(&second, Some("file://dev.bread.velvet-webos"), now),

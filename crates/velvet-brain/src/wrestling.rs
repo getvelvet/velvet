@@ -90,7 +90,10 @@ pub struct WrestlingPatch {
 
 fn parse_stored(raw: &str) -> WrestlingPrefs {
     match serde_json::from_str::<Stored>(raw) {
-        Ok(stored) => WrestlingPrefs { enabled: stored.enabled, rev: stored.rev },
+        Ok(stored) => WrestlingPrefs {
+            enabled: stored.enabled,
+            rev: stored.rev,
+        },
         Err(err) => {
             tracing::warn!(error = %err, "unreadable wrestling prefs; answering off");
             WrestlingPrefs::default()
@@ -121,8 +124,14 @@ pub async fn set_enabled(state: &Arc<BrainState>, enabled: bool) -> Result<Wrest
         state.wrestling_enabled.store(enabled, Ordering::Release);
         return Ok(current);
     }
-    let prefs = WrestlingPrefs { enabled, rev: current.rev.saturating_add(1) };
-    let stored = Stored { enabled, rev: prefs.rev };
+    let prefs = WrestlingPrefs {
+        enabled,
+        rev: current.rev.saturating_add(1),
+    };
+    let stored = Stored {
+        enabled,
+        rev: prefs.rev,
+    };
     state
         .db
         .kv_set(WRESTLING_KV_KEY, &serde_json::to_string(&stored)?)
@@ -189,10 +198,27 @@ impl Promotion {
     /// Lowercase names a studio / network entity of this promotion goes by.
     const fn names(self) -> &'static [&'static str] {
         match self {
-            Self::Wwe => &["wwe", "world wrestling entertainment", "world wrestling federation", "wwf", "wwe network"],
+            Self::Wwe => &[
+                "wwe",
+                "world wrestling entertainment",
+                "world wrestling federation",
+                "wwf",
+                "wwe network",
+            ],
             Self::Aew => &["aew", "all elite wrestling"],
-            Self::Tna => &["tna", "tna wrestling", "total nonstop action wrestling", "impact wrestling", "total nonstop action"],
-            Self::Njpw => &["njpw", "new japan pro-wrestling", "new japan pro wrestling", "njpw world"],
+            Self::Tna => &[
+                "tna",
+                "tna wrestling",
+                "total nonstop action wrestling",
+                "impact wrestling",
+                "total nonstop action",
+            ],
+            Self::Njpw => &[
+                "njpw",
+                "new japan pro-wrestling",
+                "new japan pro wrestling",
+                "njpw world",
+            ],
         }
     }
 
@@ -256,7 +282,12 @@ fn by_imdb(imdb: &str) -> Option<Target> {
         .iter()
         .find(|s| s.imdb == imdb)
         .map(Target::Show)
-        .or_else(|| EVENTS.iter().find(|e| e.imdb == Some(imdb)).map(Target::Event))
+        .or_else(|| {
+            EVENTS
+                .iter()
+                .find(|e| e.imdb == Some(imdb))
+                .map(Target::Event)
+        })
 }
 
 /// A registry entry a request or card points at.
@@ -307,18 +338,26 @@ const PROMOTION_TITLE_PREFIXES: &[&[&str]] = &[
 /// Forever`): promotion programming outside the curated registry.
 fn has_promotion_title(title: &str) -> bool {
     let tokens = tokens_of(title);
-    PROMOTION_TITLE_PREFIXES
-        .iter()
-        .any(|prefix| tokens.len() >= prefix.len() && tokens.iter().zip(prefix.iter()).all(|(t, p)| t == p))
+    PROMOTION_TITLE_PREFIXES.iter().any(|prefix| {
+        tokens.len() >= prefix.len() && tokens.iter().zip(prefix.iter()).all(|(t, p)| t == p)
+    })
 }
 
 /// Is this card wrestling (a registry title by id, external id or a
 /// promotion-branded title, or a card for a wrestling work: wrestling-domain
 /// works always carry the [`GENRE`] marker, `work:<id>` cards included)?
 pub fn is_wrestling_item(item: &MediaItem) -> bool {
-    if item.genres.iter().any(|g| g.eq_ignore_ascii_case(GENRE)) || is_wrestling_media_id(&item.id)
-        || item.progress.as_ref().is_some_and(|p| is_wrestling_media_id(&p.media_id))
-        || item.ids.imdb.as_deref().is_some_and(|imdb| by_imdb(imdb).is_some())
+    if item.genres.iter().any(|g| g.eq_ignore_ascii_case(GENRE))
+        || is_wrestling_media_id(&item.id)
+        || item
+            .progress
+            .as_ref()
+            .is_some_and(|p| is_wrestling_media_id(&p.media_id))
+        || item
+            .ids
+            .imdb
+            .as_deref()
+            .is_some_and(|imdb| by_imdb(imdb).is_some())
     {
         return true;
     }
@@ -337,7 +376,9 @@ pub fn is_wrestling_item(item: &MediaItem) -> bool {
 /// A studio / network hop that is a wrestling promotion.
 pub fn is_promotion_entity(hop: &EntityHop) -> bool {
     let name = hop.name.trim().to_ascii_lowercase();
-    Promotion::ALL.iter().any(|p| p.names().contains(&name.as_str()))
+    Promotion::ALL
+        .iter()
+        .any(|p| p.names().contains(&name.as_str()))
 }
 
 /// Is this work visible to a household with wrestling `enabled`?
@@ -355,7 +396,11 @@ pub fn retain_visible(items: &mut Vec<MediaItem>, enabled: bool) {
 /// The work id a card stands for (`work_id`, or a native `work:<id>`).
 fn card_work_id(item: &MediaItem) -> Option<i64> {
     item.work_id
-        .or_else(|| item.id.strip_prefix("work:").and_then(|raw| raw.parse().ok()))
+        .or_else(|| {
+            item.id
+                .strip_prefix("work:")
+                .and_then(|raw| raw.parse().ok())
+        })
         .filter(|&id| id > 0)
 }
 
@@ -375,7 +420,11 @@ pub async fn retain_visible_works(state: &BrainState, items: &mut Vec<MediaItem>
     ids.sort_unstable();
     ids.dedup();
     let hidden: HashSet<i64> = match state.db.get_works(&ids).await {
-        Ok(works) => works.into_iter().filter(|w| !w.domain.is_core()).map(|w| w.work_id).collect(),
+        Ok(works) => works
+            .into_iter()
+            .filter(|w| !w.domain.is_core())
+            .map(|w| w.work_id)
+            .collect(),
         Err(err) => {
             tracing::debug!(error = %err, "wrestling work visibility lookup failed");
             return;
@@ -418,15 +467,27 @@ fn tokens_of(text: &str) -> Vec<String> {
 }
 
 fn month_of(token: &str) -> Option<u32> {
-    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
     let t = token.to_ascii_lowercase();
     if t.len() < 3 {
         return None;
     }
     let idx = MONTHS.iter().position(|m| t.starts_with(m))?;
     const FULL: [&str; 12] = [
-        "january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
-        "november", "december",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
     ];
     // `apr`, `april`, `sept` and `sep` all count; `mayhem` does not.
     let ok = t.len() == 3 || FULL[idx] == t || (idx == 8 && t == "sept");
@@ -440,7 +501,12 @@ fn day_of(token: &str) -> Option<u32> {
     if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if !suffix.is_empty() && !matches!(suffix.to_ascii_lowercase().as_str(), "st" | "nd" | "rd" | "th") {
+    if !suffix.is_empty()
+        && !matches!(
+            suffix.to_ascii_lowercase().as_str(),
+            "st" | "nd" | "rd" | "th"
+        )
+    {
         return None;
     }
     digits.parse().ok().filter(|d| (1..=31).contains(d))
@@ -467,14 +533,22 @@ fn spans(text: &str) -> Vec<Span<'_>> {
         match (c.is_alphanumeric(), start) {
             (true, None) => start = Some(i),
             (false, Some(s)) => {
-                out.push(Span { text: &text[s..i], start: s, end: i });
+                out.push(Span {
+                    text: &text[s..i],
+                    start: s,
+                    end: i,
+                });
                 start = None;
             }
             _ => {}
         }
     }
     if let Some(s) = start {
-        out.push(Span { text: &text[s..], start: s, end: text.len() });
+        out.push(Span {
+            text: &text[s..],
+            start: s,
+            end: text.len(),
+        });
     }
     out
 }
@@ -493,7 +567,11 @@ pub fn extract_release_dates(text: &str) -> Vec<NaiveDate> {
     // Word forms tolerate `, ` / `. ` between parts.
     let near = |a: &Span<'_>, b: &Span<'_>| {
         let gap = &text[a.end..b.start];
-        !gap.is_empty() && gap.len() <= 2 && gap.chars().all(|c| matches!(c, '.' | '-' | '_' | ' ' | ','))
+        !gap.is_empty()
+            && gap.len() <= 2
+            && gap
+                .chars()
+                .all(|c| matches!(c, '.' | '-' | '_' | ' ' | ','))
     };
     let mut out: Vec<NaiveDate> = Vec::new();
     let mut push = |d: Option<NaiveDate>| {
@@ -519,14 +597,20 @@ pub fn extract_release_dates(text: &str) -> Vec<NaiveDate> {
         }
         if i + 2 < toks.len() {
             let (a, b, c) = (&toks[i], &toks[i + 1], &toks[i + 2]);
-            let numeric = |s: &Span<'_>| (1..=2).contains(&s.text.len()) && s.text.bytes().all(|b| b.is_ascii_digit());
+            let numeric = |s: &Span<'_>| {
+                (1..=2).contains(&s.text.len()) && s.text.bytes().all(|b| b.is_ascii_digit())
+            };
             // YYYY.MM.DD
             if let Some(y) = year_of(a.text)
                 && numeric(b)
                 && numeric(c)
                 && joined(a, b)
                 && joined(b, c)
-                && let Some(date) = NaiveDate::from_ymd_opt(y, b.text.parse().unwrap_or(0), c.text.parse().unwrap_or(0))
+                && let Some(date) = NaiveDate::from_ymd_opt(
+                    y,
+                    b.text.parse().unwrap_or(0),
+                    c.text.parse().unwrap_or(0),
+                )
             {
                 push(Some(date));
                 i += 3;
@@ -636,8 +720,26 @@ pub struct WrestlingTarget {
 }
 
 const WRESTLING_IGNORED_TITLE_TOKENS: &[&str] = &[
-    "wwe", "wwf", "aew", "tna", "njpw", "roh", "wcw", "ecw", "pro", "wrestling",
-    "night", "one", "two", "part", "the", "of", "a", "an", "and", "or",
+    "wwe",
+    "wwf",
+    "aew",
+    "tna",
+    "njpw",
+    "roh",
+    "wcw",
+    "ecw",
+    "pro",
+    "wrestling",
+    "night",
+    "one",
+    "two",
+    "part",
+    "the",
+    "of",
+    "a",
+    "an",
+    "and",
+    "or",
 ];
 
 /// Significant event/show identity tokens (dropping promotion prefixes, night markers,
@@ -681,7 +783,11 @@ fn release_matches_wrestling_title(parts: &[&str], title_tokens: &[String]) -> b
 
 impl WrestlingTarget {
     pub fn new(air_date: Option<NaiveDate>, night: Option<u8>, title: &str) -> Self {
-        Self { air_date, night, title_tokens: tokens_of(title) }
+        Self {
+            air_date,
+            night,
+            title_tokens: tokens_of(title),
+        }
     }
 
     /// Date-first identity of one candidate, or `None` when the name says
@@ -704,7 +810,11 @@ impl WrestlingTarget {
     /// * a matching date → `Exact`, whatever `SxxEyy` says;
     /// * one night of a two-night event with neither a night nor a date →
     ///   `Ambiguous` (it could be either night: never autoplayed).
-    pub fn identity(&self, raw_title: &str, filename: Option<&str>) -> Option<velvet_ranker::IdentityTier> {
+    pub fn identity(
+        &self,
+        raw_title: &str,
+        filename: Option<&str>,
+    ) -> Option<velvet_ranker::IdentityTier> {
         use velvet_ranker::IdentityTier;
         let label = raw_title.lines().next().unwrap_or_default();
         let parts: Vec<&str> = std::iter::once(label)
@@ -713,20 +823,29 @@ impl WrestlingTarget {
         if !release_matches_wrestling_title(&parts, &self.title_tokens) {
             return Some(IdentityTier::Ambiguous);
         }
-        if parts.iter().any(|part| is_wrestling_trap(part, &self.title_tokens)) {
+        if parts
+            .iter()
+            .any(|part| is_wrestling_trap(part, &self.title_tokens))
+        {
             return Some(IdentityTier::Ambiguous);
         }
         let nights: Vec<u8> = parts.iter().filter_map(|part| night_of(part)).collect();
         if nights.windows(2).any(|w| w[0] != w[1])
-            || self.night.is_some_and(|want| nights.iter().any(|&got| got != want))
+            || self
+                .night
+                .is_some_and(|want| nights.iter().any(|&got| got != want))
         {
             return Some(IdentityTier::Ambiguous);
         }
         let night_named = !nights.is_empty();
         let night_required = self.night.is_some();
-        let dates: Vec<NaiveDate> = parts.iter().flat_map(|part| extract_release_dates(part)).collect();
+        let dates: Vec<NaiveDate> = parts
+            .iter()
+            .flat_map(|part| extract_release_dates(part))
+            .collect();
         let Some(air) = self.air_date else {
-            return (night_required && !night_named && dates.is_empty()).then_some(IdentityTier::Ambiguous);
+            return (night_required && !night_named && dates.is_empty())
+                .then_some(IdentityTier::Ambiguous);
         };
         if dates.is_empty() {
             // If the release names a 4-digit year without a full calendar date, reject a different
@@ -738,18 +857,22 @@ impl WrestlingTarget {
                 .filter_map(|t| t.parse::<i32>().ok())
                 .filter(|y| (1980..=2099).contains(y))
                 .collect();
-            let year_tol = if (air.month() == 1 && air.day() == 1) || (air.month() == 12 && air.day() == 31) {
-                1
-            } else {
-                0
-            };
+            let year_tol =
+                if (air.month() == 1 && air.day() == 1) || (air.month() == 12 && air.day() == 31) {
+                    1
+                } else {
+                    0
+                };
             if !years.is_empty() && !years.iter().any(|y| (*y - air.year()).abs() <= year_tol) {
                 return Some(IdentityTier::Ambiguous);
             }
             return (night_required && !night_named).then_some(IdentityTier::Ambiguous);
         }
         let tolerance = if night_required && !night_named { 0 } else { 1 };
-        if dates.iter().all(|d| (*d - air).num_days().abs() <= tolerance) {
+        if dates
+            .iter()
+            .all(|d| (*d - air).num_days().abs() <= tolerance)
+        {
             Some(IdentityTier::Exact)
         } else {
             Some(IdentityTier::Ambiguous)
@@ -793,7 +916,11 @@ fn parse_date(raw: Option<&str>) -> Option<NaiveDate> {
 }
 
 /// `Raw · Mon 13 Apr 2026`, or `Raw · Episode 12` without a date.
-pub fn neutral_episode_title(show: &WeeklyShow, air_date: Option<NaiveDate>, episode: u16) -> String {
+pub fn neutral_episode_title(
+    show: &WeeklyShow,
+    air_date: Option<NaiveDate>,
+    episode: u16,
+) -> String {
     match air_date {
         Some(d) => format!("{} \u{00b7} {}", show.short, d.format("%a %-d %b %Y")),
         None => format!("{} \u{00b7} Episode {episode}", show.short),
@@ -814,8 +941,13 @@ pub fn sort_seasons_newest_first<T>(seasons: &mut [T], number: impl Fn(&T) -> u1
 pub fn present_episodes(show: &WeeklyShow, episodes: &mut Vec<EpisodeItem>, today: NaiveDate) {
     episodes.retain(|ep| parse_date(ep.air_date.as_deref()).is_none_or(|d| d <= today));
     episodes.sort_by(|a, b| {
-        let (da, db) = (parse_date(a.air_date.as_deref()), parse_date(b.air_date.as_deref()));
-        db.cmp(&da).then(b.season.cmp(&a.season)).then(b.episode.cmp(&a.episode))
+        let (da, db) = (
+            parse_date(a.air_date.as_deref()),
+            parse_date(b.air_date.as_deref()),
+        );
+        db.cmp(&da)
+            .then(b.season.cmp(&a.season))
+            .then(b.episode.cmp(&a.episode))
     });
     for ep in episodes.iter_mut() {
         ep.title = neutral_episode_title(show, parse_date(ep.air_date.as_deref()), ep.episode);
@@ -866,23 +998,34 @@ pub fn next_up(episodes: &[EpisodeItem]) -> Option<NextUpEpisode> {
 // ---------------------------------------------------------------------------
 
 fn cat(id: &str, label: &str, group: &str) -> DiscoveryCategory {
-    DiscoveryCategory { id: id.into(), label: label.into(), group: group.into(), section: SECTION.into() }
+    DiscoveryCategory {
+        id: id.into(),
+        label: label.into(),
+        group: group.into(),
+        section: SECTION.into(),
+    }
 }
 
 /// `GET /api/v1/wrestling/discovery`: `This Week`, `Promotions`, `Shows`
 /// and `Events` (mirrors `/api/v1/anime/discovery`).
 pub fn discovery_catalog() -> DiscoveryCatalog {
-    let mut categories = vec![
-        cat("wrestling_this_week", "This Week", "this_week"),
-    ];
+    let mut categories = vec![cat("wrestling_this_week", "This Week", "this_week")];
     for p in Promotion::ALL {
-        categories.push(cat(&format!("wrestling_promotion_{}", p.slug()), p.label(), "promotion"));
+        categories.push(cat(
+            &format!("wrestling_promotion_{}", p.slug()),
+            p.label(),
+            "promotion",
+        ));
     }
     categories.push(cat("wrestling_weekly", "Weekly Shows", "show"));
     categories.push(cat("wrestling_events", "All Events", "event"));
     for p in Promotion::ALL {
         if EVENTS.iter().any(|e| e.promotion == p) {
-            categories.push(cat(&format!("wrestling_events_{}", p.slug()), p.label(), "event"));
+            categories.push(cat(
+                &format!("wrestling_events_{}", p.slug()),
+                p.label(),
+                "event",
+            ));
         }
     }
     DiscoveryCatalog { categories }
@@ -912,15 +1055,31 @@ fn bare(id: String, kind: MediaKind, title: &str) -> MediaItem {
 }
 
 pub fn show_card(show: &WeeklyShow) -> MediaItem {
-    let mut item = bare(format!("series:{}", show.tmdb), MediaKind::Series, show.title);
-    item.ids = ExternalIds { tmdb: Some(show.tmdb), imdb: Some(show.imdb.into()), trakt: None };
+    let mut item = bare(
+        format!("series:{}", show.tmdb),
+        MediaKind::Series,
+        show.title,
+    );
+    item.ids = ExternalIds {
+        tmdb: Some(show.tmdb),
+        imdb: Some(show.imdb.into()),
+        trakt: None,
+    };
     item.year = Some(show.premiered);
     item
 }
 
 pub fn event_card(event: &LiveEvent) -> MediaItem {
-    let mut item = bare(format!("movie:{}", event.tmdb), MediaKind::Movie, event.title);
-    item.ids = ExternalIds { tmdb: Some(event.tmdb), imdb: event.imdb.map(Into::into), trakt: None };
+    let mut item = bare(
+        format!("movie:{}", event.tmdb),
+        MediaKind::Movie,
+        event.title,
+    );
+    item.ids = ExternalIds {
+        tmdb: Some(event.tmdb),
+        imdb: event.imdb.map(Into::into),
+        trakt: None,
+    };
     item.year = u16::try_from(event.ymd.0).ok();
     item.premiered = Some(event.date().to_string());
     item
@@ -941,7 +1100,11 @@ fn shows_by_recency(today: NaiveDate, promotion: Option<Promotion>) -> Vec<&'sta
 }
 
 /// Events up to `ahead` days out, newest first.
-fn events_newest_first(today: NaiveDate, promotion: Option<Promotion>, ahead: i64) -> Vec<&'static LiveEvent> {
+fn events_newest_first(
+    today: NaiveDate,
+    promotion: Option<Promotion>,
+    ahead: i64,
+) -> Vec<&'static LiveEvent> {
     let mut events: Vec<_> = EVENTS
         .iter()
         .filter(|e| promotion.is_none_or(|p| e.promotion == p))
@@ -954,7 +1117,11 @@ fn events_newest_first(today: NaiveDate, promotion: Option<Promotion>, ahead: i6
 /// `(title, cards)` of a wrestling feed's single page, before hydration.
 pub fn feed_cards(feed: &str, today: NaiveDate) -> Option<(String, Vec<MediaItem>)> {
     let shows = |p| shows_by_recency(today, p).into_iter().map(show_card);
-    let events = |p, ahead| events_newest_first(today, p, ahead).into_iter().map(event_card);
+    let events = |p, ahead| {
+        events_newest_first(today, p, ahead)
+            .into_iter()
+            .map(event_card)
+    };
     let out = match feed {
         "wrestling_this_week" | "trending_wrestling" => {
             let mut items: Vec<_> = events_newest_first(today, None, 7)
@@ -975,7 +1142,10 @@ pub fn feed_cards(feed: &str, today: NaiveDate) -> Option<(String, Vec<MediaItem
                 (p.label().into(), items)
             } else {
                 let p = Promotion::parse(feed.strip_prefix("wrestling_events_")?)?;
-                (format!("{} Events", p.label()), events(Some(p), 30).collect())
+                (
+                    format!("{} Events", p.label()),
+                    events(Some(p), 30).collect(),
+                )
             }
         }
     };
@@ -985,7 +1155,11 @@ pub fn feed_cards(feed: &str, today: NaiveDate) -> Option<(String, Vec<MediaItem
 /// One page of a wrestling feed (the caller has checked the flag). Cards are
 /// hydrated with art when TMDb answers in time; event overviews are dropped
 /// (a provider may rewrite them with results).
-pub async fn fetch_feed(state: &Arc<BrainState>, feed: &str, page: u32) -> Result<FeedPageResponse> {
+pub async fn fetch_feed(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+) -> Result<FeedPageResponse> {
     if feed == "history_wrestling" {
         return history_feed(state, page).await;
     }
@@ -994,9 +1168,20 @@ pub async fn fetch_feed(state: &Arc<BrainState>, feed: &str, page: u32) -> Resul
     }
     let (title, cards) = feed_cards(feed, Utc::now().date_naive())
         .ok_or_else(|| anyhow::anyhow!("unknown wrestling feed"))?;
-    let mut items = if page > 1 { Vec::new() } else { hydrate_cards(state, cards).await };
+    let mut items = if page > 1 {
+        Vec::new()
+    } else {
+        hydrate_cards(state, cards).await
+    };
     let _ = state.db.attach_latest_progress(&mut items).await;
-    Ok(FeedPageResponse { feed: feed.into(), title, section: SECTION.into(), page, has_more: false, items })
+    Ok(FeedPageResponse {
+        feed: feed.into(),
+        title,
+        section: SECTION.into(),
+        page,
+        has_more: false,
+        items,
+    })
 }
 
 const HYDRATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
@@ -1004,10 +1189,13 @@ const HYDRATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(250
 async fn hydrate_cards(state: &Arc<BrainState>, cards: Vec<MediaItem>) -> Vec<MediaItem> {
     let jobs = cards.into_iter().map(|card| async move {
         let hydrated = if state.has_secret("tmdb") {
-            tokio::time::timeout(HYDRATE_BUDGET, state.hydrate_media_item(&card.id, card.kind, card.ids.tmdb))
-                .await
-                .ok()
-                .flatten()
+            tokio::time::timeout(
+                HYDRATE_BUDGET,
+                state.hydrate_media_item(&card.id, card.kind, card.ids.tmdb),
+            )
+            .await
+            .ok()
+            .flatten()
         } else {
             None
         };
@@ -1068,7 +1256,13 @@ async fn history_feed(state: &Arc<BrainState>, page: u32) -> Result<FeedPageResp
 // ---------------------------------------------------------------------------
 
 fn movie_alias(namespace: &str, id: String) -> EvidenceAlias {
-    EvidenceAlias { namespace: namespace.into(), kind: "movie".into(), id, span: None, confidence: 1.0 }
+    EvidenceAlias {
+        namespace: namespace.into(),
+        kind: "movie".into(),
+        id,
+        span: None,
+        confidence: 1.0,
+    }
 }
 
 /// Works-graph evidence for the whole registry.
@@ -1099,14 +1293,28 @@ pub fn registry_evidence(today: NaiveDate) -> Vec<WorkEvidence> {
     };
     let mut out = Vec::with_capacity(WEEKLY_SHOWS.len() + EVENTS.len());
     for show in WEEKLY_SHOWS {
-        let mut w = base(EntityKind::Series, show.title, Some(show.premiered), WorkStatus::Releasing);
+        let mut w = base(
+            EntityKind::Series,
+            show.title,
+            Some(show.premiered),
+            WorkStatus::Releasing,
+        );
         w.ids.tmdb = Some(show.tmdb);
         w.ids.imdb = Some(show.imdb.into());
         out.push(w);
     }
     for event in EVENTS {
-        let status = if event.date() > today { WorkStatus::Upcoming } else { WorkStatus::Finished };
-        let mut w = base(EntityKind::Special, event.title, u16::try_from(event.ymd.0).ok(), status);
+        let status = if event.date() > today {
+            WorkStatus::Upcoming
+        } else {
+            WorkStatus::Finished
+        };
+        let mut w = base(
+            EntityKind::Special,
+            event.title,
+            u16::try_from(event.ymd.0).ok(),
+            status,
+        );
         // Both nights of a two-night event share IMDb's whole-event id: only
         // the TMDb per-night id is a work identity.
         w.aliases = vec![movie_alias("tmdb", event.tmdb.to_string())];
@@ -1154,7 +1362,11 @@ pub fn registry_aliases() -> Vec<(String, String, String)> {
             out.push(alias("imdb", "movie", imdb.to_ascii_lowercase()));
         }
     }
-    out.extend(legacy_keys().into_iter().map(|key| alias("legacy", "work", key)));
+    out.extend(
+        legacy_keys()
+            .into_iter()
+            .map(|key| alias("legacy", "work", key)),
+    );
     out
 }
 
@@ -1165,8 +1377,13 @@ pub fn registry_aliases() -> Vec<(String, String, String)> {
 /// hides them from every core lens (`domain=tv` never answers WWE Raw).
 /// Local writes only, and none when the graph is already consistent.
 pub async fn reconcile_legacy_domains(db: &velvet_db::VelvetDb) -> Result<usize> {
-    db.reserve_legacy_domains(legacy_keys().into_iter().map(|key| (key, WorkDomain::Wrestling)));
-    db.claim_works_for_domain(WorkDomain::Wrestling, &registry_aliases()).await
+    db.reserve_legacy_domains(
+        legacy_keys()
+            .into_iter()
+            .map(|key| (key, WorkDomain::Wrestling)),
+    );
+    db.claim_works_for_domain(WorkDomain::Wrestling, &registry_aliases())
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,7 +1392,10 @@ pub async fn reconcile_legacy_domains(db: &velvet_db::VelvetDb) -> Result<usize>
 
 pub(crate) fn routes() -> Router<Arc<BrainState>> {
     Router::new()
-        .route("/api/v1/wrestling/settings", get(get_settings).post(post_settings))
+        .route(
+            "/api/v1/wrestling/settings",
+            get(get_settings).post(post_settings),
+        )
         .route("/api/v1/wrestling/discovery", get(discovery))
         .route("/api/v1/wrestling/feed/{feed}", get(feed_route))
 }
@@ -1202,7 +1422,9 @@ async fn post_settings(
 ) -> Response {
     let Json(patch) = match body {
         Ok(body) => body,
-        Err(rejection) => return api_error(StatusCode::BAD_REQUEST, rejection.body_text()).into_response(),
+        Err(rejection) => {
+            return api_error(StatusCode::BAD_REQUEST, rejection.body_text()).into_response();
+        }
     };
     match set_enabled(&state, patch.enabled).await {
         Ok(prefs) => private(prefs),
@@ -1236,9 +1458,11 @@ pub(crate) async fn serve_feed(state: &Arc<BrainState>, feed: &str, page: u32) -
         return hidden();
     }
     match fetch_feed(state, feed, page.max(1)).await {
-        Ok(page) if feed == "saved_wrestling" => {
-            ([(axum::http::header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response()
-        }
+        Ok(page) if feed == "saved_wrestling" => (
+            [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+            Json(page),
+        )
+            .into_response(),
         Ok(page) => Json(page).into_response(),
         Err(err) => api_error(StatusCode::NOT_FOUND, err).into_response(),
     }
@@ -1246,7 +1470,11 @@ pub(crate) async fn serve_feed(state: &Arc<BrainState>, feed: &str, page: u32) -
 
 /// Registry ids a test or caller can use to recognize seeded works.
 pub fn registry_imdb_ids() -> HashSet<&'static str> {
-    WEEKLY_SHOWS.iter().map(|s| s.imdb).chain(EVENTS.iter().filter_map(|e| e.imdb)).collect()
+    WEEKLY_SHOWS
+        .iter()
+        .map(|s| s.imdb)
+        .chain(EVENTS.iter().filter_map(|e| e.imdb))
+        .collect()
 }
 
 #[cfg(test)]

@@ -13,7 +13,10 @@ use crate::bindings::v2::{wit_debrid as d2, wit_http as h2, wit_scraper as s2, w
 use crate::bindings::wit_types as t1;
 use crate::target::ScrapeTarget;
 use crate::transport::{MAX_RESPONSE_BYTES, OutboundRequest};
-use crate::{DEFAULT_FETCH_TIMEOUT, MAX_FETCH_TIMEOUT, MAX_FETCHES_PER_CALL, MAX_REQUEST_BODY, PluginState, policy};
+use crate::{
+    DEFAULT_FETCH_TIMEOUT, MAX_FETCH_TIMEOUT, MAX_FETCHES_PER_CALL, MAX_REQUEST_BODY, PluginState,
+    policy,
+};
 
 /// Per-call hostcall-lift allowance for v2 stores: Wasmtime charges every
 /// lifted list (native element size) and string (encoded guest bytes)
@@ -154,11 +157,19 @@ impl CallMeter {
     }
 
     pub(crate) fn has_torbox_created(&self) -> bool {
-        !self.torbox_created.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self
+            .torbox_created
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     fn created(&self, id: &str) -> bool {
-        self.created.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c == id)
+        self.created
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|c| c == id)
     }
 
     /// A v1 request reached the transport (v1 has no op tags).
@@ -238,7 +249,10 @@ impl MeterSnapshot {
 
     /// Requests dispatched with this op name.
     pub fn op(&self, name: &str) -> u32 {
-        OP_NAMES.iter().position(|n| *n == name).map_or(0, |i| self.by_op[i])
+        OP_NAMES
+            .iter()
+            .position(|n| *n == name)
+            .map_or(0, |i| self.by_op[i])
     }
 }
 
@@ -255,11 +269,21 @@ pub(crate) struct CallContext {
 
 impl CallContext {
     pub(crate) fn v1() -> Self {
-        Self { mode: CallMode::Standard, allowance: None, meter: Arc::default(), torbox_cleanup: None }
+        Self {
+            mode: CallMode::Standard,
+            allowance: None,
+            meter: Arc::default(),
+            torbox_cleanup: None,
+        }
     }
 
     pub(crate) fn v2(mode: CallMode, allowance: Option<u32>) -> Self {
-        Self { mode, allowance, meter: Arc::default(), torbox_cleanup: None }
+        Self {
+            mode,
+            allowance,
+            meter: Arc::default(),
+            torbox_cleanup: None,
+        }
     }
 }
 
@@ -316,7 +340,13 @@ impl TorBoxCleanup {
         if self.cleanup_started.swap(true, Ordering::AcqRel) {
             return;
         }
-        let ids = std::mem::take(&mut *self.meter.torbox_created.lock().unwrap_or_else(|e| e.into_inner()));
+        let ids = std::mem::take(
+            &mut *self
+                .meter
+                .torbox_created
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         if ids.is_empty() {
             let _ = self.settled.send(true);
             return;
@@ -349,10 +379,20 @@ async fn delete_torbox_ids(ctx: &crate::HostContext, ids: Vec<u64>) {
     let Ok(mut url) = policy::authorize_url(
         &format!("https://api.torbox.app{}", policy::TORBOX_CONTROL),
         &["api.torbox.app".to_owned()],
-    ) else { return };
+    ) else {
+        return;
+    };
     let Ok(injections) = policy::credential_injections_v2(
-        "torbox", "POST", &url, "torbox", &["debrid".to_owned()], false, &ctx.secrets,
-    ) else { return };
+        "torbox",
+        "POST",
+        &url,
+        "torbox",
+        &["debrid".to_owned()],
+        false,
+        &ctx.secrets,
+    ) else {
+        return;
+    };
     let mut headers = vec![("content-type".into(), "application/json".into())];
     policy::apply_injections(&mut url, &mut headers, injections);
     for id in ids {
@@ -360,11 +400,20 @@ async fn delete_torbox_ids(ctx: &crate::HostContext, ids: Vec<u64>) {
             method: "POST".into(),
             url: url.clone(),
             headers: headers.clone(),
-            body: Some(serde_json::json!({"torrent_id": id, "operation": "delete"}).to_string().into_bytes()),
+            body: Some(
+                serde_json::json!({"torrent_id": id, "operation": "delete"})
+                    .to_string()
+                    .into_bytes(),
+            ),
             timeout: Duration::from_millis(1500),
         };
-        if !send_bounded(ctx, request).await.is_ok_and(|response| torbox_success(&response).is_some()) {
-            tracing::warn!("TorBox could not confirm cleanup of a torrent created by an unsuccessful resolve");
+        if !send_bounded(ctx, request)
+            .await
+            .is_ok_and(|response| torbox_success(&response).is_some())
+        {
+            tracing::warn!(
+                "TorBox could not confirm cleanup of a torrent created by an unsuccessful resolve"
+            );
         }
     }
 }
@@ -383,12 +432,23 @@ fn torbox_success(response: &crate::OutboundResponse) -> Option<serde_json::Valu
     (body["success"].as_bool() == Some(true)).then_some(body)
 }
 
-async fn send_bounded(ctx: &crate::HostContext, request: OutboundRequest) -> Result<crate::OutboundResponse, String> {
+async fn send_bounded(
+    ctx: &crate::HostContext,
+    request: OutboundRequest,
+) -> Result<crate::OutboundResponse, String> {
     let timeout = request.timeout;
-    match tokio::time::timeout(timeout + crate::transport::TRANSPORT_GRACE, ctx.transport.send_no_redirect(request)).await {
+    match tokio::time::timeout(
+        timeout + crate::transport::TRANSPORT_GRACE,
+        ctx.transport.send_no_redirect(request),
+    )
+    .await
+    {
         Ok(Ok(response)) => Ok(response),
         Ok(Err(err)) => Err(policy::redact_str(&err, &ctx.redactions)),
-        Err(_) => Err(format!("request timed out after {} ms", timeout.as_millis())),
+        Err(_) => Err(format!(
+            "request timed out after {} ms",
+            timeout.as_millis()
+        )),
     }
 }
 
@@ -424,7 +484,9 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     };
     state.fetches += 1;
     if state.fetches > MAX_FETCHES_PER_CALL {
-        return refuse(format!("fetch budget of {MAX_FETCHES_PER_CALL} requests per call exhausted"));
+        return refuse(format!(
+            "fetch budget of {MAX_FETCHES_PER_CALL} requests per call exhausted"
+        ));
     }
     if state.call.mode == CallMode::Init {
         return refuse("network access is not available while a plugin initializes".into());
@@ -438,15 +500,25 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     let read = matches!(method, "GET" | "HEAD");
     let read_only = state.call.mode == CallMode::ReadOnly;
     if read_only && (!read || req.body.is_some()) {
-        return refuse("read-only call: only GET/HEAD requests without a body are permitted".into());
+        return refuse(
+            "read-only call: only GET/HEAD requests without a body are permitted".into(),
+        );
     }
-    if req.body.as_ref().is_some_and(|b| b.len() > MAX_REQUEST_BODY) {
+    if req
+        .body
+        .as_ref()
+        .is_some_and(|b| b.len() > MAX_REQUEST_BODY)
+    {
         return refuse("request body too large".into());
     }
-    let mut headers = policy::v2_headers(req.headers.into_iter().map(|h| (h.name, h.value)).collect());
+    let mut headers =
+        policy::v2_headers(req.headers.into_iter().map(|h| (h.name, h.value)).collect());
     // Only a validator makes a request conditional: an empty `conditional`
     // is ignored, so a 304 can never be reported for an unconditional GET.
-    let conditional = req.conditional.as_ref().is_some_and(|c| c.if_none_match.is_some() || c.if_modified_since.is_some());
+    let conditional = req
+        .conditional
+        .as_ref()
+        .is_some_and(|c| c.if_none_match.is_some() || c.if_modified_since.is_some());
     if let Some(c) = req.conditional.filter(|_| conditional) {
         if !read {
             return refuse("conditional requests must be GET or HEAD".into());
@@ -467,7 +539,11 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     if state.call.mode == CallMode::ExistingPlayback
         && !policy::existing_playback_route(req.auth_slot.as_deref(), method, &url)
     {
-        state.call.meter.mutation_blocked.store(true, Ordering::Relaxed);
+        state
+            .call
+            .meter
+            .mutation_blocked
+            .store(true, Ordering::Relaxed);
         return refuse("existing playback: account mutation is not permitted".into());
     }
     if let Some(slot) = req.auth_slot.as_deref() {
@@ -490,31 +566,40 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     // table above) in a mutating call, of a record this very call created.
     // The remaining work waits for the backoff (answers read are kept).
     let slot = req.auth_slot.as_deref();
-    let torbox_delete = (slot == Some("torbox") && method == "POST" && url.path() == policy::TORBOX_CONTROL)
-        .then(|| torbox_delete_id(req.body.as_deref())).flatten();
-    let cleanup = state.call.mode == CallMode::Mutating && slot.is_some_and(|slot| {
-        policy::CREATED_RECORDS.iter().any(|record| {
-            if slot != record.slot {
-                return false;
-            }
-            match record.delete {
-                policy::DeleteRecord::PathPrefix(prefix) => {
-                    method == "DELETE" && url.path().strip_prefix(prefix).is_some_and(|id| meter.created(id))
+    let torbox_delete =
+        (slot == Some("torbox") && method == "POST" && url.path() == policy::TORBOX_CONTROL)
+            .then(|| torbox_delete_id(req.body.as_deref()))
+            .flatten();
+    let cleanup = state.call.mode == CallMode::Mutating
+        && slot.is_some_and(|slot| {
+            policy::CREATED_RECORDS.iter().any(|record| {
+                if slot != record.slot {
+                    return false;
                 }
-                policy::DeleteRecord::TorBoxControl => {
-                    torbox_delete.is_some_and(|id| meter.torbox_created.lock().unwrap_or_else(|e| e.into_inner()).contains(&id))
+                match record.delete {
+                    policy::DeleteRecord::PathPrefix(prefix) => {
+                        method == "DELETE"
+                            && url
+                                .path()
+                                .strip_prefix(prefix)
+                                .is_some_and(|id| meter.created(id))
+                    }
+                    policy::DeleteRecord::TorBoxControl => torbox_delete.is_some_and(|id| {
+                        meter
+                            .torbox_created
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&id)
+                    }),
                 }
-            }
-        })
-    });
+            })
+        });
     let torbox_create = slot == Some("torbox") && url.path() == policy::TORBOX_CREATE;
     if slot == Some("torbox") {
         if url.path() == policy::TORBOX_CONTROL && !cleanup {
             return refuse("TorBox cleanup can only delete a torrent created by this call".into());
         }
-        if torbox_create
-            && !policy::torbox_create_is_cache_only(&headers, req.body.as_deref())
-        {
+        if torbox_create && !policy::torbox_create_is_cache_only(&headers, req.body.as_deref()) {
             return refuse("TorBox create requires a cache-only magnet".into());
         }
     }
@@ -534,7 +619,13 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     };
     tracing::debug!(plugin = %state.plugin_id, method, op = OP_NAMES[op], host = url.host_str().unwrap_or(""), "plugin fetch (v2)");
     let url_path = url.path().to_string();
-    let outbound = OutboundRequest { method: method.to_string(), url, headers, body: req.body, timeout };
+    let outbound = OutboundRequest {
+        method: method.to_string(),
+        url,
+        headers,
+        body: req.body,
+        timeout,
+    };
     let needles = &state.ctx.redactions;
     // The transport enforces `timeout` itself and, for a 429/503, returns
     // status and headers even when the body stalls past it; the outer guard
@@ -545,21 +636,31 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         let meter = meter.clone();
         tokio::spawn(async move {
             let response = crate::transport::RESPONSE_OBSERVER
-                .scope(meter.clone(), send_bounded(&guard.ctx, outbound)).await?;
+                .scope(meter.clone(), send_bounded(&guard.ctx, outbound))
+                .await?;
             if let Some(body) = torbox_success(&response) {
-                let mut ids = meter.torbox_created.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ids = meter
+                    .torbox_created
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if let Some(id) = torbox_delete {
                     ids.retain(|created| *created != id);
-                } else if let Some(id) = body.pointer("/data/torrent_id").and_then(serde_json::Value::as_u64)
+                } else if let Some(id) = body
+                    .pointer("/data/torrent_id")
+                    .and_then(serde_json::Value::as_u64)
                     && !ids.contains(&id)
                 {
                     ids.push(id);
                 }
             }
             Ok::<_, String>(response)
-        }).await.map_err(|_| "TorBox mutation task failed".to_string())??
+        })
+        .await
+        .map_err(|_| "TorBox mutation task failed".to_string())??
     } else {
-        crate::transport::RESPONSE_OBSERVER.scope(meter.clone(), send_bounded(&state.ctx, outbound)).await?
+        crate::transport::RESPONSE_OBSERVER
+            .scope(meter.clone(), send_bounded(&state.ctx, outbound))
+            .await?
     };
     if resp.body.len() > MAX_RESPONSE_BYTES {
         return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
@@ -573,14 +674,17 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         .into_iter()
         .map(|(name, value)| {
             let name = policy::redact_encoded_string(policy::redact_string(name, needles), encoded);
-            let value = policy::redact_encoded_string(policy::redact_string(value, needles), encoded);
+            let value =
+                policy::redact_encoded_string(policy::redact_string(value, needles), encoded);
             (name, value)
         })
         .collect();
     meter.observe(resp.status, &headers);
     let created_by = (200..300).contains(&resp.status) && method == "POST";
     let creating = slot.and_then(|slot| {
-        policy::CREATED_RECORDS.iter().find(|r| created_by && r.slot == slot && url_path == r.create_path)
+        policy::CREATED_RECORDS
+            .iter()
+            .find(|r| created_by && r.slot == slot && url_path == r.create_path)
     });
     if slot == Some("torbox") {
         let answer = serde_json::from_slice::<serde_json::Value>(&resp.body).ok();
@@ -592,8 +696,11 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
                 meter.monthly_limit.store(true, Ordering::Relaxed);
             }
         }
-        if url_path == policy::TORBOX_LINK && answer.as_ref().and_then(|a| a["data"].as_str())
-            .is_some_and(|url| state.ctx.secret_matcher.contains(url.as_bytes()))
+        if url_path == policy::TORBOX_LINK
+            && answer
+                .as_ref()
+                .and_then(|a| a["data"].as_str())
+                .is_some_and(|url| state.ctx.secret_matcher.contains(url.as_bytes()))
         {
             return Err("TorBox download link contains a configured credential".into());
         }
@@ -611,8 +718,13 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         && let Ok(answer) = serde_json::from_slice::<serde_json::Value>(&body)
     {
         let id = match record.delete {
-            policy::DeleteRecord::PathPrefix(_) => answer[record.id_field].as_str()
-                .filter(|id| !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+            policy::DeleteRecord::PathPrefix(_) => answer[record.id_field]
+                .as_str()
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 128
+                        && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
                 .map(str::to_owned),
             policy::DeleteRecord::TorBoxControl => None,
         };
@@ -622,7 +734,10 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     }
     Ok(h2::Response {
         status: resp.status,
-        headers: headers.into_iter().map(|(name, value)| h2::Header { name, value }).collect(),
+        headers: headers
+            .into_iter()
+            .map(|(name, value)| h2::Header { name, value })
+            .collect(),
         body,
         etag,
         last_modified,
@@ -644,7 +759,12 @@ fn torbox_delete_id(body: Option<&[u8]>) -> Option<u64> {
 /// Scrub literal, form-encoded and escaped secret spellings from a v2 body,
 /// then hold the size cap again: "[redacted]" over a short secret can make
 /// the body longer than the transport's cap allowed.
-pub(crate) fn scrub_body(body: Vec<u8>, needles: &[Vec<u8>], encoded: &[Vec<u8>], cap: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn scrub_body(
+    body: Vec<u8>,
+    needles: &[Vec<u8>],
+    encoded: &[Vec<u8>],
+    cap: usize,
+) -> Result<Vec<u8>, String> {
     let body = policy::redact_encoded(policy::redact_owned(body, needles), encoded);
     if body.len() > cap {
         return Err(format!("response exceeds {cap} bytes"));
@@ -664,14 +784,21 @@ const MAX_QUERY_TITLE_BYTES: usize = 512;
 const MAX_STREAM_SOURCES: usize = 16;
 
 fn valid_imdb(id: &str) -> bool {
-    id.strip_prefix("tt")
-        .is_some_and(|digits| (1..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+    id.strip_prefix("tt").is_some_and(|digits| {
+        (1..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// Every key the target carries, best first, plus a title query.
 pub(crate) fn scrape_query(target: &ScrapeTarget) -> s2::ScrapeQuery {
     let mut keys = Vec::new();
-    if let Some(imdb) = target.ids.imdb.as_deref().map(|id| id.trim().to_ascii_lowercase()).filter(|id| valid_imdb(id)) {
+    if let Some(imdb) = target
+        .ids
+        .imdb
+        .as_deref()
+        .map(|id| id.trim().to_ascii_lowercase())
+        .filter(|id| valid_imdb(id))
+    {
         keys.push(s2::ScrapeKey::Imdb(imdb));
     }
     // One provider coordinate serves every key: when it was remapped for
@@ -686,7 +813,9 @@ pub(crate) fn scrape_query(target: &ScrapeTarget) -> s2::ScrapeQuery {
     // when the two agree (no episode, or provider S1E<relative>).
     let tvdb_fits = match target.provider_episode() {
         None => true,
-        Some((season, episode)) => season == 1 && target.relative_episode == Some(u32::from(episode)),
+        Some((season, episode)) => {
+            season == 1 && target.relative_episode == Some(u32::from(episode))
+        }
     };
     if let Some(id) = target.anime.tvdb.filter(|_| tvdb_fits) {
         keys.push(s2::ScrapeKey::Tvdb(id));
@@ -694,7 +823,8 @@ pub(crate) fn scrape_query(target: &ScrapeTarget) -> s2::ScrapeQuery {
     // Anime keys mean work-relative numbering: an episode request without a
     // work-relative episode must not send them (they would scrape the wrong
     // episode).
-    let episode_without_relative = target.provider_episode().is_some() && target.relative_episode.is_none();
+    let episode_without_relative =
+        target.provider_episode().is_some() && target.relative_episode.is_none();
     if !episode_without_relative {
         if let Some(id) = target.anime.anilist {
             keys.push(s2::ScrapeKey::Anilist(id));
@@ -712,7 +842,10 @@ pub(crate) fn scrape_query(target: &ScrapeTarget) -> s2::ScrapeQuery {
     let mut titles: Vec<String> = Vec::new();
     for title in std::iter::once(&target.title).chain(&target.titles) {
         let title = title.trim();
-        if !title.is_empty() && title.len() <= MAX_QUERY_TITLE_BYTES && !titles.iter().any(|t| t == title) {
+        if !title.is_empty()
+            && title.len() <= MAX_QUERY_TITLE_BYTES
+            && !titles.iter().any(|t| t == title)
+        {
             titles.push(title.to_string());
         }
         if titles.len() == MAX_QUERY_TITLES {
@@ -731,7 +864,9 @@ pub(crate) fn scrape_query(target: &ScrapeTarget) -> s2::ScrapeQuery {
     s2::ScrapeQuery {
         keys,
         kind: wit_kind(target.kind),
-        episode: target.provider_episode().map(|(season, episode)| t2::EpisodeRef { season, episode }),
+        episode: target
+            .provider_episode()
+            .map(|(season, episode)| t2::EpisodeRef { season, episode }),
         relative_episode: target.relative_episode,
         absolute_episode: target.absolute_episode,
     }
@@ -742,7 +877,10 @@ pub(crate) fn scrape_query(target: &ScrapeTarget) -> s2::ScrapeQuery {
 /// (and so the TMDb key was withheld there): that key alone, with TMDb's
 /// own coordinates. One call per scraper either way.
 pub(crate) fn scrape_query_tmdb(target: &ScrapeTarget) -> Option<s2::ScrapeQuery> {
-    let id = target.ids.tmdb.filter(|_| target.tmdb_numbering_differs())?;
+    let id = target
+        .ids
+        .tmdb
+        .filter(|_| target.tmdb_numbering_differs())?;
     let (season, episode) = target.tmdb_episode?;
     Some(s2::ScrapeQuery {
         keys: vec![s2::ScrapeKey::Tmdb(id)],
@@ -776,7 +914,10 @@ fn key_kind(key: &s2::ScrapeKey) -> s2::KeyKind {
 
 /// Does the query carry a key kind the scraper accepts?
 pub(crate) fn query_has_accepted_key(query: &s2::ScrapeQuery, accepted: &[s2::KeyKind]) -> bool {
-    query.keys.iter().any(|key| accepted.contains(&key_kind(key)))
+    query
+        .keys
+        .iter()
+        .any(|key| accepted.contains(&key_kind(key)))
 }
 
 /// Bounded v2 scraper hints preserved across canonical-hash fusion and handed
@@ -850,7 +991,8 @@ pub(crate) fn raw_stream_v1(
     raw: s2::RawStream,
     episode: bool,
 ) -> (t1::RawStream, ScrapeHints) {
-    let size_is_file = raw.size_scope == s2::SizeScope::File && raw.size_bytes.is_some_and(|n| n > 0);
+    let size_is_file =
+        raw.size_scope == s2::SizeScope::File && raw.size_bytes.is_some_and(|n| n > 0);
     let size_bytes = match raw.size_scope {
         s2::SizeScope::File => raw.size_bytes,
         s2::SizeScope::Pack => None,
@@ -864,7 +1006,8 @@ pub(crate) fn raw_stream_v1(
         .filter_map(|l| cap_hint_str(Some(l)).map(|s| s.to_ascii_lowercase()))
         .take(MAX_SUB_LANGS)
         .collect();
-    let (curation, dual_audio) = parse_curation_hint(trusted_curation, raw.curation_hint.as_deref());
+    let (curation, dual_audio) =
+        parse_curation_hint(trusted_curation, raw.curation_hint.as_deref());
     let file_idx = raw.file_idx;
     let hints = ScrapeHints {
         release_group,
@@ -872,7 +1015,11 @@ pub(crate) fn raw_stream_v1(
         curation,
         dual_audio,
         size_is_file,
-        size_is_file_indices: if size_is_file { vec![file_idx] } else { Vec::new() },
+        size_is_file_indices: if size_is_file {
+            vec![file_idx]
+        } else {
+            Vec::new()
+        },
     };
     let stream = t1::RawStream {
         provider: raw.provider,
@@ -936,7 +1083,11 @@ pub enum DebridFailure {
 impl DebridFailure {
     /// `observed` is the `Retry-After` the host itself read during the call
     /// ([`CallMeter::retry_after`]); the guest's own figure wins when given.
-    pub(crate) fn from_wit(error: d2::DebridError, needles: &[Vec<u8>], observed: Option<Duration>) -> Self {
+    pub(crate) fn from_wit(
+        error: d2::DebridError,
+        needles: &[Vec<u8>],
+        observed: Option<Duration>,
+    ) -> Self {
         match error {
             d2::DebridError::NotCached => Self::NotCached,
             d2::DebridError::NoMatchingFile => Self::NoMatchingFile,
@@ -948,9 +1099,10 @@ impl DebridFailure {
             },
             d2::DebridError::AuthFailed => Self::AuthFailed,
             d2::DebridError::Unsupported => Self::Unsupported,
-            d2::DebridError::Upstream(text) => {
-                Self::Upstream(cap_bytes(policy::redact_string(text, needles), MAX_UPSTREAM_ERROR_BYTES))
-            }
+            d2::DebridError::Upstream(text) => Self::Upstream(cap_bytes(
+                policy::redact_string(text, needles),
+                MAX_UPSTREAM_ERROR_BYTES,
+            )),
         }
     }
 
@@ -963,7 +1115,9 @@ impl DebridFailure {
             Self::NotCached => "torrent is not cached".into(),
             Self::NoMatchingFile if episode => "no file matches the requested episode".into(),
             Self::NoMatchingFile => "no playable video file in torrent".into(),
-            Self::RateLimited { retry_after: Some(d) } => {
+            Self::RateLimited {
+                retry_after: Some(d),
+            } => {
                 format!("rate limited (HTTP 429), retry after {} s", d.as_secs())
             }
             Self::RateLimited { retry_after: None } => "rate limited (HTTP 429)".into(),
@@ -995,7 +1149,11 @@ pub enum FileSelector {
         byte_length: Option<u64>,
     },
     /// The best video file for an episode (`file_idx_hint` is only a hint).
-    Episode { season: Option<u16>, episode: u16, file_idx_hint: Option<u32> },
+    Episode {
+        season: Option<u16>,
+        episode: u16,
+        file_idx_hint: Option<u32>,
+    },
     /// The largest video file, honouring an optional `fileIdx` hint.
     Best(Option<u32>),
 }
@@ -1004,7 +1162,11 @@ impl FileSelector {
     /// Today's play-path triple as a heuristic selector.
     pub fn heuristic(file_idx: Option<u32>, season: Option<u16>, episode: Option<u16>) -> Self {
         match episode {
-            Some(episode) => Self::Episode { season, episode, file_idx_hint: file_idx },
+            Some(episode) => Self::Episode {
+                season,
+                episode,
+                file_idx_hint: file_idx,
+            },
             None => Self::Best(file_idx),
         }
     }
@@ -1015,11 +1177,23 @@ impl FileSelector {
 
     pub(crate) fn to_wit(&self) -> Result<d2::FileSelector, DebridFailure> {
         Ok(match self {
-            Self::Exact { file_idx, provider_file_id, file_path, byte_length } => {
-                if file_idx.is_none() && provider_file_id.is_none()
-                    && (file_path.as_ref().is_none_or(|p| normalize_path(p).is_empty()) || byte_length.is_none())
+            Self::Exact {
+                file_idx,
+                provider_file_id,
+                file_path,
+                byte_length,
+            } => {
+                if file_idx.is_none()
+                    && provider_file_id.is_none()
+                    && (file_path
+                        .as_ref()
+                        .is_none_or(|p| normalize_path(p).is_empty())
+                        || byte_length.is_none())
                 {
-                    return Err(DebridFailure::Host("an exact selector needs a file index, provider file id, or path and size".into()));
+                    return Err(DebridFailure::Host(
+                        "an exact selector needs a file index, provider file id, or path and size"
+                            .into(),
+                    ));
                 }
                 d2::FileSelector::Exact(d2::ExactFile {
                     file_idx: *file_idx,
@@ -1028,7 +1202,11 @@ impl FileSelector {
                     byte_length: *byte_length,
                 })
             }
-            Self::Episode { season, episode, file_idx_hint } => d2::FileSelector::Episode(d2::EpisodeHint {
+            Self::Episode {
+                season,
+                episode,
+                file_idx_hint,
+            } => d2::FileSelector::Episode(d2::EpisodeHint {
                 season: *season,
                 episode: *episode,
                 file_idx_hint: *file_idx_hint,
@@ -1041,16 +1219,23 @@ impl FileSelector {
     /// field that was asked for?
     pub(crate) fn verify(&self, selected: &SelectedFile) -> bool {
         match self {
-            Self::Exact { file_idx, provider_file_id, file_path, byte_length } => {
+            Self::Exact {
+                file_idx,
+                provider_file_id,
+                file_path,
+                byte_length,
+            } => {
                 file_idx.is_none_or(|idx| selected.file_idx == Some(idx))
                     && provider_file_id.as_ref().is_none_or(|id| {
                         selected.provider_file_id.as_deref().is_some_and(|got| {
-                            got == id || (file_path.is_some() && normalize_path(got) == normalize_path(id))
+                            got == id
+                                || (file_path.is_some()
+                                    && normalize_path(got) == normalize_path(id))
                         })
                     })
-                    && file_path
-                        .as_ref()
-                        .is_none_or(|path| selected.file_path.as_deref() == Some(normalize_path(path).as_str()))
+                    && file_path.as_ref().is_none_or(|path| {
+                        selected.file_path.as_deref() == Some(normalize_path(path).as_str())
+                    })
                     && byte_length.is_none_or(|len| selected.byte_length == len)
             }
             _ => true,
@@ -1074,8 +1259,13 @@ impl SelectedFile {
     pub(crate) fn from_wit(file: d2::SelectedFile) -> Self {
         Self {
             file_idx: file.file_idx,
-            provider_file_id: file.provider_file_id.filter(|id| printable(id, MAX_PROVIDER_FILE_ID_BYTES)),
-            file_path: file.file_path.map(|p| normalize_path(&p)).filter(|p| !p.is_empty() && p.len() <= crate::MAX_GUEST_STRING_BYTES),
+            provider_file_id: file
+                .provider_file_id
+                .filter(|id| printable(id, MAX_PROVIDER_FILE_ID_BYTES)),
+            file_path: file
+                .file_path
+                .map(|p| normalize_path(&p))
+                .filter(|p| !p.is_empty() && p.len() <= crate::MAX_GUEST_STRING_BYTES),
             filename: crate::cap_str(file.filename),
             byte_length: file.byte_length,
         }
@@ -1119,7 +1309,9 @@ impl TorrentInventory {
                     file_idx: f.file_idx,
                     file_path: crate::cap_str(f.file_path),
                     byte_length: f.byte_length,
-                    provider_file_id: f.provider_file_id.filter(|id| printable(id, MAX_PROVIDER_FILE_ID_BYTES)),
+                    provider_file_id: f
+                        .provider_file_id
+                        .filter(|id| printable(id, MAX_PROVIDER_FILE_ID_BYTES)),
                 })
                 .collect(),
             complete: inv.complete && !truncated,
@@ -1154,14 +1346,22 @@ impl HashPage {
                 Some(AccountHash {
                     info_hash: canonical_info_hash(&h.info_hash)?,
                     state: CacheAnswer::from_wit(h.state),
-                    account_ref: h.account_ref.filter(|r| printable(r, MAX_ACCOUNT_REF_BYTES)),
+                    account_ref: h
+                        .account_ref
+                        .filter(|r| printable(r, MAX_ACCOUNT_REF_BYTES)),
                 })
             })
             .collect();
-        let next_cursor = page.next_cursor.filter(|c| printable(c, MAX_GUEST_CURSOR_BYTES));
+        let next_cursor = page
+            .next_cursor
+            .filter(|c| printable(c, MAX_GUEST_CURSOR_BYTES));
         // `has-more` without a cursor cannot continue: report the end.
         let has_more = page.has_more && next_cursor.is_some();
-        Self { hashes, has_more, next_cursor: if has_more { next_cursor } else { None } }
+        Self {
+            hashes,
+            has_more,
+            next_cursor: if has_more { next_cursor } else { None },
+        }
     }
 }
 
@@ -1236,40 +1436,100 @@ mod tests {
 
     #[test]
     fn a_tmdb_key_never_rides_coordinates_remapped_for_imdb() {
-        let ids = velvet_proto::ExternalIds { tmdb: Some(1429), imdb: Some("tt2560140".into()), trakt: None };
-        let has_tmdb = |t: &ScrapeTarget| scrape_query(t).keys.iter().any(|k| matches!(k, s2::ScrapeKey::Tmdb(1429)));
-        let mut target = ScrapeTarget::new(&ids, velvet_proto::MediaKind::Anime, "Show", None, Some(2), Some(5));
+        let ids = velvet_proto::ExternalIds {
+            tmdb: Some(1429),
+            imdb: Some("tt2560140".into()),
+            trakt: None,
+        };
+        let has_tmdb = |t: &ScrapeTarget| {
+            scrape_query(t)
+                .keys
+                .iter()
+                .any(|k| matches!(k, s2::ScrapeKey::Tmdb(1429)))
+        };
+        let mut target = ScrapeTarget::new(
+            &ids,
+            velvet_proto::MediaKind::Anime,
+            "Show",
+            None,
+            Some(2),
+            Some(5),
+        );
         assert!(has_tmdb(&target), "same numbering: both keys");
         target.tmdb_episode = Some((1, 30));
-        assert!(!has_tmdb(&target), "IMDb S2E5 is TMDb S1E30: the TMDb key is withheld");
-        assert!(scrape_query(&target).keys.iter().any(|k| matches!(k, s2::ScrapeKey::Imdb(_))));
+        assert!(
+            !has_tmdb(&target),
+            "IMDb S2E5 is TMDb S1E30: the TMDb key is withheld"
+        );
+        assert!(
+            scrape_query(&target)
+                .keys
+                .iter()
+                .any(|k| matches!(k, s2::ScrapeKey::Imdb(_)))
+        );
         target.tmdb_episode = Some((2, 5));
-        assert!(has_tmdb(&target), "a remap that changed nothing keeps the key");
+        assert!(
+            has_tmdb(&target),
+            "a remap that changed nothing keeps the key"
+        );
     }
 
     #[test]
     fn tmdb_only_scrapers_get_tmdb_coordinates_and_tvdb_needs_matching_numbering() {
-        let ids = velvet_proto::ExternalIds { tmdb: Some(1429), imdb: Some("tt2560140".into()), trakt: None };
-        let mut target = ScrapeTarget::new(&ids, velvet_proto::MediaKind::Anime, "Show", None, Some(2), Some(5));
-        assert!(scrape_query_tmdb(&target).is_none(), "no remap: the shared query carries the TMDb key");
+        let ids = velvet_proto::ExternalIds {
+            tmdb: Some(1429),
+            imdb: Some("tt2560140".into()),
+            trakt: None,
+        };
+        let mut target = ScrapeTarget::new(
+            &ids,
+            velvet_proto::MediaKind::Anime,
+            "Show",
+            None,
+            Some(2),
+            Some(5),
+        );
+        assert!(
+            scrape_query_tmdb(&target).is_none(),
+            "no remap: the shared query carries the TMDb key"
+        );
         target.tmdb_episode = Some((1, 30));
         let tmdb = scrape_query_tmdb(&target).unwrap();
         assert!(matches!(tmdb.keys.as_slice(), [s2::ScrapeKey::Tmdb(1429)]));
-        assert_eq!(tmdb.episode.map(|e| (e.season, e.episode)), Some((1, 30)), "TMDb's own coordinates");
+        assert_eq!(
+            tmdb.episode.map(|e| (e.season, e.episode)),
+            Some((1, 30)),
+            "TMDb's own coordinates"
+        );
         assert_eq!(tmdb.relative_episode, None);
         let accepted = [s2::KeyKind::Tmdb];
         assert!(!query_has_accepted_key(&scrape_query(&target), &accepted));
         assert!(query_has_accepted_key(&tmdb, &accepted));
 
         // TVDB rides the provider coordinate only when it equals the work's.
-        let tvdb = |t: &ScrapeTarget| scrape_query(t).keys.iter().any(|k| matches!(k, s2::ScrapeKey::Tvdb(_)));
-        let mut cour = ScrapeTarget::new(&ids, velvet_proto::MediaKind::Anime, "Cour", None, Some(1), Some(30));
+        let tvdb = |t: &ScrapeTarget| {
+            scrape_query(t)
+                .keys
+                .iter()
+                .any(|k| matches!(k, s2::ScrapeKey::Tvdb(_)))
+        };
+        let mut cour = ScrapeTarget::new(
+            &ids,
+            velvet_proto::MediaKind::Anime,
+            "Cour",
+            None,
+            Some(1),
+            Some(30),
+        );
         cour.anime.tvdb = Some(267440);
         cour.relative_episode = Some(6);
         assert!(!tvdb(&cour), "S1E30 is the cour's episode 6");
         cour.relative_episode = Some(30);
         assert!(tvdb(&cour));
-        let film = ScrapeTarget { anime: cour.anime.clone(), ..ScrapeTarget::new(&ids, velvet_proto::MediaKind::Movie, "F", None, None, None) };
+        let film = ScrapeTarget {
+            anime: cour.anime.clone(),
+            ..ScrapeTarget::new(&ids, velvet_proto::MediaKind::Movie, "F", None, None, None)
+        };
         assert!(tvdb(&film));
     }
 
@@ -1283,31 +1543,64 @@ mod tests {
         let err = scrub_body(body.clone(), std::slice::from_ref(&secret), &[], cap).unwrap_err();
         assert!(err.contains("exceeds"), "{err}");
         // The same echoes escaped are caught by the encoded pass and refused too.
-        let escaped: Vec<u8> = b"%61bcd1234".iter().copied().cycle().take(10 * 800).collect();
+        let escaped: Vec<u8> = b"%61bcd1234"
+            .iter()
+            .copied()
+            .cycle()
+            .take(10 * 800)
+            .collect();
         assert!(scrub_body(escaped, &[], std::slice::from_ref(&secret), 7_999).is_err());
         // Under the cap, the scrubbed body passes through.
-        let ok = scrub_body(b"x abcd1234 y".to_vec(), std::slice::from_ref(&secret), &[], cap).unwrap();
+        let ok = scrub_body(
+            b"x abcd1234 y".to_vec(),
+            std::slice::from_ref(&secret),
+            &[],
+            cap,
+        )
+        .unwrap();
         assert_eq!(ok, b"x [redacted] y");
     }
 
     #[test]
     fn base32_hashes_canonicalize_to_hex() {
         let hex = "61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9";
-        assert_eq!(canonical_info_hash(&hex.to_ascii_uppercase()).as_deref(), Some(hex));
+        assert_eq!(
+            canonical_info_hash(&hex.to_ascii_uppercase()).as_deref(),
+            Some(hex)
+        );
         // The same 20 bytes in RFC 4648 base32.
         let b32 = "MEDF5IIVW7GD5DNZ7NNLD5XTE7YIXUOJ";
         assert_eq!(canonical_info_hash(b32).as_deref(), Some(hex));
-        assert_eq!(canonical_info_hash(&b32.to_ascii_lowercase()).as_deref(), Some(hex));
+        assert_eq!(
+            canonical_info_hash(&b32.to_ascii_lowercase()).as_deref(),
+            Some(hex)
+        );
         assert_eq!(canonical_info_hash("not-a-hash"), None);
-        assert_eq!(canonical_info_hash("MEDF5IIVW7GD5DNZ7NNLD5XTE7YIXUO1"), None);
+        assert_eq!(
+            canonical_info_hash("MEDF5IIVW7GD5DNZ7NNLD5XTE7YIXUO1"),
+            None
+        );
     }
 
     #[test]
     fn legacy_text_keeps_the_brain_parsers_working() {
-        assert_eq!(DebridFailure::NotCached.legacy_text(true), "torrent is not cached");
-        assert!(DebridFailure::NoMatchingFile.legacy_text(true).contains("no file matches"));
-        let limited = DebridFailure::RateLimited { retry_after: Some(Duration::from_secs(12)) }.legacy_text(false);
-        assert!(limited.contains("rate limit") && limited.contains("429"), "{limited}");
+        assert_eq!(
+            DebridFailure::NotCached.legacy_text(true),
+            "torrent is not cached"
+        );
+        assert!(
+            DebridFailure::NoMatchingFile
+                .legacy_text(true)
+                .contains("no file matches")
+        );
+        let limited = DebridFailure::RateLimited {
+            retry_after: Some(Duration::from_secs(12)),
+        }
+        .legacy_text(false);
+        assert!(
+            limited.contains("rate limit") && limited.contains("429"),
+            "{limited}"
+        );
     }
 
     #[test]
@@ -1330,7 +1623,10 @@ mod tests {
         assert!(!exact(Some(2), None, None).verify(&served));
         assert!(!exact(None, Some("5"), None).verify(&served));
         assert!(!exact(Some(3), None, Some(99)).verify(&served));
-        let unknown_order = SelectedFile { file_idx: None, ..served.clone() };
+        let unknown_order = SelectedFile {
+            file_idx: None,
+            ..served.clone()
+        };
         assert!(!exact(Some(3), None, None).verify(&unknown_order));
         assert!(FileSelector::Best(None).verify(&served));
         assert!(exact(None, None, Some(1)).to_wit().is_err());
@@ -1343,7 +1639,10 @@ mod tests {
         assert!(by_path("/Show/a.mkv").verify(&served));
         assert!(by_path("Show/a.mkv").verify(&served));
         assert!(!by_path("Show/b.mkv").verify(&served));
-        let no_path = SelectedFile { file_path: None, ..served.clone() };
+        let no_path = SelectedFile {
+            file_path: None,
+            ..served.clone()
+        };
         assert!(!by_path("Show/a.mkv").verify(&no_path));
     }
 
@@ -1356,7 +1655,11 @@ mod tests {
                     state: d2::CacheState::Ready,
                     account_ref: Some("ABC".into()),
                 },
-                d2::AccountHash { info_hash: "nope".into(), state: d2::CacheState::Ready, account_ref: None },
+                d2::AccountHash {
+                    info_hash: "nope".into(),
+                    state: d2::CacheState::Ready,
+                    account_ref: None,
+                },
                 d2::AccountHash {
                     info_hash: "61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c8".into(),
                     state: d2::CacheState::Pending,
@@ -1367,7 +1670,10 @@ mod tests {
             next_cursor: None,
         });
         assert_eq!(page.hashes.len(), 2);
-        assert_eq!(page.hashes[0].info_hash, "61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9");
+        assert_eq!(
+            page.hashes[0].info_hash,
+            "61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9"
+        );
         assert_eq!(page.hashes[1].account_ref, None);
         assert!(!page.has_more && page.next_cursor.is_none());
     }

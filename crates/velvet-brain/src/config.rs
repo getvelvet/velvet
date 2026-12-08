@@ -3,8 +3,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub use crate::local::{LocalLibraryConfig, LocalLibraryKind};
 use crate::local::validate_libraries;
+pub use crate::local::{LocalLibraryConfig, LocalLibraryKind};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -211,8 +211,8 @@ pub(crate) fn windows_user_dirs() -> Option<UserDirs> {
     let profile = abs("USERPROFILE");
     let roaming =
         abs("APPDATA").or_else(|| profile.as_ref().map(|p| p.join("AppData").join("Roaming")))?;
-    let local =
-        abs("LOCALAPPDATA").or_else(|| profile.as_ref().map(|p| p.join("AppData").join("Local")))?;
+    let local = abs("LOCALAPPDATA")
+        .or_else(|| profile.as_ref().map(|p| p.join("AppData").join("Local")))?;
     Some(UserDirs {
         config: roaming.join("Velvet"),
         local: local.join("Velvet"),
@@ -331,16 +331,14 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
 }
 
 pub(crate) fn load_brain(cli: &CliOptions) -> Result<BrainConfig> {
-    let config_path = cli
-        .config_path
-        .clone()
-        .unwrap_or_else(default_config_path);
+    let config_path = cli.config_path.clone().unwrap_or_else(default_config_path);
     let explicit_config = cli.config_path.is_some();
     let mut brain = BrainConfig::default();
     #[cfg(windows)]
     if let Some(dirs) = windows_user_dirs() {
         let default_user_cfg = dirs.config.join("velvet.toml");
-        let resolved_cfg = std::path::absolute(&config_path).unwrap_or_else(|_| config_path.clone());
+        let resolved_cfg =
+            std::path::absolute(&config_path).unwrap_or_else(|_| config_path.clone());
         let same_path = resolved_cfg
             .to_str()
             .zip(default_user_cfg.to_str())
@@ -381,10 +379,18 @@ pub(crate) fn load_brain(cli: &CliOptions) -> Result<BrainConfig> {
     }
 
     // Validate against both the named config directory and its resolved target.
-    brain.config_path = Some(std::path::absolute(&config_path).unwrap_or_else(|_| config_path.clone()));
-    let parent = |path: &Path| path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+    brain.config_path =
+        Some(std::path::absolute(&config_path).unwrap_or_else(|_| config_path.clone()));
+    let parent = |path: &Path| {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf()
+    };
     brain.validate_local_libraries(Some(&parent(&config_path)))?;
-    if !brain.local_libraries.is_empty() && let Ok(real) = fs::canonicalize(&config_path) {
+    if !brain.local_libraries.is_empty()
+        && let Ok(real) = fs::canonicalize(&config_path)
+    {
         brain.validate_local_libraries(Some(&parent(&real)))?;
     }
     Ok(brain)
@@ -526,7 +532,9 @@ fn preserve_addon_value(value: &toml::Value) -> Option<String> {
 }
 
 fn restore_addon_value(raw: &str) -> Option<toml::Value> {
-    toml::from_str::<toml::Table>(raw).ok()?.remove(PRESERVED_KEY)
+    toml::from_str::<toml::Table>(raw)
+        .ok()?
+        .remove(PRESERVED_KEY)
 }
 
 /// Insert or replace an addon entry.
@@ -1082,11 +1090,7 @@ fn parse_adapter_entry(value: toml::Value) -> AdapterSecret {
         .keys()
         .find(|key| !ADAPTER_KEYS.contains(&key.as_str()))
     {
-        let shown = if key.len() <= 40
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b == b'_')
-        {
+        let shown = if key.len() <= 40 && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
             format!("unknown key `{key}`")
         } else {
             "unknown key".to_string()
@@ -1138,7 +1142,10 @@ fn parse_addon_entry(value: toml::Value) -> AddonSecret {
         } else {
             "unknown key".to_string()
         };
-        return preserve(&value, format!("{shown}; expected url, name, allow_private_network, timeout_ms"));
+        return preserve(
+            &value,
+            format!("{shown}; expected url, name, allow_private_network, timeout_ms"),
+        );
     }
     match AddonSecret::deserialize(value.clone()) {
         Ok(addon) if addon.url.trim().is_empty() => preserve(&value, "addon url is missing".into()),
@@ -1236,7 +1243,10 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
         }
     }
     if let Some(ign) = env_string("VELVET_LAN_IGNITION")
-        && matches!(ign.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+        && matches!(
+            ign.to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
     {
         config.readahead.mode = crate::readahead::ReadAheadMode::Off;
         config.readahead.source = crate::readahead::ReadAheadConfigSource::DisabledByIgnition;
@@ -1314,8 +1324,7 @@ pub(crate) fn apply_adapter_env(
             continue;
         };
         let id = raw_id.to_ascii_lowercase().replace('_', "-");
-        if !velvet_plugins::valid_adapter_id(&id)
-            || raw_id.bytes().any(|b| b.is_ascii_lowercase())
+        if !velvet_plugins::valid_adapter_id(&id) || raw_id.bytes().any(|b| b.is_ascii_lowercase())
         {
             continue;
         }
@@ -1345,8 +1354,7 @@ pub(crate) fn apply_adapter_env(
                         saw_kind = true;
                     }
                     None => {
-                        adapter.problem =
-                            Some("KIND must be jellyfin, plex, or webdav".into());
+                        adapter.problem = Some("KIND must be jellyfin, plex, or webdav".into());
                     }
                 },
                 "_ALLOW_PRIVATE_NETWORK" => match value.to_ascii_lowercase().as_str() {
@@ -1396,8 +1404,13 @@ fn apply_addon_env(secrets: &mut SecretConfig, vars: impl IntoIterator<Item = (S
     const SUFFIXES: &[&str] = &["_ALLOW_PRIVATE_NETWORK", "_TIMEOUT_MS", "_NAME", "_URL"];
     let mut found: BTreeMap<String, Vec<(&'static str, String)>> = BTreeMap::new();
     for (key, value) in vars {
-        let Some(rest) = key.strip_prefix("VELVET_ADDON_") else { continue };
-        let Some((suffix, raw_id)) = SUFFIXES.iter().find_map(|s| rest.strip_suffix(s).map(|id| (*s, id))) else {
+        let Some(rest) = key.strip_prefix("VELVET_ADDON_") else {
+            continue;
+        };
+        let Some((suffix, raw_id)) = SUFFIXES
+            .iter()
+            .find_map(|s| rest.strip_suffix(s).map(|id| (*s, id)))
+        else {
             continue;
         };
         let id = raw_id.to_ascii_lowercase().replace('_', "-");
@@ -1698,16 +1711,36 @@ url = "https://n.example.com/x"
         let mut secrets = read_secrets_file(&path).unwrap();
         assert_eq!(secrets.tmdb_api_key.as_deref(), Some("tmdb-1"));
         let aio = &secrets.addons["aio"];
-        assert_eq!((aio.name.as_deref(), aio.timeout_ms, aio.problem.as_deref()), (Some("AIOStreams"), Some(7000), None));
+        assert_eq!(
+            (aio.name.as_deref(), aio.timeout_ms, aio.problem.as_deref()),
+            (Some("AIOStreams"), Some(7000), None)
+        );
         assert!(secrets.addons["home"].allow_private_network);
         assert!(secrets.addons.contains_key("nested"));
         let typo = &secrets.addons["typo"];
-        assert!(typo.problem.as_deref().unwrap().contains("unknown key `allow_private`"));
+        assert!(
+            typo.problem
+                .as_deref()
+                .unwrap()
+                .contains("unknown key `allow_private`")
+        );
         assert!(typo.managed_on_host(), "malformed entries are host-only");
         let wrong = &secrets.addons["wrongtype"];
-        assert!(wrong.problem.as_deref().unwrap().contains("timeout_ms as an integer"));
+        assert!(
+            wrong
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("timeout_ms as an integer")
+        );
         for addon in secrets.addons.values() {
-            assert!(!addon.problem.as_deref().unwrap_or_default().contains("SECRET"));
+            assert!(
+                !addon
+                    .problem
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("SECRET")
+            );
         }
         let listing = velvet_plugins::describe_addons(&secrets.addons);
         assert!(!serde_json::to_string(&listing).unwrap().contains("SECRET"));
@@ -1720,13 +1753,24 @@ url = "https://n.example.com/x"
         let again = read_secrets_file(&path).unwrap();
         assert_eq!(again.realdebrid_api_key.as_deref(), Some("rd-2"));
         assert_eq!(again.addons.len(), 5);
-        assert_eq!(again.addons["aio"].url, "https://aio.example.com/stremio/u/SECRETBLOB/manifest.json");
-        assert!(again.addons["typo"].problem.is_some() && text.contains("allow_private = true"), "{text}");
+        assert_eq!(
+            again.addons["aio"].url,
+            "https://aio.example.com/stremio/u/SECRETBLOB/manifest.json"
+        );
+        assert!(
+            again.addons["typo"].problem.is_some() && text.contains("allow_private = true"),
+            "{text}"
+        );
         assert!(text.contains("timeout_ms = \"5000\""), "{text}");
         assert!(remove_addon(&mut secrets, "typo"));
         assert!(!remove_addon(&mut secrets, "typo"));
         write_secrets_atomic(&path, &secrets).unwrap();
-        assert!(!read_secrets_file(&path).unwrap().addons.contains_key("typo"));
+        assert!(
+            !read_secrets_file(&path)
+                .unwrap()
+                .addons
+                .contains_key("typo")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1741,11 +1785,16 @@ url = "https://n.example.com/x"
         )
         .unwrap();
         let mut secrets = read_secrets_file(&path).unwrap();
-        assert!(secrets.addons["inline"].managed_on_host() && secrets.addons["arr"].managed_on_host());
+        assert!(
+            secrets.addons["inline"].managed_on_host() && secrets.addons["arr"].managed_on_host()
+        );
         set_secret_slot(&mut secrets, "realdebrid", Some("rd-3".into())).unwrap();
         write_secrets_atomic(&path, &secrets).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("SECRETINLINE") && text.contains("SECRETARR"), "{text}");
+        assert!(
+            text.contains("SECRETINLINE") && text.contains("SECRETARR"),
+            "{text}"
+        );
         let again = read_secrets_file(&path).unwrap();
         assert_eq!(again.realdebrid_api_key.as_deref(), Some("rd-3"));
         assert!(again.addons["inline"].problem.is_some() && again.addons["arr"].problem.is_some());
@@ -1756,9 +1805,20 @@ url = "https://n.example.com/x"
         std::fs::write(&path, original).unwrap();
         let secrets = read_secrets_file(&path).unwrap();
         let dup = &secrets.addons["dup"];
-        assert!(dup.problem.as_deref().unwrap().contains("more than one section") && dup.managed_on_host());
-        let err = write_secrets_atomic(&path, &secrets).unwrap_err().to_string();
-        assert!(err.contains("cannot rewrite") && !err.contains("SECRET"), "{err}");
+        assert!(
+            dup.problem
+                .as_deref()
+                .unwrap()
+                .contains("more than one section")
+                && dup.managed_on_host()
+        );
+        let err = write_secrets_atomic(&path, &secrets)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cannot rewrite") && !err.contains("SECRET"),
+            "{err}"
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 
         // A non-table `addons` key no longer fails the whole file.
@@ -1766,7 +1826,13 @@ url = "https://n.example.com/x"
         let secrets = read_secrets_file(&path).unwrap();
         assert_eq!(secrets.tmdb_api_key.as_deref(), Some("t"));
         let listing = velvet_plugins::describe_addons(&secrets.addons);
-        assert!(listing[0].problem.as_deref().unwrap().contains("must be a table"));
+        assert!(
+            listing[0]
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("must be a table")
+        );
         assert!(write_secrets_atomic(&path, &secrets).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1777,7 +1843,10 @@ url = "https://n.example.com/x"
         set_addon(
             &mut secrets,
             "aio",
-            AddonSecret { url: "https://file.example.com/x".into(), ..Default::default() },
+            AddonSecret {
+                url: "https://file.example.com/x".into(),
+                ..Default::default()
+            },
         );
         let vars = [
             ("VELVET_ADDON_AIO_URL", "https://env.example.com/SECRETENV"),
@@ -1802,23 +1871,49 @@ url = "https://n.example.com/x"
         assert_eq!(aio.url, "https://env.example.com/SECRETENV");
         let home = &secrets.addons["home-comet"];
         assert!(home.allow_private_network && home.problem.is_none());
-        assert_eq!((home.timeout_ms, home.name.as_deref()), (Some(9000), Some("Home Comet")));
-        assert!(secrets.addons["nourl"].problem.as_deref().unwrap().contains("_URL is not set"));
-        assert!(secrets.addons["badflag"].problem.as_deref().unwrap().contains("true or false"));
+        assert_eq!(
+            (home.timeout_ms, home.name.as_deref()),
+            (Some(9000), Some("Home Comet"))
+        );
+        assert!(
+            secrets.addons["nourl"]
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("_URL is not set")
+        );
+        assert!(
+            secrets.addons["badflag"]
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("true or false")
+        );
         let encoded = encode_secrets(&secrets).unwrap();
-        assert!(!encoded.contains("SECRETENV") && !encoded.contains("comet:8000"), "{encoded}");
+        assert!(
+            !encoded.contains("SECRETENV") && !encoded.contains("comet:8000"),
+            "{encoded}"
+        );
     }
 
     #[test]
     fn scrapers_builtin_parses_and_defaults_on() {
         assert!(BrainConfig::default().builtin_scrapers);
         let mut config = BrainConfig::default();
-        apply_brain_file(&mut config, toml::from_str("[scrapers]\nbuiltin = false\n").unwrap()).unwrap();
+        apply_brain_file(
+            &mut config,
+            toml::from_str("[scrapers]\nbuiltin = false\n").unwrap(),
+        )
+        .unwrap();
         assert!(!config.builtin_scrapers);
         let mut config = BrainConfig::default();
         apply_brain_file(&mut config, toml::from_str(DEFAULT_CONFIG).unwrap()).unwrap();
         assert!(config.builtin_scrapers);
-        let example = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/velvet.example.toml")).unwrap();
+        let example = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/velvet.example.toml"
+        ))
+        .unwrap();
         let mut config = BrainConfig::default();
         apply_brain_file(&mut config, toml::from_str(&example).unwrap()).unwrap();
         assert!(config.builtin_scrapers);

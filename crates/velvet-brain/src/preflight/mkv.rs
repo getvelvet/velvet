@@ -133,7 +133,11 @@ pub(crate) fn probe_step(bytes: &SparseBytes, tail_at: Option<u64>) -> (Step, bo
     match analyze(bytes, tail_at) {
         Analysis::Fail(why) => (Step::Fail(why), false),
         Analysis::Early(offset, len) => (Step::Need { offset, len }, false),
-        Analysis::Facts { facts, needs, tail_clear } => {
+        Analysis::Facts {
+            facts,
+            needs,
+            tail_clear,
+        } => {
             let step = match needs.as_slice() {
                 [] => Step::Done(facts),
                 &[(offset, len)] => Step::Need { offset, len },
@@ -152,7 +156,9 @@ pub(crate) fn scan_local_cues(
     size: u64,
     mut read: impl FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
 ) -> std::io::Result<CuesState> {
-    let Ok((mut at, end)) = open_segment(bytes) else { return Ok(CuesState::Unknown) };
+    let Ok((mut at, end)) = open_segment(bytes) else {
+        return Ok(CuesState::Unknown);
+    };
     let end = end.unwrap_or(size).min(size);
     for _ in 0..262_144 {
         if at == end {
@@ -172,7 +178,7 @@ pub(crate) fn scan_local_cues(
             Some(len) if len <= end - at => {
                 at += len;
             }
-            None if h.id == ID_CLUSTER => {},
+            None if h.id == ID_CLUSTER => {}
             // Unknown-size child elements have no safe jump target.
             _ => break,
         }
@@ -297,7 +303,11 @@ fn analyze(bytes: &SparseBytes, tail_at: Option<u64>) -> Analysis {
         None => {}
     }
     let tail_clear = tail_at.is_some_and(|start| hash_tail_clear(bytes, &scan, &seek, start));
-    Analysis::Facts { facts, needs, tail_clear }
+    Analysis::Facts {
+        facts,
+        needs,
+        tail_clear,
+    }
 }
 
 fn hash_tail_clear(bytes: &SparseBytes, scan: &Scan, seek: &SeekIndex, start: u64) -> bool {
@@ -308,18 +318,22 @@ fn hash_tail_clear(bytes: &SparseBytes, scan: &Scan, seek: &SeekIndex, start: u6
         return false;
     }
     match read_header(bytes.available_from(at)) {
-        Hdr::Ok(h) if h.id == ID_ATTACHMENTS => h.size.is_some_and(|size| {
-            at.saturating_add(h.len as u64).saturating_add(size) <= start
-        }),
+        Hdr::Ok(h) if h.id == ID_ATTACHMENTS => h
+            .size
+            .is_some_and(|size| at.saturating_add(h.len as u64).saturating_add(size) <= start),
         Hdr::Ok(_) | Hdr::Bad => true, // a stale SeekHead entry
         Hdr::Short => {
             // An intervening top-level element bounds Attachments even before
             // its header arrives. Otherwise defer the optional hash read.
-            [scan.info.or(seek.info), scan.tracks.or(seek.tracks),
-                scan.chapters.or(seek.chapters), scan.cues.or(seek.cues_at)]
-                .into_iter()
-                .flatten()
-                .any(|pos| at < pos && pos <= start)
+            [
+                scan.info.or(seek.info),
+                scan.tracks.or(seek.tracks),
+                scan.chapters.or(seek.chapters),
+                scan.cues.or(seek.cues_at),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|pos| at < pos && pos <= start)
         }
     }
 }
@@ -331,14 +345,26 @@ fn open_segment(bytes: &SparseBytes) -> Result<(u64, Option<u64>), Unopened> {
     let ebml = match read_header(head) {
         Hdr::Ok(h) if h.id == ID_EBML => h,
         Hdr::Ok(_) | Hdr::Bad => return Err(Unopened::Fail("not matroska")),
-        Hdr::Short => return Err(Unopened::early(bytes, 0, FIRST_WINDOW, "truncated matroska header")),
+        Hdr::Short => {
+            return Err(Unopened::early(
+                bytes,
+                0,
+                FIRST_WINDOW,
+                "truncated matroska header",
+            ));
+        }
     };
     let Some(ebml_size) = ebml.size.filter(|s| *s <= MAX_EBML_HEADER) else {
         return Err(Unopened::Fail("malformed EBML header"));
     };
     let ebml_end = ebml.len as u64 + ebml_size;
     let Some(ebml_body) = head.get(ebml.len..ebml_end as usize) else {
-        return Err(Unopened::early(bytes, 0, FIRST_WINDOW, "truncated EBML header"));
+        return Err(Unopened::early(
+            bytes,
+            0,
+            FIRST_WINDOW,
+            "truncated EBML header",
+        ));
     };
     if !doctype_is_matroska(ebml_body) {
         return Err(Unopened::Fail("EBML DocType is not matroska/webm"));
@@ -360,7 +386,14 @@ fn open_segment(bytes: &SparseBytes) -> Result<(u64, Option<u64>), Unopened> {
                 pos = next;
             }
             Hdr::Ok(_) | Hdr::Bad => return Err(Unopened::Fail("no matroska segment")),
-            Hdr::Short => return Err(Unopened::early(bytes, pos, PROBE_WINDOW, "truncated matroska segment")),
+            Hdr::Short => {
+                return Err(Unopened::early(
+                    bytes,
+                    pos,
+                    PROBE_WINDOW,
+                    "truncated matroska segment",
+                ));
+            }
         }
     }
     let Some((segment_pos, segment_hdr)) = segment else {
@@ -519,10 +552,18 @@ struct SeekIndex {
 }
 
 pub(crate) fn seek_positions(bytes: &SparseBytes) -> [Option<u64>; 5] {
-    let Ok((seg_data, end)) = open_segment(bytes) else { return [None; 5] };
+    let Ok((seg_data, end)) = open_segment(bytes) else {
+        return [None; 5];
+    };
     let scan = walk_segment(bytes, seg_data, end);
     let index = read_seek_index(bytes, &scan, seg_data);
-    [index.info, index.tracks, index.chapters, index.attachments, index.cues_at]
+    [
+        index.info,
+        index.tracks,
+        index.chapters,
+        index.attachments,
+        index.cues_at,
+    ]
 }
 
 fn read_seek_index(bytes: &SparseBytes, scan: &Scan, seg_data: u64) -> SeekIndex {
@@ -637,9 +678,7 @@ enum Got<'a> {
 fn fetch(bytes: &SparseBytes, at: u64, id: u32, cap: u64) -> (Got<'_>, Option<(u64, u64)>) {
     let avail = bytes.available_from(at);
     match read_header(avail) {
-        Hdr::Short => {
-            (Got::Missing, need_window(bytes, at, PROBE_WINDOW))
-        }
+        Hdr::Short => (Got::Missing, need_window(bytes, at, PROBE_WINDOW)),
         // A SeekHead entry pointing at the wrong element: nothing to fetch there.
         Hdr::Bad => (Got::Missing, None),
         Hdr::Ok(h) if h.id != id => (Got::Missing, None),
@@ -859,7 +898,10 @@ fn parse_track_entry(data: &[u8]) -> TrackRec<'_> {
             ID_CODEC_PRIVATE => t.private = Some(c.data),
             ID_CONTENT_ENCODINGS => {
                 t.private_encoded |= private_is_encoded(c.data);
-                t.encoding = merge_track_encoding(std::mem::take(&mut t.encoding), parse_frame_encoding(c.data));
+                t.encoding = merge_track_encoding(
+                    std::mem::take(&mut t.encoding),
+                    parse_frame_encoding(c.data),
+                );
             }
             ID_VIDEO => parse_video(c.data, &mut t),
             ID_AUDIO => {
@@ -1295,7 +1337,9 @@ fn read_header(b: &[u8]) -> Hdr {
     };
     // Most leaf elements use a one-byte ID and size. Keep that case out of
     // the variable-width decoder without changing unknown-size handling.
-    if first & 0x80 != 0 && let Some(&size @ 0x80..=0xff) = b.get(1) {
+    if first & 0x80 != 0
+        && let Some(&size @ 0x80..=0xff) = b.get(1)
+    {
         return Hdr::Ok(Header {
             id: u32::from(first),
             size: (size != 0xff).then_some(u64::from(size & 0x7f)),
@@ -1471,7 +1515,11 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn local_fixture(cues: bool) -> Vec<u8> {
-        let mut children = vec![info(90_000.0), tracks(&[aac(1)]), el(ID_CLUSTER, &vec![0; 1 << 20])];
+        let mut children = vec![
+            info(90_000.0),
+            tracks(&[aac(1)]),
+            el(ID_CLUSTER, &vec![0; 1 << 20]),
+        ];
         if cues {
             children.push(master(ID_CUES, &[master(0xBB, &[uint_el(0xB3, 0)])]));
         }

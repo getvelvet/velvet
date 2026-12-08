@@ -189,7 +189,9 @@ async fn execute_uninstall(
             refused.push(RefusedEntry {
                 path: config_file.to_path_buf(),
                 code: "unsafe_purge_target",
-                reason: "refusing --purge-data because config file does not exist (pass --config PATH)".into(),
+                reason:
+                    "refusing --purge-data because config file does not exist (pass --config PATH)"
+                        .into(),
             });
         } else if brain.is_none() {
             refused.push(RefusedEntry {
@@ -232,7 +234,8 @@ async fn execute_uninstall(
                     refused.push(RefusedEntry {
                         path: sec.clone(),
                         code: "unsafe_purge_target",
-                        reason: "refusing --purge-data on secrets path not named secrets.toml".into(),
+                        reason: "refusing --purge-data on secrets path not named secrets.toml"
+                            .into(),
                     });
                 } else {
                     validate_and_queue_file(
@@ -503,13 +506,15 @@ async fn execute_uninstall(
     // and user PATH cleanup. Report failure cleanly instead of silently ignoring it.
     #[cfg(windows)]
     if !deferred_windows_self.is_empty() || windows_bin_dir.is_some() {
-        spawn_windows_cleanup(&deferred_windows_self, windows_bin_dir.as_deref()).map_err(|err| {
-            CliError::runtime(
-                "cleanup_helper_failed",
-                format!("could not schedule Windows post-exit binary/PATH cleanup: {err}"),
-                Some("Remove the remaining binary and PATH entry manually."),
-            )
-        })?;
+        spawn_windows_cleanup(&deferred_windows_self, windows_bin_dir.as_deref()).map_err(
+            |err| {
+                CliError::runtime(
+                    "cleanup_helper_failed",
+                    format!("could not schedule Windows post-exit binary/PATH cleanup: {err}"),
+                    Some("Remove the remaining binary and PATH entry manually."),
+                )
+            },
+        )?;
     }
     #[cfg(not(windows))]
     {
@@ -777,12 +782,25 @@ pub(super) fn check_forbidden_path(
 
 fn protected_system_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for var in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA"] {
-        if let Some(val) = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()) {
+    for var in [
+        "HOME",
+        "USERPROFILE",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ] {
+        if let Some(val) = std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
             roots.push(val);
         }
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+    if let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
         roots.push(home.join(".config"));
         roots.push(home.join(".local"));
         roots.push(home.join(".local/share"));
@@ -878,7 +896,8 @@ fn purge_allowlisted_plugins_dir(dir: &Path) -> Result<Vec<PathBuf>> {
             continue;
         }
         let meta = fs::symlink_metadata(&path)?;
-        if meta.is_file() && (name.ends_with(".component.wasm") || name.starts_with(".components")) {
+        if meta.is_file() && (name.ends_with(".component.wasm") || name.starts_with(".components"))
+        {
             let _ = fs::remove_file(&path);
         } else {
             leftovers.push(path);
@@ -1053,7 +1072,10 @@ fn format_dry_run(
 ) -> String {
     let mut lines = vec!["Velvet Brain Uninstall (dry run — nothing changed)".to_owned()];
     if let Some(svc) = service {
-        let installed = svc.get("installed").and_then(Value::as_bool).unwrap_or(false);
+        let installed = svc
+            .get("installed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         lines.push(format!(
             "  service: {}",
             if installed {
@@ -1347,13 +1369,15 @@ mod tests {
         assert!(real_target.join("family-video.mkv").exists());
 
         // Local library overlap check
-        assert!(check_forbidden_path(
-            &real_target,
-            None,
-            Some(temp.path()),
-            std::slice::from_ref(&real_target),
-        )
-        .is_some());
+        assert!(
+            check_forbidden_path(
+                &real_target,
+                None,
+                Some(temp.path()),
+                std::slice::from_ref(&real_target),
+            )
+            .is_some()
+        );
 
         // Source repo check (.git / Cargo.toml)
         let repo_dir = temp.path().join("repo");

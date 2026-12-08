@@ -340,7 +340,10 @@ fn parses_dolby_vision_profile_and_layer_aliases() {
     for tag in ["HDR10+", "HDR10Plus"] {
         let label = format!("Film.2024.2160p.UHD.BluRay.REMUX.DV.FEL.{tag}.HEVC");
         let plus = parse_release(&label, None);
-        assert_eq!((plus.hdr.as_str(), plus.dv_profile), ("DV+HDR10", Some(Fel)));
+        assert_eq!(
+            (plus.hdr.as_str(), plus.dv_profile),
+            ("DV+HDR10", Some(Fel))
+        );
     }
 }
 
@@ -505,14 +508,8 @@ fn requires_both_dolby_vision_and_fel_support_without_hdr10_fallback() {
     let fallback = parse_release(UHD_REMUX, None);
     let mut legacy = fallback.clone();
     legacy.dv_profile = None;
-    let dv_only = parse_release(
-        "Film.2024.2160p.BluRay.REMUX.DV7.FEL.HEVC.TrueHD.7.1",
-        None,
-    );
-    let hdr10 = parse_release(
-        "Film.2024.2160p.BluRay.REMUX.HDR10.HEVC.TrueHD.7.1",
-        None,
-    );
+    let dv_only = parse_release("Film.2024.2160p.BluRay.REMUX.DV7.FEL.HEVC.TrueHD.7.1", None);
+    let hdr10 = parse_release("Film.2024.2160p.BluRay.REMUX.HDR10.HEVC.TrueHD.7.1", None);
     let mut device = DeviceProfile::chromecast_sabrina("test");
     device.audio_output = AudioOutputProfile::HdmiEarc;
     let score = |release: &ParsedRelease, device: &DeviceProfile| {
@@ -761,19 +758,33 @@ fn explicit_pixel_dimensions_set_resolution_when_tags_are_missing() {
         assert_eq!(parse_release(label, None).resolution, expected, "{label}");
     }
     // Explicit tags still win over dimensions.
-    assert_eq!(parse_release("Movie.2024.1080p.3840x2160.mkv", None).resolution, 1080);
+    assert_eq!(
+        parse_release("Movie.2024.1080p.3840x2160.mkv", None).resolution,
+        1080
+    );
 }
 
 #[test]
 fn pixel_dimension_tier_ranks_uhd_above_sd() {
     let device = DeviceProfile::chromecast_sabrina("test");
     let mut candidates = vec![
-        candidate(0, "a", "Dune-Part-Three_IMAX_TLR-1_3840x2160_HEVC_10bit_DTS-HD_MA_AC3_51.mkv", None, 2 * GB),
+        candidate(
+            0,
+            "a",
+            "Dune-Part-Three_IMAX_TLR-1_3840x2160_HEVC_10bit_DTS-HD_MA_AC3_51.mkv",
+            None,
+            2 * GB,
+        ),
         candidate(1, "b", "Dune.Part.Three.Trailer.HEVC.AC3.mkv", None, 2 * GB),
     ];
     rank_candidates(&mut candidates, &device);
     let uhd = candidates.iter().find(|c| c.id == "0").unwrap();
     let sd = candidates.iter().find(|c| c.id == "1").unwrap();
     assert_eq!(uhd.parsed.resolution, 2160);
-    assert!(uhd.score > sd.score, "uhd {} vs untagged {}", uhd.score, sd.score);
+    assert!(
+        uhd.score > sd.score,
+        "uhd {} vs untagged {}",
+        uhd.score,
+        sd.score
+    );
 }

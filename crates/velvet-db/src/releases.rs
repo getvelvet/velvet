@@ -1935,8 +1935,8 @@ mod tests {
                 &conn,
                 turso::transaction::TransactionBehavior::Immediate,
             )
-                .await
-                .unwrap();
+            .await
+            .unwrap();
             conn.execute(
                 "INSERT INTO debrid_cache_state VALUES ('ad', ?1, 'ready', '2026-11-30T12:00:00.000Z', '2099-01-01T00:00:00.000Z')",
                 (hash(3),),

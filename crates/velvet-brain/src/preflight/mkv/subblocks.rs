@@ -228,7 +228,8 @@ impl HttpRangeSource {
                     _ => {}
                 }
             }
-            let hard_cap = (expected_len as usize).min((MAX_MERGED_RANGE_BYTES as usize).saturating_add(1024));
+            let hard_cap =
+                (expected_len as usize).min((MAX_MERGED_RANGE_BYTES as usize).saturating_add(1024));
             let mut buf = Vec::with_capacity(hard_cap.min(64 * 1024));
             let read_res = tokio::time::timeout(self.timeout, async {
                 while let Some(chunk) = resp
@@ -327,7 +328,8 @@ pub(crate) fn merge_byte_windows(
             }
         }
         let capped = len.min(MAX_MERGED_RANGE_BYTES);
-        if merged.len() >= MAX_RANGES_PER_WINDOW || total_bytes.saturating_add(capped) > byte_budget {
+        if merged.len() >= MAX_RANGES_PER_WINDOW || total_bytes.saturating_add(capped) > byte_budget
+        {
             budget_exceeded = true;
             break;
         }
@@ -412,13 +414,14 @@ pub(crate) async fn extract_window(
         });
     }
 
-    let fetched_res: Vec<Result<(u64, Vec<u8>)>> = stream::iter(merged.into_iter().map(|(off, len)| async move {
-        let bytes = source.read_range(off, len as usize).await?;
-        Ok((off, bytes))
-    }))
-    .buffer_unordered(MAX_CONCURRENT_FETCHES)
-    .collect()
-    .await;
+    let fetched_res: Vec<Result<(u64, Vec<u8>)>> =
+        stream::iter(merged.into_iter().map(|(off, len)| async move {
+            let bytes = source.read_range(off, len as usize).await?;
+            Ok((off, bytes))
+        }))
+        .buffer_unordered(MAX_CONCURRENT_FETCHES)
+        .collect()
+        .await;
 
     let mut fetched: Vec<(u64, Vec<u8>)> = Vec::with_capacity(fetched_res.len());
     let mut bytes_fetched = 0u64;
@@ -455,7 +458,10 @@ pub(crate) async fn extract_window(
         );
         if let Some((hdr_len, payload, block_dur_ms)) = parsed {
             if cached_hdr.is_none() {
-                cluster_hdr_cache.lock().unwrap().insert(cluster_pos, hdr_len);
+                cluster_hdr_cache
+                    .lock()
+                    .unwrap()
+                    .insert(cluster_pos, hdr_len);
             }
             let start_ms = e.start_ms.max(0) as u64;
             let dur = e
@@ -505,7 +511,8 @@ fn parse_event_from_ranges(
     if let Some(hdr_len) = cached_hdr {
         let off = cluster_base.checked_add(hdr_len)?.checked_add(rel_pos)?;
         if let Some(buf) = slice_at(ranges, off)
-            && let Some((payload, dur)) = parse_block_element(buf, expected_track, encoding, scale_ns)
+            && let Some((payload, dur)) =
+                parse_block_element(buf, expected_track, encoding, scale_ns)
         {
             return Some((hdr_len, payload, dur));
         }
@@ -514,7 +521,10 @@ fn parse_event_from_ranges(
         if cached_hdr == Some(hdr_len) {
             continue;
         }
-        let Some(off) = cluster_base.checked_add(hdr_len).and_then(|v| v.checked_add(rel_pos)) else {
+        let Some(off) = cluster_base
+            .checked_add(hdr_len)
+            .and_then(|v| v.checked_add(rel_pos))
+        else {
             continue;
         };
         let Some(buf) = slice_at(ranges, off) else {
@@ -563,7 +573,9 @@ fn parse_block_element(
         }
         let dur_ms = dur_ticks.and_then(|t| {
             let ms = u128::from(t) * u128::from(scale_ns) / 1_000_000;
-            u64::try_from(ms).ok().filter(|&m| m > 0 && m <= MAX_CUE_DURATION_MS)
+            u64::try_from(ms)
+                .ok()
+                .filter(|&m| m > 0 && m <= MAX_CUE_DURATION_MS)
         });
         (block?, dur_ms)
     } else {
@@ -704,7 +716,12 @@ mod tests {
         out
     }
 
-    fn make_block_group(track_num: u64, flags: u8, payload: &[u8], dur_ticks: Option<u64>) -> Vec<u8> {
+    fn make_block_group(
+        track_num: u64,
+        flags: u8,
+        payload: &[u8],
+        dur_ticks: Option<u64>,
+    ) -> Vec<u8> {
         let mut body = el_sized(ID_BLOCK, &make_block_body(track_num, flags, payload), 2);
         if let Some(d) = dur_ticks {
             body.extend_from_slice(&uint_el(ID_BLOCK_DURATION, d));
@@ -712,7 +729,11 @@ mod tests {
         el_sized(ID_BLOCK_GROUP, &body, 2)
     }
 
-    fn make_mkv(cluster_size_width: usize, track_extras: &[Vec<u8>], blocks: &[(u64, u64, Option<u64>, Vec<u8>)]) -> Vec<u8> {
+    fn make_mkv(
+        cluster_size_width: usize,
+        track_extras: &[Vec<u8>],
+        blocks: &[(u64, u64, Option<u64>, Vec<u8>)],
+    ) -> Vec<u8> {
         let info = el(0x1549_A966, &uint_el(0x2A_D7B1, 1_000_000));
         let mut track_body = [
             uint_el(0xD7, 3),
@@ -731,9 +752,21 @@ mod tests {
 
         // SeekHead placeholder size.
         let seek = |target: u32, pos: u64| {
-            el(0x4DBB, &[el(0x53AB, &id_bytes(target)), uint_el(0x53AC, pos)].concat())
+            el(
+                0x4DBB,
+                &[el(0x53AB, &id_bytes(target)), uint_el(0x53AC, pos)].concat(),
+            )
         };
-        let seek_len = el(0x114D_9B74, &[seek(0x1549_A966, 0), seek(0x1654_AE6B, 0), seek(0x1C53_BB6B, 0)].concat()).len() as u64;
+        let seek_len = el(
+            0x114D_9B74,
+            &[
+                seek(0x1549_A966, 0),
+                seek(0x1654_AE6B, 0),
+                seek(0x1C53_BB6B, 0),
+            ]
+            .concat(),
+        )
+        .len() as u64;
         let info_at = seek_len;
         let tracks_at = info_at + info.len() as u64;
         let cluster_at = tracks_at + tracks.len() as u64;
@@ -747,7 +780,10 @@ mod tests {
             if let Some(d) = cue_dur {
                 pos_body.extend_from_slice(&uint_el(0xB2, *d));
             }
-            let cp = el(0xBB, &[uint_el(0xB3, *start_ms), el(0xB7, &pos_body)].concat());
+            let cp = el(
+                0xBB,
+                &[uint_el(0xB3, *start_ms), el(0xB7, &pos_body)].concat(),
+            );
             cue_points.extend_from_slice(&cp);
         }
 
@@ -808,14 +844,24 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(res.events.len(), 2, "width={width}: laced block dropped, both simultaneous cues kept");
+            assert_eq!(
+                res.events.len(),
+                2,
+                "width={width}: laced block dropped, both simultaneous cues kept"
+            );
             assert_eq!(res.events[0].start_ms, 10_000);
             assert_eq!(res.events[0].end_ms, 12_000);
             assert_eq!(res.events[0].payload, "1,0,Default,,0,0,0,,Line one");
             assert_eq!(res.events[1].start_ms, 10_000);
-            assert_eq!(res.events[1].end_ms, 12_500, "BlockDuration used when CueDuration absent");
+            assert_eq!(
+                res.events[1].end_ms, 12_500,
+                "BlockDuration used when CueDuration absent"
+            );
             assert_eq!(res.events[1].payload, "2,0,Signs,,0,0,0,,{\\an8}Sign top");
-            assert_eq!(cache.lock().unwrap().values().copied().next(), Some(4 + width as u64));
+            assert_eq!(
+                cache.lock().unwrap().values().copied().next(),
+                Some(4 + width as u64)
+            );
         }
     }
 
@@ -826,31 +872,86 @@ mod tests {
         z.write_all(b"1,0,Default,,0,0,0,,Compressed line").unwrap();
         let compressed = z.finish().unwrap();
         let zlib_enc = el(0x6D80, &el(0x6240, &el(0x5034, &uint_el(0x4254, 0))));
-        let bytes = make_mkv(4, &[zlib_enc], &[(5_000, 3, Some(1_500), make_block_group(3, 0, &compressed, None))]);
+        let bytes = make_mkv(
+            4,
+            &[zlib_enc],
+            &[(
+                5_000,
+                3,
+                Some(1_500),
+                make_block_group(3, 0, &compressed, None),
+            )],
+        );
         let index = parse_index(&bytes);
         assert_eq!(index.tracks[0].encoding, TrackEncoding::Zlib);
         assert!(index.tracks[0].addressable);
-        let res = extract_window(&MemSource::new(bytes), &index, &index.tracks[0], 0, 20_000, &Mutex::new(HashMap::new()), DEFAULT_WINDOW_BYTE_BUDGET)
-            .await
-            .unwrap();
+        let res = extract_window(
+            &MemSource::new(bytes),
+            &index,
+            &index.tracks[0],
+            0,
+            20_000,
+            &Mutex::new(HashMap::new()),
+            DEFAULT_WINDOW_BYTE_BUDGET,
+        )
+        .await
+        .unwrap();
         assert_eq!(res.events[0].payload, "1,0,Default,,0,0,0,,Compressed line");
 
         // Header stripping
         let hs_enc = el(
             0x6D80,
-            &el(0x6240, &el(0x5034, &[uint_el(0x4254, 3), el(0x4255, b"1,0,Default,,0,0,0,,")].concat())),
+            &el(
+                0x6240,
+                &el(
+                    0x5034,
+                    &[uint_el(0x4254, 3), el(0x4255, b"1,0,Default,,0,0,0,,")].concat(),
+                ),
+            ),
         );
-        let bytes = make_mkv(4, &[hs_enc], &[(5_000, 3, Some(1_500), make_block_group(3, 0, b"Stripped prefix", None))]);
+        let bytes = make_mkv(
+            4,
+            &[hs_enc],
+            &[(
+                5_000,
+                3,
+                Some(1_500),
+                make_block_group(3, 0, b"Stripped prefix", None),
+            )],
+        );
         let index = parse_index(&bytes);
-        assert!(matches!(index.tracks[0].encoding, TrackEncoding::HeaderStrip(_)));
-        let res = extract_window(&MemSource::new(bytes), &index, &index.tracks[0], 0, 20_000, &Mutex::new(HashMap::new()), DEFAULT_WINDOW_BYTE_BUDGET)
-            .await
-            .unwrap();
+        assert!(matches!(
+            index.tracks[0].encoding,
+            TrackEncoding::HeaderStrip(_)
+        ));
+        let res = extract_window(
+            &MemSource::new(bytes),
+            &index,
+            &index.tracks[0],
+            0,
+            20_000,
+            &Mutex::new(HashMap::new()),
+            DEFAULT_WINDOW_BYTE_BUDGET,
+        )
+        .await
+        .unwrap();
         assert_eq!(res.events[0].payload, "1,0,Default,,0,0,0,,Stripped prefix");
 
         // Encrypted track is marked Unsupported and not addressable.
-        let enc = el(0x6D80, &el(0x6240, &[uint_el(0x5033, 1), el(0x5035, &[])].concat()));
-        let bytes = make_mkv(4, &[enc], &[(5_000, 3, Some(1_500), make_block_group(3, 0, b"secret", None))]);
+        let enc = el(
+            0x6D80,
+            &el(0x6240, &[uint_el(0x5033, 1), el(0x5035, &[])].concat()),
+        );
+        let bytes = make_mkv(
+            4,
+            &[enc],
+            &[(
+                5_000,
+                3,
+                Some(1_500),
+                make_block_group(3, 0, b"secret", None),
+            )],
+        );
         let index = parse_index(&bytes);
         assert_eq!(index.tracks[0].encoding, TrackEncoding::Unsupported);
         assert!(!index.tracks[0].addressable);
@@ -858,7 +959,10 @@ mod tests {
 
     #[test]
     fn merges_close_windows_and_enforces_budget() {
-        let (merged, exceeded) = merge_byte_windows(vec![(1000, 4096), (50_000, 4096), (500_000, 4096)], DEFAULT_WINDOW_BYTE_BUDGET);
+        let (merged, exceeded) = merge_byte_windows(
+            vec![(1000, 4096), (50_000, 4096), (500_000, 4096)],
+            DEFAULT_WINDOW_BYTE_BUDGET,
+        );
         assert!(!exceeded);
         assert_eq!(merged, vec![(1000, 53_096), (500_000, 4096)]);
 
@@ -869,8 +973,14 @@ mod tests {
 
     #[test]
     fn parse_content_range_validates_strictly() {
-        assert_eq!(parse_content_range("bytes 0-99/1000"), Some((0, 99, Some(1000))));
-        assert_eq!(parse_content_range("bytes 100-199/*"), Some((100, 199, None)));
+        assert_eq!(
+            parse_content_range("bytes 0-99/1000"),
+            Some((0, 99, Some(1000)))
+        );
+        assert_eq!(
+            parse_content_range("bytes 100-199/*"),
+            Some((100, 199, None))
+        );
         assert_eq!(parse_content_range("bytes 200-100/1000"), None);
         assert_eq!(parse_content_range("bytes 0-1000/1000"), None);
         assert_eq!(parse_content_range("items 0-10/20"), None);

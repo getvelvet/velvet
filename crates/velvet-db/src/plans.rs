@@ -118,7 +118,11 @@ async fn select(conn: &Connection, plan_id: &str) -> Result<Option<StoredPlan>> 
     }
 }
 
-async fn select_by_key(conn: &Connection, principal: &str, key: &str) -> Result<Option<StoredPlan>> {
+async fn select_by_key(
+    conn: &Connection,
+    principal: &str,
+    key: &str,
+) -> Result<Option<StoredPlan>> {
     let mut rows = conn
         .prepare_cached(&format!(
             "SELECT {PLAN_COLS} FROM plans WHERE principal_id = ?1 AND idempotency_key = ?2"
@@ -181,7 +185,8 @@ impl VelvetDb {
         .await;
         match result {
             Ok(outcome) => {
-                self.commit_and_publish(&conn, "failed to commit plan", || {}).await?;
+                self.commit_and_publish(&conn, "failed to commit plan", || {})
+                    .await?;
                 Ok(outcome)
             }
             Err(err) => {
@@ -197,7 +202,11 @@ impl VelvetDb {
     }
 
     /// The plan `principal` already made under `idempotency_key`, if any.
-    pub async fn plan_by_key(&self, principal: &str, idempotency_key: &str) -> Result<Option<StoredPlan>> {
+    pub async fn plan_by_key(
+        &self,
+        principal: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<StoredPlan>> {
         let conn = self.lock_conn().await?;
         select_by_key(&conn, principal, idempotency_key).await
     }
@@ -248,7 +257,12 @@ impl VelvetDb {
                              AND season_num = ?3 AND unit_num = ?4",
                         )
                         .await?
-                        .query((key.viewer_id.clone(), key.title_key.clone(), key.season_num, key.unit_num))
+                        .query((
+                            key.viewer_id.clone(),
+                            key.title_key.clone(),
+                            key.season_num,
+                            key.unit_num,
+                        ))
                         .await?;
                     match rows.next().await? {
                         Some(row) => Some(row.get::<i64>(0)?),
@@ -266,7 +280,11 @@ impl VelvetDb {
                  WHERE plan_id = ?1 AND state = 'planned'",
             )
             .await?
-            .execute((plan_id.to_string(), command_id.to_string(), now.to_rfc3339()))
+            .execute((
+                plan_id.to_string(),
+                command_id.to_string(),
+                now.to_rfc3339(),
+            ))
             .await
             .context("failed to mark plan committed")?;
             Ok(CommitDecision::Committed(StoredPlan {
@@ -279,7 +297,8 @@ impl VelvetDb {
         .await;
         match result {
             Ok(decision) => {
-                self.commit_and_publish(&conn, "failed to commit plan commit", || {}).await?;
+                self.commit_and_publish(&conn, "failed to commit plan commit", || {})
+                    .await?;
                 Ok(decision)
             }
             Err(err) => {
@@ -290,11 +309,20 @@ impl VelvetDb {
     }
 
     /// Record how a committed plan's dispatch settled.
-    pub async fn finish_plan(&self, plan_id: &str, commit_state: &str, result_json: &str) -> Result<()> {
+    pub async fn finish_plan(
+        &self,
+        plan_id: &str,
+        commit_state: &str,
+        result_json: &str,
+    ) -> Result<()> {
         let conn = self.lock_write_conn().await?;
         conn.execute(
             "UPDATE plans SET commit_state = ?2, result_json = ?3 WHERE plan_id = ?1",
-            (plan_id.to_string(), commit_state.to_string(), result_json.to_string()),
+            (
+                plan_id.to_string(),
+                commit_state.to_string(),
+                result_json.to_string(),
+            ),
         )
         .await
         .context("failed to record plan outcome")?;
@@ -320,7 +348,11 @@ mod tests {
 
     async fn db() -> VelvetDb {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("velvet-plans-{}-{n}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap_or_default()));
+        let path = std::env::temp_dir().join(format!(
+            "velvet-plans-{}-{n}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
         VelvetDb::open(&path).await.unwrap()
     }
 
@@ -350,14 +382,41 @@ mod tests {
         db.insert_plan(plan("keyed", Some("k1"))).await.unwrap();
         let commit = |id: &'static str, key: Option<&'static str>| {
             let db = db.clone();
-            async move { db.commit_plan(id, "lan:1", key, "cmd", None, |_, _| Vec::new()).await.unwrap() }
+            async move {
+                db.commit_plan(id, "lan:1", key, "cmd", None, |_, _| Vec::new())
+                    .await
+                    .unwrap()
+            }
         };
-        assert_eq!(commit("unkeyed", Some("k1")).await, CommitDecision::KeyMismatch, "an unkeyed plan takes no key");
-        assert_eq!(commit("keyed", Some("other")).await, CommitDecision::KeyMismatch);
-        assert!(matches!(commit("keyed", None).await, CommitDecision::Committed(_)));
-        assert!(matches!(commit("keyed", Some("k1")).await, CommitDecision::Replay(_)));
-        assert!(matches!(commit("unkeyed", None).await, CommitDecision::Committed(_)));
-        assert_eq!(db.plan_by_key("lan:1", "k1").await.unwrap().unwrap().plan_id, "keyed");
+        assert_eq!(
+            commit("unkeyed", Some("k1")).await,
+            CommitDecision::KeyMismatch,
+            "an unkeyed plan takes no key"
+        );
+        assert_eq!(
+            commit("keyed", Some("other")).await,
+            CommitDecision::KeyMismatch
+        );
+        assert!(matches!(
+            commit("keyed", None).await,
+            CommitDecision::Committed(_)
+        ));
+        assert!(matches!(
+            commit("keyed", Some("k1")).await,
+            CommitDecision::Replay(_)
+        ));
+        assert!(matches!(
+            commit("unkeyed", None).await,
+            CommitDecision::Committed(_)
+        ));
+        assert_eq!(
+            db.plan_by_key("lan:1", "k1")
+                .await
+                .unwrap()
+                .unwrap()
+                .plan_id,
+            "keyed"
+        );
         assert!(db.plan_by_key("lan:2", "k1").await.unwrap().is_none());
     }
 }

@@ -221,7 +221,9 @@ impl Drop for IndexReader<'_> {
         }
         // If every slot was pinned during an earlier insert, trim any now-unpinned overflow
         // back down to INDEX_CAPACITY as soon as a reader finishes.
-        state.indexes.evict_keeping(INDEX_CAPACITY, IndexSlot::pinned);
+        state
+            .indexes
+            .evict_keeping(INDEX_CAPACITY, IndexSlot::pinned);
     }
 }
 
@@ -375,9 +377,16 @@ impl SubSyncService {
     /// Of the keys one play may be filed under (episode key, explicit index, served name), the
     /// one `peer` played most recently: that is the play on screen now. An older play under
     /// another key never lends its stream, or its clock, to a source switch.
-    pub fn freshest_stream_key(&self, keys: Vec<(String, i64)>, peer: Peer) -> Option<(String, i64)> {
+    pub fn freshest_stream_key(
+        &self,
+        keys: Vec<(String, i64)>,
+        peer: Peer,
+    ) -> Option<(String, i64)> {
         keys.into_iter()
-            .filter_map(|(hash, key)| self.remembered_at(&hash, key, peer).map(|at| (at, (hash, key))))
+            .filter_map(|(hash, key)| {
+                self.remembered_at(&hash, key, peer)
+                    .map(|at| (at, (hash, key)))
+            })
             .max_by_key(|(at, _)| *at)
             .map(|(_, key)| key)
     }
@@ -461,7 +470,9 @@ impl SubSyncService {
     pub fn status(&self, id: &str, peer: Peer) -> Option<SyncStatus> {
         let lease = self.held(id, peer)?;
         if lease.bytes_changed.load(Ordering::Relaxed) {
-            return Some(SyncStatus::unavailable("subtitle changed since it was timed"));
+            return Some(SyncStatus::unavailable(
+                "subtitle changed since it was timed",
+            ));
         }
         Some(
             lease
@@ -642,23 +653,28 @@ impl SubSyncService {
                     .checked_duration_since(Instant::now())
                     .filter(|left| !left.is_zero())
                     .ok_or("lease expired")?;
-                let outcome: Result<Result<Arc<CueIndex>, &'static str>, &'static str> = match prober
-                    .read_cue_index(&lease.stream.url, &lease.stream.headers, budget)
-                    .await
-                {
-                    Ok(read) => Ok(Ok(Arc::new(read.index))),
-                    Err(err) => {
-                        let reason = classify(&err);
-                        // Reason text only: the error chain may quote the URL.
-                        tracing::debug!(
-                            info_hash = %lease.file_key.0,
-                            file_key = lease.file_key.1,
-                            "subtitle auto-sync: cues unavailable ({reason})"
-                        );
-                        // A timeout says nothing about the file: the next lease may try again.
-                        if reason == TIMED_OUT { Err(reason) } else { Ok(Err(reason)) }
-                    }
-                };
+                let outcome: Result<Result<Arc<CueIndex>, &'static str>, &'static str> =
+                    match prober
+                        .read_cue_index(&lease.stream.url, &lease.stream.headers, budget)
+                        .await
+                    {
+                        Ok(read) => Ok(Ok(Arc::new(read.index))),
+                        Err(err) => {
+                            let reason = classify(&err);
+                            // Reason text only: the error chain may quote the URL.
+                            tracing::debug!(
+                                info_hash = %lease.file_key.0,
+                                file_key = lease.file_key.1,
+                                "subtitle auto-sync: cues unavailable ({reason})"
+                            );
+                            // A timeout says nothing about the file: the next lease may try again.
+                            if reason == TIMED_OUT {
+                                Err(reason)
+                            } else {
+                                Ok(Err(reason))
+                            }
+                        }
+                    };
                 outcome
             })
             .await?;
@@ -723,7 +739,8 @@ pub fn decide_against(
             Verdict::Shift(a) => match &shift {
                 None => shift = Some(a),
                 Some(best)
-                    if best.model.distance(&a.model, first, last) > align::MATERIAL_DIFFERENCE_MS =>
+                    if best.model.distance(&a.model, first, last)
+                        > align::MATERIAL_DIFFERENCE_MS =>
                 {
                     return Decision {
                         model: None,

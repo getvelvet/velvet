@@ -322,13 +322,25 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
     assert_eq!(detail.anilist_id, Some(154587));
     assert_eq!(detail.mal_id, Some(52991));
     assert_eq!(detail.audio_mode, "sub");
-    assert_eq!(detail.spine.len(), 2, "sequel cour must be hydrated into the Franchise Spine");
+    assert_eq!(
+        detail.spine.len(),
+        2,
+        "sequel cour must be hydrated into the Franchise Spine"
+    );
     assert_eq!(detail.spine[0].anilist_id, Some(154587));
     assert_eq!(detail.spine[1].anilist_id, Some(182255));
     // Unaired clamping: next_airing_episode is 12 -> units 1..=11 are aired, 12.. are unaired.
     assert!(detail.units.iter().find(|u| u.unit == 11).unwrap().is_aired);
     assert!(!detail.units.iter().find(|u| u.unit == 12).unwrap().is_aired);
-    assert!(detail.units.iter().find(|u| u.unit == 8).unwrap().still_path.is_none());
+    assert!(
+        detail
+            .units
+            .iter()
+            .find(|u| u.unit == 8)
+            .unwrap()
+            .still_path
+            .is_none()
+    );
 
     // 3. Dynamic Anime discovery now exposes `Madhouse` under Studios!
     let disc: AnimeDiscoveryCatalog = client
@@ -341,10 +353,26 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
         .json()
         .await
         .unwrap();
-    assert!(disc.categories.iter().any(|c| c.id == "lens:on_air" && c.group == "season"));
-    assert!(disc.categories.iter().any(|c| c.id == "lens:tag:shounen" && c.group == "genre"));
-    assert!(disc.categories.iter().any(|c| c.label == "Madhouse" && c.group == "studio"));
-    assert!(disc.categories.iter().any(|c| c.id == "lens:films" && c.group == "list"));
+    assert!(
+        disc.categories
+            .iter()
+            .any(|c| c.id == "lens:on_air" && c.group == "season")
+    );
+    assert!(
+        disc.categories
+            .iter()
+            .any(|c| c.id == "lens:tag:shounen" && c.group == "genre")
+    );
+    assert!(
+        disc.categories
+            .iter()
+            .any(|c| c.label == "Madhouse" && c.group == "studio")
+    );
+    assert!(
+        disc.categories
+            .iter()
+            .any(|c| c.id == "lens:films" && c.group == "list")
+    );
 
     // 4. Per-franchise audio_mode preference persists; unknown work_id returns 404!
     let missing_pref = client
@@ -362,7 +390,9 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
 
     let pref: WorkPrefsResponse = client
         .post(format!("{base}/api/v1/works/{}/prefs", detail.work_id))
-        .json(&WorkPrefsRequest { audio_mode: "dual".into() })
+        .json(&WorkPrefsRequest {
+            audio_mode: "dual".into(),
+        })
         .send()
         .await
         .unwrap()
@@ -413,7 +443,10 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
         "next_up must advance to unit 2 after watching unit 1"
     );
     assert!(
-        after_progress.units[0].progress.as_ref().is_some_and(|p| p.watched),
+        after_progress.units[0]
+            .progress
+            .as_ref()
+            .is_some_and(|p| p.watched),
         "unit 1 progress must be populated directly on WorkDetailResponse.units"
     );
     assert_eq!(
@@ -462,7 +495,10 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
         .await
         .unwrap();
     assert!(
-        after_mixed_remove.units[1].progress.as_ref().is_some_and(|p| p.watched),
+        after_mixed_remove.units[1]
+            .progress
+            .as_ref()
+            .is_some_and(|p| p.watched),
         "removing al:154587 history must preserve surviving work:<id> receipts"
     );
 
@@ -489,7 +525,10 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
         .send()
         .await
         .unwrap();
-    assert!(!conflict.status().is_success(), "conflicting episode/unit must fail");
+    assert!(
+        !conflict.status().is_success(),
+        "conflicting episode/unit must fail"
+    );
     let play_conflict = client
         .post(format!("{base}/api/v1/streams/play"))
         .json(&json!({
@@ -536,19 +575,30 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
         .await
         .unwrap();
     assert_eq!(resolved.candidates.len(), 3);
-    let top = resolved.auto_play.expect("cached SeaDex pick must auto-play");
+    let top = resolved
+        .auto_play
+        .expect("cached SeaDex pick must auto-play");
     assert_eq!(top.info_hash.as_deref(), Some(best_hash.as_str()));
     assert_eq!(top.release_group.as_deref(), Some("Judas"));
     let prov = top.provenance.as_deref().unwrap_or("");
-    assert!(prov.contains("Community pick"), "expected Community pick in provenance: {prov}");
-    assert!(prov.contains("Dual audio"), "expected Dual audio in provenance: {prov}");
+    assert!(
+        prov.contains("Community pick"),
+        "expected Community pick in provenance: {prov}"
+    );
+    assert!(
+        prov.contains("Dual audio"),
+        "expected Dual audio in provenance: {prov}"
+    );
 
     let hi10p = resolved
         .candidates
         .iter()
         .find(|c| c.info_hash.as_deref() == Some(hi10p_hash.as_str()))
         .unwrap();
-    assert_ne!(hi10p.veto, 0, "Hi10P must be vetoed on devices without HW Hi10P decode");
+    assert_ne!(
+        hi10p.veto, 0,
+        "Hi10P must be vetoed on devices without HW Hi10P decode"
+    );
     assert_eq!(hi10p.score, i32::MIN);
     assert_eq!(
         hi10p.veto_line.as_deref(),
@@ -577,7 +627,10 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
         .await
         .unwrap();
     assert_eq!(timeline.chapters.len(), 3);
-    assert!(timeline.suppress_up_next, "post-credits chapter must suppress Up Next");
+    assert!(
+        timeline.suppress_up_next,
+        "post-credits chapter must suppress Up Next"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -594,11 +647,17 @@ fn shared_anime_track_policy_fixture_validates_schema_and_goose_v2_veto_copy() {
     .unwrap();
     let doc: Value = serde_json::from_str(&raw).unwrap();
     let cases = doc["cases"].as_array().unwrap();
-    assert!(cases.len() >= 6, "fixture must include sub, dub, commentary, full+songs, and jp-only cases");
+    assert!(
+        cases.len() >= 6,
+        "fixture must include sub, dub, commentary, full+songs, and jp-only cases"
+    );
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let mode = case["mode"].as_str().unwrap();
-        assert!(matches!(mode, "sub" | "dub"), "case {name}: invalid mode {mode}");
+        assert!(
+            matches!(mode, "sub" | "dub"),
+            "case {name}: invalid mode {mode}"
+        );
         let audio = case["audio"].as_array().unwrap();
         let subs = case["subtitles"].as_array().unwrap();
         let expect_audio = case["expect_audio_id"].as_str().unwrap();
@@ -611,9 +670,17 @@ fn shared_anime_track_policy_fixture_validates_schema_and_goose_v2_veto_copy() {
                 subs.iter().any(|s| s["id"].as_str() == Some(expect_sub)),
                 "case {name}: expected sub id {expect_sub} not in subtitle tracks"
             );
-            assert_eq!(case["expect_sub_enabled"].as_bool(), Some(true), "case {name}");
+            assert_eq!(
+                case["expect_sub_enabled"].as_bool(),
+                Some(true),
+                "case {name}"
+            );
         } else {
-            assert_eq!(case["expect_sub_enabled"].as_bool(), Some(false), "case {name}");
+            assert_eq!(
+                case["expect_sub_enabled"].as_bool(),
+                Some(false),
+                "case {name}"
+            );
         }
     }
     assert_eq!(

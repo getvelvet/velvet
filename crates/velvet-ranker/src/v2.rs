@@ -857,13 +857,15 @@ pub fn rank_candidates_v2(
                 && sig.source_label.is_none()
                 && p.height >= 2160
                 && (p.tags & TAG_UPSCALE) == 0
-                && matches!(p.source, BLURAY | crate::WEBRIP | crate::WEBDL | crate::REMUX)
+                && matches!(
+                    p.source,
+                    BLURAY | crate::WEBRIP | crate::WEBDL | crate::REMUX
+                )
         });
         let real_1080p_count = parsed_all
             .iter()
             .filter(|p| {
-                p.height == 1080
-                    && matches!(p.source, BLURAY | crate::WEBDL | crate::REMUX)
+                p.height == 1080 && matches!(p.source, BLURAY | crate::WEBDL | crate::REMUX)
             })
             .count();
         !has_real_4k && real_1080p_count >= 2
@@ -902,10 +904,11 @@ pub fn rank_candidates_v2(
         candidate.why = result.why;
         candidate.provenance = why.line_for(caps, result.veto);
         if result.feasible() {
-            let prefix = signal
-                .source_label
-                .as_deref()
-                .or(if signal.is_local { Some("Local disk") } else { None });
+            let prefix = signal.source_label.as_deref().or(if signal.is_local {
+                Some("Local disk")
+            } else {
+                None
+            });
             if let Some(prefix) = prefix {
                 candidate.provenance = Some(match candidate.provenance.take() {
                     Some(line) => format!("{prefix} · {line}"),

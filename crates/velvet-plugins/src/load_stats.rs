@@ -28,8 +28,12 @@ impl LoadCounters {
     /// Counters accumulated since `earlier`.
     pub fn since(&self, earlier: &LoadCounters) -> LoadCounters {
         LoadCounters {
-            cranelift_compiles: self.cranelift_compiles.saturating_sub(earlier.cranelift_compiles),
-            cwasm_deserializes: self.cwasm_deserializes.saturating_sub(earlier.cwasm_deserializes),
+            cranelift_compiles: self
+                .cranelift_compiles
+                .saturating_sub(earlier.cranelift_compiles),
+            cwasm_deserializes: self
+                .cwasm_deserializes
+                .saturating_sub(earlier.cwasm_deserializes),
             engines_built: self.engines_built.saturating_sub(earlier.engines_built),
         }
     }

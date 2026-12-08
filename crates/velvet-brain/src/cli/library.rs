@@ -138,7 +138,8 @@ async fn list(
     cfg: &config::BrainConfig,
     external_brain: bool,
 ) -> Result<Output> {
-    if let Some(resp) = try_send(client.request(Method::GET, "/api/v1/setup/local-libraries")).await?
+    if let Some(resp) =
+        try_send(client.request(Method::GET, "/api/v1/setup/local-libraries")).await?
     {
         let body: Value = response_json(resp, "local libraries").await?;
         let human = format_library_list(&body);
@@ -213,8 +214,7 @@ async fn test(
         .into());
     }
     let validated_path = validate_library_path_raw(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let validated_sentinel =
-        validate_sentinel_raw(sentinel).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let validated_sentinel = validate_sentinel_raw(sentinel).map_err(|e| anyhow::anyhow!("{e}"))?;
     let exclude_id = id
         .as_deref()
         .map(validate_existing_library_id)
@@ -391,9 +391,9 @@ async fn update(
         sentinel: match sentinel {
             None => None,
             Some(None) => Some(None),
-            Some(Some(raw)) => Some(
-                validate_sentinel_raw(Some(raw)).map_err(|e| anyhow::anyhow!("{e}"))?,
-            ),
+            Some(Some(raw)) => {
+                Some(validate_sentinel_raw(Some(raw)).map_err(|e| anyhow::anyhow!("{e}"))?)
+            }
         },
     };
     let target = config_path(cli);
@@ -471,7 +471,10 @@ async fn rescan(client: &BrainClient, id: Option<String>) -> Result<Output> {
                 format!("rescan local library {id}"),
             )
         }
-        None => ("/api/v1/local/rescan".to_owned(), "rescan local libraries".to_owned()),
+        None => (
+            "/api/v1/local/rescan".to_owned(),
+            "rescan local libraries".to_owned(),
+        ),
     };
     let Some(resp) = try_send(client.request(Method::POST, &route)).await? else {
         return Err(CliError::runtime(
@@ -487,7 +490,11 @@ async fn rescan(client: &BrainClient, id: Option<String>) -> Result<Output> {
         let coalesced = out["coalesced"].as_bool().unwrap_or(false);
         format!(
             "Rescan {state} (job {job_id}{}).",
-            if coalesced { ", coalesced with active scan" } else { "" }
+            if coalesced {
+                ", coalesced with active scan"
+            } else {
+                ""
+            }
         )
     } else {
         "Local library rescan completed.".into()
@@ -510,7 +517,9 @@ fn format_library_list(body: &Value) -> String {
         let status = item["status"].as_str().unwrap_or("?");
         let path = item["path"].as_str().unwrap_or("");
         let count = item["counts"]["indexed_files"].as_i64().unwrap_or(0);
-        lines.push(format!("{id}  [{kind}]  {status}  ({count} files)  {name} -> {path}"));
+        lines.push(format!(
+            "{id}  [{kind}]  {status}  ({count} files)  {name} -> {path}"
+        ));
         if let Some(issue) = item["diagnostic"]["issue"].as_object() {
             let code = issue.get("code").and_then(Value::as_str).unwrap_or("issue");
             let msg = issue.get("message").and_then(Value::as_str).unwrap_or("");

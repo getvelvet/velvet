@@ -542,7 +542,9 @@ impl TitleIndex {
     }
 
     pub(super) fn work(&self, id: i64) -> Option<&WorkRecord> {
-        self.by_id.get(&id).map(|&doc| &self.works[doc as usize].record)
+        self.by_id
+            .get(&id)
+            .map(|&doc| &self.works[doc as usize].record)
     }
 
     pub(super) fn recall(&self, query: &str, norm: &str, limit: usize) -> RecallHits {

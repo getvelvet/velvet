@@ -375,7 +375,8 @@ pub(super) fn planar_pair(a: &Block, b: &Block) -> [(super::Planar, i64); 2] {
         );
     }
     let err = sum_each_128(err);
-    let endpoints = |lane: usize| std::array::from_fn(|k| quantized.map(|channel| channel[lane + k]));
+    let endpoints =
+        |lane: usize| std::array::from_fn(|k| quantized.map(|channel| channel[lane + k]));
     [
         (endpoints(0), i64::from(_mm256_extract_epi32::<0>(err))),
         (endpoints(4), i64::from(_mm256_extract_epi32::<4>(err))),
@@ -709,11 +710,7 @@ impl Colours {
 fn select([a, b, c, d]: [__m256i; 4]) -> (u32, u32) {
     let (front, back) = (_mm256_min_epi32(a, b), _mm256_min_epi32(c, d));
     let high = _mm256_cmpgt_epi32(front, back);
-    let low = _mm256_blendv_epi8(
-        _mm256_cmpgt_epi32(a, b),
-        _mm256_cmpgt_epi32(c, d),
-        high,
-    );
+    let low = _mm256_blendv_epi8(_mm256_cmpgt_epi32(a, b), _mm256_cmpgt_epi32(c, d), high);
     let mask = |v| _mm256_movemask_ps(_mm256_castsi256_ps(v)) as u32;
     (mask(low), mask(high))
 }
@@ -757,7 +754,10 @@ pub(super) fn th_endpoints(block: &Block, iterations: u8) -> [[u32; 3]; 2] {
             }
         });
         _mm_add_epi16(
-            _mm_add_epi16(_mm_mullo_epi16(r, _mm_set1_epi16(3)), _mm_slli_epi16::<1>(b)),
+            _mm_add_epi16(
+                _mm_mullo_epi16(r, _mm_set1_epi16(3)),
+                _mm_slli_epi16::<1>(b),
+            ),
             _mm_mullo_epi16(g, _mm_set1_epi16(5)),
         )
     };
@@ -940,13 +940,11 @@ pub(super) fn subblock(
     base: [i32; 3],
     tables: usize,
 ) -> (usize, i64, u32) {
-    let pixels = Pixels::new(split.0.map(|c| {
-        if second {
-            _mm_srli_si128::<8>(c)
-        } else {
-            c
-        }
-    }));
+    let pixels = Pixels::new(
+        split
+            .0
+            .map(|c| if second { _mm_srli_si128::<8>(c) } else { c }),
+    );
     let own = sum(pixels.energy());
     let base = base.map(|c| _mm256_set1_epi32(c));
     // candidates[k]: the colour selector `k` paints, for each table.

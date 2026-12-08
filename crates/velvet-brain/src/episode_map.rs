@@ -194,7 +194,9 @@ pub fn map_episode(
                 Some((_, best_overlap, best_days, best_dist)) => {
                     overlap > best_overlap
                         || (overlap == best_overlap && day_diff < best_days)
-                        || (overlap == best_overlap && day_diff == best_days && abs_dist < best_dist)
+                        || (overlap == best_overlap
+                            && day_diff == best_days
+                            && abs_dist < best_dist)
                 }
             };
             if better {
@@ -311,21 +313,19 @@ async fn load_tmdb_context(
     let season_key = format!("tmdb:tv:{tmdb_id}:s:{tmdb_season}");
     let season_raw = match state.db.kv_get(&season_key).await.ok().flatten() {
         Some(raw) if !raw.is_empty() => Some(raw),
-        _ if (tmdb_season > 1 || fetch_first_season) && state.has_secret("tmdb") => {
-            match state
-                .tmdb_get_text(
-                    &format!("/tv/{tmdb_id}/season/{tmdb_season}"),
-                    &[("language", "en-US")],
-                )
-                .await
-            {
-                Ok(raw) => {
-                    let _ = state.db.kv_set(&season_key, &raw).await;
-                    Some(raw)
-                }
-                Err(_) => None,
+        _ if (tmdb_season > 1 || fetch_first_season) && state.has_secret("tmdb") => match state
+            .tmdb_get_text(
+                &format!("/tv/{tmdb_id}/season/{tmdb_season}"),
+                &[("language", "en-US")],
+            )
+            .await
+        {
+            Ok(raw) => {
+                let _ = state.db.kv_set(&season_key, &raw).await;
+                Some(raw)
             }
-        }
+            Err(_) => None,
+        },
         _ => None,
     };
     if let Some(raw) = season_raw
@@ -414,7 +414,10 @@ pub(crate) async fn fetch_cinemeta_from(
             return stale;
         }
     };
-    if response.content_length().is_some_and(|n| n as usize > CINEMETA_MAX_BYTES) {
+    if response
+        .content_length()
+        .is_some_and(|n| n as usize > CINEMETA_MAX_BYTES)
+    {
         return stale;
     }
     let mut bytes = Vec::new();
@@ -509,16 +512,17 @@ fn corroborated_episode(
         .find(|ep| (ep.season, ep.episode) == (mapped.season, mapped.episode))?;
     // A different cumulative index signals a season split, even when air dates
     // are missing. Use the same deduplication as the scraper mapper.
-    let direct = !mapped.remapped && mapped.absolute.is_some_and(|absolute| {
-        let preceding: HashSet<_> = cinemeta
-            .iter()
-            .filter(|ep| {
-                ep.season > 0 && ep.episode > 0 && (ep.season, ep.episode) <= (season, episode)
-            })
-            .map(|ep| (ep.season, ep.episode))
-            .collect();
-        usize::from(absolute) == preceding.len()
-    });
+    let direct = !mapped.remapped
+        && mapped.absolute.is_some_and(|absolute| {
+            let preceding: HashSet<_> = cinemeta
+                .iter()
+                .filter(|ep| {
+                    ep.season > 0 && ep.episode > 0 && (ep.season, ep.episode) <= (season, episode)
+                })
+                .map(|ep| (ep.season, ep.episode))
+                .collect();
+            usize::from(absolute) == preceding.len()
+        });
     if let (Some(tmdb_date), Some(imdb_date)) = (
         context.and_then(|ctx| ctx.air_date),
         parse_date(candidate.released.as_deref()),
@@ -536,8 +540,9 @@ fn corroborated_episode(
                 other.season > 0
                     && other.episode > 0
                     && (other.season, other.episode) != (candidate.season, candidate.episode)
-                    && parse_date(other.released.as_deref())
-                        .is_some_and(|date| (date - tmdb_date).num_days().abs() <= AIR_DATE_MATCH_DAYS)
+                    && parse_date(other.released.as_deref()).is_some_and(|date| {
+                        (date - tmdb_date).num_days().abs() <= AIR_DATE_MATCH_DAYS
+                    })
                     && title_overlap(name, other.name.as_deref()) >= overlap
             });
             return (!ambiguous).then_some(mapped);
@@ -552,7 +557,12 @@ mod tests {
     use crate::config::BrainConfig;
     use velvet_plugins::SecretConfig;
 
-    fn cm(season: u16, episode: u16, released: Option<&str>, name: Option<&str>) -> CinemetaEpisode {
+    fn cm(
+        season: u16,
+        episode: u16,
+        released: Option<&str>,
+        name: Option<&str>,
+    ) -> CinemetaEpisode {
         CinemetaEpisode {
             season,
             episode,
@@ -586,17 +596,44 @@ mod tests {
         let s1 = map_episode(1, 12, None, &jjk);
         assert_eq!((s1.season, s1.episode, s1.remapped), (1, 12, false));
         let s1_end = map_episode(1, 24, None, &jjk);
-        assert_eq!((s1_end.season, s1_end.episode, s1_end.remapped), (1, 24, false));
+        assert_eq!(
+            (s1_end.season, s1_end.episode, s1_end.remapped),
+            (1, 24, false)
+        );
 
         // S1 E25 -> S2 E1, S1 E48 -> S3 E1, S1 E59 -> S3 E12 (even with no TMDb context).
         let s2_start = map_episode(1, 25, None, &jjk);
-        assert_eq!((s2_start.season, s2_start.episode, s2_start.absolute, s2_start.remapped), (2, 1, Some(25), true));
+        assert_eq!(
+            (
+                s2_start.season,
+                s2_start.episode,
+                s2_start.absolute,
+                s2_start.remapped
+            ),
+            (2, 1, Some(25), true)
+        );
 
         let s3_start = map_episode(1, 48, None, &jjk);
-        assert_eq!((s3_start.season, s3_start.episode, s3_start.absolute, s3_start.remapped), (3, 1, Some(48), true));
+        assert_eq!(
+            (
+                s3_start.season,
+                s3_start.episode,
+                s3_start.absolute,
+                s3_start.remapped
+            ),
+            (3, 1, Some(48), true)
+        );
 
         let s3_end = map_episode(1, 59, None, &jjk);
-        assert_eq!((s3_end.season, s3_end.episode, s3_end.absolute, s3_end.remapped), (3, 12, Some(59), true));
+        assert_eq!(
+            (
+                s3_end.season,
+                s3_end.episode,
+                s3_end.absolute,
+                s3_end.remapped
+            ),
+            (3, 12, Some(59), true)
+        );
 
         // Air-date match also maps JST/UTC ±1 day cleanly.
         let ctx = TmdbEpisodeContext {
@@ -605,11 +642,17 @@ mod tests {
             absolute_episode: Some(59),
         };
         let by_date = map_episode(1, 59, Some(&ctx), &jjk);
-        assert_eq!((by_date.season, by_date.episode, by_date.remapped), (3, 12, true));
+        assert_eq!(
+            (by_date.season, by_date.episode, by_date.remapped),
+            (3, 12, true)
+        );
 
         // Specials (season 0) stay unchanged.
         let special = map_episode(0, 1, None, &jjk);
-        assert_eq!((special.season, special.episode, special.remapped), (0, 1, false));
+        assert_eq!(
+            (special.season, special.episode, special.remapped),
+            (0, 1, false)
+        );
     }
 
     #[test]
@@ -617,23 +660,43 @@ mod tests {
         let demon_slayer = build_seasons(&[(1, 26), (2, 7), (3, 11), (4, 11), (5, 8)]);
         assert_eq!(
             map_episode(1, 63, None, &demon_slayer),
-            MappedEpisode { season: 5, episode: 8, absolute: Some(63), remapped: true }
+            MappedEpisode {
+                season: 5,
+                episode: 8,
+                absolute: Some(63),
+                remapped: true
+            }
         );
         assert_eq!(
             map_episode(1, 27, None, &demon_slayer),
-            MappedEpisode { season: 2, episode: 1, absolute: Some(27), remapped: true }
+            MappedEpisode {
+                season: 2,
+                episode: 1,
+                absolute: Some(27),
+                remapped: true
+            }
         );
 
         let solo = build_seasons(&[(1, 12), (2, 13)]);
         assert_eq!(
             map_episode(1, 13, None, &solo),
-            MappedEpisode { season: 2, episode: 1, absolute: Some(13), remapped: true }
+            MappedEpisode {
+                season: 2,
+                episode: 1,
+                absolute: Some(13),
+                remapped: true
+            }
         );
 
         let dandadan = build_seasons(&[(1, 12), (2, 12)]);
         assert_eq!(
             map_episode(1, 24, None, &dandadan),
-            MappedEpisode { season: 2, episode: 12, absolute: Some(24), remapped: true }
+            MappedEpisode {
+                season: 2,
+                episode: 12,
+                absolute: Some(24),
+                remapped: true
+            }
         );
     }
 
@@ -653,7 +716,10 @@ mod tests {
             absolute_episode: Some(16),
         };
         let mapped = map_episode(2, 1, Some(&ctx), &cinemeta);
-        assert_eq!((mapped.season, mapped.episode, mapped.remapped), (3, 1, true));
+        assert_eq!(
+            (mapped.season, mapped.episode, mapped.remapped),
+            (3, 1, true)
+        );
 
         // Normal show where dates agree stays untouched.
         let normal_ctx = TmdbEpisodeContext {
@@ -662,7 +728,10 @@ mod tests {
             absolute_episode: Some(14),
         };
         let unchanged = map_episode(2, 1, Some(&normal_ctx), &cinemeta);
-        assert_eq!((unchanged.season, unchanged.episode, unchanged.remapped), (2, 1, false));
+        assert_eq!(
+            (unchanged.season, unchanged.episode, unchanged.remapped),
+            (2, 1, false)
+        );
     }
 
     #[test]
@@ -731,7 +800,9 @@ mod tests {
         let base = format!("http://{addr}");
 
         // First call hits mock Cinemeta and caches compact entries in brain_kv.
-        let eps = fetch_cinemeta_from(&brain, &base, "tt12343534").await.unwrap();
+        let eps = fetch_cinemeta_from(&brain, &base, "tt12343534")
+            .await
+            .unwrap();
         server.await.unwrap();
         assert_eq!(eps.len(), 2);
         assert_eq!(eps[1].season, 3);
@@ -739,11 +810,17 @@ mod tests {
         assert_eq!(eps[1].released.as_deref(), Some("2026-03-26"));
 
         // Second call serves from brain_kv even though the mock server is now closed.
-        let cached = fetch_cinemeta_from(&brain, &base, "tt12343534").await.unwrap();
+        let cached = fetch_cinemeta_from(&brain, &base, "tt12343534")
+            .await
+            .unwrap();
         assert_eq!(cached, eps);
 
         // Invalid IMDb IDs are rejected without network I/O.
-        assert!(fetch_cinemeta_from(&brain, &base, "../etc/passwd").await.is_none());
+        assert!(
+            fetch_cinemeta_from(&brain, &base, "../etc/passwd")
+                .await
+                .is_none()
+        );
 
         drop(brain);
         std::fs::remove_dir_all(dir).unwrap();

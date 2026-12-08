@@ -61,9 +61,12 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use velvet_brain::BrainState;
 use velvet_brain::config::BrainConfig;
-use velvet_brain::plugin_install::{ArtifactFetcher, PluginInstallError, validation_egress_attempts};
+use velvet_brain::plugin_install::{
+    ArtifactFetcher, PluginInstallError, validation_egress_attempts,
+};
 use velvet_plugins::{
-    HttpTransport, LoadCounters, OutboundRequest, OutboundResponse, PluginHost, SecretConfig, load_counters,
+    HttpTransport, LoadCounters, OutboundRequest, OutboundResponse, PluginHost, SecretConfig,
+    load_counters,
 };
 use velvet_proto::{ExternalIds, MediaKind};
 
@@ -142,7 +145,9 @@ fn read_components(explicit: Option<&Path>) -> AnyResult<Components> {
     };
     let mut out = Components::new();
     for dir in &dirs {
-        let Ok(entries) = fs::read_dir(dir) else { continue };
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(SUFFIX) && entry.path().is_file() {
@@ -241,7 +246,11 @@ fn memory_kib() -> (u64, u64, u64) {
     };
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
     let rollup = fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
-    (field(&status, "VmRSS:"), field(&status, "VmHWM:"), field(&rollup, "Anonymous:"))
+    (
+        field(&status, "VmRSS:"),
+        field(&status, "VmHWM:"),
+        field(&rollup, "Anonymous:"),
+    )
 }
 
 fn mib(kib: f64) -> String {
@@ -313,7 +322,10 @@ async fn load_cached(plugins: &Path, cache: &Path) -> AnyResult<(PluginHost, Loa
 }
 
 fn loaded_ids(host: &PluginHost) -> BTreeSet<String> {
-    host.loaded_plugins().into_iter().map(|plugin| plugin.id).collect()
+    host.loaded_plugins()
+        .into_iter()
+        .map(|plugin| plugin.id)
+        .collect()
 }
 
 /// One production plugin-host load in a fresh process.
@@ -404,7 +416,11 @@ async fn tamper_probe(plugins: &Path, cache: &Path) -> AnyResult<()> {
             rejected += 1;
         } else {
             // Accepted as-is: put the original bytes back for the next case.
-            fs::OpenOptions::new().write(true).truncate(true).open(&victim)?.write_all(&pristine)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&victim)?
+                .write_all(&pristine)?;
         }
     }
     println!(
@@ -512,9 +528,17 @@ async fn live_brain(root: &Path, components: &Components) -> AnyResult<LiveBrain
         .with_plugin_fetcher(fetcher.clone());
     let state = Arc::new(state);
     if state.plugins.loaded_plugins().len() != REQUIRED.len() {
-        return Err(format!("live brain loaded {} plugins", state.plugins.loaded_plugins().len()).into());
+        return Err(format!(
+            "live brain loaded {} plugins",
+            state.plugins.loaded_plugins().len()
+        )
+        .into());
     }
-    Ok(LiveBrain { state, fetcher, plugins_dir })
+    Ok(LiveBrain {
+        state,
+        fetcher,
+        plugins_dir,
+    })
 }
 
 fn tar_gz(entries: &[(String, Vec<u8>)]) -> AnyResult<Vec<u8>> {
@@ -549,14 +573,20 @@ fn steady(samples: &[Sample], what: &str) -> AnyResult<LoadCounters> {
 async fn pillar_a(args: &Args) -> AnyResult<()> {
     let components = read_components(args.plugins_dir.as_deref())?;
     require(&components, &REQUIRED)?;
-    let root = tempfile::Builder::new().prefix("velvet-footprint-").tempdir()?;
+    let root = tempfile::Builder::new()
+        .prefix("velvet-footprint-")
+        .tempdir()?;
     let staged = root.path().join("plugins");
     stage(&staged, &components, &REQUIRED)?;
 
     // Cold and warm boot, one fresh process per sample.
     let mut cold = Vec::new();
     for run in 0..3 {
-        let probe = run_probe("load-probe", &staged, &root.path().join(format!("cold-{run}")))?;
+        let probe = run_probe(
+            "load-probe",
+            &staged,
+            &root.path().join(format!("cold-{run}")),
+        )?;
         if probe["loaded"] != 11.0 || probe["compiles"] != 11.0 {
             return Err(format!("cold load: {probe:?}").into());
         }
@@ -571,7 +601,9 @@ async fn pillar_a(args: &Args) -> AnyResult<()> {
         }
         warm.push(probe);
     }
-    let column = |probes: &[Probe], key: &str| -> Vec<f64> { probes.iter().map(|probe| probe[key]).collect() };
+    let column = |probes: &[Probe], key: &str| -> Vec<f64> {
+        probes.iter().map(|probe| probe[key]).collect()
+    };
     let cache_bytes: u64 = artifacts(&warm_cache)
         .iter()
         .filter_map(|path| fs::metadata(path).ok())
@@ -581,9 +613,15 @@ async fn pillar_a(args: &Args) -> AnyResult<()> {
     // Gates (child processes with their own plugin and cache copies).
     let tamper_plugins = root.path().join("tamper-plugins");
     stage(&tamper_plugins, &components, &REQUIRED)?;
-    let tamper = run_probe("tamper-probe", &tamper_plugins, &root.path().join("tamper-cache"));
+    let tamper = run_probe(
+        "tamper-probe",
+        &tamper_plugins,
+        &root.path().join("tamper-cache"),
+    );
     let tamper_rejected = match &tamper {
-        Ok(probe) => u8::from(probe["tamper_clean_warm"] == 1.0 && probe["tamper_rejected"] == probe["tamper_cases"]),
+        Ok(probe) => u8::from(
+            probe["tamper_clean_warm"] == 1.0 && probe["tamper_rejected"] == probe["tamper_cases"],
+        ),
         Err(err) => {
             eprintln!("tamper probe failed: {err}");
             0
@@ -591,9 +629,15 @@ async fn pillar_a(args: &Args) -> AnyResult<()> {
     };
     let drift_plugins = root.path().join("drift-plugins");
     stage(&drift_plugins, &components, &REQUIRED)?;
-    let drift = run_probe("drift-probe", &drift_plugins, &root.path().join("drift-cache"));
+    let drift = run_probe(
+        "drift-probe",
+        &drift_plugins,
+        &root.path().join("drift-cache"),
+    );
     let key_drift_miss = match &drift {
-        Ok(probe) => u8::from(probe["drift_swap_refused"] == 1.0 && probe["drift_wasm_miss"] == 1.0),
+        Ok(probe) => {
+            u8::from(probe["drift_swap_refused"] == 1.0 && probe["drift_wasm_miss"] == 1.0)
+        }
         Err(err) => {
             eprintln!("drift probe failed: {err}");
             0
@@ -621,8 +665,16 @@ async fn pillar_a(args: &Args) -> AnyResult<()> {
             .map_err(|err| format!("hot install failed: {err:?}"))?;
         let elapsed = ms(started.elapsed());
         let counters = load_counters().since(&before);
-        let on_disk = sha256(&fs::read(primary.plugins_dir.join(format!("{HOT_INSTALL_ID}{SUFFIX}")))?);
-        let installed: Vec<&str> = outcome.installed.iter().map(|view| view.id.as_str()).collect();
+        let on_disk = sha256(&fs::read(
+            primary
+                .plugins_dir
+                .join(format!("{HOT_INSTALL_ID}{SUFFIX}")),
+        )?);
+        let installed: Vec<&str> = outcome
+            .installed
+            .iter()
+            .map(|view| view.id.as_str())
+            .collect();
         if !outcome.reloaded
             || installed != [HOT_INSTALL_ID]
             || on_disk != digest
@@ -630,7 +682,10 @@ async fn pillar_a(args: &Args) -> AnyResult<()> {
         {
             return Err(format!("hot install produced an unexpected state: {installed:?}").into());
         }
-        installs.push(Sample { ms: elapsed, counters });
+        installs.push(Sample {
+            ms: elapsed,
+            counters,
+        });
     }
     let install_counters = steady(&installs, "hot install")?;
 
@@ -648,7 +703,10 @@ async fn pillar_a(args: &Args) -> AnyResult<()> {
         if loaded.len() != REQUIRED.len() {
             return Err("reload lost plugins".into());
         }
-        reloads.push(Sample { ms: elapsed, counters: load_counters().since(&before) });
+        reloads.push(Sample {
+            ms: elapsed,
+            counters: load_counters().since(&before),
+        });
     }
     let reload_counters = steady(&reloads, "reload")?;
     drop(primary);
@@ -677,16 +735,28 @@ async fn pillar_a(args: &Args) -> AnyResult<()> {
             .await
             .map_err(|err| format!("held-out batch install failed: {err:?}"))?;
         let elapsed = ms(started.elapsed());
-        let mut installed: Vec<&str> = outcome.installed.iter().map(|view| view.id.as_str()).collect();
+        let mut installed: Vec<&str> = outcome
+            .installed
+            .iter()
+            .map(|view| view.id.as_str())
+            .collect();
         installed.sort_unstable();
-        if installed != HOLDOUT_BATCH || holdout.state.plugins.loaded_plugins().len() != REQUIRED.len() {
+        if installed != HOLDOUT_BATCH
+            || holdout.state.plugins.loaded_plugins().len() != REQUIRED.len()
+        {
             return Err(format!("held-out batch installed {installed:?}").into());
         }
-        batches.push(Sample { ms: elapsed, counters: load_counters().since(&before) });
+        batches.push(Sample {
+            ms: elapsed,
+            counters: load_counters().since(&before),
+        });
     }
     let batch_counters = steady(&batches, "held-out batch install")?;
 
-    let replaced_names: BTreeSet<String> = HOLDOUT_REPLACED.iter().map(|id| format!("{id}{SUFFIX}")).collect();
+    let replaced_names: BTreeSet<String> = HOLDOUT_REPLACED
+        .iter()
+        .map(|id| format!("{id}{SUFFIX}"))
+        .collect();
     let mut replacements = Vec::new();
     for build in 0..3 {
         for name in &replaced_names {
@@ -706,7 +776,10 @@ async fn pillar_a(args: &Args) -> AnyResult<()> {
         if loaded.len() != REQUIRED.len() {
             return Err("held-out reload lost plugins".into());
         }
-        replacements.push(Sample { ms: elapsed, counters: load_counters().since(&before) });
+        replacements.push(Sample {
+            ms: elapsed,
+            counters: load_counters().since(&before),
+        });
     }
     let replacement_counters = steady(&replacements, "held-out replacement reload")?;
     drop(holdout);
@@ -722,26 +795,78 @@ async fn pillar_a(args: &Args) -> AnyResult<()> {
         return Err(format!("plugin validation attempted {egress} outbound requests").into());
     }
 
-    let times = |samples: &[Sample]| -> Vec<f64> { samples.iter().map(|sample| sample.ms).collect() };
-    metric("plugin_hot_install_ms", format!("{:.2}", median(times(&installs))));
-    metric("cold_plugin_load_ms", format!("{:.2}", median(column(&cold, "load_ms"))));
-    metric("warm_plugin_load_ms", format!("{:.2}", median(column(&warm, "load_ms"))));
-    metric("reload_components_ms", format!("{:.2}", median(times(&reloads))));
-    metric("hot_install_cranelift_compiles", install_counters.cranelift_compiles);
+    let times =
+        |samples: &[Sample]| -> Vec<f64> { samples.iter().map(|sample| sample.ms).collect() };
+    metric(
+        "plugin_hot_install_ms",
+        format!("{:.2}", median(times(&installs))),
+    );
+    metric(
+        "cold_plugin_load_ms",
+        format!("{:.2}", median(column(&cold, "load_ms"))),
+    );
+    metric(
+        "warm_plugin_load_ms",
+        format!("{:.2}", median(column(&warm, "load_ms"))),
+    );
+    metric(
+        "reload_components_ms",
+        format!("{:.2}", median(times(&reloads))),
+    );
+    metric(
+        "hot_install_cranelift_compiles",
+        install_counters.cranelift_compiles,
+    );
     metric("hot_install_engines_built", install_counters.engines_built);
-    metric("hot_install_cwasm_deserializes", install_counters.cwasm_deserializes);
-    metric("reload_cwasm_deserializes", reload_counters.cwasm_deserializes);
-    metric("reload_cranelift_compiles", reload_counters.cranelift_compiles);
-    metric("holdout_hot_install3_ms", format!("{:.2}", median(times(&batches))));
-    metric("holdout_hot_install3_cranelift_compiles", batch_counters.cranelift_compiles);
-    metric("holdout_hot_install3_engines_built", batch_counters.engines_built);
-    metric("holdout_multi_reload_ms", format!("{:.2}", median(times(&replacements))));
-    metric("holdout_multi_reload_cranelift_compiles", replacement_counters.cranelift_compiles);
-    metric("holdout_multi_reload_cwasm_deserializes", replacement_counters.cwasm_deserializes);
-    metric("cold_plugin_peak_rss_mib", mib(median(column(&cold, "hwm_kib"))));
+    metric(
+        "hot_install_cwasm_deserializes",
+        install_counters.cwasm_deserializes,
+    );
+    metric(
+        "reload_cwasm_deserializes",
+        reload_counters.cwasm_deserializes,
+    );
+    metric(
+        "reload_cranelift_compiles",
+        reload_counters.cranelift_compiles,
+    );
+    metric(
+        "holdout_hot_install3_ms",
+        format!("{:.2}", median(times(&batches))),
+    );
+    metric(
+        "holdout_hot_install3_cranelift_compiles",
+        batch_counters.cranelift_compiles,
+    );
+    metric(
+        "holdout_hot_install3_engines_built",
+        batch_counters.engines_built,
+    );
+    metric(
+        "holdout_multi_reload_ms",
+        format!("{:.2}", median(times(&replacements))),
+    );
+    metric(
+        "holdout_multi_reload_cranelift_compiles",
+        replacement_counters.cranelift_compiles,
+    );
+    metric(
+        "holdout_multi_reload_cwasm_deserializes",
+        replacement_counters.cwasm_deserializes,
+    );
+    metric(
+        "cold_plugin_peak_rss_mib",
+        mib(median(column(&cold, "hwm_kib"))),
+    );
     metric("warm_plugin_rss_mib", mib(median(column(&warm, "rss_kib"))));
-    metric("warm_plugin_anon_mib", mib(median(column(&warm, "anon_kib"))));
-    metric("cwasm_cache_mib", format!("{:.2}", cache_bytes as f64 / (1024.0 * 1024.0)));
+    metric(
+        "warm_plugin_anon_mib",
+        mib(median(column(&warm, "anon_kib"))),
+    );
+    metric(
+        "cwasm_cache_mib",
+        format!("{:.2}", cache_bytes as f64 / (1024.0 * 1024.0)),
+    );
     metric("tamper_rejected", tamper_rejected);
     metric("key_drift_miss", key_drift_miss);
     metric("validation_egress_attempts", egress);
@@ -773,7 +898,9 @@ async fn storm_task(
     let mut live: Vec<Vec<u8>> = (0..STORM_LIVE_BLOCKS).map(|_| Vec::new()).collect();
     let mut ops = 0u64;
     loop {
-        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         let roll = (state >> 33) as u32;
         let size = storm_size(roll);
         let mut block: Vec<u8> = Vec::with_capacity(size);
@@ -808,13 +935,19 @@ async fn storm_task(
 
 async fn alloc_storm(workers: usize, secs: f64) -> AnyResult<()> {
     let tasks = workers * 2;
-    let (senders, receivers): (Vec<_>, Vec<_>) = (0..tasks).map(|_| tokio::sync::mpsc::channel(256)).unzip();
+    let (senders, receivers): (Vec<_>, Vec<_>) =
+        (0..tasks).map(|_| tokio::sync::mpsc::channel(256)).unzip();
     let started = Instant::now();
     let deadline = started + Duration::from_secs_f64(secs);
     let mut handles = Vec::new();
     for (index, inbox) in receivers.into_iter().enumerate() {
         let neighbour = senders[(index + 1) % tasks].clone();
-        handles.push(tokio::spawn(storm_task(index as u64 + 1, deadline, inbox, neighbour)));
+        handles.push(tokio::spawn(storm_task(
+            index as u64 + 1,
+            deadline,
+            inbox,
+            neighbour,
+        )));
     }
     drop(senders);
     let mut ops = 0u64;
@@ -823,7 +956,10 @@ async fn alloc_storm(workers: usize, secs: f64) -> AnyResult<()> {
     }
     let elapsed = started.elapsed().as_secs_f64();
     let (rss, hwm, anon) = memory_kib();
-    metric("multi_thread_alloc_ops_per_sec", format!("{:.0}", ops as f64 / elapsed));
+    metric(
+        "multi_thread_alloc_ops_per_sec",
+        format!("{:.0}", ops as f64 / elapsed),
+    );
     metric("alloc_storm_rss_mib", mib(rss as f64));
     metric("alloc_storm_peak_rss_mib", mib(hwm as f64));
     metric("alloc_storm_anon_mib", mib(anon as f64));
@@ -848,15 +984,18 @@ impl HttpTransport for FixtureTransport {
     ) -> Pin<Box<dyn Future<Output = Result<OutboundResponse, String>> + Send + 'static>> {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let (status, body): (u16, &'static [u8]) = match req.url.host_str() {
-            Some("torrentio.strem.fun") => {
-                (200, include_bytes!("../../velvet-plugins/tests/fixtures/torrentio_movie.json"))
-            }
-            Some("stremthru.13377001.xyz") => {
-                (200, include_bytes!("../../velvet-plugins/tests/fixtures/torz_movie.json"))
-            }
-            Some("comet.elfhosted.com") => {
-                (200, include_bytes!("../../velvet-plugins/tests/fixtures/comet_movie.json"))
-            }
+            Some("torrentio.strem.fun") => (
+                200,
+                include_bytes!("../../velvet-plugins/tests/fixtures/torrentio_movie.json"),
+            ),
+            Some("stremthru.13377001.xyz") => (
+                200,
+                include_bytes!("../../velvet-plugins/tests/fixtures/torz_movie.json"),
+            ),
+            Some("comet.elfhosted.com") => (
+                200,
+                include_bytes!("../../velvet-plugins/tests/fixtures/comet_movie.json"),
+            ),
             _ => (404, b"{}"),
         };
         Box::pin(async move {
@@ -872,10 +1011,14 @@ impl HttpTransport for FixtureTransport {
 async fn resolve_storm(args: &Args) -> AnyResult<()> {
     let components = read_components(args.plugins_dir.as_deref())?;
     require(&components, &RESOLVE_SET)?;
-    let root = tempfile::Builder::new().prefix("velvet-footprint-resolve-").tempdir()?;
+    let root = tempfile::Builder::new()
+        .prefix("velvet-footprint-resolve-")
+        .tempdir()?;
     let plugins = root.path().join("plugins");
     stage(&plugins, &components, &RESOLVE_SET)?;
-    let transport = Arc::new(FixtureTransport { requests: AtomicU64::new(0) });
+    let transport = Arc::new(FixtureTransport {
+        requests: AtomicU64::new(0),
+    });
     let host = PluginHost::load_with_options(
         &plugins,
         SecretConfig::default(),
@@ -886,9 +1029,15 @@ async fn resolve_storm(args: &Args) -> AnyResult<()> {
     if host.loaded_plugins().len() != RESOLVE_SET.len() {
         return Err("resolve set did not load".into());
     }
-    let ids = ExternalIds { tmdb: Some(603), imdb: Some("tt0133093".into()), trakt: None };
+    let ids = ExternalIds {
+        tmdb: Some(603),
+        imdb: Some("tt0133093".into()),
+        trakt: None,
+    };
     let resolve = |host: PluginHost, ids: ExternalIds| async move {
-        host.scrape_all(&ids, MediaKind::Movie, "The Matrix", Some(1999), None, None).await.len()
+        host.scrape_all(&ids, MediaKind::Movie, "The Matrix", Some(1999), None, None)
+            .await
+            .len()
     };
     let mut streams = 0;
     for _ in 0..32 {
@@ -925,14 +1074,30 @@ async fn resolve_storm(args: &Args) -> AnyResult<()> {
     let wall = started.elapsed().as_secs_f64();
     let fetched = transport.requests.load(Ordering::Relaxed) - warmed;
     if fetched < (latencies.len() * RESOLVE_SET.len()) as u64 {
-        return Err(format!("only {fetched} guest fetches for {} resolves", latencies.len()).into());
+        return Err(format!(
+            "only {fetched} guest fetches for {} resolves",
+            latencies.len()
+        )
+        .into());
     }
     latencies.sort_by(f64::total_cmp);
     let (rss, hwm, anon) = memory_kib();
-    metric("concurrent_resolve_p95_ms", format!("{:.3}", percentile(&latencies, 0.95)));
-    metric("concurrent_resolve_p50_ms", format!("{:.3}", percentile(&latencies, 0.50)));
-    metric("concurrent_resolve_p99_ms", format!("{:.3}", percentile(&latencies, 0.99)));
-    metric("concurrent_resolves_per_sec", format!("{:.0}", latencies.len() as f64 / wall));
+    metric(
+        "concurrent_resolve_p95_ms",
+        format!("{:.3}", percentile(&latencies, 0.95)),
+    );
+    metric(
+        "concurrent_resolve_p50_ms",
+        format!("{:.3}", percentile(&latencies, 0.50)),
+    );
+    metric(
+        "concurrent_resolve_p99_ms",
+        format!("{:.3}", percentile(&latencies, 0.99)),
+    );
+    metric(
+        "concurrent_resolves_per_sec",
+        format!("{:.0}", latencies.len() as f64 / wall),
+    );
     metric("resolve_rss_mib", mib(rss as f64));
     metric("resolve_peak_rss_mib", mib(hwm as f64));
     metric("resolve_anon_mib", mib(anon as f64));
@@ -945,7 +1110,9 @@ fn main() -> std::process::ExitCode {
     let result = parse_args().and_then(|args| {
         let probe_dirs = || -> AnyResult<(PathBuf, PathBuf)> {
             Ok((
-                args.plugins_dir.clone().ok_or("--plugins-dir is required")?,
+                args.plugins_dir
+                    .clone()
+                    .ok_or("--plugins-dir is required")?,
                 args.cache_dir.clone().ok_or("--cache-dir is required")?,
             ))
         };

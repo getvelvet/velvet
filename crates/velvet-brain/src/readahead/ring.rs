@@ -118,9 +118,7 @@ impl MemoryBudget {
         if let Ok(p) = self.general_sem.clone().try_acquire_many_owned(pages) {
             return Some(p);
         }
-        if is_frontier
-            && let Ok(p) = self.frontier_sem.clone().try_acquire_many_owned(pages)
-        {
+        if is_frontier && let Ok(p) = self.frontier_sem.clone().try_acquire_many_owned(pages) {
             return Some(p);
         }
         None
@@ -177,7 +175,11 @@ impl StreamBudget {
     }
 
     /// Non-blocking pre-fetch reservation for `bytes`.
-    pub fn try_reserve(self: &Arc<Self>, bytes: u64, is_frontier: bool) -> Option<Arc<MemoryPermit>> {
+    pub fn try_reserve(
+        self: &Arc<Self>,
+        bytes: u64,
+        is_frontier: bool,
+    ) -> Option<Arc<MemoryPermit>> {
         let pages = bytes_to_pages(bytes);
         let rounded = (pages as u64) * PAGE_BYTES;
 
@@ -1028,6 +1030,8 @@ impl Drop for BodyLease {
                 .fetch_add(discarded, Ordering::Relaxed);
         }
         self.lane.detach_generation(self.gen_id);
-        self.metrics.buffered_bytes_ahead.store(0, Ordering::Relaxed);
+        self.metrics
+            .buffered_bytes_ahead
+            .store(0, Ordering::Relaxed);
     }
 }

@@ -529,7 +529,11 @@ mod tests {
         // Lights out Off falls back to the 11 PM catalog default.
         assert_eq!(
             parse_feed(ENDS_BEFORE_FEED, 20 * 60 + 47, None),
-            parse_feed(ENDS_BEFORE_FEED, 20 * 60 + 47, Some(DEFAULT_LIGHTS_OUT_MINS))
+            parse_feed(
+                ENDS_BEFORE_FEED,
+                20 * 60 + 47,
+                Some(DEFAULT_LIGHTS_OUT_MINS)
+            )
         );
         // `fits:<mins>` keys carry the TV's own budget and ignore it.
         assert_eq!(
@@ -537,8 +541,14 @@ mod tests {
             Some(Some(TonightLens::Fits(120)))
         );
         assert_eq!(feed_title(ENDS_BEFORE_FEED, None).0, "Ends Before 11 PM");
-        assert_eq!(feed_title(ENDS_BEFORE_FEED, Some(22 * 60 + 30)).0, "Ends Before 10:30 PM");
-        assert_eq!(feed_title(ENDS_BEFORE_FEED, Some(0)).0, "Ends Before Midnight");
+        assert_eq!(
+            feed_title(ENDS_BEFORE_FEED, Some(22 * 60 + 30)).0,
+            "Ends Before 10:30 PM"
+        );
+        assert_eq!(
+            feed_title(ENDS_BEFORE_FEED, Some(0)).0,
+            "Ends Before Midnight"
+        );
         assert_eq!(feed_title(UNDER_95_FEED, Some(0)).0, "Under 95 Minutes");
     }
 

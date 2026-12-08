@@ -35,7 +35,14 @@ impl std::fmt::Debug for OutboundRequest {
         f.debug_struct("OutboundRequest")
             .field("method", &self.method)
             .field("origin", &self.url.origin().ascii_serialization())
-            .field("headers", &self.headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .field("body_len", &self.body.as_ref().map(Vec::len))
             .field("timeout", &self.timeout)
             .finish()
@@ -75,7 +82,10 @@ pub trait HttpTransport: Send + Sync + 'static {
     /// (an empty body): used to read a redirect target without downloading
     /// what an addon's playback endpoint might stream. The default sends
     /// normally and discards the body.
-    fn send_headers_only(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+    fn send_headers_only(
+        &self,
+        req: OutboundRequest,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
         let sent = self.send(req);
         Box::pin(async move {
             sent.await.map(|mut response| {
@@ -90,7 +100,10 @@ pub trait HttpTransport: Send + Sync + 'static {
     /// itself. Used for every `velvet:provider@0.2.0` request. The default
     /// sends normally, which suits transports that never follow redirects
     /// (test mocks).
-    fn send_no_redirect(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+    fn send_no_redirect(
+        &self,
+        req: OutboundRequest,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
         self.send(req)
     }
 
@@ -133,7 +146,9 @@ pub(crate) const MAX_BODY_PREALLOC_BYTES: usize = 64 * 1024;
 /// Shared hardened `reqwest::ClientBuilder` used by plugin transports (v1 & v2),
 /// Stremio addons, and media-server adapters: pinned DNS resolver, no ambient
 /// proxies, no `Referer`, and no automatic protocol retries.
-pub(crate) fn base_client_builder<R: reqwest::dns::Resolve + 'static>(resolver: Arc<R>) -> reqwest::ClientBuilder {
+pub(crate) fn base_client_builder<R: reqwest::dns::Resolve + 'static>(
+    resolver: Arc<R>,
+) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(3))
@@ -148,11 +163,14 @@ impl ReqwestTransport {
         let resolver = Arc::new(PublicOnlyResolver);
         let client = base_client_builder(resolver.clone())
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let allowed = attempt
-                    .previous()
-                    .first()
-                    .is_some_and(|first| redirect_hop_allowed(first, attempt.url(), attempt.previous().len()));
-                if allowed { attempt.follow() } else { attempt.stop() }
+                let allowed = attempt.previous().first().is_some_and(|first| {
+                    redirect_hop_allowed(first, attempt.url(), attempt.previous().len())
+                });
+                if allowed {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
             }))
             .build()?;
         // One admitted dispatch is exactly one network attempt: no redirect
@@ -161,7 +179,10 @@ impl ReqwestTransport {
         let no_redirect = base_client_builder(resolver)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Self { client, no_redirect })
+        Ok(Self {
+            client,
+            no_redirect,
+        })
     }
 }
 
@@ -174,21 +195,30 @@ impl ReqwestTransport {
         Self::for_addons_with_lookup(scope, Arc::new(SystemLookup))
     }
 
-    pub(crate) fn for_addons_with_lookup(scope: NetworkScope, lookup: Arc<dyn Lookup>) -> anyhow::Result<Self> {
+    pub(crate) fn for_addons_with_lookup(
+        scope: NetworkScope,
+        lookup: Arc<dyn Lookup>,
+    ) -> anyhow::Result<Self> {
         let resolver = Arc::new(ScopedResolver { scope, lookup });
         let client = base_client_builder(resolver.clone())
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let allowed = attempt
-                    .previous()
-                    .first()
-                    .is_some_and(|first| same_origin_hop_allowed(first, attempt.url(), attempt.previous().len()));
-                if allowed { attempt.follow() } else { attempt.stop() }
+                let allowed = attempt.previous().first().is_some_and(|first| {
+                    same_origin_hop_allowed(first, attempt.url(), attempt.previous().len())
+                });
+                if allowed {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
             }))
             .build()?;
         let no_redirect = base_client_builder(resolver)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Self { client, no_redirect })
+        Ok(Self {
+            client,
+            no_redirect,
+        })
     }
 }
 
@@ -197,9 +227,13 @@ impl ReqwestTransport {
         Self::start_on(self.client.clone(), req)
     }
 
-    fn start_on(client: reqwest::Client, req: OutboundRequest) -> BoxFuture<'static, Result<reqwest::Response, String>> {
+    fn start_on(
+        client: reqwest::Client,
+        req: OutboundRequest,
+    ) -> BoxFuture<'static, Result<reqwest::Response, String>> {
         Box::pin(async move {
-            let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
+            let method =
+                reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
             let mut builder = client.request(method, req.url).timeout(req.timeout);
             for (name, value) in &req.headers {
                 builder = builder.header(name.as_str(), value.as_str());
@@ -208,7 +242,11 @@ impl ReqwestTransport {
                 builder = builder.body(body);
             }
             builder.send().await.map_err(|e| {
-                if refused_by_policy(&e) { ADDON_POLICY_REFUSAL.to_string() } else { e.without_url().to_string() }
+                if refused_by_policy(&e) {
+                    ADDON_POLICY_REFUSAL.to_string()
+                } else {
+                    e.without_url().to_string()
+                }
             })
         })
     }
@@ -228,14 +266,25 @@ fn read_capped(
         // oversized, broken or stalled body (read for at most a second) never
         // erases them; it only comes back empty.
         if matches!(status, 429 | 503) {
-            let body = match tokio::time::timeout(RATE_LIMIT_BODY_WAIT, read_body(&mut resp, max_bytes)).await {
-                Ok(Ok(body)) => body,
-                _ => Vec::new(),
-            };
-            return Ok(OutboundResponse { status, headers, body });
+            let body =
+                match tokio::time::timeout(RATE_LIMIT_BODY_WAIT, read_body(&mut resp, max_bytes))
+                    .await
+                {
+                    Ok(Ok(body)) => body,
+                    _ => Vec::new(),
+                };
+            return Ok(OutboundResponse {
+                status,
+                headers,
+                body,
+            });
         }
         let body = read_body(&mut resp, max_bytes).await?;
-        Ok(OutboundResponse { status, headers, body })
+        Ok(OutboundResponse {
+            status,
+            headers,
+            body,
+        })
     })
 }
 
@@ -267,7 +316,11 @@ async fn read_body(resp: &mut reqwest::Response, max_bytes: usize) -> Result<Vec
     // Cap initial pre-allocation from untrusted Content-Length headers; the
     // streaming loop still enforces `max_bytes` as chunks arrive.
     let mut body = Vec::with_capacity(body_prealloc_hint(resp.content_length(), max_bytes));
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url().to_string())?
+    {
         if body.len() + chunk.len() > max_bytes {
             return Err(format!("response exceeds {max_bytes} bytes"));
         }
@@ -279,17 +332,28 @@ async fn read_body(resp: &mut reqwest::Response, max_bytes: usize) -> Result<Vec
 fn response_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
     resp.headers()
         .iter()
-        .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string())))
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|v| (k.as_str().to_string(), v.to_string()))
+        })
         .collect()
 }
 
 impl HttpTransport for ReqwestTransport {
-    fn send_headers_only(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+    fn send_headers_only(
+        &self,
+        req: OutboundRequest,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
         let started = self.start(req);
         Box::pin(async move {
             // Dropping the response without reading it closes the body stream.
             let resp = started.await?;
-            Ok(OutboundResponse { status: resp.status().as_u16(), headers: response_headers(&resp), body: Vec::new() })
+            Ok(OutboundResponse {
+                status: resp.status().as_u16(),
+                headers: response_headers(&resp),
+                body: Vec::new(),
+            })
         })
     }
 
@@ -298,8 +362,14 @@ impl HttpTransport for ReqwestTransport {
         read_capped(self.start(req), MAX_RESPONSE_BYTES)
     }
 
-    fn send_no_redirect(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
-        read_capped(Self::start_on(self.no_redirect.clone(), req), MAX_RESPONSE_BYTES)
+    fn send_no_redirect(
+        &self,
+        req: OutboundRequest,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        read_capped(
+            Self::start_on(self.no_redirect.clone(), req),
+            MAX_RESPONSE_BYTES,
+        )
     }
 
     fn send_capped(
@@ -327,7 +397,10 @@ pub(crate) fn redirect_hop_allowed(original: &Url, next: &Url, previous_hops: us
     if next.scheme() != "https" || !next.username().is_empty() || next.password().is_some() {
         return false;
     }
-    let host = |u: &Url| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    let host = |u: &Url| {
+        u.host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    };
     original.scheme() == next.scheme()
         && host(original).is_some()
         && host(original) == host(next)
@@ -338,10 +411,14 @@ pub(crate) fn redirect_hop_allowed(original: &Url, next: &Url, previous_hops: us
 /// userinfo. Unlike [`redirect_hop_allowed`] this keeps `http` for
 /// private-network addons (the original URL already passed the scope check).
 pub(crate) fn same_origin_hop_allowed(original: &Url, next: &Url, previous_hops: usize) -> bool {
-    if previous_hops > MAX_REDIRECT_HOPS || !next.username().is_empty() || next.password().is_some() {
+    if previous_hops > MAX_REDIRECT_HOPS || !next.username().is_empty() || next.password().is_some()
+    {
         return false;
     }
-    let host = |u: &Url| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    let host = |u: &Url| {
+        u.host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    };
     original.scheme() == next.scheme()
         && host(original).is_some()
         && host(original) == host(next)
@@ -373,7 +450,11 @@ impl reqwest::dns::Resolve for ScopedResolver {
         let scope = self.scope;
         let lookup = self.lookup.lookup(name.as_str().to_string());
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = lookup.await?.into_iter().filter(|a| scope_allows_ip(scope, a.ip())).collect();
+            let addrs: Vec<SocketAddr> = lookup
+                .await?
+                .into_iter()
+                .filter(|a| scope_allows_ip(scope, a.ip()))
+                .collect();
             if addrs.is_empty() {
                 return Err(ADDON_POLICY_REFUSAL.into());
             }
@@ -413,7 +494,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let mut len = 0;
@@ -480,15 +563,28 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(10)).await;
             drop(socket);
         });
-        let transport = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        let transport =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind))
+                .unwrap();
         let mut request = get(port, "/limited-stall");
         request.timeout = Duration::from_millis(400);
         let started = std::time::Instant::now();
         let resp = transport.send_no_redirect(request).await.unwrap();
         assert_eq!((resp.status, resp.body.len()), (429, 0));
-        assert!(resp.headers.iter().any(|(n, v)| n == "retry-after" && v == "7"));
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
-        assert!(started.elapsed() < Duration::from_millis(400) + TRANSPORT_GRACE, "inside the callers' guard");
+        assert!(
+            resp.headers
+                .iter()
+                .any(|(n, v)| n == "retry-after" && v == "7")
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400) + TRANSPORT_GRACE,
+            "inside the callers' guard"
+        );
         server.abort();
     }
 
@@ -503,17 +599,27 @@ mod tests {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
             let _ = socket.read(&mut buf).await;
-            let head = b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 9\r\ncontent-length: 10\r\n\r\np";
+            let head =
+                b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 9\r\ncontent-length: 10\r\n\r\np";
             socket.write_all(head).await.unwrap();
             tokio::time::sleep(Duration::from_secs(10)).await;
             drop(socket);
         });
-        let transport = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        let transport =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind))
+                .unwrap();
         let meter = Arc::new(crate::v2::CallMeter::default());
-        let call = RESPONSE_OBSERVER.scope(meter.clone(), transport.send_no_redirect(get(port, "/limited-cancel")));
+        let call = RESPONSE_OBSERVER.scope(
+            meter.clone(),
+            transport.send_no_redirect(get(port, "/limited-cancel")),
+        );
         // The enclosing call gives up long before the body (or the 5 s
         // request timeout) would end.
-        assert!(tokio::time::timeout(Duration::from_millis(300), call).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), call)
+                .await
+                .is_err()
+        );
         let seen = meter.snapshot();
         assert!(seen.rate_limited, "{seen:?}");
         assert_eq!(seen.retry_after, Some(Duration::from_secs(9)));
@@ -523,22 +629,46 @@ mod tests {
     #[tokio::test]
     async fn no_redirect_sends_return_the_redirect_and_capped_sends_stop_early() {
         let (port, server) = serve(ok_json).await;
-        let transport = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        let transport =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind))
+                .unwrap();
         // The ordinary send follows the same-origin hop...
         let followed = transport.send(get(port, "/hop")).await.unwrap();
         assert_eq!(followed.status, 200);
         // ...a v2 send hands the redirect back unfollowed.
         let raw = transport.send_no_redirect(get(port, "/hop")).await.unwrap();
         assert_eq!(raw.status, 302);
-        assert!(raw.headers.iter().any(|(n, v)| n == "location" && v.ends_with("/stream/movie/tt1.json")));
+        assert!(
+            raw.headers
+                .iter()
+                .any(|(n, v)| n == "location" && v.ends_with("/stream/movie/tt1.json"))
+        );
         // A body declared over the cap fails before it is read.
-        let err = transport.send_capped(get(port, "/huge"), 1024).await.unwrap_err();
+        let err = transport
+            .send_capped(get(port, "/huge"), 1024)
+            .await
+            .unwrap_err();
         // A rate limit keeps its status and Retry-After whatever its body does.
-        let limited = transport.send_capped(get(port, "/limited"), 1024).await.unwrap();
+        let limited = transport
+            .send_capped(get(port, "/limited"), 1024)
+            .await
+            .unwrap();
         assert_eq!((limited.status, limited.body.len()), (503, 0));
-        assert!(limited.headers.iter().any(|(n, v)| n == "retry-after" && v == "30"));
-        let uncapped = transport.send_no_redirect(get(port, "/limited")).await.unwrap();
-        assert_eq!((uncapped.status, uncapped.body.len()), (503, 0), "the same under the default cap");
+        assert!(
+            limited
+                .headers
+                .iter()
+                .any(|(n, v)| n == "retry-after" && v == "30")
+        );
+        let uncapped = transport
+            .send_no_redirect(get(port, "/limited"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (uncapped.status, uncapped.body.len()),
+            (503, 0),
+            "the same under the default cap"
+        );
         assert_eq!(err, "response exceeds 1024 bytes");
         server.abort();
     }
@@ -546,11 +676,24 @@ mod tests {
     #[tokio::test]
     async fn addon_transport_pins_dns_answers_to_the_scope() {
         let (port, server) = serve(ok_json).await;
-        let public = ReqwestTransport::for_addons_with_lookup(NetworkScope::Public, Arc::new(Rebind)).unwrap();
-        let err = public.send(get(port, "/stream/movie/tt1.json")).await.unwrap_err();
-        assert_eq!(err, ADDON_POLICY_REFUSAL, "a rebinding answer is reported as a policy refusal");
-        let private = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
-        let resp = private.send(get(port, "/stream/movie/tt1.json")).await.unwrap();
+        let public =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::Public, Arc::new(Rebind))
+                .unwrap();
+        let err = public
+            .send(get(port, "/stream/movie/tt1.json"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err, ADDON_POLICY_REFUSAL,
+            "a rebinding answer is reported as a policy refusal"
+        );
+        let private =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind))
+                .unwrap();
+        let resp = private
+            .send(get(port, "/stream/movie/tt1.json"))
+            .await
+            .unwrap();
         assert_eq!((resp.status, resp.body.as_slice()), (200, &b"{}"[..]));
         server.abort();
     }
@@ -558,24 +701,46 @@ mod tests {
     #[tokio::test]
     async fn addon_transport_follows_only_same_origin_redirects() {
         let (port, server) = serve(ok_json).await;
-        let private = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        let private =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind))
+                .unwrap();
         assert_eq!(private.send(get(port, "/hop")).await.unwrap().status, 200);
-        assert_eq!(private.send(get(port, "/cross")).await.unwrap().status, 302, "cross-origin redirect must stop");
+        assert_eq!(
+            private.send(get(port, "/cross")).await.unwrap().status,
+            302,
+            "cross-origin redirect must stop"
+        );
         server.abort();
     }
 
     #[tokio::test]
     async fn headers_only_reads_redirect_targets_without_downloading_bodies() {
         let (port, server) = serve(ok_json).await;
-        let private = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
-        let redirect = private.send_headers_only(get(port, "/cross")).await.unwrap();
-        assert_eq!(redirect.status, 302, "a cross-origin redirect is returned, not followed");
-        assert!(redirect.headers.iter().any(|(k, v)| k == "location" && v == "http://other.example.com/x"));
+        let private =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind))
+                .unwrap();
+        let redirect = private
+            .send_headers_only(get(port, "/cross"))
+            .await
+            .unwrap();
+        assert_eq!(
+            redirect.status, 302,
+            "a cross-origin redirect is returned, not followed"
+        );
+        assert!(
+            redirect
+                .headers
+                .iter()
+                .any(|(k, v)| k == "location" && v == "http://other.example.com/x")
+        );
         let started = std::time::Instant::now();
         let huge = private.send_headers_only(get(port, "/huge")).await.unwrap();
         assert_eq!((huge.status, huge.body.len()), (200, 0));
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert!(private.send(get(port, "/huge")).await.is_err(), "a full read of the truncated body fails");
+        assert!(
+            private.send(get(port, "/huge")).await.is_err(),
+            "a full read of the truncated body fails"
+        );
         server.abort();
     }
 
@@ -583,7 +748,8 @@ mod tests {
     fn outbound_request_debug_hides_path_query_and_header_values() {
         let req = OutboundRequest {
             method: "GET".into(),
-            url: Url::parse("https://aio.example.com/stremio/SECRETBLOB/stream?apikey=KEY123").unwrap(),
+            url: Url::parse("https://aio.example.com/stremio/SECRETBLOB/stream?apikey=KEY123")
+                .unwrap(),
             headers: vec![("authorization".into(), "Bearer TOKEN456".into())],
             body: Some(b"x".to_vec()),
             timeout: Duration::from_secs(1),
@@ -598,7 +764,11 @@ mod tests {
     #[test]
     fn same_origin_hops_keep_scheme_host_and_port() {
         let orig = Url::parse("http://192.168.1.20:8000/cfg/stream/movie/tt1.json").unwrap();
-        assert!(same_origin_hop_allowed(&orig, &Url::parse("http://192.168.1.20:8000/other").unwrap(), 1));
+        assert!(same_origin_hop_allowed(
+            &orig,
+            &Url::parse("http://192.168.1.20:8000/other").unwrap(),
+            1
+        ));
         for bad in [
             "https://192.168.1.20:8000/x",
             "http://192.168.1.21:8000/x",
@@ -606,9 +776,16 @@ mod tests {
             "http://169.254.169.254/latest",
             "http://u:p@192.168.1.20:8000/x",
         ] {
-            assert!(!same_origin_hop_allowed(&orig, &Url::parse(bad).unwrap(), 1), "{bad}");
+            assert!(
+                !same_origin_hop_allowed(&orig, &Url::parse(bad).unwrap(), 1),
+                "{bad}"
+            );
         }
-        assert!(!same_origin_hop_allowed(&orig, &orig, MAX_REDIRECT_HOPS + 1));
+        assert!(!same_origin_hop_allowed(
+            &orig,
+            &orig,
+            MAX_REDIRECT_HOPS + 1
+        ));
     }
 
     #[test]
@@ -625,7 +802,10 @@ mod tests {
             "https://user:pw@api.real-debrid.com/x",
             "https://real-debrid.com/x",
         ] {
-            assert!(!redirect_hop_allowed(&orig, &Url::parse(bad).unwrap(), 1), "{bad} must stop");
+            assert!(
+                !redirect_hop_allowed(&orig, &Url::parse(bad).unwrap(), 1),
+                "{bad} must stop"
+            );
         }
         assert!(!redirect_hop_allowed(&orig, &ok, MAX_REDIRECT_HOPS + 1));
     }

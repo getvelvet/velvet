@@ -70,13 +70,16 @@ struct Asserted {
 fn is_vocab(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 32
-        && s
-            .bytes()
+        && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 fn confidence(c: f64) -> f64 {
-    if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 }
+    if c.is_finite() {
+        c.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -211,7 +214,11 @@ fn id_entries(ids: &EvidenceIds) -> Vec<(String, Family, String)> {
 
 /// `movie` for films, `tv` for everything else.
 fn screen_kind(kind: EntityKind) -> &'static str {
-    if kind == EntityKind::Movie { "movie" } else { "tv" }
+    if kind == EntityKind::Movie {
+        "movie"
+    } else {
+        "tv"
+    }
 }
 
 /// Un-spanned aliases for `ids`. `screen` is the movie/tv kind when known;
@@ -242,10 +249,9 @@ fn id_aliases(ids: &EvidenceIds, screen: Option<&'static str>, conf: f64) -> Vec
 fn dedup_aliases(list: Vec<Asserted>) -> Vec<Asserted> {
     let mut out: Vec<Asserted> = Vec::with_capacity(list.len());
     for a in list {
-        if !out
-            .iter()
-            .any(|b| b.namespace == a.namespace && b.kind == a.kind && b.id == a.id && b.span == a.span)
-        {
+        if !out.iter().any(|b| {
+            b.namespace == a.namespace && b.kind == a.kind && b.id == a.id && b.span == a.span
+        }) {
             out.push(a);
         }
     }
@@ -320,7 +326,11 @@ impl WorkPlan {
         let mut tags: Vec<WorkTag> = Vec::new();
         for t in w.tags.iter().take(MAX_TAGS) {
             let lower = t.slug.trim().to_ascii_lowercase();
-            let slug = if is_tag_slug(&lower) { lower } else { slugify(&t.slug) };
+            let slug = if is_tag_slug(&lower) {
+                lower
+            } else {
+                slugify(&t.slug)
+            };
             if !is_tag_slug(&slug) || tags.iter().any(|x| x.tag_slug == slug) {
                 continue;
             }
@@ -444,7 +454,12 @@ async fn insert_aliases(
     Ok(n)
 }
 
-async fn apply_work(conn: &Connection, provider: &str, plan: &WorkPlan, observed_at: &str) -> Result<Outcome> {
+async fn apply_work(
+    conn: &Connection,
+    provider: &str,
+    plan: &WorkPlan,
+    observed_at: &str,
+) -> Result<Outcome> {
     let mut out = Outcome::default();
     let mut matched = BTreeSet::new();
     // Aliases the graph already holds (on the one matched work) are not
@@ -517,14 +532,26 @@ async fn apply_work(conn: &Connection, provider: &str, plan: &WorkPlan, observed
     }
     if !plan.tags.is_empty()
         && (!legacy
-            || !exists(conn, "SELECT 1 FROM work_tags WHERE work_id = ?1 LIMIT 1", work_id).await?)
-        && VelvetDb::tx_replace_work_tags(conn, work_id, &plan.tags).await?.is_some()
+            || !exists(
+                conn,
+                "SELECT 1 FROM work_tags WHERE work_id = ?1 LIMIT 1",
+                work_id,
+            )
+            .await?)
+        && VelvetDb::tx_replace_work_tags(conn, work_id, &plan.tags)
+            .await?
+            .is_some()
     {
         out.tags = plan.tags.len() as u32;
     }
     if let Some(schedule) = plan.schedule
         && (!legacy
-            || !exists(conn, "SELECT 1 FROM work_schedule WHERE work_id = ?1", work_id).await?)
+            || !exists(
+                conn,
+                "SELECT 1 FROM work_schedule WHERE work_id = ?1",
+                work_id,
+            )
+            .await?)
     {
         write_schedule(
             conn,

@@ -55,7 +55,11 @@ pub fn to_webvtt(raw: &[u8], mime: &str) -> Option<String> {
         return None;
     }
     let lower_mime = mime.to_ascii_lowercase();
-    if lower_mime.starts_with("image/") || lower_mime.contains("pgs") || lower_mime.contains("vobsub") || lower_mime.contains("dvb") {
+    if lower_mime.starts_with("image/")
+        || lower_mime.contains("pgs")
+        || lower_mime.contains("vobsub")
+        || lower_mime.contains("dvb")
+    {
         return None;
     }
     // Reject obvious binary payloads (NUL bytes outside UTF-16 BOM).
@@ -109,7 +113,11 @@ pub(crate) fn parse_vtt_or_srt_time_ms(raw: &str) -> Option<u64> {
         return None;
     }
     let (h, m, sec): (u64, u64, u64) = match third {
-        Some(sec_s) => (parse_digits(first, 3)?, parse_digits(second, 2)?, parse_digits(sec_s, 2)?),
+        Some(sec_s) => (
+            parse_digits(first, 3)?,
+            parse_digits(second, 2)?,
+            parse_digits(sec_s, 2)?,
+        ),
         None => (0, parse_digits(first, 2)?, parse_digits(second, 2)?),
     };
     if m >= 60 || sec >= 60 {
@@ -117,7 +125,9 @@ pub(crate) fn parse_vtt_or_srt_time_ms(raw: &str) -> Option<u64> {
     }
     let ms = match frac_part {
         None => 0,
-        Some(f) if f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()) => return None,
+        Some(f) if f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()) => {
+            return None;
+        }
         Some(f) => match f.len() {
             1 => f.parse::<u64>().ok()? * 100,
             2 => f.parse::<u64>().ok()? * 10,
@@ -149,7 +159,12 @@ fn parse_ass_time_ms(raw: &str) -> Option<u64> {
     let h = parse_digits(h_s, 3)?;
     let m = parse_digits(m_s, 2)?;
     let sec = parse_digits(sec_s, 2)?;
-    if m >= 60 || sec >= 60 || frac_s.is_empty() || frac_s.len() > 3 || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+    if m >= 60
+        || sec >= 60
+        || frac_s.is_empty()
+        || frac_s.len() > 3
+        || !frac_s.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let ms = match frac_s.len() {
@@ -230,7 +245,11 @@ fn merge_settings(existing: Option<String>, align: Option<u8>, force_top: bool) 
 fn srt_to_vtt(text: &str) -> Option<String> {
     let mut cues = Vec::new();
     for block in text.split("\n\n") {
-        let lines: Vec<&str> = block.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
         let Some(at) = lines.iter().position(|l| l.contains("-->")) else {
             continue;
         };
@@ -257,7 +276,11 @@ fn clean_webvtt(text: &str) -> Option<String> {
         {
             continue;
         }
-        let lines: Vec<&str> = block.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
         let Some(at) = lines.iter().position(|l| l.contains("-->")) else {
             continue;
         };
@@ -271,7 +294,12 @@ fn clean_webvtt(text: &str) -> Option<String> {
     serialize_cues(cues)
 }
 
-fn build_srt_vtt_cue(start_ms: u64, end_ms: u64, settings: Option<String>, body_lines: &[&str]) -> Option<Cue> {
+fn build_srt_vtt_cue(
+    start_ms: u64,
+    end_ms: u64,
+    settings: Option<String>,
+    body_lines: &[&str],
+) -> Option<Cue> {
     let mut cleaned_lines = Vec::new();
     let mut align: Option<u8> = None;
     let mut is_sign = false;
@@ -573,9 +601,11 @@ fn apply_ass_override_block(
 
 fn is_sign_style(style_name: &str) -> bool {
     let lower = style_name.to_ascii_lowercase();
-    ["sign", "title", "insert", "caption", "note", "board", "screen"]
-        .iter()
-        .any(|kw| lower.contains(kw))
+    [
+        "sign", "title", "insert", "caption", "note", "board", "screen",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 fn is_karaoke_or_romaji_style(style_name: &str) -> bool {
@@ -610,9 +640,14 @@ fn ass_to_vtt(text: &str) -> Option<String> {
             }
             continue;
         }
-        if section.eq_ignore_ascii_case("[V4+ Styles]") || section.eq_ignore_ascii_case("[V4 Styles]") {
+        if section.eq_ignore_ascii_case("[V4+ Styles]")
+            || section.eq_ignore_ascii_case("[V4 Styles]")
+        {
             if let Some(rest) = line.strip_prefix("Format:") {
-                style_format = rest.split(',').map(|f| f.trim().to_ascii_lowercase()).collect();
+                style_format = rest
+                    .split(',')
+                    .map(|f| f.trim().to_ascii_lowercase())
+                    .collect();
             } else if let Some(rest) = line.strip_prefix("Style:") {
                 if style_format.is_empty() {
                     continue;
@@ -627,15 +662,17 @@ fn ass_to_vtt(text: &str) -> Option<String> {
                 };
                 if let Some(name) = get("name") {
                     let flag = |v: Option<&str>| v.is_some_and(|s| s == "-1" || s == "1");
-                    let alignment = get("alignment").and_then(|s| s.parse::<u8>().ok()).and_then(|a| {
-                        if section.eq_ignore_ascii_case("[V4 Styles]") {
-                            legacy_ass_align_to_numpad(a)
-                        } else if (1..=9).contains(&a) {
-                            Some(a)
-                        } else {
-                            None
-                        }
-                    });
+                    let alignment = get("alignment")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .and_then(|a| {
+                            if section.eq_ignore_ascii_case("[V4 Styles]") {
+                                legacy_ass_align_to_numpad(a)
+                            } else if (1..=9).contains(&a) {
+                                Some(a)
+                            } else {
+                                None
+                            }
+                        });
                     styles.insert(
                         name.to_ascii_lowercase(),
                         StyleDefaults {
@@ -651,7 +688,10 @@ fn ass_to_vtt(text: &str) -> Option<String> {
         }
         if section.eq_ignore_ascii_case("[Events]") {
             if let Some(rest) = line.strip_prefix("Format:") {
-                event_format = rest.split(',').map(|f| f.trim().to_ascii_lowercase()).collect();
+                event_format = rest
+                    .split(',')
+                    .map(|f| f.trim().to_ascii_lowercase())
+                    .collect();
             } else if let Some(rest) = line.strip_prefix("Dialogue:") {
                 if event_format.is_empty() {
                     continue;
@@ -724,7 +764,14 @@ fn parse_ass_dialogue_body(
             if let Some(rel_end) = body[i + 1..].find('}') {
                 let inner = &body[i + 1..i + 1 + rel_end];
                 if inner.contains('\\') {
-                    apply_ass_override_block(inner, defaults, &mut state, &mut align, &mut is_sign, &mut drawing);
+                    apply_ass_override_block(
+                        inner,
+                        defaults,
+                        &mut state,
+                        &mut align,
+                        &mut is_sign,
+                        &mut drawing,
+                    );
                 }
                 i += 2 + rel_end;
                 continue;
@@ -777,7 +824,11 @@ fn parse_ass_dialogue_body(
     }
     close_format_tags(&mut out, &mut emitted);
 
-    let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
     if lines.is_empty() {
         return None;
     }
@@ -827,12 +878,11 @@ fn dedupe_and_merge_signs(mut cues: Vec<Cue>) -> Vec<Cue> {
     for cue in cues {
         if cue.is_sign {
             let key = normalize_sign_key(&cue.text);
-            if let Some(prev) = out
-                .iter_mut()
-                .rev()
-                .take(12)
-                .find(|p| p.is_sign && normalize_sign_key(&p.text) == key && cue.start_ms <= p.end_ms.saturating_add(SIGN_MERGE_GAP_MS))
-            {
+            if let Some(prev) = out.iter_mut().rev().take(12).find(|p| {
+                p.is_sign
+                    && normalize_sign_key(&p.text) == key
+                    && cue.start_ms <= p.end_ms.saturating_add(SIGN_MERGE_GAP_MS)
+            }) {
                 if cue.end_ms > prev.end_ms {
                     prev.end_ms = cue.end_ms;
                 }
@@ -889,7 +939,11 @@ pub(crate) fn add_vtt_header_line(vtt: &str, extra_line: &str) -> String {
 }
 
 fn parse_ass_header(codec_private: &[u8]) -> (u8, HashMap<String, StyleDefaults>) {
-    let text = String::from_utf8_lossy(codec_private.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(codec_private));
+    let text = String::from_utf8_lossy(
+        codec_private
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .unwrap_or(codec_private),
+    );
     let mut section = "";
     let mut wrap_style: u8 = 0;
     let mut style_format: Vec<String> = Vec::new();
@@ -911,9 +965,14 @@ fn parse_ass_header(codec_private: &[u8]) -> (u8, HashMap<String, StyleDefaults>
             }
             continue;
         }
-        if section.eq_ignore_ascii_case("[V4+ Styles]") || section.eq_ignore_ascii_case("[V4 Styles]") {
+        if section.eq_ignore_ascii_case("[V4+ Styles]")
+            || section.eq_ignore_ascii_case("[V4 Styles]")
+        {
             if let Some(rest) = line.strip_prefix("Format:") {
-                style_format = rest.split(',').map(|f| f.trim().to_ascii_lowercase()).collect();
+                style_format = rest
+                    .split(',')
+                    .map(|f| f.trim().to_ascii_lowercase())
+                    .collect();
             } else if let Some(rest) = line.strip_prefix("Style:") {
                 if style_format.is_empty() {
                     continue;
@@ -928,15 +987,17 @@ fn parse_ass_header(codec_private: &[u8]) -> (u8, HashMap<String, StyleDefaults>
                 };
                 if let Some(name) = get("name") {
                     let flag = |v: Option<&str>| v.is_some_and(|s| s == "-1" || s == "1");
-                    let alignment = get("alignment").and_then(|s| s.parse::<u8>().ok()).and_then(|a| {
-                        if section.eq_ignore_ascii_case("[V4 Styles]") {
-                            legacy_ass_align_to_numpad(a)
-                        } else if (1..=9).contains(&a) {
-                            Some(a)
-                        } else {
-                            None
-                        }
-                    });
+                    let alignment = get("alignment")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .and_then(|a| {
+                            if section.eq_ignore_ascii_case("[V4 Styles]") {
+                                legacy_ass_align_to_numpad(a)
+                            } else if (1..=9).contains(&a) {
+                                Some(a)
+                            } else {
+                                None
+                            }
+                        });
                     styles.insert(
                         name.to_ascii_lowercase(),
                         StyleDefaults {
@@ -981,7 +1042,10 @@ pub(crate) fn embedded_events_to_vtt(
             if ev.end_ms <= off {
                 continue;
             }
-            (ev.start_ms.saturating_sub(off), ev.end_ms.saturating_sub(off))
+            (
+                ev.start_ms.saturating_sub(off),
+                ev.end_ms.saturating_sub(off),
+            )
         } else {
             (ev.start_ms, ev.end_ms)
         };
@@ -1068,7 +1132,10 @@ mod tests {
     fn webvtt_passthrough_also_strips_an8_and_font_tags() {
         let raw = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n{\\an8}<font size=\"14\">Top news</font>\n\n00:00:04.000 --> 00:00:02.000\nReversed dropped\n";
         let vtt = to_webvtt(raw.as_bytes(), "text/vtt").unwrap();
-        assert!(vtt.contains("00:00:01.000 --> 00:00:03.000 line:6%\nTop news\n"), "{vtt}");
+        assert!(
+            vtt.contains("00:00:01.000 --> 00:00:03.000 line:6%\nTop news\n"),
+            "{vtt}"
+        );
         assert!(!vtt.contains("Reversed dropped"), "{vtt}");
     }
 
@@ -1105,7 +1172,10 @@ mod tests {
         );
         // Layered + <=50ms consecutive sign merged into a single cue at line:6%.
         assert_eq!(vtt.matches("PUBLIC SAFETY").count(), 1, "{vtt}");
-        assert!(vtt.contains("00:00:07.000 --> 00:00:09.000 line:6%\nPUBLIC SAFETY\n"), "{vtt}");
+        assert!(
+            vtt.contains("00:00:07.000 --> 00:00:09.000 line:6%\nPUBLIC SAFETY\n"),
+            "{vtt}"
+        );
     }
 
     #[test]
@@ -1156,9 +1226,18 @@ mod tests {
             0,
             Some("NOTE velvet from=0.000 until=90.000 complete=0"),
         );
-        assert!(vtt.starts_with("WEBVTT\nNOTE velvet from=0.000 until=90.000 complete=0\n\n"), "{vtt}");
-        assert!(vtt.contains("00:00:10.000 --> 00:00:12.500\n<i>Wait, what?</i>\n<i>Stay back!</i>\n"), "{vtt}");
-        assert!(vtt.contains("00:00:10.000 --> 00:00:12.500 line:6%\nShibuya Station\n"), "{vtt}");
+        assert!(
+            vtt.starts_with("WEBVTT\nNOTE velvet from=0.000 until=90.000 complete=0\n\n"),
+            "{vtt}"
+        );
+        assert!(
+            vtt.contains("00:00:10.000 --> 00:00:12.500\n<i>Wait, what?</i>\n<i>Stay back!</i>\n"),
+            "{vtt}"
+        );
+        assert!(
+            vtt.contains("00:00:10.000 --> 00:00:12.500 line:6%\nShibuya Station\n"),
+            "{vtt}"
+        );
         assert!(!vtt.contains("KICK BACK"), "romaji style dropped: {vtt}");
         assert!(!vtt.contains("m 0 0"), "drawing dropped: {vtt}");
 
@@ -1169,6 +1248,9 @@ mod tests {
             0,
             Some("NOTE velvet from=0.000 until=90.000 complete=0"),
         );
-        assert_eq!(empty, "WEBVTT\nNOTE velvet from=0.000 until=90.000 complete=0\n\n");
+        assert_eq!(
+            empty,
+            "WEBVTT\nNOTE velvet from=0.000 until=90.000 complete=0\n\n"
+        );
     }
 }

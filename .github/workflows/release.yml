@@ -413,11 +413,13 @@ jobs:
           rustc --version
           cargo --version
           if [[ "$TARGET" == *-apple-darwin ]]; then
-            rustup target list --installed | grep -qx "$TARGET" \
-              || { echo "::error::target $TARGET is not installed"; rustup target list --installed; exit 1; }
+            installed_targets="$(rustup target list --installed)"
+            grep -qx "$TARGET" <<< "$installed_targets" \
+              || { echo "::error::target $TARGET is not installed"; printf '%s\n' "$installed_targets"; exit 1; }
           else
-            rustc -vV | grep -q "host: $TARGET" \
-              || { echo "::error::runner host does not match $TARGET"; rustc -vV; exit 1; }
+            rustc_info="$(rustc -vV)"
+            grep -q "host: $TARGET" <<< "$rustc_info" \
+              || { echo "::error::runner host does not match $TARGET"; printf '%s\n' "$rustc_info"; exit 1; }
           fi
 
       # Skip restored build caches on published releases so release binaries
@@ -489,7 +491,8 @@ jobs:
           assert health.get("ranker") == "goose-c", health
           assert loaded == expected, f"expected plugins {expected}, got {loaded}"
           PY
-          curl -fsS http://127.0.0.1:17420/remote | grep -q '<html'
+          remote_html="$(curl -fsS http://127.0.0.1:17420/remote)"
+          grep -q '<html' <<< "$remote_html"
           kill "$pid" 2>/dev/null || true
           wait "$pid" 2>/dev/null || true
 
@@ -773,7 +776,8 @@ jobs:
           assert health.get("ranker") == "goose-c", health
           assert loaded == expected, f"expected plugins {expected}, got {loaded}"
           PY
-          curl -fsS http://127.0.0.1:17420/remote | grep -q '<html'
+          remote_html="$(curl -fsS http://127.0.0.1:17420/remote)"
+          grep -q '<html' <<< "$remote_html"
           kill "$pid" 2>/dev/null || true
           wait "$pid" 2>/dev/null || true
 
@@ -1140,7 +1144,8 @@ jobs:
           assert health.get("ranker") == "goose-c", health
           assert loaded == expected, f"expected plugins {expected}, got {loaded}"
           PY
-          curl -fsS http://127.0.0.1:17420/remote | grep -q '<html'
+          remote_html="$(curl -fsS http://127.0.0.1:17420/remote)"
+          grep -q '<html' <<< "$remote_html"
           if [[ -r "/proc/$pid/winpid" ]]; then
             winpid="$(cat "/proc/$pid/winpid")"
             taskkill //F //T //PID "$winpid" >/dev/null 2>&1 || true
@@ -1539,8 +1544,9 @@ jobs:
           [[ "$abis" == 2 ]] || { echo "::error::expected 2 libvelvet_engine.so ABIs in the APK, found $abis"; exit 1; }
           # License notices must be bundled inside the APK: Velvet's AGPL-3.0-only LICENSE, the
           # MIT LICENSE-MIT (velvet-proto + wit/), and third-party notices (OFL fonts + Clay zlib).
+          apk_list="$(unzip -l dist/release/velvet-tv.apk)"
           for notice in assets/licenses/THIRD_PARTY_NOTICES.md assets/licenses/LICENSE assets/licenses/LICENSE-MIT; do
-            unzip -l dist/release/velvet-tv.apk | grep -qE "[[:space:]]${notice//./\\.}$" \
+            grep -qE "[[:space:]]${notice//./\\.}$" <<< "$apk_list" \
               || { echo "::error::missing $notice in dist/release/velvet-tv.apk"; exit 1; }
             [[ "$(unzip -p dist/release/velvet-tv.apk "$notice" | wc -c)" -gt 0 ]] \
               || { echo "::error::$notice is empty in dist/release/velvet-tv.apk"; exit 1; }
@@ -1639,7 +1645,8 @@ jobs:
           assert doctor.get("config_ok") is True, doctor
           assert d_plugins == expected, f"doctor plugins {d_plugins} != {expected}"
           PY
-          curl -fsS "http://127.0.0.1:$SMOKE_PORT/remote" | grep -q '<html'
+          remote_html="$(curl -fsS "http://127.0.0.1:$SMOKE_PORT/remote")"
+          grep -q '<html' <<< "$remote_html"
           docker exec "$SMOKE_NAME" ls -l /usr/share/velvet/plugins
           for p in $SHIPPED_PLUGINS; do
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/plugins/$p.component.wasm" \
@@ -1725,7 +1732,8 @@ jobs:
           assert doctor.get("config_ok") is True, doctor
           assert d_plugins == expected, f"doctor plugins {d_plugins} != {expected}"
           PY
-          curl -fsS "http://127.0.0.1:$SMOKE_PORT/remote" | grep -q '<html'
+          remote_html="$(curl -fsS "http://127.0.0.1:$SMOKE_PORT/remote")"
+          grep -q '<html' <<< "$remote_html"
           docker exec "$SMOKE_NAME" ls -l /usr/share/velvet/plugins
           for p in $SHIPPED_PLUGINS; do
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/plugins/$p.component.wasm" \
@@ -1868,8 +1876,9 @@ jobs:
           test -s dist/THIRD_PARTY_NOTICES.md || { echo "::error::missing dist/THIRD_PARTY_NOTICES.md"; exit 1; }
           cp LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md plugins-stage/
           tar -C plugins-stage -czf dist/velvet-plugins.tar.gz .
+          plugins_list="$(tar -tzf dist/velvet-plugins.tar.gz)"
           for f in LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md; do
-            tar -tzf dist/velvet-plugins.tar.gz | grep -qE "^(\./)?${f//./\\.}$" \
+            grep -qE "^(\./)?${f//./\\.}$" <<< "$plugins_list" \
               || { echo "::error::missing $f in dist/velvet-plugins.tar.gz"; exit 1; }
           done
           (cd dist && sha256sum -- * | LC_ALL=C sort -k2 > SHA256SUMS.txt)

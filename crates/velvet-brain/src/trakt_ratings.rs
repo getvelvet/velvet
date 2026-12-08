@@ -72,11 +72,16 @@ impl TraktRatings {
     }
 
     pub(crate) fn cooling(&self) -> bool {
-        self.cooldown_until.lock().unwrap().is_some_and(|until| Instant::now() < until)
+        self.cooldown_until
+            .lock()
+            .unwrap()
+            .is_some_and(|until| Instant::now() < until)
     }
 
     fn cool_down_for(&self, retry_after: Option<Duration>) {
-        let wait = retry_after.unwrap_or(COOLDOWN).clamp(COOLDOWN, MAX_COOLDOWN);
+        let wait = retry_after
+            .unwrap_or(COOLDOWN)
+            .clamp(COOLDOWN, MAX_COOLDOWN);
         let target = Instant::now() + wait;
         let mut guard = self.cooldown_until.lock().unwrap();
         if guard.is_none_or(|current| target > current) {
@@ -104,15 +109,27 @@ fn parse_ratings(raw: &str) -> Option<HashMap<u16, f32>> {
 }
 
 /// Is a cached season entry still fresh (7 days, 24 hours for `{}`)?
-fn ratings_fresh(ratings: &HashMap<u16, f32>, updated_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-    let ttl = if ratings.is_empty() { EMPTY_RATINGS_TTL_SECS } else { RATINGS_TTL_SECS };
+fn ratings_fresh(
+    ratings: &HashMap<u16, f32>,
+    updated_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    let ttl = if ratings.is_empty() {
+        EMPTY_RATINGS_TTL_SECS
+    } else {
+        RATINGS_TTL_SECS
+    };
     velvet_db::is_fresh(updated_at, now, ttl)
 }
 
 /// Cached Trakt ratings for one season, from local SQLite only. A missing,
 /// unreadable or stale entry starts a background warm (when a Trakt client
 /// id is configured); a stale entry is still returned meanwhile.
-pub(crate) async fn season_ratings(state: &Arc<BrainState>, tmdb_id: u64, season: u16) -> HashMap<u16, f32> {
+pub(crate) async fn season_ratings(
+    state: &Arc<BrainState>,
+    tmdb_id: u64,
+    season: u16,
+) -> HashMap<u16, f32> {
     let cached = state
         .db
         .kv_get_with_updated_at(&ratings_key(tmdb_id, season))
@@ -142,8 +159,10 @@ pub(crate) async fn backfill<'a>(
     tmdb_id: u64,
     slots: impl IntoIterator<Item = ((u16, u16), &'a mut Option<f32>)>,
 ) {
-    let mut missing: Vec<((u16, u16), &'a mut Option<f32>)> =
-        slots.into_iter().filter(|(_, rating)| rating.is_none()).collect();
+    let mut missing: Vec<((u16, u16), &'a mut Option<f32>)> = slots
+        .into_iter()
+        .filter(|(_, rating)| rating.is_none())
+        .collect();
     if missing.is_empty() {
         return;
     }
@@ -162,7 +181,9 @@ pub(crate) async fn backfill<'a>(
 }
 
 fn spawn_warm(state: &Arc<BrainState>, tmdb_id: u64, season: u16) {
-    let Some(client_id) = state.secret("trakt") else { return };
+    let Some(client_id) = state.secret("trakt") else {
+        return;
+    };
     if state.trakt_ratings.cooling() {
         return;
     }
@@ -190,7 +211,11 @@ enum Fetched<T> {
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
     if let Ok(secs) = raw.parse::<u64>() {
         return Some(Duration::from_secs(secs));
     }
@@ -199,7 +224,11 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     Some(delta)
 }
 
-async fn trakt_get<T: DeserializeOwned>(state: &BrainState, client_id: &str, path: &str) -> Fetched<T> {
+async fn trakt_get<T: DeserializeOwned>(
+    state: &BrainState,
+    client_id: &str,
+    path: &str,
+) -> Fetched<T> {
     if state.trakt_ratings.cooling() {
         return Fetched::Cooling;
     }
@@ -216,7 +245,9 @@ async fn trakt_get<T: DeserializeOwned>(state: &BrainState, client_id: &str, pat
         .await;
     let response = match response {
         Ok(response) => response,
-        Err(err) => return Fetched::Transient(format!("request failed: {}", err.without_url()), None),
+        Err(err) => {
+            return Fetched::Transient(format!("request failed: {}", err.without_url()), None);
+        }
     };
     let retry_after = parse_retry_after(response.headers());
     match response.status() {
@@ -254,7 +285,11 @@ struct TraktEpisode {
 }
 
 /// Trakt show id for a TMDb show (`Ok(None)`: Trakt has no such show).
-async fn trakt_show_id(state: &BrainState, client_id: &str, tmdb_id: u64) -> Result<Option<u64>, String> {
+async fn trakt_show_id(
+    state: &BrainState,
+    client_id: &str,
+    tmdb_id: u64,
+) -> Result<Option<u64>, String> {
     let key = show_id_key(tmdb_id);
     if let Ok(Some((raw, updated_at))) = state.db.kv_get_with_updated_at(&key).await {
         let now = Utc::now();
@@ -267,7 +302,12 @@ async fn trakt_show_id(state: &BrainState, client_id: &str, tmdb_id: u64) -> Res
             return Ok(Some(id));
         }
     }
-    let found = match trakt_get::<Vec<SearchHit>>(state, client_id, &format!("/search/tmdb/{tmdb_id}?type=show")).await
+    let found = match trakt_get::<Vec<SearchHit>>(
+        state,
+        client_id,
+        &format!("/search/tmdb/{tmdb_id}?type=show"),
+    )
+    .await
     {
         Fetched::Found(hits) => hits.into_iter().find_map(|h| h.show?.ids.trakt),
         Fetched::Missing => None,
@@ -282,7 +322,12 @@ async fn trakt_show_id(state: &BrainState, client_id: &str, tmdb_id: u64) -> Res
     Ok(found)
 }
 
-async fn warm_season(state: &BrainState, client_id: &str, tmdb_id: u64, season: u16) -> Result<(), String> {
+async fn warm_season(
+    state: &BrainState,
+    client_id: &str,
+    tmdb_id: u64,
+    season: u16,
+) -> Result<(), String> {
     let _permit = state
         .trakt_ratings
         .permits
@@ -298,21 +343,26 @@ async fn warm_season(state: &BrainState, client_id: &str, tmdb_id: u64, season: 
         return Ok(());
     };
     let path = format!("/shows/{trakt_id}/seasons/{season}?extended=full");
-    let ratings: HashMap<u16, f32> = match trakt_get::<Vec<TraktEpisode>>(state, client_id, &path).await {
-        Fetched::Found(episodes) => episodes
-            .into_iter()
-            .filter(|ep| ep.votes.unwrap_or(0) >= 1)
-            .filter_map(|ep| Some((ep.number, ep.rating.filter(|r| usable_rating(*r))?)))
-            .collect(),
-        Fetched::Missing => HashMap::new(),
-        Fetched::Cooling => return Err("cooling down".into()),
-        Fetched::Transient(err, retry_after) => {
-            state.trakt_ratings.cool_down_for(retry_after);
-            return Err(format!("season: {err}"));
-        }
-    };
+    let ratings: HashMap<u16, f32> =
+        match trakt_get::<Vec<TraktEpisode>>(state, client_id, &path).await {
+            Fetched::Found(episodes) => episodes
+                .into_iter()
+                .filter(|ep| ep.votes.unwrap_or(0) >= 1)
+                .filter_map(|ep| Some((ep.number, ep.rating.filter(|r| usable_rating(*r))?)))
+                .collect(),
+            Fetched::Missing => HashMap::new(),
+            Fetched::Cooling => return Err("cooling down".into()),
+            Fetched::Transient(err, retry_after) => {
+                state.trakt_ratings.cool_down_for(retry_after);
+                return Err(format!("season: {err}"));
+            }
+        };
     let encoded = serde_json::to_string(&ratings).map_err(|err| err.to_string())?;
-    state.db.kv_set(&key, &encoded).await.map_err(|err| err.to_string())
+    state
+        .db
+        .kv_set(&key, &encoded)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -337,11 +387,23 @@ mod tests {
     }
 
     fn headers_ok(headers: &HeaderMap) -> bool {
-        let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-        get("trakt-api-key") == "client-123" && get("trakt-api-version") == "2" && get("user-agent") == USER_AGENT
+        let get = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        };
+        get("trakt-api-key") == "client-123"
+            && get("trakt-api-version") == "2"
+            && get("user-agent") == USER_AGENT
     }
 
-    async fn search(AxState(mock): AxState<Arc<Mock>>, AxPath(id): AxPath<u64>, headers: HeaderMap) -> Response {
+    async fn search(
+        AxState(mock): AxState<Arc<Mock>>,
+        AxPath(id): AxPath<u64>,
+        headers: HeaderMap,
+    ) -> Response {
         mock.searches.fetch_add(1, Ordering::SeqCst);
         if !headers_ok(&headers) {
             mock.bad_headers.fetch_add(1, Ordering::SeqCst);
@@ -353,7 +415,11 @@ mod tests {
         }
     }
 
-    async fn season(AxState(mock): AxState<Arc<Mock>>, AxPath((trakt, season)): AxPath<(u64, u16)>, headers: HeaderMap) -> Response {
+    async fn season(
+        AxState(mock): AxState<Arc<Mock>>,
+        AxPath((trakt, season)): AxPath<(u64, u16)>,
+        headers: HeaderMap,
+    ) -> Response {
         mock.seasons.fetch_add(1, Ordering::SeqCst);
         if !headers_ok(&headers) {
             mock.bad_headers.fetch_add(1, Ordering::SeqCst);
@@ -393,7 +459,11 @@ mod tests {
         (format!("http://{addr}"), mock)
     }
 
-    async fn state_with(trakt: Option<&str>, tmdb: Option<&str>, base: &str) -> (Arc<BrainState>, tempfile::TempDir) {
+    async fn state_with(
+        trakt: Option<&str>,
+        tmdb: Option<&str>,
+        base: &str,
+    ) -> (Arc<BrainState>, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
         let state = BrainState::new(
             crate::config::BrainConfig {
@@ -444,7 +514,14 @@ mod tests {
     }
 
     async fn run_backfill(state: &Arc<BrainState>, tmdb_id: u64, episodes: &mut [EpisodeItem]) {
-        backfill(state, tmdb_id, episodes.iter_mut().map(|e| ((e.season, e.episode), &mut e.rating))).await;
+        backfill(
+            state,
+            tmdb_id,
+            episodes
+                .iter_mut()
+                .map(|e| ((e.season, e.episode), &mut e.rating)),
+        )
+        .await;
     }
 
     fn ratings_of(episodes: &[EpisodeItem]) -> Vec<Option<f32>> {
@@ -455,29 +532,68 @@ mod tests {
     async fn sparse_seasons_backfill_from_trakt_in_the_background_without_overwriting_tmdb() {
         let (base, mock) = spawn_mock().await;
         let (state, _root) = state_with(Some("client-123"), None, &base).await;
-        let mut episodes: Vec<EpisodeItem> =
-            vec![episode(1, 1, None), episode(1, 2, None), episode(1, 3, None), episode(1, 4, Some(6.5)), episode(1, 5, None)];
+        let mut episodes: Vec<EpisodeItem> = vec![
+            episode(1, 1, None),
+            episode(1, 2, None),
+            episode(1, 3, None),
+            episode(1, 4, Some(6.5)),
+            episode(1, 5, None),
+        ];
 
         // Cold: answered from SQLite alone while Trakt takes 400 ms.
         let started = Instant::now();
         run_backfill(&state, 42, &mut episodes).await;
-        assert!(started.elapsed() < Duration::from_millis(200), "request path waited {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "request path waited {:?}",
+            started.elapsed()
+        );
         assert_eq!(ratings_of(&episodes), [None, None, None, Some(6.5), None]);
 
         // A second open while the warm runs does not start another one.
         run_backfill(&state, 42, &mut episodes).await;
         wait_job(&state, "trakt-ep:42:1").await;
-        assert_eq!((mock.searches.load(Ordering::SeqCst), mock.seasons.load(Ordering::SeqCst)), (1, 1));
-        assert_eq!(mock.bad_headers.load(Ordering::SeqCst), 0, "trakt-api-key, version 2 and UA on every call");
-        assert_eq!(state.db.kv_get("trakt:show_id:v1:42").await.unwrap().as_deref(), Some("1042"));
-        let cached = parse_ratings(&state.db.kv_get(&ratings_key(42, 1)).await.unwrap().unwrap()).unwrap();
-        assert_eq!(cached, HashMap::from([(1, 8.4), (4, 9.1)]), "votes >= 1 and 0.05 < rating <= 10 only");
+        assert_eq!(
+            (
+                mock.searches.load(Ordering::SeqCst),
+                mock.seasons.load(Ordering::SeqCst)
+            ),
+            (1, 1)
+        );
+        assert_eq!(
+            mock.bad_headers.load(Ordering::SeqCst),
+            0,
+            "trakt-api-key, version 2 and UA on every call"
+        );
+        assert_eq!(
+            state
+                .db
+                .kv_get("trakt:show_id:v1:42")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1042")
+        );
+        let cached =
+            parse_ratings(&state.db.kv_get(&ratings_key(42, 1)).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            cached,
+            HashMap::from([(1, 8.4), (4, 9.1)]),
+            "votes >= 1 and 0.05 < rating <= 10 only"
+        );
 
         // Warm: overlaid immediately; TMDb's own 6.5 stays; no new Trakt call.
         run_backfill(&state, 42, &mut episodes).await;
-        assert_eq!(ratings_of(&episodes), [Some(8.4), None, None, Some(6.5), None]);
+        assert_eq!(
+            ratings_of(&episodes),
+            [Some(8.4), None, None, Some(6.5), None]
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(mock.seasons.load(Ordering::SeqCst), 1, "a fresh cache never re-fetches");
+        assert_eq!(
+            mock.seasons.load(Ordering::SeqCst),
+            1,
+            "a fresh cache never re-fetches"
+        );
 
         // Another season of the same show reuses the cached Trakt id.
         let mut s3 = vec![episode(3, 1, None)];
@@ -496,18 +612,46 @@ mod tests {
         let mut eps = vec![episode(2, 1, None)];
         run_backfill(&state, 42, &mut eps).await;
         wait_job(&state, "trakt-ep:42:2").await;
-        assert_eq!(state.db.kv_get(&ratings_key(42, 2)).await.unwrap().as_deref(), Some("{}"));
+        assert_eq!(
+            state
+                .db
+                .kv_get(&ratings_key(42, 2))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("{}")
+        );
         run_backfill(&state, 42, &mut eps).await;
         wait_job(&state, "trakt-ep:42:2").await;
-        assert_eq!(mock.seasons.load(Ordering::SeqCst), 1, "an empty miss is fresh for 24 hours");
+        assert_eq!(
+            mock.seasons.load(Ordering::SeqCst),
+            1,
+            "an empty miss is fresh for 24 hours"
+        );
         assert_eq!(ratings_of(&eps), [None]);
 
         // Trakt has no such show: "none" + `{}`, then no more searches.
         let mut unknown = vec![episode(1, 1, None)];
         run_backfill(&state, 404, &mut unknown).await;
         wait_job(&state, "trakt-ep:404:1").await;
-        assert_eq!(state.db.kv_get("trakt:show_id:v1:404").await.unwrap().as_deref(), Some(SHOW_MISS));
-        assert_eq!(state.db.kv_get(&ratings_key(404, 1)).await.unwrap().as_deref(), Some("{}"));
+        assert_eq!(
+            state
+                .db
+                .kv_get("trakt:show_id:v1:404")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(SHOW_MISS)
+        );
+        assert_eq!(
+            state
+                .db
+                .kv_get(&ratings_key(404, 1))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("{}")
+        );
         run_backfill(&state, 404, &mut unknown).await;
         wait_job(&state, "trakt-ep:404:1").await;
         assert_eq!(mock.searches.load(Ordering::SeqCst), 2);
@@ -520,10 +664,23 @@ mod tests {
         let empty = HashMap::new();
         assert!(ratings_fresh(&rated, now - chrono::Duration::days(6), now));
         assert!(!ratings_fresh(&rated, now - chrono::Duration::days(8), now));
-        assert!(ratings_fresh(&empty, now - chrono::Duration::hours(23), now));
-        assert!(!ratings_fresh(&empty, now - chrono::Duration::hours(25), now));
+        assert!(ratings_fresh(
+            &empty,
+            now - chrono::Duration::hours(23),
+            now
+        ));
+        assert!(!ratings_fresh(
+            &empty,
+            now - chrono::Duration::hours(25),
+            now
+        ));
         assert!(parse_ratings("not json").is_none());
-        assert!(!usable_rating(0.05) && usable_rating(0.06) && usable_rating(10.0) && !usable_rating(10.01));
+        assert!(
+            !usable_rating(0.05)
+                && usable_rating(0.06)
+                && usable_rating(10.0)
+                && !usable_rating(10.01)
+        );
         assert!(!usable_rating(f32::NAN));
     }
 
@@ -535,7 +692,15 @@ mod tests {
         let mut eps = vec![episode(3, 1, None)];
         run_backfill(&state, 42, &mut eps).await;
         wait_job(&state, "trakt-ep:42:3").await;
-        assert!(state.db.kv_get(&ratings_key(42, 3)).await.unwrap().is_none(), "a 429 writes nothing");
+        assert!(
+            state
+                .db
+                .kv_get(&ratings_key(42, 3))
+                .await
+                .unwrap()
+                .is_none(),
+            "a 429 writes nothing"
+        );
         assert!(state.trakt_ratings.cooling());
         // Cooling: no Trakt traffic at all, for any season.
         let mut other = vec![episode(4, 1, None)];
@@ -560,28 +725,53 @@ mod tests {
         let mut eps = vec![episode(1, 1, None), episode(1, 2, None)];
         run_backfill(&state, 42, &mut eps).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(mock.searches.load(Ordering::SeqCst) + mock.seasons.load(Ordering::SeqCst), 0);
-        state.db.kv_set(&ratings_key(42, 1), r#"{"2":7.25,"1":42.0}"#).await.unwrap();
+        assert_eq!(
+            mock.searches.load(Ordering::SeqCst) + mock.seasons.load(Ordering::SeqCst),
+            0
+        );
+        state
+            .db
+            .kv_set(&ratings_key(42, 1), r#"{"2":7.25,"1":42.0}"#)
+            .await
+            .unwrap();
         run_backfill(&state, 42, &mut eps).await;
-        assert_eq!(ratings_of(&eps), [None, Some(7.25)], "out-of-range cached values are ignored");
+        assert_eq!(
+            ratings_of(&eps),
+            [None, Some(7.25)],
+            "out-of-range cached values are ignored"
+        );
     }
 
     #[tokio::test]
     async fn season_and_unit_reads_overlay_the_cache_through_the_real_paths() {
         // TMDb and Trakt are both unreachable: everything comes from brain_kv.
-        let (state, _root) = state_with(Some("client-123"), Some("tmdbkey"), "http://127.0.0.1:9").await;
+        let (state, _root) =
+            state_with(Some("client-123"), Some("tmdbkey"), "http://127.0.0.1:9").await;
         let season = json!({ "name": "Season 1", "episodes": [
             { "season_number": 1, "episode_number": 1, "name": "One", "vote_average": 0.0 },
             { "season_number": 1, "episode_number": 2, "name": "Two", "vote_average": 7.9 },
             { "season_number": 1, "episode_number": 3, "name": "Three" }
         ]});
-        state.db.kv_set("tmdb:tv:77:s:1", &season.to_string()).await.unwrap();
-        state.db.kv_set(&ratings_key(77, 1), r#"{"1":8.6,"2":5.0,"3":8.1}"#).await.unwrap();
+        state
+            .db
+            .kv_set("tmdb:tv:77:s:1", &season.to_string())
+            .await
+            .unwrap();
+        state
+            .db
+            .kv_set(&ratings_key(77, 1), r#"{"1":8.6,"2":5.0,"3":8.1}"#)
+            .await
+            .unwrap();
         let started = Instant::now();
-        let response = crate::series::fetch_season_episodes(&state, 77, 1).await.unwrap();
+        let response = crate::series::fetch_season_episodes(&state, 77, 1)
+            .await
+            .unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
         let ratings: Vec<Option<f32>> = response.episodes.iter().map(|e| e.rating).collect();
         assert_eq!(ratings, [Some(8.6), Some(7.9), Some(8.1)]);
-        assert!(!state.trakt_ratings.cooling(), "a fresh cache never reached Trakt");
+        assert!(
+            !state.trakt_ratings.cooling(),
+            "a fresh cache never reached Trakt"
+        );
     }
 }

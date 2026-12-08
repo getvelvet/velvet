@@ -216,7 +216,14 @@ fn demo_item(seed: &DemoSeed, artwork: &DemoArtworkSet) -> MediaItem {
         backdrop_path: Some(paths.backdrop_path),
         clearlogo_path: Some(paths.clearlogo_path),
         trailer_youtube_key: None,
-        original_language: Some(if seed.kind == MediaKind::Anime { "ja" } else { "en" }.into()),
+        original_language: Some(
+            if seed.kind == MediaKind::Anime {
+                "ja"
+            } else {
+                "en"
+            }
+            .into(),
+        ),
         palette: palette_for_hue(seed.hue),
         progress: None,
         up_next: None,

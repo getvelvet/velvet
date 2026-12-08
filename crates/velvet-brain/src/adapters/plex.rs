@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::http::Method;
-use futures::StreamExt;
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use serde::Deserialize;
 use velvet_artwork::ArtworkVariant;
 use velvet_db::ReleaseFactsRow;
@@ -24,9 +24,9 @@ use velvet_proto::{AdapterKind, MediaKind};
 use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl};
 use super::xml::{XmlNode, parse_xml};
 use super::{
-    AdapterProbeResult, RawAdapterItem, RawAdapterVariant, RawWatchObservation,
-    clamp_str, normalize_audio_codec, normalize_container, normalize_sub_codec,
-    normalize_video_codec, parse_positive_i64,
+    AdapterProbeResult, RawAdapterItem, RawAdapterVariant, RawWatchObservation, clamp_str,
+    normalize_audio_codec, normalize_container, normalize_sub_codec, normalize_video_codec,
+    parse_positive_i64,
 };
 use crate::preflight::{AudioTrackJson, EVIDENCE_HDR, EVIDENCE_TRACKS_COMPLETE, SubTrackJson};
 
@@ -35,7 +35,10 @@ const PAGE_SIZE: usize = 500;
 const MAX_PAGES: usize = 100;
 const MAX_ITEMS: usize = 50_000;
 
-fn plex_headers(secret: &AdapterSecret, device_id: &str) -> Result<Vec<(String, String)>, AdapterError> {
+fn plex_headers(
+    secret: &AdapterSecret,
+    device_id: &str,
+) -> Result<Vec<(String, String)>, AdapterError> {
     let token = secret
         .token
         .as_deref()
@@ -288,13 +291,29 @@ struct PlexStream {
     bit_depth: Option<i64>,
     #[serde(default)]
     color_trc: Option<String>,
-    #[serde(rename = "DOVIPresent", default, deserialize_with = "de_opt_bool_or_int")]
+    #[serde(
+        rename = "DOVIPresent",
+        default,
+        deserialize_with = "de_opt_bool_or_int"
+    )]
     dovi_present: Option<bool>,
-    #[serde(rename = "DOVIProfile", default, deserialize_with = "de_opt_i64_or_str")]
+    #[serde(
+        rename = "DOVIProfile",
+        default,
+        deserialize_with = "de_opt_i64_or_str"
+    )]
     dovi_profile: Option<i64>,
-    #[serde(rename = "DOVIBLCompatID", default, deserialize_with = "de_opt_i64_or_str")]
+    #[serde(
+        rename = "DOVIBLCompatID",
+        default,
+        deserialize_with = "de_opt_i64_or_str"
+    )]
     dovi_bl_compat_id: Option<i64>,
-    #[serde(rename = "DOVIELPresent", default, deserialize_with = "de_opt_bool_or_int")]
+    #[serde(
+        rename = "DOVIELPresent",
+        default,
+        deserialize_with = "de_opt_bool_or_int"
+    )]
     dovi_el_present: Option<bool>,
     #[serde(default, deserialize_with = "de_opt_u8_or_str")]
     channels: Option<u8>,
@@ -334,11 +353,9 @@ fn container_from_xml(root: &XmlNode) -> PlexContainer {
     for child in &root.children {
         match child.local_name.as_str() {
             "Directory" => {
-                if let (Some(key), Some(title), Some(ty)) = (
-                    child.attr("key"),
-                    child.attr("title"),
-                    child.attr("type"),
-                ) {
+                if let (Some(key), Some(title), Some(ty)) =
+                    (child.attr("key"), child.attr("title"), child.attr("type"))
+                {
                     if matches!(ty, "movie" | "show") && child.attr("ratingKey").is_none() {
                         c.directory.push(PlexDirectory {
                             key: key.to_owned(),
@@ -423,16 +440,28 @@ fn metadata_from_xml(node: &XmlNode) -> PlexMetadata {
                             height: sn.attr("height").and_then(|s| s.parse().ok()),
                             bit_depth: sn.attr("bitDepth").and_then(|s| s.parse().ok()),
                             color_trc: sn.attr("colorTrc").map(str::to_owned),
-                            dovi_present: sn.attr("DOVIPresent").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            dovi_present: sn
+                                .attr("DOVIPresent")
+                                .map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
                             dovi_profile: sn.attr("DOVIProfile").and_then(|s| s.parse().ok()),
-                            dovi_bl_compat_id: sn.attr("DOVIBLCompatID").and_then(|s| s.parse().ok()),
-                            dovi_el_present: sn.attr("DOVIELPresent").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            dovi_bl_compat_id: sn
+                                .attr("DOVIBLCompatID")
+                                .and_then(|s| s.parse().ok()),
+                            dovi_el_present: sn
+                                .attr("DOVIELPresent")
+                                .map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
                             channels: sn.attr("channels").and_then(|s| s.parse().ok()),
                             language_code: sn.attr("languageCode").map(str::to_owned),
                             display_title: sn.attr("displayTitle").map(str::to_owned),
-                            default: sn.attr("default").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
-                            forced: sn.attr("forced").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
-                            hearing_impaired: sn.attr("hearingImpaired").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            default: sn
+                                .attr("default")
+                                .map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            forced: sn
+                                .attr("forced")
+                                .map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            hearing_impaired: sn
+                                .attr("hearingImpaired")
+                                .map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
                         });
                     }
                     media.parts.push(part);
@@ -580,7 +609,14 @@ pub async fn sync_inventory(
 
     // Sections download concurrently but are consumed in server order, so
     // dedupe, MAX_ITEMS capping and the first error win exactly as before.
-    let ctx = SectionCtx { http, base: &base, scope: secret.scope(), headers: &headers, timeout, slots };
+    let ctx = SectionCtx {
+        http,
+        base: &base,
+        scope: secret.scope(),
+        headers: &headers,
+        timeout,
+        slots,
+    };
     let ctx = &ctx;
     let mut fetched = futures::stream::iter(wanted)
         .map(|section| async move { fetch_section(ctx, section).await })
@@ -592,10 +628,15 @@ pub async fn sync_inventory(
 
     while let Some(section) = fetched.next().await {
         match section? {
-            SectionFetch::Movies { movies, complete: sec_complete } => {
+            SectionFetch::Movies {
+                movies,
+                complete: sec_complete,
+            } => {
                 complete &= sec_complete;
                 for item in movies {
-                    if !valid_plex_key(&item.rating_key) || !seen_keys.insert(item.rating_key.clone()) {
+                    if !valid_plex_key(&item.rating_key)
+                        || !seen_keys.insert(item.rating_key.clone())
+                    {
                         continue;
                     }
                     if let Some(raw) = convert_plex_item(item, None, secret.import_watch_state) {
@@ -607,7 +648,11 @@ pub async fn sync_inventory(
                     }
                 }
             }
-            SectionFetch::Shows { show_map, episodes, complete: sec_complete } => {
+            SectionFetch::Shows {
+                show_map,
+                episodes,
+                complete: sec_complete,
+            } => {
                 complete &= sec_complete;
                 for ep in episodes {
                     if !valid_plex_key(&ep.rating_key) || !seen_keys.insert(ep.rating_key.clone()) {
@@ -652,18 +697,38 @@ struct SectionCtx<'a> {
 impl SectionCtx<'_> {
     async fn paged(&self, segments: &[&str]) -> Result<(Vec<PlexMetadata>, bool), AdapterError> {
         let _slot = self.slots.acquire().await;
-        fetch_paged_metadata(self.http, self.base, self.scope, self.headers, segments, self.timeout).await
+        fetch_paged_metadata(
+            self.http,
+            self.base,
+            self.scope,
+            self.headers,
+            segments,
+            self.timeout,
+        )
+        .await
     }
 }
 
 enum SectionFetch {
-    Movies { movies: Vec<PlexMetadata>, complete: bool },
-    Shows { show_map: HashMap<String, ShowMeta>, episodes: Vec<PlexMetadata>, complete: bool },
+    Movies {
+        movies: Vec<PlexMetadata>,
+        complete: bool,
+    },
+    Shows {
+        show_map: HashMap<String, ShowMeta>,
+        episodes: Vec<PlexMetadata>,
+        complete: bool,
+    },
 }
 
-async fn fetch_section(ctx: &SectionCtx<'_>, section: PlexDirectory) -> Result<SectionFetch, AdapterError> {
+async fn fetch_section(
+    ctx: &SectionCtx<'_>,
+    section: PlexDirectory,
+) -> Result<SectionFetch, AdapterError> {
     if section.section_type == "movie" {
-        let (movies, complete) = ctx.paged(&["library", "sections", &section.key, "all"]).await?;
+        let (movies, complete) = ctx
+            .paged(&["library", "sections", &section.key, "all"])
+            .await?;
         return Ok(SectionFetch::Movies { movies, complete });
     }
     // Show section: show metadata (show-level GUIDs + genres) and the
@@ -699,7 +764,8 @@ async fn fetch_section(ctx: &SectionCtx<'_>, section: PlexDirectory) -> Result<S
             let show_keys = &show_keys;
             let per_show: Vec<_> = futures::stream::iter(0..show_keys.len())
                 .map(|i| async move {
-                    ctx.paged(&["library", "metadata", show_keys[i].as_str(), "allLeaves"]).await
+                    ctx.paged(&["library", "metadata", show_keys[i].as_str(), "allLeaves"])
+                        .await
                 })
                 .buffered(SHOW_FALLBACK_CONCURRENCY)
                 .collect()
@@ -718,7 +784,11 @@ async fn fetch_section(ctx: &SectionCtx<'_>, section: PlexDirectory) -> Result<S
             (all_eps, all_ok)
         }
     };
-    Ok(SectionFetch::Shows { show_map, episodes, complete: shows_complete && ep_complete })
+    Ok(SectionFetch::Shows {
+        show_map,
+        episodes,
+        complete: shows_complete && ep_complete,
+    })
 }
 
 async fn fetch_paged_metadata(
@@ -831,10 +901,7 @@ pub(crate) fn parse_plex_guids(
     let mut tmdb = None;
     let mut imdb = None;
     let mut tvdb = None;
-    let all = guids
-        .iter()
-        .map(|g| g.id.as_str())
-        .chain(primary);
+    let all = guids.iter().map(|g| g.id.as_str()).chain(primary);
     for raw in all {
         let trimmed = raw.trim();
         let without_q = trimmed.split('?').next().unwrap_or(trimmed);
@@ -901,7 +968,11 @@ fn convert_plex_item(
     let mut display_title = item.title.clone();
 
     if is_episode {
-        if let Some(gp) = item.grandparent_title.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(gp) = item
+            .grandparent_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             display_title = gp.to_owned();
         }
         if let Some((stmdb, simdb, stvdb, sgenres)) = parent_show {
@@ -944,8 +1015,15 @@ fn convert_plex_item(
             .unwrap_or(&item.title);
         let filename = clamp_str(raw_name, 512);
         let size_bytes = part.size.unwrap_or(0).max(0) as u64;
-        let duration_ms = part.duration.or(media.duration).or(item.duration).filter(|&d| d > 0);
-        let bitrate_bps = media.bitrate.filter(|&b| b > 0).map(|kbps| kbps.saturating_mul(1000));
+        let duration_ms = part
+            .duration
+            .or(media.duration)
+            .or(item.duration)
+            .filter(|&d| d > 0);
+        let bitrate_bps = media
+            .bitrate
+            .filter(|&b| b > 0)
+            .map(|kbps| kbps.saturating_mul(1000));
         let container = normalize_container(
             part.container.as_deref().or(media.container.as_deref()),
             &filename,
@@ -991,7 +1069,10 @@ fn convert_plex_item(
 
     let watch = if import_watch {
         let pos = (item.view_offset.unwrap_or(0).max(0) as f64) / 1000.0;
-        let dur = item.duration.filter(|&d| d > 0).map(|d| (d as f64) / 1000.0);
+        let dur = item
+            .duration
+            .filter(|&d| d > 0)
+            .map(|d| (d as f64) / 1000.0);
         let watched = item.view_count.unwrap_or(0) > 0;
         if watched || pos > 0.0 {
             let updated_at = item

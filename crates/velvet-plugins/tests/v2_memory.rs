@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use velvet_plugins::{
-    EvidenceFailure, EvidenceOp, EvidencePageRequest, FileSelector, HttpTransport, OutboundRequest, OutboundResponse,
-    PluginHost, SecretConfig,
+    EvidenceFailure, EvidenceOp, EvidencePageRequest, FileSelector, HttpTransport, OutboundRequest,
+    OutboundResponse, PluginHost, SecretConfig,
 };
 
 struct Counting;
@@ -60,7 +60,11 @@ fn stage(name: &str, plugins: &[(&str, &str)]) -> Option<PathBuf> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     for (sub, plugin) in plugins {
-        std::fs::copy(component(sub, plugin)?, dir.join(format!("{plugin}.component.wasm"))).unwrap();
+        std::fs::copy(
+            component(sub, plugin)?,
+            dir.join(format!("{plugin}.component.wasm")),
+        )
+        .unwrap();
     }
     Some(dir)
 }
@@ -82,10 +86,14 @@ impl HttpTransport for Mock {
         let body = String::from_utf8(req.body.clone().unwrap_or_default()).unwrap_or_default();
         let selected = self.0.clone();
         let resp = match (req.method.as_str(), path.as_str()) {
-            (_, p) if p.starts_with("/torrents/instantAvailability/") => {
-                reply(200, json!({ HASH_A: {"rd": [{"1": {"filename": "a.mkv", "filesize": 1}}]} }))
-            }
-            ("GET", "/torrents") => reply(200, json!([{"id": "TACC", "hash": HASH_B, "status": "downloaded"}])),
+            (_, p) if p.starts_with("/torrents/instantAvailability/") => reply(
+                200,
+                json!({ HASH_A: {"rd": [{"1": {"filename": "a.mkv", "filesize": 1}}]} }),
+            ),
+            ("GET", "/torrents") => reply(
+                200,
+                json!([{"id": "TACC", "hash": HASH_B, "status": "downloaded"}]),
+            ),
             ("GET", "/torrents/info/TACC") => reply(
                 200,
                 json!({"id": "TACC", "hash": HASH_B, "status": "downloaded",
@@ -106,9 +114,10 @@ impl HttpTransport for Mock {
                 *selected.lock().unwrap() = Some(body);
                 reply(204, Value::Null)
             }
-            ("POST", "/unrestrict/link") => {
-                reply(200, json!({"download": "https://cdn.real-debrid.com/x.mkv", "filename": "x.mkv", "filesize": 20u64}))
-            }
+            ("POST", "/unrestrict/link") => reply(
+                200,
+                json!({"download": "https://cdn.real-debrid.com/x.mkv", "filename": "x.mkv", "filesize": 20u64}),
+            ),
             _ => reply(404, json!({"error": "unknown_ressource"})),
         };
         Box::pin(async move { Ok(resp) })
@@ -116,18 +125,33 @@ impl HttpTransport for Mock {
 }
 
 fn secrets() -> SecretConfig {
-    SecretConfig { realdebrid_api_key: Some("rd-SECRET-55aa77ee".into()), ..Default::default() }
+    SecretConfig {
+        realdebrid_api_key: Some("rd-SECRET-55aa77ee".into()),
+        ..Default::default()
+    }
 }
 
 async fn round(host: &PluginHost) {
-    let check = host.check_debrid_cache_by_provider(&[HASH_A.into(), HASH_B.into()]).await;
+    let check = host
+        .check_debrid_cache_by_provider(&[HASH_A.into(), HASH_B.into()])
+        .await;
     assert!(check.outcomes[0].1.is_ok());
     let (inv, _) = host.inspect_debrid("realdebrid", HASH_B).await;
     assert!(inv.is_ok());
-    assert!(host.debrid_account_hashes("realdebrid", None, None).await.result.is_ok());
-    let fast = host.resolve_debrid(Some("realdebrid"), HASH_B, None, None, None).await.unwrap();
+    assert!(
+        host.debrid_account_hashes("realdebrid", None, None)
+            .await
+            .result
+            .is_ok()
+    );
+    let fast = host
+        .resolve_debrid(Some("realdebrid"), HASH_B, None, None, None)
+        .await
+        .unwrap();
     assert!(fast.account_scoped);
-    let added = host.resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None)).await;
+    let added = host
+        .resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None))
+        .await;
     assert!(added.result.is_ok(), "{:?}", added.result);
 }
 
@@ -138,7 +162,9 @@ async fn repeated_v2_debrid_calls_retain_no_heap() {
         return;
     };
     let mock = Mock(Arc::default());
-    let host = PluginHost::load_from_dir_with_transport(&dir, secrets(), Arc::new(mock)).await.unwrap();
+    let host = PluginHost::load_from_dir_with_transport(&dir, secrets(), Arc::new(mock))
+        .await
+        .unwrap();
     // Warm up: lazily initialized runtime state, pools, caches.
     for _ in 0..20 {
         round(&host).await;
@@ -148,47 +174,87 @@ async fn repeated_v2_debrid_calls_retain_no_heap() {
         round(&host).await;
     }
     let retained = CURRENT.load(Ordering::Relaxed).saturating_sub(baseline);
-    eprintln!("100 rounds of v2 debrid calls retained {:.2} MiB ({retained} bytes)", retained as f64 / MIB);
-    assert!(retained < 5 * 1024, "repeated v2 calls must not grow the heap ({retained} bytes)");
+    eprintln!(
+        "100 rounds of v2 debrid calls retained {:.2} MiB ({retained} bytes)",
+        retained as f64 / MIB
+    );
+    assert!(
+        retained < 5 * 1024,
+        "repeated v2 calls must not grow the heap ({retained} bytes)"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hostile_v2_results_trap_before_the_host_materializes_them() {
     let _serial = SERIAL.lock().await;
-    let Some(dir) = stage("flood", &[("dist-test", "evidence-v2")]) else { return };
+    let Some(dir) = stage("flood", &[("dist-test", "evidence-v2")]) else {
+        return;
+    };
     let mock = Mock(Arc::default());
-    let host = Arc::new(PluginHost::load_from_dir_with_transport(&dir, SecretConfig::default(), Arc::new(mock)).await.unwrap());
-    let flood = EvidenceOp::ReadLens { lens: "flood".into() };
-    let request = EvidencePageRequest { limit: 50, ..Default::default() };
+    let host = Arc::new(
+        PluginHost::load_from_dir_with_transport(&dir, SecretConfig::default(), Arc::new(mock))
+            .await
+            .unwrap(),
+    );
+    let flood = EvidenceOp::ReadLens {
+        lens: "flood".into(),
+    };
+    let request = EvidencePageRequest {
+        limit: 50,
+        ..Default::default()
+    };
     // The guest built its whole page and returned it: the call fails at the
     // return boundary with the hostcall-fuel trap, not a timeout or an
     // earlier guest trap.
     let assert_fuel_trap = |result: Result<_, EvidenceFailure>| match result {
         Err(EvidenceFailure::Host(text)) => {
-            assert!(text.contains("fuel allocated for hostcalls has been exhausted"), "{text}")
+            assert!(
+                text.contains("fuel allocated for hostcalls has been exhausted"),
+                "{text}"
+            )
         }
         other => panic!("expected the lift-fuel trap, got {other:?}"),
     };
     // Warm once so compilation and pools are not counted.
-    assert_fuel_trap(host.evidence("evidence-v2", &flood, &request).await.0.map(|_| ()));
+    assert_fuel_trap(
+        host.evidence("evidence-v2", &flood, &request)
+            .await
+            .0
+            .map(|_| ()),
+    );
     let baseline = CURRENT.load(Ordering::Relaxed);
     PEAK.store(baseline, Ordering::Relaxed);
     let calls: Vec<_> = (0..16)
         .map(|_| {
             let (host, flood, request) = (host.clone(), flood.clone(), request.clone());
-            tokio::spawn(async move { host.evidence("evidence-v2", &flood, &request).await.0.map(|_| ()) })
+            tokio::spawn(async move {
+                host.evidence("evidence-v2", &flood, &request)
+                    .await
+                    .0
+                    .map(|_| ())
+            })
         })
         .collect();
     for call in calls {
         assert_fuel_trap(call.await.unwrap());
     }
     let peak = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
-    eprintln!("16 concurrent hostile v2 floods: peak host heap {:.1} MiB", peak as f64 / MIB);
+    eprintln!(
+        "16 concurrent hostile v2 floods: peak host heap {:.1} MiB",
+        peak as f64 / MIB
+    );
     // Each lift is charged against a 4 MiB allowance before allocating.
     assert!(peak < 16 * 6 * 1024 * 1024, "peak host heap {peak} bytes");
     // The host carries on: an ordinary page from the same plugin still works.
-    let trending = EvidenceOp::ReadLens { lens: "trending".into() };
-    assert!(host.evidence("evidence-v2", &trending, &request).await.0.is_ok());
+    let trending = EvidenceOp::ReadLens {
+        lens: "trending".into(),
+    };
+    assert!(
+        host.evidence("evidence-v2", &trending, &request)
+            .await
+            .0
+            .is_ok()
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

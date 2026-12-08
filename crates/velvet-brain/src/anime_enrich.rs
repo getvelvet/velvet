@@ -55,7 +55,8 @@ impl TmdbArt {
             backdrop: local(&item.backdrop_path),
             landscape: local(&item.landscape_path),
             clearlogo: local(&item.clearlogo_path),
-            palette: (item.palette != velvet_proto::AdaptivePalette::default()).then_some(item.palette),
+            palette: (item.palette != velvet_proto::AdaptivePalette::default())
+                .then_some(item.palette),
         };
         (art.poster.is_some() || art.backdrop.is_some()).then_some(art)
     }
@@ -118,7 +119,11 @@ pub(crate) fn spawn_tmdb_art_warm(state: &Arc<BrainState>, tmdb_ids: Vec<u64>) {
         return;
     }
     let mut seen = HashSet::new();
-    for tmdb_id in tmdb_ids.into_iter().filter(|t| seen.insert(*t)).take(ART_WARM_PER_PAGE) {
+    for tmdb_id in tmdb_ids
+        .into_iter()
+        .filter(|t| seen.insert(*t))
+        .take(ART_WARM_PER_PAGE)
+    {
         let job = format!("tmdb-art:{tmdb_id}");
         if !state.try_begin_job(&job) {
             continue;
@@ -142,7 +147,9 @@ pub(crate) struct StreamingEpisode {
 
 /// Parse the Brain-private `episodes:<anilist id>` lens page: one work
 /// assertion per streaming episode, numbered by its `anilist_episode` span.
-pub(crate) fn streaming_episodes_from_page(works: &[velvet_proto::lenses::WorkEvidence]) -> Vec<StreamingEpisode> {
+pub(crate) fn streaming_episodes_from_page(
+    works: &[velvet_proto::lenses::WorkEvidence],
+) -> Vec<StreamingEpisode> {
     let mut by_number: BTreeMap<u32, StreamingEpisode> = BTreeMap::new();
     for w in works {
         let Some(number) = w
@@ -166,7 +173,10 @@ pub(crate) fn streaming_episodes_from_page(works: &[velvet_proto::lenses::WorkEv
 /// AniList streaming episodes for one work, cached in `brain_kv` (misses too).
 /// Never waits on the AniList rate limiter: without a free slot the stale
 /// copy (or nothing) is served.
-pub(crate) async fn streaming_episodes(state: &BrainState, anilist_id: u64) -> Vec<StreamingEpisode> {
+pub(crate) async fn streaming_episodes(
+    state: &BrainState,
+    anilist_id: u64,
+) -> Vec<StreamingEpisode> {
     let key = format!("{EPISODES_KEY_PREFIX}{anilist_id}");
     let cached = state.db.kv_get_with_updated_at(&key).await.ok().flatten();
     if let Some((raw, updated_at)) = &cached
@@ -180,7 +190,12 @@ pub(crate) async fn streaming_episodes(state: &BrainState, anilist_id: u64) -> V
             .and_then(|(raw, _)| serde_json::from_str::<Vec<StreamingEpisode>>(raw).ok())
             .unwrap_or_default()
     };
-    if !state.plugins.evidence_provider_ids().iter().any(|id| id == "anilist") {
+    if !state
+        .plugins
+        .evidence_provider_ids()
+        .iter()
+        .any(|id| id == "anilist")
+    {
         return stale();
     }
     // One fetch per work: concurrent detail/units opens share the leader's result.
@@ -197,10 +212,16 @@ pub(crate) async fn streaming_episodes(state: &BrainState, anilist_id: u64) -> V
     if !crate::anime::acquire_anilist_slot(state) {
         return stale();
     }
-    let op = velvet_plugins::EvidenceOp::ReadLens { lens: format!("episodes:{anilist_id}") };
+    let op = velvet_plugins::EvidenceOp::ReadLens {
+        lens: format!("episodes:{anilist_id}"),
+    };
     let (res, _) = state
         .plugins
-        .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
+        .evidence(
+            "anilist",
+            &op,
+            &velvet_plugins::EvidencePageRequest::default(),
+        )
         .await;
     match res {
         Ok(page) => {
@@ -244,7 +265,11 @@ fn apply_tmdb_episode_fields(unit: &mut WorkUnitItem, ep: &crate::series::TmdbEp
         unit.title = title;
     }
     if unit.overview.trim().is_empty()
-        && let Some(overview) = ep.overview.as_deref().map(str::trim).filter(|o| !o.is_empty())
+        && let Some(overview) = ep
+            .overview
+            .as_deref()
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
     {
         unit.overview = overview.to_string();
     }
@@ -263,7 +288,11 @@ fn apply_tmdb_episode_fields(unit: &mut WorkUnitItem, ep: &crate::series::TmdbEp
 /// TMDb first (through the crosswalk span), then AniList `streamingEpisodes`.
 /// Stills are brain artwork paths (fetched through on first request and
 /// prewarmed in the background), exactly like TMDb series episodes.
-pub(crate) async fn enrich_units(state: &Arc<BrainState>, work: &WorkRecord, units: &mut [WorkUnitItem]) {
+pub(crate) async fn enrich_units(
+    state: &Arc<BrainState>,
+    work: &WorkRecord,
+    units: &mut [WorkUnitItem],
+) {
     enrich_units_with_first_season(state, work, units, std::future::ready(None)).await;
 }
 
@@ -282,7 +311,8 @@ pub(crate) async fn enrich_units_with_first_season(
 
     // 1. TMDb episodes via the crosswalk.
     if state.has_secret("tmdb")
-        && let Some((tmdb_id, spans)) = crate::anime_crosswalk::tmdb_spans_for_work(state, work.work_id).await
+        && let Some((tmdb_id, spans)) =
+            crate::anime_crosswalk::tmdb_spans_for_work(state, work.work_id).await
     {
         let coords: Vec<Option<(u16, u32)>> = units
             .iter()
@@ -291,7 +321,11 @@ pub(crate) async fn enrich_units_with_first_season(
         let seasons: BTreeSet<u16> = coords.iter().flatten().map(|(s, _)| *s).collect();
         let mut first_season = Some(first_season);
         let details = futures::stream::iter(seasons.into_iter().map(|season| {
-            let prefetched = if season == 1 { first_season.take() } else { None };
+            let prefetched = if season == 1 {
+                first_season.take()
+            } else {
+                None
+            };
             async move {
                 if let Some(prefetched) = prefetched
                     && let Some((show, result)) = prefetched.await
@@ -299,7 +333,10 @@ pub(crate) async fn enrich_units_with_first_season(
                 {
                     return (season, result);
                 }
-                (season, crate::series::load_season_detail(state, tmdb_id, season).await)
+                (
+                    season,
+                    crate::series::load_season_detail(state, tmdb_id, season).await,
+                )
             }
         }))
         .buffered(8);
@@ -313,11 +350,15 @@ pub(crate) async fn enrich_units_with_first_season(
                         episodes.insert((s, u32::from(ep.episode_number)), ep);
                     }
                 }
-                Err(err) => tracing::debug!(tmdb_id, season, error = %err, "tmdb season for anime units unavailable"),
+                Err(err) => {
+                    tracing::debug!(tmdb_id, season, error = %err, "tmdb season for anime units unavailable")
+                }
             }
         }
         for (unit, coord) in units.iter_mut().zip(coords.iter().copied()) {
-            let Some(ep) = coord.and_then(|c| episodes.get(&c)) else { continue };
+            let Some(ep) = coord.and_then(|c| episodes.get(&c)) else {
+                continue;
+            };
             apply_tmdb_episode_fields(unit, ep);
             if unit.still_path.is_none()
                 && let Some(still) = ep.still_path.as_deref().filter(|p| !p.is_empty())
@@ -345,16 +386,16 @@ pub(crate) async fn enrich_units_with_first_season(
     let needs_fallback = units
         .iter()
         .any(|u| u.still_path.is_none() || is_generic_episode_title(&u.title, u.unit));
-    if needs_fallback
-        && let Some(anilist_id) = anilist_id_of(state, work.work_id).await
-    {
+    if needs_fallback && let Some(anilist_id) = anilist_id_of(state, work.work_id).await {
         let streaming: HashMap<u32, StreamingEpisode> = streaming_episodes(state, anilist_id)
             .await
             .into_iter()
             .map(|e| (e.number, e))
             .collect();
         for unit in units.iter_mut() {
-            let Some(ep) = streaming.get(&unit.unit) else { continue };
+            let Some(ep) = streaming.get(&unit.unit) else {
+                continue;
+            };
             if is_generic_episode_title(&unit.title, unit.unit)
                 && let Some(title) = usable_title(Some(&ep.title), unit.unit)
             {
@@ -415,13 +456,19 @@ pub(crate) fn pick_latin_alt_title(raw: &str) -> Option<String> {
     };
     alts.results
         .iter()
-        .filter(|a| a.title.as_deref().is_some_and(|t| is_latin_atlas_safe(t.trim())))
+        .filter(|a| {
+            a.title
+                .as_deref()
+                .is_some_and(|t| is_latin_atlas_safe(t.trim()))
+        })
         .min_by_key(|a| rank(a))
         .and_then(|a| a.title.as_deref().map(|t| t.trim().to_string()))
 }
 
 fn is_anime_card(item: &MediaItem) -> bool {
-    item.kind == MediaKind::Anime || velvet_db::is_native_media_id(&item.id) || item.id.starts_with("anime:")
+    item.kind == MediaKind::Anime
+        || velvet_db::is_native_media_id(&item.id)
+        || item.id.starts_with("anime:")
 }
 
 /// One anime identity on every surface: attach the known AniList `work_id`
@@ -430,7 +477,11 @@ fn is_anime_card(item: &MediaItem) -> bool {
 /// crosswalk span covers keeps opening the legacy TMDb view. `bg` (when the
 /// caller holds the shared state) warms uncached Latin titles off the request
 /// path; without it a tiny bounded synchronous budget applies.
-pub(crate) async fn unify_anime_cards(state: &BrainState, items: &mut [MediaItem], bg: Option<&Arc<BrainState>>) {
+pub(crate) async fn unify_anime_cards(
+    state: &BrainState,
+    items: &mut [MediaItem],
+    bg: Option<&Arc<BrainState>>,
+) {
     let ids: Vec<&str> = items
         .iter()
         .filter(|i| i.work_id.is_none() && i.kind != MediaKind::Movie && is_anime_card(i))
@@ -454,7 +505,11 @@ pub(crate) async fn unify_anime_cards(state: &BrainState, items: &mut [MediaItem
 /// [`unify_anime_cards`] minus the rating pass, for pages about to be cached
 /// (12 h shelf pages, catalog upserts): ratings are a read-path overlay, so
 /// a pending crosswalk never pins a blank score into the cache.
-pub(crate) async fn unify_anime_cards_for_cache(state: &BrainState, items: &mut [MediaItem], bg: Option<&Arc<BrainState>>) {
+pub(crate) async fn unify_anime_cards_for_cache(
+    state: &BrainState,
+    items: &mut [MediaItem],
+    bg: Option<&Arc<BrainState>>,
+) {
     let ids: Vec<&str> = items
         .iter()
         .filter(|i| i.work_id.is_none() && i.kind != MediaKind::Movie && is_anime_card(i))
@@ -486,7 +541,10 @@ pub(crate) enum CardScore {
 }
 
 /// The rating pair a card shows for `score` (`tmdb` = its TMDb vote).
-pub(crate) fn card_rating(score: CardScore, tmdb: Option<f32>) -> (Option<f32>, Option<velvet_proto::RatingSource>) {
+pub(crate) fn card_rating(
+    score: CardScore,
+    tmdb: Option<f32>,
+) -> (Option<f32>, Option<velvet_proto::RatingSource>) {
     use velvet_proto::RatingSource;
     match score {
         CardScore::Pending => (None, Some(RatingSource::Anilist)),
@@ -500,15 +558,28 @@ pub(crate) fn card_rating(score: CardScore, tmdb: Option<f32>) -> (Option<f32>, 
 /// pending (no crosswalk decision yet) → no score, and with `bg` a bounded
 /// background forward link is warmed so the next load has it; a cached
 /// confirmed miss → the TMDb score, labelled TMDb.
-pub(crate) async fn refresh_crosswalk_ratings(state: &BrainState, items: &mut [MediaItem], bg: Option<&Arc<BrainState>>) {
-    let ids: Vec<_> = items.iter()
-        .filter(|item| item.kind != MediaKind::Movie && is_anime_card(item) && item.work_id.is_none()
-            && velvet_db::parse_tmdb_media_id(&item.id).is_some())
+pub(crate) async fn refresh_crosswalk_ratings(
+    state: &BrainState,
+    items: &mut [MediaItem],
+    bg: Option<&Arc<BrainState>>,
+) {
+    let ids: Vec<_> = items
+        .iter()
+        .filter(|item| {
+            item.kind != MediaKind::Movie
+                && is_anime_card(item)
+                && item.work_id.is_none()
+                && velvet_db::parse_tmdb_media_id(&item.id).is_some()
+        })
         .map(|item| item.id.as_str())
         .collect();
     let linked = match state.db.native_work_ids_for_cards(&ids).await {
         Ok(linked) => linked,
-        Err(_) => state.db.native_work_ids_for_media(&ids).await.unwrap_or_default(),
+        Err(_) => state
+            .db
+            .native_work_ids_for_media(&ids)
+            .await
+            .unwrap_or_default(),
     };
     apply_crosswalk_ratings(state, items, &linked, bg).await;
 }
@@ -521,19 +592,31 @@ async fn apply_crosswalk_ratings(
 ) {
     let mut warm: Vec<u64> = Vec::new();
     for item in items {
-        let Some(tmdb) = velvet_db::parse_tmdb_media_id(&item.id) else { continue };
-        let anime_film = item.kind == MediaKind::Movie && (item.work_id.is_some()
-            || item.genres.iter().any(|genre| genre.eq_ignore_ascii_case("anime") || genre.eq_ignore_ascii_case("animation")));
+        let Some(tmdb) = velvet_db::parse_tmdb_media_id(&item.id) else {
+            continue;
+        };
+        let anime_film = item.kind == MediaKind::Movie
+            && (item.work_id.is_some()
+                || item.genres.iter().any(|genre| {
+                    genre.eq_ignore_ascii_case("anime") || genre.eq_ignore_ascii_case("animation")
+                }));
         let work = if anime_film {
             // Films are linked as whole works and have no episode spans.
             if let Some(id) = item.work_id {
                 Some(id)
             } else {
-                state.db.resolve_work_id("tmdb", "movie", &tmdb.to_string(), None).await.ok().flatten()
+                state
+                    .db
+                    .resolve_work_id("tmdb", "movie", &tmdb.to_string(), None)
+                    .await
+                    .ok()
+                    .flatten()
             }
         } else if is_anime_card(item) {
             match item.work_id.or_else(|| linked.get(&item.id).copied()) {
-                Some(root) => crate::anime_crosswalk::linked_work_for_progress(state, tmdb, root).await,
+                Some(root) => {
+                    crate::anime_crosswalk::linked_work_for_progress(state, tmdb, root).await
+                }
                 None => {
                     // Not crosswalked: a confirmed miss keeps TMDb's score;
                     // anything undecided is pending and warms a link.
@@ -544,7 +627,9 @@ async fn apply_crosswalk_ratings(
                             CardScore::Pending
                         }
                     };
-                    let tmdb_vote = item.rating.filter(|_| item.rating_source != Some(velvet_proto::RatingSource::Anilist));
+                    let tmdb_vote = item.rating.filter(|_| {
+                        item.rating_source != Some(velvet_proto::RatingSource::Anilist)
+                    });
                     (item.rating, item.rating_source) = card_rating(score, tmdb_vote);
                     continue;
                 }
@@ -557,8 +642,14 @@ async fn apply_crosswalk_ratings(
             None => None,
         };
         if let Some(work) = work.filter(|work| work.domain == velvet_proto::WorkDomain::Anime) {
-            (item.rating, item.rating_source) = crate::anime::display_rating(&state.db, &work).await;
-        } else if item.kind != MediaKind::Movie || item.genres.iter().any(|genre| genre.eq_ignore_ascii_case("anime")) {
+            (item.rating, item.rating_source) =
+                crate::anime::display_rating(&state.db, &work).await;
+        } else if item.kind != MediaKind::Movie
+            || item
+                .genres
+                .iter()
+                .any(|genre| genre.eq_ignore_ascii_case("anime"))
+        {
             (item.rating, item.rating_source) = card_rating(CardScore::Pending, None);
         }
     }
@@ -575,7 +666,9 @@ pub(crate) async fn clear_uncovered_legacy_work_ids(state: &BrainState, items: &
     let candidates: Vec<(usize, u64)> = items
         .iter()
         .enumerate()
-        .filter(|(_, item)| item.work_id.is_some() && item.kind != MediaKind::Movie && is_anime_card(item))
+        .filter(|(_, item)| {
+            item.work_id.is_some() && item.kind != MediaKind::Movie && is_anime_card(item)
+        })
         .filter_map(|(idx, item)| velvet_db::parse_tmdb_media_id(&item.id).map(|tmdb| (idx, tmdb)))
         .collect();
     if candidates.is_empty() {
@@ -608,7 +701,9 @@ pub(crate) async fn dedupe_anime_identities(state: &BrainState, items: &mut Vec<
         .iter()
         .enumerate()
         .filter(|(_, item)| item.kind != MediaKind::Movie)
-        .filter_map(|(li, item)| velvet_db::parse_tmdb_media_id(&item.id).map(|tmdb| (li, tmdb.to_string())))
+        .filter_map(|(li, item)| {
+            velvet_db::parse_tmdb_media_id(&item.id).map(|tmdb| (li, tmdb.to_string()))
+        })
         .collect();
     if legacy_entries.is_empty() {
         return;
@@ -630,10 +725,15 @@ pub(crate) async fn dedupe_anime_identities(state: &BrainState, items: &mut Vec<
     };
     let mut drop: HashSet<usize> = HashSet::new();
     for (li, key) in legacy_entries {
-        let Some(aliases) = aliases_by_id.get(&key) else { continue };
+        let Some(aliases) = aliases_by_id.get(&key) else {
+            continue;
+        };
         let linked: HashSet<i64> = aliases
             .iter()
-            .filter(|a| a.provenance == crate::anime_crosswalk::CROSSWALK_PROVENANCE && a.state == AliasState::Confirmed)
+            .filter(|a| {
+                a.provenance == crate::anime_crosswalk::CROSSWALK_PROVENANCE
+                    && a.state == AliasState::Confirmed
+            })
             .map(|a| a.work_id)
             .collect();
         for &(ni, wid) in &native {
@@ -694,7 +794,11 @@ const LATIN_WARM_PER_CALL: usize = 8;
 /// the linked work's English/Romaji title or a Latin TMDb alternative title.
 /// Never blocks a response on TMDb: cached titles apply immediately, misses
 /// warm in the background (or within a tiny bounded budget).
-pub(crate) async fn latinize_anime_titles(state: &BrainState, items: &mut [MediaItem], bg: Option<&Arc<BrainState>>) {
+pub(crate) async fn latinize_anime_titles(
+    state: &BrainState,
+    items: &mut [MediaItem],
+    bg: Option<&Arc<BrainState>>,
+) {
     let needs: Vec<usize> = items
         .iter()
         .enumerate()
@@ -715,7 +819,11 @@ pub(crate) async fn latinize_anime_titles(state: &BrainState, items: &mut [Media
     match bg {
         Some(shared) => {
             let mut seen = HashSet::new();
-            for (_, tmdb) in misses.into_iter().filter(|(_, t)| seen.insert(*t)).take(LATIN_WARM_PER_CALL) {
+            for (_, tmdb) in misses
+                .into_iter()
+                .filter(|(_, t)| seen.insert(*t))
+                .take(LATIN_WARM_PER_CALL)
+            {
                 let job = format!("tmdb-alt:{tmdb}");
                 if !shared.try_begin_job(&job) {
                     continue;
@@ -731,7 +839,11 @@ pub(crate) async fn latinize_anime_titles(state: &BrainState, items: &mut [Media
             let budget: Vec<(usize, u64)> = misses.into_iter().take(LATIN_SYNC_BUDGET).collect();
             let fetched = tokio::time::timeout(
                 LATIN_SYNC_TIMEOUT,
-                futures::future::join_all(budget.iter().map(|(_, tmdb)| crate::series::tmdb_alt_titles_raw(state, *tmdb))),
+                futures::future::join_all(
+                    budget
+                        .iter()
+                        .map(|(_, tmdb)| crate::series::tmdb_alt_titles_raw(state, *tmdb)),
+                ),
             )
             .await;
             if let Ok(results) = fetched {
@@ -754,7 +866,10 @@ mod tests {
 
     fn episode(n: Option<u32>, title: &str, thumb: Option<&str>) -> WorkEvidence {
         WorkEvidence {
-            ids: EvidenceIds { anilist: Some(154_587), ..Default::default() },
+            ids: EvidenceIds {
+                anilist: Some(154_587),
+                ..Default::default()
+            },
             kind: EntityKind::Extra,
             domain: WorkDomain::Anime,
             title: title.into(),
@@ -779,7 +894,12 @@ mod tests {
                     namespace: "anilist_episode".into(),
                     kind: "anime".into(),
                     id: "154587".into(),
-                    span: Some(AliasSpan { season: None, ep_start: Some(n), ep_end: Some(n), work_ep_start: None }),
+                    span: Some(AliasSpan {
+                        season: None,
+                        ep_start: Some(n),
+                        ep_end: Some(n),
+                        work_ep_start: None,
+                    }),
                     confidence: 1.0,
                 })
                 .into_iter()
@@ -799,37 +919,74 @@ mod tests {
                 ..Default::default()
             },
             velvet_plugins::SecretConfig::default(),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let mut cour: WorkEvidence = serde_json::from_value(serde_json::json!({
             "ids":{"anilist":84},"kind":"cour","domain":"anime","title":"An Anime Cour",
             "rating":8.6,"confidence":1.0
-        })).unwrap();
-        state.db.import_evidence("anilist", &[cour.clone()], &[], &[]).await.unwrap();
-        let work_id = state.db.resolve_work_id("anilist", "anime", "84", None).await.unwrap().unwrap();
+        }))
+        .unwrap();
+        state
+            .db
+            .import_evidence("anilist", &[cour.clone()], &[], &[])
+            .await
+            .unwrap();
+        let work_id = state
+            .db
+            .resolve_work_id("anilist", "anime", "84", None)
+            .await
+            .unwrap()
+            .unwrap();
         let work = state.db.get_work(work_id).await.unwrap().unwrap();
         cour.rating = Some(7.2);
-        state.db.import_evidence("tmdb", &[cour.clone()], &[], &[]).await.unwrap();
-        assert_eq!(crate::anime::display_rating(&state.db, &work).await, (Some(8.6), Some(RatingSource::Anilist)));
+        state
+            .db
+            .import_evidence("tmdb", &[cour.clone()], &[], &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::anime::display_rating(&state.db, &work).await,
+            (Some(8.6), Some(RatingSource::Anilist))
+        );
         for domain in [WorkDomain::Movie, WorkDomain::Tv] {
             let mut item = work.clone();
             item.domain = domain;
-            assert_eq!(crate::anime::display_rating(&state.db, &item).await, (Some(7.2), Some(RatingSource::Tmdb)));
+            assert_eq!(
+                crate::anime::display_rating(&state.db, &item).await,
+                (Some(7.2), Some(RatingSource::Tmdb))
+            );
         }
         let mut franchise = work.clone();
         franchise.entity_kind = EntityKind::Franchise;
-        assert_eq!(crate::anime::display_rating(&state.db, &franchise).await, (None, None));
+        assert_eq!(
+            crate::anime::display_rating(&state.db, &franchise).await,
+            (None, None)
+        );
 
         let mut alias = EntityAlias::new("tmdb", "tv", "123", work_id);
         alias.provenance = crate::anime_crosswalk::CROSSWALK_PROVENANCE.into();
         state.db.upsert_alias(&alias).await.unwrap();
         let native = crate::anime::work_to_media_item(&state, &work, None).await;
-        let mut legacy = MediaItem { id: "anime:123".into(), work_id: None, rating: Some(7.2),
-            rating_source: Some(RatingSource::Tmdb), ..native.clone() };
+        let mut legacy = MediaItem {
+            id: "anime:123".into(),
+            work_id: None,
+            rating: Some(7.2),
+            rating_source: Some(RatingSource::Tmdb),
+            ..native.clone()
+        };
         refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut legacy), None).await;
-        assert_eq!((legacy.rating, legacy.rating_source), (native.rating, native.rating_source));
+        assert_eq!(
+            (legacy.rating, legacy.rating_source),
+            (native.rating, native.rating_source)
+        );
 
         cour.rating = None;
-        state.db.import_evidence("anilist", &[cour], &[], &[]).await.unwrap();
+        state
+            .db
+            .import_evidence("anilist", &[cour], &[], &[])
+            .await
+            .unwrap();
         refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut legacy), None).await;
         assert_eq!(legacy.rating, None);
     }
@@ -837,8 +994,14 @@ mod tests {
     #[test]
     fn card_scores_map_pending_and_confirmed_misses() {
         use velvet_proto::RatingSource;
-        assert_eq!(card_rating(CardScore::Pending, Some(7.9)), (None, Some(RatingSource::Anilist)));
-        assert_eq!(card_rating(CardScore::ConfirmedMiss, Some(7.9)), (Some(7.9), Some(RatingSource::Tmdb)));
+        assert_eq!(
+            card_rating(CardScore::Pending, Some(7.9)),
+            (None, Some(RatingSource::Anilist))
+        );
+        assert_eq!(
+            card_rating(CardScore::ConfirmedMiss, Some(7.9)),
+            (Some(7.9), Some(RatingSource::Tmdb))
+        );
         assert_eq!(card_rating(CardScore::ConfirmedMiss, None), (None, None));
     }
 
@@ -853,7 +1016,9 @@ mod tests {
                 ..Default::default()
             },
             velvet_plugins::SecretConfig::default(),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let card: MediaItem = serde_json::from_value(serde_json::json!({
             "id": "anime:4242", "ids": {"tmdb": 4242, "imdb": null, "trakt": null}, "kind": "anime",
             "title": "Unlinked", "year": 2025, "premiered": null, "overview": "", "rating": 7.4,
@@ -866,25 +1031,49 @@ mod tests {
         // Undecided: pending, no score yet.
         let mut pending = card.clone();
         refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut pending), None).await;
-        assert_eq!((pending.rating, pending.rating_source), (None, Some(RatingSource::Anilist)));
+        assert_eq!(
+            (pending.rating, pending.rating_source),
+            (None, Some(RatingSource::Anilist))
+        );
         // A cached positive that is not linked yet is still pending.
-        state.db.kv_set("anime:xwalk:tmdb:4242", "154587").await.unwrap();
+        state
+            .db
+            .kv_set("anime:xwalk:tmdb:4242", "154587")
+            .await
+            .unwrap();
         let mut positive = card.clone();
         refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut positive), None).await;
         assert_eq!(positive.rating, None);
         // Confirmed miss: TMDb's score, labelled TMDb.
-        state.db.kv_set("anime:xwalk:tmdb:4242", "none").await.unwrap();
+        state
+            .db
+            .kv_set("anime:xwalk:tmdb:4242", "none")
+            .await
+            .unwrap();
         let mut missed = card.clone();
         refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut missed), None).await;
-        assert_eq!((missed.rating, missed.rating_source), (Some(7.4), Some(RatingSource::Tmdb)));
+        assert_eq!(
+            (missed.rating, missed.rating_source),
+            (Some(7.4), Some(RatingSource::Tmdb))
+        );
         // An AniList-labelled number is never relabelled as TMDb's.
-        let mut relabel = MediaItem { rating_source: Some(RatingSource::Anilist), ..card.clone() };
+        let mut relabel = MediaItem {
+            rating_source: Some(RatingSource::Anilist),
+            ..card.clone()
+        };
         refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut relabel), None).await;
         assert_eq!((relabel.rating, relabel.rating_source), (None, None));
         // Non-anime TV is untouched.
-        let mut drama = MediaItem { id: "series:4242".into(), kind: MediaKind::Series, ..card };
+        let mut drama = MediaItem {
+            id: "series:4242".into(),
+            kind: MediaKind::Series,
+            ..card
+        };
         refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut drama), None).await;
-        assert_eq!((drama.rating, drama.rating_source), (Some(7.4), Some(RatingSource::Tmdb)));
+        assert_eq!(
+            (drama.rating, drama.rating_source),
+            (Some(7.4), Some(RatingSource::Tmdb))
+        );
     }
 
     #[tokio::test]
@@ -898,31 +1087,55 @@ mod tests {
                 ..Default::default()
             },
             velvet_plugins::SecretConfig::default(),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let film: WorkEvidence = serde_json::from_value(serde_json::json!({
             "ids":{"anilist":85},"kind":"movie","domain":"anime","title":"An Anime Film",
             "rating":8.9,"confidence":1.0
-        })).unwrap();
-        state.db.import_evidence("anilist", &[film], &[], &[]).await.unwrap();
-        let id = state.db.resolve_work_id("anilist", "anime", "85", None).await.unwrap().unwrap();
+        }))
+        .unwrap();
+        state
+            .db
+            .import_evidence("anilist", &[film], &[], &[])
+            .await
+            .unwrap();
+        let id = state
+            .db
+            .resolve_work_id("anilist", "anime", "85", None)
+            .await
+            .unwrap()
+            .unwrap();
         let work = state.db.get_work(id).await.unwrap().unwrap();
         let mut alias = EntityAlias::new("tmdb", "movie", "456", id);
         alias.provenance = crate::anime_crosswalk::CROSSWALK_PROVENANCE.into();
         state.db.upsert_alias(&alias).await.unwrap();
-        let mut legacy = crate::anime::work_to_media_item(&state, &work, Some("movie:456".into())).await;
+        let mut legacy =
+            crate::anime::work_to_media_item(&state, &work, Some("movie:456".into())).await;
         legacy.work_id = None;
         legacy.genres = vec!["Animation".into()];
         legacy.rating = Some(7.2);
         legacy.rating_source = Some(RatingSource::Tmdb);
         refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut legacy), None).await;
-        assert_eq!((legacy.rating, legacy.rating_source), (Some(8.9), Some(RatingSource::Anilist)));
+        assert_eq!(
+            (legacy.rating, legacy.rating_source),
+            (Some(8.9), Some(RatingSource::Anilist))
+        );
     }
 
     #[test]
     fn streaming_episode_pages_parse_by_span_number() {
         let page = vec![
-            episode(Some(2), "It Didn't Have to Be Magic...", Some("https://img1.ak.crunchyroll.com/b.jpg")),
-            episode(Some(1), "The Journey's End", Some("https://img1.ak.crunchyroll.com/a.jpg")),
+            episode(
+                Some(2),
+                "It Didn't Have to Be Magic...",
+                Some("https://img1.ak.crunchyroll.com/b.jpg"),
+            ),
+            episode(
+                Some(1),
+                "The Journey's End",
+                Some("https://img1.ak.crunchyroll.com/a.jpg"),
+            ),
             episode(None, "No number", None),
             episode(Some(1), "Duplicate", None),
             episode(Some(3), "Insecure thumb", Some("http://example.com/c.jpg")),
@@ -930,13 +1143,19 @@ mod tests {
         let eps = streaming_episodes_from_page(&page);
         assert_eq!(eps.iter().map(|e| e.number).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(eps[0].title, "The Journey's End");
-        assert_eq!(eps[0].thumbnail.as_deref(), Some("https://img1.ak.crunchyroll.com/a.jpg"));
+        assert_eq!(
+            eps[0].thumbnail.as_deref(),
+            Some("https://img1.ak.crunchyroll.com/a.jpg")
+        );
         assert_eq!(eps[2].thumbnail, None, "only https thumbnails");
     }
 
     #[test]
     fn episode_titles_must_be_real_and_latin() {
-        assert_eq!(usable_title(Some("The Journey's End"), 1).as_deref(), Some("The Journey's End"));
+        assert_eq!(
+            usable_title(Some("The Journey's End"), 1).as_deref(),
+            Some("The Journey's End")
+        );
         assert_eq!(usable_title(Some("Episode 4"), 4), None);
         assert_eq!(usable_title(Some("  "), 4), None);
         assert_eq!(usable_title(Some("冒険の終わり"), 1), None);
@@ -968,11 +1187,26 @@ mod tests {
             },
         );
         assert!(item.poster_has_title);
-        assert!(!item.backdrop_is_composed, "a TMDb 16:9 backdrop is never composed");
-        assert_eq!(item.poster_path.as_deref(), Some("/api/v1/artwork/poster/p.webp"));
-        assert_eq!(item.backdrop_path.as_deref(), Some("/api/v1/artwork/backdrop/b.webp"));
-        assert_eq!(item.landscape_path.as_deref(), Some("/api/v1/artwork/backdrop/b.webp"));
-        assert_eq!(item.clearlogo_path.as_deref(), Some("/api/v1/artwork/clearlogo/l.webp"));
+        assert!(
+            !item.backdrop_is_composed,
+            "a TMDb 16:9 backdrop is never composed"
+        );
+        assert_eq!(
+            item.poster_path.as_deref(),
+            Some("/api/v1/artwork/poster/p.webp")
+        );
+        assert_eq!(
+            item.backdrop_path.as_deref(),
+            Some("/api/v1/artwork/backdrop/b.webp")
+        );
+        assert_eq!(
+            item.landscape_path.as_deref(),
+            Some("/api/v1/artwork/backdrop/b.webp")
+        );
+        assert_eq!(
+            item.clearlogo_path.as_deref(),
+            Some("/api/v1/artwork/clearlogo/l.webp")
+        );
         // Serialized flags round-trip; defaults are omitted from JSON.
         let json = serde_json::to_value(&item).unwrap();
         assert!(json.get("poster_has_title").is_none());
@@ -991,10 +1225,16 @@ mod tests {
         .unwrap();
         apply_tmdb_art(
             &mut banner_only,
-            &TmdbArt { landscape: Some("/api/v1/artwork/landscape/l.webp".into()), ..Default::default() },
+            &TmdbArt {
+                landscape: Some("/api/v1/artwork/landscape/l.webp".into()),
+                ..Default::default()
+            },
         );
         assert!(banner_only.backdrop_is_composed);
-        assert_eq!(serde_json::to_value(&banner_only).unwrap()["backdrop_is_composed"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::to_value(&banner_only).unwrap()["backdrop_is_composed"],
+            serde_json::json!(true)
+        );
     }
 
     #[test]
@@ -1003,10 +1243,19 @@ mod tests {
             {"iso_3166_1":"JP","title":"クレヨンしんちゃん","type":""},
             {"iso_3166_1":"JP","title":"Kureyon Shin-chan","type":"Romaji"},
             {"iso_3166_1":"US","title":"Crayon Shin-chan","type":""}]}"#;
-        assert_eq!(pick_latin_alt_title(raw).as_deref(), Some("Crayon Shin-chan"));
+        assert_eq!(
+            pick_latin_alt_title(raw).as_deref(),
+            Some("Crayon Shin-chan")
+        );
         let romaji_only = r#"{"results":[{"iso_3166_1":"JP","title":"Kureyon Shin-chan","type":"romaji"},{"iso_3166_1":"KR","title":"짱구는 못말려"}]}"#;
-        assert_eq!(pick_latin_alt_title(romaji_only).as_deref(), Some("Kureyon Shin-chan"));
-        assert_eq!(pick_latin_alt_title(r#"{"results":[{"title":"クレヨン"}]}"#), None);
+        assert_eq!(
+            pick_latin_alt_title(romaji_only).as_deref(),
+            Some("Kureyon Shin-chan")
+        );
+        assert_eq!(
+            pick_latin_alt_title(r#"{"results":[{"title":"クレヨン"}]}"#),
+            None
+        );
         assert_eq!(pick_latin_alt_title("not json"), None);
     }
 }

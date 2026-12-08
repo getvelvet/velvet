@@ -635,13 +635,14 @@ impl RangeTransport for ReqwestRangeTransport {
             let (validated, no_redirect, strip_auth) = if let Some(target) = pinned {
                 (target.url, true, target.cross_origin)
             } else {
-                let v = ValidatedUpstream::validate(spec.original_url(), spec.allow_private())
-                    .await?;
+                let v =
+                    ValidatedUpstream::validate(spec.original_url(), spec.allow_private()).await?;
                 (v, false, false)
             };
 
             let client = if no_redirect {
-                self.upstream.parallel_http1_no_redirect(spec.allow_private())
+                self.upstream
+                    .parallel_http1_no_redirect(spec.allow_private())
             } else {
                 self.upstream.parallel_http1_client(spec.allow_private())
             };
@@ -673,8 +674,8 @@ impl RangeTransport for ReqwestRangeTransport {
                 Err(_) => return Err(UpstreamFault::Timeout),
             };
 
-            let status = StatusCode::from_u16(resp.status().as_u16())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let headers = resp.headers().clone();
             let final_url = Some(resp.url().as_str().to_string());
 
@@ -839,7 +840,11 @@ impl ProviderLimiter {
     /// falsely trigger the 3-in-10-min 1-hour ban.
     ///
     /// Returns `(retry_wait, is_new_event)`.
-    pub fn record_rate_limit(&self, retry_after: Option<Duration>, now: Instant) -> (Duration, bool) {
+    pub fn record_rate_limit(
+        &self,
+        retry_after: Option<Duration>,
+        now: Instant,
+    ) -> (Duration, bool) {
         let mut g = self.state.lock().expect("provider limiter lock");
         let base_wait = retry_after.unwrap_or(Duration::from_secs(2));
         let deadline = now + base_wait;
@@ -1050,8 +1055,11 @@ impl PlaybackLane {
         metrics: Arc<ReadAheadMetrics>,
     ) -> Self {
         let frontier_reserve = (chunk_bytes * 2).min(stream_bytes / 2);
-        let stream_budget =
-            Arc::new(StreamBudget::new(global_budget, stream_bytes, frontier_reserve));
+        let stream_budget = Arc::new(StreamBudget::new(
+            global_budget,
+            stream_bytes,
+            frontier_reserve,
+        ));
         Self {
             spec,
             stream_budget,
@@ -1467,7 +1475,14 @@ impl ReadAheadService {
         total_size: u64,
         is_reanchor: bool,
     ) -> Result<controller::ReadAheadStream, FallbackReason> {
-        self.start_stream_for_seq(lane, start_offset, end_offset, total_size, is_reanchor, None)
+        self.start_stream_for_seq(
+            lane,
+            start_offset,
+            end_offset,
+            total_size,
+            is_reanchor,
+            None,
+        )
     }
 
     /// Sequence-guarded variant of [`start_stream`] preventing an older ignition pump from

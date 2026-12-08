@@ -203,7 +203,11 @@ mod tests {
         let c = encode(&KEY, &p);
         assert!(c.starts_with("lc1."));
         assert_eq!(decode(&KEY, &c).unwrap(), p);
-        assert_eq!(decode(&[8; 32], &c), Err(LensError::InvalidCursor), "other key");
+        assert_eq!(
+            decode(&[8; 32], &c),
+            Err(LensError::InvalidCursor),
+            "other key"
+        );
         let parts: Vec<&str> = c.split('.').collect();
         // Flip one payload character.
         let mut body: Vec<u8> = parts[1].as_bytes().to_vec();
@@ -224,20 +228,34 @@ mod tests {
         // A validly signed payload with unknown fields is still rejected.
         let body = br#"{"fp":"x","sort":"year_desc","phase":0,"key":1,"id":1,"extra":1}"#;
         let mac = hmac16(&KEY, &[b"lc1", body]);
-        let signed = format!("lc1.{}.{}", URL_SAFE_NO_PAD.encode(body), URL_SAFE_NO_PAD.encode(mac));
+        let signed = format!(
+            "lc1.{}.{}",
+            URL_SAFE_NO_PAD.encode(body),
+            URL_SAFE_NO_PAD.encode(mac)
+        );
         assert_eq!(decode(&KEY, &signed), Err(LensError::InvalidCursor));
     }
 
     #[test]
     fn key_type_must_match_sort_and_phase() {
         let mut p = payload();
-        assert_eq!(p.position().unwrap(), Position { key: Key::Int(2020), id: 42 });
+        assert_eq!(
+            p.position().unwrap(),
+            Position {
+                key: Key::Int(2020),
+                id: 42
+            }
+        );
         p.key = serde_json::Value::String("2020".into());
         assert_eq!(p.position(), Err(LensError::InvalidCursor));
         p.sort = LensSort::TitleAsc;
         assert!(p.position().is_ok());
         p.phase = 1;
-        assert_eq!(p.position(), Err(LensError::InvalidCursor), "title has no NULL phase");
+        assert_eq!(
+            p.position(),
+            Err(LensError::InvalidCursor),
+            "title has no NULL phase"
+        );
         p.sort = LensSort::YearAsc;
         p.key = serde_json::Value::Null;
         assert_eq!(p.position().unwrap().key, Key::Null);
@@ -247,7 +265,11 @@ mod tests {
         p.key = serde_json::json!(1.5);
         assert_eq!(p.position(), Err(LensError::InvalidCursor));
         p.season = Some(AnimeSeason::Fall);
-        assert_eq!(p.frozen_season(), Err(LensError::InvalidCursor), "half a default");
+        assert_eq!(
+            p.frozen_season(),
+            Err(LensError::InvalidCursor),
+            "half a default"
+        );
     }
 
     #[test]
@@ -264,8 +286,15 @@ mod tests {
         assert_ne!(fingerprint(&other, LensSort::YearDesc), base);
         let mut rel = q.clone();
         rel.sort = LensSort::Relevance;
-        assert_ne!(fingerprint(&rel, LensSort::YearDesc), base, "requested sort is hashed");
-        assert_ne!(fingerprint(&rel, LensSort::Relevance), fingerprint(&rel, LensSort::YearDesc));
+        assert_ne!(
+            fingerprint(&rel, LensSort::YearDesc),
+            base,
+            "requested sort is hashed"
+        );
+        assert_ne!(
+            fingerprint(&rel, LensSort::Relevance),
+            fingerprint(&rel, LensSort::YearDesc)
+        );
         let mut seasoned = q.clone();
         seasoned.season = Some(AnimeSeason::Fall);
         seasoned.season_year = Some(2026);

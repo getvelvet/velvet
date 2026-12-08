@@ -37,7 +37,9 @@ pub struct AddOptions {
 /// Validate an addon id given on the command line.
 pub(super) fn checked_id(raw: &str) -> Result<String> {
     if !valid_addon_id(raw) {
-        bail!("addon id must be 1-32 lowercase letters, digits, or dashes, starting with a letter or digit");
+        bail!(
+            "addon id must be 1-32 lowercase letters, digits, or dashes, starting with a letter or digit"
+        );
     }
     if is_reserved_addon_id(raw) {
         bail!("addon id collides with a bundled provider; choose another id");
@@ -50,7 +52,9 @@ pub(super) fn checked_timeout(raw: &str) -> Result<u64> {
         .ok()
         .filter(|ms| (MIN_ADDON_TIMEOUT_MS..=MAX_ADDON_TIMEOUT_MS).contains(ms))
         .with_context(|| {
-            format!("--timeout-ms must be between {MIN_ADDON_TIMEOUT_MS} and {MAX_ADDON_TIMEOUT_MS}")
+            format!(
+                "--timeout-ms must be between {MIN_ADDON_TIMEOUT_MS} and {MAX_ADDON_TIMEOUT_MS}"
+            )
         })
 }
 
@@ -211,7 +215,11 @@ async fn read_url_from_stdin() -> Result<String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let mut line = String::new();
-            let result = std::io::stdin().lock().take(MAX_URL_INPUT).read_line_into(&mut line).map(|_| line);
+            let result = std::io::stdin()
+                .lock()
+                .take(MAX_URL_INPUT)
+                .read_line_into(&mut line)
+                .map(|_| line);
             let _ = tx.send(result);
         });
         let line = tokio::select! {
@@ -252,8 +260,9 @@ impl<R: Read> ReadLineInto for R {
         while self.read(&mut byte)? == 1 && byte[0] != b'\n' {
             bytes.push(byte[0]);
         }
-        let text = String::from_utf8(bytes)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "input is not UTF-8"))?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "input is not UTF-8")
+        })?;
         out.push_str(&text);
         Ok(text.len())
     }
@@ -274,8 +283,12 @@ async fn reload_local_brain(config: &BrainConfig) -> bool {
 }
 
 fn env_override_warning(id: &str) -> Option<String> {
-    let env = format!("VELVET_ADDON_{}_URL", id.to_ascii_uppercase().replace('-', "_"));
-    std::env::var_os(&env).map(|_| format!("{env} is set and overrides this entry while it is set."))
+    let env = format!(
+        "VELVET_ADDON_{}_URL",
+        id.to_ascii_uppercase().replace('-', "_")
+    );
+    std::env::var_os(&env)
+        .map(|_| format!("{env} is set and overrides this entry while it is set."))
 }
 
 pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output> {
@@ -301,7 +314,9 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
         })?;
         manifest_name = probe.name;
         validated = Some(true);
-        if let Ok(sample) = prober.sample(&url, scope, addon_timeout(options.timeout_ms)).await
+        if let Ok(sample) = prober
+            .sample(&url, scope, addon_timeout(options.timeout_ms))
+            .await
             && sample.streams > 0
             && sample.torrents == 0
             && sample.links == 0
@@ -314,7 +329,11 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
     }
     let addon = AddonSecret {
         url: url.expose_secret().to_owned(),
-        name: options.name.as_deref().and_then(sanitize_label).or(manifest_name),
+        name: options
+            .name
+            .as_deref()
+            .and_then(sanitize_label)
+            .or(manifest_name),
         allow_private_network: options.allow_private_network,
         timeout_ms: options.timeout_ms,
         ..Default::default()
@@ -328,7 +347,10 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
     warnings.extend(env_override_warning(&options.id));
     let reloaded = reload_local_brain(&config).await;
     if !reloaded {
-        warnings.push("The local brain did not reload; it picks the change up on its next start or SIGHUP.".into());
+        warnings.push(
+            "The local brain did not reload; it picks the change up on its next start or SIGHUP."
+                .into(),
+        );
     }
     let info = describe_addons(&[(options.id.clone(), addon)].into_iter().collect())
         .into_iter()
@@ -336,9 +358,14 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
     let human = format!(
         "Saved addon {} ({}) to {}.{}",
         options.id,
-        info.as_ref().and_then(|i| i.origin.as_deref()).unwrap_or("?"),
+        info.as_ref()
+            .and_then(|i| i.origin.as_deref())
+            .unwrap_or("?"),
         config.secrets_path.display(),
-        warnings.iter().map(|w| format!("\n{w}")).collect::<String>()
+        warnings
+            .iter()
+            .map(|w| format!("\n{w}"))
+            .collect::<String>()
     );
     Ok(Output::new(json!({
         "id": options.id,
@@ -371,11 +398,17 @@ pub(super) async fn remove(cli: &CliOptions, id: String) -> Result<Output> {
     let mut warnings: Vec<String> = env_override_warning(&id).into_iter().collect();
     let reloaded = reload_local_brain(&config).await;
     if !reloaded {
-        warnings.push("The local brain did not reload; it picks the change up on its next start or SIGHUP.".into());
+        warnings.push(
+            "The local brain did not reload; it picks the change up on its next start or SIGHUP."
+                .into(),
+        );
     }
     let human = format!(
         "Removed addon {id}.{}",
-        warnings.iter().map(|w| format!("\n{w}")).collect::<String>()
+        warnings
+            .iter()
+            .map(|w| format!("\n{w}"))
+            .collect::<String>()
     );
     Ok(Output::new(json!({
         "id": id,
@@ -427,8 +460,14 @@ mod tests {
         );
         let text = human_listing(false, &addons);
         assert!(text.contains("Bundled scrapers: off"));
-        assert!(text.contains("home  home  http://192.168.1.20:8000 [lan]  unchecked"), "{text}");
-        assert!(text.contains("bad  bad  (invalid URL)  invalid  (addon URL must use https"), "{text}");
+        assert!(
+            text.contains("home  home  http://192.168.1.20:8000 [lan]  unchecked"),
+            "{text}"
+        );
+        assert!(
+            text.contains("bad  bad  (invalid URL)  invalid  (addon URL must use https"),
+            "{text}"
+        );
         assert!(!text.contains("SECRETCFG"));
     }
 }

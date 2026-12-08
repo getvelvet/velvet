@@ -22,7 +22,9 @@ use velvet_proto::{ExternalSubtitle, WatchAudioTrack, WatchSubtitle};
 use crate::http::{ApiError, api_error};
 use crate::{BrainState, ClientAccess, EnrolledRole};
 
-use super::routes::{embedded_window_vtt, external_title_vtt, resolve_preferred_subtitle_lang, sort_subtitles};
+use super::routes::{
+    embedded_window_vtt, external_title_vtt, resolve_preferred_subtitle_lang, sort_subtitles,
+};
 use super::{
     CueIndex, SUB_WINDOW_SECS, SessionSubKind, SessionSubs, SourceRecord, SubSource,
     compute_auto_subtitle, display_ordered_subtitles_with_url, make_external_sub_entry,
@@ -84,7 +86,10 @@ impl DirectSubCache {
 pub(crate) fn routes() -> Router<Arc<BrainState>> {
     Router::new()
         .route("/api/v1/streams/{playback_id}/tracks", get(direct_tracks))
-        .route("/api/v1/streams/{playback_id}/subs/{id}", get(direct_subtitle_vtt))
+        .route(
+            "/api/v1/streams/{playback_id}/subs/{id}",
+            get(direct_subtitle_vtt),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,10 +138,12 @@ async fn get_or_init_entry(
     pid: &str,
     access: Option<&ClientAccess>,
 ) -> Result<Arc<DirectSubEntry>, ApiError> {
-    let source = state
-        .watch
-        .source(pid)
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "playback source not found or expired"))?;
+    let source = state.watch.source(pid).ok_or_else(|| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "playback source not found or expired",
+        )
+    })?;
     authorize_source(access, &source)?;
 
     if let Some(existing) = state.watch.direct_subs().lock().unwrap().get(pid) {
@@ -145,7 +152,10 @@ async fn get_or_init_entry(
 
     // Refuse private/loopback upstream URLs unless private sources are explicitly permitted.
     if !state.watch.upstream_allowed(&source).await {
-        return Err(api_error(StatusCode::FORBIDDEN, "playback source is not reachable"));
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "playback source is not reachable",
+        ));
     }
 
     let probed = crate::plans::probe_source(state, &source).await;
@@ -173,7 +183,9 @@ async fn get_or_init_entry(
             .with_audio_hints(None, is_anime, preferred_audio_lang.as_deref())
     });
     let facts = facts.as_ref();
-    let duration_secs = facts.and_then(|f| f.duration_ms).map(|ms| ms as f64 / 1000.0);
+    let duration_secs = facts
+        .and_then(|f| f.duration_ms)
+        .map(|ms| ms as f64 / 1000.0);
     let audio_tracks = facts
         .map(|f| f.watch_audio_tracks())
         .filter(|t| !t.is_empty())
@@ -181,13 +193,8 @@ async fn get_or_init_entry(
     let audio_index = facts
         .and_then(|f| f.main_audio.map(|m| m.index))
         .or(source.audio_index);
-    let preferred_subtitle_lang = resolve_preferred_subtitle_lang(
-        state,
-        source.media_id.as_deref(),
-        None,
-        facts,
-    )
-    .await;
+    let preferred_subtitle_lang =
+        resolve_preferred_subtitle_lang(state, source.media_id.as_deref(), None, facts).await;
 
     let mut subs = seed_embedded_subtitles(cue_index.as_deref());
     // Local and adapter sidecars are fast and locally indexed; seed them up front.
@@ -426,10 +433,9 @@ async fn direct_subtitle_vtt(
 
     let vtt = match picked.kind {
         SessionSubKind::Embedded { track_slot, .. } => {
-            let index = entry
-                .cue_index
-                .as_ref()
-                .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "embedded subtitle index unavailable"))?;
+            let index = entry.cue_index.as_ref().ok_or_else(|| {
+                api_error(StatusCode::NOT_FOUND, "embedded subtitle index unavailable")
+            })?;
             let src = SubSource {
                 source: &entry.source,
                 cue_index: index,
@@ -445,13 +451,20 @@ async fn direct_subtitle_vtt(
                 0,
             )
             .await
-            .ok_or_else(|| api_error(StatusCode::BAD_GATEWAY, "embedded subtitle window unavailable"))?
+            .ok_or_else(|| {
+                api_error(
+                    StatusCode::BAD_GATEWAY,
+                    "embedded subtitle window unavailable",
+                )
+            })?
         }
         SessionSubKind::External(subtitle) => {
             let peer = crate::http::direct_lan_sync_peer(&state, connect.as_ref(), &headers);
             let base = external_title_vtt(&state, &entry.source, &subtitle, &siblings, peer)
                 .await
-                .ok_or_else(|| api_error(StatusCode::BAD_GATEWAY, "external subtitle unavailable"))?;
+                .ok_or_else(|| {
+                    api_error(StatusCode::BAD_GATEWAY, "external subtitle unavailable")
+                })?;
             if query.from.is_some() {
                 let dur = entry.duration_secs.unwrap_or(14_400.0).max(0.0);
                 let note = format!("NOTE velvet from=0.000 until={dur:.3} complete=1");

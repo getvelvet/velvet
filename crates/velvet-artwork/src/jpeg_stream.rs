@@ -376,14 +376,21 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn read_dc_blocks<const SAMPLE: bool>(&self, mut emit: impl FnMut(usize, [u8; 6])) -> Option<()> {
+    fn read_dc_blocks<const SAMPLE: bool>(
+        &self,
+        mut emit: impl FnMut(usize, [u8; 6]),
+    ) -> Option<()> {
         if self.progressive {
             return None;
         }
         let (sx, sy) = self.sampling;
         let cols = (self.size.0 as usize).div_ceil(8 * sx);
         let rows = (self.size.1 as usize).div_ceil(8 * sy);
-        let mut bits = Bits { data: self.data, n: 0, word: 0 };
+        let mut bits = Bits {
+            data: self.data,
+            n: 0,
+            word: 0,
+        };
         let mut restart = Restart::new(self.restart);
         let mut pred = [0; 3];
         let tables = self.components.map(|c| {
@@ -401,11 +408,15 @@ impl<'a> Scan<'a> {
             let mut samples = [0; 6];
             let (y, chroma) = samples.split_at_mut(sx * sy);
             for sample in y {
-                *sample = read_dc_block::<SAMPLE>(tables[0], &skip[0].skip, &mut bits, &mut pred[0])?;
+                *sample =
+                    read_dc_block::<SAMPLE>(tables[0], &skip[0].skip, &mut bits, &mut pred[0])?;
             }
             for (i, sample) in chroma[..2].iter_mut().enumerate() {
                 *sample = read_dc_block::<SAMPLE>(
-                    tables[i + 1], &skip[i + 1].skip, &mut bits, &mut pred[i + 1],
+                    tables[i + 1],
+                    &skip[i + 1].skip,
+                    &mut bits,
+                    &mut pred[i + 1],
                 )?;
             }
             emit(mcu, samples);
@@ -921,7 +932,10 @@ impl AcSkip {
                 if n > START_LOOK {
                     continue;
                 }
-                extend((prefix >> (START_LOOK - n)) as u32 & ((1 << size) - 1), size)
+                extend(
+                    (prefix >> (START_LOOK - n)) as u32 & ((1 << size) - 1),
+                    size,
+                )
             };
             *packed = (delta << 11) | i32::from(Self::pack_ac::<START_LOOK>(ac, limit, prefix, n));
         }
@@ -998,7 +1012,11 @@ fn read_dc_block<const SAMPLE: bool>(
         return None;
     }
     *pred = base;
-    let sample = if SAMPLE { (128 + ((base + 4) >> 3)).clamp(0, 255) as u8 } else { 0 };
+    let sample = if SAMPLE {
+        (128 + ((base + 4) >> 3)).clamp(0, 255) as u8
+    } else {
+        0
+    };
     if started && entry & 16 != 0 {
         return Some(sample);
     }
@@ -1023,7 +1041,12 @@ fn read_dc_block<const SAMPLE: bool>(
 }
 
 #[cold]
-fn read_ac_skip_slow(ac: &Huffman, quant: &[u8; 64], bits: &mut Bits<'_>, pos: usize) -> Option<usize> {
+fn read_ac_skip_slow(
+    ac: &Huffman,
+    quant: &[u8; 64],
+    bits: &mut Bits<'_>,
+    pos: usize,
+) -> Option<usize> {
     let entry = ac.read(bits)?;
     let (run, value) = if entry & 32 != 0 {
         (((entry >> 6) & 15) as usize, entry >> 10)
@@ -1192,9 +1215,13 @@ pub(crate) fn passthrough(bytes: &[u8], variant: ArtworkVariant) -> Option<Cow<'
         let len = usize::from(u16::from_be_bytes(*rest.first_chunk::<2>()?));
         let next = bytes.len() - rest.len() + len;
         if matches!(id, 0xe0..=0xef | 0xfe)
-            && !(id == 0xe0 && len == 16 && rest[2..].starts_with(b"JFIF\0") && rest[14..16] == [0, 0])
+            && !(id == 0xe0
+                && len == 16
+                && rest[2..].starts_with(b"JFIF\0")
+                && rest[14..16] == [0, 0])
         {
-            output.get_or_insert_with(|| Vec::with_capacity(bytes.len()))
+            output
+                .get_or_insert_with(|| Vec::with_capacity(bytes.len()))
                 .extend_from_slice(&bytes[keep_from..offset]);
             keep_from = next;
         }
@@ -1343,7 +1370,9 @@ fn passthrough_strips_metadata_and_rejects_ineligible_jpegs() {
 fn dc_decode_checks_restart_sequence_and_padding() {
     let mut jpg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
     jpg.extend([1; 64]); // quantization table
-    jpg.extend([0xff, 0xc0, 0, 17, 8, 0, 9, 0, 17, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    jpg.extend([
+        0xff, 0xc0, 0, 17, 8, 0, 9, 0, 17, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+    ]);
     jpg.extend([0xff, 0xc4, 0, 38]);
     for id in [0, 0x10] {
         jpg.extend([id, 1]);

@@ -92,9 +92,7 @@ impl Kind {
                 Self::home_dir()?.join("Library/Logs/velvet/brain.log"),
             )),
             Self::Schtasks => Ok(Some(
-                schtasks_local_root()?
-                    .join("logs")
-                    .join("velvet-brain.log"),
+                schtasks_local_root()?.join("logs").join("velvet-brain.log"),
             )),
         }
     }
@@ -126,9 +124,7 @@ fn schtasks_local_root() -> Result<PathBuf> {
 
 fn schtasks_user(print_only: bool) -> Result<String> {
     #[cfg(windows)]
-    if !print_only
-        && let Ok(sid) = crate::fs_acl::current_user_sid()
-    {
+    if !print_only && let Ok(sid) = crate::fs_acl::current_user_sid() {
         return Ok(sid);
     }
     let user = std::env::var("USERNAME")
@@ -1219,7 +1215,9 @@ mod tests {
             Path::new(r"C:\Users\me\AppData\Local\Velvet\bin\velvet-brainw.exe"),
             Path::new(r"C:\Users\me"),
             Path::new(r"C:\Users\me\AppData\Roaming\Velvet\config & unusual % name.toml"),
-            Some(Path::new(r"C:\Users\me\AppData\Local\Velvet\logs\velvet-brain.log")),
+            Some(Path::new(
+                r"C:\Users\me\AppData\Local\Velvet\logs\velvet-brain.log",
+            )),
             None,
             Some(r"PC\alice"),
         )
@@ -1229,7 +1227,9 @@ mod tests {
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert!(xml.contains("serve --config &quot;C:\\Users\\me\\AppData\\Roaming\\Velvet\\config &amp; unusual % name.toml&quot;"));
-        assert!(xml.contains("--log-file &quot;C:\\Users\\me\\AppData\\Local\\Velvet\\logs\\velvet-brain.log&quot;"));
+        assert!(xml.contains(
+            "--log-file &quot;C:\\Users\\me\\AppData\\Local\\Velvet\\logs\\velvet-brain.log&quot;"
+        ));
         assert!(parse_task_xml_enabled(&xml));
 
         let encoded = encode_utf16le_bom(&xml);

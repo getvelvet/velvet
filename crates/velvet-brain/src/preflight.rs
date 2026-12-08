@@ -44,9 +44,9 @@ use velvet_ranker::{
     AUDIO_PCM, AUDIO_TRUEHD, ContainerTruth, TruthCodec, TruthContainer, TruthCues, TruthHdr,
 };
 
+pub(crate) use mkv::{cues, names_commentary};
 pub use model::{AudioCodec, ContainerFacts, CuesState, HdrFormat, SubCodec, VideoCodec};
 use model::{AudioTrack, Container, SparseBytes, Step, SubTrack, Window};
-pub(crate) use mkv::{cues, names_commentary};
 
 /// First window of every probe (live probes: 5 of 6 real files fit in one RTT).
 pub const HEAD_WINDOW: u64 = 64 * 1024;
@@ -227,30 +227,42 @@ impl Prober {
     /// Probe one stream URL. Errors are expected (unsupported containers,
     /// slow CDNs, servers that ignore `Range`) and never reach the viewer.
     pub async fn probe(&self, url: &str, headers: &[(String, String)]) -> Result<ProbeReport> {
-        self.probe_inner(url, headers, self.budget, false, false).await.map(|(report, _)| report)
+        self.probe_inner(url, headers, self.budget, false, false)
+            .await
+            .map(|(report, _)| report)
     }
 
     pub(crate) async fn probe_with_cues(
-        &self, url: &str, headers: &[(String, String)], budget: Duration,
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        budget: Duration,
     ) -> Result<(ProbeReport, Option<CueRead>)> {
         self.probe_inner(url, headers, budget, true, false).await
     }
 
     async fn probe_inner(
-        &self, url: &str, headers: &[(String, String)], budget: Duration,
-        include_cues: bool, background: bool,
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        budget: Duration,
+        include_cues: bool,
+        background: bool,
     ) -> Result<(ProbeReport, Option<CueRead>)> {
         let started = Instant::now();
         let deadline = started + budget;
         if !self.allow_private {
             velvet_artwork::validate_artwork_url(url).context("stream url is not probeable")?;
         }
-        let _background = background.then(|| self.background.try_acquire()).transpose()
+        let _background = background
+            .then(|| self.background.try_acquire())
+            .transpose()
             .context("background preflight busy")?;
         let _permit = if background {
             self.permits.try_acquire().context("preflight busy")?
         } else {
-            tokio::time::timeout_at(deadline, self.permits.acquire()).await
+            tokio::time::timeout_at(deadline, self.permits.acquire())
+                .await
                 .map_err(|_| anyhow!("preflight queue timed out"))?
                 .context("preflight closed")?
         };
@@ -273,12 +285,15 @@ impl Prober {
                     size_bytes: total,
                     ..ContainerFacts::default()
                 };
-                return Ok((ProbeReport {
-                    facts,
-                    os_file_hash: None,
-                    windows,
-                    elapsed: started.elapsed(),
-                }, None));
+                return Ok((
+                    ProbeReport {
+                        facts,
+                        os_file_hash: None,
+                        windows,
+                        elapsed: started.elapsed(),
+                    },
+                    None,
+                ));
             }
         };
 
@@ -287,9 +302,8 @@ impl Prober {
             .map(|size| size - HEAD_WINDOW);
         let mut saved_tail: Option<(u64, Vec<u8>)> = None;
         let mut failed_offsets: Vec<u64> = Vec::new();
-        let settle = |sparse: &SparseBytes, why: &str| {
-            partial(sparse).ok_or_else(|| anyhow!("{why}"))
-        };
+        let settle =
+            |sparse: &SparseBytes, why: &str| partial(sparse).ok_or_else(|| anyhow!("{why}"));
         let mut facts = loop {
             let (step, tail_clear) = if container == Container::Mkv {
                 mkv::probe_step(&sparse, tail)
@@ -309,8 +323,14 @@ impl Prober {
                     bail!("parser asked past the end of the file");
                 }
                 // MKV has already sized its windows, including header-only reads.
-                let len = if container == Container::Mp4 { len.max(MIN_NEED) } else { len };
-                let len = total.map_or(len, |size| len.min(size - offset)).min(MAX_NEED);
+                let len = if container == Container::Mp4 {
+                    len.max(MIN_NEED)
+                } else {
+                    len
+                };
+                let len = total
+                    .map_or(len, |size| len.min(size - offset))
+                    .min(MAX_NEED);
                 if len != 0 {
                     clamped_needs.push((offset, len));
                 }
@@ -398,11 +418,21 @@ impl Prober {
         });
         facts.size_bytes = facts.size_bytes.or(total);
         let cue_read = if include_cues && partial_ok && facts.cues == CuesState::Present {
-            self.read_cues_from_sparse(url, headers, deadline, sparse, validator, windows).await.ok()
+            self.read_cues_from_sparse(url, headers, deadline, sparse, validator, windows)
+                .await
+                .ok()
         } else {
             None
         };
-        Ok((ProbeReport { facts, os_file_hash, windows, elapsed: started.elapsed() }, cue_read))
+        Ok((
+            ProbeReport {
+                facts,
+                os_file_hash,
+                windows,
+                elapsed: started.elapsed(),
+            },
+            cue_read,
+        ))
     }
 
     /// Read one MKV's `Cues` index (and the `Info`/`Tracks` it needs) for subtitle
@@ -430,12 +460,18 @@ impl Prober {
         }
         let mut sparse = SparseBytes::new(head.total);
         sparse.insert(0, head.bytes);
-        self.read_cues_from_sparse(url, headers, deadline, sparse, head.validator, 1).await
+        self.read_cues_from_sparse(url, headers, deadline, sparse, head.validator, 1)
+            .await
     }
 
     async fn read_cues_from_sparse(
-        &self, url: &str, headers: &[(String, String)], deadline: Instant,
-        mut sparse: SparseBytes, mut validator: Option<String>, mut windows: usize,
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        deadline: Instant,
+        mut sparse: SparseBytes,
+        mut validator: Option<String>,
+        mut windows: usize,
     ) -> Result<CueRead> {
         if sniff(sparse.available_from(0)) != Container::Mkv {
             bail!("not matroska");
@@ -490,9 +526,12 @@ impl Prober {
         batch: &RangeBatch,
         deadline: Instant,
     ) -> Vec<Result<RangeReply>> {
-        futures::future::join_all(batch.ranges.iter().map(|&(offset, len)| {
-            self.fetch(url, headers, offset, len, deadline)
-        }))
+        futures::future::join_all(
+            batch
+                .ranges
+                .iter()
+                .map(|&(offset, len)| self.fetch(url, headers, offset, len, deadline)),
+        )
         .await
     }
 
@@ -1034,7 +1073,10 @@ impl<'a> CompactTracks<'a> {
         if !self.take("\"") {
             return None;
         }
-        let end = self.0.bytes().position(|b| b < b' ' || matches!(b, b'"' | b'\\'))?;
+        let end = self
+            .0
+            .bytes()
+            .position(|b| b < b' ' || matches!(b, b'"' | b'\\'))?;
         if self.0.as_bytes()[end] != b'"' {
             return None;
         }
@@ -1044,14 +1086,24 @@ impl<'a> CompactTracks<'a> {
     }
 
     fn optional_text(&mut self, key: &str) -> Option<Option<TrackText<'a>>> {
-        if self.take(key) { Some(Some(self.text()?)) } else { Some(None) }
+        if self.take(key) {
+            Some(Some(self.text()?))
+        } else {
+            Some(None)
+        }
     }
 
     fn flag(&mut self, key: &str) -> Option<bool> {
         if !self.take(key) {
             return None;
         }
-        if self.take("false") { Some(false) } else if self.take("true") { Some(true) } else { None }
+        if self.take("false") {
+            Some(false)
+        } else if self.take("true") {
+            Some(true)
+        } else {
+            None
+        }
     }
 
     fn track_head(&mut self) -> Option<(u32, TrackText<'a>)> {
@@ -1065,12 +1117,24 @@ impl<'a> CompactTracks<'a> {
 
     fn audio(&mut self) -> Option<TruthAudio<'a>> {
         let (index, codec) = self.track_head()?;
-        let channels = if self.take(",\"channels\":") { Some(u8::try_from(self.uint()?).ok()?) } else { None };
+        let channels = if self.take(",\"channels\":") {
+            Some(u8::try_from(self.uint()?).ok()?)
+        } else {
+            None
+        };
         let lang = self.optional_text(",\"lang\":")?;
         let title = self.optional_text(",\"title\":")?;
         let is_default = self.flag(",\"is_default\":")?;
         let is_commentary = self.flag(",\"is_commentary\":")?;
-        self.take("}").then_some(TruthAudio { _track_idx: index, codec, channels, lang, _title: title, is_default, is_commentary })
+        self.take("}").then_some(TruthAudio {
+            _track_idx: index,
+            codec,
+            channels,
+            lang,
+            _title: title,
+            is_default,
+            is_commentary,
+        })
     }
 
     fn sub(&mut self) -> Option<TruthSub<'a>> {
@@ -1080,10 +1144,22 @@ impl<'a> CompactTracks<'a> {
         let is_default = self.flag(",\"is_default\":")?;
         let is_forced = self.flag(",\"is_forced\":")?;
         let is_sdh = self.flag(",\"is_sdh\":")?;
-        self.take("}").then_some(TruthSub { _track_idx: index, codec, lang, _title: title, _is_default: is_default, is_forced, _is_sdh: is_sdh })
+        self.take("}").then_some(TruthSub {
+            _track_idx: index,
+            codec,
+            lang,
+            _title: title,
+            _is_default: is_default,
+            is_forced,
+            _is_sdh: is_sdh,
+        })
     }
 
-    fn fold<T, A: Default>(mut self, parse: fn(&mut Self) -> Option<T>, f: &mut impl FnMut(&mut A, T)) -> Option<A> {
+    fn fold<T, A: Default>(
+        mut self,
+        parse: fn(&mut Self) -> Option<T>,
+        f: &mut impl FnMut(&mut A, T),
+    ) -> Option<A> {
         if !self.take("[") {
             return None;
         }
@@ -1288,62 +1364,70 @@ pub fn truth_and_language_from_facts(
 
     // The TV picks the language before the codec, so discard the accumulated
     // codec evidence whenever a higher-priority track group appears.
-    let audio_decoded = fold_stored_tracks(&row.audio_tracks_json, CompactTracks::audio, |audio: &mut AudioEvidence, track| {
-        if track.is_commentary {
-            return;
-        }
-        audio.non_commentary_count += 1;
-        let lang = lang_code(track.lang.as_ref().map(|s| s.0.as_ref()));
-        let lang = lang.as_deref();
-        audio.target |= lang == Some(target_audio);
-        audio.original |= lang.is_some() && lang == original;
-        audio.preferred |= chosen.is_some() && lang == chosen;
-        audio.understood |= (chosen.is_some() && lang == chosen) || lang == Some(langs.subtitle.as_str());
-        audio.undetermined |= lang.is_none();
-        let rank = match lang {
-            Some(_) if lang == primary => 4,
-            Some("en") if english_fallback => 3,
-            None if track.is_default => 2,
-            _ => u8::from(track.is_default),
-        };
-        let choice = &mut audio.choice;
-        if rank < choice.rank {
-            return;
-        }
-        if rank > choice.rank {
-            *choice = AudioChoice { rank, ..AudioChoice::default() };
-        }
-        let codec = AudioCodec::parse(&track.codec.0);
-        let bit = match codec {
-            AudioCodec::Aac => AUDIO_AAC,
-            AudioCodec::Ac3 => AUDIO_AC3,
-            AudioCodec::Eac3 => AUDIO_EAC3,
-            AudioCodec::Dts => AUDIO_DTS,
-            AudioCodec::DtsHd => AUDIO_DTS_HD,
-            AudioCodec::TrueHd => AUDIO_TRUEHD,
-            AudioCodec::Pcm => AUDIO_PCM,
-            AudioCodec::Flac => AUDIO_FLAC,
-            AudioCodec::Opus => AUDIO_OPUS,
-            AudioCodec::Mp3 | AudioCodec::Vorbis | AudioCodec::Other => AUDIO_OTHER,
-        };
-        choice.mask |= bit;
-        let channels = track.channels.unwrap_or(0);
-        choice.best_channels = choice.best_channels.max(channels);
-        // Within one codec the TV takes the default track, then the most channels.
-        let slot = &mut choice.per_codec[bit.trailing_zeros() as usize];
-        *slot = (*slot).max((track.is_default, channels));
-        if matches!(codec, AudioCodec::Ac3 | AudioCodec::Dts)
-            || (codec == AudioCodec::Pcm && (1..=2).contains(&channels))
-        {
-            choice.optical_channels = choice.optical_channels.max(channels);
-        }
-        if matches!(
-            codec,
-            AudioCodec::Pcm | AudioCodec::Flac | AudioCodec::TrueHd | AudioCodec::DtsHd
-        ) {
-            choice.lossless_channels = choice.lossless_channels.max(channels);
-        }
-    });
+    let audio_decoded = fold_stored_tracks(
+        &row.audio_tracks_json,
+        CompactTracks::audio,
+        |audio: &mut AudioEvidence, track| {
+            if track.is_commentary {
+                return;
+            }
+            audio.non_commentary_count += 1;
+            let lang = lang_code(track.lang.as_ref().map(|s| s.0.as_ref()));
+            let lang = lang.as_deref();
+            audio.target |= lang == Some(target_audio);
+            audio.original |= lang.is_some() && lang == original;
+            audio.preferred |= chosen.is_some() && lang == chosen;
+            audio.understood |=
+                (chosen.is_some() && lang == chosen) || lang == Some(langs.subtitle.as_str());
+            audio.undetermined |= lang.is_none();
+            let rank = match lang {
+                Some(_) if lang == primary => 4,
+                Some("en") if english_fallback => 3,
+                None if track.is_default => 2,
+                _ => u8::from(track.is_default),
+            };
+            let choice = &mut audio.choice;
+            if rank < choice.rank {
+                return;
+            }
+            if rank > choice.rank {
+                *choice = AudioChoice {
+                    rank,
+                    ..AudioChoice::default()
+                };
+            }
+            let codec = AudioCodec::parse(&track.codec.0);
+            let bit = match codec {
+                AudioCodec::Aac => AUDIO_AAC,
+                AudioCodec::Ac3 => AUDIO_AC3,
+                AudioCodec::Eac3 => AUDIO_EAC3,
+                AudioCodec::Dts => AUDIO_DTS,
+                AudioCodec::DtsHd => AUDIO_DTS_HD,
+                AudioCodec::TrueHd => AUDIO_TRUEHD,
+                AudioCodec::Pcm => AUDIO_PCM,
+                AudioCodec::Flac => AUDIO_FLAC,
+                AudioCodec::Opus => AUDIO_OPUS,
+                AudioCodec::Mp3 | AudioCodec::Vorbis | AudioCodec::Other => AUDIO_OTHER,
+            };
+            choice.mask |= bit;
+            let channels = track.channels.unwrap_or(0);
+            choice.best_channels = choice.best_channels.max(channels);
+            // Within one codec the TV takes the default track, then the most channels.
+            let slot = &mut choice.per_codec[bit.trailing_zeros() as usize];
+            *slot = (*slot).max((track.is_default, channels));
+            if matches!(codec, AudioCodec::Ac3 | AudioCodec::Dts)
+                || (codec == AudioCodec::Pcm && (1..=2).contains(&channels))
+            {
+                choice.optical_channels = choice.optical_channels.max(channels);
+            }
+            if matches!(
+                codec,
+                AudioCodec::Pcm | AudioCodec::Flac | AudioCodec::TrueHd | AudioCodec::DtsHd
+            ) {
+                choice.lossless_channels = choice.lossless_channels.max(channels);
+            }
+        },
+    );
     let (audio, audio_ok) = match audio_decoded {
         Some(a) => (a, true),
         None => (AudioEvidence::default(), false),
@@ -1367,20 +1451,24 @@ pub fn truth_and_language_from_facts(
     }
     truth.has_target_audio = audio.target;
     truth.has_dual_audio = audio.original && original != Some(target_audio) && audio.target;
-    let subs_decoded = fold_stored_tracks(&row.sub_tracks_json, CompactTracks::sub, |subs: &mut SubEvidence, track| {
-        match lang_code(track.lang.as_ref().map(|s| s.0.as_ref())).as_deref() {
-            None if !track.is_forced => subs.undetermined = true,
-            Some(lang) if lang == langs.subtitle => {
-                if track.is_forced {
-                    subs.signs = true; // Signs & Songs never cover the full dialogue.
-                } else {
-                    subs.target = true;
-                    subs.styled |= SubCodec::parse(&track.codec.0) == SubCodec::Ass;
+    let subs_decoded = fold_stored_tracks(
+        &row.sub_tracks_json,
+        CompactTracks::sub,
+        |subs: &mut SubEvidence, track| {
+            match lang_code(track.lang.as_ref().map(|s| s.0.as_ref())).as_deref() {
+                None if !track.is_forced => subs.undetermined = true,
+                Some(lang) if lang == langs.subtitle => {
+                    if track.is_forced {
+                        subs.signs = true; // Signs & Songs never cover the full dialogue.
+                    } else {
+                        subs.target = true;
+                        subs.styled |= SubCodec::parse(&track.codec.0) == SubCodec::Ass;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-    });
+        },
+    );
     let (subs, subs_ok) = match subs_decoded {
         Some(s) => (s, true),
         None => (SubEvidence::default(), false),
@@ -1491,14 +1579,17 @@ impl Marks {
         self.map.insert(key.clone(), (marked, self.stamp));
         self.order.push_back((key, self.stamp));
         while self.map.len() > capacity {
-            let Some((old, stamp)) = self.order.pop_front() else { break };
+            let Some((old, stamp)) = self.order.pop_front() else {
+                break;
+            };
             if self.map.get(&old).is_some_and(|(_, s)| *s == stamp) {
                 self.map.remove(&old);
             }
         }
         if self.order.len() > capacity.saturating_mul(2) {
             let map = &self.map;
-            self.order.retain(|(k, s)| map.get(k).is_some_and(|(_, current)| current == s));
+            self.order
+                .retain(|(k, s)| map.get(k).is_some_and(|(_, current)| current == s));
         }
     }
 
@@ -1580,7 +1671,11 @@ struct PendingProbe {
 
 impl Drop for PendingProbe {
     fn drop(&mut self) {
-        let mut probing = self.service.probing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut probing = self
+            .service
+            .probing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         probing.keys.remove(&self.key);
         if let Some(attempt) = &self.attempt_id {
             probing.signals.remove(attempt);
@@ -1589,10 +1684,13 @@ impl Drop for PendingProbe {
 }
 
 fn probe_settled(row: &ReleaseFactsRow) -> bool {
-    let hash_due = row.size_bytes.is_some_and(|size| size >= OS_HASH_MIN_SIZE as i64);
+    let hash_due = row
+        .size_bytes
+        .is_some_and(|size| size >= OS_HASH_MIN_SIZE as i64);
     let cues_done = row.container != "mkv" || row.has_cues != CuesState::Unknown.as_db();
     let complete = row.evidence & EVIDENCE_TRACKS_COMPLETE != 0
-        && cues_done && (row.os_file_hash.is_some() || !hash_due);
+        && cues_done
+        && (row.os_file_hash.is_some() || !hash_due);
     complete || Utc::now() - row.probed_at < chrono::Duration::hours(1)
 }
 
@@ -1618,7 +1716,8 @@ impl PreflightService {
     }
 
     fn native_numbering_key(media_id: &str, unit: u16, info_hash: &str) -> String {
-        let hash = velvet_plugins::canonical_info_hash(info_hash).unwrap_or_else(|| normalize_hash(info_hash));
+        let hash = velvet_plugins::canonical_info_hash(info_hash)
+            .unwrap_or_else(|| normalize_hash(info_hash));
         format!("{media_id}|{unit}|{hash}")
     }
 
@@ -1626,9 +1725,18 @@ impl PreflightService {
     /// follow `numbering` in the linked TMDb show. If the same hash was already
     /// seen from an IMDb/TMDb-numbered scraper (`show_first = true`), a later
     /// anime-native hit for the same hash never downgrades it back to cour-local.
-    pub fn note_native_numbering(&self, media_id: &str, unit: u16, info_hash: &str, numbering: NativeNumbering) {
+    pub fn note_native_numbering(
+        &self,
+        media_id: &str,
+        unit: u16,
+        info_hash: &str,
+        numbering: NativeNumbering,
+    ) {
         let key = Self::native_numbering_key(media_id, unit, info_hash);
-        let mut guard = self.native_numbering.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .native_numbering
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(&prev) = guard.get(&key)
             && prev.show_first
             && !numbering.show_first
@@ -1640,15 +1748,25 @@ impl PreflightService {
 
     /// How a play of native `media_id` unit `unit` should select `info_hash`'s
     /// file, when a resolve recorded it.
-    pub fn native_numbering(&self, media_id: &str, unit: u16, info_hash: &str) -> Option<NativeNumbering> {
+    pub fn native_numbering(
+        &self,
+        media_id: &str,
+        unit: u16,
+        info_hash: &str,
+    ) -> Option<NativeNumbering> {
         let key = Self::native_numbering_key(media_id, unit, info_hash);
-        self.native_numbering.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied()
+        self.native_numbering
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
     }
 
     /// Keyed by the canonical hash: hex and base32 spellings of one torrent
     /// share a mark.
     fn tmdb_numbered_key(media_id: &str, season: u16, episode: u16, info_hash: &str) -> String {
-        let hash = velvet_plugins::canonical_info_hash(info_hash).unwrap_or_else(|| normalize_hash(info_hash));
+        let hash = velvet_plugins::canonical_info_hash(info_hash)
+            .unwrap_or_else(|| normalize_hash(info_hash));
         format!("{media_id}|{season}|{episode}|{hash}")
     }
 
@@ -1656,7 +1774,10 @@ impl PreflightService {
     /// (the remap retry).
     pub fn note_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) {
         let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
-        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).note(key, true, TMDB_NUMBERED_CAPACITY);
+        self.tmdb_numbered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note(key, true, TMDB_NUMBERED_CAPACITY);
     }
 
     /// A later scrape found `info_hash` through an IMDb-numbered route too:
@@ -1664,14 +1785,27 @@ impl PreflightService {
     /// cleared entry never displaces a live mark).
     pub fn forget_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) {
         let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
-        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).forget(&key);
+        self.tmdb_numbered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(&key);
     }
 
     /// Whether a play of `info_hash` for these TMDb coordinates selects its
     /// file at TMDb's numbering (see [`Self::note_tmdb_numbered`]).
-    pub fn is_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) -> bool {
+    pub fn is_tmdb_numbered(
+        &self,
+        media_id: &str,
+        season: u16,
+        episode: u16,
+        info_hash: &str,
+    ) -> bool {
         let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
-        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(true)
+        self.tmdb_numbered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            == Some(true)
     }
 
     /// True at most once an hour: time to drop expired cache-state rows.
@@ -1717,8 +1851,15 @@ impl PreflightService {
         id
     }
 
-    pub(crate) fn note_adapter_attempt(&self, playback_id: &str, source: &crate::adapters::AdapterSource) {
-        if let Some(attempt) = self.attempts.lock().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn note_adapter_attempt(
+        &self,
+        playback_id: &str,
+        source: &crate::adapters::AdapterSource,
+    ) {
+        if let Some(attempt) = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get_mut(&playback_id.to_string())
         {
             attempt.adapter = Some(source.into());
@@ -1788,11 +1929,15 @@ impl PreflightService {
     pub(crate) fn playback_probe_signal(&self, playback_id: &str, cancelled: bool) {
         let probes = self.probing.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sender) = probes.signals.get(playback_id) {
-            sender.send_if_modified(|signal| {
-                match (*signal, cancelled) {
-                    (ProbeSignal::Cancelled, _) | (ProbeSignal::Started, false) => false,
-                    (_, true) => { *signal = ProbeSignal::Cancelled; true }
-                    (_, false) => { *signal = ProbeSignal::Started; true }
+            sender.send_if_modified(|signal| match (*signal, cancelled) {
+                (ProbeSignal::Cancelled, _) | (ProbeSignal::Started, false) => false,
+                (_, true) => {
+                    *signal = ProbeSignal::Cancelled;
+                    true
+                }
+                (_, false) => {
+                    *signal = ProbeSignal::Started;
+                    true
                 }
             });
         }
@@ -1800,11 +1945,7 @@ impl PreflightService {
 
     /// Check deduplication and settled facts before allocating a deferred task.
     /// Network reads stay off the playback request and use background permits.
-    pub(crate) async fn spawn_probe(
-        self: &Arc<Self>,
-        db: velvet_db::VelvetDb,
-        job: ProbeJob,
-    ) {
+    pub(crate) async fn spawn_probe(self: &Arc<Self>, db: velvet_db::VelvetDb, job: ProbeJob) {
         let key = (normalize_hash(&job.info_hash), job.file_key);
         let (sender, mut signal) = watch::channel(ProbeSignal::Pending);
         let guard = {
@@ -1815,18 +1956,28 @@ impl PreflightService {
             if let Some(attempt) = &job.attempt_id {
                 probes.signals.insert(attempt.clone(), sender.clone());
             }
-            PendingProbe { service: self.clone(), key, attempt_id: job.attempt_id.clone() }
+            PendingProbe {
+                service: self.clone(),
+                key,
+                attempt_id: job.attempt_id.clone(),
+            }
         };
         tokio::spawn(async move {
             // Keep a sender for clients that do not supply an attempt id.
             let _sender = sender;
-            let Ok(mut existing) = db.release_facts(std::slice::from_ref(&guard.key)).await else { return };
+            let Ok(mut existing) = db.release_facts(std::slice::from_ref(&guard.key)).await else {
+                return;
+            };
             let existing = existing.remove(&guard.key);
             if existing.as_ref().is_some_and(probe_settled) {
                 return;
             }
             if job.stored.is_none() {
-                let _ = tokio::time::timeout(PROBE_FALLBACK, signal.wait_for(|v| *v != ProbeSignal::Pending)).await;
+                let _ = tokio::time::timeout(
+                    PROBE_FALLBACK,
+                    signal.wait_for(|v| *v != ProbeSignal::Pending),
+                )
+                .await;
             }
             if *signal.borrow() == ProbeSignal::Cancelled {
                 return;
@@ -1894,7 +2045,12 @@ mod truth_decode_tests {
         };
         assert_eq!(read(json), "aac");
         assert_eq!(read(&format!("{json} trailing")), "");
-        assert_eq!(read(r#"[{"track_idx":1,"codec":"a\u0061c","lang":"en"},{"track_idx":2,"codec":"aac","title":123}]"#), "");
+        assert_eq!(
+            read(
+                r#"[{"track_idx":1,"codec":"a\u0061c","lang":"en"},{"track_idx":2,"codec":"aac","title":123}]"#
+            ),
+            ""
+        );
     }
 
     #[test]
@@ -1911,11 +2067,21 @@ mod truth_decode_tests {
             r#"[{"codec":"aac","track_idx":1,"lang":null}]"#.to_owned(),
         ] {
             let record = |out: &mut Vec<_>, track: TruthAudio<'_>| {
-                out.push((track._track_idx, track.codec.0.into_owned(), track.channels,
-                    track.lang.map(|lang| lang.0.into_owned()), track._title.map(|title| title.0.into_owned()),
-                    track.is_default, track.is_commentary));
+                out.push((
+                    track._track_idx,
+                    track.codec.0.into_owned(),
+                    track.channels,
+                    track.lang.map(|lang| lang.0.into_owned()),
+                    track._title.map(|title| title.0.into_owned()),
+                    track.is_default,
+                    track.is_commentary,
+                ));
             };
-            assert_eq!(fold_stored_tracks(&json, CompactTracks::audio, record), fold_tracks(&json, record), "{json}");
+            assert_eq!(
+                fold_stored_tracks(&json, CompactTracks::audio, record),
+                fold_tracks(&json, record),
+                "{json}"
+            );
         }
     }
 
@@ -1925,7 +2091,10 @@ mod truth_decode_tests {
             for second in b'a'..=b'z' {
                 let code = format!("{}{}", char::from(first), char::from(second));
                 for raw in [code.clone(), format!(" {code}_US ")] {
-                    assert_eq!(lang_code(Some(&raw)).as_deref(), crate::subtitles::normalize_lang_code(&raw).as_deref());
+                    assert_eq!(
+                        lang_code(Some(&raw)).as_deref(),
+                        crate::subtitles::normalize_lang_code(&raw).as_deref()
+                    );
                 }
             }
         }

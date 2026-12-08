@@ -31,10 +31,10 @@
 
 mod api;
 mod graph;
-pub(crate) mod search;
-mod spine;
 pub mod playheads;
 mod recall_index;
+pub(crate) mod search;
+mod spine;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -242,12 +242,20 @@ pub(crate) async fn write_work_rating(
     Ok(())
 }
 
-pub(crate) async fn read_work_rating(conn: &Connection, work_id: i64, source: &str) -> Result<Option<u8>> {
-    let mut rows = conn.query(
-        "SELECT score_100 FROM work_ratings WHERE work_id = ?1 AND source = ?2",
-        (work_id, source.to_owned()),
-    ).await?;
-    let Some(row) = rows.next().await? else { return Ok(None) };
+pub(crate) async fn read_work_rating(
+    conn: &Connection,
+    work_id: i64,
+    source: &str,
+) -> Result<Option<u8>> {
+    let mut rows = conn
+        .query(
+            "SELECT score_100 FROM work_ratings WHERE work_id = ?1 AND source = ?2",
+            (work_id, source.to_owned()),
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
     Ok(match row.get_value(0)? {
         TursoValue::Integer(score) if (1..=100).contains(&score) => Some(score as u8),
         _ => None,
@@ -288,7 +296,9 @@ async fn migrate_rating_withdrawals(conn: &Connection) -> Result<()> {
             SELECT work_id, source, score_100, votes, observed_at FROM work_ratings;
         DROP TABLE work_ratings;
         ALTER TABLE work_ratings_nullable RENAME TO work_ratings;",
-    ).await.context("failed to migrate work rating withdrawals")
+    )
+    .await
+    .context("failed to migrate work rating withdrawals")
 }
 
 /// Create Foundation 1 objects and require foreign-key enforcement (the
@@ -1435,7 +1445,10 @@ async fn create_legacy_works(
         let seed = seed_alias_target(&key, shaped);
         // A reserved key (an opt-in section's curated title) is created in
         // its section's domain, never in the domain its evidence suggests.
-        let domain = read(&cache.reserved_domains).get(&key).copied().unwrap_or(shaped);
+        let domain = read(&cache.reserved_domains)
+            .get(&key)
+            .copied()
+            .unwrap_or(shaped);
         let is_anilist_key = key.starts_with("al:");
         let compatible = |kind: EntityKind| match entity_kind {
             EntityKind::Movie => kind == EntityKind::Movie,
@@ -1460,7 +1473,9 @@ async fn create_legacy_works(
                     && kind == EntityKind::Special
                     && existing_domain == WorkDomain::Wrestling))
         {
-            if !pending.is_claimed(cache, work_id) && !has_projection_receipts(conn, work_id).await? {
+            if !pending.is_claimed(cache, work_id)
+                && !has_projection_receipts(conn, work_id).await?
+            {
                 alias_rows.push(alias_params(
                     LEGACY_NAMESPACE,
                     LEGACY_ALIAS_KIND,
@@ -1480,7 +1495,13 @@ async fn create_legacy_works(
             } else if is_anilist_key {
                 // Native `al:<id>` already maps to a real confirmed work: record progress against
                 // it directly rather than spawning a phantom duplicate legacy work.
-                pending.set(key, LegacyWork { work_id, domain: existing_domain });
+                pending.set(
+                    key,
+                    LegacyWork {
+                        work_id,
+                        domain: existing_domain,
+                    },
+                );
                 continue;
             }
         }

@@ -81,10 +81,13 @@ fn parsed_json(output: &Output, expected_code: i32) -> Value {
         Some(expected_code),
         "stdout: {out}\nstderr: {err}"
     );
-    serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid json ({e}): {out}\nstderr: {err}"))
+    serde_json::from_str(&out)
+        .unwrap_or_else(|e| panic!("invalid json ({e}): {out}\nstderr: {err}"))
 }
 
-async fn spawn_test_brain(cfg: BrainConfig) -> (String, Arc<BrainState>, tokio::task::JoinHandle<()>) {
+async fn spawn_test_brain(
+    cfg: BrainConfig,
+) -> (String, Arc<BrainState>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut cfg = cfg;
@@ -281,7 +284,9 @@ async fn system_update_endpoint_and_diagnostics_cache_and_auth() {
         .json()
         .await
         .unwrap();
-    let diag_update = diag.update.expect("diagnostics should include update status");
+    let diag_update = diag
+        .update
+        .expect("diagnostics should include update status");
     assert!(diag_update.update_available);
     assert_eq!(diag_update.latest_version.as_deref(), Some("9.9.0"));
     assert_eq!(gh_calls.load(Ordering::SeqCst), 1);
@@ -400,7 +405,10 @@ async fn cli_setup_scaffolds_idempotently_and_mints_fragment_setup_url_from_live
     );
     assert_eq!(live["brain_reachable"], json!(true));
     let setup_url = live["setup"]["setup_url"].as_str().unwrap();
-    assert!(setup_url.contains("/remote#setup?token="), "unexpected setup_url: {setup_url}");
+    assert!(
+        setup_url.contains("/remote#setup?token="),
+        "unexpected setup_url: {setup_url}"
+    );
     assert!(!setup_url.contains("?setup_token="));
     assert_eq!(live["setup"]["token"].as_str().unwrap().len(), 64);
 

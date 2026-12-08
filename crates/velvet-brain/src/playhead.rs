@@ -20,8 +20,13 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use velvet_db::{EnrolledRole, FenceOutcome, FencedProgress, HOUSEHOLD_VIEWER, LeaseOwner, Playhead, PlayheadKey, ProgressFence};
-use velvet_proto::{Audience, AudienceKind, PlaybackAction, RemoteEvent, WatchLeaseState, WatchProgress};
+use velvet_db::{
+    EnrolledRole, FenceOutcome, FencedProgress, HOUSEHOLD_VIEWER, LeaseOwner, Playhead,
+    PlayheadKey, ProgressFence,
+};
+use velvet_proto::{
+    Audience, AudienceKind, PlaybackAction, RemoteEvent, WatchLeaseState, WatchProgress,
+};
 
 use crate::watch::{Session, SourceRecord};
 use crate::{BrainState, ClientAccess};
@@ -64,7 +69,10 @@ impl Principal {
 /// A plain screen name from the browser's user agent (never shown to anyone but the
 /// household's own screens).
 fn screen_name(headers: &HeaderMap) -> String {
-    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
     let name = if ua.contains("iPhone") {
         "iPhone"
     } else if ua.contains("iPad") {
@@ -81,13 +89,23 @@ fn screen_name(headers: &HeaderMap) -> String {
     name.to_string()
 }
 
-pub(crate) fn principal(state: &BrainState, access: Option<&ClientAccess>, headers: &HeaderMap, peer: Option<IpAddr>) -> Principal {
+pub(crate) fn principal(
+    state: &BrainState,
+    access: Option<&ClientAccess>,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+) -> Principal {
     match access {
         Some(ClientAccess::Enrolled(EnrolledRole::Tv(device))) => Principal {
             id: format!("tv:{device}"),
             tv: Some(device.clone()),
             peer,
-            name: state.hub.device(device).map(|d| d.name).filter(|n| !n.is_empty()).unwrap_or_else(|| "TV".into()),
+            name: state
+                .hub
+                .device(device)
+                .map(|d| d.name)
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "TV".into()),
         },
         Some(ClientAccess::Enrolled(EnrolledRole::Remote)) => {
             let token = headers
@@ -97,10 +115,19 @@ pub(crate) fn principal(state: &BrainState, access: Option<&ClientAccess>, heade
                 .map(|(_, t)| t.trim())
                 .unwrap_or_default();
             let digest = velvet_artwork::sha256_hex(token.as_bytes());
-            Principal { id: format!("remote:{}", &digest[..16]), tv: None, peer, name: screen_name(headers) }
+            Principal {
+                id: format!("remote:{}", &digest[..16]),
+                tv: None,
+                peer,
+                name: screen_name(headers),
+            }
         }
         _ => Principal {
-            id: format!("lan:{}", peer.map(|p| p.to_string()).unwrap_or_else(|| "unknown".into())),
+            id: format!(
+                "lan:{}",
+                peer.map(|p| p.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            ),
             tv: None,
             peer,
             name: screen_name(headers),
@@ -116,7 +143,10 @@ fn speaking_tv(principal: &Principal, claimed: Option<&str>) -> Option<String> {
     if principal.enrolled() {
         return principal.tv.clone();
     }
-    claimed.map(str::trim).filter(|id| !id.is_empty() && id.len() <= 128).map(str::to_owned)
+    claimed
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .map(str::to_owned)
 }
 
 /// The viewer a TV writes under tonight (`None`: Guest night, nothing is saved).
@@ -128,18 +158,28 @@ pub(crate) fn tv_viewer(state: &BrainState, tv: Option<&str>) -> Option<String> 
 }
 
 fn owner_device(playhead: &Playhead) -> Option<String> {
-    playhead.owner_device.clone().filter(|d| !d.starts_with(SCREEN_PREFIX))
+    playhead
+        .owner_device
+        .clone()
+        .filter(|d| !d.starts_with(SCREEN_PREFIX))
 }
 
 /// Tell the screens that care that the playhead for `media_id` changed hands. The
 /// household's playhead goes to every screen. A named viewer's is theirs alone: it never
 /// reaches the household's TVs, only the TVs whose lease it was (`previous`) or is now,
 /// and those only while they are playing for that viewer or under one of the two ids.
-pub(crate) fn broadcast_moved(state: &BrainState, media_id: &str, playhead: &Playhead, previous: Option<&Playhead>) {
+pub(crate) fn broadcast_moved(
+    state: &BrainState,
+    media_id: &str,
+    playhead: &Playhead,
+    previous: Option<&Playhead>,
+) {
     let season = u16::try_from(playhead.key.season_num).ok();
     let episode = u16::try_from(playhead.key.unit_num).ok();
     let viewer = playhead.key.viewer_id.clone();
-    let prev_playback_id = previous.map(|p| p.playback_id.clone()).or_else(|| playhead.prev_playback_id.clone());
+    let prev_playback_id = previous
+        .map(|p| p.playback_id.clone())
+        .or_else(|| playhead.prev_playback_id.clone());
     let event = RemoteEvent::PlayheadMoved {
         media_id: media_id.to_string(),
         season,
@@ -156,13 +196,27 @@ pub(crate) fn broadcast_moved(state: &BrainState, media_id: &str, playhead: &Pla
         state.hub.broadcast_playhead_moved(&event);
         return;
     }
-    let ids: Vec<&str> = [Some(playhead.playback_id.as_str()), prev_playback_id.as_deref()].into_iter().flatten().collect();
-    let mut targets: Vec<String> = [previous.and_then(owner_device), owner_device(playhead)].into_iter().flatten().collect();
+    let ids: Vec<&str> = [
+        Some(playhead.playback_id.as_str()),
+        prev_playback_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut targets: Vec<String> = [previous.and_then(owner_device), owner_device(playhead)]
+        .into_iter()
+        .flatten()
+        .collect();
     targets.dedup();
     for tv in targets {
-        let Some(np) = state.hub.device(&tv).and_then(|d| d.now_playing) else { continue };
+        let Some(np) = state.hub.device(&tv).and_then(|d| d.now_playing) else {
+            continue;
+        };
         let for_viewer = state.hub.audience(&tv).viewer_id().as_deref() == Some(viewer.as_str());
-        let under_lease = np.playback_id.as_deref().is_some_and(|id| ids.contains(&id));
+        let under_lease = np
+            .playback_id
+            .as_deref()
+            .is_some_and(|id| ids.contains(&id));
         if for_viewer || under_lease {
             state.hub.send_to_device(&tv, &event);
         }
@@ -201,8 +255,15 @@ pub(crate) struct PlayStarted<'a> {
 }
 
 /// Mint the play's `playback_id` and take the lease for its unit. Always returns an id.
-pub(crate) async fn after_play(state: &Arc<BrainState>, principal: &Principal, play: PlayStarted<'_>) -> String {
-    let playback_id = play.attempt_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+pub(crate) async fn after_play(
+    state: &Arc<BrainState>,
+    principal: &Principal,
+    play: PlayStarted<'_>,
+) -> String {
+    let playback_id = play
+        .attempt_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let tv = speaking_tv(principal, play.claimed_device);
     if let Some(source) = play.source {
         state.watch.remember_source(
@@ -228,12 +289,26 @@ pub(crate) async fn after_play(state: &Arc<BrainState>, principal: &Principal, p
     let mut owner = principal.owner();
     if let Some(tv) = &tv {
         owner.device = Some(tv.clone());
-        if let Some(name) = state.hub.device(tv).map(|d| d.name).filter(|n| !n.is_empty()) {
+        if let Some(name) = state
+            .hub
+            .device(tv)
+            .map(|d| d.name)
+            .filter(|n| !n.is_empty())
+        {
             owner.name = name;
         }
     }
-    match state.db.acquire_playhead(&key, &owner, &playback_id, None).await {
-        Ok(acquired) if acquired.moved => broadcast_moved(state, media_id, &acquired.playhead, acquired.previous.as_ref()),
+    match state
+        .db
+        .acquire_playhead(&key, &owner, &playback_id, None)
+        .await
+    {
+        Ok(acquired) if acquired.moved => broadcast_moved(
+            state,
+            media_id,
+            &acquired.playhead,
+            acquired.previous.as_ref(),
+        ),
         Ok(_) => {}
         Err(err) => tracing::warn!(error = %err, "failed to take the playhead lease"),
     }
@@ -299,11 +374,23 @@ pub(crate) async fn progress(
     Json(report): Json<ProgressReport>,
 ) -> Response {
     let peer = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let principal = principal(&state, access.as_ref().map(|Extension(a)| a), &headers, peer);
+    let principal = principal(
+        &state,
+        access.as_ref().map(|Extension(a)| a),
+        &headers,
+        peer,
+    );
     let mut progress = report.progress;
     progress.media_id = progress.media_id.trim().to_string();
-    if progress.media_id.is_empty() || !progress.position_secs.is_finite() || progress.position_secs < 0.0 {
-        return crate::http::api_error(StatusCode::BAD_REQUEST, "progress needs a media_id and a position").into_response();
+    if progress.media_id.is_empty()
+        || !progress.position_secs.is_finite()
+        || progress.position_secs < 0.0
+    {
+        return crate::http::api_error(
+            StatusCode::BAD_REQUEST,
+            "progress needs a media_id and a position",
+        )
+        .into_response();
     }
     progress.percent = progress.percent.clamp(0.0, 100.0);
     if let Some(id) = report.lease_id {
@@ -316,7 +403,8 @@ pub(crate) async fn progress(
     } else {
         let stopped = report.playback_stopped || progress.percent >= 100.0;
         let lan = crate::http::direct_lan_peer(&state, connect.as_ref(), &headers);
-        let direct_peer = crate::http::peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers));
+        let direct_peer =
+            crate::http::peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers));
         let origin = crate::debrid_play::RouteOrigin::from_peer(lan, direct_peer);
         let viewer = crate::debrid_play::Viewer {
             peer: direct_peer,
@@ -324,15 +412,26 @@ pub(crate) async fn progress(
             season: progress.season,
             episode: progress.episode,
         };
-        let cleared = state.preflight.debrid_routes.progress(origin, &viewer, stopped);
-        if stopped && !cleared && crate::parse_anilist_id(&progress.media_id).is_some()
-            && let Ok(ids) = state.db.native_work_ids_for_media(&[&progress.media_id]).await
+        let cleared = state
+            .preflight
+            .debrid_routes
+            .progress(origin, &viewer, stopped);
+        if stopped
+            && !cleared
+            && crate::parse_anilist_id(&progress.media_id).is_some()
+            && let Ok(ids) = state
+                .db
+                .native_work_ids_for_media(&[&progress.media_id])
+                .await
             && let Some(work) = ids.get(&progress.media_id)
         {
             // Print Pins can be registered under their internal work id.
             let _ = state.preflight.debrid_routes.progress(
                 origin,
-                &crate::debrid_play::Viewer { media_id: Some(&format!("work:{work}")), ..viewer },
+                &crate::debrid_play::Viewer {
+                    media_id: Some(&format!("work:{work}")),
+                    ..viewer
+                },
                 true,
             );
         }
@@ -345,7 +444,10 @@ pub(crate) async fn progress(
     let viewer = match report.viewer_id.as_deref() {
         Some(raw) => match parse_viewer(raw) {
             Ok(viewer) => viewer,
-            Err(()) => return crate::http::api_error(StatusCode::BAD_REQUEST, "unknown viewer").into_response(),
+            Err(()) => {
+                return crate::http::api_error(StatusCode::BAD_REQUEST, "unknown viewer")
+                    .into_response();
+            }
         },
         None => tv_viewer(&state, tv.as_deref()),
     };
@@ -363,8 +465,7 @@ pub(crate) async fn progress(
                 .watch
                 .source(pid)
                 .or_else(|| state.watch.session_source_by_playback_id(pid))
-        })
-    {
+        }) {
         Some(src) => match src.adapter() {
             Some((a, _)) => (Some((a.adapter_id.clone(), a.item_uid.clone())), false),
             None => (None, true), // Debrid or local disk play: never scrobble to an external adapter.
@@ -372,8 +473,15 @@ pub(crate) async fn progress(
         None => (None, false),
     };
     let probe_playback = report.playback_id.clone();
-    let fence = match report.playback_id.map(|p| p.trim().to_string()).filter(|p| !p.is_empty() && p.len() <= 64) {
-        Some(playback_id) => ProgressFence::Lease { playback_id, event_seq: report.event_seq },
+    let fence = match report
+        .playback_id
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty() && p.len() <= 64)
+    {
+        Some(playback_id) => ProgressFence::Lease {
+            playback_id,
+            event_seq: report.event_seq,
+        },
         None => ProgressFence::Legacy,
     };
     let mut writer = principal.owner();
@@ -383,7 +491,9 @@ pub(crate) async fn progress(
         // progress without one (or a playback_id): only when there is no credential at all do
         // we clear `device` and match by peer; an enrolled remote keeps its `screen:` id so it
         // can never match a TV lease by shared transport peer.
-        None if matches!(fence, ProgressFence::Legacy) && !principal.enrolled() => writer.device = None,
+        None if matches!(fence, ProgressFence::Legacy) && !principal.enrolled() => {
+            writer.device = None
+        }
         None => {}
     }
     let target = crate::series::progress_series_season(&progress);
@@ -398,21 +508,33 @@ pub(crate) async fn progress(
         progress,
         fence,
         writer,
-        timer_bookmark_secs: report.timer_bookmark_secs.filter(|t| t.is_finite() && *t >= 0.0),
+        timer_bookmark_secs: report
+            .timer_bookmark_secs
+            .filter(|t| t.is_finite() && *t >= 0.0),
         received_at: chrono::Utc::now(),
     };
     let outcome = match state.db.apply_fenced_progress(write).await {
         Ok(outcome) => outcome,
-        Err(err) => return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+        Err(err) => {
+            return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+        }
     };
     match outcome {
-        FenceOutcome::Applied { changed, progress, .. } => {
-            if let Some(id) = probe_playback.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        FenceOutcome::Applied {
+            changed, progress, ..
+        } => {
+            if let Some(id) = probe_playback
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
                 if report.playback_stopped {
                     state.watch.release_direct_playback(id);
                 }
                 if report.playback_stopped || progress.position_secs > 0.0 {
-                    state.preflight.playback_probe_signal(id, report.playback_stopped);
+                    state
+                        .preflight
+                        .playback_probe_signal(id, report.playback_stopped);
                 }
             }
             // Only household history is broadcast (a named viewer's lives on their lease).
@@ -421,17 +543,19 @@ pub(crate) async fn progress(
                 // Non-blocking opt-in outbound scrobble to Jellyfin/Plex adapters.
                 // Only fired for household progress after Turso commits, never for debrid/local plays.
                 if !skip_adapter_scrobble {
-                    state.adapters.enqueue_scrobble(crate::adapters::ScrobbleEvent::Progress {
-                        media_id: progress.media_id.clone(),
-                        kind: progress.kind,
-                        season: progress.season,
-                        episode: progress.episode,
-                        position_secs: progress.position_secs,
-                        duration_secs: progress.duration_secs,
-                        watched: progress.watched,
-                        stopped: report.playback_stopped,
-                        origin_adapter,
-                    });
+                    state
+                        .adapters
+                        .enqueue_scrobble(crate::adapters::ScrobbleEvent::Progress {
+                            media_id: progress.media_id.clone(),
+                            kind: progress.kind,
+                            season: progress.season,
+                            episode: progress.episode,
+                            position_secs: progress.position_secs,
+                            duration_secs: progress.duration_secs,
+                            watched: progress.watched,
+                            stopped: report.playback_stopped,
+                            origin_adapter,
+                        });
                 }
             }
             if let Some((tmdb_id, season)) = target
@@ -466,7 +590,8 @@ fn tv_still_on(state: &BrainState, tv: &str, meta: &crate::watch::SessionMeta) -
     match (np.playback_id.as_deref(), meta.from_playback_id.as_deref()) {
         (Some(now), Some(caught)) => now == caught,
         _ => {
-            velvet_db::canonical_history_key(&np.media_id) == velvet_db::canonical_history_key(&meta.media_id)
+            velvet_db::canonical_history_key(&np.media_id)
+                == velvet_db::canonical_history_key(&meta.media_id)
                 && (np.season.is_none() || np.season == meta.season)
                 && (np.episode.is_none() || np.episode == meta.episode)
         }
@@ -498,7 +623,10 @@ pub(crate) async fn claim_for_session(
     let meta = &session.meta;
     let _gate = session.claim_gate.lock().await;
     if session.is_closed() {
-        return Err(Box::new(crate::http::api_error(StatusCode::NOT_FOUND, "watch session not found").into_response()));
+        return Err(Box::new(
+            crate::http::api_error(StatusCode::NOT_FOUND, "watch session not found")
+                .into_response(),
+        ));
     }
     let viewer = meta.audience.viewer_id();
     if session.claimed.load(Ordering::SeqCst) {
@@ -506,8 +634,19 @@ pub(crate) async fn claim_for_session(
             Some(_) => match state.db.playhead_by_playback(&session.playback_id).await {
                 Ok(Some(current)) => Ok(lease_state(&current)),
                 Ok(None) => {
-                    let key = PlayheadKey::for_media(viewer.as_deref().unwrap_or(HOUSEHOLD_VIEWER), &meta.media_id, meta.season, meta.episode);
-                    let owner = state.db.playhead(&key).await.ok().flatten().map(|p| p.owner_name);
+                    let key = PlayheadKey::for_media(
+                        viewer.as_deref().unwrap_or(HOUSEHOLD_VIEWER),
+                        &meta.media_id,
+                        meta.season,
+                        meta.episode,
+                    );
+                    let owner = state
+                        .db
+                        .playhead(&key)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|p| p.owner_name);
                     Err(Box::new(superseded_claim(owner.as_deref())))
                 }
                 Err(err) => Err(Box::new(internal(err))),
@@ -523,15 +662,32 @@ pub(crate) async fn claim_for_session(
             // write, no broadcast, no pause.
             let acquired = state
                 .db
-                .acquire_playhead_expecting(&key, &principal.owner(), &session.playback_id, Some(position), meta.expected_lease.as_ref())
+                .acquire_playhead_expecting(
+                    &key,
+                    &principal.owner(),
+                    &session.playback_id,
+                    Some(position),
+                    meta.expected_lease.as_ref(),
+                )
                 .await
                 .map_err(|err| Box::new(internal(err)))?;
             let Some(acquired) = acquired else {
-                let owner = state.db.playhead(&key).await.ok().flatten().map(|p| p.owner_name);
+                let owner = state
+                    .db
+                    .playhead(&key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|p| p.owner_name);
                 return Err(Box::new(superseded_claim(owner.as_deref())));
             };
             if acquired.moved {
-                broadcast_moved(state, &meta.media_id, &acquired.playhead, acquired.previous.as_ref());
+                broadcast_moved(
+                    state,
+                    &meta.media_id,
+                    &acquired.playhead,
+                    acquired.previous.as_ref(),
+                );
             }
             lease_state(&acquired.playhead)
         }
@@ -544,7 +700,11 @@ pub(crate) async fn claim_for_session(
     {
         state.hub.send_to_device(
             tv,
-            &RemoteEvent::PlaybackControl { target_device_id: tv.to_string(), action: PlaybackAction::Pause, seek_secs: None },
+            &RemoteEvent::PlaybackControl {
+                target_device_id: tv.to_string(),
+                action: PlaybackAction::Pause,
+                seek_secs: None,
+            },
         );
     }
     Ok(lease)
@@ -563,7 +723,10 @@ fn guest_lease(session: &Session, principal: &Principal, position: f64) -> Watch
 /// Undo a catch: the lease goes back to the screen it came from, which resumes (only if
 /// it is still on the title it was caught from). A TV-less Play Here session has no
 /// source screen to undo back to.
-pub(crate) async fn undo_catch(state: &Arc<BrainState>, session: &Arc<Session>) -> Result<Option<WatchLeaseState>, crate::http::ApiError> {
+pub(crate) async fn undo_catch(
+    state: &Arc<BrainState>,
+    session: &Arc<Session>,
+) -> Result<Option<WatchLeaseState>, crate::http::ApiError> {
     if session.meta.from_device.is_none() {
         return Ok(None);
     }
@@ -597,7 +760,11 @@ pub(crate) async fn undo_catch(state: &Arc<BrainState>, session: &Arc<Session>) 
     {
         state.hub.send_to_device(
             tv,
-            &RemoteEvent::PlaybackControl { target_device_id: tv.to_string(), action: PlaybackAction::Play, seek_secs: None },
+            &RemoteEvent::PlaybackControl {
+                target_device_id: tv.to_string(),
+                action: PlaybackAction::Play,
+                seek_secs: None,
+            },
         );
     }
     Ok(restored.as_ref().map(lease_state))
@@ -606,7 +773,10 @@ pub(crate) async fn undo_catch(state: &Arc<BrainState>, session: &Arc<Session>) 
 /// Subtitles for a session's title: one search, with Cue-Clock leases against the
 /// session's own server-owned source when it is Matroska. Returns `None` on a transient
 /// provider error so the session does not cache an empty list permanently.
-pub(crate) async fn session_subtitles(state: &Arc<BrainState>, session: &Session) -> Option<Vec<velvet_proto::ExternalSubtitle>> {
+pub(crate) async fn session_subtitles(
+    state: &Arc<BrainState>,
+    session: &Session,
+) -> Option<Vec<velvet_proto::ExternalSubtitle>> {
     source_subtitles(
         state,
         &session.source,
@@ -630,12 +800,21 @@ pub(crate) async fn source_subtitles(
     peer: Option<std::net::IpAddr>,
 ) -> Option<Vec<velvet_proto::ExternalSubtitle>> {
     if let Some(local) = source.local() {
-        let sidecars = state.db.local_sidecars(&local.file.file_id).await.unwrap_or_default();
+        let sidecars = state
+            .db
+            .local_sidecars(&local.file.file_id)
+            .await
+            .unwrap_or_default();
         let langs = [
             preferred_subtitle_lang.unwrap_or("en").to_string(),
             "en".into(),
         ];
-        return Some(crate::local::stream::subtitles_for(&state.local.tickets, local, &sidecars, &langs));
+        return Some(crate::local::stream::subtitles_for(
+            &state.local.tickets,
+            local,
+            &sidecars,
+            &langs,
+        ));
     }
     if let Some((adapter_src, adapters)) = source.adapter() {
         let langs = [
@@ -682,7 +861,9 @@ pub(crate) async fn source_subtitles(
             source.url(),
             source.headers(),
         );
-        state.lease_subtitle_sync(&request, &mut response.subtitles, peer).await;
+        state
+            .lease_subtitle_sync(&request, &mut response.subtitles, peer)
+            .await;
     }
     Some(response.subtitles)
 }
@@ -712,12 +893,25 @@ mod tests {
 
     #[test]
     fn screen_owners_never_look_like_tvs() {
-        let phone = Principal { id: "remote:abcd".into(), tv: None, peer: None, name: "iPhone".into() };
+        let phone = Principal {
+            id: "remote:abcd".into(),
+            tv: None,
+            peer: None,
+            name: "iPhone".into(),
+        };
         assert_eq!(phone.owner().device.as_deref(), Some("screen:remote:abcd"));
-        let tv = Principal { id: "tv:lr".into(), tv: Some("lr".into()), peer: None, name: "Living Room".into() };
+        let tv = Principal {
+            id: "tv:lr".into(),
+            tv: Some("lr".into()),
+            peer: None,
+            name: "Living Room".into(),
+        };
         assert_eq!(tv.owner().device.as_deref(), Some("lr"));
         let mut headers = HeaderMap::new();
-        headers.insert(header::USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)".parse().unwrap());
+        headers.insert(
+            header::USER_AGENT,
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)".parse().unwrap(),
+        );
         assert_eq!(screen_name(&headers), "iPhone");
     }
 }

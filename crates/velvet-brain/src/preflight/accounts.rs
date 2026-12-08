@@ -62,7 +62,10 @@ struct Snapshot {
 
 impl Snapshot {
     fn reset(&mut self, generation: u64) {
-        *self = Snapshot { generation, ..Snapshot::default() };
+        *self = Snapshot {
+            generation,
+            ..Snapshot::default()
+        };
     }
 }
 
@@ -87,7 +90,10 @@ impl AccountSnapshots {
         let mut all = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let snap = all.entry(provider.to_string()).or_default();
         if generation < snap.generation {
-            let mut stale = Snapshot { generation, ..Snapshot::default() };
+            let mut stale = Snapshot {
+                generation,
+                ..Snapshot::default()
+            };
             return f(&mut stale);
         }
         if snap.generation != generation {
@@ -98,10 +104,22 @@ impl AccountSnapshots {
 
     /// When the account listing that showed `hash` ready began, if the
     /// snapshot is current and fresh enough to serve.
-    pub fn ready_since(&self, provider: &str, hash: &str, generation: u64, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn ready_since(
+        &self,
+        provider: &str,
+        hash: &str,
+        generation: u64,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
         self.with(provider, generation, |snap| {
-            let fresh = snap.completed_at.is_some_and(|at| age(now, at) <= MAX_SERVED_AGE);
-            if fresh { snap.live.get(hash).copied() } else { None }
+            let fresh = snap
+                .completed_at
+                .is_some_and(|at| age(now, at) <= MAX_SERVED_AGE);
+            if fresh {
+                snap.live.get(hash).copied()
+            } else {
+                None
+            }
         })
     }
 
@@ -110,7 +128,10 @@ impl AccountSnapshots {
     /// older credentials leaves a newer account's snapshot alone.
     pub fn invalidate(&self, provider: &str, hash: &str, generation: u64, now: DateTime<Utc>) {
         let mut all = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(snap) = all.get_mut(provider).filter(|snap| snap.generation == generation) {
+        if let Some(snap) = all
+            .get_mut(provider)
+            .filter(|snap| snap.generation == generation)
+        {
             snap.live.remove(hash);
             snap.staging.remove(hash);
             if snap.fences.len() >= MAX_FENCES {
@@ -127,7 +148,9 @@ impl AccountSnapshots {
             if snap.refreshing || snap.backoff_until.is_some_and(|until| now < until) {
                 return None;
             }
-            let stale = snap.completed_at.is_none_or(|at| age(now, at) >= REFRESH_EVERY);
+            let stale = snap
+                .completed_at
+                .is_none_or(|at| age(now, at) >= REFRESH_EVERY);
             if !stale && snap.cursor.is_none() {
                 return None;
             }
@@ -140,7 +163,10 @@ impl AccountSnapshots {
                     now
                 }
             };
-            Some(Tick { cursor: snap.cursor.clone(), sweep_started })
+            Some(Tick {
+                cursor: snap.cursor.clone(),
+                sweep_started,
+            })
         })
     }
 
@@ -156,7 +182,9 @@ impl AccountSnapshots {
         now: DateTime<Utc>,
     ) -> bool {
         let mut all = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(snap) = all.get_mut(provider) else { return false };
+        let Some(snap) = all.get_mut(provider) else {
+            return false;
+        };
         if snap.generation != generation || snap.sweep_started != Some(sweep_started) {
             return false;
         }
@@ -165,7 +193,11 @@ impl AccountSnapshots {
                 break;
             }
             // A failed play after this sweep began wins over the listing.
-            if snap.fences.get(&hash.info_hash).is_some_and(|at| *at >= sweep_started) {
+            if snap
+                .fences
+                .get(&hash.info_hash)
+                .is_some_and(|at| *at >= sweep_started)
+            {
                 continue;
             }
             snap.staging.insert(hash.info_hash.clone(), sweep_started);
@@ -191,7 +223,8 @@ impl AccountSnapshots {
         {
             snap.refreshing = false;
             if failed {
-                snap.backoff_until = Some(now + chrono::Duration::from_std(FAILURE_BACKOFF).unwrap_or_default());
+                snap.backoff_until =
+                    Some(now + chrono::Duration::from_std(FAILURE_BACKOFF).unwrap_or_default());
             }
         }
     }
@@ -221,14 +254,19 @@ pub async fn refresh(
         }
         let deadline = tokio::time::Instant::now() + PAGE_BUDGET_WAIT;
         let cost = velvet_plugins::ACCOUNT_PAGE_ALLOWANCE as f64;
-        let permit = match budget.acquire(&[provider.as_str()], Priority::Background, cost, deadline).await {
+        let permit = match budget
+            .acquire(&[provider.as_str()], Priority::Background, cost, deadline)
+            .await
+        {
             Ok(permit) => permit,
             Err(err) => {
                 tracing::debug!(plugin = %provider, error = %err, "account refresh deferred");
                 break;
             }
         };
-        let outcome = plugins.debrid_account_hashes(&provider, cursor.as_deref(), Some(generation)).await;
+        let outcome = plugins
+            .debrid_account_hashes(&provider, cursor.as_deref(), Some(generation))
+            .await;
         // The cooldown goes in before the permit refunds and wakes waiters:
         // the upstream's own backoff, else the plugin's typed limit.
         let typed_wait = match &outcome.result {
@@ -237,7 +275,11 @@ pub async fn refresh(
         };
         if outcome.meter.rate_limited || typed_wait.is_some() {
             // The upstream's header wins; else the plugin's own figure.
-            let wait = outcome.meter.retry_after.or(typed_wait.flatten()).unwrap_or(Duration::from_secs(30));
+            let wait = outcome
+                .meter
+                .retry_after
+                .or(typed_wait.flatten())
+                .unwrap_or(Duration::from_secs(30));
             budget.penalize(&provider, wait);
         }
         permit.settle(outcome.meter.requests as f64);
@@ -271,7 +313,11 @@ mod tests {
         HashPage {
             hashes: hashes
                 .iter()
-                .map(|(h, s)| AccountHash { info_hash: h.to_string(), state: *s, account_ref: None })
+                .map(|(h, s)| AccountHash {
+                    info_hash: h.to_string(),
+                    state: *s,
+                    account_ref: None,
+                })
                 .collect(),
             has_more: more,
             next_cursor: more.then(|| "2".to_string()),
@@ -287,22 +333,51 @@ mod tests {
         let t0 = Utc::now();
         let tick = snaps.claim("rd", 1, t0).unwrap();
         assert!(snaps.claim("rd", 1, t0).is_none(), "single-flight");
-        assert!(snaps.publish("rd", 1, tick.sweep_started, &page(&[(A, CacheAnswer::Ready)], true), t0));
-        assert_eq!(snaps.ready_since("rd", A, 1, t0), None, "a half sweep is not served");
-        assert!(!snaps.publish("rd", 1, tick.sweep_started, &page(&[(B, CacheAnswer::Pending)], false), t0));
+        assert!(snaps.publish(
+            "rd",
+            1,
+            tick.sweep_started,
+            &page(&[(A, CacheAnswer::Ready)], true),
+            t0
+        ));
+        assert_eq!(
+            snaps.ready_since("rd", A, 1, t0),
+            None,
+            "a half sweep is not served"
+        );
+        assert!(!snaps.publish(
+            "rd",
+            1,
+            tick.sweep_started,
+            &page(&[(B, CacheAnswer::Pending)], false),
+            t0
+        ));
         snaps.release("rd", 1, false, t0);
         assert_eq!(snaps.ready_since("rd", A, 1, t0), Some(tick.sweep_started));
-        assert_eq!(snaps.ready_since("rd", B, 1, t0), None, "only ready hashes are positive");
+        assert_eq!(
+            snaps.ready_since("rd", B, 1, t0),
+            None,
+            "only ready hashes are positive"
+        );
 
         // The next sweep no longer lists A: it is retired.
         let t1 = t0 + chrono::Duration::minutes(11);
         let tick = snaps.claim("rd", 1, t1).unwrap();
-        snaps.publish("rd", 1, tick.sweep_started, &page(&[(B, CacheAnswer::Ready)], false), t1);
+        snaps.publish(
+            "rd",
+            1,
+            tick.sweep_started,
+            &page(&[(B, CacheAnswer::Ready)], false),
+            t1,
+        );
         snaps.release("rd", 1, false, t1);
         assert_eq!(snaps.ready_since("rd", A, 1, t1), None);
         assert!(snaps.ready_since("rd", B, 1, t1).is_some());
         // Too old to serve.
-        assert_eq!(snaps.ready_since("rd", B, 1, t1 + chrono::Duration::minutes(31)), None);
+        assert_eq!(
+            snaps.ready_since("rd", B, 1, t1 + chrono::Duration::minutes(31)),
+            None
+        );
     }
 
     #[test]
@@ -310,12 +385,24 @@ mod tests {
         let snaps = AccountSnapshots::default();
         let t0 = Utc::now();
         let tick = snaps.claim("rd", 2, t0).unwrap();
-        snaps.publish("rd", 2, tick.sweep_started, &page(&[(A, CacheAnswer::Ready)], false), t0);
+        snaps.publish(
+            "rd",
+            2,
+            tick.sweep_started,
+            &page(&[(A, CacheAnswer::Ready)], false),
+            t0,
+        );
         snaps.release("rd", 2, false, t0);
         // A reader, a sweep and a failed play still holding generation 1.
         assert_eq!(snaps.ready_since("rd", A, 1, t0), None);
         assert!(snaps.claim("rd", 1, t0).is_some_and(|stale| {
-            !snaps.publish("rd", 1, stale.sweep_started, &page(&[(B, CacheAnswer::Ready)], false), t0)
+            !snaps.publish(
+                "rd",
+                1,
+                stale.sweep_started,
+                &page(&[(B, CacheAnswer::Ready)], false),
+                t0,
+            )
         }));
         snaps.invalidate("rd", A, 1, t0);
         // Generation 2 is untouched.
@@ -331,24 +418,50 @@ mod tests {
         // A play fails while the sweep is in flight: the sweep cannot
         // republish the hash.
         snaps.invalidate("rd", A, 1, t0 + chrono::Duration::seconds(1));
-        snaps.publish("rd", 1, tick.sweep_started, &page(&[(A, CacheAnswer::Ready)], false), t0);
+        snaps.publish(
+            "rd",
+            1,
+            tick.sweep_started,
+            &page(&[(A, CacheAnswer::Ready)], false),
+            t0,
+        );
         snaps.release("rd", 1, false, t0);
         assert_eq!(snaps.ready_since("rd", A, 1, t0), None);
 
         // A credential rotation drops everything and rejects old pages.
         let t1 = t0 + chrono::Duration::minutes(11);
         let tick = snaps.claim("rd", 1, t1).unwrap();
-        snaps.publish("rd", 1, tick.sweep_started, &page(&[(B, CacheAnswer::Ready)], false), t1);
+        snaps.publish(
+            "rd",
+            1,
+            tick.sweep_started,
+            &page(&[(B, CacheAnswer::Ready)], false),
+            t1,
+        );
         snaps.release("rd", 1, false, t1);
         assert!(snaps.ready_since("rd", B, 1, t1).is_some());
         assert_eq!(snaps.ready_since("rd", B, 2, t1), None);
-        assert!(!snaps.publish("rd", 1, tick.sweep_started, &page(&[(A, CacheAnswer::Ready)], false), t1));
+        assert!(!snaps.publish(
+            "rd",
+            1,
+            tick.sweep_started,
+            &page(&[(A, CacheAnswer::Ready)], false),
+            t1
+        ));
 
         // A failed tick backs off.
         let tick = snaps.claim("rd", 2, t1).unwrap();
         let _ = tick;
         snaps.release("rd", 2, true, t1);
-        assert!(snaps.claim("rd", 2, t1 + chrono::Duration::seconds(30)).is_none());
-        assert!(snaps.claim("rd", 2, t1 + chrono::Duration::minutes(3)).is_some());
+        assert!(
+            snaps
+                .claim("rd", 2, t1 + chrono::Duration::seconds(30))
+                .is_none()
+        );
+        assert!(
+            snaps
+                .claim("rd", 2, t1 + chrono::Duration::minutes(3))
+                .is_some()
+        );
     }
 }

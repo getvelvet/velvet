@@ -66,7 +66,9 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)
         .await
         .context("failed to migrate the playhead lease schema")?;
-    let mut columns = conn.query("PRAGMA table_info(playhead_retired)", ()).await?;
+    let mut columns = conn
+        .query("PRAGMA table_info(playhead_retired)", ())
+        .await?;
     let mut has_seq = false;
     while let Some(row) = columns.next().await? {
         if row.get::<String>(1)? == "last_event_seq" {
@@ -75,9 +77,12 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     }
     drop(columns);
     if !has_seq {
-        conn.execute("ALTER TABLE playhead_retired ADD COLUMN last_event_seq INTEGER", ())
-            .await
-            .context("failed to add the retired event_seq floor")?;
+        conn.execute(
+            "ALTER TABLE playhead_retired ADD COLUMN last_event_seq INTEGER",
+            (),
+        )
+        .await
+        .context("failed to add the retired event_seq floor")?;
     }
     Ok(())
 }
@@ -98,10 +103,19 @@ pub struct PlayheadKey {
 impl PlayheadKey {
     /// The key a progress row or play request for `media_id` lands on. `series:` /
     /// `anime:` / `tv:` spellings share one title (the history key).
-    pub fn for_media(viewer_id: &str, media_id: &str, season: Option<u16>, episode: Option<u16>) -> Self {
+    pub fn for_media(
+        viewer_id: &str,
+        media_id: &str,
+        season: Option<u16>,
+        episode: Option<u16>,
+    ) -> Self {
         let viewer = viewer_id.trim();
         Self {
-            viewer_id: if viewer.is_empty() { HOUSEHOLD_VIEWER.into() } else { viewer.into() },
+            viewer_id: if viewer.is_empty() {
+                HOUSEHOLD_VIEWER.into()
+            } else {
+                viewer.into()
+            },
             title_key: canonical_history_key(media_id.trim()),
             season_num: season.map_or(-1, i64::from),
             unit_num: episode.map_or(-1, i64::from),
@@ -109,7 +123,12 @@ impl PlayheadKey {
     }
 
     pub fn of_progress(viewer_id: &str, progress: &WatchProgress) -> Self {
-        Self::for_media(viewer_id, &progress.media_id, progress.season, progress.episode)
+        Self::for_media(
+            viewer_id,
+            &progress.media_id,
+            progress.season,
+            progress.episode,
+        )
     }
 }
 
@@ -182,7 +201,10 @@ impl LeaseExpectation {
     pub fn holds(&self, current: Option<&Playhead>) -> bool {
         let Some(current) = current else { return true };
         (self.playback_id.is_some() || self.epoch.is_some())
-            && self.playback_id.as_deref().is_none_or(|id| id == current.playback_id)
+            && self
+                .playback_id
+                .as_deref()
+                .is_none_or(|id| id == current.playback_id)
             && self.epoch.is_none_or(|epoch| epoch == current.epoch)
     }
 }
@@ -191,7 +213,10 @@ impl LeaseExpectation {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProgressFence {
     /// A write under a minted `playback_id` (optionally sequenced).
-    Lease { playback_id: String, event_seq: Option<i64> },
+    Lease {
+        playback_id: String,
+        event_seq: Option<i64>,
+    },
     /// An older writer that sends no `playback_id`.
     Legacy,
 }
@@ -211,7 +236,11 @@ pub struct FencedProgress {
 #[derive(Debug, Clone)]
 pub enum FenceOutcome {
     /// Accepted. `changed` legacy rows were written (0 for an identical repeat).
-    Applied { changed: u64, playhead: Option<Playhead>, progress: WatchProgress },
+    Applied {
+        changed: u64,
+        playhead: Option<Playhead>,
+        progress: WatchProgress,
+    },
     /// Another screen owns the playhead (or this id was replaced).
     Superseded { current: Option<Playhead> },
     /// `event_seq` was not newer than the last accepted one.
@@ -289,7 +318,12 @@ async fn select_by_key(conn: &Connection, key: &PlayheadKey) -> Result<Option<Pl
              AND season_num = ?3 AND unit_num = ?4"
         ))
         .await?
-        .query((key.viewer_id.clone(), key.title_key.clone(), key.season_num, key.unit_num))
+        .query((
+            key.viewer_id.clone(),
+            key.title_key.clone(),
+            key.season_num,
+            key.unit_num,
+        ))
         .await
         .context("failed to read playhead")?;
     match rows.next().await? {
@@ -300,7 +334,9 @@ async fn select_by_key(conn: &Connection, key: &PlayheadKey) -> Result<Option<Pl
 
 async fn select_by_playback(conn: &Connection, playback_id: &str) -> Result<Option<Playhead>> {
     let mut rows = conn
-        .prepare_cached(&format!("SELECT {PLAYHEAD_COLS} FROM playheads WHERE playback_id = ?1"))
+        .prepare_cached(&format!(
+            "SELECT {PLAYHEAD_COLS} FROM playheads WHERE playback_id = ?1"
+        ))
         .await?
         .query((playback_id.to_string(),))
         .await
@@ -387,7 +423,11 @@ async fn acquire_conn(
     if let Some(old) = &previous
         && old.playback_id == playback_id
     {
-        return Ok(Acquired { playhead: old.clone(), previous: None, moved: false });
+        return Ok(Acquired {
+            playhead: old.clone(),
+            previous: None,
+            moved: false,
+        });
     }
     // An id is current for one unit only: a reused id moves, never duplicates.
     if let Some(elsewhere) = select_by_playback(conn, playback_id).await? {
@@ -403,9 +443,10 @@ async fn acquire_conn(
         ))
         .await?;
     }
-    let moved = previous
-        .as_ref()
-        .is_none_or(|old| !old.owner().same_as(owner.device.as_deref(), owner.peer.as_deref()));
+    let moved = previous.as_ref().is_none_or(|old| {
+        !old.owner()
+            .same_as(owner.device.as_deref(), owner.peer.as_deref())
+    });
     let epoch = match &previous {
         Some(old) if moved => old.epoch + 1,
         Some(old) => old.epoch,
@@ -430,7 +471,11 @@ async fn acquire_conn(
         prev_playback_id: previous.as_ref().map(|p| p.playback_id.clone()),
     };
     write_row(conn, &playhead).await?;
-    Ok(Acquired { playhead, previous, moved })
+    Ok(Acquired {
+        playhead,
+        previous,
+        moved,
+    })
 }
 
 impl VelvetDb {
@@ -450,7 +495,8 @@ impl VelvetDb {
         let result = acquire_conn(&conn, key, owner, playback_id, position_secs, Utc::now()).await;
         match result {
             Ok(acquired) => {
-                self.commit_and_publish(&conn, "failed to commit playhead", || {}).await?;
+                self.commit_and_publish(&conn, "failed to commit playhead", || {})
+                    .await?;
                 Ok(acquired)
             }
             Err(err) => {
@@ -478,17 +524,22 @@ impl VelvetDb {
         let result: Result<Option<Acquired>> = async {
             if let Some(expect) = expect {
                 let current = select_by_key(&conn, key).await?;
-                let ours = current.as_ref().is_some_and(|c| c.playback_id == playback_id);
+                let ours = current
+                    .as_ref()
+                    .is_some_and(|c| c.playback_id == playback_id);
                 if !ours && !expect.holds(current.as_ref()) {
                     return Ok(None);
                 }
             }
-            acquire_conn(&conn, key, owner, playback_id, position_secs, Utc::now()).await.map(Some)
+            acquire_conn(&conn, key, owner, playback_id, position_secs, Utc::now())
+                .await
+                .map(Some)
         }
         .await;
         match result {
             Ok(Some(acquired)) => {
-                self.commit_and_publish(&conn, "failed to commit playhead", || {}).await?;
+                self.commit_and_publish(&conn, "failed to commit playhead", || {})
+                    .await?;
                 Ok(Some(acquired))
             }
             Ok(None) => {
@@ -560,7 +611,8 @@ impl VelvetDb {
         .await;
         match result {
             Ok(restored) => {
-                self.commit_and_publish(&conn, "failed to commit playhead restore", || {}).await?;
+                self.commit_and_publish(&conn, "failed to commit playhead restore", || {})
+                    .await?;
                 Ok(restored)
             }
             Err(err) => {
@@ -584,9 +636,12 @@ impl VelvetDb {
     pub async fn prune_retired_playheads(&self) -> Result<u64> {
         let conn = self.lock_write_conn().await?;
         let cutoff = (Utc::now() - Duration::days(RETIRED_TTL_DAYS)).to_rfc3339();
-        conn.execute("DELETE FROM playhead_retired WHERE retired_at < ?1", (cutoff,))
-            .await
-            .context("failed to prune retired playheads")
+        conn.execute(
+            "DELETE FROM playhead_retired WHERE retired_at < ?1",
+            (cutoff,),
+        )
+        .await
+        .context("failed to prune retired playheads")
     }
 
     /// Fence one live progress write against the lease, and (when accepted) write the
@@ -625,17 +680,33 @@ impl VelvetDb {
         let key = PlayheadKey::of_progress(&write.viewer_id, &write.progress);
         let current = select_by_key(conn, &key).await?;
         let writer = &write.writer;
-        let same_writer = |p: &Playhead| p.owner().same_as(writer.device.as_deref(), writer.peer.as_deref());
+        let same_writer = |p: &Playhead| {
+            p.owner()
+                .same_as(writer.device.as_deref(), writer.peer.as_deref())
+        };
         // Decide ownership first; nothing is written for a superseded writer.
         let mut lease = match (&write.fence, current) {
-            (ProgressFence::Lease { playback_id, event_seq }, Some(current)) => {
+            (
+                ProgressFence::Lease {
+                    playback_id,
+                    event_seq,
+                },
+                Some(current),
+            ) => {
                 // The current id alone is not enough: ids are broadcast to every screen,
                 // so only the screen that holds the lease may write under it.
                 if current.playback_id != *playback_id || !same_writer(&current) {
-                    return Ok((FenceOutcome::Superseded { current: Some(current) }, None));
+                    return Ok((
+                        FenceOutcome::Superseded {
+                            current: Some(current),
+                        },
+                        None,
+                    ));
                 }
                 match (event_seq, current.last_event_seq) {
-                    (Some(seq), Some(last)) if *seq <= last => return Ok((FenceOutcome::OutOfOrder, None)),
+                    (Some(seq), Some(last)) if *seq <= last => {
+                        return Ok((FenceOutcome::OutOfOrder, None));
+                    }
                     // Once a lease is sequenced, an unsequenced write can't land on it.
                     (None, Some(_)) => return Ok((FenceOutcome::OutOfOrder, None)),
                     _ => {}
@@ -653,7 +724,12 @@ impl VelvetDb {
                 if let Some(elsewhere) = select_by_playback(conn, playback_id).await?
                     && (elsewhere.key.viewer_id != key.viewer_id || !same_writer(&elsewhere))
                 {
-                    return Ok((FenceOutcome::Superseded { current: Some(elsewhere) }, None));
+                    return Ok((
+                        FenceOutcome::Superseded {
+                            current: Some(elsewhere),
+                        },
+                        None,
+                    ));
                 }
                 let acquired = acquire_conn(
                     conn,
@@ -668,7 +744,12 @@ impl VelvetDb {
             }
             (ProgressFence::Legacy, Some(current)) => {
                 if !same_writer(&current) {
-                    return Ok((FenceOutcome::Superseded { current: Some(current) }, None));
+                    return Ok((
+                        FenceOutcome::Superseded {
+                            current: Some(current),
+                        },
+                        None,
+                    ));
                 }
                 // The owner itself, unsequenced, after its lease took a sequence floor: a
                 // late or replayed write from before it sequenced (or a downgraded build)
@@ -686,18 +767,27 @@ impl VelvetDb {
         let household = key.viewer_id == HOUSEHOLD_VIEWER;
         if !household && lease.is_none() {
             // A named viewer with no lease: nothing of theirs to write into.
-            return Ok((FenceOutcome::Applied { changed: 0, playhead: None, progress: write.progress.clone() }, None));
+            return Ok((
+                FenceOutcome::Applied {
+                    changed: 0,
+                    playhead: None,
+                    progress: write.progress.clone(),
+                },
+                None,
+            ));
         }
         let mut progress = write.progress.clone();
         if let Some(lease) = lease.as_ref() {
             // Brain receive clock orders every leased write; strictly after the stored row
             // so an accepted receipt always lands even over a skewed future device clock.
             let stored = if household {
-                read(&self.cache.progress).get(&progress.media_id).and_then(|rows| {
-                    rows.iter()
-                        .find(|r| r.season == progress.season && r.episode == progress.episode)
-                        .map(|r| r.last_played)
-                })
+                read(&self.cache.progress)
+                    .get(&progress.media_id)
+                    .and_then(|rows| {
+                        rows.iter()
+                            .find(|r| r.season == progress.season && r.episode == progress.episode)
+                            .map(|r| r.last_played)
+                    })
             } else {
                 lease.receipt_at
             };
@@ -724,7 +814,11 @@ impl VelvetDb {
             }
         }
         if let Some(lease) = lease.as_mut() {
-            if let ProgressFence::Lease { event_seq: Some(seq), .. } = &write.fence {
+            if let ProgressFence::Lease {
+                event_seq: Some(seq),
+                ..
+            } = &write.fence
+            {
                 lease.last_event_seq = Some(*seq);
             }
             if write.timer_bookmark_secs.is_some() {
@@ -735,7 +829,14 @@ impl VelvetDb {
             lease.client_played_at = Some(write.progress.last_played);
             write_row(conn, lease).await?;
         }
-        Ok((FenceOutcome::Applied { changed, playhead: lease, progress }, stored))
+        Ok((
+            FenceOutcome::Applied {
+                changed,
+                playhead: lease,
+                progress,
+            },
+            stored,
+        ))
     }
 }
 
@@ -770,7 +871,10 @@ impl ReceiptFence {
                 .or_insert(at);
         }
         drop(rows);
-        Ok(Self { receipts, now: Utc::now() })
+        Ok(Self {
+            receipts,
+            now: Utc::now(),
+        })
     }
 
     /// May this history row land? Only when it is newer than the fenced receipt for its
@@ -818,11 +922,19 @@ mod tests {
     }
 
     fn tv() -> LeaseOwner {
-        LeaseOwner { device: Some("tv-1".into()), peer: Some("192.168.1.20".into()), name: "Living Room".into() }
+        LeaseOwner {
+            device: Some("tv-1".into()),
+            peer: Some("192.168.1.20".into()),
+            name: "Living Room".into(),
+        }
     }
 
     fn phone() -> LeaseOwner {
-        LeaseOwner { device: None, peer: Some("192.168.1.31".into()), name: "this phone".into() }
+        LeaseOwner {
+            device: None,
+            peer: Some("192.168.1.31".into()),
+            name: "this phone".into(),
+        }
     }
 
     fn write(progress: WatchProgress, fence: ProgressFence, writer: LeaseOwner) -> FencedProgress {
@@ -837,11 +949,18 @@ mod tests {
     }
 
     fn lease(id: &str) -> ProgressFence {
-        ProgressFence::Lease { playback_id: id.into(), event_seq: None }
+        ProgressFence::Lease {
+            playback_id: id.into(),
+            event_seq: None,
+        }
     }
 
     async fn stored(db: &VelvetDb) -> f64 {
-        db.watch_progress("series:1399", Some(2), Some(5)).await.unwrap().unwrap().position_secs
+        db.watch_progress("series:1399", Some(2), Some(5))
+            .await
+            .unwrap()
+            .unwrap()
+            .position_secs
     }
 
     /// The P0 bug: TV 1:12 at night → phone 1:48 in bed → TV woken in the morning reports
@@ -852,34 +971,68 @@ mod tests {
         let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
         let night = Utc::now() - Duration::hours(8);
         // 1. TV plays to 1:12.
-        let first = db.acquire_playhead(&key, &tv(), "p-tv", None).await.unwrap();
+        let first = db
+            .acquire_playhead(&key, &tv(), "p-tv", None)
+            .await
+            .unwrap();
         assert_eq!(first.playhead.epoch, 1);
-        let applied = db.apply_fenced_progress(write(episode(4320.0, night), lease("p-tv"), tv())).await.unwrap();
+        let applied = db
+            .apply_fenced_progress(write(episode(4320.0, night), lease("p-tv"), tv()))
+            .await
+            .unwrap();
         assert!(matches!(applied, FenceOutcome::Applied { changed: 1, .. }));
         assert_eq!(stored(&db).await, 4320.0);
         // 2. The phone takes it and plays to 1:48.
-        let caught = db.acquire_playhead(&key, &phone(), "p-phone", Some(4315.0)).await.unwrap();
+        let caught = db
+            .acquire_playhead(&key, &phone(), "p-phone", Some(4315.0))
+            .await
+            .unwrap();
         assert!(caught.moved);
         assert_eq!(caught.playhead.epoch, 2);
         assert_eq!(caught.playhead.prev_playback_id.as_deref(), Some("p-tv"));
         let phone_at = night + Duration::minutes(40);
-        let applied = db.apply_fenced_progress(write(episode(6480.0, phone_at), lease("p-phone"), phone())).await.unwrap();
+        let applied = db
+            .apply_fenced_progress(write(episode(6480.0, phone_at), lease("p-phone"), phone()))
+            .await
+            .unwrap();
         assert!(matches!(applied, FenceOutcome::Applied { .. }));
         assert_eq!(stored(&db).await, 6480.0);
         // 3. Morning: the TV's Back flushes 1:12 under its old id, with a clock far ahead.
         let morning_skewed = Utc::now() + Duration::days(2);
-        let stale = db.apply_fenced_progress(write(episode(4320.0, morning_skewed), lease("p-tv"), tv())).await.unwrap();
-        assert!(matches!(stale, FenceOutcome::Superseded { current: Some(ref p) } if p.playback_id == "p-phone"));
+        let stale = db
+            .apply_fenced_progress(write(episode(4320.0, morning_skewed), lease("p-tv"), tv()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(stale, FenceOutcome::Superseded { current: Some(ref p) } if p.playback_id == "p-phone")
+        );
         // An older TV build sends no playback id at all.
-        let legacy = db.apply_fenced_progress(write(episode(4320.0, morning_skewed), ProgressFence::Legacy, tv())).await.unwrap();
+        let legacy = db
+            .apply_fenced_progress(write(
+                episode(4320.0, morning_skewed),
+                ProgressFence::Legacy,
+                tv(),
+            ))
+            .await
+            .unwrap();
         assert!(matches!(legacy, FenceOutcome::Superseded { .. }));
         // 4. Back on the TV: a fresh play takes the playhead back from 1:48.
         assert_eq!(stored(&db).await, 6480.0, "1:48 must never be clobbered");
-        let back = db.acquire_playhead(&key, &tv(), "p-tv-2", None).await.unwrap();
+        let back = db
+            .acquire_playhead(&key, &tv(), "p-tv-2", None)
+            .await
+            .unwrap();
         assert_eq!(back.playhead.epoch, 3);
         assert_eq!(back.playhead.position_secs, Some(6480.0));
         // The phone's late report after the TV took over is fenced too.
-        let late = db.apply_fenced_progress(write(episode(6490.0, Utc::now()), lease("p-phone"), phone())).await.unwrap();
+        let late = db
+            .apply_fenced_progress(write(
+                episode(6490.0, Utc::now()),
+                lease("p-phone"),
+                phone(),
+            ))
+            .await
+            .unwrap();
         assert!(matches!(late, FenceOutcome::Superseded { .. }));
         assert_eq!(stored(&db).await, 6480.0);
     }
@@ -888,8 +1041,12 @@ mod tests {
     async fn concurrent_reports_from_two_screens_only_the_owner_lands() {
         let db = db("race").await;
         let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
-        db.acquire_playhead(&key, &tv(), "p-tv", None).await.unwrap();
-        db.acquire_playhead(&key, &phone(), "p-phone", None).await.unwrap();
+        db.acquire_playhead(&key, &tv(), "p-tv", None)
+            .await
+            .unwrap();
+        db.acquire_playhead(&key, &phone(), "p-phone", None)
+            .await
+            .unwrap();
         let mut tasks = Vec::new();
         for i in 0..24u32 {
             let db = db.clone();
@@ -899,7 +1056,9 @@ mod tests {
                 } else {
                     (lease("p-phone"), phone(), 5000.0 + f64::from(i))
                 };
-                db.apply_fenced_progress(write(episode(pos, Utc::now()), fence, writer)).await.unwrap()
+                db.apply_fenced_progress(write(episode(pos, Utc::now()), fence, writer))
+                    .await
+                    .unwrap()
             }));
         }
         let mut applied = 0;
@@ -907,7 +1066,10 @@ mod tests {
             match task.await.unwrap() {
                 FenceOutcome::Applied { progress, .. } => {
                     applied += 1;
-                    assert!(progress.position_secs >= 5000.0, "a TV write slipped through");
+                    assert!(
+                        progress.position_secs >= 5000.0,
+                        "a TV write slipped through"
+                    );
                 }
                 FenceOutcome::Superseded { .. } => {}
                 FenceOutcome::OutOfOrder => panic!("no sequence was sent"),
@@ -924,28 +1086,65 @@ mod tests {
     async fn an_expecting_acquisition_never_takes_a_lease_that_moved_on() {
         let db = db("expect").await;
         let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
-        let planned = db.acquire_playhead(&key, &tv(), "p-tv", None).await.unwrap().playhead;
-        let expect = LeaseExpectation { playback_id: Some("p-tv".into()), epoch: Some(planned.epoch) };
+        let planned = db
+            .acquire_playhead(&key, &tv(), "p-tv", None)
+            .await
+            .unwrap()
+            .playhead;
+        let expect = LeaseExpectation {
+            playback_id: Some("p-tv".into()),
+            epoch: Some(planned.epoch),
+        };
         // The TV restarts the episode before the phone's first frame: same owner, new id.
-        db.acquire_playhead(&key, &tv(), "p-tv-2", None).await.unwrap();
-        let refused = db.acquire_playhead_expecting(&key, &phone(), "p-phone", Some(60.0), Some(&expect)).await.unwrap();
+        db.acquire_playhead(&key, &tv(), "p-tv-2", None)
+            .await
+            .unwrap();
+        let refused = db
+            .acquire_playhead_expecting(&key, &phone(), "p-phone", Some(60.0), Some(&expect))
+            .await
+            .unwrap();
         assert!(refused.is_none());
         let now = db.playhead(&key).await.unwrap().unwrap();
-        assert_eq!(now.playback_id, "p-tv-2", "the restarted TV keeps its lease");
+        assert_eq!(
+            now.playback_id, "p-tv-2",
+            "the restarted TV keeps its lease"
+        );
         assert_eq!(now.epoch, planned.epoch);
         // Still the planned lease: it acts (and a repeat under its own id is a no-op).
         let key2 = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(6));
-        let planned = db.acquire_playhead(&key2, &tv(), "p-tv-6", None).await.unwrap().playhead;
-        let expect = LeaseExpectation { playback_id: Some("p-tv-6".into()), epoch: Some(planned.epoch) };
-        let taken = db.acquire_playhead_expecting(&key2, &phone(), "p-phone-6", Some(60.0), Some(&expect)).await.unwrap().unwrap();
+        let planned = db
+            .acquire_playhead(&key2, &tv(), "p-tv-6", None)
+            .await
+            .unwrap()
+            .playhead;
+        let expect = LeaseExpectation {
+            playback_id: Some("p-tv-6".into()),
+            epoch: Some(planned.epoch),
+        };
+        let taken = db
+            .acquire_playhead_expecting(&key2, &phone(), "p-phone-6", Some(60.0), Some(&expect))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(taken.moved);
-        let again = db.acquire_playhead_expecting(&key2, &phone(), "p-phone-6", None, Some(&expect)).await.unwrap().unwrap();
+        let again = db
+            .acquire_playhead_expecting(&key2, &phone(), "p-phone-6", None, Some(&expect))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!again.moved);
         // Planned with no lease at all: a lease taken since is not the plan's to move.
         let key3 = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(7));
-        db.acquire_playhead(&key3, &tv(), "p-late", None).await.unwrap();
+        db.acquire_playhead(&key3, &tv(), "p-late", None)
+            .await
+            .unwrap();
         let none = LeaseExpectation::default();
-        assert!(db.acquire_playhead_expecting(&key3, &phone(), "p-phone-7", None, Some(&none)).await.unwrap().is_none());
+        assert!(
+            db.acquire_playhead_expecting(&key3, &phone(), "p-phone-7", None, Some(&none))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Once the owner's lease carries a sequence floor, the owner's own unsequenced write
@@ -955,21 +1154,51 @@ mod tests {
     async fn an_unsequenced_write_from_the_owner_cannot_land_once_the_lease_is_sequenced() {
         let db = db("legacy-floor").await;
         let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
-        db.acquire_playhead(&key, &tv(), "p-tv", None).await.unwrap();
+        db.acquire_playhead(&key, &tv(), "p-tv", None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                db.apply_fenced_progress(write(
+                    episode(300.0, Utc::now()),
+                    ProgressFence::Legacy,
+                    tv()
+                ))
+                .await
+                .unwrap(),
+                FenceOutcome::Applied { .. }
+            ),
+            "no floor yet: a legacy build still writes"
+        );
+        let seq = |n| ProgressFence::Lease {
+            playback_id: "p-tv".into(),
+            event_seq: Some(n),
+        };
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(300.0, Utc::now()), ProgressFence::Legacy, tv())).await.unwrap(),
-            FenceOutcome::Applied { .. }
-        ), "no floor yet: a legacy build still writes");
-        let seq = |n| ProgressFence::Lease { playback_id: "p-tv".into(), event_seq: Some(n) };
-        assert!(matches!(
-            db.apply_fenced_progress(write(episode(600.0, Utc::now()), seq(1_700_000_000_000), tv())).await.unwrap(),
+            db.apply_fenced_progress(write(
+                episode(600.0, Utc::now()),
+                seq(1_700_000_000_000),
+                tv()
+            ))
+            .await
+            .unwrap(),
             FenceOutcome::Applied { .. }
         ));
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(120.0, Utc::now()), ProgressFence::Legacy, tv())).await.unwrap(),
+            db.apply_fenced_progress(write(
+                episode(120.0, Utc::now()),
+                ProgressFence::Legacy,
+                tv()
+            ))
+            .await
+            .unwrap(),
             FenceOutcome::OutOfOrder
         ));
-        assert_eq!(stored(&db).await, 600.0, "the unsequenced write changed nothing");
+        assert_eq!(
+            stored(&db).await,
+            600.0,
+            "the unsequenced write changed nothing"
+        );
         let lease = db.playhead(&key).await.unwrap().unwrap();
         assert_eq!(lease.position_secs, Some(600.0));
         assert_eq!(lease.last_event_seq, Some(1_700_000_000_000));
@@ -979,18 +1208,29 @@ mod tests {
     async fn sequence_numbers_reject_reordered_reports() {
         let db = db("seq").await;
         let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
-        db.acquire_playhead(&key, &tv(), "p-tv", None).await.unwrap();
-        let seq = |n| ProgressFence::Lease { playback_id: "p-tv".into(), event_seq: Some(n) };
+        db.acquire_playhead(&key, &tv(), "p-tv", None)
+            .await
+            .unwrap();
+        let seq = |n| ProgressFence::Lease {
+            playback_id: "p-tv".into(),
+            event_seq: Some(n),
+        };
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(600.0, Utc::now()), seq(7), tv())).await.unwrap(),
+            db.apply_fenced_progress(write(episode(600.0, Utc::now()), seq(7), tv()))
+                .await
+                .unwrap(),
             FenceOutcome::Applied { .. }
         ));
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(300.0, Utc::now()), seq(6), tv())).await.unwrap(),
+            db.apply_fenced_progress(write(episode(300.0, Utc::now()), seq(6), tv()))
+                .await
+                .unwrap(),
             FenceOutcome::OutOfOrder
         ));
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(300.0, Utc::now()), seq(7), tv())).await.unwrap(),
+            db.apply_fenced_progress(write(episode(300.0, Utc::now()), seq(7), tv()))
+                .await
+                .unwrap(),
             FenceOutcome::OutOfOrder
         ));
         assert_eq!(stored(&db).await, 600.0);
@@ -1002,15 +1242,33 @@ mod tests {
         // No lease: the old rule (device clock) applies unchanged.
         let t0 = Utc::now() - Duration::minutes(5);
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(100.0, t0), ProgressFence::Legacy, tv())).await.unwrap(),
-            FenceOutcome::Applied { changed: 1, playhead: None, .. }
+            db.apply_fenced_progress(write(episode(100.0, t0), ProgressFence::Legacy, tv()))
+                .await
+                .unwrap(),
+            FenceOutcome::Applied {
+                changed: 1,
+                playhead: None,
+                ..
+            }
         ));
         let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "anime:1399", Some(2), Some(5));
-        db.acquire_playhead(&key, &tv(), "p-tv", None).await.unwrap();
+        db.acquire_playhead(&key, &tv(), "p-tv", None)
+            .await
+            .unwrap();
         // Same TV by bearer device id, or the same open-LAN peer: accepted.
-        let open_lan_tv = LeaseOwner { device: None, peer: Some("192.168.1.20".into()), name: String::new() };
+        let open_lan_tv = LeaseOwner {
+            device: None,
+            peer: Some("192.168.1.20".into()),
+            name: String::new(),
+        };
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(200.0, t0), ProgressFence::Legacy, open_lan_tv)).await.unwrap(),
+            db.apply_fenced_progress(write(
+                episode(200.0, t0),
+                ProgressFence::Legacy,
+                open_lan_tv
+            ))
+            .await
+            .unwrap(),
             FenceOutcome::Applied { .. }
         ));
         // A brand-new id on a free unit adopts it; an unknown id on a leased unit is refused.
@@ -1024,9 +1282,19 @@ mod tests {
             db.apply_fenced_progress(write(movie.clone(), lease("p-new"), phone())).await.unwrap(),
             FenceOutcome::Applied { playhead: Some(ref p), .. } if p.playback_id == "p-new"
         ));
-        assert_eq!(db.playhead(&fresh).await.unwrap().unwrap().owner_peer.as_deref(), Some("192.168.1.31"));
+        assert_eq!(
+            db.playhead(&fresh)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner_peer
+                .as_deref(),
+            Some("192.168.1.31")
+        );
         assert!(matches!(
-            db.apply_fenced_progress(write(movie, lease("p-other"), tv())).await.unwrap(),
+            db.apply_fenced_progress(write(movie, lease("p-other"), tv()))
+                .await
+                .unwrap(),
             FenceOutcome::Superseded { .. }
         ));
     }
@@ -1035,18 +1303,30 @@ mod tests {
     async fn undo_restores_the_previous_lease_and_batch_imports_respect_receipts() {
         let db = db("undo").await;
         let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
-        db.acquire_playhead(&key, &tv(), "p-tv", None).await.unwrap();
-        db.acquire_playhead(&key, &phone(), "p-phone", None).await.unwrap();
-        let restored = db.restore_previous_playhead("p-phone").await.unwrap().unwrap();
+        db.acquire_playhead(&key, &tv(), "p-tv", None)
+            .await
+            .unwrap();
+        db.acquire_playhead(&key, &phone(), "p-phone", None)
+            .await
+            .unwrap();
+        let restored = db
+            .restore_previous_playhead("p-phone")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(restored.playback_id, "p-tv");
         assert_eq!(restored.owner_device.as_deref(), Some("tv-1"));
         assert_eq!(restored.epoch, 3);
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(900.0, Utc::now()), lease("p-tv"), tv())).await.unwrap(),
+            db.apply_fenced_progress(write(episode(900.0, Utc::now()), lease("p-tv"), tv()))
+                .await
+                .unwrap(),
             FenceOutcome::Applied { .. }
         ));
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(901.0, Utc::now()), lease("p-phone"), phone())).await.unwrap(),
+            db.apply_fenced_progress(write(episode(901.0, Utc::now()), lease("p-phone"), phone()))
+                .await
+                .unwrap(),
             FenceOutcome::Superseded { .. }
         ));
         // A history import older than the fenced receipt is skipped.
@@ -1062,10 +1342,17 @@ mod tests {
     async fn only_the_lease_owner_writes_under_its_id_and_sequencing_sticks() {
         let db = db("owner").await;
         let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
-        db.acquire_playhead(&key, &tv(), "p-tv", None).await.unwrap();
-        let seq = |n| ProgressFence::Lease { playback_id: "p-tv".into(), event_seq: Some(n) };
+        db.acquire_playhead(&key, &tv(), "p-tv", None)
+            .await
+            .unwrap();
+        let seq = |n| ProgressFence::Lease {
+            playback_id: "p-tv".into(),
+            event_seq: Some(n),
+        };
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(600.0, Utc::now()), seq(1), tv())).await.unwrap(),
+            db.apply_fenced_progress(write(episode(600.0, Utc::now()), seq(1), tv()))
+                .await
+                .unwrap(),
             FenceOutcome::Applied { .. }
         ));
         // Another screen replaying the TV's id is refused, sequenced or not.
@@ -1079,12 +1366,16 @@ mod tests {
             FenceOutcome::Superseded { current: Some(ref p) } if p.playback_id == "p-tv"
         ));
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(10.0, Utc::now()), lease("p-tv"), intruder)).await.unwrap(),
+            db.apply_fenced_progress(write(episode(10.0, Utc::now()), lease("p-tv"), intruder))
+                .await
+                .unwrap(),
             FenceOutcome::Superseded { .. }
         ));
         // The owner itself can't drop back to unsequenced writes once it sequenced.
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(20.0, Utc::now()), lease("p-tv"), tv())).await.unwrap(),
+            db.apply_fenced_progress(write(episode(20.0, Utc::now()), lease("p-tv"), tv()))
+                .await
+                .unwrap(),
             FenceOutcome::OutOfOrder
         ));
         assert_eq!(stored(&db).await, 600.0);
@@ -1096,27 +1387,60 @@ mod tests {
     async fn undo_keeps_the_restored_ids_event_seq_floor() {
         let db = db("undo-seq").await;
         let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
-        db.acquire_playhead(&key, &tv(), "p-tv", None).await.unwrap();
-        let seq = |id: &str, n| ProgressFence::Lease { playback_id: id.into(), event_seq: Some(n) };
-        db.apply_fenced_progress(write(episode(600.0, Utc::now()), seq("p-tv", 7), tv())).await.unwrap();
-        db.acquire_playhead(&key, &phone(), "p-phone", Some(595.0)).await.unwrap();
-        db.apply_fenced_progress(write(episode(640.0, Utc::now()), seq("p-phone", 1), phone())).await.unwrap();
-        let restored = db.restore_previous_playhead("p-phone").await.unwrap().unwrap();
+        db.acquire_playhead(&key, &tv(), "p-tv", None)
+            .await
+            .unwrap();
+        let seq = |id: &str, n| ProgressFence::Lease {
+            playback_id: id.into(),
+            event_seq: Some(n),
+        };
+        db.apply_fenced_progress(write(episode(600.0, Utc::now()), seq("p-tv", 7), tv()))
+            .await
+            .unwrap();
+        db.acquire_playhead(&key, &phone(), "p-phone", Some(595.0))
+            .await
+            .unwrap();
+        db.apply_fenced_progress(write(
+            episode(640.0, Utc::now()),
+            seq("p-phone", 1),
+            phone(),
+        ))
+        .await
+        .unwrap();
+        let restored = db
+            .restore_previous_playhead("p-phone")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(restored.playback_id, "p-tv");
-        assert_eq!(restored.last_event_seq, Some(7), "the floor survives the round trip");
+        assert_eq!(
+            restored.last_event_seq,
+            Some(7),
+            "the floor survives the round trip"
+        );
         for stale in [3, 7] {
             assert!(matches!(
-                db.apply_fenced_progress(write(episode(100.0, Utc::now()), seq("p-tv", stale), tv())).await.unwrap(),
+                db.apply_fenced_progress(write(
+                    episode(100.0, Utc::now()),
+                    seq("p-tv", stale),
+                    tv()
+                ))
+                .await
+                .unwrap(),
                 FenceOutcome::OutOfOrder
             ));
         }
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(100.0, Utc::now()), lease("p-tv"), tv())).await.unwrap(),
+            db.apply_fenced_progress(write(episode(100.0, Utc::now()), lease("p-tv"), tv()))
+                .await
+                .unwrap(),
             FenceOutcome::OutOfOrder
         ));
         assert_eq!(stored(&db).await, 640.0);
         assert!(matches!(
-            db.apply_fenced_progress(write(episode(650.0, Utc::now()), seq("p-tv", 8), tv())).await.unwrap(),
+            db.apply_fenced_progress(write(episode(650.0, Utc::now()), seq("p-tv", 8), tv()))
+                .await
+                .unwrap(),
             FenceOutcome::Applied { .. }
         ));
         assert_eq!(stored(&db).await, 650.0);
@@ -1129,12 +1453,18 @@ mod tests {
         let db = db("viewers").await;
         // The household watched to 0:10:00 earlier.
         let household = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
-        db.acquire_playhead(&household, &tv(), "p-house", None).await.unwrap();
-        db.apply_fenced_progress(write(episode(600.0, Utc::now()), lease("p-house"), tv())).await.unwrap();
+        db.acquire_playhead(&household, &tv(), "p-house", None)
+            .await
+            .unwrap();
+        db.apply_fenced_progress(write(episode(600.0, Utc::now()), lease("p-house"), tv()))
+            .await
+            .unwrap();
         assert_eq!(stored(&db).await, 600.0);
         // Tonight is Sam's: the TV plays under Sam's own lease.
         let sam = PlayheadKey::for_media("viewer:sam", "series:1399", Some(2), Some(5));
-        db.acquire_playhead(&sam, &tv(), "p-sam", None).await.unwrap();
+        db.acquire_playhead(&sam, &tv(), "p-sam", None)
+            .await
+            .unwrap();
         let mut sams = write(episode(2400.0, Utc::now()), lease("p-sam"), tv());
         sams.viewer_id = "viewer:sam".into();
         let outcome = db.apply_fenced_progress(sams).await.unwrap();
@@ -1143,19 +1473,52 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(stored(&db).await, 600.0, "household history is untouched");
-        assert_eq!(db.playhead(&sam).await.unwrap().unwrap().position_secs, Some(2400.0));
+        assert_eq!(
+            db.playhead(&sam).await.unwrap().unwrap().position_secs,
+            Some(2400.0)
+        );
         // The TV slept (audience decayed) and flushes Sam's id as the household.
-        let late = db.apply_fenced_progress(write(episode(2500.0, Utc::now()), lease("p-sam"), tv())).await.unwrap();
+        let late = db
+            .apply_fenced_progress(write(episode(2500.0, Utc::now()), lease("p-sam"), tv()))
+            .await
+            .unwrap();
         assert!(matches!(late, FenceOutcome::Superseded { .. }), "{late:?}");
         assert_eq!(stored(&db).await, 600.0);
-        assert_eq!(db.playhead_by_playback("p-sam").await.unwrap().unwrap().key.viewer_id, "viewer:sam");
+        assert_eq!(
+            db.playhead_by_playback("p-sam")
+                .await
+                .unwrap()
+                .unwrap()
+                .key
+                .viewer_id,
+            "viewer:sam"
+        );
         // Same on a free household unit (the next episode): never adopted across viewers.
         let mut next = episode(30.0, Utc::now());
         next.episode = Some(6);
-        let adopt = db.apply_fenced_progress(write(next, lease("p-sam"), tv())).await.unwrap();
-        assert!(matches!(adopt, FenceOutcome::Superseded { .. }), "{adopt:?}");
-        assert!(db.watch_progress("series:1399", Some(2), Some(6)).await.unwrap().is_none());
-        assert_eq!(db.playhead_by_playback("p-sam").await.unwrap().unwrap().key.viewer_id, "viewer:sam");
+        let adopt = db
+            .apply_fenced_progress(write(next, lease("p-sam"), tv()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(adopt, FenceOutcome::Superseded { .. }),
+            "{adopt:?}"
+        );
+        assert!(
+            db.watch_progress("series:1399", Some(2), Some(6))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.playhead_by_playback("p-sam")
+                .await
+                .unwrap()
+                .unwrap()
+                .key
+                .viewer_id,
+            "viewer:sam"
+        );
     }
 
     /// A history import under a legacy spelling (`tv:`, `anime:`) meets the receipt fenced
@@ -1164,8 +1527,16 @@ mod tests {
     async fn legacy_alias_imports_respect_newer_canonical_receipts() {
         let db = db("alias").await;
         let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
-        db.acquire_playhead(&key, &phone(), "p-phone", None).await.unwrap();
-        db.apply_fenced_progress(write(episode(6480.0, Utc::now()), lease("p-phone"), phone())).await.unwrap();
+        db.acquire_playhead(&key, &phone(), "p-phone", None)
+            .await
+            .unwrap();
+        db.apply_fenced_progress(write(
+            episode(6480.0, Utc::now()),
+            lease("p-phone"),
+            phone(),
+        ))
+        .await
+        .unwrap();
         let mut alias = episode(4320.0, Utc::now() - Duration::hours(2));
         alias.media_id = "tv:1399".into();
         let mut anime = alias.clone();
@@ -1173,10 +1544,33 @@ mod tests {
         let mut other = episode(100.0, Utc::now() - Duration::hours(2));
         other.episode = Some(6);
         other.media_id = "tv:1399".into();
-        assert_eq!(db.upsert_watch_progress_batch(&[alias, anime, other]).await.unwrap(), 1, "only the unfenced unit lands");
-        assert!(db.watch_progress("tv:1399", Some(2), Some(5)).await.unwrap().is_none());
-        assert!(db.watch_progress("anime:1399", Some(2), Some(5)).await.unwrap().is_none());
-        assert_eq!(db.watch_progress("tv:1399", Some(2), Some(6)).await.unwrap().unwrap().position_secs, 100.0);
+        assert_eq!(
+            db.upsert_watch_progress_batch(&[alias, anime, other])
+                .await
+                .unwrap(),
+            1,
+            "only the unfenced unit lands"
+        );
+        assert!(
+            db.watch_progress("tv:1399", Some(2), Some(5))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.watch_progress("anime:1399", Some(2), Some(5))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.watch_progress("tv:1399", Some(2), Some(6))
+                .await
+                .unwrap()
+                .unwrap()
+                .position_secs,
+            100.0
+        );
         assert_eq!(stored(&db).await, 6480.0);
     }
 }

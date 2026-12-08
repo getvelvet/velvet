@@ -164,7 +164,9 @@ impl AnimeSeason {
 
     /// The season and season year `now` falls in (UTC).
     pub fn current(now: DateTime<Utc>) -> SeasonDefault {
-        let year = now.year().clamp(MIN_SEASON_YEAR as i32, MAX_SEASON_YEAR as i32) as u16;
+        let year = now
+            .year()
+            .clamp(MIN_SEASON_YEAR as i32, MAX_SEASON_YEAR as i32) as u16;
         SeasonDefault {
             season: Self::of_month(now.month()),
             season_year: year,
@@ -229,10 +231,9 @@ impl LensPreset {
         match self {
             Self::Under95Min => WorkDomain::Movie,
             Self::Miniseries => WorkDomain::Tv,
-            Self::SeasonalAnime
-            | Self::CurrentlyAiring
-            | Self::AnimeFilms
-            | Self::AnimeOvaOna => WorkDomain::Anime,
+            Self::SeasonalAnime | Self::CurrentlyAiring | Self::AnimeFilms | Self::AnimeOvaOna => {
+                WorkDomain::Anime
+            }
         }
     }
 
@@ -504,19 +505,47 @@ pub struct ResolvedLens {
 pub struct LensParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
-    #[serde(default, deserialize_with = "de_list", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_list",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub domain: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "de_list", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_list",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub formats: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "de_list", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_list",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tags_all: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "de_list", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_list",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tags_any: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "de_list", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_list",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tags_none: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "de_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_tag_rank: Option<i64>,
-    #[serde(default, deserialize_with = "de_bool", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub exclude_spoilers: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub studio_id: Option<String>,
@@ -524,21 +553,45 @@ pub struct LensParams {
     pub person_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season: Option<String>,
-    #[serde(default, deserialize_with = "de_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub season_year: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub airing_status: Option<String>,
-    #[serde(default, deserialize_with = "de_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_year: Option<i64>,
-    #[serde(default, deserialize_with = "de_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_year: Option<i64>,
-    #[serde(default, deserialize_with = "de_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_runtime_mins: Option<i64>,
-    #[serde(default, deserialize_with = "de_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_episodes: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<String>,
-    #[serde(default, deserialize_with = "de_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub limit: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
@@ -679,10 +732,7 @@ impl LensParams {
         let serde_json::Value::Object(map) = &value else {
             return Err(LensError::Malformed);
         };
-        if map
-            .keys()
-            .any(|k| !LENS_PARAM_FIELDS.contains(&k.as_str()))
-        {
+        if map.keys().any(|k| !LENS_PARAM_FIELDS.contains(&k.as_str())) {
             return Err(LensError::UnknownParameter);
         }
         serde_json::from_value(value).map_err(|_| LensError::Malformed)
@@ -725,7 +775,9 @@ impl LensParams {
             if let Some(raw) = raw {
                 let tags = parse_list(raw, |s| {
                     let slug = s.to_ascii_lowercase();
-                    is_tag_slug(&slug).then_some(slug).ok_or(LensError::InvalidTag)
+                    is_tag_slug(&slug)
+                        .then_some(slug)
+                        .ok_or(LensError::InvalidTag)
                 })?;
                 if tags.len() > MAX_TAGS_PER_LIST {
                     return Err(LensError::TooManyTags);
@@ -862,8 +914,7 @@ fn parse_list<T: Ord>(
 pub fn is_tag_slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_TAG_LEN
-        && s
-            .bytes()
+        && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
@@ -1278,7 +1329,10 @@ mod tests {
             assert_eq!(LensSort::parse(s.as_str()), Some(s));
             assert_eq!(LensSort::parse(&s.as_str().to_uppercase()), Some(s));
             assert_eq!(serde_json::to_value(s).unwrap(), s.as_str());
-            assert_eq!(serde_json::from_value::<LensSort>(s.as_str().into()).unwrap(), s);
+            assert_eq!(
+                serde_json::from_value::<LensSort>(s.as_str().into()).unwrap(),
+                s
+            );
         }
         for s in AnimeSeason::ALL {
             assert_eq!(AnimeSeason::parse(&s.as_str().to_lowercase()), Some(s));
@@ -1291,7 +1345,11 @@ mod tests {
         assert_eq!(LensSort::parse("nope"), None);
         let texts: std::collections::HashSet<_> =
             LensError::ALL.iter().map(|e| e.message()).collect();
-        assert_eq!(texts.len(), LensError::ALL.len(), "every error has its own text");
+        assert_eq!(
+            texts.len(),
+            LensError::ALL.len(),
+            "every error has its own text"
+        );
     }
 
     #[test]
@@ -1319,7 +1377,12 @@ mod tests {
             cursor: Some("c".into()),
         };
         let wire = serde_json::to_value(&full).unwrap();
-        let mut keys: Vec<&str> = wire.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         let mut known = LENS_PARAM_FIELDS.to_vec();
         keys.sort_unstable();
         known.sort_unstable();
@@ -1337,7 +1400,8 @@ mod tests {
 
     #[test]
     fn get_lists_split_on_commas_and_are_sorted_and_deduplicated() {
-        let r = q("domain=anime,TV,anime&formats=cour,ona&tags_all=Space,mecha,space&limit=7").unwrap();
+        let r =
+            q("domain=anime,TV,anime&formats=cour,ona&tags_all=Space,mecha,space&limit=7").unwrap();
         assert_eq!(r.query.domain, vec![WorkDomain::Tv, WorkDomain::Anime]);
         assert_eq!(r.query.formats, vec![EntityKind::Cour, EntityKind::Ona]);
         assert_eq!(r.query.tags_all, vec!["mecha", "space"]);
@@ -1355,7 +1419,10 @@ mod tests {
         let r = LensParams::from_json(body).unwrap().resolve(now()).unwrap();
         assert_eq!(r.preset, Some(LensPreset::AnimeFilms));
         assert_eq!(r.query.tags_any, vec!["mecha", "space"]);
-        assert_eq!((r.query.min_tag_rank, r.query.exclude_spoilers), (60, false));
+        assert_eq!(
+            (r.query.min_tag_rank, r.query.exclude_spoilers),
+            (60, false)
+        );
         assert_eq!((r.query.limit, r.query.season_year), (12, Some(2024)));
         assert_eq!(r.query.formats, vec![EntityKind::Movie]);
         assert_eq!(r.season_default, None, "season_year alone is explicit");
@@ -1396,22 +1463,40 @@ mod tests {
         for (query, want) in cases {
             assert_eq!(q(query).unwrap_err(), *want, "{query}");
         }
-        let many = (0..17).map(|i| format!("t{i}")).collect::<Vec<_>>().join(",");
-        assert_eq!(q(&format!("tags_all={many}")).unwrap_err(), LensError::TooManyTags);
+        let many = (0..17)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            q(&format!("tags_all={many}")).unwrap_err(),
+            LensError::TooManyTags
+        );
         let long = "x".repeat(257);
-        assert_eq!(q(&format!("person_id={long}")).unwrap_err(), LensError::InvalidEntityId);
+        assert_eq!(
+            q(&format!("person_id={long}")).unwrap_err(),
+            LensError::InvalidEntityId
+        );
         assert_eq!(
             LensParams::from_json(br#"{"limit":1,"zzz":2}"#).unwrap_err(),
             LensError::UnknownParameter
         );
-        assert_eq!(LensParams::from_json(b"[1]").unwrap_err(), LensError::Malformed);
-        assert_eq!(LensParams::from_json(b"{").unwrap_err(), LensError::Malformed);
+        assert_eq!(
+            LensParams::from_json(b"[1]").unwrap_err(),
+            LensError::Malformed
+        );
+        assert_eq!(
+            LensParams::from_json(b"{").unwrap_err(),
+            LensError::Malformed
+        );
         assert_eq!(
             LensParams::from_json(br#"{"limit":2.5}"#).unwrap_err(),
             LensError::Malformed
         );
         let huge = vec![b' '; MAX_BODY_BYTES + 1];
-        assert_eq!(LensParams::from_json(&huge).unwrap_err(), LensError::BodyTooLarge);
+        assert_eq!(
+            LensParams::from_json(&huge).unwrap_err(),
+            LensError::BodyTooLarge
+        );
         assert_eq!(
             q(&format!("cursor={}", "c".repeat(MAX_CURSOR_LEN + 1))).unwrap_err(),
             LensError::InvalidCursor
@@ -1430,7 +1515,10 @@ mod tests {
             ("Cancelled", WorkStatus::Cancelled),
         ] {
             assert_eq!(
-                q(&format!("airing_status={raw}")).unwrap().query.airing_status,
+                q(&format!("airing_status={raw}"))
+                    .unwrap()
+                    .query
+                    .airing_status,
                 Some(want)
             );
         }
@@ -1439,64 +1527,126 @@ mod tests {
     #[test]
     fn presets_resolve_per_the_design_table_and_explicit_params_win() {
         let r = q("preset=under_95_min").unwrap().query;
-        assert_eq!((r.domain.as_slice(), r.formats.as_slice()), (&[WorkDomain::Movie][..], &[EntityKind::Movie][..]));
+        assert_eq!(
+            (r.domain.as_slice(), r.formats.as_slice()),
+            (&[WorkDomain::Movie][..], &[EntityKind::Movie][..])
+        );
         assert_eq!((r.max_runtime_mins, r.sort), (Some(95), LensSort::YearDesc));
         let r = q("preset=miniseries").unwrap().query;
-        assert_eq!((r.formats.as_slice(), r.max_episodes), (&[EntityKind::Series][..], Some(13)));
+        assert_eq!(
+            (r.formats.as_slice(), r.max_episodes),
+            (&[EntityKind::Series][..], Some(13))
+        );
         let r = q("preset=currently_airing").unwrap().query;
-        assert_eq!((r.airing_status, r.sort), (Some(WorkStatus::Releasing), LensSort::NextAiring));
+        assert_eq!(
+            (r.airing_status, r.sort),
+            (Some(WorkStatus::Releasing), LensSort::NextAiring)
+        );
         let r = q("preset=anime_ova_ona").unwrap().query;
-        assert_eq!(r.formats, vec![EntityKind::Ova, EntityKind::Ona, EntityKind::Special]);
-        let r = q("preset=anime_films&formats=movie,special&max_runtime_mins=100&person_id=p1").unwrap().query;
+        assert_eq!(
+            r.formats,
+            vec![EntityKind::Ova, EntityKind::Ona, EntityKind::Special]
+        );
+        let r = q("preset=anime_films&formats=movie,special&max_runtime_mins=100&person_id=p1")
+            .unwrap()
+            .query;
         assert_eq!(r.formats, vec![EntityKind::Movie, EntityKind::Special]);
-        assert_eq!((r.max_runtime_mins, r.person_id.as_deref()), (Some(100), Some("p1")));
+        assert_eq!(
+            (r.max_runtime_mins, r.person_id.as_deref()),
+            (Some(100), Some("p1"))
+        );
     }
 
     #[test]
     fn seasonal_anime_defaults_to_the_clock_season_unless_frozen_or_explicit() {
         let r = q("preset=seasonal_anime").unwrap();
-        let fall = SeasonDefault { season: AnimeSeason::Fall, season_year: 2026 };
+        let fall = SeasonDefault {
+            season: AnimeSeason::Fall,
+            season_year: 2026,
+        };
         assert_eq!(r.season_default, Some(fall));
-        assert_eq!((r.query.season, r.query.season_year), (Some(AnimeSeason::Fall), Some(2026)));
+        assert_eq!(
+            (r.query.season, r.query.season_year),
+            (Some(AnimeSeason::Fall), Some(2026))
+        );
         assert_eq!(r.query.sort, LensSort::TitleAsc);
-        assert_eq!(r.query.formats, vec![EntityKind::Cour, EntityKind::Ona, EntityKind::Short]);
+        assert_eq!(
+            r.query.formats,
+            vec![EntityKind::Cour, EntityKind::Ona, EntityKind::Short]
+        );
         // A cursor's frozen default wins over the clock...
-        let winter = SeasonDefault { season: AnimeSeason::Winter, season_year: 2027 };
+        let winter = SeasonDefault {
+            season: AnimeSeason::Winter,
+            season_year: 2027,
+        };
         let params = LensParams::from_query("preset=seasonal_anime").unwrap();
         let r = params.resolve_frozen(now(), Some(winter)).unwrap();
-        assert_eq!((r.query.season, r.query.season_year), (Some(AnimeSeason::Winter), Some(2027)));
+        assert_eq!(
+            (r.query.season, r.query.season_year),
+            (Some(AnimeSeason::Winter), Some(2027))
+        );
         // ...but never over an explicit season.
-        let params = LensParams::from_query("preset=seasonal_anime&season=spring&season_year=2025").unwrap();
+        let params =
+            LensParams::from_query("preset=seasonal_anime&season=spring&season_year=2025").unwrap();
         let r = params.resolve_frozen(now(), Some(winter)).unwrap();
-        assert_eq!((r.query.season, r.query.season_year, r.season_default), (Some(AnimeSeason::Spring), Some(2025), None));
+        assert_eq!(
+            (r.query.season, r.query.season_year, r.season_default),
+            (Some(AnimeSeason::Spring), Some(2025), None)
+        );
         // Frozen defaults only apply to presets that default the season.
-        let r = LensParams::default().resolve_frozen(now(), Some(winter)).unwrap();
+        let r = LensParams::default()
+            .resolve_frozen(now(), Some(winter))
+            .unwrap();
         assert_eq!(r.query.season, None);
-        for (month, season) in [(1, AnimeSeason::Winter), (3, AnimeSeason::Winter), (4, AnimeSeason::Spring), (9, AnimeSeason::Summer), (10, AnimeSeason::Fall), (12, AnimeSeason::Fall)] {
+        for (month, season) in [
+            (1, AnimeSeason::Winter),
+            (3, AnimeSeason::Winter),
+            (4, AnimeSeason::Spring),
+            (9, AnimeSeason::Summer),
+            (10, AnimeSeason::Fall),
+            (12, AnimeSeason::Fall),
+        ] {
             assert_eq!(AnimeSeason::of_month(month), season);
         }
     }
 
     #[test]
     fn a_full_query_json_parses_as_params_and_resolves_to_itself() {
-        let r = q("preset=seasonal_anime&tags_any=mecha&studio_id=s1&min_year=2000&max_year=2030&limit=9").unwrap();
+        let r = q(
+            "preset=seasonal_anime&tags_any=mecha&studio_id=s1&min_year=2000&max_year=2030&limit=9",
+        )
+        .unwrap();
         let wire = serde_json::to_vec(&r.query).unwrap();
         let back: LensQuery = serde_json::from_slice(&wire).unwrap();
         assert_eq!(back, r.query, "LensQuery round trip");
-        let again = LensParams::from_json(&wire).unwrap().resolve(now()).unwrap();
+        let again = LensParams::from_json(&wire)
+            .unwrap()
+            .resolve(now())
+            .unwrap();
         assert_eq!(again.query, r.query);
         let via_from = LensParams::from(&r.query).resolve(now()).unwrap();
         assert_eq!(via_from.query, r.query);
         // A later clock does not change an explicit (resolved) season.
         let later = Utc.with_ymd_and_hms(2027, 5, 1, 0, 0, 0).unwrap();
-        assert_eq!(LensParams::from_json(&wire).unwrap().resolve(later).unwrap().query, r.query);
+        assert_eq!(
+            LensParams::from_json(&wire)
+                .unwrap()
+                .resolve(later)
+                .unwrap()
+                .query,
+            r.query
+        );
     }
 
     #[test]
     fn preset_descriptors_cover_every_preset() {
         let all = lens_presets(now());
         assert_eq!(all.presets.len(), LensPreset::ALL.len());
-        let seasonal = all.presets.iter().find(|p| p.id == LensPreset::SeasonalAnime).unwrap();
+        let seasonal = all
+            .presets
+            .iter()
+            .find(|p| p.id == LensPreset::SeasonalAnime)
+            .unwrap();
         assert_eq!(seasonal.query.season, Some(AnimeSeason::Fall));
         assert_eq!(seasonal.vertical, WorkDomain::Anime);
         let wire = serde_json::to_value(&all).unwrap();
@@ -1506,11 +1656,19 @@ mod tests {
     #[test]
     fn evidence_and_page_types_round_trip() {
         let work = WorkEvidence {
-            ids: EvidenceIds { anilist: Some(1), others: vec![("simkl".into(), "9".into())], ..Default::default() },
+            ids: EvidenceIds {
+                anilist: Some(1),
+                others: vec![("simkl".into(), "9".into())],
+                ..Default::default()
+            },
             kind: EntityKind::Cour,
             domain: WorkDomain::Anime,
             title: "Frieren".into(),
-            titles: vec![EvidenceTitle { kind: TitleKind::Romaji, lang: None, title: "Sousou no Frieren".into() }],
+            titles: vec![EvidenceTitle {
+                kind: TitleKind::Romaji,
+                lang: None,
+                title: "Sousou no Frieren".into(),
+            }],
             year: Some(2023),
             runtime_mins: Some(24),
             episode_count: Some(28),
@@ -1523,37 +1681,86 @@ mod tests {
             overview: None,
             rating: None,
             genres: vec!["Fantasy".into()],
-            tags: vec![EvidenceTag { slug: "elf".into(), name: "Elf".into(), category: None, rank: 90, spoiler: false }],
+            tags: vec![EvidenceTag {
+                slug: "elf".into(),
+                name: "Elf".into(),
+                category: None,
+                rank: 90,
+                spoiler: false,
+            }],
             poster_url: None,
             backdrop_url: None,
-            aliases: vec![EvidenceAlias { namespace: "tmdb".into(), kind: "tv".into(), id: "209867".into(), span: Some(AliasSpan { season: Some(1), ep_start: Some(1), ep_end: Some(28), work_ep_start: None }), confidence: 0.9 }],
+            aliases: vec![EvidenceAlias {
+                namespace: "tmdb".into(),
+                kind: "tv".into(),
+                id: "209867".into(),
+                span: Some(AliasSpan {
+                    season: Some(1),
+                    ep_start: Some(1),
+                    ep_end: Some(28),
+                    work_ep_start: None,
+                }),
+                confidence: 0.9,
+            }],
             confidence: 1.0,
         };
-        let back: WorkEvidence = serde_json::from_str(&serde_json::to_string(&work).unwrap()).unwrap();
+        let back: WorkEvidence =
+            serde_json::from_str(&serde_json::to_string(&work).unwrap()).unwrap();
         assert_eq!(back, work);
         let credit = CreditEvidence {
-            subject: WorkRef { primary: work.aliases[0].clone(), corroborating: work.ids.clone(), kind: Some(EntityKind::Cour) },
+            subject: WorkRef {
+                primary: work.aliases[0].clone(),
+                corroborating: work.ids.clone(),
+                kind: Some(EntityKind::Cour),
+            },
             role: CreditRole::Cast,
             entity_id: "anilist:staff:1".into(),
             name: "A".into(),
             character: Some("Frieren".into()),
             ordinal: Some(1),
         };
-        let back: CreditEvidence = serde_json::from_str(&serde_json::to_string(&credit).unwrap()).unwrap();
+        let back: CreditEvidence =
+            serde_json::from_str(&serde_json::to_string(&credit).unwrap()).unwrap();
         assert_eq!(back, credit);
-        assert_eq!(serde_json::to_value(RelationKind::SideStory).unwrap(), "side_story");
-        assert_eq!(serde_json::to_value(CreditRole::Composer).unwrap(), "composer");
+        assert_eq!(
+            serde_json::to_value(RelationKind::SideStory).unwrap(),
+            "side_story"
+        );
+        assert_eq!(
+            serde_json::to_value(CreditRole::Composer).unwrap(),
+            "composer"
+        );
         let page = DiscoveryPage {
             items: vec![],
             has_more: false,
             next_cursor: None,
             total_estimate: Some(0),
             partial: false,
-            applied_lens: AppliedLens { preset: None, query: LensQuery::default(), effective_sort: LensSort::YearDesc },
+            applied_lens: AppliedLens {
+                preset: None,
+                query: LensQuery::default(),
+                effective_sort: LensSort::YearDesc,
+            },
         };
-        let back: DiscoveryPage = serde_json::from_str(&serde_json::to_string(&page).unwrap()).unwrap();
+        let back: DiscoveryPage =
+            serde_json::from_str(&serde_json::to_string(&page).unwrap()).unwrap();
         assert_eq!(back, page);
-        assert!(WorkSchedule { work_id: 1, season: None, season_year: None, next_airing_at: None, next_episode: None }.is_empty());
-        assert!(!EvidenceIds { wikidata: Some("Q1".into()), ..Default::default() }.is_empty());
+        assert!(
+            WorkSchedule {
+                work_id: 1,
+                season: None,
+                season_year: None,
+                next_airing_at: None,
+                next_episode: None
+            }
+            .is_empty()
+        );
+        assert!(
+            !EvidenceIds {
+                wikidata: Some("Q1".into()),
+                ..Default::default()
+            }
+            .is_empty()
+        );
     }
 }

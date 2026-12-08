@@ -51,8 +51,12 @@ pub fn parse_webvtt(vtt: &str) -> Vec<TimedCue> {
         let Some((raw_start, rest)) = timing.split_once(" --> ") else {
             continue;
         };
-        let (raw_end, settings) = rest.split_once(' ').map_or((rest, ""), |(e, s)| (e, s.trim()));
-        let (Some(start_ms), Some(end_ms)) = (parse_vtt_ms(raw_start.trim()), parse_vtt_ms(raw_end.trim())) else {
+        let (raw_end, settings) = rest
+            .split_once(' ')
+            .map_or((rest, ""), |(e, s)| (e, s.trim()));
+        let (Some(start_ms), Some(end_ms)) =
+            (parse_vtt_ms(raw_start.trim()), parse_vtt_ms(raw_end.trim()))
+        else {
             continue;
         };
         if end_ms <= start_ms {
@@ -343,7 +347,8 @@ pub fn classify_forced_companion(
                 conflict_hits += 1;
             }
         }
-        let score = (placeholder_hits as i64) * 3 + (gap_hits as i64) * 2 + (dup_hits as i64) - (conflict_hits as i64) * 4;
+        let score = (placeholder_hits as i64) * 3 + (gap_hits as i64) * 2 + (dup_hits as i64)
+            - (conflict_hits as i64) * 4;
         (placeholder_hits, gap_hits, dup_hits, conflict_hits, score)
     };
 
@@ -362,7 +367,8 @@ pub fn classify_forced_companion(
             let anchor_gain = (stats.0 + stats.2) > (best_stats.0 + best_stats.2);
             if has_anchors
                 && anchor_gain
-                && (stats.4 > best_stats.4 || (stats.4 == best_stats.4 && off.abs() < best_offset.abs()))
+                && (stats.4 > best_stats.4
+                    || (stats.4 == best_stats.4 && off.abs() < best_offset.abs()))
             {
                 best_offset = off;
                 best_stats = stats;
@@ -382,7 +388,8 @@ pub fn classify_forced_companion(
 
     let affirmative = explicit
         || placeholder_hits >= 2
-        || (novel_count >= 12 && (span_ratio >= MIN_SPAN_RATIO || cand_span >= MIN_CLUSTER_SPAN_MS));
+        || (novel_count >= 12
+            && (span_ratio >= MIN_SPAN_RATIO || cand_span >= MIN_CLUSTER_SPAN_MS));
 
     let accepted = conflict_ratio <= MAX_CONFLICT_RATIO
         && novel_count >= MIN_FORCED_CUES
@@ -403,7 +410,11 @@ pub fn classify_forced_companion(
 ///
 /// Full owns its dialogue intervals; Forced fills gaps and yields bracketed SDH placeholder cues,
 /// with 5 s recent-primary sticky duplicate suppression and anti-flicker fragment filtering.
-pub fn merge_full_and_forced(full: &[TimedCue], forced: &[TimedCue], offset_ms: i64) -> Vec<TimedCue> {
+pub fn merge_full_and_forced(
+    full: &[TimedCue],
+    forced: &[TimedCue],
+    offset_ms: i64,
+) -> Vec<TimedCue> {
     if forced.is_empty() {
         return full.to_vec();
     }
@@ -434,7 +445,11 @@ pub fn merge_full_and_forced(full: &[TimedCue], forced: &[TimedCue], offset_ms: 
                 .map(|l| l.as_str())
                 .filter(|l| !is_placeholder_line(l))
                 .collect();
-            (c.start_ms, c.end_ms, normalize_for_dedup(&dialogue.join(" ")))
+            (
+                c.start_ms,
+                c.end_ms,
+                normalize_for_dedup(&dialogue.join(" ")),
+            )
         })
         .collect();
 
@@ -491,7 +506,8 @@ pub fn merge_full_and_forced(full: &[TimedCue], forced: &[TimedCue], offset_ms: 
         .collect();
 
     // Collect all boundary points for half-open [t_i, t_{i+1}) sweep.
-    let mut points: Vec<i64> = Vec::with_capacity((active_full_pool.len() + surviving_forced.len()) * 2);
+    let mut points: Vec<i64> =
+        Vec::with_capacity((active_full_pool.len() + surviving_forced.len()) * 2);
     for c in &active_full_pool {
         points.push(c.start_ms);
         points.push(c.end_ms);
@@ -602,7 +618,8 @@ pub fn merge_full_and_forced(full: &[TimedCue], forced: &[TimedCue], offset_ms: 
                 return false;
             }
             // Drop tiny clipped Forced edge slivers (< 250 ms) unless the original Forced cue was that short.
-            if s.from_forced && dur < MIN_FORCED_SLIVER_MS && s.orig_dur_ms >= MIN_FORCED_SLIVER_MS {
+            if s.from_forced && dur < MIN_FORCED_SLIVER_MS && s.orig_dur_ms >= MIN_FORCED_SLIVER_MS
+            {
                 return false;
             }
             true
@@ -698,7 +715,11 @@ mod tests {
                 out.push(cue(base, base + 2_500, "- [speaks Harkonnen]"));
             } else if i % 30 != 15 {
                 // Leave gaps at i % 30 == 15 for Fremen speech
-                out.push(cue(base, base + 2_500, &format!("English dialogue line number {i}.")));
+                out.push(cue(
+                    base,
+                    base + 2_500,
+                    &format!("English dialogue line number {i}."),
+                ));
             }
         }
         out
@@ -716,7 +737,10 @@ mod tests {
         }
         // Unflagged (`provider_forced = false, label_forced = false`)!
         let eval = classify_forced_companion(&full, &forced, false, false, false);
-        assert!(eval.accepted, "Unflagged Dune forced track must be accepted: {eval:?}");
+        assert!(
+            eval.accepted,
+            "Unflagged Dune forced track must be accepted: {eval:?}"
+        );
         assert!(eval.placeholder_hits >= 10);
         assert!(eval.conflict_ratio <= 0.05);
     }
@@ -727,7 +751,10 @@ mod tests {
         // First 25 cues copied from Full -> sparse (<30%), but all duplicates (0 novel cues)!
         let partial: Vec<TimedCue> = full.iter().take(25).cloned().collect();
         let eval = classify_forced_companion(&full, &partial, false, false, false);
-        assert!(!eval.accepted, "Truncated partial copy must be rejected: {eval:?}");
+        assert!(
+            !eval.accepted,
+            "Truncated partial copy must be rejected: {eval:?}"
+        );
     }
 
     #[test]
@@ -738,10 +765,19 @@ mod tests {
             .iter()
             .filter(|c| !is_all_placeholder_cue(c))
             .step_by(15)
-            .map(|c| cue(c.start_ms, c.end_ms, "Completely unrelated line from wrong movie"))
+            .map(|c| {
+                cue(
+                    c.start_ms,
+                    c.end_ms,
+                    "Completely unrelated line from wrong movie",
+                )
+            })
             .collect();
         let eval = classify_forced_companion(&full, &wrong_cut, true, false, false);
-        assert!(!eval.accepted, "Wrong-cut file must be rejected even if flagged forced: {eval:?}");
+        assert!(
+            !eval.accepted,
+            "Wrong-cut file must be rejected even if flagged forced: {eval:?}"
+        );
         assert!(eval.conflict_ratio > 0.8);
     }
 
@@ -754,10 +790,10 @@ mod tests {
             cue(15_000, 17_000, "Hold the ridge."),
         ];
         let forced = vec![
-            cue(4_000, 5_500, "Lisan al Gaib!"),              // gap -> show
-            cue(6_000, 8_000, "Bring me the Baron."),          // placeholder -> yield
-            cue(10_300, 12_300, "The sleeper must awaken."),   // offset dup -> suppress including tail
-            cue(15_000, 17_000, "ARRAKEEN SIGN"),              // overlaps real dialogue -> never stack
+            cue(4_000, 5_500, "Lisan al Gaib!"),             // gap -> show
+            cue(6_000, 8_000, "Bring me the Baron."),        // placeholder -> yield
+            cue(10_300, 12_300, "The sleeper must awaken."), // offset dup -> suppress including tail
+            cue(15_000, 17_000, "ARRAKEEN SIGN"), // overlaps real dialogue -> never stack
         ];
 
         let merged = merge_full_and_forced(&full, &forced, 0);

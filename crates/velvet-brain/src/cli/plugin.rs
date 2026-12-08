@@ -98,7 +98,7 @@ pub(super) async fn install(
         Some(&artifact_cache),
     )
     .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let reloaded = reload_local(&config).await;
     let mut human = format!(

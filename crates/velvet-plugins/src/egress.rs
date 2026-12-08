@@ -65,8 +65,11 @@ impl Lookup for LookupBridge {
 ///   or `X-Emby-Token` cross-origin.
 /// - Referer headers and automatic protocol retries are disabled.
 pub fn scoped_client_builder(scope: NetworkScope) -> reqwest::ClientBuilder {
-    base_client_builder(Arc::new(ScopedResolver { scope, lookup: Arc::new(SystemLookup) }))
-        .redirect(reqwest::redirect::Policy::none())
+    base_client_builder(Arc::new(ScopedResolver {
+        scope,
+        lookup: Arc::new(SystemLookup),
+    }))
+    .redirect(reqwest::redirect::Policy::none())
 }
 
 /// Same as [`scoped_client_builder`] with a custom DNS lookup for tests.

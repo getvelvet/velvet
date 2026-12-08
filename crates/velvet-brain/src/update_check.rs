@@ -71,7 +71,10 @@ impl UpdateChecker {
     ) -> Self {
         let (api_url, allow_test_loopback) = match update_api_base {
             Some(base) => (
-                format!("{}/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest", base.trim_end_matches('/')),
+                format!(
+                    "{}/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest",
+                    base.trim_end_matches('/')
+                ),
                 true,
             ),
             None => (GITHUB_LATEST_RELEASE_URL.to_owned(), false),
@@ -463,9 +466,16 @@ fn rate_limit_delay(headers: &header::HeaderMap) -> Option<Duration> {
     None
 }
 
-async fn read_bounded_body(mut response: reqwest::Response, limit: usize) -> anyhow::Result<Vec<u8>> {
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         if chunk.len() > limit.saturating_sub(out.len()) {
             anyhow::bail!("response exceeded {limit} bytes");
         }
@@ -553,7 +563,12 @@ mod tests {
                 let calls = calls_clone.clone();
                 async move {
                     let n = calls.fetch_add(1, Ordering::SeqCst);
-                    if n == 1 && headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some("\"etag-v2\"") {
+                    if n == 1
+                        && headers
+                            .get(header::IF_NONE_MATCH)
+                            .and_then(|v| v.to_str().ok())
+                            == Some("\"etag-v2\"")
+                    {
                         return (StatusCode::NOT_MODIFIED, HeaderMap::new(), String::new());
                     }
                     if n == 2 {

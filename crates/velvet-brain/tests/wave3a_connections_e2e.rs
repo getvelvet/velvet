@@ -351,10 +351,16 @@ async fn detail_strip_recall_walls_and_tonight_lenses_end_to_end() {
         ["movie:693134", "movie:329865"],
         "his local films, newest first"
     );
+    let recall_budget_us = if cfg!(debug_assertions) {
+        250_000
+    } else {
+        50_000
+    };
     assert!(
-        recall.elapsed_us < 50_000,
-        "recall took {}us",
-        recall.elapsed_us
+        recall.elapsed_us < recall_budget_us,
+        "recall took {}us (budget {}us)",
+        recall.elapsed_us,
+        recall_budget_us
     );
     let by_title: RecallResponse = get_json(&client, format!("{base}/api/v1/recall?q=dune")).await;
     assert_eq!(by_title.works[0].id, "movie:693134");
@@ -424,8 +430,10 @@ async fn detail_strip_recall_walls_and_tonight_lenses_end_to_end() {
     for (watched, expected) in [(true, 2), (false, 1)] {
         let marked: Value = client
             .post(format!("{base}/api/v1/watched"))
-            .json(&json!({ "media_id": "movie:438631", "kind": "movie", "title": "Dune",
-                           "watched": watched, "scope": "title" }))
+            .json(
+                &json!({ "media_id": "movie:438631", "kind": "movie", "title": "Dune",
+                           "watched": watched, "scope": "title" }),
+            )
             .send()
             .await
             .unwrap()
@@ -434,7 +442,10 @@ async fn detail_strip_recall_walls_and_tonight_lenses_end_to_end() {
             .json()
             .await
             .unwrap();
-        assert_eq!(marked, json!({ "ok": true, "watched": watched, "updated": 1 }));
+        assert_eq!(
+            marked,
+            json!({ "ok": true, "watched": watched, "updated": 1 })
+        );
         let wall: ConnectionWall = get_json(
             &client,
             format!("{base}/api/v1/connections/person/tmdb:person:137427"),

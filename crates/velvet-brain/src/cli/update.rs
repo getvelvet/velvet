@@ -29,9 +29,7 @@ use subtle::ConstantTimeEq;
 use url::{Host, Url};
 use velvet_proto::net::{is_local_hostname, is_public_ip};
 
-use super::{
-    CliError, Output, archive, local_url, service, strip_verbatim_prefix,
-};
+use super::{CliError, Output, archive, local_url, service, strip_verbatim_prefix};
 use crate::config::{self, BrainConfig, CliOptions};
 use crate::process;
 use crate::update_check::{
@@ -216,9 +214,10 @@ pub(super) fn classify_install(exe: &Path) -> InstallKind {
             return InstallKind::Package;
         }
     }
-    if exe.parent().is_some_and(|dir| {
-        crate::fs_acl::is_safe_install_dir(dir).unwrap_or(false)
-    }) {
+    if exe
+        .parent()
+        .is_some_and(|dir| crate::fs_acl::is_safe_install_dir(dir).unwrap_or(false))
+    {
         InstallKind::User
     } else {
         InstallKind::Unmanaged
@@ -409,7 +408,9 @@ async fn execute_update(
                     "refusing to self-update Cargo build output at {}",
                     target_exe.display()
                 ),
-                Some("Rebuild from source with `cargo build --release` or install a release binary."),
+                Some(
+                    "Rebuild from source with `cargo build --release` or install a release binary.",
+                ),
             )
             .into());
         }
@@ -471,13 +472,14 @@ async fn execute_update(
         "SHA256SUMS.txt",
     )
     .await?;
-    let expected_sha256 = archive::parse_sha256sums(&sums_bytes, asset.archive_name).map_err(|e| {
-        CliError::runtime(
-            "checksum_mismatch",
-            format!("invalid SHA256SUMS.txt: {e}"),
-            None,
-        )
-    })?;
+    let expected_sha256 =
+        archive::parse_sha256sums(&sums_bytes, asset.archive_name).map_err(|e| {
+            CliError::runtime(
+                "checksum_mismatch",
+                format!("invalid SHA256SUMS.txt: {e}"),
+                None,
+            )
+        })?;
 
     // 2. Stream archive to a private file in stage while computing SHA-256 incrementally.
     let archive_file_path = stage.path().join("release.archive");
@@ -605,9 +607,7 @@ async fn execute_update(
         && !options.no_restart
         && service_binary_warning.is_none()
     {
-        let restart_ok = service::restart(None)
-            .await
-            .is_ok_and(|out| out.code == 0);
+        let restart_ok = service::restart(None).await.is_ok_and(|out| out.code == 0);
         if restart_ok {
             service_restarted = true;
             if let Some(cfg) = brain_config {
@@ -695,11 +695,15 @@ async fn execute_update(
     if service_restarted && verified_version.is_some() {
         human.push_str("\n  service: restarted and verified healthy");
     } else if service_restarted {
-        human.push_str("\n  service: restarted (health version not verified; no local config loaded)");
+        human.push_str(
+            "\n  service: restarted (health version not verified; no local config loaded)",
+        );
     } else if service_was_running && service_binary_warning.is_some() {
         human.push_str("\n  service: not restarted (service unit points to a different binary)");
     } else if service_was_running && options.no_restart {
-        human.push_str("\n  service: not restarted (--no-restart); run `velvet-brain service restart`");
+        human.push_str(
+            "\n  service: not restarted (--no-restart); run `velvet-brain service restart`",
+        );
     }
     if let Some(warn) = &service_binary_warning {
         human.push_str(&format!("\n  warning: {warn}"));
@@ -775,8 +779,13 @@ async fn resolve_release(
             ReleaseSource::TestLoopback { download_base, .. } => {
                 let base_str = download_base.as_str().trim_end_matches('/');
                 (
-                    Url::parse(&format!("{base_str}/releases/download/{tag}/{}", asset.archive_name))?,
-                    Url::parse(&format!("{base_str}/releases/download/{tag}/SHA256SUMS.txt"))?,
+                    Url::parse(&format!(
+                        "{base_str}/releases/download/{tag}/{}",
+                        asset.archive_name
+                    ))?,
+                    Url::parse(&format!(
+                        "{base_str}/releases/download/{tag}/SHA256SUMS.txt"
+                    ))?,
                     build_release_url(&tag),
                 )
             }
@@ -794,7 +803,10 @@ async fn resolve_release(
             archive::parse_sha256sums(&sums_bytes, asset.archive_name).map_err(|e| {
                 CliError::runtime(
                     "download_failed",
-                    format!("release {tag} does not publish a valid checksum for {}: {e}", asset.archive_name),
+                    format!(
+                        "release {tag} does not publish a valid checksum for {}: {e}",
+                        asset.archive_name
+                    ),
                     None,
                 )
             })?;
@@ -864,8 +876,8 @@ async fn resolve_release(
         .into());
     }
 
-    let body = read_response_bounded(response, MAX_RELEASE_JSON_BYTES as u64, "release metadata")
-        .await?;
+    let body =
+        read_response_bounded(response, MAX_RELEASE_JSON_BYTES as u64, "release metadata").await?;
 
     #[derive(Deserialize)]
     struct GithubRelease {
@@ -916,8 +928,13 @@ async fn resolve_release(
         ReleaseSource::TestLoopback { download_base, .. } => {
             let base_str = download_base.as_str().trim_end_matches('/');
             (
-                Url::parse(&format!("{base_str}/releases/download/{tag}/{}", asset.archive_name))?,
-                Url::parse(&format!("{base_str}/releases/download/{tag}/SHA256SUMS.txt"))?,
+                Url::parse(&format!(
+                    "{base_str}/releases/download/{tag}/{}",
+                    asset.archive_name
+                ))?,
+                Url::parse(&format!(
+                    "{base_str}/releases/download/{tag}/SHA256SUMS.txt"
+                ))?,
             )
         }
     };
@@ -1021,12 +1038,19 @@ async fn download_bounded_bytes(
         .send()
         .await
         .map_err(|_| {
-            CliError::runtime("download_failed", format!("could not download {label}"), None)
+            CliError::runtime(
+                "download_failed",
+                format!("could not download {label}"),
+                None,
+            )
         })?;
     if !response.status().is_success() {
         return Err(CliError::runtime(
             "download_failed",
-            format!("downloading {label} failed (HTTP {})", response.status().as_u16()),
+            format!(
+                "downloading {label} failed (HTTP {})",
+                response.status().as_u16()
+            ),
             None,
         )
         .into());
@@ -1072,7 +1096,11 @@ async fn download_and_hash_to_file(
         .send()
         .await
         .map_err(|_| {
-            CliError::runtime("download_failed", "could not download release archive", None)
+            CliError::runtime(
+                "download_failed",
+                "could not download release archive",
+                None,
+            )
         })?;
     if !response.status().is_success() {
         return Err(CliError::runtime(
@@ -1231,7 +1259,10 @@ async fn verify_staged_binary_version(
     let parsed = parse_comparable_version(&reply.version).ok_or_else(|| {
         CliError::runtime(
             "version_mismatch",
-            format!("staged binary reported unparseable version {:?}", reply.version),
+            format!(
+                "staged binary reported unparseable version {:?}",
+                reply.version
+            ),
             None,
         )
     })?;
@@ -1413,9 +1444,7 @@ fn perform_atomic_binary_swap(
             if fs::symlink_metadata(&dest_win).is_ok_and(|m| m.is_file()) {
                 let win_aside = bin_dir.join(format!("velvet-brainw.exe.{suffix}.old"));
                 if crate::fs_acl::rename_replacing(&dest_win, &win_aside).is_ok() {
-                    journal
-                        .backups
-                        .push((win_aside.clone(), dest_win.clone()));
+                    journal.backups.push((win_aside.clone(), dest_win.clone()));
                     journal.aside_files.push(win_aside);
                 }
             }
@@ -1435,8 +1464,8 @@ fn perform_atomic_binary_swap(
                 journal.aside_files.push(alias_aside);
             }
         }
-        let linked = fs::hard_link(target_exe, &alias)
-            .or_else(|_| fs::copy(target_exe, &alias).map(|_| ()));
+        let linked =
+            fs::hard_link(target_exe, &alias).or_else(|_| fs::copy(target_exe, &alias).map(|_| ()));
         if let Err(err) = linked {
             let _ = journal.rollback();
             return Err(err).context("could not recreate velvet.exe alias");
@@ -1466,7 +1495,10 @@ async fn refresh_core_plugins(
 
     let staged_plugins_dir = stage_dir.join("plugins");
     if fs::create_dir_all(&staged_plugins_dir).is_err() {
-        return (Vec::new(), Some("could not create plugin staging dir".into()));
+        return (
+            Vec::new(),
+            Some("could not create plugin staging dir".into()),
+        );
     }
     for (name, bytes) in plugins {
         if fs::write(staged_plugins_dir.join(name), bytes).is_err() {
@@ -1638,7 +1670,11 @@ mod tests {
                 builder.append_data(&mut h, path, data).unwrap();
             };
             add(&format!("{pkg_root}/velvet-brain"), bin_bytes, 0o755);
-            add(&format!("{pkg_root}/VERSION"), format!("{version}\n").as_bytes(), 0o644);
+            add(
+                &format!("{pkg_root}/VERSION"),
+                format!("{version}\n").as_bytes(),
+                0o644,
+            );
             add(
                 &format!("{pkg_root}/plugins/tmdb.component.wasm"),
                 b"\0asm\x0d\x00\x01\x00",

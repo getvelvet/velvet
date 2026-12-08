@@ -1091,11 +1091,31 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn local_fixture() -> Vec<u8> {
-        let video = trak(1, true, b"vide", "und", visual(b"avc1", 1280, 720, &[]), &[], None);
-        let audio = trak(2, true, b"soun", "eng",
-            audio(b"mp4a", 2, &[esds_aac(&[0x11, 0xB0])]), &[], None);
-        [ftyp(), bx(b"mdat", &vec![0; 1 << 20]), movie_box(&[video, audio]),
-            bx(b"free", &vec![0; 256 * 1024])].concat()
+        let video = trak(
+            1,
+            true,
+            b"vide",
+            "und",
+            visual(b"avc1", 1280, 720, &[]),
+            &[],
+            None,
+        );
+        let audio = trak(
+            2,
+            true,
+            b"soun",
+            "eng",
+            audio(b"mp4a", 2, &[esds_aac(&[0x11, 0xB0])]),
+            &[],
+            None,
+        );
+        [
+            ftyp(),
+            bx(b"mdat", &vec![0; 1 << 20]),
+            movie_box(&[video, audio]),
+            bx(b"free", &vec![0; 256 * 1024]),
+        ]
+        .concat()
     }
 
     fn bx(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -1825,7 +1845,10 @@ mod tests {
                             b"minf",
                             &[container(
                                 b"stbl",
-                                &[stsd(&[visual(b"hvc1", 1920, 1080, &[])]), bx(b"stsz", &vec![0u8; 460 * 1024])],
+                                &[
+                                    stsd(&[visual(b"hvc1", 1920, 1080, &[])]),
+                                    bx(b"stsz", &vec![0u8; 460 * 1024]),
+                                ],
                             )],
                         ),
                     ],
@@ -1841,7 +1864,10 @@ mod tests {
                     &[
                         mdhd(48000, 48000 * 600, "eng"),
                         hdlr(b"soun", "Audio"),
-                        container(b"minf", &[container(b"stbl", &[stsd(&[audio(b"mp4a", 2, &[])])])]),
+                        container(
+                            b"minf",
+                            &[container(b"stbl", &[stsd(&[audio(b"mp4a", 2, &[])])])],
+                        ),
                     ],
                 ),
             ],
@@ -1854,7 +1880,11 @@ mod tests {
         sparse.insert(0, file[..FIRST_WINDOW as usize].to_vec());
         match parse_mp4(&sparse) {
             Step::NeedMany(needs) => {
-                assert_eq!(needs.len(), 2, "incomplete trak + co-known sibling should batch: {needs:?}");
+                assert_eq!(
+                    needs.len(),
+                    2,
+                    "incomplete trak + co-known sibling should batch: {needs:?}"
+                );
                 for (off, len) in needs {
                     let s = off as usize;
                     let e = (off + len).min(file.len() as u64) as usize;

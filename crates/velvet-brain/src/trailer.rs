@@ -287,7 +287,9 @@ async fn resolve_youtube_stream_fallback(
             return Ok(response);
         }
     }
-    Err(anyhow!("no Piped/Invidious stream with audio for {youtube_key}"))
+    Err(anyhow!(
+        "no Piped/Invidious stream with audio for {youtube_key}"
+    ))
 }
 
 fn valid_youtube_key(key: &str) -> bool {
@@ -324,7 +326,10 @@ async fn resolve_with_yt_dlp(youtube_key: &str) -> Result<TrailerResponse> {
         mime_type: Some(pick.mime.into()),
         width: pick.width,
         height: pick.height,
-        title: info.get("title").and_then(|v| v.as_str()).map(str::to_string),
+        title: info
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
     })
 }
 
@@ -370,12 +375,9 @@ fn is_hls(format: &serde_json::Value) -> bool {
         .get("protocol")
         .and_then(|v| v.as_str())
         .is_some_and(|p| p.starts_with("m3u8"))
-        || format
-            .get("url")
-            .and_then(|v| v.as_str())
-            .is_some_and(|u| {
-                u.contains(".m3u8") || u.contains("/hls_playlist/") || u.contains("/hls_variant/")
-            })
+        || format.get("url").and_then(|v| v.as_str()).is_some_and(|u| {
+            u.contains(".m3u8") || u.contains("/hls_playlist/") || u.contains("/hls_variant/")
+        })
 }
 
 fn dim(format: &serde_json::Value, key: &str) -> Option<u16> {
@@ -441,7 +443,9 @@ fn select_trailer_format(info: &serde_json::Value) -> Option<TrailerPick> {
     // 1b. Muxed HLS variants (audio + video in one playlist).
     if let Some(f) = formats
         .iter()
-        .filter(|f| is_hls(f) && codec_present(f, "vcodec") && codec_present(f, "acodec") && !is_av1(f))
+        .filter(|f| {
+            is_hls(f) && codec_present(f, "vcodec") && codec_present(f, "acodec") && !is_av1(f)
+        })
         .max_by_key(|f| dim(f, "height").unwrap_or(0))
         && let Some(url) = f
             .get("manifest_url")
@@ -505,8 +509,7 @@ fn parse_stream_response(youtube_key: &str, value: &serde_json::Value) -> Option
             .get("url")
             .and_then(|v| v.as_str())
             .map(str::to_string),
-        mime_type: stream_mime(stream)
-            .map(|m| m.split(';').next().unwrap_or(m).trim().to_string()),
+        mime_type: stream_mime(stream).map(|m| m.split(';').next().unwrap_or(m).trim().to_string()),
         width: stream
             .get("width")
             .and_then(|v| v.as_u64())
@@ -708,13 +711,19 @@ mod tests {
             {"url":"https://example.test/ok.mp4","mimeType":"video/mp4","width":640,"videoOnly":false}
         ]});
         let parsed = parse_stream_response("abc123def45", &piped).unwrap();
-        assert_eq!(parsed.stream_url.as_deref(), Some("https://example.test/ok.mp4"));
+        assert_eq!(
+            parsed.stream_url.as_deref(),
+            Some("https://example.test/ok.mp4")
+        );
         let invidious = json!({
             "adaptiveFormats": [{"url":"https://example.test/adaptive.mp4","type":"video/mp4; codecs=\"avc1.640028\"","width":1920}],
             "formatStreams": [{"url":"https://example.test/muxed.mp4","type":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640}]
         });
         let parsed = parse_stream_response("abc123def45", &invidious).unwrap();
-        assert_eq!(parsed.stream_url.as_deref(), Some("https://example.test/muxed.mp4"));
+        assert_eq!(
+            parsed.stream_url.as_deref(),
+            Some("https://example.test/muxed.mp4")
+        );
         assert_eq!(parsed.mime_type.as_deref(), Some("video/mp4"));
     }
 

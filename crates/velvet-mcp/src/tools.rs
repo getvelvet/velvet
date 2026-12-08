@@ -156,7 +156,8 @@ impl McpServer {
             }
             "velvet_plan_status" => {
                 let path = format!("api/v1/plans/{}", plan_segment(string("plan_id"))?);
-                let status: PlanStatus = decode(self.send(self.request(Method::GET, &path)).await?)?;
+                let status: PlanStatus =
+                    decode(self.send(self.request(Method::GET, &path)).await?)?;
                 encode(status)
             }
             "velvet_import_history" => self.import_history(args).await,
@@ -288,7 +289,10 @@ fn next_steps(report: &Value) -> ToolResult<Vec<String>> {
         let step = match s["status"].as_str() {
             Some("invalid") => Some(format!("Reauthorize {slot} using {}.", setup_tool(slot))),
             Some("missing") if report["needs_setup"] == true && slot == "tmdb" && !has_tmdb => {
-                Some("Configure tmdb using velvet_get_setup_url (required for catalog metadata).".into())
+                Some(
+                    "Configure tmdb using velvet_get_setup_url (required for catalog metadata)."
+                        .into(),
+                )
             }
             Some("missing")
                 if report["needs_setup"] == true
@@ -315,9 +319,14 @@ fn next_steps(report: &Value) -> ToolResult<Vec<String>> {
     }
     // Custom Stremio addons: report by id only. Agents never handle addon
     // URLs (they embed debrid keys); the user re-enters them in the browser.
-    let addons = report["addons"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let addons = report["addons"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     for addon in addons {
-        let Some(id) = addon["id"].as_str() else { continue };
+        let Some(id) = addon["id"].as_str() else {
+            continue;
+        };
         match addon["status"].as_str() {
             Some("invalid") => steps.push(format!(
                 "Custom addon {id} is misconfigured; ask the user to fix its URL via velvet_get_setup_url (LAN addons: velvet-brain addon add on the brain host)."
@@ -359,16 +368,37 @@ mod tests {
             ],
         });
         let steps = next_steps(&report).unwrap();
-        assert!(steps.iter().any(|s| s.starts_with("Custom addon aio is misconfigured")));
-        assert!(steps.iter().any(|s| s.starts_with("Check that custom addon home is online")));
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.starts_with("Custom addon aio is misconfigured"))
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.starts_with("Check that custom addon home is online"))
+        );
         // An unreachable addon is still a configured source (often transient).
-        assert!(!steps.iter().any(|s| s.starts_with("No stream scrapers are enabled")));
+        assert!(
+            !steps
+                .iter()
+                .any(|s| s.starts_with("No stream scrapers are enabled"))
+        );
         let none = json!({
             "slots": [], "plugins": [], "devices": [{}], "builtin_scrapers": false,
             "addons": [{"id": "aio", "status": "invalid"}],
         });
-        assert!(next_steps(&none).unwrap().iter().any(|s| s.starts_with("No stream scrapers are enabled")));
-        let healthy = json!({"slots": [], "plugins": [], "devices": [{}], "builtin_scrapers": true});
-        assert!(next_steps(&healthy).unwrap().is_empty(), "older brains without addon fields still work");
+        assert!(
+            next_steps(&none)
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("No stream scrapers are enabled"))
+        );
+        let healthy =
+            json!({"slots": [], "plugins": [], "devices": [{}], "builtin_scrapers": true});
+        assert!(
+            next_steps(&healthy).unwrap().is_empty(),
+            "older brains without addon fields still work"
+        );
     }
 }

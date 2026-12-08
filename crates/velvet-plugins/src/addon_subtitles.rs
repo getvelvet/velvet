@@ -19,8 +19,8 @@ use url::Url;
 
 use crate::addon_caps::{Cold, caps_for, cold_wait};
 use crate::addons::{
-    AddonError, LenientStr, StremioAddon, drain_map, drain_seq, get_body, get_raw, hmac_sha256, lenient_visitor,
-    link_reachable, link_scope,
+    AddonError, LenientStr, StremioAddon, drain_map, drain_seq, get_body, get_raw, hmac_sha256,
+    lenient_visitor, link_reachable, link_scope,
 };
 use crate::{Inner, ScrapeTarget};
 
@@ -117,7 +117,10 @@ fn subtitle_format(url: &Url) -> &'static str {
     let path = url.path().to_ascii_lowercase();
     if path.ends_with(".vtt") || path.ends_with(".vtt.gz") {
         "vtt"
-    } else if [".ass", ".ssa", ".ass.gz", ".ssa.gz"].iter().any(|ext| path.ends_with(ext)) {
+    } else if [".ass", ".ssa", ".ass.gz", ".ssa.gz"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+    {
         "ass"
     } else {
         "srt"
@@ -128,8 +131,10 @@ fn subtitle_format(url: &Url) -> &'static str {
 /// heuristics the OpenSubtitles path uses. Only the flags leave the host.
 fn subtitle_flags(id: Option<&str>, url: &Url) -> (bool, bool) {
     let meta = format!("{} {}", id.unwrap_or_default(), url.as_str()).to_ascii_lowercase();
-    let hearing_impaired =
-        meta.contains("sdh") || meta.contains(".hi.") || meta.contains("_hi_") || meta.contains("hearing");
+    let hearing_impaired = meta.contains("sdh")
+        || meta.contains(".hi.")
+        || meta.contains("_hi_")
+        || meta.contains("hearing");
     (hearing_impaired, meta.contains("forced"))
 }
 
@@ -238,7 +243,9 @@ impl<'de> Visitor<'de> for ListSeed<'_> {
             } else {
                 match seq.next_element::<MaybeSubtitle>()? {
                     None => break,
-                    Some(MaybeSubtitle(Some((id, Some(url), Some(lang))))) if url.len() <= MAX_SUBTITLE_LINK_BYTES => {
+                    Some(MaybeSubtitle(Some((id, Some(url), Some(lang)))))
+                        if url.len() <= MAX_SUBTITLE_LINK_BYTES =>
+                    {
                         if let Some(lang) = normalize_subtitle_lang(&lang)
                             && (self.langs.is_empty() || self.langs.contains(&lang))
                         {
@@ -299,7 +306,9 @@ impl<'de> Visitor<'de> for EnvelopeSeed<'_> {
 
 pub(crate) fn decode_subtitles(body: &[u8], langs: &[String]) -> Result<WireSubtitles, AddonError> {
     let mut de = serde_json::Deserializer::from_slice(body);
-    let decoded = EnvelopeSeed { langs }.deserialize(&mut de).map_err(|_| AddonError::InvalidResponse)?;
+    let decoded = EnvelopeSeed { langs }
+        .deserialize(&mut de)
+        .map_err(|_| AddonError::InvalidResponse)?;
     de.end().map_err(|_| AddonError::InvalidResponse)?;
     Ok(decoded)
 }
@@ -321,7 +330,9 @@ pub(crate) struct SubtitleEntry {
 
 impl std::fmt::Debug for SubtitleEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SubtitleEntry").field("addon_id", &self.addon_id).finish_non_exhaustive()
+        f.debug_struct("SubtitleEntry")
+            .field("addon_id", &self.addon_id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -337,13 +348,18 @@ pub(crate) struct SubtitleTickets {
 
 impl std::fmt::Debug for SubtitleTickets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SubtitleTickets").field("len", &self.entries.len()).finish()
+        f.debug_struct("SubtitleTickets")
+            .field("len", &self.entries.len())
+            .finish()
     }
 }
 
 /// A well-formed ticket: 32 lowercase hex characters.
 pub(crate) fn valid_ticket(ticket: &str) -> bool {
-    ticket.len() == 32 && ticket.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    ticket.len() == 32
+        && ticket
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl SubtitleTickets {
@@ -351,7 +367,11 @@ impl SubtitleTickets {
     pub(crate) fn new() -> Option<Self> {
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).ok()?;
-        Some(Self { key, entries: HashMap::new(), order: VecDeque::new() })
+        Some(Self {
+            key,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        })
     }
 
     fn prune(&mut self, now: Instant) {
@@ -372,7 +392,11 @@ impl SubtitleTickets {
             self.order.pop_front();
         }
         if self.order.len() > 4 * MAX_SUBTITLE_TICKETS {
-            let mut live: Vec<_> = self.entries.iter().map(|(id, e)| (id.clone(), e.created)).collect();
+            let mut live: Vec<_> = self
+                .entries
+                .iter()
+                .map(|(id, e)| (id.clone(), e.created))
+                .collect();
             live.sort_by_key(|(_, at)| *at);
             self.order = live.into();
         }
@@ -381,7 +405,15 @@ impl SubtitleTickets {
     /// The ticket for `url` of `addon` (minting or refreshing its entry).
     pub(crate) fn mint(&mut self, addon: &StremioAddon, url: &Url) -> String {
         let base = addon.url.secret_str();
-        let mac = hmac_sha256(&self.key, &[b"subtitle", addon.id.as_bytes(), base.as_bytes(), url.as_str().as_bytes()]);
+        let mac = hmac_sha256(
+            &self.key,
+            &[
+                b"subtitle",
+                addon.id.as_bytes(),
+                base.as_bytes(),
+                url.as_str().as_bytes(),
+            ],
+        );
         let ticket: String = mac[..16].iter().map(|b| format!("{b:02x}")).collect();
         let now = Instant::now();
         match self.entries.get_mut(&ticket) {
@@ -393,7 +425,12 @@ impl SubtitleTickets {
                     .find(|e| &*e.addon_base == base)
                     .map(|e| e.addon_base.clone())
                     .unwrap_or_else(|| Arc::from(base));
-                let entry = SubtitleEntry { addon_id: addon.id.clone(), addon_base, url: url.clone(), created: now };
+                let entry = SubtitleEntry {
+                    addon_id: addon.id.clone(),
+                    addon_base,
+                    url: url.clone(),
+                    created: now,
+                };
                 self.entries.insert(ticket.clone(), entry);
             }
         }
@@ -403,12 +440,16 @@ impl SubtitleTickets {
     }
 
     pub(crate) fn get(&self, ticket: &str) -> Option<SubtitleEntry> {
-        self.entries.get(ticket).filter(|e| e.created.elapsed() < SUBTITLE_TICKET_TTL).cloned()
+        self.entries
+            .get(ticket)
+            .filter(|e| e.created.elapsed() < SUBTITLE_TICKET_TTL)
+            .cloned()
     }
 
     /// Drop the tickets of addons that are no longer configured as minted.
     pub(crate) fn retain(&mut self, mut live: impl FnMut(&str, &str) -> bool) {
-        self.entries.retain(|_, entry| live(&entry.addon_id, &entry.addon_base));
+        self.entries
+            .retain(|_, entry| live(&entry.addon_id, &entry.addon_base));
         let entries = &self.entries;
         self.order.retain(|(id, _)| entries.contains_key(id));
     }
@@ -427,26 +468,51 @@ impl SubtitleTickets {
 /// `target`'s pairs, concurrently, each under its own timeout (a cold
 /// manifest is waited for, bounded by [`cold_wait`], inside that budget).
 /// Results come back in addon (id) order, then upstream order.
-pub(crate) async fn search(inner: &Inner, target: &ScrapeTarget, langs: &[String]) -> Vec<AddonSubtitle> {
+pub(crate) async fn search(
+    inner: &Inner,
+    target: &ScrapeTarget,
+    langs: &[String],
+) -> Vec<AddonSubtitle> {
     let addons = inner.routes().addons.clone();
     if addons.is_empty() {
         return Vec::new();
     }
-    let Ok(candidates) = crate::addon_caps::candidates(target) else { return Vec::new() };
+    let Ok(candidates) = crate::addon_caps::candidates(target) else {
+        return Vec::new();
+    };
     let candidates = Arc::new(candidates);
     let langs: Arc<[String]> = langs.into();
     let mut set = JoinSet::new();
     for (order, addon) in addons.iter().cloned().enumerate() {
         let transport = inner.addon_transports.for_scope(addon.scope);
-        let (cache, permits, tickets) = (inner.caps.clone(), inner.addon_permits.clone(), inner.subtitle_tickets.clone());
+        let (cache, permits, tickets) = (
+            inner.caps.clone(),
+            inner.addon_permits.clone(),
+            inner.subtitle_tickets.clone(),
+        );
         let (candidates, langs) = (candidates.clone(), langs.clone());
         set.spawn(async move {
             let lookup = async {
-                let caps = caps_for(&cache, &addon, &transport, Cold::Wait(cold_wait(addon.timeout))).await;
-                let Some(pair) = candidates.for_subtitles(caps.as_deref()) else { return Ok(None) };
+                let caps = caps_for(
+                    &cache,
+                    &addon,
+                    &transport,
+                    Cold::Wait(cold_wait(addon.timeout)),
+                )
+                .await;
+                let Some(pair) = candidates.for_subtitles(caps.as_deref()) else {
+                    return Ok(None);
+                };
                 let _permit = permits.acquire().await.map_err(|_| AddonError::Network)?;
                 let url = addon.url.subtitles_url(&pair.target);
-                let body = get_body(transport.as_ref(), url, addon.scope, addon.timeout, MAX_SUBTITLE_LIST_BYTES).await?;
+                let body = get_body(
+                    transport.as_ref(),
+                    url,
+                    addon.scope,
+                    addon.timeout,
+                    MAX_SUBTITLE_LIST_BYTES,
+                )
+                .await?;
                 let decoded = decode_subtitles(&body, &langs)?;
                 drop(body);
                 Ok(Some(admit(&addon, decoded, &tickets)))
@@ -475,7 +541,9 @@ pub(crate) async fn search(inner: &Inner, target: &ScrapeTarget, langs: &[String
                 out.extend(found);
             }
             Ok(None) => {}
-            Err(err) => tracing::warn!(addon = %addon_id, error = %err, "addon subtitle search failed"),
+            Err(err) => {
+                tracing::warn!(addon = %addon_id, error = %err, "addon subtitle search failed")
+            }
         }
     }
     out
@@ -483,11 +551,17 @@ pub(crate) async fn search(inner: &Inner, target: &ScrapeTarget, langs: &[String
 
 /// Admit decoded entries (link rules of [`crate::addons::admit_link`]) and
 /// mint one ticket per distinct URL.
-fn admit(addon: &StremioAddon, decoded: WireSubtitles, tickets: &std::sync::Mutex<SubtitleTickets>) -> Vec<AddonSubtitle> {
+fn admit(
+    addon: &StremioAddon,
+    decoded: WireSubtitles,
+    tickets: &std::sync::Mutex<SubtitleTickets>,
+) -> Vec<AddonSubtitle> {
     let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<AddonSubtitle> = Vec::with_capacity(decoded.entries.len());
     for entry in decoded.entries {
-        let Some(url) = crate::addons::admit_link(&addon.url, addon.scope, &entry.url, MAX_SUBTITLE_LINK_BYTES) else {
+        let Some(url) =
+            crate::addons::admit_link(&addon.url, addon.scope, &entry.url, MAX_SUBTITLE_LINK_BYTES)
+        else {
             continue;
         };
         let ticket = tickets.mint(addon, &url);
@@ -513,7 +587,11 @@ fn live_entry(inner: &Inner, ticket: &str) -> Option<(Arc<StremioAddon>, Url)> {
     if !valid_ticket(ticket) {
         return None;
     }
-    let entry = inner.subtitle_tickets.lock().unwrap_or_else(|e| e.into_inner()).get(ticket)?;
+    let entry = inner
+        .subtitle_tickets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ticket)?;
     let addon = inner
         .routes()
         .addons
@@ -532,31 +610,55 @@ pub(crate) fn is_live(inner: &Inner, ticket: &str) -> bool {
 /// `accept: */*`, a [`MAX_SUBTITLE_FILE_BYTES`] cap enforced while
 /// streaming, same-origin redirects only (the addon transports), and the
 /// raw bytes: the caller normalizes encodings.
-pub(crate) async fn fetch(inner: &Inner, ticket: &str) -> Result<Option<FetchedSubtitle>, AddonError> {
+pub(crate) async fn fetch(
+    inner: &Inner,
+    ticket: &str,
+) -> Result<Option<FetchedSubtitle>, AddonError> {
     if !is_live(inner, ticket) {
         return Ok(None);
     }
     let fetch = async {
-        let _permit = inner.addon_permits.acquire().await.map_err(|_| AddonError::Network)?;
+        let _permit = inner
+            .addon_permits
+            .acquire()
+            .await
+            .map_err(|_| AddonError::Network)?;
         // Admitted: the credentials and ticket in force as the request goes
         // out. A rotation during the download must not retire the secrets
         // the response is checked for.
         let secrets = inner.context().secret_matcher.clone();
-        let Some((addon, url)) = live_entry(inner, ticket) else { return Ok(None) };
+        let Some((addon, url)) = live_entry(inner, ticket) else {
+            return Ok(None);
+        };
         let scope = link_scope(&addon.url, addon.scope, &url);
         if !link_reachable(&url, scope) {
             return Err(AddonError::Blocked);
         }
         let transport = inner.addon_transports.for_scope(scope);
-        let result = get_raw(transport.as_ref(), url, scope, SUBTITLE_FETCH_TIMEOUT, MAX_SUBTITLE_FILE_BYTES, "*/*").await;
+        let result = get_raw(
+            transport.as_ref(),
+            url,
+            scope,
+            SUBTITLE_FETCH_TIMEOUT,
+            MAX_SUBTITLE_FILE_BYTES,
+            "*/*",
+        )
+        .await;
         if let Err(err) = &result {
             tracing::warn!(addon = %addon.id, error = %err, "addon subtitle fetch failed");
         }
-        result.map(|bytes| Some(FetchedSubtitle { bytes: Arc::from(bytes), secrets }))
+        result.map(|bytes| {
+            Some(FetchedSubtitle {
+                bytes: Arc::from(bytes),
+                secrets,
+            })
+        })
     };
     match tokio::time::timeout(SUBTITLE_FETCH_TIMEOUT, fetch).await {
         Ok(result) => result,
-        Err(_) => Err(AddonError::Timeout(SUBTITLE_FETCH_TIMEOUT.as_millis() as u64)),
+        Err(_) => Err(AddonError::Timeout(
+            SUBTITLE_FETCH_TIMEOUT.as_millis() as u64
+        )),
     }
 }
 
@@ -569,7 +671,9 @@ pub struct FetchedSubtitle {
 
 impl std::fmt::Debug for FetchedSubtitle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FetchedSubtitle").field("len", &self.bytes.len()).finish_non_exhaustive()
+        f.debug_struct("FetchedSubtitle")
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -610,15 +714,24 @@ impl AddonSubtitleSource {
     /// `fetched` was requested (if given) or in the snapshot, and `ticket`
     /// still resolves. Returns that snapshot's generation on success; the
     /// caller publishes only while the generation is unchanged.
-    pub fn validate(&self, fetched: Option<&FetchedSubtitle>, decoded: &[u8], ticket: &str) -> Validation {
+    pub fn validate(
+        &self,
+        fetched: Option<&FetchedSubtitle>,
+        decoded: &[u8],
+        ticket: &str,
+    ) -> Validation {
         let ctx = self.inner.context();
-        if fetched.is_some_and(|f| f.secrets.contains(decoded)) || ctx.secret_matcher.contains(decoded) {
+        if fetched.is_some_and(|f| f.secrets.contains(decoded))
+            || ctx.secret_matcher.contains(decoded)
+        {
             return Validation::RevealsSecret;
         }
         if !self.is_live(ticket) {
             return Validation::Gone;
         }
-        Validation::Clean { generation: ctx.generation }
+        Validation::Clean {
+            generation: ctx.generation,
+        }
     }
 
     /// The credential generation: content checked under another one is
@@ -662,35 +775,82 @@ mod tests {
         let decoded = decode_subtitles(body, &langs(&["en"])).unwrap();
         assert_eq!(decoded.total, 10);
         let urls: Vec<&str> = decoded.entries.iter().map(|e| e.url.as_str()).collect();
-        assert_eq!(urls, ["https://subs.example.com/1.srt", "https://subs.example.com/3.vtt"]);
+        assert_eq!(
+            urls,
+            [
+                "https://subs.example.com/1.srt",
+                "https://subs.example.com/3.vtt"
+            ]
+        );
         assert!(decoded.entries.iter().all(|e| e.lang == "en"));
-        assert_eq!(decode_subtitles(body, &[]).unwrap().entries.len(), 3, "no filter keeps every known language");
+        assert_eq!(
+            decode_subtitles(body, &[]).unwrap().entries.len(),
+            3,
+            "no filter keeps every known language"
+        );
         // Wanted entries past hundreds of others are still found; the cap
         // applies to kept entries only.
-        let mut many: Vec<String> =
-            (0..400).map(|i| format!(r#"{{"url":"https://s.example.com/{i}.srt","lang":"fre"}}"#)).collect();
-        many.extend((0..150).map(|i| format!(r#"{{"url":"https://s.example.com/e{i}.srt","lang":"eng"}}"#)));
+        let mut many: Vec<String> = (0..400)
+            .map(|i| format!(r#"{{"url":"https://s.example.com/{i}.srt","lang":"fre"}}"#))
+            .collect();
+        many.extend(
+            (0..150).map(|i| format!(r#"{{"url":"https://s.example.com/e{i}.srt","lang":"eng"}}"#)),
+        );
         let body = format!(r#"{{"subtitles":[{}]}}"#, many.join(","));
         let decoded = decode_subtitles(body.as_bytes(), &langs(&["en"])).unwrap();
-        assert_eq!((decoded.entries.len(), decoded.total), (MAX_ADDON_SUBTITLES, 550));
+        assert_eq!(
+            (decoded.entries.len(), decoded.total),
+            (MAX_ADDON_SUBTITLES, 550)
+        );
         // Over-long URLs are dropped at decode time; the last key wins.
-        let long = format!(r#"{{"subtitles":[{{"url":"https://s.example.com/{}","lang":"en"}}]}}"#, "a".repeat(3000));
-        assert!(decode_subtitles(long.as_bytes(), &[]).unwrap().entries.is_empty());
-        let twice = br#"{"subtitles":[{"url":"https://s.example.com/1.srt","lang":"en"}],"subtitles":7}"#;
+        let long = format!(
+            r#"{{"subtitles":[{{"url":"https://s.example.com/{}","lang":"en"}}]}}"#,
+            "a".repeat(3000)
+        );
+        assert!(
+            decode_subtitles(long.as_bytes(), &[])
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        let twice =
+            br#"{"subtitles":[{"url":"https://s.example.com/1.srt","lang":"en"}],"subtitles":7}"#;
         assert!(decode_subtitles(twice, &[]).unwrap().entries.is_empty());
-        for bad in [&b"{not json"[..], br#"{"subtitles":[1,2"#, br#"{} trailing"#] {
-            assert_eq!(decode_subtitles(bad, &[]).unwrap_err(), AddonError::InvalidResponse);
+        for bad in [
+            &b"{not json"[..],
+            br#"{"subtitles":[1,2"#,
+            br#"{} trailing"#,
+        ] {
+            assert_eq!(
+                decode_subtitles(bad, &[]).unwrap_err(),
+                AddonError::InvalidResponse
+            );
         }
     }
 
     #[test]
     fn formats_flags_and_languages() {
         let url = |s: &str| Url::parse(s).unwrap();
-        assert_eq!(subtitle_format(&url("https://s.example.com/a.VTT?x=1")), "vtt");
-        assert_eq!(subtitle_format(&url("https://s.example.com/a.ssa.gz")), "ass");
-        assert_eq!(subtitle_format(&url("https://s.example.com/download/123")), "srt");
-        assert_eq!(subtitle_flags(Some("eng-SDH"), &url("https://s.example.com/1")), (true, false));
-        assert_eq!(subtitle_flags(None, &url("https://s.example.com/x.forced.srt")), (false, true));
+        assert_eq!(
+            subtitle_format(&url("https://s.example.com/a.VTT?x=1")),
+            "vtt"
+        );
+        assert_eq!(
+            subtitle_format(&url("https://s.example.com/a.ssa.gz")),
+            "ass"
+        );
+        assert_eq!(
+            subtitle_format(&url("https://s.example.com/download/123")),
+            "srt"
+        );
+        assert_eq!(
+            subtitle_flags(Some("eng-SDH"), &url("https://s.example.com/1")),
+            (true, false)
+        );
+        assert_eq!(
+            subtitle_flags(None, &url("https://s.example.com/x.forced.srt")),
+            (false, true)
+        );
         assert_eq!(normalize_subtitle_lang("pob").as_deref(), Some("pt"));
         assert_eq!(normalize_subtitle_lang(" ENG ").as_deref(), Some("en"));
         assert_eq!(normalize_subtitle_lang("klingon"), None);
@@ -709,26 +869,53 @@ mod tests {
 
     #[test]
     fn tickets_are_stable_bounded_and_scoped_to_their_addon() {
-        let aio = addon("aio", "https://aio.example.com/SECRETCONFIGSECRETCONFIG", NetworkScope::Public);
+        let aio = addon(
+            "aio",
+            "https://aio.example.com/SECRETCONFIGSECRETCONFIG",
+            NetworkScope::Public,
+        );
         let url = Url::parse("https://subs.example.com/SECRETCONFIGSECRETCONFIG/1.srt").unwrap();
         let mut store = SubtitleTickets::new().unwrap();
         let first = store.mint(&aio, &url);
         assert!(valid_ticket(&first));
-        assert_eq!(store.mint(&aio, &url), first, "the same URL keeps its ticket");
+        assert_eq!(
+            store.mint(&aio, &url),
+            first,
+            "the same URL keeps its ticket"
+        );
         assert_eq!(store.len(), 1);
-        assert_ne!(SubtitleTickets::new().unwrap().mint(&aio, &url), first, "tickets depend on the per-boot key");
+        assert_ne!(
+            SubtitleTickets::new().unwrap().mint(&aio, &url),
+            first,
+            "tickets depend on the per-boot key"
+        );
         let entry = store.get(&first).unwrap();
         assert!(!format!("{entry:?} {store:?}").contains("SECRET"));
         for n in 0..MAX_SUBTITLE_TICKETS + 10 {
-            store.mint(&aio, &Url::parse(&format!("https://subs.example.com/{n}.srt")).unwrap());
+            store.mint(
+                &aio,
+                &Url::parse(&format!("https://subs.example.com/{n}.srt")).unwrap(),
+            );
         }
         assert_eq!(store.len(), MAX_SUBTITLE_TICKETS);
-        assert!(store.get(&first).is_none(), "oldest tickets are evicted first");
-        let bases: std::collections::HashSet<*const u8> = store.entries.values().map(|e| e.addon_base.as_ptr()).collect();
+        assert!(
+            store.get(&first).is_none(),
+            "oldest tickets are evicted first"
+        );
+        let bases: std::collections::HashSet<*const u8> = store
+            .entries
+            .values()
+            .map(|e| e.addon_base.as_ptr())
+            .collect();
         assert_eq!(bases.len(), 1, "one shared copy of the addon base URL");
         store.retain(|id, _| id != "aio");
         assert_eq!((store.len(), store.order.len()), (0, 0));
-        for bad in ["", "ABCDEF0123456789abcdef0123456789", "0123456789abcdef0123456789abcde", "../etc/passwd"] {
+        for bad in [
+            "",
+            "ABCDEF0123456789abcdef0123456789",
+            "0123456789abcdef0123456789abcde",
+            "../etc/passwd",
+        ] {
             assert!(!valid_ticket(bad), "{bad}");
         }
     }
@@ -736,7 +923,14 @@ mod tests {
     #[test]
     fn subtitle_links_follow_the_addon_network_rules() {
         let decoded = |urls: &[&str]| WireSubtitles {
-            entries: urls.iter().map(|u| WireSubtitle { url: u.to_string(), lang: "en".into(), id: None }).collect(),
+            entries: urls
+                .iter()
+                .map(|u| WireSubtitle {
+                    url: u.to_string(),
+                    lang: "en".into(),
+                    id: None,
+                })
+                .collect(),
             total: urls.len(),
         };
         let store = std::sync::Mutex::new(SubtitleTickets::new().unwrap());
@@ -754,9 +948,17 @@ mod tests {
             ]),
             &store,
         );
-        assert_eq!(kept.len(), 1, "public https only; duplicates share one ticket");
+        assert_eq!(
+            kept.len(),
+            1,
+            "public https only; duplicates share one ticket"
+        );
         // A LAN opt-in covers the addon's own host and port only.
-        let lan = addon("lan", "http://192.168.1.20:8000/cfg", NetworkScope::PrivateOptIn);
+        let lan = addon(
+            "lan",
+            "http://192.168.1.20:8000/cfg",
+            NetworkScope::PrivateOptIn,
+        );
         let kept = admit(
             &lan,
             decoded(&[
@@ -769,6 +971,10 @@ mod tests {
             &store,
         );
         let formats: Vec<&str> = kept.iter().map(|s| s.format).collect();
-        assert_eq!(formats, ["srt", "vtt"], "own host:port over http, and public https elsewhere");
+        assert_eq!(
+            formats,
+            ["srt", "vtt"],
+            "own host:port over http, and public https elsewhere"
+        );
     }
 }

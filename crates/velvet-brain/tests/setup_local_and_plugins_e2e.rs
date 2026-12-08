@@ -155,7 +155,8 @@ impl TestBrain {
         fs::create_dir_all(&plugins_dir).unwrap();
         fs::write(&secrets_path, "").unwrap();
         let config_path = cfg_dir.join("velvet.toml");
-        let toml_path = |p: &Path| toml::Value::String(p.to_string_lossy().into_owned()).to_string();
+        let toml_path =
+            |p: &Path| toml::Value::String(p.to_string_lossy().into_owned()).to_string();
         let initial_toml = format!(
             "# Top-level user comment preserved\n[brain]\nname = \"Test Brain\"\nbind_addr = \"127.0.0.1:0\"\ndata_dir = {}\nplugins_dir = {}\nrequire_auth = false\n\n[secrets]\npath = {}\n",
             toml_path(&data_dir),
@@ -185,8 +186,8 @@ impl TestBrain {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         let base_url = format!("http://{addr}");
-        let app = http::create_router(state.clone())
-            .into_make_service_with_connect_info::<SocketAddr>();
+        let app =
+            http::create_router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         Self {
@@ -808,14 +809,8 @@ async fn remote_plugin_install_enforces_ssrf_sha256_archive_and_wasm_validation(
             "https://releases.example.com/v1/coremod.component.wasm",
             core_wasm_bytes,
         )
-        .with_bytes(
-            "https://releases.example.com/v1/badpack.zip",
-            bad_zip,
-        )
-        .with_bytes(
-            "https://releases.example.com/v1/badpack.tar.gz",
-            bad_tar,
-        )
+        .with_bytes("https://releases.example.com/v1/badpack.zip", bad_zip)
+        .with_bytes("https://releases.example.com/v1/badpack.tar.gz", bad_tar)
         .with_bytes(
             "https://releases.example.com/nosums/orphan.component.wasm",
             b"\0asm\x0d\x00\x01\x00".to_vec(),
@@ -961,7 +956,10 @@ async fn remote_plugin_install_enforces_ssrf_sha256_archive_and_wasm_validation(
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(resp.json::<Value>().await.unwrap()["code"], "INVALID_ARCHIVE");
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["code"],
+        "INVALID_ARCHIVE"
+    );
 
     let resp = client
         .post(format!("{}/api/v1/setup/plugins/install", tb2.base_url))
@@ -974,7 +972,10 @@ async fn remote_plugin_install_enforces_ssrf_sha256_archive_and_wasm_validation(
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(resp.json::<Value>().await.unwrap()["code"], "INVALID_ARCHIVE");
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["code"],
+        "INVALID_ARCHIVE"
+    );
 
     // 7b. Credential-slot plugin IDs (e.g. realdebrid) MUST be refused over HTTP with 409 ID_RESERVED!
     let resp = client
@@ -998,7 +999,10 @@ async fn remote_plugin_install_enforces_ssrf_sha256_archive_and_wasm_validation(
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
-    assert_eq!(resp.json::<Value>().await.unwrap()["code"], "PLUGIN_BUNDLED");
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["code"],
+        "PLUGIN_BUNDLED"
+    );
 
     // 9. GET /api/v1/setup/plugins never leaks host filesystem paths.
     let list_resp = client
@@ -1036,7 +1040,10 @@ async fn remote_plugin_install_enforces_ssrf_sha256_archive_and_wasm_validation(
         .await
         .unwrap();
     assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(limited.json::<Value>().await.unwrap()["code"], "RATE_LIMITED");
+    assert_eq!(
+        limited.json::<Value>().await.unwrap()["code"],
+        "RATE_LIMITED"
+    );
 }
 
 #[tokio::test]

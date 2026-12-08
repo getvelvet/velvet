@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use sha2::Digest;
 use velvet_proto::lenses::{
-    AnimeSeason, CreditEvidence, CreditRole, EvidenceAlias, EvidenceIds, EvidenceTag, EvidenceTitle, RelationEvidence,
-    RelationKind, WorkEvidence, WorkRef,
+    AnimeSeason, CreditEvidence, CreditRole, EvidenceAlias, EvidenceIds, EvidenceTag,
+    EvidenceTitle, RelationEvidence, RelationKind, WorkEvidence, WorkRef,
 };
 use velvet_proto::{AliasSpan, EntityKind, MediaKind, TitleKind, WorkDomain, WorkStatus};
 
@@ -46,12 +46,28 @@ const MAX_EXTERNAL_ID_BYTES: usize = 256;
 /// One evidence call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EvidenceOp {
-    Lookup { ids: EvidenceIds, kind: Option<MediaKind> },
-    Search { query: String, kind: Option<MediaKind> },
-    ReadLens { lens: String },
-    Credits { ids: EvidenceIds, kind: Option<MediaKind> },
-    Relations { ids: EvidenceIds, kind: Option<MediaKind> },
-    Changes { since_epoch: u64 },
+    Lookup {
+        ids: EvidenceIds,
+        kind: Option<MediaKind>,
+    },
+    Search {
+        query: String,
+        kind: Option<MediaKind>,
+    },
+    ReadLens {
+        lens: String,
+    },
+    Credits {
+        ids: EvidenceIds,
+        kind: Option<MediaKind>,
+    },
+    Relations {
+        ids: EvidenceIds,
+        kind: Option<MediaKind>,
+    },
+    Changes {
+        since_epoch: u64,
+    },
 }
 
 impl EvidenceOp {
@@ -80,8 +96,14 @@ impl EvidenceOp {
     /// SHA-256 of the op's canonical arguments (the page excluded).
     fn args_digest(&self) -> [u8; 32] {
         let canonical = match self {
-            Self::Lookup { ids, kind } | Self::Credits { ids, kind } | Self::Relations { ids, kind } => {
-                format!("{}|{:?}", serde_json::to_string(ids).unwrap_or_default(), kind)
+            Self::Lookup { ids, kind }
+            | Self::Credits { ids, kind }
+            | Self::Relations { ids, kind } => {
+                format!(
+                    "{}|{:?}",
+                    serde_json::to_string(ids).unwrap_or_default(),
+                    kind
+                )
             }
             Self::Search { query, kind } => format!("{query}|{kind:?}"),
             Self::ReadLens { lens } => lens.clone(),
@@ -134,7 +156,9 @@ pub struct EvidencePage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvidenceFailure {
     NotFound,
-    RateLimited { retry_after: Option<Duration> },
+    RateLimited {
+        retry_after: Option<Duration>,
+    },
     AuthFailed,
     Unsupported,
     /// A cursor or ETag handle that is unknown, expired, or not this
@@ -167,7 +191,11 @@ impl std::error::Error for EvidenceFailure {}
 
 impl EvidenceFailure {
     /// `observed`: the `Retry-After` the host read during the call.
-    pub(crate) fn from_wit(error: e2::ProviderError, needles: &[Vec<u8>], observed: Option<Duration>) -> Self {
+    pub(crate) fn from_wit(
+        error: e2::ProviderError,
+        needles: &[Vec<u8>],
+        observed: Option<Duration>,
+    ) -> Self {
         match error {
             e2::ProviderError::NotFound => Self::NotFound,
             e2::ProviderError::RateLimited(secs) => Self::RateLimited {
@@ -205,7 +233,10 @@ pub(crate) struct Binding {
 enum Kind {
     Cursor,
     /// An ETag for the page fetched with this cursor handle and page size.
-    Etag { page_cursor: Option<String>, limit: u32 },
+    Etag {
+        page_cursor: Option<String>,
+        limit: u32,
+    },
 }
 
 struct Handle {
@@ -223,7 +254,13 @@ pub(crate) struct Handles {
 }
 
 impl Handles {
-    fn mint(&mut self, prefix: &str, binding: Binding, kind: Kind, value: String) -> Option<String> {
+    fn mint(
+        &mut self,
+        prefix: &str,
+        binding: Binding,
+        kind: Kind,
+        value: String,
+    ) -> Option<String> {
         let mut raw = [0u8; 16];
         getrandom::fill(&mut raw).ok()?;
         let id = format!("{prefix}{}", crate::hex(&raw));
@@ -237,14 +274,24 @@ impl Handles {
             let front = self.order.pop_front().unwrap_or_default();
             self.map.remove(&front);
         }
-        self.map.insert(id.clone(), Handle { binding, kind, value, expires: now + HANDLE_TTL });
+        self.map.insert(
+            id.clone(),
+            Handle {
+                binding,
+                kind,
+                value,
+                expires: now + HANDLE_TTL,
+            },
+        );
         self.order.push_back(id.clone());
         Some(id)
     }
 
     fn resolve(&self, id: &str, binding: &Binding, kind: &Kind) -> Result<String, EvidenceFailure> {
         match self.map.get(id) {
-            Some(h) if h.expires > Instant::now() && &h.binding == binding && &h.kind == kind => Ok(h.value.clone()),
+            Some(h) if h.expires > Instant::now() && &h.binding == binding && &h.kind == kind => {
+                Ok(h.value.clone())
+            }
             _ => Err(EvidenceFailure::BadHandle),
         }
     }
@@ -267,10 +314,21 @@ pub(crate) fn resolve_page(
     };
     let limit = page.limit.clamp(1, MAX_GUEST_LIST_ITEMS as u32);
     let if_none_match = match &page.if_none_match {
-        Some(id) => Some(handles.resolve(id, binding, &Kind::Etag { page_cursor: page.cursor.clone(), limit })?),
+        Some(id) => Some(handles.resolve(
+            id,
+            binding,
+            &Kind::Etag {
+                page_cursor: page.cursor.clone(),
+                limit,
+            },
+        )?),
         None => None,
     };
-    Ok(e2::PageRequest { cursor, if_none_match, limit })
+    Ok(e2::PageRequest {
+        cursor,
+        if_none_match,
+        limit,
+    })
 }
 
 /// Validate a guest page and mint handles for its continuation and ETag.
@@ -281,21 +339,33 @@ pub(crate) fn accept_page(
     request: &EvidencePageRequest,
     page: e2::PageResult,
 ) -> Result<EvidencePage, EvidenceFailure> {
-    if page.not_modified && (!page.items.is_empty() || page.has_more || page.next_cursor.is_some()) {
-        return Err(EvidenceFailure::BadPage("not-modified with items or a continuation"));
+    if page.not_modified && (!page.items.is_empty() || page.has_more || page.next_cursor.is_some())
+    {
+        return Err(EvidenceFailure::BadPage(
+            "not-modified with items or a continuation",
+        ));
     }
     let next = match (page.has_more, page.next_cursor) {
-        (true, Some(cursor)) if printable(&cursor, crate::v2::MAX_GUEST_CURSOR_BYTES) => Some(cursor),
+        (true, Some(cursor)) if printable(&cursor, crate::v2::MAX_GUEST_CURSOR_BYTES) => {
+            Some(cursor)
+        }
         (true, _) => return Err(EvidenceFailure::BadPage("has-more without a valid cursor")),
         (false, _) => None,
     };
-    let etag = page.etag.filter(|tag| crate::policy::valid_entity_tags(tag) && !tag.contains(',') && tag != "*");
-    let mut out = EvidencePage { has_more: next.is_some(), not_modified: page.not_modified, ..EvidencePage::default() };
+    let etag = page
+        .etag
+        .filter(|tag| crate::policy::valid_entity_tags(tag) && !tag.contains(',') && tag != "*");
+    let mut out = EvidencePage {
+        has_more: next.is_some(),
+        not_modified: page.not_modified,
+        ..EvidencePage::default()
+    };
     for item in page.items.into_iter().take(MAX_GUEST_LIST_ITEMS) {
         let kept = match (op, item) {
-            (EvidenceOp::Lookup { .. } | EvidenceOp::Search { .. } | EvidenceOp::ReadLens { .. }, e2::Evidence::Work(w)) => {
-                work(w).map(|w| out.works.push(w)).is_some()
-            }
+            (
+                EvidenceOp::Lookup { .. } | EvidenceOp::Search { .. } | EvidenceOp::ReadLens { .. },
+                e2::Evidence::Work(w),
+            ) => work(w).map(|w| out.works.push(w)).is_some(),
             // Work pages may carry the credits of their own works (e.g. each
             // AniList lens card's main animation studio), so a lens warm
             // creates `produced_by` edges without a second call per work.
@@ -310,7 +380,11 @@ pub(crate) fn accept_page(
                 relation(r).map(|r| out.relations.push(r)).is_some()
             }
             (EvidenceOp::Changes { .. }, e2::Evidence::Change(c)) => {
-                out.changes.push(ChangeEvidence { ids: ids(c.ids), kind: c.kind.map(media_kind), changed_at: c.changed_at });
+                out.changes.push(ChangeEvidence {
+                    ids: ids(c.ids),
+                    kind: c.kind.map(media_kind),
+                    changed_at: c.changed_at,
+                });
                 true
             }
             _ => false,
@@ -323,11 +397,21 @@ pub(crate) fn accept_page(
     if let Some(cursor) = next {
         out.next_cursor = handles.mint("ec_", binding.clone(), Kind::Cursor, cursor);
         if out.next_cursor.is_none() {
-            return Err(EvidenceFailure::Host("system randomness unavailable".into()));
+            return Err(EvidenceFailure::Host(
+                "system randomness unavailable".into(),
+            ));
         }
     }
     if let Some(tag) = etag {
-        out.etag = handles.mint("et_", binding.clone(), Kind::Etag { page_cursor: request.cursor.clone(), limit }, tag);
+        out.etag = handles.mint(
+            "et_",
+            binding.clone(),
+            Kind::Etag {
+                page_cursor: request.cursor.clone(),
+                limit,
+            },
+            tag,
+        );
     }
     Ok(out)
 }
@@ -335,22 +419,43 @@ pub(crate) fn accept_page(
 /// Validate the op's own arguments before any guest call.
 pub(crate) fn validate_op(op: &EvidenceOp) -> Result<(), EvidenceFailure> {
     match op {
-        EvidenceOp::Search { query, .. } if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES => {
-            Err(EvidenceFailure::BadRequest("search query must be 1-512 bytes"))
+        EvidenceOp::Search { query, .. }
+            if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES =>
+        {
+            Err(EvidenceFailure::BadRequest(
+                "search query must be 1-512 bytes",
+            ))
         }
         EvidenceOp::ReadLens { lens }
             if lens.is_empty()
                 || lens.len() > MAX_LENS_BYTES
-                || !lens.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b':' | b'_' | b'-')) =>
+                || !lens
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b':' | b'_' | b'-')) =>
         {
-            Err(EvidenceFailure::BadRequest("lens names are [a-z0-9:_-]{1,64}"))
+            Err(EvidenceFailure::BadRequest(
+                "lens names are [a-z0-9:_-]{1,64}",
+            ))
         }
         _ => Ok(()),
     }
 }
 
-pub(crate) fn binding(abi: Abi, plugin: &str, digest: [u8; 8], generation: u64, op: &EvidenceOp) -> Binding {
-    Binding { abi, plugin: plugin.to_string(), digest, generation, op: op.name(), args: op.args_digest() }
+pub(crate) fn binding(
+    abi: Abi,
+    plugin: &str,
+    digest: [u8; 8],
+    generation: u64,
+    op: &EvidenceOp,
+) -> Binding {
+    Binding {
+        abi,
+        plugin: plugin.to_string(),
+        digest,
+        generation,
+        op: op.name(),
+        args: op.args_digest(),
+    }
 }
 
 pub(crate) fn has_capability(caps: &[e2::Capability], op: &EvidenceOp) -> bool {
@@ -378,7 +483,10 @@ fn media_kind(kind: t2::MediaKind) -> MediaKind {
 }
 
 fn valid_namespace(ns: &str) -> bool {
-    (1..=32).contains(&ns.len()) && ns.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+    (1..=32).contains(&ns.len())
+        && ns
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
 }
 
 pub(crate) fn ids_to_wit(ids: &EvidenceIds) -> t2::ExternalIds {
@@ -396,17 +504,22 @@ pub(crate) fn ids_to_wit(ids: &EvidenceIds) -> t2::ExternalIds {
             .others
             .iter()
             .take(MAX_OTHER_IDS)
-            .map(|(namespace, id)| t2::OtherId { namespace: namespace.clone(), id: id.clone() })
+            .map(|(namespace, id)| t2::OtherId {
+                namespace: namespace.clone(),
+                id: id.clone(),
+            })
             .collect(),
     }
 }
 
 fn ids(raw: t2::ExternalIds) -> EvidenceIds {
     let imdb = raw.imdb.map(|i| i.trim().to_ascii_lowercase()).filter(|i| {
-        i.strip_prefix("tt").is_some_and(|d| (1..=12).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
+        i.strip_prefix("tt")
+            .is_some_and(|d| (1..=12).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
     });
     let wikidata = raw.wikidata.filter(|w| {
-        w.strip_prefix('Q').is_some_and(|d| (1..=12).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
+        w.strip_prefix('Q')
+            .is_some_and(|d| (1..=12).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
     });
     EvidenceIds {
         tmdb: raw.tmdb,
@@ -481,11 +594,20 @@ fn title_kind(k: e2::TitleKind) -> TitleKind {
 /// A guest `f32` confidence as a clamped `f64`, rounded to 6 decimals so
 /// `0.9` stays `0.9` rather than `0.8999999761581421`.
 fn confidence(c: f32) -> f64 {
-    if c.is_finite() { (f64::from(c).clamp(0.0, 1.0) * 1e6).round() / 1e6 } else { 0.0 }
+    if c.is_finite() {
+        (f64::from(c).clamp(0.0, 1.0) * 1e6).round() / 1e6
+    } else {
+        0.0
+    }
 }
 
 fn span(s: e2::AliasSpan) -> AliasSpan {
-    AliasSpan { season: s.season, ep_start: s.ep_start, ep_end: s.ep_end, work_ep_start: s.work_ep_start }
+    AliasSpan {
+        season: s.season,
+        ep_start: s.ep_start,
+        ep_end: s.ep_end,
+        work_ep_start: s.work_ep_start,
+    }
 }
 
 fn alias(a: e2::AliasAssertion) -> Option<EvidenceAlias> {
@@ -493,20 +615,28 @@ fn alias(a: e2::AliasAssertion) -> Option<EvidenceAlias> {
     (valid_namespace(&a.namespace)
         && matches!(kind.as_str(), "movie" | "tv" | "anime" | "work")
         && printable(&a.id, MAX_EXTERNAL_ID_BYTES))
-    .then(|| EvidenceAlias { namespace: a.namespace, kind, id: a.id.trim().to_string(), span: a.span.map(span), confidence: confidence(a.confidence) })
+    .then(|| EvidenceAlias {
+        namespace: a.namespace,
+        kind,
+        id: a.id.trim().to_string(),
+        span: a.span.map(span),
+        confidence: confidence(a.confidence),
+    })
 }
 
 fn tag(t: e2::TagAssertion) -> Option<EvidenceTag> {
     let slug = t.slug.trim().to_ascii_lowercase();
-    ((1..=64).contains(&slug.len()) && slug.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))).then(
-        || EvidenceTag {
-            slug,
-            name: cap_str(t.name),
-            category: t.category.map(cap_str),
-            rank: t.rank.min(100),
-            spoiler: t.spoiler,
-        },
-    )
+    ((1..=64).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')))
+    .then(|| EvidenceTag {
+        slug,
+        name: cap_str(t.name),
+        category: t.category.map(cap_str),
+        rank: t.rank.min(100),
+        spoiler: t.spoiler,
+    })
 }
 
 fn url(u: Option<String>) -> Option<String> {
@@ -528,7 +658,11 @@ fn work(w: e2::WorkAssertion) -> Option<WorkEvidence> {
             .into_iter()
             .take(MAX_TITLES)
             .filter(|t| !t.title.trim().is_empty())
-            .map(|t| EvidenceTitle { kind: title_kind(t.kind), lang: t.lang.map(cap_str), title: cap_str(t.title) })
+            .map(|t| EvidenceTitle {
+                kind: title_kind(t.kind),
+                lang: t.lang.map(cap_str),
+                title: cap_str(t.title),
+            })
             .collect(),
         year: w.year,
         runtime_mins: w.runtime_mins,
@@ -540,18 +674,29 @@ fn work(w: e2::WorkAssertion) -> Option<WorkEvidence> {
         next_airing_episode: w.next_airing_episode,
         original_language: w.original_language.map(cap_str),
         overview: w.overview.map(cap_str),
-        rating: w.rating.filter(|score| score.is_finite() && *score > 0.0 && *score <= 10.0),
+        rating: w
+            .rating
+            .filter(|score| score.is_finite() && *score > 0.0 && *score <= 10.0),
         genres: w.genres.into_iter().take(MAX_GENRES).map(cap_str).collect(),
         tags: w.tags.into_iter().take(MAX_TAGS).filter_map(tag).collect(),
         poster_url: url(w.poster_url),
         backdrop_url: url(w.backdrop_url),
-        aliases: w.aliases.into_iter().take(MAX_ALIASES).filter_map(alias).collect(),
+        aliases: w
+            .aliases
+            .into_iter()
+            .take(MAX_ALIASES)
+            .filter_map(alias)
+            .collect(),
         confidence: confidence(w.confidence),
     })
 }
 
 fn work_ref(r: e2::WorkRef) -> Option<WorkRef> {
-    Some(WorkRef { primary: alias(r.primary)?, corroborating: ids(r.corroborating), kind: r.kind.map(entity_kind) })
+    Some(WorkRef {
+        primary: alias(r.primary)?,
+        corroborating: ids(r.corroborating),
+        kind: r.kind.map(entity_kind),
+    })
 }
 
 fn credit(c: e2::CreditAssertion) -> Option<CreditEvidence> {
@@ -604,21 +749,61 @@ mod tests {
     #[test]
     fn handles_bind_to_the_request_that_minted_them() {
         let mut handles = Handles::default();
-        let naruto = EvidenceOp::Search { query: "Naruto".into(), kind: None };
-        let bleach = EvidenceOp::Search { query: "Bleach".into(), kind: None };
+        let naruto = EvidenceOp::Search {
+            query: "Naruto".into(),
+            kind: None,
+        };
+        let bleach = EvidenceOp::Search {
+            query: "Bleach".into(),
+            kind: None,
+        };
         let b = binding_for(&naruto);
-        let id = handles.mint("ec_", b.clone(), Kind::Cursor, "guest-page-2".into()).unwrap();
+        let id = handles
+            .mint("ec_", b.clone(), Kind::Cursor, "guest-page-2".into())
+            .unwrap();
         assert!(id.starts_with("ec_") && id.len() == 35);
-        assert_eq!(handles.resolve(&id, &b, &Kind::Cursor).unwrap(), "guest-page-2");
+        assert_eq!(
+            handles.resolve(&id, &b, &Kind::Cursor).unwrap(),
+            "guest-page-2"
+        );
         // Another query, another plugin build, another generation: refused.
-        assert_eq!(handles.resolve(&id, &binding_for(&bleach), &Kind::Cursor), Err(EvidenceFailure::BadHandle));
-        let rotated = Binding { generation: 4, ..b.clone() };
-        assert_eq!(handles.resolve(&id, &rotated, &Kind::Cursor), Err(EvidenceFailure::BadHandle));
-        let rebuilt = Binding { digest: [2; 8], ..b.clone() };
-        assert_eq!(handles.resolve(&id, &rebuilt, &Kind::Cursor), Err(EvidenceFailure::BadHandle));
-        assert_eq!(handles.resolve("ec_forged", &b, &Kind::Cursor), Err(EvidenceFailure::BadHandle));
+        assert_eq!(
+            handles.resolve(&id, &binding_for(&bleach), &Kind::Cursor),
+            Err(EvidenceFailure::BadHandle)
+        );
+        let rotated = Binding {
+            generation: 4,
+            ..b.clone()
+        };
+        assert_eq!(
+            handles.resolve(&id, &rotated, &Kind::Cursor),
+            Err(EvidenceFailure::BadHandle)
+        );
+        let rebuilt = Binding {
+            digest: [2; 8],
+            ..b.clone()
+        };
+        assert_eq!(
+            handles.resolve(&id, &rebuilt, &Kind::Cursor),
+            Err(EvidenceFailure::BadHandle)
+        );
+        assert_eq!(
+            handles.resolve("ec_forged", &b, &Kind::Cursor),
+            Err(EvidenceFailure::BadHandle)
+        );
         // A cursor handle is never accepted as an ETag handle.
-        assert!(handles.resolve(&id, &b, &Kind::Etag { page_cursor: None, limit: 20 }).is_err());
+        assert!(
+            handles
+                .resolve(
+                    &id,
+                    &b,
+                    &Kind::Etag {
+                        page_cursor: None,
+                        limit: 20
+                    }
+                )
+                .is_err()
+        );
         // Reusable until expiry (retries work).
         assert!(handles.resolve(&id, &b, &Kind::Cursor).is_ok());
     }
@@ -626,21 +811,45 @@ mod tests {
     #[test]
     fn the_store_is_bounded() {
         let mut handles = Handles::default();
-        let op = EvidenceOp::ReadLens { lens: "trending".into() };
+        let op = EvidenceOp::ReadLens {
+            lens: "trending".into(),
+        };
         for i in 0..(MAX_HANDLES + 100) {
-            handles.mint("ec_", binding_for(&op), Kind::Cursor, i.to_string()).unwrap();
+            handles
+                .mint("ec_", binding_for(&op), Kind::Cursor, i.to_string())
+                .unwrap();
         }
         assert_eq!(handles.len(), MAX_HANDLES);
     }
 
     #[test]
     fn op_arguments_are_validated_before_any_call() {
-        assert!(validate_op(&EvidenceOp::ReadLens { lens: "seasonal:2026:fall".into() }).is_ok());
+        assert!(
+            validate_op(&EvidenceOp::ReadLens {
+                lens: "seasonal:2026:fall".into()
+            })
+            .is_ok()
+        );
         for bad in ["", "Trending", "../x", &"x".repeat(65)] {
-            assert!(validate_op(&EvidenceOp::ReadLens { lens: bad.into() }).is_err(), "{bad}");
+            assert!(
+                validate_op(&EvidenceOp::ReadLens { lens: bad.into() }).is_err(),
+                "{bad}"
+            );
         }
-        assert!(validate_op(&EvidenceOp::Search { query: " ".into(), kind: None }).is_err());
-        assert!(validate_op(&EvidenceOp::Search { query: "x".repeat(513), kind: None }).is_err());
+        assert!(
+            validate_op(&EvidenceOp::Search {
+                query: " ".into(),
+                kind: None
+            })
+            .is_err()
+        );
+        assert!(
+            validate_op(&EvidenceOp::Search {
+                query: "x".repeat(513),
+                kind: None
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -652,11 +861,15 @@ mod tests {
             span: None,
             confidence: 0.9,
         };
-        let wikidata = alias(assertion("wikidata", "Work")).expect("a kindless namespace's ids are works");
+        let wikidata =
+            alias(assertion("wikidata", "Work")).expect("a kindless namespace's ids are works");
         assert_eq!((wikidata.kind.as_str(), wikidata.confidence), ("work", 0.9));
         for kind in ["movie", "tv", "anime"] {
             assert!(alias(assertion("tmdb", kind)).is_some(), "{kind}");
         }
-        assert!(alias(assertion("tmdb", "person")).is_none(), "people are not work aliases");
+        assert!(
+            alias(assertion("tmdb", "person")).is_none(),
+            "people are not work aliases"
+        );
     }
 }

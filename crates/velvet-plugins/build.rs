@@ -52,7 +52,10 @@ fn locked_versions(lock: &str, name: &str) -> Vec<String> {
             flush(&mut current_name, &mut current_version, &mut versions);
             continue;
         }
-        if let Some(val) = line.strip_prefix("name = \"").and_then(|s| s.strip_suffix('"')) {
+        if let Some(val) = line
+            .strip_prefix("name = \"")
+            .and_then(|s| s.strip_suffix('"'))
+        {
             current_name = Some(val);
         } else if let Some(val) = line
             .strip_prefix("version = \"")

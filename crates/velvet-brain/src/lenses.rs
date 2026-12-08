@@ -23,8 +23,7 @@ use chrono::{NaiveDate, Utc};
 use velvet_db::lenses::DiscoverError;
 use velvet_proto::ApiErrorBody;
 use velvet_proto::lenses::{
-    CreditEvidence, ImportReport, LensError, LensParams, RelationEvidence,
-    WorkEvidence,
+    CreditEvidence, ImportReport, LensError, LensParams, RelationEvidence, WorkEvidence,
 };
 
 use crate::BrainState;
@@ -90,12 +89,20 @@ async fn lens_get(state: &BrainState, query: String, headers: &HeaderMap) -> Res
         Ok(params) => params,
         Err(err) => return lens_error(err),
     };
-    let page = match state.db.discover_params_scoped(&params, now, wrestling_enabled).await {
+    let page = match state
+        .db
+        .discover_params_scoped(&params, now, wrestling_enabled)
+        .await
+    {
         Ok(page) => page,
         Err(err) => return lens_failure(err),
     };
-    let Some(key) = key else { return Json(page).into_response() };
-    let Ok(payload) = Payload::json(&page) else { return Json(page).into_response() };
+    let Some(key) = key else {
+        return Json(page).into_response();
+    };
+    let Ok(payload) = Payload::json(&page) else {
+        return Json(page).into_response();
+    };
     let response = payload.json_response(headers);
     if state.db.committed_revision().await.ok().flatten() == Some(key.revision) {
         state.lens_payloads.put(key, payload);
@@ -109,7 +116,10 @@ fn legacy_catalog(state: &BrainState, headers: &HeaderMap) -> Response {
     static CATALOGS: [OnceLock<Payload>; 2] = [const { OnceLock::new() }; 2];
     let shelves = crate::series::tmdb_serves_shelves(&state.plugins);
     CATALOGS[usize::from(shelves)]
-        .get_or_init(|| Payload::json(crate::series::served_discovery_catalog(shelves)).expect("static discovery JSON"))
+        .get_or_init(|| {
+            Payload::json(crate::series::served_discovery_catalog(shelves))
+                .expect("static discovery JSON")
+        })
         .json_response(headers)
 }
 
@@ -146,7 +156,11 @@ pub async fn discovery_post(
         );
     }
     match LensParams::from_json(&body) {
-        Ok(params) => match state.db.discover_params_scoped(&params, Utc::now(), state.wrestling_enabled()).await {
+        Ok(params) => match state
+            .db
+            .discover_params_scoped(&params, Utc::now(), state.wrestling_enabled())
+            .await
+        {
             Ok(page) => Json(page).into_response(),
             Err(err) => lens_failure(err),
         },
@@ -167,7 +181,8 @@ pub async fn lens_presets(headers: HeaderMap) -> Response {
     if let Some((_, payload)) = presets.as_ref().filter(|(day, _)| *day == date) {
         return payload.json_response(&headers);
     }
-    let payload = Payload::json(&velvet_proto::lenses::lens_presets(now)).expect("static lens preset JSON");
+    let payload =
+        Payload::json(&velvet_proto::lenses::lens_presets(now)).expect("static lens preset JSON");
     let response = payload.json_response(&headers);
     *presets = Some((date, payload));
     response
@@ -266,7 +281,9 @@ mod tests {
     }
 
     async fn seed(state: &BrainState, n: u64) {
-        let works: Vec<WorkEvidence> = (1..=n).map(|i| anime_film(i, 1990 + (i % 7) as u16)).collect();
+        let works: Vec<WorkEvidence> = (1..=n)
+            .map(|i| anime_film(i, 1990 + (i % 7) as u16))
+            .collect();
         let report = import_evidence_page(state, "anilist", &works, &[], &[])
             .await
             .unwrap();
@@ -288,15 +305,30 @@ mod tests {
                 .all(|c| c["group"] != "studio" && c["group"] != "network"),
             "TMDb-only shelves must not ship without a TMDb catalog"
         );
-        for url in [format!("{base}/api/v1/discovery"), format!("{base}/api/v1/discovery?")] {
+        for url in [
+            format!("{base}/api/v1/discovery"),
+            format!("{base}/api/v1/discovery?"),
+        ] {
             let response = client.get(&url).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json", "{url}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/json",
+                "{url}"
+            );
             let body = response.bytes().await.unwrap();
-            assert_eq!(body.as_ref(), want.as_slice(), "{url}: legacy catalog bytes changed");
+            assert_eq!(
+                body.as_ref(),
+                want.as_slice(),
+                "{url}: legacy catalog bytes changed"
+            );
         }
         // Unchanged neighbours still answer.
-        let home = client.get(format!("{base}/api/v1/home")).send().await.unwrap();
+        let home = client
+            .get(format!("{base}/api/v1/home"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(home.status(), StatusCode::OK);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -356,7 +388,9 @@ mod tests {
         assert_eq!(post_ids, get_ids, "GET and POST walk the same lens");
         // A GET cursor continues over POST (same lens, same fingerprint).
         let first: DiscoveryPage = client
-            .get(format!("{base}/api/v1/discovery?domain=anime&formats=movie&limit=7"))
+            .get(format!(
+                "{base}/api/v1/discovery?domain=anime&formats=movie&limit=7"
+            ))
             .send()
             .await
             .unwrap()
@@ -384,11 +418,24 @@ mod tests {
             .unwrap();
         assert_eq!(presets.presets.len(), LensPreset::ALL.len());
         // The admin index lists the routes.
-        let index: serde_json::Value = client.get(format!("{base}/api/v1")).send().await.unwrap().json().await.unwrap();
+        let index: serde_json::Value = client
+            .get(format!("{base}/api/v1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         let routes = index["routes"].as_array().unwrap();
-        for (method, path) in [("GET", "/api/v1/discovery"), ("POST", "/api/v1/discovery"), ("GET", "/api/v1/discovery/lenses")] {
+        for (method, path) in [
+            ("GET", "/api/v1/discovery"),
+            ("POST", "/api/v1/discovery"),
+            ("GET", "/api/v1/discovery/lenses"),
+        ] {
             assert!(
-                routes.iter().any(|r| r["method"] == method && r["path"] == path),
+                routes
+                    .iter()
+                    .any(|r| r["method"] == method && r["path"] == path),
                 "{method} {path} missing from the index"
             );
         }
@@ -412,12 +459,23 @@ mod tests {
             let response = get(query).await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
             let body: ApiErrorBody = response.json().await.unwrap();
-            assert_eq!((body.code.as_str(), body.error.as_str()), ("INVALID_LENS", want.message()), "{query}");
+            assert_eq!(
+                (body.code.as_str(), body.error.as_str()),
+                ("INVALID_LENS", want.message()),
+                "{query}"
+            );
         }
         // A cursor from one lens on another.
-        let page: DiscoveryPage = get("domain=anime&limit=3").await.unwrap().json().await.unwrap();
+        let page: DiscoveryPage = get("domain=anime&limit=3")
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         let cursor = page.next_cursor.unwrap();
-        let response = get(&format!("domain=tv&limit=3&cursor={cursor}")).await.unwrap();
+        let response = get(&format!("domain=tv&limit=3&cursor={cursor}"))
+            .await
+            .unwrap();
         let body: ApiErrorBody = response.json().await.unwrap();
         assert_eq!(body.error, LensError::CursorMismatch.message());
         // POST: unknown fields, malformed JSON, and non-JSON bodies.
@@ -428,14 +486,25 @@ mod tests {
                 .body(body)
                 .send()
         };
-        let response = post(r#"{"limit": 2, "zzz": 1}"#, "application/json").await.unwrap();
+        let response = post(r#"{"limit": 2, "zzz": 1}"#, "application/json")
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(response.json::<ApiErrorBody>().await.unwrap().error, LensError::UnknownParameter.message());
+        assert_eq!(
+            response.json::<ApiErrorBody>().await.unwrap().error,
+            LensError::UnknownParameter.message()
+        );
         let response = post("{", "application/json; charset=utf-8").await.unwrap();
-        assert_eq!(response.json::<ApiErrorBody>().await.unwrap().error, LensError::Malformed.message());
+        assert_eq!(
+            response.json::<ApiErrorBody>().await.unwrap().error,
+            LensError::Malformed.message()
+        );
         let response = post(r#"{"limit": 2}"#, "text/plain").await.unwrap();
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        assert_eq!(response.json::<ApiErrorBody>().await.unwrap().error, NOT_JSON);
+        assert_eq!(
+            response.json::<ApiErrorBody>().await.unwrap().error,
+            NOT_JSON
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -443,19 +512,28 @@ mod tests {
     async fn lens_routes_share_the_api_auth_layer() {
         let (base, state, dir) = server(true).await;
         let client = reqwest::Client::new();
-        let home = client.get(format!("{base}/api/v1/home")).send().await.unwrap();
+        let home = client
+            .get(format!("{base}/api/v1/home"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(home.status(), StatusCode::UNAUTHORIZED);
         let refused: ApiErrorBody = home.json().await.unwrap();
         for request in [
             client.get(format!("{base}/api/v1/discovery")),
             client.get(format!("{base}/api/v1/discovery?preset=anime_films")),
-            client.post(format!("{base}/api/v1/discovery")).json(&json!({})),
+            client
+                .post(format!("{base}/api/v1/discovery"))
+                .json(&json!({})),
             client.get(format!("{base}/api/v1/discovery/lenses")),
         ] {
             let response = request.send().await.unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             let body: ApiErrorBody = response.json().await.unwrap();
-            assert_eq!((body.code, body.error), (refused.code.clone(), refused.error.clone()));
+            assert_eq!(
+                (body.code, body.error),
+                (refused.code.clone(), refused.error.clone())
+            );
         }
         // An enrolled bearer gets through.
         let pairing: serde_json::Value = client
@@ -480,7 +558,9 @@ mod tests {
         for request in [
             client.get(format!("{base}/api/v1/discovery")),
             client.get(format!("{base}/api/v1/discovery?preset=anime_films")),
-            client.post(format!("{base}/api/v1/discovery")).json(&json!({"preset": "miniseries"})),
+            client
+                .post(format!("{base}/api/v1/discovery"))
+                .json(&json!({"preset": "miniseries"})),
             client.get(format!("{base}/api/v1/discovery/lenses")),
         ] {
             let response = request.bearer_auth(&token).send().await.unwrap();

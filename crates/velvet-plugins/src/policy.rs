@@ -14,7 +14,10 @@ use crate::SecretConfig;
 pub(crate) fn authorize_url(raw: &str, allowed_hosts: &[String]) -> Result<Url, String> {
     let url = Url::parse(raw).map_err(|e| format!("invalid url: {e}"))?;
     if url.scheme() != "https" {
-        return Err(format!("scheme '{}' denied: only https is permitted", url.scheme()));
+        return Err(format!(
+            "scheme '{}' denied: only https is permitted",
+            url.scheme()
+        ));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("userinfo in url denied".into());
@@ -32,7 +35,10 @@ pub(crate) fn authorize_url(raw: &str, allowed_hosts: &[String]) -> Result<Url, 
     if let Some(port) = url.port().filter(|p| *p != 443) {
         return Err(format!("non-default port {port} denied"));
     }
-    if !allowed_hosts.iter().any(|pattern| host_matches(pattern, &host)) {
+    if !allowed_hosts
+        .iter()
+        .any(|pattern| host_matches(pattern, &host))
+    {
         return Err(format!("host '{host}' is not in this plugin's allowlist"));
     }
     Ok(url)
@@ -63,7 +69,9 @@ pub(crate) fn host_matches(pattern: &str, host: &str) -> bool {
     }
     let pattern = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
     if let Some(base) = pattern.strip_prefix("*.") {
-        host.len() > base.len() + 1 && host.ends_with(base) && host.as_bytes()[host.len() - base.len() - 1] == b'.'
+        host.len() > base.len() + 1
+            && host.ends_with(base)
+            && host.as_bytes()[host.len() - base.len() - 1] == b'.'
     } else {
         pattern == host
     }
@@ -191,7 +199,9 @@ pub(crate) fn credential_injections(
     }
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     if !spec.domains.iter().any(|d| *d == host) {
-        return Err(format!("auth slot '{slot}' is not permitted for host '{host}'"));
+        return Err(format!(
+            "auth slot '{slot}' is not permitted for host '{host}'"
+        ));
     }
     let allowed_roles = if spec.role == "catalog" {
         CATALOG_ROLES
@@ -246,8 +256,14 @@ fn injections_for(slot: &str, secrets: &SecretConfig) -> Result<Vec<Injection>, 
             name: "authorization",
             value: format!("Bearer {secret}"),
         }],
-        "mdblist" | "premiumize" | "alldebrid" => vec![Injection::Query { key: "apikey", value: secret }],
-        _ => vec![Injection::Header { name: "authorization", value: format!("Bearer {secret}") }],
+        "mdblist" | "premiumize" | "alldebrid" => vec![Injection::Query {
+            key: "apikey",
+            value: secret,
+        }],
+        _ => vec![Injection::Header {
+            name: "authorization",
+            value: format!("Bearer {secret}"),
+        }],
     })
 }
 
@@ -265,15 +281,43 @@ const CREDENTIAL_ROUTES: &[(&str, &[MethodRoutes])] = &[
     (
         "premiumize",
         &[
-            ("GET", &["/api/cache/check", "/api/transfer/directdl", "/api/item/details"]),
-            ("POST", &["/api/cache/check", "/api/transfer/directdl", "/api/item/details"]),
+            (
+                "GET",
+                &[
+                    "/api/cache/check",
+                    "/api/transfer/directdl",
+                    "/api/item/details",
+                ],
+            ),
+            (
+                "POST",
+                &[
+                    "/api/cache/check",
+                    "/api/transfer/directdl",
+                    "/api/item/details",
+                ],
+            ),
         ],
     ),
     (
         "realdebrid",
         &[
-            ("GET", &["/rest/1.0/torrents/", "/rest/1.0/unrestrict/link", "/rest/1.0/user"]),
-            ("POST", &["/rest/1.0/torrents/", "/rest/1.0/unrestrict/link", "/rest/1.0/user"]),
+            (
+                "GET",
+                &[
+                    "/rest/1.0/torrents/",
+                    "/rest/1.0/unrestrict/link",
+                    "/rest/1.0/user",
+                ],
+            ),
+            (
+                "POST",
+                &[
+                    "/rest/1.0/torrents/",
+                    "/rest/1.0/unrestrict/link",
+                    "/rest/1.0/user",
+                ],
+            ),
             // The stock plugin cleans up the torrent it just added on failure.
             ("DELETE", &["/rest/1.0/torrents/delete/"]),
         ],
@@ -283,8 +327,14 @@ const CREDENTIAL_ROUTES: &[(&str, &[MethodRoutes])] = &[
 
 pub(crate) fn credential_route_allowed(slot: &str, method: &str, path: &str) -> Result<(), String> {
     let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || path.contains('\\') {
-        return Err(format!("auth slot '{slot}' denied: encoded path separators are not permitted"));
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || path.contains('\\')
+    {
+        return Err(format!(
+            "auth slot '{slot}' denied: encoded path separators are not permitted"
+        ));
     }
     let routes = CREDENTIAL_ROUTES
         .iter()
@@ -299,20 +349,28 @@ pub(crate) fn credential_route_allowed(slot: &str, method: &str, path: &str) -> 
                     path.starts_with(prefix)
                 } else {
                     path == *prefix
-                        || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+                        || path
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| rest.starts_with('/'))
                 }
             })
     });
     if allowed {
         Ok(())
     } else {
-        Err(format!("auth slot '{slot}' does not permit {method} {path}"))
+        Err(format!(
+            "auth slot '{slot}' does not permit {method} {path}"
+        ))
     }
 }
 
 /// Apply injections to the outbound URL/headers, replacing any same-named
 /// values the plugin tried to supply itself.
-pub(crate) fn apply_injections(url: &mut Url, headers: &mut Vec<(String, String)>, injections: Vec<Injection>) {
+pub(crate) fn apply_injections(
+    url: &mut Url,
+    headers: &mut Vec<(String, String)>,
+    injections: Vec<Injection>,
+) {
     for inj in injections {
         match inj {
             Injection::Query { key, value } => {
@@ -321,7 +379,10 @@ pub(crate) fn apply_injections(url: &mut Url, headers: &mut Vec<(String, String)
                     .filter(|(k, _)| k != key)
                     .map(|(k, v)| (k.into_owned(), v.into_owned()))
                     .collect();
-                url.query_pairs_mut().clear().extend_pairs(kept).append_pair(key, &value);
+                url.query_pairs_mut()
+                    .clear()
+                    .extend_pairs(kept)
+                    .append_pair(key, &value);
             }
             Injection::Header { name, value } => {
                 headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
@@ -336,8 +397,16 @@ pub(crate) fn header_allowed(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     !matches!(
         n.as_str(),
-        "host" | "connection" | "content-length" | "transfer-encoding" | "te" | "upgrade"
-            | "proxy-authorization" | "proxy-connection" | "keep-alive" | "cookie"
+        "host"
+            | "connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "te"
+            | "upgrade"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "keep-alive"
+            | "cookie"
     ) && !n.is_empty()
 }
 
@@ -397,7 +466,9 @@ pub(crate) fn redact_owned(mut data: Vec<u8>, needles: &[Vec<u8>]) -> Vec<u8> {
             continue;
         }
         let finder = memchr::memmem::Finder::new(needle);
-        let Some(first) = finder.find(&data) else { continue };
+        let Some(first) = finder.find(&data) else {
+            continue;
+        };
         let mut out = Vec::with_capacity(data.len());
         let mut pos = 0;
         let mut at = first;
@@ -419,7 +490,10 @@ pub(crate) fn redact_owned(mut data: Vec<u8>, needles: &[Vec<u8>]) -> Vec<u8> {
 /// [`redact_owned`] for strings: returns the input `String` itself (no copy)
 /// when nothing matched.
 pub(crate) fn redact_string(s: String, needles: &[Vec<u8>]) -> String {
-    if !needles.iter().any(|n| !n.is_empty() && memchr::memmem::find(s.as_bytes(), n).is_some()) {
+    if !needles
+        .iter()
+        .any(|n| !n.is_empty() && memchr::memmem::find(s.as_bytes(), n).is_some())
+    {
         return s;
     }
     match String::from_utf8(redact_owned(s.into_bytes(), needles)) {
@@ -471,7 +545,9 @@ pub(crate) fn v2_headers(raw: Vec<(String, String)>) -> Vec<(String, String)> {
 fn visible_ascii(value: &str, max: usize, spaces: bool) -> bool {
     !value.is_empty()
         && value.len() <= max
-        && value.bytes().all(|b| b.is_ascii_graphic() || (spaces && b == b' '))
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_graphic() || (spaces && b == b' '))
 }
 
 /// An `If-None-Match` / `ETag` value: `*`, or a comma list of strong
@@ -489,7 +565,9 @@ pub(crate) fn valid_entity_tags(value: &str) -> bool {
         tag.len() >= 2
             && tag.starts_with('"')
             && tag.ends_with('"')
-            && tag[1..tag.len() - 1].bytes().all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
+            && tag[1..tag.len() - 1]
+                .bytes()
+                .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
     })
 }
 
@@ -497,7 +575,9 @@ pub(crate) fn valid_entity_tags(value: &str) -> bool {
 /// form a v2 conditional may carry.
 pub(crate) fn valid_http_date(value: &str) -> bool {
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let b = value.as_bytes();
     if b.len() != 29 || !value.is_ascii() {
         return false;
@@ -560,7 +640,9 @@ pub(crate) enum QueryValue {
     /// Decimal `1..=max`.
     Count(u32),
     /// An info hash (40 hex or 32 base32), at most `max` repeats of the key.
-    Hash { max: usize },
+    Hash {
+        max: usize,
+    },
     HashList,
     Decimal(u64),
     Bool,
@@ -576,7 +658,11 @@ pub(crate) struct Route {
 }
 
 const fn route(methods: &'static [&'static str], path: RouteMatch) -> Route {
-    Route { methods, path, query: Query::Any }
+    Route {
+        methods,
+        path,
+        query: Query::Any,
+    }
 }
 
 const GET: &[&str] = &["GET", "HEAD"];
@@ -605,8 +691,11 @@ const TORBOX_LIST: Route = Route {
         ("limit", QueryValue::Count(1000)),
     ]),
 };
-const TORBOX_USER: Route =
-    Route { methods: &["GET"], path: RouteMatch::Exact("/v1/api/user/me"), query: Query::None };
+const TORBOX_USER: Route = Route {
+    methods: &["GET"],
+    path: RouteMatch::Exact("/v1/api/user/me"),
+    query: Query::None,
+};
 
 /// v2 credentialed routes for standard and mutating calls.
 const V2_CREDENTIAL_ROUTES: &[(&str, &[Route])] = &[
@@ -629,7 +718,16 @@ const V2_CREDENTIAL_ROUTES: &[(&str, &[Route])] = &[
             route(POST, RouteMatch::Exact("/rest/1.0/unrestrict/link")),
             route(GET, RouteMatch::Exact("/rest/1.0/user")),
             // The stock plugin cleans up the torrent it just added on failure.
-            route(&["DELETE"], RouteMatch::Pattern(&[Seg::Lit("rest"), Seg::Lit("1.0"), Seg::Lit("torrents"), Seg::Lit("delete"), Seg::Id])),
+            route(
+                &["DELETE"],
+                RouteMatch::Pattern(&[
+                    Seg::Lit("rest"),
+                    Seg::Lit("1.0"),
+                    Seg::Lit("torrents"),
+                    Seg::Lit("delete"),
+                    Seg::Id,
+                ]),
+            ),
         ],
     ),
     (
@@ -638,8 +736,16 @@ const V2_CREDENTIAL_ROUTES: &[(&str, &[Route])] = &[
             TORBOX_CHECK,
             TORBOX_LIST,
             TORBOX_USER,
-            Route { methods: POST, path: RouteMatch::Exact(TORBOX_CREATE), query: Query::None },
-            Route { methods: POST, path: RouteMatch::Exact(TORBOX_CONTROL), query: Query::None },
+            Route {
+                methods: POST,
+                path: RouteMatch::Exact(TORBOX_CREATE),
+                query: Query::None,
+            },
+            Route {
+                methods: POST,
+                path: RouteMatch::Exact(TORBOX_CONTROL),
+                query: Query::None,
+            },
             Route {
                 methods: &["GET"],
                 path: RouteMatch::Exact(TORBOX_LINK),
@@ -666,11 +772,20 @@ const READ_ONLY_ROUTES: &[(&str, &[Route])] = &[
             Route {
                 methods: GET,
                 path: RouteMatch::Exact("/rest/1.0/torrents"),
-                query: Query::Keys(&[("page", QueryValue::Count(1000)), ("limit", QueryValue::Count(5000))]),
+                query: Query::Keys(&[
+                    ("page", QueryValue::Count(1000)),
+                    ("limit", QueryValue::Count(5000)),
+                ]),
             },
             Route {
                 methods: GET,
-                path: RouteMatch::Pattern(&[Seg::Lit("rest"), Seg::Lit("1.0"), Seg::Lit("torrents"), Seg::Lit("info"), Seg::Id]),
+                path: RouteMatch::Pattern(&[
+                    Seg::Lit("rest"),
+                    Seg::Lit("1.0"),
+                    Seg::Lit("torrents"),
+                    Seg::Lit("info"),
+                    Seg::Id,
+                ]),
                 query: Query::None,
             },
             Route {
@@ -684,7 +799,11 @@ const READ_ONLY_ROUTES: &[(&str, &[Route])] = &[
                 ]),
                 query: Query::None,
             },
-            Route { methods: GET, path: RouteMatch::Exact("/rest/1.0/user"), query: Query::None },
+            Route {
+                methods: GET,
+                path: RouteMatch::Exact("/rest/1.0/user"),
+                query: Query::None,
+            },
         ],
     ),
     (
@@ -700,7 +819,10 @@ const READ_ONLY_ROUTES: &[(&str, &[Route])] = &[
     ("torbox", &[TORBOX_CHECK, TORBOX_LIST, TORBOX_USER]),
     (
         "alldebrid",
-        &[route(GET, RouteMatch::Exact("/v4/magnet/status")), route(GET, RouteMatch::Exact("/v4/user"))],
+        &[
+            route(GET, RouteMatch::Exact("/v4/magnet/status")),
+            route(GET, RouteMatch::Exact("/v4/user")),
+        ],
     ),
 ];
 
@@ -750,22 +872,31 @@ pub(crate) const CREATED_RECORDS: &[CreatedRecord] = &[
     },
 ];
 
-pub(crate) fn torbox_create_is_cache_only(headers: &[(String, String)], body: Option<&[u8]>) -> bool {
+pub(crate) fn torbox_create_is_cache_only(
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> bool {
     const BOUNDARY: &str = "velvet-torbox-cache-only";
     const PREFIX: &str = "--velvet-torbox-cache-only\r\nContent-Disposition: form-data; name=\"magnet\"\r\n\r\nmagnet:?xt=urn:btih:";
     const SUFFIX: &str = "\r\n--velvet-torbox-cache-only\r\nContent-Disposition: form-data; name=\"add_only_if_cached\"\r\n\r\ntrue\r\n--velvet-torbox-cache-only--\r\n";
     let expected = format!("multipart/form-data; boundary={BOUNDARY}");
-    let mut types = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    let mut types = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-type"));
     types.next().is_some_and(|(_, value)| *value == expected)
         && types.next().is_none()
-        && body.and_then(|b| std::str::from_utf8(b).ok())
+        && body
+            .and_then(|b| std::str::from_utf8(b).ok())
             .and_then(|s| s.strip_prefix(PREFIX)?.strip_suffix(SUFFIX))
             .is_some_and(is_hash_segment)
 }
 
 fn is_hash_segment(seg: &str) -> bool {
     (seg.len() == 40 && seg.bytes().all(|b| b.is_ascii_hexdigit()))
-        || (seg.len() == 32 && seg.bytes().all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'2'..=b'7')))
+        || (seg.len() == 32
+            && seg
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'2'..=b'7')))
 }
 
 fn path_matches(pattern: RouteMatch, path: &str) -> bool {
@@ -773,7 +904,9 @@ fn path_matches(pattern: RouteMatch, path: &str) -> bool {
         RouteMatch::Exact(exact) => path == exact,
         RouteMatch::Prefix(prefix) => path.starts_with(prefix) && path.len() > prefix.len(),
         RouteMatch::Pattern(segs) => {
-            let Some(rest) = path.strip_prefix('/') else { return false };
+            let Some(rest) = path.strip_prefix('/') else {
+                return false;
+            };
             let parts: Vec<&str> = rest.split('/').collect();
             let mut i = 0;
             for (n, seg) in segs.iter().enumerate() {
@@ -786,7 +919,9 @@ fn path_matches(pattern: RouteMatch, path: &str) -> bool {
                     }
                     Seg::Id => {
                         match parts.get(i) {
-                            Some(id) if (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric()) => {}
+                            Some(id)
+                                if (1..=64).contains(&id.len())
+                                    && id.bytes().all(|b| b.is_ascii_alphanumeric()) => {}
                             _ => return false,
                         }
                         i += 1;
@@ -812,7 +947,9 @@ fn query_matches(rule: Query, url: &Url) -> bool {
         Query::Keys(keys) => {
             let mut counts = vec![0usize; keys.len()];
             url.query_pairs().all(|(k, v)| {
-                let Some(pos) = keys.iter().position(|(name, _)| *name == k) else { return false };
+                let Some(pos) = keys.iter().position(|(name, _)| *name == k) else {
+                    return false;
+                };
                 counts[pos] += 1;
                 match keys[pos].1 {
                     QueryValue::Count(max) => {
@@ -827,10 +964,12 @@ fn query_matches(rule: Query, url: &Url) -> bool {
                             && v.split(',').count() <= 100
                             && v.split(',').all(is_hash_segment)
                     }
-                    QueryValue::Decimal(max) => counts[pos] == 1
-                        && v.len() <= 20
-                        && v.bytes().all(|b| b.is_ascii_digit())
-                        && v.parse::<u64>().is_ok_and(|n| n <= max),
+                    QueryValue::Decimal(max) => {
+                        counts[pos] == 1
+                            && v.len() <= 20
+                            && v.bytes().all(|b| b.is_ascii_digit())
+                            && v.parse::<u64>().is_ok_and(|n| n <= max)
+                    }
                     QueryValue::Bool => counts[pos] == 1 && matches!(v.as_ref(), "true" | "false"),
                     QueryValue::Literal(value) => counts[pos] == 1 && v == value,
                     QueryValue::Ip => counts[pos] == 1 && v.parse::<std::net::IpAddr>().is_ok(),
@@ -841,11 +980,22 @@ fn query_matches(rule: Query, url: &Url) -> bool {
 }
 
 /// Is `(method, url)` one of `table`'s routes for `slot`?
-fn v2_route_allowed(table: &[(&str, &[Route])], slot: &str, method: &str, url: &Url) -> Result<(), String> {
+fn v2_route_allowed(
+    table: &[(&str, &[Route])],
+    slot: &str,
+    method: &str,
+    url: &Url,
+) -> Result<(), String> {
     let path = url.path();
     let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || path.contains('\\') {
-        return Err(format!("auth slot '{slot}' denied: encoded path separators are not permitted"));
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || path.contains('\\')
+    {
+        return Err(format!(
+            "auth slot '{slot}' denied: encoded path separators are not permitted"
+        ));
     }
     let routes = table
         .iter()
@@ -853,10 +1003,18 @@ fn v2_route_allowed(table: &[(&str, &[Route])], slot: &str, method: &str, url: &
         .map(|(_, routes)| *routes)
         .ok_or_else(|| format!("auth slot '{slot}' has no permitted routes"))?;
     let method = method.to_ascii_uppercase();
-    let allowed = routes
-        .iter()
-        .any(|r| r.methods.contains(&method.as_str()) && path_matches(r.path, path) && query_matches(r.query, url));
-    if allowed { Ok(()) } else { Err(format!("auth slot '{slot}' does not permit {method} {path}")) }
+    let allowed = routes.iter().any(|r| {
+        r.methods.contains(&method.as_str())
+            && path_matches(r.path, path)
+            && query_matches(r.query, url)
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "auth slot '{slot}' does not permit {method} {path}"
+        ))
+    }
 }
 
 /// Credential injections for a `velvet:provider@0.2.0` request. On top of
@@ -878,17 +1036,31 @@ pub(crate) fn credential_injections_v2(
         .find(|s| s.name == slot)
         .ok_or_else(|| format!("unknown auth slot '{slot}'"))?;
     if slot != plugin_id {
-        return Err(format!("auth slot '{slot}' is only granted to the plugin with id '{slot}'"));
+        return Err(format!(
+            "auth slot '{slot}' is only granted to the plugin with id '{slot}'"
+        ));
     }
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     if !spec.domains.iter().any(|d| *d == host) {
-        return Err(format!("auth slot '{slot}' is not permitted for host '{host}'"));
+        return Err(format!(
+            "auth slot '{slot}' is not permitted for host '{host}'"
+        ));
     }
-    let allowed_roles = if spec.role == "catalog" { CATALOG_ROLES } else { DEBRID_ROLES };
+    let allowed_roles = if spec.role == "catalog" {
+        CATALOG_ROLES
+    } else {
+        DEBRID_ROLES
+    };
     if !roles.iter().any(|r| allowed_roles.contains(&r.as_str())) {
-        return Err(format!("auth slot '{slot}' requires one of roles {allowed_roles:?}; plugin has {roles:?}"));
+        return Err(format!(
+            "auth slot '{slot}' requires one of roles {allowed_roles:?}; plugin has {roles:?}"
+        ));
     }
-    let table = if read_only { READ_ONLY_ROUTES } else { V2_CREDENTIAL_ROUTES };
+    let table = if read_only {
+        READ_ONLY_ROUTES
+    } else {
+        V2_CREDENTIAL_ROUTES
+    };
     v2_route_allowed(table, slot, method, url)?;
     // Every secret the injection would place on the request (the slot's own
     // and auxiliary ones such as Trakt's OAuth bearer) must be redactable
@@ -912,11 +1084,17 @@ pub(crate) fn credential_injections_v2(
         // Only the host can supply the token. Refuse omitted flags because
         // upstream defaults can change and a redirect must never be requested.
         let keys: Vec<_> = url.query_pairs().map(|(key, _)| key.into_owned()).collect();
-        if ["torrent_id", "file_id", "zip_link", "redirect"].iter().any(|key| !keys.iter().any(|k| k == key)) {
+        if ["torrent_id", "file_id", "zip_link", "redirect"]
+            .iter()
+            .any(|key| !keys.iter().any(|k| k == key))
+        {
             return Err("TorBox requestdl requires a file and explicit non-redirect flags".into());
         }
         let token = secret_for_slot(slot, secrets).ok_or("TorBox credential is not configured")?;
-        return Ok(vec![Injection::Query { key: "token", value: token.to_owned() }]);
+        return Ok(vec![Injection::Query {
+            key: "token",
+            value: token.to_owned(),
+        }]);
     }
     injections_for(slot, secrets)
 }
@@ -927,13 +1105,18 @@ pub(crate) fn credential_injections_v2(
 /// [`redact_encoded`] catches the non-standard escaped spellings.
 fn redactable_secret(secret: &str) -> bool {
     secret.len() >= V2_MIN_SECRET_BYTES
-        && secret.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
 /// Raw secret values (at least 4 bytes, any UTF-8) that [`redact_encoded`]
 /// matches through escapes.
 pub(crate) fn secret_values(secrets: &SecretConfig) -> Vec<Vec<u8>> {
-    raw_secret_strings(secrets).into_iter().map(String::into_bytes).collect()
+    raw_secret_strings(secrets)
+        .into_iter()
+        .map(String::into_bytes)
+        .collect()
 }
 
 /// One UTF-8 scalar (1..=4 bytes) an escape spells.
@@ -945,7 +1128,10 @@ struct Decoded {
 
 impl Decoded {
     fn byte(b: u8) -> Self {
-        Self { bytes: [b, 0, 0, 0], len: 1 }
+        Self {
+            bytes: [b, 0, 0, 0],
+            len: 1,
+        }
     }
 
     fn scalar(c: char) -> Self {
@@ -974,7 +1160,9 @@ fn decode_at(data: &[u8], i: usize) -> (Decoded, usize) {
     }
     fn hex4(data: &[u8], at: usize) -> Option<u32> {
         let digits = data.get(at..at + 4)?;
-        digits.iter().try_fold(0u32, |acc, &b| Some((acc << 4) | hex(b)? as u32))
+        digits
+            .iter()
+            .try_fold(0u32, |acc, &b| Some((acc << 4) | hex(b)? as u32))
     }
     match data[i] {
         b'%' if i + 2 < data.len() => match (hex(data[i + 1]), hex(data[i + 2])) {
@@ -982,12 +1170,17 @@ fn decode_at(data: &[u8], i: usize) -> (Decoded, usize) {
             _ => (Decoded::byte(b'%'), i + 1),
         },
         b'\\' if data.get(i + 1) == Some(&b'u') => {
-            let Some(unit) = hex4(data, i + 2) else { return (Decoded::byte(b'\\'), i + 1) };
+            let Some(unit) = hex4(data, i + 2) else {
+                return (Decoded::byte(b'\\'), i + 1);
+            };
             if (0xD800..0xDC00).contains(&unit) {
                 // A high surrogate joins the low one that must follow.
-                if data.get(i + 6) == Some(&b'\\') && data.get(i + 7) == Some(&b'u')
-                    && let Some(low) = hex4(data, i + 8).filter(|low| (0xDC00..0xE000).contains(low))
-                    && let Some(c) = char::from_u32(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00))
+                if data.get(i + 6) == Some(&b'\\')
+                    && data.get(i + 7) == Some(&b'u')
+                    && let Some(low) =
+                        hex4(data, i + 8).filter(|low| (0xDC00..0xE000).contains(low))
+                    && let Some(c) =
+                        char::from_u32(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00))
                 {
                     return (Decoded::scalar(c), i + 12);
                 }
@@ -1050,7 +1243,11 @@ impl SecretMatcher {
     pub(crate) fn new(needles: &[Vec<u8>], values: &[Vec<u8>]) -> Self {
         let mut broken = false;
         let mut build = |patterns: &[Vec<u8>]| {
-            let patterns: Vec<&[u8]> = patterns.iter().filter(|p| !p.is_empty()).map(Vec::as_slice).collect();
+            let patterns: Vec<&[u8]> = patterns
+                .iter()
+                .filter(|p| !p.is_empty())
+                .map(Vec::as_slice)
+                .collect();
             if patterns.is_empty() {
                 return None;
             }
@@ -1059,7 +1256,11 @@ impl SecretMatcher {
             built
         };
         let (literal, decoded) = (build(needles), build(values));
-        Self { literal, decoded, broken }
+        Self {
+            literal,
+            decoded,
+            broken,
+        }
     }
 
     pub(crate) fn contains(&self, data: &[u8]) -> bool {
@@ -1079,7 +1280,9 @@ impl SecretMatcher {
             decoded.extend_from_slice(scalar.as_slice());
             i = next;
         }
-        self.decoded.as_ref().is_some_and(|ac| ac.is_match(&decoded))
+        self.decoded
+            .as_ref()
+            .is_some_and(|ac| ac.is_match(&decoded))
     }
 }
 
@@ -1098,7 +1301,9 @@ pub(crate) fn redact_encoded(mut data: Vec<u8>, secrets: &[Vec<u8>]) -> Vec<u8> 
         let mut out: Option<Vec<u8>> = None;
         let (mut pos, mut from) = (0, 0);
         while from < data.len() {
-            let Some(off) = memchr::memchr3(secret[0], b'%', b'\\', &data[from..]) else { break };
+            let Some(off) = memchr::memchr3(secret[0], b'%', b'\\', &data[from..]) else {
+                break;
+            };
             let at = from + off;
             match match_encoded(&data, at, secret) {
                 Some(end) => {
@@ -1152,7 +1357,10 @@ pub(crate) fn retry_after_secs(headers: &[(String, String)]) -> Option<u32> {
 /// [`retry_after_secs`] at `now`: delta-seconds, or an IMF-fixdate turned
 /// into the seconds until it (a date in the past is no wait). Capped at a
 /// day here; callers clamp to their own backoff bounds.
-pub(crate) fn retry_after_at(headers: &[(String, String)], now: std::time::SystemTime) -> Option<u32> {
+pub(crate) fn retry_after_at(
+    headers: &[(String, String)],
+    now: std::time::SystemTime,
+) -> Option<u32> {
     let value = header_value(headers, "retry-after")?;
     if !value.is_empty() && value.len() <= 9 && value.bytes().all(|b| b.is_ascii_digit()) {
         return value.parse::<u32>().ok().map(|s| s.min(86_400));
@@ -1164,7 +1372,9 @@ pub(crate) fn retry_after_at(headers: &[(String, String)], now: std::time::Syste
 
 /// Seconds since the epoch of a valid IMF-fixdate.
 fn http_date_epoch(value: &str) -> Option<i64> {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     if !valid_http_date(value) {
         return None;
     }
@@ -1184,7 +1394,10 @@ fn http_date_epoch(value: &str) -> Option<i64> {
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
+    headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
 }
 
 #[cfg(test)]
@@ -1207,15 +1420,37 @@ mod v2_tests {
     #[test]
     fn exact_routes_never_open_their_subtree() {
         let ok = |m: &str, u: &str, ro: bool| {
-            credential_injections_v2("realdebrid", m, &Url::parse(u).unwrap(), "realdebrid", &debrid(), ro, &secrets())
+            credential_injections_v2(
+                "realdebrid",
+                m,
+                &Url::parse(u).unwrap(),
+                "realdebrid",
+                &debrid(),
+                ro,
+                &secrets(),
+            )
         };
         let rd = "https://api.real-debrid.com";
         // Read-only: exact list, info by id, availability hashes, user.
-        assert!(ok("GET", &format!("{rd}/rest/1.0/torrents?page=2&limit=500"), true).is_ok());
+        assert!(
+            ok(
+                "GET",
+                &format!("{rd}/rest/1.0/torrents?page=2&limit=500"),
+                true
+            )
+            .is_ok()
+        );
         assert!(ok("GET", &format!("{rd}/rest/1.0/torrents"), true).is_ok());
         assert!(ok("GET", &format!("{rd}/rest/1.0/torrents/info/ABC123"), true).is_ok());
         let h = "0123456789abcdef0123456789abcdef01234567";
-        assert!(ok("GET", &format!("{rd}/rest/1.0/torrents/instantAvailability/{h}/{h}"), true).is_ok());
+        assert!(
+            ok(
+                "GET",
+                &format!("{rd}/rest/1.0/torrents/instantAvailability/{h}/{h}"),
+                true
+            )
+            .is_ok()
+        );
         assert!(ok("GET", &format!("{rd}/rest/1.0/user"), true).is_ok());
         // Never in read-only: mutations, subtree escapes, bad params.
         for (m, u) in [
@@ -1229,7 +1464,10 @@ mod v2_tests {
             ("GET", format!("{rd}/rest/1.0/torrents?page=0")),
             ("GET", format!("{rd}/rest/1.0/torrents?page=1&page=2")),
             ("GET", format!("{rd}/rest/1.0/torrents?filter=x")),
-            ("GET", format!("{rd}/rest/1.0/torrents/instantAvailability/nothash")),
+            (
+                "GET",
+                format!("{rd}/rest/1.0/torrents/instantAvailability/nothash"),
+            ),
             ("GET", format!("{rd}/rest/1.0/torrents/info/ABC?x=1")),
             ("GET", format!("{rd}/rest/1.0/userx")),
         ] {
@@ -1239,8 +1477,22 @@ mod v2_tests {
         // still does not open other paths.
         assert!(ok("POST", &format!("{rd}/rest/1.0/torrents/addMagnet"), false).is_ok());
         assert!(ok("POST", &format!("{rd}/rest/1.0/unrestrict/link"), false).is_ok());
-        assert!(ok("DELETE", &format!("{rd}/rest/1.0/torrents/delete/ABC"), false).is_ok());
-        assert!(ok("DELETE", &format!("{rd}/rest/1.0/torrents/delete/ABC/x"), false).is_err());
+        assert!(
+            ok(
+                "DELETE",
+                &format!("{rd}/rest/1.0/torrents/delete/ABC"),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            ok(
+                "DELETE",
+                &format!("{rd}/rest/1.0/torrents/delete/ABC/x"),
+                false
+            )
+            .is_err()
+        );
         assert!(ok("GET", &format!("{rd}/rest/1.0/settings"), false).is_err());
         assert!(ok("POST", &format!("{rd}/rest/1.0/user"), false).is_err());
     }
@@ -1248,36 +1500,127 @@ mod v2_tests {
     #[test]
     fn slot_is_granted_only_to_the_plugin_with_its_id() {
         let url = Url::parse("https://api.real-debrid.com/rest/1.0/user").unwrap();
-        assert!(credential_injections_v2("realdebrid", "GET", &url, "realdebrid", &debrid(), true, &secrets()).is_ok());
-        let err = credential_injections_v2("realdebrid", "GET", &url, "premiumize", &debrid(), true, &secrets()).unwrap_err();
+        assert!(
+            credential_injections_v2(
+                "realdebrid",
+                "GET",
+                &url,
+                "realdebrid",
+                &debrid(),
+                true,
+                &secrets()
+            )
+            .is_ok()
+        );
+        let err = credential_injections_v2(
+            "realdebrid",
+            "GET",
+            &url,
+            "premiumize",
+            &debrid(),
+            true,
+            &secrets(),
+        )
+        .unwrap_err();
         assert!(err.contains("only granted"), "{err}");
         let catalog = vec!["catalog".to_string()];
-        assert!(credential_injections_v2("realdebrid", "GET", &url, "realdebrid", &catalog, true, &secrets()).is_err());
-        for bad in ["short", "has space 0123456789", "slash/0123456789", "plus+0123456789", "tilde~0123456789"] {
-            let secrets = SecretConfig { realdebrid_api_key: Some(bad.into()), ..Default::default() };
-            let err = credential_injections_v2("realdebrid", "GET", &url, "realdebrid", &debrid(), true, &secrets).unwrap_err();
+        assert!(
+            credential_injections_v2(
+                "realdebrid",
+                "GET",
+                &url,
+                "realdebrid",
+                &catalog,
+                true,
+                &secrets()
+            )
+            .is_err()
+        );
+        for bad in [
+            "short",
+            "has space 0123456789",
+            "slash/0123456789",
+            "plus+0123456789",
+            "tilde~0123456789",
+        ] {
+            let secrets = SecretConfig {
+                realdebrid_api_key: Some(bad.into()),
+                ..Default::default()
+            };
+            let err = credential_injections_v2(
+                "realdebrid",
+                "GET",
+                &url,
+                "realdebrid",
+                &debrid(),
+                true,
+                &secrets,
+            )
+            .unwrap_err();
             assert!(err.contains("cannot be protected"), "{bad}: {err}");
         }
         // A JWT (base64url + dots) is URL-safe.
-        let jwt = SecretConfig { tmdb_api_key: Some("eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJ4In0.sig-_".into()), ..Default::default() };
+        let jwt = SecretConfig {
+            tmdb_api_key: Some("eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJ4In0.sig-_".into()),
+            ..Default::default()
+        };
         let tmdb = Url::parse("https://api.themoviedb.org/3/movie/1").unwrap();
         let catalog = vec!["catalog".to_string()];
-        assert!(credential_injections_v2("tmdb", "GET", &tmdb, "tmdb", &catalog, false, &jwt).is_ok());
+        assert!(
+            credential_injections_v2("tmdb", "GET", &tmdb, "tmdb", &catalog, false, &jwt).is_ok()
+        );
     }
 
     #[test]
     fn premiumize_read_only_is_the_get_cache_check_alone() {
         let pm = |m: &str, u: &str| {
-            credential_injections_v2("premiumize", m, &Url::parse(u).unwrap(), "premiumize", &debrid(), true, &secrets())
+            credential_injections_v2(
+                "premiumize",
+                m,
+                &Url::parse(u).unwrap(),
+                "premiumize",
+                &debrid(),
+                true,
+                &secrets(),
+            )
         };
         let h = "0123456789abcdef0123456789abcdef01234567";
-        assert!(pm("GET", &format!("https://www.premiumize.me/api/cache/check?items%5B%5D={h}&items%5B%5D={h}")).is_ok());
+        assert!(
+            pm(
+                "GET",
+                &format!(
+                    "https://www.premiumize.me/api/cache/check?items%5B%5D={h}&items%5B%5D={h}"
+                )
+            )
+            .is_ok()
+        );
         assert!(pm("POST", "https://www.premiumize.me/api/transfer/directdl").is_err());
         assert!(pm("GET", "https://www.premiumize.me/api/transfer/directdl").is_err());
-        assert!(pm("GET", "https://www.premiumize.me/api/cache/check?items%5B%5D=bad").is_err());
-        assert!(pm("GET", &format!("https://www.premiumize.me/api/cache/check?src={h}")).is_err());
-        let many: String = (0..101).map(|_| format!("items%5B%5D={h}")).collect::<Vec<_>>().join("&");
-        assert!(pm("GET", &format!("https://www.premiumize.me/api/cache/check?{many}")).is_err());
+        assert!(
+            pm(
+                "GET",
+                "https://www.premiumize.me/api/cache/check?items%5B%5D=bad"
+            )
+            .is_err()
+        );
+        assert!(
+            pm(
+                "GET",
+                &format!("https://www.premiumize.me/api/cache/check?src={h}")
+            )
+            .is_err()
+        );
+        let many: String = (0..101)
+            .map(|_| format!("items%5B%5D={h}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        assert!(
+            pm(
+                "GET",
+                &format!("https://www.premiumize.me/api/cache/check?{many}")
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1286,7 +1629,10 @@ mod v2_tests {
         // Literal spellings are left to redact_owned; escaped ones go here.
         let body = br#"{"a":"rd%2DSECRET%2d55aa77ee","b":"\u0072d-SECRET-55aa77ee","c":"%72%64-SECRET-55AA77EE","d":"ok %zz \u00e9"}"#.to_vec();
         let out = String::from_utf8(redact_encoded(body, &secrets)).unwrap();
-        assert!(!out.contains("SECRET-55aa77ee") && !out.contains("SECRET%2d55aa77ee"), "{out}");
+        assert!(
+            !out.contains("SECRET-55aa77ee") && !out.contains("SECRET%2d55aa77ee"),
+            "{out}"
+        );
         assert_eq!(out.matches("[redacted]").count(), 2, "{out}");
         // Different case of a letter is a different secret.
         assert!(out.contains("55AA77EE"), "{out}");
@@ -1305,15 +1651,22 @@ mod v2_tests {
     #[test]
     fn overlapping_secrets_are_scrubbed_whole_through_escapes() {
         let secrets = SecretConfig {
-            extra_slots: [("a".to_string(), "abcd1234".to_string()), ("b".to_string(), "abcd1234XYZ999".to_string())]
-                .into_iter()
-                .collect(),
+            extra_slots: [
+                ("a".to_string(), "abcd1234".to_string()),
+                ("b".to_string(), "abcd1234XYZ999".to_string()),
+            ]
+            .into_iter()
+            .collect(),
             ..Default::default()
         };
         let values = secret_values(&secrets);
         assert_eq!(values[0], b"abcd1234XYZ999".to_vec(), "longest first");
-        let out = String::from_utf8(redact_encoded(b"k=%61bcd1234XYZ999;".to_vec(), &values)).unwrap();
-        assert_eq!(out, "k=[redacted];", "no tail of the longer secret survives");
+        let out =
+            String::from_utf8(redact_encoded(b"k=%61bcd1234XYZ999;".to_vec(), &values)).unwrap();
+        assert_eq!(
+            out, "k=[redacted];",
+            "no tail of the longer secret survives"
+        );
     }
 
     /// The verbatim check is linear in the content whatever the number of
@@ -1322,14 +1675,25 @@ mod v2_tests {
     #[test]
     fn verbatim_checks_stay_linear_with_many_secrets_and_escapes() {
         let secrets = SecretConfig {
-            extra_slots: (0..200).map(|i| (format!("slot{i}"), format!("secret-value-{i:04}-abcdefgh"))).collect(),
+            extra_slots: (0..200)
+                .map(|i| (format!("slot{i}"), format!("secret-value-{i:04}-abcdefgh")))
+                .collect(),
             ..Default::default()
         };
         let matcher = SecretMatcher::new(&redaction_needles(&secrets), &secret_values(&secrets));
-        let body: Vec<u8> = b"s%2 \\u00 %zz secret-value-x ".iter().copied().cycle().take(2 * 1024 * 1024).collect();
+        let body: Vec<u8> = b"s%2 \\u00 %zz secret-value-x "
+            .iter()
+            .copied()
+            .cycle()
+            .take(2 * 1024 * 1024)
+            .collect();
         let started = std::time::Instant::now();
         assert!(!matcher.contains(&body));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
         let mut echo = body.clone();
         echo.extend_from_slice(b"%73ecret-value-0199-abcdefgh");
         assert!(matcher.contains(&echo));
@@ -1348,10 +1712,16 @@ mod v2_tests {
         };
         let values = secret_values(&secrets);
         let matcher = SecretMatcher::new(&redaction_needles(&secrets), &values);
-        for echo in [&br#"{"p":"p\u00e4ssw\u00f6rd-0123456789"}"#[..], br#"{"k":"key-\ud83d\ude00-0123456789"}"#] {
+        for echo in [
+            &br#"{"p":"p\u00e4ssw\u00f6rd-0123456789"}"#[..],
+            br#"{"k":"key-\ud83d\ude00-0123456789"}"#,
+        ] {
             assert!(matcher.contains(echo), "{}", String::from_utf8_lossy(echo));
             let out = String::from_utf8(redact_encoded(echo.to_vec(), &values)).unwrap();
-            assert!(out.contains("[redacted]") && !out.contains("0123456789"), "{out}");
+            assert!(
+                out.contains("[redacted]") && !out.contains("0123456789"),
+                "{out}"
+            );
         }
         // A lone surrogate stays literal and matches nothing.
         assert!(!matcher.contains(br#"key-\ud83d-0123456789"#));
@@ -1369,7 +1739,10 @@ mod v2_tests {
 
     #[test]
     fn verbatim_content_is_checked_for_every_secret_spelling() {
-        let secrets = SecretConfig { realdebrid_api_key: Some("rd-SECRET-55aa77ee".into()), ..Default::default() };
+        let secrets = SecretConfig {
+            realdebrid_api_key: Some("rd-SECRET-55aa77ee".into()),
+            ..Default::default()
+        };
         let matcher = SecretMatcher::new(&redaction_needles(&secrets), &secret_values(&secrets));
         for echo in [
             &b"1\n00:00:01,000 --> 00:00:02,000\nkey rd-SECRET-55aa77ee\n"[..],
@@ -1379,8 +1752,17 @@ mod v2_tests {
         ] {
             assert!(matcher.contains(echo), "{}", String::from_utf8_lossy(echo));
         }
-        for clean in [&b"1\n00:00:01,000 --> 00:00:02,000\nHello 100%\n"[..], b"rd-SECRET-55AA77EE", b"", br"\u00"] {
-            assert!(!matcher.contains(clean), "{}", String::from_utf8_lossy(clean));
+        for clean in [
+            &b"1\n00:00:01,000 --> 00:00:02,000\nHello 100%\n"[..],
+            b"rd-SECRET-55AA77EE",
+            b"",
+            br"\u00",
+        ] {
+            assert!(
+                !matcher.contains(clean),
+                "{}",
+                String::from_utf8_lossy(clean)
+            );
         }
     }
 
@@ -1388,7 +1770,12 @@ mod v2_tests {
     fn encoded_scrub_of_a_body_full_of_echoes_is_bounded() {
         let secret = b"rd-SECRET-55aa77ee".to_vec();
         let echo = b"%72d-SECRET-55aa77ee,";
-        let body: Vec<u8> = echo.iter().copied().cycle().take(echo.len() * 50_000).collect();
+        let body: Vec<u8> = echo
+            .iter()
+            .copied()
+            .cycle()
+            .take(echo.len() * 50_000)
+            .collect();
         let out = redact_encoded(body, &[secret]);
         // Each 21-byte echo becomes "[redacted]," (11 bytes): output shrinks.
         assert_eq!(out.len(), 11 * 50_000);
@@ -1402,14 +1789,20 @@ mod v2_tests {
             ("authorization".into(), "Bearer forged".into()),
             ("X-HTTP-Method-Override".into(), "DELETE".into()),
             ("If-None-Match".into(), "\"x\"".into()),
-            ("content-type".into(), "application/x-www-form-urlencoded".into()),
+            (
+                "content-type".into(),
+                "application/x-www-form-urlencoded".into(),
+            ),
             ("accept-language".into(), "en\r\nX-Evil: 1".into()),
         ]);
         assert_eq!(
             kept,
             vec![
                 ("accept".to_string(), "application/json".to_string()),
-                ("content-type".to_string(), "application/x-www-form-urlencoded".to_string()),
+                (
+                    "content-type".to_string(),
+                    "application/x-www-form-urlencoded".to_string()
+                ),
             ]
         );
     }
@@ -1419,28 +1812,63 @@ mod v2_tests {
         for good in ["\"abc\"", "W/\"abc\"", "\"a\", W/\"b\"", "*", "\"\""] {
             assert!(valid_entity_tags(good), "{good}");
         }
-        for bad in ["abc", "\"a b\"", "\"a\"\r\n", "W/abc", "\"a\"x", "", &"\"a\"".repeat(100)] {
+        for bad in [
+            "abc",
+            "\"a b\"",
+            "\"a\"\r\n",
+            "W/abc",
+            "\"a\"x",
+            "",
+            &"\"a\"".repeat(100),
+        ] {
             assert!(!valid_entity_tags(bad), "{bad:?}");
         }
         assert!(valid_http_date("Sun, 06 Nov 1994 08:49:37 GMT"));
-        for bad in ["Sunday, 06-Nov-94 08:49:37 GMT", "Sun, 06 Nov 1994 25:49:37 GMT", "Sun, 06 Nov 1994 08:49:37 UTC", "Sun, 06 Nov 1994 08:49:37 GMT\r\n"] {
+        for bad in [
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun, 06 Nov 1994 25:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+        ] {
             assert!(!valid_http_date(bad), "{bad:?}");
         }
-        let headers = vec![("ETag".to_string(), "W/\"v1\"".to_string()), ("Last-Modified".into(), "Sun, 06 Nov 1994 08:49:37 GMT".into())];
+        let headers = vec![
+            ("ETag".to_string(), "W/\"v1\"".to_string()),
+            (
+                "Last-Modified".into(),
+                "Sun, 06 Nov 1994 08:49:37 GMT".into(),
+            ),
+        ];
         assert_eq!(response_etag(&headers).as_deref(), Some("W/\"v1\""));
         assert!(response_last_modified(&headers).is_some());
-        assert_eq!(response_etag(&[("etag".into(), "\"a\", \"b\"".into())]), None);
+        assert_eq!(
+            response_etag(&[("etag".into(), "\"a\", \"b\"".into())]),
+            None
+        );
     }
 
     #[test]
     fn retry_after_reads_http_dates_as_the_wait_until_them() {
         let h = |v: &str| vec![("Retry-After".to_string(), v.to_string())];
-        assert_eq!(http_date_epoch("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(
+            http_date_epoch("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(784_111_777 - 45);
-        assert_eq!(retry_after_at(&h("Sun, 06 Nov 1994 08:49:37 GMT"), now), Some(45));
+        assert_eq!(
+            retry_after_at(&h("Sun, 06 Nov 1994 08:49:37 GMT"), now),
+            Some(45)
+        );
         let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(784_111_777 + 10);
-        assert_eq!(retry_after_at(&h("Sun, 06 Nov 1994 08:49:37 GMT"), later), Some(0), "a past date is no wait");
-        assert_eq!(retry_after_at(&h("Sunday, 06-Nov-94 08:49:37 GMT"), now), None);
+        assert_eq!(
+            retry_after_at(&h("Sun, 06 Nov 1994 08:49:37 GMT"), later),
+            Some(0),
+            "a past date is no wait"
+        );
+        assert_eq!(
+            retry_after_at(&h("Sunday, 06-Nov-94 08:49:37 GMT"), now),
+            None
+        );
     }
 
     #[test]
@@ -1448,12 +1876,19 @@ mod v2_tests {
         let h = |v: &str| vec![("Retry-After".to_string(), v.to_string())];
         assert_eq!(retry_after_secs(&h("12")), Some(12));
         assert_eq!(retry_after_secs(&h(" 7 ")), Some(7));
-        assert_eq!(retry_after_secs(&h("999999999")), Some(86_400), "capped at a day");
+        assert_eq!(
+            retry_after_secs(&h("999999999")),
+            Some(86_400),
+            "capped at a day"
+        );
         for bad in ["", "-1", "1.5", "12s", "1234567890"] {
             assert_eq!(retry_after_secs(&h(bad)), None, "{bad:?}");
         }
         // A date in the past is a valid HTTP-date: no wait.
-        assert_eq!(retry_after_secs(&h("Wed, 21 Oct 2015 07:28:00 GMT")), Some(0));
+        assert_eq!(
+            retry_after_secs(&h("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Some(0)
+        );
         assert_eq!(retry_after_secs(&[]), None);
     }
 }
@@ -1462,17 +1897,29 @@ mod v2_tests {
 mod tests {
     #[test]
     fn torbox_create_body_cannot_drop_or_override_the_cache_only_flag() {
-        let headers = vec![("content-type".into(), "multipart/form-data; boundary=velvet-torbox-cache-only".into())];
+        let headers = vec![(
+            "content-type".into(),
+            "multipart/form-data; boundary=velvet-torbox-cache-only".into(),
+        )];
         let hash = "a".repeat(40);
-        let body = format!(concat!(
-            "--velvet-torbox-cache-only\r\nContent-Disposition: form-data; name=\"magnet\"\r\n\r\n",
-            "magnet:?xt=urn:btih:{}\r\n--velvet-torbox-cache-only\r\n",
-            "Content-Disposition: form-data; name=\"add_only_if_cached\"\r\n\r\n",
-            "true\r\n--velvet-torbox-cache-only--\r\n"
-        ), hash);
+        let body = format!(
+            concat!(
+                "--velvet-torbox-cache-only\r\nContent-Disposition: form-data; name=\"magnet\"\r\n\r\n",
+                "magnet:?xt=urn:btih:{}\r\n--velvet-torbox-cache-only\r\n",
+                "Content-Disposition: form-data; name=\"add_only_if_cached\"\r\n\r\n",
+                "true\r\n--velvet-torbox-cache-only--\r\n"
+            ),
+            hash
+        );
         assert!(torbox_create_is_cache_only(&headers, Some(body.as_bytes())));
-        assert!(!torbox_create_is_cache_only(&headers, Some(body.replace("true", "false").as_bytes())));
-        assert!(!torbox_create_is_cache_only(&headers, Some(b"add_only_if_cached=true")));
+        assert!(!torbox_create_is_cache_only(
+            &headers,
+            Some(body.replace("true", "false").as_bytes())
+        ));
+        assert!(!torbox_create_is_cache_only(
+            &headers,
+            Some(b"add_only_if_cached=true")
+        ));
         assert!(!torbox_create_is_cache_only(&[], Some(body.as_bytes())));
     }
 
@@ -1485,11 +1932,27 @@ mod tests {
         let roles = ["debrid".to_owned()];
         let request = |method: &str, path: &str, read_only| {
             let url = Url::parse(&format!("https://api.torbox.app/v1/api/{path}")).unwrap();
-            credential_injections_v2("torbox", method, &url, "torbox", &roles, read_only, &secrets)
+            credential_injections_v2(
+                "torbox", method, &url, "torbox", &roles, read_only, &secrets,
+            )
         };
         let hash = "0123456789abcdef0123456789abcdef01234567";
-        assert!(request("GET", &format!("torrents/checkcached?hash={hash}%2C{hash}&format=object&list_files=true"), true).is_ok());
-        assert!(request("GET", "torrents/mylist?id=42&bypass_cache=true&offset=0&limit=100", true).is_ok());
+        assert!(
+            request(
+                "GET",
+                &format!("torrents/checkcached?hash={hash}%2C{hash}&format=object&list_files=true"),
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            request(
+                "GET",
+                "torrents/mylist?id=42&bypass_cache=true&offset=0&limit=100",
+                true
+            )
+            .is_ok()
+        );
         assert!(request("GET", "user/me", false).is_ok());
         assert!(request("POST", "torrents/createtorrent", false).is_ok());
         assert!(request("POST", "torrents/createtorrent", true).is_err());
@@ -1510,9 +1973,13 @@ mod tests {
         }
         let link = "torrents/requestdl?torrent_id=42&file_id=0&zip_link=false&redirect=false&user_ip=198.51.100.5";
         assert!(request("GET", link, true).is_err());
-        assert_eq!(request("GET", link, false).unwrap(), [
-            Injection::Query { key: "token", value: "torbox-test-long-key".to_owned() },
-        ]);
+        assert_eq!(
+            request("GET", link, false).unwrap(),
+            [Injection::Query {
+                key: "token",
+                value: "torbox-test-long-key".to_owned()
+            },]
+        );
     }
 
     use super::*;
@@ -1537,7 +2004,10 @@ mod tests {
         let a = allow(&["api.themoviedb.org", "*.strem.fun"]);
         assert!(authorize_url("https://api.themoviedb.org/3/x", &a).is_ok());
         assert!(authorize_url("https://torrentio.strem.fun/stream", &a).is_ok());
-        assert!(authorize_url("https://strem.fun/", &a).is_err(), "wildcard must not match apex");
+        assert!(
+            authorize_url("https://strem.fun/", &a).is_err(),
+            "wildcard must not match apex"
+        );
         assert!(authorize_url("https://evilstrem.fun/", &a).is_err());
         assert!(authorize_url("https://api.themoviedb.org.evil.com/", &a).is_err());
         assert!(authorize_url("https://evil.com/", &a).is_err());
@@ -1545,7 +2015,12 @@ mod tests {
 
     #[test]
     fn ssrf_guards() {
-        let a = allow(&["localhost", "127.0.0.1", "api.themoviedb.org", "printer.local"]);
+        let a = allow(&[
+            "localhost",
+            "127.0.0.1",
+            "api.themoviedb.org",
+            "printer.local",
+        ]);
         for bad in [
             "http://api.themoviedb.org/",
             "https://127.0.0.1/",
@@ -1572,15 +2047,22 @@ mod tests {
         let rd = Url::parse("https://api.real-debrid.com/rest/1.0/user").unwrap();
         assert_eq!(
             credential_injections("tmdb", "GET", &tmdb, "tmdb", &catalog, &s).unwrap(),
-            vec![Injection::Query { key: "api_key", value: "tmdbkey0123456789".into() }]
+            vec![Injection::Query {
+                key: "api_key",
+                value: "tmdbkey0123456789".into()
+            }]
         );
         assert!(credential_injections("tmdb", "GET", &tmdb, "other", &catalog, &s).is_err());
         assert!(credential_injections("tmdb", "GET", &other, "tmdb", &catalog, &s).is_err());
         assert!(credential_injections("tmdb", "GET", &tmdb, "tmdb", &debrid, &s).is_err());
-        assert!(credential_injections("realdebrid", "GET", &rd, "realdebrid", &catalog, &s).is_err());
+        assert!(
+            credential_injections("realdebrid", "GET", &rd, "realdebrid", &catalog, &s).is_err()
+        );
         assert!(credential_injections("nope", "GET", &tmdb, "nope", &catalog, &s).is_err());
         let unconfigured = SecretConfig::default();
-        assert!(credential_injections("tmdb", "GET", &tmdb, "tmdb", &catalog, &unconfigured).is_err());
+        assert!(
+            credential_injections("tmdb", "GET", &tmdb, "tmdb", &catalog, &unconfigured).is_err()
+        );
     }
 
     #[test]
@@ -1595,27 +2077,50 @@ mod tests {
         ));
         let trakt = Url::parse("https://api.trakt.tv/movies/trending").unwrap();
         let inj = credential_injections("trakt", "GET", &trakt, "trakt", &catalog, &s).unwrap();
-        assert!(inj.contains(&Injection::Header { name: "trakt-api-key", value: "traktclient42".into() }));
-        assert!(inj.contains(&Injection::Header { name: "trakt-api-version", value: "2".into() }));
+        assert!(inj.contains(&Injection::Header {
+            name: "trakt-api-key",
+            value: "traktclient42".into()
+        }));
+        assert!(inj.contains(&Injection::Header {
+            name: "trakt-api-version",
+            value: "2".into()
+        }));
         let mdb = Url::parse("https://mdblist.com/api/").unwrap();
         assert!(credential_injections("mdblist", "GET", &mdb, "mdblist", &catalog, &s).is_ok());
     }
 
     #[test]
     fn injection_replaces_plugin_supplied_values() {
-        let mut url = Url::parse("https://www.premiumize.me/api/cache/check?items%5B%5D=a&apikey=forged").unwrap();
+        let mut url =
+            Url::parse("https://www.premiumize.me/api/cache/check?items%5B%5D=a&apikey=forged")
+                .unwrap();
         let mut headers = vec![("Authorization".to_string(), "forged".to_string())];
         apply_injections(
             &mut url,
             &mut headers,
             vec![
-                Injection::Query { key: "apikey", value: "real".into() },
-                Injection::Header { name: "authorization", value: "Bearer real".into() },
+                Injection::Query {
+                    key: "apikey",
+                    value: "real".into(),
+                },
+                Injection::Header {
+                    name: "authorization",
+                    value: "Bearer real".into(),
+                },
             ],
         );
         let pairs: Vec<_> = url.query_pairs().into_owned().collect();
-        assert_eq!(pairs, vec![("items[]".into(), "a".into()), ("apikey".into(), "real".into())]);
-        assert_eq!(headers, vec![("authorization".to_string(), "Bearer real".to_string())]);
+        assert_eq!(
+            pairs,
+            vec![
+                ("items[]".into(), "a".into()),
+                ("apikey".into(), "real".into())
+            ]
+        );
+        assert_eq!(
+            headers,
+            vec![("authorization".to_string(), "Bearer real".to_string())]
+        );
     }
 
     #[test]
@@ -1624,7 +2129,11 @@ mod tests {
         let body = b"{\"results\":[1,2,3],\"note\":\"nothing secret here\"}".repeat(200);
         let ptr = body.as_ptr();
         let out = redact_owned(body, &needles);
-        assert_eq!(out.as_ptr(), ptr, "unmatched body must be returned without copying");
+        assert_eq!(
+            out.as_ptr(),
+            ptr,
+            "unmatched body must be returned without copying"
+        );
         let header = String::from("application/json");
         let hptr = header.as_ptr();
         let out = redact_string(header, &needles);
@@ -1638,7 +2147,10 @@ mod tests {
 
     #[test]
     fn redaction_scrubs_raw_and_encoded_secrets() {
-        let s = SecretConfig { premiumize_api_key: Some("abc def/123".into()), ..Default::default() };
+        let s = SecretConfig {
+            premiumize_api_key: Some("abc def/123".into()),
+            ..Default::default()
+        };
         let needles = redaction_needles(&s);
         let out = redact_str("echo abc def/123 and abc+def%2F123 end", &needles);
         assert_eq!(out, "echo [redacted] and [redacted] end");
@@ -1655,7 +2167,10 @@ mod tests {
             },
         );
         let needles = redaction_needles(&s);
-        let out = redact_str("see https://aio.example.com/stremio/u-1/SECRETBLOB/stream/x and /stremio/u-1/SECRETBLOB", &needles);
+        let out = redact_str(
+            "see https://aio.example.com/stremio/u-1/SECRETBLOB/stream/x and /stremio/u-1/SECRETBLOB",
+            &needles,
+        );
         assert!(!out.contains("SECRETBLOB"), "{out}");
     }
 
@@ -1666,13 +2181,20 @@ mod tests {
             ("trakt", "GET", "/movies/trending"),
             ("premiumize", "GET", "/api/cache/check"),
             ("premiumize", "POST", "/api/transfer/directdl"),
-            ("realdebrid", "GET", "/rest/1.0/torrents/instantAvailability/abc"),
+            (
+                "realdebrid",
+                "GET",
+                "/rest/1.0/torrents/instantAvailability/abc",
+            ),
             ("realdebrid", "POST", "/rest/1.0/torrents/addMagnet"),
             ("realdebrid", "POST", "/rest/1.0/unrestrict/link"),
             ("realdebrid", "DELETE", "/rest/1.0/torrents/delete/XYZ"),
             ("realdebrid", "GET", "/rest/1.0/user"),
         ] {
-            assert!(credential_route_allowed(slot, method, path).is_ok(), "{slot} {method} {path}");
+            assert!(
+                credential_route_allowed(slot, method, path).is_ok(),
+                "{slot} {method} {path}"
+            );
         }
         for (slot, method, path) in [
             ("tmdb", "POST", "/3/movie/603/rating"),
@@ -1686,7 +2208,10 @@ mod tests {
             ("realdebrid", "GET", "/rest/1.0/torrents/%2e%2e/settings"),
             ("vault", "GET", "/"),
         ] {
-            assert!(credential_route_allowed(slot, method, path).is_err(), "{slot} {method} {path} must be denied");
+            assert!(
+                credential_route_allowed(slot, method, path).is_err(),
+                "{slot} {method} {path} must be denied"
+            );
         }
         let s = secrets();
         let catalog = vec!["catalog".to_string()];
@@ -1696,13 +2221,39 @@ mod tests {
 
     #[test]
     fn single_label_tld_wildcards_are_rejected() {
-        for bad in ["*.com", "*.org", "*.org.", "*.", "*", "*.*", "*.*.com", "*..com", ".example.com", "a..b"] {
-            assert!(!valid_allowed_host_pattern(bad), "pattern {bad} must be rejected");
-            assert!(!host_matches(bad, "evil.com"), "{bad} must not match evil.com");
-            assert!(!host_matches(bad, "sub.evil.org"), "{bad} must not match sub.evil.org");
+        for bad in [
+            "*.com",
+            "*.org",
+            "*.org.",
+            "*.",
+            "*",
+            "*.*",
+            "*.*.com",
+            "*..com",
+            ".example.com",
+            "a..b",
+        ] {
+            assert!(
+                !valid_allowed_host_pattern(bad),
+                "pattern {bad} must be rejected"
+            );
+            assert!(
+                !host_matches(bad, "evil.com"),
+                "{bad} must not match evil.com"
+            );
+            assert!(
+                !host_matches(bad, "sub.evil.org"),
+                "{bad} must not match sub.evil.org"
+            );
             let allowed = vec![bad.to_string()];
-            assert!(authorize_url("https://evil.com/x", &allowed).is_err(), "{bad}");
-            assert!(authorize_url("https://sub.evil.org/x", &allowed).is_err(), "{bad}");
+            assert!(
+                authorize_url("https://evil.com/x", &allowed).is_err(),
+                "{bad}"
+            );
+            assert!(
+                authorize_url("https://sub.evil.org/x", &allowed).is_err(),
+                "{bad}"
+            );
         }
         assert!(valid_allowed_host_pattern("*.example.com"));
         assert!(valid_allowed_host_pattern("api.themoviedb.org"));
@@ -1754,7 +2305,10 @@ mod tests {
             "URLPASS99",
         ] {
             assert!(!scrubbed.contains(secret), "{secret} leaked in {scrubbed}");
-            assert!(matcher.contains(secret.as_bytes()), "{secret} missing from matcher");
+            assert!(
+                matcher.contains(secret.as_bytes()),
+                "{secret} missing from matcher"
+            );
         }
     }
 }

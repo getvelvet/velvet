@@ -26,12 +26,12 @@ use axum::{Extension, Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use velvet_db::plans::{CommitDecision, InsertPlan, StoredPlan};
 use velvet_db::PlayheadKey;
+use velvet_db::plans::{CommitDecision, InsertPlan, StoredPlan};
 use velvet_proto::{
-    Audience, CommitRequest, CommitResponse, CommitState, ConnectedDeviceSummary, IDEMPOTENCY_KEY_MAX, PlaybackAction,
-    PlanIntent, PlanPreconditions, PlanPreview, PlanRequest, PlanResponse, PlanRisk, PlanStatus, RemoteEvent, ScreenCaps,
-    WatchLane,
+    Audience, CommitRequest, CommitResponse, CommitState, ConnectedDeviceSummary,
+    IDEMPOTENCY_KEY_MAX, PlanIntent, PlanPreconditions, PlanPreview, PlanRequest, PlanResponse,
+    PlanRisk, PlanStatus, PlaybackAction, RemoteEvent, ScreenCaps, WatchLane,
 };
 
 use crate::playhead::Principal;
@@ -52,7 +52,9 @@ pub(crate) fn routes() -> Router<Arc<BrainState>> {
         .route("/api/v1/plans", post(create_plan))
         .route("/api/v1/plans/{id}", get(plan_status))
         .route("/api/v1/plans/{id}/commit", post(commit_plan))
-        .layer(axum::middleware::map_response(crate::watch::routes::capability_headers))
+        .layer(axum::middleware::map_response(
+            crate::watch::routes::capability_headers,
+        ))
 }
 
 /// Everything the commit needs that the caller must not be able to change.
@@ -105,7 +107,10 @@ impl CatchTrackHints {
     fn from_now_playing(media_id: &str, now: &velvet_proto::NowPlayingState) -> Self {
         Self {
             tv_audio_track: now.audio_track.clone(),
-            preferred_subtitle_lang: now.subtitle_track.as_deref().and_then(lanes::track_label_lang),
+            preferred_subtitle_lang: now
+                .subtitle_track
+                .as_deref()
+                .and_then(lanes::track_label_lang),
             is_anime: is_anime_media(media_id) || is_anime_media(&now.media_id),
             preferred_audio_lang: None,
         }
@@ -162,8 +167,7 @@ pub(crate) async fn resolve_preferred_audio_lang(
     resolved_original_language: Option<&str>,
     prefs: &velvet_proto::PlaybackPrefs,
 ) -> Option<String> {
-    let mut original = resolved_original_language
-        .and_then(crate::subtitles::normalize_lang_code);
+    let mut original = resolved_original_language.and_then(crate::subtitles::normalize_lang_code);
     if original.is_none()
         && let Some(mid) = media_id
         && !mid.is_empty()
@@ -207,13 +211,26 @@ pub(crate) struct WireUnit {
 /// episode (a film part: neither). A concrete part with season 1 already names its own
 /// wire coordinates (matching `MediaIds.namesSpinePart` on TV) and returns `None`.
 /// Read from the brain's own works graph only: a plan never resolves a provider.
-pub(crate) async fn anime_wire_unit(state: &BrainState, media_id: &str, season: Option<u16>, episode: Option<u16>) -> Option<WireUnit> {
+pub(crate) async fn anime_wire_unit(
+    state: &BrainState,
+    media_id: &str,
+    season: Option<u16>,
+    episode: Option<u16>,
+) -> Option<WireUnit> {
     use velvet_proto::works::{AliasState, EntityKind};
     let season = season?;
     let index = usize::from(season).checked_sub(1)?;
-    let work_id = match (crate::parse_work_id(media_id), crate::parse_anilist_id(media_id)) {
+    let work_id = match (
+        crate::parse_work_id(media_id),
+        crate::parse_anilist_id(media_id),
+    ) {
         (Some(work_id), _) => work_id,
-        (None, Some(anilist)) => state.db.resolve_work_id("anilist", "anime", &anilist.to_string(), None).await.ok().flatten()?,
+        (None, Some(anilist)) => state
+            .db
+            .resolve_work_id("anilist", "anime", &anilist.to_string(), None)
+            .await
+            .ok()
+            .flatten()?,
         (None, None) => return None,
     };
     if season == 1 {
@@ -223,14 +240,25 @@ pub(crate) async fn anime_wire_unit(state: &BrainState, media_id: &str, season: 
         }
     }
     let spine = state.db.franchise_spine(work_id).await.ok()?;
-    let part = spine.entries.iter().filter(|e| e.work.entity_kind != EntityKind::Franchise).nth(index)?;
+    let part = spine
+        .entries
+        .iter()
+        .filter(|e| e.work.entity_kind != EntityKind::Franchise)
+        .nth(index)?;
     let part_id = part.work.work_id;
-    let aliases = state.db.get_aliases_for_work(part_id).await.unwrap_or_default();
+    let aliases = state
+        .db
+        .get_aliases_for_work(part_id)
+        .await
+        .unwrap_or_default();
     let wire_id = aliases
         .iter()
         .find(|a| a.namespace == "anilist" && a.state == AliasState::Confirmed)
         .and_then(|a| a.external_id.parse::<u64>().ok())
-        .map_or_else(|| format!("work:{part_id}"), |anilist| format!("al:{anilist}"));
+        .map_or_else(
+            || format!("work:{part_id}"),
+            |anilist| format!("al:{anilist}"),
+        );
     let film = part.work.entity_kind == EntityKind::Movie;
     Some(WireUnit {
         media_id: wire_id,
@@ -238,12 +266,17 @@ pub(crate) async fn anime_wire_unit(state: &BrainState, media_id: &str, season: 
         episode: episode.filter(|_| !film),
         work_id: Some(part_id),
         is_movie: film,
-        title: (!part.work.canonical_title.trim().is_empty()).then(|| part.work.canonical_title.clone()),
+        title: (!part.work.canonical_title.trim().is_empty())
+            .then(|| part.work.canonical_title.clone()),
     })
 }
 
 fn conflict(message: &str, diff: Vec<String>) -> Response {
-    (StatusCode::CONFLICT, Json(json!({"error": message, "code": "STALE", "state": "stale", "diff": diff}))).into_response()
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"error": message, "code": "STALE", "state": "stale", "diff": diff})),
+    )
+        .into_response()
 }
 
 fn bad_request(message: &str) -> Response {
@@ -259,7 +292,11 @@ fn internal(err: impl std::fmt::Display) -> Response {
 }
 
 fn expired() -> Response {
-    (StatusCode::GONE, Json(json!({"error": "plan expired", "code": "EXPIRED", "state": "expired"}))).into_response()
+    (
+        StatusCode::GONE,
+        Json(json!({"error": "plan expired", "code": "EXPIRED", "state": "expired"})),
+    )
+        .into_response()
 }
 
 /// A device-bound TV credential acts only on its own room: it can't plan, commit or read
@@ -298,20 +335,29 @@ fn caller(
 pub fn clock(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;
     let (h, m, s) = (total / 3600, (total / 60) % 60, total % 60);
-    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
 /// Capitalise the first letter for the start of a sentence ("the TV" → "The TV").
 fn sentence(raw: &str) -> String {
     let mut chars = raw.chars();
-    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 pub(crate) fn locality(principal: &Principal, headers: &HeaderMap) -> Locality {
     let forwarded = crate::http::forwarded(headers);
     match principal.peer {
         Some(ip) if !forwarded && crate::preflight::peer_on_lan(ip) => Locality::Lan,
-        Some(IpAddr::V4(v4)) if v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]) => Locality::Tailnet,
+        Some(IpAddr::V4(v4)) if v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]) => {
+            Locality::Tailnet
+        }
         _ if forwarded => Locality::Tailnet,
         _ => Locality::Remote,
     }
@@ -321,7 +367,10 @@ pub(crate) fn locality(principal: &Principal, headers: &HeaderMap) -> Locality {
 /// `/streams/play` leased and `/progress` writes under): the source that play resolved,
 /// else the live lease under that id. Only a TV with neither falls back to its report
 /// (an anime franchise part is reported under its franchise id, not the wire id).
-async fn playing_unit(state: &BrainState, tv: &ConnectedDeviceSummary) -> Option<(String, Option<u16>, Option<u16>, Option<String>)> {
+async fn playing_unit(
+    state: &BrainState,
+    tv: &ConnectedDeviceSummary,
+) -> Option<(String, Option<u16>, Option<u16>, Option<String>)> {
     let np = tv.now_playing.as_ref()?;
     let pid = np.playback_id.clone();
     if let Some(id) = pid.as_deref() {
@@ -331,7 +380,8 @@ async fn playing_unit(state: &BrainState, tv: &ConnectedDeviceSummary) -> Option
             return Some((media_id, source.season, source.episode, pid));
         }
         if let Ok(Some(lease)) = state.db.playhead_by_playback(id).await {
-            let media_id = if velvet_db::canonical_history_key(&np.media_id) == lease.key.title_key {
+            let media_id = if velvet_db::canonical_history_key(&np.media_id) == lease.key.title_key
+            {
                 np.media_id.clone()
             } else {
                 media_id_of_title_key(&lease.key.title_key)
@@ -356,11 +406,17 @@ fn media_id_of_title_key(title_key: &str) -> String {
 }
 
 /// Byte-probe a server-owned source once (facts + the Matroska keyframe grid).
-pub(crate) async fn probe_source(state: &BrainState, source: &SourceRecord) -> Option<Arc<ProbedSource>> {
+pub(crate) async fn probe_source(
+    state: &BrainState,
+    source: &SourceRecord,
+) -> Option<Arc<ProbedSource>> {
     if let Some((adapter, adapters)) = source.adapter() {
         // A sync can retire the remembered playback revision without changing
         // the adapter runtime generation.
-        let current = adapters.load_source(&state.db, &adapter.variant_uid).await.ok()??;
+        let current = adapters
+            .load_source(&state.db, &adapter.variant_uid)
+            .await
+            .ok()??;
         let same_revision = |current: &crate::adapters::AdapterSource| {
             current.generation == adapter.generation
                 && current.revision == adapter.revision
@@ -375,12 +431,19 @@ pub(crate) async fn probe_source(state: &BrainState, source: &SourceRecord) -> O
             return Some(cached);
         }
         let probe = probe_adapter(adapter, adapters).await?;
-        let current = adapters.load_source(&state.db, &adapter.variant_uid).await.ok()??;
+        let current = adapters
+            .load_source(&state.db, &adapter.variant_uid)
+            .await
+            .ok()??;
         if !same_revision(&current) {
             return None;
         }
         if probe.facts.container != crate::preflight::model::Container::Mkv {
-            return Some(state.watch.remember_probe(&source.source_id, Arc::unwrap_or_clone(probe)));
+            return Some(
+                state
+                    .watch
+                    .remember_probe(&source.source_id, Arc::unwrap_or_clone(probe)),
+            );
         }
         return Some(probe);
     }
@@ -411,7 +474,10 @@ pub(crate) async fn probe_source(state: &BrainState, source: &SourceRecord) -> O
         ));
     }
     let prober = state.preflight.prober();
-    let (report, cues) = prober.probe_with_cues(source.url(), source.headers(), PROBE_BUDGET).await.ok()?;
+    let (report, cues) = prober
+        .probe_with_cues(source.url(), source.headers(), PROBE_BUDGET)
+        .await
+        .ok()?;
     let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
     let cue_index = cues.map(|read| Arc::new(read.index));
     let keyframes_ms = cue_index
@@ -436,8 +502,15 @@ pub(crate) async fn probe_adapter(
     let truth = adapters.byte_truth.probe(adapters, source).await?;
     let facts = SourceFacts::from_container(&truth.facts, truth.facts.video_sample_entry);
     let cue_index = truth.cues.clone();
-    let keyframes_ms = cue_index.as_ref().map(|idx| idx.keyframes_ms.clone()).filter(|k| k.len() >= 2);
-    Some(Arc::new(ProbedSource { facts, keyframes_ms, cue_index }))
+    let keyframes_ms = cue_index
+        .as_ref()
+        .map(|idx| idx.keyframes_ms.clone())
+        .filter(|k| k.len() >= 2);
+    Some(Arc::new(ProbedSource {
+        facts,
+        keyframes_ms,
+        cue_index,
+    }))
 }
 
 /// Plan the lane for a catch (sibling prints only from other remembered sources).
@@ -451,7 +524,12 @@ async fn plan_catch_lane(
     tracks: &CatchTrackHints,
 ) -> (LanePlan, String) {
     let Some(probed) = probe_source(state, source).await else {
-        let plan = LanePlan { lane: Lane::Handoff, truth: lanes::handoff_truth(screen), print: String::new(), mime: None };
+        let plan = LanePlan {
+            lane: Lane::Handoff,
+            truth: lanes::handoff_truth(screen),
+            print: String::new(),
+            mime: None,
+        };
         return (plan, source.source_id.clone());
     };
     let facts = tracks.select_audio(&probed);
@@ -483,7 +561,12 @@ async fn plan_catch_lane(
         if let Some((i, sibling)) = lanes::pick_sibling(&facts, &candidates, screen, env) {
             return (sibling, ids[i].clone());
         }
-        plan = LanePlan { lane: Lane::Handoff, truth: plan.truth, print: plan.print, mime: None };
+        plan = LanePlan {
+            lane: Lane::Handoff,
+            truth: plan.truth,
+            print: plan.print,
+            mime: None,
+        };
     }
     (plan, source.source_id.clone())
 }
@@ -491,7 +574,11 @@ async fn plan_catch_lane(
 fn payload_hash(request: &PlanRequest) -> String {
     let mut canonical = request.clone();
     canonical.idempotency_key = None;
-    velvet_artwork::sha256_hex(serde_json::to_string(&canonical).unwrap_or_default().as_bytes())
+    velvet_artwork::sha256_hex(
+        serde_json::to_string(&canonical)
+            .unwrap_or_default()
+            .as_bytes(),
+    )
 }
 
 async fn create_plan(
@@ -541,7 +628,9 @@ async fn create_plan(
     match state.db.insert_plan(stored).await {
         Ok(InsertPlan::Inserted(_)) => Json(record.response).into_response(),
         // A concurrent retry under the same key got there first.
-        Ok(InsertPlan::Existing(existing) | InsertPlan::Conflict(existing)) => replay_plan(&existing, &request),
+        Ok(InsertPlan::Existing(existing) | InsertPlan::Conflict(existing)) => {
+            replay_plan(&existing, &request)
+        }
         Err(err) => internal(err),
     }
 }
@@ -551,7 +640,10 @@ async fn create_plan(
 /// never handed back as if it were still good).
 fn replay_plan(existing: &StoredPlan, request: &PlanRequest) -> Response {
     if existing.payload_hash != payload_hash(request) {
-        return conflict("idempotency key reused with a different request", vec!["payload".into()]);
+        return conflict(
+            "idempotency key reused with a different request",
+            vec!["payload".into()],
+        );
     }
     if !existing.is_committed() && existing.expires_at <= Utc::now() {
         return expired();
@@ -563,9 +655,15 @@ fn replay_plan(existing: &StoredPlan, request: &PlanRequest) -> Response {
 }
 
 #[allow(clippy::result_large_err)]
-async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &HeaderMap, request: &PlanRequest) -> Result<PlanRecord, Response> {
+async fn build_plan(
+    state: &Arc<BrainState>,
+    principal: &Principal,
+    headers: &HeaderMap,
+    request: &PlanRequest,
+) -> Result<PlanRecord, Response> {
     let plan_id = uuid::Uuid::new_v4().simple().to_string();
-    let expires_at = (Utc::now() + chrono::Duration::from_std(PLAN_TTL).unwrap_or_default()).to_rfc3339();
+    let expires_at =
+        (Utc::now() + chrono::Duration::from_std(PLAN_TTL).unwrap_or_default()).to_rfc3339();
     let base = |risk, effects, preconditions, preview| PlanResponse {
         plan_id: plan_id.clone(),
         expires_at: expires_at.clone(),
@@ -577,18 +675,37 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
     };
     match request.intent {
         PlanIntent::Catch => {
-            let from = request.from.as_deref().ok_or_else(|| bad_request("catch needs `from`, the TV now playing"))?;
-            let tv = state.hub.device(from).ok_or_else(|| bad_request("unknown TV"))?;
-            let tv_name = Some(tv.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "TV".into());
-            let not_playing = || conflict("nothing is playing on that TV", vec![format!("{tv_name} is not playing")]);
+            let from = request
+                .from
+                .as_deref()
+                .ok_or_else(|| bad_request("catch needs `from`, the TV now playing"))?;
+            let tv = state
+                .hub
+                .device(from)
+                .ok_or_else(|| bad_request("unknown TV"))?;
+            let tv_name = Some(tv.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "TV".into());
+            let not_playing = || {
+                conflict(
+                    "nothing is playing on that TV",
+                    vec![format!("{tv_name} is not playing")],
+                )
+            };
             let np = tv.now_playing.clone().ok_or_else(not_playing)?;
-            let (media_id, season, episode, playback_id) = playing_unit(state, &tv).await.ok_or_else(not_playing)?;
+            let (media_id, season, episode, playback_id) =
+                playing_unit(state, &tv).await.ok_or_else(not_playing)?;
             // Handoff inherits the TV's audience tonight.
             let audience = state.hub.audience(from);
             let viewer_id = audience.viewer_id();
             let title_key = velvet_db::canonical_history_key(&media_id);
             let lease = match &viewer_id {
-                Some(v) => state.db.playhead(&PlayheadKey::for_media(v, &media_id, season, episode)).await.ok().flatten(),
+                Some(v) => state
+                    .db
+                    .playhead(&PlayheadKey::for_media(v, &media_id, season, episode))
+                    .await
+                    .ok()
+                    .flatten(),
                 None => None,
             };
             let epoch = lease.as_ref().map(|p| p.epoch);
@@ -603,10 +720,15 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
                 _ => None,
             };
             let screen = request.screen.clone().unwrap_or_default();
-            let env = Env { ffmpeg: state.watch.ffmpeg().await.is_some(), locality: locality(principal, headers) };
+            let env = Env {
+                ffmpeg: state.watch.ffmpeg().await.is_some(),
+                locality: locality(principal, headers),
+            };
             let start = (np.position_secs - CATCH_REWIND_SECS).max(0.0);
             let mut catch_tracks = CatchTrackHints::from_now_playing(&media_id, &np);
-            let playback_prefs = crate::household::load_playback_prefs(state).await.unwrap_or_default();
+            let playback_prefs = crate::household::load_playback_prefs(state)
+                .await
+                .unwrap_or_default();
             catch_tracks.preferred_audio_lang = resolve_preferred_audio_lang(
                 state,
                 Some(&media_id),
@@ -619,11 +741,29 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
             .await;
             let (lane, truth, print, source_id) = match &source {
                 Some(source) => {
-                    let (plan, source_id) =
-                        plan_catch_lane(state, source, &title_key, &screen, &env, request.night_mix, &catch_tracks).await;
-                    (plan.lane.wire(), plan.truth, Some(plan.print).filter(|p| !p.is_empty()), Some(source_id))
+                    let (plan, source_id) = plan_catch_lane(
+                        state,
+                        source,
+                        &title_key,
+                        &screen,
+                        &env,
+                        request.night_mix,
+                        &catch_tracks,
+                    )
+                    .await;
+                    (
+                        plan.lane.wire(),
+                        plan.truth,
+                        Some(plan.print).filter(|p| !p.is_empty()),
+                        Some(source_id),
+                    )
                 }
-                None => (WatchLane::Unavailable, "This one only plays on the TV".to_string(), None, None),
+                None => (
+                    WatchLane::Unavailable,
+                    "This one only plays on the TV".to_string(),
+                    None,
+                    None,
+                ),
             };
             let effects = if lane == WatchLane::Unavailable {
                 vec![format!("Nothing changes on {tv_name}")]
@@ -637,7 +777,11 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
                 response: base(
                     PlanRisk::Medium,
                     effects,
-                    PlanPreconditions { room_rev: tv.room_rev, playhead_epoch: epoch, online: tv.online },
+                    PlanPreconditions {
+                        room_rev: tv.room_rev,
+                        playhead_epoch: epoch,
+                        online: tv.online,
+                    },
                     PlanPreview {
                         lane: Some(lane),
                         print,
@@ -666,7 +810,10 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
             })
         }
         PlanIntent::Throw | PlanIntent::Play => {
-            let to = request.to.as_deref().ok_or_else(|| bad_request("this plan needs `to`, a TV"))?;
+            let to = request
+                .to
+                .as_deref()
+                .ok_or_else(|| bad_request("this plan needs `to`, a TV"))?;
             let tv = state.hub.device(to);
             let online = tv.as_ref().is_some_and(|t| t.online);
             let tv_name = tv
@@ -674,8 +821,15 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
                 .map(|t| t.name.clone())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "the TV".into());
-            let session = request.session.as_deref().and_then(|sid| state.watch.session(sid));
-            if request.session.is_some() && session.as_ref().is_none_or(|s| s.owner_principal != principal.id) {
+            let session = request
+                .session
+                .as_deref()
+                .and_then(|sid| state.watch.session(sid));
+            if request.session.is_some()
+                && session
+                    .as_ref()
+                    .is_none_or(|s| s.owner_principal != principal.id)
+            {
                 return Err(bad_request("unknown session"));
             }
             let (media_id, season, episode, title, audience) = match (&session, &request.media) {
@@ -729,8 +883,19 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
                 response: base(
                     PlanRisk::Medium,
                     effects,
-                    PlanPreconditions { room_rev: tv.as_ref().map_or(0, |t| t.room_rev), playhead_epoch: epoch, online },
-                    PlanPreview { lane: None, print: None, start_secs: start, audience: audience.clone(), truth: None, title },
+                    PlanPreconditions {
+                        room_rev: tv.as_ref().map_or(0, |t| t.room_rev),
+                        playhead_epoch: epoch,
+                        online,
+                    },
+                    PlanPreview {
+                        lane: None,
+                        print: None,
+                        start_secs: start,
+                        audience: audience.clone(),
+                        truth: None,
+                        title,
+                    },
                 ),
                 request: request.clone(),
                 device: Some(to.to_string()),
@@ -751,7 +916,10 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
             })
         }
         PlanIntent::Stop => {
-            let to = request.to.as_deref().ok_or_else(|| bad_request("stop needs `to`, a TV"))?;
+            let to = request
+                .to
+                .as_deref()
+                .ok_or_else(|| bad_request("stop needs `to`, a TV"))?;
             let tv = state.hub.device(to);
             let online = tv.as_ref().is_some_and(|t| t.online);
             let tv_name = tv
@@ -762,8 +930,16 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
             Ok(PlanRecord {
                 response: base(
                     PlanRisk::Medium,
-                    vec![if online { format!("Stops {tv_name}") } else { format!("{} is off", sentence(&tv_name)) }],
-                    PlanPreconditions { room_rev: tv.as_ref().map_or(0, |t| t.room_rev), playhead_epoch: None, online },
+                    vec![if online {
+                        format!("Stops {tv_name}")
+                    } else {
+                        format!("{} is off", sentence(&tv_name))
+                    }],
+                    PlanPreconditions {
+                        room_rev: tv.as_ref().map_or(0, |t| t.room_rev),
+                        playhead_epoch: None,
+                        online,
+                    },
                     PlanPreview::default(),
                 ),
                 request: request.clone(),
@@ -788,10 +964,17 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
 }
 
 /// What moved since the plan was made (empty: still good).
-fn precondition_diff(record: &PlanRecord, live: Option<&ConnectedDeviceSummary>, epoch: Option<i64>) -> Vec<String> {
+fn precondition_diff(
+    record: &PlanRecord,
+    live: Option<&ConnectedDeviceSummary>,
+    epoch: Option<i64>,
+) -> Vec<String> {
     let mut diff = Vec::new();
     let planned = &record.response.preconditions;
-    let name = record.device_name.clone().unwrap_or_else(|| "The TV".into());
+    let name = record
+        .device_name
+        .clone()
+        .unwrap_or_else(|| "The TV".into());
     let online = live.is_some_and(|d| d.online);
     if planned.online && !online {
         diff.push(format!("{name} is off"));
@@ -821,7 +1004,10 @@ pub(crate) async fn commit_plan(
         Err(reply) => return reply,
     };
     if record.response.preview.lane == Some(WatchLane::Unavailable) {
-        return conflict("nothing on this screen can play it", vec!["This one only plays on the TV".into()]);
+        return conflict(
+            "nothing on this screen can play it",
+            vec!["This one only plays on the TV".into()],
+        );
     }
     // The commit lock, the commit transaction and the dispatch run as one detached task:
     // a request cancelled at any point (the phone locked, the socket dropped) either never
@@ -841,12 +1027,20 @@ pub(crate) async fn commit_plan(
 /// plan before ownership is even looked at, so it never learns less than "not yours";
 /// otherwise a plan that is not the caller's is not found.
 #[allow(clippy::result_large_err)]
-async fn readable_plan(state: &BrainState, principal: &Principal, plan_id: &str) -> Result<(StoredPlan, PlanRecord), Response> {
+async fn readable_plan(
+    state: &BrainState,
+    principal: &Principal,
+    plan_id: &str,
+) -> Result<(StoredPlan, PlanRecord), Response> {
     let Ok(Some(stored)) = state.db.get_plan(plan_id).await else {
         return Err(not_found());
     };
     let Ok(record) = serde_json::from_str::<PlanRecord>(&stored.plan_json) else {
-        return Err(if stored.principal_id == principal.id { internal("unreadable plan") } else { not_found() });
+        return Err(if stored.principal_id == principal.id {
+            internal("unreadable plan")
+        } else {
+            not_found()
+        });
     };
     tv_scope(principal, record.device.as_deref())?;
     if stored.principal_id != principal.id {
@@ -872,17 +1066,29 @@ async fn commit_and_dispatch(
         None => None,
     };
     let key = match (&record.viewer_id, &record.media_id) {
-        (Some(viewer), Some(media)) => Some(PlayheadKey::for_media(viewer, media, record.season, record.episode)),
+        (Some(viewer), Some(media)) => Some(PlayheadKey::for_media(
+            viewer,
+            media,
+            record.season,
+            record.episode,
+        )),
         _ => None,
     };
     let command_id = uuid::Uuid::new_v4().simple().to_string();
     // The room is read inside the commit transaction, never from a snapshot taken before it.
     let decision = state
         .db
-        .commit_plan(&plan_id, &principal.id, commit.idempotency_key.as_deref(), &command_id, key.as_ref(), |_, epoch| {
-            let live = record.device.as_deref().and_then(|d| state.hub.device(d));
-            precondition_diff(&record, live.as_ref(), epoch)
-        })
+        .commit_plan(
+            &plan_id,
+            &principal.id,
+            commit.idempotency_key.as_deref(),
+            &command_id,
+            key.as_ref(),
+            |_, epoch| {
+                let live = record.device.as_deref().and_then(|d| state.hub.device(d));
+                precondition_diff(&record, live.as_ref(), epoch)
+            },
+        )
         .await;
     match decision {
         Ok(CommitDecision::Committed(plan)) => {
@@ -895,8 +1101,13 @@ async fn commit_and_dispatch(
             replay(state, &plan).await
         }
         Ok(CommitDecision::NotFound) => not_found(),
-        Ok(CommitDecision::KeyMismatch) => conflict("idempotency key does not match this plan", vec!["idempotency_key".into()]),
-        Ok(CommitDecision::Expired) => conflict("plan expired", vec!["The plan expired; plan again".into()]),
+        Ok(CommitDecision::KeyMismatch) => conflict(
+            "idempotency key does not match this plan",
+            vec!["idempotency_key".into()],
+        ),
+        Ok(CommitDecision::Expired) => {
+            conflict("plan expired", vec!["The plan expired; plan again".into()])
+        }
         Ok(CommitDecision::Stale(diff)) => conflict("plan is stale", diff),
         Err(err) => internal(err),
     }
@@ -907,13 +1118,20 @@ async fn commit_and_dispatch(
 /// anime part planned by franchise and spine season, that part's wire unit.
 fn shows_planned(record: &PlanRecord, now: &velvet_proto::NowPlayingState) -> bool {
     let is = |media_id: &str, season: Option<u16>, episode: Option<u16>| {
-        velvet_db::canonical_history_key(&now.media_id) == velvet_db::canonical_history_key(media_id)
+        velvet_db::canonical_history_key(&now.media_id)
+            == velvet_db::canonical_history_key(media_id)
             && season.is_none_or(|s| now.season == Some(s))
             && episode.is_none_or(|e| now.episode == Some(e))
     };
     !now.paused
-        && (record.media_id.as_deref().is_some_and(|m| is(m, record.season, record.episode))
-            || record.wire_unit.as_ref().is_some_and(|w| is(&w.media_id, w.season, w.episode)))
+        && (record
+            .media_id
+            .as_deref()
+            .is_some_and(|m| is(m, record.season, record.episode))
+            || record
+                .wire_unit
+                .as_ref()
+                .is_some_and(|w| is(&w.media_id, w.season, w.episode)))
 }
 
 /// A retried commit: the stored result (or, mid-dispatch, the command it is waiting on).
@@ -927,7 +1145,11 @@ async fn replay(state: &Arc<BrainState>, plan: &StoredPlan) -> Response {
             _ => break,
         }
     }
-    match plan.result_json.as_deref().and_then(|r| serde_json::from_str::<CommitResponse>(r).ok()) {
+    match plan
+        .result_json
+        .as_deref()
+        .and_then(|r| serde_json::from_str::<CommitResponse>(r).ok())
+    {
         Some(mut response) => {
             response.replayed = true;
             Json(response).into_response()
@@ -954,7 +1176,10 @@ async fn dispatch(
     let command_id = plan.command_id.clone().unwrap_or_default();
     let (commit_state, watch) = match record.request.intent {
         PlanIntent::Catch => match start_catch(state, principal, sync_peer, &record).await {
-            Some(session) => (CommitState::Confirmed, Some(crate::watch::routes::full_wire(&session).await)),
+            Some(session) => (
+                CommitState::Confirmed,
+                Some(crate::watch::routes::full_wire(&session).await),
+            ),
             None => (CommitState::Stale, None),
         },
         PlanIntent::Throw | PlanIntent::Play => {
@@ -971,8 +1196,12 @@ async fn dispatch(
             // confirms a throw of itself.
             let baseline = state.hub.device(&to);
             let before_rev = baseline.as_ref().map_or(0, |d| d.room_rev);
-            let before_playback = baseline.and_then(|d| d.now_playing).and_then(|n| n.playback_id);
-            state.hub.remember_plan_baseline(&plan.plan_id, before_rev, before_playback.clone());
+            let before_playback = baseline
+                .and_then(|d| d.now_playing)
+                .and_then(|n| n.playback_id);
+            state
+                .hub
+                .remember_plan_baseline(&plan.plan_id, before_rev, before_playback.clone());
             // When the plan resolved a native anime spine part (`wire_unit`), dispatch those
             // concrete part coordinates directly so even a cold TV (empty work-detail cache)
             // plays the exact selected part rather than falling back to the franchise root.
@@ -987,7 +1216,11 @@ async fn dispatch(
                     media_id: play_media_id,
                     season: play_season,
                     episode: play_episode,
-                    stream_id: record.request.media.as_ref().and_then(|m| m.stream_id.clone()),
+                    stream_id: record
+                        .request
+                        .media
+                        .as_ref()
+                        .and_then(|m| m.stream_id.clone()),
                     start_secs: record.response.preview.start_secs,
                 },
             );
@@ -995,9 +1228,13 @@ async fn dispatch(
                 && state
                     .hub
                     .wait_for_device(&to, CONFIRM_WAIT, |d| {
-                        let Some(now) = d.now_playing.as_ref() else { return false };
+                        let Some(now) = d.now_playing.as_ref() else {
+                            return false;
+                        };
                         let fresh = match before_playback.as_deref() {
-                            Some(before) => now.playback_id.as_deref().is_some_and(|id| id != before),
+                            Some(before) => {
+                                now.playback_id.as_deref().is_some_and(|id| id != before)
+                            }
                             None => d.room_rev != before_rev,
                         };
                         fresh && shows_planned(&record, now)
@@ -1014,9 +1251,17 @@ async fn dispatch(
             let to = record.device.clone().unwrap_or_default();
             let sent = state.hub.send_to_device(
                 &to,
-                &RemoteEvent::PlaybackControl { target_device_id: to.clone(), action: PlaybackAction::Stop, seek_secs: None },
+                &RemoteEvent::PlaybackControl {
+                    target_device_id: to.clone(),
+                    action: PlaybackAction::Stop,
+                    seek_secs: None,
+                },
             );
-            let confirmed = sent && state.hub.wait_for_device(&to, CONFIRM_WAIT, |d| d.now_playing.is_none()).await;
+            let confirmed = sent
+                && state
+                    .hub
+                    .wait_for_device(&to, CONFIRM_WAIT, |d| d.now_playing.is_none())
+                    .await;
             let commit_state = match (sent, confirmed) {
                 (false, _) => CommitState::Stale,
                 (true, true) => CommitState::Confirmed,
@@ -1025,9 +1270,19 @@ async fn dispatch(
             (commit_state, None)
         }
     };
-    let response = CommitResponse { plan_id: plan.plan_id.clone(), command_id, state: commit_state, watch, replayed: false };
+    let response = CommitResponse {
+        plan_id: plan.plan_id.clone(),
+        command_id,
+        state: commit_state,
+        watch,
+        replayed: false,
+    };
     let result = serde_json::to_string(&response).unwrap_or_default();
-    if let Err(err) = state.db.finish_plan(&plan.plan_id, commit_state.as_str(), &result).await {
+    if let Err(err) = state
+        .db
+        .finish_plan(&plan.plan_id, commit_state.as_str(), &result)
+        .await
+    {
         tracing::warn!(error = %err, "failed to record a plan result");
     }
     response
@@ -1042,13 +1297,18 @@ async fn start_catch(
 ) -> Option<Arc<crate::watch::Session>> {
     let source = state.watch.source(record.source_id.as_deref()?)?;
     let screen = record.request.screen.clone().unwrap_or_default();
-    let env = Env { ffmpeg: state.watch.ffmpeg().await.is_some(), locality: Locality::Remote };
+    let env = Env {
+        ffmpeg: state.watch.ffmpeg().await.is_some(),
+        locality: Locality::Remote,
+    };
     let probed = probe_source(state, &source).await;
     let catch_tracks = match record.catch_tracks.clone() {
         Some(tracks) => tracks,
         None => {
             let is_anime = record.media_id.as_deref().is_some_and(is_anime_media);
-            let playback_prefs = crate::household::load_playback_prefs(state).await.unwrap_or_default();
+            let playback_prefs = crate::household::load_playback_prefs(state)
+                .await
+                .unwrap_or_default();
             let preferred_audio_lang = resolve_preferred_audio_lang(
                 state,
                 record.media_id.as_deref(),
@@ -1066,23 +1326,34 @@ async fn start_catch(
             }
         }
     };
-    let facts = probed.as_deref().map(|probe| catch_tracks.select_audio(probe));
+    let facts = probed
+        .as_deref()
+        .map(|probe| catch_tracks.select_audio(probe));
     let plan = match &facts {
         Some(facts) => {
             let mut plan = lanes::plan_lane(facts, &screen, &env, record.request.night_mix);
             // The plan's locality decided CDN vs brain; keep what was previewed.
-            if record.response.preview.lane == Some(WatchLane::Handoff) || matches!(plan.lane, Lane::Sibling { .. }) {
+            if record.response.preview.lane == Some(WatchLane::Handoff)
+                || matches!(plan.lane, Lane::Sibling { .. })
+            {
                 plan.lane = Lane::Handoff;
             }
             if record.response.preview.lane == Some(WatchLane::Direct)
                 && let Lane::Direct { .. } = plan.lane
             {
-                plan.lane = Lane::Direct { via: lanes::DirectVia::Brain };
+                plan.lane = Lane::Direct {
+                    via: lanes::DirectVia::Brain,
+                };
             }
             plan.truth = record.response.preview.truth.clone().unwrap_or(plan.truth);
             plan
         }
-        None => LanePlan { lane: Lane::Handoff, truth: lanes::handoff_truth(&screen), print: String::new(), mime: None },
+        None => LanePlan {
+            lane: Lane::Handoff,
+            truth: lanes::handoff_truth(&screen),
+            print: String::new(),
+            mime: None,
+        },
     };
     let playback_id = uuid::Uuid::new_v4().simple().to_string();
     let source = match &facts {
@@ -1109,13 +1380,19 @@ async fn start_catch(
                 from_name: record.device_name.clone(),
                 from_playback_id: record.source_playback_id.clone(),
                 preferred_subtitle_lang: catch_tracks.preferred_subtitle_lang,
-                expected_lease: record.viewer_id.as_ref().map(|_| velvet_db::LeaseExpectation {
-                    playback_id: record.lease_playback_id.clone(),
-                    epoch: record.response.preconditions.playhead_epoch,
+                expected_lease: record
+                    .viewer_id
+                    .as_ref()
+                    .map(|_| velvet_db::LeaseExpectation {
+                        playback_id: record.lease_playback_id.clone(),
+                        epoch: record.response.preconditions.playhead_epoch,
+                    }),
+                duration_secs: record.duration_secs.or_else(|| {
+                    probed
+                        .as_ref()
+                        .and_then(|p| p.facts.duration_ms)
+                        .map(|ms| ms as f64 / 1000.0)
                 }),
-                duration_secs: record
-                    .duration_secs
-                    .or_else(|| probed.as_ref().and_then(|p| p.facts.duration_ms).map(|ms| ms as f64 / 1000.0)),
             },
             owner_principal: principal.id.clone(),
             playback_id,
@@ -1148,22 +1425,32 @@ async fn plan_status(
     {
         let landed = match record.request.intent {
             PlanIntent::Stop => live.now_playing.is_none(),
-            _ => state.hub.plan_baseline(&plan.plan_id).is_some_and(|(before_rev, before_playback)| {
-                live.now_playing.as_ref().is_some_and(|n| {
-                    let fresh = match before_playback.as_deref() {
-                        Some(before) => n.playback_id.as_deref().is_some_and(|id| id != before),
-                        None => live.room_rev != before_rev,
-                    };
-                    fresh && shows_planned(record, n)
-                })
-            }),
+            _ => state.hub.plan_baseline(&plan.plan_id).is_some_and(
+                |(before_rev, before_playback)| {
+                    live.now_playing.as_ref().is_some_and(|n| {
+                        let fresh = match before_playback.as_deref() {
+                            Some(before) => n.playback_id.as_deref().is_some_and(|id| id != before),
+                            None => live.room_rev != before_rev,
+                        };
+                        fresh && shows_planned(record, n)
+                    })
+                },
+            ),
         };
         if landed
-            && let Some(mut response) = plan.result_json.as_deref().and_then(|r| serde_json::from_str::<CommitResponse>(r).ok())
+            && let Some(mut response) = plan
+                .result_json
+                .as_deref()
+                .and_then(|r| serde_json::from_str::<CommitResponse>(r).ok())
         {
             response.state = CommitState::Confirmed;
             let result = serde_json::to_string(&response).unwrap_or_default();
-            if state.db.finish_plan(&plan.plan_id, CommitState::Confirmed.as_str(), &result).await.is_ok() {
+            if state
+                .db
+                .finish_plan(&plan.plan_id, CommitState::Confirmed.as_str(), &result)
+                .await
+                .is_ok()
+            {
                 plan.commit_state = Some(CommitState::Confirmed.as_str().into());
                 plan.result_json = Some(result);
             }
@@ -1172,12 +1459,21 @@ async fn plan_status(
     let expired = !plan.is_committed() && plan.expires_at <= Utc::now();
     Json(PlanStatus {
         plan_id: plan.plan_id.clone(),
-        intent: record.as_ref().map_or(PlanIntent::Play, |r| r.request.intent),
-        state: if expired { "expired".into() } else { plan.state.clone() },
+        intent: record
+            .as_ref()
+            .map_or(PlanIntent::Play, |r| r.request.intent),
+        state: if expired {
+            "expired".into()
+        } else {
+            plan.state.clone()
+        },
         expires_at: plan.expires_at.to_rfc3339(),
         command_id: plan.command_id.clone(),
         commit_state: plan.commit_state.as_deref().and_then(CommitState::parse),
-        result: plan.result_json.as_deref().and_then(|r| serde_json::from_str(r).ok()),
+        result: plan
+            .result_json
+            .as_deref()
+            .and_then(|r| serde_json::from_str(r).ok()),
     })
     .into_response()
 }
@@ -1197,11 +1493,19 @@ mod tests {
     /// only: not on the franchise's own first part at the same episode, not paused.
     #[test]
     fn shows_planned_accepts_the_mapped_wire_unit_and_nothing_else() {
-        let mut record: PlanRecord = serde_json::from_str(&stored(&PlanRequest::default(), false, 60).plan_json).unwrap();
+        let mut record: PlanRecord =
+            serde_json::from_str(&stored(&PlanRequest::default(), false, 60).plan_json).unwrap();
         record.media_id = Some("al:111".into());
         record.season = Some(3);
         record.episode = Some(4);
-        record.wire_unit = Some(WireUnit { media_id: "al:222".into(), season: Some(1), episode: Some(4), work_id: None, is_movie: false, title: None });
+        record.wire_unit = Some(WireUnit {
+            media_id: "al:222".into(),
+            season: Some(1),
+            episode: Some(4),
+            work_id: None,
+            is_movie: false,
+            title: None,
+        });
         let now = |media_id: &str, season, episode, paused| velvet_proto::NowPlayingState {
             media_id: media_id.into(),
             title: String::new(),
@@ -1218,13 +1522,38 @@ mod tests {
             season,
             episode,
         };
-        assert!(shows_planned(&record, &now("al:222", Some(1), Some(4), false)));
-        assert!(!shows_planned(&record, &now("al:222", Some(1), Some(4), true)), "paused is not playing");
-        assert!(!shows_planned(&record, &now("al:111", Some(1), Some(4), false)), "the first part is not the third");
-        assert!(!shows_planned(&record, &now("al:222", Some(1), Some(5), false)), "another episode");
-        assert!(shows_planned(&record, &now("al:111", Some(3), Some(4), false)), "the plan's own spelling still counts");
-        record.wire_unit = Some(WireUnit { media_id: "work:9".into(), season: None, episode: None, work_id: None, is_movie: true, title: None });
-        assert!(shows_planned(&record, &now("work:9", None, None, false)), "a film part has no season or episode");
+        assert!(shows_planned(
+            &record,
+            &now("al:222", Some(1), Some(4), false)
+        ));
+        assert!(
+            !shows_planned(&record, &now("al:222", Some(1), Some(4), true)),
+            "paused is not playing"
+        );
+        assert!(
+            !shows_planned(&record, &now("al:111", Some(1), Some(4), false)),
+            "the first part is not the third"
+        );
+        assert!(
+            !shows_planned(&record, &now("al:222", Some(1), Some(5), false)),
+            "another episode"
+        );
+        assert!(
+            shows_planned(&record, &now("al:111", Some(3), Some(4), false)),
+            "the plan's own spelling still counts"
+        );
+        record.wire_unit = Some(WireUnit {
+            media_id: "work:9".into(),
+            season: None,
+            episode: None,
+            work_id: None,
+            is_movie: true,
+            title: None,
+        });
+        assert!(
+            shows_planned(&record, &now("work:9", None, None, false)),
+            "a film part has no season or episode"
+        );
     }
 
     fn stored(request: &PlanRequest, committed: bool, expires_in: i64) -> StoredPlan {
@@ -1236,7 +1565,11 @@ mod tests {
                 intent: request.intent,
                 risk: PlanRisk::Medium,
                 effects: Vec::new(),
-                preconditions: PlanPreconditions { room_rev: 1, playhead_epoch: None, online: true },
+                preconditions: PlanPreconditions {
+                    room_rev: 1,
+                    playhead_epoch: None,
+                    online: true,
+                },
                 preview: PlanPreview::default(),
             },
             request: request.clone(),
@@ -1265,7 +1598,11 @@ mod tests {
             plan_json: serde_json::to_string(&record).unwrap(),
             created_at: now,
             expires_at: now + chrono::Duration::seconds(expires_in),
-            state: if committed { "committed".into() } else { "planned".into() },
+            state: if committed {
+                "committed".into()
+            } else {
+                "planned".into()
+            },
             command_id: None,
             commit_state: None,
             committed_at: None,
@@ -1276,20 +1613,54 @@ mod tests {
     /// A key reused after its plan lapsed uncommitted is never replayed as a live plan.
     #[test]
     fn replayed_keys_check_payload_and_expiry() {
-        let request = PlanRequest { intent: PlanIntent::Stop, to: Some("lr".into()), idempotency_key: Some("k".into()), ..Default::default() };
-        assert_eq!(replay_plan(&stored(&request, false, 60), &request).status(), StatusCode::OK);
-        assert_eq!(replay_plan(&stored(&request, false, -1), &request).status(), StatusCode::GONE);
-        assert_eq!(replay_plan(&stored(&request, true, -1), &request).status(), StatusCode::OK, "a committed plan still reconciles");
-        let other = PlanRequest { to: Some("den".into()), ..request.clone() };
-        assert_eq!(replay_plan(&stored(&request, false, 60), &other).status(), StatusCode::CONFLICT);
+        let request = PlanRequest {
+            intent: PlanIntent::Stop,
+            to: Some("lr".into()),
+            idempotency_key: Some("k".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            replay_plan(&stored(&request, false, 60), &request).status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            replay_plan(&stored(&request, false, -1), &request).status(),
+            StatusCode::GONE
+        );
+        assert_eq!(
+            replay_plan(&stored(&request, true, -1), &request).status(),
+            StatusCode::OK,
+            "a committed plan still reconciles"
+        );
+        let other = PlanRequest {
+            to: Some("den".into()),
+            ..request.clone()
+        };
+        assert_eq!(
+            replay_plan(&stored(&request, false, 60), &other).status(),
+            StatusCode::CONFLICT
+        );
     }
 
     #[test]
     fn tv_credentials_are_scoped_to_their_room() {
-        let tv = Principal { id: "tv:lr".into(), tv: Some("lr".into()), peer: None, name: "Living Room".into() };
-        let phone = Principal { id: "lan:1".into(), tv: None, peer: None, name: "iPhone".into() };
+        let tv = Principal {
+            id: "tv:lr".into(),
+            tv: Some("lr".into()),
+            peer: None,
+            name: "Living Room".into(),
+        };
+        let phone = Principal {
+            id: "lan:1".into(),
+            tv: None,
+            peer: None,
+            name: "iPhone".into(),
+        };
         assert!(tv_scope(&tv, Some("lr")).is_ok());
-        assert_eq!(tv_scope(&tv, Some("den")).unwrap_err().status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            tv_scope(&tv, Some("den")).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
         assert!(tv_scope(&phone, Some("den")).is_ok());
         assert_eq!(media_id_of_title_key("show:1399"), "series:1399");
         assert_eq!(media_id_of_title_key("al:5114"), "al:5114");
@@ -1301,14 +1672,18 @@ mod tests {
             "media_id": "al:5114", "title": "Anime", "position_secs": 10.0, "duration_secs": 1200.0,
             "paused": false, "stream_badge": "", "audio_track": "Japanese · AAC 2.0",
             "subtitle_track": "French #2"
-        })).unwrap();
+        }))
+        .unwrap();
         let hints = CatchTrackHints::from_now_playing("series:1", &now);
         assert!(hints.is_anime);
         assert_eq!(hints.tv_audio_track.as_deref(), Some("Japanese · AAC 2.0"));
         assert_eq!(hints.preferred_subtitle_lang.as_deref(), Some("fr"));
         for off in ["Off", "None", "  "] {
             now.subtitle_track = Some(off.into());
-            assert_eq!(CatchTrackHints::from_now_playing("series:1", &now).preferred_subtitle_lang, None);
+            assert_eq!(
+                CatchTrackHints::from_now_playing("series:1", &now).preferred_subtitle_lang,
+                None
+            );
         }
         now.media_id = "movie:1".into();
         assert!(CatchTrackHints::from_now_playing("work:1", &now).is_anime);
@@ -1317,9 +1692,20 @@ mod tests {
 
     #[test]
     fn payload_hash_ignores_the_key_only() {
-        let a = PlanRequest { intent: PlanIntent::Stop, to: Some("lr".into()), idempotency_key: Some("k1".into()), ..Default::default() };
-        let b = PlanRequest { idempotency_key: Some("k2".into()), ..a.clone() };
-        let c = PlanRequest { to: Some("bedroom".into()), ..a.clone() };
+        let a = PlanRequest {
+            intent: PlanIntent::Stop,
+            to: Some("lr".into()),
+            idempotency_key: Some("k1".into()),
+            ..Default::default()
+        };
+        let b = PlanRequest {
+            idempotency_key: Some("k2".into()),
+            ..a.clone()
+        };
+        let c = PlanRequest {
+            to: Some("bedroom".into()),
+            ..a.clone()
+        };
         assert_eq!(payload_hash(&a), payload_hash(&b));
         assert_ne!(payload_hash(&a), payload_hash(&c));
     }
@@ -1327,17 +1713,44 @@ mod tests {
     #[test]
     fn preferred_audio_lang_honors_original_language_for_movies_and_explicit_prefs() {
         // Non-anime Japanese movie (e.g. Princess Mononoke) with default Original audio preference.
-        assert_eq!(preferred_audio_lang_for(None, "original", Some("ja"), false).as_deref(), Some("ja"));
-        assert_eq!(preferred_audio_lang_for(None, "original", Some("ko"), false).as_deref(), Some("ko"));
-        assert_eq!(preferred_audio_lang_for(None, "original", Some("en"), false).as_deref(), Some("en"));
+        assert_eq!(
+            preferred_audio_lang_for(None, "original", Some("ja"), false).as_deref(),
+            Some("ja")
+        );
+        assert_eq!(
+            preferred_audio_lang_for(None, "original", Some("ko"), false).as_deref(),
+            Some("ko")
+        );
+        assert_eq!(
+            preferred_audio_lang_for(None, "original", Some("en"), false).as_deref(),
+            Some("en")
+        );
         // Explicit household audio language overrides Original.
-        assert_eq!(preferred_audio_lang_for(None, "en", Some("ja"), false).as_deref(), Some("en"));
-        assert_eq!(preferred_audio_lang_for(None, "ja", Some("en"), false).as_deref(), Some("ja"));
+        assert_eq!(
+            preferred_audio_lang_for(None, "en", Some("ja"), false).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            preferred_audio_lang_for(None, "ja", Some("en"), false).as_deref(),
+            Some("ja")
+        );
         // Device default leaves selection to container/anime defaults.
-        assert_eq!(preferred_audio_lang_for(None, "device_default", Some("ja"), false), None);
+        assert_eq!(
+            preferred_audio_lang_for(None, "device_default", Some("ja"), false),
+            None
+        );
         // Per-title audio mode overrides household preference.
-        assert_eq!(preferred_audio_lang_for(Some("sub"), "en", Some("ja"), true).as_deref(), Some("ja"));
-        assert_eq!(preferred_audio_lang_for(Some("dub"), "original", Some("ja"), true).as_deref(), Some("en"));
-        assert_eq!(preferred_audio_lang_for(Some("dub"), "fr", Some("ja"), true).as_deref(), Some("fr"));
+        assert_eq!(
+            preferred_audio_lang_for(Some("sub"), "en", Some("ja"), true).as_deref(),
+            Some("ja")
+        );
+        assert_eq!(
+            preferred_audio_lang_for(Some("dub"), "original", Some("ja"), true).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            preferred_audio_lang_for(Some("dub"), "fr", Some("ja"), true).as_deref(),
+            Some("fr")
+        );
     }
 }

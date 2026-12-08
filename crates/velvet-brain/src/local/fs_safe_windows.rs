@@ -32,10 +32,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
     FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
     FILE_GENERIC_READ, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_STANDARD_INFO, FILE_TRAVERSE, FILE_TYPE_DISK, FileAttributeTagInfo, FileBasicInfo,
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FileStandardInfo,
-    GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FILE_TRAVERSE, FILE_TYPE_DISK, FileAttributeTagInfo, FileBasicInfo, FileFullDirectoryInfo,
+    FileFullDirectoryRestartInfo, FileIdInfo, FileStandardInfo, GetDriveTypeW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
     GetFinalPathNameByHandleW, GetLogicalDrives, GetVolumeInformationByHandleW, ReOpenFile,
     SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
@@ -313,7 +313,8 @@ fn final_path_with_flags(file: &File, flags: u32) -> io::Result<String> {
     let mut buf = vec![0u16; 512];
     loop {
         // SAFETY: valid handle and writable UTF-16 buffer.
-        let len = unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, flags) };
+        let len =
+            unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, flags) };
         if len == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -367,8 +368,8 @@ fn descend(mut dir: File, path: &Path) -> io::Result<File> {
 
 pub fn open_absolute_dir(path: &Path) -> io::Result<File> {
     let raw = path.to_str().ok_or(ErrorKind::InvalidInput)?;
-    let parsed = parse_windows_root(raw)
-        .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
+    let parsed =
+        parse_windows_root(raw).map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
 
     let nt_anchor = match &parsed.anchor {
         WindowsRootAnchor::Drive(letter) => {
@@ -425,10 +426,7 @@ fn read_cfg_sentinel_stamp(root: &File, cfg: &LocalLibraryConfig) -> io::Result<
         .transpose()
 }
 
-fn try_open_and_stamp(
-    path: &Path,
-    cfg: &LocalLibraryConfig,
-) -> io::Result<(File, Option<String>)> {
+fn try_open_and_stamp(path: &Path, cfg: &LocalLibraryConfig) -> io::Result<(File, Option<String>)> {
     let root = open_absolute_dir(path)?;
     let stamp = read_cfg_sentinel_stamp(&root, cfg)?;
     Ok((root, stamp))
@@ -442,8 +440,8 @@ fn try_relocate_removable(
     saved_sentinel: Option<&str>,
 ) -> io::Result<(File, Option<String>)> {
     let raw = cfg.path.to_str().ok_or(ErrorKind::InvalidInput)?;
-    let parsed = parse_windows_root(raw)
-        .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
+    let parsed =
+        parse_windows_root(raw).map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
     let WindowsRootAnchor::Drive(orig_letter) = parsed.anchor else {
         return Err(ErrorKind::NotFound.into());
     };
@@ -670,12 +668,7 @@ pub fn read_names(dir: &File) -> io::Result<Vec<io::Result<OsString>>> {
         first = false;
         // SAFETY: `h` is an open directory handle with `FILE_LIST_DIRECTORY` and `buf` is 8-byte aligned.
         let ok = unsafe {
-            GetFileInformationByHandleEx(
-                h,
-                info_class,
-                buf.as_mut_ptr().cast(),
-                byte_cap,
-            )
+            GetFileInformationByHandleEx(h, info_class, buf.as_mut_ptr().cast(), byte_cap)
         };
         if ok == 0 {
             let err = io::Error::last_os_error();

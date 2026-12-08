@@ -34,9 +34,9 @@
 
 mod cursor;
 mod import;
-mod view;
 #[cfg(test)]
 mod tests;
+mod view;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -96,7 +96,8 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
         .await
         .context("failed to migrate lens schema")?;
     let mut key = [0u8; 32];
-    getrandom::fill(&mut key).map_err(|err| anyhow!("no system randomness for the lens cursor key: {err}"))?;
+    getrandom::fill(&mut key)
+        .map_err(|err| anyhow!("no system randomness for the lens cursor key: {err}"))?;
     conn.execute(
         "INSERT OR IGNORE INTO brain_kv (key, value, updated_at) VALUES (?1, ?2, ?3)",
         (CURSOR_KEY, hex(&key), Utc::now().to_rfc3339()),
@@ -141,7 +142,8 @@ async fn cursor_key(conn: &Connection) -> Result<[u8; 32]> {
         return Ok(key);
     }
     let mut key = [0u8; 32];
-    getrandom::fill(&mut key).map_err(|err| anyhow!("no system randomness for the lens cursor key: {err}"))?;
+    getrandom::fill(&mut key)
+        .map_err(|err| anyhow!("no system randomness for the lens cursor key: {err}"))?;
     conn.execute(
         "INSERT INTO brain_kv (key, value, updated_at) VALUES (?1, ?2, ?3) \
          ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -412,13 +414,29 @@ impl ResidualBuilder {
 
     /// A pinned `entity_edges` probe on its full primary key; returns its
     /// alias. `work_is_src` puts the work on the source side.
-    fn edge_join(&mut self, work_is_src: bool, edge_kind: &str, other_kind: &str, other: &str) -> String {
+    fn edge_join(
+        &mut self,
+        work_is_src: bool,
+        edge_kind: &str,
+        other_kind: &str,
+        other: &str,
+    ) -> String {
         let alias = format!("e{}", self.joins.len());
         let other = self.param(TursoValue::Text(other.to_string()));
         let (src_kind, src_id, dst_kind, dst_id) = if work_is_src {
-            ("'work'".to_string(), "CAST(w.work_id AS TEXT)".to_string(), format!("'{other_kind}'"), other)
+            (
+                "'work'".to_string(),
+                "CAST(w.work_id AS TEXT)".to_string(),
+                format!("'{other_kind}'"),
+                other,
+            )
         } else {
-            (format!("'{other_kind}'"), other, "'work'".to_string(), "CAST(w.work_id AS TEXT)".to_string())
+            (
+                format!("'{other_kind}'"),
+                other,
+                "'work'".to_string(),
+                "CAST(w.work_id AS TEXT)".to_string(),
+            )
         };
         self.joins.push(format!(
             "LEFT JOIN entity_edges {alias} INDEXED BY sqlite_autoindex_entity_edges_1 \
@@ -454,7 +472,11 @@ fn build_residual(q: &LensQuery, path: Path) -> Residual {
             b.terms.push(format!("w.domain {list}"));
         }
         if !q.formats.is_empty() && q.formats.len() < EntityKind::ALL.len() {
-            let list = b.in_list(q.formats.iter().map(|k| TursoValue::Text(k.as_str().into())));
+            let list = b.in_list(
+                q.formats
+                    .iter()
+                    .map(|k| TursoValue::Text(k.as_str().into())),
+            );
             b.terms.push(format!("w.entity_kind {list}"));
         }
     }
@@ -524,7 +546,10 @@ fn build_residual(q: &LensQuery, path: Path) -> Residual {
             .map(|kind| b.edge_join(true, kind, "person", person))
             .collect();
         hits.push(b.edge_join(false, "acted_in", "person", person));
-        let hits: Vec<String> = hits.iter().map(|a| format!("{a}.src_id IS NOT NULL")).collect();
+        let hits: Vec<String> = hits
+            .iter()
+            .map(|a| format!("{a}.src_id IS NOT NULL"))
+            .collect();
         b.terms.push(format!("({})", hits.join(" OR ")));
     }
     if let Some(studio) = &q.studio_id
@@ -778,8 +803,15 @@ struct Stream {
 }
 
 enum WalkSource<'a, 'c> {
-    Sql { residual: Residual, stmts: &'a mut Stmts<'c> },
-    View { view: &'a view::LensView, query: &'a LensQuery, path: Path },
+    Sql {
+        residual: Residual,
+        stmts: &'a mut Stmts<'c>,
+    },
+    View {
+        view: &'a view::LensView,
+        query: &'a LensQuery,
+        path: Path,
+    },
 }
 
 /// Both backends use the same seek, chunk accounting and merge state.
@@ -816,7 +848,9 @@ impl Walk<'_, '_> {
             stats.walk_debited += lim as u64;
             stream.started = true;
             let mut rows = match &mut self.source {
-                WalkSource::View { view, query, path } => view.fetch_walk(query, *path, self.sort, stream, lim),
+                WalkSource::View { view, query, path } => {
+                    view.fetch_walk(query, *path, self.sort, stream, lim)
+                }
                 WalkSource::Sql { residual, stmts } => {
                     let mut params = residual.params.clone();
                     if let Some((domain, kind)) = stream.partition {
@@ -826,7 +860,9 @@ impl Walk<'_, '_> {
                     params.push(TursoValue::Integer(lim));
                     match &stream.state {
                         StreamState::Open | StreamState::Done => {}
-                        StreamState::From { key } | StreamState::Range { key } => params.push(key.to_value()),
+                        StreamState::From { key } | StreamState::Range { key } => {
+                            params.push(key.to_value())
+                        }
                         StreamState::Tail { key, id, .. } => {
                             params.push(key.to_value());
                             params.push(TursoValue::Integer(*id));
@@ -834,12 +870,15 @@ impl Walk<'_, '_> {
                         StreamState::Null { id } => params.push(TursoValue::Integer(*id)),
                     }
                     let sql = walk_sql(self.sort, bound, residual);
-                    let raw = stmts.rows(&sql, residual.is_trivial(), params, stats).await?;
+                    let raw = stmts
+                        .rows(&sql, residual.is_trivial(), params, stats)
+                        .await?;
                     let mut rows = Vec::with_capacity(raw.len());
                     for mut values in raw {
                         let ok = int_of(&values[2])? != 0;
                         let id = int_of(&values[1])?;
-                        let key = Key::from_value(std::mem::replace(&mut values[0], TursoValue::Null))?;
+                        let key =
+                            Key::from_value(std::mem::replace(&mut values[0], TursoValue::Null))?;
                         rows.push(Row { key, id, ok });
                     }
                     rows
@@ -848,7 +887,11 @@ impl Walk<'_, '_> {
             let got = rows.len() as i64;
             stats.walk_fetched += got as u64;
             let saturated = got == lim;
-            let null_start = if self.sort.tie_desc() { i64::MAX } else { i64::MIN };
+            let null_start = if self.sort.tie_desc() {
+                i64::MAX
+            } else {
+                i64::MIN
+            };
             let after_range = if stream.partition.is_some() && self.sort.nullable() {
                 StreamState::Null { id: null_start }
             } else {
@@ -969,8 +1012,15 @@ async fn run_walk(
         "schedule".into()
     };
     let source = match view {
-        Some(view) => WalkSource::View { view, query: q, path },
-        None => WalkSource::Sql { residual: build_residual(q, path), stmts },
+        Some(view) => WalkSource::View {
+            view,
+            query: q,
+            path,
+        },
+        None => WalkSource::Sql {
+            residual: build_residual(q, path),
+            stmts,
+        },
     };
     let mut streams: Vec<Stream> = partitions
         .into_iter()
@@ -982,7 +1032,11 @@ async fn run_walk(
             first_lim,
         })
         .collect();
-    let mut walk = Walk { sort, source, budget };
+    let mut walk = Walk {
+        sort,
+        source,
+        budget,
+    };
     let mut out = Vec::with_capacity(limit);
     let mut last: Option<Position> = start.cloned();
     let mut budget_hit = false;
@@ -1004,8 +1058,7 @@ async fn run_walk(
                     None => true,
                     Some(b) => {
                         let cur = streams[b].buf.front().expect("best has a head");
-                        cmp_global(sort, (&head.key, head.id), (&cur.key, cur.id))
-                            == Ordering::Less
+                        cmp_global(sort, (&head.key, head.id), (&cur.key, cur.id)) == Ordering::Less
                     }
                 };
                 if better {
@@ -1032,7 +1085,9 @@ async fn run_walk(
     }
     let has_more = lookahead || budget_hit;
     if has_more && last.is_none() {
-        return Err(anyhow!("lens visit budget ended before any row was visited"));
+        return Err(anyhow!(
+            "lens visit budget ended before any row was visited"
+        ));
     }
     Ok(PlanOutput {
         partial: budget_hit && out.len() < limit,
@@ -1176,7 +1231,10 @@ fn branches(q: &LensQuery, kind: DriverKind) -> Vec<Vec<Branch>> {
         DriverKind::Status => vec![vec![Branch {
             sql: "SELECT work_id FROM works INDEXED BY idx_works_lens_status \
                   WHERE status IS NOT NULL AND status = ?1 LIMIT ?2",
-            params: vec![t(q.airing_status.map(WorkStatus::as_str).unwrap_or_default())],
+            params: vec![t(q
+                .airing_status
+                .map(WorkStatus::as_str)
+                .unwrap_or_default())],
         }]],
     }
 }
@@ -1250,7 +1308,9 @@ async fn materialize(
     for chunk in ids.chunks(64) {
         let mut params = residual.params.clone();
         let list = padded_ids(params.len() + 1, chunk, &mut params);
-        let sql = format!("SELECT {key_sql}, w.work_id, {ok} FROM works w {joins} WHERE w.work_id {list}");
+        let sql = format!(
+            "SELECT {key_sql}, w.work_id, {ok} FROM works w {joins} WHERE w.work_id {list}"
+        );
         let rows = stmts.rows(&sql, false, params, stats).await?;
         stats.materialized += rows.len() as u64;
         for mut values in rows {
@@ -1326,7 +1386,10 @@ async fn hydrate(
                 text_of(&v[1]).and_then(|s| EntityKind::parse(&s)),
                 text_of(&v[2]).and_then(|s| WorkDomain::parse(&s)),
             ) else {
-                tracing::warn!(work_id, "lens skipped a work with an unknown kind or domain");
+                tracing::warn!(
+                    work_id,
+                    "lens skipped a work with an unknown kind or domain"
+                );
                 continue;
             };
             let narrow16 = |v: &TursoValue| opt_int_of(v).and_then(|i| u16::try_from(i).ok());
@@ -1457,7 +1520,10 @@ async fn hydrate(
             .map(|i| TursoValue::Text(chunk[i.min(chunk.len() - 1)].clone()))
             .collect();
         let list: Vec<String> = (1..=size).map(|i| format!("?{i}")).collect();
-        let sql = format!("SELECT id FROM catalog_items WHERE id IN ({})", list.join(", "));
+        let sql = format!(
+            "SELECT id FROM catalog_items WHERE id IN ({})",
+            list.join(", ")
+        );
         let rows = stmts.rows(&sql, true, params, stats).await?;
         stats.hydrate_rows += rows.len() as u64;
         present.extend(rows.into_iter().filter_map(|v| text_of(&v[0])));
@@ -1598,7 +1664,9 @@ impl VelvetDb {
             for kind in drivers(q) {
                 let ids = match &view {
                     Some(view) => view.probe(q, kind, limits.driver_cap, &mut stats),
-                    None => probe_driver(q, kind, limits.driver_cap, &mut stmts, &mut stats).await?,
+                    None => {
+                        probe_driver(q, kind, limits.driver_cap, &mut stmts, &mut stats).await?
+                    }
                 };
                 if let Some(ids) = ids {
                     driver = Some((kind, ids));
@@ -1631,7 +1699,16 @@ impl VelvetDb {
                 run_driver(q, effective, position, rows)
             }
             None => {
-                run_walk(q, effective, position, limits.visit_budget, &mut stmts, &mut stats, view.as_deref()).await?
+                run_walk(
+                    q,
+                    effective,
+                    position,
+                    limits.visit_budget,
+                    &mut stmts,
+                    &mut stats,
+                    view.as_deref(),
+                )
+                .await?
             }
         };
         let ids: Vec<i64> = out.rows.iter().map(|r| r.id).collect();
@@ -1648,7 +1725,12 @@ impl VelvetDb {
                 let frozen = resolved.season_default;
                 Some(cursor::encode(
                     &k,
-                    &CursorPayload::new(cursor::fingerprint(asked, effective), effective, at, frozen),
+                    &CursorPayload::new(
+                        cursor::fingerprint(asked, effective),
+                        effective,
+                        at,
+                        frozen,
+                    ),
                 ))
             }
             _ => None,

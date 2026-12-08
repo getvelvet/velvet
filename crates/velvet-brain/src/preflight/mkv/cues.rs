@@ -17,9 +17,9 @@
 use super::super::model::{SparseBytes, SubCodec, SubTrack, Window};
 use super::{
     Children, Got, Hdr, ID_CUES, ID_INFO, ID_TIMESTAMP_SCALE, ID_TRACK_ENTRY, ID_TRACKS, MAX_NEED,
-    TRACK_SUBTITLE, TRACK_VIDEO, TrackEncoding, bound_attachment_windows, fetch, leaves, need_window,
-    open_segment, parse_track_entry, read_header, read_seek_index, sub_track, uint, walk_segment,
-    want,
+    TRACK_SUBTITLE, TRACK_VIDEO, TrackEncoding, bound_attachment_windows, fetch, leaves,
+    need_window, open_segment, parse_track_entry, read_header, read_seek_index, sub_track, uint,
+    walk_segment, want,
 };
 
 /// The largest `Cues` element (header included) auto-sync will fetch.
@@ -107,7 +107,10 @@ pub struct CueIndex {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CueStep {
-    Need { offset: u64, len: u64 },
+    Need {
+        offset: u64,
+        len: u64,
+    },
     /// Independent requests in priority order. Do not widen these ranges.
     NeedMany(Vec<Window>),
     Done(CueIndex),
@@ -175,12 +178,22 @@ pub fn read_cues(bytes: &SparseBytes) -> CueStep {
             // A standalone read starts with the header so it transfers only the
             // element. If other metadata needs a round trip anyway, use that trip
             // to read a bounded Cues prefix, never past a known neighboring element.
-            let limit = if needs.is_empty() { MAX_HEADER } else { CUES_LOOKAHEAD };
-            let next = [info_at, tracks_at, scan.chapters.or(seek.chapters), attach_at, seg_end]
-                .into_iter()
-                .flatten()
-                .filter(|&at| at > cues_at)
-                .min();
+            let limit = if needs.is_empty() {
+                MAX_HEADER
+            } else {
+                CUES_LOOKAHEAD
+            };
+            let next = [
+                info_at,
+                tracks_at,
+                scan.chapters.or(seek.chapters),
+                attach_at,
+                seg_end,
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&at| at > cues_at)
+            .min();
             let len = next.map_or(limit, |at| limit.min(at - cues_at));
             want(&mut needs, need_window(bytes, cues_at, len));
             return pending(needs, "truncated matroska Cues");
@@ -258,7 +271,11 @@ fn cue_tracks(payload: &[u8]) -> (Vec<ParsedSubTrack>, Option<u64>) {
                 if let Some(sub) = sub_track(&track) {
                     let codec_private = track
                         .private
-                        .filter(|p| !track.private_encoded && !p.is_empty() && p.len() <= MAX_SUB_CODEC_PRIVATE)
+                        .filter(|p| {
+                            !track.private_encoded
+                                && !p.is_empty()
+                                && p.len() <= MAX_SUB_CODEC_PRIVATE
+                        })
                         .map(|p| p.to_vec());
                     subs.push(ParsedSubTrack {
                         sub,
@@ -279,11 +296,17 @@ type CueTimes = (Vec<CueTrack>, Vec<i64>);
 /// Per-subtitle-track cue times/addresses and the main video track's keyframes. `None` when the
 /// index is structurally broken (a torn `CuePoint` or no clean end); a few unusable
 /// points are skipped, not fatal.
-fn cue_times(payload: &[u8], scale_ns: u64, subs: &[ParsedSubTrack], video: Option<u64>) -> Option<CueTimes> {
+fn cue_times(
+    payload: &[u8],
+    scale_ns: u64,
+    subs: &[ParsedSubTrack],
+    video: Option<u64>,
+) -> Option<CueTimes> {
     let mut keyframes = Vec::new();
     let mut per_track: Vec<Vec<CueEvent>> = vec![Vec::new(); subs.len()];
     // Track number -> slot, built once (a position lookup must not rescan the track list).
-    let mut slots: std::collections::HashMap<u64, usize> = std::collections::HashMap::with_capacity(subs.len());
+    let mut slots: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::with_capacity(subs.len());
     for (slot, entry) in subs.iter().enumerate() {
         slots.entry(u64::from(entry.sub.track_idx)).or_insert(slot);
     }
@@ -359,9 +382,13 @@ fn cue_times(payload: &[u8], scale_ns: u64, subs: &[ParsedSubTrack], video: Opti
         .map(|(entry, mut events)| {
             events.sort_unstable_by_key(|e| (e.start_ms, e.cluster_pos, e.rel_pos, e.dur_ms));
             events.dedup();
-            let mut cues: Vec<(i64, Option<i64>)> = events.iter().map(|e| (e.start_ms, e.dur_ms)).collect();
+            let mut cues: Vec<(i64, Option<i64>)> =
+                events.iter().map(|e| (e.start_ms, e.dur_ms)).collect();
             cues.dedup_by_key(|(start, _)| *start);
-            let is_text = matches!(entry.sub.codec, SubCodec::Ass | SubCodec::Srt | SubCodec::Webvtt);
+            let is_text = matches!(
+                entry.sub.codec,
+                SubCodec::Ass | SubCodec::Srt | SubCodec::Webvtt
+            );
             let located = events
                 .iter()
                 .filter(|e| e.cluster_pos.is_some() && e.rel_pos.is_some())

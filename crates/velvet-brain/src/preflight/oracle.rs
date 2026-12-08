@@ -44,7 +44,10 @@ pub struct CachePlan {
 /// load order; rows for providers no longer configured are ignored.
 pub fn plan(hashes: &[String], providers: &[String], fresh: &[CacheStateRow]) -> CachePlan {
     if hashes.is_empty() || providers.is_empty() || fresh.is_empty() {
-        return CachePlan { ask: hashes.to_vec(), ..CachePlan::default() };
+        return CachePlan {
+            ask: hashes.to_vec(),
+            ..CachePlan::default()
+        };
     }
     if providers.len() > u64::BITS as usize {
         return plan_many_providers(hashes, providers, fresh);
@@ -69,7 +72,10 @@ pub fn plan(hashes: &[String], providers: &[String], fresh: &[CacheStateRow]) ->
                 bits | (u64::from(p == &row.provider_id) << i)
             })
         } else {
-            positions.get(row.provider_id.as_str()).copied().unwrap_or(0)
+            positions
+                .get(row.provider_id.as_str())
+                .copied()
+                .unwrap_or(0)
         };
         if bits != 0 {
             let (ready, unavailable) = known.entry(row.info_hash.as_str()).or_default();
@@ -80,11 +86,17 @@ pub fn plan(hashes: &[String], providers: &[String], fresh: &[CacheStateRow]) ->
             }
         }
     }
-    let mut out = CachePlan { cached: HashMap::with_capacity(known.len().min(hashes.len())), ..CachePlan::default() };
+    let mut out = CachePlan {
+        cached: HashMap::with_capacity(known.len().min(hashes.len())),
+        ..CachePlan::default()
+    };
     for hash in hashes {
         match known.get(hash.as_str()).copied() {
             Some((ready, _)) if ready != 0 => {
-                out.cached.insert(hash.clone(), providers[ready.trailing_zeros() as usize].clone());
+                out.cached.insert(
+                    hash.clone(),
+                    providers[ready.trailing_zeros() as usize].clone(),
+                );
             }
             Some((_, unavailable)) if unavailable == all => {
                 out.known_uncached.insert(hash.clone());
@@ -95,7 +107,11 @@ pub fn plan(hashes: &[String], providers: &[String], fresh: &[CacheStateRow]) ->
     out
 }
 
-fn plan_many_providers(hashes: &[String], providers: &[String], fresh: &[CacheStateRow]) -> CachePlan {
+fn plan_many_providers(
+    hashes: &[String],
+    providers: &[String],
+    fresh: &[CacheStateRow],
+) -> CachePlan {
     let mut ready: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut unavailable: HashMap<&str, HashSet<&str>> = HashMap::new();
     for row in fresh {
@@ -162,7 +178,13 @@ pub fn absorb(
             });
         }
     }
-    (found.into_iter().map(|(hash, provider)| (hash.to_owned(), provider.to_owned())).collect(), rows)
+    (
+        found
+            .into_iter()
+            .map(|(hash, provider)| (hash.to_owned(), provider.to_owned()))
+            .collect(),
+        rows,
+    )
 }
 
 /// Budget tokens for one cache check: exactly the upstream requests the
@@ -180,10 +202,16 @@ pub fn asks_for(provider: &str, ask: &[String], fresh: &[CacheStateRow]) -> Vec<
     }
     let answered: HashSet<&str> = fresh
         .iter()
-        .filter(|row| row.provider_id == provider && matches!(row.state, CacheState::Ready | CacheState::Unavailable))
+        .filter(|row| {
+            row.provider_id == provider
+                && matches!(row.state, CacheState::Ready | CacheState::Unavailable)
+        })
         .map(|row| row.info_hash.as_str())
         .collect();
-    ask.iter().filter(|hash| !answered.contains(hash.as_str())).cloned().collect()
+    ask.iter()
+        .filter(|hash| !answered.contains(hash.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Index the newest failure marker per provider and hash. Account positives
@@ -215,7 +243,9 @@ impl std::error::Error for SpeculativeDebridDenied {}
 /// `debrid_cache_state` rows first and asking the plugins only about the rest
 /// (through the interactive debrid budget). Keys keep the caller's spelling.
 pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<String, String> {
-    check_cached_for(state, hashes, Priority::Interactive).await.unwrap_or_default()
+    check_cached_for(state, hashes, Priority::Interactive)
+        .await
+        .unwrap_or_default()
 }
 
 pub(crate) async fn check_cached_for(
@@ -255,8 +285,13 @@ pub(crate) async fn check_cached_for(
         // Snapshots are keyed by canonical hex; rows keep the caller's spelling.
         let canonical = velvet_plugins::canonical_info_hash(hash).unwrap_or_else(|| hash.clone());
         for provider in &providers {
-            let Some(since) = accounts.ready_since(provider, &canonical, generation, now) else { continue };
-            if tombstones.get(&(provider.as_str(), hash.as_str())).is_some_and(|at| *at >= since) {
+            let Some(since) = accounts.ready_since(provider, &canonical, generation, now) else {
+                continue;
+            };
+            if tombstones
+                .get(&(provider.as_str(), hash.as_str()))
+                .is_some_and(|at| *at >= since)
+            {
                 accounts.invalidate(provider, &canonical, generation, now);
                 continue;
             }
@@ -308,10 +343,16 @@ pub(crate) async fn check_cached_for(
 /// account hashes and whose snapshot is stale. Never awaited.
 fn refresh_accounts(state: &BrainState, providers: &[String], generation: u64, now: DateTime<Utc>) {
     for provider in providers {
-        if !state.plugins.debrid_capabilities(provider).is_some_and(|caps| caps.account_hashes) {
+        if !state
+            .plugins
+            .debrid_capabilities(provider)
+            .is_some_and(|caps| caps.account_hashes)
+        {
             continue;
         }
-        let Some(tick) = state.preflight.accounts.claim(provider, generation, now) else { continue };
+        let Some(tick) = state.preflight.accounts.claim(provider, generation, now) else {
+            continue;
+        };
         tokio::spawn(super::accounts::refresh(
             state.plugins.clone(),
             state.preflight.budget.clone(),
@@ -351,12 +392,7 @@ async fn check_provider(
         let permit = match state
             .preflight
             .budget
-            .acquire(
-                &[provider],
-                priority,
-                check_cost(batch.len()),
-                deadline,
-            )
+            .acquire(&[provider], priority, check_cost(batch.len()), deadline)
             .await
         {
             Ok(permit) => permit,
@@ -378,7 +414,12 @@ async fn check_provider(
         // a wait), else the plugin's typed delay, else the default; a v1
         // plugin that only words its limit gets the default.
         for (id, outcome) in &check.outcomes {
-            let meter = check.meters.iter().find(|(m, _)| m == id).map(|(_, m)| *m).unwrap_or_default();
+            let meter = check
+                .meters
+                .iter()
+                .find(|(m, _)| m == id)
+                .map(|(_, m)| *m)
+                .unwrap_or_default();
             let typed = match outcome {
                 Err(DebridFailure::RateLimited { retry_after }) => Some(*retry_after),
                 _ => None,
@@ -397,7 +438,11 @@ async fn check_provider(
                     }
                     _ => None,
                 };
-                let wait = meter.retry_after.or(typed.flatten()).or(said).unwrap_or(Duration::from_secs(30));
+                let wait = meter
+                    .retry_after
+                    .or(typed.flatten())
+                    .or(said)
+                    .unwrap_or(Duration::from_secs(30));
                 state.preflight.budget.penalize(id, wait);
             }
         }
@@ -474,7 +519,13 @@ pub type ResolveKey = (
 type Flight = Shared<
     BoxFuture<
         'static,
-        Result<(ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>), String>,
+        Result<
+            (
+                ResolvedPlayback,
+                Option<velvet_plugins::CreatedTorrentGuard>,
+            ),
+            String,
+        >,
     >,
 >;
 
@@ -539,7 +590,8 @@ fn make_memo_room(slots: &mut HashMap<ResolveKey, Slot>, key: &ResolveKey) -> bo
         Slot::InFlight(..) => true,
     });
     if slots.len() >= MEMO_CAPACITY
-        && let Some(oldest) = slots.iter()
+        && let Some(oldest) = slots
+            .iter()
             .filter_map(|(k, slot)| match slot {
                 Slot::Done(_, at) if k != key => Some((k, at)),
                 _ => None,
@@ -554,7 +606,10 @@ fn make_memo_room(slots: &mut HashMap<ResolveKey, Slot>, key: &ResolveKey) -> bo
 
 enum ResolveStep {
     Busy,
-    Ready(ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>),
+    Ready(
+        ResolvedPlayback,
+        Option<velvet_plugins::CreatedTorrentGuard>,
+    ),
     WaitCleanup(tokio::sync::watch::Receiver<bool>),
     AwaitFlight(Flight, WaiterGuard),
 }
@@ -570,7 +625,10 @@ impl ResolveMemo {
         F: FnOnce() -> Fut,
         Fut: Future<
                 Output = Result<
-                    (ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>),
+                    (
+                        ResolvedPlayback,
+                        Option<velvet_plugins::CreatedTorrentGuard>,
+                    ),
                     String,
                 >,
             > + Send
@@ -601,9 +659,7 @@ impl ResolveMemo {
                 Some(Slot::InFlight(current, _, _)) if *current == id
             );
             match outcome {
-                Ok((_playback, Some(guard)))
-                    if waiters_for_task.load(Ordering::Acquire) == 0 =>
-                {
+                Ok((_playback, Some(guard))) if waiters_for_task.load(Ordering::Acquire) == 0 => {
                     let settled = guard.settled_rx();
                     drop(guard);
                     if is_current {
@@ -697,12 +753,21 @@ impl ResolveMemo {
         &self,
         key: ResolveKey,
         start: F,
-    ) -> Result<(ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>), String>
+    ) -> Result<
+        (
+            ResolvedPlayback,
+            Option<velvet_plugins::CreatedTorrentGuard>,
+        ),
+        String,
+    >
     where
         F: FnOnce() -> Fut,
         Fut: Future<
                 Output = Result<
-                    (ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>),
+                    (
+                        ResolvedPlayback,
+                        Option<velvet_plugins::CreatedTorrentGuard>,
+                    ),
                     String,
                 >,
             > + Send
@@ -729,7 +794,11 @@ impl ResolveMemo {
                             ResolveStep::WaitCleanup(settled.clone())
                         } else {
                             slots.remove(&key);
-                            self.spawn_flight(&mut slots, &key, start.take().expect("resolve flight started once"))
+                            self.spawn_flight(
+                                &mut slots,
+                                &key,
+                                start.take().expect("resolve flight started once"),
+                            )
                         }
                     }
                     Some(Slot::Cleaning(settled)) => {
@@ -737,14 +806,22 @@ impl ResolveMemo {
                             ResolveStep::WaitCleanup(settled.clone())
                         } else {
                             slots.remove(&key);
-                            self.spawn_flight(&mut slots, &key, start.take().expect("resolve flight started once"))
+                            self.spawn_flight(
+                                &mut slots,
+                                &key,
+                                start.take().expect("resolve flight started once"),
+                            )
                         }
                     }
                     Some(Slot::InFlight(_, waiters, flight)) => {
                         waiters.fetch_add(1, Ordering::AcqRel);
                         ResolveStep::AwaitFlight(flight.clone(), WaiterGuard(waiters.clone()))
                     }
-                    _ => self.spawn_flight(&mut slots, &key, start.take().expect("resolve flight started once")),
+                    _ => self.spawn_flight(
+                        &mut slots,
+                        &key,
+                        start.take().expect("resolve flight started once"),
+                    ),
                 }
             };
             match step {

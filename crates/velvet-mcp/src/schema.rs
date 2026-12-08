@@ -186,7 +186,10 @@ pub fn catalog() -> &'static [Value] {
             tool(
                 "velvet_plan_status",
                 "Check a plan: planned, committed or expired, and whether its TV confirmed.",
-                object(json!({"plan_id":string("plan_id from velvet_plan")}), &["plan_id"]),
+                object(
+                    json!({"plan_id":string("plan_id from velvet_plan")}),
+                    &["plan_id"],
+                ),
                 &read,
             ),
             tool(

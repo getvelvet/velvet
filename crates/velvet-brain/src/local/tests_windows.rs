@@ -192,8 +192,7 @@ async fn windows_full_scan_stores_forward_slash_rel_paths_and_verifies_sentinel(
     let files = state.db.local_inventory().await.unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(
-        files[0].rel_path,
-        "Movies/Dune (2021)/Dune.2021.2160p.mkv",
+        files[0].rel_path, "Movies/Dune (2021)/Dune.2021.2160p.mkv",
         "DB rel_path must use forward slashes on Windows"
     );
     let sidecars = state.db.local_sidecars(&files[0].file_id).await.unwrap();

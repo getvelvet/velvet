@@ -17,9 +17,9 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use velvet_artwork::ArtworkVariant;
 use chrono::Datelike;
 use tokio::sync::Semaphore;
+use velvet_artwork::ArtworkVariant;
 use velvet_db::Resolution;
 use velvet_proto::lenses::EvidenceIds;
 use velvet_proto::works::AliasState;
@@ -45,23 +45,40 @@ const MAX_OVERVIEW_CHARS: usize = 600;
 /// What a pasted input points at, decided without any network access.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ThrowTarget {
-    Imdb { imdb_id: String },
-    TmdbMovie { tmdb_id: u64 },
-    TmdbTv { tmdb_id: u64, season: Option<u16>, episode: Option<u16> },
-    Anilist { anilist_id: u64 },
-    Mal { mal_id: u64 },
-    Letterboxd { title: String, year: Option<u16> },
+    Imdb {
+        imdb_id: String,
+    },
+    TmdbMovie {
+        tmdb_id: u64,
+    },
+    TmdbTv {
+        tmdb_id: u64,
+        season: Option<u16>,
+        episode: Option<u16>,
+    },
+    Anilist {
+        anilist_id: u64,
+    },
+    Mal {
+        mal_id: u64,
+    },
+    Letterboxd {
+        title: String,
+        year: Option<u16>,
+    },
     /// A link from a known site that Velvet can't open (short links, list or
     /// person pages). Carries the note shown to the viewer.
-    Unsupported { source: ThrowSource, note: &'static str },
+    Unsupported {
+        source: ThrowSource,
+        note: &'static str,
+    },
     /// A link from some other site.
     UnknownLink,
     /// No link or id at all: the phone runs an ordinary title search.
     NotALink,
 }
 
-const NOTE_UNKNOWN_LINK: &str =
-    "Velvet can open IMDb, TMDb, AniList, MyAnimeList and Letterboxd links. Type the title to search instead.";
+const NOTE_UNKNOWN_LINK: &str = "Velvet can open IMDb, TMDb, AniList, MyAnimeList and Letterboxd links. Type the title to search instead.";
 const NOTE_BOXD_SHORT: &str = "Velvet can't read Letterboxd short links without opening them, and it never follows links for you. Share the full film page, or type the title.";
 const NOTE_LETTERBOXD_PAGE: &str =
     "That Letterboxd link isn't a film page. Share the film itself, or type the title.";
@@ -75,8 +92,7 @@ const NOTE_MAL_PAGE: &str =
     "That MyAnimeList link isn't an anime page. Share the anime itself, or type the title.";
 const NOTE_NEEDS_TMDB: &str =
     "Velvet needs a TMDb key to open this link. Add one in Setup, or type the title.";
-const NOTE_NEEDS_ANILIST: &str =
-    "Velvet couldn't reach AniList for this one right now. Try again in a moment, or type the title.";
+const NOTE_NEEDS_ANILIST: &str = "Velvet couldn't reach AniList for this one right now. Try again in a moment, or type the title.";
 const NOTE_NOT_FOUND: &str = "Velvet couldn't find that title. Type the title to search instead.";
 const NOTE_SLOW: &str =
     "That lookup is taking longer than usual. Try again in a moment, or type the title.";
@@ -106,7 +122,11 @@ pub(crate) fn parse_throw_input(input: &str) -> ThrowTarget {
     if let Some(imdb_id) = bare_imdb {
         return ThrowTarget::Imdb { imdb_id };
     }
-    if saw_unknown_link { ThrowTarget::UnknownLink } else { ThrowTarget::NotALink }
+    if saw_unknown_link {
+        ThrowTarget::UnknownLink
+    } else {
+        ThrowTarget::NotALink
+    }
 }
 
 /// Strips the punctuation shared text wraps around links: `(https://…)`,
@@ -115,8 +135,27 @@ fn trim_token(raw: &str) -> &str {
     raw.trim_matches(|c: char| {
         matches!(
             c,
-            '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | '.' | ';'
-                | ':' | '!' | '?' | '\u{201C}' | '\u{201D}' | '\u{2018}' | '\u{2019}' | '\u{00AB}'
+            '<' | '>'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '"'
+                | '\''
+                | '`'
+                | ','
+                | '.'
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '\u{201C}'
+                | '\u{201D}'
+                | '\u{2018}'
+                | '\u{2019}'
+                | '\u{00AB}'
                 | '\u{00BB}'
         )
     })
@@ -159,8 +198,13 @@ fn parse_link(token: &str) -> Option<url::Url> {
     // Judge the authority as written: URL normalization drops an explicit
     // default port (`:443`) and empty userinfo (`@host`), which never appear
     // on real share links. Backslashes act as path separators for http(s).
-    let after_scheme = candidate.split_once("://").map_or(candidate.as_str(), |(_, rest)| rest);
-    let authority = after_scheme.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let after_scheme = candidate
+        .split_once("://")
+        .map_or(candidate.as_str(), |(_, rest)| rest);
+    let authority = after_scheme
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or_default();
     if authority.contains(['@', ':']) {
         return url::Url::parse("https://unknown.invalid/").ok();
     }
@@ -220,7 +264,9 @@ fn classify_imdb(segments: &[&str]) -> ThrowTarget {
         _ => segments,
     };
     match rest {
-        ["title", id, ..] if is_imdb_id(id) => ThrowTarget::Imdb { imdb_id: id.to_ascii_lowercase() },
+        ["title", id, ..] if is_imdb_id(id) => ThrowTarget::Imdb {
+            imdb_id: id.to_ascii_lowercase(),
+        },
         _ => unsupported(ThrowSource::Imdb, NOTE_IMDB_PAGE),
     }
 }
@@ -228,7 +274,9 @@ fn classify_imdb(segments: &[&str]) -> ThrowTarget {
 fn is_locale_segment(segment: &str) -> bool {
     (2..=5).contains(&segment.len())
         && segment != "title"
-        && segment.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'-')
 }
 
 fn classify_tmdb(segments: &[&str]) -> ThrowTarget {
@@ -249,7 +297,11 @@ fn classify_tmdb(segments: &[&str]) -> ThrowTarget {
                     (None, Some(_)) => (None, None),
                     pair => pair,
                 };
-                ThrowTarget::TmdbTv { tmdb_id, season, episode }
+                ThrowTarget::TmdbTv {
+                    tmdb_id,
+                    season,
+                    episode,
+                }
             }
             None => unsupported(ThrowSource::Tmdb, NOTE_TMDB_PAGE),
         },
@@ -268,7 +320,10 @@ fn classify_mal(url: &url::Url, segments: &[&str]) -> ThrowTarget {
             .query_pairs()
             .find(|(key, _)| key == "id")
             .and_then(|(_, value)| parse_positive_id(&value))
-            .map_or_else(|| unsupported(ThrowSource::Mal, NOTE_MAL_PAGE), |mal_id| ThrowTarget::Mal { mal_id }),
+            .map_or_else(
+                || unsupported(ThrowSource::Mal, NOTE_MAL_PAGE),
+                |mal_id| ThrowTarget::Mal { mal_id },
+            ),
         _ => unsupported(ThrowSource::Mal, NOTE_MAL_PAGE),
     }
 }
@@ -292,7 +347,9 @@ fn classify_letterboxd(segments: &[&str]) -> ThrowTarget {
 pub(crate) fn parse_letterboxd_slug(slug: &str) -> Option<(String, Option<u16>)> {
     if slug.is_empty()
         || slug.len() > MAX_SLUG_LEN
-        || !slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
         return None;
     }
@@ -308,7 +365,11 @@ pub(crate) fn parse_letterboxd_slug(slug: &str) -> Option<(String, Option<u16>)>
             .filter(|y| (1870..=max_year).contains(y)),
         _ => None,
     };
-    let words = if year.is_some() { &parts[..parts.len() - 1] } else { &parts[..] };
+    let words = if year.is_some() {
+        &parts[..parts.len() - 1]
+    } else {
+        &parts[..]
+    };
     Some((words.join(" "), year))
 }
 
@@ -349,7 +410,11 @@ fn parse_episode(raw: &str) -> Option<u16> {
 pub(crate) enum FindHit {
     Movie(u64),
     Tv(u64),
-    Episode { show_id: u64, season: u16, episode: u16 },
+    Episode {
+        show_id: u64,
+        season: u16,
+        episode: u16,
+    },
 }
 
 /// The first hit of a TMDb `/find/{imdb}?external_source=imdb_id` response.
@@ -373,7 +438,11 @@ pub(crate) fn parse_tmdb_find(body: &str) -> Option<FindHit> {
     let show_id = episode.get("show_id")?.as_u64().filter(|&id| id > 0)?;
     let season = u16::try_from(episode.get("season_number")?.as_u64()?).ok()?;
     let number = u16::try_from(episode.get("episode_number")?.as_u64()?).ok()?;
-    Some(FindHit::Episode { show_id, season, episode: number })
+    Some(FindHit::Episode {
+        show_id,
+        season,
+        episode: number,
+    })
 }
 
 /* ---------- Resolution ---------- */
@@ -429,15 +498,16 @@ async fn resolve_request(
         ));
     };
     let target = parse_throw_input(&request.input);
-    let response = match tokio::time::timeout(RESOLVE_BUDGET, resolve_target(state, target.clone())).await {
-        Ok(response) => response,
-        Err(_) => ThrowResolveResponse {
-            recognized: true,
-            source: source_of(&target),
-            note: Some(NOTE_SLOW.into()),
-            ..Default::default()
-        },
-    };
+    let response =
+        match tokio::time::timeout(RESOLVE_BUDGET, resolve_target(state, target.clone())).await {
+            Ok(response) => response,
+            Err(_) => ThrowResolveResponse {
+                recognized: true,
+                source: source_of(&target),
+                note: Some(NOTE_SLOW.into()),
+                ..Default::default()
+            },
+        };
     Ok(Json(response))
 }
 
@@ -456,7 +526,10 @@ const fn source_of(target: &ThrowTarget) -> Option<ThrowSource> {
 /// Outcome of one upstream lookup: a title, or the note explaining why not.
 type Lookup = Result<MediaItem, &'static str>;
 
-pub(crate) async fn resolve_target(state: &Arc<BrainState>, target: ThrowTarget) -> ThrowResolveResponse {
+pub(crate) async fn resolve_target(
+    state: &Arc<BrainState>,
+    target: ThrowTarget,
+) -> ThrowResolveResponse {
     let source = source_of(&target);
     let found = |item: MediaItem, season: Option<u16>, episode: Option<u16>| ThrowResolveResponse {
         recognized: true,
@@ -483,12 +556,14 @@ pub(crate) async fn resolve_target(state: &Arc<BrainState>, target: ThrowTarget)
             Ok(item) => found(item, None, None),
             Err(note) => missed(note),
         },
-        ThrowTarget::TmdbTv { tmdb_id, season, episode } => {
-            match tmdb_details(state, "tv", tmdb_id).await {
-                Ok(item) => found(item, season, episode),
-                Err(note) => missed(note),
-            }
-        }
+        ThrowTarget::TmdbTv {
+            tmdb_id,
+            season,
+            episode,
+        } => match tmdb_details(state, "tv", tmdb_id).await {
+            Ok(item) => found(item, season, episode),
+            Err(note) => missed(note),
+        },
         ThrowTarget::Imdb { imdb_id } => match imdb_lookup(state, &imdb_id).await {
             Ok((item, season, episode)) => found(item, season, episode),
             Err(note) => missed(note),
@@ -516,7 +591,10 @@ fn summary(item: &MediaItem) -> ThrowMediaSummary {
         kind: item.kind,
         year: item.year,
         poster_url: item.poster_path.clone(),
-        backdrop_url: item.backdrop_path.clone().or_else(|| item.landscape_path.clone()),
+        backdrop_url: item
+            .backdrop_path
+            .clone()
+            .or_else(|| item.landscape_path.clone()),
         overview,
         work_id: item.work_id,
     }
@@ -569,7 +647,11 @@ async fn store_for_play(state: &BrainState, items: &mut [MediaItem]) {
 
 /// Why a TMDb-backed lookup came up empty: no key at all, or no such title.
 fn tmdb_miss_note(state: &BrainState) -> &'static str {
-    if state.plugins.has_catalog("tmdb") { NOTE_NOT_FOUND } else { NOTE_NEEDS_TMDB }
+    if state.plugins.has_catalog("tmdb") {
+        NOTE_NOT_FOUND
+    } else {
+        NOTE_NEEDS_TMDB
+    }
 }
 
 /// TMDb details through the TMDb plugin's `details:<movie|tv>:<id>` feed, which
@@ -590,19 +672,33 @@ async fn tmdb_details(state: &Arc<BrainState>, media: &str, tmdb_id: u64) -> Loo
         .ok_or(NOTE_NOT_FOUND)
 }
 
-async fn imdb_lookup(state: &Arc<BrainState>, imdb_id: &str) -> Result<(MediaItem, Option<u16>, Option<u16>), &'static str> {
+async fn imdb_lookup(
+    state: &Arc<BrainState>,
+    imdb_id: &str,
+) -> Result<(MediaItem, Option<u16>, Option<u16>), &'static str> {
     // `imdb_id` is `tt` + digits (validated by the parser), so it is safe in a path.
     let body = state
-        .tmdb_get_text(&format!("/find/{imdb_id}"), &[("external_source", "imdb_id")])
+        .tmdb_get_text(
+            &format!("/find/{imdb_id}"),
+            &[("external_source", "imdb_id")],
+        )
         .await
         .map_err(|err| {
             tracing::debug!(error = %err, "throw: TMDb find unavailable");
             tmdb_miss_note(state)
         })?;
     match parse_tmdb_find(&body).ok_or(NOTE_NOT_FOUND)? {
-        FindHit::Movie(id) => tmdb_details(state, "movie", id).await.map(|item| (item, None, None)),
-        FindHit::Tv(id) => tmdb_details(state, "tv", id).await.map(|item| (item, None, None)),
-        FindHit::Episode { show_id, season, episode } => tmdb_details(state, "tv", show_id)
+        FindHit::Movie(id) => tmdb_details(state, "movie", id)
+            .await
+            .map(|item| (item, None, None)),
+        FindHit::Tv(id) => tmdb_details(state, "tv", id)
+            .await
+            .map(|item| (item, None, None)),
+        FindHit::Episode {
+            show_id,
+            season,
+            episode,
+        } => tmdb_details(state, "tv", show_id)
             .await
             .map(|item| (item, Some(season), Some(episode))),
     }
@@ -630,7 +726,10 @@ async fn anilist_work(state: &Arc<BrainState>, anilist_id: u64) -> Lookup {
 /// MyAnimeList id → AniList id: the local works graph first, then one AniList
 /// `idMal` lookup through the AniList evidence plugin.
 async fn mal_to_anilist(state: &Arc<BrainState>, mal_id: u64) -> Option<u64> {
-    if let Ok(Resolution::Resolved(found)) = state.db.resolve_work("mal", "anime", &mal_id.to_string(), None).await
+    if let Ok(Resolution::Resolved(found)) = state
+        .db
+        .resolve_work("mal", "anime", &mal_id.to_string(), None)
+        .await
         && let Ok(aliases) = state.db.get_aliases_for_work(found.work_id).await
         && let Some(anilist_id) = aliases
             .iter()
@@ -639,18 +738,29 @@ async fn mal_to_anilist(state: &Arc<BrainState>, mal_id: u64) -> Option<u64> {
     {
         return Some(anilist_id);
     }
-    if !state.plugins.evidence_provider_ids().iter().any(|id| id == "anilist")
+    if !state
+        .plugins
+        .evidence_provider_ids()
+        .iter()
+        .any(|id| id == "anilist")
         || !crate::anime::acquire_anilist_slot(state)
     {
         return None;
     }
     let op = velvet_plugins::EvidenceOp::Lookup {
-        ids: EvidenceIds { mal: Some(mal_id), ..Default::default() },
+        ids: EvidenceIds {
+            mal: Some(mal_id),
+            ..Default::default()
+        },
         kind: Some(MediaKind::Anime),
     };
     let (page, _) = state
         .plugins
-        .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
+        .evidence(
+            "anilist",
+            &op,
+            &velvet_plugins::EvidencePageRequest::default(),
+        )
         .await;
     page.ok()?.works.first()?.ids.anilist.filter(|&id| id > 0)
 }
@@ -703,19 +813,33 @@ impl SlugMatch {
 
 /// Orders search hits for a Letterboxd slug: exact title and year, then exact
 /// title, then year alone, then the plugin's own order.
-pub(crate) fn rank_letterboxd(items: &mut [MediaItem], title: &str, full: Option<&str>, year: Option<u16>) {
+pub(crate) fn rank_letterboxd(
+    items: &mut [MediaItem],
+    title: &str,
+    full: Option<&str>,
+    year: Option<u16>,
+) {
     items.sort_by_key(|item| std::cmp::Reverse(SlugMatch::of(item, title, full, year).score()));
 }
 
 /// Alternatives are offered unless exactly one hit is a strong match and it
 /// ranked first.
-fn letterboxd_ambiguous(hits: &[MediaItem], title: &str, full: Option<&str>, year: Option<u16>) -> bool {
+fn letterboxd_ambiguous(
+    hits: &[MediaItem],
+    title: &str,
+    full: Option<&str>,
+    year: Option<u16>,
+) -> bool {
     let strong = |item: &MediaItem| SlugMatch::of(item, title, full, year).strong(year);
     let unique = hits.iter().filter(|item| strong(item)).count() == 1;
     !(unique && hits.first().is_some_and(strong))
 }
 
-async fn letterboxd(state: &Arc<BrainState>, title: &str, year: Option<u16>) -> ThrowResolveResponse {
+async fn letterboxd(
+    state: &Arc<BrainState>,
+    title: &str,
+    year: Option<u16>,
+) -> ThrowResolveResponse {
     // A trailing number might be the title's own (`death-race-2000`): search
     // the whole slug too. At most two catalog searches per resolve.
     let full = year.map(|year| format!("{title} {year}"));
@@ -725,7 +849,13 @@ async fn letterboxd(state: &Arc<BrainState>, title: &str, year: Option<u16>) -> 
         .await
         .unwrap_or_default();
     if let Some(full) = &full {
-        hits.extend(state.plugins.search(full, Some(MediaKind::Movie)).await.unwrap_or_default());
+        hits.extend(
+            state
+                .plugins
+                .search(full, Some(MediaKind::Movie))
+                .await
+                .unwrap_or_default(),
+        );
     }
     hits.retain(|item| item.kind == MediaKind::Movie);
     let mut seen = std::collections::HashSet::new();
@@ -798,16 +928,30 @@ mod tests {
             ThrowTarget::TmdbMovie { tmdb_id: 693_134 }
         );
         assert_eq!(
-            parse_throw_input("https://www.themoviedb.org/tv/1399-game-of-thrones/season/2/episode/5?language=en-US"),
-            ThrowTarget::TmdbTv { tmdb_id: 1399, season: Some(2), episode: Some(5) }
+            parse_throw_input(
+                "https://www.themoviedb.org/tv/1399-game-of-thrones/season/2/episode/5?language=en-US"
+            ),
+            ThrowTarget::TmdbTv {
+                tmdb_id: 1399,
+                season: Some(2),
+                episode: Some(5)
+            }
         );
         assert_eq!(
             parse_throw_input("themoviedb.org/tv/1399/season/0"),
-            ThrowTarget::TmdbTv { tmdb_id: 1399, season: Some(0), episode: None }
+            ThrowTarget::TmdbTv {
+                tmdb_id: 1399,
+                season: Some(0),
+                episode: None
+            }
         );
         assert_eq!(
             parse_throw_input("https://themoviedb.org/tv/1399/season/x/episode/5"),
-            ThrowTarget::TmdbTv { tmdb_id: 1399, season: None, episode: None }
+            ThrowTarget::TmdbTv {
+                tmdb_id: 1399,
+                season: None,
+                episode: None
+            }
         );
         assert_eq!(
             parse_throw_input("https://www.themoviedb.org/person/287-brad-pitt"),
@@ -830,7 +974,9 @@ mod tests {
             ThrowTarget::Anilist { anilist_id: 16498 }
         );
         assert_eq!(
-            parse_throw_input("https://myanimelist.net/anime/5114/Fullmetal_Alchemist__Brotherhood"),
+            parse_throw_input(
+                "https://myanimelist.net/anime/5114/Fullmetal_Alchemist__Brotherhood"
+            ),
             ThrowTarget::Mal { mal_id: 5114 }
         );
         assert_eq!(
@@ -851,19 +997,34 @@ mod tests {
     fn letterboxd_slugs_parse_locally_with_plausible_years() {
         assert_eq!(
             parse_throw_input("https://letterboxd.com/film/dune-part-two/"),
-            ThrowTarget::Letterboxd { title: "dune part two".into(), year: None }
+            ThrowTarget::Letterboxd {
+                title: "dune part two".into(),
+                year: None
+            }
         );
         assert_eq!(
             parse_throw_input("https://letterboxd.com/film/the-substance-2024/"),
-            ThrowTarget::Letterboxd { title: "the substance".into(), year: Some(2024) }
+            ThrowTarget::Letterboxd {
+                title: "the substance".into(),
+                year: Some(2024)
+            }
         );
         assert_eq!(
             parse_throw_input("https://letterboxd.com/someone/film/past-lives/1/"),
-            ThrowTarget::Letterboxd { title: "past lives".into(), year: None }
+            ThrowTarget::Letterboxd {
+                title: "past lives".into(),
+                year: None
+            }
         );
-        assert_eq!(parse_letterboxd_slug("blade-runner-2049"), Some(("blade runner 2049".into(), None)));
+        assert_eq!(
+            parse_letterboxd_slug("blade-runner-2049"),
+            Some(("blade runner 2049".into(), None))
+        );
         assert_eq!(parse_letterboxd_slug("1917"), Some(("1917".into(), None)));
-        assert_eq!(parse_letterboxd_slug("2001-a-space-odyssey"), Some(("2001 a space odyssey".into(), None)));
+        assert_eq!(
+            parse_letterboxd_slug("2001-a-space-odyssey"),
+            Some(("2001 a space odyssey".into(), None))
+        );
         assert_eq!(parse_letterboxd_slug("Dune"), None, "slugs are lowercase");
         assert_eq!(parse_letterboxd_slug("dune%20two"), None);
         assert_eq!(parse_letterboxd_slug(&"a".repeat(MAX_SLUG_LEN + 1)), None);
@@ -909,7 +1070,10 @@ mod tests {
         );
         assert_eq!(parse_throw_input("dune part two"), ThrowTarget::NotALink);
         assert_eq!(parse_throw_input(""), ThrowTarget::NotALink);
-        assert_eq!(parse_throw_input("imdb.community/title/tt15239678"), ThrowTarget::NotALink);
+        assert_eq!(
+            parse_throw_input("imdb.community/title/tt15239678"),
+            ThrowTarget::NotALink
+        );
     }
 
     #[test]
@@ -926,7 +1090,11 @@ mod tests {
             parse_tmdb_find(
                 r#"{"movie_results":[],"tv_results":[],"tv_episode_results":[{"id":9,"show_id":1399,"season_number":2,"episode_number":5}]}"#
             ),
-            Some(FindHit::Episode { show_id: 1399, season: 2, episode: 5 })
+            Some(FindHit::Episode {
+                show_id: 1399,
+                season: 2,
+                episode: 5
+            })
         );
         assert_eq!(parse_tmdb_find(r#"{"movie_results":[]}"#), None);
         assert_eq!(parse_tmdb_find("not json"), None);
@@ -953,22 +1121,54 @@ mod tests {
             movie(2, "The Substance", Some(1999)),
             movie(3, "The Substance", Some(2024)),
         ];
-        rank_letterboxd(&mut hits, "the substance", Some("the substance 2024"), Some(2024));
+        rank_letterboxd(
+            &mut hits,
+            "the substance",
+            Some("the substance 2024"),
+            Some(2024),
+        );
         assert_eq!(hits[0].id, "movie:3");
-        assert_eq!(hits[1].id, "movie:2", "title agreement outranks a year-only match");
-        assert!(letterboxd_ambiguous(&hits[1..], "the substance", None, Some(2024)), "title without year");
-        assert!(!letterboxd_ambiguous(&hits, "the substance", Some("the substance 2024"), Some(2024)));
-        let mut hits = vec![movie(1, "Dune", Some(1984)), movie(2, "Dune: Part Two", Some(2024))];
+        assert_eq!(
+            hits[1].id, "movie:2",
+            "title agreement outranks a year-only match"
+        );
+        assert!(
+            letterboxd_ambiguous(&hits[1..], "the substance", None, Some(2024)),
+            "title without year"
+        );
+        assert!(!letterboxd_ambiguous(
+            &hits,
+            "the substance",
+            Some("the substance 2024"),
+            Some(2024)
+        ));
+        let mut hits = vec![
+            movie(1, "Dune", Some(1984)),
+            movie(2, "Dune: Part Two", Some(2024)),
+        ];
         rank_letterboxd(&mut hits, "dune part two", None, None);
         assert_eq!(hits[0].id, "movie:2");
         assert!(!letterboxd_ambiguous(&hits, "dune part two", None, None));
         // A same-year stranger never beats the title, and alone it is not "the" match.
-        let mut hits = vec![movie(1, "Something Else", Some(2000)), movie(2, "Death Race 2000", Some(1975))];
+        let mut hits = vec![
+            movie(1, "Something Else", Some(2000)),
+            movie(2, "Death Race 2000", Some(1975)),
+        ];
         rank_letterboxd(&mut hits, "death race", Some("death race 2000"), Some(2000));
         assert_eq!(hits[0].id, "movie:2", "the whole slug is the title");
-        assert!(!letterboxd_ambiguous(&hits, "death race", Some("death race 2000"), Some(2000)));
+        assert!(!letterboxd_ambiguous(
+            &hits,
+            "death race",
+            Some("death race 2000"),
+            Some(2000)
+        ));
         let hits = vec![movie(1, "Something Else", Some(2000))];
-        assert!(letterboxd_ambiguous(&hits, "death race", Some("death race 2000"), Some(2000)));
+        assert!(letterboxd_ambiguous(
+            &hits,
+            "death race",
+            Some("death race 2000"),
+            Some(2000)
+        ));
         // Two equally strong titles: offer both.
         let hits = vec![movie(1, "Crash", None), movie(2, "Crash", None)];
         assert!(letterboxd_ambiguous(&hits, "crash", None, None));

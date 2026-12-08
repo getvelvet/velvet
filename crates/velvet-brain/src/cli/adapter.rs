@@ -52,9 +52,7 @@ pub(super) fn checked_id(raw: &str) -> Result<String> {
 }
 
 pub(super) fn checked_kind(raw: &str) -> Result<AdapterKind> {
-    AdapterKind::parse(raw).ok_or_else(|| {
-        anyhow!("--kind must be one of: jellyfin, plex, webdav")
-    })
+    AdapterKind::parse(raw).ok_or_else(|| anyhow!("--kind must be one of: jellyfin, plex, webdav"))
 }
 
 pub(super) fn checked_timeout(raw: &str) -> Result<u64> {
@@ -126,7 +124,10 @@ pub(super) async fn list(cli: &CliOptions, probe: bool) -> Result<Output> {
                 && item.status != ProviderStatus::Invalid
             {
                 let device_id = format!("velvet-cli-{}", item.id);
-                match adapter_impl(secret.kind).probe(&http, secret, &device_id).await {
+                match adapter_impl(secret.kind)
+                    .probe(&http, secret, &device_id)
+                    .await
+                {
                     Ok(res) => {
                         item.status = ProviderStatus::Ok;
                         item.server_version = res.server_version;
@@ -250,8 +251,9 @@ async fn read_secret_from_stdin(prompt: &str, required: bool) -> Result<Option<S
                 }
             };
             let out = res.and_then(|()| {
-                String::from_utf8(bytes)
-                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "input is not UTF-8"))
+                String::from_utf8(bytes).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "input is not UTF-8")
+                })
             });
             let _ = tx.send(out);
         });
@@ -321,7 +323,9 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
         AdapterKind::Jellyfin => "Jellyfin API key / access token (input hidden): ",
         AdapterKind::Plex => "Plex X-Plex-Token (input hidden): ",
         AdapterKind::Webdav if options.username.is_some() => "WebDAV password (input hidden): ",
-        AdapterKind::Webdav => "WebDAV Bearer token (leave blank if unauthenticated, input hidden): ",
+        AdapterKind::Webdav => {
+            "WebDAV Bearer token (leave blank if unauthenticated, input hidden): "
+        }
     };
     let cred_required = options.kind != AdapterKind::Webdav;
     let secret_val = read_secret_from_stdin(prompt, cred_required).await?;
@@ -357,9 +361,8 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
 
     let mut warnings: Vec<String> = Vec::new();
     if parsed_url.scheme() == "http" && (adapter.token.is_some() || adapter.password.is_some()) {
-        warnings.push(
-            "Warning: adapter credentials will be sent over plain HTTP on your LAN.".into(),
-        );
+        warnings
+            .push("Warning: adapter credentials will be sent over plain HTTP on your LAN.".into());
     }
 
     let mut validated = None;
@@ -369,7 +372,9 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
         let probe = adapter_impl(adapter.kind)
             .probe(&http, &adapter, &device_id)
             .await
-            .map_err(|err| anyhow!("adapter check failed: {err}. Use --no-validate to save anyway"))?;
+            .map_err(|err| {
+                anyhow!("adapter check failed: {err}. Use --no-validate to save anyway")
+            })?;
         if adapter.name.is_none() {
             adapter.name = probe.server_name;
         }
@@ -411,7 +416,10 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
         options.id,
         info.origin.as_deref().unwrap_or("?"),
         config.secrets_path.display(),
-        warnings.iter().map(|w| format!("\n{w}")).collect::<String>()
+        warnings
+            .iter()
+            .map(|w| format!("\n{w}"))
+            .collect::<String>()
     );
     Ok(Output::new(json!({
         "id": options.id,
@@ -461,7 +469,10 @@ pub(super) async fn test(cli: &CliOptions, id: String) -> Result<Output> {
     let http = AdapterHttp::new()?;
     let device_id = format!("velvet-cli-{id}");
     let started = Instant::now();
-    match adapter_impl(secret.kind).probe(&http, secret, &device_id).await {
+    match adapter_impl(secret.kind)
+        .probe(&http, secret, &device_id)
+        .await
+    {
         Ok(res) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let scope_tag = if res.lan { "LAN" } else { "Direct" };

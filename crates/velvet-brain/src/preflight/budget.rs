@@ -436,20 +436,42 @@ mod tests {
     async fn settle_refunds_unused_tokens_once_to_the_charged_bucket() {
         let pool = pool(4, 1);
         // Burst 10: prepay 7, use 2 -> 5 come back (3 + 5 = 8 available).
-        let permit = pool.acquire(&["rd"], Priority::Interactive, 7.0, soon(5)).await.unwrap();
+        let permit = pool
+            .acquire(&["rd"], Priority::Interactive, 7.0, soon(5))
+            .await
+            .unwrap();
         permit.settle(2.0);
         let started = Instant::now();
-        let p = pool.acquire(&["rd"], Priority::Interactive, 8.0, soon(5)).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::ZERO, "the refund is immediately usable");
+        let p = pool
+            .acquire(&["rd"], Priority::Interactive, 8.0, soon(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "the refund is immediately usable"
+        );
         // Using more than was prepaid refunds nothing (never mints tokens).
         p.settle(100.0);
         let started = Instant::now();
-        let _p = pool.acquire(&["rd"], Priority::Interactive, 1.0, soon(5)).await.unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(400), "the bucket was empty");
+        let _p = pool
+            .acquire(&["rd"], Priority::Interactive, 1.0, soon(5))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(400),
+            "the bucket was empty"
+        );
         // Another provider's bucket is untouched by rd's settlement.
-        let other = pool.acquire(&["pm"], Priority::Interactive, 10.0, soon(5)).await.unwrap();
+        let other = pool
+            .acquire(&["pm"], Priority::Interactive, 10.0, soon(5))
+            .await
+            .unwrap();
         other.settle(0.0);
-        let full = pool.acquire(&["pm"], Priority::Interactive, 10.0, soon(5)).await.unwrap();
+        let full = pool
+            .acquire(&["pm"], Priority::Interactive, 10.0, soon(5))
+            .await
+            .unwrap();
         drop(full);
     }
 

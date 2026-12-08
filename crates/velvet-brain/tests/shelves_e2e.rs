@@ -32,7 +32,10 @@ fn require_plugin(name: &str) -> Option<PathBuf> {
         eprintln!("SKIP (VELVET_SKIP_PLUGINS=1): {} missing", path.display());
         return None;
     }
-    panic!("{} missing — run ./plugins/build.sh (or set VELVET_SKIP_PLUGINS=1)", path.display());
+    panic!(
+        "{} missing — run ./plugins/build.sh (or set VELVET_SKIP_PLUGINS=1)",
+        path.display()
+    );
 }
 
 fn show(id: u64, name: &str, language: &str, genres: &[u64]) -> Value {
@@ -71,10 +74,18 @@ impl HttpTransport for ShelfTransport {
                     discover_calls.fetch_add(1, Ordering::SeqCst);
                     let results: Vec<Value> = match p {
                         "1" => std::iter::once(show(900, "Edge of Night", "en", &[16, 10759]))
-                            .chain((0..7).map(|i| show(800 + i, &format!("Anime {i}"), "ja", &[16, 10765])))
-                            .chain((0..12).map(|i| show(100 + i, &format!("Drama {i}"), "en", &[18])))
+                            .chain(
+                                (0..7).map(|i| {
+                                    show(800 + i, &format!("Anime {i}"), "ja", &[16, 10765])
+                                }),
+                            )
+                            .chain(
+                                (0..12).map(|i| show(100 + i, &format!("Drama {i}"), "en", &[18])),
+                            )
                             .collect(),
-                        "2" => (0..4).map(|i| show(200 + i, &format!("Tail {i}"), "en", &[18])).collect(),
+                        "2" => (0..4)
+                            .map(|i| show(200 + i, &format!("Tail {i}"), "en", &[18]))
+                            .collect(),
                         _ => Vec::new(),
                     };
                     json!({ "page": 1, "results": results })
@@ -86,7 +97,11 @@ impl HttpTransport for ShelfTransport {
                     "content_ratings": {"results": []}
                 }),
                 _ => {
-                    return Ok(OutboundResponse { status: 404, headers: vec![], body: b"{}".to_vec() });
+                    return Ok(OutboundResponse {
+                        status: 404,
+                        headers: vec![],
+                        body: b"{}".to_vec(),
+                    });
                 }
             };
             Ok(OutboundResponse {
@@ -98,14 +113,23 @@ impl HttpTransport for ShelfTransport {
     }
 }
 
-async fn brain(tmdb_key: Option<&str>) -> Option<(String, Arc<AtomicUsize>, PathBuf, tokio::task::JoinHandle<()>)> {
+async fn brain(
+    tmdb_key: Option<&str>,
+) -> Option<(
+    String,
+    Arc<AtomicUsize>,
+    PathBuf,
+    tokio::task::JoinHandle<()>,
+)> {
     let tmdb = require_plugin("tmdb")?;
     let root = std::env::temp_dir().join(format!("velvet-e2e-shelves-{}", uuid::Uuid::new_v4()));
     let plugins_dir = root.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
     std::fs::copy(&tmdb, plugins_dir.join("tmdb.component.wasm")).unwrap();
     let discover_calls = Arc::new(AtomicUsize::new(0));
-    let transport = Arc::new(ShelfTransport { discover_calls: discover_calls.clone() });
+    let transport = Arc::new(ShelfTransport {
+        discover_calls: discover_calls.clone(),
+    });
     let config = BrainConfig {
         data_dir: root.join("data"),
         plugins_dir,
@@ -115,8 +139,15 @@ async fn brain(tmdb_key: Option<&str>) -> Option<(String, Arc<AtomicUsize>, Path
         prewarm_artwork: false,
         ..Default::default()
     };
-    let secrets = SecretConfig { tmdb_api_key: tmdb_key.map(str::to_string), ..Default::default() };
-    let state = Arc::new(BrainState::new_with_plugin_transport(config, secrets, transport).await.unwrap());
+    let secrets = SecretConfig {
+        tmdb_api_key: tmdb_key.map(str::to_string),
+        ..Default::default()
+    };
+    let state = Arc::new(
+        BrainState::new_with_plugin_transport(config, secrets, transport)
+            .await
+            .unwrap(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -126,8 +157,20 @@ async fn brain(tmdb_key: Option<&str>) -> Option<(String, Arc<AtomicUsize>, Path
 }
 
 async fn groups(client: &reqwest::Client, base: &str) -> Vec<String> {
-    let catalog: Value = client.get(format!("{base}/api/v1/discovery")).send().await.unwrap().json().await.unwrap();
-    catalog["categories"].as_array().unwrap().iter().map(|c| c["group"].as_str().unwrap().to_string()).collect()
+    let catalog: Value = client
+        .get(format!("{base}/api/v1/discovery"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    catalog["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["group"].as_str().unwrap().to_string())
+        .collect()
 }
 
 async fn page(client: &reqwest::Client, base: &str, feed: &str, page: u32) -> FeedPageResponse {
@@ -158,10 +201,23 @@ async fn network_shelf_drops_anime_after_paging_is_decided_and_caches_confirmed_
     let first = page(&client, &base, "network:tv:213", 1).await;
     assert_eq!(first.title, "Netflix");
     assert_eq!(first.section, "tv");
-    assert!(first.has_more, "has_more follows TMDb's full page, not the filtered rows");
+    assert!(
+        first.has_more,
+        "has_more follows TMDb's full page, not the filtered rows"
+    );
     assert_eq!(first.items.len(), 12);
-    assert!(first.items.iter().all(|item| item.kind == MediaKind::Series), "{:?}", first.items.iter().map(|i| &i.id).collect::<Vec<_>>());
-    assert!(!first.items.iter().any(|item| item.id.ends_with(":900")), "enriched-to-Anime hero is dropped too");
+    assert!(
+        first
+            .items
+            .iter()
+            .all(|item| item.kind == MediaKind::Series),
+        "{:?}",
+        first.items.iter().map(|i| &i.id).collect::<Vec<_>>()
+    );
+    assert!(
+        !first.items.iter().any(|item| item.id.ends_with(":900")),
+        "enriched-to-Anime hero is dropped too"
+    );
 
     let second = page(&client, &base, "network:tv:213", 2).await;
     assert_eq!(second.items.len(), 4);
@@ -174,11 +230,19 @@ async fn network_shelf_drops_anime_after_paging_is_decided_and_caches_confirmed_
     assert_eq!(discover_calls.load(Ordering::SeqCst), calls + 1);
     let again = page(&client, &base, "network:tv:213", 3).await;
     assert!(again.items.is_empty());
-    assert_eq!(discover_calls.load(Ordering::SeqCst), calls + 1, "the confirmed-empty shelf page is served from cache");
+    assert_eq!(
+        discover_calls.load(Ordering::SeqCst),
+        calls + 1,
+        "the confirmed-empty shelf page is served from cache"
+    );
 
     // Uncurated or plugin-routed shelf keys never reach the component.
     for bad in ["network:tv:214", "tmdb%2Fnetwork:tv:213"] {
-        let res = client.get(format!("{base}/api/v1/feed/{bad}?page=1")).send().await.unwrap();
+        let res = client
+            .get(format!("{base}/api/v1/feed/{bad}?page=1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST, "{bad}");
     }
     assert_eq!(discover_calls.load(Ordering::SeqCst), calls + 1);
@@ -195,7 +259,10 @@ async fn unkeyed_tmdb_keeps_popular_tabs_by_leaving_shelves_out_of_discovery() {
     let client = reqwest::Client::new();
     let served = groups(&client, &base).await;
     assert!(!served.is_empty());
-    assert!(!served.iter().any(|g| g == "studio" || g == "network"), "{served:?}");
+    assert!(
+        !served.iter().any(|g| g == "studio" || g == "network"),
+        "{served:?}"
+    );
     assert_eq!(discover_calls.load(Ordering::SeqCst), 0);
     server.abort();
     let _ = std::fs::remove_dir_all(&root);

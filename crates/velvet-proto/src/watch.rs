@@ -61,7 +61,11 @@ impl Audience {
         match self.kind {
             AudienceKind::Everyone => Some("household".into()),
             AudienceKind::Viewer => {
-                let name = self.name.as_deref().map(str::trim).filter(|n| !n.is_empty())?;
+                let name = self
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())?;
                 Some(format!("viewer:{}", name.to_lowercase()))
             }
             AudienceKind::Guest => None,
@@ -526,24 +530,39 @@ mod tests {
 
         session.audio_tracks = vec![
             WatchAudioTrack {
-                index: 0, label: "Italian · AC-3 5.1".into(), lang: Some("it".into()),
-                codec: Some("ac3".into()), channels: Some(6), is_default: true,
+                index: 0,
+                label: "Italian · AC-3 5.1".into(),
+                lang: Some("it".into()),
+                codec: Some("ac3".into()),
+                channels: Some(6),
+                is_default: true,
             },
             WatchAudioTrack {
-                index: 2, label: "Track 3".into(), lang: None, codec: None, channels: None, is_default: false,
+                index: 2,
+                label: "Track 3".into(),
+                lang: None,
+                codec: None,
+                channels: None,
+                is_default: false,
             },
         ];
         session.audio_index = Some(0);
         session.preferred_subtitle_lang = Some("it".into());
         let wire = to_value(&session).unwrap();
-        assert_eq!(wire["audio_tracks"], json!([
-            {"index": 0, "label": "Italian · AC-3 5.1", "lang": "it", "codec": "ac3", "channels": 6, "is_default": true},
-            {"index": 2, "label": "Track 3"},
-        ]));
+        assert_eq!(
+            wire["audio_tracks"],
+            json!([
+                {"index": 0, "label": "Italian · AC-3 5.1", "lang": "it", "codec": "ac3", "channels": 6, "is_default": true},
+                {"index": 2, "label": "Track 3"},
+            ])
+        );
         assert_eq!(wire["audio_index"], 0);
         assert_eq!(wire["preferred_subtitle_lang"], "it");
         assert_eq!(wire["auto_subtitle"], serde_json::Value::Null);
-        assert_eq!(serde_json::from_value::<WatchSession>(wire).unwrap(), session);
+        assert_eq!(
+            serde_json::from_value::<WatchSession>(wire).unwrap(),
+            session
+        );
 
         let sub = WatchSubtitle {
             id: 2,
@@ -562,11 +581,15 @@ mod tests {
         assert_eq!(sub_wire["role"], "signs");
         assert_eq!(sub_wire["detail"], "Signs & Songs [GJM]");
         assert_eq!(sub_wire["progressive"], true);
-        assert_eq!(serde_json::from_value::<WatchSubtitle>(sub_wire).unwrap(), sub);
+        assert_eq!(
+            serde_json::from_value::<WatchSubtitle>(sub_wire).unwrap(),
+            sub
+        );
         let unknown_sub: WatchSubtitle = serde_json::from_value(json!({
             "id": 0, "label": "English", "vtt_url": "/a", "playlist_url": "/b",
             "origin": "future_origin", "role": "future_role"
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(unknown_sub.origin, Some(SubtitleOrigin::Unknown));
         assert_eq!(unknown_sub.role, Some(SubtitleRole::Unknown));
         assert!(!unknown_sub.progressive);
@@ -574,7 +597,8 @@ mod tests {
 
     #[test]
     fn plan_request_round_trips_minimal_and_full() {
-        let minimal: PlanRequest = serde_json::from_str(r#"{"intent":"catch","from":"tv-1"}"#).unwrap();
+        let minimal: PlanRequest =
+            serde_json::from_str(r#"{"intent":"catch","from":"tv-1"}"#).unwrap();
         assert_eq!(minimal.intent, PlanIntent::Catch);
         assert_eq!(minimal.from.as_deref(), Some("tv-1"));
         assert!(minimal.media.is_none());
@@ -592,26 +616,54 @@ mod tests {
                 ..Default::default()
             }),
             start_secs: Some(4313.0),
-            audience: Some(Audience { kind: AudienceKind::Guest, name: None }),
+            audience: Some(Audience {
+                kind: AudienceKind::Guest,
+                name: None,
+            }),
             idempotency_key: Some("k-1".into()),
             ..Default::default()
         };
-        let back: PlanRequest = serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        let back: PlanRequest =
+            serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
         assert_eq!(back, full);
     }
 
     #[test]
     fn audience_maps_to_viewer_ids_and_guest_saves_nothing() {
-        assert_eq!(Audience::default().viewer_id().as_deref(), Some("household"));
-        let sam = Audience { kind: AudienceKind::Viewer, name: Some(" Sam ".into()) };
+        assert_eq!(
+            Audience::default().viewer_id().as_deref(),
+            Some("household")
+        );
+        let sam = Audience {
+            kind: AudienceKind::Viewer,
+            name: Some(" Sam ".into()),
+        };
         assert_eq!(sam.viewer_id().as_deref(), Some("viewer:sam"));
-        assert_eq!(Audience { kind: AudienceKind::Guest, name: None }.viewer_id(), None);
-        assert_eq!(Audience { kind: AudienceKind::Viewer, name: None }.viewer_id(), None);
+        assert_eq!(
+            Audience {
+                kind: AudienceKind::Guest,
+                name: None
+            }
+            .viewer_id(),
+            None
+        );
+        assert_eq!(
+            Audience {
+                kind: AudienceKind::Viewer,
+                name: None
+            }
+            .viewer_id(),
+            None
+        );
     }
 
     #[test]
     fn commit_state_wire_names() {
-        for state in [CommitState::Confirmed, CommitState::SentUnconfirmed, CommitState::Stale] {
+        for state in [
+            CommitState::Confirmed,
+            CommitState::SentUnconfirmed,
+            CommitState::Stale,
+        ] {
             assert_eq!(CommitState::parse(state.as_str()), Some(state));
             assert_eq!(serde_json::to_value(state).unwrap(), state.as_str());
         }
@@ -630,7 +682,10 @@ mod tests {
         assert!(!minimal.night_mix);
 
         let generic = crate::DeviceProfile::generic("unknown");
-        assert!(generic.model.is_empty(), "neutral fallback must never inherit model-keyed outcomes");
+        assert!(
+            generic.model.is_empty(),
+            "neutral fallback must never inherit model-keyed outcomes"
+        );
         assert!(generic.supports_hevc);
         assert!(!generic.supports_dolby_vision);
         assert!(generic.supports_hdr10);
@@ -650,9 +705,18 @@ mod tests {
         );
         assert_eq!(phone_sdr.device_class, crate::DeviceClass::Browser);
         assert!(phone_sdr.model.is_empty());
-        assert_eq!(phone_sdr.max_height, 1080, "browser floor avoids vetoing 1080p on small phones");
-        assert!(phone_sdr.supports_hevc, "8-bit HEVC stays enabled for ranking; 10-bit is gated by hdr10/lanes");
-        assert!(!phone_sdr.supports_hdr10, "HDR10 requires 10-bit decode and HDR display");
+        assert_eq!(
+            phone_sdr.max_height, 1080,
+            "browser floor avoids vetoing 1080p on small phones"
+        );
+        assert!(
+            phone_sdr.supports_hevc,
+            "8-bit HEVC stays enabled for ranking; 10-bit is gated by hdr10/lanes"
+        );
+        assert!(
+            !phone_sdr.supports_hdr10,
+            "HDR10 requires 10-bit decode and HDR display"
+        );
         assert!(!phone_sdr.supports_dolby_vision);
         assert_eq!(phone_sdr.max_bitrate_mbps, 20);
     }

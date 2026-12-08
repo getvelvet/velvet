@@ -47,10 +47,11 @@ pub(crate) struct SavedCache {
 
 impl SavedCache {
     pub(crate) fn insert(&mut self, entry: SavedEntry) {
-        if let Some(old) = self.by_key.insert(entry.canonical_key.clone(), entry.clone())
+        if let Some(old) = self
+            .by_key
+            .insert(entry.canonical_key.clone(), entry.clone())
             && let Some(old_wid) = old.work_id
-            && self.by_work_id.get(&old_wid).map(String::as_str)
-                == Some(old.canonical_key.as_str())
+            && self.by_work_id.get(&old_wid).map(String::as_str) == Some(old.canonical_key.as_str())
         {
             self.by_work_id.remove(&old_wid);
         }
@@ -182,7 +183,11 @@ impl VelvetDb {
                     .and_then(|raw| raw.parse::<i64>().ok())
                     .filter(|&id| id > 0)
             })
-            .or_else(|| read(&self.cache.works).get(canonical_key).map(|w| w.work_id))
+            .or_else(|| {
+                read(&self.cache.works)
+                    .get(canonical_key)
+                    .map(|w| w.work_id)
+            })
     }
 
     /// O(1) memory check whether `media_id` (or its canonical alias / `work_id`) is saved.
@@ -256,7 +261,10 @@ impl VelvetDb {
                 .as_ref()
                 .map(|e| e.canonical_key.clone())
                 .unwrap_or_else(|| canonical_key.clone());
-            let saved_at = existing.as_ref().map(|e| e.saved_at).unwrap_or_else(Utc::now);
+            let saved_at = existing
+                .as_ref()
+                .map(|e| e.saved_at)
+                .unwrap_or_else(Utc::now);
             let saved_at_str = saved_at.to_rfc3339_opts(SecondsFormat::Nanos, true);
             let final_title = if !title.trim().is_empty() {
                 title.trim().to_string()
@@ -411,7 +419,8 @@ impl VelvetDb {
         page: u32,
         page_size: usize,
     ) -> Result<(Vec<MediaItem>, bool)> {
-        self.saved_items_filtered(section, page, page_size, |_| true).await
+        self.saved_items_filtered(section, page, page_size, |_| true)
+            .await
     }
 
     /// Paginated Saved titles filtered by `keep_item` *before* slicing the page window,
@@ -430,7 +439,11 @@ impl VelvetDb {
             return Ok((Vec::new(), false));
         }
         // Refresh cache if a cancelled commit left `publishing` set.
-        if self.cache.publishing.load(std::sync::atomic::Ordering::Acquire) {
+        if self
+            .cache
+            .publishing
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             let _conn = self.lock_conn().await?;
         }
         let mut entries: Vec<SavedEntry> = {
@@ -439,8 +452,12 @@ impl VelvetDb {
                 .by_key
                 .values()
                 .filter(|entry| match section {
-                    "movies" => entry.kind == MediaKind::Movie && !entry.canonical_key.starts_with("show:"),
-                    "tv" | "anime" => entry.kind != MediaKind::Movie || entry.canonical_key.starts_with("show:"),
+                    "movies" => {
+                        entry.kind == MediaKind::Movie && !entry.canonical_key.starts_with("show:")
+                    }
+                    "tv" | "anime" => {
+                        entry.kind != MediaKind::Movie || entry.canonical_key.starts_with("show:")
+                    }
                     _ => true,
                 })
                 .cloned()
@@ -468,8 +485,11 @@ impl VelvetDb {
             let payloads = self.fetch_catalog_payloads_for_keys(&keys).await?;
             for entry in chunk {
                 let prefer_anime = entry.kind == MediaKind::Anime;
-                let catalog_item =
-                    Self::catalog_item_for_history_key(&entry.canonical_key, prefer_anime, &payloads);
+                let catalog_item = Self::catalog_item_for_history_key(
+                    &entry.canonical_key,
+                    prefer_anime,
+                    &payloads,
+                );
                 let (mut prog, any_anime_row) = self.latest_progress_for_key(&entry.canonical_key);
                 let is_anime_hint = prefer_anime || any_anime_row;
                 let mut item = match catalog_item {
@@ -485,7 +505,9 @@ impl VelvetDb {
                     None => fallback_item_for_saved(entry, None),
                 };
                 if let Some(ref mut p) = prog {
-                    let kind_hint = if item.kind != MediaKind::Movie && (item_is_anime(&item) || is_anime_hint) {
+                    let kind_hint = if item.kind != MediaKind::Movie
+                        && (item_is_anime(&item) || is_anime_hint)
+                    {
                         MediaKind::Anime
                     } else {
                         item.kind
@@ -498,8 +520,12 @@ impl VelvetDb {
                 let keep = match section {
                     "all" => true,
                     "movies" => item.kind == MediaKind::Movie,
-                    "anime" => item.kind != MediaKind::Movie && (item_is_anime(&item) || prefer_anime),
-                    "tv" => item.kind != MediaKind::Movie && !(item_is_anime(&item) || prefer_anime),
+                    "anime" => {
+                        item.kind != MediaKind::Movie && (item_is_anime(&item) || prefer_anime)
+                    }
+                    "tv" => {
+                        item.kind != MediaKind::Movie && !(item_is_anime(&item) || prefer_anime)
+                    }
                     _ => false,
                 };
                 if keep && keep_item(&item) {
@@ -528,7 +554,9 @@ impl VelvetDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let (items, _) = self.saved_items("all", 1, limit.saturating_mul(2).max(32)).await?;
+        let (items, _) = self
+            .saved_items("all", 1, limit.saturating_mul(2).max(32))
+            .await?;
         let mut out = Vec::new();
         for item in items {
             if item.poster_path.is_some() || item.backdrop_path.is_some() {
@@ -593,7 +621,13 @@ mod tests {
 
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let (k2, _) = db
-            .set_saved("series:1399", MediaKind::Series, "Game of Thrones", None, true)
+            .set_saved(
+                "series:1399",
+                MediaKind::Series,
+                "Game of Thrones",
+                None,
+                true,
+            )
             .await
             .unwrap();
         assert_eq!(k2, "show:1399");

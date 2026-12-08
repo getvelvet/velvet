@@ -152,15 +152,21 @@ async fn build_library_views(state: &BrainState) -> Result<Vec<SetupLocalLibrary
         .db
         .local_libraries()
         .await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "local inventory unavailable"))?
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "local inventory unavailable",
+            )
+        })?
         .into_iter()
         .map(|r| (r.library_id.clone(), r))
         .collect();
-    let counts = state
-        .db
-        .local_library_counts()
-        .await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "local inventory unavailable"))?;
+    let counts = state.db.local_library_counts().await.map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "local inventory unavailable",
+        )
+    })?;
 
     Ok(configs
         .into_iter()
@@ -283,12 +289,11 @@ async fn add_library(
 
     // Run mutation in an owned task so an HTTP disconnect cannot interrupt commit/rollback.
     let state_for_op = state.clone();
-    let (created, setup_completed) = tokio::spawn(async move {
-        state_for_op.add_local_library(cfg).await
-    })
-    .await
-    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "library mutation failed"))?
-    .map_err(map_edit_error)?;
+    let (created, setup_completed) =
+        tokio::spawn(async move { state_for_op.add_local_library(cfg).await })
+            .await
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "library mutation failed"))?
+            .map_err(map_edit_error)?;
 
     tracing::info!(
         library_id = %created.id,
@@ -301,7 +306,12 @@ async fn add_library(
         .await?
         .into_iter()
         .find(|v| v.id == created.id)
-        .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "library not visible after add"))?;
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "library not visible after add",
+            )
+        })?;
 
     Ok((
         StatusCode::CREATED,
@@ -350,12 +360,11 @@ async fn update_library(
 
     let state_for_op = state.clone();
     let id_for_op = id.clone();
-    let (updated, setup_completed) = tokio::spawn(async move {
-        state_for_op.update_local_library(id_for_op, patch).await
-    })
-    .await
-    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "library mutation failed"))?
-    .map_err(map_edit_error)?;
+    let (updated, setup_completed) =
+        tokio::spawn(async move { state_for_op.update_local_library(id_for_op, patch).await })
+            .await
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "library mutation failed"))?
+            .map_err(map_edit_error)?;
 
     tracing::info!(
         library_id = %updated.id,
@@ -435,7 +444,9 @@ fn map_edit_error(err: LibraryEditError) -> ApiError {
             StatusCode::CONFLICT,
             "CONFIG_NOT_FILE_BACKED",
             "running brain is not backed by a writable velvet.toml file",
-            Some("Start velvet-brain with a velvet.toml config file to manage local libraries over HTTP."),
+            Some(
+                "Start velvet-brain with a velvet.toml config file to manage local libraries over HTTP.",
+            ),
         ),
         LibraryEditError::InvalidInput(msg) => coded_error(
             StatusCode::BAD_REQUEST,
@@ -445,10 +456,7 @@ fn map_edit_error(err: LibraryEditError) -> ApiError {
         ),
         LibraryEditError::PolicyViolation(err) => {
             let issue = classify_policy_error(&err);
-            let status = if matches!(
-                issue.code.as_str(),
-                "overlapping_root" | "duplicate_id"
-            ) {
+            let status = if matches!(issue.code.as_str(), "overlapping_root" | "duplicate_id") {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::UNPROCESSABLE_ENTITY

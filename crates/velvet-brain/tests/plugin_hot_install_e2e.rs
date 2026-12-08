@@ -98,8 +98,10 @@ async fn restart(plugins_dir: &Path, cache: &Path) -> (usize, LoadCounters) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hot_install_compiles_each_new_component_once_on_the_live_engine() {
-    let wasm = |id: &str| plugin_components::component("pack", id).map(|path| fs::read(path).unwrap());
-    let (Some(comet), Some(torrentio), Some(torz)) = (wasm("comet"), wasm("torrentio"), wasm("torz"))
+    let wasm =
+        |id: &str| plugin_components::component("pack", id).map(|path| fs::read(path).unwrap());
+    let (Some(comet), Some(torrentio), Some(torz)) =
+        (wasm("comet"), wasm("torrentio"), wasm("torz"))
     else {
         return;
     };
@@ -132,7 +134,11 @@ async fn a_hot_install_compiles_each_new_component_once_on_the_live_engine() {
             .with_plugin_fetcher(releases.clone()),
     );
     let boot = load_counters().since(&boot);
-    assert_eq!((boot.engines_built, boot.cranelift_compiles), (1, 1), "cold boot: {boot:?}");
+    assert_eq!(
+        (boot.engines_built, boot.cranelift_compiles),
+        (1, 1),
+        "cold boot: {boot:?}"
+    );
     #[cfg(unix)]
     assert_eq!(artifacts(&cache).len(), 1);
 
@@ -143,7 +149,11 @@ async fn a_hot_install_compiles_each_new_component_once_on_the_live_engine() {
         (format!("torz{SUFFIX}"), torz),
     ]);
     let url = "https://releases.example.com/v1/providers.tar.gz";
-    releases.0.lock().unwrap().insert(url.to_owned(), archive.clone());
+    releases
+        .0
+        .lock()
+        .unwrap()
+        .insert(url.to_owned(), archive.clone());
     let before = load_counters();
     let outcome = state
         .install_plugin_bench(url, Sha256::digest(&archive).into())
@@ -153,16 +163,33 @@ async fn a_hot_install_compiles_each_new_component_once_on_the_live_engine() {
     assert!(outcome.reloaded);
     assert_eq!(outcome.installed.len(), 2);
     assert_eq!(state.plugins.loaded_plugins().len(), 3);
-    assert_eq!(cost.cranelift_compiles, 2, "one compile per new component: {cost:?}");
-    assert_eq!(cost.engines_built, 0, "validation shares the live engine: {cost:?}");
-    assert_eq!(cost.cwasm_deserializes, 0, "installed plugins are not reloaded: {cost:?}");
+    assert_eq!(
+        cost.cranelift_compiles, 2,
+        "one compile per new component: {cost:?}"
+    );
+    assert_eq!(
+        cost.engines_built, 0,
+        "validation shares the live engine: {cost:?}"
+    );
+    assert_eq!(
+        cost.cwasm_deserializes, 0,
+        "installed plugins are not reloaded: {cost:?}"
+    );
     #[cfg(unix)]
-    assert_eq!(artifacts(&cache).len(), 3, "the install's artifacts are cached");
+    assert_eq!(
+        artifacts(&cache).len(),
+        3,
+        "the install's artifacts are cached"
+    );
 
     // A new release of one installed plugin: one compile.
     let release = upgraded(&torrentio, "v2");
     let url = format!("https://releases.example.com/v2/torrentio{SUFFIX}");
-    releases.0.lock().unwrap().insert(url.clone(), release.clone());
+    releases
+        .0
+        .lock()
+        .unwrap()
+        .insert(url.clone(), release.clone());
     let before = load_counters();
     let outcome = state
         .install_plugin_bench(&url, Sha256::digest(&release).into())
@@ -172,18 +199,35 @@ async fn a_hot_install_compiles_each_new_component_once_on_the_live_engine() {
     assert!(outcome.reloaded);
     assert_eq!(state.plugins.loaded_plugins().len(), 3);
     assert_eq!(
-        (cost.cranelift_compiles, cost.engines_built, cost.cwasm_deserializes),
+        (
+            cost.cranelift_compiles,
+            cost.engines_built,
+            cost.cwasm_deserializes
+        ),
         (1, 0, 0),
         "same-id upgrade: {cost:?}"
     );
-    assert_eq!(fs::read(plugins_dir.join(format!("torrentio{SUFFIX}"))).unwrap(), release);
+    assert_eq!(
+        fs::read(plugins_dir.join(format!("torrentio{SUFFIX}"))).unwrap(),
+        release
+    );
 
     // Standalone reload of an unchanged directory: nothing compiled or read.
-    let names = ["comet", "torrentio", "torz"].map(|id| format!("{id}{SUFFIX}")).into();
+    let names = ["comet", "torrentio", "torz"]
+        .map(|id| format!("{id}{SUFFIX}"))
+        .into();
     let before = load_counters();
-    state.plugins.reload_components_checked(&plugins_dir, &names).await.unwrap();
+    state
+        .plugins
+        .reload_components_checked(&plugins_dir, &names)
+        .await
+        .unwrap();
     let cost = load_counters().since(&before);
-    assert_eq!((cost.cranelift_compiles, cost.cwasm_deserializes), (0, 0), "reload: {cost:?}");
+    assert_eq!(
+        (cost.cranelift_compiles, cost.cwasm_deserializes),
+        (0, 0),
+        "reload: {cost:?}"
+    );
 
     // Validation never reached the network.
     assert_eq!(validation_egress_attempts(), 0);
@@ -195,8 +239,15 @@ async fn a_hot_install_compiles_each_new_component_once_on_the_live_engine() {
         // The superseded release stays cached for a rollback; everything is
         // owner-only.
         let cached = artifacts(&cache);
-        assert_eq!(cached.len(), 4, "three live artifacts and the superseded one: {cached:?}");
-        for path in fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().path()) {
+        assert_eq!(
+            cached.len(),
+            4,
+            "three live artifacts and the superseded one: {cached:?}"
+        );
+        for path in fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+        {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
             assert_eq!(mode, 0o600, "{}", path.display());
@@ -205,7 +256,11 @@ async fn a_hot_install_compiles_each_new_component_once_on_the_live_engine() {
         // A restart compiles nothing: the hot-installed artifacts authenticate.
         let (loaded, cost) = restart(&plugins_dir, &cache).await;
         assert_eq!(loaded, 3);
-        assert_eq!((cost.cranelift_compiles, cost.cwasm_deserializes), (0, 3), "warm restart: {cost:?}");
+        assert_eq!(
+            (cost.cranelift_compiles, cost.cwasm_deserializes),
+            (0, 3),
+            "warm restart: {cost:?}"
+        );
 
         // Altered artifacts (one flipped bit each, permissions intact) are
         // refused and rebuilt, and the rebuilt ones load on the next restart.
@@ -217,9 +272,17 @@ async fn a_hot_install_compiles_each_new_component_once_on_the_live_engine() {
         }
         let (loaded, cost) = restart(&plugins_dir, &cache).await;
         assert_eq!(loaded, 3);
-        assert_eq!((cost.cranelift_compiles, cost.cwasm_deserializes), (3, 0), "tampered cache: {cost:?}");
+        assert_eq!(
+            (cost.cranelift_compiles, cost.cwasm_deserializes),
+            (3, 0),
+            "tampered cache: {cost:?}"
+        );
         let (loaded, cost) = restart(&plugins_dir, &cache).await;
         assert_eq!(loaded, 3);
-        assert_eq!((cost.cranelift_compiles, cost.cwasm_deserializes), (0, 3), "repaired cache: {cost:?}");
+        assert_eq!(
+            (cost.cranelift_compiles, cost.cwasm_deserializes),
+            (0, 3),
+            "repaired cache: {cost:?}"
+        );
     }
 }

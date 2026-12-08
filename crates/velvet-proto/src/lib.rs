@@ -155,9 +155,9 @@ pub struct AdaptivePalette {
 impl Default for AdaptivePalette {
     fn default() -> Self {
         Self {
-            focus_rgb: [233, 218, 187],   // Quiet Champagne (#E9DABB)
-            ambient_rgb: [24, 19, 16],    // Smoked Espresso
-            on_focus_rgb: [18, 16, 14],   // On-Accent (#12100E)
+            focus_rgb: [233, 218, 187], // Quiet Champagne (#E9DABB)
+            ambient_rgb: [24, 19, 16],  // Smoked Espresso
+            on_focus_rgb: [18, 16, 14], // On-Accent (#12100E)
         }
     }
 }
@@ -723,7 +723,7 @@ pub struct ParsedRelease {
     pub hdr: String,     // "DV", "DV+HDR10", "HDR10+", "HDR10", "HLG", "SDR"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dv_profile: Option<DolbyVisionProfile>,
-    pub audio: String,   // "AC3", "DTS", "EAC3", "TRUEHD", "AAC", "PCM", "UNKNOWN"
+    pub audio: String,    // "AC3", "DTS", "EAC3", "TRUEHD", "AAC", "PCM", "UNKNOWN"
     pub channels: String, // "5.1", "7.1", "2.0", ""
     pub is_remux: bool,
     pub is_webdl: bool,
@@ -1654,7 +1654,10 @@ mod tests {
             r#"{"media_id":"al:21","kind":"anime","watched":true,"scope":"season","season":1,"work_id":9}"#,
         )
         .unwrap();
-        assert_eq!((tv.scope, tv.season, tv.work_id), (WatchedScope::Season, Some(1), Some(9)));
+        assert_eq!(
+            (tv.scope, tv.season, tv.work_id),
+            (WatchedScope::Season, Some(1), Some(9))
+        );
         assert!(tv.title.is_empty() && tv.episodes.is_empty() && tv.episode.is_none());
         // Phone: explicit episode list.
         let phone: MarkWatchedRequest = serde_json::from_value(serde_json::json!({
@@ -1681,10 +1684,12 @@ mod tests {
         for absent in ["season", "episode", "episodes", "work_id"] {
             assert!(wire.get(absent).is_none(), "{absent} must be omitted");
         }
-        assert!(serde_json::from_str::<MarkWatchedRequest>(
-            r#"{"media_id":"m","kind":"movie","watched":true,"scope":"cour"}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<MarkWatchedRequest>(
+                r#"{"media_id":"m","kind":"movie","watched":true,"scope":"cour"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1718,11 +1723,15 @@ mod tests {
         let raw = include_str!("../../../testdata/ssrf-vectors.json");
         let vectors: SsrfVectors = serde_json::from_str(raw).unwrap();
         for addr in &vectors.public {
-            let ip: IpAddr = addr.parse().unwrap_or_else(|e| panic!("bad ip {addr}: {e}"));
+            let ip: IpAddr = addr
+                .parse()
+                .unwrap_or_else(|e| panic!("bad ip {addr}: {e}"));
             assert!(net::is_public_ip(ip), "expected public IP: {addr}");
         }
         for addr in &vectors.non_public {
-            let ip: IpAddr = addr.parse().unwrap_or_else(|e| panic!("bad ip {addr}: {e}"));
+            let ip: IpAddr = addr
+                .parse()
+                .unwrap_or_else(|e| panic!("bad ip {addr}: {e}"));
             assert!(!net::is_public_ip(ip), "expected non-public IP: {addr}");
         }
         // SIIT, 6to4, 6to4-relay anycast, and Teredo are also non-public.
@@ -1733,13 +1742,16 @@ mod tests {
             "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
         ] {
             let ip: IpAddr = addr.parse().unwrap();
-            assert!(!net::is_public_ip(ip), "expected non-public transition IP: {addr}");
+            assert!(
+                !net::is_public_ip(ip),
+                "expected non-public transition IP: {addr}"
+            );
         }
     }
 
     fn assert_round_trip<T: Serialize + for<'de> Deserialize<'de>>(name: &str, raw: &str) {
-        let expected: serde_json::Value =
-            serde_json::from_str(raw).unwrap_or_else(|e| panic!("{name}: invalid fixture JSON: {e}"));
+        let expected: serde_json::Value = serde_json::from_str(raw)
+            .unwrap_or_else(|e| panic!("{name}: invalid fixture JSON: {e}"));
         let parsed: T = serde_json::from_value(expected.clone())
             .unwrap_or_else(|e| panic!("{name}: failed to deserialize: {e}"));
         let actual = serde_json::to_value(&parsed)
@@ -1762,12 +1774,30 @@ mod tests {
 
     #[test]
     fn canonical_wire_contract_goldens_round_trip() {
-        assert_round_trip::<HomeSnapshot>("home.json", include_str!("../../../testdata/contract/home.json"));
-        assert_round_trip::<FeedPageResponse>("feed.json", include_str!("../../../testdata/contract/feed.json"));
-        assert_round_trip::<SeriesDetailResponse>("series.json", include_str!("../../../testdata/contract/series.json"));
-        assert_round_trip::<StreamResolveResponse>("streams.json", include_str!("../../../testdata/contract/streams.json"));
-        assert_round_trip::<PairingInfo>("pairing.json", include_str!("../../../testdata/contract/pairing.json"));
-        assert_round_trip::<DeviceTelemetry>("telemetry.json", include_str!("../../../testdata/contract/telemetry.json"));
+        assert_round_trip::<HomeSnapshot>(
+            "home.json",
+            include_str!("../../../testdata/contract/home.json"),
+        );
+        assert_round_trip::<FeedPageResponse>(
+            "feed.json",
+            include_str!("../../../testdata/contract/feed.json"),
+        );
+        assert_round_trip::<SeriesDetailResponse>(
+            "series.json",
+            include_str!("../../../testdata/contract/series.json"),
+        );
+        assert_round_trip::<StreamResolveResponse>(
+            "streams.json",
+            include_str!("../../../testdata/contract/streams.json"),
+        );
+        assert_round_trip::<PairingInfo>(
+            "pairing.json",
+            include_str!("../../../testdata/contract/pairing.json"),
+        );
+        assert_round_trip::<DeviceTelemetry>(
+            "telemetry.json",
+            include_str!("../../../testdata/contract/telemetry.json"),
+        );
         assert_round_trip::<Vec<RemoteEvent>>(
             "remote_events.json",
             include_str!("../../../testdata/contract/remote_events.json"),

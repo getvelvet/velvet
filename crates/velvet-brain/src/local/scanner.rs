@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use anyhow::Result;
 use velvet_db::VelvetDb;
-use velvet_db::local::{FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalSidecar, LocalUnit};
+use velvet_db::local::{
+    FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalSidecar, LocalUnit,
+};
 
 use super::{LocalLibraryConfig, RootIssue, fs_safe, matcher, probe};
 use crate::preflight::{ProbeReport, facts_row};
@@ -1052,14 +1054,21 @@ mod tests {
             let name = format!("Clip.{i:03}.mp4");
             let path = cfg.path.join(&name);
             if i % 5 == 3 {
-                fs::File::create(&path).unwrap().set_len(fs_safe::MIN_VIDEO as u64).unwrap();
+                fs::File::create(&path)
+                    .unwrap()
+                    .set_len(fs_safe::MIN_VIDEO as u64)
+                    .unwrap();
             } else {
                 fs::write(&path, mp4::local_fixture()).unwrap();
                 valid.push(name);
             }
         }
         fs::create_dir(cfg.path.join("Clip.040.extras")).unwrap();
-        fs::write(cfg.path.join("Clip.040.extras").join("Nested.mp4"), mp4::local_fixture()).unwrap();
+        fs::write(
+            cfg.path.join("Clip.040.extras").join("Nested.mp4"),
+            mp4::local_fixture(),
+        )
+        .unwrap();
         valid.push("Clip.040.extras/Nested.mp4".into());
 
         let brain = state(&dir, cfg.clone(), false).await;

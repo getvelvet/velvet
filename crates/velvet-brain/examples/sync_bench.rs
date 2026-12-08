@@ -49,7 +49,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use velvet_artwork::image::{ImageBuffer, Rgb};
 use velvet_brain::BrainState;
-use velvet_brain::config::{BrainConfig, LocalLibraryConfig, LocalLibraryKind, write_secrets_atomic};
+use velvet_brain::config::{
+    BrainConfig, LocalLibraryConfig, LocalLibraryKind, write_secrets_atomic,
+};
 use velvet_db::VelvetDb;
 use velvet_db::adapters::{
     AdapterItem, AdapterItemUpdate, AdapterScope, AdapterSidecar, AdapterUnit, AdapterVariant,
@@ -57,7 +59,9 @@ use velvet_db::adapters::{
 };
 use velvet_db::local::{FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalUnit};
 use velvet_plugins::{AdapterSecret, SecretConfig};
-use velvet_proto::{AdapterKind, AdapterSyncState, DeviceProfile, ExternalIds, MediaKind, StreamResolveRequest};
+use velvet_proto::{
+    AdapterKind, AdapterSyncState, DeviceProfile, ExternalIds, MediaKind, StreamResolveRequest,
+};
 
 const RTT: Duration = Duration::from_millis(5);
 const RESOLVE_EVERY: Duration = Duration::from_millis(50);
@@ -127,7 +131,9 @@ impl Mock {
     }
 
     fn poster(&self, key: &str) -> Bytes {
-        let h = key.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+        let h = key
+            .bytes()
+            .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
         self.posters[h % POSTERS].clone()
     }
 
@@ -143,8 +149,10 @@ impl Mock {
 
 fn json_response(body: &Value) -> Response {
     let mut resp = (StatusCode::OK, serde_json::to_vec(body).unwrap()).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     resp
 }
 
@@ -159,7 +167,11 @@ async fn spawn(app: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
     addr
 }
@@ -346,10 +358,18 @@ fn plex_s2_episode(m: &Mock, g: usize) -> Value {
 }
 
 fn plex_page(items: Vec<Value>, start: usize, total: usize) -> Response {
-    let mut resp = json_response(&json!({"MediaContainer": {"totalSize": total, "size": items.len(), "Metadata": items}}));
+    let mut resp = json_response(
+        &json!({"MediaContainer": {"totalSize": total, "size": items.len(), "Metadata": items}}),
+    );
     let h = resp.headers_mut();
-    h.insert("X-Plex-Container-Start", HeaderValue::from_str(&start.to_string()).unwrap());
-    h.insert("X-Plex-Container-Total-Size", HeaderValue::from_str(&total.to_string()).unwrap());
+    h.insert(
+        "X-Plex-Container-Start",
+        HeaderValue::from_str(&start.to_string()).unwrap(),
+    );
+    h.insert(
+        "X-Plex-Container-Total-Size",
+        HeaderValue::from_str(&total.to_string()).unwrap(),
+    );
     resp
 }
 
@@ -369,8 +389,12 @@ async fn plex_section(
     match (section.as_str(), what.as_str()) {
         ("1", "all") => paged(&q, PLEX_MOVIES, |i| plex_movie(&m, i)),
         ("2", "all") => paged(&q, PLEX_S2_SHOWS, |i| plex_show(20_000 + i, i)),
-        ("2", "allLeaves") => paged(&q, PLEX_S2_SHOWS * PLEX_S2_EPS_PER_SHOW, |g| plex_s2_episode(&m, g)),
-        ("3", "all") => paged(&q, PLEX_S3_SHOWS, |i| plex_show(30_000 + i, PLEX_S2_SHOWS + i)),
+        ("2", "allLeaves") => paged(&q, PLEX_S2_SHOWS * PLEX_S2_EPS_PER_SHOW, |g| {
+            plex_s2_episode(&m, g)
+        }),
+        ("3", "all") => paged(&q, PLEX_S3_SHOWS, |i| {
+            plex_show(30_000 + i, PLEX_S2_SHOWS + i)
+        }),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -452,19 +476,24 @@ fn dav_list(segs: &[String]) -> DavNode {
             let Some(g) = g.strip_prefix('G').and_then(|n| n.parse::<usize>().ok()) else {
                 return DavNode::Missing;
             };
-            dirs((0..DAV_MOVIE_DIRS_PER_GROUP)
-                .map(|d| {
-                    let n = g * DAV_MOVIE_DIRS_PER_GROUP + d;
-                    format!("Dav.Film.{n:04}.{}", 1980 + n % 40)
-                })
-                .collect())
+            dirs(
+                (0..DAV_MOVIE_DIRS_PER_GROUP)
+                    .map(|d| {
+                        let n = g * DAV_MOVIE_DIRS_PER_GROUP + d;
+                        format!("Dav.Film.{n:04}.{}", 1980 + n % 40)
+                    })
+                    .collect(),
+            )
         }
         ["Movies", _, dir] => {
             let Some(n) = dir.split('.').nth(2).and_then(|n| n.parse::<usize>().ok()) else {
                 return DavNode::Missing;
             };
             let mut out = Vec::new();
-            for (f, q) in ["2160p", "1080p", "720p", "576p", "480p"].iter().enumerate() {
+            for (f, q) in ["2160p", "1080p", "720p", "576p", "480p"]
+                .iter()
+                .enumerate()
+            {
                 let idx = n * DAV_FILES_PER_MOVIE_DIR + f;
                 let stem = format!("{dir}.{q}");
                 out.push((format!("{stem}.mkv"), false, idx));
@@ -478,16 +507,18 @@ fn dav_list(segs: &[String]) -> DavNode {
         ["Shows", _] => dirs((1..=DAV_SEASONS).map(|k| format!("Season.{k}")).collect()),
         ["Shows", show, season] => {
             let (Some(n), Some(k)) = (
-                show.rsplit('.').next().and_then(|n| n.parse::<usize>().ok()),
-                season.strip_prefix("Season.").and_then(|k| k.parse::<usize>().ok()),
+                show.rsplit('.')
+                    .next()
+                    .and_then(|n| n.parse::<usize>().ok()),
+                season
+                    .strip_prefix("Season.")
+                    .and_then(|k| k.parse::<usize>().ok()),
             ) else {
                 return DavNode::Missing;
             };
             let mut out = Vec::new();
             for e in 1..=DAV_EPS_PER_SEASON {
-                let idx = 2_000
-                    + (n * DAV_SEASONS + (k - 1)) * DAV_EPS_PER_SEASON
-                    + (e - 1);
+                let idx = 2_000 + (n * DAV_SEASONS + (k - 1)) * DAV_EPS_PER_SEASON + (e - 1);
                 let stem = format!("{show}.S{k:02}E{e:02}");
                 out.push((format!("{stem}.mkv"), false, idx));
                 if idx.is_multiple_of(10) {
@@ -501,7 +532,11 @@ fn dav_list(segs: &[String]) -> DavNode {
 }
 
 fn dav_response(href: &str, collection: bool, size: u64, etag: &str) -> String {
-    let rt = if collection { "<d:resourcetype><d:collection/></d:resourcetype>" } else { "<d:resourcetype/>" };
+    let rt = if collection {
+        "<d:resourcetype><d:collection/></d:resourcetype>"
+    } else {
+        "<d:resourcetype/>"
+    };
     format!(
         "<d:response><d:href>{href}</d:href><d:propstat><d:prop>{rt}\
          <d:getetag>\"{etag}\"</d:getetag><d:getlastmodified>Mon, 01 Jan 2024 00:00:00 GMT</d:getlastmodified>\
@@ -519,11 +554,19 @@ async fn dav_handler(State(m): State<Mock>, method: Method, uri: Uri) -> Respons
     let Some(rest) = path.strip_prefix("/dav") else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let segs: Vec<String> = rest.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    let segs: Vec<String> = rest
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
     let DavNode::Dir(children) = dav_list(&segs) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let base = if segs.is_empty() { "/dav/".to_owned() } else { format!("/dav/{}/", segs.join("/")) };
+    let base = if segs.is_empty() {
+        "/dav/".to_owned()
+    } else {
+        format!("/dav/{}/", segs.join("/"))
+    };
     let mut body = String::with_capacity(256 + children.len() * 420);
     body.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\">");
     body.push_str(&dav_response(&base, true, 0, "dir"));
@@ -531,8 +574,17 @@ async fn dav_handler(State(m): State<Mock>, method: Method, uri: Uri) -> Respons
         if collection {
             body.push_str(&dav_response(&format!("{base}{name}/"), true, 0, "dir"));
         } else {
-            let size = if name.ends_with(".srt") { 40_000 } else { 2_000_000_000 };
-            body.push_str(&dav_response(&format!("{base}{name}"), false, size, &m.etag(idx)));
+            let size = if name.ends_with(".srt") {
+                40_000
+            } else {
+                2_000_000_000
+            };
+            body.push_str(&dav_response(
+                &format!("{base}{name}"),
+                false,
+                size,
+                &m.etag(idx),
+            ));
         }
     }
     body.push_str("</d:multistatus>");
@@ -617,20 +669,49 @@ fn mkv_parts(index: usize, tail_gen: u32) -> (Vec<u8>, Vec<u8>) {
         .concat(),
     );
     let track = |n: u64, kind: u64, codec: &str, extra: Vec<u8>| {
-        el(0xAE, &[uint(0xD7, n), uint(0x73C5, n), uint(0x83, kind), text(0x86, codec), extra].concat())
+        el(
+            0xAE,
+            &[
+                uint(0xD7, n),
+                uint(0x73C5, n),
+                uint(0x83, kind),
+                text(0x86, codec),
+                extra,
+            ]
+            .concat(),
+        )
     };
     let tracks = el(
         TRACKS,
         &[
-            track(1, 1, "V_MPEG4/ISO/AVC", el(0xE0, &[uint(0xB0, 1920), uint(0xBA, 1080)].concat())),
-            track(2, 2, "A_AAC", [text(0x22B59C, "eng"), el(0xE1, &uint(0x9F, 2))].concat()),
+            track(
+                1,
+                1,
+                "V_MPEG4/ISO/AVC",
+                el(0xE0, &[uint(0xB0, 1920), uint(0xBA, 1080)].concat()),
+            ),
+            track(
+                2,
+                2,
+                "A_AAC",
+                [text(0x22B59C, "eng"), el(0xE1, &uint(0x9F, 2))].concat(),
+            ),
         ]
         .concat(),
     );
     let void = el(VOID, format!("tail-{index:05}-{tail_gen:08}").as_bytes());
     let cues = el(CUES, &[0u8; 512]);
-    let seek = |target: u32, pos: u64| el(0x4DBB, &[el(0x53AB, &id_bytes(target)), uint(0x53AC, pos)].concat());
-    let seek_len = el(SEEK_HEAD, &[seek(INFO, 0), seek(TRACKS, 0), seek(CUES, 0)].concat()).len() as u64;
+    let seek = |target: u32, pos: u64| {
+        el(
+            0x4DBB,
+            &[el(0x53AB, &id_bytes(target)), uint(0x53AC, pos)].concat(),
+        )
+    };
+    let seek_len = el(
+        SEEK_HEAD,
+        &[seek(INFO, 0), seek(TRACKS, 0), seek(CUES, 0)].concat(),
+    )
+    .len() as u64;
     let seg_header_len = 4 + 8;
     let seg_len = LOCAL_FILE_SIZE - ebml.len() as u64 - seg_header_len;
     let tail_len = (void.len() + cues.len()) as u64;
@@ -641,7 +722,12 @@ fn mkv_parts(index: usize, tail_gen: u32) -> (Vec<u8>, Vec<u8>) {
     let cues_pos = seg_len - cues.len() as u64;
     let seek_head = el(
         SEEK_HEAD,
-        &[seek(INFO, info_pos), seek(TRACKS, tracks_pos), seek(CUES, cues_pos)].concat(),
+        &[
+            seek(INFO, info_pos),
+            seek(TRACKS, tracks_pos),
+            seek(CUES, cues_pos),
+        ]
+        .concat(),
     );
     let mut cluster_header = id_bytes(CLUSTER);
     cluster_header.extend_from_slice(&size8(cluster_payload));
@@ -660,16 +746,26 @@ fn mkv_parts(index: usize, tail_gen: u32) -> (Vec<u8>, Vec<u8>) {
 fn write_mkv(path: &Path, index: usize, tail_gen: u32, bump: u64) {
     use std::io::{Seek, SeekFrom, Write};
     let (head, tail) = mkv_parts(index, tail_gen);
-    let mut file = File::options().create(true).write(true).truncate(false).open(path).unwrap();
+    let mut file = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .unwrap();
     file.set_len(LOCAL_FILE_SIZE).unwrap();
     file.write_all(&head).unwrap();
-    file.seek(SeekFrom::Start(LOCAL_FILE_SIZE - tail.len() as u64)).unwrap();
+    file.seek(SeekFrom::Start(LOCAL_FILE_SIZE - tail.len() as u64))
+        .unwrap();
     file.write_all(&tail).unwrap();
-    file.set_modified(SystemTime::now() + Duration::from_secs(bump)).unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(bump))
+        .unwrap();
 }
 
 fn local_path(root: &Path, dir: &str, index: usize) -> PathBuf {
-    root.join(dir).join(format!("Local.Show.{dir}.S01E{:02}.mkv", index % LOCAL_FILES_PER_DIR + 1))
+    root.join(dir).join(format!(
+        "Local.Show.{dir}.S01E{:02}.mkv",
+        index % LOCAL_FILES_PER_DIR + 1
+    ))
 }
 
 fn build_local_tree(root: &Path) -> Vec<PathBuf> {
@@ -697,11 +793,19 @@ fn apply_delta(root: &Path, files: &[PathBuf], holdout: bool) -> Vec<String> {
         let index = offset + k * 200;
         write_mkv(&files[index], index, 1, 5);
         rewritten.push(
-            files[index].strip_prefix(root).unwrap().to_string_lossy().into_owned(),
+            files[index]
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
         );
     }
     for d in 0..2 {
-        let dir = if holdout { format!("Holdout{d}") } else { format!("Added{d}") };
+        let dir = if holdout {
+            format!("Holdout{d}")
+        } else {
+            format!("Added{d}")
+        };
         fs::create_dir_all(root.join(&dir)).unwrap();
         for f in 0..5 {
             let index = 10_000 + offset + d * 5 + f;
@@ -745,7 +849,11 @@ fn gate_item(i: usize, label: &str) -> AdapterItemUpdate {
             date_added: None,
             missing_since: None,
         },
-        units: vec![AdapterUnit { season: 1, episode: i as i64 + 1, abs_episode: None }],
+        units: vec![AdapterUnit {
+            season: 1,
+            episode: i as i64 + 1,
+            abs_episode: None,
+        }],
         variants: vec![AdapterVariantUpdate {
             variant: AdapterVariant {
                 variant_uid: vuid,
@@ -803,7 +911,12 @@ fn gate_file(i: usize, label: &str) -> LocalFileUpdate {
             uid: format!("loc:gate{i:04}"),
             library_id: "gatelib".into(),
             rel_path: format!("{label}/{i}.mkv"),
-            revision: FileRevision { dev: 1, ino: i as i64 + 1, size_bytes: 1 << 20, mtime_ns: 1 },
+            revision: FileRevision {
+                dev: 1,
+                ino: i as i64 + 1,
+                size_bytes: 1 << 20,
+                mtime_ns: 1,
+            },
             os_hash: Some(format!("{label}{i:012}")),
             probed_fp: 1,
             media_kind: "series".into(),
@@ -815,7 +928,11 @@ fn gate_file(i: usize, label: &str) -> LocalFileUpdate {
             match_state: 0,
             missing_since: None,
         },
-        units: vec![LocalUnit { season: 1, episode: i as i64 + 1, abs_episode: None }],
+        units: vec![LocalUnit {
+            season: 1,
+            episode: i as i64 + 1,
+            abs_episode: None,
+        }],
         sidecars: vec![],
         facts: None,
     }
@@ -825,7 +942,11 @@ async fn adapter_snapshot(db: &VelvetDb) -> Vec<(String, String, Option<String>,
     let mut out = Vec::new();
     for item in db.adapter_feed(None, 10_000, 0).await.unwrap() {
         let mut sidecars = Vec::new();
-        for row in db.adapter_candidates_for_item(&item.item_uid).await.unwrap() {
+        for row in db
+            .adapter_candidates_for_item(&item.item_uid)
+            .await
+            .unwrap()
+        {
             for s in db.adapter_sidecars(&row.variant.variant_uid).await.unwrap() {
                 sidecars.push(s.locator_value);
             }
@@ -851,12 +972,18 @@ async fn local_snapshot(db: &VelvetDb) -> Vec<(String, String, Option<String>, O
 
 async fn rollback_gate() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let db = VelvetDb::open(dir.path().join("gate.db")).await.map_err(|e| e.to_string())?;
+    let db = VelvetDb::open(dir.path().join("gate.db"))
+        .await
+        .map_err(|e| e.to_string())?;
     let old: Vec<_> = (0..100).map(|i| gate_item(i, "old")).collect();
     let seen = |u: &[AdapterItemUpdate]| {
         (
-            u.iter().map(|x| x.item.item_uid.clone()).collect::<HashSet<_>>(),
-            u.iter().map(|x| x.variants[0].variant.variant_uid.clone()).collect::<HashSet<_>>(),
+            u.iter()
+                .map(|x| x.item.item_uid.clone())
+                .collect::<HashSet<_>>(),
+            u.iter()
+                .map(|x| x.variants[0].variant.variant_uid.clone())
+                .collect::<HashSet<_>>(),
         )
     };
     let (si, sv) = seen(&old);
@@ -864,20 +991,33 @@ async fn rollback_gate() -> Result<(), String> {
         .await
         .map_err(|e| format!("seed adapter snapshot: {e:#}"))?;
     let before = adapter_snapshot(&db).await;
-    let scope_before = db.adapter_scope("gate").await.unwrap().map(|s| s.item_count);
+    let scope_before = db
+        .adapter_scope("gate")
+        .await
+        .unwrap()
+        .map(|s| s.item_count);
     let new: Vec<_> = (50..170).map(|i| gate_item(i, "new")).collect();
     let (ni, nv) = seen(&new);
     for fail_after in [32, 64] {
         db.set_adapter_sync_failpoint(Some(fail_after));
-        let res = db.publish_adapter_sync(&gate_scope(120), &new, &ni, &nv, true).await;
+        let res = db
+            .publish_adapter_sync(&gate_scope(120), &new, &ni, &nv, true)
+            .await;
         db.set_adapter_sync_failpoint(None);
         if res.is_ok() {
             return Err(format!("adapter failpoint {fail_after} did not fire"));
         }
         if adapter_snapshot(&db).await != before
-            || db.adapter_scope("gate").await.unwrap().map(|s| s.item_count) != scope_before
+            || db
+                .adapter_scope("gate")
+                .await
+                .unwrap()
+                .map(|s| s.item_count)
+                != scope_before
         {
-            return Err(format!("adapter snapshot changed after failure at row {fail_after}"));
+            return Err(format!(
+                "adapter snapshot changed after failure at row {fail_after}"
+            ));
         }
     }
 
@@ -900,13 +1040,17 @@ async fn rollback_gate() -> Result<(), String> {
     let missing: Vec<String> = (0..10).map(|i| format!("gatefile{i:04}")).collect();
     for fail_after in [32, 64] {
         db.set_local_scan_failpoint(Some(fail_after));
-        let res = db.apply_local_scan(std::slice::from_ref(&lib), &changed, &missing).await;
+        let res = db
+            .apply_local_scan(std::slice::from_ref(&lib), &changed, &missing)
+            .await;
         db.set_local_scan_failpoint(None);
         if res.is_ok() {
             return Err(format!("local failpoint {fail_after} did not fire"));
         }
         if local_snapshot(&db).await != before {
-            return Err(format!("local snapshot changed after failure at row {fail_after}"));
+            return Err(format!(
+                "local snapshot changed after failure at row {fail_after}"
+            ));
         }
     }
     Ok(())
@@ -919,7 +1063,10 @@ async fn rollback_gate() -> Result<(), String> {
 fn peak_rss_mib() -> f64 {
     if let Ok(status) = fs::read_to_string("/proc/self/status")
         && let Some(line) = status.lines().find(|l| l.starts_with("VmHWM:"))
-        && let Some(kb) = line.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok())
+        && let Some(kb) = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<f64>().ok())
     {
         return kb / 1024.0;
     }
@@ -931,7 +1078,11 @@ fn peak_rss_mib() -> f64 {
         // SAFETY: `usage` is valid writable storage for `rusage`.
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
             let raw = usage.ru_maxrss as f64;
-            return if cfg!(target_os = "macos") { raw / 1024.0 / 1024.0 } else { raw / 1024.0 };
+            return if cfg!(target_os = "macos") {
+                raw / 1024.0 / 1024.0
+            } else {
+                raw / 1024.0
+            };
         }
     }
     0.0
@@ -970,7 +1121,11 @@ fn spawn_resolver(state: Arc<BrainState>) -> Resolver {
             let tmdb = MOVIE_TMDB_BASE as u64 + i;
             let req = StreamResolveRequest {
                 media_id: format!("movie:{tmdb}"),
-                ids: ExternalIds { tmdb: Some(tmdb), imdb: None, trakt: None },
+                ids: ExternalIds {
+                    tmdb: Some(tmdb),
+                    imdb: None,
+                    trakt: None,
+                },
                 kind: MediaKind::Movie,
                 title: format!("Bench Movie {i:05}"),
                 year: Some(1990 + (i % 30) as u16),
@@ -989,16 +1144,28 @@ fn spawn_resolver(state: Arc<BrainState>) -> Resolver {
             let started = Instant::now();
             inflight.spawn(async move {
                 let _ = state.resolve_streams(req).await;
-                samples.lock().unwrap().push(started.elapsed().as_secs_f64() * 1000.0);
+                samples
+                    .lock()
+                    .unwrap()
+                    .push(started.elapsed().as_secs_f64() * 1000.0);
             });
             while inflight.try_join_next().is_some() {}
         }
         while inflight.join_next().await.is_some() {}
     });
-    Resolver { stop, samples, task }
+    Resolver {
+        stop,
+        samples,
+        task,
+    }
 }
 
-async fn art_hits(state: &BrainState, client: &reqwest::Client, base: &str, adapter_id: &str) -> usize {
+async fn art_hits(
+    state: &BrainState,
+    client: &reqwest::Client,
+    base: &str,
+    adapter_id: &str,
+) -> usize {
     let items = state.db.adapter_feed(None, 50_000, 0).await.unwrap();
     let urls: Vec<String> = items
         .into_iter()
@@ -1035,7 +1202,10 @@ fn secret(kind: AdapterKind, url: String, token: Option<&str>) -> AdapterSecret 
     }
 }
 
-async fn sync(state: &BrainState, id: &str) -> (f64, velvet_brain::adapters::sync::SyncPhaseTimes, u64) {
+async fn sync(
+    state: &BrainState,
+    id: &str,
+) -> (f64, velvet_brain::adapters::sync::SyncPhaseTimes, u64) {
     let started = Instant::now();
     let (receipt, phases) = state
         .sync_adapter_bench(id)
@@ -1070,10 +1240,34 @@ async fn main() {
     let secrets_path = dir.path().join("secrets.toml");
     fs::create_dir_all(&plugins_dir).unwrap();
     let mut adapters = BTreeMap::new();
-    adapters.insert("bench-jf".to_owned(), secret(AdapterKind::Jellyfin, format!("http://{jf}"), Some("bench-jf-token")));
-    adapters.insert("bench-plex".to_owned(), secret(AdapterKind::Plex, format!("http://{plex}"), Some("bench-plex-token")));
-    adapters.insert("bench-dav".to_owned(), secret(AdapterKind::Webdav, format!("http://{dav}/dav/"), Some("bench-dav-token")));
-    let secrets = SecretConfig { adapters, ..Default::default() };
+    adapters.insert(
+        "bench-jf".to_owned(),
+        secret(
+            AdapterKind::Jellyfin,
+            format!("http://{jf}"),
+            Some("bench-jf-token"),
+        ),
+    );
+    adapters.insert(
+        "bench-plex".to_owned(),
+        secret(
+            AdapterKind::Plex,
+            format!("http://{plex}"),
+            Some("bench-plex-token"),
+        ),
+    );
+    adapters.insert(
+        "bench-dav".to_owned(),
+        secret(
+            AdapterKind::Webdav,
+            format!("http://{dav}/dav/"),
+            Some("bench-dav-token"),
+        ),
+    );
+    let secrets = SecretConfig {
+        adapters,
+        ..Default::default()
+    };
     write_secrets_atomic(&secrets_path, &secrets).unwrap();
     let config = BrainConfig {
         name: "Bench Brain".into(),
@@ -1097,7 +1291,11 @@ async fn main() {
         ..Default::default()
     };
     let state = Arc::new(BrainState::new(config, secrets).await.unwrap());
-    state.db.register_device(&DeviceProfile::fire_tv_aftdct31("bench-tv")).await.unwrap();
+    state
+        .db
+        .register_device(&DeviceProfile::fire_tv_aftdct31("bench-tv"))
+        .await
+        .unwrap();
     let router = velvet_brain::http::create_router(state.clone());
     let brain_addr = spawn(router).await;
     state.note_bound_addr(brain_addr);
@@ -1115,7 +1313,14 @@ async fn main() {
     let started = Instant::now();
     let full_phases = state.scan_local_libraries_bench().await.unwrap();
     let local_rescan_ms = ms(started);
-    let live_after_full = state.db.local_inventory().await.unwrap().iter().filter(|f| f.missing_since.is_none()).count();
+    let live_after_full = state
+        .db
+        .local_inventory()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|f| f.missing_since.is_none())
+        .count();
 
     let before_hashes: HashMap<String, Option<String>> = state
         .db
@@ -1142,7 +1347,11 @@ async fn main() {
     samples.sort_by(f64::total_cmp);
 
     // Correctness assertions (fail loudly instead of reporting a broken run).
-    assert_eq!(jf_scanned as usize, JF_MOVIES + JF_EPISODES, "jellyfin scanned");
+    assert_eq!(
+        jf_scanned as usize,
+        JF_MOVIES + JF_EPISODES,
+        "jellyfin scanned"
+    );
     assert_eq!(
         plex_scanned as usize,
         PLEX_MOVIES + PLEX_S2_SHOWS * PLEX_S2_EPS_PER_SHOW + PLEX_S3_SHOWS * PLEX_S3_EPS_PER_SHOW,
@@ -1151,16 +1360,37 @@ async fn main() {
     let dav_expected = DAV_GROUPS * DAV_MOVIE_DIRS_PER_GROUP * DAV_FILES_PER_MOVIE_DIR
         + DAV_SHOWS * DAV_SEASONS * DAV_EPS_PER_SEASON;
     assert_eq!(dav_scanned as usize, dav_expected, "webdav scanned");
-    assert_eq!(live_after_full, LOCAL_DIRS * LOCAL_FILES_PER_DIR, "local files probed + indexed");
+    assert_eq!(
+        live_after_full,
+        LOCAL_DIRS * LOCAL_FILES_PER_DIR,
+        "local files probed + indexed"
+    );
     let inventory = state.db.local_inventory().await.unwrap();
-    let live = inventory.iter().filter(|f| f.missing_since.is_none()).count();
-    assert_eq!(live, LOCAL_DIRS * LOCAL_FILES_PER_DIR + if holdout { 20 } else { 10 }, "live count after delta");
+    let live = inventory
+        .iter()
+        .filter(|f| f.missing_since.is_none())
+        .count();
+    assert_eq!(
+        live,
+        LOCAL_DIRS * LOCAL_FILES_PER_DIR + if holdout { 20 } else { 10 },
+        "live count after delta"
+    );
     for rel in &rewritten {
-        let now = inventory.iter().find(|f| &f.rel_path == rel).map(|f| f.os_hash.clone());
+        let now = inventory
+            .iter()
+            .find(|f| &f.rel_path == rel)
+            .map(|f| f.os_hash.clone());
         let was = before_hashes.get(rel).cloned();
-        assert!(now.is_some() && now != was, "rewritten {rel} must get a new os_hash");
+        assert!(
+            now.is_some() && now != was,
+            "rewritten {rel} must get a new os_hash"
+        );
     }
-    assert!(samples.len() >= 50, "need >= 50 resolve samples, got {}", samples.len());
+    assert!(
+        samples.len() >= 50,
+        "need >= 50 resolve samples, got {}",
+        samples.len()
+    );
 
     // Warm adapter resync: 1% of items changed upstream (not in composite).
     mock.version.store(1, Ordering::Relaxed);
@@ -1171,8 +1401,12 @@ async fn main() {
     let resolve_p95_ms = percentile(&samples, 0.95);
     let adapter_publish_ms = jf_phases.publish_ms + plex_phases.publish_ms + dav_phases.publish_ms;
     let turso_publish_ms = adapter_publish_ms + full_phases.publish_ms + delta_phases.publish_ms;
-    let sync_wall_ms = jellyfin_sync_ms + plex_sync_ms + webdav_crawl_ms + local_rescan_ms
-        + delta_rescan_ms + turso_publish_ms;
+    let sync_wall_ms = jellyfin_sync_ms
+        + plex_sync_ms
+        + webdav_crawl_ms
+        + local_rescan_ms
+        + delta_rescan_ms
+        + turso_publish_ms;
     let adapter_sync_ms = jellyfin_sync_ms + plex_sync_ms + webdav_crawl_ms + adapter_publish_ms;
     let first_render_art_hit_pct =
         100.0 * (jf_hits + plex_hits) as f64 / (2 * ART_PROBES_PER_ADAPTER) as f64;
@@ -1181,14 +1415,27 @@ async fn main() {
 
     eprintln!(
         "phases: jf crawl={:.0} identity={:.0} art={:.0} publish={:.0} | plex crawl={:.0} identity={:.0} art={:.0} publish={:.0} | dav crawl={:.0} identity={:.0} publish={:.0}",
-        jf_phases.crawl_ms, jf_phases.identity_ms, jf_phases.art_ms, jf_phases.publish_ms,
-        plex_phases.crawl_ms, plex_phases.identity_ms, plex_phases.art_ms, plex_phases.publish_ms,
-        dav_phases.crawl_ms, dav_phases.identity_ms, dav_phases.publish_ms,
+        jf_phases.crawl_ms,
+        jf_phases.identity_ms,
+        jf_phases.art_ms,
+        jf_phases.publish_ms,
+        plex_phases.crawl_ms,
+        plex_phases.identity_ms,
+        plex_phases.art_ms,
+        plex_phases.publish_ms,
+        dav_phases.crawl_ms,
+        dav_phases.identity_ms,
+        dav_phases.publish_ms,
     );
     eprintln!(
         "local: full walk_probe={:.0} publish={:.0} | delta walk_probe={:.0} publish={:.0} | resolve n={} p50={:.1} max={:.1} | holdout={holdout}",
-        full_phases.walk_probe_ms, full_phases.publish_ms, delta_phases.walk_probe_ms, delta_phases.publish_ms,
-        samples.len(), percentile(&samples, 0.5), samples.last().copied().unwrap_or(0.0),
+        full_phases.walk_probe_ms,
+        full_phases.publish_ms,
+        delta_phases.walk_probe_ms,
+        delta_phases.publish_ms,
+        samples.len(),
+        percentile(&samples, 0.5),
+        samples.last().copied().unwrap_or(0.0),
     );
 
     println!("METRIC composite={composite:.1}");

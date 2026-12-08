@@ -110,7 +110,10 @@ impl DeviceEntry {
 }
 
 /// Tonight's audience set at `set` has lapsed by `now`: a 4 AM boundary passed.
-pub(crate) fn audience_expired(set: chrono::DateTime<chrono::Local>, now: chrono::DateTime<chrono::Local>) -> bool {
+pub(crate) fn audience_expired(
+    set: chrono::DateTime<chrono::Local>,
+    now: chrono::DateTime<chrono::Local>,
+) -> bool {
     use chrono::{Duration, NaiveTime, TimeZone};
     let four = NaiveTime::from_hms_opt(4, 0, 0).expect("valid time");
     let mut boundary = set.date_naive().and_time(four);
@@ -158,7 +161,12 @@ impl RemoteHub {
         self.sever.0.send_replace(true);
     }
 
-    pub fn remember_plan_baseline(&self, plan_id: &str, before_rev: u64, before_playback: Option<String>) {
+    pub fn remember_plan_baseline(
+        &self,
+        plan_id: &str,
+        before_rev: u64,
+        before_playback: Option<String>,
+    ) {
         let mut map = self.plan_baselines.lock().unwrap();
         if map.len() >= 256 && !map.contains_key(plan_id) {
             map.clear();
@@ -222,7 +230,8 @@ impl RemoteHub {
                         return;
                     }
                     let before = entry.summary.clone();
-                    let room_moved = room_key(&before) != room_key_of(&screen, now_playing.as_ref());
+                    let room_moved =
+                        room_key(&before) != room_key_of(&screen, now_playing.as_ref());
                     if entry.summary.profile.is_none() {
                         entry.summary.name = device_name;
                     }
@@ -245,9 +254,17 @@ impl RemoteHub {
                     self.broadcast_device_list();
                 }
             }
-            RemoteEvent::PlaybackFailed { ref device_id, ref code } => {
+            RemoteEvent::PlaybackFailed {
+                ref device_id,
+                ref code,
+            } => {
                 if code == "TORBOX_MONTHLY_LIMIT"
-                    && self.inner.lock().unwrap().devices.get(device_id)
+                    && self
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .devices
+                        .get(device_id)
                         .is_some_and(|device| device.connection_id == Some(source))
                     && let Ok(message) = serde_json::to_string(&event)
                 {
@@ -335,7 +352,11 @@ impl RemoteHub {
     pub fn set_audience(&self, device_id: &str, audience: velvet_proto::Audience) -> bool {
         {
             let mut inner = self.inner.lock().unwrap();
-            let Some(device) = inner.devices.get_mut(device_id).filter(|d| d.connection_id.is_some()) else {
+            let Some(device) = inner
+                .devices
+                .get_mut(device_id)
+                .filter(|d| d.connection_id.is_some())
+            else {
                 return false;
             };
             device.decay(chrono::Local::now());
@@ -363,7 +384,11 @@ impl RemoteHub {
         let decayed = {
             let mut inner = self.inner.lock().unwrap();
             let now = chrono::Local::now();
-            inner.devices.values_mut().filter_map(|device| device.decay(now).then_some(())).count()
+            inner
+                .devices
+                .values_mut()
+                .filter_map(|device| device.decay(now).then_some(()))
+                .count()
         };
         if decayed > 0 {
             self.broadcast_device_list();
@@ -396,13 +421,17 @@ impl RemoteHub {
     #[cfg(test)]
     pub(crate) fn backdate_audience_for_tests(&self, device_id: &str, hours: i64) {
         if let Some(device) = self.inner.lock().unwrap().devices.get_mut(device_id) {
-            device.audience_set = device.audience_set.map(|at| at - chrono::Duration::hours(hours));
+            device.audience_set = device
+                .audience_set
+                .map(|at| at - chrono::Duration::hours(hours));
         }
     }
 
     /// Tonight's audience on a TV (Everyone unless one is set and still current).
     pub fn audience(&self, device_id: &str) -> velvet_proto::Audience {
-        self.device(device_id).and_then(|d| d.audience).unwrap_or_default()
+        self.device(device_id)
+            .and_then(|d| d.audience)
+            .unwrap_or_default()
     }
 
     /// Send a command to one registered, connected device. `false` when it is offline.
@@ -416,7 +445,10 @@ impl RemoteHub {
             .and_then(|device| device.connection_id);
         match destination {
             Some(id) => {
-                self.send_to_connection(id, serde_json::to_string(event).unwrap_or_else(|_| "{}".into()));
+                self.send_to_connection(
+                    id,
+                    serde_json::to_string(event).unwrap_or_else(|_| "{}".into()),
+                );
                 true
             }
             None => false,
@@ -436,11 +468,16 @@ impl RemoteHub {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.device(device_id).is_some_and(|summary| ready(&summary)) {
+            if self
+                .device(device_id)
+                .is_some_and(|summary| ready(&summary))
+            {
                 return true;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return self.device(device_id).is_some_and(|summary| ready(&summary));
+                return self
+                    .device(device_id)
+                    .is_some_and(|summary| ready(&summary));
             }
         }
     }
@@ -668,7 +705,11 @@ impl RemoteHub {
     /// Bring one (re)connecting screen up to date with the wrestling flag,
     /// only once the household has ever set it (a household that never
     /// touched it sees no new event).
-    pub fn send_wrestling_prefs(&self, connection_id: Uuid, prefs: &crate::wrestling::WrestlingPrefs) {
+    pub fn send_wrestling_prefs(
+        &self,
+        connection_id: Uuid,
+        prefs: &crate::wrestling::WrestlingPrefs,
+    ) {
         if prefs.rev > 0 {
             self.send_to_connection(connection_id, crate::wrestling::prefs_message(prefs));
         }
@@ -817,7 +858,10 @@ fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEn
 
 /// What a room revision tracks: the playing item, its `playback_id` and the screen.
 fn room_key(summary: &ConnectedDeviceSummary) -> (Option<String>, Option<String>, Option<String>) {
-    room_key_of(summary.screen.as_deref().unwrap_or_default(), summary.now_playing.as_ref())
+    room_key_of(
+        summary.screen.as_deref().unwrap_or_default(),
+        summary.now_playing.as_ref(),
+    )
 }
 
 fn room_key_of(
@@ -866,7 +910,13 @@ mod tests {
         let hub = RemoteHub::default();
         let (tv, mut tv_rx) = hub.connect().unwrap();
         assert!(hub.register_device(tv, DeviceProfile::fire_tv_aftdct31("tv")));
-        assert!(hub.set_audience("tv", Audience { kind: AudienceKind::Viewer, name: Some("Sam".into()) }));
+        assert!(hub.set_audience(
+            "tv",
+            Audience {
+                kind: AudienceKind::Viewer,
+                name: Some("Sam".into())
+            }
+        ));
         let planned = hub.device("tv").unwrap().room_rev;
         hub.backdate_audience_for_tests("tv", 30);
         while tv_rx.try_recv().is_ok() {}
@@ -875,16 +925,33 @@ mod tests {
         assert!(read.audience.is_none(), "the audience decayed");
         assert!(read.room_rev > planned, "and the room moved with it");
         let told = tv_rx.try_recv().expect("every screen hears the decay");
-        assert!(told.contains("\"device_list\"") && !told.contains("Sam"), "{told}");
-        assert_eq!(hub.device("tv").unwrap().room_rev, read.room_rev, "a second read moves nothing");
+        assert!(
+            told.contains("\"device_list\"") && !told.contains("Sam"),
+            "{told}"
+        );
+        assert_eq!(
+            hub.device("tv").unwrap().room_rev,
+            read.room_rev,
+            "a second read moves nothing"
+        );
         assert!(tv_rx.try_recv().is_err());
         assert_eq!(hub.expire_audiences(), 0, "nothing left for the sweep");
 
         // The list read decays too.
-        assert!(hub.set_audience("tv", Audience { kind: AudienceKind::Guest, name: None }));
+        assert!(hub.set_audience(
+            "tv",
+            Audience {
+                kind: AudienceKind::Guest,
+                name: None
+            }
+        ));
         let before = hub.device("tv").unwrap().room_rev;
         hub.backdate_audience_for_tests("tv", 30);
-        let listed = hub.list_devices().into_iter().find(|d| d.device_id == "tv").unwrap();
+        let listed = hub
+            .list_devices()
+            .into_iter()
+            .find(|d| d.device_id == "tv")
+            .unwrap();
         assert!(listed.audience.is_none());
         assert!(listed.room_rev > before);
         assert_eq!(hub.audience("tv").kind, AudienceKind::Everyone);
@@ -1059,13 +1126,20 @@ mod tests {
         for i in 0..(CONNECTION_QUEUE + 2) {
             hub.broadcast_raw(format!("msg-{i}"));
         }
-        assert_eq!(hub.connection_count(), 0, "slow client {slow_id} must be evicted");
+        assert_eq!(
+            hub.connection_count(),
+            0,
+            "slow client {slow_id} must be evicted"
+        );
 
         let mut held = Vec::new();
         for _ in 0..MAX_CONNECTIONS {
             held.push(hub.connect().expect("under the cap"));
         }
-        assert!(hub.connect().is_none(), "connection cap must reject client #33");
+        assert!(
+            hub.connect().is_none(),
+            "connection cap must reject client #33"
+        );
         hub.disconnect(held.pop().unwrap().0);
         assert!(hub.connect().is_some());
     }
@@ -1075,7 +1149,12 @@ mod tests {
         let hub = RemoteHub::default();
         let (tv, mut tv_rx) = hub.connect().unwrap();
         let (_phone, mut phone_rx) = hub.connect().unwrap();
-        hub.handle_event(tv, RemoteEvent::RegisterDevice { profile: DeviceProfile::fire_tv_aftdct31("tv-1") });
+        hub.handle_event(
+            tv,
+            RemoteEvent::RegisterDevice {
+                profile: DeviceProfile::fire_tv_aftdct31("tv-1"),
+            },
+        );
         while tv_rx.try_recv().is_ok() {}
         while phone_rx.try_recv().is_ok() {}
 
@@ -1093,7 +1172,10 @@ mod tests {
         };
         hub.broadcast_progress(&progress);
         assert!(tv_rx.try_recv().unwrap().contains("watch_progress"));
-        assert!(phone_rx.try_recv().is_err(), "web remote must not receive progress");
+        assert!(
+            phone_rx.try_recv().is_err(),
+            "web remote must not receive progress"
+        );
 
         let state = || RemoteEvent::DeviceState {
             device_id: "tv-1".into(),
@@ -1105,7 +1187,10 @@ mod tests {
         hub.handle_event(tv, state());
         assert!(phone_rx.try_recv().unwrap().contains("device_list"));
         hub.handle_event(tv, state());
-        assert!(phone_rx.try_recv().is_err(), "identical device state must not rebroadcast");
+        assert!(
+            phone_rx.try_recv().is_err(),
+            "identical device state must not rebroadcast"
+        );
         hub.handle_event(
             tv,
             RemoteEvent::DeviceState {
@@ -1134,7 +1219,11 @@ mod tests {
                 telemetry: None,
             },
         );
-        let device = hub.devices().into_iter().find(|d| d.device_id == "tv-9").unwrap();
+        let device = hub
+            .devices()
+            .into_iter()
+            .find(|d| d.device_id == "tv-9")
+            .unwrap();
         assert_eq!(device.screen.as_deref(), Some("detail"));
     }
 
@@ -1155,7 +1244,8 @@ mod tests {
             "playback_id": "playback-1", "offer_id": "offer-1"
         });
         hub.handle_event(remote, serde_json::from_value(message.clone()).unwrap());
-        let routed: serde_json::Value = serde_json::from_str(&target_rx.try_recv().unwrap()).unwrap();
+        let routed: serde_json::Value =
+            serde_json::from_str(&target_rx.try_recv().unwrap()).unwrap();
         assert_eq!(routed, message);
         assert!(other_rx.try_recv().is_err());
         assert!(remote_rx.try_recv().is_err());
@@ -1256,7 +1346,10 @@ mod tests {
             RemoteEvent::HistoryRemoved { media_id } => assert_eq!(media_id, "series:42"),
             other => panic!("expected HistoryRemoved, got {other:?}"),
         }
-        assert!(phone_rx.try_recv().is_err(), "web remote should not receive history_removed");
+        assert!(
+            phone_rx.try_recv().is_err(),
+            "web remote should not receive history_removed"
+        );
 
         // Inbound HistoryRemoved from a client is an explicit no-op.
         hub.handle_event(

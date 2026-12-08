@@ -51,9 +51,8 @@ const DAV_PASS: &str = "SECRET_WEBDAV_PASS_443322";
 
 /// Minimal valid 16x24 PNG bytes for mock artwork endpoints.
 fn sample_png_bytes() -> Vec<u8> {
-    let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(16, 24, |x, y| {
-        Rgb([(x * 12) as u8, (y * 9) as u8, 120])
-    });
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+        ImageBuffer::from_fn(16, 24, |x, y| Rgb([(x * 12) as u8, (y * 9) as u8, 120]));
     let mut out = Vec::new();
     let mut cursor = std::io::Cursor::new(&mut out);
     img.write_to(&mut cursor, velvet_artwork::image::ImageFormat::Png)
@@ -441,7 +440,10 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
     let brain = spawn_brain(adapters).await;
 
     // 1. Adapter-only Brain satisfies setup without TMDb or Debrid keys!
-    assert!(!brain.state.needs_setup(), "enabled adapter must satisfy needs_setup");
+    assert!(
+        !brain.state.needs_setup(),
+        "enabled adapter must satisfy needs_setup"
+    );
 
     // 2. Security: unauthenticated setup/sync routes fail closed with 401 SETUP_TOKEN_REQUIRED.
     let unauth = brain
@@ -453,7 +455,10 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
     let unauth_sync = brain
         .client
-        .post(format!("{}/api/v1/setup/adapters/home-jf/sync", brain.base_url))
+        .post(format!(
+            "{}/api/v1/setup/adapters/home-jf/sync",
+            brain.base_url
+        ))
         .send()
         .await
         .unwrap();
@@ -462,7 +467,10 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
     // 3. Trigger sync with admin token.
     let sync_resp = brain
         .client
-        .post(format!("{}/api/v1/setup/adapters/home-jf/sync", brain.base_url))
+        .post(format!(
+            "{}/api/v1/setup/adapters/home-jf/sync",
+            brain.base_url
+        ))
         .header("x-velvet-admin-token", &brain.admin_token)
         .send()
         .await
@@ -484,7 +492,10 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
         .text()
         .await
         .unwrap();
-    assert!(!diag_text.contains(JF_TOKEN), "diagnostics leaked Jellyfin token!");
+    assert!(
+        !diag_text.contains(JF_TOKEN),
+        "diagnostics leaked Jellyfin token!"
+    );
     let diag: DiagnosticsReport = serde_json::from_str(&diag_text).unwrap();
     assert!(!diag.needs_setup);
     assert_eq!(diag.adapters.len(), 1);
@@ -503,9 +514,10 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
         .await
         .unwrap();
     assert!(
-        search_items
-            .iter()
-            .any(|m| m.ids.tmdb == Some(693134) && m.poster_path.as_deref().is_some_and(|p| p.starts_with("/api/v1/artwork/poster/"))),
+        search_items.iter().any(|m| m.ids.tmdb == Some(693134)
+            && m.poster_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/api/v1/artwork/poster/"))),
         "expected Dune with cached artwork: {search_items:?}"
     );
 
@@ -543,15 +555,24 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
         .text()
         .await
         .unwrap();
-    assert!(!resolve_text.contains(JF_TOKEN), "resolve leaked Jellyfin token!");
+    assert!(
+        !resolve_text.contains(JF_TOKEN),
+        "resolve leaked Jellyfin token!"
+    );
     let resolved: StreamResolveResponse = serde_json::from_str(&resolve_text).unwrap();
     assert_eq!(resolved.candidates.len(), 1);
     let cand = &resolved.candidates[0];
     assert_eq!(cand.provider, "Jellyfin");
     assert!(cand.cached);
-    assert!(cand.direct_url.is_none(), "candidate must never carry raw upstream URL");
     assert!(
-        cand.provenance.as_deref().unwrap_or("").starts_with("Jellyfin · LAN"),
+        cand.direct_url.is_none(),
+        "candidate must never carry raw upstream URL"
+    );
+    assert!(
+        cand.provenance
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("Jellyfin · LAN"),
         "expected Jellyfin · LAN provenance, got {:?}",
         cand.provenance
     );
@@ -608,8 +629,14 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
         .await
         .unwrap();
     let play_json_str = serde_json::to_string(&play_body).unwrap();
-    assert!(!play_json_str.contains(JF_TOKEN), "play leaked Jellyfin token!");
-    assert!(!play_json_str.contains(&jf_addr.to_string()), "play leaked upstream host!");
+    assert!(
+        !play_json_str.contains(JF_TOKEN),
+        "play leaked Jellyfin token!"
+    );
+    assert!(
+        !play_json_str.contains(&jf_addr.to_string()),
+        "play leaked upstream host!"
+    );
     let media_url = play_body["direct_url"].as_str().unwrap().to_owned();
     assert!(media_url.contains("/api/v1/adapters/media/home-jf."));
     assert_eq!(play_body["headers"], json!([]));
@@ -645,7 +672,10 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
         "nosniff"
     );
     assert_eq!(
-        range_resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+        range_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap(),
         "sandbox; default-src 'none'"
     );
     let body = range_resp.bytes().await.unwrap();
@@ -654,7 +684,10 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
     // HEAD returns total Content-Length with empty body.
     let head_resp = brain.client.head(&media_url).send().await.unwrap();
     assert_eq!(head_resp.status(), StatusCode::OK);
-    assert_eq!(head_resp.headers().get(header::CONTENT_LENGTH).unwrap(), "8192");
+    assert_eq!(
+        head_resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+        "8192"
+    );
 
     // Out-of-bounds Range -> 416.
     let oob = brain
@@ -808,12 +841,18 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
     jf_state.fail_items.store(true, Ordering::SeqCst);
     let fail_sync = brain
         .client
-        .post(format!("{}/api/v1/setup/adapters/home-jf/sync", brain.base_url))
+        .post(format!(
+            "{}/api/v1/setup/adapters/home-jf/sync",
+            brain.base_url
+        ))
         .header("x-velvet-admin-token", &brain.admin_token)
         .send()
         .await
         .unwrap();
-    assert!(fail_sync.status().is_server_error() || fail_sync.status() == StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        fail_sync.status().is_server_error()
+            || fail_sync.status() == StatusCode::UNPROCESSABLE_ENTITY
+    );
     let still_there: StreamResolveResponse = brain
         .client
         .post(format!("{}/api/v1/streams/resolve", brain.base_url))
@@ -1066,7 +1105,10 @@ async fn plex_full_e2e_json_xml_fallback_range_scrobble_and_tofu_pin() {
     plex_state.xml_mode.store(true, Ordering::SeqCst);
     let sync_resp = brain
         .client
-        .post(format!("{}/api/v1/setup/adapters/attic-plex/sync", brain.base_url))
+        .post(format!(
+            "{}/api/v1/setup/adapters/attic-plex/sync",
+            brain.base_url
+        ))
         .header("x-velvet-admin-token", &brain.admin_token)
         .send()
         .await
@@ -1107,7 +1149,10 @@ async fn plex_full_e2e_json_xml_fallback_range_scrobble_and_tofu_pin() {
         .text()
         .await
         .unwrap();
-    assert!(!resolve_text.contains(PLEX_TOKEN), "resolve leaked X-Plex-Token!");
+    assert!(
+        !resolve_text.contains(PLEX_TOKEN),
+        "resolve leaked X-Plex-Token!"
+    );
     let resolved: StreamResolveResponse = serde_json::from_str(&resolve_text).unwrap();
     assert_eq!(resolved.candidates.len(), 1);
     assert_eq!(resolved.candidates[0].provider, "Plex");
@@ -1144,7 +1189,10 @@ async fn plex_full_e2e_json_xml_fallback_range_scrobble_and_tofu_pin() {
         .await
         .unwrap();
     assert_eq!(chunk.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(chunk.bytes().await.unwrap().as_ref(), &plex_state.media[512..=1023]);
+    assert_eq!(
+        chunk.bytes().await.unwrap().as_ref(),
+        &plex_state.media[512..=1023]
+    );
 
     // Watched toggle -> Plex /:/scrobble.
     brain
@@ -1215,8 +1263,16 @@ async fn spawn_mock_webdav() -> (SocketAddr, Arc<Vec<u8>>, tokio::task::JoinHand
             let b2 = *c.get(2).unwrap_or(&0);
             enc.push(T[(b0 >> 2) as usize] as char);
             enc.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
-            enc.push(if c.len() > 1 { T[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
-            enc.push(if c.len() > 2 { T[(b2 & 63) as usize] as char } else { '=' });
+            enc.push(if c.len() > 1 {
+                T[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            enc.push(if c.len() > 2 {
+                T[(b2 & 63) as usize] as char
+            } else {
+                '='
+            });
         }
         format!("Basic {enc}")
     };
@@ -1359,7 +1415,10 @@ async fn webdav_full_e2e_propfind_matching_sidecar_subs_and_range_play() {
 
     let sync_resp = brain
         .client
-        .post(format!("{}/api/v1/setup/adapters/seedbox-dav/sync", brain.base_url))
+        .post(format!(
+            "{}/api/v1/setup/adapters/seedbox-dav/sync",
+            brain.base_url
+        ))
         .header("x-velvet-admin-token", &brain.admin_token)
         .send()
         .await
@@ -1441,10 +1500,7 @@ async fn webdav_full_e2e_propfind_matching_sidecar_subs_and_range_play() {
     assert_eq!(chunk.bytes().await.unwrap().as_ref(), &dav_media[0..=127]);
 
     // Sidecar subtitle ticket serves normalized SRT without leaking WebDAV credentials.
-    let variant_uid = resolved.candidates[0]
-        .id
-        .strip_prefix("adapter:")
-        .unwrap();
+    let variant_uid = resolved.candidates[0].id.strip_prefix("adapter:").unwrap();
     let subs = brain
         .state
         .adapters
@@ -1555,10 +1611,23 @@ async fn security_ssrf_redirects_http_policy_and_secret_redaction() {
         ..Default::default()
     };
     let dbg = format!("{secret:?}");
-    for needle in [JF_TOKEN, DAV_USER, DAV_PASS, "SECRET_PATH_SEGMENT", "SECRET_UID_111", "SECRET_SID_222"] {
-        assert!(!dbg.contains(needle), "AdapterSecret Debug leaked {needle}: {dbg}");
+    for needle in [
+        JF_TOKEN,
+        DAV_USER,
+        DAV_PASS,
+        "SECRET_PATH_SEGMENT",
+        "SECRET_UID_111",
+        "SECRET_SID_222",
+    ] {
+        assert!(
+            !dbg.contains(needle),
+            "AdapterSecret Debug leaked {needle}: {dbg}"
+        );
     }
-    let url_dbg = format!("{:?}", AdapterUrl::parse(&secret.url, NetworkScope::Public).unwrap());
+    let url_dbg = format!(
+        "{:?}",
+        AdapterUrl::parse(&secret.url, NetworkScope::Public).unwrap()
+    );
     assert!(!url_dbg.contains("SECRET_PATH_SEGMENT"));
 
     // E. HTTP setup API refuses allow_private_network=true (400) and refuses modifying host-managed adapters (409).
@@ -1714,7 +1783,10 @@ unknown_flag = true
     set_secret_slot(&mut loaded, "realdebrid", Some("rd-new".into())).unwrap();
     write_secrets_atomic(&spath, &loaded).unwrap();
     let rewritten = std::fs::read_to_string(&spath).unwrap();
-    assert!(rewritten.contains("unknown_flag = true"), "malformed adapter entry must survive verbatim: {rewritten}");
+    assert!(
+        rewritten.contains("unknown_flag = true"),
+        "malformed adapter entry must survive verbatim: {rewritten}"
+    );
     assert!(rewritten.contains("SECRET_TYPO"));
 }
 
@@ -1809,8 +1881,14 @@ fn goose_v2_owned_adapter_tie_break_and_veto_preservation() {
 
     let mut veto_pair = vec![bad_owned, remote];
     rank_candidates_v2(&mut veto_pair, &caps, &room, &[bad_sig, remote_sig]);
-    assert_eq!(veto_pair[0].id, "rd-1", "compatible remote must beat vetoed owned file");
-    assert_ne!(veto_pair[1].veto, 0, "veto bit must still be set on incompatible owned file");
+    assert_eq!(
+        veto_pair[0].id, "rd-1",
+        "compatible remote must beat vetoed owned file"
+    );
+    assert_ne!(
+        veto_pair[1].veto, 0,
+        "veto bit must still be set on incompatible owned file"
+    );
 }
 
 // ===========================================================================
@@ -1822,8 +1900,10 @@ fn goose_v2_owned_adapter_tie_break_and_veto_preservation() {
 
 fn crawl_json(body: Value) -> Response {
     let mut resp = Json(body).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     resp
 }
 
@@ -1880,14 +1960,26 @@ async fn spawn_fallback_plex() -> SocketAddr {
                        "file": format!("/data/{key}.mkv"), "size": 1000, "container": "mkv"}]}]
         })
     }
-    fn page(q: &std::collections::HashMap<String, String>, keys: Vec<usize>, item: impl Fn(usize) -> Value) -> Response {
+    fn page(
+        q: &std::collections::HashMap<String, String>,
+        keys: Vec<usize>,
+        item: impl Fn(usize) -> Value,
+    ) -> Response {
         let start = crawl_qnum(q, "X-Plex-Container-Start");
         let size = crawl_qnum(q, "X-Plex-Container-Size").clamp(1, PAGE);
         let total = keys.len();
         let items: Vec<Value> = keys.into_iter().skip(start).take(size).map(item).collect();
-        let mut resp = crawl_json(json!({"MediaContainer": {"totalSize": total, "size": items.len(), "Metadata": items}}));
-        resp.headers_mut().insert("X-Plex-Container-Start", HeaderValue::from_str(&start.to_string()).unwrap());
-        resp.headers_mut().insert("X-Plex-Container-Total-Size", HeaderValue::from_str(&total.to_string()).unwrap());
+        let mut resp = crawl_json(
+            json!({"MediaContainer": {"totalSize": total, "size": items.len(), "Metadata": items}}),
+        );
+        resp.headers_mut().insert(
+            "X-Plex-Container-Start",
+            HeaderValue::from_str(&start.to_string()).unwrap(),
+        );
+        resp.headers_mut().insert(
+            "X-Plex-Container-Total-Size",
+            HeaderValue::from_str(&total.to_string()).unwrap(),
+        );
         resp
     }
     let app = Router::new()
@@ -1939,36 +2031,59 @@ async fn spawn_fallback_plex() -> SocketAddr {
 /// WebDAV mock: 12 movie folders and 4 shows x 2 seasons x 3 episodes.
 async fn spawn_wide_webdav() -> SocketAddr {
     fn entry(href: &str, collection: bool) -> String {
-        let rt = if collection { "<d:resourcetype><d:collection/></d:resourcetype>" } else { "<d:resourcetype/>" };
-        format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop>{rt}<d:getetag>\"e\"</d:getetag>\
-                 <d:getcontentlength>1000</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
+        let rt = if collection {
+            "<d:resourcetype><d:collection/></d:resourcetype>"
+        } else {
+            "<d:resourcetype/>"
+        };
+        format!(
+            "<d:response><d:href>{href}</d:href><d:propstat><d:prop>{rt}<d:getetag>\"e\"</d:getetag>\
+                 <d:getcontentlength>1000</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+        )
     }
     let app = Router::new().fallback(any(|method: Method, uri: axum::http::Uri| async move {
         if method.as_str() != "PROPFIND" {
             return StatusCode::METHOD_NOT_ALLOWED.into_response();
         }
         let path = uri.path().trim_end_matches('/').to_owned() + "/";
-        let segs: Vec<&str> = path.trim_start_matches("/dav").split('/').filter(|s| !s.is_empty()).collect();
+        let segs: Vec<&str> = path
+            .trim_start_matches("/dav")
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
         let children: Vec<(String, bool)> = match segs.as_slice() {
             [] => vec![("Movies".into(), true), ("Shows".into(), true)],
-            ["Movies"] => (0..12).map(|i| (format!("Order.Film.{i:02}.2003"), true)).collect(),
+            ["Movies"] => (0..12)
+                .map(|i| (format!("Order.Film.{i:02}.2003"), true))
+                .collect(),
             ["Movies", dir] => vec![(format!("{dir}.1080p.mkv"), false)],
             ["Shows"] => (0..4).map(|i| (format!("Order.Show.{i}"), true)).collect(),
             ["Shows", _] => (1..=2).map(|k| (format!("Season.{k}"), true)).collect(),
             ["Shows", show, season] => {
                 let k = season.trim_start_matches("Season.");
-                (1..=3).map(|e| (format!("{show}.S0{k}E0{e}.mkv"), false)).collect()
+                (1..=3)
+                    .map(|e| (format!("{show}.S0{k}E0{e}.mkv"), false))
+                    .collect()
             }
             _ => return StatusCode::NOT_FOUND.into_response(),
         };
         let mut body = String::from("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">");
         body.push_str(&entry(&path, true));
         for (name, collection) in children {
-            let href = if collection { format!("{path}{name}/") } else { format!("{path}{name}") };
+            let href = if collection {
+                format!("{path}{name}/")
+            } else {
+                format!("{path}{name}")
+            };
             body.push_str(&entry(&href, collection));
         }
         body.push_str("</d:multistatus>");
-        (StatusCode::from_u16(207).unwrap(), [(header::CONTENT_TYPE, "application/xml")], body).into_response()
+        (
+            StatusCode::from_u16(207).unwrap(),
+            [(header::CONTENT_TYPE, "application/xml")],
+            body,
+        )
+            .into_response()
     }));
     spawn_router(app).await.0
 }
@@ -1988,15 +2103,27 @@ async fn concurrent_crawls_index_every_item_exactly_once() {
         enabled: true,
         ..Default::default()
     };
-    adapters.insert("jf-order".into(), secret(AdapterKind::Jellyfin, format!("http://{jf}")));
-    adapters.insert("plex-order".into(), secret(AdapterKind::Plex, format!("http://{plex}")));
-    adapters.insert("dav-order".into(), secret(AdapterKind::Webdav, format!("http://{dav}/dav")));
+    adapters.insert(
+        "jf-order".into(),
+        secret(AdapterKind::Jellyfin, format!("http://{jf}")),
+    );
+    adapters.insert(
+        "plex-order".into(),
+        secret(AdapterKind::Plex, format!("http://{plex}")),
+    );
+    adapters.insert(
+        "dav-order".into(),
+        secret(AdapterKind::Webdav, format!("http://{dav}/dav")),
+    );
     let brain = spawn_brain(adapters).await;
 
     let sync = |id: &'static str| {
         let req = brain
             .client
-            .post(format!("{}/api/v1/setup/adapters/{id}/sync", brain.base_url))
+            .post(format!(
+                "{}/api/v1/setup/adapters/{id}/sync",
+                brain.base_url
+            ))
             .header("x-velvet-admin-token", &brain.admin_token);
         async move {
             let resp = req.send().await.unwrap();
@@ -2007,15 +2134,32 @@ async fn concurrent_crawls_index_every_item_exactly_once() {
 
     let jf_receipt = sync("jf-order").await;
     assert_eq!(jf_receipt.state, AdapterSyncState::Ok);
-    assert_eq!(jf_receipt.scanned, 40, "short server pages: every movie exactly once");
-    assert!(jf_calls.load(Ordering::SeqCst) >= 6, "40 items at <=7 per page need >=6 pages");
+    assert_eq!(
+        jf_receipt.scanned, 40,
+        "short server pages: every movie exactly once"
+    );
+    assert!(
+        jf_calls.load(Ordering::SeqCst) >= 6,
+        "40 items at <=7 per page need >=6 pages"
+    );
 
     let plex_receipt = sync("plex-order").await;
     assert_eq!(plex_receipt.state, AdapterSyncState::Ok);
-    assert_eq!(plex_receipt.scanned, 25 + 9 * 3 + 12, "paged movies + per-show episodes + second section");
-    assert_eq!(plex_receipt.matched, plex_receipt.scanned, "episodes inherit their show's TMDb id");
+    assert_eq!(
+        plex_receipt.scanned,
+        25 + 9 * 3 + 12,
+        "paged movies + per-show episodes + second section"
+    );
+    assert_eq!(
+        plex_receipt.matched, plex_receipt.scanned,
+        "episodes inherit their show's TMDb id"
+    );
 
     let dav_receipt = sync("dav-order").await;
     assert_eq!(dav_receipt.state, AdapterSyncState::Ok);
-    assert_eq!(dav_receipt.scanned, 12 + 4 * 2 * 3, "every folder listed once");
+    assert_eq!(
+        dav_receipt.scanned,
+        12 + 4 * 2 * 3,
+        "every folder listed once"
+    );
 }

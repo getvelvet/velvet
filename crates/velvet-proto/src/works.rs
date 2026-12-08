@@ -765,7 +765,10 @@ mod tests {
     fn wrestling_is_outside_the_core_domains() {
         assert_eq!(WorkDomain::parse("wrestling"), Some(WorkDomain::Wrestling));
         assert_eq!(WorkDomain::ALL.len(), 4);
-        assert_eq!(WorkDomain::CORE, [WorkDomain::Movie, WorkDomain::Tv, WorkDomain::Anime]);
+        assert_eq!(
+            WorkDomain::CORE,
+            [WorkDomain::Movie, WorkDomain::Tv, WorkDomain::Anime]
+        );
         assert!(!WorkDomain::CORE.contains(&WorkDomain::Wrestling));
         assert!(WorkDomain::CORE.iter().all(|d| d.is_core()));
         assert!(!WorkDomain::Wrestling.is_core());

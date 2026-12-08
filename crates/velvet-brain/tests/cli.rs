@@ -217,7 +217,8 @@ async fn init_scaffolds_once_concurrently_and_repairs_only_permissions() {
     let two = parsed(&two, 0);
     assert_ne!(one["created_config"], two["created_config"]);
     assert_ne!(one["created_secrets"], two["created_secrets"]);
-    let secrets = std::path::absolute(dir.path("nested").join("config").join("secrets.toml")).unwrap();
+    let secrets =
+        std::path::absolute(dir.path("nested").join("config").join("secrets.toml")).unwrap();
     assert_eq!(one["secrets_path"], json!(secrets));
     assert_eq!(fs::metadata(&secrets).unwrap().len(), 0);
     let config = dir.path("nested").join("config").join("velvet.toml");
@@ -548,7 +549,11 @@ async fn service_print_only_renders_both_platforms_without_writing_files() {
     for (flag, manager, directive) in [
         ("--systemd", "systemd", "config & unusual %% name.toml"),
         ("--launchd", "launchd", "config &amp; unusual % name.toml"),
-        ("--schtasks", "schtasks", "config &amp; unusual % name.toml&quot;"),
+        (
+            "--schtasks",
+            "schtasks",
+            "config &amp; unusual % name.toml&quot;",
+        ),
     ] {
         let output = dir
             .run(&[

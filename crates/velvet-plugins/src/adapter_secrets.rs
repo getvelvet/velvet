@@ -161,8 +161,14 @@ impl AdapterSecret {
     /// True when at least one credential (token or username/password) is configured.
     pub fn signed_in(&self) -> bool {
         self.token.as_deref().is_some_and(|t| !t.trim().is_empty())
-            || self.password.as_deref().is_some_and(|p| !p.trim().is_empty())
-            || self.username.as_deref().is_some_and(|u| !u.trim().is_empty())
+            || self
+                .password
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            || self
+                .username
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
     }
 
     /// Only the brain host may modify env-sourced, private-network, or malformed entries.

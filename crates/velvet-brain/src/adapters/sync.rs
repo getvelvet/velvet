@@ -7,11 +7,13 @@ use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use futures::StreamExt;
 use chrono::Utc;
+use futures::StreamExt;
 use tokio::sync::mpsc;
 use velvet_artwork::ArtworkVariant;
-use velvet_db::adapters::{AdapterItem, AdapterItemUpdate, AdapterScope, AdapterVariant, AdapterVariantUpdate};
+use velvet_db::adapters::{
+    AdapterItem, AdapterItemUpdate, AdapterScope, AdapterVariant, AdapterVariantUpdate,
+};
 use velvet_db::{EpisodeHint, IdentityQuery, VelvetDb};
 use velvet_proto::{AdapterKind, AdapterSyncReceipt, AdapterSyncState, MediaKind, WatchProgress};
 
@@ -95,8 +97,14 @@ pub(crate) fn spawn_scrobble_worker(
                     }
                 }
                 single => {
-                    handle_scrobble_event(&db, &adapters, &mut last_heartbeat, &mut circuits, single)
-                        .await;
+                    handle_scrobble_event(
+                        &db,
+                        &adapters,
+                        &mut last_heartbeat,
+                        &mut circuits,
+                        single,
+                    )
+                    .await;
                 }
             }
         }
@@ -119,7 +127,13 @@ async fn handle_scrobble_event(
             episode,
             origin_adapter,
             ..
-        } => (media_id.as_str(), *kind, *season, *episode, origin_adapter.as_ref()),
+        } => (
+            media_id.as_str(),
+            *kind,
+            *season,
+            *episode,
+            origin_adapter.as_ref(),
+        ),
         ScrobbleEvent::Watched {
             media_id,
             kind,
@@ -365,10 +379,13 @@ pub(crate) async fn sync_adapter_timed(
     // Acquire the per-adapter sync lock BEFORE snapshotting runtime credentials/generation.
     let lock = state.adapters.sync_lock(adapter_id);
     let _guard = lock.lock().await;
-    let (secret, start_gen) = state
-        .adapters
-        .active_runtime(adapter_id)
-        .ok_or(AdapterError::InvalidUrl("adapter is not configured or is disabled"))?;
+    let (secret, start_gen) =
+        state
+            .adapters
+            .active_runtime(adapter_id)
+            .ok_or(AdapterError::InvalidUrl(
+                "adapter is not configured or is disabled",
+            ))?;
 
     let started = Instant::now();
     let started_at = Utc::now().to_rfc3339();
@@ -521,8 +538,11 @@ pub(crate) async fn sync_adapter_timed(
         }
     }
 
-    for (idx, ((raw, (work_id, tmdb_id, imdb_id, match_state)), item_uid)) in
-        raw_items.into_iter().zip(identities).zip(item_uids).enumerate()
+    for (idx, ((raw, (work_id, tmdb_id, imdb_id, match_state)), item_uid)) in raw_items
+        .into_iter()
+        .zip(identities)
+        .zip(item_uids)
+        .enumerate()
     {
         if match_state != 0 {
             matched_count += 1;
@@ -530,15 +550,19 @@ pub(crate) async fn sync_adapter_timed(
             unmatched_count += 1;
         }
 
-        let ItemArt { poster: poster_path, backdrop: backdrop_path, clearlogo: clearlogo_path } =
-            art.remove(&idx).unwrap_or_default();
+        let ItemArt {
+            poster: poster_path,
+            backdrop: backdrop_path,
+            clearlogo: clearlogo_path,
+        } = art.remove(&idx).unwrap_or_default();
         let landscape_path = backdrop_path.clone();
 
         let mut variant_updates = Vec::with_capacity(raw.variants.len());
         for rv in raw.variants {
-            let variant_uid = state
-                .adapters
-                .mint_variant_uid(adapter_id, &rv.locator_kind, &rv.locator_value);
+            let variant_uid =
+                state
+                    .adapters
+                    .mint_variant_uid(adapter_id, &rv.locator_kind, &rv.locator_value);
             let facts_hash = super::variant_facts_hash(&variant_uid, &rv.revision);
             let facts = rv.facts.map(|mut f| {
                 f.info_hash = facts_hash.clone();
@@ -675,13 +699,22 @@ pub(crate) async fn sync_adapter_timed(
     // variants are invalidated while the inventory publication lock is held.
     let tracked = state.adapters.byte_truth.tracked_variants(adapter_id);
     if !tracked.is_empty() {
-        let live = updates.iter().flat_map(|item| &item.variants).filter_map(|entry| {
-            let variant = &entry.variant;
-            tracked.contains(&variant.variant_uid).then(|| (variant.variant_uid.as_str(), (
-                super::proxy::AdapterTickets::revision_digest(&variant.revision),
-                variant.size_bytes.max(0) as u64,
-            )))
-        }).collect();
+        let live = updates
+            .iter()
+            .flat_map(|item| &item.variants)
+            .filter_map(|entry| {
+                let variant = &entry.variant;
+                tracked.contains(&variant.variant_uid).then(|| {
+                    (
+                        variant.variant_uid.as_str(),
+                        (
+                            super::proxy::AdapterTickets::revision_digest(&variant.revision),
+                            variant.size_bytes.max(0) as u64,
+                        ),
+                    )
+                })
+            })
+            .collect();
         state.adapters.byte_truth.reconcile(adapter_id, &live);
     }
 
@@ -882,7 +915,13 @@ fn plan_art_jobs<'a>(
                 break 'items;
             }
             if wanted {
-                jobs.push(ArtJob { idx, variant, upstream_id: &raw.upstream_id, item_uid, tag });
+                jobs.push(ArtJob {
+                    idx,
+                    variant,
+                    upstream_id: &raw.upstream_id,
+                    item_uid,
+                    tag,
+                });
             }
         }
     }
@@ -891,7 +930,13 @@ fn plan_art_jobs<'a>(
 
 async fn fetch_and_cache_art(ctx: &ArtContext<'_>, job: &ArtJob<'_>) -> Option<String> {
     let variant = job.variant;
-    let key = format!("adapter:{}:{}:{}:{}", ctx.adapter_id, job.item_uid, variant.as_str(), job.tag);
+    let key = format!(
+        "adapter:{}:{}:{}:{}",
+        ctx.adapter_id,
+        job.item_uid,
+        variant.as_str(),
+        job.tag
+    );
     let sha256 = velvet_artwork::sha256_hex(key.as_bytes());
     let path = format!("/api/v1/artwork/{}/{sha256}.webp", variant.as_str());
     let data_dir = ctx.state.config.data_dir.clone();
@@ -912,8 +957,12 @@ async fn fetch_and_cache_art(ctx: &ArtContext<'_>, job: &ArtJob<'_>) -> Option<S
     }
 
     let req = match ctx.secret.kind {
-        AdapterKind::Jellyfin => jellyfin::build_art_request(ctx.secret, ctx.device_id, job.upstream_id, variant).ok()?,
-        AdapterKind::Plex => plex::build_art_request(ctx.secret, ctx.device_id, job.upstream_id, variant).ok()?,
+        AdapterKind::Jellyfin => {
+            jellyfin::build_art_request(ctx.secret, ctx.device_id, job.upstream_id, variant).ok()?
+        }
+        AdapterKind::Plex => {
+            plex::build_art_request(ctx.secret, ctx.device_id, job.upstream_id, variant).ok()?
+        }
         AdapterKind::Webdav => return None,
     };
     let resp = {

@@ -23,9 +23,13 @@ use velvet_db::adapters::{AdapterSidecar, AdapterUnit};
 use velvet_plugins::{AdapterSecret, adapter_timeout_ms};
 use velvet_proto::AdapterKind;
 
-use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl, path_within_root};
+use super::proxy::{
+    AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl, path_within_root,
+};
 use super::xml::parse_xml;
-use super::{AdapterProbeResult, RawAdapterItem, RawAdapterVariant, clamp_str, normalize_container};
+use super::{
+    AdapterProbeResult, RawAdapterItem, RawAdapterVariant, clamp_str, normalize_container,
+};
 use crate::local::LocalLibraryKind;
 
 const DAV_NS: &str = "DAV:";
@@ -53,7 +57,12 @@ const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt"];
 
 fn dav_auth_headers(secret: &AdapterSecret) -> Vec<(String, String)> {
     let mut headers = Vec::new();
-    if let Some(token) = secret.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(token) = secret
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
         headers.push(("Authorization".into(), format!("Bearer {token}")));
     } else if secret.username.is_some() || secret.password.is_some() {
         let user = secret.username.as_deref().unwrap_or("");
@@ -318,7 +327,10 @@ async fn propfind(
     }
     let mut headers = dav_auth_headers(secret);
     headers.push(("Depth".into(), depth.to_owned()));
-    headers.push(("Content-Type".into(), "application/xml; charset=utf-8".into()));
+    headers.push((
+        "Content-Type".into(),
+        "application/xml; charset=utf-8".into(),
+    ));
     let method = Method::from_bytes(b"PROPFIND").expect("valid PROPFIND method");
     let resp = http
         .execute_capped(
@@ -409,7 +421,9 @@ pub async fn sync_inventory(
     let mut dirs_scanned = 0usize;
     loop {
         while in_flight.len() < PROPFIND_CONCURRENCY && dirs_scanned + in_flight.len() < MAX_DIRS {
-            let Some((dir_segs, depth)) = queue.pop_front() else { break };
+            let Some((dir_segs, depth)) = queue.pop_front() else {
+                break;
+            };
             in_flight.push_back(list(dir_segs, depth));
         }
         let Some((dir_segs, depth, listing)) = in_flight.next().await else {

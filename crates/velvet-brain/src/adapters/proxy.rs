@@ -81,9 +81,12 @@ impl AdapterUrl {
             return Err(AdapterError::InvalidUrl("adapter URL is empty or too long"));
         }
         if trimmed.chars().any(char::is_control) {
-            return Err(AdapterError::InvalidUrl("adapter URL contains control characters"));
+            return Err(AdapterError::InvalidUrl(
+                "adapter URL contains control characters",
+            ));
         }
-        let mut url = Url::parse(trimmed).map_err(|_| AdapterError::InvalidUrl("malformed adapter URL"))?;
+        let mut url =
+            Url::parse(trimmed).map_err(|_| AdapterError::InvalidUrl("malformed adapter URL"))?;
         match (scope, url.scheme()) {
             (NetworkScope::Public, "https") => {}
             (NetworkScope::PrivateOptIn, "http" | "https") => {}
@@ -92,7 +95,11 @@ impl AdapterUrl {
                     "public adapter URL must use https; use allow_private_network on the brain host for LAN http servers",
                 ));
             }
-            _ => return Err(AdapterError::InvalidUrl("adapter URL must use http or https")),
+            _ => {
+                return Err(AdapterError::InvalidUrl(
+                    "adapter URL must use http or https",
+                ));
+            }
         }
         if !url.username().is_empty() || url.password().is_some() {
             return Err(AdapterError::InvalidUrl(
@@ -300,7 +307,9 @@ impl AdapterHttp {
 
     #[cfg(test)]
     #[allow(dead_code)]
-    pub(crate) fn new_with_lookup(lookup: Arc<dyn velvet_plugins::egress::DnsLookup>) -> Result<Self> {
+    pub(crate) fn new_with_lookup(
+        lookup: Arc<dyn velvet_plugins::egress::DnsLookup>,
+    ) -> Result<Self> {
         let public = velvet_plugins::egress::scoped_client_builder_with_lookup(
             NetworkScope::Public,
             lookup.clone(),
@@ -404,7 +413,10 @@ impl AdapterHttp {
             if !status.is_redirection() {
                 return Ok(resp);
             }
-            let Some(loc) = resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok())
+            let Some(loc) = resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
             else {
                 return Err(AdapterError::Redirected);
             };
@@ -449,7 +461,9 @@ impl AdapterHttp {
             {
                 current_scope = NetworkScope::Public;
                 current_url = next_url;
-                current_headers.retain(|(name, _)| name.eq_ignore_ascii_case("range") || name.eq_ignore_ascii_case("accept"));
+                current_headers.retain(|(name, _)| {
+                    name.eq_ignore_ascii_case("range") || name.eq_ignore_ascii_case("accept")
+                });
                 if matches!(status.as_u16(), 301..=303) && current_method != Method::HEAD {
                     current_method = Method::GET;
                     current_body = None;
@@ -467,7 +481,10 @@ pub(crate) fn path_within_root(path: &str, root_prefix: &str) -> bool {
     if prefix.is_empty() {
         return path.starts_with('/');
     }
-    path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn map_reqwest_err(err: reqwest::Error) -> AdapterError {
@@ -601,7 +618,12 @@ impl AdapterTickets {
         self.revoked.lock().unwrap().contains_key(nonce)
     }
 
-    fn parse_and_verify_mac(&self, adapter_id: &str, uid: &str, token: &str) -> Option<TicketGrant> {
+    fn parse_and_verify_mac(
+        &self,
+        adapter_id: &str,
+        uid: &str,
+        token: &str,
+    ) -> Option<TicketGrant> {
         if token.len() != TICKET_TOTAL_BYTES * 2 {
             return None;
         }
@@ -758,8 +780,14 @@ fn sandbox_status(status: StatusCode) -> Response {
 /// inside `require_trusted_host` and `private_route_headers`.
 pub(crate) fn media_routes() -> Router<Arc<BrainState>> {
     Router::new()
-        .route("/api/v1/adapters/media/{variant_uid}", get(serve_media).head(serve_media))
-        .route("/api/v1/adapters/subs/{variant_uid}/{idx}", get(serve_subtitle))
+        .route(
+            "/api/v1/adapters/media/{variant_uid}",
+            get(serve_media).head(serve_media),
+        )
+        .route(
+            "/api/v1/adapters/subs/{variant_uid}/{idx}",
+            get(serve_subtitle),
+        )
 }
 
 async fn serve_media(
@@ -854,12 +882,22 @@ fn range_header(range: ByteRange) -> Option<String> {
 }
 
 fn total_from_content_range(value: Option<&HeaderValue>) -> Option<u64> {
-    value?.to_str().ok()?.rsplit_once('/')?.1.trim().parse().ok()
+    value?
+        .to_str()
+        .ok()?
+        .rsplit_once('/')?
+        .1
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Validate that an upstream `Content-Range` header is well-formed `bytes A-B/T`
 /// (with `A <= B < T`) and matches the requested byte range.
-fn validate_content_range(value: Option<&HeaderValue>, requested: ByteRange) -> Option<(u64, u64, u64)> {
+fn validate_content_range(
+    value: Option<&HeaderValue>,
+    requested: ByteRange,
+) -> Option<(u64, u64, u64)> {
     let raw = value?.to_str().ok()?.trim();
     let spec = raw.strip_prefix("bytes ")?;
     let (span, total_str) = spec.split_once('/')?;
@@ -901,7 +939,10 @@ async fn relay_adapter_media(
         Ok(p) => p,
         Err(_) => return sandbox_status(StatusCode::SERVICE_UNAVAILABLE),
     };
-    let adapter_permit = match http.adapter_semaphore(&source.adapter_id).try_acquire_owned() {
+    let adapter_permit = match http
+        .adapter_semaphore(&source.adapter_id)
+        .try_acquire_owned()
+    {
         Ok(p) => p,
         Err(_) => return sandbox_status(StatusCode::SERVICE_UNAVAILABLE),
     };
@@ -938,7 +979,9 @@ async fn relay_adapter_media(
     } else {
         match tokio::time::timeout(HEADER_WAIT, send_fut).await {
             Ok(Ok(r)) => r,
-            Ok(Err(AdapterError::Timeout)) | Err(_) => return sandbox_status(StatusCode::GATEWAY_TIMEOUT),
+            Ok(Err(AdapterError::Timeout)) | Err(_) => {
+                return sandbox_status(StatusCode::GATEWAY_TIMEOUT);
+            }
             Ok(Err(_)) => return sandbox_status(StatusCode::BAD_GATEWAY),
         }
     };
@@ -965,9 +1008,10 @@ async fn relay_adapter_media(
 
     if head {
         let total = if status == reqwest::StatusCode::PARTIAL_CONTENT {
-            let Some((_, _, total)) =
-                validate_content_range(upstream.headers().get(header::CONTENT_RANGE), ByteRange::Span(0, 0))
-            else {
+            let Some((_, _, total)) = validate_content_range(
+                upstream.headers().get(header::CONTENT_RANGE),
+                ByteRange::Span(0, 0),
+            ) else {
                 return sandbox_status(StatusCode::BAD_GATEWAY);
             };
             Some(total)
@@ -1052,7 +1096,9 @@ async fn relay_adapter_media(
     let stream = futures::stream::unfold(state, |mut st| async move {
         let mut upstream = st.upstream.take()?;
         // Abort promptly if the adapter was removed, rotated, or the ticket was revoked.
-        if !st.adapters.is_generation_live(&st.adapter_id, st.expected_gen)
+        if !st
+            .adapters
+            .is_generation_live(&st.adapter_id, st.expected_gen)
             || st
                 .ticket_nonce
                 .as_ref()
@@ -1230,7 +1276,10 @@ pub(crate) async fn read_adapter_range(
     len: usize,
 ) -> Result<(Vec<u8>, Option<u64>)> {
     if len == 0 {
-        return Ok((Vec::new(), (source.size_bytes > 0).then_some(source.size_bytes)));
+        return Ok((
+            Vec::new(),
+            (source.size_bytes > 0).then_some(source.size_bytes),
+        ));
     }
     let reply = read_adapter_range_reply(adapters, source, offset, len, false).await?;
     Ok((reply.bytes, Some(reply.total)))
@@ -1274,9 +1323,11 @@ async fn read_adapter_range_reply(
         .execute_capped(secret.scope(), req, len.min(4 * 1024 * 1024))
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if resp.headers.get(header::CONTENT_ENCODING).is_some_and(|v| {
-        !v.as_bytes().eq_ignore_ascii_case(b"identity")
-    }) {
+    if resp
+        .headers
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
         anyhow::bail!("encoded adapter range");
     }
     let validator = adapter_validator(&resp.headers);
@@ -1290,7 +1341,11 @@ async fn read_adapter_range_reply(
         if resp.body.len() != expected {
             anyhow::bail!("adapter range body length mismatch");
         }
-        return Ok(AdapterRangeReply { bytes: resp.body, total, validator });
+        return Ok(AdapterRangeReply {
+            bytes: resp.body,
+            total,
+            validator,
+        });
     }
     if !require_partial && resp.status == 200 && offset == 0 && resp.body.len() <= len {
         let total = resp.body.len() as u64;
@@ -1303,7 +1358,11 @@ async fn read_adapter_range_reply(
         {
             anyhow::bail!("adapter 200 Content-Length mismatch ({advertised} != {total})");
         }
-        return Ok(AdapterRangeReply { bytes: resp.body, total, validator });
+        return Ok(AdapterRangeReply {
+            bytes: resp.body,
+            total,
+            validator,
+        });
     }
     anyhow::bail!("adapter range read failed with status {}", resp.status)
 }

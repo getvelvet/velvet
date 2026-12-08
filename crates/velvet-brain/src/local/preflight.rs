@@ -274,8 +274,10 @@ pub(crate) async fn test_candidate(
             sentinel_name,
             "timeout",
             "Directory inspection timed out after 5 seconds.",
-            Some("Check whether a network mount (SMB/NFS) or sleeping external drive is stalled."
-                .into()),
+            Some(
+                "Check whether a network mount (SMB/NFS) or sleeping external drive is stalled."
+                    .into(),
+            ),
         )),
     }
 }
@@ -670,7 +672,10 @@ fn classify_open_error(cfg: &LocalLibraryConfig, err: &std::io::Error) -> Diagno
     }
     if is_permission_error(err) {
         let msg_text = err.to_string();
-        if msg_text.contains("protected") || msg_text.contains("automount") || msg_text.contains("pseudo") {
+        if msg_text.contains("protected")
+            || msg_text.contains("automount")
+            || msg_text.contains("pseudo")
+        {
             return DiagnosticIssue {
                 code: "protected_root".into(),
                 message:
@@ -956,8 +961,12 @@ pub(crate) fn sanitize_issue_message(code: &str, _path: &Path) -> String {
             "Library sentinel file is missing, unreadable, or its content changed.".into()
         }
         "sentinel_missing" => "Configured library sentinel file is missing.".into(),
-        "symlink_refused" => "A symbolic link or reparse point was encountered along the library path.".into(),
-        "protected_root" => "Library path points inside a protected system or app directory.".into(),
+        "symlink_refused" => {
+            "A symbolic link or reparse point was encountered along the library path.".into()
+        }
+        "protected_root" => {
+            "Library path points inside a protected system or app directory.".into()
+        }
         _ => "Library could not be verified during the last scan.".into(),
     }
 }

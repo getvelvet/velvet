@@ -25,9 +25,15 @@ pub(super) fn routes() -> Router<Arc<BrainState>> {
     Router::new()
         .route("/api/v1", get(index))
         .route("/api/v1/diagnostics", get(diagnostics))
-        .route("/api/v1/streams/lan/telemetry", get(lan_readahead_telemetry))
+        .route(
+            "/api/v1/streams/lan/telemetry",
+            get(lan_readahead_telemetry),
+        )
         .route("/api/v1/devices", get(devices))
-        .route("/api/v1/devices/{device_id}", axum::routing::delete(delete_device))
+        .route(
+            "/api/v1/devices/{device_id}",
+            axum::routing::delete(delete_device),
+        )
         .route("/api/v1/devices/{device_id}/profile", post(patch_device))
         .route("/api/v1/setup/status", get(setup_status))
         .route("/api/v1/setup/token", post(mint_token))
@@ -43,9 +49,7 @@ pub(super) fn routes() -> Router<Arc<BrainState>> {
         .merge(super::setup_plugins::routes())
 }
 
-async fn lan_readahead_telemetry(
-    State(state): State<Arc<BrainState>>,
-) -> impl IntoResponse {
+async fn lan_readahead_telemetry(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(state.lan_ignition.telemetry_snapshot()),
@@ -57,7 +61,11 @@ async fn index() -> Json<serde_json::Value> {
         ("GET", "/health", "Liveness and loaded plugins"),
         ("GET", "/api/v1", "API discovery"),
         ("GET", "/api/v1/pairing", "Pairing metadata"),
-        ("GET", "/api/v1/pairing/qr.svg", "Web remote pairing QR code (SVG)"),
+        (
+            "GET",
+            "/api/v1/pairing/qr.svg",
+            "Web remote pairing QR code (SVG)",
+        ),
         (
             "POST",
             "/api/v1/pairing/exchange",
@@ -81,9 +89,21 @@ async fn index() -> Json<serde_json::Value> {
         ),
         ("POST", "/api/v1/discovery", "Run a lens (JSON body)"),
         ("GET", "/api/v1/discovery/lenses", "Lens presets"),
-        ("GET", "/api/v1/anime/discovery", "Anime-native discovery catalog"),
-        ("GET", "/api/v1/works/by-media/{media_id}", "Work detail + Franchise Spine by media id"),
-        ("GET", "/api/v1/works/{work_id}", "Work detail + Franchise Spine"),
+        (
+            "GET",
+            "/api/v1/anime/discovery",
+            "Anime-native discovery catalog",
+        ),
+        (
+            "GET",
+            "/api/v1/works/by-media/{media_id}",
+            "Work detail + Franchise Spine by media id",
+        ),
+        (
+            "GET",
+            "/api/v1/works/{work_id}",
+            "Work detail + Franchise Spine",
+        ),
         ("GET", "/api/v1/works/{work_id}/units", "Work unit slice"),
         (
             "GET",
@@ -116,10 +136,26 @@ async fn index() -> Json<serde_json::Value> {
         ),
         ("POST", "/api/v1/streams/resolve", "Find and rank streams"),
         ("POST", "/api/v1/streams/play", "Resolve a playable URL"),
-        ("GET", "/api/v1/local/libraries", "List host-configured local library status"),
-        ("POST", "/api/v1/local/rescan", "Rescan host-configured local libraries"),
-        ("POST", "/api/v1/local/revoke", "Revoke a local media or subtitle ticket"),
-        ("GET", "/api/v1/local/unmatched", "List unmatched playable local files"),
+        (
+            "GET",
+            "/api/v1/local/libraries",
+            "List host-configured local library status",
+        ),
+        (
+            "POST",
+            "/api/v1/local/rescan",
+            "Rescan host-configured local libraries",
+        ),
+        (
+            "POST",
+            "/api/v1/local/revoke",
+            "Revoke a local media or subtitle ticket",
+        ),
+        (
+            "GET",
+            "/api/v1/local/unmatched",
+            "List unmatched playable local files",
+        ),
         ("GET", "/api/v1/trailer/{kind}/{tmdb_id}", "Trailer"),
         ("POST", "/api/v1/progress", "Update watch progress"),
         (
@@ -330,9 +366,7 @@ pub(super) fn scoped_access(method: &Method, path: &str) -> Option<Access> {
         }
         (&Method::GET | &Method::HEAD, "/api/v1/devices") => Some(Access::SetupToken),
         (&Method::DELETE, p) if p.starts_with("/api/v1/devices/") => Some(Access::SetupToken),
-        (&Method::POST, p)
-            if p.starts_with("/api/v1/devices/") && p.ends_with("/profile") =>
-        {
+        (&Method::POST, p) if p.starts_with("/api/v1/devices/") && p.ends_with("/profile") => {
             Some(Access::SetupToken)
         }
         _ => None,
@@ -470,9 +504,13 @@ pub(super) fn scoped_origin_allowed(
         .trim_end_matches('.')
         .to_ascii_lowercase();
     let origin_port = url.port_or_known_default();
-    let req_port = req_auth
-        .port_u16()
-        .or_else(|| if url.scheme() == "https" { Some(443) } else { Some(80) });
+    let req_port = req_auth.port_u16().or_else(|| {
+        if url.scheme() == "https" {
+            Some(443)
+        } else {
+            Some(80)
+        }
+    });
     origin_host == req_host && origin_port == req_port
 }
 
@@ -674,9 +712,9 @@ async fn delete_device(
         .await
         .map_err(|_| internal("could not remove device"))?
     {
-        crate::RemoveDeviceOutcome::Removed => {
-            Ok(Json(serde_json::json!({ "device_id": id, "removed": true })))
-        }
+        crate::RemoveDeviceOutcome::Removed => Ok(Json(
+            serde_json::json!({ "device_id": id, "removed": true }),
+        )),
         crate::RemoveDeviceOutcome::Online => Err(coded_error(
             StatusCode::CONFLICT,
             "DEVICE_ONLINE",
@@ -1000,12 +1038,10 @@ async fn reload(
                         "running brain is not backed by a velvet.toml file",
                         None,
                     ),
-                    crate::local::config_edit::LibraryEditError::PolicyViolation(_) => {
-                        api_error(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            "local_libraries in velvet.toml failed validation",
-                        )
-                    }
+                    crate::local::config_edit::LibraryEditError::PolicyViolation(_) => api_error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "local_libraries in velvet.toml failed validation",
+                    ),
                     _ => internal("could not reload local libraries"),
                 }
             })?;
@@ -1060,7 +1096,9 @@ fn invalid_addon(message: impl std::fmt::Display) -> ApiError {
         StatusCode::BAD_REQUEST,
         "INVALID_ADDON",
         message,
-        Some("Paste the addon's https manifest or stremio:// install link. LAN addons are added on the brain host with velvet-brain addon add."),
+        Some(
+            "Paste the addon's https manifest or stremio:// install link. LAN addons are added on the brain host with velvet-brain addon add.",
+        ),
     )
 }
 
@@ -1076,7 +1114,9 @@ fn addon_change_error(err: anyhow::Error) -> ApiError {
             StatusCode::CONFLICT,
             "ADDON_MANAGED_ON_HOST",
             "this addon is managed on the brain host",
-            Some("Edit secrets.toml or the VELVET_ADDON_* environment on the brain host, or use velvet-brain addon."),
+            Some(
+                "Edit secrets.toml or the VELVET_ADDON_* environment on the brain host, or use velvet-brain addon.",
+            ),
         ),
         Some(AddonChangeError::Limit) => coded_error(
             StatusCode::CONFLICT,
@@ -1106,7 +1146,12 @@ fn addon_validation_error(err: AddonError) -> ApiError {
             "Copy the manifest link from the addon's configure page.",
         ),
     };
-    coded_error(status, "VALIDATION_FAILED", format!("addon check failed: {err}"), Some(hint))
+    coded_error(
+        status,
+        "VALIDATION_FAILED",
+        format!("addon check failed: {err}"),
+        Some(hint),
+    )
 }
 
 fn rate_limited() -> ApiError {
@@ -1132,7 +1177,9 @@ fn unplayable_warning(sample: &StreamSample) -> Option<String> {
 fn checked_addon_id(id: &str) -> Result<String, ApiError> {
     let id = id.trim();
     if !valid_addon_id(id) {
-        return Err(invalid_addon("addon id must be 1-32 lowercase letters, digits, or dashes"));
+        return Err(invalid_addon(
+            "addon id must be 1-32 lowercase letters, digits, or dashes",
+        ));
     }
     Ok(id.to_string())
 }
@@ -1168,20 +1215,30 @@ async fn update_addon(
     // derived from a name and the request only ever creates a new addon, so
     // adding a second "AIOStreams" can never replace the first one's URL.
     let explicit_id = request.id.as_deref().map(checked_addon_id).transpose()?;
-    let existing = explicit_id.as_deref().and_then(|id| state.configured_addon(id));
-    if existing.as_ref().is_some_and(|addon| addon.managed_on_host()) {
+    let existing = explicit_id
+        .as_deref()
+        .and_then(|id| state.configured_addon(id));
+    if existing
+        .as_ref()
+        .is_some_and(|addon| addon.managed_on_host())
+    {
         return Err(addon_change_error(AddonChangeError::ManagedOnHost.into()));
     }
     if let Some(id) = explicit_id.as_deref()
         && existing.is_none()
         && reserved_or_plugin_id(&state, id)
     {
-        return Err(invalid_addon("addon id collides with a bundled provider; choose another id"));
+        return Err(invalid_addon(
+            "addon id collides with a bundled provider; choose another id",
+        ));
     }
     if url.is_none() && existing.is_none() {
         return Err(invalid_addon("a new addon needs a URL"));
     }
-    if explicit_id.is_none() && name.as_deref().and_then(addon_id_from_name).is_none() && !request.validate {
+    if explicit_id.is_none()
+        && name.as_deref().and_then(addon_id_from_name).is_none()
+        && !request.validate
+    {
         return Err(invalid_addon("send a name for this addon"));
     }
     let mut manifest_name = None;
@@ -1190,7 +1247,11 @@ async fn update_addon(
         if !state.allow_addon_probe() {
             return Err(rate_limited());
         }
-        let timeout = addon_timeout(request.timeout_ms.or(existing.as_ref().and_then(|a| a.timeout_ms)));
+        let timeout = addon_timeout(
+            request
+                .timeout_ms
+                .or(existing.as_ref().and_then(|a| a.timeout_ms)),
+        );
         match (&url, explicit_id.as_deref()) {
             (Some(url), _) => {
                 let probe = state
@@ -1199,7 +1260,11 @@ async fn update_addon(
                     .await
                     .map_err(|err| addon_validation_error(err.for_remote()))?;
                 manifest_name = probe.name;
-                if let Ok(sample) = state.plugins.sample_addon_url(url, NetworkScope::Public, timeout).await {
+                if let Ok(sample) = state
+                    .plugins
+                    .sample_addon_url(url, NetworkScope::Public, timeout)
+                    .await
+                {
                     warning = unplayable_warning(&sample);
                 }
             }
@@ -1227,7 +1292,13 @@ async fn update_addon(
             (unique_addon_id(&state, &base), true)
         }
     };
-    let name = name.or_else(|| if existing.is_none() { manifest_name.clone() } else { None });
+    let name = name.or_else(|| {
+        if existing.is_none() {
+            manifest_name.clone()
+        } else {
+            None
+        }
+    });
     let change = AddonChange::Upsert {
         url: url.map(|url| url.expose_secret().to_string()),
         name,
@@ -1271,14 +1342,20 @@ async fn run_addon_change(
     tokio::spawn(async move {
         let state_for_write = state.clone();
         let id_for_write = id.clone();
-        tokio::task::spawn_blocking(move || state_for_write.change_addon(&id_for_write, change, persist))
-            .await
-            .map_err(|_| internal("could not update addons"))?
-            .map_err(addon_change_error)?;
+        tokio::task::spawn_blocking(move || {
+            state_for_write.change_addon(&id_for_write, change, persist)
+        })
+        .await
+        .map_err(|_| internal("could not update addons"))?
+        .map_err(addon_change_error)?;
         let addon = if removed {
             None
         } else {
-            state.plugins.custom_addons().into_iter().find(|a| a.id == id)
+            state
+                .plugins
+                .custom_addons()
+                .into_iter()
+                .find(|a| a.id == id)
         };
         Ok(Json(SetupAddonUpdateResponse {
             id,
@@ -1321,7 +1398,11 @@ async fn validate_addon(
             };
             (Some(id), info.status, info.problem, None, sample)
         }
-        Err(url) => match state.plugins.probe_addon_url(&url, NetworkScope::Public).await {
+        Err(url) => match state
+            .plugins
+            .probe_addon_url(&url, NetworkScope::Public)
+            .await
+        {
             Ok(probe) => {
                 let sample = state
                     .plugins
@@ -1332,7 +1413,13 @@ async fn validate_addon(
             }
             Err(err) => {
                 let err = err.for_remote();
-                (None, err.provider_status(), Some(err.to_string()), None, None)
+                (
+                    None,
+                    err.provider_status(),
+                    Some(err.to_string()),
+                    None,
+                    None,
+                )
             }
         },
     };
@@ -1387,7 +1474,9 @@ mod tests {
         for entry in routes {
             let method: Method = entry["method"].as_str().unwrap().parse().unwrap();
             let path = entry["path"].as_str().unwrap();
-            let concrete = path.replace("{id}", "sample").replace("{provider}", "realdebrid");
+            let concrete = path
+                .replace("{id}", "sample")
+                .replace("{provider}", "realdebrid");
             if concrete == "/api/v1/setup/status" {
                 assert!(scoped_access(&method, &concrete).is_none());
             } else if concrete.starts_with("/api/v1/setup/")

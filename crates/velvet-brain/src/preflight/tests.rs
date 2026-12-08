@@ -10,7 +10,9 @@ use velvet_plugins::DebridCacheCheck;
 #[tokio::test(start_paused = true)]
 async fn settled_probe_skips_deferral_and_cancelled_play_never_stores_facts() {
     let root = tempfile::tempdir().unwrap();
-    let db = velvet_db::VelvetDb::open(root.path().join("test.db")).await.unwrap();
+    let db = velvet_db::VelvetDb::open(root.path().join("test.db"))
+        .await
+        .unwrap();
     let service = Arc::new(PreflightService::with_prober(Prober::for_local_testing()));
     let cache = Arc::new(crate::prefetch::PrefetchCoordinator::new());
     let settled_hash = "a".repeat(40);
@@ -26,7 +28,9 @@ async fn settled_probe_skips_deferral_and_cancelled_play_never_stores_facts() {
         windows: 1,
         elapsed: Duration::ZERO,
     };
-    db.upsert_release_facts(&facts_row(&settled_hash, 0, &report)).await.unwrap();
+    db.upsert_release_facts(&facts_row(&settled_hash, 0, &report))
+        .await
+        .unwrap();
     let job = |info_hash: String, attempt_id| ProbeJob {
         url: "http://127.0.0.1:9/fixture.mkv".into(),
         headers: Vec::new(),
@@ -36,24 +40,37 @@ async fn settled_probe_skips_deferral_and_cancelled_play_never_stores_facts() {
         resolve_cache: cache.clone(),
         stored: None,
     };
-    service.spawn_probe(db.clone(), job(settled_hash, None)).await;
+    service
+        .spawn_probe(db.clone(), job(settled_hash, None))
+        .await;
     tokio::time::timeout(Duration::from_millis(100), async {
         while !service.probing.lock().unwrap().keys.is_empty() {
             tokio::task::yield_now().await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert!(service.probing.lock().unwrap().keys.is_empty());
 
     let attempt = service.register_attempt(&waiting_hash, 0, "fixture");
-    service.spawn_probe(db.clone(), job(waiting_hash.clone(), Some(attempt.clone()))).await;
+    service
+        .spawn_probe(db.clone(), job(waiting_hash.clone(), Some(attempt.clone())))
+        .await;
     assert_eq!(service.probing.lock().unwrap().keys.len(), 1);
     service.playback_probe_signal(&attempt, true);
     tokio::time::timeout(Duration::from_secs(1), async {
         while !service.probing.lock().unwrap().keys.is_empty() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-    }).await.unwrap();
-    assert!(db.release_facts(&[(waiting_hash, 0)]).await.unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+    assert!(
+        db.release_facts(&[(waiting_hash, 0)])
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -665,13 +682,19 @@ fn truth_counts_only_tracks_the_viewer_hears() {
     let pcm_multi = row_with(&[audio(1, "pcm", 6, Some("eng"), false)], &[]);
     let pcm_multi_truth = truth_from_facts(&pcm_multi, &langs, MediaKind::Movie, true);
     assert_eq!(
-        (pcm_multi_truth.optical_channels, pcm_multi_truth.lossless_channels),
+        (
+            pcm_multi_truth.optical_channels,
+            pcm_multi_truth.lossless_channels
+        ),
         (0, 6)
     );
     let pcm_stereo = row_with(&[audio(1, "pcm", 2, Some("eng"), false)], &[]);
     let pcm_stereo_truth = truth_from_facts(&pcm_stereo, &langs, MediaKind::Movie, true);
     assert_eq!(
-        (pcm_stereo_truth.optical_channels, pcm_stereo_truth.lossless_channels),
+        (
+            pcm_stereo_truth.optical_channels,
+            pcm_stereo_truth.lossless_channels
+        ),
         (2, 2)
     );
     assert_eq!(
@@ -811,9 +834,18 @@ fn only_positive_cache_answers_are_stored() {
         hashes: hashes.clone(),
         originals: HashMap::new(),
         outcomes: vec![
-            ("realdebrid".into(), Ok(vec![CacheAnswer::Unknown, CacheAnswer::Unknown])),
-            ("premiumize".into(), Ok(vec![CacheAnswer::Ready, CacheAnswer::Unknown])),
-            ("torbox".into(), Err(DebridFailure::Upstream("HTTP 429".into()))),
+            (
+                "realdebrid".into(),
+                Ok(vec![CacheAnswer::Unknown, CacheAnswer::Unknown]),
+            ),
+            (
+                "premiumize".into(),
+                Ok(vec![CacheAnswer::Ready, CacheAnswer::Unknown]),
+            ),
+            (
+                "torbox".into(),
+                Err(DebridFailure::Upstream("HTTP 429".into())),
+            ),
         ],
         meters: Vec::new(),
     };
@@ -844,16 +876,26 @@ fn typed_unavailable_answers_are_stored_as_short_lived_misses() {
         originals: HashMap::new(),
         outcomes: vec![(
             "premiumize".into(),
-            Ok(vec![CacheAnswer::Ready, CacheAnswer::Unavailable, CacheAnswer::Pending]),
+            Ok(vec![
+                CacheAnswer::Ready,
+                CacheAnswer::Unavailable,
+                CacheAnswer::Pending,
+            ]),
         )],
         meters: Vec::new(),
     };
     let (found, rows) = oracle::absorb(&check, now);
     assert_eq!(found.len(), 1);
-    let stored: Vec<_> = rows.iter().map(|r| (r.info_hash.clone(), r.state)).collect();
+    let stored: Vec<_> = rows
+        .iter()
+        .map(|r| (r.info_hash.clone(), r.state))
+        .collect();
     assert_eq!(
         stored,
-        [(hashes[0].clone(), CacheState::Ready), (hashes[1].clone(), CacheState::Unavailable)],
+        [
+            (hashes[0].clone(), CacheState::Ready),
+            (hashes[1].clone(), CacheState::Unavailable)
+        ],
         "pending proves nothing"
     );
     let ttl = rows[1].expires_at - now;
@@ -875,8 +917,15 @@ fn each_provider_is_only_asked_what_it_has_no_fresh_answer_for() {
         row("premiumize", &hashes[0], CacheState::Unavailable),
         row("realdebrid", &hashes[1], CacheState::Unknown),
     ];
-    assert_eq!(oracle::asks_for("premiumize", &hashes, &fresh), vec![hashes[1].clone()]);
-    assert_eq!(oracle::asks_for("realdebrid", &hashes, &fresh), hashes, "unknown markers never satisfy an ask");
+    assert_eq!(
+        oracle::asks_for("premiumize", &hashes, &fresh),
+        vec![hashes[1].clone()]
+    );
+    assert_eq!(
+        oracle::asks_for("realdebrid", &hashes, &fresh),
+        hashes,
+        "unknown markers never satisfy an ask"
+    );
 }
 
 #[test]
@@ -885,8 +934,14 @@ fn torrents_from_the_tmdb_retry_are_played_at_tmdb_numbering() {
     let hash = "a".repeat(40);
     assert!(!preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash));
     preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash.to_uppercase());
-    assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash), "spelling-insensitive");
-    assert!(!preflight.is_tmdb_numbered("anime:1429", 2, 5, &hash), "only at the TMDb coordinates it was found for");
+    assert!(
+        preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash),
+        "spelling-insensitive"
+    );
+    assert!(
+        !preflight.is_tmdb_numbered("anime:1429", 2, 5, &hash),
+        "only at the TMDb coordinates it was found for"
+    );
     assert!(!preflight.is_tmdb_numbered("anime:9", 1, 30, &hash));
     // A later IMDb-numbered find of the same torrent retires the mark.
     preflight.forget_tmdb_numbered("anime:1429", 1, 30, &hash);
@@ -895,11 +950,17 @@ fn torrents_from_the_tmdb_retry_are_played_at_tmdb_numbering() {
     // Hex and base32 spellings of one torrent share a mark.
     let hex = "61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9";
     let base32 = "medf5iivw7gd5dnz7nnld5xte7yixuoj";
-    assert_eq!(velvet_plugins::canonical_info_hash(base32).as_deref(), Some(hex));
+    assert_eq!(
+        velvet_plugins::canonical_info_hash(base32).as_deref(),
+        Some(hex)
+    );
     preflight.note_tmdb_numbered("anime:1429", 1, 30, base32);
     assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, hex));
     preflight.forget_tmdb_numbered("anime:1429", 1, 30, hex);
-    assert!(!preflight.is_tmdb_numbered("anime:1429", 1, 30, base32), "an IMDb find under the other spelling clears it");
+    assert!(
+        !preflight.is_tmdb_numbered("anime:1429", 1, 30, base32),
+        "an IMDb find under the other spelling clears it"
+    );
     // Noting a mark again makes it the newest: a refreshed mark survives a
     // full turnover of newer ones.
     preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash);
@@ -908,7 +969,10 @@ fn torrents_from_the_tmdb_retry_are_played_at_tmdb_numbering() {
     }
     preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash);
     preflight.note_tmdb_numbered("anime:7", 2, 2, &"f".repeat(40));
-    assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash), "refreshed, so not the oldest");
+    assert!(
+        preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash),
+        "refreshed, so not the oldest"
+    );
     // A large result set keeps every mark (several resolves' worth).
     for i in 0..2_000u32 {
         preflight.note_tmdb_numbered("anime:1429", 1, 30, &format!("{i:040x}"));

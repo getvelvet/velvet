@@ -24,9 +24,9 @@ use velvet_proto::pins::{
 };
 use velvet_proto::{UnitKind, WatchCut};
 
-use crate::{BrainState, ClientAccess};
 use crate::http::{ApiError, api_error, coded_error, direct_lan_peer, peer_ip};
 use crate::preflight::budget::Priority;
+use crate::{BrainState, ClientAccess};
 
 const MAX_PATH_BYTES: usize = 1024;
 
@@ -127,16 +127,23 @@ async fn upsert(
     let (files, ignored_file_indices) = prepare_inventory(&req)?;
     let local_uid = crate::local::local_uid(&req.spec.info_hash);
     if (req.spec.provider_id == "local") != local_uid.is_some() {
-        return Err(bad_request("print pin provider and source identity disagree"));
+        return Err(bad_request(
+            "print pin provider and source identity disagree",
+        ));
     }
     if let Some(uid) = local_uid {
-        let source = state.local_source(None, Some(uid)).await.map_err(pin_error)?
+        let source = state
+            .local_source(None, Some(uid))
+            .await
+            .map_err(pin_error)?
             .ok_or_else(exact_unavailable)?;
         if source.file.work_id != Some(work)
             || !matches!(files.as_slice(), [file] if file.file_idx == 0
                 && file.byte_length == source.file.revision.size_bytes as u64)
         {
-            return Err(bad_request("local print inventory does not match this work"));
+            return Err(bad_request(
+                "local print inventory does not match this work",
+            ));
         }
     }
     let inventory = state
@@ -356,20 +363,36 @@ async fn resolve_pin_with(
     let credits_window = binding.is_none();
     let provider = &hit.pin.spec.provider_id;
     let origin = crate::debrid_play::RouteOrigin::from_peer(lan, peer);
-    let reservation = if !confirm && provider != "local"
+    let reservation = if !confirm
+        && provider != "local"
         && state.config.debrid_ip_policy(provider) == crate::config::DebridIpPolicy::SingleIp
     {
-        Some(state.preflight.debrid_routes.reserve(provider, origin).map_err(upstream_error)?)
+        Some(
+            state
+                .preflight
+                .debrid_routes
+                .reserve(provider, origin)
+                .map_err(upstream_error)?,
+        )
     } else {
         None
     };
     let (primary, fallback_url, mut created_guards) = if provider == "local" {
         let uid = crate::local::local_uid(&hit.pin.spec.info_hash).ok_or_else(exact_unavailable)?;
-        let local = state.local_source(None, Some(uid)).await.map_err(pin_error)?
-            .filter(|source| source.file.work_id == Some(work) && hit.file.file_idx == 0
-                && source.file.revision.size_bytes as u64 == hit.file.byte_length)
+        let local = state
+            .local_source(None, Some(uid))
+            .await
+            .map_err(pin_error)?
+            .filter(|source| {
+                source.file.work_id == Some(work)
+                    && hit.file.file_idx == 0
+                    && source.file.revision.size_bytes as u64 == hit.file.byte_length
+            })
             .ok_or_else(exact_unavailable)?;
-        local.check().await.map_err(|status| api_error(status, "local print revision unavailable"))?;
+        local
+            .check()
+            .await
+            .map_err(|status| api_error(status, "local print revision unavailable"))?;
         let primary = (!confirm).then(|| ResolvedPinUrl {
             direct_url: format!("{local_origin}{}", local.media_path(&state.local.tickets)),
             provider_id: "local".into(),
@@ -384,11 +407,15 @@ async fn resolve_pin_with(
         (Some(main), fallback, guards)
     } else {
         if !state.plugins.supports_exact_resolve(provider)
-            || credits_window && !matches!(provider.as_str(), "premiumize" | "realdebrid" | "torbox")
+            || credits_window
+                && !matches!(provider.as_str(), "premiumize" | "realdebrid" | "torbox")
         {
             return Err(exact_unavailable());
         }
-        let adapter = PluginExact { state, credits_window };
+        let adapter = PluginExact {
+            state,
+            credits_window,
+        };
         let (main, fallback, guards) = hedged_exact(&hit, credits_window, &adapter, None).await?;
         (Some(main), fallback, guards)
     };
@@ -413,17 +440,23 @@ async fn resolve_pin_with(
     }
     let media_id = format!("work:{}", hit.pin.work_id);
     let is_episode = hit.unit.unit_kind == UnitKind::Episode;
-    let lease_id = reservation.map(|reservation| reservation.commit_owned(
-        &crate::debrid_play::Viewer {
-            peer,
-            media_id: Some(&media_id),
-            season: is_episode.then_some(1),
-            episode: is_episode.then(|| u16::try_from(hit.unit.unit).ok()).flatten(),
-        },
-        None,
-        credits_window,
-        owner,
-    ).to_string());
+    let lease_id = reservation.map(|reservation| {
+        reservation
+            .commit_owned(
+                &crate::debrid_play::Viewer {
+                    peer,
+                    media_id: Some(&media_id),
+                    season: is_episode.then_some(1),
+                    episode: is_episode
+                        .then(|| u16::try_from(hit.unit.unit).ok())
+                        .flatten(),
+                },
+                None,
+                credits_window,
+                owner,
+            )
+            .to_string()
+    });
     Ok(PinResolveResponse {
         pin_hit: hit,
         resolved_at: Utc::now(),
@@ -1239,42 +1272,64 @@ impl ExactResolver for PluginExact<'_> {
             let provider = hit.pin.spec.provider_id.as_str();
             let budget = &self.state.preflight.budget;
             let plugins = &self.state.plugins;
-            let priority = if self.credits_window { Priority::Background } else { Priority::Interactive };
+            let priority = if self.credits_window {
+                Priority::Background
+            } else {
+                Priority::Interactive
+            };
             let acquire_permit = |cost: f64| async move {
-                budget.acquire(
-                    &[provider],
-                    priority,
-                    cost,
-                    Instant::now() + Duration::from_millis(500),
-                ).await.map_err(|_| coded_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "PIN_PROVIDER_BUSY",
-                    "provider resolution budget unavailable",
-                    None,
-                ))
+                budget
+                    .acquire(
+                        &[provider],
+                        priority,
+                        cost,
+                        Instant::now() + Duration::from_millis(500),
+                    )
+                    .await
+                    .map_err(|_| {
+                        coded_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "PIN_PROVIDER_BUSY",
+                            "provider resolution budget unavailable",
+                            None,
+                        )
+                    })
             };
             let mut permit = acquire_permit(
                 f64::from(plugins.resolve_allowance(provider)) + f64::from(provider == "torbox"),
-            ).await?;
+            )
+            .await?;
             let mut spent = 0.0;
             if provider == "torbox" {
-                let (inventory, meter) = plugins.inspect_debrid(provider, &identity.info_hash).await;
+                let (inventory, meter) =
+                    plugins.inspect_debrid(provider, &identity.info_hash).await;
                 spent += f64::from(meter.requests);
                 if meter.rate_limited {
-                    budget.penalize(provider, meter.retry_after.unwrap_or(Duration::from_secs(30)));
+                    budget.penalize(
+                        provider,
+                        meter.retry_after.unwrap_or(Duration::from_secs(30)),
+                    );
                 }
                 if meter.monthly_limit {
                     permit.settle(spent);
                     return Err(crate::http::torbox_monthly_limit());
                 }
                 let verified = inventory.ok().is_some_and(|inventory| {
-                    let mut files = inventory.files.iter().filter(|file| file.file_path == identity.file_path);
-                    inventory.complete && files.next().is_some_and(|file| file.byte_length == identity.byte_length)
+                    let mut files = inventory
+                        .files
+                        .iter()
+                        .filter(|file| file.file_path == identity.file_path);
+                    inventory.complete
+                        && files
+                            .next()
+                            .is_some_and(|file| file.byte_length == identity.byte_length)
                         && files.next().is_none()
                 });
                 if !verified {
                     permit.settle(spent);
-                    return Err(upstream_error("TorBox inventory did not verify the selected file"));
+                    return Err(upstream_error(
+                        "TorBox inventory did not verify the selected file",
+                    ));
                 }
             }
             let file_path = normalize_path(&identity.file_path)
@@ -1297,33 +1352,34 @@ impl ExactResolver for PluginExact<'_> {
             let hash = identity.info_hash.as_str();
             let resolve_exact = async |selector: &velvet_plugins::FileSelector| {
                 if self.credits_window {
-                    plugins.resolve_existing_debrid_on(provider, hash, selector).await
+                    plugins
+                        .resolve_existing_debrid_on(provider, hash, selector)
+                        .await
                 } else {
                     plugins.resolve_debrid_on(provider, hash, selector).await
                 }
             };
-            let record_attempt =
-                |outcome: &velvet_plugins::DebridResolveOutcome,
-                 spent: &mut f64,
-                 monthly_limit: &mut bool,
-                 rate_limited: &mut bool| {
-                    *spent += f64::from(outcome.meter.requests);
-                    if outcome.meter.rate_limited
-                        || matches!(
-                            outcome.result,
-                            Err(velvet_plugins::DebridFailure::RateLimited { .. })
-                        )
-                    {
-                        *rate_limited = true;
-                        budget.penalize(
-                            provider,
-                            outcome.meter.retry_after.unwrap_or(Duration::from_secs(30)),
-                        );
-                    }
-                    if outcome.meter.monthly_limit {
-                        *monthly_limit = true;
-                    }
-                };
+            let record_attempt = |outcome: &velvet_plugins::DebridResolveOutcome,
+                                  spent: &mut f64,
+                                  monthly_limit: &mut bool,
+                                  rate_limited: &mut bool| {
+                *spent += f64::from(outcome.meter.requests);
+                if outcome.meter.rate_limited
+                    || matches!(
+                        outcome.result,
+                        Err(velvet_plugins::DebridFailure::RateLimited { .. })
+                    )
+                {
+                    *rate_limited = true;
+                    budget.penalize(
+                        provider,
+                        outcome.meter.retry_after.unwrap_or(Duration::from_secs(30)),
+                    );
+                }
+                if outcome.meter.monthly_limit {
+                    *monthly_limit = true;
+                }
+            };
             let mut monthly_limit = false;
             let mut rate_limited = false;
             let mut outcome = resolve_exact(&selector).await;
@@ -1331,7 +1387,10 @@ impl ExactResolver for PluginExact<'_> {
             if !monthly_limit
                 && !rate_limited
                 && provider == "premiumize"
-                && matches!(outcome.result, Err(velvet_plugins::DebridFailure::NoMatchingFile))
+                && matches!(
+                    outcome.result,
+                    Err(velvet_plugins::DebridFailure::NoMatchingFile)
+                )
                 && pm_id.as_deref().is_some_and(|id| !id.starts_with('/'))
             {
                 // Older Premiumize v2 components (6218e93) compare provider_file_id
@@ -1353,13 +1412,22 @@ impl ExactResolver for PluginExact<'_> {
             if !monthly_limit
                 && !rate_limited
                 && provider == "realdebrid"
-                && matches!(outcome.result, Err(velvet_plugins::DebridFailure::Unsupported))
+                && matches!(
+                    outcome.result,
+                    Err(velvet_plugins::DebridFailure::Unsupported)
+                )
                 && outcome.meter.requests == 0
             {
                 // RD v2 components without stable torrent ordering refuse the
                 // index before making any request. The other fields still
                 // identify the exact file on those components.
-                let velvet_plugins::FileSelector::Exact { provider_file_id, file_path, byte_length, .. } = selector else {
+                let velvet_plugins::FileSelector::Exact {
+                    provider_file_id,
+                    file_path,
+                    byte_length,
+                    ..
+                } = selector
+                else {
                     unreachable!();
                 };
                 let by_path = velvet_plugins::FileSelector::Exact {
@@ -1402,7 +1470,9 @@ impl ExactResolver for PluginExact<'_> {
                 return Err(crate::http::torbox_monthly_limit());
             }
             let cleanup = outcome.take_cleanup();
-            let file = outcome.result.map_err(|_| upstream_error("provider could not resolve the selected file"))?;
+            let file = outcome
+                .result
+                .map_err(|_| upstream_error("provider could not resolve the selected file"))?;
             let expires_at = file
                 .expires_at_epoch
                 .and_then(|epoch| i64::try_from(epoch).ok())
@@ -2192,13 +2262,24 @@ mod tests {
             hold: Arc<std::sync::atomic::AtomicBool>,
         }
         impl velvet_plugins::HttpTransport for Provider {
-            fn send(&self, req: velvet_plugins::OutboundRequest) -> BoxFuture<'static, Result<velvet_plugins::OutboundResponse, String>> {
-                let (started, release, hold) = (self.started.clone(), self.release.clone(), self.hold.clone());
+            fn send(
+                &self,
+                req: velvet_plugins::OutboundRequest,
+            ) -> BoxFuture<'static, Result<velvet_plugins::OutboundResponse, String>> {
+                let (started, release, hold) = (
+                    self.started.clone(),
+                    self.release.clone(),
+                    self.hold.clone(),
+                );
                 Box::pin(async move {
                     assert_eq!(req.url.path(), "/api/transfer/directdl");
                     let body = req.body.as_deref().unwrap();
-                    let hash = url::form_urlencoded::parse(body).find(|(k, _)| k == "src")
-                        .and_then(|(_, v)| v.strip_prefix("magnet:?xt=urn:btih:").map(str::to_owned)).unwrap();
+                    let hash = url::form_urlencoded::parse(body)
+                        .find(|(k, _)| k == "src")
+                        .and_then(|(_, v)| {
+                            v.strip_prefix("magnet:?xt=urn:btih:").map(str::to_owned)
+                        })
+                        .unwrap();
                     if hold.load(Ordering::Relaxed) {
                         started.notify_one();
                         release.notified().await;
@@ -2216,12 +2297,35 @@ mod tests {
         let dist = dir.path().join("plugins");
         std::fs::create_dir(&dist).unwrap();
         std::fs::copy(component, dist.join(format!("{name}.component.wasm"))).unwrap();
-        let state = Arc::new(BrainState::new_with_plugin_transport(
-            crate::config::BrainConfig { data_dir: dir.path().to_owned(), plugins_dir: dist, ..Default::default() },
-            velvet_plugins::SecretConfig { premiumize_api_key: Some("fixture-premiumize-key".into()), ..Default::default() },
-            Arc::new(Provider { started: started.clone(), release: release.clone(), hold: hold.clone() }),
-        ).await.unwrap());
-        let work = state.db.create_work(&WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Pin fixture")).await.unwrap();
+        let state = Arc::new(
+            BrainState::new_with_plugin_transport(
+                crate::config::BrainConfig {
+                    data_dir: dir.path().to_owned(),
+                    plugins_dir: dist,
+                    ..Default::default()
+                },
+                velvet_plugins::SecretConfig {
+                    premiumize_api_key: Some("fixture-premiumize-key".into()),
+                    ..Default::default()
+                },
+                Arc::new(Provider {
+                    started: started.clone(),
+                    release: release.clone(),
+                    hold: hold.clone(),
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        let work = state
+            .db
+            .create_work(&WorkRecord::new(
+                EntityKind::Cour,
+                WorkDomain::Anime,
+                "Pin fixture",
+            ))
+            .await
+            .unwrap();
         let (api, api_task) = server(crate::http::create_router(state.clone())).await;
         let root = format!("{api}/api/v1/pins/{work}");
         let client = reqwest::Client::new();
@@ -2476,7 +2580,11 @@ mod tests {
             work,
             PinResolveRequest::CreditsWindow {
                 cut: WatchCut::Default,
-                target: PinUnit { unit_kind: UnitKind::Episode, season_num: None, unit: 1 },
+                target: PinUnit {
+                    unit_kind: UnitKind::Episode,
+                    season_num: None,
+                    unit: 1,
+                },
             },
             true,
             Some("192.168.1.20".parse().unwrap()),

@@ -613,13 +613,25 @@ impl PlaybackPrefsPatch {
             }
             Ok(())
         };
-        check("subtitle_default", &self.subtitle_default, VALID_SUB_DEFAULT)?;
+        check(
+            "subtitle_default",
+            &self.subtitle_default,
+            VALID_SUB_DEFAULT,
+        )?;
         check("subtitle_lang", &self.subtitle_lang, VALID_SUB_LANG)?;
         check("subtitle_style", &self.subtitle_style, VALID_SUB_STYLE)?;
-        check("subtitle_opacity", &self.subtitle_opacity, VALID_SUB_OPACITY)?;
+        check(
+            "subtitle_opacity",
+            &self.subtitle_opacity,
+            VALID_SUB_OPACITY,
+        )?;
         check("subtitle_color", &self.subtitle_color, VALID_SUB_COLOR)?;
         check("subtitle_size", &self.subtitle_size, VALID_SUB_SIZE)?;
-        check("subtitle_position", &self.subtitle_position, VALID_SUB_POSITION)?;
+        check(
+            "subtitle_position",
+            &self.subtitle_position,
+            VALID_SUB_POSITION,
+        )?;
         check(
             "subtitle_stream_styling",
             &self.subtitle_stream_styling,
@@ -630,7 +642,9 @@ impl PlaybackPrefsPatch {
         if let Some(step) = self.seek_step_secs
             && !VALID_SEEK_STEPS.contains(&step)
         {
-            return Err(format!("invalid seek_step_secs {step}; expected 10, 15, or 30"));
+            return Err(format!(
+                "invalid seek_step_secs {step}; expected 10, 15, or 30"
+            ));
         }
         Ok(())
     }

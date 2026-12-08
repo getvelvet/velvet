@@ -27,22 +27,21 @@ pub(crate) const MAX_WORK_TAG_ROWS: usize = 512;
 /// withheld as ambiguous rather than read whole).
 pub(crate) const MAX_WORK_ALIASES: usize = 64;
 /// Bounded statements, shared with the plan tests.
-pub(crate) const IMPORT_TITLE_COUNT_SQL: &str = "SELECT 1 FROM work_titles WHERE work_id = ?1 LIMIT ?2";
+pub(crate) const IMPORT_TITLE_COUNT_SQL: &str =
+    "SELECT 1 FROM work_titles WHERE work_id = ?1 LIMIT ?2";
 pub(crate) const ALIAS_IDENTITY_SQL: &str = "SELECT COALESCE(span_json, '') FROM entity_aliases \
      INDEXED BY idx_entity_aliases_identity \
      WHERE namespace = ?1 AND entity_kind = ?2 AND external_id = ?3 AND work_id = ?4 LIMIT ?5";
 pub(crate) const EXTERNAL_ALIAS_PROBE_SQL: &str = "SELECT alias_id, namespace, entity_kind, external_id, work_id, \
      span_json, confidence, provenance, state, updated_at FROM entity_aliases INDEXED BY idx_entity_aliases_lookup \
      WHERE namespace = ?1 AND entity_kind = ?2 AND external_id = ?3 LIMIT ?4";
-pub(crate) const WORK_TOKEN_PROBE_SQL: &str =
-    "SELECT 1 FROM work_title_tokens INDEXED BY idx_work_title_tokens_work WHERE work_id = ?1 LIMIT ?2";
+pub(crate) const WORK_TOKEN_PROBE_SQL: &str = "SELECT 1 FROM work_title_tokens INDEXED BY idx_work_title_tokens_work WHERE work_id = ?1 LIMIT ?2";
 /// Most token rows a work may hold for an import to rebuild its token index.
 pub(crate) const MAX_WORK_TOKENS: usize = 4096;
 pub(crate) const SCRAPE_ALIASES_SQL: &str = "SELECT alias_id, namespace, entity_kind, external_id, work_id, \
      span_json, confidence, provenance, state, updated_at FROM entity_aliases \
      INDEXED BY idx_entity_aliases_work WHERE work_id = ?1 LIMIT ?2";
-pub(crate) const IMPORT_TITLE_ROW_SQL: &str =
-    "SELECT lang, norm_title FROM work_titles WHERE work_id = ?1 AND title_kind = ?2 AND title = ?3";
+pub(crate) const IMPORT_TITLE_ROW_SQL: &str = "SELECT lang, norm_title FROM work_titles WHERE work_id = ?1 AND title_kind = ?2 AND title = ?3";
 pub(crate) const IMPORT_TAG_SCAN_SQL: &str =
     "SELECT tag_slug FROM work_tags WHERE work_id = ?1 ORDER BY tag_slug LIMIT ?2";
 
@@ -70,11 +69,26 @@ impl VelvetDb {
     /// import and scrape read, for the plan tests.
     #[cfg(test)]
     pub(crate) const BOUNDED_READS: [(&'static str, &'static str); 7] = [
-        (EXTERNAL_ALIAS_PROBE_SQL, "idx_entity_aliases_lookup (namespace=? AND entity_kind=? AND external_id=?)"),
-        (WORK_TOKEN_PROBE_SQL, "idx_work_title_tokens_work (work_id=?)"),
-        (IMPORT_TITLE_COUNT_SQL, "sqlite_autoindex_work_titles_1 (work_id=?)"),
-        (IMPORT_TITLE_ROW_SQL, "sqlite_autoindex_work_titles_1 (work_id=? AND title_kind=? AND title=?)"),
-        (IMPORT_TAG_SCAN_SQL, "sqlite_autoindex_work_tags_1 (work_id=?)"),
+        (
+            EXTERNAL_ALIAS_PROBE_SQL,
+            "idx_entity_aliases_lookup (namespace=? AND entity_kind=? AND external_id=?)",
+        ),
+        (
+            WORK_TOKEN_PROBE_SQL,
+            "idx_work_title_tokens_work (work_id=?)",
+        ),
+        (
+            IMPORT_TITLE_COUNT_SQL,
+            "sqlite_autoindex_work_titles_1 (work_id=?)",
+        ),
+        (
+            IMPORT_TITLE_ROW_SQL,
+            "sqlite_autoindex_work_titles_1 (work_id=? AND title_kind=? AND title=?)",
+        ),
+        (
+            IMPORT_TAG_SCAN_SQL,
+            "sqlite_autoindex_work_tags_1 (work_id=?)",
+        ),
         (SCRAPE_ALIASES_SQL, "idx_entity_aliases_work (work_id=?)"),
         (
             ALIAS_IDENTITY_SQL,
@@ -327,7 +341,10 @@ impl VelvetDb {
         let mut work_ids: Vec<i64> = Vec::new();
         let mut groups: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
         for (namespace, kind, external_id) in aliases {
-            groups.entry((namespace, kind)).or_default().push(external_id);
+            groups
+                .entry((namespace, kind))
+                .or_default()
+                .push(external_id);
         }
         for ((namespace, kind), exts) in groups {
             for chunk in exts.chunks(IN_CHUNK) {
@@ -582,7 +599,10 @@ impl VelvetDb {
     }
 
     /// Aliases grouped by work, in the same order as `get_aliases_for_work`.
-    pub async fn get_aliases_for_works(&self, work_ids: &[i64]) -> Result<HashMap<i64, Vec<EntityAlias>>> {
+    pub async fn get_aliases_for_works(
+        &self,
+        work_ids: &[i64],
+    ) -> Result<HashMap<i64, Vec<EntityAlias>>> {
         if work_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -622,7 +642,10 @@ impl VelvetDb {
     /// unambiguous confirmed span-less aliases fill missing TMDb/IMDb ids),
     /// holding the connection for at most `IDENTITY_CHUNK` items at a time and
     /// deduplicating every alias and title lookup within a chunk.
-    pub async fn resolve_identities(&self, queries: &[IdentityQuery]) -> Result<Vec<IdentityMatch>> {
+    pub async fn resolve_identities(
+        &self,
+        queries: &[IdentityQuery],
+    ) -> Result<Vec<IdentityMatch>> {
         let mut out = Vec::with_capacity(queries.len());
         for chunk in queries.chunks(IDENTITY_CHUNK) {
             let conn = self.lock_conn().await?;
@@ -630,7 +653,6 @@ impl VelvetDb {
         }
         Ok(out)
     }
-
 
     /// Resolve an external id to a canonical work. See [`choose_alias`] for
     /// the ranking; ambiguity is reported, never guessed.
@@ -1676,7 +1698,10 @@ impl VelvetDb {
         drop(conn);
         for (wid, more) in extra {
             if domains.contains_key(wid) {
-                receipts.entry(*wid).or_default().extend(more.iter().cloned());
+                receipts
+                    .entry(*wid)
+                    .or_default()
+                    .extend(more.iter().cloned());
             }
         }
         for list in receipts.values_mut() {
@@ -1789,7 +1814,10 @@ impl VelvetDb {
         Ok(work_id)
     }
 
-    pub(crate) async fn tx_fetch_work(conn: &Connection, work_id: i64) -> Result<Option<WorkRecord>> {
+    pub(crate) async fn tx_fetch_work(
+        conn: &Connection,
+        work_id: i64,
+    ) -> Result<Option<WorkRecord>> {
         fetch_work(conn, work_id).await
     }
 
@@ -1894,7 +1922,10 @@ impl VelvetDb {
     /// columns (kind, domain, canonical and sort titles, metadata JSON) are
     /// never touched. Writes, and bumps `updated_at`, only when a value
     /// changes; returns whether it did.
-    pub(crate) async fn tx_update_work_metadata(conn: &Connection, work: &WorkRecord) -> Result<bool> {
+    pub(crate) async fn tx_update_work_metadata(
+        conn: &Connection,
+        work: &WorkRecord,
+    ) -> Result<bool> {
         ensure!(work.work_id > 0, "work metadata update needs a work_id");
         if let Some(lang) = &work.original_lang {
             ensure!(
@@ -1977,7 +2008,11 @@ impl VelvetDb {
                 let mut rows = conn
                     .prepare_cached(IMPORT_TITLE_ROW_SQL)
                     .await?
-                    .query(vec![int(work_id), text(t.title_kind.as_str()), text(t.title.clone())])
+                    .query(vec![
+                        int(work_id),
+                        text(t.title_kind.as_str()),
+                        text(t.title.clone()),
+                    ])
                     .await?;
                 match rows.next().await? {
                     Some(row) => Some((col_opt_text(&row, 0)?, col_text(&row, 1)?)),
@@ -2040,7 +2075,14 @@ impl VelvetDb {
         } else if !tokens.is_empty() {
             tokens.sort_unstable();
             tokens.dedup();
-            insert_tokens(conn, tokens.into_iter().map(|t| vec![text(t), int(work_id)]).collect()).await?;
+            insert_tokens(
+                conn,
+                tokens
+                    .into_iter()
+                    .map(|t| vec![text(t), int(work_id)])
+                    .collect(),
+            )
+            .await?;
         }
         Ok(changed)
     }
@@ -2093,7 +2135,10 @@ impl VelvetDb {
         }
         drop(rows);
         if held > MAX_WORK_TAG_ROWS {
-            tracing::warn!(work_id, "evidence tags not replaced: the work holds more than {MAX_WORK_TAG_ROWS} tags");
+            tracing::warn!(
+                work_id,
+                "evidence tags not replaced: the work holds more than {MAX_WORK_TAG_ROWS} tags"
+            );
             return Ok(None);
         }
         let mut changed = 0;
@@ -2151,7 +2196,10 @@ impl VelvetDb {
             );
         }
         ensure!(edge.weight.is_finite(), "edge weight must be finite");
-        ensure!(edge.metadata.is_object(), "edge metadata must be a JSON object");
+        ensure!(
+            edge.metadata.is_object(),
+            "edge metadata must be a JSON object"
+        );
         let mut work_ids = Vec::new();
         if edge.src_kind == EdgeNodeKind::Work {
             work_ids.push(work_id_of(&edge.src_id)?);
@@ -2640,13 +2688,19 @@ async fn intersect_word_postings_inner(
 ) -> Result<Option<Vec<(i64, String)>>> {
     const POSTING_LIMIT: usize = 4096;
     let mut prior: Option<HashSet<i64>> = None;
-    let mut stmt = conn.prepare_cached(
-        "SELECT work_id FROM work_title_tokens INDEXED BY sqlite_autoindex_work_title_tokens_1 \
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT work_id FROM work_title_tokens INDEXED BY sqlite_autoindex_work_title_tokens_1 \
          WHERE token >= ?1 AND token < ?2 LIMIT ?3",
-    ).await?;
+        )
+        .await?;
     for term in terms {
-        let Some(hi) = prefix_successor(term) else { return Ok(None) };
-        let mut rows = stmt.query((term.as_str(), hi, (POSTING_LIMIT + 1) as i64)).await?;
+        let Some(hi) = prefix_successor(term) else {
+            return Ok(None);
+        };
+        let mut rows = stmt
+            .query((term.as_str(), hi, (POSTING_LIMIT + 1) as i64))
+            .await?;
         let mut next = HashSet::new();
         let mut read = 0;
         while let Some(row) = rows.next().await? {
@@ -2670,17 +2724,26 @@ async fn intersect_word_postings_inner(
         let mut params = vec![domain.clone()];
         params.extend(chunk.iter().copied().map(int));
         let list = padded_in(2, chunk.len(), &mut params);
-        let mut rows = conn.prepare_cached(format!(
-            "SELECT work_id, sort_title, length(sort_title) FROM works \
+        let mut rows = conn
+            .prepare_cached(format!(
+                "SELECT work_id, sort_title, length(sort_title) FROM works \
              WHERE work_id {list} AND (?1 IS NULL OR domain = ?1)",
-        )).await?.query(params).await?;
+            ))
+            .await?
+            .query(params)
+            .await?;
         while let Some(row) = rows.next().await? {
             ranked.push((col_i64(&row, 2)?, col_text(&row, 1)?, col_i64(&row, 0)?));
         }
     }
     ranked.sort_unstable();
     ranked.truncate(limit as usize);
-    Ok(Some(ranked.into_iter().map(|(_, title, id)| (id, title)).collect()))
+    Ok(Some(
+        ranked
+            .into_iter()
+            .map(|(_, title, id)| (id, title))
+            .collect(),
+    ))
 }
 
 /// Rebuild the search tokens of one work from its canonical title and
@@ -2715,7 +2778,11 @@ pub(super) async fn renormalize_titles(conn: &Connection, work_id: i64) -> Resul
 
 /// Whether `work_id` holds at most [`MAX_WORK_TOKENS`] token rows, probed
 /// once per transaction (`cache`).
-async fn tx_tokens_bounded(conn: &Connection, work_id: i64, cache: &mut Option<bool>) -> Result<bool> {
+async fn tx_tokens_bounded(
+    conn: &Connection,
+    work_id: i64,
+    cache: &mut Option<bool>,
+) -> Result<bool> {
     if let Some(bounded) = *cache {
         return Ok(bounded);
     }
@@ -3132,7 +3199,9 @@ async fn aliases_for_externals_conn(
         let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
         while let Some(row) = rows.next().await? {
             if let Some(alias) = decode_alias(&row)? {
-                out.entry(alias.external_id.clone()).or_default().push(alias);
+                out.entry(alias.external_id.clone())
+                    .or_default()
+                    .push(alias);
             }
         }
     }
@@ -3140,7 +3209,10 @@ async fn aliases_for_externals_conn(
 }
 
 /// Aliases of `work_ids` grouped by work (same order as `get_aliases_for_work`).
-async fn aliases_for_works_conn(conn: &Connection, work_ids: &[i64]) -> Result<HashMap<i64, Vec<EntityAlias>>> {
+async fn aliases_for_works_conn(
+    conn: &Connection,
+    work_ids: &[i64],
+) -> Result<HashMap<i64, Vec<EntityAlias>>> {
     let mut unique = work_ids.to_vec();
     unique.sort_unstable();
     unique.dedup();
@@ -3165,9 +3237,16 @@ async fn aliases_for_works_conn(conn: &Connection, work_ids: &[i64]) -> Result<H
 /// Resolve one chunk of identity queries on a held connection. Every lookup
 /// a per-item resolution would issue is fetched once (grouped by namespace and
 /// entity kind), then each item runs the per-item decision rules in memory.
-async fn resolve_identity_chunk(conn: &Connection, queries: &[IdentityQuery]) -> Result<Vec<IdentityMatch>> {
+async fn resolve_identity_chunk(
+    conn: &Connection,
+    queries: &[IdentityQuery],
+) -> Result<Vec<IdentityMatch>> {
     type Lookup = HashMap<(&'static str, String), Vec<EntityAlias>>;
-    async fn fetch(conn: &Connection, ns: &'static str, wanted: Vec<(&'static str, String)>) -> Result<Lookup> {
+    async fn fetch(
+        conn: &Connection,
+        ns: &'static str,
+        wanted: Vec<(&'static str, String)>,
+    ) -> Result<Lookup> {
         let mut by_entity: HashMap<&'static str, Vec<String>> = HashMap::new();
         for (entity, id) in wanted {
             by_entity.entry(entity).or_default().push(id);
@@ -3181,10 +3260,11 @@ async fn resolve_identity_chunk(conn: &Connection, queries: &[IdentityQuery]) ->
         }
         Ok(out)
     }
-    let resolve = |lookup: &Lookup, ns: &str, entity: &'static str, raw: &str, hint: Option<EpisodeHint>| {
-        let key = (entity, normalize_external_id(ns, raw));
-        choose_alias(lookup.get(&key).cloned().unwrap_or_default(), hint).work_id()
-    };
+    let resolve =
+        |lookup: &Lookup, ns: &str, entity: &'static str, raw: &str, hint: Option<EpisodeHint>| {
+            let key = (entity, normalize_external_id(ns, raw));
+            choose_alias(lookup.get(&key).cloned().unwrap_or_default(), hint).work_id()
+        };
 
     let tmdb_ids: Vec<_> = queries
         .iter()
@@ -3201,7 +3281,9 @@ async fn resolve_identity_chunk(conn: &Connection, queries: &[IdentityQuery]) ->
     let mut works: Vec<Option<i64>> = Vec::with_capacity(queries.len());
     let mut conflict = vec![false; queries.len()];
     for (n, q) in queries.iter().enumerate() {
-        let mut work = q.tmdb.and_then(|t| resolve(&tmdb, "tmdb", q.entity, &t.to_string(), q.hint));
+        let mut work = q
+            .tmdb
+            .and_then(|t| resolve(&tmdb, "tmdb", q.entity, &t.to_string(), q.hint));
         if let Some(i) = q.imdb.as_deref() {
             let imdb_work = resolve(&imdb, "imdb", q.entity, i, q.hint);
             if work.is_some() && imdb_work.is_some() && work != imdb_work {
@@ -3223,7 +3305,8 @@ async fn resolve_identity_chunk(conn: &Connection, queries: &[IdentityQuery]) ->
     if !tvdb_ids.is_empty() {
         let tvdb = fetch(conn, "tvdb", tvdb_ids).await?;
         for (n, q) in queries.iter().enumerate() {
-            if works[n].is_none() && !conflict[n]
+            if works[n].is_none()
+                && !conflict[n]
                 && let Some(t) = q.tvdb
             {
                 works[n] = resolve(&tvdb, "tvdb", q.entity, &t.to_string(), q.hint);
@@ -3267,7 +3350,10 @@ async fn resolve_identity_chunk(conn: &Connection, queries: &[IdentityQuery]) ->
         .enumerate()
         .map(|(n, q)| {
             if conflict[n] {
-                return IdentityMatch { conflict: true, ..IdentityMatch::default() };
+                return IdentityMatch {
+                    conflict: true,
+                    ..IdentityMatch::default()
+                };
             }
             let work_id = works[n];
             let mut tmdb_out = q.tmdb;
@@ -3288,13 +3374,20 @@ async fn resolve_identity_chunk(conn: &Connection, queries: &[IdentityQuery]) ->
                     let first = ids.next()?;
                     ids.all(|id| id == first).then_some(first)
                 };
-                tmdb_out = tmdb_out
-                    .or_else(|| unambiguous("tmdb").and_then(|s| s.trim().parse::<i64>().ok().filter(|&n| n > 0)));
+                tmdb_out = tmdb_out.or_else(|| {
+                    unambiguous("tmdb")
+                        .and_then(|s| s.trim().parse::<i64>().ok().filter(|&n| n > 0))
+                });
                 if imdb_out.is_none() {
                     imdb_out = unambiguous("imdb").map(str::to_owned);
                 }
             }
-            IdentityMatch { work_id, tmdb: tmdb_out, imdb: imdb_out, conflict: false }
+            IdentityMatch {
+                work_id,
+                tmdb: tmdb_out,
+                imdb: imdb_out,
+                conflict: false,
+            }
         })
         .collect())
 }

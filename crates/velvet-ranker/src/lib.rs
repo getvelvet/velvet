@@ -356,9 +356,7 @@ fn release_context_disambiguates_title_words_and_reordered_tags() {
         "AVC"
     );
     assert!(parse_release("Feature.CAM.x264.720p", None).is_cam);
-    assert!(
-        parse_release("Feature.CAM.x264.720p", Some("Feature.720p.WEB.H264.mkv")).is_cam
-    );
+    assert!(parse_release("Feature.CAM.x264.720p", Some("Feature.720p.WEB.H264.mkv")).is_cam);
     assert_eq!(
         parse_kernel_fields("Feature.TC.720p", Some("Feature.720p.WEB.H264.mkv")).source,
         CAM

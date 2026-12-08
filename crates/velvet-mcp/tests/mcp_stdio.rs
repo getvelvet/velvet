@@ -128,7 +128,11 @@ async fn http(
         ("GET", "/api/v1/search") => json!([]),
         ("POST", "/api/v1/plans") => {
             let online = payload["to"] == "tv";
-            let id = if payload["idempotency_key"] == "stale-key" { "5ca1e" } else { "ab12" };
+            let id = if payload["idempotency_key"] == "stale-key" {
+                "5ca1e"
+            } else {
+                "ab12"
+            };
             json!({"plan_id":id,"expires_at":"2026-12-01T00:02:00Z","intent":payload["intent"],"risk":"medium","effects":["Plays One on Den"],"preconditions":{"room_rev":3,"online":online},"preview":{"audience":{"kind":"everyone"}}})
         }
         ("POST", "/api/v1/plans/ab12/commit") => {
@@ -335,7 +339,11 @@ async fn all_tools_use_the_brain_wire_contract() {
     assert!(events.iter().any(|e| e["uri"] == "/api/v1/plans"
         && e["body"]["start_secs"] == 4325.0
         && e["body"]["idempotency_key"] == "k1"));
-    assert!(events.iter().any(|e| e["uri"] == "/api/v1/plans/ab12/commit" && e["body"]["idempotency_key"] == "k1"));
+    assert!(
+        events.iter().any(
+            |e| e["uri"] == "/api/v1/plans/ab12/commit" && e["body"]["idempotency_key"] == "k1"
+        )
+    );
     let batches: Vec<_> = events
         .iter()
         .filter(|e| e["uri"] == "/api/v1/progress/batch")
@@ -552,7 +560,12 @@ async fn offline_tv_and_partial_import_report_confirmed_state() {
     .await;
     assert_eq!(r["result"]["structuredContent"]["code"], "device_offline");
     // A stale commit says what moved; a malformed plan id never reaches a URL.
-    let r = call(&s, "plan", json!({"intent":"stop","device_id":"tv","idempotency_key":"stale-key"})).await;
+    let r = call(
+        &s,
+        "plan",
+        json!({"intent":"stop","device_id":"tv","idempotency_key":"stale-key"}),
+    )
+    .await;
     assert_eq!(r["result"]["structuredContent"]["plan_id"], "5ca1e");
     let r = call(&s, "commit", json!({"plan_id":"5ca1e"})).await;
     let stale = &r["result"]["structuredContent"];

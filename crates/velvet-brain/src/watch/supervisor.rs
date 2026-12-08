@@ -83,7 +83,8 @@ pub struct RemuxArgs {
 /// The dialogue-forward night mix: centre-weighted stereo, then gentle compression and
 /// loudness levelling for a quiet room.
 pub fn night_filter(channels: Option<u8>) -> String {
-    let levelling = "acompressor=threshold=0.125:ratio=3:attack=20:release=250,dynaudnorm=f=200:g=11:m=8";
+    let levelling =
+        "acompressor=threshold=0.125:ratio=3:attack=20:release=250,dynaudnorm=f=200:g=11:m=8";
     if channels.unwrap_or(2) >= 6 {
         format!("pan=stereo|c0=0.32*c0+0.5*c2+0.32*c4|c1=0.32*c1+0.5*c2+0.32*c5,{levelling}")
     } else {
@@ -101,19 +102,35 @@ pub(super) fn demuxer(container: Container) -> &'static str {
 /// The fixed `ffmpeg` argv for one generation (pure; unit-tested).
 pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
     let mut argv: Vec<String> = [
-        "-hide_banner", "-nostdin", "-loglevel", "error",
-        "-protocol_whitelist", "http,tcp",
-        "-rw_timeout", "10000000",
-        "-readrate", "2",
-        "-readrate_initial_burst", "36",
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "http,tcp",
+        "-rw_timeout",
+        "10000000",
+        "-readrate",
+        "2",
+        "-readrate_initial_burst",
+        "36",
     ]
     .iter()
     .map(|s| (*s).to_string())
     .collect();
     if let Some(seek) = args.seek_secs.filter(|s| *s > 0.0) {
-        argv.extend(["-noaccurate_seek".into(), "-ss".into(), format!("{seek:.3}")]);
+        argv.extend([
+            "-noaccurate_seek".into(),
+            "-ss".into(),
+            format!("{seek:.3}"),
+        ]);
     }
-    argv.extend(["-f".into(), demuxer(args.container).into(), "-i".into(), args.input_url.clone()]);
+    argv.extend([
+        "-f".into(),
+        demuxer(args.container).into(),
+        "-i".into(),
+        args.input_url.clone(),
+    ]);
     argv.extend(["-map".into(), "0:v:0".into()]);
     if args.audio != AudioPlan::None {
         argv.extend(["-map".into(), format!("0:a:{}", args.audio_index)]);
@@ -132,9 +149,20 @@ pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
                 argv.extend(["-af".into(), night_filter(args.audio_channels)]);
             }
             argv.extend(
-                ["-c:a", "aac", "-profile:a", "aac_low", "-ac", "2", "-ar", "48000", "-b:a", "160k"]
-                    .iter()
-                    .map(|s| (*s).to_string()),
+                [
+                    "-c:a",
+                    "aac",
+                    "-profile:a",
+                    "aac_low",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    "-b:a",
+                    "160k",
+                ]
+                .iter()
+                .map(|s| (*s).to_string()),
             );
         }
         AudioPlan::None => argv.push("-an".into()),
@@ -143,7 +171,11 @@ pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
     argv.push("-dn".into());
     if args.playlist == PlaylistKind::Vod {
         // Keep the absolute VOD timeline, shifting only when AAC priming dips below zero.
-        argv.extend(["-copyts".into(), "-avoid_negative_ts".into(), "make_non_negative".into()]);
+        argv.extend([
+            "-copyts".into(),
+            "-avoid_negative_ts".into(),
+            "make_non_negative".into(),
+        ]);
     } else {
         argv.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
     }
@@ -151,14 +183,21 @@ pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
     let dir = args.out_dir.display().to_string();
     argv.extend(
         [
-            "-f", "hls",
+            "-f",
+            "hls",
             // Cut at every keyframe: segments match the Cues grid exactly, from any start.
-            "-hls_time", "0.001",
-            "-hls_list_size", "0",
-            "-hls_segment_type", "fmp4",
-            "-hls_flags", "temp_file",
-            "-hls_segment_options", "movflags=+frag_discont",
-            "-hls_fmp4_init_filename", "init.mp4",
+            "-hls_time",
+            "0.001",
+            "-hls_list_size",
+            "0",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_flags",
+            "temp_file",
+            "-hls_segment_options",
+            "movflags=+frag_discont",
+            "-hls_fmp4_init_filename",
+            "init.mp4",
         ]
         .iter()
         .map(|s| (*s).to_string()),
@@ -205,7 +244,10 @@ impl Supervised {
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
             }
-            if tokio::time::timeout(TERM_GRACE, self.child.wait()).await.is_ok() {
+            if tokio::time::timeout(TERM_GRACE, self.child.wait())
+                .await
+                .is_ok()
+            {
                 return;
             }
         }
@@ -243,7 +285,11 @@ pub async fn spawn(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| SpawnError { busy: false })?;
-    Ok(Supervised { child, _permit: permit, started: Instant::now() })
+    Ok(Supervised {
+        child,
+        _permit: permit,
+        started: Instant::now(),
+    })
 }
 
 #[cfg(test)]
@@ -256,7 +302,10 @@ mod tests {
             container: Container::Mkv,
             seek_secs: Some(6.25),
             start_number: 3,
-            video: VideoCopy { tag_hvc1: true, strip_dv: true },
+            video: VideoCopy {
+                tag_hvc1: true,
+                strip_dv: true,
+            },
             audio: AudioPlan::Aac { night: true },
             audio_index: 2,
             audio_channels: Some(6),
@@ -301,7 +350,10 @@ mod tests {
             container: Container::Mp4,
             seek_secs: None,
             start_number: 0,
-            video: VideoCopy { tag_hvc1: false, strip_dv: false },
+            video: VideoCopy {
+                tag_hvc1: false,
+                strip_dv: false,
+            },
             audio: AudioPlan::Copy,
             playlist: PlaylistKind::Event,
             ..args()
@@ -313,6 +365,9 @@ mod tests {
         assert!(joined.contains("-f mov -i http://127.0.0.1:40000/src/abc?k=tok"));
         assert!(joined.contains("-c:a copy"));
         assert!(joined.contains("-hls_playlist_type event"));
-        assert_eq!(night_filter(Some(2)).split(',').next(), Some("aformat=channel_layouts=stereo"));
+        assert_eq!(
+            night_filter(Some(2)).split(',').next(),
+            Some("aformat=channel_layouts=stereo")
+        );
     }
 }

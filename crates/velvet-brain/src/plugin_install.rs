@@ -215,10 +215,16 @@ impl std::fmt::Display for PluginInstallError {
                 )
             }
             Self::IdCollision(id) => {
-                write!(f, "plugin id '{id}' collides with an existing plugin or custom addon")
+                write!(
+                    f,
+                    "plugin id '{id}' collides with an existing plugin or custom addon"
+                )
             }
             Self::PluginLimit => {
-                write!(f, "plugin directory would exceed the {MAX_PLUGINS}-component limit")
+                write!(
+                    f,
+                    "plugin directory would exceed the {MAX_PLUGINS}-component limit"
+                )
             }
             Self::PluginBundled(id) => {
                 write!(f, "bundled core plugin '{id}' cannot be removed over HTTP")
@@ -227,7 +233,9 @@ impl std::fmt::Display for PluginInstallError {
             Self::InstallInProgress => {
                 f.write_str("another plugin install or removal is already in progress")
             }
-            Self::RolledBack(msg) => write!(f, "plugin activation failed and was rolled back: {msg}"),
+            Self::RolledBack(msg) => {
+                write!(f, "plugin activation failed and was rolled back: {msg}")
+            }
             Self::RollbackFailed => {
                 f.write_str("plugin activation failed and automatic rollback could not complete")
             }
@@ -306,7 +314,8 @@ impl PluginInstallService {
 struct DenyAllTransport;
 
 /// Outbound requests refused by [`DenyAllTransport`] since process start.
-static VALIDATION_EGRESS_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static VALIDATION_EGRESS_ATTEMPTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// How many outbound requests plugin validation has refused in this process.
 /// A component that passes validation must leave this untouched; benchmarks
@@ -437,9 +446,7 @@ fn is_supported_asset_name(name: &str) -> bool {
     }
 }
 
-pub(crate) fn derive_sibling_sha256sums_url(
-    artifact_url: &Url,
-) -> Result<Url, PluginInstallError> {
+pub(crate) fn derive_sibling_sha256sums_url(artifact_url: &Url) -> Result<Url, PluginInstallError> {
     let mut sums = artifact_url.clone();
     sums.set_query(None);
     sums.set_fragment(None);
@@ -515,10 +522,14 @@ async fn download_public_https(url: &Url, max_bytes: u64) -> Result<Vec<u8>, Plu
     Ok(bytes)
 }
 
-fn extract_verified_components(name: &str, bytes: Vec<u8>) -> Result<Components, PluginInstallError> {
+fn extract_verified_components(
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<Components, PluginInstallError> {
     if is_tar_gz(name) {
-        let components = archive::extract_plugin_tar_gz(&bytes)
-            .map_err(|_| PluginInstallError::InvalidArchive("invalid or unsafe .tar.gz plugin archive"))?;
+        let components = archive::extract_plugin_tar_gz(&bytes).map_err(|_| {
+            PluginInstallError::InvalidArchive("invalid or unsafe .tar.gz plugin archive")
+        })?;
         if components.is_empty() {
             return Err(PluginInstallError::InvalidArchive(
                 "archive contains no .component.wasm files",
@@ -527,8 +538,9 @@ fn extract_verified_components(name: &str, bytes: Vec<u8>) -> Result<Components,
         return Ok(components);
     }
     if is_zip(name) {
-        let components = archive::extract_plugin_zip(&bytes)
-            .map_err(|_| PluginInstallError::InvalidArchive("invalid or unsafe .zip plugin archive"))?;
+        let components = archive::extract_plugin_zip(&bytes).map_err(|_| {
+            PluginInstallError::InvalidArchive("invalid or unsafe .zip plugin archive")
+        })?;
         if components.is_empty() {
             return Err(PluginInstallError::InvalidArchive(
                 "zip archive contains no .component.wasm files",
@@ -611,12 +623,13 @@ pub(crate) fn load_local_source_components(
         }
         return Ok((read_local_directory(source)?, None));
     }
-    let name = source
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or(PluginInstallError::InvalidArchive(
-            "expected a valid plugin filename",
-        ))?;
+    let name =
+        source
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or(PluginInstallError::InvalidArchive(
+                "expected a valid plugin filename",
+            ))?;
     if !is_supported_asset_name(name) {
         return Err(PluginInstallError::InvalidArchive(
             "expected a <id>.component.wasm, .tar.gz, .tgz, or .zip file",
@@ -669,8 +682,9 @@ fn read_regular_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, PluginI
 fn read_local_directory(dir: &Path) -> Result<Components, PluginInstallError> {
     let mut components = Components::new();
     let mut total: u64 = 0;
-    let entries = fs::read_dir(dir)
-        .map_err(|_| PluginInstallError::Storage("could not read plugin source directory".into()))?;
+    let entries = fs::read_dir(dir).map_err(|_| {
+        PluginInstallError::Storage("could not read plugin source directory".into())
+    })?;
     for entry in entries {
         let entry = entry
             .map_err(|_| PluginInstallError::Storage("could not read directory entry".into()))?;
@@ -701,7 +715,9 @@ fn read_local_directory(dir: &Path) -> Result<Components, PluginInstallError> {
             return Err(PluginInstallError::PluginLimit);
         }
         if components.insert(name.to_owned(), bytes).is_some() {
-            return Err(PluginInstallError::InvalidArchive("duplicate component filename"));
+            return Err(PluginInstallError::InvalidArchive(
+                "duplicate component filename",
+            ));
         }
     }
     if components.is_empty() {
@@ -755,7 +771,9 @@ pub(crate) fn sanitize_display(raw: &str) -> String {
         .collect()
 }
 
-pub(crate) fn list_plugins_view(state: &BrainState) -> Result<Vec<SetupPluginView>, PluginInstallError> {
+pub(crate) fn list_plugins_view(
+    state: &BrainState,
+) -> Result<Vec<SetupPluginView>, PluginInstallError> {
     let files = component_files(&state.config.plugins_dir)?;
     let loaded = state.plugins.loaded_plugins();
     let loaded_by_file: BTreeMap<String, LoadedPluginInfo> = loaded
@@ -996,7 +1014,9 @@ impl Staging {
         let stage = tempfile::Builder::new()
             .prefix(prefix)
             .tempdir_in(plugins_dir)
-            .map_err(|_| PluginInstallError::Storage("could not create staging directory".into()))?;
+            .map_err(|_| {
+                PluginInstallError::Storage("could not create staging directory".into())
+            })?;
         Ok(Self {
             stage: Some(stage),
             armed: None,
@@ -1054,7 +1074,11 @@ impl Drop for Staging {
             RollbackPlan::Install {
                 plugins_root,
                 installed_list,
-            } => rollback_files(&plugins_root, &stage.path().join("backups"), &installed_list),
+            } => rollback_files(
+                &plugins_root,
+                &stage.path().join("backups"),
+                &installed_list,
+            ),
             RollbackPlan::Remove {
                 plugins_root,
                 filename,
@@ -1134,9 +1158,11 @@ fn stage_candidates(
         .map_err(|_| PluginInstallError::Storage("could not create candidate stage".into()))?;
 
     for (name, bytes) in components {
-        let expected_id = name
-            .strip_suffix(PLUGIN_SUFFIX)
-            .ok_or(PluginInstallError::InvalidArchive("invalid component filename"))?;
+        let expected_id =
+            name.strip_suffix(PLUGIN_SUFFIX)
+                .ok_or(PluginInstallError::InvalidArchive(
+                    "invalid component filename",
+                ))?;
         if policy == InstallPolicy::HttpSetup && is_reserved_http_plugin_id(expected_id) {
             return Err(PluginInstallError::IdReserved(expected_id.to_owned()));
         }
@@ -1170,7 +1196,10 @@ fn stage_merged_inventory(
             .find(|name| existing.eq_ignore_ascii_case(name) && existing != *name)
         {
             return Err(PluginInstallError::IdCollision(
-                clash.strip_suffix(PLUGIN_SUFFIX).unwrap_or(clash).to_owned(),
+                clash
+                    .strip_suffix(PLUGIN_SUFFIX)
+                    .unwrap_or(clash)
+                    .to_owned(),
             ));
         }
     }
@@ -1226,12 +1255,16 @@ fn publish_candidates(
     }
 
     for (index, name) in installed_list.iter().enumerate() {
-        if let Err(err) = crate::fs_acl::rename_replacing(&candidate_dir.join(name), &plugins_dir.join(name)) {
+        if let Err(err) =
+            crate::fs_acl::rename_replacing(&candidate_dir.join(name), &plugins_dir.join(name))
+        {
             tracing::warn!(file = %name, error = %err, "plugin publish failed; rolling back");
             if let Err(rb_err) = rollback_files(plugins_dir, &backups, &installed_list[..index]) {
                 return Err(staging.retain("plugin rollback failed", &rb_err));
             }
-            return Err(PluginInstallError::RolledBack("could not replace plugin file"));
+            return Err(PluginInstallError::RolledBack(
+                "could not replace plugin file",
+            ));
         }
     }
     staging.arm(RollbackPlan::Install {
@@ -1261,8 +1294,11 @@ async fn validation_host(
             Ok(sibling)
         }
         None => {
-            let cache = artifact_cache.map_or(CompileCache::None, |dir| CompileCache::ReadOnly(dir.to_path_buf()));
-            PluginHost::load_with_cache(candidate_dir, SecretConfig::default(), transport, cache).await
+            let cache = artifact_cache.map_or(CompileCache::None, |dir| {
+                CompileCache::ReadOnly(dir.to_path_buf())
+            });
+            PluginHost::load_with_cache(candidate_dir, SecretConfig::default(), transport, cache)
+                .await
         }
     }
 }
@@ -1302,9 +1338,11 @@ async fn stage_validate_and_publish(
 
     let mut validated_by_file: BTreeMap<String, LoadedPluginInfo> = BTreeMap::new();
     for name in &incoming_names {
-        let expected_id = name
-            .strip_suffix(PLUGIN_SUFFIX)
-            .ok_or(PluginInstallError::InvalidArchive("invalid component filename"))?;
+        let expected_id =
+            name.strip_suffix(PLUGIN_SUFFIX)
+                .ok_or(PluginInstallError::InvalidArchive(
+                    "invalid component filename",
+                ))?;
         let Some(info) = staged_loaded
             .iter()
             .find(|p| p.path == candidate_dir.join(name))
@@ -1345,7 +1383,12 @@ async fn stage_validate_and_publish(
 
     let merged_files: HashSet<String> = merged_loaded
         .iter()
-        .filter_map(|p| p.path.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        .filter_map(|p| {
+            p.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        })
         .collect();
     for name in &incoming_names {
         if !merged_files.contains(name) {
@@ -1374,38 +1417,42 @@ async fn stage_validate_and_publish(
     };
 
     // Step 5: Live verified reload (with automatic rollback if activation fails!).
-    let outcome = match live_host {
-        Some(host) => match host
-            .reload_components_checked(plugins_dir, &incoming_names)
-            .await
-        {
-            Ok(loaded_after) => {
-                staging.disarm();
-                Ok((installed_list, loaded_after))
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "checked plugin reload failed; rolling back");
-                // `reload_components_checked` already left the previous live
-                // plugin routes untouched; no secondary reload is needed.
-                return blocking(move || {
+    let outcome =
+        match live_host {
+            Some(host) => match host
+                .reload_components_checked(plugins_dir, &incoming_names)
+                .await
+            {
+                Ok(loaded_after) => {
                     staging.disarm();
-                    match rollback_files(&plugins_root, &staging.backups(), &installed_list) {
-                        Ok(()) => Err(PluginInstallError::RolledBack("plugin failed live activation")),
-                        Err(rb_err) => Err(staging.retain("plugin rollback after failed reload failed", &rb_err)),
-                    }
-                })
-                .await;
+                    Ok((installed_list, loaded_after))
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "checked plugin reload failed; rolling back");
+                    // `reload_components_checked` already left the previous live
+                    // plugin routes untouched; no secondary reload is needed.
+                    return blocking(move || {
+                        staging.disarm();
+                        match rollback_files(&plugins_root, &staging.backups(), &installed_list) {
+                            Ok(()) => Err(PluginInstallError::RolledBack(
+                                "plugin failed live activation",
+                            )),
+                            Err(rb_err) => Err(staging
+                                .retain("plugin rollback after failed reload failed", &rb_err)),
+                        }
+                    })
+                    .await;
+                }
+            },
+            None => {
+                staging.disarm();
+                let infos: Vec<LoadedPluginInfo> = installed_list
+                    .iter()
+                    .filter_map(|name| validated_by_file.remove(name))
+                    .collect();
+                Ok((installed_list, infos))
             }
-        },
-        None => {
-            staging.disarm();
-            let infos: Vec<LoadedPluginInfo> = installed_list
-                .iter()
-                .filter_map(|name| validated_by_file.remove(name))
-                .collect();
-            Ok((installed_list, infos))
-        }
-    };
+        };
     // Remove the staging directory and release the lock off the async worker.
     blocking(move || {
         drop(staging);
@@ -1439,7 +1486,12 @@ pub(crate) async fn remove_plugin_live(
         .plugins
         .loaded_plugins()
         .into_iter()
-        .filter_map(|p| p.path.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        .filter_map(|p| {
+            p.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        })
         .collect();
 
     // Lock, back the file up, and remove it (blocking filesystem work).
@@ -1472,7 +1524,9 @@ pub(crate) async fn remove_plugin_live(
             let remaining_required: BTreeSet<String> = loaded_files
                 .into_iter()
                 .filter(|fname| fname != &filename)
-                .filter(|fname| fs::symlink_metadata(plugins_dir.join(fname)).is_ok_and(|m| m.is_file()))
+                .filter(|fname| {
+                    fs::symlink_metadata(plugins_dir.join(fname)).is_ok_and(|m| m.is_file())
+                })
                 .collect();
 
             fs::remove_file(&target)
@@ -1501,8 +1555,11 @@ pub(crate) async fn remove_plugin_live(
         if restore {
             staging.disarm();
             let backup = staging.path().join(&staged_name);
-            return match crate::fs_acl::rename_replacing(&backup, &plugins_root.join(&staged_name)) {
-                Ok(()) => Err(PluginInstallError::RolledBack("reload after plugin removal failed")),
+            return match crate::fs_acl::rename_replacing(&backup, &plugins_root.join(&staged_name))
+            {
+                Ok(()) => Err(PluginInstallError::RolledBack(
+                    "reload after plugin removal failed",
+                )),
                 Err(rb_err) => Err(staging.retain("plugin removal rollback failed", &rb_err)),
             };
         }
@@ -1517,8 +1574,9 @@ fn copy_or_link(src: &Path, dst: &Path) -> Result<(), PluginInstallError> {
     if fs::hard_link(src, dst).is_ok() {
         return Ok(());
     }
-    let mut reader = fs::File::open(src)
-        .map_err(|_| PluginInstallError::Storage("could not read plugin file for staging".into()))?;
+    let mut reader = fs::File::open(src).map_err(|_| {
+        PluginInstallError::Storage("could not read plugin file for staging".into())
+    })?;
     let mut writer = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1526,7 +1584,9 @@ fn copy_or_link(src: &Path, dst: &Path) -> Result<(), PluginInstallError> {
         .map_err(|_| PluginInstallError::Storage("could not create staged plugin file".into()))?;
     std::io::copy(&mut reader, &mut writer)
         .and_then(|_| writer.sync_all())
-        .map_err(|_| PluginInstallError::Storage("could not copy plugin file for staging".into()))?;
+        .map_err(|_| {
+            PluginInstallError::Storage("could not copy plugin file for staging".into())
+        })?;
     Ok(())
 }
 
@@ -1582,23 +1642,57 @@ mod tests {
 
     #[test]
     fn url_validator_enforces_https_443_no_percent_and_sibling_query_rule() {
-        assert!(validate_remote_plugin_url("https://releases.example.com/v1/nyaa.component.wasm", false).is_ok());
-        assert!(validate_remote_plugin_url("https://releases.example.com/v1/pack.tar.gz", false).is_ok());
-        assert!(validate_remote_plugin_url("https://releases.example.com/v1/pack.zip", false).is_ok());
-        assert!(validate_remote_plugin_url("https://releases.example.com/v1/pack.zip?sig=abc", true).is_ok());
-        assert!(validate_remote_plugin_url("https://releases.example.com/v1/pack.zip?sig=abc", false).is_err());
-        assert!(validate_remote_plugin_url("https://releases.example.com:8443/v1/pack.zip", true).is_err());
-        assert!(validate_remote_plugin_url("https://releases.example.com/v1/a%2Fb.component.wasm", true).is_err());
+        assert!(
+            validate_remote_plugin_url(
+                "https://releases.example.com/v1/nyaa.component.wasm",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_remote_plugin_url("https://releases.example.com/v1/pack.tar.gz", false)
+                .is_ok()
+        );
+        assert!(
+            validate_remote_plugin_url("https://releases.example.com/v1/pack.zip", false).is_ok()
+        );
+        assert!(
+            validate_remote_plugin_url("https://releases.example.com/v1/pack.zip?sig=abc", true)
+                .is_ok()
+        );
+        assert!(
+            validate_remote_plugin_url("https://releases.example.com/v1/pack.zip?sig=abc", false)
+                .is_err()
+        );
+        assert!(
+            validate_remote_plugin_url("https://releases.example.com:8443/v1/pack.zip", true)
+                .is_err()
+        );
+        assert!(
+            validate_remote_plugin_url(
+                "https://releases.example.com/v1/a%2Fb.component.wasm",
+                true
+            )
+            .is_err()
+        );
         assert!(validate_remote_plugin_url("https://releases.example.com/v1/", true).is_err());
         assert!(validate_remote_plugin_url("https://127.0.0.1/v1/pack.zip", true).is_err());
-        assert!(validate_remote_plugin_url("https://[::ffff:127.0.0.1]/v1/pack.zip", true).is_err());
-        assert!(validate_remote_plugin_url("http://releases.example.com/v1/pack.zip", true).is_err());
+        assert!(
+            validate_remote_plugin_url("https://[::ffff:127.0.0.1]/v1/pack.zip", true).is_err()
+        );
+        assert!(
+            validate_remote_plugin_url("http://releases.example.com/v1/pack.zip", true).is_err()
+        );
 
         let (url, name) =
-            validate_remote_plugin_url("https://releases.example.com/org/v1/pack.zip", false).unwrap();
+            validate_remote_plugin_url("https://releases.example.com/org/v1/pack.zip", false)
+                .unwrap();
         assert_eq!(name, "pack.zip");
         let sums = derive_sibling_sha256sums_url(&url).unwrap();
-        assert_eq!(sums.as_str(), "https://releases.example.com/org/v1/SHA256SUMS.txt");
+        assert_eq!(
+            sums.as_str(),
+            "https://releases.example.com/org/v1/SHA256SUMS.txt"
+        );
     }
 
     #[test]

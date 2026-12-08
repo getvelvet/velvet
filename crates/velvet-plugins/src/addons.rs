@@ -78,7 +78,18 @@ const MAX_TICKET_FILENAME_CHARS: usize = 512;
 /// Ids an addon may never take: bundled plugin ids and credential slots, so
 /// provider attribution can never be confused with a shipped provider.
 const RESERVED_ADDON_IDS: &[&str] = &[
-    "torrentio", "comet", "torz", "seadex", "nyaa", "anilist", "builtin", "velvet", "all", "none", "addon", "addons",
+    "torrentio",
+    "comet",
+    "torz",
+    "seadex",
+    "nyaa",
+    "anilist",
+    "builtin",
+    "velvet",
+    "all",
+    "none",
+    "addon",
+    "addons",
 ];
 
 // ---------------------------------------------------------------------------
@@ -135,13 +146,20 @@ impl std::fmt::Debug for AddonSecret {
 
 impl AddonSecret {
     pub fn scope(&self) -> NetworkScope {
-        if self.allow_private_network { NetworkScope::PrivateOptIn } else { NetworkScope::Public }
+        if self.allow_private_network {
+            NetworkScope::PrivateOptIn
+        } else {
+            NetworkScope::Public
+        }
     }
 
     /// Only the brain host may change env-sourced, private-network, or
     /// malformed (hand-edited) addons.
     pub fn managed_on_host(&self) -> bool {
-        self.from_env || self.allow_private_network || self.preserved_toml.is_some() || self.problem.is_some()
+        self.from_env
+            || self.allow_private_network
+            || self.preserved_toml.is_some()
+            || self.problem.is_some()
     }
 }
 
@@ -162,7 +180,9 @@ pub fn valid_addon_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ADDON_ID_BYTES
         && id.as_bytes()[0].is_ascii_alphanumeric()
-        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// True when `id` collides with a bundled plugin id or credential slot.
@@ -375,7 +395,9 @@ pub fn normalize_addon_url(raw: &str, scope: NetworkScope) -> Result<AddonUrl, A
     }
     let mut path = url.path().trim_end_matches('/').to_string();
     for suffix in ["/manifest.json", "/configure"] {
-        if path.len() >= suffix.len() && path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+        if path.len() >= suffix.len()
+            && path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
             path.truncate(path.len() - suffix.len());
             break;
         }
@@ -437,7 +459,9 @@ fn public_scope_ip_allowed(ip: IpAddr) -> bool {
         let [c, d] = seg[2].to_be_bytes();
         return is_public_ip(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)));
     }
-    !((seg[0] == 0x2001 && seg[1] == 0) || (seg[0] & 0xffc0) == 0xfec0 || seg[..4] == [0x0100, 0, 0, 0])
+    !((seg[0] == 0x2001 && seg[1] == 0)
+        || (seg[0] & 0xffc0) == 0xfec0
+        || seg[..4] == [0x0100, 0, 0, 0])
 }
 
 /// Cloud metadata endpoints that live inside otherwise-private ranges:
@@ -542,7 +566,11 @@ pub(crate) fn resolve_addons(
             invalid_ids += 1;
             format!("#invalid-{invalid_ids}")
         };
-        let name = secret.name.as_deref().and_then(sanitize_label).unwrap_or_else(|| id.clone());
+        let name = secret
+            .name
+            .as_deref()
+            .and_then(sanitize_label)
+            .unwrap_or_else(|| id.clone());
         let timeout = addon_timeout(secret.timeout_ms);
         let problem = if let Some(problem) = &secret.problem {
             Some(problem.clone())
@@ -612,7 +640,9 @@ fn decoded_config_values(segment: &str) -> Vec<String> {
         }
     }
     fn tokens(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
-        for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))) {
+        for token in
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        {
             keep(token, out, seen);
         }
     }
@@ -647,7 +677,11 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let hex = |b: u8| (b as char).to_digit(16);
-        match (bytes[i], bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
+        match (
+            bytes[i],
+            bytes.get(i + 1).copied().and_then(hex),
+            bytes.get(i + 2).copied().and_then(hex),
+        ) {
             (b'%', Some(h), Some(l)) => {
                 out.push((h * 16 + l) as u8);
                 i += 3;
@@ -746,11 +780,15 @@ impl std::fmt::Display for AddonError {
             Self::NeedsEpisode => f.write_str("series/anime scrape requires an episode reference"),
             Self::Blocked => f.write_str("destination refused by the addon network policy"),
             Self::Timeout(ms) => write!(f, "timed out after {ms} ms"),
-            Self::Network => f.write_str("request failed (DNS, TLS, connection, blocked address, or redirect)"),
+            Self::Network => {
+                f.write_str("request failed (DNS, TLS, connection, blocked address, or redirect)")
+            }
             Self::Status(code) => write!(f, "HTTP {code}"),
             Self::TooLarge => write!(f, "response exceeds {MAX_RESPONSE_BYTES} bytes"),
             Self::InvalidResponse => f.write_str("response is not valid JSON"),
-            Self::NotStremioAddon => f.write_str("manifest does not describe a Stremio stream or subtitles addon"),
+            Self::NotStremioAddon => {
+                f.write_str("manifest does not describe a Stremio stream or subtitles addon")
+            }
         }
     }
 }
@@ -762,9 +800,9 @@ impl AddonError {
     /// refusal reads as `Unreachable`, like a host that does not resolve.
     pub fn provider_status(self) -> ProviderStatus {
         match self {
-            Self::Status(400 | 401 | 403 | 404 | 410) | Self::NotStremioAddon | Self::InvalidResponse => {
-                ProviderStatus::Invalid
-            }
+            Self::Status(400 | 401 | 403 | 404 | 410)
+            | Self::NotStremioAddon
+            | Self::InvalidResponse => ProviderStatus::Invalid,
             _ => ProviderStatus::Unreachable,
         }
     }
@@ -800,24 +838,32 @@ pub(crate) fn stremio_target(
     season: Option<u16>,
     episode: Option<u16>,
 ) -> Result<StremioTarget, AddonError> {
-    let imdb = imdb.map(str::trim).filter(|id| valid_imdb_id(id)).ok_or(AddonError::MissingId)?;
+    let imdb = imdb
+        .map(str::trim)
+        .filter(|id| valid_imdb_id(id))
+        .ok_or(AddonError::MissingId)?;
     let episode = match (season, episode) {
         (Some(season), Some(episode)) => Some((season, episode)),
         (None, Some(episode)) => Some((1, episode)),
         _ => None,
     };
     match (episode, kind) {
-        (Some((season, episode)), _) => {
-            Ok(StremioTarget { kind: "series", id: format!("{imdb}:{season}:{episode}") })
-        }
-        (None, MediaKind::Movie) => Ok(StremioTarget { kind: "movie", id: imdb.to_string() }),
+        (Some((season, episode)), _) => Ok(StremioTarget {
+            kind: "series",
+            id: format!("{imdb}:{season}:{episode}"),
+        }),
+        (None, MediaKind::Movie) => Ok(StremioTarget {
+            kind: "movie",
+            id: imdb.to_string(),
+        }),
         (None, _) => Err(AddonError::NeedsEpisode),
     }
 }
 
 fn valid_imdb_id(id: &str) -> bool {
-    id.strip_prefix("tt")
-        .is_some_and(|digits| (1..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+    id.strip_prefix("tt").is_some_and(|digits| {
+        (1..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// Largest manifest accepted (manifests are a few KiB; the cap bounds the
@@ -833,7 +879,15 @@ pub(crate) async fn get_body(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, AddonError> {
-    let body = get_raw(transport, url, scope, timeout, max_bytes, "application/json").await?;
+    let body = get_raw(
+        transport,
+        url,
+        scope,
+        timeout,
+        max_bytes,
+        "application/json",
+    )
+    .await?;
     Ok(match replace_lone_surrogates(&body) {
         std::borrow::Cow::Borrowed(_) => body,
         std::borrow::Cow::Owned(fixed) => fixed,
@@ -870,7 +924,9 @@ pub(crate) async fn get_raw(
         // Transport errors are URL-stripped already, but they are never
         // surfaced: a closed classification is all callers get.
         Ok(Err(err)) if err.starts_with("response exceeds") => return Err(AddonError::TooLarge),
-        Ok(Err(err)) if err == crate::transport::ADDON_POLICY_REFUSAL => return Err(AddonError::Blocked),
+        Ok(Err(err)) if err == crate::transport::ADDON_POLICY_REFUSAL => {
+            return Err(AddonError::Blocked);
+        }
         Ok(Err(_)) => return Err(AddonError::Network),
         Err(_) => return Err(AddonError::Timeout(timeout.as_millis() as u64)),
     };
@@ -942,7 +998,14 @@ impl StremioAddon {
         target: &StremioTarget,
         episode: bool,
     ) -> Result<AddonScrape, AddonError> {
-        let body = get_body(transport, self.url.stream_url(target), self.scope, self.timeout, MAX_RESPONSE_BYTES).await?;
+        let body = get_body(
+            transport,
+            self.url.stream_url(target),
+            self.scope,
+            self.timeout,
+            MAX_RESPONSE_BYTES,
+        )
+        .await?;
         let decoded = decode_streams(&body)?;
         let mut torrents = parse_streams(&self.id, &decoded, episode);
         for stream in &mut torrents {
@@ -987,8 +1050,18 @@ pub(crate) async fn sample_streams(
     scope: NetworkScope,
     timeout: Duration,
 ) -> Result<StreamSample, AddonError> {
-    let target = StremioTarget { kind: "movie", id: SAMPLE_IMDB.to_string() };
-    let body = get_body(transport, url.stream_url(&target), scope, timeout, MAX_RESPONSE_BYTES).await?;
+    let target = StremioTarget {
+        kind: "movie",
+        id: SAMPLE_IMDB.to_string(),
+    };
+    let body = get_body(
+        transport,
+        url.stream_url(&target),
+        scope,
+        timeout,
+        MAX_RESPONSE_BYTES,
+    )
+    .await?;
     let response = decode_streams(&body)?;
     Ok(StreamSample {
         streams: response.total,
@@ -1017,7 +1090,9 @@ impl FetchedManifest {
     /// are valid).
     pub(crate) fn usable(&self) -> Result<ManifestProbe, AddonError> {
         match &self.caps {
-            Some(caps) if caps.stream.is_some() || caps.subtitles.is_some() => Ok(self.probe.clone()),
+            Some(caps) if caps.stream.is_some() || caps.subtitles.is_some() => {
+                Ok(self.probe.clone())
+            }
             _ => Err(AddonError::NotStremioAddon),
         }
     }
@@ -1030,13 +1105,26 @@ pub(crate) async fn fetch_manifest(
     url: &AddonUrl,
     scope: NetworkScope,
 ) -> Result<FetchedManifest, AddonError> {
-    let body = get_body(transport, url.manifest_url(), scope, MANIFEST_TIMEOUT, MAX_MANIFEST_BYTES).await?;
-    let manifest: WireManifest = serde_json::from_slice(&body).map_err(|_| AddonError::InvalidResponse)?;
+    let body = get_body(
+        transport,
+        url.manifest_url(),
+        scope,
+        MANIFEST_TIMEOUT,
+        MAX_MANIFEST_BYTES,
+    )
+    .await?;
+    let manifest: WireManifest =
+        serde_json::from_slice(&body).map_err(|_| AddonError::InvalidResponse)?;
     drop(body);
     if !manifest.is_object {
         return Err(AddonError::NotStremioAddon);
     }
-    Ok(FetchedManifest { probe: ManifestProbe { name: manifest.name.as_deref().and_then(sanitize_label) }, caps: manifest.caps() })
+    Ok(FetchedManifest {
+        probe: ManifestProbe {
+            name: manifest.name.as_deref().and_then(sanitize_label),
+        },
+        caps: manifest.caps(),
+    })
 }
 
 /// Fetch `<base>/manifest.json` and require a Stremio manifest that offers
@@ -1306,7 +1394,8 @@ impl<'de> Deserialize<'de> for WireStreamList {
                 loop {
                     // Torrent entries fill their own cap independently of
                     // links, so torrent parsing matches stremio.mbt exactly.
-                    if out.streams.len() >= MAX_ADDON_STREAMS && out.links.len() >= MAX_ADDON_LINKS {
+                    if out.streams.len() >= MAX_ADDON_STREAMS && out.links.len() >= MAX_ADDON_LINKS
+                    {
                         if seq.next_element::<IgnoredAny>()?.is_none() {
                             break;
                         }
@@ -1422,7 +1511,10 @@ impl<'de> Deserialize<'de> for WireManifest {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WireManifest, A::Error> {
                 use crate::addon_caps::{MaybeResources, WirePrefixes, WireTypes};
-                let mut out = WireManifest { is_object: true, ..Default::default() };
+                let mut out = WireManifest {
+                    is_object: true,
+                    ..Default::default()
+                };
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "name" => out.name = map.next_value::<LenientStr>()?.0,
@@ -1435,7 +1527,10 @@ impl<'de> Deserialize<'de> for WireManifest {
                     }
                 }
                 out.offers_streams = out.resources.as_ref().is_some_and(|r| r.stream.is_some());
-                out.offers_subtitles = out.resources.as_ref().is_some_and(|r| r.subtitles.is_some());
+                out.offers_subtitles = out
+                    .resources
+                    .as_ref()
+                    .is_some_and(|r| r.subtitles.is_some());
                 Ok(out)
             }
         }
@@ -1468,7 +1563,11 @@ fn first_line(s: &str) -> Option<&str> {
 }
 
 fn line_with<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
-    split_lines(text).find_map(|line| line.strip_prefix(marker).map(mbt_trim).filter(|t| !t.is_empty()))
+    split_lines(text).find_map(|line| {
+        line.strip_prefix(marker)
+            .map(mbt_trim)
+            .filter(|t| !t.is_empty())
+    })
 }
 
 /// `number_at`: skip spaces, read digits and dots (commas are skipped).
@@ -1488,7 +1587,11 @@ fn number_at(s: &str, start: usize) -> Option<(f64, usize)> {
     if token.is_empty() {
         return None;
     }
-    token.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| (n, end))
+    token
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .map(|n| (n, end))
 }
 
 fn number_after(s: &str, marker: &str) -> Option<f64> {
@@ -1541,7 +1644,8 @@ fn lang_suffix(title_field: Option<&str>, desc_field: Option<&str>) -> String {
         return " [MULTI]".to_string();
     }
     let mut langs: Vec<&'static str> = Vec::new();
-    if meta.contains("🇬🇧") || meta.contains("🇺🇸") || meta.contains("🇦🇺") || meta.contains("🇨🇦") {
+    if meta.contains("🇬🇧") || meta.contains("🇺🇸") || meta.contains("🇦🇺") || meta.contains("🇨🇦")
+    {
         langs.push("en");
     }
     if meta.contains("🇨🇳") || meta.contains("🇹🇼") || meta.contains("🇭🇰") {
@@ -1586,7 +1690,11 @@ fn lang_suffix(title_field: Option<&str>, desc_field: Option<&str>) -> String {
 
 fn tag_suffix(name: &str) -> String {
     let tags: Vec<&str> = split_lines(name).skip(1).collect();
-    if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(" ")) }
+    if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", tags.join(" "))
+    }
 }
 
 /// Describe one decoded stream exactly like the body of `parse_streams` in
@@ -1596,13 +1704,23 @@ fn describe(provider: &str, s: &WireStream, episode: bool) -> (wit_types::RawStr
     let name = s.name.as_deref().unwrap_or("");
     let title_field = s.title.as_deref();
     let desc_field = s.description.as_deref();
-    let text = format!("{}\n{}", title_field.unwrap_or(""), desc_field.unwrap_or(""));
-    let filename = s.hint_filename.as_deref().or_else(|| line_with(&text, "📄")).map(str::to_string);
+    let text = format!(
+        "{}\n{}",
+        title_field.unwrap_or(""),
+        desc_field.unwrap_or("")
+    );
+    let filename = s
+        .hint_filename
+        .as_deref()
+        .or_else(|| line_with(&text, "📄"))
+        .map(str::to_string);
     let release = match line_with(&text, "📄") {
         Some(r) => Some(r.to_string()),
         None => match title_field {
             Some(t) => first_line(t).map(str::to_string),
-            None => filename.clone().or_else(|| first_line(desc_field.unwrap_or("")).map(str::to_string)),
+            None => filename
+                .clone()
+                .or_else(|| first_line(desc_field.unwrap_or("")).map(str::to_string)),
         },
     };
     let file_size = non_negative(s.hint_video_size)
@@ -1639,8 +1757,16 @@ fn describe(provider: &str, s: &WireStream, episode: bool) -> (wit_types::RawStr
 /// `stremio.mbt` (url-only entries without an `infoHash` are handled by
 /// [`parse_playback_links`] instead). `sources` are not read: candidates
 /// never use them (and private-tracker announce URLs carry passkeys).
-pub(crate) fn parse_streams(provider: &str, body: &WireResponse, episode: bool) -> Vec<wit_types::RawStream> {
-    body.streams.iter().filter(|s| s.info_hash.is_some()).map(|s| describe(provider, s, episode).0).collect()
+pub(crate) fn parse_streams(
+    provider: &str,
+    body: &WireResponse,
+    episode: bool,
+) -> Vec<wit_types::RawStream> {
+    body.streams
+        .iter()
+        .filter(|s| s.info_hash.is_some())
+        .map(|s| describe(provider, s, episode).0)
+        .collect()
 }
 
 /// A debrid-mode stream: its description plus the addon playback link
@@ -1652,7 +1778,9 @@ pub(crate) struct PlaybackLink {
 
 impl std::fmt::Debug for PlaybackLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PlaybackLink").field("title", &self.raw.title).finish_non_exhaustive()
+        f.debug_struct("PlaybackLink")
+            .field("title", &self.raw.title)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1673,14 +1801,20 @@ pub(crate) fn link_scope(base: &AddonUrl, scope: NetworkScope, link: &Url) -> Ne
 
 /// Lower-cased host without a trailing dot, for same-host comparisons.
 fn host_key(url: &Url) -> Option<String> {
-    url.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    url.host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
 }
 
 /// An addon-supplied link (playback or subtitle) the host may request later:
 /// an absolute http(s) URL without userinfo, at most `max_bytes` raw and once
 /// parsed, reachable under its [`link_scope`] (plain http only on the addon's
 /// own host and port under a private-network opt-in).
-pub(crate) fn admit_link(base: &AddonUrl, scope: NetworkScope, raw: &str, max_bytes: usize) -> Option<Url> {
+pub(crate) fn admit_link(
+    base: &AddonUrl,
+    scope: NetworkScope,
+    raw: &str,
+    max_bytes: usize,
+) -> Option<Url> {
     if raw.len() > max_bytes {
         return None;
     }
@@ -1691,8 +1825,12 @@ pub(crate) fn admit_link(base: &AddonUrl, scope: NetworkScope, raw: &str, max_by
 
 /// Scheme, userinfo and host checks for a link held to `scope`.
 pub(crate) fn link_reachable(url: &Url, scope: NetworkScope) -> bool {
-    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && scope == NetworkScope::PrivateOptIn);
-    scheme_ok && url.username().is_empty() && url.password().is_none() && check_host(url, scope).is_ok()
+    let scheme_ok =
+        url.scheme() == "https" || (url.scheme() == "http" && scope == NetworkScope::PrivateOptIn);
+    scheme_ok
+        && url.username().is_empty()
+        && url.password().is_none()
+        && check_host(url, scope).is_ok()
 }
 
 /// Url-only streams that can be played through a ticket: an admitted link
@@ -1718,7 +1856,9 @@ pub(crate) fn parse_playback_links(
             raw.direct_url = None;
             // Longer filenames are dropped whole, never cut: a cut could keep
             // part of a credential the scrubber then no longer recognizes.
-            raw.filename = raw.filename.filter(|f| f.chars().count() <= MAX_TICKET_FILENAME_CHARS);
+            raw.filename = raw
+                .filename
+                .filter(|f| f.chars().count() <= MAX_TICKET_FILENAME_CHARS);
             Some(PlaybackLink { raw, url })
         })
         .collect()
@@ -1746,7 +1886,9 @@ pub(crate) struct TicketEntry {
 
 impl std::fmt::Debug for TicketEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TicketEntry").field("addon_id", &self.addon_id).finish_non_exhaustive()
+        f.debug_struct("TicketEntry")
+            .field("addon_id", &self.addon_id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1764,7 +1906,9 @@ pub(crate) struct PlaybackTickets {
 
 impl std::fmt::Debug for PlaybackTickets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PlaybackTickets").field("len", &self.entries.len()).finish()
+        f.debug_struct("PlaybackTickets")
+            .field("len", &self.entries.len())
+            .finish()
     }
 }
 
@@ -1778,8 +1922,12 @@ pub(crate) fn ticket_stream_id(addon_id: &str, ticket: &str) -> String {
 /// The ticket inside a ticketed candidate id, if `stream_id` is one.
 pub(crate) fn ticket_from_stream_id(stream_id: &str) -> Option<&str> {
     let (addon_id, ticket) = stream_id.split_once(TICKET_MARKER)?;
-    (valid_addon_id(addon_id) && ticket.len() == 32 && ticket.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        .then_some(ticket)
+    (valid_addon_id(addon_id)
+        && ticket.len() == 32
+        && ticket
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(ticket)
 }
 
 /// HMAC-SHA256 (RFC 2104), with each part length-prefixed.
@@ -1804,7 +1952,11 @@ impl PlaybackTickets {
     pub(crate) fn new() -> Option<Self> {
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).ok()?;
-        Some(Self { key, entries: Default::default(), order: Default::default() })
+        Some(Self {
+            key,
+            entries: Default::default(),
+            order: Default::default(),
+        })
     }
 
     fn prune(&mut self, now: std::time::Instant) {
@@ -1812,7 +1964,12 @@ impl PlaybackTickets {
             match self.entries.get(id) {
                 // A newer record exists for this ticket (it was refreshed).
                 Some(entry) if entry.created != *at => {}
-                Some(entry) if now.duration_since(entry.created) < TICKET_TTL && self.entries.len() <= MAX_TICKETS => break,
+                Some(entry)
+                    if now.duration_since(entry.created) < TICKET_TTL
+                        && self.entries.len() <= MAX_TICKETS =>
+                {
+                    break;
+                }
                 Some(_) => {
                     self.entries.remove(id);
                 }
@@ -1822,7 +1979,11 @@ impl PlaybackTickets {
         }
         // Refresh records can outnumber tickets; compact when they do.
         if self.order.len() > 4 * MAX_TICKETS {
-            let mut live: Vec<_> = self.entries.iter().map(|(id, e)| (id.clone(), e.created)).collect();
+            let mut live: Vec<_> = self
+                .entries
+                .iter()
+                .map(|(id, e)| (id.clone(), e.created))
+                .collect();
             live.sort_by_key(|(_, at)| *at);
             self.order = live.into();
         }
@@ -1831,7 +1992,14 @@ impl PlaybackTickets {
     /// The ticket id for `link` (minting or refreshing its entry).
     pub(crate) fn mint(&mut self, addon: &StremioAddon, link: &PlaybackLink) -> String {
         let base = addon.url.secret_str();
-        let mac = hmac_sha256(&self.key, &[addon.id.as_bytes(), base.as_bytes(), link.url.as_str().as_bytes()]);
+        let mac = hmac_sha256(
+            &self.key,
+            &[
+                addon.id.as_bytes(),
+                base.as_bytes(),
+                link.url.as_str().as_bytes(),
+            ],
+        );
         let ticket: String = mac[..16].iter().map(|b| format!("{b:02x}")).collect();
         let now = std::time::Instant::now();
         match self.entries.get_mut(&ticket) {
@@ -1925,8 +2093,17 @@ impl PlaybackError {
 }
 
 /// Query parameters that carry account credentials in a URL.
-const CREDENTIAL_PARAMS: &[&str] =
-    &["token", "apikey", "api_key", "api_password", "password", "oauth_token", "access_token", "key", "secret"];
+const CREDENTIAL_PARAMS: &[&str] = &[
+    "token",
+    "apikey",
+    "api_key",
+    "api_password",
+    "password",
+    "oauth_token",
+    "access_token",
+    "key",
+    "secret",
+];
 
 /// Percent-decoded, lower-cased pieces of a URL's path, query and fragment,
 /// split on the delimiters addons use inside config segments.
@@ -1937,7 +2114,13 @@ fn url_tokens(url: &Url) -> Vec<String> {
         text.push_str(part);
     }
     let decoded = url::form_urlencoded::parse(text.replace('+', "%2B").as_bytes())
-        .map(|(k, v)| if v.is_empty() { k.into_owned() } else { format!("{k}={v}") })
+        .map(|(k, v)| {
+            if v.is_empty() {
+                k.into_owned()
+            } else {
+                format!("{k}={v}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("&");
     decoded
@@ -1963,15 +2146,27 @@ fn secret_like(token: &str) -> bool {
 /// whose config is encrypted (AIOStreams, MediaFusion) never shows its
 /// plaintext key in the base URL, so only the parameter rule applies.
 fn leaks_secret(base: &Url, link: &Url, target: &Url) -> bool {
-    if target.query_pairs().any(|(k, _)| CREDENTIAL_PARAMS.contains(&k.to_ascii_lowercase().as_str())) {
+    if target
+        .query_pairs()
+        .any(|(k, _)| CREDENTIAL_PARAMS.contains(&k.to_ascii_lowercase().as_str()))
+    {
         return true;
     }
-    let base_tokens: Vec<String> = url_tokens(base).into_iter().filter(|t| secret_like(t)).collect();
+    let base_tokens: Vec<String> = url_tokens(base)
+        .into_iter()
+        .filter(|t| secret_like(t))
+        .collect();
     let base_text = base_tokens.join("/");
     let mut secrets = base_tokens.clone();
-    secrets.extend(url_tokens(link).into_iter().filter(|t| secret_like(t) && base_text.contains(t.as_str())));
+    secrets.extend(
+        url_tokens(link)
+            .into_iter()
+            .filter(|t| secret_like(t) && base_text.contains(t.as_str())),
+    );
     let target_text = url_tokens(target).join("/");
-    secrets.iter().any(|secret| target_text.contains(secret.as_str()))
+    secrets
+        .iter()
+        .any(|secret| target_text.contains(secret.as_str()))
 }
 
 /// Follow an addon playback link to the URL that may be handed to a
@@ -1993,14 +2188,19 @@ pub(crate) async fn resolve_playback(
         body: None,
         timeout: PLAYBACK_TIMEOUT,
     };
-    let response = match tokio::time::timeout(PLAYBACK_TIMEOUT, transport.send_headers_only(request)).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(err)) if err == crate::transport::ADDON_POLICY_REFUSAL => {
-            return Err(PlaybackError::Addon(AddonError::Blocked));
-        }
-        Ok(Err(_)) => return Err(PlaybackError::Addon(AddonError::Network)),
-        Err(_) => return Err(PlaybackError::Addon(AddonError::Timeout(PLAYBACK_TIMEOUT.as_millis() as u64))),
-    };
+    let response =
+        match tokio::time::timeout(PLAYBACK_TIMEOUT, transport.send_headers_only(request)).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(err)) if err == crate::transport::ADDON_POLICY_REFUSAL => {
+                return Err(PlaybackError::Addon(AddonError::Blocked));
+            }
+            Ok(Err(_)) => return Err(PlaybackError::Addon(AddonError::Network)),
+            Err(_) => {
+                return Err(PlaybackError::Addon(AddonError::Timeout(
+                    PLAYBACK_TIMEOUT.as_millis() as u64,
+                )));
+            }
+        };
     match response.status {
         200..=299 => return Err(PlaybackError::ProxyOnly),
         301 | 302 | 303 | 307 | 308 => {}
@@ -2015,7 +2215,9 @@ pub(crate) async fn resolve_playback(
     if location.len() > MAX_LINK_BYTES {
         return Err(PlaybackError::UnsafeTarget);
     }
-    let target = link.join(location).map_err(|_| PlaybackError::UnsafeTarget)?;
+    let target = link
+        .join(location)
+        .map_err(|_| PlaybackError::UnsafeTarget)?;
     if target.as_str().len() > MAX_LINK_BYTES
         || target.scheme() != "https"
         || !target.username().is_empty()
@@ -2041,7 +2243,11 @@ mod tests {
     use serde_json::{Value, json};
 
     fn parse_json(provider: &str, body: &Value) -> Vec<wit_types::RawStream> {
-        parse_streams(provider, &decode_streams(&serde_json::to_vec(body).unwrap()).unwrap(), false)
+        parse_streams(
+            provider,
+            &decode_streams(&serde_json::to_vec(body).unwrap()).unwrap(),
+            false,
+        )
     }
 
     fn public(raw: &str) -> Result<String, AddonUrlError> {
@@ -2071,27 +2277,52 @@ mod tests {
         ] {
             assert_eq!(public(&raw).as_deref(), Ok(base), "{raw}");
         }
-        assert_eq!(public("https://addon.example.com/manifest.json").as_deref(), Ok("https://addon.example.com/"));
-        assert_eq!(public("https://ADDON.Example.COM.").as_deref(), Ok("https://addon.example.com./"));
+        assert_eq!(
+            public("https://addon.example.com/manifest.json").as_deref(),
+            Ok("https://addon.example.com/")
+        );
+        assert_eq!(
+            public("https://ADDON.Example.COM.").as_deref(),
+            Ok("https://addon.example.com./")
+        );
         // Torrentio-style option paths keep their encoding.
         assert_eq!(
             public("https://torrentio.example.org/providers=yts%7Ceztv|debridoptions=nodownloadlinks/manifest.json")
                 .as_deref(),
             Ok("https://torrentio.example.org/providers=yts%7Ceztv|debridoptions=nodownloadlinks")
         );
-        assert_eq!(public("https://addon.example.com:8443/x").as_deref(), Ok("https://addon.example.com:8443/x"));
+        assert_eq!(
+            public("https://addon.example.com:8443/x").as_deref(),
+            Ok("https://addon.example.com:8443/x")
+        );
     }
 
     #[test]
     fn stream_and_manifest_urls_append_protocol_segments() {
-        let url = normalize_addon_url("https://a.example.com/cfg/manifest.json", NetworkScope::Public).unwrap();
+        let url = normalize_addon_url(
+            "https://a.example.com/cfg/manifest.json",
+            NetworkScope::Public,
+        )
+        .unwrap();
         let movie = stremio_target(Some("tt0133093"), MediaKind::Movie, None, None).unwrap();
-        assert_eq!(url.stream_url(&movie).as_str(), "https://a.example.com/cfg/stream/movie/tt0133093.json");
+        assert_eq!(
+            url.stream_url(&movie).as_str(),
+            "https://a.example.com/cfg/stream/movie/tt0133093.json"
+        );
         let ep = stremio_target(Some(" tt0944947 "), MediaKind::Series, Some(1), Some(2)).unwrap();
-        assert_eq!(url.stream_url(&ep).as_str(), "https://a.example.com/cfg/stream/series/tt0944947:1:2.json");
-        assert_eq!(url.manifest_url().as_str(), "https://a.example.com/cfg/manifest.json");
+        assert_eq!(
+            url.stream_url(&ep).as_str(),
+            "https://a.example.com/cfg/stream/series/tt0944947:1:2.json"
+        );
+        assert_eq!(
+            url.manifest_url().as_str(),
+            "https://a.example.com/cfg/manifest.json"
+        );
         let root = normalize_addon_url("https://a.example.com", NetworkScope::Public).unwrap();
-        assert_eq!(root.stream_url(&movie).as_str(), "https://a.example.com/stream/movie/tt0133093.json");
+        assert_eq!(
+            root.stream_url(&movie).as_str(),
+            "https://a.example.com/stream/movie/tt0133093.json"
+        );
         assert_eq!(root.origin(), "https://a.example.com");
         assert_eq!(format!("{url:?}"), "AddonUrl(https://a.example.com/…)");
     }
@@ -2099,10 +2330,31 @@ mod tests {
     #[test]
     fn stremio_target_mirrors_mbt_and_rejects_injection() {
         let anime_ep = stremio_target(Some("tt1"), MediaKind::Anime, None, Some(7)).unwrap();
-        assert_eq!(anime_ep, StremioTarget { kind: "series", id: "tt1:1:7".into() });
-        assert_eq!(stremio_target(Some("tt1"), MediaKind::Series, None, None), Err(AddonError::NeedsEpisode));
-        for bad in [None, Some(""), Some("123"), Some("tt"), Some("tt12/../x"), Some("tt1?x=1"), Some("tt1234567890123")] {
-            assert_eq!(stremio_target(bad, MediaKind::Movie, None, None), Err(AddonError::MissingId), "{bad:?}");
+        assert_eq!(
+            anime_ep,
+            StremioTarget {
+                kind: "series",
+                id: "tt1:1:7".into()
+            }
+        );
+        assert_eq!(
+            stremio_target(Some("tt1"), MediaKind::Series, None, None),
+            Err(AddonError::NeedsEpisode)
+        );
+        for bad in [
+            None,
+            Some(""),
+            Some("123"),
+            Some("tt"),
+            Some("tt12/../x"),
+            Some("tt1?x=1"),
+            Some("tt1234567890123"),
+        ] {
+            assert_eq!(
+                stremio_target(bad, MediaKind::Movie, None, None),
+                Err(AddonError::MissingId),
+                "{bad:?}"
+            );
         }
     }
 
@@ -2110,38 +2362,110 @@ mod tests {
     fn public_scope_rejects_ssrf_targets_without_echoing_input() {
         let secret = "SECRET-DEBRID-KEY-123";
         for (raw, expected) in [
-            (format!("http://aio.example.com/{secret}"), AddonUrlError::InsecureScheme),
-            (format!("ftp://aio.example.com/{secret}"), AddonUrlError::Scheme),
+            (
+                format!("http://aio.example.com/{secret}"),
+                AddonUrlError::InsecureScheme,
+            ),
+            (
+                format!("ftp://aio.example.com/{secret}"),
+                AddonUrlError::Scheme,
+            ),
             (format!("file:///etc/{secret}"), AddonUrlError::Scheme),
-            (format!("https://user:{secret}@aio.example.com/"), AddonUrlError::Userinfo),
-            (format!("https://aio.example.com/{secret}?key={secret}"), AddonUrlError::Query),
-            (format!("https://localhost/{secret}"), AddonUrlError::LocalHostname),
-            (format!("https://comet/{secret}"), AddonUrlError::LocalHostname),
-            (format!("https://comet.lan/{secret}"), AddonUrlError::LocalHostname),
-            (format!("https://nas.local/{secret}"), AddonUrlError::LocalHostname),
-            (format!("https://127.0.0.1/{secret}"), AddonUrlError::PrivateAddress),
-            (format!("https://2130706433/{secret}"), AddonUrlError::PrivateAddress),
-            (format!("https://0x7f.1/{secret}"), AddonUrlError::PrivateAddress),
-            (format!("https://192.168.1.20:8000/{secret}"), AddonUrlError::PrivateAddress),
-            (format!("https://10.0.0.5/{secret}"), AddonUrlError::PrivateAddress),
-            (format!("https://100.101.102.103/{secret}"), AddonUrlError::PrivateAddress),
-            (format!("https://[::1]/{secret}"), AddonUrlError::PrivateAddress),
-            (format!("https://[fd00::1]/{secret}"), AddonUrlError::PrivateAddress),
-            (format!("https://[::ffff:127.0.0.1]/{secret}"), AddonUrlError::PrivateAddress),
-            (format!("https://169.254.169.254/{secret}"), AddonUrlError::ForbiddenAddress),
-            (format!("https://[fe80::1]/{secret}"), AddonUrlError::ForbiddenAddress),
-            (format!("https://0.0.0.0/{secret}"), AddonUrlError::ForbiddenAddress),
-            (format!("https://aio.example.com/{secret} x"), AddonUrlError::Whitespace),
-            (format!("https://aio.example.com/{secret}\tx"), AddonUrlError::Whitespace),
+            (
+                format!("https://user:{secret}@aio.example.com/"),
+                AddonUrlError::Userinfo,
+            ),
+            (
+                format!("https://aio.example.com/{secret}?key={secret}"),
+                AddonUrlError::Query,
+            ),
+            (
+                format!("https://localhost/{secret}"),
+                AddonUrlError::LocalHostname,
+            ),
+            (
+                format!("https://comet/{secret}"),
+                AddonUrlError::LocalHostname,
+            ),
+            (
+                format!("https://comet.lan/{secret}"),
+                AddonUrlError::LocalHostname,
+            ),
+            (
+                format!("https://nas.local/{secret}"),
+                AddonUrlError::LocalHostname,
+            ),
+            (
+                format!("https://127.0.0.1/{secret}"),
+                AddonUrlError::PrivateAddress,
+            ),
+            (
+                format!("https://2130706433/{secret}"),
+                AddonUrlError::PrivateAddress,
+            ),
+            (
+                format!("https://0x7f.1/{secret}"),
+                AddonUrlError::PrivateAddress,
+            ),
+            (
+                format!("https://192.168.1.20:8000/{secret}"),
+                AddonUrlError::PrivateAddress,
+            ),
+            (
+                format!("https://10.0.0.5/{secret}"),
+                AddonUrlError::PrivateAddress,
+            ),
+            (
+                format!("https://100.101.102.103/{secret}"),
+                AddonUrlError::PrivateAddress,
+            ),
+            (
+                format!("https://[::1]/{secret}"),
+                AddonUrlError::PrivateAddress,
+            ),
+            (
+                format!("https://[fd00::1]/{secret}"),
+                AddonUrlError::PrivateAddress,
+            ),
+            (
+                format!("https://[::ffff:127.0.0.1]/{secret}"),
+                AddonUrlError::PrivateAddress,
+            ),
+            (
+                format!("https://169.254.169.254/{secret}"),
+                AddonUrlError::ForbiddenAddress,
+            ),
+            (
+                format!("https://[fe80::1]/{secret}"),
+                AddonUrlError::ForbiddenAddress,
+            ),
+            (
+                format!("https://0.0.0.0/{secret}"),
+                AddonUrlError::ForbiddenAddress,
+            ),
+            (
+                format!("https://aio.example.com/{secret} x"),
+                AddonUrlError::Whitespace,
+            ),
+            (
+                format!("https://aio.example.com/{secret}\tx"),
+                AddonUrlError::Whitespace,
+            ),
             (format!("https://[::1/{secret}"), AddonUrlError::Unparseable),
             ("".to_string(), AddonUrlError::Empty),
-            (format!("https://{}", "a".repeat(5000)), AddonUrlError::TooLong),
+            (
+                format!("https://{}", "a".repeat(5000)),
+                AddonUrlError::TooLong,
+            ),
         ] {
             let err = public(&raw).unwrap_err();
             assert_eq!(err, expected, "{raw}");
             assert!(!err.to_string().contains(secret));
         }
-        assert!(public("https://8.8.8.8/x").is_ok(), "public IP literals are allowed");
+        assert!(
+            public("https://8.8.8.8/x").is_ok(),
+            "public IP literals are allowed"
+        );
     }
 
     #[test]
@@ -2185,13 +2509,25 @@ mod tests {
         assert!(is_reserved_addon_id("torrentio"));
         assert!(is_reserved_addon_id("realdebrid"));
         assert!(!is_reserved_addon_id("my-torrentio"));
-        assert_eq!(addon_id_from_name("  My AIOStreams (ElfHosted)! ").as_deref(), Some("my-aiostreams-elfhosted"));
+        assert_eq!(
+            addon_id_from_name("  My AIOStreams (ElfHosted)! ").as_deref(),
+            Some("my-aiostreams-elfhosted")
+        );
         assert_eq!(addon_id_from_name("🍞").as_deref(), None);
-        assert_eq!(sanitize_label("  Home\u{0}  Comet\n").as_deref(), Some("Home Comet"));
+        assert_eq!(
+            sanitize_label("  Home\u{0}  Comet\n").as_deref(),
+            Some("Home Comet")
+        );
         assert_eq!(sanitize_label(&"y".repeat(200)).map(|s| s.len()), Some(64));
         assert_eq!(addon_timeout(None), DEFAULT_ADDON_TIMEOUT);
-        assert_eq!(addon_timeout(Some(1)), Duration::from_millis(MIN_ADDON_TIMEOUT_MS));
-        assert_eq!(addon_timeout(Some(99_999)), Duration::from_millis(MAX_ADDON_TIMEOUT_MS));
+        assert_eq!(
+            addon_timeout(Some(1)),
+            Duration::from_millis(MIN_ADDON_TIMEOUT_MS)
+        );
+        assert_eq!(
+            addon_timeout(Some(99_999)),
+            Duration::from_millis(MAX_ADDON_TIMEOUT_MS)
+        );
     }
 
     #[test]
@@ -2203,12 +2539,33 @@ mod tests {
             allow_private_network: private,
             ..Default::default()
         };
-        addons.insert("aio".to_string(), add(format!("https://aio.example.com/{secret}/manifest.json"), false));
-        addons.insert("lan".to_string(), add(format!("http://192.168.1.2:8000/{secret}"), true));
-        addons.insert("badlan".to_string(), add(format!("http://192.168.1.2:8000/{secret}"), false));
-        addons.insert("torrentio".to_string(), add("https://torrentio.example.org/x".into(), false));
-        addons.insert("Bad Id".to_string(), add("https://x.example.org/".into(), false));
-        addons.insert("myplugin".to_string(), add("https://y.example.org/".into(), false));
+        addons.insert(
+            "aio".to_string(),
+            add(
+                format!("https://aio.example.com/{secret}/manifest.json"),
+                false,
+            ),
+        );
+        addons.insert(
+            "lan".to_string(),
+            add(format!("http://192.168.1.2:8000/{secret}"), true),
+        );
+        addons.insert(
+            "badlan".to_string(),
+            add(format!("http://192.168.1.2:8000/{secret}"), false),
+        );
+        addons.insert(
+            "torrentio".to_string(),
+            add("https://torrentio.example.org/x".into(), false),
+        );
+        addons.insert(
+            "Bad Id".to_string(),
+            add("https://x.example.org/".into(), false),
+        );
+        addons.insert(
+            "myplugin".to_string(),
+            add("https://y.example.org/".into(), false),
+        );
         let taken: HashSet<String> = ["myplugin".to_string()].into();
         let resolved = resolve_addons(&addons, &taken);
         let active: Vec<&str> = resolved.active.iter().map(|a| a.id.as_str()).collect();
@@ -2217,7 +2574,14 @@ mod tests {
         assert!(!listing.contains(secret), "{listing}");
         assert!(!format!("{:?}", resolved).contains(secret));
         assert!(!format!("{:?}", addons).contains(secret));
-        let by_id = |id: &str| resolved.listing.iter().find(|a| a.id == id).unwrap().clone();
+        let by_id = |id: &str| {
+            resolved
+                .listing
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap()
+                .clone()
+        };
         assert_eq!(by_id("badlan").status, ProviderStatus::Invalid);
         assert_eq!(by_id("badlan").origin, None);
         assert!(by_id("torrentio").problem.unwrap().contains("collides"));
@@ -2226,14 +2590,23 @@ mod tests {
         let lan = by_id("lan");
         assert!(lan.private_network && lan.managed_on_host);
         assert_eq!(lan.origin.as_deref(), Some("http://192.168.1.2:8000"));
-        assert_eq!(by_id("aio").origin.as_deref(), Some("https://aio.example.com"));
+        assert_eq!(
+            by_id("aio").origin.as_deref(),
+            Some("https://aio.example.com")
+        );
     }
 
     #[test]
     fn too_many_addons_are_listed_but_not_loaded() {
         let addons: BTreeMap<String, AddonSecret> = (0..MAX_ADDONS + 2)
             .map(|i| {
-                (format!("a{i:02}"), AddonSecret { url: format!("https://a{i}.example.com/"), ..Default::default() })
+                (
+                    format!("a{i:02}"),
+                    AddonSecret {
+                        url: format!("https://a{i}.example.com/"),
+                        ..Default::default()
+                    },
+                )
             })
             .collect();
         let resolved = resolve_addons(&addons, &HashSet::new());
@@ -2246,24 +2619,41 @@ mod tests {
         let mut addons = BTreeMap::new();
         addons.insert(
             "aio".to_string(),
-            AddonSecret { url: " https://aio.example.com/stremio/uuid/blob/manifest.json ".into(), ..Default::default() },
+            AddonSecret {
+                url: " https://aio.example.com/stremio/uuid/blob/manifest.json ".into(),
+                ..Default::default()
+            },
         );
         addons.insert(
             "root".to_string(),
-            AddonSecret { url: "https://torrentio.strem.fun/manifest.json".into(), ..Default::default() },
+            AddonSecret {
+                url: "https://torrentio.strem.fun/manifest.json".into(),
+                ..Default::default()
+            },
         );
         let values = redaction_values(&addons);
-        assert!(values.contains(&"https://aio.example.com/stremio/uuid/blob/manifest.json".to_string()));
+        assert!(
+            values.contains(&"https://aio.example.com/stremio/uuid/blob/manifest.json".to_string())
+        );
         assert!(values.contains(&"https://aio.example.com/stremio/uuid/blob".to_string()));
         assert!(values.contains(&"/stremio/uuid/blob".to_string()));
-        assert!(!values.iter().any(|v| v.contains("torrentio")), "root URLs carry no secret: {values:?}");
+        assert!(
+            !values.iter().any(|v| v.contains("torrentio")),
+            "root URLs carry no secret: {values:?}"
+        );
         // A long config segment is a value on its own; short ones are not.
         addons.insert(
             "cfg".to_string(),
-            AddonSecret { url: "https://cfg.example.com/eyJkZWJyaWQiOiJrZXkifQ/manifest.json".into(), ..Default::default() },
+            AddonSecret {
+                url: "https://cfg.example.com/eyJkZWJyaWQiOiJrZXkifQ/manifest.json".into(),
+                ..Default::default()
+            },
         );
         let values = redaction_values(&addons);
-        assert!(values.contains(&"eyJkZWJyaWQiOiJrZXkifQ".to_string()), "{values:?}");
+        assert!(
+            values.contains(&"eyJkZWJyaWQiOiJrZXkifQ".to_string()),
+            "{values:?}"
+        );
         // Decoded spellings of a config: base64 JSON string values and the
         // long tokens of a percent-encoded option string.
         let mut decoded = BTreeMap::new();
@@ -2283,10 +2673,23 @@ mod tests {
             },
         );
         let values = redaction_values(&decoded);
-        assert!(values.contains(&"SECRET-RD-key-0123456789".to_string()), "{values:?}");
-        assert!(values.contains(&"ABCDEF0123456789ABCDEF0123456789".to_string()), "{values:?}");
-        assert!(values.contains(&"providers=yts|realdebrid=ABCDEF0123456789ABCDEF0123456789".to_string()), "{values:?}");
-        assert!(!values.iter().any(|v| v == "short" || v == "yts"), "{values:?}");
+        assert!(
+            values.contains(&"SECRET-RD-key-0123456789".to_string()),
+            "{values:?}"
+        );
+        assert!(
+            values.contains(&"ABCDEF0123456789ABCDEF0123456789".to_string()),
+            "{values:?}"
+        );
+        assert!(
+            values
+                .contains(&"providers=yts|realdebrid=ABCDEF0123456789ABCDEF0123456789".to_string()),
+            "{values:?}"
+        );
+        assert!(
+            !values.iter().any(|v| v == "short" || v == "yts"),
+            "{values:?}"
+        );
         // Seventeen credential-length values: none is dropped.
         let mut many = BTreeMap::new();
         many.insert(
@@ -2298,7 +2701,12 @@ mod tests {
             let want = format!("credential-value-{i:02}-ABCDEFGH");
             assert!(values.contains(&want), "{want} missing from {values:?}");
         }
-        assert!(!values.iter().any(|v| v == "stremio" || v == "uuid" || v == "blob"), "{values:?}");
+        assert!(
+            !values
+                .iter()
+                .any(|v| v == "stremio" || v == "uuid" || v == "blob"),
+            "{values:?}"
+        );
     }
 
     #[test]
@@ -2323,18 +2731,31 @@ mod tests {
         assert_eq!(streams.len(), 4);
         let s = &streams[0];
         assert_eq!(s.title, "The Matrix 1999 2160p [4k DV | HDR]");
-        assert_eq!(s.info_hash.as_deref(), Some("61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9"));
+        assert_eq!(
+            s.info_hash.as_deref(),
+            Some("61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9")
+        );
         assert_eq!(s.filename.as_deref(), Some("The.Matrix.1999.2160p.mkv"));
         assert_eq!(s.size_bytes, Some((18.45f64 * 1_073_741_824.0) as u64));
         assert_eq!(s.seeders, Some(1365));
         assert_eq!(s.file_idx, Some(3));
         assert_eq!(s.cached_hint, None);
-        assert!(s.sources.is_empty(), "sources are never read (announce URLs can carry passkeys)");
-        assert!(s.direct_url.is_some(), "parse keeps url for parity; scrape() strips it");
+        assert!(
+            s.sources.is_empty(),
+            "sources are never read (announce URLs can carry passkeys)"
+        );
+        assert!(
+            s.direct_url.is_some(),
+            "parse keeps url for parity; scrape() strips it"
+        );
         let c = &streams[1];
         assert_eq!(c.title, "The.Matrix.1999.1080p.mkv [1080p]");
         assert_eq!(c.filename.as_deref(), Some("The.Matrix.1999.1080p.mkv"));
-        assert_eq!(c.size_bytes, Some(1234), "behaviorHints.videoSize wins (numeric strings too)");
+        assert_eq!(
+            c.size_bytes,
+            Some(1234),
+            "behaviorHints.videoSize wins (numeric strings too)"
+        );
         assert_eq!(c.seeders, Some(12));
         assert_eq!(c.file_idx, Some(2));
         assert_eq!(c.cached_hint, Some(true));
@@ -2368,7 +2789,8 @@ mod tests {
         assert_eq!(episodes[1].size_bytes, Some(1024 * 1024 * 1024));
         assert_eq!(episodes[2].size_bytes, Some(1234));
 
-        let base = normalize_addon_url("https://tio.example.org/cfg", NetworkScope::Public).unwrap();
+        let base =
+            normalize_addon_url("https://tio.example.org/cfg", NetworkScope::Public).unwrap();
         let links = parse_playback_links("tio", &decoded, &base, NetworkScope::Public, true);
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].url.path(), "/play");
@@ -2385,25 +2807,52 @@ mod tests {
         assert_eq!(decoded.total, 6);
         assert_eq!(decoded.streams.len(), 1);
         let s = &decoded.streams[0];
-        assert_eq!((s.name.as_deref(), s.info_hash.as_deref(), s.file_idx, s.title.as_deref()), (Some("B"), Some("AA"), None, None));
-        assert_eq!((s.hint_filename.as_deref(), s.hint_video_size), (None, None), "last behaviorHints (not an object) wins");
+        assert_eq!(
+            (
+                s.name.as_deref(),
+                s.info_hash.as_deref(),
+                s.file_idx,
+                s.title.as_deref()
+            ),
+            (Some("B"), Some("AA"), None, None)
+        );
+        assert_eq!(
+            (s.hint_filename.as_deref(), s.hint_video_size),
+            (None, None),
+            "last behaviorHints (not an object) wins"
+        );
         // The last `streams` key wins, like a JSON object.
         let twice = decode_streams(br#"{"streams":[{"infoHash":"aa"}],"streams":[]}"#).unwrap();
         assert_eq!((twice.total, twice.streams.len()), (0, 0));
         // Collection stops at the cap; the rest is counted, not kept.
-        let many = format!("{{\"streams\":[{}]}}", vec![r#"{"infoHash":"ab","name":"n"}"#; MAX_ADDON_STREAMS + 50].join(","));
+        let many = format!(
+            "{{\"streams\":[{}]}}",
+            vec![r#"{"infoHash":"ab","name":"n"}"#; MAX_ADDON_STREAMS + 50].join(",")
+        );
         let decoded = decode_streams(many.as_bytes()).unwrap();
-        assert_eq!((decoded.streams.len(), decoded.total), (MAX_ADDON_STREAMS, MAX_ADDON_STREAMS + 50));
-        assert_eq!(decode_streams(b"{not json").unwrap_err(), AddonError::InvalidResponse);
-        assert_eq!(decode_streams(br#"{"streams":[1,2"#).unwrap_err(), AddonError::InvalidResponse);
+        assert_eq!(
+            (decoded.streams.len(), decoded.total),
+            (MAX_ADDON_STREAMS, MAX_ADDON_STREAMS + 50)
+        );
+        assert_eq!(
+            decode_streams(b"{not json").unwrap_err(),
+            AddonError::InvalidResponse
+        );
+        assert_eq!(
+            decode_streams(br#"{"streams":[1,2"#).unwrap_err(),
+            AddonError::InvalidResponse
+        );
     }
 
     #[test]
     fn manifest_decoder_accepts_string_and_object_resources_only() {
         let decode = |b: &str| serde_json::from_str::<WireManifest>(b).unwrap();
-        let m = decode(r#"{"name":"AIO","resources":["catalog",{"name":"stream","types":["movie"]}]}"#);
+        let m =
+            decode(r#"{"name":"AIO","resources":["catalog",{"name":"stream","types":["movie"]}]}"#);
         assert!(m.is_object && m.offers_streams && m.name.as_deref() == Some("AIO"));
-        assert!(!decode(r#"{"resources":["catalog",{"name":["stream"]}],"name":5}"#).offers_streams);
+        assert!(
+            !decode(r#"{"resources":["catalog",{"name":["stream"]}],"name":5}"#).offers_streams
+        );
         assert!(!decode(r#"{"resources":"stream"}"#).offers_streams);
         assert!(!decode(r#"["stream"]"#).is_object);
         assert!(decode(r#"{"resources":["stream"],"resources":["stream"]}"#).offers_streams);
@@ -2411,7 +2860,10 @@ mod tests {
 
     #[test]
     fn size_and_number_helpers_match_mbt_semantics() {
-        assert_eq!(size_after("💾 1.5 TB", "💾"), Some((1.5f64 * 1_099_511_627_776.0) as u64));
+        assert_eq!(
+            size_after("💾 1.5 TB", "💾"),
+            Some((1.5f64 * 1_099_511_627_776.0) as u64)
+        );
         assert_eq!(size_after("💾 2 gib x", "💾"), Some(2 * 1_073_741_824));
         assert_eq!(size_after("💾 512 KB", "💾"), Some(512 * 1024));
         assert_eq!(size_after("💾 99 bytes", "💾"), Some(99));
@@ -2425,39 +2877,72 @@ mod tests {
         assert_eq!(tag_suffix("Name\n  \n4k\nHDR "), " [4k HDR]");
         assert_eq!(line_with("a\n 📄   file.mkv \n", "📄"), Some("file.mkv"));
         assert_eq!(line_with("📄   \n📄 b", "📄"), Some("b"));
-        assert_eq!(mbt_trim("\u{a0} x \u{a0}"), "\u{a0} x \u{a0}", "MoonBit trims only \\t\\n\\r and space");
+        assert_eq!(
+            mbt_trim("\u{a0} x \u{a0}"),
+            "\u{a0} x \u{a0}",
+            "MoonBit trims only \\t\\n\\r and space"
+        );
     }
 
     #[test]
     fn lone_surrogates_are_replaced_and_valid_pairs_kept() {
-        let fix = |s: &str| String::from_utf8(replace_lone_surrogates(s.as_bytes()).into_owned()).unwrap();
+        let fix = |s: &str| {
+            String::from_utf8(replace_lone_surrogates(s.as_bytes()).into_owned()).unwrap()
+        };
         // A JS addon cut "🍞" in half: serde_json alone would reject the body.
         let body = r#"{"streams":[{"title":"Bread \ud83c","infoHash":"aa"}]}"#;
         assert!(serde_json::from_str::<Value>(body).is_err());
         let fixed = fix(body);
         let parsed: Value = serde_json::from_str(&fixed).unwrap();
         assert_eq!(parsed["streams"][0]["title"], "Bread \u{fffd}");
-        assert_eq!(fix(r#""\ud83c\udf5e""#), r#""\ud83c\udf5e""#, "valid pair untouched");
+        assert_eq!(
+            fix(r#""\ud83c\udf5e""#),
+            r#""\ud83c\udf5e""#,
+            "valid pair untouched"
+        );
         assert_eq!(fix(r#""\udf5e x""#), r#""\uFFFD x""#, "lone low surrogate");
-        assert_eq!(fix(r#""\\ud83c""#), r#""\\ud83c""#, "escaped backslash is literal text");
+        assert_eq!(
+            fix(r#""\\ud83c""#),
+            r#""\\ud83c""#,
+            "escaped backslash is literal text"
+        );
         assert_eq!(fix(r#""\ud83c\ud83c\udf5e""#), r#""\uFFFD\ud83c\udf5e""#);
         assert_eq!(fix("trailing \\"), "trailing \\");
         let plain = br#"{"streams":[]}"#;
-        assert!(matches!(replace_lone_surrogates(plain), std::borrow::Cow::Borrowed(_)), "zero-copy when clean");
+        assert!(
+            matches!(
+                replace_lone_surrogates(plain),
+                std::borrow::Cow::Borrowed(_)
+            ),
+            "zero-copy when clean"
+        );
     }
 
     #[test]
     fn public_scope_refuses_ipv6_transition_forms_and_labels_drop_invisible_chars() {
-        for bad in ["2002:a9fe:a9fe::1", "2002:7f00:1::", "2001:0:4136:e378::1", "fec0::1", "100::1"] {
+        for bad in [
+            "2002:a9fe:a9fe::1",
+            "2002:7f00:1::",
+            "2001:0:4136:e378::1",
+            "fec0::1",
+            "100::1",
+        ] {
             assert!(!public_scope_ip_allowed(bad.parse().unwrap()), "{bad}");
         }
         for ok in ["2002:0808:0808::1", "2606:4700::1111", "1.1.1.1"] {
             assert!(public_scope_ip_allowed(ok.parse().unwrap()), "{ok}");
         }
-        let tricky: String = ['C', 'o', 'm', 'e', 't', '\u{202E}', 'g', 'n', 'p', '\u{200B}', '\u{2066}', ' ', 'x'].iter().collect();
+        let tricky: String = [
+            'C', 'o', 'm', 'e', 't', '\u{202E}', 'g', 'n', 'p', '\u{200B}', '\u{2066}', ' ', 'x',
+        ]
+        .iter()
+        .collect();
         assert_eq!(sanitize_label(&tricky).as_deref(), Some("Cometgnp x"));
         assert_eq!(AddonError::Blocked.for_remote(), AddonError::Network);
-        assert_eq!(AddonError::Blocked.provider_status(), ProviderStatus::Unreachable);
+        assert_eq!(
+            AddonError::Blocked.provider_status(),
+            ProviderStatus::Unreachable
+        );
     }
 
     #[test]
@@ -2471,7 +2956,12 @@ mod tests {
         ] {
             assert!(!private_scope_ip_allowed(bad.parse().unwrap()), "{bad}");
         }
-        for ok in ["100.100.100.201", "fd00:ec2::253", "2002:c0a8:0101::1", "192.168.1.1"] {
+        for ok in [
+            "100.100.100.201",
+            "fd00:ec2::253",
+            "2002:c0a8:0101::1",
+            "192.168.1.1",
+        ] {
             assert!(private_scope_ip_allowed(ok.parse().unwrap()), "{ok}");
         }
     }
@@ -2479,10 +2969,22 @@ mod tests {
     struct Fixed(u16, &'static str);
 
     impl HttpTransport for Fixed {
-        fn send(&self, req: OutboundRequest) -> futures::future::BoxFuture<'static, Result<crate::OutboundResponse, String>> {
+        fn send(
+            &self,
+            req: OutboundRequest,
+        ) -> futures::future::BoxFuture<'static, Result<crate::OutboundResponse, String>> {
             let (status, body) = (self.0, self.1);
-            assert!(req.url.path().ends_with("/stream/movie/tt0111161.json") || req.url.path().ends_with("/manifest.json"));
-            Box::pin(async move { Ok(crate::OutboundResponse { status, headers: Vec::new(), body: body.as_bytes().to_vec() }) })
+            assert!(
+                req.url.path().ends_with("/stream/movie/tt0111161.json")
+                    || req.url.path().ends_with("/manifest.json")
+            );
+            Box::pin(async move {
+                Ok(crate::OutboundResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: body.as_bytes().to_vec(),
+                })
+            })
         }
     }
 
@@ -2497,26 +2999,48 @@ mod tests {
                 {"title":"lan\n💾 1 GB","url":"https://192.168.1.2/play"},
                 {"infoHash":"ab","url":"https://aio.example.com/play/3"}]}"#,
         );
-        let sample = sample_streams(&debrid, &url, NetworkScope::Public, DEFAULT_ADDON_TIMEOUT).await.unwrap();
+        let sample = sample_streams(&debrid, &url, NetworkScope::Public, DEFAULT_ADDON_TIMEOUT)
+            .await
+            .unwrap();
         assert_eq!(
             sample,
-            StreamSample { streams: 5, torrents: 1, links: 2 },
+            StreamSample {
+                streams: 5,
+                torrents: 1,
+                links: 2
+            },
             "sized public links count; the size-less notice and the LAN link do not"
         );
-        let manifest = Fixed(200, r#"{"id":"x","name":"AIOStreams | ElfHosted","resources":["catalog","stream"]}"#);
-        let probe = probe_manifest(&manifest, &url, NetworkScope::Public).await.unwrap();
+        let manifest = Fixed(
+            200,
+            r#"{"id":"x","name":"AIOStreams | ElfHosted","resources":["catalog","stream"]}"#,
+        );
+        let probe = probe_manifest(&manifest, &url, NetworkScope::Public)
+            .await
+            .unwrap();
         assert_eq!(probe.name.as_deref(), Some("AIOStreams | ElfHosted"));
         for (status, body, expected) in [
-            (200, r#"{"resources":["catalog"]}"#, AddonError::NotStremioAddon),
+            (
+                200,
+                r#"{"resources":["catalog"]}"#,
+                AddonError::NotStremioAddon,
+            ),
             (200, r#"["stream"]"#, AddonError::NotStremioAddon),
             (200, "<html>", AddonError::InvalidResponse),
             (401, "{}", AddonError::Status(401)),
         ] {
-            assert_eq!(probe_manifest(&Fixed(status, body), &url, NetworkScope::Public).await, Err(expected));
+            assert_eq!(
+                probe_manifest(&Fixed(status, body), &url, NetworkScope::Public).await,
+                Err(expected)
+            );
         }
         // A literal private host is refused before any request is sent.
-        let lan = normalize_addon_url("http://192.168.1.2/cfg", NetworkScope::PrivateOptIn).unwrap();
-        assert_eq!(probe_manifest(&Fixed(200, "{}"), &lan, NetworkScope::Public).await, Err(AddonError::Blocked));
+        let lan =
+            normalize_addon_url("http://192.168.1.2/cfg", NetworkScope::PrivateOptIn).unwrap();
+        assert_eq!(
+            probe_manifest(&Fixed(200, "{}"), &lan, NetworkScope::Public).await,
+            Err(AddonError::Blocked)
+        );
     }
 
     /// Answers every request with a fixed status and headers; records
@@ -2532,7 +3056,9 @@ mod tests {
         fn to(status: u16, location: Option<&str>) -> Self {
             Self {
                 status,
-                headers: location.map(|l| vec![("Location".to_string(), l.to_string())]).unwrap_or_default(),
+                headers: location
+                    .map(|l| vec![("Location".to_string(), l.to_string())])
+                    .unwrap_or_default(),
                 error: None,
                 headers_only: Default::default(),
             }
@@ -2540,19 +3066,27 @@ mod tests {
     }
 
     impl HttpTransport for Redirecting {
-        fn send(&self, _req: OutboundRequest) -> futures::future::BoxFuture<'static, Result<crate::OutboundResponse, String>> {
+        fn send(
+            &self,
+            _req: OutboundRequest,
+        ) -> futures::future::BoxFuture<'static, Result<crate::OutboundResponse, String>> {
             panic!("playback resolution must not download bodies");
         }
         fn send_headers_only(
             &self,
             _req: OutboundRequest,
         ) -> futures::future::BoxFuture<'static, Result<crate::OutboundResponse, String>> {
-            self.headers_only.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.headers_only
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             let (status, headers, error) = (self.status, self.headers.clone(), self.error);
             Box::pin(async move {
                 match error {
                     Some(err) => Err(err.to_string()),
-                    None => Ok(crate::OutboundResponse { status, headers, body: Vec::new() }),
+                    None => Ok(crate::OutboundResponse {
+                        status,
+                        headers,
+                        body: Vec::new(),
+                    }),
                 }
             })
         }
@@ -2575,27 +3109,63 @@ mod tests {
     async fn playback_follows_the_first_cross_origin_redirect_and_refuses_unsafe_targets() {
         let base = format!("https://torrentio.example.org/sort=qualitysize|realdebrid={RD_KEY}");
         let addon = torrentio_addon(NetworkScope::Public, &base);
-        let link = Url::parse(&format!("https://torrentio.example.org/realdebrid/{RD_KEY}/aaaa/null/0/The.Matrix.mkv")).unwrap();
+        let link = Url::parse(&format!(
+            "https://torrentio.example.org/realdebrid/{RD_KEY}/aaaa/null/0/The.Matrix.mkv"
+        ))
+        .unwrap();
         let cdn = "https://abc.download.example-debrid.com/d/XYZ/The.Matrix.mkv";
         let ok = Redirecting::to(302, Some(cdn));
         let flag = ok.headers_only.clone();
-        assert_eq!(resolve_playback(&ok, &addon, &link).await.unwrap().as_str(), cdn);
-        assert!(flag.load(std::sync::atomic::Ordering::Relaxed), "only status and headers are read");
+        assert_eq!(
+            resolve_playback(&ok, &addon, &link).await.unwrap().as_str(),
+            cdn
+        );
+        assert!(
+            flag.load(std::sync::atomic::Ordering::Relaxed),
+            "only status and headers are read"
+        );
 
         for (transport, expected) in [
             (Redirecting::to(200, None), PlaybackError::ProxyOnly),
             (Redirecting::to(206, None), PlaybackError::ProxyOnly),
-            (Redirecting::to(404, None), PlaybackError::Addon(AddonError::Status(404))),
-            (Redirecting::to(302, None), PlaybackError::NoRedirect),
-            (Redirecting::to(302, Some("/realdebrid/other")), PlaybackError::NoRedirect),
-            (Redirecting::to(302, Some("http://cdn.example-debrid.com/f.mkv")), PlaybackError::UnsafeTarget),
-            (Redirecting::to(302, Some("https://192.168.1.10/f.mkv")), PlaybackError::UnsafeTarget),
-            (Redirecting::to(302, Some("https://169.254.169.254/latest")), PlaybackError::UnsafeTarget),
-            (Redirecting::to(302, Some("https://localhost/f.mkv")), PlaybackError::UnsafeTarget),
-            (Redirecting::to(302, Some("https://u:p@cdn.example-debrid.com/f.mkv")), PlaybackError::UnsafeTarget),
-            (Redirecting::to(302, Some("ftp://cdn.example-debrid.com/f.mkv")), PlaybackError::UnsafeTarget),
             (
-                Redirecting::to(302, Some(&format!("https://resolver.example.net/rd/{RD_KEY}/aaaa"))),
+                Redirecting::to(404, None),
+                PlaybackError::Addon(AddonError::Status(404)),
+            ),
+            (Redirecting::to(302, None), PlaybackError::NoRedirect),
+            (
+                Redirecting::to(302, Some("/realdebrid/other")),
+                PlaybackError::NoRedirect,
+            ),
+            (
+                Redirecting::to(302, Some("http://cdn.example-debrid.com/f.mkv")),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Redirecting::to(302, Some("https://192.168.1.10/f.mkv")),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Redirecting::to(302, Some("https://169.254.169.254/latest")),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Redirecting::to(302, Some("https://localhost/f.mkv")),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Redirecting::to(302, Some("https://u:p@cdn.example-debrid.com/f.mkv")),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Redirecting::to(302, Some("ftp://cdn.example-debrid.com/f.mkv")),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Redirecting::to(
+                    302,
+                    Some(&format!("https://resolver.example.net/rd/{RD_KEY}/aaaa")),
+                ),
                 PlaybackError::LeaksSecret,
             ),
             (
@@ -2603,43 +3173,87 @@ mod tests {
                 PlaybackError::LeaksSecret,
             ),
             (
-                Redirecting { error: Some(crate::transport::ADDON_POLICY_REFUSAL), ..Redirecting::to(302, None) },
+                Redirecting {
+                    error: Some(crate::transport::ADDON_POLICY_REFUSAL),
+                    ..Redirecting::to(302, None)
+                },
                 PlaybackError::Addon(AddonError::Blocked),
             ),
             (
-                Redirecting { error: Some("connection reset"), ..Redirecting::to(302, None) },
+                Redirecting {
+                    error: Some("connection reset"),
+                    ..Redirecting::to(302, None)
+                },
                 PlaybackError::Addon(AddonError::Network),
             ),
         ] {
-            let err = resolve_playback(&transport, &addon, &link).await.unwrap_err();
+            let err = resolve_playback(&transport, &addon, &link)
+                .await
+                .unwrap_err();
             assert_eq!(err, expected, "{:?}", transport.headers);
             assert!(!err.to_string().contains(RD_KEY));
         }
-        assert_eq!(PlaybackError::Addon(AddonError::Blocked).for_remote(), PlaybackError::Addon(AddonError::Network));
+        assert_eq!(
+            PlaybackError::Addon(AddonError::Blocked).for_remote(),
+            PlaybackError::Addon(AddonError::Network)
+        );
 
         // Back to the addon's own host on another port or spelling is the
         // addon proxying itself.
-        for own in ["https://torrentio.example.org:8443/f.mkv", "https://TORRENTIO.example.org./f.mkv", "/\\torrentio.example.org./x"] {
-            let err = resolve_playback(&Redirecting::to(302, Some(own)), &addon, &link).await.unwrap_err();
-            assert!(matches!(err, PlaybackError::NoRedirect | PlaybackError::UnsafeTarget), "{own}: {err:?}");
+        for own in [
+            "https://torrentio.example.org:8443/f.mkv",
+            "https://TORRENTIO.example.org./f.mkv",
+            "/\\torrentio.example.org./x",
+        ] {
+            let err = resolve_playback(&Redirecting::to(302, Some(own)), &addon, &link)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, PlaybackError::NoRedirect | PlaybackError::UnsafeTarget),
+                "{own}: {err:?}"
+            );
         }
 
         // A LAN opt-in addon's own link may be http/LAN, but the target the
         // TV gets must be public https (the TV refuses LAN targets anyway).
-        let lan = torrentio_addon(NetworkScope::PrivateOptIn, "http://192.168.1.20:8000/cometcfg0cometcfg1");
-        let lan_link = Url::parse("http://192.168.1.20:8000/playback/cometcfg0cometcfg1/aaaa").unwrap();
-        assert_eq!(resolve_playback(&Redirecting::to(302, Some(cdn)), &lan, &lan_link).await.unwrap().as_str(), cdn);
+        let lan = torrentio_addon(
+            NetworkScope::PrivateOptIn,
+            "http://192.168.1.20:8000/cometcfg0cometcfg1",
+        );
+        let lan_link =
+            Url::parse("http://192.168.1.20:8000/playback/cometcfg0cometcfg1/aaaa").unwrap();
+        assert_eq!(
+            resolve_playback(&Redirecting::to(302, Some(cdn)), &lan, &lan_link)
+                .await
+                .unwrap()
+                .as_str(),
+            cdn
+        );
         for (target, expected) in [
-            ("http://192.168.1.30:9000/f.mkv", PlaybackError::UnsafeTarget),
+            (
+                "http://192.168.1.30:9000/f.mkv",
+                PlaybackError::UnsafeTarget,
+            ),
             ("http://169.254.169.254/latest", PlaybackError::UnsafeTarget),
-            ("https://cdn.example-debrid.com/cometcfg0cometcfg1/f.mkv", PlaybackError::LeaksSecret),
+            (
+                "https://cdn.example-debrid.com/cometcfg0cometcfg1/f.mkv",
+                PlaybackError::LeaksSecret,
+            ),
         ] {
-            assert_eq!(resolve_playback(&Redirecting::to(302, Some(target)), &lan, &lan_link).await.unwrap_err(), expected, "{target}");
+            assert_eq!(
+                resolve_playback(&Redirecting::to(302, Some(target)), &lan, &lan_link)
+                    .await
+                    .unwrap_err(),
+                expected,
+                "{target}"
+            );
         }
         // A LAN addon's link on another host is held to the public scope.
         let pivot = Url::parse("http://127.0.0.1:7070/api/v1/admin/x").unwrap();
         assert_eq!(
-            resolve_playback(&Redirecting::to(302, Some(cdn)), &lan, &pivot).await.unwrap_err(),
+            resolve_playback(&Redirecting::to(302, Some(cdn)), &lan, &pivot)
+                .await
+                .unwrap_err(),
             PlaybackError::Addon(AddonError::Blocked)
         );
     }
@@ -2647,7 +3261,10 @@ mod tests {
     #[test]
     fn secret_detection_survives_encoding_case_composites_and_query_params() {
         let base = Url::parse(&format!("https://torrentio.example.org/sort=size|putio=1234@{RD_KEY}|debridoptions=nodownloadlinks")).unwrap();
-        let link = Url::parse(&format!("https://torrentio.example.org/putio/1234@{RD_KEY}/aaaa/null/0/f.mkv")).unwrap();
+        let link = Url::parse(&format!(
+            "https://torrentio.example.org/putio/1234@{RD_KEY}/aaaa/null/0/f.mkv"
+        ))
+        .unwrap();
         let leaks = |target: &str| leaks_secret(&base, &link, &Url::parse(target).unwrap());
         for leaky in [
             format!("https://cdn.example.com/f.mkv?oauth_token={RD_KEY}"),
@@ -2667,7 +3284,11 @@ mod tests {
         }
         let short_key_base = Url::parse("https://addon.example.com/k=Ab3dEf9hIj").unwrap();
         let short_link = Url::parse("https://addon.example.com/play/Ab3dEf9hIj/1").unwrap();
-        assert!(leaks_secret(&short_key_base, &short_link, &Url::parse("https://cdn.example.com/ab3def9hij/f").unwrap()));
+        assert!(leaks_secret(
+            &short_key_base,
+            &short_link,
+            &Url::parse("https://cdn.example.com/ab3def9hij/f").unwrap()
+        ));
     }
 
     #[test]
@@ -2682,16 +3303,34 @@ mod tests {
             {"title":"hash wins","infoHash":"AA","url":"https://tio.example.org/rd/KEY/ee"}
         ]}"#;
         let decoded = decode_streams(body.as_bytes()).unwrap();
-        let tio = normalize_addon_url("https://tio.example.org/cfgcfgcfgcfgcfg", NetworkScope::Public).unwrap();
+        let tio = normalize_addon_url(
+            "https://tio.example.org/cfgcfgcfgcfgcfg",
+            NetworkScope::Public,
+        )
+        .unwrap();
         let links = parse_playback_links("tio", &decoded, &tio, NetworkScope::Public, false);
         assert_eq!(links.len(), 1, "{links:?}");
         let link = &links[0];
         assert_eq!(link.url.as_str(), "https://tio.example.org/rd/KEY/aa");
-        assert_eq!((link.raw.info_hash.as_deref(), link.raw.direct_url.as_deref()), (None, None));
-        assert_eq!(link.raw.cached_hint, Some(true), "a debrid link's cached marker is the account that plays it");
+        assert_eq!(
+            (
+                link.raw.info_hash.as_deref(),
+                link.raw.direct_url.as_deref()
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            link.raw.cached_hint,
+            Some(true),
+            "a debrid link's cached marker is the account that plays it"
+        );
         assert_eq!(link.raw.title, "The.Matrix.2160p [4k]");
         assert!(!format!("{link:?}").contains("KEY"));
-        assert_eq!(parse_streams("tio", &decoded, false).len(), 1, "torrent parsing is unchanged");
+        assert_eq!(
+            parse_streams("tio", &decoded, false).len(),
+            1,
+            "torrent parsing is unchanged"
+        );
 
         // A LAN opt-in only extends to links on the addon's own host:port.
         let lan_body = r#"{"streams":[
@@ -2702,19 +3341,50 @@ mod tests {
             {"title":"e\n💾 1 GB","url":"http://router.lan/x"},
             {"title":"f\n💾 1 GB","url":"https://tio.example.org/rd/KEY/f"}
         ]}"#;
-        let lan = normalize_addon_url("http://192.168.1.20:8000/cfg", NetworkScope::PrivateOptIn).unwrap();
-        let lan_links = parse_playback_links("lan", &decode_streams(lan_body.as_bytes()).unwrap(), &lan, NetworkScope::PrivateOptIn, false);
+        let lan = normalize_addon_url("http://192.168.1.20:8000/cfg", NetworkScope::PrivateOptIn)
+            .unwrap();
+        let lan_links = parse_playback_links(
+            "lan",
+            &decode_streams(lan_body.as_bytes()).unwrap(),
+            &lan,
+            NetworkScope::PrivateOptIn,
+            false,
+        );
         let urls: Vec<&str> = lan_links.iter().map(|l| l.url.as_str()).collect();
-        assert_eq!(urls, ["http://192.168.1.20:8000/play/a", "https://tio.example.org/rd/KEY/f"]);
-        let huge = format!(r#"{{"streams":[{{"title":"x\n💾 1 GB","url":"https://tio.example.org/{}"}}]}}"#, "{".repeat(2000));
-        assert!(huge.len() < MAX_LINK_BYTES, "the raw link fits; only its percent-encoded form is too long");
-        assert!(parse_playback_links("tio", &decode_streams(huge.as_bytes()).unwrap(), &tio, NetworkScope::Public, false).is_empty());
+        assert_eq!(
+            urls,
+            [
+                "http://192.168.1.20:8000/play/a",
+                "https://tio.example.org/rd/KEY/f"
+            ]
+        );
+        let huge = format!(
+            r#"{{"streams":[{{"title":"x\n💾 1 GB","url":"https://tio.example.org/{}"}}]}}"#,
+            "{".repeat(2000)
+        );
+        assert!(
+            huge.len() < MAX_LINK_BYTES,
+            "the raw link fits; only its percent-encoded form is too long"
+        );
+        assert!(
+            parse_playback_links(
+                "tio",
+                &decode_streams(huge.as_bytes()).unwrap(),
+                &tio,
+                NetworkScope::Public,
+                false
+            )
+            .is_empty()
+        );
     }
 
     #[test]
     fn ticket_ids_are_strict_and_the_store_is_bounded() {
         let ticket = "0123456789abcdef0123456789abcdef";
-        assert_eq!(ticket_from_stream_id(&ticket_stream_id("aio", ticket)), Some(ticket));
+        assert_eq!(
+            ticket_from_stream_id(&ticket_stream_id("aio", ticket)),
+            Some(ticket)
+        );
         for bad in [
             "aio:61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9:0".to_string(),
             format!("aio:play:{}", &ticket[..31]),
@@ -2725,28 +3395,56 @@ mod tests {
         ] {
             assert_eq!(ticket_from_stream_id(&bad), None, "{bad}");
         }
-        let addon = torrentio_addon(NetworkScope::Public, "https://tio.example.org/cfgcfgcfgcfgcfg");
+        let addon = torrentio_addon(
+            NetworkScope::Public,
+            "https://tio.example.org/cfgcfgcfgcfgcfg",
+        );
         let link = PlaybackLink {
-            raw: describe("tio", &WireStream { title: Some("t\n💾 1 GB".into()), ..Default::default() }, false).0,
+            raw: describe(
+                "tio",
+                &WireStream {
+                    title: Some("t\n💾 1 GB".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .0,
             url: Url::parse("https://tio.example.org/rd/KEY/aa").unwrap(),
         };
         let mut store = PlaybackTickets::new().unwrap();
         let first = store.mint(&addon, &link);
         assert_eq!(first.len(), 32);
         let entry = store.get(&first).unwrap();
-        assert_eq!((entry.addon_id.as_str(), entry.size_bytes), ("tio", Some(1024 * 1024 * 1024)));
+        assert_eq!(
+            (entry.addon_id.as_str(), entry.size_bytes),
+            ("tio", Some(1024 * 1024 * 1024))
+        );
         assert!(!format!("{entry:?} {store:?}").contains("KEY"));
-        assert_eq!(store.mint(&addon, &link), first, "the same link keeps its id (stable across resolves)");
+        assert_eq!(
+            store.mint(&addon, &link),
+            first,
+            "the same link keeps its id (stable across resolves)"
+        );
         assert_eq!(store.len(), 1);
         let other_store = PlaybackTickets::new().unwrap();
         let mut other_store = other_store;
-        assert_ne!(other_store.mint(&addon, &link), first, "ids depend on the per-boot key");
-        let relink = |n: usize| PlaybackLink { raw: link.raw.clone(), url: Url::parse(&format!("https://tio.example.org/rd/KEY/{n}")).unwrap() };
+        assert_ne!(
+            other_store.mint(&addon, &link),
+            first,
+            "ids depend on the per-boot key"
+        );
+        let relink = |n: usize| PlaybackLink {
+            raw: link.raw.clone(),
+            url: Url::parse(&format!("https://tio.example.org/rd/KEY/{n}")).unwrap(),
+        };
         for n in 0..MAX_TICKETS + 10 {
             store.mint(&addon, &relink(n));
         }
         assert_eq!(store.len(), MAX_TICKETS);
-        assert!(store.get(&first).is_none(), "oldest tickets are evicted first");
+        assert!(
+            store.get(&first).is_none(),
+            "oldest tickets are evicted first"
+        );
         assert!(store.get("ffffffffffffffffffffffffffffffff").is_none());
         // Refreshing a ticket keeps it alive past older ones; the base URL is shared.
         let kept = store.mint(&addon, &relink(20));
@@ -2754,16 +3452,35 @@ mod tests {
             store.mint(&addon, &relink(MAX_TICKETS + 100 + n));
         }
         assert!(store.get(&kept).is_some());
-        let bases: HashSet<*const u8> = store.entries.values().map(|e| e.addon_base.as_ptr()).collect();
+        let bases: HashSet<*const u8> = store
+            .entries
+            .values()
+            .map(|e| e.addon_base.as_ptr())
+            .collect();
         assert_eq!(bases.len(), 1, "one shared copy of the addon base URL");
     }
 
     #[test]
     fn errors_classify_and_never_carry_urls() {
-        assert_eq!(AddonError::Status(401).provider_status(), ProviderStatus::Invalid);
-        assert_eq!(AddonError::Status(503).provider_status(), ProviderStatus::Unreachable);
-        assert_eq!(AddonError::Timeout(10).provider_status(), ProviderStatus::Unreachable);
-        assert_eq!(AddonError::NotStremioAddon.provider_status(), ProviderStatus::Invalid);
-        assert_eq!(AddonError::Timeout(5000).to_string(), "timed out after 5000 ms");
+        assert_eq!(
+            AddonError::Status(401).provider_status(),
+            ProviderStatus::Invalid
+        );
+        assert_eq!(
+            AddonError::Status(503).provider_status(),
+            ProviderStatus::Unreachable
+        );
+        assert_eq!(
+            AddonError::Timeout(10).provider_status(),
+            ProviderStatus::Unreachable
+        );
+        assert_eq!(
+            AddonError::NotStremioAddon.provider_status(),
+            ProviderStatus::Invalid
+        );
+        assert_eq!(
+            AddonError::Timeout(5000).to_string(),
+            "timed out after 5000 ms"
+        );
     }
 }

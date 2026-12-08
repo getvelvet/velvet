@@ -85,6 +85,8 @@ pub mod v2 {
     }
 
     #[allow(unused_imports)]
+    pub use debrid::exports::velvet::provider::debrid_provider as wit_debrid;
+    #[allow(unused_imports)]
     pub use evidence::exports::velvet::provider::evidence_provider as wit_evidence;
     #[allow(unused_imports)]
     pub use evidence::velvet::provider::http as wit_http;
@@ -92,6 +94,4 @@ pub mod v2 {
     pub use evidence::velvet::provider::types as wit_types;
     #[allow(unused_imports)]
     pub use scraper::exports::velvet::provider::scraper_provider as wit_scraper;
-    #[allow(unused_imports)]
-    pub use debrid::exports::velvet::provider::debrid_provider as wit_debrid;
 }

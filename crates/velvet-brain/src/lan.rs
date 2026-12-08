@@ -69,7 +69,10 @@ pub(crate) fn bind_allows_tailscale(bind_addr: &str) -> bool {
 
 /// Pick the best Tailscale interface IP for `bind_addr`, preferring IPv4
 /// (`100.64.0.0/10`) over IPv6 (`fd7a:115c:a1e0::/48`).
-pub(crate) fn pick_tailscale_ip(interfaces: &[(String, IpAddr)], bind_addr: &str) -> Option<IpAddr> {
+pub(crate) fn pick_tailscale_ip(
+    interfaces: &[(String, IpAddr)],
+    bind_addr: &str,
+) -> Option<IpAddr> {
     interfaces
         .iter()
         .filter(|(name, ip)| is_tailscale_ip(*ip, name) && bind_allows_tailscale_ip(bind_addr, *ip))
@@ -186,7 +189,8 @@ fn find_tailscale_cli() -> Option<std::path::PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        let app_cli = std::path::PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
+        let app_cli =
+            std::path::PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
         if app_cli.is_file() {
             return Some(app_cli);
         }
@@ -277,8 +281,7 @@ fn is_excluded_interface(name: &str) -> bool {
 fn is_deprioritized(candidate: &Candidate) -> bool {
     let lower = candidate.name.to_ascii_lowercase();
     let octets = candidate.ip.octets();
-    lower.starts_with("vethernet")
-        || (octets[0] == 192 && octets[1] == 168 && octets[2] == 56)
+    lower.starts_with("vethernet") || (octets[0] == 192 && octets[1] == 168 && octets[2] == 56)
 }
 
 fn subnet_rank(ip: Ipv4Addr) -> u8 {
@@ -388,7 +391,12 @@ mod tests {
     #[test]
     fn filters_windows_virtual_adapters_and_prefers_real_lan() {
         let candidates = vec![
-            cand("vEthernet (WSL (Hyper-V firewall))", "172.24.16.1", true, false),
+            cand(
+                "vEthernet (WSL (Hyper-V firewall))",
+                "172.24.16.1",
+                true,
+                false,
+            ),
             cand("vEthernet (Default Switch)", "172.28.64.1", true, false),
             cand("Tailscale", "100.88.12.4", true, false),
             cand("VirtualBox Host-Only Network", "192.168.56.1", true, false),
@@ -430,10 +438,19 @@ mod tests {
     #[test]
     fn tailscale_detection_is_case_insensitive_for_windows_adapter() {
         assert!(is_tailscale_ip("100.64.10.1".parse().unwrap(), "Tailscale"));
-        assert!(is_tailscale_ip("100.64.10.1".parse().unwrap(), "tailscale0"));
+        assert!(is_tailscale_ip(
+            "100.64.10.1".parse().unwrap(),
+            "tailscale0"
+        ));
         assert!(!is_tailscale_ip("100.64.10.1".parse().unwrap(), "Ethernet"));
-        assert!(!is_tailscale_ip("192.168.1.1".parse().unwrap(), "Tailscale"));
-        assert!(is_tailscale_ip("fd7a:115c:a1e0::1".parse().unwrap(), "Tailscale"));
+        assert!(!is_tailscale_ip(
+            "192.168.1.1".parse().unwrap(),
+            "Tailscale"
+        ));
+        assert!(is_tailscale_ip(
+            "fd7a:115c:a1e0::1".parse().unwrap(),
+            "Tailscale"
+        ));
     }
 
     #[test]
@@ -477,7 +494,11 @@ mod tests {
             "bad-.tail9c2a.ts.net",
             "bad host.tail9c2a.ts.net",
         ] {
-            assert_eq!(normalize_tailscale_dns_name(bad), None, "should reject {bad}");
+            assert_eq!(
+                normalize_tailscale_dns_name(bad),
+                None,
+                "should reject {bad}"
+            );
         }
     }
 

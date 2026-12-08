@@ -67,12 +67,21 @@ fn cut_future(sever: &watch::Receiver<bool>) -> Cut {
 }
 
 fn aborted() -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionAborted, "the brain is shutting down")
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "the brain is shutting down",
+    )
 }
 
 impl Severable {
     fn new(io: TcpStream, sever: watch::Receiver<bool>) -> Self {
-        Self { io, sever, read_cut: None, write_cut: None, severed: false }
+        Self {
+            io,
+            sever,
+            read_cut: None,
+            write_cut: None,
+            severed: false,
+        }
     }
 
     /// Has the brain severed? Registers `cx` to be woken when it does.
@@ -80,7 +89,13 @@ impl Severable {
         if self.severed {
             return true;
         }
-        let Self { sever, read_cut, write_cut, severed, .. } = self;
+        let Self {
+            sever,
+            read_cut,
+            write_cut,
+            severed,
+            ..
+        } = self;
         let slot = if write { write_cut } else { read_cut };
         let cut = slot.get_or_insert_with(|| cut_future(sever));
         if cut.as_mut().poll(cx).is_ready() {
@@ -93,7 +108,11 @@ impl Severable {
 }
 
 impl AsyncRead for Severable {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let this = &mut *self;
         if this.severed(false, cx) {
             return Poll::Ready(Err(aborted()));
@@ -103,7 +122,11 @@ impl AsyncRead for Severable {
 }
 
 impl AsyncWrite for Severable {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
         if this.severed(true, cx) {
             return Poll::Ready(Err(aborted()));
@@ -111,7 +134,11 @@ impl AsyncWrite for Severable {
         Pin::new(&mut this.io).poll_write(cx, buf)
     }
 
-    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
         if this.severed(true, cx) {
             return Poll::Ready(Err(aborted()));
@@ -168,12 +195,23 @@ mod tests {
             result
         });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(!server.is_finished(), "the read is parked on a quiet client");
+        assert!(
+            !server.is_finished(),
+            "the read is parked on a quiet client"
+        );
         sever.send_replace(true);
-        let read = tokio::time::timeout(std::time::Duration::from_secs(1), server).await.expect("severing wakes the read").unwrap();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(1), server)
+            .await
+            .expect("severing wakes the read")
+            .unwrap();
         assert_eq!(read.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
         let mut rest = Vec::new();
-        let closed = tokio::time::timeout(std::time::Duration::from_secs(1), client.read_to_end(&mut rest)).await.expect("the client sees the close");
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.read_to_end(&mut rest),
+        )
+        .await
+        .expect("the client sees the close");
         assert!(closed.is_err() || rest.is_empty());
     }
 }

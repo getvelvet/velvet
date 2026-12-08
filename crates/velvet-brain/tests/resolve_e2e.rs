@@ -122,7 +122,6 @@ async fn pack_resolve_ranks_optical_cached_winner_and_play_returns_debrid_url() 
 }
 
 async fn resolve_ranks_optical_cached_winner_and_play_returns_debrid_url_with(pack: bool) {
-
     let root = std::env::temp_dir().join(format!("velvet-e2e-{}", uuid::Uuid::new_v4()));
     let plugins_dir = root.join("plugins");
     let data_dir = root.join("data");
@@ -201,7 +200,9 @@ async fn resolve_ranks_optical_cached_winner_and_play_returns_debrid_url_with(pa
         .unwrap();
 
     assert_eq!(resolved.candidates.len(), 2);
-    let winner = resolved.auto_play.expect("cached top candidate must auto_play");
+    let winner = resolved
+        .auto_play
+        .expect("cached top candidate must auto_play");
     assert_eq!(winner.info_hash.as_deref(), Some(HASH_OPTICAL));
     assert!(winner.cached);
     assert_eq!(winner.debrid_provider.as_deref(), Some("premiumize"));
@@ -401,7 +402,11 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         print_ready: None,
         saved: false,
     };
-    state.db.upsert_catalog_item(&bare_fool_night).await.unwrap();
+    state
+        .db
+        .upsert_catalog_item(&bare_fool_night)
+        .await
+        .unwrap();
     state.db.kv_set("hydrated:anime:326247", "1").await.unwrap();
     // Seed Cinemeta cache so episode_map stays 100% offline-deterministic.
     state
@@ -455,11 +460,21 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let stored = state.db.get_catalog_item("anime:326247").await.unwrap().unwrap();
+    let stored = state
+        .db
+        .get_catalog_item("anime:326247")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.ids.imdb.as_deref(), Some("tt32624700"));
     assert_eq!(stored.original_language.as_deref(), Some("ja"));
     assert_eq!(
-        state.db.kv_get("hydrated:anime:326247").await.unwrap().as_deref(),
+        state
+            .db
+            .kv_get("hydrated:anime:326247")
+            .await
+            .unwrap()
+            .as_deref(),
         Some("v2:imdb")
     );
 
@@ -511,7 +526,11 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
     // Because `anime:326247` already has `tt32624700` in catalog_items, `series:326247`
     // also recovers via the series/anime alias fallback even when TMDb returns null!
     let via_alias = state.resolve_streams(no_imdb_req.clone()).await.unwrap();
-    assert_eq!(via_alias.candidates.len(), 1, "alias fallback must recover cached IMDb ID");
+    assert_eq!(
+        via_alias.candidates.len(),
+        1,
+        "alias fallback must recover cached IMDb ID"
+    );
     assert_eq!(tmdb_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
     // Wait for `series:326247` background hydration to store `v2:no_imdb`.
@@ -529,7 +548,12 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert_eq!(
-        state.db.kv_get("hydrated:series:326247").await.unwrap().as_deref(),
+        state
+            .db
+            .kv_get("hydrated:series:326247")
+            .await
+            .unwrap()
+            .as_deref(),
         Some("v2:no_imdb")
     );
     // `series:326247` now has its own catalog row (TMDb id, no IMDb id). A second
@@ -580,20 +604,57 @@ fn ebml_uint(id: u32, value: u64) -> Vec<u8> {
 /// A 2160p HEVC Matroska file with English AC-3 5.1 and TrueHD 7.1 tracks.
 fn synthetic_mkv() -> Vec<u8> {
     let track = |n: u64, kind: u64, codec: &str, extra: Vec<u8>| {
-        ebml(0xAE, &[ebml_uint(0xD7, n), ebml_uint(0x83, kind), ebml(0x86, codec.as_bytes()), extra].concat())
+        ebml(
+            0xAE,
+            &[
+                ebml_uint(0xD7, n),
+                ebml_uint(0x83, kind),
+                ebml(0x86, codec.as_bytes()),
+                extra,
+            ]
+            .concat(),
+        )
     };
     let tracks = ebml(
         0x1654_AE6B,
         &[
-            track(1, 1, "V_MPEGH/ISO/HEVC", ebml(0xE0, &[ebml_uint(0xB0, 3840), ebml_uint(0xBA, 2160)].concat())),
-            track(2, 2, "A_AC3", [ebml(0x22B59C, b"eng"), ebml(0xE1, &ebml_uint(0x9F, 6))].concat()),
-            track(3, 2, "A_TRUEHD", [ebml(0x22B59C, b"eng"), ebml(0xE1, &ebml_uint(0x9F, 8))].concat()),
+            track(
+                1,
+                1,
+                "V_MPEGH/ISO/HEVC",
+                ebml(
+                    0xE0,
+                    &[ebml_uint(0xB0, 3840), ebml_uint(0xBA, 2160)].concat(),
+                ),
+            ),
+            track(
+                2,
+                2,
+                "A_AC3",
+                [ebml(0x22B59C, b"eng"), ebml(0xE1, &ebml_uint(0x9F, 6))].concat(),
+            ),
+            track(
+                3,
+                2,
+                "A_TRUEHD",
+                [ebml(0x22B59C, b"eng"), ebml(0xE1, &ebml_uint(0x9F, 8))].concat(),
+            ),
         ]
         .concat(),
     );
-    let info = ebml(0x1549_A966, &[ebml_uint(0x2AD7B1, 1_000_000), ebml(0x4489, &8_160_000.0f64.to_be_bytes())].concat());
+    let info = ebml(
+        0x1549_A966,
+        &[
+            ebml_uint(0x2AD7B1, 1_000_000),
+            ebml(0x4489, &8_160_000.0f64.to_be_bytes()),
+        ]
+        .concat(),
+    );
     let cluster = ebml(0x1F43_B675, &vec![0u8; 256 * 1024]);
-    let header = ebml(0x1A45_DFA3, &[ebml_uint(0x4286, 1), ebml(0x4282, b"matroska")].concat());
+    let header = ebml(
+        0x1A45_DFA3,
+        &[ebml_uint(0x4286, 1), ebml(0x4282, b"matroska")].concat(),
+    );
     [header, ebml(0x1853_8067, &[info, tracks, cluster].concat())].concat()
 }
 
@@ -643,7 +704,9 @@ impl HttpTransport for ClosedLoopTransport {
         let cdn_url = self.cdn_url.clone();
         let inner = StaticTransport.send(req.clone());
         Box::pin(async move {
-            if req.url.host_str() == Some("www.premiumize.me") && req.url.path() == "/api/transfer/directdl" {
+            if req.url.host_str() == Some("www.premiumize.me")
+                && req.url.path() == "/api/transfer/directdl"
+            {
                 let body = json!({
                     "status": "success",
                     "content": [{
@@ -689,9 +752,14 @@ async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(pack
         require_auth: false,
         ..Default::default()
     };
-    let secrets = SecretConfig { premiumize_api_key: Some("pm-e2e-secret".into()), ..Default::default() };
+    let secrets = SecretConfig {
+        premiumize_api_key: Some("pm-e2e-secret".into()),
+        ..Default::default()
+    };
     let cdn_url = serve_cdn(synthetic_mkv()).await;
-    let transport = Arc::new(ClosedLoopTransport { cdn_url: cdn_url.clone() });
+    let transport = Arc::new(ClosedLoopTransport {
+        cdn_url: cdn_url.clone(),
+    });
     let state = Arc::new(
         BrainState::new_with_plugin_transport(config, secrets, transport)
             .await
@@ -719,7 +787,11 @@ async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(pack
             .post(format!("{base}/api/v1/streams/resolve"))
             .json(&StreamResolveRequest {
                 media_id: "movie:603".into(),
-                ids: ExternalIds { tmdb: Some(603), imdb: Some("tt0133093".into()), trakt: None },
+                ids: ExternalIds {
+                    tmdb: Some(603),
+                    imdb: Some("tt0133093".into()),
+                    trakt: None,
+                },
                 kind: MediaKind::Movie,
                 title: "The Matrix".into(),
                 year: Some(1999),
@@ -748,8 +820,15 @@ async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(pack
     let winner = first.auto_play.expect("cached optical winner");
     assert_eq!(winner.info_hash.as_deref(), Some(HASH_OPTICAL));
     assert!(winner.veto == 0 && winner.score > 0);
-    let remux = first.candidates.iter().find(|c| c.info_hash.as_deref() == Some(HASH_HEAVY)).unwrap();
-    assert_eq!(remux.veto, 0, "an inferred profile 7 is demoted, not vetoed");
+    let remux = first
+        .candidates
+        .iter()
+        .find(|c| c.info_hash.as_deref() == Some(HASH_HEAVY))
+        .unwrap();
+    assert_eq!(
+        remux.veto, 0,
+        "an inferred profile 7 is demoted, not vetoed"
+    );
     assert!(!velvet_ranker::Why(winner.why).verified());
 
     let play: serde_json::Value = client
@@ -772,14 +851,21 @@ async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(pack
         .await
         .unwrap();
     assert_eq!(play["direct_url"], cdn_url.as_str());
-    let playback_id = play["playback_id"].as_str().expect("playback id").to_string();
+    let playback_id = play["playback_id"]
+        .as_str()
+        .expect("playback id")
+        .to_string();
 
     // The background probe is deferred 4 s after /play so it never competes with first-frame WAN
     // bandwidth; poll up to 7 s for stored byte truth on (hash, file_idx 0).
     let key = (HASH_OPTICAL.to_string(), 0i64);
     let mut facts = None;
     for _ in 0..140 {
-        let rows = state.db.release_facts(std::slice::from_ref(&key)).await.unwrap();
+        let rows = state
+            .db
+            .release_facts(std::slice::from_ref(&key))
+            .await
+            .unwrap();
         if let Some(row) = rows.get(&key) {
             facts = Some(row.clone());
             break;
@@ -787,7 +873,10 @@ async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(pack
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let facts = facts.expect("preflight stored release facts");
-    assert_eq!((facts.container.as_str(), facts.vcodec.as_deref()), ("mkv", Some("hevc")));
+    assert_eq!(
+        (facts.container.as_str(), facts.vcodec.as_deref()),
+        ("mkv", Some("hevc"))
+    );
     assert_eq!((facts.width, facts.height), (Some(3840), Some(2160)));
     assert!(facts.audio_tracks_json.contains("ac3") && facts.audio_tracks_json.contains("truehd"));
     assert!(facts.os_file_hash.as_deref().is_some_and(|h| h.len() == 16));
@@ -839,7 +928,13 @@ async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(pack
         }
     };
     let recorded = outcome(&playback_id).await;
-    assert_eq!((recorded["recorded"].as_bool(), recorded["plays_ok"].as_i64()), (Some(true), Some(1)));
+    assert_eq!(
+        (
+            recorded["recorded"].as_bool(),
+            recorded["plays_ok"].as_i64()
+        ),
+        (Some(true), Some(1))
+    );
     assert_eq!(outcome(&playback_id).await["recorded"], false);
 
     // The next rank reads the bytes and the outcome.
@@ -848,7 +943,10 @@ async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(pack
     assert_eq!(winner.info_hash.as_deref(), Some(HASH_OPTICAL));
     let why = velvet_ranker::Why(winner.why);
     assert!(why.verified() && why.proven());
-    assert_eq!((why.audio(), why.channels()), (Some(velvet_ranker::WhyAudio::Ac3), Some("5.1")));
+    assert_eq!(
+        (why.audio(), why.channels()),
+        (Some(velvet_ranker::WhyAudio::Ac3), Some("5.1"))
+    );
     assert!(winner.provenance.as_deref().unwrap().contains("DD 5.1"));
 
     server.abort();

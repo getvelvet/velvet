@@ -210,7 +210,8 @@ impl SubtitleService {
         request: &SubtitleSearchRequest,
         imdb_id: &str,
     ) -> Result<SubtitleSearchResponse> {
-        self.search_with_hint(request, imdb_id, &VideoHint::default()).await
+        self.search_with_hint(request, imdb_id, &VideoHint::default())
+            .await
     }
 
     /// Search with byte truth about the playing file: a known OpenSubtitles
@@ -240,8 +241,13 @@ impl SubtitleService {
             _ => imdb.to_string(),
         };
 
-        let local = request.info_hash.as_deref().is_some_and(crate::local::is_local_identity);
-        let normalized_filename = request.filename.as_deref()
+        let local = request
+            .info_hash
+            .as_deref()
+            .is_some_and(crate::local::is_local_identity);
+        let normalized_filename = request
+            .filename
+            .as_deref()
             .filter(|_| !local)
             .and_then(normalize_release_filename);
         let empty_hint = VideoHint::default();
@@ -279,14 +285,21 @@ impl SubtitleService {
             )
         });
         let filename_url = filename.map(|name| {
-            build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, Some(name))
+            build_search_url(
+                &self.opensubtitles_base,
+                stremio_type,
+                &resource_id,
+                Some(name),
+            )
         });
         let fetch = |url| self.fetch_search(url, &resource_id);
         // Rank in priority order, not arrival order. An unused hedge must never
         // register tokens, a slow filename hedge must never delay a usable hash
         // hit, and a tier with only filtered entries is still a miss.
         let rank = |raw| self.rank_and_register(raw, &wanted, filename, hint);
-        let try_rank = |scope: &str, result: Result<Vec<StremioSubtitleEntry>>| match result.map(rank) {
+        let try_rank = |scope: &str, result: Result<Vec<StremioSubtitleEntry>>| match result
+            .map(rank)
+        {
             Ok(hit) => (!hit.0.is_empty()).then_some(hit),
             Err(err) => {
                 tracing::debug!(%resource_id, scope, error = %err, "scoped subtitle query failed");
@@ -351,7 +364,11 @@ impl SubtitleService {
         })
     }
 
-    async fn fetch_search(&self, url: &str, resource_id: &str) -> Result<Vec<StremioSubtitleEntry>> {
+    async fn fetch_search(
+        &self,
+        url: &str,
+        resource_id: &str,
+    ) -> Result<Vec<StremioSubtitleEntry>> {
         let mut resp = self
             .http
             .get(url)
@@ -360,10 +377,7 @@ impl SubtitleService {
             .await
             .with_context(|| format!("subtitle search request failed for {resource_id}"))?;
         if !resp.status().is_success() {
-            return Err(anyhow!(
-                "subtitle provider returned HTTP {}",
-                resp.status()
-            ));
+            return Err(anyhow!("subtitle provider returned HTTP {}", resp.status()));
         }
         if resp
             .content_length()
@@ -383,8 +397,8 @@ impl SubtitleService {
             body.extend_from_slice(&chunk);
         }
 
-        let parsed: StremioSubtitlesEnvelope = serde_json::from_slice(&body)
-            .context("invalid subtitle search JSON")?;
+        let parsed: StremioSubtitlesEnvelope =
+            serde_json::from_slice(&body).context("invalid subtitle search JSON")?;
         Ok(parsed.subtitles.unwrap_or_default())
     }
 
@@ -427,15 +441,16 @@ impl SubtitleService {
             .await
             .context("upstream subtitle download failed")?;
         if !resp.status().is_success() {
-            return Err(anyhow!(
-                "upstream subtitle returned HTTP {}",
-                resp.status()
-            ));
+            return Err(anyhow!("upstream subtitle returned HTTP {}", resp.status()));
         }
 
         let mut raw = Vec::new();
         let mut resp = resp;
-        while let Some(chunk) = resp.chunk().await.context("failed reading subtitle bytes")? {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("failed reading subtitle bytes")?
+        {
             if raw.len().saturating_add(chunk.len()) > MAX_SUBTITLE_BYTES {
                 return Err(anyhow!("subtitle file exceeds 2 MiB limit"));
             }
@@ -464,12 +479,18 @@ impl SubtitleService {
     }
 
     fn addon_ticket_live(&self, ticket: &str) -> bool {
-        self.addons.get().is_some_and(|source| source.is_live(ticket))
+        self.addons
+            .get()
+            .is_some_and(|source| source.is_live(ticket))
     }
 
     /// Serve an addon subtitle through the plugin host (2 MiB cap, the
     /// addon's network rules) and the same UTF-8 normalizer.
-    async fn fetch_addon_file(&self, key: String, addon: AddonRegistration) -> Result<Option<(String, Vec<u8>)>> {
+    async fn fetch_addon_file(
+        &self,
+        key: String,
+        addon: AddonRegistration,
+    ) -> Result<Option<(String, Vec<u8>)>> {
         let Some(source) = self.addons.get() else {
             return Ok(None);
         };
@@ -481,14 +502,26 @@ impl SubtitleService {
         };
         // Checked on the decoded bytes (a gzip or UTF-16 body hides nothing).
         let normalized = normalize_subtitle_bytes_for_format(&fetched.bytes, addon.mime_type)?;
-        self.publish_addon_file(source, &key, &addon.ticket, addon.mime_type, Some(&fetched), normalized, None)
+        self.publish_addon_file(
+            source,
+            &key,
+            &addon.ticket,
+            addon.mime_type,
+            Some(&fetched),
+            normalized,
+            None,
+        )
     }
 
     /// A cached addon subtitle (its ticket still live). Bytes checked under
     /// the current credentials are served as they are; otherwise they are
     /// checked again first, and a file that reveals a secret configured since
     /// is dropped, never served.
-    fn serve_cached_addon_file(&self, key: &str, cached: CachedFile) -> Result<Option<(String, Vec<u8>)>> {
+    fn serve_cached_addon_file(
+        &self,
+        key: &str,
+        cached: CachedFile,
+    ) -> Result<Option<(String, Vec<u8>)>> {
         let Some(source) = self.addons.get() else {
             return Ok(None);
         };
@@ -496,7 +529,15 @@ impl SubtitleService {
             return Ok(Some((cached.mime_type, cached.bytes)));
         }
         let ticket = cached.addon_ticket.clone().unwrap_or_default();
-        self.publish_addon_file(source, key, &ticket, &cached.mime_type, None, cached.bytes, Some(cached.serial))
+        self.publish_addon_file(
+            source,
+            key,
+            &ticket,
+            &cached.mime_type,
+            None,
+            cached.bytes,
+            Some(cached.serial),
+        )
     }
 
     /// Validate `bytes` (exactly what is served) against one credential
@@ -524,8 +565,12 @@ impl SubtitleService {
             let generation = match source.validate(fetched, &bytes, ticket) {
                 Validation::RevealsSecret => {
                     self.drop_cached(key, serial);
-                    tracing::warn!("addon subtitle refused: its content echoes a configured secret");
-                    return Err(anyhow!("addon subtitle refused: content echoes a configured secret"));
+                    tracing::warn!(
+                        "addon subtitle refused: its content echoes a configured secret"
+                    );
+                    return Err(anyhow!(
+                        "addon subtitle refused: content echoes a configured secret"
+                    ));
                 }
                 Validation::Gone => {
                     self.drop_cached(key, serial);
@@ -566,7 +611,9 @@ impl SubtitleService {
             }
         }
         self.drop_cached(key, serial);
-        Err(anyhow!("addon subtitle refused: credentials changed while it was checked"))
+        Err(anyhow!(
+            "addon subtitle refused: credentials changed while it was checked"
+        ))
     }
 
     /// Drop the cached entry for `key` that was checked (`serial`); a fresh
@@ -596,7 +643,11 @@ impl SubtitleService {
             return Vec::new();
         }
         self.addons.get_or_init(|| plugins.addon_subtitle_source());
-        let names: HashMap<String, String> = plugins.custom_addons().into_iter().map(|a| (a.id, a.name)).collect();
+        let names: HashMap<String, String> = plugins
+            .custom_addons()
+            .into_iter()
+            .map(|a| (a.id, a.name))
+            .collect();
         let rank = |lang: &str| wanted.iter().position(|w| w == lang).unwrap_or(usize::MAX);
         found.sort_by_key(|s| (rank(&s.lang), s.hearing_impaired, s.forced));
         found.truncate(MAX_RESULTS_PER_SEARCH);
@@ -605,16 +656,25 @@ impl SubtitleService {
         let mut registry = self.tokens.lock().unwrap();
         let mut out = Vec::with_capacity(found.len());
         for sub in found {
-            let token = sha256_hex(format!("addon\u{0}{}\u{0}{}", sub.addon_id, sub.ticket).as_bytes());
+            let token =
+                sha256_hex(format!("addon\u{0}{}\u{0}{}", sub.addon_id, sub.ticket).as_bytes());
             let mime_type = mime_for_format(sub.format);
             let file_key = format!("{token}.{}", sub.format);
             registry.insert(
                 file_key.clone(),
-                RegistryEntry::Addon(AddonRegistration { ticket: sub.ticket.clone(), mime_type }),
+                RegistryEntry::Addon(AddonRegistration {
+                    ticket: sub.ticket.clone(),
+                    mime_type,
+                }),
                 TOKEN_REGISTRY_CAPACITY,
             );
-            let name = names.get(&sub.addon_id).cloned().unwrap_or_else(|| sub.addon_id.clone());
-            let count = per_label.entry((sub.addon_id.clone(), sub.lang.clone())).or_insert(0);
+            let name = names
+                .get(&sub.addon_id)
+                .cloned()
+                .unwrap_or_else(|| sub.addon_id.clone());
+            let count = per_label
+                .entry((sub.addon_id.clone(), sub.lang.clone()))
+                .or_insert(0);
             *count += 1;
             let mut label = format!("{name} #{count}");
             if sub.forced {
@@ -643,15 +703,18 @@ impl SubtitleService {
     /// Drop addon subtitle tokens and cached files whose tickets no longer
     /// resolve (call after the configured addons change).
     pub fn forget_dead_addon_subtitles(&self) {
-        let Some(source) = self.addons.get() else { return };
+        let Some(source) = self.addons.get() else {
+            return;
+        };
         self.tokens.lock().unwrap().retain(|entry| match entry {
             RegistryEntry::Addon(addon) => source.is_live(&addon.ticket),
             RegistryEntry::Upstream(_) => true,
         });
-        self.file_cache
-            .lock()
-            .unwrap()
-            .retain(|_, file| file.addon_ticket.as_deref().is_none_or(|ticket| source.is_live(ticket)));
+        self.file_cache.lock().unwrap().retain(|_, file| {
+            file.addon_ticket
+                .as_deref()
+                .is_none_or(|ticket| source.is_live(ticket))
+        });
     }
 
     fn cached_search(&self, key: &str) -> Option<Vec<ExternalSubtitle>> {
@@ -737,12 +800,8 @@ impl SubtitleService {
             };
 
             let (format, mime_type) = detect_subtitle_format(upstream);
-            let meta_lower = format!(
-                "{} {}",
-                entry.id.as_deref().unwrap_or_default(),
-                upstream
-            )
-            .to_ascii_lowercase();
+            let meta_lower = format!("{} {}", entry.id.as_deref().unwrap_or_default(), upstream)
+                .to_ascii_lowercase();
             let hearing_impaired = meta_lower.contains("sdh")
                 || meta_lower.contains(".hi.")
                 || meta_lower.contains("_hi_")
@@ -796,7 +855,8 @@ impl SubtitleService {
         // Capture a pre-truncation per-language companion pool (up to 6 SRT/VTT candidates per
         // language, labeled-forced first, then by score) so mis-flagged Forced tracks survive
         // the 8-item global truncation at MAX_RESULTS_PER_SEARCH.
-        let mut per_lang_pool: HashMap<String, Vec<(CompanionCandidate, RegisteredSubtitle)>> = HashMap::new();
+        let mut per_lang_pool: HashMap<String, Vec<(CompanionCandidate, RegisteredSubtitle)>> =
+            HashMap::new();
         {
             let mut by_lang: HashMap<&str, Vec<&Scored>> = HashMap::new();
             for item in &scored {
@@ -865,7 +925,11 @@ impl SubtitleService {
                         continue;
                     }
                     if registered_keys.insert(cand.file_key.clone()) {
-                        registry.insert(cand.file_key.clone(), cand_reg.clone(), TOKEN_REGISTRY_CAPACITY);
+                        registry.insert(
+                            cand.file_key.clone(),
+                            cand_reg.clone(),
+                            TOKEN_REGISTRY_CAPACITY,
+                        );
                         registrations.push((cand.file_key.clone(), cand_reg.clone()));
                     }
                     sibs.push(cand.clone());
@@ -935,10 +999,12 @@ impl SubtitleService {
         let mut seen = HashSet::new();
         seen.insert(full_file_key.to_string());
         candidates.retain(|c| seen.insert(c.file_key.clone()));
-        candidates.sort_by_key(|c| (
-            std::cmp::Reverse(c.provider_forced || c.label_forced),
-            std::cmp::Reverse(c.hash_match),
-        ));
+        candidates.sort_by_key(|c| {
+            (
+                std::cmp::Reverse(c.provider_forced || c.label_forced),
+                std::cmp::Reverse(c.hash_match),
+            )
+        });
         candidates.truncate(6);
         if candidates.is_empty() {
             return None;
@@ -967,8 +1033,13 @@ impl SubtitleService {
                 if !eval.accepted {
                     continue;
                 }
-                let score = (eval.placeholder_hits as i64) * 3 + (eval.novel_count as i64)
-                    + if cand.provider_forced || cand.label_forced { 50 } else { 0 };
+                let score = (eval.placeholder_hits as i64) * 3
+                    + (eval.novel_count as i64)
+                    + if cand.provider_forced || cand.label_forced {
+                        50
+                    } else {
+                        0
+                    };
                 if best_match.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
                     best_match = Some((score, ccues, eval.best_offset_ms));
                 }
@@ -980,7 +1051,8 @@ impl SubtitleService {
         .flatten()?;
 
         let (_, forced_cues, offset_ms) = best;
-        let merged = crate::subtitle_merge::merge_full_and_forced(&full_cues, &forced_cues, offset_ms);
+        let merged =
+            crate::subtitle_merge::merge_full_and_forced(&full_cues, &forced_cues, offset_ms);
         if full_mime.contains("subrip") || full_file_key.ends_with(".srt") {
             let srt = crate::subtitle_merge::format_srt(&merged, 0);
             Some(("application/x-subrip".to_string(), srt.into_bytes()))
@@ -1144,7 +1216,11 @@ fn build_cache_key(
 
 fn parse_token_filename(filename: &str) -> Option<(&str, &str)> {
     let (token, ext) = filename.rsplit_once('.')?;
-    if token.len() != 64 || !token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if token.len() != 64
+        || !token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return None;
     }
     if !matches!(ext, "srt" | "vtt" | "ass") {
@@ -1163,7 +1239,10 @@ pub(crate) fn mime_for_format(format: &str) -> &'static str {
 }
 
 pub(crate) fn merge_local_sidecars(
-    full_mime: &str, full: &[u8], forced_mime: &str, forced: &[u8],
+    full_mime: &str,
+    full: &[u8],
+    forced_mime: &str,
+    forced: &[u8],
 ) -> Option<(String, Vec<u8>)> {
     use crate::subtitle_merge::{format_srt, format_webvtt, merge_full_and_forced, parse_webvtt};
     use crate::watch::hls::to_webvtt;
@@ -1203,7 +1282,12 @@ pub fn combine_results(
     };
     let wanted = normalize_wanted_languages(languages);
     let mut merged: Vec<ExternalSubtitle> = opensubtitles.into_iter().chain(addons).collect();
-    merged.sort_by_key(|s| wanted.iter().position(|w| *w == s.language).unwrap_or(usize::MAX));
+    merged.sort_by_key(|s| {
+        wanted
+            .iter()
+            .position(|w| *w == s.language)
+            .unwrap_or(usize::MAX)
+    });
     Ok(merged)
 }
 
@@ -1543,7 +1627,8 @@ mod tests {
     #[tokio::test]
     async fn local_subtitle_fallback_sends_only_title_and_episode_identity() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let service = SubtitleService::for_test(format!("http://{}", listener.local_addr().unwrap()));
+        let service =
+            SubtitleService::for_test(format!("http://{}", listener.local_addr().unwrap()));
         let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new().fallback(get(move |uri: axum::http::Uri| {
             let seen = seen.clone();
@@ -1553,22 +1638,32 @@ mod tests {
             }
         }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        service.search_with_hint(
-            &SubtitleSearchRequest {
-                kind: MediaKind::Series,
-                imdb_id: Some("tt0360486".into()),
-                tmdb_id: None,
-                season: Some(2),
-                episode: Some(4),
-                languages: vec!["en".into()],
-                info_hash: Some("loc:0123456789abcdef".into()),
-                file_idx: Some(0),
-                filename: Some("private-file.mkv".into()),
-            },
-            "tt0360486",
-            &VideoHint { os_hash: Some("1111222233334444".into()), size_bytes: Some(9000), fps_milli: None },
-        ).await.unwrap();
-        assert_eq!(requests.try_recv().unwrap(), "/subtitles/series/tt0360486:2:4.json");
+        service
+            .search_with_hint(
+                &SubtitleSearchRequest {
+                    kind: MediaKind::Series,
+                    imdb_id: Some("tt0360486".into()),
+                    tmdb_id: None,
+                    season: Some(2),
+                    episode: Some(4),
+                    languages: vec!["en".into()],
+                    info_hash: Some("loc:0123456789abcdef".into()),
+                    file_idx: Some(0),
+                    filename: Some("private-file.mkv".into()),
+                },
+                "tt0360486",
+                &VideoHint {
+                    os_hash: Some("1111222233334444".into()),
+                    size_bytes: Some(9000),
+                    fps_milli: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            "/subtitles/series/tt0360486:2:4.json"
+        );
         assert!(requests.try_recv().is_err());
         server.abort();
     }
@@ -1624,7 +1719,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(res.subtitles.len(), 2, "only English subs match wanted=[en]");
+        assert_eq!(
+            res.subtitles.len(),
+            2,
+            "only English subs match wanted=[en]"
+        );
         assert_eq!(res.subtitles[0].label, "OpenSubtitles #1");
         assert!(!res.subtitles[0].hearing_impaired);
         assert!(res.subtitles[1].hearing_impaired);
@@ -1689,12 +1788,7 @@ mod tests {
             "https://opensubtitles-v3.strem.io/subtitles/movie/tt0360486/filename=Dune%20Part%20Two%20%5B2024%5D%20%282160p%29.mkv.json"
         );
         assert_eq!(
-            build_search_url(
-                DEFAULT_OPENSUBTITLES_BASE,
-                "series",
-                "tt1234567:1:2",
-                None,
-            ),
+            build_search_url(DEFAULT_OPENSUBTITLES_BASE, "series", "tt1234567:1:2", None,),
             "https://opensubtitles-v3.strem.io/subtitles/series/tt1234567:1:2.json"
         );
 
@@ -2046,15 +2140,42 @@ mod tests {
             &langs,
         )
         .unwrap();
-        let order: Vec<String> = merged.iter().map(|s| format!("{}:{}", s.provider, s.language)).collect();
-        assert_eq!(order, ["OpenSubtitles:ja", "Addon:ja", "OpenSubtitles:en", "Addon:en"]);
+        let order: Vec<String> = merged
+            .iter()
+            .map(|s| format!("{}:{}", s.provider, s.language))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "OpenSubtitles:ja",
+                "Addon:ja",
+                "OpenSubtitles:en",
+                "Addon:en"
+            ]
+        );
         // An OpenSubtitles failure never drops addon results...
-        let addon_only = combine_results(Err(anyhow!("subtitle provider returned HTTP 503")), vec![sub("Addon", "en")], &langs);
+        let addon_only = combine_results(
+            Err(anyhow!("subtitle provider returned HTTP 503")),
+            vec![sub("Addon", "en")],
+            &langs,
+        );
         assert_eq!(addon_only.unwrap().len(), 1);
         // ...and with nothing else to show it is still the caller's 502.
-        assert!(combine_results(Err(anyhow!("subtitle provider returned HTTP 503")), Vec::new(), &langs).is_err());
+        assert!(
+            combine_results(
+                Err(anyhow!("subtitle provider returned HTTP 503")),
+                Vec::new(),
+                &langs
+            )
+            .is_err()
+        );
         // No addon results never hides OpenSubtitles ones.
-        assert_eq!(combine_results(Ok(vec![sub("OpenSubtitles", "en")]), Vec::new(), &langs).unwrap().len(), 1);
+        assert_eq!(
+            combine_results(Ok(vec![sub("OpenSubtitles", "en")]), Vec::new(), &langs)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -2099,8 +2220,16 @@ mod tests {
         }
         let full_srt = crate::subtitle_merge::format_srt(&full_cues, 0);
         let forced_srt = crate::subtitle_merge::format_srt(&forced_cues, 0);
-        svc.seed_file_for_test(&full_key, "application/x-subrip", full_srt.as_bytes().to_vec());
-        svc.seed_file_for_test(&forced_key, "application/x-subrip", forced_srt.as_bytes().to_vec());
+        svc.seed_file_for_test(
+            &full_key,
+            "application/x-subrip",
+            full_srt.as_bytes().to_vec(),
+        );
+        svc.seed_file_for_test(
+            &forced_key,
+            "application/x-subrip",
+            forced_srt.as_bytes().to_vec(),
+        );
         svc.companion_pool.lock().unwrap().insert(
             full_key.clone(),
             vec![CompanionCandidate {
@@ -2112,7 +2241,13 @@ mod tests {
         );
 
         let merged = svc
-            .merge_with_forced_companion(&full_key, "application/x-subrip", full_srt.as_bytes(), &[], false)
+            .merge_with_forced_companion(
+                &full_key,
+                "application/x-subrip",
+                full_srt.as_bytes(),
+                &[],
+                false,
+            )
             .await
             .expect("unflagged Dune forced companion should merge");
         assert_eq!(merged.0, "application/x-subrip");

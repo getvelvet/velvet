@@ -21,18 +21,19 @@ use axum::routing::{get, post};
 use axum::{Extension, Json};
 use serde_json::json;
 use velvet_proto::{
-    ExternalSubtitle, HandoffTicket, IDEMPOTENCY_KEY_MAX, MediaKind, ScreenCaps, StreamCandidate, StreamResolveRequest,
-    WatchClaimRequest, WatchLeaseState, WatchReleaseRequest, WatchSession, WatchStartRequest,
+    ExternalSubtitle, HandoffTicket, IDEMPOTENCY_KEY_MAX, MediaKind, ScreenCaps, StreamCandidate,
+    StreamResolveRequest, WatchClaimRequest, WatchLeaseState, WatchReleaseRequest, WatchSession,
+    WatchStartRequest,
 };
 
 use super::lanes::{self, DirectVia, Env, Lane, LanePlan, Locality, PlaylistKind};
 use super::proxy;
-use super::{
-    MediaAccess, NewSession, ProbedSource, Session, SessionMeta, SourceRecord, StartIdempotency, WatchError,
-    WatchService, hls, read_scratch,
-};
 #[cfg(test)]
 use super::regular_file;
+use super::{
+    MediaAccess, NewSession, ProbedSource, Session, SessionMeta, SourceRecord, StartIdempotency,
+    WatchError, WatchService, hls, read_scratch,
+};
 use crate::{BrainState, ClientAccess};
 
 /// Path-scoped session cookie.
@@ -45,8 +46,14 @@ pub(crate) fn media_routes() -> Router<Arc<BrainState>> {
         .route("/api/v1/watch/{sid}/master.m3u8", get(master_playlist))
         .route("/api/v1/watch/{sid}/init.mp4", get(vod_init))
         .route("/api/v1/watch/{sid}/seg/{file}", get(vod_segment))
-        .route("/api/v1/watch/{sid}/ev/{generation}/{file}", get(event_segment))
-        .route("/api/v1/watch/{sid}/file", get(original_file).head(original_file))
+        .route(
+            "/api/v1/watch/{sid}/ev/{generation}/{file}",
+            get(event_segment),
+        )
+        .route(
+            "/api/v1/watch/{sid}/file",
+            get(original_file).head(original_file),
+        )
         .route("/api/v1/watch/{sid}/subs/{file}", get(subtitle_file))
         .layer(axum::middleware::map_response(media_headers))
 }
@@ -71,7 +78,10 @@ pub(crate) fn control_routes() -> Router<Arc<BrainState>> {
 /// leaves the page that holds them.
 pub(crate) async fn capability_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     response
 }
@@ -89,19 +99,32 @@ fn not_found() -> Response {
 fn error_reply(err: WatchError) -> Response {
     match err {
         WatchError::NotFound => not_found(),
-        WatchError::InvalidAudioIndex => (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid audio_index"}))).into_response(),
+        WatchError::InvalidAudioIndex => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid audio_index"})),
+        )
+            .into_response(),
         WatchError::AudioSwitchUnavailable => (
             StatusCode::CONFLICT,
             Json(json!({"error": "audio switching is unavailable for this session"})),
-        ).into_response(),
+        )
+            .into_response(),
         WatchError::Busy => (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "2")],
             Json(json!({"error": "busy"})),
         )
             .into_response(),
-        WatchError::Timeout => (StatusCode::GATEWAY_TIMEOUT, Json(json!({"error": "timeout"}))).into_response(),
-        WatchError::Failed => (StatusCode::BAD_GATEWAY, Json(json!({"error": "unavailable"}))).into_response(),
+        WatchError::Timeout => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"error": "timeout"})),
+        )
+            .into_response(),
+        WatchError::Failed => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "unavailable"})),
+        )
+            .into_response(),
     }
 }
 
@@ -127,7 +150,13 @@ fn presented(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
 
 /// Resolve a session and pin its media revision for this request.
 #[allow(clippy::result_large_err)]
-fn media_session(state: &BrainState, sid: &str, headers: &HeaderMap, query: Option<&str>, ticket_ok: bool) -> Result<(Arc<Session>, u32), Response> {
+fn media_session(
+    state: &BrainState,
+    sid: &str,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    ticket_ok: bool,
+) -> Result<(Arc<Session>, u32), Response> {
     let session = state.watch.session(sid).ok_or_else(not_found)?;
     let access = session.access(presented(headers, query).as_deref());
     if access != MediaAccess::Session && !(ticket_ok && access == MediaAccess::Ticket) {
@@ -145,10 +174,20 @@ fn media_session(state: &BrainState, sid: &str, headers: &HeaderMap, query: Opti
 }
 
 fn playlist_reply(body: String) -> Response {
-    (StatusCode::OK, [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")], body).into_response()
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+        body,
+    )
+        .into_response()
 }
 
-async fn index_playlist(State(state): State<Arc<BrainState>>, Path(sid): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
+async fn index_playlist(
+    State(state): State<Arc<BrainState>>,
+    Path(sid): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
         Ok(found) => found,
         Err(reply) => return reply,
@@ -157,14 +196,26 @@ async fn index_playlist(State(state): State<Arc<BrainState>>, Path(sid): Path<St
     session.touch_seen();
     let q = session.media_query_for(revision);
     match session.lane() {
-        Lane::Remux { playlist: PlaylistKind::Vod, .. } => match session.segments() {
+        Lane::Remux {
+            playlist: PlaylistKind::Vod,
+            ..
+        } => match session.segments() {
             Some(segments) => playlist_reply(hls::vod_playlist(segments, &q)),
             None => not_found(),
         },
         // A parked session (idle teardown) answers its last snapshot: polling a paused
         // player never wakes ffmpeg. Resuming goes through `POST …/resume`.
-        Lane::Remux { playlist: PlaylistKind::Event, .. } => match state.watch.event_playlist_at_revision(&session, revision).await {
-            Ok((generation, raw)) if revision == session.revision() => playlist_reply(hls::rewrite_event_playlist(&raw, generation, &q)),
+        Lane::Remux {
+            playlist: PlaylistKind::Event,
+            ..
+        } => match state
+            .watch
+            .event_playlist_at_revision(&session, revision)
+            .await
+        {
+            Ok((generation, raw)) if revision == session.revision() => {
+                playlist_reply(hls::rewrite_event_playlist(&raw, generation, &q))
+            }
             Ok(_) => not_found(),
             Err(err) => error_reply(err),
         },
@@ -172,7 +223,12 @@ async fn index_playlist(State(state): State<Arc<BrainState>>, Path(sid): Path<St
     }
 }
 
-async fn master_playlist(State(state): State<Arc<BrainState>>, Path(sid): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
+async fn master_playlist(
+    State(state): State<Arc<BrainState>>,
+    Path(sid): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
         Ok(found) => found,
         Err(reply) => return reply,
@@ -199,12 +255,22 @@ async fn master_playlist(State(state): State<Arc<BrainState>>, Path(sid): Path<S
     if revision != session.revision() {
         return not_found();
     }
-    playlist_reply(hls::master_playlist("index.m3u8", plan.mime.as_deref(), &subs, &q))
+    playlist_reply(hls::master_playlist(
+        "index.m3u8",
+        plan.mime.as_deref(),
+        &subs,
+        &q,
+    ))
 }
 
 /// Serve one finished scratch file (an anchored read that never follows a link). Media
 /// bytes renew the idle clock.
-async fn serve_scratch(session: &Session, path: std::path::PathBuf, content_type: &'static str, revision: u32) -> Response {
+async fn serve_scratch(
+    session: &Session,
+    path: std::path::PathBuf,
+    content_type: &'static str,
+    revision: u32,
+) -> Response {
     let Ok(body) = read_scratch(path).await else {
         return not_found();
     };
@@ -218,21 +284,36 @@ async fn serve_scratch(session: &Session, path: std::path::PathBuf, content_type
 /// `{n}.m4s` → `n`; nothing else parses.
 fn segment_number(file: &str) -> Option<usize> {
     let n = file.strip_suffix(".m4s")?;
-    (!n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok())?
+    (!n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| n.parse().ok())?
 }
 
-async fn vod_init(State(state): State<Arc<BrainState>>, Path(sid): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
+async fn vod_init(
+    State(state): State<Arc<BrainState>>,
+    Path(sid): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
         Ok(found) => found,
         Err(reply) => return reply,
     };
-    match state.watch.vod_file_at_revision(&session, None, revision).await {
+    match state
+        .watch
+        .vod_file_at_revision(&session, None, revision)
+        .await
+    {
         Ok(path) => serve_scratch(&session, path, "video/mp4", revision).await,
         Err(err) => error_reply(err),
     }
 }
 
-async fn vod_segment(State(state): State<Arc<BrainState>>, Path((sid, file)): Path<(String, String)>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
+async fn vod_segment(
+    State(state): State<Arc<BrainState>>,
+    Path((sid, file)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let Some(n) = segment_number(&file) else {
         return not_found();
     };
@@ -240,7 +321,11 @@ async fn vod_segment(State(state): State<Arc<BrainState>>, Path((sid, file)): Pa
         Ok(found) => found,
         Err(reply) => return reply,
     };
-    match state.watch.vod_file_at_revision(&session, Some(n), revision).await {
+    match state
+        .watch
+        .vod_file_at_revision(&session, Some(n), revision)
+        .await
+    {
         Ok(path) => serve_scratch(&session, path, "video/iso.segment", revision).await,
         Err(err) => error_reply(err),
     }
@@ -252,7 +337,11 @@ async fn event_segment(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    let Some(generation) = generation.parse::<u32>().ok().filter(|_| generation.bytes().all(|b| b.is_ascii_digit())) else {
+    let Some(generation) = generation
+        .parse::<u32>()
+        .ok()
+        .filter(|_| generation.bytes().all(|b| b.is_ascii_digit()))
+    else {
         return not_found();
     };
     let segment = if file == "init.mp4" {
@@ -269,7 +358,11 @@ async fn event_segment(
     };
     match state.watch.event_file(&session, generation, segment).await {
         Ok(path) => {
-            let kind = if segment.is_some() { "video/iso.segment" } else { "video/mp4" };
+            let kind = if segment.is_some() {
+                "video/iso.segment"
+            } else {
+                "video/mp4"
+            };
             serve_scratch(&session, path, kind, revision).await
         }
         Err(err) => error_reply(err),
@@ -298,7 +391,15 @@ async fn original_file(
         session.touch_seen();
     }
     let tracker = session.clone();
-    proxy::relay(state.watch.relay_ctx_for(&session), &session.source, range, head, content_type, move |n| tracker.touch_media(n)).await
+    proxy::relay(
+        state.watch.relay_ctx_for(&session),
+        &session.source,
+        range,
+        head,
+        content_type,
+        move |n| tracker.touch_media(n),
+    )
+    .await
 }
 
 fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
@@ -328,7 +429,11 @@ async fn subtitle_file(
     } else {
         return not_found();
     };
-    let Some(id) = id.parse::<u32>().ok().filter(|_| id.len() <= 3 && id.bytes().all(|b| b.is_ascii_digit())) else {
+    let Some(id) = id
+        .parse::<u32>()
+        .ok()
+        .filter(|_| id.len() <= 3 && id.bytes().all(|b| b.is_ascii_digit()))
+    else {
         return not_found();
     };
     // Subtitle reads never renew `touch_media` (idle clock) and never wake ffmpeg.
@@ -344,7 +449,12 @@ async fn subtitle_file(
         let duration = session.meta.duration_secs.unwrap_or(4.0 * 3600.0);
         let q = session.media_query_for(revision);
         return if progressive {
-            playlist_reply(hls::vtt_segmented_playlist(id, duration, super::SUB_WINDOW_SECS, &q))
+            playlist_reply(hls::vtt_segmented_playlist(
+                id,
+                duration,
+                super::SUB_WINDOW_SECS,
+                &q,
+            ))
         } else {
             playlist_reply(hls::vtt_playlist(id, duration, &q))
         };
@@ -356,9 +466,12 @@ async fn subtitle_file(
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|&n| n < 480);
     match session.subtitle_vtt(&state, id, from_secs, hls_seg).await {
-        Some(vtt) if !session.is_closed() && revision == session.revision() => {
-            (StatusCode::OK, [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], vtt).into_response()
-        }
+        Some(vtt) if !session.is_closed() && revision == session.revision() => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+            vtt,
+        )
+            .into_response(),
         _ => not_found(),
     }
 }
@@ -367,7 +480,11 @@ async fn subtitle_file(
 
 /// The control caller: same principal as the session's creator.
 #[allow(clippy::result_large_err)]
-fn control_session(state: &BrainState, sid: &str, principal: &crate::playhead::Principal) -> Result<Arc<Session>, Response> {
+fn control_session(
+    state: &BrainState,
+    sid: &str,
+    principal: &crate::playhead::Principal,
+) -> Result<Arc<Session>, Response> {
     let session = state.watch.session(sid).ok_or_else(not_found)?;
     if session.owner_principal != principal.id {
         return Err(not_found());
@@ -388,7 +505,11 @@ fn caller(
 fn start_payload_hash(request: &WatchStartRequest) -> String {
     let mut canonical = request.clone();
     canonical.idempotency_key = None;
-    velvet_artwork::sha256_hex(serde_json::to_string(&canonical).unwrap_or_default().as_bytes())
+    velvet_artwork::sha256_hex(
+        serde_json::to_string(&canonical)
+            .unwrap_or_default()
+            .as_bytes(),
+    )
 }
 
 fn infer_media_kind(media_id: &str, season: Option<u16>, episode: Option<u16>) -> MediaKind {
@@ -396,7 +517,11 @@ fn infer_media_kind(media_id: &str, season: Option<u16>, episode: Option<u16>) -
         MediaKind::Movie
     } else if crate::plans::is_anime_media(media_id) {
         MediaKind::Anime
-    } else if media_id.starts_with("series:") || media_id.starts_with("tv:") || season.is_some() || episode.is_some() {
+    } else if media_id.starts_with("series:")
+        || media_id.starts_with("tv:")
+        || season.is_some()
+        || episode.is_some()
+    {
         MediaKind::Series
     } else {
         MediaKind::Movie
@@ -418,7 +543,8 @@ fn predict_browser_playable(candidate: &StreamCandidate, screen: &ScreenCaps) ->
     if hdr == "DV" && parsed.dv_profile != Some(velvet_proto::DolbyVisionProfile::Profile8) {
         return false;
     }
-    let fields = velvet_ranker::parse_kernel_fields(&candidate.raw_title, candidate.filename.as_deref());
+    let fields =
+        velvet_ranker::parse_kernel_fields(&candidate.raw_title, candidate.filename.as_deref());
     let is_10bit = if fields.bit_depth > 0 {
         fields.bit_depth > 8
     } else {
@@ -469,8 +595,12 @@ pub(super) fn replace_truth_lead(truth: &str, lead: &str) -> String {
 /// When both unvetoed candidates and a predicted-playable over-cap fallback exist, reserves
 /// the 3rd probe slot for the lightest playable over-cap fallback so unplayable or decoy
 /// in-budget candidates can never crowd out a sole playable heavy print.
-pub(super) fn browser_shortlist(candidates: &[StreamCandidate], screen: &ScreenCaps) -> Vec<StreamCandidate> {
-    const SOFT_BROWSER_VETOS: u32 = velvet_ranker::VETO_OVER_RESOLUTION | velvet_ranker::VETO_OVER_LINK;
+pub(super) fn browser_shortlist(
+    candidates: &[StreamCandidate],
+    screen: &ScreenCaps,
+) -> Vec<StreamCandidate> {
+    const SOFT_BROWSER_VETOS: u32 =
+        velvet_ranker::VETO_OVER_RESOLUTION | velvet_ranker::VETO_OVER_LINK;
     const PROBE_RESOLVABLE_VETOS: u32 = SOFT_BROWSER_VETOS
         | velvet_ranker::VETO_CODEC_UNSUPPORTED
         | velvet_ranker::VETO_HI10P_NO_HW_DECODE
@@ -481,10 +611,16 @@ pub(super) fn browser_shortlist(candidates: &[StreamCandidate], screen: &ScreenC
         .filter(|c| c.cached && c.veto != 0 && (c.veto & !SOFT_BROWSER_VETOS) == 0)
         .collect();
     // Order soft-vetoed over-cap prints lightest-first (unknown size last), preserving ranker order on ties.
-    soft_candidates.sort_by_key(|c| (
-        !predict_browser_playable(c, screen),
-        if c.size_bytes > 0 { c.size_bytes } else { u64::MAX },
-    ));
+    soft_candidates.sort_by_key(|c| {
+        (
+            !predict_browser_playable(c, screen),
+            if c.size_bytes > 0 {
+                c.size_bytes
+            } else {
+                u64::MAX
+            },
+        )
+    });
     let reserved_soft = soft_candidates
         .iter()
         .copied()
@@ -498,26 +634,41 @@ pub(super) fn browser_shortlist(candidates: &[StreamCandidate], screen: &ScreenC
             picked.push(cand.clone());
         }
     };
-    for c in candidates.iter().filter(|c| c.cached && c.veto == 0 && c.score > 0 && predict_browser_playable(c, screen)) {
+    for c in candidates
+        .iter()
+        .filter(|c| c.cached && c.veto == 0 && c.score > 0 && predict_browser_playable(c, screen))
+    {
         push_up_to(c, primary_cap);
     }
-    for c in candidates.iter().filter(|c| c.cached && c.veto == 0 && c.score > 0) {
+    for c in candidates
+        .iter()
+        .filter(|c| c.cached && c.veto == 0 && c.score > 0)
+    {
         push_up_to(c, primary_cap);
     }
     if let Some(fallback) = reserved_soft {
         push_up_to(fallback, 3);
     }
     // Refill any remaining slots from unvetoed, then soft-vetoed (lightest first), then probe-resolvable.
-    for c in candidates.iter().filter(|c| c.cached && c.veto == 0 && c.score > 0 && predict_browser_playable(c, screen)) {
+    for c in candidates
+        .iter()
+        .filter(|c| c.cached && c.veto == 0 && c.score > 0 && predict_browser_playable(c, screen))
+    {
         push_up_to(c, 3);
     }
-    for c in candidates.iter().filter(|c| c.cached && c.veto == 0 && c.score > 0) {
+    for c in candidates
+        .iter()
+        .filter(|c| c.cached && c.veto == 0 && c.score > 0)
+    {
         push_up_to(c, 3);
     }
     for c in soft_candidates {
         push_up_to(c, 3);
     }
-    for c in candidates.iter().filter(|c| c.cached && (c.veto & !PROBE_RESOLVABLE_VETOS) == 0) {
+    for c in candidates
+        .iter()
+        .filter(|c| c.cached && (c.veto & !PROBE_RESOLVABLE_VETOS) == 0)
+    {
         push_up_to(c, 3);
     }
     picked
@@ -544,11 +695,18 @@ async fn start_watch(
     }
     let raw_media_id = request.media.media_id.trim();
     if raw_media_id.is_empty() {
-        return crate::http::api_error(StatusCode::BAD_REQUEST, "watch requires media.media_id").into_response();
+        return crate::http::api_error(StatusCode::BAD_REQUEST, "watch requires media.media_id")
+            .into_response();
     }
-    let idem_key = match request.idempotency_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+    let idem_key = match request
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
         Some(k) if k.len() > IDEMPOTENCY_KEY_MAX => {
-            return crate::http::api_error(StatusCode::BAD_REQUEST, "idempotency_key is too long").into_response();
+            return crate::http::api_error(StatusCode::BAD_REQUEST, "idempotency_key is too long")
+                .into_response();
         }
         other => other.map(str::to_owned),
     };
@@ -565,12 +723,17 @@ async fn start_watch(
     let req_episode = match (request.media.episode, request.media.unit) {
         (Some(ep), _) => Some(ep),
         (None, Some(0)) => {
-            return crate::http::api_error(StatusCode::BAD_REQUEST, "media.unit must be positive").into_response();
+            return crate::http::api_error(StatusCode::BAD_REQUEST, "media.unit must be positive")
+                .into_response();
         }
         (None, Some(u)) => match u16::try_from(u) {
             Ok(ep) => Some(ep),
             Err(_) => {
-                return crate::http::api_error(StatusCode::BAD_REQUEST, "media.unit is out of range").into_response();
+                return crate::http::api_error(
+                    StatusCode::BAD_REQUEST,
+                    "media.unit is out of range",
+                )
+                .into_response();
             }
         },
         (None, None) => None,
@@ -581,7 +744,10 @@ async fn start_watch(
     if let Some(key) = idem_key.as_deref() {
         let hash = start_payload_hash(&request);
         loop {
-            match state.watch.begin_start_idempotency(&principal.id, key, &hash) {
+            match state
+                .watch
+                .begin_start_idempotency(&principal.id, key, &hash)
+            {
                 StartIdempotency::Conflict => {
                     return (
                         StatusCode::CONFLICT,
@@ -626,20 +792,27 @@ async fn start_watch(
 
     // Normalize anime franchise/spine coordinates up front so candidate lookup, scraper
     // input, playheads, and a later Throw share the exact concrete part identity.
-    let wire_unit = crate::plans::anime_wire_unit(&state, raw_media_id, request.media.season, req_episode).await;
-    let (wire_media_id, wire_season, wire_episode, wire_work_id, rewritten_part) = match &wire_unit {
+    let wire_unit =
+        crate::plans::anime_wire_unit(&state, raw_media_id, request.media.season, req_episode)
+            .await;
+    let (wire_media_id, wire_season, wire_episode, wire_work_id, rewritten_part) = match &wire_unit
+    {
         Some(unit) => (
             unit.media_id.clone(),
             unit.season,
             unit.episode,
-            unit.work_id.or_else(|| crate::parse_work_id(&unit.media_id)),
+            unit.work_id
+                .or_else(|| crate::parse_work_id(&unit.media_id)),
             true,
         ),
         None => (
             raw_media_id.to_string(),
             request.media.season,
             req_episode,
-            request.media.work_id.or_else(|| crate::parse_work_id(raw_media_id)),
+            request
+                .media
+                .work_id
+                .or_else(|| crate::parse_work_id(raw_media_id)),
             false,
         ),
     };
@@ -650,11 +823,17 @@ async fn start_watch(
     // Snapshot the unit's current playhead lease BEFORE any slow scraping or debrid I/O.
     let existing = match viewer_id.as_deref() {
         Some(viewer) => {
-            let key = velvet_db::PlayheadKey::for_media(viewer, &wire_media_id, wire_season, wire_episode);
+            let key = velvet_db::PlayheadKey::for_media(
+                viewer,
+                &wire_media_id,
+                wire_season,
+                wire_episode,
+            );
             match state.db.playhead(&key).await {
                 Ok(found) => found,
                 Err(err) => {
-                    return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+                    return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err)
+                        .into_response();
                 }
             }
         }
@@ -691,7 +870,12 @@ async fn start_watch(
     let start_secs = request
         .start_secs
         .filter(|s| s.is_finite() && *s >= 0.0)
-        .or_else(|| existing.as_ref().and_then(|p| p.position_secs).map(|s| s.max(0.0)))
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|p| p.position_secs)
+                .map(|s| s.max(0.0))
+        })
         .unwrap_or(0.0);
 
     let loc = crate::plans::locality(&principal, &headers);
@@ -720,7 +904,11 @@ async fn start_watch(
                 .map(str::to_owned)
         });
     let mut kind = if let Some(unit) = wire_unit.as_ref() {
-        if unit.is_movie { MediaKind::Movie } else { MediaKind::Anime }
+        if unit.is_movie {
+            MediaKind::Movie
+        } else {
+            MediaKind::Anime
+        }
     } else {
         request
             .media
@@ -737,12 +925,24 @@ async fn start_watch(
             over_cap: bool,
         },
     }
-    let playback_prefs = crate::household::load_playback_prefs(&state).await.unwrap_or_default();
-    let resolve_pref_audio = match playback_prefs.audio_lang.trim().to_ascii_lowercase().as_str() {
+    let playback_prefs = crate::household::load_playback_prefs(&state)
+        .await
+        .unwrap_or_default();
+    let resolve_pref_audio = match playback_prefs
+        .audio_lang
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "" | "original" | "device_default" => None,
         raw => crate::subtitles::normalize_lang_code(raw),
     };
-    let resolve_pref_sub = match playback_prefs.subtitle_lang.trim().to_ascii_lowercase().as_str() {
+    let resolve_pref_sub = match playback_prefs
+        .subtitle_lang
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "" | "device_default" => None,
         raw => crate::subtitles::normalize_lang_code(raw),
     };
@@ -805,7 +1005,11 @@ async fn start_watch(
             ids,
             kind,
             title: title.clone().unwrap_or_default(),
-            year: if rewritten_part { None } else { request.media.year },
+            year: if rewritten_part {
+                None
+            } else {
+                request.media.year
+            },
             season: wire_season,
             episode: wire_episode,
             device_id: None,
@@ -907,7 +1111,10 @@ async fn start_watch(
                 .await,
                 false,
             ),
-            CandidateChoice::Resolved { candidate: cand, over_cap } => (
+            CandidateChoice::Resolved {
+                candidate: cand,
+                over_cap,
+            } => (
                 crate::http::resolve_candidate_for_watch(
                     &state,
                     Some(cand),
@@ -936,8 +1143,10 @@ async fn start_watch(
             }
             Err(err) => {
                 // Missing debrid credentials or expired explicit pick fail immediately.
-                if matches!(err.status(), StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE)
-                    || explicit_stream_id.is_some()
+                if matches!(
+                    err.status(),
+                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE
+                ) || explicit_stream_id.is_some()
                 {
                     return err.into_response();
                 }
@@ -951,15 +1160,22 @@ async fn start_watch(
         }
         state.watch.remember_source(source.clone());
         let probed = crate::plans::probe_source(&state, &source).await;
-        let facts = probed.as_deref().map(|probe| track_hints.select_audio(probe));
+        let facts = probed
+            .as_deref()
+            .map(|probe| track_hints.select_audio(probe));
         let plan = match &facts {
             Some(facts) => {
                 let mut plan = lanes::plan_lane(facts, &request.screen, &env, request.night_mix);
                 if let Lane::Direct { .. } = plan.lane {
-                    plan.lane = Lane::Direct { via: DirectVia::Brain };
+                    plan.lane = Lane::Direct {
+                        via: DirectVia::Brain,
+                    };
                 }
                 if let Lane::Remux { playlist, .. } = &mut plan.lane
-                    && probed.as_ref().and_then(|p| p.keyframes_ms.as_ref()).is_none()
+                    && probed
+                        .as_ref()
+                        .and_then(|p| p.keyframes_ms.as_ref())
+                        .is_none()
                 {
                     *playlist = PlaylistKind::Event;
                 }
@@ -1010,7 +1226,9 @@ async fn start_watch(
         )
         .into_response();
     };
-    if explicit_stream_id.is_none() && matches!(chosen.plan.lane, Lane::Direct { .. } | Lane::Remux { .. }) {
+    if explicit_stream_id.is_none()
+        && matches!(chosen.plan.lane, Lane::Direct { .. } | Lane::Remux { .. })
+    {
         if chosen.over_cap {
             chosen.plan.truth = replace_truth_lead(&chosen.plan.truth, "Heavy print");
         } else if skipped_heavy_for_form {
@@ -1049,7 +1267,8 @@ async fn start_watch(
         chosen.facts.as_ref(),
     )
     .await;
-    let direct_peer = crate::http::peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers));
+    let direct_peer =
+        crate::http::peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers));
     let sync_peer = crate::http::direct_lan_sync_peer(&state, connect.as_ref(), &headers);
     let caller_owner = principal.enrolled().then_some(principal.id.as_str());
     // Commit the debrid lease BEFORE publishing the session so eviction or shutdown can never miss it.
@@ -1291,7 +1510,16 @@ async fn audio(
         Ok(session) => session,
         Err(reply) => return reply,
     };
-    match state.watch.set_audio(&session, request.night, request.audio_index, request.position_secs).await {
+    match state
+        .watch
+        .set_audio(
+            &session,
+            request.night,
+            request.audio_index,
+            request.position_secs,
+        )
+        .await
+    {
         Ok(_) => Json(full_wire(&session).await).into_response(),
         Err(err) => error_reply(err),
     }
@@ -1315,7 +1543,10 @@ async fn resume(
     };
     let request = body.map(|Json(b)| b).unwrap_or_default();
     session.touch_seen();
-    state.watch.reposition(&session, request.position_secs).await;
+    state
+        .watch
+        .reposition(&session, request.position_secs)
+        .await;
     Json(full_wire(&session).await).into_response()
 }
 
@@ -1342,49 +1573,56 @@ async fn end(
 pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
     Router::new().route(
         "/src/{sid}",
-        get(move |Path(sid): Path<String>, RawQuery(query): RawQuery, method: Method, headers: HeaderMap| {
-            let service = service.clone();
-            async move {
-                let Some(service) = service.upgrade() else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                };
-                let token = query
-                    .as_deref()
-                    .into_iter()
-                    .flat_map(|q| q.split('&'))
-                    .find_map(|kv| kv.strip_prefix("k="))
-                    .unwrap_or_default();
-                let Some(session) = service.loopback_session(&sid, token) else {
-                    return StatusCode::NOT_FOUND.into_response();
-                };
-                let range = match crate::local::stream::request_range(&headers) {
-                    Ok(range) => range,
-                    Err(proxy::Unsatisfiable) => return proxy::unsatisfiable(session.source.size_bytes),
-                };
-                // ffmpeg's reads are not viewer consumption: no idle renewal here.
-                let head = method == Method::HEAD;
-                let response = proxy::relay(
-                    service.relay_ctx_for(&session),
-                    &session.source,
-                    range,
-                    head,
-                    "application/octet-stream",
-                    |_| {},
-                )
-                .await;
-                if head {
-                    response
-                } else {
-                    proxy::pace_response(
-                        response,
-                        session.pace_rx(),
-                        service.shutdown_rx(),
-                        session.cancel_rx(),
-                        proxy::PACE_TRICKLE_INTERVAL,
+        get(
+            move |Path(sid): Path<String>,
+                  RawQuery(query): RawQuery,
+                  method: Method,
+                  headers: HeaderMap| {
+                let service = service.clone();
+                async move {
+                    let Some(service) = service.upgrade() else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    let token = query
+                        .as_deref()
+                        .into_iter()
+                        .flat_map(|q| q.split('&'))
+                        .find_map(|kv| kv.strip_prefix("k="))
+                        .unwrap_or_default();
+                    let Some(session) = service.loopback_session(&sid, token) else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    let range = match crate::local::stream::request_range(&headers) {
+                        Ok(range) => range,
+                        Err(proxy::Unsatisfiable) => {
+                            return proxy::unsatisfiable(session.source.size_bytes);
+                        }
+                    };
+                    // ffmpeg's reads are not viewer consumption: no idle renewal here.
+                    let head = method == Method::HEAD;
+                    let response = proxy::relay(
+                        service.relay_ctx_for(&session),
+                        &session.source,
+                        range,
+                        head,
+                        "application/octet-stream",
+                        |_| {},
                     )
+                    .await;
+                    if head {
+                        response
+                    } else {
+                        proxy::pace_response(
+                            response,
+                            session.pace_rx(),
+                            service.shutdown_rx(),
+                            session.cancel_rx(),
+                            proxy::PACE_TRICKLE_INTERVAL,
+                        )
+                    }
                 }
-            }
-        }),
+            },
+        ),
     )
 }
 
@@ -1418,7 +1656,8 @@ impl Session {
                 let mut subs = self.subtitles.lock().unwrap();
                 for sub in found {
                     let id = subs.next_id();
-                    subs.entries.push(super::make_external_sub_entry(id, sub, true));
+                    subs.entries
+                        .push(super::make_external_sub_entry(id, sub, true));
                 }
                 subs.externals_loaded = true;
             }
@@ -1439,7 +1678,8 @@ impl Session {
         let mut subs = self.subtitles.lock().unwrap();
         for sub in found {
             let id = subs.next_id();
-            subs.entries.push(super::make_external_sub_entry(id, sub, false));
+            subs.entries
+                .push(super::make_external_sub_entry(id, sub, false));
         }
         subs.externals_loaded = true;
     }
@@ -1489,21 +1729,18 @@ impl Session {
         let super::SessionSubKind::External(subtitle) = entry.kind else {
             return None;
         };
-        let vtt_title_time = external_title_vtt(
-            state,
-            &self.source,
-            &subtitle,
-            &siblings,
-            self.sync_peer(),
-        )
-        .await?;
+        let vtt_title_time =
+            external_title_vtt(state, &self.source, &subtitle, &siblings, self.sync_peer()).await?;
 
         // Windowed client requests (`?from=`) always receive title-time WebVTT with a complete NOTE
         // so the browser's single TextTrack engine can rebase across offset changes without refetching.
         if from_secs.is_some() {
             let dur = self.meta.duration_secs.unwrap_or(14_400.0).max(0.0);
             let note = format!("NOTE velvet from=0.000 until={dur:.3} complete=1");
-            return Some(super::subtitle_text::add_vtt_header_line(&vtt_title_time, &note));
+            return Some(super::subtitle_text::add_vtt_header_line(
+                &vtt_title_time,
+                &note,
+            ));
         }
 
         let offset_ms = (self.offset_secs() * 1000.0).round() as i64;
@@ -1603,17 +1840,19 @@ pub(crate) async fn external_title_vtt(
     if let Some((adapter_src, adapters)) = source.adapter()
         && subtitle.url.starts_with("/api/v1/adapters/subs/")
     {
-        let bytes = crate::adapters::proxy::fetch_watch_subtitle(
-            state,
-            adapters,
-            adapter_src,
-            subtitle,
-        )
-        .await?;
+        let bytes =
+            crate::adapters::proxy::fetch_watch_subtitle(state, adapters, adapter_src, subtitle)
+                .await?;
         let raw = String::from_utf8(bytes).ok()?;
         return Some(super::subtitle_text::to_webvtt(raw.as_bytes(), "text/vtt").unwrap_or(raw));
     }
-    let filename = subtitle.url.rsplit('/').next()?.split('?').next()?.to_string();
+    let filename = subtitle
+        .url
+        .rsplit('/')
+        .next()?
+        .split('?')
+        .next()?
+        .to_string();
     let (mut mime, mut bytes) = state.subtitles.fetch_file(&filename).await.ok()??;
     if !subtitle.forced {
         let extra: Vec<crate::subtitles::CompanionCandidate> = siblings
@@ -1643,7 +1882,14 @@ pub(crate) async fn external_title_vtt(
         Some(lease) => {
             state
                 .subsync
-                .serve(state.preflight.prober(), lease, &filename, sync_peer, &mime, bytes)
+                .serve(
+                    state.preflight.prober(),
+                    lease,
+                    &filename,
+                    sync_peer,
+                    &mime,
+                    bytes,
+                )
                 .await
                 .body
         }
@@ -1715,7 +1961,11 @@ pub(crate) async fn embedded_window_vtt(
         let mut contiguous_complete_end: Option<u32> = None;
         let mut chain_broken = false;
         for win in start_win..=clamped_end {
-            match state.watch.extract_embedded_window(src, track_slot, win).await {
+            match state
+                .watch
+                .extract_embedded_window(src, track_slot, win)
+                .await
+            {
                 Ok(part) => {
                     succeeded_any = true;
                     merged.extend(part.events.iter().cloned());
@@ -1733,11 +1983,15 @@ pub(crate) async fn embedded_window_vtt(
         if !succeeded_any {
             return None;
         }
-        merged.sort_by(|a, b| (a.start_ms, a.end_ms, &a.payload).cmp(&(b.start_ms, b.end_ms, &b.payload)));
+        merged.sort_by(|a, b| {
+            (a.start_ms, a.end_ms, &a.payload).cmp(&(b.start_ms, b.end_ms, &b.payload))
+        });
         merged.dedup();
         let covered_from = (u64::from(start_win) * super::SUB_WINDOW_SECS) as f64;
         let covered_until = match contiguous_complete_end {
-            Some(last_complete) => (((u64::from(last_complete) + 1) * super::SUB_WINDOW_SECS) as f64).min(total_secs),
+            Some(last_complete) => {
+                (((u64::from(last_complete) + 1) * super::SUB_WINDOW_SECS) as f64).min(total_secs)
+            }
             None => covered_from,
         };
         let complete = usize::from(
@@ -1764,7 +2018,11 @@ pub(crate) async fn embedded_window_vtt(
     let mut merged = Vec::new();
     let mut succeeded_any = false;
     for win in start_win..=end_win {
-        if let Ok(part) = state.watch.extract_embedded_window(src, track_slot, win).await {
+        if let Ok(part) = state
+            .watch
+            .extract_embedded_window(src, track_slot, win)
+            .await
+        {
             succeeded_any = true;
             merged.extend(part.events.iter().cloned());
         }
@@ -1772,7 +2030,9 @@ pub(crate) async fn embedded_window_vtt(
     if !succeeded_any {
         return None;
     }
-    merged.sort_by(|a, b| (a.start_ms, a.end_ms, &a.payload).cmp(&(b.start_ms, b.end_ms, &b.payload)));
+    merged.sort_by(|a, b| {
+        (a.start_ms, a.end_ms, &a.payload).cmp(&(b.start_ms, b.end_ms, &b.payload))
+    });
     merged.dedup();
     Some(super::subtitle_text::embedded_events_to_vtt(
         codec,
@@ -1784,9 +2044,16 @@ pub(crate) async fn embedded_window_vtt(
 }
 
 /// Search the TV's language separately so provider result limits preserve the English fallback.
-async fn preferred_session_subtitles(state: &Arc<BrainState>, session: &Session) -> Vec<ExternalSubtitle> {
+async fn preferred_session_subtitles(
+    state: &Arc<BrainState>,
+    session: &Session,
+) -> Vec<ExternalSubtitle> {
     let meta = &session.meta;
-    let Some(lang) = meta.preferred_subtitle_lang.as_deref().filter(|lang| *lang != "en") else {
+    let Some(lang) = meta
+        .preferred_subtitle_lang
+        .as_deref()
+        .filter(|lang| *lang != "en")
+    else {
         return Vec::new();
     };
     let (kind, imdb_id, tmdb_id, season, episode) = state
@@ -1811,7 +2078,8 @@ async fn preferred_session_subtitles(state: &Arc<BrainState>, session: &Session)
         return Vec::new();
     };
     if peer.is_some()
-        && let (Some(hash), Some(key)) = (session.source.info_hash.as_deref(), session.source.file_key)
+        && let (Some(hash), Some(key)) =
+            (session.source.info_hash.as_deref(), session.source.file_key)
         && session.source.demuxer() == "matroska"
     {
         state.subsync.remember_stream(
@@ -1821,7 +2089,9 @@ async fn preferred_session_subtitles(state: &Arc<BrainState>, session: &Session)
             session.source_url(),
             session.source_headers(),
         );
-        state.lease_subtitle_sync(&request, &mut response.subtitles, peer).await;
+        state
+            .lease_subtitle_sync(&request, &mut response.subtitles, peer)
+            .await;
     }
     response.subtitles
 }
@@ -1845,17 +2115,32 @@ mod tests {
     fn capability_comes_from_query_then_cookie() {
         let mut headers = HeaderMap::new();
         assert_eq!(presented(&headers, Some("v=1&c=abc")), Some("abc".into()));
-        headers.insert(header::COOKIE, HeaderValue::from_static("theme=dark; velvet_watch=zzz"));
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("theme=dark; velvet_watch=zzz"),
+        );
         assert_eq!(presented(&headers, None), Some("zzz".into()));
         assert_eq!(presented(&headers, Some("c=q")), Some("q".into()));
-        headers.insert(header::COOKIE, HeaderValue::from_static("velvet_watchx=nope"));
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("velvet_watchx=nope"),
+        );
         assert_eq!(presented(&headers, Some("c=")), None);
     }
 
     #[test]
     fn only_numeric_segment_names_parse() {
         assert_eq!(segment_number("12.m4s"), Some(12));
-        for bad in ["../1.m4s", "1.m4s.tmp", ".m4s", "a.m4s", "1/2.m4s", "-1.m4s", "9999999999.m4s", "1.mp4"] {
+        for bad in [
+            "../1.m4s",
+            "1.m4s.tmp",
+            ".m4s",
+            "a.m4s",
+            "1/2.m4s",
+            "-1.m4s",
+            "9999999999.m4s",
+            "1.mp4",
+        ] {
             assert_eq!(segment_number(bad), None, "{bad}");
         }
         assert!(!regular_file(std::path::Path::new("/definitely/not/here")));
@@ -1887,15 +2172,35 @@ mod tests {
         ];
         let mut preferred = source.clone();
         sort_subtitles(&mut preferred, Some("it"));
-        let labels = preferred.iter().map(|s| s.label.as_str()).collect::<Vec<_>>();
-        assert_eq!(labels, ["Italian first", "Italian second", "English", "Italian forced", "French", "English forced"]);
+        let labels = preferred
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            [
+                "Italian first",
+                "Italian second",
+                "English",
+                "Italian forced",
+                "French",
+                "English forced"
+            ]
+        );
         let mut fallback = source;
         sort_subtitles(&mut fallback, None);
         assert_eq!(fallback[0].label, "English");
         assert_eq!(fallback[1].label, "Italian forced");
     }
 
-    fn test_candidate(id: &str, raw_title: &str, codec: &str, hdr: &str, veto: u32, score: i32) -> StreamCandidate {
+    fn test_candidate(
+        id: &str,
+        raw_title: &str,
+        codec: &str,
+        hdr: &str,
+        veto: u32,
+        score: i32,
+    ) -> StreamCandidate {
         StreamCandidate {
             id: id.into(),
             provider: "fixture".into(),
@@ -1938,13 +2243,44 @@ mod tests {
             ..Default::default()
         };
         let candidates = vec![
-            test_candidate("cam", "Movie.2025.1080p.HDCAM", "AVC", "SDR", velvet_ranker::VETO_CAM, i32::MIN),
-            test_candidate("ambig", "Movie.2025.1080p.WEB-DL", "AVC", "SDR", velvet_ranker::VETO_IDENTITY_AMBIGUOUS, i32::MIN),
-            test_candidate("sbs", "Movie.2025.1080p.3D.SBS", "AVC", "SDR", velvet_ranker::VETO_3D_SBS, i32::MIN),
-            test_candidate("overlink", "Movie.2025.2160p.WEB-DL", "HEVC", "SDR", velvet_ranker::VETO_OVER_LINK, i32::MIN),
+            test_candidate(
+                "cam",
+                "Movie.2025.1080p.HDCAM",
+                "AVC",
+                "SDR",
+                velvet_ranker::VETO_CAM,
+                i32::MIN,
+            ),
+            test_candidate(
+                "ambig",
+                "Movie.2025.1080p.WEB-DL",
+                "AVC",
+                "SDR",
+                velvet_ranker::VETO_IDENTITY_AMBIGUOUS,
+                i32::MIN,
+            ),
+            test_candidate(
+                "sbs",
+                "Movie.2025.1080p.3D.SBS",
+                "AVC",
+                "SDR",
+                velvet_ranker::VETO_3D_SBS,
+                i32::MIN,
+            ),
+            test_candidate(
+                "overlink",
+                "Movie.2025.2160p.WEB-DL",
+                "HEVC",
+                "SDR",
+                velvet_ranker::VETO_OVER_LINK,
+                i32::MIN,
+            ),
         ];
         let picked = browser_shortlist(&candidates, &screen);
-        assert_eq!(picked.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["overlink"]);
+        assert_eq!(
+            picked.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["overlink"]
+        );
     }
 
     #[test]
@@ -1959,7 +2295,14 @@ mod tests {
             ..Default::default()
         };
         let hevc8 = test_candidate("h8", "Movie.2025.1080p.x265.WEB-DL", "HEVC", "SDR", 0, 800);
-        let hevc10 = test_candidate("h10", "Movie.2025.1080p.10bit.x265.WEB-DL", "HEVC", "SDR", 0, 800);
+        let hevc10 = test_candidate(
+            "h10",
+            "Movie.2025.1080p.10bit.x265.WEB-DL",
+            "HEVC",
+            "SDR",
+            0,
+            800,
+        );
         let av1_8 = test_candidate("a8", "Movie.2025.1080p.AV1.WEB-DL", "AV1", "SDR", 0, 800);
         let av1_hdr = test_candidate("a10", "Movie.2025.2160p.AV1.HDR10", "AV1", "HDR10", 0, 800);
         assert!(predict_browser_playable(&hevc8, &screen));
@@ -1967,8 +2310,14 @@ mod tests {
         assert!(predict_browser_playable(&av1_8, &screen));
         assert!(!predict_browser_playable(&av1_hdr, &screen));
         let profile = velvet_proto::DeviceProfile::for_screen(&screen, 40);
-        assert!(profile.supports_hevc, "8-bit HEVC screen stays HEVC-capable for ranking");
-        assert!(profile.supports_av1, "8-bit AV1 screen stays AV1-capable for ranking");
+        assert!(
+            profile.supports_hevc,
+            "8-bit HEVC screen stays HEVC-capable for ranking"
+        );
+        assert!(
+            profile.supports_av1,
+            "8-bit AV1 screen stays AV1-capable for ranking"
+        );
         assert!(!profile.supports_hdr10, "HDR10 requires 10-bit decode");
     }
 }

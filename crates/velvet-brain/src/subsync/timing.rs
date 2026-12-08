@@ -161,9 +161,9 @@ fn arrow_line(line: &str) -> Option<(i64, i64, &str, &str)> {
     let bytes = line.as_bytes();
     if bytes.get(12..17) == Some(b" --> ")
         && matches!(bytes.get(29), None | Some(b' ' | b'\t'))
-        && let Some((start, end)) = bytes.get(..29).and_then(|b| {
-            Some((fixed_hmsf(&b[..12])?, fixed_hmsf(&b[17..])?))
-        })
+        && let Some((start, end)) = bytes
+            .get(..29)
+            .and_then(|b| Some((fixed_hmsf(&b[..12])?, fixed_hmsf(&b[17..])?)))
     {
         // Both clocks and the literal arrow were checked as ASCII.
         return Some((start, end, &line[12..17], &line[29..]));
@@ -199,8 +199,11 @@ fn fixed_hmsf(bytes: &[u8]) -> Option<i64> {
         return None;
     }
     let pair = |a, b| 10 * i64::from(a) + i64::from(b);
-    Some(((pair(h0, h1) * 60 + pair(m0, m1)) * 60 + pair(s0, s1)) * 1000
-        + 100 * i64::from(f0) + pair(f1, f2))
+    Some(
+        ((pair(h0, h1) * 60 + pair(m0, m1)) * 60 + pair(s0, s1)) * 1000
+            + 100 * i64::from(f0)
+            + pair(f1, f2),
+    )
 }
 
 /// `[H+:]MM:SS[,.]f{1,3}` (or without a fraction) to milliseconds.
@@ -228,8 +231,9 @@ fn parse_ass_time(token: &str) -> Option<i64> {
         let [h, m0, m1, s0, s1, f0, f1] = [h, m0, m1, s0, s1, f0, f1].map(d);
         if h <= 9 && m0 <= 5 && m1 <= 9 && s0 <= 5 && s1 <= 9 && f0 <= 9 && f1 <= 9 {
             let pair = |a, b| 10 * i64::from(a) + i64::from(b);
-            return Some(((i64::from(h) * 60 + pair(m0, m1)) * 60 + pair(s0, s1)) * 1000
-                + 10 * pair(f0, f1));
+            return Some(
+                ((i64::from(h) * 60 + pair(m0, m1)) * 60 + pair(s0, s1)) * 1000 + 10 * pair(f0, f1),
+            );
         }
     }
     let (clock, frac) = token.split_once('.')?;
@@ -310,9 +314,15 @@ fn push_clock(out: &mut String, time: u64, units: u64, hour_width: usize, sep: u
         }
     }
     buf[base..base + 9].copy_from_slice(&[
-        b':', digit(minute / 10), digit(minute % 10),
-        b':', digit(second / 10), digit(second % 10), sep,
-        digit((frac / (units / 10)) % 10), digit((frac / (units / 100)) % 10),
+        b':',
+        digit(minute / 10),
+        digit(minute % 10),
+        b':',
+        digit(second / 10),
+        digit(second % 10),
+        sep,
+        digit((frac / (units / 10)) % 10),
+        digit((frac / (units / 100)) % 10),
     ]);
     buf[base + 9] = digit(frac % 10);
     let end = base + 9 + usize::from(units == 1000);
@@ -423,7 +433,11 @@ impl AssFields {
             }
             cursor += field.len() + 1;
         }
-        Some(Dialogue { line, start: start?, end: end? })
+        Some(Dialogue {
+            line,
+            start: start?,
+            end: end?,
+        })
     }
 }
 
@@ -441,14 +455,42 @@ mod tests {
 
     #[test]
     fn clock_writer_matches_padded_decimal_at_component_boundaries() {
-        for ms in [0, 5, 9, 999, 59_999, 3_599_999, 3_600_000, 360_000_000, i64::MAX - 5] {
+        for ms in [
+            0,
+            5,
+            9,
+            999,
+            59_999,
+            3_599_999,
+            3_600_000,
+            360_000_000,
+            i64::MAX - 5,
+        ] {
             let mut out = String::new();
             push_hmsf(&mut out, ms, b',');
-            assert_eq!(out, format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000));
+            assert_eq!(
+                out,
+                format!(
+                    "{:02}:{:02}:{:02},{:03}",
+                    ms / 3_600_000,
+                    ms / 60_000 % 60,
+                    ms / 1000 % 60,
+                    ms % 1000
+                )
+            );
             out.clear();
             push_ass(&mut out, ms);
             let cs = (ms + 5) / 10;
-            assert_eq!(out, format!("{}:{:02}:{:02}.{:02}", cs / 360_000, cs / 6000 % 60, cs / 100 % 60, cs % 100));
+            assert_eq!(
+                out,
+                format!(
+                    "{}:{:02}:{:02}.{:02}",
+                    cs / 360_000,
+                    cs / 6000 % 60,
+                    cs / 100 % 60,
+                    cs % 100
+                )
+            );
         }
     }
 

@@ -187,7 +187,14 @@ const SPECS: &[Spec] = &[
     Spec {
         name: "library",
         usage: "library list [--brain URL]\n       velvet-brain library test PATH [--id ID] [--removable] [--sentinel NAME] [--brain URL]\n       velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--brain URL]\n       velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--brain URL]\n       velvet-brain library remove ID [--brain URL]\n       velvet-brain library rescan [ID] [--brain URL]",
-        options: &["--brain", "--id", "--name", "--kind", "--path", "--sentinel"],
+        options: &[
+            "--brain",
+            "--id",
+            "--name",
+            "--kind",
+            "--path",
+            "--sentinel",
+        ],
         flags: &[
             "--disabled",
             "--enable",
@@ -200,8 +207,22 @@ const SPECS: &[Spec] = &[
     Spec {
         name: "adapter",
         usage: "adapter list [--probe]\n       velvet-brain adapter add ID --kind jellyfin|plex|webdav --url URL [--name NAME] [--username USER] [--user-id UID] [--allow-private-network] [--sync-watch-state] [--import-watch-state] [--timeout-ms N] [--no-validate] < token.txt\n       velvet-brain adapter test ID\n       velvet-brain adapter sync ID [--brain URL]\n       velvet-brain adapter remove ID\n       Credentials (token/password) are read from stdin (hidden prompt on a terminal), never from arguments.",
-        options: &["--kind", "--url", "--name", "--username", "--user-id", "--timeout-ms", "--brain"],
-        flags: &["--probe", "--allow-private-network", "--sync-watch-state", "--import-watch-state", "--no-validate"],
+        options: &[
+            "--kind",
+            "--url",
+            "--name",
+            "--username",
+            "--user-id",
+            "--timeout-ms",
+            "--brain",
+        ],
+        flags: &[
+            "--probe",
+            "--allow-private-network",
+            "--sync-watch-state",
+            "--import-watch-state",
+            "--no-validate",
+        ],
     },
     Spec {
         name: "plugin",
@@ -563,10 +584,12 @@ impl Invocation {
                         probe: options.contains_key("--probe"),
                     }
                 }
-                ("adapter", ["add", id]) if !options.contains_key("--probe") && !options.contains_key("--brain") => {
-                    let kind_raw = options
-                        .remove("--kind")
-                        .ok_or_else(|| anyhow!("adapter add requires --kind jellyfin|plex|webdav"))?;
+                ("adapter", ["add", id])
+                    if !options.contains_key("--probe") && !options.contains_key("--brain") =>
+                {
+                    let kind_raw = options.remove("--kind").ok_or_else(|| {
+                        anyhow!("adapter add requires --kind jellyfin|plex|webdav")
+                    })?;
                     let url = options
                         .remove("--url")
                         .ok_or_else(|| anyhow!("adapter add requires --url URL"))?;
@@ -1360,9 +1383,15 @@ mod tests {
 
     #[test]
     fn parses_setup_update_uninstall_and_scoped_version_flag() {
-        assert!(matches!(parse(&["--version"]).unwrap().command, Command::Version));
+        assert!(matches!(
+            parse(&["--version"]).unwrap().command,
+            Command::Version
+        ));
         assert!(matches!(parse(&["-V"]).unwrap().command, Command::Version));
-        assert!(matches!(parse(&["update", "-V"]).unwrap().command, Command::Version));
+        assert!(matches!(
+            parse(&["update", "-V"]).unwrap().command,
+            Command::Version
+        ));
         assert!(matches!(
             parse(&["update", "--version", "v0.3.0"]).unwrap().command,
             Command::Update(update::UpdateOptions {
@@ -1403,9 +1432,16 @@ mod tests {
             }
         ));
         assert!(matches!(
-            parse(&["uninstall", "--purge-data", "--dry-run", "--yes", "--keep-binary", "--launchd"])
-                .unwrap()
-                .command,
+            parse(&[
+                "uninstall",
+                "--purge-data",
+                "--dry-run",
+                "--yes",
+                "--keep-binary",
+                "--launchd"
+            ])
+            .unwrap()
+            .command,
             Command::Uninstall {
                 purge_data: true,
                 dry_run: true,
