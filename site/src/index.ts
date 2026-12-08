@@ -23,6 +23,7 @@ import { installScript } from "./install-sh.ts";
 import { renderAway } from "./pages/away.ts";
 import { renderMessagePage } from "./pages/cla.ts";
 import { renderHome } from "./pages/home.ts";
+import { guideForSlug, renderGuide, renderGuideIndex } from "./pages/guides.ts";
 import { handleProbeCounts, handleProbeVote } from "./probe.ts";
 import { SKILL_MD, SKILL_NAME } from "./skill-text.ts";
 
@@ -109,6 +110,8 @@ export async function handleRequest(request: Request, env: Env, deps: Deps = def
   switch (path) {
     case "/":
       return route("GET", () => home(request, env));
+    case "/for":
+      return route("GET", () => htmlResponse(renderGuideIndex({ origin: siteOrigin(env, request), repoUrl: repoUrl(env) }), { cacheControl: "public, max-age=60" }));
     case "/away":
       return route("GET", () => away(request, env));
     case "/connect":
@@ -172,6 +175,10 @@ export async function handleRequest(request: Request, env: Env, deps: Deps = def
     case "/.well-known/agent-skills/index.json":
       return route("GET", () => textResponse(agentSkillsIndex(siteOrigin(env, request)), "application/json"));
     default:
+      if (path.startsWith("/for/")) {
+        const guide = guideForSlug(path.slice("/for/".length));
+        if (guide) return route("GET", () => htmlResponse(renderGuide({ origin: siteOrigin(env, request), repoUrl: repoUrl(env) }, guide), { cacheControl: "public, max-age=60" }));
+      }
       if (path.startsWith("/api/")) return jsonResponse({ ok: false, error: "not_found" }, { status: 404 });
       return notFound(request, env);
   }

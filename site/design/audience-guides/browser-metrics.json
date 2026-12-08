@@ -1,0 +1,1074 @@
+[
+  {
+    "path": "/for",
+    "viewport": [
+      1440,
+      900
+    ],
+    "titleLines": 2,
+    "navOverlap": false,
+    "width": 1440,
+    "scrollWidth": 1440,
+    "height": 1583,
+    "title": "What Velvet means for your setup · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#setups",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/stremio",
+    "viewport": [
+      1440,
+      900
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 1440,
+    "scrollWidth": 1440,
+    "height": 1878,
+    "title": "What Velvet means for Stremio users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/debrid",
+    "viewport": [
+      1440,
+      900
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 1440,
+    "scrollWidth": 1440,
+    "height": 1830,
+    "title": "What Velvet means for Debrid users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/jellyfin",
+    "viewport": [
+      1440,
+      900
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 1440,
+    "scrollWidth": 1440,
+    "height": 1800,
+    "title": "What Velvet means for Jellyfin users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/plex",
+    "viewport": [
+      1440,
+      900
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 1440,
+    "scrollWidth": 1440,
+    "height": 1800,
+    "title": "What Velvet means for Plex users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/kodi",
+    "viewport": [
+      1440,
+      900
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 1440,
+    "scrollWidth": 1440,
+    "height": 1859,
+    "title": "What Velvet means for Kodi users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/local-libraries",
+    "viewport": [
+      1440,
+      900
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 1440,
+    "scrollWidth": 1440,
+    "height": 1878,
+    "title": "What Velvet means for Local library & WebDAV users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/",
+    "viewport": [
+      1440,
+      900
+    ],
+    "titleLines": 2,
+    "navOverlap": false,
+    "width": 1440,
+    "scrollWidth": 1440,
+    "height": 5892,
+    "title": "Velvet · Press play. It just starts.",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#install",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for",
+    "viewport": [
+      768,
+      1024
+    ],
+    "titleLines": 2,
+    "navOverlap": false,
+    "width": 768,
+    "scrollWidth": 768,
+    "height": 1744,
+    "title": "What Velvet means for your setup · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#setups",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/stremio",
+    "viewport": [
+      768,
+      1024
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 768,
+    "scrollWidth": 768,
+    "height": 2195,
+    "title": "What Velvet means for Stremio users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/debrid",
+    "viewport": [
+      768,
+      1024
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 768,
+    "scrollWidth": 768,
+    "height": 2206,
+    "title": "What Velvet means for Debrid users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/jellyfin",
+    "viewport": [
+      768,
+      1024
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 768,
+    "scrollWidth": 768,
+    "height": 2088,
+    "title": "What Velvet means for Jellyfin users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/plex",
+    "viewport": [
+      768,
+      1024
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 768,
+    "scrollWidth": 768,
+    "height": 2059,
+    "title": "What Velvet means for Plex users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/kodi",
+    "viewport": [
+      768,
+      1024
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 768,
+    "scrollWidth": 768,
+    "height": 2058,
+    "title": "What Velvet means for Kodi users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/local-libraries",
+    "viewport": [
+      768,
+      1024
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 768,
+    "scrollWidth": 768,
+    "height": 2195,
+    "title": "What Velvet means for Local library & WebDAV users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/",
+    "viewport": [
+      768,
+      1024
+    ],
+    "titleLines": 2,
+    "navOverlap": false,
+    "width": 768,
+    "scrollWidth": 768,
+    "height": 7457,
+    "title": "Velvet · Press play. It just starts.",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#install",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for",
+    "viewport": [
+      390,
+      844
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 390,
+    "scrollWidth": 390,
+    "height": 2521,
+    "title": "What Velvet means for your setup · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#setups",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/stremio",
+    "viewport": [
+      390,
+      844
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 390,
+    "scrollWidth": 390,
+    "height": 2862,
+    "title": "What Velvet means for Stremio users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/debrid",
+    "viewport": [
+      390,
+      844
+    ],
+    "titleLines": 2,
+    "navOverlap": false,
+    "width": 390,
+    "scrollWidth": 390,
+    "height": 2823,
+    "title": "What Velvet means for Debrid users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/jellyfin",
+    "viewport": [
+      390,
+      844
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 390,
+    "scrollWidth": 390,
+    "height": 2697,
+    "title": "What Velvet means for Jellyfin users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/plex",
+    "viewport": [
+      390,
+      844
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 390,
+    "scrollWidth": 390,
+    "height": 2726,
+    "title": "What Velvet means for Plex users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/kodi",
+    "viewport": [
+      390,
+      844
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 390,
+    "scrollWidth": 390,
+    "height": 2725,
+    "title": "What Velvet means for Kodi users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/local-libraries",
+    "viewport": [
+      390,
+      844
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 390,
+    "scrollWidth": 390,
+    "height": 2841,
+    "title": "What Velvet means for Local library & WebDAV users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/",
+    "viewport": [
+      390,
+      844
+    ],
+    "titleLines": 2,
+    "navOverlap": false,
+    "width": 390,
+    "scrollWidth": 390,
+    "height": 8260,
+    "title": "Velvet · Press play. It just starts.",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#install",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for",
+    "viewport": [
+      320,
+      800
+    ],
+    "titleLines": 2,
+    "navOverlap": false,
+    "width": 320,
+    "scrollWidth": 320,
+    "height": 2697,
+    "title": "What Velvet means for your setup · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#setups",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/stremio",
+    "viewport": [
+      320,
+      800
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 320,
+    "scrollWidth": 320,
+    "height": 3297,
+    "title": "What Velvet means for Stremio users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/debrid",
+    "viewport": [
+      320,
+      800
+    ],
+    "titleLines": 2,
+    "navOverlap": false,
+    "width": 320,
+    "scrollWidth": 320,
+    "height": 3228,
+    "title": "What Velvet means for Debrid users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/jellyfin",
+    "viewport": [
+      320,
+      800
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 320,
+    "scrollWidth": 320,
+    "height": 3132,
+    "title": "What Velvet means for Jellyfin users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/plex",
+    "viewport": [
+      320,
+      800
+    ],
+    "titleLines": 1,
+    "navOverlap": false,
+    "width": 320,
+    "scrollWidth": 320,
+    "height": 3161,
+    "title": "What Velvet means for Plex users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/kodi",
+    "viewport": [
+      320,
+      800
+    ],
+    "titleLines": 2,
+    "navOverlap": false,
+    "width": 320,
+    "scrollWidth": 320,
+    "height": 3167,
+    "title": "What Velvet means for Kodi users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/for/local-libraries",
+    "viewport": [
+      320,
+      800
+    ],
+    "titleLines": 2,
+    "navOverlap": false,
+    "width": 320,
+    "scrollWidth": 320,
+    "height": 3246,
+    "title": "What Velvet means for Local library & WebDAV users · Velvet",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#keep",
+        "target": true
+      },
+      {
+        "href": "#adds",
+        "target": true
+      },
+      {
+        "href": "#setup",
+        "target": true
+      },
+      {
+        "href": "#limits",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  },
+  {
+    "path": "/",
+    "viewport": [
+      320,
+      800
+    ],
+    "titleLines": 2,
+    "navOverlap": false,
+    "width": 320,
+    "scrollWidth": 320,
+    "height": 8753,
+    "title": "Velvet · Press play. It just starts.",
+    "overflow": [],
+    "anchors": [
+      {
+        "href": "#install",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      },
+      {
+        "href": "#install-tv",
+        "target": true
+      }
+    ],
+    "fonts": true,
+    "bodySize": "17px",
+    "keyboardFocus": "Skip to content"
+  }
+]

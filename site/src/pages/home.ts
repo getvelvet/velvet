@@ -1,6 +1,7 @@
 import type { FeatureCounts, FeatureKey } from "../db.ts";
 import { escapeHtml, html, trusted, type Markup } from "./html.ts";
 import { layout } from "./layout.ts";
+import { guideList } from "./guides.ts";
 
 export interface HomeModel {
   origin: string;
@@ -119,6 +120,7 @@ export function renderHome(model: HomeModel): string {
 
   const nav = html`<ul class="nav-links">
       <li class="nav-wide"><a href="#features">Why Velvet</a></li>
+      <li class="nav-wide"><a href="/for">Your setup</a></li>
       <li class="nav-wide"><a href="#gallery">Screens</a></li>
       <li class="nav-wide"><a href="/away">Away</a></li>
       <li><a href="${model.repoUrl}">GitHub</a></li>
@@ -180,6 +182,17 @@ export function renderHome(model: HomeModel): string {
       <li><strong>Browser</strong> Any phone, tablet, or laptop (nothing to install)</li>
       <li><strong>Home computer</strong> Linux, macOS, and Windows</li>
     </ul>
+  </div>
+</section>
+
+<section class="section" id="your-setup" aria-labelledby="your-setup-title">
+  <div class="wrap">
+    <div class="section-head">
+      <h2 id="your-setup-title">What does Velvet mean for you?</h2>
+      <p class="section-lede">Start with the setup you already know. See what you keep, what changes, and how to connect.</p>
+    </div>
+    ${guideList()}
+    <p class="guide-index-link"><a href="/for">Explore all setups</a></p>
   </div>
 </section>
 
