@@ -1221,10 +1221,21 @@ mod tests {
         .unwrap();
 
         assert_eq!(out.code, 0);
-        // Binary and alias removed
-        assert!(!exe_file.exists());
+        // Binary and alias removed (on Windows, deleting `target_exe` is deferred
+        // to the post-exit cleanup helper because a running .exe cannot be unlinked).
         #[cfg(unix)]
-        assert!(fs::symlink_metadata(bin_dir.join("velvet")).is_err());
+        {
+            assert!(!exe_file.exists());
+            assert!(fs::symlink_metadata(bin_dir.join("velvet")).is_err());
+        }
+        #[cfg(windows)]
+        {
+            let deferred = out.value["deferred"].as_array().expect("deferred array");
+            assert!(
+                deferred.iter().any(|v| v.as_str() == exe_file.to_str()),
+                "expected {exe_file:?} in deferred list: {deferred:?}"
+            );
+        }
         // Config, secrets, and watch history DB completely preserved!
         assert!(cfg_file.exists());
         assert!(secrets_file.exists());

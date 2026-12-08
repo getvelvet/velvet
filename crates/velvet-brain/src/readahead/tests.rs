@@ -163,9 +163,11 @@ async fn serve_throttled_connection(
 
     let (read_half, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read_half);
+    // Keep burst >= 50 ms of rate so Windows's 15.6 ms sleep granularity never
+    // starves the synthetic token bucket below its configured Mbps ceiling.
     let mut bucket = plan
         .per_socket_bytes_per_sec
-        .map(|rate| TokenBucket::new(rate, 32 * 1024));
+        .map(|rate| TokenBucket::new(rate, (rate / 20).max(32 * 1024)));
 
     loop {
         let mut req_line = String::new();
