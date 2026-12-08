@@ -82,21 +82,15 @@ pub(super) fn advertise_urls(config: &BrainConfig) -> (String, Option<String>) {
     let port = super::local_url(config)
         .port_or_known_default()
         .unwrap_or(7420);
-    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
-    let tailscale_url = config.tailscale_url.clone().or_else(|| {
-        interfaces
-            .iter()
-            .filter(|interface| crate::lan::is_tailscale_ip(interface.ip(), &interface.name))
-            .map(|interface| interface.ip())
-            .min()
-            .map(|ip| ip_url(ip, port))
-    });
+    let tailscale_url =
+        crate::lan::resolve_tailscale_url(config.tailscale_url.as_deref(), &config.bind_addr, port);
     let lan_url = config.lan_url.clone().unwrap_or_else(|| {
         let inferred = crate::infer_lan_url(&config.bind_addr);
         #[cfg(target_os = "macos")]
         if inferred == format!("http://127.0.0.1:{port}")
             && (config.bind_addr.starts_with("0.0.0.0:") || config.bind_addr.starts_with("[::]:"))
         {
+            let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
             let pairs: Vec<(String, IpAddr)> = interfaces
                 .iter()
                 .map(|interface| (interface.name.clone(), interface.ip()))

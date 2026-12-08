@@ -146,7 +146,8 @@ velvet-brain setup-url               # short-lived /remote#setup link for TMDb, 
 ```
 
 - **TVs:** Install [`velvet-tv.apk`](https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk) (on Fire TV, the Downloader app can fetch that URL directly), or sideload over ADB with `velvet-brain tv discover` and `velvet-brain tv sideload <tv-ip> --apk ./velvet-tv.apk`.
-- **Phone remote:** Open `http://<brain-lan-ip>:7420/remote` (works over Tailscale too), or scan the QR code under **Settings → Remote & Brain → Phone Remote & Pairing** on the TV.
+- **Phone remote:** Open `http://<brain-lan-ip>:7420/remote`, or scan the QR code under **Settings → Remote & Brain → Phone Remote & Pairing** on the TV.
+- **Away from home:** With Tailscale on the Brain host and your phone or laptop, open `http://<tailscale-address>:7420/remote` (`velvet-brain doctor --json` prints it as `tailscale_url`, and `/remote` auto-detects it under **Phone Pairing → Away from home**). Guide and zero-knowledge launcher: <https://getvelvet.tv/away>. Never port-forward `7420`.
 - **Kodi history:** `velvet-brain import redlight /path/to/watched.db --dry-run`, then drop `--dry-run`.
 - **Custom Stremio addons:** `velvet-brain addon add aiostreams` (hidden prompt) or add them via `/remote#setup` ([details](docs/PLUGINS.md#custom-stremio-addons)).
 

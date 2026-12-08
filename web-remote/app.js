@@ -775,6 +775,8 @@
     const label = $("link-label");
     node.dataset.state = state;
     if (state === "live") {
+      clearAwayRecoveryTimer();
+      hideAwayRecoveryHint();
       const device = activeDevice();
       if (device && device.online) {
         node.dataset.tv = "online";
@@ -790,6 +792,11 @@
     }
     node.dataset.tv = "none";
     setText(label, { connecting: "Connecting…", reconnecting: "Reconnecting…" }[state]);
+    if (state === "reconnecting") {
+      scheduleAwayRecoveryHint();
+    } else {
+      clearAwayRecoveryTimer();
+    }
   }
 
   // Phones drop sockets in the background; come back without waiting out the backoff.
@@ -6028,16 +6035,251 @@
     return days ? `${days}d ${hours}h` : hours ? `${hours}h ${minutes}m` : `${minutes}m`;
   }
 
+  const AWAY_URL_STORAGE_KEY = "velvet.remote.away_url";
+  const AWAY_RECOVERY_DELAY_MS = 12000;
+  const PAIR_SHARE_LAN_NOTE =
+    "Scan on the same Wi-Fi, tap Allow if asked for Local Network access, then Add to Home Screen for a full-screen remote.";
+  const PAIR_SHARE_AWAY_NOTE = "These links work at home, on the same Wi-Fi.";
   let pairingInfoCache = null;
   let pairShareTarget = "mdns";
   let pairQrObjectUrl = null;
   let pairQrRequest = 0;
+  let pairAwayQrObjectUrl = null;
+  let pairAwayQrRequest = 0;
+  let awayRecoveryTimer = 0;
 
   function revokePairQrUrl() {
     if (pairQrObjectUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
       try { URL.revokeObjectURL(pairQrObjectUrl); } catch { /* ignore */ }
     }
     pairQrObjectUrl = null;
+  }
+
+  function revokePairAwayQrUrl() {
+    if (pairAwayQrObjectUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try { URL.revokeObjectURL(pairAwayQrObjectUrl); } catch { /* ignore */ }
+    }
+    pairAwayQrObjectUrl = null;
+  }
+
+  function readCachedAwayUrl() {
+    try {
+      const raw = localStorage.getItem(AWAY_URL_STORAGE_KEY);
+      return cleanRootUrl(raw || "");
+    } catch {
+      return "";
+    }
+  }
+
+  function writeCachedAwayUrl(rawUrl) {
+    const cleaned = cleanRootUrl(rawUrl || "");
+    if (!cleaned) return;
+    try {
+      localStorage.setItem(AWAY_URL_STORAGE_KEY, cleaned);
+    } catch { /* ignore */ }
+  }
+
+  function isTailscaleIpHost(hostname) {
+    const host = String(hostname || "").trim().replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+    if (!host) return false;
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (v4) {
+      const a = Number(v4[1]);
+      const b = Number(v4[2]);
+      const c = Number(v4[3]);
+      const d = Number(v4[4]);
+      if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+        return a === 100 && b >= 64 && b <= 127;
+      }
+      return false;
+    }
+    return host.startsWith("fd7a:115c:a1e0:");
+  }
+
+  function urlHostname(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return "";
+    try {
+      return new URL(raw).hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+    } catch {
+      return "";
+    }
+  }
+
+  function isTailscaleOrigin(loc, info) {
+    const rawHost = loc?.hostname || urlHostname(loc?.href || loc?.origin || "");
+    const host = String(rawHost || "").trim().replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+    if (!host) return false;
+    if (isTailscaleIpHost(host)) return true;
+    const tsHost = urlHostname(info?.tailscale_url);
+    if (tsHost && tsHost === host) return true;
+    const nameHost = urlHostname(info?.tailscale_name_url);
+    if (nameHost && nameHost === host) return true;
+    return false;
+  }
+
+  function clearAwayRecoveryTimer() {
+    if (awayRecoveryTimer) {
+      clearTimeout(awayRecoveryTimer);
+      awayRecoveryTimer = 0;
+    }
+  }
+
+  function hideAwayRecoveryHint() {
+    const node = $("away-recovery-hint");
+    if (node) node.hidden = true;
+  }
+
+  function showAwayRecoveryHintIfEligible() {
+    const node = $("away-recovery-hint");
+    const link = $("away-recovery-link");
+    if (!node || !link) return;
+    if (isTailscaleOrigin(location, pairingInfoCache)) {
+      node.hidden = true;
+      return;
+    }
+    const cached = readCachedAwayUrl();
+    if (!cached) {
+      node.hidden = true;
+      return;
+    }
+    link.href = `${cached}/remote`;
+    node.hidden = false;
+  }
+
+  function scheduleAwayRecoveryHint() {
+    if (awayRecoveryTimer || isTailscaleOrigin(location, pairingInfoCache)) return;
+    if (!readCachedAwayUrl()) return;
+    awayRecoveryTimer = setTimeout(() => {
+      awayRecoveryTimer = 0;
+      if ($("link-state")?.dataset.state === "reconnecting") {
+        showAwayRecoveryHintIfEligible();
+      }
+    }, AWAY_RECOVERY_DELAY_MS);
+  }
+
+  function buildAwaySpareHref(info) {
+    const away = cleanRootUrl(info?.tailscale_url || "");
+    if (!away) return "https://getvelvet.tv/away";
+    const params = new URLSearchParams();
+    params.set("v", "1");
+    params.set("away", away);
+    const home = cleanRootUrl(info?.mdns_url || info?.lan_url || "");
+    if (home) params.set("home", home);
+    const name = String(info?.brain_name || "Velvet Brain").trim().slice(0, 40);
+    if (name) params.set("name", name);
+    return `https://getvelvet.tv/away#${params.toString()}`;
+  }
+
+  function resolveAwayShare(info) {
+    const root = cleanRootUrl(info?.tailscale_url || "");
+    const nameRoot = cleanRootUrl(info?.tailscale_name_url || "");
+    const copyUrl = root ? `${root}/remote` : "";
+    const rawCode = typeof info?.pair_code === "string" ? info.pair_code.trim() : "";
+    const appendCode = Boolean(setupStatus?.require_auth && /^\d{6}$/.test(rawCode));
+    const openUrl = copyUrl && appendCode ? `${copyUrl}#pair=${rawCode}` : copyUrl;
+    return {
+      available: Boolean(root),
+      rootUrl: root,
+      displayUrl: copyUrl,
+      openUrl,
+      nameUrl: nameRoot ? `${nameRoot}/remote` : "",
+      spareHref: buildAwaySpareHref(info),
+    };
+  }
+
+  async function refreshPairAwayQr() {
+    const frame = $("pair-away-qr-frame");
+    const img = $("pair-away-qr-img");
+    if (!frame || !img) return;
+    const token = ++pairAwayQrRequest;
+    const qrPath = "/api/v1/pairing/qr.svg?target=tailscale";
+    try {
+      const response = await fetch(qrPath, {
+        headers: authHeaders({ Accept: "image/svg+xml" }),
+        redirect: "error",
+      });
+      if (token !== pairAwayQrRequest) return;
+      if (!response.ok) {
+        frame.hidden = true;
+        return;
+      }
+      if (typeof response.blob === "function" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const blob = await response.blob();
+        if (token !== pairAwayQrRequest) return;
+        revokePairAwayQrUrl();
+        pairAwayQrObjectUrl = URL.createObjectURL(blob);
+        img.src = pairAwayQrObjectUrl;
+      } else {
+        img.src = qrPath;
+      }
+      frame.hidden = false;
+    } catch {
+      if (token !== pairAwayQrRequest) return;
+      frame.hidden = true;
+    }
+  }
+
+  function renderPairAway(info) {
+    const panel = $("pair-away");
+    const ready = $("pair-away-ready");
+    const empty = $("pair-away-empty");
+    if (!panel || !ready || !empty) return;
+    const away = resolveAwayShare(info);
+    if (!away.available) {
+      ready.hidden = true;
+      empty.hidden = false;
+      revokePairAwayQrUrl();
+      const qrFrame = $("pair-away-qr-frame");
+      if (qrFrame) qrFrame.hidden = true;
+      return;
+    }
+    writeCachedAwayUrl(away.rootUrl);
+    ready.hidden = false;
+    empty.hidden = true;
+    const onTailscale = isTailscaleOrigin(location, info);
+    const intro = $("pair-away-intro");
+    const urlNode = $("pair-away-url");
+    const nameNode = $("pair-away-name-url");
+    const openLink = $("pair-away-open");
+    const hint = $("pair-away-hint");
+    const spare = $("pair-away-spare");
+    const qrFrame = $("pair-away-qr-frame");
+
+    if (intro) {
+      setText(
+        intro,
+        onTailscale
+          ? "You’re on your away address now. Add it to your Home Screen to keep it."
+          : "Reach this Velvet from a hotel or a friend’s place. Tailscale needs to be on this phone too.",
+      );
+    }
+    if (urlNode) {
+      urlNode.dataset.raw = away.displayUrl;
+      setText(urlNode, away.displayUrl);
+    }
+    if (nameNode) {
+      nameNode.hidden = !away.nameUrl;
+      if (away.nameUrl) setText(nameNode, `Also trusted: ${away.nameUrl}`);
+    }
+    if (openLink) {
+      openLink.hidden = onTailscale;
+      openLink.href = away.openUrl;
+    }
+    if (hint) {
+      hint.hidden = onTailscale;
+      setText(hint, "Opening it now is a good test. If it loads, add it to your Home Screen and it works from anywhere.");
+    }
+    if (spare) {
+      spare.href = away.spareHref;
+    }
+    if (onTailscale) {
+      if (qrFrame) qrFrame.hidden = true;
+      revokePairAwayQrUrl();
+    } else if (panel.open) {
+      refreshPairAwayQr();
+    } else if (qrFrame) {
+      qrFrame.hidden = true;
+    }
   }
 
   function cleanRootUrl(raw) {
@@ -6131,6 +6373,10 @@
     if (nativeShare) {
       nativeShare.hidden = typeof navigator?.share !== "function";
     }
+    const shareNote = $("pair-share-note");
+    if (shareNote) {
+      setText(shareNote, isTailscaleOrigin(location, info) ? PAIR_SHARE_AWAY_NOTE : PAIR_SHARE_LAN_NOTE);
+    }
     refreshPairQr(share.target);
   }
 
@@ -6158,24 +6404,34 @@
       setText(pairCodeNode, spacedCode);
       if (rawCode) {
         const brainName = info.brain_name || "Velvet Brain";
+        const onTailscale = isTailscaleOrigin(location, info);
         pairStatus.hidden = false;
-        setText($("pair-status-title"), authToken ? "This phone is paired" : "Connected on LAN");
-        setText($("pair-status-detail"), `${brainName} is ready on this network.`);
+        setText(
+          $("pair-status-title"),
+          authToken ? "This phone is paired" : onTailscale ? "Connected over Tailscale" : "Connected on LAN",
+        );
+        setText(
+          $("pair-status-detail"),
+          `${brainName} is ready${onTailscale ? " over Tailscale." : " on this network."}`,
+        );
         pairShare.hidden = false;
         pairShare.open = false;
         pairManual.open = false;
         renderPairAddPhone(info);
+        renderPairAway(info);
       } else {
         pairStatus.hidden = true;
         pairShare.hidden = true;
         pairShare.open = false;
         pairManual.open = true;
         renderPairAddPhone(null);
+        renderPairAway(info);
       }
       fact(list, "Name", info.brain_name);
       if (info.mdns_url) fact(list, "Local name", info.mdns_url);
       fact(list, "LAN", info.lan_url);
-      fact(list, "Tailscale", info.tailscale_url);
+      fact(list, "Away address", info.tailscale_url);
+      if (info.tailscale_name_url) fact(list, "Away name", info.tailscale_name_url);
       fact(list, "Remote", info.remote_url);
     } else {
       pairingInfoCache = null;
@@ -6185,6 +6441,7 @@
       pairShare.open = false;
       pairManual.open = true;
       renderPairAddPhone(null);
+      renderPairAway(null);
     }
     if (health.status === "fulfilled" && health.value && typeof health.value === "object") {
       for (const [key, value] of Object.entries(health.value)) {
@@ -6212,6 +6469,7 @@
     $("pair-feedback").hidden = true;
     $("pair-manual").open = !isLive();
     $("pair-share").open = false;
+    if ($("pair-away")) $("pair-away").open = false;
     $("brain-diagnostics").open = false;
     updatePairSubmit();
     openSheet($("pairing-sheet"));
@@ -6220,7 +6478,25 @@
 
   $("pairing-sheet")?.addEventListener("close", () => {
     pairQrRequest += 1;
+    pairAwayQrRequest += 1;
     revokePairQrUrl();
+    revokePairAwayQrUrl();
+  });
+
+  $("pair-away")?.addEventListener("toggle", () => {
+    const panel = $("pair-away");
+    if (!panel?.open || !pairingInfoCache) return;
+    const away = resolveAwayShare(pairingInfoCache);
+    if (away.available && !isTailscaleOrigin(location, pairingInfoCache)) {
+      refreshPairAwayQr();
+    }
+  });
+
+  $("pair-away-copy")?.addEventListener("click", async () => {
+    haptic(6);
+    const node = $("pair-away-url");
+    if (!node) return;
+    toast((await copyText(node)) ? "Away link copied" : "Selected. Use your phone’s copy action.");
   });
 
   for (const btn of [$("pair-target-mdns"), $("pair-target-lan")].filter(Boolean)) {
@@ -10763,7 +11039,11 @@
       fact(facts, "FFmpeg", d.ffmpeg.available ? (d.ffmpeg.version || "Available") : "Not found");
     }
     if (d.lan_url) fact(facts, "LAN", d.lan_url);
-    if (d.tailscale_url) fact(facts, "Tailscale", d.tailscale_url);
+    if (d.tailscale_url) {
+      writeCachedAwayUrl(d.tailscale_url);
+      fact(facts, "Away address", d.tailscale_url);
+    }
+    if (d.tailscale_name_url) fact(facts, "Away name", d.tailscale_name_url);
     fact(facts, "Auth", d.require_auth ? "Token required" : "Open LAN");
     const plugins = Array.isArray(d.plugins) ? d.plugins : [];
     fact(facts, "Plugins", `${plugins.length} loaded`);
@@ -15064,6 +15344,11 @@
       loadSetupStatus,
       loadPairing,
       resolvePairShare,
+      resolveAwayShare,
+      buildAwaySpareHref,
+      isTailscaleOrigin,
+      renderPairAway,
+      showAwayRecoveryHintIfEligible,
       loadPlaybackPrefs,
       applyPlaybackPrefs,
       patchPlaybackPrefs,

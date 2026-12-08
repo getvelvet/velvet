@@ -56,7 +56,7 @@ test("sync-assets.sh --check reports the checked-in assets as current", () => {
 
 test("every asset a page references exists on disk", async () => {
   const app = createApp();
-  const pages = await Promise.all(["/", "/cla", "/nope"].map(async (path) => (await app.request(path)).text()));
+  const pages = await Promise.all(["/", "/away", "/cla", "/nope"].map(async (path) => (await app.request(path)).text()));
   const css = readFileSync(join(pub, "assets/site.css"), "utf8");
   const referenced = new Set<string>();
   for (const page of pages) for (const match of page.matchAll(/(?:src|href|content)="(?:https:\/\/getvelvet\.tv)?(\/assets\/[^"?#]+)/g)) referenced.add(match[1]!);

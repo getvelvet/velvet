@@ -155,6 +155,7 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
 
     let addr = listener.local_addr()?;
     state.note_bound_addr(addr);
+    let tailscale_watcher_handle = state.spawn_tailscale_watcher();
     let pairing = state.pairing_info();
     match state.write_first_run_setup_link().await {
         Ok(Some(path)) => {
@@ -179,6 +180,7 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
         )?;
         // The startup receipt has already been written to stdout.
         let served = http::serve_until(listener, state, http::shutdown_signal()).await;
+        tailscale_watcher_handle.abort();
         if let Some(handle) = update_checker_handle {
             handle.abort();
         }
@@ -189,6 +191,7 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
         return Ok(0);
     }
     let served = http::serve_until(listener, state, http::shutdown_signal()).await;
+    tailscale_watcher_handle.abort();
     if let Some(handle) = update_checker_handle {
         handle.abort();
     }

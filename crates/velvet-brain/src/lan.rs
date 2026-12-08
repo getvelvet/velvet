@@ -1,7 +1,8 @@
 //! LAN and Tailscale address selection shared by `serve`, `init`, and `doctor`.
 #![cfg_attr(target_os = "macos", allow(dead_code))]
 
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Candidate {
@@ -23,6 +24,220 @@ pub(crate) fn is_tailscale_ip(ip: IpAddr, interface: &str) -> bool {
                     || (cfg!(target_os = "macos") && lower.starts_with("utun")))
         }
         IpAddr::V6(ip) => v6(ip),
+    }
+}
+
+/// Return true if `ip` belongs to Tailscale's address space (CGNAT 100.64/10 or
+/// Tailscale ULA fd7a:115c:a1e0::/48) regardless of interface name.
+pub(crate) fn is_tailscale_addr(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => u32::from(v4) >> 22 == u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22,
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+fn bind_host_ip(bind_addr: &str) -> Option<IpAddr> {
+    if let Ok(sock) = bind_addr.parse::<SocketAddr>() {
+        return Some(sock.ip());
+    }
+    let host = bind_addr
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(bind_addr)
+        .trim_matches(['[', ']']);
+    host.parse::<IpAddr>().ok()
+}
+
+/// True when the listener bind address can serve traffic on `ip` (wildcard bind
+/// or bound directly to `ip`).
+pub(crate) fn bind_allows_tailscale_ip(bind_addr: &str, ip: IpAddr) -> bool {
+    match bind_host_ip(bind_addr) {
+        Some(bound) if bound.is_unspecified() => true,
+        Some(bound) => bound.to_canonical() == ip.to_canonical(),
+        None => false,
+    }
+}
+
+/// True when the listener bind address can serve Tailscale traffic at all
+/// (wildcard bind or bound directly to a Tailscale address).
+pub(crate) fn bind_allows_tailscale(bind_addr: &str) -> bool {
+    match bind_host_ip(bind_addr) {
+        Some(bound) => bound.is_unspecified() || is_tailscale_addr(bound),
+        None => false,
+    }
+}
+
+/// Pick the best Tailscale interface IP for `bind_addr`, preferring IPv4
+/// (`100.64.0.0/10`) over IPv6 (`fd7a:115c:a1e0::/48`).
+pub(crate) fn pick_tailscale_ip(interfaces: &[(String, IpAddr)], bind_addr: &str) -> Option<IpAddr> {
+    interfaces
+        .iter()
+        .filter(|(name, ip)| is_tailscale_ip(*ip, name) && bind_allows_tailscale_ip(bind_addr, *ip))
+        .map(|(_, ip)| *ip)
+        .min_by_key(|ip| match ip {
+            IpAddr::V4(v4) => (0u8, u128::from(u32::from(*v4))),
+            IpAddr::V6(v6) => (1u8, u128::from(*v6)),
+        })
+}
+
+pub(crate) fn format_http_ip_url(ip: IpAddr, port: u16) -> String {
+    match (ip, port) {
+        (IpAddr::V4(v4), 80) => format!("http://{v4}"),
+        (IpAddr::V4(v4), p) => format!("http://{v4}:{p}"),
+        (IpAddr::V6(v6), 80) => format!("http://[{v6}]"),
+        (IpAddr::V6(v6), p) => format!("http://[{v6}]:{p}"),
+    }
+}
+
+pub(crate) fn format_http_host_url(host: &str, port: u16) -> String {
+    if port == 80 {
+        format!("http://{host}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
+/// Detect the local Tailscale HTTP URL when the bind address listens on it.
+pub(crate) fn infer_tailscale_url(bind_addr: &str, port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    let interfaces: Vec<(String, IpAddr)> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|iface| {
+            let ip = iface.ip();
+            (iface.name, ip)
+        })
+        .collect();
+    pick_tailscale_ip(&interfaces, bind_addr).map(|ip| format_http_ip_url(ip, port))
+}
+
+/// Shared Tailscale URL resolver used by `BrainState`, `init`, and `doctor`.
+/// Explicit config wins verbatim (required for `tailscale serve` HTTPS);
+/// otherwise auto-detect `100.x` (then `fd7a:…`) when the listener bind allows it.
+pub(crate) fn resolve_tailscale_url(
+    configured: Option<&str>,
+    bind_addr: &str,
+    port: u16,
+) -> Option<String> {
+    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(raw.to_owned());
+    }
+    infer_tailscale_url(bind_addr, port)
+}
+
+/// Validate and normalize a Tailscale MagicDNS FQDN (`<host>.<tailnet>.ts.net`).
+/// Rejects bare names, non-`.ts.net` hosts, wildcards, and malformed DNS labels.
+pub(crate) fn normalize_tailscale_dns_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.ends_with(".ts.net") {
+        return None;
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 3 {
+        return None;
+    }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return None;
+        }
+    }
+    Some(trimmed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TailscaleCliStatus {
+    NotFound,
+    Stopped,
+    Running { dns_name: Option<String> },
+}
+
+pub(crate) fn parse_tailscale_status_json(raw: &str) -> Option<TailscaleCliStatus> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let backend = value.get("BackendState").and_then(|v| v.as_str());
+    match backend {
+        Some("Running") => {
+            let dns_name = value
+                .get("Self")
+                .and_then(|s| s.get("DNSName"))
+                .and_then(|v| v.as_str())
+                .and_then(normalize_tailscale_dns_name);
+            Some(TailscaleCliStatus::Running { dns_name })
+        }
+        Some(_) => Some(TailscaleCliStatus::Stopped),
+        None => None,
+    }
+}
+
+fn find_tailscale_cli() -> Option<std::path::PathBuf> {
+    if let Ok(path) = which_in_path("tailscale") {
+        return Some(path);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let app_cli = std::path::PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
+        if app_cli.is_file() {
+            return Some(app_cli);
+        }
+    }
+    None
+}
+
+fn which_in_path(name: &str) -> Result<std::path::PathBuf, ()> {
+    let path_var = std::env::var_os("PATH").ok_or(())?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Ok(exe);
+            }
+        }
+    }
+    Err(())
+}
+
+/// Best-effort bounded probe of the local Tailscale CLI (`tailscale status --json`).
+/// Never blocks for more than 2 seconds and returns `NotFound` when unavailable.
+pub(crate) async fn probe_tailscale_cli() -> TailscaleCliStatus {
+    let Some(cli) = find_tailscale_cli() else {
+        return TailscaleCliStatus::NotFound;
+    };
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new(&cli)
+            .args(["status", "--json"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    let Ok(Ok(output)) = output else {
+        return TailscaleCliStatus::Stopped;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    if let Some(parsed) = parse_tailscale_status_json(&text) {
+        return parsed;
+    }
+    if output.status.success() {
+        TailscaleCliStatus::Running { dns_name: None }
+    } else {
+        TailscaleCliStatus::Stopped
     }
 }
 
@@ -219,5 +434,71 @@ mod tests {
         assert!(!is_tailscale_ip("100.64.10.1".parse().unwrap(), "Ethernet"));
         assert!(!is_tailscale_ip("192.168.1.1".parse().unwrap(), "Tailscale"));
         assert!(is_tailscale_ip("fd7a:115c:a1e0::1".parse().unwrap(), "Tailscale"));
+    }
+
+    #[test]
+    fn tailscale_pick_respects_bind_addr_and_prefers_ipv4() {
+        let ifaces = vec![
+            ("tailscale0".into(), "fd7a:115c:a1e0::42".parse().unwrap()),
+            ("tailscale0".into(), "100.64.10.20".parse().unwrap()),
+            ("eth0".into(), "192.168.1.50".parse().unwrap()),
+        ];
+        assert_eq!(
+            pick_tailscale_ip(&ifaces, "0.0.0.0:7420"),
+            Some("100.64.10.20".parse().unwrap())
+        );
+        assert_eq!(
+            pick_tailscale_ip(&ifaces, "[::]:7420"),
+            Some("100.64.10.20".parse().unwrap())
+        );
+        assert_eq!(
+            pick_tailscale_ip(&ifaces, "100.64.10.20:7420"),
+            Some("100.64.10.20".parse().unwrap())
+        );
+        // Bound to LAN or loopback: never falsely advertise Tailscale.
+        assert_eq!(pick_tailscale_ip(&ifaces, "192.168.1.50:7420"), None);
+        assert_eq!(pick_tailscale_ip(&ifaces, "127.0.0.1:7420"), None);
+    }
+
+    #[test]
+    fn normalizes_and_validates_tailscale_dns_names() {
+        assert_eq!(
+            normalize_tailscale_dns_name("Home-Box.Tail9c2a.ts.net."),
+            Some("home-box.tail9c2a.ts.net".into())
+        );
+        // Bare hostnames, two-label names, non-.ts.net domains, wildcards rejected.
+        for bad in [
+            "",
+            "my-mac",
+            "ts.net",
+            "example.com",
+            "*.tail9c2a.ts.net",
+            "-bad.tail9c2a.ts.net",
+            "bad-.tail9c2a.ts.net",
+            "bad host.tail9c2a.ts.net",
+        ] {
+            assert_eq!(normalize_tailscale_dns_name(bad), None, "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn parses_tailscale_status_json() {
+        let running = r#"{"BackendState":"Running","Self":{"DNSName":"theater.tail1234.ts.net."}}"#;
+        assert_eq!(
+            parse_tailscale_status_json(running),
+            Some(TailscaleCliStatus::Running {
+                dns_name: Some("theater.tail1234.ts.net".into()),
+            })
+        );
+        let stopped = r#"{"BackendState":"Stopped","Self":{"DNSName":"theater.tail1234.ts.net."}}"#;
+        assert_eq!(
+            parse_tailscale_status_json(stopped),
+            Some(TailscaleCliStatus::Stopped)
+        );
+        let no_dns = r#"{"BackendState":"Running","Self":{"DNSName":""}}"#;
+        assert_eq!(
+            parse_tailscale_status_json(no_dns),
+            Some(TailscaleCliStatus::Running { dns_name: None })
+        );
     }
 }

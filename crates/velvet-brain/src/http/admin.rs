@@ -493,6 +493,9 @@ pub(super) fn host_allowed(raw: &str, state: &BrainState) -> bool {
         || state
             .mdns_host()
             .is_some_and(|active| active.eq_ignore_ascii_case(&req_host))
+        || state
+            .tailscale_dns_name()
+            .is_some_and(|active| active.eq_ignore_ascii_case(&req_host))
         || req_host
             .strip_prefix("velvet-")
             .and_then(|host| host.strip_suffix(".local"))
@@ -629,6 +632,7 @@ async fn diagnostics(
         uptime_secs: state.started.elapsed().as_secs(),
         lan_url: pairing.lan_url,
         tailscale_url: pairing.tailscale_url,
+        tailscale_name_url: pairing.tailscale_name_url,
         require_auth: state.config.require_auth,
         needs_setup,
         ranker: velvet_ranker::kernel_engine_name().into(),

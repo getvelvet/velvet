@@ -855,6 +855,8 @@ pub struct PairingInfo {
     pub brain_name: String,
     pub lan_url: String,
     pub tailscale_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_name_url: Option<String>,
     pub pair_code: String,
     pub remote_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1111,6 +1113,8 @@ pub struct DiagnosticsReport {
     pub uptime_secs: u64,
     pub lan_url: String,
     pub tailscale_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_name_url: Option<String>,
     pub require_auth: bool,
     pub needs_setup: bool,
     pub ranker: String,

@@ -84,6 +84,28 @@ struct ReadAheadDoctorStatus {
     max_total_mib: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TailscaleState {
+    Running,
+    Stopped,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TailscaleSource {
+    Config,
+    Detected,
+    None,
+}
+
+#[derive(Serialize)]
+struct TailscaleDoctorStatus {
+    state: TailscaleState,
+    source: TailscaleSource,
+}
+
 #[derive(Serialize)]
 struct Doctor {
     #[serde(flatten)]
@@ -101,6 +123,7 @@ struct Doctor {
     debrid_plugin_installed: bool,
     custom_addon_configured: bool,
     readahead: ReadAheadDoctorStatus,
+    tailscale: TailscaleDoctorStatus,
     host: HostDiagnostics,
     next_steps: Vec<String>,
 }
@@ -222,6 +245,8 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         Some(report) => (report, true),
         None => offline(&config, probe && !brain_reachable, &mut steps).await?,
     };
+
+    let tailscale = inspect_tailscale(&config, external_brain, &diagnostics).await;
 
     let host = inspect_host(
         &config,
@@ -348,10 +373,62 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
             max_stream_mib: config.readahead.max_stream_mib,
             max_total_mib: config.readahead.max_total_mib,
         },
+        tailscale,
         host,
         next_steps: steps,
     })
     .map(|output| output.failed(!healthy))
+}
+
+async fn inspect_tailscale(
+    config: &BrainConfig,
+    external_brain: bool,
+    diagnostics: &DiagnosticsReport,
+) -> TailscaleDoctorStatus {
+    if external_brain {
+        return if diagnostics.tailscale_url.is_some() {
+            TailscaleDoctorStatus {
+                state: TailscaleState::Running,
+                source: TailscaleSource::Detected,
+            }
+        } else {
+            TailscaleDoctorStatus {
+                state: TailscaleState::NotFound,
+                source: TailscaleSource::None,
+            }
+        };
+    }
+    let has_config = config
+        .tailscale_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_url = diagnostics.tailscale_url.is_some();
+    let cli = crate::lan::probe_tailscale_cli().await;
+    let state = match cli {
+        crate::lan::TailscaleCliStatus::Running { .. } => TailscaleState::Running,
+        crate::lan::TailscaleCliStatus::Stopped => {
+            if has_url {
+                TailscaleState::Running
+            } else {
+                TailscaleState::Stopped
+            }
+        }
+        crate::lan::TailscaleCliStatus::NotFound => {
+            if has_url {
+                TailscaleState::Running
+            } else {
+                TailscaleState::NotFound
+            }
+        }
+    };
+    let source = if has_config {
+        TailscaleSource::Config
+    } else if has_url {
+        TailscaleSource::Detected
+    } else {
+        TailscaleSource::None
+    };
+    TailscaleDoctorStatus { state, source }
 }
 
 async fn inspect_host(
@@ -713,6 +790,7 @@ async fn offline(
             uptime_secs: 0,
             lan_url,
             tailscale_url,
+            tailscale_name_url: None,
             require_auth: config.require_auth,
             needs_setup: !config.has_local_libraries()
                 && !has_enabled_adapter

@@ -1415,6 +1415,11 @@ button {
   place-items: center;
   overflow: hidden;
 }
+.pair-qr-frame-sm {
+  width: 112px;
+  height: 112px;
+  border-radius: 12px;
+}
 .pair-qr-img {
   display: block;
   width: 100%;
@@ -1453,6 +1458,32 @@ button {
 .pair-share-note {
   margin-top: 12px;
   margin-bottom: 0;
+}
+.pair-away-alt {
+  margin: -4px 0 0;
+  font-size: 12px;
+}
+.pair-away-spare {
+  margin: 10px 0 0;
+}
+.pair-away-spare a,
+#pair-away-open {
+  text-decoration: none;
+}
+.away-recovery-hint {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.away-recovery-hint a {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 @media (max-width: 380px) {
   .pair-qr-row {

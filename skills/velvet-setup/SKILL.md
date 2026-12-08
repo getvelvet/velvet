@@ -448,6 +448,21 @@ configured (names and status only), TVs connected, audio profiles, and how to op
 
 ---
 
+## Away from home
+
+When the user asks how to reach their home Velvet Brain while traveling (hotel, office, friend's place):
+
+1. Run `velvet-brain doctor --json` (or `velvet_doctor` via MCP). Read `tailscale_url`, `tailscale_name_url`, and `tailscale.state`.
+2. If `tailscale.state` is `"running"` and `tailscale_url` is set, answer in one message:
+   *"Turn Tailscale on, on your phone or laptop, then open `<tailscale_url>/remote`."*
+   Mention `https://getvelvet.tv/away` if they want a spare launcher or step-by-step refresher later.
+3. If `tailscale.state` is `"stopped"` or `"not_found"`, offer to start or install Tailscale on the Brain host (ask first). No `velvet.toml` edit is required afterwards — Velvet auto-detects its Tailscale IP and exact MagicDNS `.ts.net` name automatically.
+4. For optional HTTPS without `:7420`, use `tailscale serve --bg 7420` and `velvet-brain config set brain.tailscale_url https://<host>.<tailnet>.ts.net --json`.
+5. If `brain.require_auth = true`, phones pair once on the away origin (ideally tested once at home from **Phone Pairing → Away from home**); TVs enroll with the 8-digit code in `<data_dir>/tv-pairing-code`.
+6. Never suggest port-forwarding `7420` to the internet, and never send the user's Tailscale address to any third-party service.
+
+---
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
@@ -460,7 +475,7 @@ configured (names and status only), TVs connected, audio profiles, and how to op
 | macOS: Brain unreachable after Mac sits idle | macOS put the host to sleep | Disable automatic sleep in System Settings → Energy / Battery (Velvet re-announces mDNS and rescans local libraries automatically on wake) |
 | macOS: `service install` fails over SSH with `no_gui_session` | No logged-in GUI session (`gui/<uid>`) | The plist is installed and loads at next GUI login; for headless Macs, enable automatic login (or run `velvet-brain serve` in a session) |
 | Video plays, **no audio** on an optical soundbar | DD+/TrueHD over S/PDIF | Set the device to `optical_spdif` (Step 5) |
-| Remote access away from home | Not exposed beyond the LAN (good) | Install Tailscale on the brain host, `velvet config set brain.tailscale_url http://<host>.<tailnet>.ts.net:7420 --json`, and open `/remote` over the tailnet. With `brain.require_auth` on, each Android/Fire TV enrolls once with the eight-digit code in `<data_dir>/tv-pairing-code` on the Brain host (confirm the fingerprint the TV shows against the Brain startup log); phones pair with the regular pairing code. Rely on Tailscale ACLs and never port-forward 7420 to the internet |
+| Remote access away from home | Not exposed beyond the LAN (good) | See **Away from home** above: install/start Tailscale on the brain host and device, then open `<tailscale_url>/remote` (auto-detected by `velvet-brain doctor --json` and **Phone Pairing → Away from home**, or use `https://getvelvet.tv/away`). Only set `brain.tailscale_url` manually if you want custom HTTPS via `tailscale serve`. Never port-forward 7420 to the internet |
 | `doctor` shows `plugins: []` | `brain.plugins_dir` points at the wrong place | Binary: `~/.local/share/velvet/plugins` (Linux/macOS) or `%LOCALAPPDATA%\Velvet\plugins` (Windows). Docker: built in at `/usr/share/velvet/plugins` |
 | Slot `invalid` after paste | Wrong or revoked key | Fresh `setup-url`; ask the user to re-copy from the provider's account page |
 | `setup-url`, `doctor`, or MCP fails with `401` / `SETUP_TOKEN_REQUIRED` | No admin token: CLI run as a different user or on another machine, `admin.token` not private, or the brain restarted since `VELVET_ADMIN_TOKEN` was exported | Run `velvet …` on the brain host as the brain's user (Docker: `docker compose exec`). Remotely, the user re-exports `VELVET_ADMIN_TOKEN` from the new `<data_dir>/admin.token`, or uses a paired `VELVET_BEARER_TOKEN` |

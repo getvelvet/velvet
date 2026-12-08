@@ -99,6 +99,8 @@
       </div>
     </header>
 
+    <p class="away-recovery-hint" id="away-recovery-hint" role="status" hidden>Not at home? <a id="away-recovery-link" href="#" rel="noreferrer noopener">Open your away address.</a></p>
+
     <section class="setup-banner" id="setup-banner" aria-label="Brain setup notice" hidden>
       <div class="setup-banner-copy">
         <p class="setup-banner-title">Finish brain setup</p>
@@ -694,6 +696,39 @@
         </div>
         <p class="pair-hint pair-share-note" id="pair-share-note">Scan on the same Wi-Fi, tap Allow if asked for Local Network access, then Add to Home Screen for a full-screen remote.</p>
       </section>
+
+      <details class="panel pair-manual pair-away" id="pair-away">
+        <summary class="pair-manual-summary">Away from home</summary>
+        <div class="pair-away-ready" id="pair-away-ready" hidden>
+          <p class="pair-hint" id="pair-away-intro"></p>
+          <div class="pair-qr-row">
+            <div class="pair-qr-frame pair-qr-frame-sm" id="pair-away-qr-frame" hidden>
+              <img class="pair-qr-img" id="pair-away-qr-img" width="112" height="112" alt="QR code to open Velvet away from home" decoding="async">
+            </div>
+            <div class="pair-share-meta">
+              <p class="pair-share-url mono wrap" id="pair-away-url"></p>
+              <p class="pair-hint pair-away-alt mono wrap" id="pair-away-name-url" hidden></p>
+              <div class="pair-share-actions">
+                <a class="btn-primary pair-share-btn" id="pair-away-open" href="#" rel="noreferrer noopener">Open away address</a>
+                <button type="button" class="btn-secondary pair-share-btn" id="pair-away-copy">
+                  <svg class="icon btn-icon" aria-hidden="true"><use href="#i-copy"/></svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <p class="pair-hint pair-share-note" id="pair-away-hint"></p>
+          <p class="pair-away-spare">
+            <a class="text-button" id="pair-away-spare" href="https://getvelvet.tv/away" target="_blank" rel="noreferrer noopener">Keep a spare at getvelvet.tv/away</a>
+          </p>
+        </div>
+        <div class="pair-away-empty" id="pair-away-empty">
+          <p class="pair-hint">Velvet can follow you out the door with Tailscale, a free private link between your own devices. Put it on your home computer and this phone, then come back here.</p>
+          <p class="pair-away-spare">
+            <a class="text-button" id="pair-away-guide" href="https://getvelvet.tv/away" target="_blank" rel="noreferrer noopener">How it works</a>
+          </p>
+        </div>
+      </details>
 
       <details class="panel pair-manual" id="pair-manual">
         <summary class="pair-manual-summary">Enter a TV code</summary>

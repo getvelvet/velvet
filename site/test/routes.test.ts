@@ -5,7 +5,8 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import vm from "node:vm";
 import { createApp, bodyOf } from "./helpers.ts";
 
 const APK = "https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk";
@@ -61,7 +62,7 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, LG webOS 
 
 test("brand rule: pages carry the Velvet v3 lockup in navigation and Notched Swatch favicon", async () => {
   const app = createApp();
-  for (const path of ["/", "/cla", "/missing"]) {
+  for (const path of ["/", "/away", "/cla", "/missing"]) {
     const html = await (await app.request(path)).text();
     assert.equal(html.match(/class="brand-lockup"/g)?.length, 1, `${path} shows the inline Velvet v3 lockup once`);
     assert.ok(html.includes("wordmark-swatch-against") && html.includes("wordmark-swatch-sheen"), `${path} carries dyeable Notched Swatch paths`);
@@ -72,7 +73,7 @@ test("brand rule: pages carry the Velvet v3 lockup in navigation and Notched Swa
 
 test("HTML responses carry a strict content security policy and no inline script or style", async () => {
   const app = createApp();
-  for (const path of ["/", "/cla", "/nope"]) {
+  for (const path of ["/", "/away", "/cla", "/nope"]) {
     const response = await app.request(path);
     const csp = response.headers.get("Content-Security-Policy") ?? "";
     assert.match(csp, /default-src 'none'/);
@@ -463,4 +464,112 @@ test("commands wrap at slashes, never inside a flag, and copy as written", async
   // Stripping the wrap hints gives back exactly the command text.
   const block = /<pre id="cmd-agent"[^>]*><code>([\s\S]*?)<\/code><\/pre>/.exec(html)?.[1] ?? "";
   assert.equal(block.replace(/<[^>]+>/g, ""), "npx skills add getvelvet/velvet --skill velvet-setup");
+});
+
+test("GET / leads with core value and Install before the slim Swatch separator", async () => {
+  const html = await (await createApp().request("/")).text();
+  const heroIdx = html.indexOf('id="hero-title"');
+  const featuresIdx = html.indexOf('id="features"');
+  const installIdx = html.indexOf('id="install"');
+  const galleryIdx = html.indexOf('id="gallery"');
+  const swatchIdx = html.indexOf('id="swatch-book"');
+  const roadmapIdx = html.indexOf('id="roadmap"');
+  assert.ok(heroIdx > 0 && heroIdx < featuresIdx, "Why Velvet sits immediately below hero");
+  assert.ok(featuresIdx < installIdx, "Install follows core advantages");
+  assert.ok(installIdx < galleryIdx, "Install sits above gallery");
+  assert.ok(galleryIdx < swatchIdx && swatchIdx < roadmapIdx, "Swatch Book is a slim separator lower on the page");
+  assert.ok(html.includes("Away, with nothing to set up"));
+  assert.ok(html.includes('href="/away"'));
+});
+
+test("GET /away renders zero-knowledge launcher and /connect, /travel, /remote 302 to /away", async () => {
+  const app = createApp();
+  const res = await app.request("/away");
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.ok(html.includes("Your Velvet, from anywhere."));
+  assert.ok(html.includes("http://100.101.102.103:7420/remote"));
+  assert.ok(html.includes("http://&lt;tailscale-address&gt;:7420/remote"));
+  assert.ok(html.includes("data-away-form novalidate hidden"), "form stays hidden without JS so GET cannot leak addresses");
+  assert.ok(html.includes("Didn’t open?"));
+  assert.ok(html.includes("On a hotel TV"));
+  assert.ok(html.includes("Ask your home AI agent"));
+  assert.ok(html.includes("A lock icon and a shorter address"));
+  assert.ok(html.includes("What this page knows"));
+
+  for (const alias of ["/connect", "/travel", "/remote"]) {
+    const redir = await app.request(alias);
+    assert.equal(redir.status, 302, `${alias} redirects`);
+    assert.equal(redir.headers.get("Location"), "/away");
+    assert.equal(redir.headers.get("Cache-Control"), "no-store");
+  }
+});
+
+test("site.js parseAwayAddress enforces private/Tailscale allowlist and parseAwayHandoff validates fragments", () => {
+  type AwayTestApi = {
+    parseAwayAddress: (raw: string) => { ok: boolean; kind?: string; remoteUrl?: string; launchUrl?: string; note?: string; error?: string };
+    parseAwayHandoff: (hash: string) => { name: string; away: string; home: string } | null;
+  };
+  const jsPath = join(fileURLToPath(new URL("../public/assets/site.js", import.meta.url)));
+  const source = readFileSync(jsPath, "utf8");
+  const box: { api: AwayTestApi | null } = { api: null };
+  const fakeDoc = {
+    documentElement: { classList: { add() {} }, setAttribute() {}, removeAttribute() {}, hasAttribute: () => false },
+    addEventListener() {},
+  };
+  const win: Record<string, unknown> = {
+    location: { pathname: "/away", search: "", hash: "", assign() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    __VELVET_SITE_TEST__: (api: AwayTestApi) => {
+      box.api = api;
+    },
+  };
+  vm.runInNewContext(source, { window: win, document: fakeDoc, URL, URLSearchParams, Date });
+  assert.ok(box.api, "site.js exported test helpers");
+  const api = box.api;
+
+  const ip = api.parseAwayAddress("100.64.10.20");
+  assert.equal(ip.ok, true);
+  assert.equal(ip.kind, "tailscale");
+  assert.equal(ip.remoteUrl, "http://100.64.10.20:7420/remote");
+
+  const dns = api.parseAwayAddress("Home-Box.Tail9c2a.ts.net");
+  assert.equal(dns.ok, true);
+  assert.equal(dns.remoteUrl, "http://home-box.tail9c2a.ts.net:7420/remote");
+
+  const httpsServe = api.parseAwayAddress("https://home-box.tail9c2a.ts.net/anything?foo=1#pair=482913");
+  assert.equal(httpsServe.ok, true);
+  assert.equal(httpsServe.remoteUrl, "https://home-box.tail9c2a.ts.net/remote");
+  assert.equal(httpsServe.launchUrl, "https://home-box.tail9c2a.ts.net/remote#pair=482913");
+
+  const lan = api.parseAwayAddress("192.168.1.50");
+  assert.equal(lan.ok, true);
+  assert.equal(lan.kind, "lan");
+  assert.match(lan.note ?? "", /home Wi-Fi/);
+
+  // Reject open redirects, public IPs, decimal IP tricks, bare hostnames, pair codes, and bad schemes.
+  for (const [bad, pattern] of [
+    ["https://evil.example.com", /public web address/],
+    ["8.8.8.8", /home’s internet address/],
+    ["http://134744072", /home’s internet address/],
+    ["my-mac", /ending in \.ts\.net/],
+    ["ts.net", /public web address/],
+    ["482913", /pairing code/],
+    ["javascript:alert(1)", /http or https/],
+    ["http://user:pass@100.64.10.20:7420", /username or password/],
+  ] as const) {
+    const res = api.parseAwayAddress(bad);
+    assert.equal(res.ok, false, `must reject ${bad}`);
+    assert.match(res.error ?? "", pattern, `helpful message for ${bad}`);
+  }
+
+  const handoff = api.parseAwayHandoff("#v=1&away=http%3A%2F%2F100.64.10.20%3A7420&home=http%3A%2F%2Fvelvet.local%3A7420&name=Living%20Room");
+  assert.ok(handoff);
+  assert.deepEqual({ ...handoff }, {
+    name: "Living Room",
+    away: "http://100.64.10.20:7420/remote",
+    home: "http://velvet.local:7420/remote",
+  });
+  assert.equal(api.parseAwayHandoff("#away=https://evil.com"), null);
 });

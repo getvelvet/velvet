@@ -161,6 +161,12 @@ pub struct BrainState {
     /// or `velvet-2.local` after RFC 6762 conflict resolution); `None` when
     /// mDNS advertisement is inactive (loopback or disabled).
     mdns_host: RwLock<Option<String>>,
+    /// Auto-detected Tailscale HTTP URL (`http://100.x:7420`) refreshed on bind
+    /// and by the background Tailscale watcher; overridden by `config.tailscale_url`.
+    tailscale_url: RwLock<Option<String>>,
+    /// Learned Tailscale MagicDNS FQDN (`<host>.<tailnet>.ts.net`) from the
+    /// local `tailscale` CLI, trusted by exact match in Host/CORS/WS checks.
+    tailscale_dns_name: RwLock<Option<String>>,
     /// Set once the catalog has rails; rails are only ever replaced, never
     /// all removed, so warm stays warm and skips the count query.
     catalog_warm: AtomicBool,
@@ -431,6 +437,18 @@ impl BrainState {
             .lan_url
             .clone()
             .unwrap_or_else(|| infer_lan_url(&config.bind_addr));
+        let initial_port = config
+            .bind_addr
+            .parse::<SocketAddr>()
+            .ok()
+            .map(|addr| addr.port())
+            .filter(|&port| port != 0)
+            .unwrap_or(0);
+        let tailscale_url = lan::resolve_tailscale_url(
+            config.tailscale_url.as_deref(),
+            &config.bind_addr,
+            initial_port,
+        );
         let remote_root = std::fs::canonicalize(&config.web_remote_dir).ok();
         let watch = Arc::new(watch::WatchService::new(&config.data_dir)?);
         let lan_ignition = Arc::new(lan_ignition::LanIgnitionService::with_config(
@@ -505,6 +523,8 @@ impl BrainState {
             crosswalk_write: tokio::sync::Mutex::new(()),
             lan_url: RwLock::new(lan_url),
             mdns_host: RwLock::new(None),
+            tailscale_url: RwLock::new(tailscale_url),
+            tailscale_dns_name: RwLock::new(None),
             catalog_warm: AtomicBool::new(false),
             feed_pages: Mutex::new(HashMap::new()),
             remote_root: RwLock::new(remote_root),
@@ -525,6 +545,41 @@ impl BrainState {
     /// Start the delayed, zero-telemetry background release update checker.
     pub fn spawn_update_checker(&self) -> Option<tokio::task::AbortHandle> {
         self.update_checker.spawn_background()
+    }
+
+    /// Background best-effort watcher that refreshes the local Tailscale
+    /// interface address and MagicDNS FQDN (`Self.DNSName`) without blocking
+    /// server startup.
+    pub fn spawn_tailscale_watcher(self: &Arc<Self>) -> tokio::task::AbortHandle {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                state.refresh_tailscale_async().await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        })
+        .abort_handle()
+    }
+
+    async fn refresh_tailscale_async(&self) {
+        let bind_str = self.effective_bind_addr();
+        let port = self.effective_port().unwrap_or(0);
+        if self.config.tailscale_url.is_none() {
+            let detected = lan::infer_tailscale_url(&bind_str, port);
+            *self.tailscale_url.write().unwrap() = detected;
+        }
+        if !lan::bind_allows_tailscale(&bind_str) {
+            *self.tailscale_dns_name.write().unwrap() = None;
+            return;
+        }
+        match lan::probe_tailscale_cli().await {
+            lan::TailscaleCliStatus::Running { dns_name } => {
+                *self.tailscale_dns_name.write().unwrap() = dns_name;
+            }
+            lan::TailscaleCliStatus::Stopped | lan::TailscaleCliStatus::NotFound => {
+                *self.tailscale_dns_name.write().unwrap() = None;
+            }
+        }
     }
 
     pub fn spawn_local_scanner(self: &Arc<Self>) {
@@ -1148,9 +1203,23 @@ impl BrainState {
     }
 
     pub fn note_bound_addr(&self, addr: SocketAddr) {
-        if self.bound_addr.set(addr).is_ok() && self.config.lan_url.is_none() {
-            *self.lan_url.write().unwrap() = infer_lan_url(&addr.to_string());
+        if self.bound_addr.set(addr).is_ok() {
+            let bind_str = addr.to_string();
+            if self.config.lan_url.is_none() {
+                *self.lan_url.write().unwrap() = infer_lan_url(&bind_str);
+            }
+            if self.config.tailscale_url.is_none() {
+                *self.tailscale_url.write().unwrap() =
+                    lan::infer_tailscale_url(&bind_str, addr.port());
+            }
         }
+    }
+
+    fn effective_bind_addr(&self) -> String {
+        self.bound_addr
+            .get()
+            .map(SocketAddr::to_string)
+            .unwrap_or_else(|| self.config.bind_addr.clone())
     }
 
     pub fn note_mdns_host(&self, host: &str) {
@@ -1161,6 +1230,28 @@ impl BrainState {
 
     pub fn mdns_host(&self) -> Option<String> {
         self.mdns_host.read().unwrap().clone()
+    }
+
+    pub fn note_tailscale_dns_name(&self, host: Option<&str>) {
+        *self.tailscale_dns_name.write().unwrap() =
+            host.and_then(lan::normalize_tailscale_dns_name);
+    }
+
+    pub fn tailscale_dns_name(&self) -> Option<String> {
+        self.tailscale_dns_name.read().unwrap().clone()
+    }
+
+    pub fn tailscale_url(&self) -> Option<String> {
+        self.config
+            .tailscale_url
+            .clone()
+            .or_else(|| self.tailscale_url.read().unwrap().clone())
+    }
+
+    pub fn tailscale_name_url(&self) -> Option<String> {
+        let host = self.tailscale_dns_name()?;
+        let port = self.effective_port()?;
+        Some(lan::format_http_host_url(&host, port))
     }
 
     pub(crate) fn effective_port(&self) -> Option<u16> {
@@ -1193,11 +1284,23 @@ impl BrainState {
 
     pub fn pairing_info(&self) -> PairingInfo {
         let lan_url = self.lan_url.read().unwrap().clone();
+        let tailscale_url = self.tailscale_url();
+        let tailscale_name_url = self.tailscale_name_url().filter(|name_url| {
+            let name_host = reqwest::Url::parse(name_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+            let primary_host = tailscale_url
+                .as_deref()
+                .and_then(|u| reqwest::Url::parse(u).ok())
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+            name_host.is_none() || name_host != primary_host
+        });
         PairingInfo {
             brain_name: self.config.name.clone(),
             remote_url: format!("{}/remote", lan_url.trim_end_matches('/')),
             lan_url,
-            tailscale_url: self.config.tailscale_url.clone(),
+            tailscale_url,
+            tailscale_name_url,
             pair_code: self.pair_code.read().unwrap().clone(),
             mdns_url: self.mdns_url(),
         }

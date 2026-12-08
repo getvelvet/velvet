@@ -5563,6 +5563,86 @@ test("Add another phone card prefers clean mDNS URL, toggles to LAN IP, and neve
   assert.equal(lanOnly.displayUrl, "http://192.168.1.50:7420");
 });
 
+test("Away from home panel renders LAN prep state, Tailscale active state, empty state, and never leaks codes into getvelvet.tv spare link", async () => {
+  const requested = [];
+  const pairingPayload = {
+    brain_name: "Living Room Brain",
+    lan_url: "http://192.168.1.50:7420",
+    tailscale_url: "http://100.64.10.20:7420",
+    tailscale_name_url: "http://home-box.tail9c2a.ts.net:7420",
+    mdns_url: "http://velvet.local:7420",
+    remote_url: "http://192.168.1.50:7420/remote",
+    pair_code: "482913",
+  };
+  const remote = loadRemoteHelpers({
+    href: "http://velvet.local:7420/remote",
+    dom: true,
+    fetchImpl: async (url) => {
+      requested.push(String(url));
+      if (String(url) === "/api/v1/pairing") {
+        return { ok: true, status: 200, json: async () => pairingPayload };
+      }
+      if (String(url) === "/health") {
+        return { ok: true, status: 200, json: async () => ({ status: "ok", uptime_secs: 90 }) };
+      }
+      if (String(url).startsWith("/api/v1/pairing/qr.svg")) {
+        return { ok: true, status: 200, text: async () => "<svg/>" };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+    },
+  });
+
+  await remote.api.loadPairing();
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(remote.elementById("pair-status-title").textContent, "Connected on LAN");
+  assert.equal(remote.elementById("pair-away-ready").hidden, false);
+  assert.equal(remote.elementById("pair-away-empty").hidden, true);
+  assert.equal(remote.elementById("pair-away-url").textContent, "http://100.64.10.20:7420/remote");
+  assert.equal(remote.elementById("pair-away-open").hidden, false);
+  assert.equal(remote.elementById("pair-away-open").href, "http://100.64.10.20:7420/remote");
+  const spareHref = remote.elementById("pair-away-spare").href;
+  assert.ok(spareHref.startsWith("https://getvelvet.tv/away#"));
+  assert.ok(!spareHref.includes("482913"), "pair code must never appear in getvelvet.tv fragment");
+  assert.ok(spareHref.includes("away=http%3A%2F%2F100.64.10.20%3A7420"));
+
+  // Lazy QR: not fetched until the Away panel is opened.
+  assert.ok(!requested.includes("/api/v1/pairing/qr.svg?target=tailscale"));
+  const awayDetails = remote.elementById("pair-away");
+  awayDetails.open = true;
+  awayDetails.dispatch("toggle");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(requested.includes("/api/v1/pairing/qr.svg?target=tailscale"));
+
+  // Empty state when no tailscale_url is present.
+  remote.api.renderPairAway({ brain_name: "Home", lan_url: "http://192.168.1.50:7420" });
+  assert.equal(remote.elementById("pair-away-ready").hidden, true);
+  assert.equal(remote.elementById("pair-away-empty").hidden, false);
+
+  // Viewing over Tailscale switches status title and hides redundant "Open away address" button.
+  const awayRemote = loadRemoteHelpers({
+    href: "http://100.64.10.20:7420/remote",
+    dom: true,
+    fetchImpl: async (url) => {
+      if (String(url) === "/api/v1/pairing") {
+        return { ok: true, status: 200, json: async () => pairingPayload };
+      }
+      if (String(url) === "/health") {
+        return { ok: true, status: 200, json: async () => ({ status: "ok", uptime_secs: 90 }) };
+      }
+      if (String(url).startsWith("/api/v1/pairing/qr.svg")) {
+        return { ok: true, status: 200, text: async () => "<svg/>" };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+    },
+  });
+  await awayRemote.api.loadPairing();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(awayRemote.elementById("pair-status-title").textContent, "Connected over Tailscale");
+  assert.equal(awayRemote.elementById("pair-away-open").hidden, true);
+  assert.equal(awayRemote.elementById("pair-share-note").textContent, "These links work at home, on the same Wi-Fi.");
+});
+
 test("Saved: Browse Saved section loads All/Movies/Series/Anime, Detail toggles optimistically with rollback, and WS saved_changed syncs live", async () => {
   const posted = [];
   let failNextPost = false;

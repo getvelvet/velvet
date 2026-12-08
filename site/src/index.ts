@@ -7,6 +7,7 @@ import { maintainerLogin, repoOf, repoUrl, siteOrigin, type Deps, type Env } fro
 import { htmlResponse, jsonResponse, methodNotAllowed } from "./http.ts";
 import { installPs1 } from "./install-ps1.ts";
 import { installScript } from "./install-sh.ts";
+import { renderAway } from "./pages/away.ts";
 import { renderMessagePage } from "./pages/cla.ts";
 import { renderHome } from "./pages/home.ts";
 import { handleProbeCounts, handleProbeVote } from "./probe.ts";
@@ -71,6 +72,20 @@ export async function handleRequest(request: Request, env: Env, deps: Deps = def
   switch (path) {
     case "/":
       return route("GET", () => home(request, env));
+    case "/away":
+      return route("GET", () =>
+        htmlResponse(
+          renderAway({
+            origin: siteOrigin(env, request),
+            repoUrl: repoUrl(env),
+          }),
+          { cacheControl: "public, max-age=60" },
+        ),
+      );
+    case "/connect":
+    case "/travel":
+    case "/remote":
+      return route("GET", () => new Response(null, { status: 302, headers: { Location: "/away", "Cache-Control": "no-store" } }));
     case "/apk":
       // A redirect, never a proxy: the TV downloads the signed APK straight from GitHub Releases.
       return route("GET", () => new Response(null, { status: 302, headers: { Location: apkUrl(env), "Cache-Control": "no-store" } }));

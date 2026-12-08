@@ -359,12 +359,17 @@ fn ws_origin_allowed(headers: &HeaderMap, extra: &[String]) -> bool {
 pub const PACKAGED_TV_ORIGINS: &[&str] = &["file://dev.bread.velvet-webos"];
 
 fn configured_origins(state: &BrainState) -> Vec<String> {
-    [state.config.lan_url.as_deref(), state.config.tailscale_url.as_deref()]
-        .into_iter()
-        .flatten()
-        .filter_map(origin_of)
-        .chain(mdns_origins(state))
-        .collect()
+    let tailscale_name = state.tailscale_name_url();
+    [
+        state.config.lan_url.as_deref(),
+        state.config.tailscale_url.as_deref(),
+        tailscale_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(origin_of)
+    .chain(mdns_origins(state))
+    .collect()
 }
 
 pub(crate) fn tv_api_origins(state: &BrainState) -> Vec<String> {
@@ -683,10 +688,20 @@ async fn pairing_qr(
             .unwrap_or_else(|| info.lan_url.trim_end_matches('/'))
             .trim_end_matches('/'),
         Some("lan") => info.lan_url.trim_end_matches('/'),
+        Some("tailscale") => match info.tailscale_url.as_deref() {
+            Some(url) => url.trim_end_matches('/'),
+            None => {
+                return api_error(
+                    StatusCode::NOT_FOUND,
+                    "tailscale address is not available",
+                )
+                .into_response();
+            }
+        },
         Some(_) => {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "target must be 'mdns' or 'lan'",
+                "target must be 'mdns', 'lan', or 'tailscale'",
             )
             .into_response();
         }
@@ -5903,6 +5918,66 @@ mod tests {
             .unwrap();
         assert_eq!(qr_bad.status(), StatusCode::BAD_REQUEST);
 
+        // Tailscale QR returns 404 until a Tailscale address is available.
+        let qr_ts_missing = client
+            .get(format!("{base}/api/v1/pairing/qr.svg?target=tailscale"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(qr_ts_missing.status(), StatusCode::NOT_FOUND);
+
+        // Learned Tailscale MagicDNS host is trusted by exact match only (Host + CORS).
+        state.note_tailscale_dns_name(Some("theater-box.tail9c2a.ts.net."));
+        let ts_dns_origin = format!("http://theater-box.tail9c2a.ts.net:{bound}");
+        let ts_pairing: serde_json::Value = client
+            .get(format!("{base}/api/v1/pairing"))
+            .header(header::HOST, format!("theater-box.tail9c2a.ts.net:{bound}"))
+            .header(header::ORIGIN, &ts_dns_origin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ts_pairing["tailscale_name_url"], ts_dns_origin);
+
+        // Bare hostname, sibling .ts.net host, and spoofed subdomain must stay rejected.
+        for bad_host in [
+            format!("theater-box:{bound}"),
+            format!("other.tail9c2a.ts.net:{bound}"),
+            format!("evil.theater-box.tail9c2a.ts.net:{bound}"),
+        ] {
+            let denied = client
+                .get(format!("{base}/health"))
+                .header(header::HOST, &bad_host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN, "must reject {bad_host}");
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pairing_qr_supports_tailscale_target_when_configured() {
+        let (base, _state, dir) = test_server_with(|c| {
+            c.lan_url = Some("http://192.168.1.50:7420".into());
+            c.tailscale_url = Some("http://100.64.10.20:7420".into());
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("{base}/api/v1/pairing/qr.svg?target=tailscale"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let svg = resp.text().await.unwrap();
+        assert_eq!(
+            svg,
+            crate::cli::qr::render_svg_qr("http://100.64.10.20:7420").unwrap()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

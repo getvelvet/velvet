@@ -474,6 +474,466 @@
     });
   }
 
+  // ---- Away from home zero-knowledge launcher (/away) -----------------------------------
+  var AWAY_STORE = "velvet-away-brain";
+  var AWAY_LAUNCH_SESSION = "velvet-away-launched";
+  var AWAY_RETURN_WINDOW_MS = 10 * 60 * 1000;
+
+  function parseIpv4(host) {
+    var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (!m) return null;
+    var a = Number(m[1]);
+    var b = Number(m[2]);
+    var c = Number(m[3]);
+    var d = Number(m[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return null;
+    return [a, b, c, d];
+  }
+
+  function isTailscaleIpv4(octets) {
+    return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+  }
+
+  function isPrivateOrLoopbackIpv4(octets) {
+    if (octets[0] === 10) return true;
+    if (octets[0] === 127) return true;
+    if (octets[0] === 192 && octets[1] === 168) return true;
+    if (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) return true;
+    return false;
+  }
+
+  function isTailscaleDnsName(host) {
+    if (!host || host.length > 253 || !/\.ts\.net$/.test(host)) return false;
+    var labels = host.split(".");
+    if (labels.length < 3) return false;
+    for (var i = 0; i < labels.length; i++) {
+      var label = labels[i];
+      if (!label || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function isLocalHost(host) {
+    if (host === "localhost" || host === "::1") return true;
+    if (/\.local$/.test(host) && /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host)) return true;
+    return false;
+  }
+
+  function isTailscaleIpv6(host) {
+    return /^fd7a:115c:a1e0:/i.test(host);
+  }
+
+  function parseAwayAddress(rawInput) {
+    var cleaned = String(rawInput || "")
+      .trim()
+      .replace(/^["'`<\u201c\u2018]+|["'`>\u201d\u2019]+$/g, "")
+      .replace(/\s+/g, "");
+    if (!cleaned) {
+      return { ok: false, error: "Paste your home computer’s Tailscale address first." };
+    }
+    if (/^\d{6}$/.test(cleaned)) {
+      return { ok: false, error: "That’s a pairing code. You’ll enter it after Velvet opens." };
+    }
+    var hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:(?:\/\/|[^0-9])/.test(cleaned);
+    var candidate = hasScheme ? cleaned : "http://" + cleaned;
+    var parsed;
+    try {
+      parsed = new URL(candidate);
+    } catch (error) {
+      return { ok: false, error: "That doesn’t look like an address. It should look like 100.101.102.103." };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { ok: false, error: "Velvet only opens http or https addresses on your own devices." };
+    }
+    if (parsed.username || parsed.password) {
+      return { ok: false, error: "Remove the username or password from the address." };
+    }
+    var host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+    if (!host) {
+      return { ok: false, error: "That doesn’t look like an address. It should look like 100.101.102.103." };
+    }
+    var kind = null;
+    var ipv4 = parseIpv4(host);
+    if (ipv4) {
+      if (isTailscaleIpv4(ipv4)) kind = "tailscale";
+      else if (isPrivateOrLoopbackIpv4(ipv4)) kind = "lan";
+      else {
+        return {
+          ok: false,
+          error: "That looks like your home’s internet address. Velvet can’t be reached that way, on purpose. Use the Tailscale address, which starts with 100.",
+        };
+      }
+    } else if (isTailscaleIpv6(host)) {
+      kind = "tailscale";
+    } else if (isTailscaleDnsName(host)) {
+      kind = "tailscale";
+    } else if (isLocalHost(host)) {
+      kind = "lan";
+    } else if (host.indexOf(".") === -1 && host.indexOf(":") === -1 && /^[a-z0-9-]+$/.test(host)) {
+      return {
+        ok: false,
+        error: "Almost. Use the full name ending in .ts.net, or the number starting with 100. Both are in the Tailscale app.",
+      };
+    } else if (host.indexOf(":") !== -1) {
+      return {
+        ok: false,
+        error: "That looks like an IPv6 internet address. Use your Tailscale address starting with 100. or fd7a:115c:a1e0:.",
+      };
+    } else {
+      return {
+        ok: false,
+        error: "That’s a public web address. Velvet only opens addresses on your own devices. They start with 100. or end in .ts.net.",
+      };
+    }
+
+    var port = parsed.port || (parsed.protocol === "http:" ? "7420" : "");
+    var hostPart = host.indexOf(":") !== -1 ? "[" + host + "]" : host;
+    var rootUrl = parsed.protocol + "//" + hostPart + (port ? ":" + port : "");
+    var remoteUrl = rootUrl + "/remote";
+    var pairMatch = /^#pair=(\d{6})$/.exec(parsed.hash || "");
+    var launchUrl = pairMatch ? remoteUrl + "#pair=" + pairMatch[1] : remoteUrl;
+
+    return {
+      ok: true,
+      kind: kind,
+      rootUrl: rootUrl,
+      remoteUrl: remoteUrl,
+      launchUrl: launchUrl,
+      note: kind === "lan" ? "This is a home Wi-Fi address. It only works when you’re at home." : "",
+    };
+  }
+
+  function readSavedAway() {
+    try {
+      var raw = window.localStorage.getItem(AWAY_STORE);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || typeof parsed.away !== "string") return null;
+      var validAway = parseAwayAddress(parsed.away);
+      if (!validAway.ok) return null;
+      var validHome = parsed.home ? parseAwayAddress(parsed.home) : null;
+      return {
+        name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim().slice(0, 40) : "Velvet Brain",
+        away: validAway.remoteUrl,
+        home: validHome && validHome.ok ? validHome.remoteUrl : "",
+      };
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function writeSavedAway(record) {
+    try {
+      window.localStorage.setItem(AWAY_STORE, JSON.stringify(record));
+    } catch (error) {
+      /* Private mode: launch still works for this session. */
+    }
+  }
+
+  function clearSavedAway() {
+    try {
+      window.localStorage.removeItem(AWAY_STORE);
+    } catch (error) {
+      /* ignore */
+    }
+  }
+
+  function markAwayLaunched(targetUrl) {
+    try {
+      window.sessionStorage.setItem(AWAY_LAUNCH_SESSION, JSON.stringify({ url: targetUrl, at: Date.now() }));
+    } catch (error) {
+      /* ignore */
+    }
+  }
+
+  function readRecentAwayLaunch() {
+    try {
+      var raw = window.sessionStorage.getItem(AWAY_LAUNCH_SESSION);
+      if (!raw) return null;
+      var data = JSON.parse(raw);
+      if (!data || typeof data.url !== "string" || typeof data.at !== "number") return null;
+      if (Date.now() - data.at > AWAY_RETURN_WINDOW_MS) {
+        window.sessionStorage.removeItem(AWAY_LAUNCH_SESSION);
+        return null;
+      }
+      var valid = parseAwayAddress(data.url);
+      return valid.ok ? valid.remoteUrl : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function clearAwayLaunchMark() {
+    try {
+      window.sessionStorage.removeItem(AWAY_LAUNCH_SESSION);
+    } catch (error) {
+      /* ignore */
+    }
+  }
+
+  function parseAwayHandoff(hashText) {
+    var raw = String(hashText || "").replace(/^#/, "");
+    if (!raw) return null;
+    var params = new URLSearchParams(raw);
+    var awayRaw = params.get("away") || params.get("ts") || "";
+    if (!awayRaw) return null;
+    var away = parseAwayAddress(awayRaw);
+    if (!away.ok) return null;
+    var homeRaw = params.get("home") || params.get("lan") || params.get("mdns") || "";
+    var home = homeRaw ? parseAwayAddress(homeRaw) : null;
+    var nameRaw = (params.get("name") || "Velvet Brain").trim().slice(0, 40) || "Velvet Brain";
+    return {
+      name: nameRaw,
+      away: away.remoteUrl,
+      home: home && home.ok ? home.remoteUrl : "",
+    };
+  }
+
+  function initAway(root) {
+    var handoffPanel = root.querySelector("[data-away-handoff]");
+    var returnedPanel = root.querySelector("[data-away-returned]");
+    var savedPanel = root.querySelector("[data-away-saved]");
+    var formPanel = root.querySelector("[data-away-form]");
+    var input = root.querySelector("[data-away-input]");
+    var remember = root.querySelector("[data-away-remember]");
+    var feedback = root.querySelector("[data-away-feedback]");
+    if (!formPanel || !input) return;
+
+    var pendingHandoff = null;
+    var lastLaunchedUrl = null;
+    var editing = false;
+
+    function setFeedback(message, tone) {
+      if (!feedback) return;
+      if (!message) {
+        feedback.hidden = true;
+        feedback.textContent = "";
+        feedback.removeAttribute("data-tone");
+        return;
+      }
+      feedback.hidden = false;
+      feedback.textContent = message;
+      if (tone) feedback.setAttribute("data-tone", tone);
+      else feedback.removeAttribute("data-tone");
+    }
+
+    function launchUrl(targetUrl) {
+      markAwayLaunched(targetUrl);
+      lastLaunchedUrl = targetUrl;
+      window.location.assign(targetUrl);
+    }
+
+    function render() {
+      var saved = readSavedAway();
+      if (handoffPanel) handoffPanel.hidden = true;
+      if (returnedPanel) returnedPanel.hidden = true;
+      if (savedPanel) savedPanel.hidden = true;
+      formPanel.hidden = true;
+
+      if (pendingHandoff && handoffPanel) {
+        handoffPanel.hidden = false;
+        var title = handoffPanel.querySelector("[data-away-handoff-title]");
+        var nameNode = handoffPanel.querySelector("[data-away-handoff-name]");
+        var awayNode = handoffPanel.querySelector("[data-away-handoff-away]");
+        var homeRow = handoffPanel.querySelector("[data-away-handoff-home-row]");
+        var homeNode = handoffPanel.querySelector("[data-away-handoff-home]");
+        var currentRow = handoffPanel.querySelector("[data-away-handoff-current-row]");
+        var currentNode = handoffPanel.querySelector("[data-away-handoff-current]");
+        if (title) title.textContent = saved ? "Replace your saved Velvet?" : "Save this Velvet?";
+        if (nameNode) nameNode.textContent = pendingHandoff.name;
+        if (awayNode) awayNode.textContent = pendingHandoff.away;
+        if (homeRow && homeNode) {
+          homeRow.hidden = !pendingHandoff.home;
+          homeNode.textContent = pendingHandoff.home;
+        }
+        if (currentRow && currentNode) {
+          currentRow.hidden = !saved;
+          currentNode.textContent = saved ? saved.away : "";
+        }
+        return;
+      }
+
+      if (lastLaunchedUrl && !editing && returnedPanel) {
+        returnedPanel.hidden = false;
+        return;
+      }
+
+      if (saved && !editing && savedPanel) {
+        savedPanel.hidden = false;
+        var sName = savedPanel.querySelector("[data-away-saved-name]");
+        var sUrl = savedPanel.querySelector("[data-away-saved-url]");
+        var sOpen = savedPanel.querySelector("[data-away-saved-open]");
+        var sHome = savedPanel.querySelector("[data-away-saved-home]");
+        if (sName) sName.textContent = saved.name;
+        if (sUrl) sUrl.textContent = saved.away;
+        if (sOpen) sOpen.setAttribute("href", saved.away);
+        if (sHome) {
+          sHome.hidden = !saved.home;
+          if (saved.home) sHome.setAttribute("href", saved.home);
+        }
+        return;
+      }
+
+      formPanel.hidden = false;
+    }
+
+    function consumeHashHandoff() {
+      if (!window.location.hash) return false;
+      var parsed = parseAwayHandoff(window.location.hash);
+      if (window.history && typeof window.history.replaceState === "function") {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
+      if (!parsed) return false;
+      pendingHandoff = parsed;
+      editing = false;
+      return true;
+    }
+
+    // Consume and immediately scrub any # handoff fragment without auto-saving.
+    consumeHashHandoff();
+
+    window.addEventListener("hashchange", function () {
+      if (consumeHashHandoff()) render();
+    });
+
+    lastLaunchedUrl = readRecentAwayLaunch();
+
+    var saveHandoffBtn = root.querySelector("[data-away-handoff-save]");
+    var cancelHandoffBtn = root.querySelector("[data-away-handoff-cancel]");
+    if (saveHandoffBtn) {
+      saveHandoffBtn.addEventListener("click", function () {
+        if (!pendingHandoff) return;
+        writeSavedAway(pendingHandoff);
+        pendingHandoff = null;
+        clearAwayLaunchMark();
+        lastLaunchedUrl = null;
+        editing = false;
+        announce("Saved on this device.");
+        render();
+      });
+    }
+    if (cancelHandoffBtn) {
+      cancelHandoffBtn.addEventListener("click", function () {
+        pendingHandoff = null;
+        render();
+      });
+    }
+
+    var savedOpen = root.querySelector("[data-away-saved-open]");
+    if (savedOpen) {
+      savedOpen.addEventListener("click", function (event) {
+        event.preventDefault();
+        var saved = readSavedAway();
+        if (saved) launchUrl(saved.away);
+      });
+    }
+
+    var changeBtn = root.querySelector("[data-away-change]");
+    if (changeBtn) {
+      changeBtn.addEventListener("click", function () {
+        var saved = readSavedAway();
+        editing = true;
+        clearAwayLaunchMark();
+        lastLaunchedUrl = null;
+        setFeedback("", "");
+        if (saved) input.value = saved.away;
+        render();
+        input.focus();
+      });
+    }
+
+    var forgetBtn = root.querySelector("[data-away-forget]");
+    if (forgetBtn) {
+      forgetBtn.addEventListener("click", function () {
+        clearSavedAway();
+        clearAwayLaunchMark();
+        lastLaunchedUrl = null;
+        editing = false;
+        input.value = "";
+        setFeedback("", "");
+        announce("Removed from this device.");
+        render();
+        input.focus();
+      });
+    }
+
+    var retryBtn = root.querySelector("[data-away-retry]");
+    if (retryBtn) {
+      retryBtn.addEventListener("click", function () {
+        var target = lastLaunchedUrl || (readSavedAway() && readSavedAway().away);
+        if (target) launchUrl(target);
+      });
+    }
+
+    var returnedEditBtn = root.querySelector("[data-away-returned-edit]");
+    if (returnedEditBtn) {
+      returnedEditBtn.addEventListener("click", function () {
+        var current = lastLaunchedUrl || (readSavedAway() && readSavedAway().away) || "";
+        clearAwayLaunchMark();
+        lastLaunchedUrl = null;
+        editing = true;
+        input.value = current;
+        setFeedback("", "");
+        render();
+        input.focus();
+      });
+    }
+
+    input.addEventListener("input", function () {
+      var val = input.value.trim();
+      if (!val) {
+        setFeedback("", "");
+        return;
+      }
+      var check = parseAwayAddress(val);
+      if (check.ok && check.note) setFeedback(check.note, "note");
+      else if (check.ok) setFeedback("", "");
+    });
+
+    formPanel.addEventListener("submit", function (event) {
+      event.preventDefault();
+      var parsed = parseAwayAddress(input.value);
+      if (!parsed.ok) {
+        setFeedback(parsed.error, "error");
+        input.focus();
+        return;
+      }
+      if (parsed.note) setFeedback(parsed.note, "note");
+      else setFeedback("", "");
+      if (remember && remember.checked) {
+        var existing = readSavedAway();
+        writeSavedAway({
+          name: existing ? existing.name : "Velvet Brain",
+          away: parsed.remoteUrl,
+          home: existing ? existing.home : "",
+        });
+      }
+      editing = false;
+      launchUrl(parsed.launchUrl);
+    });
+
+    window.addEventListener("pageshow", function () {
+      var recent = readRecentAwayLaunch();
+      if (recent && !pendingHandoff) {
+        lastLaunchedUrl = recent;
+        editing = false;
+        render();
+      }
+    });
+
+    render();
+  }
+
+  if (typeof window !== "undefined" && window.__VELVET_SITE_TEST__) {
+    window.__VELVET_SITE_TEST__({
+      parseAwayAddress: parseAwayAddress,
+      parseAwayHandoff: parseAwayHandoff,
+      initAway: initAway,
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     initHeroReveal();
     Array.prototype.forEach.call(document.querySelectorAll("[data-swatch-book]"), initSwatchBook);
@@ -481,5 +941,6 @@
     Array.prototype.forEach.call(document.querySelectorAll("[data-copy]"), initCopy);
     Array.prototype.forEach.call(document.querySelectorAll("[data-probe]"), initProbe);
     Array.prototype.forEach.call(document.querySelectorAll("[data-sign]"), initSign);
+    Array.prototype.forEach.call(document.querySelectorAll("[data-away]"), initAway);
   });
 })();

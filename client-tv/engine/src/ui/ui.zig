@@ -3420,7 +3420,7 @@ pub const VelvetUi = struct {
             self.privateText("pairing.url", "Pairing URL", .secret, url_fit.s, theme.FONT_REGULAR, url_fit.size, theme.fade(theme.COLOR_INK, a), 36);
             if (p.tailscale_url) |ts| {
                 space(1, 18);
-                microCaps("TAILSCALE", theme.fade(theme.COLOR_PEWTER, a));
+                microCaps("AWAY FROM HOME", theme.fade(theme.COLOR_PEWTER, a));
                 space(1, 4);
                 const ts_remote = self.fmt("{s}/remote", .{std.mem.trimEnd(u8, ts, "/")});
                 const ts_fit = self.fitText(ts_remote, theme.FONT_REGULAR, theme.SIZE_BODY, 20, 800.0);
