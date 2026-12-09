@@ -171,6 +171,8 @@
     seriesGen: 0,
     playGen: 0,
     resolveSeq: 1,
+    activeResolveGen: 0,
+    activeRequestId: null,
     resolvedSources: null,
     fallbackQueue: [],
     fallbackMeta: null,
@@ -821,6 +823,8 @@
       case "fetch_streams":
         if (!brain.connected) return;
         (function (c) {
+          state.playGen += 1;
+          var token = beginStreamResolve(state, c);
           var prefs = resolvePrefsForStream();
           var req = {
             media_id: c.media_id,
@@ -834,26 +838,16 @@
           brain.resolveStreamsRaw(req)
             .then(function (raw) {
               var parsed = JSON.parse(raw);
-              var rid = ++state.resolveSeq;
-              if (c.request_id) parsed.request_id = c.request_id;
-              parsed.resolve_id = rid;
               var meta = brain.getIndexedMedia(c.media_id);
-              state.resolvedSources = {
-                resolveId: rid,
-                mediaId: c.media_id,
-                season: c.season,
-                episode: c.episode,
-                title: (meta && meta.title) || "",
-                kind: (meta && meta.kind) || "movie",
-                overVideo: !!c.over_video,
-                candidates: Array.isArray(parsed.candidates) ? parsed.candidates : [],
-                autoPlay: parsed.auto_play || null
-              };
-              core.feed(FK.streams, JSON.stringify(parsed), 0);
+              var committed = commitStreamResolve(state, token, c, parsed, meta);
+              if (!committed) return;
+              core.feed(FK.streams, JSON.stringify(committed.parsed), 0);
               requestFrame();
             })
             .catch(function () {
-              core.feed(FK.streams, JSON.stringify({ candidates: [], request_id: c.request_id || 0, failed: true }), 0);
+              var failure = failStreamResolve(state, token, c);
+              if (!failure) return;
+              core.feed(FK.streams, JSON.stringify(failure), 0);
               requestFrame();
             });
         })(cmd);
@@ -1248,9 +1242,90 @@
     showToast("Settings restored to defaults");
   }
 
+  // ---------------- Stream Resolve Fencing & Playback Launching ----------------
+  function beginStreamResolve(resolveState, cmd) {
+    resolveState.activeResolveGen = (resolveState.activeResolveGen || 0) + 1;
+    resolveState.activeRequestId = (cmd && cmd.request_id != null) ? cmd.request_id : null;
+    resolveState.resolvedSources = null;
+    return {
+      gen: resolveState.activeResolveGen,
+      requestId: resolveState.activeRequestId
+    };
+  }
+
+  function isCurrentStreamResolve(resolveState, token) {
+    if (!resolveState || !token) return false;
+    if (token.gen !== resolveState.activeResolveGen) return false;
+    if (token.requestId != null && token.requestId !== resolveState.activeRequestId) return false;
+    return true;
+  }
+
+  function commitStreamResolve(resolveState, token, cmd, parsed, meta) {
+    if (!isCurrentStreamResolve(resolveState, token)) return null;
+    var rid = ++resolveState.resolveSeq;
+    if (cmd && cmd.request_id != null) parsed.request_id = cmd.request_id;
+    parsed.resolve_id = rid;
+    resolveState.resolvedSources = {
+      resolveId: rid,
+      mediaId: cmd.media_id,
+      season: cmd.season,
+      episode: cmd.episode,
+      title: (meta && meta.title) || "",
+      kind: (meta && meta.kind) || "movie",
+      overVideo: !!cmd.over_video,
+      candidates: Array.isArray(parsed.candidates) ? parsed.candidates : [],
+      autoPlay: parsed.auto_play || null
+    };
+    return {
+      parsed: parsed,
+      resolvedSources: resolveState.resolvedSources
+    };
+  }
+
+  function failStreamResolve(resolveState, token, cmd) {
+    if (!isCurrentStreamResolve(resolveState, token)) return null;
+    resolveState.resolvedSources = null;
+    return {
+      candidates: [],
+      request_id: (cmd && cmd.request_id) || 0,
+      failed: true
+    };
+  }
+
+  function selectResolvedStream(resolveState, cmd) {
+    var src = resolveState && resolveState.resolvedSources;
+    var hasResolveId = !!(cmd && cmd.resolve_id != null);
+    if (hasResolveId && (!src || src.resolveId !== cmd.resolve_id)) {
+      return { ok: false, reason: "stale_resolve" };
+    }
+    var cand = null;
+    if (src && Array.isArray(src.candidates)) {
+      for (var i = 0; i < src.candidates.length; i++) {
+        if (cmd && cmd.stream_id && src.candidates[i].id === cmd.stream_id) {
+          cand = src.candidates[i];
+          break;
+        }
+      }
+      if (!cand && cmd && cmd.url) {
+        for (var j = 0; j < src.candidates.length; j++) {
+          if (src.candidates[j].direct_url === cmd.url) {
+            cand = src.candidates[j];
+            break;
+          }
+        }
+      }
+    }
+    if (hasResolveId && !cand) {
+      return { ok: false, reason: "missing_candidate" };
+    }
+    return { ok: true, src: src, candidate: cand };
+  }
+
   // ---------------- Playback Launching & Multi-Source Fallback ----------------
   function startMediaPlayback(cmd) {
     var gen = ++state.playGen;
+    state.activeResolveGen += 1;
+    state.activeRequestId = null;
     var brain = state.brain;
     var meta = brain.getIndexedMedia(cmd.media_id);
     var resumeInfo = computeResumeSecs(cmd.media_id, cmd.season, cmd.episode, !!cmd.start_from_beginning);
@@ -1318,17 +1393,16 @@
   }
 
   function startSpecificStream(cmd) {
-    var gen = ++state.playGen;
-    var src = state.resolvedSources;
-    var cand = null;
-    if (src && Array.isArray(src.candidates)) {
-      for (var i = 0; i < src.candidates.length; i++) {
-        if (src.candidates[i].id === cmd.stream_id) {
-          cand = src.candidates[i];
-          break;
-        }
-      }
+    var picked = selectResolvedStream(state, cmd);
+    if (!picked.ok) {
+      showToast("That source is no longer available");
+      return;
     }
+    var gen = ++state.playGen;
+    state.activeResolveGen += 1;
+    state.activeRequestId = null;
+    var src = picked.src;
+    var cand = picked.candidate;
     var mediaId = (src && src.mediaId) || cmd.media_id || (state.player && state.player.mediaId) || "";
     var season = (src && src.season != null) ? src.season : (cmd.season != null ? cmd.season : (state.player ? state.player.season : null));
     var episode = (src && src.episode != null) ? src.episode : (cmd.episode != null ? cmd.episode : (state.player ? state.player.episode : null));
@@ -4102,7 +4176,11 @@
       buildDeviceStatePayload: buildDeviceStatePayload,
       shouldYieldPlayhead: shouldYieldPlayhead,
       resolvePlaybackControlSeek: resolvePlaybackControlSeek,
-      resolvePlaybackSeasonTarget: resolvePlaybackSeasonTarget
+      resolvePlaybackSeasonTarget: resolvePlaybackSeasonTarget,
+      beginStreamResolve: beginStreamResolve,
+      commitStreamResolve: commitStreamResolve,
+      failStreamResolve: failStreamResolve,
+      selectResolvedStream: selectResolvedStream
     };
   } else if (typeof document !== "undefined") {
     if (document.readyState === "loading") {
