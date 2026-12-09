@@ -283,6 +283,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd client-tv/engine && zig build wasm)
+          mkdir -p client-tv/webos/wasm
           cp client-tv/engine/zig-out/web/velvet_core.wasm client-tv/webos/wasm/velvet_core.wasm
           cp client-tv/engine/zig-out/web/velvet_core_simd.wasm client-tv/webos/wasm/velvet_core_simd.wasm
           cp client-tv/engine/zig-out/web/abi_layout.js client-tv/webos/js/abi_layout.js

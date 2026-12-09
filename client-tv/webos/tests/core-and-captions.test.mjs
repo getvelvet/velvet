@@ -10,6 +10,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webosDir = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(webosDir, "../..");
 
+function readWasm(wasmName) {
+  for (const candidate of [
+    path.join(webosDir, "wasm", wasmName),
+    path.join(repoRoot, "client-tv/engine/zig-out/web", wasmName),
+  ]) {
+    if (fs.existsSync(candidate)) return fs.readFileSync(candidate);
+  }
+  throw new Error(`Missing ${wasmName}. Build it first with: (cd client-tv/engine && zig build wasm)`);
+}
+
 const ABI = require(path.join(webosDir, "js/abi_layout.js"));
 const { CoreHost } = require(path.join(webosDir, "js/core-host.js"));
 const { CaptionsEngine, parseWebVtt, mergeCoveredRanges, activeCuesAt } = require(path.join(webosDir, "js/captions.js"));
@@ -24,7 +34,7 @@ const {
 
 for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
   test(`Wasm32 core (${wasmName}) instantiates, replays contract home/series/streams, and enforces pointer rules`, async () => {
-    const bytes = fs.readFileSync(path.join(webosDir, "wasm", wasmName));
+    const bytes = readWasm(wasmName);
     const host = new CoreHost(ABI, {
       nowUnix: () => 1764806400, // fixed deterministic epoch
       utcOffsetSecs: () => -28800,
@@ -93,7 +103,7 @@ for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
 }
 
 test("Wasm32 core mirrors GET /api/v1/system/update into Settings › About, quiet unless newer", async () => {
-  const bytes = fs.readFileSync(path.join(webosDir, "wasm", "velvet_core.wasm"));
+  const bytes = readWasm("velvet_core.wasm");
   const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
   await host.loadFromBytes(bytes, 0);
   const homeJson = fs.readFileSync(path.join(repoRoot, "testdata/contract/home.json"), "utf8");
@@ -260,7 +270,7 @@ function trendingFeed(key, count, hasMore) {
 // it: drain the core's `load_feed` command and feed the page back.
 async function wallHost(wasmName, count, hasMore) {
   const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => -28800 });
-  await host.loadFromBytes(fs.readFileSync(path.join(webosDir, "wasm", wasmName)), 0);
+  await host.loadFromBytes(readWasm(wasmName), 0);
   const homeJson = fs.readFileSync(path.join(repoRoot, "testdata/contract/home.json"), "utf8");
   assert.equal(host.feed(ABI.FeedKind.home, homeJson, 0), 0);
   host.tick(0.016);
@@ -507,7 +517,7 @@ function firstNonMvpOpcode(bytes, mod) {
 
 for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
   test(`${wasmName} keeps i64 out of every JS import and export signature`, () => {
-    const bytes = new Uint8Array(fs.readFileSync(path.join(webosDir, "wasm", wasmName)));
+    const bytes = new Uint8Array(readWasm(wasmName));
     assert.ok(WebAssembly.validate(bytes));
     const mod = parseWasm(bytes);
     const sig = (typeIdx) => {
@@ -537,7 +547,7 @@ for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
 }
 
 test("velvet_core.wasm is strict WebAssembly MVP (webOS 5 / Chromium 68 baseline), SIMD build is not", () => {
-  const mvpBytes = new Uint8Array(fs.readFileSync(path.join(webosDir, "wasm", "velvet_core.wasm")));
+  const mvpBytes = new Uint8Array(readWasm("velvet_core.wasm"));
   const mvp = parseWasm(mvpBytes);
   assert.ok(mvp.code, "code section present");
   assert.ok(!mvp.sectionIds.includes(12), "no DataCount section (bulk-memory)");
@@ -549,7 +559,7 @@ test("velvet_core.wasm is strict WebAssembly MVP (webOS 5 / Chromium 68 baseline
   assert.equal(firstNonMvpOpcode(mvpBytes, mvp), null, "velvet_core.wasm must not use post-MVP instructions");
 
   // The scanner is not vacuous: the SIMD build trips it.
-  const simdBytes = new Uint8Array(fs.readFileSync(path.join(webosDir, "wasm", "velvet_core_simd.wasm")));
+  const simdBytes = new Uint8Array(readWasm("velvet_core_simd.wasm"));
   assert.notEqual(firstNonMvpOpcode(simdBytes, parseWasm(simdBytes)), null);
 });
 
@@ -702,7 +712,7 @@ test("styles.css never leaves unfocused .action-btn:first-child highlighted and 
   assert.ok(css.includes("--felt-wool-tile:"), "pressed wool felt tile token missing from webOS styles.css");
   assert.ok(css.includes("background-blend-mode: normal, soft-light"), "soft-light pressed wool blend missing from webOS styles.css");
 
-  const bytes = fs.readFileSync(path.join(webosDir, "wasm", "velvet_core.wasm"));
+  const bytes = readWasm("velvet_core.wasm");
   const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
   await host.loadFromBytes(bytes, 0);
   try {
@@ -740,7 +750,7 @@ test("styles.css never leaves unfocused .action-btn:first-child highlighted and 
 });
 
 test("Wasm32 core with webOS platform flag gates Starfish-unsupported settings, populates all row values, and supports 3-column pointer clicks", async () => {
-  const bytes = fs.readFileSync(path.join(webosDir, "wasm", "velvet_core.wasm"));
+  const bytes = readWasm("velvet_core.wasm");
   const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => -28800 });
   // flags = 2 sets platform_webos = true
   await host.loadFromBytes(bytes, 2);
@@ -801,7 +811,7 @@ test("Wasm32 core with webOS platform flag gates Starfish-unsupported settings, 
 });
 
 test("Wasm32 core emits Pairing QR matrix when pairing info is fed", async () => {
-  const bytes = fs.readFileSync(path.join(webosDir, "wasm", "velvet_core.wasm"));
+  const bytes = readWasm("velvet_core.wasm");
   const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
   await host.loadFromBytes(bytes, 2);
   const homeJson = fs.readFileSync(path.join(repoRoot, "testdata/contract/home.json"), "utf8");
