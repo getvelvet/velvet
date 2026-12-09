@@ -372,14 +372,12 @@ Studio, person, tag-rank, and format lenses compose freely on top of any preset 
 
 ### Reference measurements
 
-**Debrid component sizes** (release, `wasm-tools validate`d, measured against v1 baselines):
+**Debrid component size budgets** (release, `wasm-tools validate`d):
 
-| Component | Bytes | Budget | vs. v1 baseline |
-| :--- | ---: | ---: | ---: |
-| `realdebrid` (v2) | 127,203 | 133,000 | +14.8% (110,785) |
-| `premiumize` (v2) | 114,242 | 118,394 | +6.1% (107,631) |
-
-Real-Debrid v2 size breakdown: v1-equivalent features compile to 117,633 B (+6.2%); adding `account-hashes` (+6,390 B), read-only `inspect` (+1,366 B), and the verified account-ref fast path (+1,797 B) accounts for the remainder.
+| Component | Typical size | Budget |
+| :--- | ---: | ---: |
+| `realdebrid` (v2) | ~127 KiB | 133,000 B |
+| `premiumize` (v2) | ~114 KiB | 118,394 B |
 
 **Runtime heap (`tests/v2_memory.rs`, counting allocator):** 100 warm rounds of v2 debrid calls retain **0 bytes**; 16 concurrent hostile evidence floods trap on hostcall fuel at **0.2 MiB** peak host heap; a 1 MiB hostile manifest peaks at **1.03 MiB** and retains 0 bytes.
 

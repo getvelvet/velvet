@@ -180,7 +180,7 @@ vetoed print in the Source Picker.
 | 2 | `VETO_DV_EL_UNSUPPORTED` | Explicit profile 7/FEL, or a verified EL, with no HDR10 base on a DV display without FEL support; DV without an HDR10 base on a non-DV display. An inferred profile 7 (a DV remux with no profile tag) is demoted, not vetoed. MEL plays as single-layer DV |
 | 3 | `VETO_OVER_LINK` | Bitrate above `max_bitrate_mbps * 1.15`, only when both the size (one file: a movie, or an episode with an explicit index and a single-episode name; never a pack) and the runtime (metadata, never a fallback) are trusted |
 | 4 | `VETO_CAM` | CAM, TS, telesync, screener |
-| 5 | `VETO_3D_SBS` | Stereoscopic release tags (with the Phase 0 `SBS` broadcaster guard) or Matroska `StereoMode` |
+| 5 | `VETO_3D_SBS` | Stereoscopic release tags (with the `SBS` broadcaster guard) or Matroska `StereoMode` |
 | 6 | `VETO_LEGACY_CONTAINER` | AVI, XviD, DivX |
 | 7 | `VETO_NOT_SEEKABLE` | Verified Matroska with no `Cues` |
 | 8 | `VETO_ORDERED_CHAPTERS` | Verified ordered chapters on a device without support |
@@ -409,19 +409,11 @@ Example: `4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux`.
 
 ## 8. Performance
 
-Measured on release builds with ranker tests run alone (`--test-threads=1`). Multiple runs are
-listed rather than a single figure.
+Reference release measurements (`--test-threads=1`, 500 candidates):
 
-| Benchmark (500 candidates) | Legacy baseline | With Goose v2 |
+| Benchmark (500 candidates) | Release measurement | Gate |
 | :--- | :--- | :--- |
-| `ranks_500_candidates_under_five_milliseconds`, legacy kernel, one cold call (5 paired runs, quiet) | 395, 403, 405, 510, 715 µs (median 405) | 500, 500, 572, 770, 1,041 µs (median 572) |
-| Same, loaded host (load avg 11–14) | 361, 601, 601, 633, 724 µs (median 601) | 685, 701, 735, 800, 810 µs (median 735) |
-| Legacy kernel, warm median of 41 calls (3 runs) | 309, 312, 462 µs | 346, 353, 530 µs |
-| Goose v2 `rank_candidates_v2` with provenance, median of 7 calls (5 runs) | n/a | 288, 315, 520, 523, 543 µs |
-| Goose v2 in the `--perf` gate (workspace run) | n/a | 304 µs median |
-
-Goose v2 is the brain's ranking path and stays under the 1 ms target in every run (the hard gate
-is 5 ms). The legacy kernel's score is unchanged; its 15–25% cost increase comes from the parser
-reading bit depth, revisions and anime tags, which second-byte dispatch keeps small. The
-`releases` queries take 1.0–1.6 ms per 500-key batch, and the addon heap gate stays at 8.0 MiB
-peak / 0.00 MiB retained.
+| Goose v2 `rank_candidates_v2` with provenance (`--perf` gate) | ~0.30 ms median (0.29–0.54 ms across runs) | < 5 ms (target < 1 ms) |
+| Legacy kernel (`ranks_500_candidates_under_five_milliseconds`, warm) | ~0.35–0.53 ms | < 5 ms |
+| `releases` 500-key DB batch lookup | 1.0–1.6 ms | — |
+| Addon heap gate | 8.0 MiB peak, 0.00 MiB retained | — |

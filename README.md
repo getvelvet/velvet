@@ -78,7 +78,7 @@ TVs discover the brain over mDNS, which requires LAN multicast (guest Wi-Fi, AP 
 
 ### Roadmap
 
-What's next, with no dates attached:
+What's next, with no dates attached (see [Product Vision, Scope & Direction](docs/VISION.md) for the full scope and non-goals):
 
 - **Real-TV hardware verification:** Decode, HDR switching, optical/eARC passthrough, subtitles, episode tray, and Up Next on Insignia Fire TV, Chromecast with Google TV, and LG webOS hardware.
 - **More thin TV clients:** The Zig core compiles to both native GLES and `wasm32` ([docs/MULTI-OS-CLIENTS.md](docs/MULTI-OS-CLIENTS.md)). Samsung Tizen 5.5+ can share the webOS Wasm shell; Apple tvOS (C-ABI XCFramework) and a CoreELEC/mpv client (for DV Profile 7 FEL via `supports_dv_fel`) remain on the roadmap.
@@ -191,6 +191,7 @@ BRAIN_URL="http://<brain-lan-ip>:7420" ./scripts/sideload-tv.sh
 | Guide | What it covers |
 | :--- | :--- |
 | [Docs Index](docs/README.md) | Full map of Velvet documentation |
+| [Vision, Scope & Direction](docs/VISION.md) | Product vision, explicit scope (what Velvet is and isn't), and future direction |
 | [Agent Setup, CLI & MCP](docs/AGENT-SETUP.md) | `velvet-brain` setup subcommands, `velvet-brain mcp` stdio tools, `/remote#setup` & diagnostics API |
 | [Architecture & API](docs/ARCHITECTURE.md) | System diagram, `:7420` HTTP/WS contract, WS tickets, P-256 Brain identity, security boundary, v3 visual tokens |
 | [TV Client & Engine](docs/TV-CLIENT.md) | Zig + Clay + GLES 3.0 engine, pre-baked font atlas, shader binary cache, simulator, Android builds |
