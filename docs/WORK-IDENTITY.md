@@ -1,6 +1,6 @@
 # Work Identity, Aliases, Graph & Watch Receipts
 
-Foundation 1 gives every title Velvet knows one canonical **work**, maps any number of external ids onto it, and records who watched which unit of which cut. It lives in [`crates/velvet-db/src/works.rs`](../crates/velvet-db/src/works.rs) (schema, legacy bridge, reconcile), [`works/api.rs`](../crates/velvet-db/src/works/api.rs) (the `VelvetDb` API), and [`works/text.rs`](../crates/velvet-db/src/works/text.rs) (title normalization). Wire types are in [`crates/velvet-proto/src/works.rs`](../crates/velvet-proto/src/works.rs).
+Velvet's work identity layer gives every title one canonical **work**, maps any number of external ids onto it, and records who watched which unit of which cut. It lives in [`crates/velvet-db/src/works.rs`](../crates/velvet-db/src/works.rs) (schema, legacy bridge, reconcile), [`works/api.rs`](../crates/velvet-db/src/works/api.rs) (the `VelvetDb` API), and [`works/text.rs`](../crates/velvet-db/src/works/text.rs) (title normalization). Wire types are in [`crates/velvet-proto/src/works.rs`](../crates/velvet-proto/src/works.rs).
 
 Nothing the TV or Web Remote calls changed. Every existing endpoint, JSON contract, and `watch_progress` reader behaves exactly as before.
 
@@ -100,7 +100,7 @@ Titles are bounded at 1,024 bytes when written: on create, or when an update cha
 
 A partial merged receipt reports its whole unit range in `ResumePoint`.
 
-## Crew & collection graph and local recall (Wave 3A)
+## Crew & collection graph and local recall
 
 The graph only holds what the household touches. Opening a title's Detail (or a Tonight lens row) hydrates *that* title's director or creator, composer, cinematographer, studio or network, and collection, plus the provider's title count for each, then stops. Nothing walks outward from there. A title's graph is re-read at most every 14 days; a cold Detail waits at most 4 s for it before answering. Brain side: [`velvet-brain/src/connections.rs`](../crates/velvet-brain/src/connections.rs). Read side: [`velvet-db/src/works/graph.rs`](../crates/velvet-db/src/works/graph.rs). Wire types: [`velvet-proto/src/connections.rs`](../crates/velvet-proto/src/connections.rs).
 

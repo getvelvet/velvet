@@ -2,7 +2,7 @@
 
 Velvet's TV app splits cleanly into two halves:
 
-- **`client-tv/engine`** — A modular **Zig + Clay + OpenGL ES 3.2** cinema UI compiled to native shared libraries (`libvelvet_engine.so` for 32-bit `armeabi-v7a` and 64-bit `arm64-v8a`) plus a headless Linux EGL simulator (`velvet-sim`).
+- **`client-tv/engine`** — A modular **Zig + Clay + OpenGL ES 3.0+** cinema UI compiled to native shared libraries (`libvelvet_engine.so` for 32-bit `armeabi-v7a` and 64-bit `arm64-v8a`) plus a headless Linux EGL simulator (`velvet-sim`).
 - **`client-tv/android`** — A thin, zero-GMS Kotlin + **Media3 (`ExoPlayer`)** shell targeting the Insignia Fire TV (`AFTDCT31`, Fire OS 7 / API 28, `armeabi-v7a`) and Chromecast with Google TV (`sabrina`, `arm64-v8a`).
 
 For the exact JNI symbol signatures, texture prefetch budgets, remote key mappings, network guards, and hardware verification checklist, see [`client-tv/android/README.md`](../client-tv/android/README.md).
@@ -11,7 +11,7 @@ For the exact JNI symbol signatures, texture prefetch budgets, remote key mappin
 
 ```text
 Top    │  VelvetSubtitleView (native Android Canvas — Projection Glass captions) + notices
-Middle │  VelvetEngineView   (translucent RGBA8888 GLSurfaceView — Zig + Clay + GLES 3.2 HUD)
+Middle │  VelvetEngineView   (translucent RGBA8888 GLSurfaceView — Zig + Clay + GLES 3.0 HUD)
 Bottom │  SurfaceView        (Media3 / MediaCodec hardware decode — 4K HDR / Dolby Vision)
 ```
 
@@ -58,7 +58,7 @@ cd client-tv/engine
 # Core state/motion/QR tests + CPU-only baked text atlas tests (no GL context required)
 zig build test
 
-# Build headless Linux EGL + GLES 3.2 simulator (writes PNG captures to zig-out/sim-captures/)
+# Build headless Linux EGL + GLES 3.0 simulator (writes PNG captures to zig-out/sim-captures/)
 zig build
 ./zig-out/bin/velvet-sim
 

@@ -20,4 +20,4 @@
 - [ ] Scope is focused (no drive-by refactors or unrelated churn; large features/UI/protocol changes were discussed first in [GitHub Discussions](https://github.com/getvelvet/velvet/discussions))
 - [ ] License boundary respected (`AGPL-3.0-only` core; `MIT` only for `crates/velvet-proto` and `wit/` — no AGPL code pulled into MIT layers)
 - [ ] Zero-GMS preserved (if touching `client-tv/android`, no Google Play Services or Firebase dependencies)
-- [ ] Ready for the one-time [Contributor License Agreement](docs/legal/CLA.md) check (external PRs)
+- [ ] Ready for the one-time [Contributor License Agreement](https://github.com/getvelvet/velvet/blob/master/docs/legal/CLA.md) check (external PRs)

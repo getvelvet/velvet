@@ -18,7 +18,7 @@ Every TV feature — navigation, focus restoration, Tonight lenses, Anime Franch
 
 ## Why Path A2 Beats WebGL/Canvas on Smart TVs
 
-Measured directly on BREAD's **LG 50UR8000AUA** (webOS 25 / Chromium 120, 1.2 GB shared RAM, PowerVR BXE-4-32 GPU):
+Measured on an **LG 50UR8000AUA** (webOS 25 / Chromium 120, 1.2 GB shared RAM, PowerVR BXE-4-32 GPU):
 
 | Metric | WebGL2 / Canvas | Path A2 (Wasm Core + Retained DOM) |
 |---|---|---|
@@ -49,9 +49,9 @@ Measured directly on BREAD's **LG 50UR8000AUA** (webOS 25 / Chromium 120, 1.2 GB
 |---|---|---|---|---|---|---|
 | **Android TV / Google TV / Fire OS** | Native Zig `.so` (ARMv7 + ARM64) | GLES (`ui.zig` + `render/`) | ExoPlayer direct play | ExoPlayer native + Brain externals | Signed `.apk` via GitHub Releases, Downloader code, ADB | **Shipped (V1)** |
 | **LG webOS 6+** | `velvet_core{_simd}.wasm` | `web-shell` retained DOM (1:1 `ui.zig` geometry) | Starfish `<video>` direct play (4K 10-bit HEVC/AV1/VP9 HDR10 + AC-3/E-AC-3) | Brain `/api/v1/streams/{pid}/tracks` & `/subs/{id}.vtt?from=` windowed extractor + DOM Projection Glass overlay | Pure-Python `.ipk` (`scripts/sideload-webos.sh`) for Developer Mode or Homebrew Channel | **Preview (Path A2)** |
-| **Samsung Tizen 5.5+** | Same `velvet_core{_simd}.wasm` | Same `web-shell` retained DOM | `webapis.avplay` (`<object type="application/avplayer">`) for MKV/HEVC/HDR; `<video>` fallback | Same Brain `/api/v1/streams/{pid}/subs` windowed overlay | `.wgt` via Tizen CLI / Community sideload | **Phase 5 (~300 LOC adapter)** |
-| **Apple tvOS** | Zig static lib (`aarch64-tvos` C-ABI → `VelvetCore.xcframework`) | UIKit / CALayer retained views; single focusable host view bypassing UIFocusEngine so `state.zig` owns focus | `AVPlayer` via Brain's existing Watch Here HLS remux lane (zero video transcode; AVPlayer cannot demux MKV) | Native `AVPlayer` HLS WebVTT rendition (`&seg=N` with `X-TIMESTAMP-MAP`) | Xcode / TestFlight / AltStore | **Phase 6 spike** |
-| **Desktop (Linux / macOS / Windows)** | Native Zig | Reuse GLES `ui.zig` + `render/` (`velvet-sim` already runs EGL/GLES) via SDL3/GLFW + ANGLE | `libmpv` render API (native MKV, HDR, libass) | `libmpv` native | Native binary / AppImage / DMG | **Post-Autoresearch Round 5** |
+| **Samsung Tizen 5.5+** | Same `velvet_core{_simd}.wasm` | Same `web-shell` retained DOM | `webapis.avplay` (`<object type="application/avplayer">`) for MKV/HEVC/HDR; `<video>` fallback | Same Brain `/api/v1/streams/{pid}/subs` windowed overlay | `.wgt` via Tizen CLI / Community sideload | **Planned (~300 LOC adapter)** |
+| **Apple tvOS** | Zig static lib (`aarch64-tvos` C-ABI → `VelvetCore.xcframework`) | UIKit / CALayer retained views; single focusable host view bypassing UIFocusEngine so `state.zig` owns focus | `AVPlayer` via Brain's existing Watch Here HLS remux lane (zero video transcode; AVPlayer cannot demux MKV) | Native `AVPlayer` HLS WebVTT rendition (`&seg=N` with `X-TIMESTAMP-MAP`) | Xcode / TestFlight / AltStore | **Planned** |
+| **Desktop (Linux / macOS / Windows)** | Native Zig | Reuse GLES `ui.zig` + `render/` (`velvet-sim` already runs EGL/GLES) via SDL3/GLFW + ANGLE | `libmpv` render API (native MKV, HDR, libass) | `libmpv` native | Native binary / AppImage / DMG | **Planned** |
 | **Web / Phone / Tablet (Watch Here)** | Vanilla JS (`web-remote/`) | Cinema instrument UI + Bedside Player | Direct play or Brain `-c:v copy` HLS/fMP4 remux + Night Mix | Single script-owned `TextTrack` + Phase 2 windowed MKV/external VTT | Zero-install at `http://<brain>:7420/remote` | **Shipped (V1)** |
 | **Roku** | Research only (no Wasm, no third-party native SDK) | Thin SceneGraph client driven by Brain-hosted `velvet_core.wasm` (via Brain's existing `wasmtime`) | Roku native MKV | Whole-file budgeted WebVTT sidecar | Developer sideload / private channel | **Research note** |
 
@@ -88,7 +88,7 @@ client-tv/
     src/views/*.js           Retained 1920x1080 views matching ui.zig geometry
     src/captions/windowed.js Windowed VTT client + Projection Glass renderer
   webos/                     LG webOS app package, Luna hardware probe, Magic Remote keys, Starfish adapter
-  tizen/                     (Phase 5) Samsung Tizen config.xml, registerKey, AVPlay adapter
+  tizen/                     (Planned) Samsung Tizen config.xml, registerKey, AVPlay adapter
   android/                   Android TV / Fire OS Kotlin shell + ExoPlayer
 ```
 

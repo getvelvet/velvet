@@ -11,7 +11,7 @@
 [![Brain: Rust · Turso · Wasmtime 51](https://img.shields.io/badge/brain-Rust%20%C2%B7%20Turso%20%C2%B7%20Wasmtime%2051-12100E.svg)](docs/ARCHITECTURE.md)
 [![Ranker: Goose C kernel](https://img.shields.io/badge/ranker-Goose%20C%20kernel-1C1815.svg)](crates/velvet-ranker/goose/BUILD.md)
 [![Plugins: MoonBit WIT](https://img.shields.io/badge/plugins-MoonBit%20WIT-1C1815.svg)](docs/PLUGINS.md)
-[![TV Client: Zig · Clay · GLES 3.2](https://img.shields.io/badge/tv%20client-Zig%20%C2%B7%20Clay%20%C2%B7%20GLES%203.2-E9DABB.svg)](docs/TV-CLIENT.md)
+[![TV Client: Zig · Clay · GLES 3.0](https://img.shields.io/badge/tv%20client-Zig%20%C2%B7%20Clay%20%C2%B7%20GLES%203.0-E9DABB.svg)](docs/TV-CLIENT.md)
 
 Velvet is a split-brain, headless-first living-room streaming engine built to replace heavy Kodi + Python addon stacks on low-RAM Android TV and Fire TV hardware.
 
@@ -31,7 +31,7 @@ It doesn't transcode video. 4K HDR and Dolby Vision streams flow straight from D
 - **Database (`crates/velvet-db`)** — Embedded async **Turso DB** (`turso` 0.8) for watch history, Continue Watching, warm catalogs, artwork palettes, pairing tokens, and device profiles. External watch history imports via `POST /api/v1/progress/batch`, `velvet-brain import`, and MCP `velvet_import_history`.
 - **Stream Parser & Optical Ranker (`crates/velvet-ranker`)** — Written in **Goose** (`aardappel/goose`), compiled to zero-allocation C, and linked into Rust via `cc`. Scores release titles against each TV's hardware (Dolby Vision, HDR10, AV1, HEVC, and Fire TV optical S/PDIF vs HDMI eARC).
 - **Sandboxed Provider Plugins (`crates/velvet-plugins` + `plugins/`)** — **MoonBit** WebAssembly components running in **Wasmtime 51**. Core ships `tmdb`, `trakt`, and `anilist`; the [companion provider pack](https://github.com/getvelvet/provider-pack) adds 8 Wasm scraper and debrid plugins. Plugins use capability-gated HTTP where the host injects API keys only on allowlisted domains and redacts echoes. Bring your own Stremio addons too (AIOStreams, self-hosted Comet, MediaFusion, Torrentio) — a host-side client scrapes them alongside plugins so their secret URLs never enter Wasm guest memory ([details](docs/PLUGINS.md#custom-stremio-addons)).
-- **TV Clients (`client-tv/engine` + `client-tv/android` + `client-tv/webos`)** — Modular **Zig + Clay + OpenGL ES 3.2** cinema UI wrapped in a zero-GMS Kotlin + **Media3 (`ExoPlayer`)** shell (`armeabi-v7a` + `arm64-v8a`) with zero-copy `SurfaceView` playback and native **Projection Glass** subtitles. The same Zig core also compiles to `wasm32` for the **LG webOS** preview client (`client-tv/webos/`; see [Multi-OS TV Clients](docs/MULTI-OS-CLIENTS.md)).
+- **TV Clients (`client-tv/engine` + `client-tv/android` + `client-tv/webos`)** — Modular **Zig + Clay + OpenGL ES 3.0+** cinema UI wrapped in a zero-GMS Kotlin + **Media3 (`ExoPlayer`)** shell (`armeabi-v7a` + `arm64-v8a`) with zero-copy `SurfaceView` playback and native **Projection Glass** subtitles. The same Zig core also compiles to `wasm32` for the **LG webOS** preview client (`client-tv/webos/`; see [Multi-OS TV Clients](docs/MULTI-OS-CLIENTS.md)).
 - **Phone Pairing, Web Remote & Watch Here (`web-remote/`)** — Pure-Zig QR modal and 6-digit code in TV Settings, paired with a self-hosted, zero-install mobile PWA served from the brain at `/remote` (device switching, live Now Playing + scrub, D-pad, phone-keyboard search, send-to-TV, `/remote#setup` wizard, live Diagnostics sheet, and **Watch Here** on your phone or laptop with `-c:v copy` video remux, Night Mix audio, and windowed embedded MKV subtitles).
 - **Brand Identity (`assets/brand/` + `docs/BRAND-LANGUAGE.md`)** — **Nap × Oxblood** (v3) identity system (**Notched Swatch** mark + lowercase `Fraunces` Soft SemiBold `velvet` wordmark, 5-dye Swatch Book led by Velvet Oxblood `#5C1420`, `Plus Jakarta Sans` UI copy, and `JetBrains Mono` telemetry).
 
@@ -78,7 +78,7 @@ TVs discover the brain over mDNS, which requires LAN multicast (guest Wi-Fi, AP 
 
 ### Roadmap
 
-What's next, with no dates attached:
+What's next, with no dates attached (see [Product Vision, Scope & Direction](docs/VISION.md) for the full scope and non-goals):
 
 - **Real-TV hardware verification:** Decode, HDR switching, optical/eARC passthrough, subtitles, episode tray, and Up Next on Insignia Fire TV, Chromecast with Google TV, and LG webOS hardware.
 - **More thin TV clients:** The Zig core compiles to both native GLES and `wasm32` ([docs/MULTI-OS-CLIENTS.md](docs/MULTI-OS-CLIENTS.md)). Samsung Tizen 5.5+ can share the webOS Wasm shell; Apple tvOS (C-ABI XCFramework) and a CoreELEC/mpv client (for DV Profile 7 FEL via `supports_dv_fel`) remain on the roadmap.
@@ -191,9 +191,10 @@ BRAIN_URL="http://<brain-lan-ip>:7420" ./scripts/sideload-tv.sh
 | Guide | What it covers |
 | :--- | :--- |
 | [Docs Index](docs/README.md) | Full map of Velvet documentation |
+| [Vision, Scope & Direction](docs/VISION.md) | Product vision, explicit scope (what Velvet is and isn't), and future direction |
 | [Agent Setup, CLI & MCP](docs/AGENT-SETUP.md) | `velvet-brain` setup subcommands, `velvet-brain mcp` stdio tools, `/remote#setup` & diagnostics API |
 | [Architecture & API](docs/ARCHITECTURE.md) | System diagram, `:7420` HTTP/WS contract, WS tickets, P-256 Brain identity, security boundary, v3 visual tokens |
-| [TV Client & Engine](docs/TV-CLIENT.md) | Zig + Clay + GLES 3.2 engine, pre-baked font atlas, shader binary cache, simulator, Android builds |
+| [TV Client & Engine](docs/TV-CLIENT.md) | Zig + Clay + GLES 3.0 engine, pre-baked font atlas, shader binary cache, simulator, Android builds |
 | [Multi-OS TV Clients](docs/MULTI-OS-CLIENTS.md) | `wasm32` LG webOS preview client and scaling Velvet's Zig core across TV platforms |
 | [Android Shell & JNI Contract](client-tv/android/README.md) | Zero-GMS Kotlin/Media3 shell, JNI symbols, texture budgets, remote keys, network guards |
 | [Projection Glass Subtitles](docs/SUBTITLES.md) | Native Canvas subtitle renderer, Settings appearance controls, cue normalization, OSD safe rect |

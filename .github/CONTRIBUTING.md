@@ -65,7 +65,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 | `crates/velvet-brain` | Rust (Axum) | Control plane on `:7420`, background warming, trailers, CLI, mDNS, `/ws/remote`, `/remote` |
 | `wit/` | WIT (MIT) | Provider plugin ABI (`velvet-provider.wit`, `velvet-provider-v2.wit`) |
 | `plugins/` | MoonBit → WIT | 3 core catalog/metadata plugins (`tmdb`, `trakt`, `anilist`) + test fixtures under `fixtures/`; optional scraper/debrid plugins live in [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) (MIT) |
-| `client-tv/engine` | Zig + Clay + GLES 3.2 | TV cinema UI engine, build-time pre-baked LZ4 font atlas, shader binary cache, headless EGL simulator |
+| `client-tv/engine` | Zig + Clay + GLES 3.0 | TV cinema UI engine, build-time pre-baked LZ4 font atlas, shader binary cache, headless EGL simulator |
 | `client-tv/android` | Kotlin + Media3 | Zero-GMS Android TV / Fire TV shell, JNI bridge, zero-copy `SurfaceView`, Projection Glass subtitles |
 | `web-remote/` | Vanilla HTML/CSS/JS | Self-hosted zero-install companion PWA and `/remote#setup` wizard |
 | `assets/brand/` | SVG / PNG | Nap × Oxblood (v3) brand identity assets (Notched Swatch mark, wordmark) and usage rules |
@@ -125,10 +125,11 @@ Run the checks that cover the layers you modified:
 
 ## Writing a WIT Provider Plugin
 
-Every catalog, scraper, and Debrid integration is a WebAssembly Component targeting [`wit/velvet-provider.wit`](../wit/velvet-provider.wit). Start with:
+Every catalog, evidence, scraper, and Debrid integration is a WebAssembly Component targeting one of two ABIs loaded side by side by `crates/velvet-plugins`: [`wit/velvet-provider-v2.wit`](../wit/velvet-provider-v2.wit) (`velvet:provider@0.2.0`) or the frozen [`wit/velvet-provider.wit`](../wit/velvet-provider.wit) (`velvet:provider@0.1.0`). **New plugins should target WIT v2.** Start with:
 
-- [`docs/PLUGINS.md`](../docs/PLUGINS.md) — capability boundary, 4-way `auth-slot` credential injection, SSRF rules, and host limits.
-- [`plugins/README.md`](../plugins/README.md) — MoonBit build flow, `plugins/common/` helpers, and wiring a new plugin into `plugins/build.sh`.
+- [`plugins/README.md`](../plugins/README.md) — ABI table, MoonBit build flow, `plugins/common/` helpers, and wiring a new plugin into `plugins/build.sh`.
+- [`docs/WIT-V2-AND-LENSES.md`](../docs/WIT-V2-AND-LENSES.md) — WIT v2 contracts, read-only call modes, allowances, metering, and exact file selection.
+- [`docs/PLUGINS.md`](../docs/PLUGINS.md) — capability boundary, `auth-slot` credential injection, SSRF rules, and host limits.
 
 Plugins never touch raw API keys, raw sockets, or the filesystem. Tag authenticated requests with a named `auth-slot`, declare the exact upstream hostnames in `meta().allowed-hosts`, and add tests covering hostile inputs.
 

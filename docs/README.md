@@ -4,16 +4,23 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 
 ## Core system
 
+- **[Product Vision, Scope & Direction](VISION.md)** — What Velvet is, what it explicitly is not, and where the project is heading next.
 - **[Architecture & Interface Contract](ARCHITECTURE.md)** — Split-brain layout, `:7420` HTTP and WebSocket API, headless-first module boundaries, security model, and v3 visual direction.
-- **[Provider Plugins](PLUGINS.md)** — Wasmtime 51 Component Model host, MoonBit WIT plugins (core + companion provider pack), capability-gated `auth-slot` injection, and authoring guide (pairs with [`plugins/README.md`](../plugins/README.md) and [`wit/velvet-provider.wit`](../wit/velvet-provider.wit)).
+- **[Provider Plugins](PLUGINS.md)** — Wasmtime 51 Component Model host, MoonBit WIT plugins (core + companion provider pack), capability-gated `auth-slot` injection, and authoring guide (pairs with [`plugins/README.md`](../plugins/README.md), [`wit/velvet-provider-v2.wit`](../wit/velvet-provider-v2.wit), and [`wit/velvet-provider.wit`](../wit/velvet-provider.wit)).
+- **[WIT v2, Addon `idPrefixes`, and Declarative Lenses](WIT-V2-AND-LENSES.md)** — `velvet:provider@0.2.0` contracts, read-only call modes, prepaid allowances, Stremio addon `idPrefixes` and subtitles, bounded index-pinned discovery lenses, and atomic evidence import.
 - **[Work Identity, Aliases, Graph & Watch Receipts](WORK-IDENTITY.md)** — Canonical works, non-1:1 external aliases, multilingual local title search, the typed franchise/credit graph, audience-aware receipts, and the zero-disruption bridge from `watch_progress`.
+- **[First-Class Anime on Velvet](ANIME-NATIVE.md)** — Zero-key AniList evidence, TMDb ↔ AniList crosswalk, Franchise Spine, SeaDex/Nyaa curation fusion, and native anime track/timeline craft.
 - **[Goose Ranker Kernel](../crates/velvet-ranker/goose/BUILD.md)** — Zero-allocation C release parser and optical/HDR/codec scorer embedded in `crates/velvet-ranker`.
 - **[Byte Truth](BYTE-TRUTH.md)** — Container preflight (64 KiB Range probes, Matroska/MP4/HEVC/Dolby Vision parsing), Goose v2 vetoes, lexicographic key and provenance, the debrid budget pool, cache truth, and closed-loop playback outcomes.
+- **[Print Pins & Structural Timeline v2](PINS-AND-TIMELINE.md)** — Pack inventory and playback binding, exact-file verification, IntroDB/AniSkip/chapter timeline merging, Up Next stinger suppression, Chapter Snap, and seamless binge adoption.
+- **[LAN Read-Ahead Benchmark](READAHEAD-BENCHMARK.md)** — Deterministic `readahead_bench` simulator, composite scoring, tuning sweeps, and anti-ban hardening for the LAN parallel-range read-ahead proxy.
 
 ## TV client & companion remote
 
 - **[TV Client & Zig Engine](TV-CLIENT.md)** — Surface layering, build-time pre-baked font atlas, GLES 3.0 compiled shader binary cache, headless EGL simulator, and Android cross-compilation.
+- **[Multi-OS TV & Client Architecture](MULTI-OS-CLIENTS.md)** — Shared Zig `core/` across Android TV/Fire TV (GLES), LG webOS (Path A2 `wasm32` + retained DOM), and planned Tizen, tvOS, and Desktop targets.
 - **[Android TV / Fire TV Shell & JNI Contract](../client-tv/android/README.md)** — Zero-GMS Kotlin + Media3 host, exact JNI symbol/command contract, texture prefetch budgets, remote keys, network guards, and hardware verification checklist.
+- **[Physical TV Hardware Verification](HARDWARE-VERIFICATION.md)** — Repeatable `tv-qa-matrix.py` verification workflow, living-room safety guards, sanitized reporting, and living-room eyes/ears sign-off across Fire TV, Chromecast, and LG webOS.
 - **[Projection Glass Subtitles](SUBTITLES.md)** — Native Canvas subtitle renderer, Settings appearance controls (`Minimal`, `Glass`, `Cinema`, `High Contrast`, plus Text color), `CaptionNormalizer`, and playback OSD safe-rect coordination.
 - **[Phone Pairing & Web Remote](REMOTE-AND-PAIRING.md)** — Pure-Zig QR modal and 6-digit pair code in TV Settings, the self-hosted `/remote` PWA, haptics, and optional `require_auth` Bearer token exchange.
 - **[The Catch: TV ↔ Phone Handoff](HANDOFF.md)** — The fenced playhead lease, Tonight’s audience and Guest night, `Plan → Commit` (HTTP and MCP), and watch sessions (direct, fMP4 remux, Infuse/VLC/IINA handoff) behind Watch here and Send to the TV.

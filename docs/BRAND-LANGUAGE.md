@@ -5,8 +5,7 @@ subtitles, the launcher, the phone remote, the recovery screens, and anything we
 social.
 
 Every value here was checked against the code merged on `master`. When this document and the code
-disagree, **the code wins**. Fix whichever one is wrong, and log anything left unresolved in
-[Known drift](#10-known-drift). Companion documents:
+disagree, **the code wins** — fix whichever one is wrong. Companion documents:
 
 | Document | Owns |
 | :--- | :--- |
@@ -29,7 +28,6 @@ disagree, **the code wins**. Fix whichever one is wrong, and log anything left u
 7. [Voice & copy](#7-voice--copy)
 8. [Retired & forbidden](#8-retired--forbidden)
 9. [Source-of-truth map & verification](#9-source-of-truth-map--verification)
-10. [Known drift](#10-known-drift)
 
 ---
 
@@ -651,19 +649,3 @@ Curated visual evidence for the current direction lives in [`docs/images/`](imag
 captures of the TV browse wall, detail trailer, source picker, playback OSD, pairing, settings,
 and companion Web Remote). Running `./zig-out/bin/velvet-sim` writes fresh PNG captures to
 `client-tv/engine/zig-out/sim-captures/` (gitignored).
-
----
-
-## 10. Known drift
-
-Places where artifacts on `master` disagreed, and how each was settled. The code values above are
-canonical.
-
-| # | Drift | Resolution |
-| :--- | :--- | :--- |
-| 1 | `colors.xml` `velvet_oxblood_deep` held `#22080D`, which BRAND.md calls Oxblood Shadow | **Fixed.** `velvet_oxblood_deep` = `#4E121D` and `velvet_oxblood_shadow` = `#22080D`, matching BRAND.md. `BrandResourcesTest` locks both |
-| 2 | Web Remote and brain fallback carried a `#4E121D` oxblood top glow in in-app chrome | **Fixed.** Replaced with the champagne lamp spill (§3.2). The test now asserts that oxblood is absent |
-| 3 | CSS listed `"Inter"` first but bundled only Noto Sans | **Fixed.** Inter 4.1 variable is bundled and preloaded (§4.4), per BRAND.md §3 |
-| 4 | `icon-maskable-512.png` was a flat composite with no SVG master | **Fixed.** Re-rendered from `velvet-icon-1024.svg`, which already sits inside the maskable safe circle (§2) |
-| 5 | README technology badges used ecosystem colors (`#E89B4F`, `#6C5CE7`, `#F7A41D`). `#6C5CE7` echoed the retired iris | **Fixed.** Re-tinted to brand tokens, as recommended by the Parted Curtain identity author (§6.6) |
-| 6 | **v3 Nap × Oxblood rollout** | **Complete across all 4 stages (updated to Fraunces Soft SemiBold display).** Stage 1 (brand masters in `assets/brand/`, OFL fonts `Fraunces` Soft SemiBold / `Plus Jakarta Sans` / `JetBrains Mono`, icons, OG card, and docs), Stage 2 (`web-remote/` 5-dye Swatch Book, Velvet Pad, dynamic Watch Here tab + staged commit, inline bedside controls, and `http.rs` fallback/locks), Stage 3 (`site/` `getvelvet.tv` Nap × Oxblood consumer landing page, live 5-dye Swatch Book + real Stage 2 phone captures, and Oxblood `/cla` masthead), and Stage 4 (`client-tv/` Zig/GLES engine, Android TV launcher/fallback/captions, and LG webOS Wasm/DOM shell) are all landed and verified |
