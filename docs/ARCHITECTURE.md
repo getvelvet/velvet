@@ -2,17 +2,17 @@
 
 Velvet is a split-brain, headless-first living-room streaming engine built to replace Kodi + Python addons on low-RAM Android TV and Fire TV hardware.
 
-The TV stays thin: it renders a 60 fps OpenGL ES 3.2 UI and hands direct CDN URLs straight to Android's native `MediaCodec` decoder with zero video transcoding. Everything heavy — catalog warming, artwork pre-sizing, parallel scraping, Debrid cache checks, optical-aware ranking, and watch-state persistence — runs on an always-on headless brain over LAN or Tailscale.
+The TV stays thin: it renders a 60 fps OpenGL ES 3.0+ UI and hands direct CDN URLs straight to Android's native `MediaCodec` decoder with zero video transcoding. Everything heavy — catalog warming, artwork pre-sizing, parallel scraping, Debrid cache checks, optical-aware ranking, and watch-state persistence — runs on an always-on headless brain over LAN or Tailscale.
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
-│  Always-On Linux Host — velvet-brain (:7420 HTTP / WebSocket)              │
+│  Always-On Brain Host (Linux / macOS / Windows) — velvet-brain (:7420)     │
 │  ┌──────────────┐ ┌─────────────────────────┐ ┌─────────────────────────┐  │
 │  │  Turso DB    │ │ Wasmtime 51 WIT Sandbox │ │ Goose C-Emitted Kernel  │  │
-│  │ (velvet-db)  │ │ 7 MoonBit Components    │ │   (velvet-ranker)       │  │
-│  │ Watch state, │ │ tmdb · trakt · torrentio│ │ Zero-alloc release title│  │
-│  │ warm rails,  │ │ comet · torz ·          │ │ parser + device optical │  │
-│  │ palettes,    │ │ premiumize · realdebrid │ │ S/PDIF/HDR/codec scorer │  │
+│  │ (velvet-db)  │ │ 3 Core MoonBit Plugins  │ │   (velvet-ranker)       │  │
+│  │ Watch state, │ │ tmdb · trakt · anilist  │ │ Zero-alloc release title│  │
+│  │ warm rails,  │ │ + optional MIT          │ │ parser + device optical │  │
+│  │ palettes,    │ │   provider-pack repo    │ │ S/PDIF/HDR/codec scorer │  │
 │  │ tokens/devs  │ └───────────┬─────────────┘ └───────────┬─────────────┘  │
 │  └──────┬───────┘             │                           │                │
 │         └──────────────┬──────┴───────────────────────────┘                │
@@ -31,7 +31,7 @@ The TV stays thin: it renders a 60 fps OpenGL ES 3.2 UI and hands direct CDN URL
 ┌───────────────────────────────┐ ┌──────────────────────────┐  │ (zero transcoding)
 │ Insignia Fire TV (AFTDCT31)   │ │ Chromecast (sabrina)     │◄─┴─── Debrid CDN
 │ 32-bit armeabi-v7a · Mali-G52 │ │ arm64-v8a / v7a · no GMS │
-│ Zig + Clay + GLES 3.2 UI      │ │ Same multi-ABI Velvet APK│
+│ Zig + Clay + GLES 3.0+ UI     │ │ Same multi-ABI Velvet APK│
 │ Media3 SurfaceView + Subtitles│ │ Media3 + Projection Glass│
 └───────────────────────────────┘ └──────────────────────────┘
 ```
@@ -59,8 +59,8 @@ These are the design targets Velvet is engineered around (reference presets targ
 | `crates/velvet-plugins` | **Wasmtime 51** Component Model host with capability-gated HTTP, `auth-slot` injection, SSRF guards, and epoch preemption, plus the host-side client for user-configured Stremio addons |
 | `crates/velvet-brain` | Axum HTTP/WebSocket control plane, background catalog warming, trailer resolver, remote hub, static `/remote` server, and setup CLI |
 | `crates/velvet-mcp` | Local stdio MCP server exposing typed diagnostics, device auth, catalog search, stream resolve, and playback tools (`velvet-brain mcp`) |
-| `plugins/` | Seven MoonBit WebAssembly Components (`tmdb`, `trakt`, `torrentio`, `comet`, `torz`, `premiumize`, `realdebrid`) plus test fixtures |
-| `client-tv/engine` | Modular Zig + Clay + OpenGL ES 3.2 TV UI engine, build-time font atlas baker, shader binary cache, and headless Linux EGL simulator |
+| `plugins/` | Three bundled MoonBit WebAssembly Components (`tmdb`, `trakt`, `anilist`) plus test fixtures; optional scraper and debrid plugins live in the separate MIT-licensed [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) repository |
+| `client-tv/engine` | Modular Zig + Clay + OpenGL ES 3.0+ TV UI engine, build-time font atlas baker, shader binary cache, and headless Linux EGL simulator |
 | `client-tv/android` | Zero-GMS Kotlin + Media3 (`ExoPlayer`) Android TV / Fire TV host and native Projection Glass subtitle view |
 | `web-remote/` | Self-hosted zero-install mobile companion PWA (no build step, no external dependencies) |
 | `assets/brand/` | Master Nap × Oxblood (v3) SVG marks, wordmarks, title card, and identity rules (`BRAND.md`) |
@@ -110,9 +110,9 @@ The Brain omits query strings from request spans. Configure reverse proxies to o
 - **Modular TV engine (`client-tv/engine/src/`):**
   - `core/` — Renderer-agnostic TV state store, spatial D-pad navigator, spring physics, JSON parsers, and pure-Zig QR encoder (zero GL or Clay dependencies).
   - `ui/` — Swappable Clay UI layout and Velvet v3 visual theme consuming `core/`.
-  - `render/` — OpenGL ES 3.2 / Desktop GL 3.3 renderer consuming Clay render commands, pre-baked font atlas, and GLES 3.0 shader binary cache.
+  - `render/` — OpenGL ES 3.0 / Desktop GL 3.3 renderer consuming Clay render commands, pre-baked font atlas, and GLES 3.0 shader binary cache.
   - `platform/` — Thin hosts (Android JNI bridge and Linux headless EGL capture simulator).
-- **Open plugin ecosystem:** Every catalog, scraper, and Debrid provider compiles to a standard WebAssembly Component targeting [`wit/velvet-provider.wit`](../wit/velvet-provider.wit), so new providers can be written in MoonBit, Rust, Go, or JS without recompiling the brain. See [Provider Plugins](PLUGINS.md). The one exception is user-configured Stremio addons (AIOStreams, Comet, MediaFusion, private Torrentio): their URLs are secrets, so a host-side client scrapes them next to the plugins. See [Custom Stremio addons](PLUGINS.md#custom-stremio-addons).
+- **Open plugin ecosystem:** Every catalog, evidence, scraper, and Debrid provider compiles to a standard WebAssembly Component. The host loads both WIT v2 ([`wit/velvet-provider-v2.wit`](../wit/velvet-provider-v2.wit), `velvet:provider@0.2.0` — recommended for new plugins) and the frozen WIT v1 ([`wit/velvet-provider.wit`](../wit/velvet-provider.wit), `velvet:provider@0.1.0`) side by side, so new providers can be written in MoonBit, Rust, Go, or JS without recompiling the brain. See [Provider Plugins](PLUGINS.md), [WIT v2 & Declarative Lenses](WIT-V2-AND-LENSES.md), and [`plugins/README.md`](../plugins/README.md). The one exception is user-configured Stremio addons (AIOStreams, Comet, MediaFusion, private Torrentio): their URLs are secrets, so a host-side client scrapes them next to the plugins. See [Custom Stremio addons](PLUGINS.md#custom-stremio-addons).
 - **Zero hardcoded personal config:** All endpoints, paths, and credentials live in `velvet.toml`, `secrets.toml`, or `VELVET_*` environment variables (see [`docs/velvet.example.toml`](velvet.example.toml)).
 
 ## Security & Secret Boundary

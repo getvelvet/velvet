@@ -1,11 +1,6 @@
 # Byte Truth: container preflight, Goose v2, and the debrid budget
 
-Status: Foundation 2 (Wave 1). Branch `t3/foundation-2-preflight-goose-v2`, base `5dffadd`. The
-design and the final code (`3512a24`) were approved by the Coding Triad (Claude Opus 5.5, GPT-6.2
-Sol, Gemini 4 Neon) and the provenance copy by the UI/UX triad (Claude Fable 5.2, Claude Opus 5.5,
-Gemini 4 Neon); section 9 lists what review changed.
-
-Velvet used to rank streams from release names alone. Foundation 2 adds three pieces that work
+Velvet used to rank streams from release names alone. Byte Truth adds three pieces that work
 together:
 
 1. **Preflight** reads the first bytes of a stream the TV is already playing (one 64 KiB HTTP
@@ -56,7 +51,7 @@ The async driver fetches the first window, runs the parser, fetches what it asks
 again. Re-parsing a few KiB costs microseconds, and all byte logic stays deterministic and
 testable without a network.
 
-### 2.2 Matroska rules (from live gate check G3)
+### 2.2 Matroska rules
 
 - The first window is `bytes=0-65535`. On 5 of 6 real files it held `EBML`, `Segment`,
   `SeekHead`, `Info`, `Tracks` and `Chapters`.
@@ -214,10 +209,9 @@ Anime block, MSB first (16 bits, then 2 zero bits):
   curation(2) anti_upscale(2) source(3) res(2) sub_dub_fit(3) audio_fit(2) revision(2)
 ```
 
-**Resolution comes before dynamic range** (unanimous triad ruling, a change from the governance
-draft). With HDR first, a 720p Dolby Vision print outranks a 2160p HDR10 remux. Because
-`hdr_fit` is device-aware, ordering it second only settles ties between prints of the same
-resolution.
+**Resolution comes before dynamic range.** With HDR first, a 720p Dolby Vision print outranks a
+2160p HDR10 remux. Because `hdr_fit` is device-aware, ordering it second only settles ties between
+prints of the same resolution.
 
 Field scales (higher is better):
 
@@ -262,8 +256,7 @@ bit  28     dual audio            bit  29     Signs & Songs    bits 30..31 domai
 ```
 
 `velvet_ranker::Why` decodes it. `Why::line_for` renders the source-picker line for one TV and
-`Why::line` a display-agnostic version for diagnostics; the copy follows the UI/UX triad ruling
-in section 7.
+`Why::line` a display-agnostic version for diagnostics; section 7 specifies the copy rules.
 
 ### 3.5 Compatibility
 
@@ -353,10 +346,9 @@ Search results carry `hash_match: true` when OpenSubtitles matched the hash. Has
 forced subtitles are never offered a Cue-Clock `sync_id`; everything else may be, when the
 playing file is a Matroska file with Cues (`docs/SUBTITLES.md`).
 
-## 7. Provenance line (UI/UX triad)
+## 7. Provenance line
 
-Reviewed by Claude Fable 5.2, Claude Opus 5.5 and Gemini 4 Neon against `docs/BRAND-LANGUAGE.md`
-(all approved with changes; each point below carries at least two of the three):
+Aligned with [`docs/BRAND-LANGUAGE.md`](BRAND-LANGUAGE.md):
 
 ```text
 [dynamic range] · [audio + channels] · [Dual audio] · [Community pick | source]
@@ -383,10 +375,9 @@ Examples: `DV · DD 5.1 · WEB-DL`, `HDR10 · DD 5.1 · Remux` (a TrueHD remux o
 `DV 7 FEL · TrueHD 7.1 · Remux` (eARC, FEL display), `FLAC 2.0 · Dual audio · Community pick`,
 `AAC 2.0 · WEB-DL`.
 
-Client follow-ups the reviewers raised: render `provenance` in `sourceRow` in place of the
-current spec line; stop showing "Audio unverified" on non-optical outputs (the kernel only sets
-an optical badge for optical rooms); stop printing "SD" for an unknown height; and give vetoed
-rows a plain-words reason.
+Client rendering rules: render `provenance` in `sourceRow` in place of the legacy spec line;
+suppress "Audio unverified" on non-optical outputs (the kernel only sets an optical badge for
+optical rooms); never print "SD" for an unknown height; and give vetoed rows a plain-words reason.
 
 ### 7.1 The Print
 
@@ -418,76 +409,19 @@ Example: `4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux`.
 
 ## 8. Performance
 
-Measured on the XPS 14 against the `5dffadd` baseline, release builds, ranker tests run alone
-(`--test-threads=1`). The machine is shared, so every run is listed rather than one figure.
+Measured on release builds with ranker tests run alone (`--test-threads=1`). Multiple runs are
+listed rather than a single figure.
 
-| Benchmark (500 candidates) | `5dffadd` | This branch |
+| Benchmark (500 candidates) | Legacy baseline | With Goose v2 |
 | :--- | :--- | :--- |
 | `ranks_500_candidates_under_five_milliseconds`, legacy kernel, one cold call (5 paired runs, quiet) | 395, 403, 405, 510, 715 µs (median 405) | 500, 500, 572, 770, 1,041 µs (median 572) |
-| Same, final revision, loaded box (load avg 11-14) | 361, 601, 601, 633, 724 µs (median 601) | 685, 701, 735, 800, 810 µs (median 735) |
+| Same, loaded host (load avg 11–14) | 361, 601, 601, 633, 724 µs (median 601) | 685, 701, 735, 800, 810 µs (median 735) |
 | Legacy kernel, warm median of 41 calls (3 runs) | 309, 312, 462 µs | 346, 353, 530 µs |
-| Goose v2 `rank_candidates_v2` with provenance, median of 7 calls (5 runs, final revision) | n/a | 288, 315, 520, 523, 543 µs |
-| Goose v2 in the `--perf` gate (workspace run, final revision) | n/a | 304 µs median |
+| Goose v2 `rank_candidates_v2` with provenance, median of 7 calls (5 runs) | n/a | 288, 315, 520, 523, 543 µs |
+| Goose v2 in the `--perf` gate (workspace run) | n/a | 304 µs median |
 
 Goose v2 is the brain's ranking path and stays under the 1 ms target in every run (the hard gate
-is 5 ms). The legacy kernel's score is unchanged; its 15-25% cost increase comes from the parser
+is 5 ms). The legacy kernel's score is unchanged; its 15–25% cost increase comes from the parser
 reading bit depth, revisions and anime tags, which second-byte dispatch keeps small. The
-`releases` queries take 1.0-1.6 ms per 500-key batch. The addon heap gate is unchanged (8.0 MiB
-peak, 0.00 MiB retained), and the Android engine libraries are byte-identical (armv7 2,579,868 B,
-arm64 2,544,304 B).
-
-## 9. What review changed
-
-| Proposal | Ruling |
-| :--- | :--- |
-| HDR before resolution in the key | Resolution first (unanimous) |
-| Negative scores for vetoed prints | `i32::MIN` for every veto, because the TV's fallback only skips that value (Sol, Neon) |
-| Legacy post-rank penalties after v2 | Identity, language and legacy-container evidence become pre-rank signals; nothing re-sorts (Sol, Neon) |
-| Prewarm the auto-play pick's debrid resolve | Dropped: account side effects, speculative resolves, multi-IP risk. Probes follow real plays only (Sol, Neon) |
-| `(hash, -1)` for season packs | Canonical per-episode keys; facts follow the file actually served (Sol, Neon) |
-| `unavailable` for every negative | Only definitive negatives (a batch with at least one positive); errors never stored (Sol, Neon) |
-| Operation-only budget | Per-provider buckets, atomic permit and token grants, deadlines, cancellation safety, penalties (Sol, Neon) |
-| Veto inferred profile 7 | Demote; veto only explicit or verified EL without an HDR10 base (Sol, Neon) |
-| Decoder failures as a lifetime count | A streak reset by success, one report per playback attempt (Sol, Neon) |
-| Missing Matroska language = English | Undetermined (Neon) |
-| `A_DTS` always lossy | DTS-HD from the track name or channel count (Neon) |
-| A name's DV over a checked PQ stream with no DV record | Plays and reports as HDR10 (Fable, UI/UX review) |
-| Widest-track channels on the reported codec | Each codec carries its own track's channels; lossless surround needs lossless channels (Fable) |
-| Unknown DV profiles as profile 8 | No profile code (Fable) |
-| Shared resolve futures driven only by callers | Owned flight tasks, so cancelled plays never strand permits (Sol, final review) |
-| Negatives from boolean cache answers | Positives only until typed answers (Sol, final review) |
-| Read-then-delete cache invalidation | One guarded delete; budget waits and rate limits never invalidate (Sol, final review) |
-| Requested index as the facts key for packs | Index only when the served filename confirms it; ranking reads index and episode keys (Sol, final review) |
-| Audio pooled across languages | The TV's language choice first, then codec (Sol, final review) |
-| Malformed SeekHead entries counted as complete | Any capped, malformed or unusable entry keeps cues unknown (Sol, final review) |
-| Outcome claims consumed before the write | Released on failure; decoder reports need an attempt id (Sol, final review) |
-| Socket peer trusted behind a proxy | Forwarded requests never count as local (Sol, final review) |
-| Undetermined subtitle/dub languages as verified absence | Keep the track list incomplete, so no raw-anime veto (Neon, final review) |
-| Pack filenames as single-file size proof | Series sizes need an explicit index and a single-episode name (Neon, final review) |
-| Stereo pick by codec preference across tracks | Only codecs that have a stereo track can be the stereo pick (Neon, final review) |
-| Release-name foreign guess over verified tracks | Verified target tracks win (Neon, final review) |
-| Hex-only hashes in the brain | The plugin host's validator, base32 included (Neon, final review) |
-| DTS Express as DTS-HD; `BitsPerChannel` over the bitstream | Lossy DTS; the bitstream's bit depth wins (Neon, final review) |
-| Expired cache rows kept forever | Pruned at most hourly on cache checks (Neon, final review) |
-| Memo slots left in flight after an abandoned play | The owned task publishes or drops its own slot (Sol, re-check) |
-| One budget acquisition across all providers per cache check | Per-provider, 160-hash batches; only the 429ing provider cools down (Sol, re-check) |
-| Deleting `ready` on failure | A newest-wins `unknown` marker at the play's start (Sol, re-check) |
-| Index key before episode key for packs | Episode key first (Sol, re-check) |
-| Audio fit from the best codec present | The TV's MIME order per output picks the track that is scored and reported (Sol, re-check) |
-| A FEL name over a verified P7 without an EL | The verified absence wins (Sol, re-check) |
-| MP4 child headers read past `moov`; settled rows missing Cues or hash; a skipped nested SeekHead | Bounded to the parent; retried after an hour; Cues stay unknown (Sol, re-check) |
-| Loopback peers as LAN | Never: a loopback peer is a local proxy (Sol, re-check) |
-| Waiters blocked through a chain of shared providers | Blocked providers accumulate along the queue (Neon, re-check) |
-| Subtitle hints from the index key only | Episode key, index, then a filename of the same torrent (Neon and Sol, re-check) |
-| One budget acquisition for every provider on an unpinned play | Providers tried in order, each under its own budget (Sol, sign-off) |
-| Invalidation from the joined error string | Per provider, only on its own "not cached"; `unknown` wins ties (Sol, sign-off) |
-| Fit from the widest lossless track | Per-codec channels in the kernel; the TV's language order (Sol, sign-off) |
-| Retries replacing rows; MP4 retried for Cues; a second nested SeekHead target | Merged rows; Cues required for Matroska only; the index stays incomplete (Sol, sign-off) |
-| Cache truth classified from the joined error text | Per provider inside the flight, on the plugins' exact "torrent is not cached" (Sol, final sign-off) |
-| Anime playback language by audio mode | The TV's language order for every kind; dub availability separate (Sol, final sign-off) |
-| Most channels per codec | The default track first, then the most channels, as the TV picks (Sol, final sign-off) |
-| Two partial probes replacing each other's tracks | Partial inventories combine by track id (Sol, final sign-off) |
-| A "not cached" substring anywhere in an error | Only a guest reason that starts with the miss wording (Sol, closing sign-off) |
-| A fixed order for codecs the TV ranks equally | The TV's tie-break: default track, then channels (Sol, closing sign-off) |
-| A sparser retry overwriting a track's flags | Same-id entries merge field by field (Sol, closing sign-off) |
-| Outcome writes tied to the request | An owned write task (Sol, re-check) |
+`releases` queries take 1.0–1.6 ms per 500-key batch, and the addon heap gate stays at 8.0 MiB
+peak / 0.00 MiB retained.

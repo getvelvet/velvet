@@ -1,6 +1,6 @@
-# First-Class Anime on Velvet (Foundations 0–3)
+# First-Class Anime on Velvet
 
-Velvet treats anime as a native vertical built directly on Foundations 0–3 (Works Graph & Franchise Spine, Byte Truth & Goose v2, Print Pins & Structural Timelines, and WIT v2 & Declarative Lenses) — with **zero TMDb, IMDb, or Cinemeta critical-path dependency** and **zero required API keys** for anime discovery, metadata, curation, and scraping.
+Velvet treats anime as a native vertical built directly on the [Works Graph & Franchise Spine](WORK-IDENTITY.md), [Byte Truth & Goose v2](BYTE-TRUTH.md), [Print Pins & Structural Timelines](PINS-AND-TIMELINE.md), and [WIT v2 & Declarative Lenses](WIT-V2-AND-LENSES.md) — with **zero TMDb, IMDb, or Cinemeta critical-path dependency** and **zero required API keys** for anime discovery, metadata, curation, and scraping.
 
 ## 1. Zero-Key WIT v2 Plugins (`velvet:provider@0.2.0`)
 
@@ -27,7 +27,7 @@ The Brain loads sandboxed MoonBit components for these roles. Core ships AniList
   - `scrape_target::anime_coordinates_native` resolves `(work_id, anilist_id, mal_id, title)` directly from the local Works Graph without TMDb.
   - `rank_with_goose_v2_signals` feeds `curation`, `pin_lineage_match` (via `VelvetDb::print_pin`), per-work `audio_mode` (`sub` / `dub` / `dual`), `has_hi10p_hw`, and `size_is_file` into Goose v2.
 
-## 2b. One Anime Identity (live-testing polish, 2026-12)
+## 2b. One Anime Identity
 
 - **Namespace-safe ids.** `velvet_db::parse_tmdb_media_id` only parses `movie:` / `series:` / `tv:` / `anime:` (and the internal `show:` key). `al:<id>` and `work:<id>` are never TMDb ids anywhere: progress fallbacks, history hydration candidates, Up Next anchors, progress aliasing and Brain hydration all go through it. Native Continue Watching / History titles hydrate from the works graph (`hydrate_anilist_work`) under their own id with `work_id` attached.
 - **Self-heal.** On startup (`migration:purge_poisoned_native_catalog_v2`) `purge_poisoned_native_catalog_rows` deletes every `al:<n>` / `work:<n>` catalog row carrying a cached `ids.tmdb = x` that no confirmed, non-crosswalk TMDb alias `x` on that work proves (a crosswalk span never makes a cour "be" the TMDb show), plus its hydration marker; the startup hydration passes rebuild them from AniList.
