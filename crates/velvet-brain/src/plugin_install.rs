@@ -297,7 +297,7 @@ impl PluginInstallService {
     pub(crate) fn allow_http_install(&self) -> bool {
         let now = Instant::now();
         let cutoff = now.checked_sub(PLUGIN_RATE_WINDOW).unwrap_or(now);
-        let mut ring = self.rate.lock().unwrap();
+        let mut ring = self.rate.lock().unwrap_or_else(|e| e.into_inner());
         while ring.front().is_some_and(|t| *t < cutoff) {
             ring.pop_front();
         }

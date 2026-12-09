@@ -151,8 +151,9 @@ pub struct BrainState {
     #[cfg(test)]
     pub(crate) artwork_test_origin: Mutex<Option<String>>,
     /// Keys of background jobs in flight (feed refreshes, still prewarms) so
-    /// repeated requests never stack duplicate work.
-    background_jobs: Mutex<HashSet<String>>,
+    /// repeated requests never stack duplicate work. Always released via
+    /// [`BackgroundJobGuard`] on drop.
+    background_jobs: Arc<Mutex<HashSet<String>>>,
     /// Per-state AniList request pacer (24 req/min + Retry-After backoff).
     pub(crate) anilist_limiter: Mutex<crate::anime::AniListLimiter>,
     /// Single-flight in-progress anime hydration/lens jobs with waiter notification
@@ -228,6 +229,23 @@ pub struct BrainState {
     pub update_checker: Arc<update_check::UpdateChecker>,
     /// Verified remote plugin installation coordinator (concurrency, rate limit, fetcher).
     pub(crate) plugin_install: plugin_install::PluginInstallService,
+}
+
+/// RAII guard for a [`BrainState`] background job key: removes the key
+/// automatically on drop even if a spawned task is aborted or unwinds.
+#[must_use]
+pub(crate) struct BackgroundJobGuard {
+    jobs: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for BackgroundJobGuard {
+    fn drop(&mut self) {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
 }
 
 /// Custom-addon manifest probes allowed per minute across all callers
@@ -535,7 +553,7 @@ impl BrainState {
             artwork_sources_persisted: Mutex::new(HashSet::new()),
             #[cfg(test)]
             artwork_test_origin: Mutex::new(None),
-            background_jobs: Mutex::new(HashSet::new()),
+            background_jobs: Arc::new(Mutex::new(HashSet::new())),
             anilist_limiter: Mutex::new(crate::anime::AniListLimiter::new()),
             single_flight: Arc::new(Mutex::new(HashMap::new())),
             prefetch: Arc::default(),
@@ -585,18 +603,30 @@ impl BrainState {
         let port = self.effective_port().unwrap_or(0);
         if self.config.tailscale_url.is_none() {
             let detected = lan::infer_tailscale_url(&bind_str, port);
-            *self.tailscale_url.write().unwrap() = detected;
+            *self
+                .tailscale_url
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = detected;
         }
         if !lan::bind_allows_tailscale(&bind_str) {
-            *self.tailscale_dns_name.write().unwrap() = None;
+            *self
+                .tailscale_dns_name
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
         match lan::probe_tailscale_cli().await {
             lan::TailscaleCliStatus::Running { dns_name } => {
-                *self.tailscale_dns_name.write().unwrap() = dns_name;
+                *self
+                    .tailscale_dns_name
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = dns_name;
             }
             lan::TailscaleCliStatus::Stopped | lan::TailscaleCliStatus::NotFound => {
-                *self.tailscale_dns_name.write().unwrap() = None;
+                *self
+                    .tailscale_dns_name
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
     }
@@ -691,11 +721,16 @@ impl BrainState {
 
     /// Canonical web-remote root, retried until the directory exists.
     pub(crate) fn remote_root(&self) -> Option<PathBuf> {
-        if let Some(root) = self.remote_root.read().unwrap().clone() {
+        if let Some(root) = self
+            .remote_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             return Some(root);
         }
         let root = std::fs::canonicalize(&self.config.web_remote_dir).ok()?;
-        *self.remote_root.write().unwrap() = Some(root.clone());
+        *self.remote_root.write().unwrap_or_else(|e| e.into_inner()) = Some(root.clone());
         Some(root)
     }
 
@@ -706,12 +741,16 @@ impl BrainState {
 
     /// Forget the memoized `/api/v1/home` payload.
     pub(crate) fn invalidate_home_payload(&self) {
-        *self.home_payload.lock().unwrap() = None;
+        *self.home_payload.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Memoized deserialized feed page for `key`.
     pub(crate) fn cached_feed_page(&self, key: &str) -> Option<MemoFeedPage> {
-        self.feed_pages.lock().unwrap().get(key).cloned()
+        self.feed_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
     }
 
     pub(crate) fn remember_feed_page(
@@ -720,7 +759,7 @@ impl BrainState {
         page: Arc<series::CachedFeedPage>,
         updated_at: chrono::DateTime<chrono::Utc>,
     ) {
-        let mut memo = self.feed_pages.lock().unwrap();
+        let mut memo = self.feed_pages.lock().unwrap_or_else(|e| e.into_inner());
         if memo.len() >= FEED_PAGE_MEMO_CAPACITY && !memo.contains_key(key) {
             memo.clear();
         }
@@ -908,16 +947,27 @@ impl BrainState {
     }
 
     pub fn has_secret(&self, slot: &str) -> bool {
-        secret_for_slot(slot, &self.secrets.read().unwrap()).is_some()
+        secret_for_slot(
+            slot,
+            &self.secrets.read().unwrap_or_else(|e| e.into_inner()),
+        )
+        .is_some()
     }
 
     /// The configured credential for `slot` (trimmed, never empty).
     pub(crate) fn secret(&self, slot: &str) -> Option<String> {
-        secret_for_slot(slot, &self.secrets.read().unwrap()).map(str::to_owned)
+        secret_for_slot(
+            slot,
+            &self.secrets.read().unwrap_or_else(|e| e.into_inner()),
+        )
+        .map(str::to_owned)
     }
 
     pub fn has_debrid_key(&self) -> bool {
-        Self::secrets_have_debrid_for_plugins(&self.secrets.read().unwrap(), &self.plugins)
+        Self::secrets_have_debrid_for_plugins(
+            &self.secrets.read().unwrap_or_else(|e| e.into_inner()),
+            &self.plugins,
+        )
     }
 
     /// Only debrid slots backed by a loaded debrid plugin (or the built-in
@@ -962,11 +1012,17 @@ impl BrainState {
     pub fn needs_setup(&self) -> bool {
         !self.has_local_libraries()
             && !self.adapters.has_enabled_adapters()
-            && Self::secrets_need_setup_for_plugins(&self.secrets.read().unwrap(), &self.plugins)
+            && Self::secrets_need_setup_for_plugins(
+                &self.secrets.read().unwrap_or_else(|e| e.into_inner()),
+                &self.plugins,
+            )
     }
 
     pub fn reload_secrets_from_disk(&self) -> Result<()> {
-        let _update = self.secret_updates.lock().unwrap();
+        let _update = self
+            .secret_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let secrets = config::load_secrets(&self.config.secrets_path)?;
         self.publish_secrets(secrets);
         Ok(())
@@ -988,8 +1044,15 @@ impl BrainState {
         persist: bool,
         change: impl Fn(&mut SecretConfig) -> Result<()>,
     ) -> Result<()> {
-        let _update = self.secret_updates.lock().unwrap();
-        let mut effective = self.secrets.read().unwrap().clone();
+        let _update = self
+            .secret_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut effective = self
+            .secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         change(&mut effective)?;
         if persist {
             // Keep unrelated volatile and environment credentials out of the file.
@@ -1004,7 +1067,12 @@ impl BrainState {
 
     /// The effective configuration of one custom addon (file + env).
     pub fn configured_addon(&self, id: &str) -> Option<AddonSecret> {
-        self.secrets.read().unwrap().addons.get(id).cloned()
+        self.secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .addons
+            .get(id)
+            .cloned()
     }
 
     /// Apply an addon change to the effective credentials and, when
@@ -1014,7 +1082,12 @@ impl BrainState {
         if matches!(change, AddonChange::Remove) {
             // Removal succeeds if either side has the addon, so an addon
             // added with persist=false (memory only) can still be removed.
-            let in_memory = self.secrets.read().unwrap().addons.contains_key(id);
+            let in_memory = self
+                .secrets
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .addons
+                .contains_key(id);
             let on_disk = persist
                 && config::read_secrets_file(&self.config.secrets_path)?
                     .addons
@@ -1035,7 +1108,7 @@ impl BrainState {
     /// many were granted.
     pub(crate) fn take_addon_probes(&self, wanted: usize) -> usize {
         let now = Instant::now();
-        let mut probes = self.addon_probes.lock().unwrap();
+        let mut probes = self.addon_probes.lock().unwrap_or_else(|e| e.into_inner());
         while probes
             .front()
             .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
@@ -1081,7 +1154,12 @@ impl BrainState {
         persist: bool,
         enforce_http_policy: bool,
     ) -> Result<bool> {
-        let in_memory = self.secrets.read().unwrap().adapters.contains_key(id);
+        let in_memory = self
+            .secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .adapters
+            .contains_key(id);
         let on_disk = persist
             && config::read_secrets_file(&self.config.secrets_path)?
                 .adapters
@@ -1105,7 +1183,7 @@ impl BrainState {
     }
 
     fn publish_secrets(&self, secrets: SecretConfig) {
-        let mut current = self.secrets.write().unwrap();
+        let mut current = self.secrets.write().unwrap_or_else(|e| e.into_inner());
         self.plugins.update_secrets(secrets.clone());
         let invalidated = self.adapters.replace_configs(&secrets.adapters);
         if !invalidated.is_empty()
@@ -1303,10 +1381,13 @@ impl BrainState {
         if self.bound_addr.set(addr).is_ok() {
             let bind_str = addr.to_string();
             if self.config.lan_url.is_none() {
-                *self.lan_url.write().unwrap() = infer_lan_url(&bind_str);
+                *self.lan_url.write().unwrap_or_else(|e| e.into_inner()) = infer_lan_url(&bind_str);
             }
             if self.config.tailscale_url.is_none() {
-                *self.tailscale_url.write().unwrap() =
+                *self
+                    .tailscale_url
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) =
                     lan::infer_tailscale_url(&bind_str, addr.port());
             }
         }
@@ -1321,28 +1402,38 @@ impl BrainState {
 
     pub fn note_mdns_host(&self, host: &str) {
         if let Some(normalized) = crate::mdns::normalize_friendly_host(host) {
-            *self.mdns_host.write().unwrap() = Some(normalized);
+            *self.mdns_host.write().unwrap_or_else(|e| e.into_inner()) = Some(normalized);
         }
     }
 
     pub fn mdns_host(&self) -> Option<String> {
-        self.mdns_host.read().unwrap().clone()
+        self.mdns_host
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn note_tailscale_dns_name(&self, host: Option<&str>) {
-        *self.tailscale_dns_name.write().unwrap() =
-            host.and_then(lan::normalize_tailscale_dns_name);
+        *self
+            .tailscale_dns_name
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = host.and_then(lan::normalize_tailscale_dns_name);
     }
 
     pub fn tailscale_dns_name(&self) -> Option<String> {
-        self.tailscale_dns_name.read().unwrap().clone()
+        self.tailscale_dns_name
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn tailscale_url(&self) -> Option<String> {
-        self.config
-            .tailscale_url
-            .clone()
-            .or_else(|| self.tailscale_url.read().unwrap().clone())
+        self.config.tailscale_url.clone().or_else(|| {
+            self.tailscale_url
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
     }
 
     pub fn tailscale_name_url(&self) -> Option<String> {
@@ -1380,7 +1471,11 @@ impl BrainState {
     }
 
     pub fn pairing_info(&self) -> PairingInfo {
-        let lan_url = self.lan_url.read().unwrap().clone();
+        let lan_url = self
+            .lan_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let tailscale_url = self.tailscale_url();
         let tailscale_name_url = self.tailscale_name_url().filter(|name_url| {
             let name_host = reqwest::Url::parse(name_url)
@@ -1398,7 +1493,11 @@ impl BrainState {
             lan_url,
             tailscale_url,
             tailscale_name_url,
-            pair_code: self.pair_code.read().unwrap().clone(),
+            pair_code: self
+                .pair_code
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             mdns_url: self.mdns_url(),
         }
     }
@@ -1419,7 +1518,11 @@ impl BrainState {
         let _guard = self.pairing_lock.lock().await;
         let storage_error = |err: anyhow::Error| PairingError::Storage(err.to_string());
         let expected = match &role {
-            EnrolledRole::Remote => self.pair_code.read().unwrap().clone(),
+            EnrolledRole::Remote => self
+                .pair_code
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             EnrolledRole::Tv(_) => {
                 identity::load_tv_pair_code(&self.config.data_dir).map_err(storage_error)?
             }
@@ -1459,7 +1562,9 @@ impl BrainState {
             return Err(PairingError::DeviceAlreadyEnrolled);
         }
         match role {
-            EnrolledRole::Remote => *self.pair_code.write().unwrap() = next,
+            EnrolledRole::Remote => {
+                *self.pair_code.write().unwrap_or_else(|e| e.into_inner()) = next
+            }
             EnrolledRole::Tv(id) => self.hub.reserve_device(&id),
         }
         Ok(token)
@@ -1467,7 +1572,10 @@ impl BrainState {
 
     /// Sliding one-minute window per IP. Returns false once the budget is spent.
     fn note_pairing_attempt(&self, ip: IpAddr, now: Instant) -> bool {
-        let mut attempts = self.pairing_attempts.lock().unwrap();
+        let mut attempts = self
+            .pairing_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if attempts.len() > 4096 {
             attempts.retain(|_, q| {
                 q.back()
@@ -1506,7 +1614,7 @@ impl BrainState {
     }
 
     fn update_air_ledgers(&self, update: impl FnOnce(&mut HashMap<u64, Arc<series::AirLedger>>)) {
-        let mut ledgers = self.air_ledgers.write().unwrap();
+        let mut ledgers = self.air_ledgers.write().unwrap_or_else(|e| e.into_inner());
         update(&mut ledgers);
         self.air_ledger_revision.fetch_add(1, Ordering::Release);
     }
@@ -1764,11 +1872,10 @@ impl BrainState {
     /// Hydrate metadata and artwork for up to 48 of the most recently played
     /// unhydrated history titles, deduplicated via `"hydrate:history"`.
     pub async fn hydrate_history_metadata(&self) {
-        if !self.try_begin_job("hydrate:history") {
+        let Some(_job) = self.try_begin_job("hydrate:history") else {
             return;
-        }
+        };
         self.run_history_hydration().await;
-        self.end_job("hydrate:history");
     }
 
     pub(crate) async fn run_history_hydration(&self) {
@@ -1938,7 +2045,7 @@ impl BrainState {
 
     /// Palette already computed for one of `item`'s brain artwork paths.
     fn memo_palette_for_paths(&self, item: &MediaItem) -> Option<AdaptivePalette> {
-        let memo = self.palette_cache.lock().unwrap();
+        let memo = self.palette_cache.lock().unwrap_or_else(|e| e.into_inner());
         [&item.poster_path, &item.backdrop_path, &item.landscape_path]
             .into_iter()
             .flatten()
@@ -1954,11 +2061,16 @@ impl BrainState {
     /// Memoized adaptive palette for a cached artwork file.
     async fn palette_for(&self, cached: &CachedArtwork) -> Option<AdaptivePalette> {
         let key = format!("{}/{}", cached.variant.as_str(), cached.sha256);
-        if let Some(palette) = self.palette_cache.lock().unwrap().get(&key) {
+        if let Some(palette) = self
+            .palette_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return Some(*palette);
         }
         let palette = extract_palette_async(cached).await?;
-        let mut memo = self.palette_cache.lock().unwrap();
+        let mut memo = self.palette_cache.lock().unwrap_or_else(|e| e.into_inner());
         if memo.len() >= MEMO_CAPACITY {
             memo.clear();
         }
@@ -1966,13 +2078,23 @@ impl BrainState {
         Some(palette)
     }
 
-    /// Claim a background job key; `false` when the same job is already running.
-    pub(crate) fn try_begin_job(&self, key: &str) -> bool {
-        self.background_jobs.lock().unwrap().insert(key.to_string())
-    }
-
-    pub(crate) fn end_job(&self, key: &str) {
-        self.background_jobs.lock().unwrap().remove(key);
+    /// Claim a background job key; `None` when the same job is already running.
+    /// Dropping the returned [`BackgroundJobGuard`] releases the key automatically
+    /// even on task cancellation or panic.
+    pub(crate) fn try_begin_job(&self, key: &str) -> Option<BackgroundJobGuard> {
+        if self
+            .background_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string())
+        {
+            Some(BackgroundJobGuard {
+                jobs: self.background_jobs.clone(),
+                key: key.to_string(),
+            })
+        } else {
+            None
+        }
     }
 
     /// Brain artwork path for `url` without downloading it: returns the
@@ -1991,7 +2113,10 @@ impl BrainState {
         // Memo check only (no stat): an unknown-but-present file just gets a
         // harmless pending entry the artwork route never needs.
         if velvet_artwork::known_cached(&path).is_none() {
-            let mut pending = self.pending_artwork.lock().unwrap();
+            let mut pending = self
+                .pending_artwork
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if pending.len() >= MEMO_CAPACITY {
                 pending.clear();
             }
@@ -2024,7 +2149,10 @@ impl BrainState {
         let mut batch: Vec<(String, String)> = Vec::new();
         let mut seen = HashSet::new();
         {
-            let persisted = self.artwork_sources_persisted.lock().unwrap();
+            let persisted = self
+                .artwork_sources_persisted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for (variant, sha256, url) in entries {
                 if velvet_artwork::validate_artwork_url(url).is_err() {
                     continue;
@@ -2044,7 +2172,10 @@ impl BrainState {
         }
         match self.db.kv_set_many_if_absent(&batch).await {
             Ok(()) => {
-                let mut persisted = self.artwork_sources_persisted.lock().unwrap();
+                let mut persisted = self
+                    .artwork_sources_persisted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if persisted.len().saturating_add(batch.len()) >= MEMO_CAPACITY {
                     persisted.clear();
                 }
@@ -2067,7 +2198,12 @@ impl BrainState {
         sha256: &str,
     ) -> Option<CachedArtwork> {
         let key = format!("{}/{sha256}", variant.as_str());
-        let pending_url = self.pending_artwork.lock().unwrap().get(&key).cloned();
+        let pending_url = self
+            .pending_artwork
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
         let url = match pending_url {
             Some(url) => url,
             None => self
@@ -2105,7 +2241,10 @@ impl BrainState {
         let path = velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, sha256);
         velvet_artwork::forget_cached(&path);
         let cached = self.fetch_remote_artwork(variant, Some(&url)).await?;
-        self.pending_artwork.lock().unwrap().remove(&key);
+        self.pending_artwork
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         self.persist_artwork_sources(&[(variant, cached.sha256.clone(), url)])
             .await;
         Some(cached)
@@ -2134,7 +2273,11 @@ impl BrainState {
         }
         #[cfg(test)]
         {
-            let test_origin = self.artwork_test_origin.lock().unwrap().clone();
+            let test_origin = self
+                .artwork_test_origin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if let Some(origin) = test_origin {
                 let parsed = velvet_artwork::validate_artwork_url(url).ok()?;
                 let key = velvet_artwork::artwork_cache_key_bytes(variant, url);
@@ -2198,9 +2341,12 @@ impl BrainState {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<String> {
-        let api_key = secret_for_slot("tmdb", &self.secrets.read().unwrap())
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow!("TMDb API key is required"))?;
+        let api_key = secret_for_slot(
+            "tmdb",
+            &self.secrets.read().unwrap_or_else(|e| e.into_inner()),
+        )
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("TMDb API key is required"))?;
         let api_key = api_key.as_str();
         let mut req = self.http.get(format!("{base_url}{path}"));
         if velvet_plugins::looks_like_jwt(api_key) {
@@ -2313,7 +2459,10 @@ impl BrainState {
                 _ => None,
             },
         };
-        let mut traces = self.resolve_traces.lock().unwrap();
+        let mut traces = self
+            .resolve_traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if traces.len() == 32 {
             traces.pop_front();
         }
@@ -4019,14 +4168,14 @@ impl BrainState {
                 observed_at,
             } => {
                 let job = format!("hydrate-art:{media_id}");
-                if self.try_begin_job(&job) {
+                if let Some(job_guard) = self.try_begin_job(&job) {
                     let state = self.clone();
                     let background = merged.clone();
                     tokio::spawn(async move {
+                        let _job_guard = job_guard;
                         let _ = state
                             .finish_hydration(background, &marker, observed_at)
                             .await;
-                        state.end_job(&job);
                     });
                 }
                 Some(merged)
@@ -7219,6 +7368,43 @@ mod tests {
                 .await,
             (MediaKind::Series, None, None, None, None),
             "wrestling subtitle lookup stays silent while wrestling is off"
+        );
+
+        drop(brain);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn background_job_guard_releases_key_when_spawned_task_is_aborted() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-brain-job-guard-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg = BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            ..BrainConfig::default()
+        };
+        let brain = Arc::new(BrainState::new(cfg, SecretConfig::default()).await.unwrap());
+
+        let guard = brain
+            .try_begin_job("test:abortable")
+            .expect("first claim succeeds");
+        assert!(
+            brain.try_begin_job("test:abortable").is_none(),
+            "duplicate claim is rejected while held"
+        );
+
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            brain.try_begin_job("test:abortable").is_some(),
+            "aborting the task releases the job key via Drop"
         );
 
         drop(brain);

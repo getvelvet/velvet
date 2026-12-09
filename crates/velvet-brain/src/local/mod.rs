@@ -532,7 +532,12 @@ impl BrainState {
     }
 
     pub(crate) fn local_configs(&self) -> Vec<LocalLibraryConfig> {
-        self.local.libraries.read().unwrap().configs.clone()
+        self.local
+            .libraries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .configs
+            .clone()
     }
 
     pub(crate) fn local_config(&self, id: &str) -> Option<LocalLibraryConfig> {
@@ -547,7 +552,11 @@ impl BrainState {
     }
 
     fn local_config_with_lease(&self, id: &str) -> Option<(LocalLibraryConfig, Arc<LibraryLease>)> {
-        let guard = self.local.libraries.read().unwrap();
+        let guard = self
+            .local
+            .libraries
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let cfg = guard
             .configs
             .iter()
@@ -558,14 +567,22 @@ impl BrainState {
     }
 
     fn local_generation_and_configs(&self) -> (u64, Vec<LocalLibraryConfig>) {
-        let guard = self.local.libraries.read().unwrap();
+        let guard = self
+            .local
+            .libraries
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         (guard.generation, guard.configs.clone())
     }
 
     pub(crate) fn allow_preflight_test(&self) -> bool {
         let now = Instant::now();
         let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
-        let mut ring = self.local.test_rate.lock().unwrap();
+        let mut ring = self
+            .local
+            .test_rate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         while ring.front().is_some_and(|t| *t < cutoff) {
             ring.pop_front();
         }
@@ -682,7 +699,12 @@ impl BrainState {
         scope: ScanScope,
         force: bool,
     ) -> (ScanReceipt, String, &'static str, bool) {
-        let current_gen = self.local.libraries.read().unwrap().generation;
+        let current_gen = self
+            .local
+            .libraries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
         let mut sched = self.local.scheduler.lock().expect("scan scheduler");
 
         // If an active same-generation job already covers this scope with at
@@ -788,7 +810,12 @@ impl BrainState {
             let next = {
                 let mut sched = self.local.scheduler.lock().expect("scan scheduler");
                 if let Some(pending) = sched.pending.take() {
-                    let current_gen = self.local.libraries.read().unwrap().generation;
+                    let current_gen = self
+                        .local
+                        .libraries
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .generation;
                     sched.active = Some(ActiveScanJob {
                         job_id: pending.job_id.clone(),
                         scope: pending.scope.clone(),

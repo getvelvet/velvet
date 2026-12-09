@@ -869,7 +869,7 @@ async fn home(
         && state.db.committed_revision().await.ok().flatten() == Some(key.revision)
         && air_revision() == key.air_revision
     {
-        *state.home_payload.lock().unwrap() = Some((key, payload));
+        *state.home_payload.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, payload));
     }
     Ok(response)
 }
@@ -4019,7 +4019,12 @@ async fn serve_remote_file(state: &BrainState, path: &str, headers: &HeaderMap) 
         .map(|part| part.to_string_lossy())
         .collect::<Vec<_>>()
         .join("/");
-    let cached = state.remote_assets.lock().unwrap().get(&key).cloned();
+    let cached = state
+        .remote_assets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
     if let Some(asset) = cached {
         match &asset.target {
             // Fonts and icons are content-stable: no re-check.
@@ -4065,7 +4070,10 @@ async fn serve_remote_file(state: &BrainState, path: &str, headers: &HeaderMap) 
     };
     let asset = Arc::new(asset);
     {
-        let mut assets = state.remote_assets.lock().unwrap();
+        let mut assets = state
+            .remote_assets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if assets.len() >= REMOTE_ASSET_CAPACITY && !assets.contains_key(&key) {
             assets.clear();
         }
@@ -4288,7 +4296,7 @@ pub async fn serve_until(
                 let watch = watch.clone();
                 async move { watch.shutdown().await }
             });
-            *reaping.lock().unwrap() = Some(reaper);
+            *reaping.lock().unwrap_or_else(|e| e.into_inner()) = Some(reaper);
             begun.notify_one();
         }
     };
@@ -4327,7 +4335,7 @@ pub async fn serve_until(
     sweeper.abort();
     #[cfg(target_os = "macos")]
     wake_task.abort();
-    let reaper = reaping.lock().unwrap().take();
+    let reaper = reaping.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(reaper) = reaper {
         let _ = reaper.await;
     }

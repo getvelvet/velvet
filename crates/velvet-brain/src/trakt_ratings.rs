@@ -59,16 +59,23 @@ impl Default for TraktRatings {
 impl TraktRatings {
     #[cfg(test)]
     pub(crate) fn set_base(&self, base: impl Into<String>) {
-        *self.base.write().unwrap() = base.into();
+        *self.base.write().unwrap_or_else(|e| e.into_inner()) = base.into();
     }
 
     #[cfg(test)]
     pub(crate) fn clear_cooldown(&self) {
-        *self.cooldown_until.lock().unwrap() = None;
+        *self
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn base(&self) -> String {
-        self.base.read().unwrap().trim_end_matches('/').to_string()
+        self.base
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_end_matches('/')
+            .to_string()
     }
 
     pub(crate) fn cooling(&self) -> bool {
@@ -83,7 +90,10 @@ impl TraktRatings {
             .unwrap_or(COOLDOWN)
             .clamp(COOLDOWN, MAX_COOLDOWN);
         let target = Instant::now() + wait;
-        let mut guard = self.cooldown_until.lock().unwrap();
+        let mut guard = self
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if guard.is_none_or(|current| target > current) {
             *guard = Some(target);
         }
@@ -188,15 +198,15 @@ fn spawn_warm(state: &Arc<BrainState>, tmdb_id: u64, season: u16) {
         return;
     }
     let job = format!("trakt-ep:{tmdb_id}:{season}");
-    if !state.try_begin_job(&job) {
+    let Some(job_guard) = state.try_begin_job(&job) else {
         return;
-    }
+    };
     let state = state.clone();
     tokio::spawn(async move {
+        let _job_guard = job_guard;
         if let Err(err) = warm_season(&state, &client_id, tmdb_id, season).await {
             tracing::debug!(tmdb_id, season, error = %err, "trakt episode ratings unavailable; cooling down");
         }
-        state.end_job(&job);
     });
 }
 
@@ -488,8 +498,7 @@ mod tests {
     async fn wait_job(state: &BrainState, job: &str) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if state.try_begin_job(job) {
-                    state.end_job(job);
+                if state.try_begin_job(job).is_some() {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

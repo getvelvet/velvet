@@ -340,7 +340,10 @@ impl AdapterHttp {
     }
 
     fn adapter_semaphore(&self, adapter_id: &str) -> Arc<Semaphore> {
-        let mut map = self.per_adapter_relays.lock().unwrap();
+        let mut map = self
+            .per_adapter_relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         map.entry(adapter_id.to_owned())
             .or_insert_with(|| Arc::new(Semaphore::new(MAX_PER_ADAPTER_RELAYS)))
             .clone()
@@ -590,7 +593,12 @@ impl AdapterTickets {
         {
             return None;
         }
-        if self.revoked.lock().unwrap().contains_key(&grant.nonce) {
+        if self
+            .revoked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&grant.nonce)
+        {
             return None;
         }
         Some(grant)
@@ -601,7 +609,7 @@ impl AdapterTickets {
             return false;
         };
         let now = self.now();
-        let mut revoked = self.revoked.lock().unwrap();
+        let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
         revoked.retain(|_, exp| *exp > now);
         if revoked.len() >= MAX_REVOKED_TICKETS
             && let Some(oldest) = revoked.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| *k)
@@ -615,7 +623,10 @@ impl AdapterTickets {
     }
 
     pub fn is_nonce_revoked(&self, nonce: &[u8; 16]) -> bool {
-        self.revoked.lock().unwrap().contains_key(nonce)
+        self.revoked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(nonce)
     }
 
     fn parse_and_verify_mac(

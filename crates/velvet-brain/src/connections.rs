@@ -1359,12 +1359,12 @@ pub async fn media_connections(state: &Arc<BrainState>, media_id: &str) -> Vec<W
         Err(_) => {
             // Keep hydrating in the background; answer with what exists.
             let job = format!("graph-bg:{media_id}");
-            if state.try_begin_job(&job) {
+            if let Some(job_guard) = state.try_begin_job(&job) {
                 let bg = state.clone();
                 let id = media_id.to_string();
                 tokio::spawn(async move {
+                    let _job_guard = job_guard;
                     let _ = ensure_work_graph(&bg, &id).await;
-                    bg.end_job(&job);
                 });
             }
             work_for_media(state, media_id).await
@@ -1398,12 +1398,12 @@ pub async fn attach_known_connections(state: &Arc<BrainState>, item: &mut MediaI
     let chip = similar_chip(state, &item.id, Some(&item.title)).await;
     append_similar(&mut item.connections, chip);
     let job = format!("graph-bg:{}", item.id);
-    if state.try_begin_job(&job) {
+    if let Some(job_guard) = state.try_begin_job(&job) {
         let bg = state.clone();
         let id = item.id.clone();
         tokio::spawn(async move {
+            let _job_guard = job_guard;
             let _ = ensure_work_graph(&bg, &id).await;
-            bg.end_job(&job);
         });
     }
 }
@@ -1991,16 +1991,16 @@ pub async fn fetch_similar(state: &Arc<BrainState>, media_id: &str) -> Option<Si
 /// a fresh cache answers without a provider call).
 fn spawn_similar_warm(state: &Arc<BrainState>, media_id: &str) {
     let job = format!("similar-bg:{media_id}");
-    if !state.try_begin_job(&job) {
+    let Some(job_guard) = state.try_begin_job(&job) else {
         return;
-    }
+    };
     let bg = state.clone();
     let media_id = media_id.to_string();
     tokio::spawn(async move {
+        let _job_guard = job_guard;
         if let Some(origin) = similar_origin_for_media(&bg, &media_id).await {
             let _ = fetch_similar_origin(&bg, origin, true).await;
         }
-        bg.end_job(&job);
     });
 }
 

@@ -610,7 +610,7 @@ async fn diagnostics(
         return Err(api_error(StatusCode::BAD_REQUEST, "probe must be 0 or 1"));
     }
     let (needs_setup, inputs) = {
-        let secrets = state.secrets.read().unwrap();
+        let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
         let inputs = KNOWN_SLOTS
             .iter()
             .map(|spec| {
@@ -867,7 +867,7 @@ async fn validate_secret(
     let (value, token) = match request.value {
         Some(key) => (Some(key), None),
         None => {
-            let secrets = state.secrets.read().unwrap();
+            let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
             (
                 secret_for_slot(&request.slot, &secrets).map(str::to_owned),
                 configured_trakt_token(&request.slot, &secrets),

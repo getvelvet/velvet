@@ -163,7 +163,7 @@ impl SegmentService {
         provider: usize,
         refresh: impl FnOnce(watch::Sender<Option<EpisodeSegmentsResponse>>),
     ) -> Option<watch::Receiver<Option<EpisodeSegmentsResponse>>> {
-        let mut requests = self.requests.lock().unwrap();
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = requests.in_flight.get(&key) {
             return Some(active.clone());
         }
@@ -195,7 +195,7 @@ impl SegmentService {
     }
 
     fn finish_refresh(&self, key: String, provider: usize, outcome: Result<(), FetchError>) {
-        let mut requests = self.requests.lock().unwrap();
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
         requests.in_flight.remove(&key);
         let now = Instant::now();
         match outcome {
@@ -215,7 +215,7 @@ impl SegmentService {
         key: (u64, u16, u16),
         start: impl FnOnce(watch::Sender<Option<EpisodeSegmentsResponse>>),
     ) -> watch::Receiver<Option<EpisodeSegmentsResponse>> {
-        let mut requests = self.requests.lock().unwrap();
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = requests.episode_in_flight.get(&key) {
             return active.clone();
         }
@@ -226,7 +226,7 @@ impl SegmentService {
     }
 
     fn finish_episode(&self, key: (u64, u16, u16)) {
-        let mut requests = self.requests.lock().unwrap();
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
         requests.episode_in_flight.remove(&key);
     }
 }

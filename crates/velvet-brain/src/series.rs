@@ -489,11 +489,13 @@ async fn fetch_history_feed_page(
             }
             Err(_) => true,
         };
-        if (has_remainder || timed_out) && state.try_begin_job("hydrate:history") {
+        if (has_remainder || timed_out)
+            && let Some(job_guard) = state.try_begin_job("hydrate:history")
+        {
             let bg_state = state.clone();
             tokio::spawn(async move {
+                let _job_guard = job_guard;
                 bg_state.run_history_hydration().await;
-                bg_state.end_job("hydrate:history");
             });
         }
     }
@@ -572,16 +574,16 @@ async fn build_feed_page(
 
 /// Refresh a stale cached feed page off the request path (one per key).
 fn spawn_feed_refresh(state: &Arc<BrainState>, feed: String, page: u32, cache_key: String) {
-    if !state.try_begin_job(&cache_key) {
+    let Some(job_guard) = state.try_begin_job(&cache_key) else {
         return;
-    }
+    };
     let state = state.clone();
     tokio::spawn(async move {
+        let _job_guard = job_guard;
         let is_boxoffice = feed.eq_ignore_ascii_case("boxoffice_movies");
         if let Err(err) = build_feed_page(&state, &feed, page, is_boxoffice, &cache_key).await {
             tracing::debug!(feed, page, error = %err, "background feed refresh failed");
         }
-        state.end_job(&cache_key);
     });
 }
 
@@ -1078,11 +1080,12 @@ pub(crate) fn spawn_still_prewarm(state: &Arc<BrainState>, key: &str, urls: Vec<
         return;
     }
     let job = format!("stills:{key}");
-    if !state.try_begin_job(&job) {
+    let Some(job_guard) = state.try_begin_job(&job) else {
         return;
-    }
+    };
     let state = state.clone();
     tokio::spawn(async move {
+        let _job_guard = job_guard;
         futures::stream::iter(urls.into_iter().map(|url| {
             let state = &state;
             async move {
@@ -1094,7 +1097,6 @@ pub(crate) fn spawn_still_prewarm(state: &Arc<BrainState>, key: &str, urls: Vec<
         .buffer_unordered(BACKGROUND_STILL_CONCURRENCY)
         .for_each(|_| async {})
         .await;
-        state.end_job(&job);
     });
 }
 
@@ -1623,14 +1625,15 @@ pub async fn rebuild_air_ledger(state: &BrainState, tmdb_id: u64, anchor: u16) {
     // A disabled wrestling section never reaches TMDb, saved progress or not.
     if crate::wrestling::show_fetch_blocked(state.wrestling_enabled(), tmdb_id)
         || !state.has_secret("tmdb")
-        || !state.try_begin_job(&job)
     {
         return;
     }
+    let Some(_job_guard) = state.try_begin_job(&job) else {
+        return;
+    };
     if let Err(err) = rebuild_air_ledger_inner(state, tmdb_id, anchor).await {
         tracing::debug!(tmdb_id, error = %err, "Up Next episode refresh failed");
     }
-    state.end_job(&job);
 }
 
 async fn rebuild_air_ledger_inner(state: &BrainState, tmdb_id: u64, anchor: u16) -> Result<()> {
@@ -1682,9 +1685,9 @@ async fn rebuild_air_ledger_inner(state: &BrainState, tmdb_id: u64, anchor: u16)
 }
 
 pub async fn refresh_up_next_index(state: &BrainState) {
-    if !state.try_begin_job("upnext:index") {
+    let Some(_job_guard) = state.try_begin_job("upnext:index") else {
         return;
-    }
+    };
     match state.db.watched_series_candidates().await {
         Ok(mut candidates) => {
             let now = Utc::now();
@@ -1721,7 +1724,6 @@ pub async fn refresh_up_next_index(state: &BrainState) {
         }
         Err(err) => tracing::debug!(error = %err, "could not read Up Next refresh candidates"),
     }
-    state.end_job("upnext:index");
 }
 
 /// Shows still airing / in production refresh every 12h; ended shows 30d.

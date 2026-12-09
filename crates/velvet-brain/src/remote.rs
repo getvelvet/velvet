@@ -132,7 +132,7 @@ impl RemoteHub {
         let (tx, rx) = mpsc::channel(CONNECTION_QUEUE);
         let id = Uuid::new_v4();
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.connections.len() >= MAX_CONNECTIONS {
                 return None;
             }
@@ -150,7 +150,11 @@ impl RemoteHub {
     }
 
     pub fn connection_count(&self) -> usize {
-        self.inner.lock().unwrap().connections.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connections
+            .len()
     }
 
     pub fn sever_rx(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -167,7 +171,10 @@ impl RemoteHub {
         before_rev: u64,
         before_playback: Option<String>,
     ) {
-        let mut map = self.plan_baselines.lock().unwrap();
+        let mut map = self
+            .plan_baselines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if map.len() >= 256 && !map.contains_key(plan_id) {
             map.clear();
         }
@@ -175,12 +182,16 @@ impl RemoteHub {
     }
 
     pub fn plan_baseline(&self, plan_id: &str) -> Option<(u64, Option<String>)> {
-        self.plan_baselines.lock().unwrap().get(plan_id).cloned()
+        self.plan_baselines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(plan_id)
+            .cloned()
     }
 
     pub fn disconnect(&self, connection_id: Uuid) {
         let device_id = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let device_id = inner
                 .connections
                 .remove(&connection_id)
@@ -217,7 +228,7 @@ impl RemoteHub {
                 telemetry,
             } => {
                 let changed = {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if !valid_device_field(&device_name) {
                         return;
                     }
@@ -281,7 +292,7 @@ impl RemoteHub {
                 if let Some(target) = target {
                     let message = serde_json::to_string(&targeted).unwrap_or_else(|_| "{}".into());
                     let destination = {
-                        let inner = self.inner.lock().unwrap();
+                        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         inner
                             .devices
                             .get(&target)
@@ -303,7 +314,10 @@ impl RemoteHub {
     }
 
     pub(crate) fn can_add_device(&self, device_id: &str) -> bool {
-        self.inner.lock().unwrap().can_add_device(device_id)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .can_add_device(device_id)
     }
 
     pub(crate) fn device_is_online(&self, device_id: &str) -> bool {
@@ -317,7 +331,7 @@ impl RemoteHub {
 
     pub fn register_device(&self, connection_id: Uuid, profile: DeviceProfile) -> bool {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !valid_device_profile(&profile)
                 || !claim_device(&mut inner, connection_id, &profile.device_id)
             {
@@ -336,7 +350,7 @@ impl RemoteHub {
     /// revision bumped, every screen told), never just hides it.
     pub fn device(&self, device_id: &str) -> Option<ConnectedDeviceSummary> {
         let (summary, decayed) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let device = inner.devices.get_mut(device_id)?;
             let decayed = device.decay(chrono::Local::now());
             (device.live_summary(), decayed)
@@ -351,7 +365,7 @@ impl RemoteHub {
     /// TV is not connected: an audience only lives while its TV is awake.
     pub fn set_audience(&self, device_id: &str, audience: velvet_proto::Audience) -> bool {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(device) = inner
                 .devices
                 .get_mut(device_id)
@@ -382,7 +396,7 @@ impl RemoteHub {
     /// telling every screen (so no phone stays on "Guest night"). Returns how many decayed.
     pub fn expire_audiences(&self) -> usize {
         let decayed = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let now = chrono::Local::now();
             inner
                 .devices
@@ -411,7 +425,7 @@ impl RemoteHub {
 
     /// The commit lock for `device_id` (see [`Self::commit_locks`]).
     pub fn commit_lock(&self, device_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.commit_locks.lock().unwrap();
+        let mut locks = self.commit_locks.lock().unwrap_or_else(|e| e.into_inner());
         if locks.len() > 256 {
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         }
@@ -420,7 +434,13 @@ impl RemoteHub {
 
     #[cfg(test)]
     pub(crate) fn backdate_audience_for_tests(&self, device_id: &str, hours: i64) {
-        if let Some(device) = self.inner.lock().unwrap().devices.get_mut(device_id) {
+        if let Some(device) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .get_mut(device_id)
+        {
             device.audience_set = device
                 .audience_set
                 .map(|at| at - chrono::Duration::hours(hours));
@@ -494,7 +514,7 @@ impl RemoteHub {
     /// device-bound bearer can register it again.
     pub(crate) fn reserve_device(&self, device_id: &str) {
         let changed = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.devices.get_mut(device_id).is_some_and(|device| {
                 device.summary.online = false;
                 device.summary.now_playing = None;
@@ -509,7 +529,7 @@ impl RemoteHub {
 
     pub fn register_disconnected_device(&self, profile: DeviceProfile) -> bool {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !valid_device_profile(&profile) || !inner.can_add_device(&profile.device_id) {
                 return false;
             }
@@ -523,7 +543,7 @@ impl RemoteHub {
     /// Returns `false` if the device is unknown or currently online.
     pub fn remove_offline_device(&self, device_id: &str) -> bool {
         let removed = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             match inner.devices.get(device_id) {
                 Some(entry) if entry.connection_id.is_none() => {
                     inner.devices.remove(device_id).is_some()
@@ -549,7 +569,7 @@ impl RemoteHub {
         let Some(prefix) = prefix else {
             return Vec::new();
         };
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .devices
             .values()
@@ -566,7 +586,7 @@ impl RemoteHub {
 
     pub fn list_devices(&self) -> Vec<ConnectedDeviceSummary> {
         let (mut devices, decayed) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let now = chrono::Local::now();
             let mut decayed = false;
             let devices: Vec<_> = inner

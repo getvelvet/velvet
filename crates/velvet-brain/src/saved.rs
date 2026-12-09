@@ -229,9 +229,12 @@ async fn hydrate_saved_items(state: &Arc<BrainState>, items: &mut [MediaItem]) {
         Err(_) => true,
     };
 
-    if (has_remainder || timed_out) && state.try_begin_job("hydrate:saved") {
+    if (has_remainder || timed_out)
+        && let Some(job_guard) = state.try_begin_job("hydrate:saved")
+    {
         let bg_state = state.clone();
         tokio::spawn(async move {
+            let _job_guard = job_guard;
             if let Ok(candidates) = bg_state.db.unhydrated_saved_candidates(48).await {
                 let wrestling = bg_state.wrestling_enabled();
                 for (id, kind, tmdb_id) in candidates {
@@ -241,7 +244,6 @@ async fn hydrate_saved_items(state: &Arc<BrainState>, items: &mut [MediaItem]) {
                     let _ = bg_state.hydrate_history_item(&id, kind, tmdb_id).await;
                 }
             }
-            bg_state.end_job("hydrate:saved");
         });
     }
 }

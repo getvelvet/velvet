@@ -182,7 +182,7 @@ impl PrefetchCoordinator {
     pub fn try_acquire_prefetch(&self) -> Option<OwnedSemaphorePermit> {
         let now = Instant::now();
         {
-            let mut until = self.backoff_until.lock().unwrap();
+            let mut until = self.backoff_until.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(deadline) = *until {
                 if now < deadline {
                     self.stats.backoff_skips.fetch_add(1, Ordering::Relaxed);
@@ -206,7 +206,7 @@ impl PrefetchCoordinator {
     /// Trips the speculative backoff window after a speculative upstream failure / 429.
     /// Interactive requests never consult this backoff.
     pub fn record_prefetch_failure(&self) {
-        let mut until = self.backoff_until.lock().unwrap();
+        let mut until = self.backoff_until.lock().unwrap_or_else(|e| e.into_inner());
         *until = Some(Instant::now() + self.backoff_duration);
     }
 
@@ -244,7 +244,7 @@ impl PrefetchCoordinator {
         movie_keys: Option<[String; 3]>,
         invalidated: impl Fn(&ResolveKey, &CachedResolve) -> bool,
     ) -> ResolveWrite {
-        let mut state = self.resolves.lock().unwrap();
+        let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
         state.writes += 1;
         state.revision += 1;
         state.cache.retain(|key, entry| !invalidated(key, entry));
@@ -256,7 +256,7 @@ impl PrefetchCoordinator {
     }
 
     pub fn clear_resolve_cache(&self) {
-        let mut state = self.resolves.lock().unwrap();
+        let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
         state.cache.clear();
         for flight in state.flights.values_mut() {
             flight.regather = true;
@@ -281,7 +281,7 @@ impl PrefetchCoordinator {
     {
         let guard = loop {
             let access = {
-                let mut state = self.resolves.lock().unwrap();
+                let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
                 let cached = state
                     .cache
                     .get(&key)
@@ -303,7 +303,7 @@ impl PrefetchCoordinator {
                     let mut response = (*entry).clone();
                     response.elapsed_ms = 0;
                     // Recheck after cloning in case an invalidator ran on another worker.
-                    let mut state = self.resolves.lock().unwrap();
+                    let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
                     if state
                         .cache
                         .get(&key)
@@ -331,7 +331,7 @@ impl PrefetchCoordinator {
 
         'gather: loop {
             {
-                let mut state = self.resolves.lock().unwrap();
+                let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
                 state.flights.get_mut(&key).unwrap().regather = false;
             }
             let gathered = gather().await?;
@@ -341,7 +341,7 @@ impl PrefetchCoordinator {
                 let mut fenced_revision = None;
                 loop {
                     let wait = {
-                        let state = self.resolves.lock().unwrap();
+                        let state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
                         if state.flights[&key].regather {
                             continue 'gather;
                         }
@@ -368,7 +368,7 @@ impl PrefetchCoordinator {
                     return Ok(response);
                 };
                 let cached = cacheable(&response).then(|| Arc::new(response.clone()));
-                let mut state = self.resolves.lock().unwrap();
+                let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
                 if state.flights[&key].regather {
                     continue 'gather;
                 }
@@ -482,7 +482,7 @@ impl ResolveWrite {
 
     pub(crate) fn commit_alias_except(self, caller: Option<&ResolveKey>) {
         if let Some(keys) = &self.movie_keys {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for (key, flight) in &mut state.flights {
                 if caller.is_some_and(|c| c == key) {
                     continue;
@@ -495,7 +495,7 @@ impl ResolveWrite {
 
 impl Drop for ResolveWrite {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.revision += 1;
         state.writes -= 1;
         if state.writes == 0 {
@@ -511,7 +511,12 @@ struct InFlightGuard<'a> {
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        let flight = self.state.lock().unwrap().flights.remove(self.key);
+        let flight = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flights
+            .remove(self.key);
         if let Some(flight) = flight {
             flight.notify.notify_waiters();
         }

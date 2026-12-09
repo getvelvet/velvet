@@ -445,12 +445,14 @@ async fn after_write(state: &Arc<BrainState>, newest: &WatchProgress) {
             });
         }
     }
-    if state.has_secret("tmdb") && state.try_begin_job("watched:hydrate") {
+    if state.has_secret("tmdb")
+        && let Some(job_guard) = state.try_begin_job("watched:hydrate")
+    {
         let state = state.clone();
         tokio::spawn(async move {
+            let _job_guard = job_guard;
             state.hydrate_continue_watching_metadata().await;
             state.hydrate_history_metadata().await;
-            state.end_job("watched:hydrate");
         });
     }
 }

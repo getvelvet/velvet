@@ -177,7 +177,7 @@ pub async fn lens_presets(headers: HeaderMap) -> Response {
     static PRESETS: Mutex<Option<(NaiveDate, Payload)>> = Mutex::new(None);
     let now = Utc::now();
     let date = now.date_naive();
-    let mut presets = PRESETS.lock().unwrap();
+    let mut presets = PRESETS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, payload)) = presets.as_ref().filter(|(day, _)| *day == date) {
         return payload.json_response(&headers);
     }

@@ -104,7 +104,7 @@ impl UpdateChecker {
                 install_kind: self.install_kind.clone(),
             };
         }
-        let guard = self.cache.read().unwrap();
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
         let status = match guard.status {
             None => {
                 if current_semver.is_none() {
@@ -171,7 +171,12 @@ impl UpdateChecker {
         if !self.enabled {
             return CHECK_TTL;
         }
-        let etag = self.cache.read().unwrap().etag.clone();
+        let etag = self
+            .cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .etag
+            .clone();
         let sent_etag = etag.is_some();
         let mut req = client
             .get(&self.api_url)
@@ -192,7 +197,7 @@ impl UpdateChecker {
 
         let status = response.status();
         if status == StatusCode::NOT_MODIFIED && sent_etag {
-            let mut guard = self.cache.write().unwrap();
+            let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
             let now = Utc::now();
             guard.checked_at = Some(now);
             guard.checked_monotonic = Some(Instant::now());
@@ -272,7 +277,7 @@ impl UpdateChecker {
             None => (false, UpdateCheckState::Uncomparable),
         };
 
-        let mut guard = self.cache.write().unwrap();
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.latest_version = Some(latest_ver.to_string());
         guard.release_url = Some(release_url);
         guard.update_available = update_available;
@@ -317,7 +322,7 @@ impl UpdateChecker {
     }
 
     fn record_failure(&self, failure_state: UpdateCheckState) {
-        let mut guard = self.cache.write().unwrap();
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         // Preserve a previous successful version snapshot (marking it stale if expired),
         // otherwise surface the failure state directly.
         if guard.checked_monotonic.is_some() {
