@@ -98,12 +98,62 @@ export function sameOrigin(request: Request, origin: string): boolean {
   return header === origin || header === new URL(request.url).origin;
 }
 
-/** Reads a JSON object or a form body into flat string lists, bounded in size. */
+/**
+ * Reads a request body into a single byte buffer, strictly bounded to `maxBytes`
+ * UTF-8/raw bytes while streaming. Rejects oversized numeric Content-Length headers
+ * immediately, ignores missing or invalid/NaN Content-Length headers (still
+ * enforcing the stream byte cap), and cancels the underlying stream as soon as
+ * cumulative bytes exceed `maxBytes`.
+ */
+export async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array | null> {
+  const rawLength = request.headers.get("Content-Length");
+  if (rawLength !== null) {
+    const trimmed = rawLength.trim();
+    if (/^\d+$/.test(trimmed) && Number(trimmed) > maxBytes) {
+      await request.body?.cancel().catch(() => {});
+      return null;
+    }
+  }
+
+  if (request.body === null) {
+    return new Uint8Array(0);
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/** Reads a JSON object or a form body into flat string lists, bounded in UTF-8 bytes. */
 export async function readBody(request: Request, maxBytes = 16 * 1024): Promise<Map<string, string[]> | null> {
-  const declared = Number(request.headers.get("Content-Length") ?? "0");
-  if (declared > maxBytes) return null;
-  const text = await request.text();
-  if (text.length > maxBytes) return null;
+  const raw = await readBoundedBytes(request, maxBytes);
+  if (raw === null) return null;
+  const text = new TextDecoder().decode(raw);
   const fields = new Map<string, string[]>();
   const push = (key: string, value: unknown) => {
     if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
