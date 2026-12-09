@@ -5,8 +5,8 @@ How [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds, 
 ## Security & Isolation Architecture
 
 - **Signing isolation:** Rust compilation (`brain`) runs with `permissions: contents: read` and zero signing secrets or OIDC tokens, so third-party `build.rs` scripts and proc-macros never execute on a runner with signing credentials. Dedicated `sign-macos` and `sign-windows` jobs download the compiled binaries inside the **`release-signing`** GitHub Environment, sign, smoke-test, notarize, and package them.
-- **Three-state invariant** (shared across macOS, Windows, and Android):
-  1. **Zero secrets configured (and no pin variable set)** → clean fallback (`ad-hoc` on macOS, `unsigned` on Windows, ephemeral key on Android), clearly reported in the GitHub Release notes.
+- **Three-state invariant** (shared across macOS, Windows, and Android dry runs):
+  1. **Zero secrets configured (and no pin variable set)** → clean fallback (`ad-hoc` on macOS, `unsigned` on Windows, ephemeral key on Android **dry runs only**), clearly reported in the GitHub Release notes. **Published Android releases (`publish == true`) always fail closed** unless signing secrets and `ANDROID_RELEASE_CERT_SHA256` are both configured, preventing users from ever receiving a throwaway-signed APK that breaks future upgrades.
   2. **Partial secrets configured** → **fail loudly** (`exit 1`); never silently ship an unsigned release when signing was partially wired.
   3. **Optional non-secret pin variable set** → refuse unsigned/ad-hoc/ephemeral fallback and verify the signed artifact's identity matches the pin.
 - **Recommended GitHub Environment protection:** Once you add signing secrets to the `release-signing` environment, restrict its deployment branches/tags to `v*` tags (and `master` for dry runs) so arbitrary feature branches cannot access signing credentials.
@@ -88,7 +88,44 @@ The PFX is imported into `Cert:\CurrentUser\My` via PowerShell `SecureString`, t
 
 ---
 
-## 4. Package Manager Manifests (Homebrew, Scoop, WinGet)
+## 4. Android TV / Fire TV APK Signing (`apk`)
+
+Android enforces certificate continuity for in-place upgrades: every published `tv.getvelvet` APK must be signed with the same permanent keystore, or users have to uninstall and lose app data.
+
+Configure these **Repository Secrets** and **Repository Variable** (the `apk` job reads them directly at repository scope rather than the `release-signing` environment):
+
+| Name | Type | Description |
+| :--- | :--- | :--- |
+| `ANDROID_KEYSTORE_BASE64` | Secret | Base64-encoded PKCS12/JKS release keystore (`base64 -w0 velvet-release.p12`) |
+| `ANDROID_KEYSTORE_PASSWORD` | Secret | Keystore password |
+| `ANDROID_KEY_ALIAS` | Secret | Key alias inside the keystore (e.g. `velvet-release`) |
+| `ANDROID_KEY_PASSWORD` | Secret (optional) | Key password if different from `ANDROID_KEYSTORE_PASSWORD` |
+| `ANDROID_RELEASE_CERT_SHA256` | Variable (required for publish) | 64-char hex SHA-256 certificate digest of the release key |
+
+Generate the permanent keystore once offline and store the `.p12`, passwords, and fingerprint in a password manager before pushing the first public `v*` tag:
+
+```bash
+keytool -genkeypair -v \
+  -keystore velvet-release.p12 -storetype PKCS12 \
+  -alias velvet-release \
+  -keyalg RSA -keysize 4096 -sigalg SHA256withRSA \
+  -validity 10000 \
+  -dname "CN=Velvet Release, O=Velvet"
+
+# Base64 for ANDROID_KEYSTORE_BASE64:
+base64 -w0 velvet-release.p12
+
+# 64-hex SHA-256 fingerprint for ANDROID_RELEASE_CERT_SHA256:
+keytool -list -v -keystore velvet-release.p12 -alias velvet-release \
+  | awk '/SHA256:/ {gsub(/:/,"",$2); print tolower($2)}'
+```
+
+- **Dry runs (`workflow_dispatch` with no `tag`):** allow an ephemeral keypair when no Android secrets or pin are set.
+- **Published releases (`v*` tag or `workflow_dispatch` with `tag`):** fail closed unless all required secrets and `ANDROID_RELEASE_CERT_SHA256` are set and `apksigner verify` confirms both APK Signature Scheme v2 and v3 plus the exact pinned SHA-256 digest and 16 KiB `zipalign`.
+
+---
+
+## 5. Package Manager Manifests (Homebrew, Scoop, WinGet)
 
 - On every published tag, `release.yml` runs [`packaging/generate-manifests.py`](../packaging/generate-manifests.py) against the final `SHA256SUMS.txt` and uploads the `package-manifests` workflow artifact containing:
   - `homebrew/Formula/velvet.rb` (installs core plugins into persistent `var/velvet/plugins` on `post_install` so user-installed companion plugins survive `brew upgrade` and `brew cleanup`)

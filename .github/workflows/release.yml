@@ -324,6 +324,60 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  verify:
+    name: Verify contracts, web, and Rust tests
+    needs: meta
+    if: needs.meta.outputs.run_full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_NET_RETRY: "10"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+
+      - name: Check hygiene, contracts, shell syntax, and web-remote
+        run: |
+          set -euo pipefail
+          bash scripts/check-hygiene.sh
+          python3 scripts/check-contracts.py
+          for script in plugins/{build,build-component}.sh \
+                        scripts/{build-all,deploy-linux,sideload-tv,sideload-webos,verify,check-hygiene}.sh; do
+            bash -n "$script"
+          done
+          node --check web-remote/app.js
+          node --test web-remote/app.test.mjs
+
+      - name: Site typecheck and tests
+        working-directory: site
+        run: |
+          set -euo pipefail
+          npm ci --prefer-offline --no-audit --no-fund
+          npm run typecheck
+          npm test
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-verify-${{ env.RUST_VERSION }}
+
+      - name: Workspace Clippy and Rust tests
+        env:
+          VELVET_SKIP_PLUGINS: "1"
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
   brain:
     name: velvet-brain (${{ matrix.target }})
     needs: [meta, plugins]
@@ -1390,11 +1444,12 @@ jobs:
           restore-keys: |
             zig-pkg-${{ runner.os }}-${{ env.ZIG_VERSION }}-
 
-      - name: Build Zig engine (armeabi-v7a + arm64-v8a)
+      - name: Run Zig unit tests and build Android engine (armeabi-v7a + arm64-v8a)
         shell: bash
         working-directory: client-tv/engine
         run: |
           set -euo pipefail
+          zig build test --summary all
           zig build android-armv7 android-arm64
           jni=../android/app/src/main/jniLibs
           mkdir -p "$jni/armeabi-v7a" "$jni/arm64-v8a"
@@ -1409,13 +1464,16 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
 
-      - name: Gradle assembleRelease
+      - name: Gradle testDebugUnitTest and assembleRelease
         shell: bash
         working-directory: client-tv/android
         env:
           VERSION: ${{ needs.meta.outputs.version }}
           VERSION_CODE: ${{ needs.meta.outputs.version_code }}
-        run: ./gradlew --no-daemon assembleRelease -PvelvetVersionName="$VERSION" -PvelvetVersionCode="$VERSION_CODE"
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon testDebugUnitTest
+          ./gradlew --no-daemon assembleRelease -PvelvetVersionName="$VERSION" -PvelvetVersionCode="$VERSION_CODE"
 
       - name: Package LG webOS .ipk (Path A2 Wasm32)
         shell: bash
@@ -1424,6 +1482,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/sideload-webos.sh --build --pack-only --version "$WEBOS_VERSION"
+          node --test client-tv/webos/tests/*.test.mjs
           mkdir -p dist/release
           ipk="client-tv/webos/dist/tv.getvelvet_${WEBOS_VERSION}_all.ipk"
           test -s "$ipk" || { echo "::error::missing packed LG webOS .ipk: $ipk"; exit 1; }
@@ -1453,6 +1512,7 @@ jobs:
         id: sign
         shell: bash
         env:
+          PUBLISH: ${{ needs.meta.outputs.publish }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -1483,6 +1543,10 @@ jobs:
           )
 
           if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEYSTORE_PASSWORD" && -n "$ANDROID_KEY_ALIAS" ]]; then
+            if [[ "$PUBLISH" == "true" && -z "$ANDROID_RELEASE_CERT_SHA256" ]]; then
+              echo "::error::ANDROID_RELEASE_CERT_SHA256 must be configured when publishing a release tag so the signed APK certificate is pinned."
+              exit 1
+            fi
             ks="$RUNNER_TEMP/release.keystore"
             [[ -s "$ks" ]] || { echo "::error::decoded ANDROID_KEYSTORE_BASE64 is empty"; exit 1; }
             alias="$ANDROID_KEY_ALIAS"
@@ -1496,8 +1560,11 @@ jobs:
           elif [[ -n "$ANDROID_RELEASE_CERT_SHA256" ]]; then
             echo "::error::ANDROID_RELEASE_CERT_SHA256 is set but Android release signing secrets are missing; refusing ephemeral fallback."
             exit 1
+          elif [[ "$PUBLISH" == "true" ]]; then
+            echo "::error::Refusing to publish an APK signed with an ephemeral key. Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_RELEASE_CERT_SHA256 (ephemeral signing is allowed for dry runs only)."
+            exit 1
           else
-            echo "::warning title=APK signed with a throwaway key::Set ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS to sign with a stable release key."
+            echo "::warning title=Dry-run APK signed with a throwaway key::Set ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_RELEASE_CERT_SHA256 before publishing."
             ks="$RUNNER_TEMP/ephemeral.p12"
             alias=velvet-ci
             KS_PASS="$(openssl rand -hex 24)"
@@ -1746,10 +1813,11 @@ jobs:
 
   docker-publish:
     name: Container image (ghcr.io, linux/amd64 + linux/arm64)
-    needs: [meta, plugins, brain, docker-source, docker-smoke]
+    needs: [meta, verify, plugins, brain, docker-source, docker-smoke]
     if: >-
       always()
       && needs.meta.outputs.publish_image == 'true'
+      && needs.verify.result == 'success'
       && needs.plugins.result == 'success'
       && needs.brain.result == 'success'
       && needs.docker-smoke.result == 'success'
@@ -1767,6 +1835,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.meta.outputs.ref }}
+          fetch-depth: 0
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -1793,14 +1862,51 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Guard Docker alias promotion against historical rollback
+        id: alias-policy
+        shell: bash
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          python3 - "$TAG" "$PRERELEASE" <<'PY' >> "$GITHUB_OUTPUT"
+          import re, subprocess, sys
+
+          tag, prerelease = sys.argv[1], sys.argv[2]
+          stable_re = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          m = stable_re.match(tag)
+          if prerelease != "false" or not m:
+              print("promote_latest=false")
+              print("promote_minor=false")
+              sys.exit(0)
+
+          cur = tuple(int(g) for g in m.groups())
+          all_tags = subprocess.check_output(["git", "tag", "-l", "v*"], text=True).splitlines()
+          stable = [tuple(int(g) for g in sm.groups()) for t in all_tags if (sm := stable_re.match(t.strip()))]
+          highest_all = max(stable, default=cur)
+          same_minor = [v for v in stable if v[:2] == cur[:2]]
+          highest_minor = max(same_minor, default=cur)
+
+          promote_latest = cur >= highest_all
+          promote_minor = cur >= highest_minor
+          print(f"promote_latest={'true' if promote_latest else 'false'}")
+          print(f"promote_minor={'true' if promote_minor else 'false'}")
+          print(
+              f"Docker alias policy for {tag}: promote_latest={promote_latest} (max={highest_all}), "
+              f"promote_minor={promote_minor} (minor max={highest_minor})",
+              file=sys.stderr,
+          )
+          PY
+
       - id: tags
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.IMAGE }}
           tags: |
             type=semver,pattern={{version}},value=${{ needs.meta.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ needs.meta.outputs.tag }},enable=${{ needs.meta.outputs.prerelease == 'false' }}
-            type=raw,value=latest,enable=${{ needs.meta.outputs.prerelease == 'false' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.meta.outputs.tag }},enable=${{ steps.alias-policy.outputs.promote_minor == 'true' }}
+            type=raw,value=latest,enable=${{ steps.alias-policy.outputs.promote_latest == 'true' }}
           labels: |
             org.opencontainers.image.version=${{ env.VERSION }}
 
@@ -1823,12 +1929,13 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [meta, plugins, brain, sign-macos, sign-windows, apk, docker-source, docker-smoke, docker-publish]
+    needs: [meta, verify, plugins, brain, sign-macos, sign-windows, apk, docker-source, docker-smoke, docker-publish]
     # docker-publish may only be skipped when this run was never meant to push an image;
-    # a tag whose multi-arch image fails to build or push gets no GitHub Release.
+    # a tag whose verification or multi-arch image fails gets no GitHub Release.
     if: >-
       always()
       && needs.meta.outputs.publish == 'true'
+      && needs.verify.result == 'success'
       && needs.plugins.result == 'success'
       && needs.brain.result == 'success'
       && needs.sign-macos.result == 'success'

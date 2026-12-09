@@ -508,6 +508,8 @@ def check_android_signing_contract() -> None:
         "secrets.ANDROID_KEY_ALIAS",
         "secrets.ANDROID_KEY_PASSWORD",
         "vars.ANDROID_RELEASE_CERT_SHA256",
+        "Refusing to publish an APK signed with an ephemeral key",
+        "ANDROID_RELEASE_CERT_SHA256 must be configured when publishing",
         "--ks-pass env:KS_PASS",
         "--key-pass env:KEY_PASS",
         'zipalign" -P 16 -f 4',
@@ -516,7 +518,7 @@ def check_android_signing_contract() -> None:
     missing = [tok for tok in required if tok not in release]
     if missing:
         raise AssertionError(f".github/workflows/release.yml missing Android signing contract tokens: {missing}")
-    print("  [ok] Android release signing contract: secrets, env-based passwords, cert pin, and 16KB zipalign intact")
+    print("  [ok] Android release signing contract: secrets, env-based passwords, fail-closed publish pin, and 16KB zipalign intact")
 
 
 def _load_release_yaml() -> dict | None:
@@ -717,11 +719,18 @@ def check_linux_abi_and_packaging_contract() -> None:
     if re.search(r"https://[^\s\"'/]*@", release):
         raise AssertionError("release.yml must never embed credentials/tokens in HTTPS URLs")
 
-    # Release job must gate on isolated signing jobs.
+    # Release and Docker publish jobs must gate on verification and isolated signing jobs.
     rel_needs = set(jobs["release"].get("needs", []))
-    for req_need in ("brain", "sign-macos", "sign-windows", "apk"):
+    for req_need in ("verify", "brain", "sign-macos", "sign-windows", "apk"):
         if req_need not in rel_needs:
             raise AssertionError(f"release job missing required dependency {req_need!r}")
+    docker_pub_needs = set(jobs["docker-publish"].get("needs", []))
+    if "verify" not in docker_pub_needs:
+        raise AssertionError("docker-publish job missing required dependency 'verify'")
+    docker_pub_blob = json.dumps(jobs["docker-publish"])
+    for tok in ("alias-policy", "promote_latest", "promote_minor"):
+        if tok not in docker_pub_blob:
+            raise AssertionError(f"docker-publish job missing non-downgrade alias guard token {tok!r}")
 
     # Release asset parity across release.yml, installers, updater, and packaging/generate-manifests.py.
     expected_brain_assets = {
