@@ -407,7 +407,7 @@ pub fn artwork_cache_key(variant: ArtworkVariant, url: &str) -> String {
     sha256_hex(&artwork_cache_key_bytes(variant, url))
 }
 
-fn artwork_cache_key_bytes(variant: ArtworkVariant, url: &str) -> Vec<u8> {
+pub fn artwork_cache_key_bytes(variant: ArtworkVariant, url: &str) -> Vec<u8> {
     let mut key = url.as_bytes().to_vec();
     let reframed = matches!(
         variant,

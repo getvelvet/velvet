@@ -607,6 +607,7 @@ fn summary(item: &MediaItem) -> ThrowMediaSummary {
 async fn finish_items(state: &Arc<BrainState>, items: Vec<MediaItem>) -> Vec<MediaItem> {
     let mut items = crate::series::dedupe_by_id(items);
     if state.config.prewarm_artwork {
+        let mut deferred_sources = Vec::new();
         for item in &mut items {
             for (variant, field) in [
                 (ArtworkVariant::Poster, &mut item.poster_path),
@@ -615,12 +616,14 @@ async fn finish_items(state: &Arc<BrainState>, items: Vec<MediaItem>) -> Vec<Med
                 (ArtworkVariant::Clearlogo, &mut item.clearlogo_path),
             ] {
                 if let Some(url) = field.as_deref().filter(|u| u.starts_with("https://"))
-                    && let Some(path) = state.deferred_artwork_path(variant, url)
+                    && let Some((path, source)) = state.deferred_artwork_record(variant, url)
                 {
+                    deferred_sources.push(source);
                     *field = Some(path);
                 }
             }
         }
+        state.persist_artwork_sources(&deferred_sources).await;
     }
     store_for_play(state, &mut items).await;
     crate::anime_enrich::unify_anime_cards(state, &mut items, Some(state)).await;

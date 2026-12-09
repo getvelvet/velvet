@@ -2127,6 +2127,34 @@ impl VelvetDb {
         Ok(())
     }
 
+    pub async fn kv_set_many_if_absent(&self, entries: &[(String, String)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock_write_conn().await?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute("BEGIN IMMEDIATE", ())
+            .await
+            .context("failed to begin brain key/value batch transaction")?;
+        let result = async {
+            for (key, value) in entries {
+                conn.execute(
+                    "INSERT OR IGNORE INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3)",
+                    (key.clone(), value.clone(), now.clone()),
+                )
+                .await
+                .context("failed to write brain key/value batch entry")?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(err) = result {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            return Err(err);
+        }
+        commit_or_rollback(&conn, "failed to commit brain key/value batch").await
+    }
+
     pub async fn kv_get(&self, key: &str) -> Result<Option<String>> {
         let conn = self.lock_conn().await?;
         let mut rows = conn

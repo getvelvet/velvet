@@ -308,6 +308,7 @@ pub(crate) async fn enrich_units_with_first_season(
         return;
     }
     let mut prewarm: Vec<String> = Vec::new();
+    let mut deferred_sources = Vec::new();
 
     // 1. TMDb episodes via the crosswalk.
     if state.has_secret("tmdb")
@@ -364,8 +365,11 @@ pub(crate) async fn enrich_units_with_first_season(
                 && let Some(still) = ep.still_path.as_deref().filter(|p| !p.is_empty())
             {
                 let url = format!("{}/w780{still}", crate::series::TMDB_IMG);
-                if let Some(path) = state.deferred_artwork_path(ArtworkVariant::Landscape, &url) {
+                if let Some((path, source)) =
+                    state.deferred_artwork_record(ArtworkVariant::Landscape, &url)
+                {
                     unit.still_path = Some(path);
+                    deferred_sources.push(source);
                     prewarm.push(url);
                 }
             }
@@ -403,13 +407,16 @@ pub(crate) async fn enrich_units_with_first_season(
             }
             if unit.still_path.is_none()
                 && let Some(thumb) = &ep.thumbnail
-                && let Some(path) = state.deferred_artwork_path(ArtworkVariant::Landscape, thumb)
+                && let Some((path, source)) =
+                    state.deferred_artwork_record(ArtworkVariant::Landscape, thumb)
             {
                 unit.still_path = Some(path);
+                deferred_sources.push(source);
                 prewarm.push(thumb.clone());
             }
         }
     }
+    state.persist_artwork_sources(&deferred_sources).await;
     crate::series::spawn_still_prewarm(state, &format!("work:{}", work.work_id), prewarm);
 }
 
