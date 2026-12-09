@@ -145,7 +145,7 @@ function sha256(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-function fixture(platform = "Linux x86_64") {
+function fixture(platform = "Linux x86_64", opts: { brainScript?: string; pluginBody?: string; exampleBody?: string } = {}) {
   const root = mkdtempSync(join(tmpdir(), "velvet-install-"));
   const release = join(root, "release");
   const home = join(root, "home");
@@ -154,9 +154,9 @@ function fixture(platform = "Linux x86_64") {
   mkdirSync(join(release, name, "plugins"), { recursive: true });
   mkdirSync(home);
   mkdirSync(bin);
-  writeFileSync(join(release, name, "velvet-brain"), "#!/bin/sh\necho fixture-brain\n");
-  writeFileSync(join(release, name, "plugins", "tmdb.component.wasm"), "wasm");
-  writeFileSync(join(release, name, "velvet.example.toml"), "[brain]\n");
+  writeFileSync(join(release, name, "velvet-brain"), opts.brainScript ?? "#!/bin/sh\necho fixture-brain\n");
+  writeFileSync(join(release, name, "plugins", "tmdb.component.wasm"), opts.pluginBody ?? "wasm");
+  writeFileSync(join(release, name, "velvet.example.toml"), opts.exampleBody ?? "[brain]\n");
   assert.equal(spawnSync("tar", ["-C", release, "-czf", join(release, `${name}.tar.gz`), name]).status, 0);
   rmSync(join(release, name), { recursive: true });
   // A stand-in uname pins the platform so the test behaves the same on any host.
@@ -264,6 +264,95 @@ test("D5-09: install.sh trims trailing slashes on VELVET_RELEASE_BASE and enforc
   }
 });
 
+test("install.sh validates staged --version before replacing live files and rolls back mid-swap failures", { skip: unixOnly }, async () => {
+  const v1 = fixture("Linux x86_64", {
+    brainScript: "#!/bin/sh\necho velvet-v1\n",
+    pluginBody: "wasm-v1",
+    exampleBody: "[brain]\nversion = 1\n",
+  });
+  const badV2 = fixture("Linux x86_64", {
+    brainScript: "#!/bin/sh\nexit 1\n",
+    pluginBody: "wasm-v2-bad",
+    exampleBody: "[brain]\nversion = 2\n",
+  });
+  const goodV2 = fixture("Linux x86_64", {
+    brainScript: "#!/bin/sh\necho velvet-v2\n",
+    pluginBody: "wasm-v2",
+    exampleBody: "[brain]\nversion = 2\n",
+  });
+  try {
+    // 1. Install working v1.
+    const res1 = await runInstaller(v1);
+    assert.equal(res1.status, 0, res1.stderr);
+    const liveBin = join(v1.home, ".local/bin/velvet-brain");
+    const liveLink = join(v1.home, ".local/bin/velvet");
+    const livePlugin = join(v1.home, ".local/share/velvet/plugins/tmdb.component.wasm");
+    const liveExample = join(v1.home, ".local/share/velvet/velvet.example.toml");
+    assert.equal(readFileSync(liveBin, "utf8"), "#!/bin/sh\necho velvet-v1\n");
+    assert.equal(readFileSync(livePlugin, "utf8"), "wasm-v1");
+
+    // 2. Attempt upgrade to a binary that fails --version -> live v1 stays untouched.
+    const script = await (await createApp().request("/install.sh")).text();
+    const resBad = spawnSync("bash", ["-s"], {
+      input: script,
+      encoding: "utf8",
+      env: {
+        PATH: `${v1.bin}:${process.env.PATH}`,
+        HOME: v1.home,
+        TMPDIR: v1.tmp,
+        VELVET_RELEASE_BASE: pathToFileURL(badV2.release).href,
+      },
+    });
+    assert.equal(resBad.status, 1);
+    assert.match(resBad.stderr, /failed its --version check\. Nothing was installed/);
+    assert.equal(readFileSync(liveBin, "utf8"), "#!/bin/sh\necho velvet-v1\n");
+    assert.equal(readFileSync(livePlugin, "utf8"), "wasm-v1");
+    assert.equal(readFileSync(liveExample, "utf8"), "[brain]\nversion = 1\n");
+
+    // 3. Inject a mid-swap failure after binary + symlink have been moved -> rollback restores v1.
+    const realMv = spawnSync("which", ["mv"], { encoding: "utf8" }).stdout.trim();
+    const counterFile = join(v1.root, "mv-count");
+    writeFileSync(counterFile, "0");
+    writeFileSync(
+      join(v1.bin, "mv"),
+      `#!/bin/sh\ncount=$(cat "${counterFile}")\ncount=$((count + 1))\necho "$count" > "${counterFile}"\nif [ "$count" -eq 3 ]; then echo "simulated mv failure" >&2; exit 1; fi\nexec "${realMv}" "$@"\n`,
+    );
+    chmodSync(join(v1.bin, "mv"), 0o755);
+
+    const resFail = spawnSync("bash", ["-s"], {
+      input: script,
+      encoding: "utf8",
+      env: {
+        PATH: `${v1.bin}:${process.env.PATH}`,
+        HOME: v1.home,
+        TMPDIR: v1.tmp,
+        VELVET_RELEASE_BASE: pathToFileURL(goodV2.release).href,
+      },
+    });
+    assert.equal(resFail.status, 1);
+    assert.match(resFail.stderr, /restoring previous installation/);
+    assert.equal(readFileSync(liveBin, "utf8"), "#!/bin/sh\necho velvet-v1\n");
+    assert.equal(lstatSync(liveBin).mode & 0o777, 0o755);
+    assert.equal(readlinkSync(liveLink), "velvet-brain");
+    assert.equal(readFileSync(livePlugin, "utf8"), "wasm-v1");
+    assert.equal(readFileSync(liveExample, "utf8"), "[brain]\nversion = 1\n");
+    assert.deepEqual(
+      readdirSync(join(v1.home, ".local/bin")).filter((f) => f.includes(".velvet-new.")),
+      [],
+      "no staged temp files left behind in bin",
+    );
+    assert.deepEqual(
+      readdirSync(join(v1.home, ".local/share/velvet/plugins")).filter((f) => f.includes(".velvet-new.")),
+      [],
+      "no staged temp files left behind in plugins",
+    );
+  } finally {
+    rmSync(v1.root, { recursive: true, force: true });
+    rmSync(badV2.root, { recursive: true, force: true });
+    rmSync(goodV2.root, { recursive: true, force: true });
+  }
+});
+
 // ---- Windows PowerShell installer (/install.ps1) ---------------------------------------------
 
 test("GET /install.ps1 serves a PowerShell script with the documented headers and security invariants", async () => {
@@ -282,10 +371,16 @@ test("GET /install.ps1 serves a PowerShell script with the documented headers an
   assert.ok(script.includes("Tls12"));
   assert.ok(script.indexOf("Get-FileHash") < script.indexOf("ZipFile]::OpenRead"), "SHA-256 verified before reading zip");
   assert.ok(script.indexOf("ZipFile]::OpenRead") < script.indexOf("Expand-Archive"), "Zip Slip preflight runs before Expand-Archive");
+  assert.ok(script.indexOf("Expand-Archive") < script.indexOf("--version"), "staged binary --version preflight runs after unpack");
   assert.ok(
-    script.indexOf("Expand-Archive") < script.indexOf("New-Item -ItemType Directory -Force"),
-    "no install directory is created before verification",
+    script.indexOf("--version") < script.indexOf("New-Item -ItemType Directory -Force"),
+    "no install directory is created before staged binary preflight",
   );
+  assert.ok(
+    script.indexOf("foreach ($plugin in $stagedPlugins)") < script.indexOf("Remove-Item -LiteralPath $entry.Backup"),
+    "backups are retained until plugin swaps succeed",
+  );
+  assert.ok(script.includes("$backups.Count - 1"), "rollback restores swapped files in reverse order");
   for (const step of ["velvet-brain init", "velvet-brain service install", "velvet-brain doctor", "velvet-brain setup-url"]) {
     assert.ok(script.includes(step), `missing next step: ${step}`);
   }
@@ -322,7 +417,15 @@ test("the served /install.ps1 parses with zero PowerShell syntax errors", { skip
   }
 });
 
-function psFixture(engine: string) {
+function windowsTestBinary(): Buffer {
+  if (process.platform !== "win32") return Buffer.from("fake-pe-brain");
+  for (const candidate of ["C:\\Windows\\System32\\tar.exe", "C:\\Windows\\System32\\curl.exe", process.execPath]) {
+    if (existsSync(candidate)) return readFileSync(candidate);
+  }
+  return readFileSync(process.execPath);
+}
+
+function psFixture(engine: string, opts: { brainBytes?: Buffer; pluginBody?: string } = {}) {
   const root = mkdtempSync(join(tmpdir(), "velvet-ps1-fx-"));
   const release = join(root, "release");
   const localAppData = join(root, "local");
@@ -334,9 +437,9 @@ function psFixture(engine: string) {
   mkdirSync(localAppData, { recursive: true });
   mkdirSync(appData, { recursive: true });
   mkdirSync(tmp, { recursive: true });
-  writeFileSync(join(stage, "velvet-brain.exe"), "fake-pe-brain");
+  writeFileSync(join(stage, "velvet-brain.exe"), opts.brainBytes ?? windowsTestBinary());
   writeFileSync(join(stage, "velvet-brainw.exe"), "fake-pe-brainw");
-  writeFileSync(join(stage, "plugins", "tmdb.component.wasm"), "wasm");
+  writeFileSync(join(stage, "plugins", "tmdb.component.wasm"), opts.pluginBody ?? "wasm");
   writeFileSync(join(stage, "velvet.example.toml"), "[brain]\n");
   const zipPath = join(release, `${pkgName}.zip`);
   const zipRes = spawnSync(
@@ -443,6 +546,19 @@ test("install.ps1 installs verified Windows binaries and refuses tampered downlo
       assert.match(res.stderr + res.stdout, /no prebuilt binary for Windows ARM64/);
     } finally {
       rmSync(armFx.root, { recursive: true, force: true });
+    }
+
+    // 4. Staged --version preflight failure leaves existing Windows installation untouched
+    if (process.platform === "win32") {
+      const badBinFx = psFixture(engine, { brainBytes: Buffer.from("not-a-valid-pe-binary"), pluginBody: "wasm-bad" });
+      try {
+        const res = runPs(badBinFx);
+        assert.notEqual(res.status, 0, "invalid binary must fail --version preflight");
+        assert.match(res.stderr + res.stdout, /failed its --version check\. Nothing was installed/);
+        assert.ok(!existsSync(join(badBinFx.localAppData, "Velvet")), "nothing may be installed when --version fails");
+      } finally {
+        rmSync(badBinFx.root, { recursive: true, force: true });
+      }
     }
   } finally {
     if (process.platform === "win32" && savedUserPath !== null) {

@@ -4,7 +4,7 @@ import { constantTimeEqual, hexDecode, hexEncode, hmacSha256, hmacVerify, random
 import { bumpShaRevisionsForUser, getSignature, insertSignature } from "../db.ts";
 import { repoOf, repoUrl, siteOrigin, type Deps, type Env } from "../env.ts";
 import { CHECK_NAME, createInstallationToken, fetchOAuthUser, GitHubApi, GitHubError, parsePull } from "../github.ts";
-import { clearCookie, clientIp, field, htmlResponse, jsonResponse, parseCookies, parsePrNumber, readBody, redirect, sameOrigin, setCookie, wantsJson } from "../http.ts";
+import { clearCookie, clientIp, field, htmlResponse, jsonResponse, parseCookies, parsePrNumber, readBody, readBoundedBytes, redirect, sameOrigin, setCookie, wantsJson } from "../http.ts";
 import { isClaError, renderCla, type ClaError } from "../pages/cla.ts";
 import { verifyTurnstile } from "../turnstile.ts";
 import { claVersion, evaluateAndPublish, onPullClosed, recheckPendingFor, recheckSha, ScanIncompleteError } from "./service.ts";
@@ -230,10 +230,8 @@ export async function handleSign(request: Request, env: Env, deps: Deps): Promis
 export async function handleWebhook(request: Request, env: Env, deps: Deps): Promise<Response> {
   if (!env.GITHUB_WEBHOOK_SECRET) return jsonResponse({ ok: false, error: "webhook_not_configured" }, { status: 503 });
 
-  const declared = Number(request.headers.get("Content-Length") ?? "0");
-  if (declared > WEBHOOK_MAX_BYTES) return jsonResponse({ ok: false, error: "payload_too_large" }, { status: 413 });
-  const raw = new Uint8Array(await request.arrayBuffer());
-  if (raw.byteLength > WEBHOOK_MAX_BYTES) return jsonResponse({ ok: false, error: "payload_too_large" }, { status: 413 });
+  const raw = await readBoundedBytes(request, WEBHOOK_MAX_BYTES);
+  if (raw === null) return jsonResponse({ ok: false, error: "payload_too_large" }, { status: 413 });
 
   // Authenticate the raw bytes before parsing or acting on anything in them.
   const header = /^sha256=([0-9a-f]{64})$/.exec(request.headers.get("X-Hub-Signature-256") ?? "");

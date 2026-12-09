@@ -28,6 +28,10 @@ const {
   shouldYieldPlayhead,
   resolvePlaybackControlSeek,
   resolvePlaybackSeasonTarget,
+  beginStreamResolve,
+  commitStreamResolve,
+  failStreamResolve,
+  selectResolvedStream,
 } = require(path.join(webosDir, "js/app.js"));
 
 function makeMemoryStorage() {
@@ -711,4 +715,88 @@ test("Review fixes: nested sync_timing, no 404 sync probe without sync_id, searc
     assert.equal(client.verifiedBrainId, "brain-b");
     assert.equal(client.verifiedFingerprint, kpB.fingerprint);
   });
+});
+
+// ---------------- Out-of-order stream resolve fencing (issue #10) ----------------
+
+test("webOS stream resolve fencing: out-of-order resolve never clobbers resolvedSources or plays wrong title", async () => {
+  const resolveState = {
+    resolveSeq: 1,
+    activeResolveGen: 0,
+    activeRequestId: null,
+    resolvedSources: null,
+  };
+
+  const cmdA = { cmd: "fetch_streams", media_id: "movie:101", request_id: 1 };
+  const cmdB = { cmd: "fetch_streams", media_id: "movie:202", request_id: 2 };
+
+  // Request A starts first, then user navigates and starts Request B before A returns.
+  const tokenA = beginStreamResolve(resolveState, cmdA);
+  const tokenB = beginStreamResolve(resolveState, cmdB);
+
+  // Request B resolves first -> commits Title B into resolvedSources with resolve_id = 2.
+  const committedB = commitStreamResolve(
+    resolveState,
+    tokenB,
+    cmdB,
+    { candidates: [{ id: "stream-b1", direct_url: "https://cdn.example/b1.mkv" }] },
+    { title: "Title B", kind: "movie" },
+  );
+  assert.ok(committedB);
+  assert.equal(committedB.parsed.request_id, 2);
+  assert.equal(committedB.parsed.resolve_id, 2);
+  assert.equal(resolveState.resolvedSources.mediaId, "movie:202");
+  assert.equal(resolveState.resolvedSources.resolveId, 2);
+
+  // Request A finishes late (out of order) -> MUST be fenced and MUST NOT overwrite Title B.
+  const committedA = commitStreamResolve(
+    resolveState,
+    tokenA,
+    cmdA,
+    { candidates: [{ id: "stream-a1", direct_url: "https://cdn.example/a1.mkv" }] },
+    { title: "Title A", kind: "movie" },
+  );
+  assert.equal(committedA, null);
+  assert.equal(resolveState.resolvedSources.mediaId, "movie:202");
+  assert.equal(resolveState.resolvedSources.title, "Title B");
+  assert.equal(resolveState.resolvedSources.resolveId, 2);
+
+  // Late failure of Request A must also be ignored and leave Title B intact.
+  assert.equal(failStreamResolve(resolveState, tokenA, cmdA), null);
+  assert.equal(resolveState.resolvedSources.mediaId, "movie:202");
+
+  // Playback for Title B with matching resolve_id succeeds and selects Title B's candidate.
+  const validPick = selectResolvedStream(resolveState, {
+    cmd: "play_stream",
+    stream_id: "stream-b1",
+    resolve_id: 2,
+  });
+  assert.equal(validPick.ok, true);
+  assert.equal(validPick.src.mediaId, "movie:202");
+  assert.equal(validPick.candidate.id, "stream-b1");
+
+  // Stale play_stream carrying an outdated resolve_id is rejected before launching playback.
+  const stalePick = selectResolvedStream(resolveState, {
+    cmd: "play_stream",
+    stream_id: "stream-b1",
+    resolve_id: 1,
+  });
+  assert.equal(stalePick.ok, false);
+  assert.equal(stalePick.reason, "stale_resolve");
+
+  // Matching resolve_id with an unknown stream_id is also rejected.
+  const missingCand = selectResolvedStream(resolveState, {
+    cmd: "play_stream",
+    stream_id: "stream-a1",
+    resolve_id: 2,
+  });
+  assert.equal(missingCand.ok, false);
+  assert.equal(missingCand.reason, "missing_candidate");
+
+  // Active request failure clears resolvedSources and produces the failure payload.
+  const tokenC = beginStreamResolve(resolveState, { cmd: "fetch_streams", media_id: "movie:303", request_id: 3 });
+  assert.equal(resolveState.resolvedSources, null);
+  const failureC = failStreamResolve(resolveState, tokenC, { cmd: "fetch_streams", media_id: "movie:303", request_id: 3 });
+  assert.deepEqual(failureC, { candidates: [], request_id: 3, failed: true });
+  assert.equal(resolveState.resolvedSources, null);
 });

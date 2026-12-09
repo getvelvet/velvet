@@ -951,15 +951,22 @@ async fn season_episodes_with_progress(
         stills[idx] = path;
     }
     let mut deferred = Vec::new();
+    let mut deferred_sources = Vec::new();
     for (idx, url) in still_urls.iter().enumerate() {
         if eager.contains(&idx) {
             continue;
         }
         if let Some(url) = url {
-            stills[idx] = state.deferred_artwork_path(ArtworkVariant::Landscape, url);
+            if let Some((path, source)) =
+                state.deferred_artwork_record(ArtworkVariant::Landscape, url)
+            {
+                stills[idx] = Some(path);
+                deferred_sources.push(source);
+            }
             deferred.push(url.clone());
         }
     }
+    state.persist_artwork_sources(&deferred_sources).await;
     spawn_still_prewarm(state, &format!("{tmdb_id}:{season}"), deferred);
     let mut stills = stills.into_iter();
 

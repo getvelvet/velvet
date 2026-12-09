@@ -142,6 +142,14 @@ pub struct BrainState {
     /// episode stills): `variant/sha256` -> upstream URL, fetched through on
     /// first request by the artwork route.
     pending_artwork: Mutex<HashMap<String, String>>,
+    /// Durable `artwork:src:<variant>:<sha256>` keys already written to
+    /// `brain_kv` in this process, so repeated materializations skip SQL.
+    artwork_sources_persisted: Mutex<HashSet<String>>,
+    /// Test-only HTTP origin override for artwork downloads (URL validation,
+    /// cache keys, and durable `brain_kv` storage still use the real `https://`
+    /// source URL).
+    #[cfg(test)]
+    pub(crate) artwork_test_origin: Mutex<Option<String>>,
     /// Keys of background jobs in flight (feed refreshes, still prewarms) so
     /// repeated requests never stack duplicate work.
     background_jobs: Mutex<HashSet<String>>,
@@ -524,6 +532,9 @@ impl BrainState {
             catalog_lock: tokio::sync::Mutex::new(()),
             palette_cache: Mutex::new(HashMap::new()),
             pending_artwork: Mutex::new(HashMap::new()),
+            artwork_sources_persisted: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            artwork_test_origin: Mutex::new(None),
             background_jobs: Mutex::new(HashSet::new()),
             anilist_limiter: Mutex::new(crate::anime::AniListLimiter::new()),
             single_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -1796,23 +1807,41 @@ impl BrainState {
     }
 
     async fn materialize_catalog_item(&self, mut item: MediaItem) -> MediaItem {
+        let poster_src = item.poster_path.clone();
+        let landscape_src = item.landscape_path.clone();
+        let backdrop_src = item.backdrop_path.clone();
+        let clearlogo_src = item.clearlogo_path.clone();
+
         // The four variants download/transcode concurrently.
         let (poster, landscape, backdrop, clearlogo) = tokio::join!(
-            self.cache_remote_artwork(ArtworkVariant::Poster, item.poster_path.as_deref()),
-            self.cache_remote_artwork(ArtworkVariant::Landscape, item.landscape_path.as_deref()),
-            self.cache_remote_artwork(ArtworkVariant::Backdrop, item.backdrop_path.as_deref()),
-            self.cache_remote_artwork(ArtworkVariant::Clearlogo, item.clearlogo_path.as_deref()),
+            self.fetch_remote_artwork(ArtworkVariant::Poster, poster_src.as_deref()),
+            self.fetch_remote_artwork(ArtworkVariant::Landscape, landscape_src.as_deref()),
+            self.fetch_remote_artwork(ArtworkVariant::Backdrop, backdrop_src.as_deref()),
+            self.fetch_remote_artwork(ArtworkVariant::Clearlogo, clearlogo_src.as_deref()),
         );
-        for (field, cached) in [
-            (&mut item.poster_path, &poster),
-            (&mut item.landscape_path, &landscape),
-            (&mut item.backdrop_path, &backdrop),
-            (&mut item.clearlogo_path, &clearlogo),
+        let mut sources = Vec::with_capacity(4);
+        for (field, cached, src) in [
+            (&mut item.poster_path, &poster, poster_src.as_deref()),
+            (
+                &mut item.landscape_path,
+                &landscape,
+                landscape_src.as_deref(),
+            ),
+            (&mut item.backdrop_path, &backdrop, backdrop_src.as_deref()),
+            (
+                &mut item.clearlogo_path,
+                &clearlogo,
+                clearlogo_src.as_deref(),
+            ),
         ] {
             if let Some(cached) = cached {
+                if let Some(url) = src.filter(|u| u.starts_with("https://")) {
+                    sources.push((cached.variant, cached.sha256.clone(), url.to_string()));
+                }
                 *field = Some(brain_artwork_path(cached.variant, &cached.sha256));
             }
         }
+        self.persist_artwork_sources(&sources).await;
 
         if (item.palette == AdaptivePalette::default() || poster.is_some())
             && let Some(palette_source) =
@@ -1839,6 +1868,7 @@ impl BrainState {
                 .await;
             return items;
         }
+        let mut deferred_sources = Vec::new();
         let mut deferred: Vec<MediaItem> = items
             .iter()
             .cloned()
@@ -1850,8 +1880,9 @@ impl BrainState {
                     (ArtworkVariant::Clearlogo, &mut item.clearlogo_path),
                 ] {
                     if let Some(url) = field.as_deref().filter(|u| u.starts_with("https://"))
-                        && let Some(path) = self.deferred_artwork_path(variant, url)
+                        && let Some((path, source)) = self.deferred_artwork_record(variant, url)
                     {
+                        deferred_sources.push(source);
                         *field = Some(path);
                     }
                 }
@@ -1863,6 +1894,7 @@ impl BrainState {
                 item
             })
             .collect();
+        self.persist_artwork_sources(&deferred_sources).await;
         let ids: Vec<_> = deferred.iter().map(|item| item.id.as_str()).collect();
         let mut fresh = Vec::new();
         match self.db.get_catalog_items_with_invalid(&ids).await {
@@ -1946,11 +1978,11 @@ impl BrainState {
     /// Brain artwork path for `url` without downloading it: returns the
     /// content-addressed path immediately (cached or not) and remembers the
     /// source so the artwork route can fetch it through on first request.
-    pub(crate) fn deferred_artwork_path(
+    pub(crate) fn deferred_artwork_record(
         &self,
         variant: ArtworkVariant,
         url: &str,
-    ) -> Option<String> {
+    ) -> Option<(String, (ArtworkVariant, String, String))> {
         if velvet_artwork::validate_artwork_url(url).is_err() {
             return None;
         }
@@ -1965,19 +1997,117 @@ impl BrainState {
             }
             pending.insert(format!("{}/{sha}", variant.as_str()), url.to_string());
         }
-        Some(brain_artwork_path(variant, &sha))
+        let brain_path = brain_artwork_path(variant, &sha);
+        Some((brain_path, (variant, sha, url.to_string())))
     }
 
-    /// Fetch-through for a deferred artwork path that has not been cached yet.
+    #[allow(dead_code)]
+    pub(crate) fn deferred_artwork_path(
+        &self,
+        variant: ArtworkVariant,
+        url: &str,
+    ) -> Option<String> {
+        self.deferred_artwork_record(variant, url)
+            .map(|(path, _)| path)
+    }
+
+    /// Durably record validated `(variant, sha256) -> source_url` mappings in
+    /// `brain_kv` so evicted cache files can be reconstructed after eviction
+    /// or process restarts.
+    pub(crate) async fn persist_artwork_sources(
+        &self,
+        entries: &[(ArtworkVariant, String, String)],
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut batch: Vec<(String, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        {
+            let persisted = self.artwork_sources_persisted.lock().unwrap();
+            for (variant, sha256, url) in entries {
+                if velvet_artwork::validate_artwork_url(url).is_err() {
+                    continue;
+                }
+                if velvet_artwork::artwork_cache_key(*variant, url) != *sha256 {
+                    continue;
+                }
+                let kv_key = artwork_source_kv_key(*variant, sha256);
+                if persisted.contains(&kv_key) || !seen.insert(kv_key.clone()) {
+                    continue;
+                }
+                batch.push((kv_key, url.clone()));
+            }
+        }
+        if batch.is_empty() {
+            return;
+        }
+        match self.db.kv_set_many_if_absent(&batch).await {
+            Ok(()) => {
+                let mut persisted = self.artwork_sources_persisted.lock().unwrap();
+                if persisted.len().saturating_add(batch.len()) >= MEMO_CAPACITY {
+                    persisted.clear();
+                }
+                for (key, _) in batch {
+                    persisted.insert(key);
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to persist artwork source mapping");
+            }
+        }
+    }
+
+    /// Fetch-through for a deferred or evicted artwork path that is missing
+    /// from disk, falling back to the durable `(variant, sha256) -> source_url`
+    /// mapping in `brain_kv` when the volatile in-memory map does not have it.
     pub async fn fetch_pending_artwork(
         &self,
         variant: ArtworkVariant,
         sha256: &str,
     ) -> Option<CachedArtwork> {
         let key = format!("{}/{sha256}", variant.as_str());
-        let url = self.pending_artwork.lock().unwrap().get(&key).cloned()?;
-        let cached = self.cache_remote_artwork(variant, Some(&url)).await?;
+        let pending_url = self.pending_artwork.lock().unwrap().get(&key).cloned();
+        let url = match pending_url {
+            Some(url) => url,
+            None => self
+                .db
+                .kv_get(&artwork_source_kv_key(variant, sha256))
+                .await
+                .ok()
+                .flatten()?,
+        };
+        if velvet_artwork::validate_artwork_url(&url).is_err() {
+            return None;
+        }
+        if velvet_artwork::artwork_cache_key(variant, &url) != sha256 {
+            return None;
+        }
+        let flight_key = format!("artwork:{key}");
+        let _guard = match crate::anime::enter_single_flight(self, &flight_key) {
+            crate::anime::SingleFlight::Leader(guard) => guard,
+            crate::anime::SingleFlight::Follower(waiter) => {
+                waiter.await;
+                let path =
+                    velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, sha256);
+                if let Some((width, height)) = velvet_artwork::known_cached(&path) {
+                    return Some(CachedArtwork {
+                        variant,
+                        sha256: sha256.to_string(),
+                        path,
+                        width,
+                        height,
+                    });
+                }
+                return None;
+            }
+        };
+        let path = velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, sha256);
+        velvet_artwork::forget_cached(&path);
+        let cached = self.fetch_remote_artwork(variant, Some(&url)).await?;
         self.pending_artwork.lock().unwrap().remove(&key);
+        self.persist_artwork_sources(&[(variant, cached.sha256.clone(), url)])
+            .await;
         Some(cached)
     }
 
@@ -1986,11 +2116,13 @@ impl BrainState {
         variant: ArtworkVariant,
         url: &str,
     ) -> Option<String> {
-        let cached = self.cache_remote_artwork(variant, Some(url)).await?;
+        let cached = self.fetch_remote_artwork(variant, Some(url)).await?;
+        self.persist_artwork_sources(&[(variant, cached.sha256.clone(), url.to_string())])
+            .await;
         Some(brain_artwork_path(cached.variant, &cached.sha256))
     }
 
-    async fn cache_remote_artwork(
+    async fn fetch_remote_artwork(
         &self,
         variant: ArtworkVariant,
         source: Option<&str>,
@@ -1999,6 +2131,45 @@ impl BrainState {
         // Local brain paths (`/api/v1/artwork/...`) are already materialized.
         if !url.starts_with("https://") {
             return None;
+        }
+        #[cfg(test)]
+        {
+            let test_origin = self.artwork_test_origin.lock().unwrap().clone();
+            if let Some(origin) = test_origin {
+                let parsed = velvet_artwork::validate_artwork_url(url).ok()?;
+                let key = velvet_artwork::artwork_cache_key_bytes(variant, url);
+                let hash = velvet_artwork::sha256_hex(&key);
+                let path =
+                    velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, &hash);
+                if let Some((width, height)) = velvet_artwork::known_cached(&path) {
+                    return Some(CachedArtwork {
+                        variant,
+                        sha256: hash,
+                        path,
+                        width,
+                        height,
+                    });
+                }
+                let target = format!("{origin}{}", parsed.path());
+                let bytes = self
+                    .http
+                    .get(&target)
+                    .send()
+                    .await
+                    .ok()?
+                    .error_for_status()
+                    .ok()?
+                    .bytes()
+                    .await
+                    .ok()?;
+                let data_dir = self.config.data_dir.clone();
+                return tokio::task::spawn_blocking(move || {
+                    velvet_artwork::cache_image_bytes(&data_dir, variant, &key, &bytes).ok()
+                })
+                .await
+                .ok()
+                .flatten();
+            }
         }
         match fetch_and_cache(&self.artwork_http, &self.config.data_dir, variant, url).await {
             Ok(cached) => Some(cached),
@@ -4814,6 +4985,10 @@ pub(crate) fn parse_anilist_id(media_id: &str) -> Option<u64> {
 pub(crate) fn parse_work_id(media_id: &str) -> Option<i64> {
     let raw = media_id.strip_prefix("work:")?;
     raw.parse::<i64>().ok().filter(|&id| id > 0)
+}
+
+pub(crate) fn artwork_source_kv_key(variant: ArtworkVariant, sha256: &str) -> String {
+    format!("artwork:src:{}:{sha256}", variant.as_str())
 }
 
 fn brain_artwork_path(variant: ArtworkVariant, sha256: &str) -> String {

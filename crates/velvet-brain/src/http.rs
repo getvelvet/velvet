@@ -4585,6 +4585,261 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    async fn mock_artwork_upstream() -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use velvet_artwork::image::{DynamicImage, Rgb, RgbImage};
+        let image = RgbImage::from_fn(300, 450, |x, y| Rgb([x as u8, y as u8, (x ^ y) as u8]));
+        let jpeg =
+            velvet_artwork::encode_artwork(&DynamicImage::ImageRgb8(image), ArtworkVariant::Poster)
+                .unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_for_route = hits.clone();
+        let bytes = axum::body::Bytes::from(jpeg);
+        let app = axum::Router::new().route(
+            "/t/p/w500/{file}",
+            axum::routing::get(move || {
+                let hits = hits_for_route.clone();
+                let bytes = bytes.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "image/jpeg")],
+                        bytes,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), hits, handle)
+    }
+
+    #[tokio::test]
+    async fn evicted_artwork_reconstructs_after_eviction_and_restart() {
+        let (mock_origin, hits, mock_handle) = mock_artwork_upstream().await;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-brain-artwork-evict-{}-{nanos}",
+            std::process::id()
+        ));
+        let make_config = || BrainConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("secrets.toml"),
+            prewarm_artwork: true,
+            ..Default::default()
+        };
+
+        let poster_url = "https://image.tmdb.org/t/p/w500/evict-test.jpg";
+        let expected_hash = velvet_artwork::artwork_cache_key(ArtworkVariant::Poster, poster_url);
+        let expected_path = format!("/api/v1/artwork/poster/{expected_hash}.webp");
+        let cache_file = artwork_cache_path(&dir, ArtworkVariant::Poster, &expected_hash);
+
+        // 1. Materialize catalog item -> downloads artwork, rewrites URL, persists durable source.
+        {
+            let state1 = BrainState::new(make_config(), SecretConfig::default())
+                .await
+                .unwrap();
+            *state1.artwork_test_origin.lock().unwrap() = Some(mock_origin.clone());
+            let mut item = velvet_proto::MediaItem {
+                id: "movie:4242".into(),
+                ids: velvet_proto::ExternalIds::default(),
+                kind: velvet_proto::MediaKind::Movie,
+                title: "Eviction Test".into(),
+                year: Some(2025),
+                premiered: None,
+                overview: String::new(),
+                rating: None,
+                rating_source: None,
+                mdblist_score: None,
+                runtime_mins: None,
+                certification: None,
+                director: None,
+                genres: vec![],
+                poster_path: Some(poster_url.into()),
+                landscape_path: None,
+                backdrop_path: None,
+                clearlogo_path: None,
+                trailer_youtube_key: None,
+                original_language: None,
+                palette: velvet_proto::AdaptivePalette::default(),
+                progress: None,
+                up_next: None,
+                work_id: None,
+                airing: None,
+                poster_has_title: true,
+                backdrop_is_composed: false,
+                connections: Vec::new(),
+                run: None,
+                print_ready: None,
+                saved: false,
+            };
+            let materialized = state1.materialize_catalog_items(vec![item.clone()]).await;
+            item = materialized.into_iter().next().unwrap();
+            assert_eq!(item.poster_path.as_deref(), Some(expected_path.as_str()));
+            state1.db.upsert_catalog_items(&[item]).await.unwrap();
+            assert!(cache_file.exists());
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        // 2. Evict disk cache to zero bytes.
+        let stats = velvet_artwork::evict_cache_to_budget(&dir.join("artwork"), 0);
+        assert!(stats.files_evicted >= 1);
+        assert!(!cache_file.exists());
+
+        // 3. Restart into a fresh BrainState (empty in-memory maps) on the same DB.
+        let state2 = Arc::new(
+            BrainState::new(make_config(), SecretConfig::default())
+                .await
+                .unwrap(),
+        );
+        *state2.artwork_test_origin.lock().unwrap() = Some(mock_origin.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = state2.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = serve(listener, server_state).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}{expected_path}");
+
+        // 4. First GET reconstructs from durable mapping and returns 200 OK.
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert!(!resp.bytes().await.unwrap().is_empty());
+        assert!(cache_file.exists());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 5. Second GET hits the reconstructed disk cache without re-fetching.
+        let resp2 = client.get(&url).send().await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 6. Tampered DB rows (unsafe SSRF URL or hash mismatch) are rejected with 404.
+        let bad_ip_url = "https://127.0.0.1/t/p/w500/evil.jpg";
+        let bad_ip_hash = velvet_artwork::artwork_cache_key(ArtworkVariant::Poster, bad_ip_url);
+        state2
+            .db
+            .kv_set(
+                &crate::artwork_source_kv_key(ArtworkVariant::Poster, &bad_ip_hash),
+                bad_ip_url,
+            )
+            .await
+            .unwrap();
+        let bad_resp = client
+            .get(format!(
+                "http://{addr}/api/v1/artwork/poster/{bad_ip_hash}.webp"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::NOT_FOUND);
+
+        let wrong_hash = "a".repeat(64);
+        state2
+            .db
+            .kv_set(
+                &crate::artwork_source_kv_key(ArtworkVariant::Poster, &wrong_hash),
+                "https://image.tmdb.org/t/p/w500/mismatched.jpg",
+            )
+            .await
+            .unwrap();
+        let mismatch_resp = client
+            .get(format!(
+                "http://{addr}/api/v1/artwork/poster/{wrong_hash}.webp"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatch_resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        server_handle.abort();
+        mock_handle.abort();
+        drop(state2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_artwork_reconstructs_after_restart() {
+        let (mock_origin, hits, mock_handle) = mock_artwork_upstream().await;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-brain-artwork-defer-{}-{nanos}",
+            std::process::id()
+        ));
+        let make_config = || BrainConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("secrets.toml"),
+            prewarm_artwork: true,
+            ..Default::default()
+        };
+
+        let poster_url = "https://image.tmdb.org/t/p/w500/deferred-test.jpg";
+        let expected_hash = velvet_artwork::artwork_cache_key(ArtworkVariant::Poster, poster_url);
+        let expected_path = format!("/api/v1/artwork/poster/{expected_hash}.webp");
+        let cache_file = artwork_cache_path(&dir, ArtworkVariant::Poster, &expected_hash);
+
+        // 1. Defer without downloading (simulating restart before background prewarm).
+        {
+            let state1 = BrainState::new(make_config(), SecretConfig::default())
+                .await
+                .unwrap();
+            let (path, source) = state1
+                .deferred_artwork_record(ArtworkVariant::Poster, poster_url)
+                .unwrap();
+            assert_eq!(path, expected_path);
+            state1.persist_artwork_sources(&[source]).await;
+            assert!(!cache_file.exists());
+        }
+
+        // 2. Fresh BrainState after restart has empty pending_artwork, yet serves 200 OK.
+        let state2 = Arc::new(
+            BrainState::new(make_config(), SecretConfig::default())
+                .await
+                .unwrap(),
+        );
+        *state2.artwork_test_origin.lock().unwrap() = Some(mock_origin);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = state2.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = serve(listener, server_state).await;
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}{expected_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(cache_file.exists());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        server_handle.abort();
+        mock_handle.abort();
+        drop(state2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn subtitle_sync_leases_never_reach_upstream_from_a_non_lan_peer() {
         let (base, state, dir) = test_server().await;

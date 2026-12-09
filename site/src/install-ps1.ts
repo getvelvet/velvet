@@ -132,56 +132,108 @@ export function installPs1(repo: Repo): string {
 
     Expand-Archive -LiteralPath $zip -DestinationPath $tmp
     $pkg = Join-Path $tmp $pkgName
+
+    # Preflight-validate extracted payload and run --version on the staged binary before touching live files.
+    $stagedBrain = Join-Path $pkg 'velvet-brain.exe'
+    $pkgPlugins = Join-Path $pkg 'plugins'
+    $stagedPlugins = if (Test-Path -LiteralPath $pkgPlugins) {
+      @(Get-ChildItem -LiteralPath $pkgPlugins -Filter '*.component.wasm' -File)
+    } else {
+      @()
+    }
+    if (-not (Test-Path -LiteralPath $stagedBrain)) {
+      throw 'velvet: extracted archive is missing velvet-brain.exe. Nothing was installed.'
+    }
+    if ($stagedPlugins.Count -eq 0) {
+      throw 'velvet: extracted archive is missing bundled plugins. Nothing was installed.'
+    }
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+      $versionOk = $false
+      try {
+        $global:LASTEXITCODE = 0
+        & $stagedBrain --version *> $null
+        if ($LASTEXITCODE -eq 0) { $versionOk = $true }
+      } catch {
+        $versionOk = $false
+      }
+      if (-not $versionOk) {
+        throw 'velvet: downloaded binary failed its --version check. Nothing was installed.'
+      }
+    }
+
     New-Item -ItemType Directory -Force -Path $bin, $plugins, $configDir | Out-Null
 
+    # Stage replacements and keep backups across executables, alias, plugins, and example config.
     # A running brain keeps its .exe locked against overwriting, but Windows allows renaming it.
-    # Move the old binary aside so upgrades work without stopping the brain first.
-    $aside = {
-      param($path)
-      if (Test-Path -LiteralPath $path) {
-        Remove-Item -LiteralPath "$path.old" -Force -ErrorAction SilentlyContinue
-        try { Move-Item -LiteralPath $path -Destination "$path.old" -Force } catch { }
+    # Nothing is pruned until the entire swap succeeds; any error restores every prior file.
+    $txId = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $backups = New-Object System.Collections.ArrayList
+    $stagedFiles = New-Object System.Collections.ArrayList
+    $swapFile = {
+      param([string]$from, [string]$to, [bool]$useHardLink)
+      $stagePath = "$to.new.$txId"
+      $bakPath = "$to.old.$txId"
+      [void]$stagedFiles.Add($stagePath)
+      if ($useHardLink) {
+        try { New-Item -ItemType HardLink -Path $stagePath -Target $from | Out-Null }
+        catch { Copy-Item -LiteralPath $from -Destination $stagePath -Force }
+      } else {
+        Copy-Item -LiteralPath $from -Destination $stagePath -Force
       }
-    }
-    foreach ($exe in @('velvet-brain.exe', 'velvet-brainw.exe')) {
-      $from = Join-Path $pkg $exe
-      if (-not (Test-Path -LiteralPath $from)) { continue }
-      $to = Join-Path $bin $exe
-      & $aside $to
-      try { Copy-Item -LiteralPath $from -Destination $to -Force }
-      catch {
-        if ((Test-Path -LiteralPath "$to.old") -and -not (Test-Path -LiteralPath $to)) {
-          try { Move-Item -LiteralPath "$to.old" -Destination $to -Force } catch { }
-        }
-        throw "velvet: could not replace $to. Stop Velvet (velvet-brain service uninstall, or close it) and run the installer again."
+      $hadOriginal = Test-Path -LiteralPath $to
+      if ($hadOriginal) {
+        Remove-Item -LiteralPath $bakPath -Force -ErrorAction SilentlyContinue
+        Move-Item -LiteralPath $to -Destination $bakPath -Force
       }
-      Remove-Item -LiteralPath "$to.old" -Force -ErrorAction SilentlyContinue
+      [void]$backups.Add(@{ Target = $to; Backup = $bakPath; HadOriginal = $hadOriginal })
+      Move-Item -LiteralPath $stagePath -Destination $to -Force
     }
 
-    # velvet.exe is the short alias. Hard links need no privilege; copy is the fallback.
-    $alias = Join-Path $bin 'velvet.exe'
-    & $aside $alias
-    try { New-Item -ItemType HardLink -Path $alias -Target (Join-Path $bin 'velvet-brain.exe') | Out-Null }
-    catch {
-      try { Copy-Item -LiteralPath (Join-Path $bin 'velvet-brain.exe') -Destination $alias -Force }
-      catch {
-        if ((Test-Path -LiteralPath "$alias.old") -and -not (Test-Path -LiteralPath $alias)) {
-          try { Move-Item -LiteralPath "$alias.old" -Destination $alias -Force } catch { }
+    try {
+      foreach ($exe in @('velvet-brain.exe', 'velvet-brainw.exe')) {
+        $from = Join-Path $pkg $exe
+        if (-not (Test-Path -LiteralPath $from)) { continue }
+        $to = Join-Path $bin $exe
+        try { & $swapFile $from $to $false }
+        catch {
+          throw "velvet: could not replace $to. Stop Velvet (velvet-brain service uninstall, or close it) and run the installer again."
         }
+      }
+
+      # velvet.exe is the short alias. Hard links need no privilege; copy is the fallback.
+      $alias = Join-Path $bin 'velvet.exe'
+      try { & $swapFile (Join-Path $bin 'velvet-brain.exe') $alias $true }
+      catch {
         throw "velvet: could not create alias $alias."
       }
-    }
-    Remove-Item -LiteralPath "$alias.old" -Force -ErrorAction SilentlyContinue
 
-    $pkgPlugins = Join-Path $pkg 'plugins'
-    if (Test-Path -LiteralPath $pkgPlugins) {
-      Get-ChildItem -LiteralPath $pkgPlugins -Filter '*.component.wasm' -File | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $plugins $_.Name) -Force
+      foreach ($plugin in $stagedPlugins) {
+        & $swapFile $plugin.FullName (Join-Path $plugins $plugin.Name) $false
+      }
+      $exampleToml = Join-Path $pkg 'velvet.example.toml'
+      if (Test-Path -LiteralPath $exampleToml) {
+        & $swapFile $exampleToml (Join-Path $root 'velvet.example.toml') $false
       }
     }
-    $exampleToml = Join-Path $pkg 'velvet.example.toml'
-    if (Test-Path -LiteralPath $exampleToml) {
-      Copy-Item -LiteralPath $exampleToml -Destination (Join-Path $root 'velvet.example.toml') -Force
+    catch {
+      $err = $_
+      foreach ($s in $stagedFiles) {
+        Remove-Item -LiteralPath $s -Force -ErrorAction SilentlyContinue
+      }
+      for ($i = $backups.Count - 1; $i -ge 0; $i--) {
+        $entry = $backups[$i]
+        Remove-Item -LiteralPath $entry.Target -Force -ErrorAction SilentlyContinue
+        if ($entry.HadOriginal -and (Test-Path -LiteralPath $entry.Backup)) {
+          try { Move-Item -LiteralPath $entry.Backup -Destination $entry.Target -Force } catch { }
+        }
+      }
+      throw $err
+    }
+
+    foreach ($entry in $backups) {
+      if ($entry.HadOriginal) {
+        Remove-Item -LiteralPath $entry.Backup -Force -ErrorAction SilentlyContinue
+      }
     }
   }
   finally {

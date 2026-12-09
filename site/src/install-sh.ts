@@ -22,6 +22,7 @@ set -euo pipefail
 
 main() {
   local base platform os arch target tarball sums_line verified tool mac_major shell_name
+  local pkg plugin plugin_count staged_bin stage_suffix backup_dir swapped_manifest staged_manifest swap_idx
   base="\${VELVET_RELEASE_BASE:-https://github.com/${repo.owner}/${repo.name}/releases/latest/download}"
   while [ "\${base%/}" != "$base" ]; do base="\${base%/}"; done
 
@@ -88,25 +89,162 @@ main() {
   fi
 
   tar xzf "$tarball"
-  mkdir -p "$HOME/.local/bin" "$HOME/.local/share/velvet/plugins" "$HOME/.config/velvet"
-  # Use install (unlink + create) rather than cp so overwriting a running signed arm64 binary
-  # on macOS never triggers a code-signature kill on the replacement inode.
-  install -m 0755 "velvet-brain-$target/velvet-brain" "$HOME/.local/bin/velvet-brain"
-  ln -sf velvet-brain "$HOME/.local/bin/velvet"
-  cp "velvet-brain-$target"/plugins/*.component.wasm "$HOME/.local/share/velvet/plugins/"
-  cp "velvet-brain-$target/velvet.example.toml" "$HOME/.local/share/velvet/"
-
-  if [ "$os" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
-    xattr -d com.apple.quarantine "$HOME/.local/bin/velvet-brain" 2>/dev/null || true
-    xattr -dr com.apple.quarantine "$HOME/.local/share/velvet/plugins" 2>/dev/null || true
+  pkg="$velvet_tmp/velvet-brain-$target"
+  if [ ! -f "$pkg/velvet-brain" ] || [ ! -f "$pkg/velvet.example.toml" ]; then
+    echo "velvet: downloaded archive is missing required files. Nothing was installed." >&2
+    exit 1
+  fi
+  plugin_count=0
+  for plugin in "$pkg"/plugins/*.component.wasm; do
+    [ -f "$plugin" ] || continue
+    plugin_count=$((plugin_count + 1))
+  done
+  if [ "$plugin_count" -eq 0 ]; then
+    echo "velvet: downloaded archive is missing bundled plugins. Nothing was installed." >&2
+    exit 1
   fi
 
-  if ! "$HOME/.local/bin/velvet-brain" --version >/dev/null 2>&1; then
-    echo "velvet: installed binary at ~/.local/bin/velvet-brain failed its --version check." >&2
+  # Stage and preflight-verify the replacement binary before touching any live files.
+  staged_bin="$velvet_tmp/staged-velvet-brain"
+  install -m 0755 "$pkg/velvet-brain" "$staged_bin"
+  if [ "$os" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+    xattr -d com.apple.quarantine "$staged_bin" 2>/dev/null || true
+    xattr -dr com.apple.quarantine "$pkg/plugins" 2>/dev/null || true
+  fi
+  if ! "$staged_bin" --version >/dev/null 2>&1; then
+    echo "velvet: downloaded binary failed its --version check. Nothing was installed." >&2
     if [ "$os" = "Linux" ]; then
       echo "velvet: the Linux build needs glibc 2.28 or newer. On Alpine or an older distro, use Docker." >&2
     fi
     exit 1
+  fi
+
+  mkdir -p "$HOME/.local/bin" "$HOME/.local/share/velvet/plugins" "$HOME/.config/velvet"
+
+  stage_suffix=".velvet-new.$$"
+  backup_dir="$velvet_tmp/backup"
+  mkdir -p "$backup_dir"
+  swapped_manifest="$velvet_tmp/swapped"
+  staged_manifest="$velvet_tmp/staged"
+  : > "$swapped_manifest"
+  : > "$staged_manifest"
+  swap_idx=0
+
+  cleanup_staged() {
+    local p
+    if [ -f "$staged_manifest" ]; then
+      while IFS= read -r p; do
+        [ -n "$p" ] && rm -f "$p" 2>/dev/null || true
+      done < "$staged_manifest"
+    fi
+  }
+
+  backup_target() {
+    local target="$1"
+    swap_idx=$((swap_idx + 1))
+    if [ -L "$target" ]; then
+      readlink "$target" > "$backup_dir/$swap_idx" || return 1
+      printf '%s\\tsymlink\\t%s\\n' "$swap_idx" "$target" >> "$swapped_manifest" || return 1
+    elif [ -f "$target" ]; then
+      cp -p "$target" "$backup_dir/$swap_idx" || return 1
+      printf '%s\\tfile\\t%s\\n' "$swap_idx" "$target" >> "$swapped_manifest" || return 1
+    else
+      printf '%s\\tabsent\\t%s\\n' "$swap_idx" "$target" >> "$swapped_manifest" || return 1
+    fi
+  }
+
+  rollback_install() {
+    local i line idx kind target backup_file link_target
+    cleanup_staged
+    i="$swap_idx"
+    while [ "$i" -ge 1 ]; do
+      line="$(grep "^$i	" "$swapped_manifest" 2>/dev/null || true)"
+      if [ -n "$line" ]; then
+        IFS='	' read -r idx kind target <<EOF
+$line
+EOF
+        backup_file="$backup_dir/$idx"
+        if [ "$kind" = "file" ] && [ -f "$backup_file" ]; then
+          if [ -x "$backup_file" ]; then
+            install -m 0755 "$backup_file" "$target" 2>/dev/null || cp -p "$backup_file" "$target" 2>/dev/null || true
+          else
+            cp -p "$backup_file" "$target" 2>/dev/null || true
+          fi
+        elif [ "$kind" = "symlink" ] && [ -f "$backup_file" ]; then
+          link_target="$(cat "$backup_file" 2>/dev/null || true)"
+          if [ -n "$link_target" ]; then
+            rm -f "$target" 2>/dev/null || true
+            ln -s "$link_target" "$target" 2>/dev/null || true
+          fi
+        elif [ "$kind" = "absent" ]; then
+          rm -f "$target" 2>/dev/null || true
+        fi
+      fi
+      i=$((i - 1))
+    done
+  }
+
+  perform_swap() {
+    local bin_target link_target example_target bin_stage link_stage example_stage plugin_name plugin_target plugin_stage
+    bin_target="$HOME/.local/bin/velvet-brain"
+    link_target="$HOME/.local/bin/velvet"
+    example_target="$HOME/.local/share/velvet/velvet.example.toml"
+
+    bin_stage="$bin_target$stage_suffix"
+    link_stage="$link_target$stage_suffix"
+    example_stage="$example_target$stage_suffix"
+
+    # 1. Stage all replacement files onto the destination filesystem first.
+    #    Using install (new inode) + atomic mv avoids modifying a running signed
+    #    arm64 binary inode in place on macOS.
+    printf '%s\\n' "$bin_stage" >> "$staged_manifest" || return 1
+    install -m 0755 "$staged_bin" "$bin_stage" || return 1
+
+    printf '%s\\n' "$link_stage" >> "$staged_manifest" || return 1
+    rm -f "$link_stage" || return 1
+    ln -s velvet-brain "$link_stage" || return 1
+
+    for plugin in "$pkg"/plugins/*.component.wasm; do
+      [ -f "$plugin" ] || continue
+      plugin_name="$(basename "$plugin")"
+      plugin_stage="$HOME/.local/share/velvet/plugins/$plugin_name$stage_suffix"
+      printf '%s\\n' "$plugin_stage" >> "$staged_manifest" || return 1
+      cp "$plugin" "$plugin_stage" || return 1
+    done
+
+    printf '%s\\n' "$example_stage" >> "$staged_manifest" || return 1
+    cp "$pkg/velvet.example.toml" "$example_stage" || return 1
+
+    # 2. Back up existing live files and atomically rename staged replacements into place.
+    backup_target "$bin_target" || return 1
+    mv -f "$bin_stage" "$bin_target" || return 1
+
+    backup_target "$link_target" || return 1
+    mv -f "$link_stage" "$link_target" || return 1
+
+    for plugin in "$pkg"/plugins/*.component.wasm; do
+      [ -f "$plugin" ] || continue
+      plugin_name="$(basename "$plugin")"
+      plugin_target="$HOME/.local/share/velvet/plugins/$plugin_name"
+      plugin_stage="$plugin_target$stage_suffix"
+      backup_target "$plugin_target" || return 1
+      mv -f "$plugin_stage" "$plugin_target" || return 1
+    done
+
+    backup_target "$example_target" || return 1
+    mv -f "$example_stage" "$example_target" || return 1
+  }
+
+  if ! perform_swap; then
+    echo "velvet: installation failed while replacing files; restoring previous installation." >&2
+    rollback_install
+    exit 1
+  fi
+  cleanup_staged
+
+  if [ "$os" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+    xattr -d com.apple.quarantine "$HOME/.local/bin/velvet-brain" 2>/dev/null || true
+    xattr -dr com.apple.quarantine "$HOME/.local/share/velvet/plugins" 2>/dev/null || true
   fi
 
   echo
