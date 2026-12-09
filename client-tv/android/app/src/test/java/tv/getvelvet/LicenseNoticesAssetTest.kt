@@ -55,5 +55,17 @@ class LicenseNoticesAssetTest {
         assertTrue("Expected JetBrains Mono font attribution", noticesText.contains("JetBrains Mono"))
         assertTrue("Expected Newsreader font attribution", noticesText.contains("Newsreader"))
         assertTrue("Expected Noto Sans font attribution", noticesText.contains("Noto Sans"))
+        assertTrue(
+            "Expected Android Media3 & OkHttp runtime dependency notices",
+            noticesText.contains("androidx.media3:media3-exoplayer") &&
+                noticesText.contains("com.squareup.okhttp3:okhttp"),
+        )
+        assertTrue(
+            "Expected Rust dependency notices and Apache-2.0 / CDLA full texts",
+            noticesText.contains("`wasmtime`") &&
+                noticesText.contains("`turso`") &&
+                noticesText.contains("Version 2.0, January 2004") &&
+                noticesText.contains("Community Data License Agreement - Permissive - Version 2.0"),
+        )
     }
 }

@@ -821,6 +821,7 @@ def main() -> int:
     check_web_font_budgets()
     check_goose_freshness()
     check_discovery_catalog_parity()
+    subprocess.run([sys.executable, str(ROOT / "scripts/update-third-party-notices.py"), "--check"], check=True)
     return 0
 
 
