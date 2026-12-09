@@ -89,7 +89,7 @@ impl DebridRoutes {
         provider: &str,
         origin: RouteOrigin,
     ) -> Result<Reservation, &'static str> {
-        let mut routes = self.0.lock().unwrap();
+        let mut routes = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let route = routes.entry(provider.to_owned()).or_default();
         let now = Instant::now();
         route.leases.retain(|_, lease| lease.expires > now);
@@ -121,7 +121,7 @@ impl DebridRoutes {
     pub(crate) fn progress(&self, origin: RouteOrigin, viewer: &Viewer<'_>, ended: bool) -> bool {
         let viewer_key = viewer.key();
         let now = Instant::now();
-        let mut routes = self.0.lock().unwrap();
+        let mut routes = self.0.lock().unwrap_or_else(|e| e.into_inner());
         for route in routes.values_mut() {
             route.leases.retain(|_, lease| lease.expires > now);
         }
@@ -163,7 +163,12 @@ impl DebridRoutes {
 
     pub(crate) fn renew(&self, lease_id: uuid::Uuid) {
         let now = Instant::now();
-        for route in self.0.lock().unwrap().values_mut() {
+        for route in self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
             if let Some(lease) = route.leases.get_mut(&lease_id)
                 && lease.expires > now
             {
@@ -175,7 +180,12 @@ impl DebridRoutes {
     /// Renew `lease_id` only if its recorded owner matches `caller_owner` (or both are open-LAN).
     pub(crate) fn renew_for(&self, lease_id: uuid::Uuid, caller_owner: Option<&str>) {
         let now = Instant::now();
-        for route in self.0.lock().unwrap().values_mut() {
+        for route in self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
             if let Some(lease) = route.leases.get_mut(&lease_id)
                 && lease.expires > now
                 && lease.owner.as_deref() == caller_owner
@@ -186,14 +196,24 @@ impl DebridRoutes {
     }
 
     pub(crate) fn release(&self, lease_id: uuid::Uuid) {
-        for route in self.0.lock().unwrap().values_mut() {
+        for route in self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
             route.leases.remove(&lease_id);
         }
     }
 
     /// Release `lease_id` only if its recorded owner matches `caller_owner` (or both are open-LAN).
     pub(crate) fn release_for(&self, lease_id: uuid::Uuid, caller_owner: Option<&str>) {
-        for route in self.0.lock().unwrap().values_mut() {
+        for route in self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
             if route
                 .leases
                 .get(&lease_id)
@@ -205,7 +225,12 @@ impl DebridRoutes {
     }
 
     pub(crate) fn release_failed_attempt_for(&self, playback_id: &str, caller_owner: Option<&str>) {
-        for route in self.0.lock().unwrap().values_mut() {
+        for route in self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
             route.leases.retain(|_, lease| {
                 !(lease.playback_id.as_deref() == Some(playback_id)
                     && lease.owner.as_deref() == caller_owner)
@@ -248,7 +273,7 @@ impl Reservation {
         prefetch: bool,
         owner: Option<&str>,
     ) -> uuid::Uuid {
-        let mut routes = self.0.routes.lock().unwrap();
+        let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
         let route = routes.get_mut(&self.0.provider).unwrap();
         let now = Instant::now();
         let id = uuid::Uuid::new_v4();
@@ -283,7 +308,11 @@ impl Reservation {
 impl Drop for ReservationInner {
     fn drop(&mut self) {
         if !self.committed.load(std::sync::atomic::Ordering::Acquire)
-            && let Some(route) = self.routes.lock().unwrap().get_mut(&self.provider)
+            && let Some(route) = self
+                .routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&self.provider)
         {
             route.resolving.remove(&self.res_id);
         }

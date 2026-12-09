@@ -47,7 +47,7 @@ pub(crate) struct SetupTokens(Mutex<VecDeque<([u8; 32], Instant)>>);
 impl SetupTokens {
     fn mint(&self, now: Instant, ttl: Duration) -> Result<String> {
         let token = new_token()?;
-        let mut entries = self.0.lock().unwrap();
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|(_, expiry)| *expiry > now);
         if entries.len() == TOKEN_CAPACITY {
             entries.pop_front();
@@ -57,7 +57,7 @@ impl SetupTokens {
     }
 
     pub(crate) fn revoke_all(&self) {
-        self.0.lock().unwrap().clear();
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn authorized(&self, token: &str, now: Instant) -> bool {
@@ -68,7 +68,7 @@ impl SetupTokens {
         for (i, byte) in decoded.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&token[i * 2..i * 2 + 2], 16).unwrap();
         }
-        let mut tokens = self.0.lock().unwrap();
+        let mut tokens = self.0.lock().unwrap_or_else(|e| e.into_inner());
         tokens.retain(|(_, expiry)| *expiry > now);
         let matched = tokens
             .iter()
@@ -82,7 +82,7 @@ impl SetupTokens {
 impl BrainState {
     pub fn setup_status(&self) -> SetupStatusResponse {
         let needs_setup = self.needs_setup();
-        let secrets = self.secrets.read().unwrap();
+        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
         let plugins = self.plugins.loaded_plugins();
         let installed = |role: &str| plugins.iter().any(|p| p.roles.iter().any(|r| r == role));
         SetupStatusResponse {
@@ -147,7 +147,7 @@ impl BrainState {
         request: DeviceAuthStartRequest,
     ) -> Result<DeviceAuthStartResponse, DeviceAuthError> {
         let provider = {
-            let secrets = self.secrets.read().unwrap();
+            let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
             Provider::configured(provider, request, &secrets)?
         };
         self.device_auth.start(&self.provider_http, provider).await
@@ -422,22 +422,26 @@ impl DeviceAuth {
         let interval = Duration::from_secs(code.interval.clamp(1, SESSION_TTL.as_secs()));
         let id = uuid::Uuid::new_v4();
         let expires = now + ttl;
-        self.sessions.lock().unwrap().active.insert(
-            id,
-            (
-                expires,
-                Arc::new(AsyncMutex::new(Session {
-                    _permit: permit,
-                    provider,
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .insert(
+                id,
+                (
                     expires,
-                    next_poll: now + interval,
-                    interval,
-                    stage: Stage::Approval {
-                        device_code: code.device_code,
-                    },
-                })),
-            ),
-        );
+                    Arc::new(AsyncMutex::new(Session {
+                        _permit: permit,
+                        provider,
+                        expires,
+                        next_poll: now + interval,
+                        interval,
+                        stage: Stage::Approval {
+                            device_code: code.device_code,
+                        },
+                    })),
+                ),
+            );
         Ok(DeviceAuthStartResponse {
             session_id: id.to_string(),
             user_code: code.user_code,
@@ -478,7 +482,7 @@ impl DeviceAuth {
             return Ok(poll_response(DeviceAuthStatus::Expired, None));
         };
         let session = {
-            let sessions = self.sessions.lock().unwrap();
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, _, _, status)) =
                 sessions.receipts.iter().find(|(key, slot, expires, _)| {
                     *key == id && *slot == provider && *expires > Instant::now()
@@ -524,7 +528,7 @@ impl DeviceAuth {
         };
         if status != DeviceAuthStatus::Pending {
             session.stage = Stage::Finished(status);
-            let mut sessions = self.sessions.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             sessions.active.remove(&id);
             if status != DeviceAuthStatus::Expired {
                 sessions

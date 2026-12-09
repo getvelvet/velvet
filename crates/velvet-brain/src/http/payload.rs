@@ -97,7 +97,7 @@ impl<K> Default for PayloadCache<K> {
 
 impl<K: PartialEq> PayloadCache<K> {
     pub fn get(&self, key: &K) -> Option<Payload> {
-        let mut cache = self.0.lock().unwrap();
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let idx = cache.entries.iter().position(|(k, _)| k == key)?;
         let entry = cache.entries.remove(idx)?;
         let payload = entry.1.clone();
@@ -111,7 +111,7 @@ impl<K: PartialEq> PayloadCache<K> {
         if bytes > CACHE_BYTES {
             return;
         }
-        let mut cache = self.0.lock().unwrap();
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(idx) = cache.entries.iter().position(|(k, _)| k == &key)
             && let Some((_, old)) = cache.entries.remove(idx)
         {

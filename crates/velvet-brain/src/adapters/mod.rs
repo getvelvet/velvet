@@ -290,7 +290,11 @@ pub(crate) fn compute_scope_key(secret: &AdapterSecret) -> String {
 
 impl std::fmt::Debug for AdaptersService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self.runtimes.read().unwrap().len();
+        let count = self
+            .runtimes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         f.debug_struct("AdaptersService")
             .field("configured_adapters", &count)
             .finish_non_exhaustive()
@@ -325,7 +329,7 @@ impl AdaptersService {
     /// Start the background scrobble worker once `VelvetDb` is available.
     pub(crate) fn start_scrobble_worker(self: &Arc<Self>, db: VelvetDb) {
         let tx = sync::spawn_scrobble_worker(db, Arc::downgrade(self));
-        *self.scrobble_tx.write().unwrap() = Some(tx);
+        *self.scrobble_tx.write().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
     fn alloc_generation(&self) -> u64 {
@@ -337,7 +341,7 @@ impl AdaptersService {
     /// re-adding an adapter ID can never resurrect old tickets.
     /// Returns adapter IDs that were removed or changed server/account scope.
     pub fn replace_configs(&self, configs: &BTreeMap<String, AdapterSecret>) -> Vec<String> {
-        let mut map = self.runtimes.write().unwrap();
+        let mut map = self.runtimes.write().unwrap_or_else(|e| e.into_inner());
         let mut next = BTreeMap::new();
         let mut scope_changed = Vec::new();
         for (id, secret) in configs.iter().take(MAX_ADAPTERS) {
@@ -398,11 +402,15 @@ impl AdaptersService {
     }
 
     pub fn has_enabled_adapters(&self) -> bool {
-        self.runtimes.read().unwrap().values().any(|rt| {
-            rt.secret.enabled
-                && rt.secret.problem.is_none()
-                && AdapterUrl::parse(&rt.secret.url, rt.secret.scope()).is_ok()
-        })
+        self.runtimes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|rt| {
+                rt.secret.enabled
+                    && rt.secret.problem.is_none()
+                    && AdapterUrl::parse(&rt.secret.url, rt.secret.scope()).is_ok()
+            })
     }
 
     pub fn configured(&self, id: &str) -> Option<AdapterSecret> {
@@ -414,7 +422,7 @@ impl AdaptersService {
     }
 
     pub fn active_runtime(&self, id: &str) -> Option<(AdapterSecret, u64)> {
-        let map = self.runtimes.read().unwrap();
+        let map = self.runtimes.read().unwrap_or_else(|e| e.into_inner());
         let rt = map.get(id)?;
         if !rt.secret.enabled || rt.secret.problem.is_some() {
             return None;
@@ -427,14 +435,19 @@ impl AdaptersService {
     }
 
     pub fn publish_lock(&self, adapter_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut map = self.publish_locks.lock().unwrap();
+        let mut map = self.publish_locks.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(adapter_id.to_owned())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
     }
 
     pub fn bump_generation(&self, id: &str) {
-        if let Some(rt) = self.runtimes.read().unwrap().get(id) {
+        if let Some(rt) = self
+            .runtimes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+        {
             rt.generation
                 .store(self.alloc_generation(), Ordering::Release);
             self.byte_truth.purge_adapter(id);
@@ -481,7 +494,7 @@ impl AdaptersService {
 
     /// Semaphore bounding one adapter's concurrent sync requests.
     pub(crate) fn sync_slots(&self, adapter_id: &str) -> Arc<Semaphore> {
-        let mut slots = self.sync_slots.lock().unwrap();
+        let mut slots = self.sync_slots.lock().unwrap_or_else(|e| e.into_inner());
         slots
             .entry(adapter_id.to_owned())
             .or_insert_with(|| Arc::new(Semaphore::new(MAX_SYNC_REQUESTS_PER_ADAPTER)))
@@ -489,7 +502,7 @@ impl AdaptersService {
     }
 
     pub(crate) fn sync_lock(&self, adapter_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut locks = self.sync_locks.lock().unwrap();
+        let mut locks = self.sync_locks.lock().unwrap_or_else(|e| e.into_inner());
         locks
             .entry(adapter_id.to_owned())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
@@ -504,12 +517,21 @@ impl AdaptersService {
     }
 
     pub fn sync_receipt(&self, adapter_id: &str) -> Option<AdapterSyncReceipt> {
-        self.sync_receipts.lock().unwrap().get(adapter_id).cloned()
+        self.sync_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(adapter_id)
+            .cloned()
     }
 
     /// Non-blocking enqueue for outbound watch-state scrobble (drops on full queue, never blocks).
     pub fn enqueue_scrobble(&self, event: ScrobbleEvent) {
-        if let Some(tx) = self.scrobble_tx.read().unwrap().as_ref() {
+        if let Some(tx) = self
+            .scrobble_tx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             let _ = tx.try_send(event);
         }
     }
@@ -605,7 +627,7 @@ impl AdaptersService {
     /// `"Jellyfin · LAN"`, `"Plex · Direct"`, `"WebDAV · LAN"`, or with server name
     /// disambiguation when multiple adapters of the same kind exist.
     pub fn provenance_label(&self, adapter_id: &str) -> Option<(String, bool)> {
-        let map = self.runtimes.read().unwrap();
+        let map = self.runtimes.read().unwrap_or_else(|e| e.into_inner());
         let rt = map.get(adapter_id)?;
         let kind = rt.secret.kind;
         let same_kind_count = map

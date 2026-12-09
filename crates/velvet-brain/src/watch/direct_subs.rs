@@ -146,7 +146,13 @@ async fn get_or_init_entry(
     })?;
     authorize_source(access, &source)?;
 
-    if let Some(existing) = state.watch.direct_subs().lock().unwrap().get(pid) {
+    if let Some(existing) = state
+        .watch
+        .direct_subs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(pid)
+    {
         return Ok(existing);
     }
 
@@ -229,7 +235,11 @@ async fn get_or_init_entry(
         externals_gate: tokio::sync::Mutex::new(()),
     });
 
-    let mut cache = state.watch.direct_subs().lock().unwrap();
+    let mut cache = state
+        .watch
+        .direct_subs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(winner) = cache.get(pid) {
         return Ok(winner);
     }
@@ -242,15 +252,29 @@ async fn ensure_externals(
     entry: &Arc<DirectSubEntry>,
     peer: Option<std::net::IpAddr>,
 ) {
-    if entry.subs.lock().unwrap().externals_loaded {
+    if entry
+        .subs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .externals_loaded
+    {
         return;
     }
     let _guard = entry.externals_gate.lock().await;
-    if entry.subs.lock().unwrap().externals_loaded {
+    if entry
+        .subs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .externals_loaded
+    {
         return;
     }
     let Some(media_id) = entry.source.media_id.as_deref().filter(|m| !m.is_empty()) else {
-        entry.subs.lock().unwrap().externals_loaded = true;
+        entry
+            .subs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .externals_loaded = true;
         return;
     };
     let pref = entry.preferred_subtitle_lang.as_deref();
@@ -272,7 +296,7 @@ async fn ensure_externals(
         return;
     };
     sort_subtitles(&mut found, pref);
-    let mut subs = entry.subs.lock().unwrap();
+    let mut subs = entry.subs.lock().unwrap_or_else(|e| e.into_inner());
     for sub in found {
         let id = subs.next_id();
         subs.entries.push(make_external_sub_entry(id, sub, false));
@@ -305,7 +329,7 @@ async fn direct_tracks(
         .and_then(crate::subtitles::normalize_lang_code);
 
     let (subtitles, auto_subtitle, externals_pending, auto_embedded_slot) = {
-        let mut subs = entry.subs.lock().unwrap();
+        let mut subs = entry.subs.lock().unwrap_or_else(|e| e.into_inner());
         let effective_pref = match selected_audio_lang.as_deref() {
             Some("en") => None,
             Some(_) => Some("en"),
@@ -402,7 +426,7 @@ async fn direct_subtitle_vtt(
     let entry = get_or_init_entry(&state, pid, access.as_ref().map(|Extension(a)| a)).await?;
 
     let (picked, siblings) = {
-        let subs = entry.subs.lock().unwrap();
+        let subs = entry.subs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(picked) = subs.by_id(id).cloned() else {
             return Err(api_error(StatusCode::NOT_FOUND, "subtitle track not found"));
         };

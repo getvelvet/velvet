@@ -2,6 +2,7 @@
 name = "velvet-proto"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 # MIT, not the workspace's AGPL-3.0-only: the wire protocol is meant to be
 # implemented by third-party clients and tools (see LICENSE in this crate).
 license = "MIT"

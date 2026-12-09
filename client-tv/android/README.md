@@ -50,7 +50,7 @@ Usually you don't have to. A TV that was never pointed anywhere finds a brain on
 To pin a brain explicitly, provision the TV over ADB. This works on release builds:
 
 ```bash
-adb shell am broadcast -a dev.bread.velvet.ACTION_PROVISION -n dev.bread.velvet/.ProvisioningReceiver -f 0x20 \
+adb shell am broadcast -a tv.getvelvet.ACTION_PROVISION -n tv.getvelvet/.ProvisioningReceiver -f 0x20 \
     --es brain_url http://<host>:7420
 # forget it and discover again:      --es brain_url auto
 # audio wired differently:           --es audio_output hdmi_earc   (optical_spdif, stereo_pcm, or auto for the preset)
@@ -63,7 +63,7 @@ The URL is remembered. An explicit URL always wins: discovery never replaces it.
 `ProvisioningReceiver` is exported, but the manifest only lets senders holding `android.permission.DUMP` reach it. That's a signature|privileged|development permission: the ADB shell (UID 2000) holds it on every API level the app supports (28 and up), and a third-party app can't get it without someone granting it over ADB.
 
 - The `-n` is required: Android 8+ doesn't deliver implicit broadcasts to manifest receivers. `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`) makes sure the broadcast arrives even if the app was just installed and has never been opened.
-- Only `dev.bread.velvet.ACTION_PROVISION` is accepted. Pass `brain_url`, `audio_output` or both, as strings (`--es`). `auto` clears either one; `brain_url auto` also forgets the discovered brain's name and ID.
+- Only `tv.getvelvet.ACTION_PROVISION` is accepted. Pass `brain_url`, `audio_output` or both, as strings (`--es`). `auto` clears either one; `brain_url auto` also forgets the discovered brain's name and ID.
 - Brain URLs go through the same normalization as everywhere else, and only `http` and `https` are accepted. Audio outputs have to be one of the names above.
 - A request is all or nothing. If one value is invalid, nothing is written.
 - Preferences are committed to disk before the result goes back, so an `am start` straight after sees them. A TV that's already running applies them at once: it switches brain, or rebuilds itself for a new audio output. One that's in the background picks them up when it comes back.
@@ -83,8 +83,8 @@ Broadcast completed: result=-1, data="{"ok":true,"applied":["brain_url"],"brain_
 Debug builds also take the same two extras on the launch intent, and apply them while the app is running too:
 
 ```bash
-adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://<host>:7420
-adb shell am start -n dev.bread.velvet/.MainActivity --es audio_output hdmi_earc
+adb shell am start -n tv.getvelvet/.MainActivity --es brain_url http://<host>:7420
+adb shell am start -n tv.getvelvet/.MainActivity --es audio_output hdmi_earc
 ```
 
 The launcher activity is exported, so any app on the TV can start it with extras. **Release builds ignore every launch extra that would change a setting**, and log `launch_extras_ignored` instead. A recreated activity doesn't replay its launch extras, so it can't undo a later provisioning. A launch-extra `brain_url` can move the address of the pinned Brain but never re-pin a different one.
@@ -176,7 +176,7 @@ This is what the shell does at the JNI boundary. The C signatures alone don't pi
 
 ### Symbols
 
-`VelvetNativeBridge` is a Kotlin `object` without `@JvmStatic`, so each export is `Java_dev_bread_velvet_VelvetNativeBridge_<name>(JNIEnv*, jobject, ...)`.
+`VelvetNativeBridge` is a Kotlin `object` without `@JvmStatic`, so each export is `Java_tv_getvelvet_VelvetNativeBridge_<name>(JNIEnv*, jobject, ...)`.
 
 There are 32, and `scripts/check-contracts.py` checks `VelvetNativeBridge.kt`, `jni.zig`, and the compiled Android `.so` libraries against one another.
 

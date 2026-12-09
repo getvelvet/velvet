@@ -11,7 +11,7 @@ use crate::config::{self, CliOptions};
 use crate::process;
 
 const UNIT: &str = "velvet-brain.service";
-const LABEL: &str = "dev.bread.velvet.brain";
+const LABEL: &str = "tv.getvelvet.brain";
 pub(crate) const SCHTASKS_NAME: &str = r"\Velvet\VelvetBrain";
 const SCHED_S_TASK_RUNNING: i64 = 0x41301; // 267009
 const LAUNCHD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -1258,9 +1258,9 @@ mod tests {
 
     #[test]
     fn parses_launchctl_print_running_state_and_pid() {
-        let sample = "gui/501/dev.bread.velvet.brain = {\n\tstate = running\n\tpid = 4812\n}\n";
+        let sample = "gui/501/tv.getvelvet.brain = {\n\tstate = running\n\tpid = 4812\n}\n";
         assert_eq!(parse_launchctl_print(sample), (true, Some(4812)));
-        let stopped = "gui/501/dev.bread.velvet.brain = {\n\tstate = not running\n}\n";
+        let stopped = "gui/501/tv.getvelvet.brain = {\n\tstate = not running\n}\n";
         assert_eq!(parse_launchctl_print(stopped), (false, None));
     }
 

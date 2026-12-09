@@ -1,6 +1,6 @@
 # Velvet for LG webOS (`client-tv/webos`)
 
-Zero-framework, 60 fps hardware-composited **Projection Room × Monolith** TV client for LG webOS TVs (`dev.bread.velvet`), connecting to `velvet-brain` over LAN or Tailscale.
+Zero-framework, 60 fps hardware-composited **Projection Room × Monolith** TV client for LG webOS TVs (`tv.getvelvet`), connecting to `velvet-brain` over LAN or Tailscale.
 
 ## Architecture & Hardware Benchmarks (LG `50UR8000AUA`, webOS 25 / SDK `10.3.1`)
 
@@ -17,18 +17,18 @@ Before building `client-tv/webos`, a 4-model Architecture Council ran a hardware
 No `ares-cli` or Node SDK required:
 
 ```bash
-# Package only -> client-tv/webos/dist/dev.bread.velvet_0.1.0_all.ipk
-./scripts/sideload-webos.sh --pack-only
+# Build Wasm core + package only -> client-tv/webos/dist/tv.getvelvet_0.1.0_all.ipk
+./scripts/sideload-webos.sh --build --pack-only
 
-# Package, install, and launch (auto-detects root SSH :22 or Developer Mode SSH :9922)
-./scripts/sideload-webos.sh --tv <TV_IP>
+# Build Wasm core, package, install, and launch (auto-detects root SSH :22 or Developer Mode SSH :9922)
+./scripts/sideload-webos.sh --build --tv <TV_IP>
 ```
 
 ## Layout
 
 | File | Role |
 | :--- | :--- |
-| `appinfo.json` | webOS package manifest (`dev.bread.velvet`, `1920x1080`, `#0A0908` obsidian ground, `#5C1420` oxblood icon tile) |
+| `appinfo.json` | webOS package manifest (`tv.getvelvet`, `1920x1080`, `#0A0908` obsidian ground, `#5C1420` oxblood icon tile) |
 | `index.html`, `styles.css` | Fixed 1080p Velvet v3 (Nap × Oxblood + 5-Dye Swatch Book) layout, bundled Fraunces Soft SemiBold + Plus Jakarta Sans + JetBrains Mono + Noto Sans WOFF2 |
 | `js/luna.js` | `PalmServiceBridge` hardware & live sound output probe + `platformBack` / `keepScreenOn` |
 | `js/brain.js` | Velvet Brain HTTP API, bounded offline `HomeSnapshot` cache, LAN `/24` discovery, pairing & `/ws/remote` client |

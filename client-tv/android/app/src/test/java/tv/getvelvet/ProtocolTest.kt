@@ -1,0 +1,580 @@
+package tv.getvelvet
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.Instant
+
+class ProtocolTest {
+    @Test
+    fun parsesEveryRequiredEngineCommand() {
+        fun parse(json: String) = EngineCommand.parse(json)
+        assertEquals(EngineCommand.PlayMedia("movie:1", null, null), parse("""{"cmd":"play_media","media_id":"movie:1"}"""))
+        assertEquals(EngineCommand.FetchStreams("series:2", 3, 4), parse("""{"cmd":"fetch_streams","media_id":"series:2","season":3,"episode":4}"""))
+        assertEquals(EngineCommand.FetchStreams("series:2", 3, 4, 9), parse("""{"cmd":"fetch_streams","media_id":"series:2","season":3,"episode":4,"request_id":9}"""))
+        assertEquals(
+            EngineCommand.PlayStream("http://x/v.mkv", "T", "B", null),
+            parse("""{"cmd":"play_stream","url":"http://x/v.mkv","title":"T","badge":"B"}"""),
+        )
+        assertEquals(
+            EngineCommand.PlayStream("http://x/v.mkv", "T", "B", "s1", 42L),
+            parse("""{"cmd":"play_stream","url":"http://x/v.mkv","title":"T","badge":"B","stream_id":"s1","resolve_id":42}"""),
+        )
+        assertEquals(EngineCommand.PlayTrailer("http://x/t.mp4", null, null), parse("""{"cmd":"play_trailer","url":"http://x/t.mp4"}"""))
+        assertEquals(EngineCommand.StopTrailer, parse("""{"cmd":"stop_trailer"}"""))
+        assertEquals(EngineCommand.PlaybackToggle, parse("""{"cmd":"playback_toggle"}"""))
+        assertEquals(EngineCommand.Seek(90.5, false), parse("""{"cmd":"seek","secs":90.5}"""))
+        assertEquals(EngineCommand.CycleAudio, parse("""{"cmd":"cycle_audio"}"""))
+        assertEquals(EngineCommand.CycleSubtitle, parse("""{"cmd":"cycle_subtitle"}"""))
+        assertEquals(EngineCommand.Search("dune"), parse("""{"cmd":"search","query":"dune"}"""))
+    }
+
+    @Test
+    fun negativeSeekIsASkipAndBadCommandsAreIgnored() {
+        assertEquals(EngineCommand.Seek(-15.0, true), EngineCommand.parse("""{"cmd":"seek","secs":-15}"""))
+        assertEquals(EngineCommand.Search(""), EngineCommand.parse("""{"cmd":"search","query":""}"""))
+        assertNull(EngineCommand.parse("""{"cmd":"search"}"""))
+        assertNull(EngineCommand.parse("not json"))
+        assertNull(EngineCommand.parse("""{"cmd":"play_media","media_id":null}"""))
+        assertNull(EngineCommand.parse("""{"cmd":"seek"}"""))
+        assertNull(EngineCommand.parse("""{"cmd":"format_disk"}"""))
+    }
+
+    @Test
+    fun remoteCommandsOnlyApplyToTheTargetedTv() {
+        val dpad = """{"type":"dpad","target_device_id":"tv-1","action":"long_select"}"""
+        assertEquals(RemoteCommand.Dpad(DpadAction.LONG_SELECT), RemoteCommand.parse(dpad, "tv-1"))
+        assertEquals(
+            RemoteCommand.Dpad(DpadAction.RIGHT, repeat = true),
+            RemoteCommand.parse("""{"type":"dpad","target_device_id":"tv-1","action":"right","repeat":true}""", "tv-1"),
+        )
+        assertNull(RemoteCommand.parse(dpad, "tv-2"))
+        assertEquals(
+            RemoteCommand.Control(PlaybackAction.SEEK, 120.0),
+            RemoteCommand.parse("""{"type":"playback_control","target_device_id":"tv-1","action":"seek","seek_secs":120}""", "tv-1"),
+        )
+        assertEquals(
+            RemoteCommand.PlayMedia("movie:9", null, null, null),
+            RemoteCommand.parse(
+                """{"type":"play_media","target_device_id":"tv-1","media_id":"movie:9","season":null,"episode":null,"stream_id":null}""",
+                "tv-1",
+            ),
+        )
+        assertNull(RemoteCommand.parse("""{"type":"device_list","devices":[]}""", "tv-1"))
+    }
+
+    @Test
+    fun dpadCodesMatchTheJniContract() {
+        assertEquals((0..11).toList(), DpadAction.entries.map { it.code })
+        assertEquals(
+            listOf(
+                "up", "down", "left", "right", "select", "long_select", "back", "home", "play_pause", "trailer",
+                "media_next", "media_prev",
+            ),
+            DpadAction.entries.map { it.wire },
+        )
+    }
+
+    @Test
+    fun candidatesWithoutAUrlSurviveTheRoundTripThroughTheEngine() {
+        val raw = """{"elapsed_ms":1,"auto_play":{"id":"a","direct_url":null},
+            "candidates":[{"id":"a","direct_url":null},{"id":"b","direct_url":"http://cdn/b.mkv"}]}"""
+        val forEngine = JSONObject(StreamPayloads.prepareForEngine(raw))
+        val echoed = forEngine.getJSONArray("candidates").getJSONObject(0).getString("direct_url")
+        val original = JSONObject(raw)
+        val found = StreamPayloads.findCandidate(original, echoed, null)!!
+        assertEquals("a", found.getString("id"))
+        assertTrue("the brain's copy keeps no placeholder", found.isNull("direct_url"))
+        assertEquals("b", StreamPayloads.findCandidate(original, "http://cdn/b.mkv", null)!!.getString("id"))
+        assertNull(StreamPayloads.findCandidate(original, "http://cdn/other.mkv", null))
+
+        val meta = StreamPayloads.EngineMeta(
+            mediaId = "movie:55",
+            title = "Whale Fall",
+            season = null,
+            episode = null,
+            requestId = null,
+            resolveId = 19L,
+            unsolicited = true,
+        )
+        val stamped = JSONObject(StreamPayloads.prepareForEngine(original, meta))
+        assertEquals("movie:55", stamped.getString("media_id"))
+        assertEquals("Whale Fall", stamped.getString("title"))
+        assertEquals(19L, stamped.getLong("resolve_id"))
+        assertEquals(true, stamped.getBoolean("unsolicited"))
+        assertTrue(stamped.isNull("request_id"))
+        assertTrue("prepareForEngine must not mutate the source response", original.isNull("resolve_id"))
+
+        val empty = JSONObject(EnginePayloads.noStreams("anime:95479", "Jujutsu Kaisen · S1 E59", 1, 59, requestId = 3))
+        assertEquals("anime:95479", empty.getString("media_id"))
+        assertEquals("Jujutsu Kaisen · S1 E59", empty.getString("title"))
+        assertEquals(1, empty.getInt("season"))
+        assertEquals(59, empty.getInt("episode"))
+        assertEquals(3, empty.getInt("request_id"))
+        assertEquals(false, empty.getBoolean("unsolicited"))
+        assertEquals(true, JSONObject(EnginePayloads.CLOSE_PICKER).getBoolean("close"))
+    }
+
+    @Test
+    fun playableUrlNeverAcceptsNonHttpSchemes() {
+        assertEquals("https://cdn/x", StreamPayloads.playableUrl(JSONObject("""{"url":null,"direct_url":"https://cdn/x"}""")))
+        assertNull(StreamPayloads.playableUrl(JSONObject("""{"url":"file:///data/data/x"}""")))
+    }
+
+    @Test
+    fun badgeShowsOpticalCompatibilityOnlyOnOpticalOutput() {
+        val candidate = JSONObject(
+            """{"optical_badge":"optical_native","parsed":{"resolution":2160,"hdr":"DV","codec":"HEVC","audio":"AC3","channels":"5.1"}}""",
+        )
+        assertEquals("4K · DV · HEVC · AC3 5.1 · Optical native", StreamPayloads.badge(candidate, AudioOutput.OPTICAL_SPDIF))
+        assertEquals("4K · DV · HEVC · AC3 5.1", StreamPayloads.badge(candidate, AudioOutput.HDMI_EARC))
+    }
+
+    @Test
+    fun seriesResumeOnTheSavedEpisodeOnly() {
+        val item = JSONObject(
+            """{"id":"series:5","kind":"series","title":"S","ids":{"tmdb":5},"year":2020,
+               "progress":{"season":2,"episode":7,"position_secs":600,"watched":false}}""",
+        )
+        val resumed = PlayContext.of("series:5", item, null, null)
+        assertEquals(2 to 7, resumed.season to resumed.episode)
+        assertEquals(600.0, resumed.resumeSecs(), 0.0)
+        assertEquals(0.0, PlayContext.of("series:5", item, 2, 8).resumeSecs(), 0.0)
+
+        val request = resumed.resolveRequest("tv-1")
+        assertEquals(
+            setOf("media_id", "ids", "kind", "title", "year", "season", "episode", "device_id"),
+            request.keys().asSequence().toSet(),
+        )
+    }
+
+    @Test
+    fun unknownMediaStillResolvesFromItsId() {
+        val request = PlayContext.of("movie:474350", null, null, null).resolveRequest("tv-1")
+        assertEquals("movie", request.getString("kind"))
+        assertEquals(474350, request.getJSONObject("ids").getInt("tmdb"))
+        assertTrue(request.isNull("season"))
+    }
+
+    @Test
+    fun progressFormatsTimestampsAndSkipsAccidentalStarts() {
+        val context = PlayContext.of("movie:1", null, null, null)
+        val now = Instant.parse("2026-11-28T10:00:00.123456Z")
+        assertNull(ProgressReports.build(context, 2.0, 6000.0, now = now))
+        assertNull(ProgressReports.build(context, 100.0, 0.0, now = now))
+        val half = ProgressReports.build(context, 3000.0, 6000.0, now = now)!!
+        assertEquals(50.0, half.getDouble("percent"), 0.001)
+        assertEquals(false, half.getBoolean("watched"))
+        assertEquals("2026-11-28T10:00:00.123Z", half.getString("last_played"))
+        assertEquals(100.0, ProgressReports.build(context, 0.0, 6000.0, ended = true, now = now)!!.getDouble("percent"), 0.001)
+    }
+
+    @Test
+    fun searchRailLeadsOnlyWhenNewAndReplacesAnyPreviousSearch() {
+        val home = """{"brain_name":"b","generated_at":"x","rails":[{"id":"search"},{"id":"cw"}]}"""
+        fun rails(lead: Boolean) =
+            JSONObject(SearchRail.compose(home, "dune", JSONArray("""[{"id":"movie:1"}]"""), lead))
+                .getJSONArray("rails").objects()
+        assertEquals(listOf("search", "cw"), rails(lead = true).map { it.getString("id") })
+        assertEquals(listOf("cw", "search"), rails(lead = false).map { it.getString("id") })
+        assertEquals("poster", rails(lead = true).first().getString("card_style"))
+    }
+
+    @Test
+    fun sharedVelvetProtoContractGoldensParseCleanly() {
+        fun contract(name: String): String {
+            val file = java.io.File("../../../testdata/contract/$name")
+            assertTrue("Missing contract fixture ${file.absolutePath}", file.isFile)
+            return file.readText()
+        }
+
+        val home = JSONObject(contract("home.json"))
+        assertEquals("Contract Brain", home.getString("brain_name"))
+        assertTrue(ArtworkPlan.forHome(home).isNotEmpty())
+
+        val feed = JSONObject(contract("feed.json"))
+        assertEquals("popular_movies", feed.getString("feed"))
+        assertTrue(ArtworkPlan.forFeedPage(feed).isNotEmpty())
+
+        val series = JSONObject(contract("series.json"))
+        assertTrue(ArtworkPlan.forSeries(series).isNotEmpty())
+
+        val streamsRaw = contract("streams.json")
+        val streams = JSONObject(streamsRaw)
+        val prepared = JSONObject(StreamPayloads.prepareForEngine(streamsRaw))
+        val echoed = prepared.getJSONArray("candidates").getJSONObject(0).getString("direct_url")
+        assertEquals("c-0", StreamPayloads.findCandidate(streams, echoed, null)!!.getString("id"))
+
+        val events = JSONArray(contract("remote_events.json"))
+        assertEquals(
+            RemoteCommand.Dpad(DpadAction.LONG_SELECT),
+            RemoteCommand.parse(events.getJSONObject(0).toString(), "tv-1"),
+        )
+        assertEquals(
+            RemoteCommand.PlayMedia("movie:693134", null, null, null),
+            RemoteCommand.parse(events.getJSONObject(1).toString(), "tv-1"),
+        )
+        assertEquals(
+            RemoteCommand.Control(PlaybackAction.SEEK, 120.5),
+            RemoteCommand.parse(events.getJSONObject(2).toString(), "tv-1"),
+        )
+    }
+
+    @Test
+    fun subtitleSearchRequestIncludesFilenameWhenAvailableAndOmitsWhenAbsent() {
+        val item = JSONObject(
+            """{"id":"movie:55","kind":"movie","title":"Constantine","ids":{"tmdb":55,"imdb":"tt0360486"}}""",
+        )
+        val ctx = PlayContext.of("movie:55", item, null, null)
+
+        val candidateWithFilename = JSONObject(
+            """{"id":"c1","filename":"Constantine.2005.2160p.BluRay.mkv","raw_title":"Fallback.Title.mkv"}""",
+        )
+        assertEquals(
+            "Constantine.2005.2160p.BluRay.mkv",
+            StreamPayloads.releaseFilename(candidateWithFilename),
+        )
+        assertEquals(
+            "Constantine.2005.2160p.Remux.mkv",
+            StreamPayloads.releaseFilename(
+                candidateWithFilename,
+                JSONObject("""{"filename":"Constantine.2005.2160p.Remux.mkv"}"""),
+            ),
+        )
+        assertEquals(
+            "Constantine.2005.1080p.WEB-DL.mkv",
+            StreamPayloads.releaseFilename(
+                JSONObject("""{"id":"c2","raw_title":"Constantine.2005.1080p.WEB-DL.mkv\n💾 12 GB"}"""),
+            ),
+        )
+        assertNull(StreamPayloads.releaseFilename(JSONObject("""{"id":"c3","filename":"   ","raw_title":""}""")))
+        assertNull(StreamPayloads.releaseFilename(null))
+
+        val withFilename = ctx.subtitleSearchRequest(listOf("en"), "  Constantine.2005.2160p.BluRay.mkv  ")
+        assertEquals("movie", withFilename.getString("kind"))
+        assertEquals("tt0360486", withFilename.getString("imdb_id"))
+        assertEquals(55L, withFilename.getLong("tmdb_id"))
+        assertEquals("Constantine.2005.2160p.BluRay.mkv", withFilename.getString("filename"))
+
+        val withoutFilename = ctx.subtitleSearchRequest(listOf("en"), null)
+        assertTrue(!withoutFilename.has("filename"))
+
+        val blankFilename = ctx.subtitleSearchRequest(listOf("en"), "   ")
+        assertTrue(!blankFilename.has("filename"))
+    }
+
+    @Test
+    fun selectAutoPlayFallbacksDeduplicatesByContentHashAndDirectUrl() {
+        val primary = JSONObject(
+            """{"id":"torz:aaaa","info_hash":"aaaa","debrid_provider":"premiumize"}""",
+        )
+        val candidates = listOf(
+            primary,
+            // Stereoscopic prints remain selectable manually, but do not consume a fallback slot.
+            JSONObject("""{"id":"stereo","score":-2147483648}"""),
+            // Same torrent hash + debrid provider from another scraper (with file_idx): must be skipped.
+            JSONObject("""{"id":"torrentio:aaaa:0","info_hash":"AAAA","file_idx":0,"debrid_provider":"premiumize"}"""),
+            // Unique torrent hash #2.
+            JSONObject("""{"id":"torz:bbbb","info_hash":"bbbb","debrid_provider":"premiumize"}"""),
+            // Duplicate of #2 from torrentio: must be skipped.
+            JSONObject("""{"id":"torrentio:bbbb:0","info_hash":"bbbb","file_idx":0,"debrid_provider":"premiumize"}"""),
+            // Same hash as primary on a DIFFERENT debrid provider: valid CDN failover, keep.
+            JSONObject("""{"id":"torz:aaaa:rd","info_hash":"aaaa","debrid_provider":"realdebrid"}"""),
+            // Direct URL candidate + duplicate direct URL under a different id.
+            JSONObject("""{"id":"direct-1","direct_url":"https://cdn.example/video.mkv"}"""),
+            JSONObject("""{"id":"direct-2","direct_url":"https://cdn.example/video.mkv"}"""),
+            // Extra unique candidate beyond maxFallbacks=3.
+            JSONObject("""{"id":"torz:cccc","info_hash":"cccc","debrid_provider":"premiumize"}"""),
+        )
+
+        val picked = StreamPayloads.selectAutoPlayFallbacks(primary, candidates, maxFallbacks = 3)
+        assertEquals(
+            listOf("torz:bbbb", "torz:aaaa:rd", "direct-1"),
+            picked.map { it.getString("id") },
+        )
+
+        // Distinct explicit file_idx entries in a multi-file torrent must NOT be dropped as duplicates.
+        val packPrimary = JSONObject(
+            """{"id":"torrentio:pack:1","info_hash":"packhash","file_idx":1,"debrid_provider":"realdebrid"}""",
+        )
+        val packCandidates = listOf(
+            packPrimary,
+            JSONObject("""{"id":"comet:pack:1","info_hash":"PACKHASH","file_idx":1,"debrid_provider":"realdebrid"}"""),
+            JSONObject("""{"id":"torrentio:pack:2","info_hash":"packhash","file_idx":2,"debrid_provider":"realdebrid"}"""),
+        )
+        val packPicked = StreamPayloads.selectAutoPlayFallbacks(packPrimary, packCandidates, maxFallbacks = 3)
+        assertEquals(listOf("torrentio:pack:2"), packPicked.map { it.getString("id") })
+    }
+
+    @Test
+    fun matchFrameRateReadsExplicitValuesAndPreservesLegacySettingsCommands() {
+        assertEquals(false, PlaybackSettings().matchFrameRate)
+        val command = """{"cmd":"set_playback_settings"}"""
+        val legacy = EngineCommand.parse(command) as EngineCommand.SetPlaybackSettings
+        assertNull(legacy.matchFrameRate)
+        for (enabled in listOf(false, true)) {
+            val json = JSONObject(command).put("match_frame_rate", enabled)
+            val parsed = EngineCommand.parse(json.toString()) as EngineCommand.SetPlaybackSettings
+            assertEquals(enabled, parsed.matchFrameRate)
+        }
+    }
+
+    private fun contractEvents(): List<JSONObject> {
+        val file = java.io.File("../../../testdata/contract/remote_events.json")
+        assertTrue("Missing contract fixture ${file.absolutePath}", file.isFile)
+        val array = JSONArray(file.readText())
+        return (0 until array.length()).map { array.getJSONObject(it) }
+    }
+
+    @Test
+    fun playMediaCarriesAnExactStartAndOlderPayloadsStillParse() {
+        val thrown = contractEvents().last { it.optString("type") == "play_media" }
+        assertEquals(
+            RemoteCommand.PlayMedia("series:1399", 1, 1, null, startSecs = 4313.5),
+            RemoteCommand.parse(thrown.toString(), "tv-1"),
+        )
+        assertEquals(
+            RemoteCommand.PlayMedia("movie:9", null, null, null),
+            RemoteCommand.parse("""{"type":"play_media","target_device_id":"tv-1","media_id":"movie:9","start_secs":-4}""", "tv-1"),
+        )
+    }
+
+    @Test
+    fun playheadMovedIsABroadcastAndOnlyYieldsTheSameUnitToAnotherScreen() {
+        val raw = contractEvents().last { it.optString("type") == "playhead_moved" }
+        val moved = RemoteCommand.parse(raw.toString(), "tv-1") as RemoteCommand.PlayheadMoved
+        assertEquals(
+            RemoteCommand.PlayheadMoved(
+                "series:1399", 1, 1, 4318.5, "iPhone", "phone-1", 2L, null,
+                prevPlaybackId = "tv-play-1", viewerId = "household",
+            ),
+            moved,
+        )
+        // Broadcast: no target_device_id, every TV hears it.
+        assertEquals(moved, RemoteCommand.parse(raw.toString(), "tv-2"))
+
+        val ids = listOf("tv:1399", "series:1399")
+        assertTrue(Playheads.shouldYield(moved, "tv-1", ids, 1, 1, "tv-play-1"))
+        assertEquals(false, Playheads.shouldYield(moved, "tv-1", ids, 1, 2, "tv-play-1"))
+        assertEquals(false, Playheads.shouldYield(moved, "tv-1", listOf("movie:1"), 1, 1, "tv-play-1"))
+        assertEquals(false, Playheads.shouldYield(moved, "tv-1", ids, 1, 1, "phone-1"))
+        val ours = moved.copy(playbackId = "tv-play-2", ownerDevice = "tv-1", ownerName = "Living Room")
+        assertEquals(false, Playheads.shouldYield(ours, "tv-1", ids, 1, 1, "tv-play-1"))
+        assertTrue(Playheads.shouldYield(ours, "tv-2", ids, 1, 1, "tv-play-1"))
+        // The brain names the replaced lease: only the playback under it yields. Another TV
+        // playing the same episode under its own (another viewer's) lease plays on.
+        assertEquals(false, Playheads.shouldYield(moved, "tv-2", ids, 1, 1, "den-play-7"))
+        // Older brains send neither prev id nor viewerId: same unit, another id still yields.
+        assertTrue(Playheads.shouldYield(moved.copy(prevPlaybackId = null, viewerId = null), "tv-2", ids, 1, 1, "den-play-7"))
+        // Wave 3B brain first acquisition (`viewerId != null`, `prevPlaybackId == null`) replaced
+        // no existing lease, so a TV holding its own lease (e.g. a named viewer) plays on.
+        assertEquals(false, Playheads.shouldYield(moved.copy(prevPlaybackId = null), "tv-2", ids, 1, 1, "den-play-7"))
+        assertNull(RemoteCommand.parse("""{"type":"playhead_moved","media_id":"movie:1"}""", "tv-1"))
+
+        val progress = RemoteCommand.parse(
+            """{"type":"watch_progress","progress":{"media_id":"movie:7","position_secs":12.5}}""",
+            "tv-1",
+        ) as RemoteCommand.ProgressUpdated
+        assertEquals("movie:7", progress.progress.getString("media_id"))
+        assertNull(RemoteCommand.parse("""{"type":"watch_progress","progress":{}}""", "tv-1"))
+    }
+
+    /**
+     * The overnight loop, TV side: the TV pauses at 1:12 when the phone catches it in bed, the
+     * phone watches on to 1:48, and the morning resume on the TV starts at 1:48, not 1:12.
+     */
+    @Test
+    fun overnightTvToBedToTvResumesWhereThePhoneGotTo() {
+        val item = JSONObject("""{"id":"movie:603","kind":"movie","title":"The Matrix","ids":{"tmdb":603}}""")
+        val ctx = PlayContext.of("movie:603", item, null, null)
+        val ids = listOf(ctx.mediaId, ctx.effectiveWireMediaId)
+        val (season, episode) = ProgressReports.wireUnit(ctx)
+        val tvPlay = "tv-play-1"
+        val yielded = YieldedPlayhead()
+        assertFalse(yielded.isYielded(tvPlay))
+
+        // 23:40, 1:12 in: the phone shows its first frame five seconds back and takes the lease.
+        val moved = RemoteCommand.PlayheadMoved("movie:603", null, null, 4315.0, "iPhone", "phone-1", 2L, null)
+        assertTrue(Playheads.shouldYield(moved, "tv-1", ids, season, episode, tvPlay))
+        yielded.yieldTo(tvPlay, ids, season, episode, moved.positionSecs, moved.ownerName)
+        assertTrue("the pause that follows writes no stale copy", yielded.isYielded(tvPlay))
+        assertFalse(yielded.isYielded("tv-play-2"))
+        assertEquals(4315.0, yielded.resumeAt()!!, 0.0)
+
+        // The phone saves through the night; the TV takes each broadcast for its unit.
+        val at = { iso: String, secs: Double -> ProgressReports.build(ctx, secs, 8160.0, now = Instant.parse(iso))!! }
+        assertTrue(yielded.accept(at("2026-12-02T00:10:00Z", 5600.0)))
+        assertTrue(yielded.accept(at("2026-12-02T00:46:00Z", 6480.0)))
+        assertFalse("a late, older broadcast never moves it back", yielded.accept(at("2026-12-02T00:20:00Z", 5900.0)))
+        val otherTitle = JSONObject(at("2026-12-02T01:00:00Z", 100.0).toString()).put("media_id", "movie:604")
+        assertFalse(yielded.accept(otherTitle))
+        // A superseded reply for the same playback keeps what the TV already knows.
+        val superseded = ProgressAck.parse("""{"ok":true,"applied":false,"reason":"superseded","owner_name":"iPhone"}""")
+        assertTrue(superseded.superseded)
+        yielded.yieldTo(tvPlay, ids, season, episode, null, superseded.ownerName)
+
+        // 07:30: the morning resume starts at 1:48 (6480 s), not where the TV paused (4320 s).
+        assertEquals(6480.0, yielded.resumeAt()!!, 0.0)
+        assertEquals("iPhone", yielded.ownerName)
+        // The shelf took the same broadcast, so a replay from Home resumes there too.
+        val shelf = ctx.copy(item = JSONObject(item.toString()).put("progress", at("2026-12-02T00:46:00Z", 6480.0)))
+        assertEquals(6480.0, shelf.resumeSecs(), 0.0)
+
+        // Finished on the phone: the TV starts over rather than at the credits.
+        assertTrue(yielded.accept(ProgressReports.build(ctx, 8160.0, 8160.0, ended = true, now = Instant.parse("2026-12-02T01:30:00Z"))!!))
+        assertEquals(0.0, yielded.resumeAt()!!, 0.0)
+        yielded.clear()
+        assertFalse(yielded.isYielded(tvPlay))
+        assertNull(yielded.resumeAt())
+    }
+
+    /**
+     * Undo after a catch: the brain hands the unit back to the TV's own playback id. The TV
+     * stops being yielded (its next report writes again) instead of starting a new resolve.
+     */
+    @Test
+    fun aMoveBackToThisPlaybackClearsTheYieldInsteadOfReResolving() {
+        val ids = listOf("movie:603")
+        val tvPlay = "tv-play-1"
+        val yielded = YieldedPlayhead()
+        val caught = RemoteCommand.PlayheadMoved("movie:603", null, null, 4315.0, "iPhone", "phone-1", 2L, null, prevPlaybackId = tvPlay)
+        assertTrue(Playheads.shouldYield(caught, "tv-1", ids, null, null, tvPlay))
+        assertFalse(Playheads.returnsHere(caught, tvPlay))
+        yielded.yieldTo(tvPlay, ids, null, null, caught.positionSecs, caught.ownerName)
+
+        val undone = RemoteCommand.parse(
+            """{"type":"playhead_moved","media_id":"movie:603","position_secs":4320,"owner_name":"Living Room",""" +
+                """"playback_id":"tv-play-1","epoch":3,"owner_device":"tv-1","prev_playback_id":"phone-1","viewer_id":"viewer:sam"}""",
+            "tv-1",
+        ) as RemoteCommand.PlayheadMoved
+        assertEquals("phone-1", undone.prevPlaybackId)
+        assertEquals("viewer:sam", undone.viewerId)
+        assertTrue(Playheads.returnsHere(undone, tvPlay))
+        assertFalse("its own lease coming back is never a reason to yield", Playheads.shouldYield(undone, "tv-1", ids, null, null, tvPlay))
+        assertFalse(Playheads.returnsHere(undone, null))
+        assertFalse(Playheads.returnsHere(undone, "tv-play-2"))
+    }
+
+    @Test
+    fun aSeasonPastTheFirstOnANativeWorkNamesASpinePart() {
+        assertTrue(MediaIds.namesSpinePart("al:5114", 2))
+        assertTrue(MediaIds.namesSpinePart("work:31964", 3))
+        assertFalse("a part's own wire id comes with season 1", MediaIds.namesSpinePart("al:21856", 1))
+        assertFalse(MediaIds.namesSpinePart("al:5114", null))
+        assertFalse("TMDb seasons are seasons", MediaIds.namesSpinePart("series:1399", 2))
+    }
+
+    @Test
+    fun progressAcksReadTheFenceVerdictAndOlderBrainsCountAsApplied() {
+        assertEquals(ProgressAck(true, null, null), ProgressAck.parse("""{"ok":true}"""))
+        assertEquals(ProgressAck(true, null, null), ProgressAck.parse(""))
+        assertEquals(true, ProgressAck.parse("""{"ok":true,"applied":true}""").applied)
+        val guest = ProgressAck.parse("""{"ok":true,"applied":false,"reason":"guest"}""")
+        assertEquals(false, guest.applied)
+        assertFalse("guest night isn't a lost lease", guest.superseded)
+        val lost = ProgressAck.parse("""{"ok":true,"applied":false,"reason":"superseded","owner_name":"iPhone"}""")
+        assertTrue(lost.superseded)
+        assertFalse(lost.stale)
+        assertEquals("iPhone", lost.ownerName)
+        // An out-of-order or unsequenced report from the lease holder: dropped, never a yield.
+        val stale = ProgressAck.parse("""{"ok":true,"applied":false,"reason":"stale"}""")
+        assertTrue(stale.stale)
+        assertFalse("the lease is still this TV's", stale.superseded)
+    }
+
+    /** An anime franchise part names its own wire id in `now_playing`, so a catch finds its lease. */
+    @Test
+    fun nowPlayingNamesTheWireUnitOfAnAnimeFranchisePart() {
+        val part = PlayContext(
+            mediaId = "work:31964",
+            kind = "series",
+            title = "My Hero Academia",
+            season = 2,
+            episode = 3,
+            item = null,
+            wireMediaId = "al:21856",
+            wireWorkId = 31964L,
+            wireKind = "series",
+        )
+        assertEquals("al:21856", DeviceStates.nowPlayingMediaId(part))
+        assertEquals(1 to 3, ProgressReports.wireUnit(part))
+        val movie = PlayContext.of("movie:603", null, null, null)
+        assertEquals("movie:603", DeviceStates.nowPlayingMediaId(movie))
+        assertEquals("", DeviceStates.nowPlayingMediaId(null))
+        // The TV yields that part when the phone takes it under the wire id.
+        val moved = RemoteCommand.PlayheadMoved("al:21856", 1, 3, 600.0, "iPhone", "phone-1", 2L, null)
+        assertTrue(Playheads.shouldYield(moved, "tv-1", listOf(part.mediaId, part.effectiveWireMediaId), 1, 3, "tv-play-1"))
+    }
+
+    @Test
+    fun progressReportsAreFencedUnderTheBrainLeaseAndNowPlayingNamesTheUnit() {
+        val item = JSONObject("""{"id":"series:1399","kind":"series","title":"Game of Thrones","ids":{"tmdb":1399}}""")
+        val ctx = PlayContext.of("series:1399", item, 1, 1)
+        val report = ProgressReports.build(ctx, 1200.0, 3600.0, now = Instant.parse("2026-12-01T22:00:00Z"))!!
+        assertEquals(1 to 1, ProgressReports.wireUnit(ctx))
+        assertEquals(1, report.getInt("season"))
+
+        val first = ProgressReports.nextEventSeq()
+        val second = ProgressReports.nextEventSeq()
+        assertTrue(second > first)
+        val fenced = ProgressReports.fence(report, "brain-play-1", second, "tv-1")
+        assertEquals("brain-play-1", fenced.getString("playback_id"))
+        assertEquals(second, fenced.getLong("event_seq"))
+        assertEquals("tv-1", fenced.getString("device_id"))
+        assertEquals("fencing copies; the local echo stays plain", false, report.has("playback_id"))
+        val legacy = ProgressReports.fence(report, null, 3L, "tv-1")
+        assertEquals(false, legacy.has("playback_id"))
+        assertEquals(false, legacy.has("event_seq"))
+
+        val nowPlaying = DeviceStates.nowPlaying(
+            "series:1399", "Winter Is Coming", "S1 · E1", 4318.5, 5480.5, false, "1080p",
+            playbackId = "brain-play-1", season = 1, episode = 1,
+        )
+        assertEquals(1, nowPlaying.getInt("season"))
+        assertEquals(1, nowPlaying.getInt("episode"))
+        val movie = DeviceStates.nowPlaying("movie:9", "Heat", null, 1.0, 2.0, true, "")
+        assertEquals(false, movie.has("season"))
+        assertEquals(false, movie.has("episode"))
+    }
+
+    @Test
+    fun setSavedCommandBroadcastAndResponseCacheBypassWorkCleanly() {
+        val cmd = EngineCommand.parse(
+            """{"cmd":"set_saved","media_id":"movie:603","kind":"movie","title":"The Matrix","saved":true}"""
+        ) as EngineCommand.SetSaved
+        assertEquals("movie:603", cmd.mediaId)
+        assertEquals("movie", cmd.kind)
+        assertEquals("The Matrix", cmd.title)
+        assertEquals(true, cmd.saved)
+        assertEquals("Saved for later", cmd.notice)
+        val body = cmd.requestBody()
+        assertEquals("movie:603", body.getString("media_id"))
+        assertEquals(true, body.getBoolean("saved"))
+
+        val verdict = JSONObject(EnginePayloads.setSavedResult(cmd, ok = false))
+        assertEquals("set_saved", verdict.getString("action"))
+        assertEquals(false, verdict.getBoolean("ok"))
+        assertEquals(true, verdict.getBoolean("saved"))
+
+        val broadcast = RemoteCommand.parse(
+            """{"type":"saved_changed","media_id":"series:1399","canonical_key":"show:1399","saved":false}""",
+            deviceId = "tv-1",
+        ) as RemoteCommand.SavedChanged
+        assertEquals("series:1399", broadcast.mediaId)
+        assertEquals("show:1399", broadcast.canonicalKey)
+        assertEquals(false, broadcast.saved)
+
+        val ext = JSONObject(EnginePayloads.externalSavedChanged(broadcast.mediaId, broadcast.saved))
+        assertEquals("external_saved", ext.getString("action"))
+        assertEquals(true, ext.getBoolean("ok"))
+        assertEquals(false, ext.getBoolean("saved"))
+
+        assertEquals(null, ResponseCache.feedCacheKey("saved_all", page = 1, append = false))
+        assertEquals(null, ResponseCache.feedCacheKey("saved_movies", page = 1, append = false))
+        assertEquals("feed:trending_movies", ResponseCache.feedCacheKey("trending_movies", page = 1, append = false))
+    }
+}

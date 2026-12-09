@@ -1499,13 +1499,13 @@ pub(crate) fn spawn_reverse_link_warm(state: &std::sync::Arc<BrainState>, work_i
     let mut seen = HashSet::new();
     for work_id in work_ids.into_iter().filter(|w| seen.insert(*w)).take(4) {
         let job = format!("xwalk-reverse:{work_id}");
-        if !state.try_begin_job(&job) {
+        let Some(job_guard) = state.try_begin_job(&job) else {
             continue;
-        }
+        };
         let state = state.clone();
         tokio::spawn(async move {
+            let _job_guard = job_guard;
             let _ = link_anilist_work_to_tmdb(&state, work_id).await;
-            state.end_job(&job);
         });
     }
 }
@@ -1569,12 +1569,13 @@ pub(crate) fn spawn_forward_link_warm(state: &std::sync::Arc<BrainState>, tmdb_i
             continue;
         }
         let job = format!("xwalk-forward:{tmdb_id}");
-        if !state.try_begin_job(&job) {
+        let Some(job_guard) = state.try_begin_job(&job) else {
             continue;
-        }
+        };
         started += 1;
         let state = state.clone();
         tokio::spawn(async move {
+            let _job_guard = job_guard;
             if forward_decision(&state, tmdb_id).await != Some(None)
                 && link_tmdb_show(&state, tmdb_id, true).await.is_none()
                 && forward_decision(&state, tmdb_id).await != Some(None)
@@ -1583,7 +1584,6 @@ pub(crate) fn spawn_forward_link_warm(state: &std::sync::Arc<BrainState>, tmdb_i
                 // or TMDb unavailable. Back off instead of retrying per page.
                 note_forward_retryable(&state, tmdb_id);
             }
-            state.end_job(&job);
         });
     }
 }
@@ -1876,8 +1876,7 @@ mod tests {
     async fn wait_job_done(state: &BrainState, job: &str) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if state.try_begin_job(job) {
-                    state.end_job(job);
+                if state.try_begin_job(job).is_some() {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1892,23 +1891,27 @@ mod tests {
         let (state, _root) = warm_state(Some("test-key")).await;
         // Synchronous claim (current-thread runtime: nothing ran yet).
         spawn_forward_link_warm(&state, vec![1, 1, 0, 2, 3]);
-        assert!(!state.try_begin_job("xwalk-forward:1"), "first show warms");
-        assert!(!state.try_begin_job("xwalk-forward:2"), "second show warms");
         assert!(
-            state.try_begin_job("xwalk-forward:3"),
+            state.try_begin_job("xwalk-forward:1").is_none(),
+            "first show warms"
+        );
+        assert!(
+            state.try_begin_job("xwalk-forward:2").is_none(),
+            "second show warms"
+        );
+        assert!(
+            state.try_begin_job("xwalk-forward:3").is_some(),
             "a third waits for the next response"
         );
-        state.end_job("xwalk-forward:3");
         assert!(
-            state.try_begin_job("xwalk-forward:0"),
+            state.try_begin_job("xwalk-forward:0").is_some(),
             "id 0 is never warmed"
         );
-        state.end_job("xwalk-forward:0");
 
         let (keyless, _root) = warm_state(None).await;
         spawn_forward_link_warm(&keyless, vec![9]);
         assert!(
-            keyless.try_begin_job("xwalk-forward:9"),
+            keyless.try_begin_job("xwalk-forward:9").is_some(),
             "no TMDb key: nothing starts"
         );
     }
@@ -1933,8 +1936,7 @@ mod tests {
         );
         // Cooling down: the next response does not start it again.
         spawn_forward_link_warm(&state, vec![777]);
-        assert!(state.try_begin_job("xwalk-forward:777"));
-        state.end_job("xwalk-forward:777");
+        assert!(state.try_begin_job("xwalk-forward:777").is_some());
         // The cooldown lapses.
         state.xwalk_forward_cooldown.lock().unwrap().insert(
             777,
@@ -1942,7 +1944,7 @@ mod tests {
         );
         spawn_forward_link_warm(&state, vec![777]);
         assert!(
-            !state.try_begin_job("xwalk-forward:777"),
+            state.try_begin_job("xwalk-forward:777").is_none(),
             "warms again after the cooldown"
         );
         wait_job_done(&state, "xwalk-forward:777").await;

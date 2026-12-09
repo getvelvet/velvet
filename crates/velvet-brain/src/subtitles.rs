@@ -192,16 +192,19 @@ impl SubtitleService {
     /// Put a served file straight into the cache (route tests).
     #[cfg(test)]
     pub(crate) fn seed_file_for_test(&self, key: &str, mime: &str, bytes: Vec<u8>) {
-        self.file_cache.lock().unwrap().insert(
-            key.to_string(),
-            CachedFile {
-                mime_type: mime.to_string(),
-                bytes,
-                addon_ticket: None,
-                checked_generation: 0,
-                serial: 0,
-            },
-        );
+        self.file_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                key.to_string(),
+                CachedFile {
+                    mime_type: mime.to_string(),
+                    bytes,
+                    addon_ticket: None,
+                    checked_generation: 0,
+                    serial: 0,
+                },
+            );
     }
 
     /// Search external subtitles for an IMDb title (and optional episode).
@@ -343,7 +346,7 @@ impl SubtitleService {
         };
 
         {
-            let mut cache = self.search_cache.lock().unwrap();
+            let mut cache = self.search_cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= SEARCH_CACHE_CAPACITY {
                 cache.clear();
             }
@@ -413,11 +416,19 @@ impl SubtitleService {
         };
         let key = format!("{token}.{ext}");
 
-        let cached = self.file_cache.lock().unwrap().get(&key).cloned();
+        let cached = self
+            .file_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
         if let Some(cached) = cached {
             match &cached.addon_ticket {
                 Some(ticket) if !self.addon_ticket_live(ticket) => {
-                    self.file_cache.lock().unwrap().remove(&key);
+                    self.file_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
                     return Ok(None);
                 }
                 Some(_) => return self.serve_cached_addon_file(&key, cached),
@@ -425,7 +436,13 @@ impl SubtitleService {
             }
         }
 
-        let Some(entry) = self.tokens.lock().unwrap().get(&key).cloned() else {
+        let Some(entry) = self
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        else {
             return Ok(None);
         };
         let registered = match entry {
@@ -459,7 +476,7 @@ impl SubtitleService {
 
         let normalized = normalize_subtitle_bytes_for_format(&raw, &registered.mime_type)?;
         {
-            let mut cache = self.file_cache.lock().unwrap();
+            let mut cache = self.file_cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= FILE_CACHE_CAPACITY {
                 cache.clear();
             }
@@ -579,7 +596,7 @@ impl SubtitleService {
                 Validation::Clean { generation } => generation,
             };
             {
-                let mut cache = self.file_cache.lock().unwrap();
+                let mut cache = self.file_cache.lock().unwrap_or_else(|e| e.into_inner());
                 match serial {
                     // Re-stamp the entry that was checked, if it is still there.
                     Some(serial) => {
@@ -620,7 +637,7 @@ impl SubtitleService {
     /// download (`None`) never evicts what another fetch published.
     fn drop_cached(&self, key: &str, serial: Option<u64>) {
         let Some(serial) = serial else { return };
-        let mut cache = self.file_cache.lock().unwrap();
+        let mut cache = self.file_cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.get(key).is_some_and(|e| e.serial == serial) {
             cache.remove(key);
         }
@@ -653,7 +670,7 @@ impl SubtitleService {
         found.truncate(MAX_RESULTS_PER_SEARCH);
 
         let mut per_label: HashMap<(String, String), usize> = HashMap::new();
-        let mut registry = self.tokens.lock().unwrap();
+        let mut registry = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(found.len());
         for sub in found {
             let token =
@@ -706,20 +723,26 @@ impl SubtitleService {
         let Some(source) = self.addons.get() else {
             return;
         };
-        self.tokens.lock().unwrap().retain(|entry| match entry {
-            RegistryEntry::Addon(addon) => source.is_live(&addon.ticket),
-            RegistryEntry::Upstream(_) => true,
-        });
-        self.file_cache.lock().unwrap().retain(|_, file| {
-            file.addon_ticket
-                .as_deref()
-                .is_none_or(|ticket| source.is_live(ticket))
-        });
+        self.tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|entry| match entry {
+                RegistryEntry::Addon(addon) => source.is_live(&addon.ticket),
+                RegistryEntry::Upstream(_) => true,
+            });
+        self.file_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, file| {
+                file.addon_ticket
+                    .as_deref()
+                    .is_none_or(|ticket| source.is_live(ticket))
+            });
     }
 
     fn cached_search(&self, key: &str) -> Option<Vec<ExternalSubtitle>> {
         let hit = {
-            let cache = self.search_cache.lock().unwrap();
+            let cache = self.search_cache.lock().unwrap_or_else(|e| e.into_inner());
             let entry = cache.get(key)?;
             if entry.fetched_at.elapsed() >= SEARCH_CACHE_TTL {
                 return None;
@@ -733,13 +756,16 @@ impl SubtitleService {
         // Refresh cached token registrations so a cached search never hands back URLs evicted
         // from the bounded FIFO token registry.
         {
-            let mut registry = self.tokens.lock().unwrap();
+            let mut registry = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
             for (file_key, reg) in hit.1 {
                 registry.insert(file_key, reg, TOKEN_REGISTRY_CAPACITY);
             }
         }
         {
-            let mut pool = self.companion_pool.lock().unwrap();
+            let mut pool = self
+                .companion_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if pool.len() > 256 {
                 pool.clear();
             }
@@ -893,7 +919,7 @@ impl SubtitleService {
         scored.truncate(MAX_RESULTS_PER_SEARCH);
 
         let mut per_lang_counts: HashMap<String, usize> = HashMap::new();
-        let mut registry = self.tokens.lock().unwrap();
+        let mut registry = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
 
         let mut out = Vec::with_capacity(scored.len());
         let mut registrations = Vec::with_capacity(scored.len() + 12);
@@ -963,7 +989,10 @@ impl SubtitleService {
         }
         drop(registry);
         {
-            let mut pool = self.companion_pool.lock().unwrap();
+            let mut pool = self
+                .companion_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if pool.len() > 256 {
                 pool.clear();
             }
@@ -991,7 +1020,10 @@ impl SubtitleService {
         }
 
         let mut candidates: Vec<CompanionCandidate> = {
-            let pool = self.companion_pool.lock().unwrap();
+            let pool = self
+                .companion_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             pool.get(full_file_key).cloned().unwrap_or_default()
         };
         candidates.extend_from_slice(extra_candidates);

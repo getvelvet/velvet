@@ -89,7 +89,9 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 - **Provider plugins (`plugins/`):**
   - `moon`, `wit-bindgen` (with MoonBit support), and `wasm-tools`. Exact pinned versions and SHA-256 digests are kept in [`.github/workflows/ci.yml`](workflows/ci.yml) and [`.github/workflows/release.yml`](workflows/release.yml).
 - **Web Remote (`web-remote/`):**
-  - No build step and no npm dependencies. Edit HTML, CSS, or JS directly and reload `/remote`.
+  - No build step and no npm dependencies. Edit HTML, CSS, or JS directly and reload `/remote`. Node.js is required to run `node --test` and `./scripts/verify.sh`.
+- **Cross-layer contract checks (`scripts/check-contracts.py`):**
+  - Python 3 with `PyYAML` (`python3 -m pip install pyyaml` or your distro's `python3-yaml` / `python-yaml` package).
 
 ---
 

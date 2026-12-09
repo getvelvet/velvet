@@ -85,7 +85,7 @@ def parse_zig_jni_exports(path: pathlib.Path) -> dict[str, tuple[list[str], str]
     text = strip_comments(path.read_text(encoding="utf-8"))
     out: dict[str, tuple[list[str], str]] = {}
     pat = re.compile(
-        r"pub\s+export\s+fn\s+Java_dev_bread_velvet_VelvetNativeBridge_(\w+)\s*\(([^)]*)\)\s*callconv\([^\)]+\)\s*([A-Za-z0-9_.]+)",
+        r"pub\s+export\s+fn\s+Java_tv_getvelvet_VelvetNativeBridge_(\w+)\s*\(([^)]*)\)\s*callconv\([^\)]+\)\s*([A-Za-z0-9_.]+)",
         re.S,
     )
     for m in pat.finditer(text):
@@ -161,7 +161,7 @@ def check_android_so_elf(so: pathlib.Path) -> None:
 
 
 def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
-    kt_path = ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/VelvetNativeBridge.kt"
+    kt_path = ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/VelvetNativeBridge.kt"
     zig_path = ROOT / "client-tv/engine/src/platform/jni.zig"
     kt = parse_kotlin_natives(kt_path)
     zig = parse_zig_jni_exports(zig_path)
@@ -184,9 +184,9 @@ def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
             if len(line.split()) >= 3
         }
         missing = [
-            f"Java_dev_bread_velvet_VelvetNativeBridge_{name}"
+            f"Java_tv_getvelvet_VelvetNativeBridge_{name}"
             for name in sorted(kt)
-            if f"Java_dev_bread_velvet_VelvetNativeBridge_{name}" not in exported
+            if f"Java_tv_getvelvet_VelvetNativeBridge_{name}" not in exported
         ]
         if missing:
             raise AssertionError(f"{so} is missing exported JNI symbols: {missing}")
@@ -195,8 +195,8 @@ def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
 
 
 def check_enum_parity() -> None:
-    proto_kt = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/VelvetProtocol.kt").read_text(encoding="utf-8")
-    nav_kt = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/NavSoundConfig.kt").read_text(encoding="utf-8")
+    proto_kt = (ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/VelvetProtocol.kt").read_text(encoding="utf-8")
+    nav_kt = (ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/NavSoundConfig.kt").read_text(encoding="utf-8")
     types_zig = (ROOT / "client-tv/engine/src/core/types.zig").read_text(encoding="utf-8")
 
     # DpadAction
@@ -248,7 +248,7 @@ def _zig_switch_strings(block: str, fn: str) -> dict[str, str]:
 def check_caption_enum_parity() -> None:
     """Settings ride the wire as strings: Kotlin CaptionStyle/CaptionColor must accept exactly
     what Zig SubtitleStyle/SubtitleColor emit, in the same order and with the same labels."""
-    cfg_kt = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/CaptionConfig.kt").read_text(encoding="utf-8")
+    cfg_kt = (ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/CaptionConfig.kt").read_text(encoding="utf-8")
     types_zig = (ROOT / "client-tv/engine/src/core/types.zig").read_text(encoding="utf-8")
     pairs = [("CaptionStyle", "SubtitleStyle"), ("CaptionColor", "SubtitleColor")]
     for kt_name, zig_name in pairs:
@@ -298,9 +298,13 @@ def check_toolchain_pins() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     release_yml = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     ci_yml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    rust_toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
+    cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    readme_md = (ROOT / "README.md").read_text(encoding="utf-8")
     build_zig = (ROOT / "client-tv/engine/build.zig").read_text(encoding="utf-8")
     build_zig_zon = (ROOT / "client-tv/engine/build.zig.zon").read_text(encoding="utf-8")
     gradle = (ROOT / "client-tv/android/app/build.gradle.kts").read_text(encoding="utf-8")
+    manifest_xml = (ROOT / "client-tv/android/app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
     contributing = (ROOT / ".github/CONTRIBUTING.md").read_text(encoding="utf-8")
     android_readme = (ROOT / "client-tv/android/README.md").read_text(encoding="utf-8")
 
@@ -309,10 +313,30 @@ def check_toolchain_pins() -> None:
         if len(uniq) != 1:
             raise AssertionError(f"Toolchain pin drift for {name}: {values}")
 
+    rust_ver = extract_one(ci_yml, r'RUST_VERSION:\s*"([^"]+)"', "ci.yml RUST_VERSION")
     eq("RUST_VERSION", {
         "Dockerfile": extract_one(dockerfile, r"ARG\s+RUST_VERSION=([^\s]+)", "Dockerfile RUST_VERSION"),
         "release.yml env": extract_one(release_yml, r'RUST_VERSION:\s*"([^"]+)"', "release.yml RUST_VERSION"),
-        "ci.yml": extract_one(ci_yml, r'RUST_VERSION:\s*"([^"]+)"', "ci.yml RUST_VERSION"),
+        "ci.yml": rust_ver,
+        "rust-toolchain.toml": extract_one(rust_toolchain, r'channel\s*=\s*"([^"]+)"', "rust-toolchain.toml channel"),
+    })
+    msrv = extract_one(cargo_toml, r'rust-version\s*=\s*"([^"]+)"', "Cargo.toml rust-version")
+    if tuple(int(x) for x in msrv.split(".")) > tuple(int(x) for x in rust_ver.split(".")):
+        raise AssertionError(f"Cargo.toml rust-version ({msrv}) exceeds pinned RUST_VERSION ({rust_ver})")
+    # Verify README badges/versions stay in sync with Cargo.toml and AndroidManifest.xml.
+    eq("README Wasmtime major", {
+        "Cargo.toml": extract_one(cargo_toml, r'wasmtime\s*=\s*\{\s*version\s*=\s*"(\d+)"', "Cargo.toml wasmtime"),
+        "README.md badge": extract_one(readme_md, r"Wasmtime\s+(\d+)", "README.md Wasmtime badge"),
+    })
+    eq("README Turso version", {
+        "Cargo.toml": extract_one(cargo_toml, r'turso\s*=\s*\{\s*version\s*=\s*"([^"]+)"', "Cargo.toml turso"),
+        "README.md": extract_one(readme_md, r"`turso`\s+([0-9]+\.[0-9]+)", "README.md turso version"),
+    })
+    gles_hex = int(extract_one(manifest_xml, r'glEsVersion="(0x[0-9a-fA-F]+)"', "AndroidManifest glEsVersion"), 16)
+    gles_ver = f"{(gles_hex >> 16) & 0xFFFF}.{gles_hex & 0xFFFF}"
+    eq("README GLES floor", {
+        "AndroidManifest.xml": gles_ver,
+        "README.md badge": extract_one(readme_md, r"GLES\s+([0-9]+\.[0-9]+)", "README.md GLES badge"),
     })
     # Verify release.yml passes RUST_VERSION into both Linux rustup-init and macOS/Windows rust-toolchain.
     for required_rust_ref in ('--default-toolchain "$RUST_VERSION"', "toolchain: ${{ env.RUST_VERSION }}"):
@@ -380,28 +404,49 @@ def check_toolchain_pins() -> None:
 
 def check_web_font_budgets() -> None:
     budgets = {
-        "web-remote/fonts/newsreader-regular.woff2": 48 * 1024,
-        "web-remote/fonts/inter-variable.woff2": 64 * 1024,
+        "web-remote/fonts/fraunces-variable.woff2": 48 * 1024,
+        "web-remote/fonts/plus-jakarta-sans-variable.woff2": 40 * 1024,
+        "web-remote/fonts/jetbrains-mono-variable.woff2": 40 * 1024,
+        "web-remote/fonts/noto-sans-regular.woff2": 32 * 1024,
+        "web-remote/fonts/noto-sans-medium.woff2": 32 * 1024,
+        "web-remote/fonts/noto-sans-bold.woff2": 32 * 1024,
     }
     for rel, cap in budgets.items():
         p = ROOT / rel
         size = p.stat().st_size
         if size >= cap:
             raise AssertionError(f"{rel} is {size} bytes (budget < {cap} bytes)")
+    for retired in ("web-remote/fonts/newsreader-regular.woff2", "web-remote/fonts/inter-variable.woff2"):
+        if (ROOT / retired).exists():
+            raise AssertionError(f"Retired font asset must not be bundled: {retired}")
     print("  [ok] Web remote subsetted font budgets within limits")
 
 
 def check_goose_freshness() -> None:
-    src = ROOT / "crates/velvet-ranker/goose/ranker.goose"
-    stamp = ROOT / "crates/velvet-ranker/generated/ranker.goose.sha256"
-    actual = hashlib.sha256(src.read_bytes()).hexdigest()
-    expected = stamp.read_text(encoding="utf-8").strip().split()[0]
-    if actual != expected:
-        raise AssertionError(
-            f"goose/ranker.goose changed ({actual[:12]} != {expected[:12]}); "
-            "run crates/velvet-ranker/goose/regenerate.sh to update generated/ranker_goose.c"
-        )
-    print("  [ok] Goose ranker source hash matches generated/ranker.goose.sha256")
+    ranker_dir = ROOT / "crates/velvet-ranker"
+    stamp = ranker_dir / "generated/ranker.goose.sha256"
+    entries: dict[str, str] = {}
+    for line in stamp.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        digest, rel = line.split(None, 1)
+        entries[rel.strip()] = digest.strip()
+    required = ("goose/ranker.goose", "generated/ranker_goose.c")
+    for rel in required:
+        if rel not in entries:
+            raise AssertionError(
+                f"{stamp.relative_to(ROOT)} missing hash entry for {rel}; "
+                "run crates/velvet-ranker/goose/regenerate.sh"
+            )
+        actual = hashlib.sha256((ranker_dir / rel).read_bytes()).hexdigest()
+        expected = entries[rel]
+        if actual != expected:
+            raise AssertionError(
+                f"{rel} changed ({actual[:12]} != {expected[:12]}); "
+                "run crates/velvet-ranker/goose/regenerate.sh to update generated/ranker_goose.c and its stamp"
+            )
+    print("  [ok] Goose ranker source + generated C hashes match generated/ranker.goose.sha256")
 
 
 def check_discovery_catalog_parity() -> None:
@@ -453,7 +498,7 @@ def check_art_container_parity() -> None:
     rs_etc2 = (ROOT / "crates/velvet-artwork/src/etc2.rs").read_text(encoding="utf-8")
     rs_art_lib = (ROOT / "crates/velvet-artwork/src/lib.rs").read_text(encoding="utf-8")
     zig_tex = (ROOT / "client-tv/engine/src/render/textures.zig").read_text(encoding="utf-8")
-    kt_etc2 = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/Etc2Art.kt").read_text(encoding="utf-8")
+    kt_etc2 = (ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/Etc2Art.kt").read_text(encoding="utf-8")
 
     def eq(name: str, values: dict[str, str]) -> None:
         if len(set(values.values())) != 1:
@@ -508,6 +553,8 @@ def check_android_signing_contract() -> None:
         "secrets.ANDROID_KEY_ALIAS",
         "secrets.ANDROID_KEY_PASSWORD",
         "vars.ANDROID_RELEASE_CERT_SHA256",
+        "Refusing to publish an APK signed with an ephemeral key",
+        "ANDROID_RELEASE_CERT_SHA256 must be configured when publishing",
         "--ks-pass env:KS_PASS",
         "--key-pass env:KEY_PASS",
         'zipalign" -P 16 -f 4',
@@ -516,14 +563,21 @@ def check_android_signing_contract() -> None:
     missing = [tok for tok in required if tok not in release]
     if missing:
         raise AssertionError(f".github/workflows/release.yml missing Android signing contract tokens: {missing}")
-    print("  [ok] Android release signing contract: secrets, env-based passwords, cert pin, and 16KB zipalign intact")
+    print("  [ok] Android release signing contract: secrets, env-based passwords, fail-closed publish pin, and 16KB zipalign intact")
 
 
-def _load_release_yaml() -> dict | None:
+def _load_release_yaml() -> dict:
     try:
         import yaml  # type: ignore[import-not-found]
-    except ImportError:
-        return None
+    except ImportError as exc:
+        raise SystemExit(
+            "error: PyYAML is required by scripts/check-contracts.py to verify .github/workflows/release.yml.\n"
+            "  Install it with one of:\n"
+            "    python3 -m pip install pyyaml\n"
+            "    sudo apt install python3-yaml     # Debian/Ubuntu\n"
+            "    sudo pacman -S python-yaml        # Arch\n"
+            "    brew install pyyaml               # macOS"
+        ) from exc
     return yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
 
 
@@ -537,7 +591,6 @@ def _step_by_name(job: dict, name: str) -> dict:
 def check_macos_signing_contract() -> None:
     release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     wf = _load_release_yaml()
-    assert wf is not None, "PyYAML is required to structurally verify .github/workflows/release.yml"
     jobs = wf["jobs"]
 
     # Signing must be isolated from cargo build (`brain`) inside `environment: release-signing`.
@@ -717,11 +770,18 @@ def check_linux_abi_and_packaging_contract() -> None:
     if re.search(r"https://[^\s\"'/]*@", release):
         raise AssertionError("release.yml must never embed credentials/tokens in HTTPS URLs")
 
-    # Release job must gate on isolated signing jobs.
+    # Release and Docker publish jobs must gate on verification and isolated signing jobs.
     rel_needs = set(jobs["release"].get("needs", []))
-    for req_need in ("brain", "sign-macos", "sign-windows", "apk"):
+    for req_need in ("verify", "brain", "sign-macos", "sign-windows", "apk"):
         if req_need not in rel_needs:
             raise AssertionError(f"release job missing required dependency {req_need!r}")
+    docker_pub_needs = set(jobs["docker-publish"].get("needs", []))
+    if "verify" not in docker_pub_needs:
+        raise AssertionError("docker-publish job missing required dependency 'verify'")
+    docker_pub_blob = json.dumps(jobs["docker-publish"])
+    for tok in ("alias-policy", "promote_latest", "promote_minor"):
+        if tok not in docker_pub_blob:
+            raise AssertionError(f"docker-publish job missing non-downgrade alias guard token {tok!r}")
 
     # Release asset parity across release.yml, installers, updater, and packaging/generate-manifests.py.
     expected_brain_assets = {
@@ -821,6 +881,7 @@ def main() -> int:
     check_web_font_budgets()
     check_goose_freshness()
     check_discovery_catalog_parity()
+    subprocess.run([sys.executable, str(ROOT / "scripts/update-third-party-notices.py"), "--check"], check=True)
     return 0
 
 

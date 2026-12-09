@@ -238,7 +238,7 @@ async fn master_playlist(
     }
     session.touch_seen();
     let subs: Vec<(u32, String, Option<String>)> = {
-        let slot = session.subtitles.lock().unwrap();
+        let slot = session.subtitles.lock().unwrap_or_else(|e| e.into_inner());
         let q = session.media_query_for(revision);
         super::display_ordered_subtitles(
             &slot.entries,
@@ -440,7 +440,7 @@ async fn subtitle_file(
     session.touch_seen();
     if playlist {
         let progressive = {
-            let subs = session.subtitles.lock().unwrap();
+            let subs = session.subtitles.lock().unwrap_or_else(|e| e.into_inner());
             match subs.by_id(id) {
                 Some(entry) => entry.progressive,
                 None => return not_found(),
@@ -1640,11 +1640,21 @@ impl Session {
     /// Look up external/sidecar subtitles for the session's title once (OpenSubtitles + addons),
     /// appending them after any embedded MKV tracks seeded at session creation without shifting IDs.
     pub(crate) async fn ensure_subtitles(&self, state: &Arc<BrainState>) {
-        if self.subtitles.lock().unwrap().externals_loaded {
+        if self
+            .subtitles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .externals_loaded
+        {
             return;
         }
         let _gate = self.subtitles_gate.lock().await;
-        if self.subtitles.lock().unwrap().externals_loaded {
+        if self
+            .subtitles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .externals_loaded
+        {
             return;
         }
         let preferred = self.meta.preferred_subtitle_lang.as_deref();
@@ -1653,7 +1663,7 @@ impl Session {
         if is_local || is_adapter {
             if let Some(mut found) = crate::playhead::session_subtitles(state, self).await {
                 sort_subtitles(&mut found, preferred);
-                let mut subs = self.subtitles.lock().unwrap();
+                let mut subs = self.subtitles.lock().unwrap_or_else(|e| e.into_inner());
                 for sub in found {
                     let id = subs.next_id();
                     subs.entries
@@ -1675,7 +1685,7 @@ impl Session {
         };
         found.extend(preferred_tracks);
         sort_subtitles(&mut found, preferred);
-        let mut subs = self.subtitles.lock().unwrap();
+        let mut subs = self.subtitles.lock().unwrap_or_else(|e| e.into_inner());
         for sub in found {
             let id = subs.next_id();
             subs.entries
@@ -1693,7 +1703,7 @@ impl Session {
         hls_seg: Option<u32>,
     ) -> Option<String> {
         let (entry, siblings) = {
-            let slot = self.subtitles.lock().unwrap();
+            let slot = self.subtitles.lock().unwrap_or_else(|e| e.into_inner());
             let picked = slot.by_id(id)?.clone();
             let sibs: Vec<ExternalSubtitle> = match &picked.kind {
                 super::SessionSubKind::External(ext) => slot

@@ -9,6 +9,17 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webosDir = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(webosDir, "../..");
+
+function readWasm(wasmName) {
+  for (const candidate of [
+    path.join(webosDir, "wasm", wasmName),
+    path.join(repoRoot, "client-tv/engine/zig-out/web", wasmName),
+  ]) {
+    if (fs.existsSync(candidate)) return fs.readFileSync(candidate);
+  }
+  throw new Error(`Missing ${wasmName}. Build it first with: (cd client-tv/engine && zig build wasm)`);
+}
 
 const ABI = require(path.join(webosDir, "js/abi_layout.js"));
 const { CoreHost } = require(path.join(webosDir, "js/core-host.js"));
@@ -387,7 +398,7 @@ test("D4-05 / V3-01 / V4-01: BrainClient REST calls match Brain routes and serde
 
 test("D4-06: video_geometry, caption_safe_rect, load_playback_season, subtitle_timing, and brain_source match Zig", async () => {
   // 1. video_geometry sends { aspect, fit } and is accepted by live velvet_core.wasm
-  const bytes = fs.readFileSync(path.join(webosDir, "wasm/velvet_core.wasm"));
+  const bytes = readWasm("velvet_core.wasm");
   const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
   await host.loadFromBytes(bytes, 0);
 
@@ -571,7 +582,7 @@ test("D4-01: BrainClient.connect pins P-256 identity, rejects key mismatch, and 
 
 test("Review fixes: nested sync_timing, no 404 sync probe without sync_id, search rail entities, translate_foreign, and connect URL-switch race", async () => {
   // 1. player.js emits nested sync_timing:{available,original} and only polls getSubtitleSync with a manifest sync_id
-  const bytes = fs.readFileSync(path.join(webosDir, "wasm/velvet_core.wasm"));
+  const bytes = readWasm("velvet_core.wasm");
   const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
   await host.loadFromBytes(bytes, 0);
 

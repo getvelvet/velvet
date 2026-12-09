@@ -216,7 +216,7 @@ impl ByteTruthCache {
     }
 
     pub(crate) fn tracked_variants(&self, adapter: &str) -> HashSet<String> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .entries
             .keys()
@@ -227,13 +227,16 @@ impl ByteTruthCache {
     }
 
     pub(crate) fn reconcile(&self, adapter: &str, live: &HashMap<&str, ([u8; 16], u64)>) {
-        self.state.lock().unwrap().invalidate(|key, size| {
-            key.adapter == adapter
-                && !live.get(key.variant.as_str()).is_some_and(|&(rev, bytes)| {
-                    key.revision == rev
-                        && size.is_none_or(|previous| bytes == 0 || previous == bytes)
-                })
-        });
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate(|key, size| {
+                key.adapter == adapter
+                    && !live.get(key.variant.as_str()).is_some_and(|&(rev, bytes)| {
+                        key.revision == rev
+                            && size.is_none_or(|previous| bytes == 0 || previous == bytes)
+                    })
+            });
     }
 
     pub(crate) async fn probe(
@@ -247,7 +250,7 @@ impl ByteTruthCache {
         let key = Key::from(source);
         let deadline = Instant::now() + PROBE_BUDGET;
         let access = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(flight) = state.flights.get(&key) {
                 Access::Wait(flight.subscribe())
             } else {
@@ -282,7 +285,7 @@ impl ByteTruthCache {
                     return None;
                 };
                 let current = {
-                    let state = self.state.lock().unwrap();
+                    let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.invalidation == revision
                         || truth
                             .as_ref()
@@ -296,7 +299,7 @@ impl ByteTruthCache {
             }
             Access::Lead(leader, cached) => {
                 let checked = probe_ranges(adapters, source, cached.as_deref(), deadline, || {
-                    let mut state = self.state.lock().unwrap();
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if state
                         .flights
                         .get(&leader.key)
@@ -310,7 +313,7 @@ impl ByteTruthCache {
                 .await;
                 // Validate runtime outside the cache lock. A replacement also purges the flight.
                 let live = adapters.is_generation_live(&source.adapter_id, source.generation);
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !live
                     || !state
                         .flights
@@ -368,7 +371,7 @@ struct Leader<'a> {
 
 impl Drop for Leader<'_> {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state
             .flights
             .get(&self.key)

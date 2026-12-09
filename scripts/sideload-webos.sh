@@ -46,6 +46,7 @@ fi
 
 if [[ "$BUILD_WASM" -eq 1 ]]; then
   (cd "$ROOT_DIR/client-tv/engine" && zig build wasm)
+  mkdir -p "$APP_DIR/wasm"
   cp "$ROOT_DIR/client-tv/engine/zig-out/web/velvet_core.wasm" "$APP_DIR/wasm/"
   cp "$ROOT_DIR/client-tv/engine/zig-out/web/velvet_core_simd.wasm" "$APP_DIR/wasm/"
   cp "$ROOT_DIR/client-tv/engine/zig-out/web/abi_layout.js" "$APP_DIR/js/abi_layout.js"

@@ -44,12 +44,12 @@ for serial in "${TARGETS[@]}"; do
   echo "==> Installing Velvet onto $serial ..."
   adb -s "$serial" install -r -d "$APK"
   echo "==> AOT-compiling Velvet (speed profile) on $serial ..."
-  adb -s "$serial" shell cmd package compile -m speed -f dev.bread.velvet || true
+  adb -s "$serial" shell cmd package compile -m speed -f tv.getvelvet || true
   if [ -n "$BRAIN_URL" ]; then
     echo "==> Provisioning Velvet on $serial with brain_url=$BRAIN_URL ..."
     # -f 0x20 (FLAG_INCLUDE_STOPPED_PACKAGES) reaches a freshly installed, never-launched app.
-    receipt="$(adb -s "$serial" shell am broadcast -a dev.bread.velvet.ACTION_PROVISION \
-      -n dev.bread.velvet/.ProvisioningReceiver -f 0x20 --es brain_url "'$BRAIN_URL'")"
+    receipt="$(adb -s "$serial" shell am broadcast -a tv.getvelvet.ACTION_PROVISION \
+      -n tv.getvelvet/.ProvisioningReceiver -f 0x20 --es brain_url "'$BRAIN_URL'")"
     echo "$receipt"
     case "$receipt" in
       *"result=-1"*) ;; # RESULT_OK; the data line is the JSON receipt
@@ -57,5 +57,5 @@ for serial in "${TARGETS[@]}"; do
     esac
   fi
   echo "==> Launching Velvet on $serial ..."
-  adb -s "$serial" shell am start -n dev.bread.velvet/.MainActivity
+  adb -s "$serial" shell am start -n tv.getvelvet/.MainActivity
 done

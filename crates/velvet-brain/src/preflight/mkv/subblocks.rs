@@ -221,7 +221,7 @@ impl HttpRangeSource {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
             if let Some(tag) = tag {
-                let mut guard = self.validator.lock().unwrap();
+                let mut guard = self.validator.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.as_deref() {
                     Some(prev) if prev != tag => bail!("subtitle upstream validator changed"),
                     None => *guard = Some(tag),
@@ -386,7 +386,7 @@ pub(crate) async fn extract_window(
     }
 
     let raw_windows: Vec<(u64, u64)> = {
-        let cache = cluster_hdr_cache.lock().unwrap();
+        let cache = cluster_hdr_cache.lock().unwrap_or_else(|e| e.into_inner());
         selected
             .iter()
             .filter_map(|e| {
@@ -446,7 +446,11 @@ pub(crate) async fn extract_window(
         let Some(base) = index.seg_data.checked_add(cluster_pos) else {
             continue;
         };
-        let cached_hdr = cluster_hdr_cache.lock().unwrap().get(&cluster_pos).copied();
+        let cached_hdr = cluster_hdr_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cluster_pos)
+            .copied();
         let parsed = parse_event_from_ranges(
             &fetched,
             base,

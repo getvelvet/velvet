@@ -404,7 +404,7 @@ API 28 through 34+, Fire TV included. If the TV doesn't accept the URL, it fails
 `provision_failed`; the APK stays installed. To do the same by hand:
 
 ```bash
-adb shell am broadcast -n dev.bread.velvet/.ProvisioningReceiver -a dev.bread.velvet.ACTION_PROVISION \
+adb shell am broadcast -n tv.getvelvet/.ProvisioningReceiver -a tv.getvelvet.ACTION_PROVISION \
   -f 0x20 --es brain_url http://<brain-lan-ip>:7420
 ```
 

@@ -125,13 +125,13 @@ pub(crate) fn spawn_tmdb_art_warm(state: &Arc<BrainState>, tmdb_ids: Vec<u64>) {
         .take(ART_WARM_PER_PAGE)
     {
         let job = format!("tmdb-art:{tmdb_id}");
-        if !state.try_begin_job(&job) {
+        let Some(job_guard) = state.try_begin_job(&job) else {
             continue;
-        }
+        };
         let state = state.clone();
         tokio::spawn(async move {
+            let _job_guard = job_guard;
             let _ = tmdb_art(&state, tmdb_id).await;
-            state.end_job(&job);
         });
     }
 }
@@ -832,13 +832,13 @@ pub(crate) async fn latinize_anime_titles(
                 .take(LATIN_WARM_PER_CALL)
             {
                 let job = format!("tmdb-alt:{tmdb}");
-                if !shared.try_begin_job(&job) {
+                let Some(job_guard) = shared.try_begin_job(&job) else {
                     continue;
-                }
+                };
                 let shared = shared.clone();
                 tokio::spawn(async move {
+                    let _job_guard = job_guard;
                     let _ = crate::series::tmdb_alt_titles_raw(&shared, tmdb).await;
-                    shared.end_job(&job);
                 });
             }
         }

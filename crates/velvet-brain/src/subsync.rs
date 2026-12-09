@@ -352,11 +352,15 @@ impl SubSyncService {
             peer,
             remembered: Instant::now(),
         };
-        self.state.lock().unwrap().streams.insert(
-            (info_hash.to_string(), file_key, peer),
-            snapshot,
-            STREAM_CAPACITY,
-        );
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .insert(
+                (info_hash.to_string(), file_key, peer),
+                snapshot,
+                STREAM_CAPACITY,
+            );
     }
 
     /// Whether `peer` itself played this file recently enough to time subtitles against it.
@@ -366,7 +370,7 @@ impl SubSyncService {
 
     /// When `peer` last played this file (within [`STREAM_TTL`]).
     fn remembered_at(&self, info_hash: &str, file_key: i64, peer: Peer) -> Option<Instant> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .streams
             .get(&(info_hash.to_string(), file_key, canonical(peer)))
@@ -403,7 +407,7 @@ impl SubSyncService {
     ) -> Option<String> {
         let peer = canonical(peer)?;
         let key = (info_hash.to_string(), file_key);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let stream = state
             .streams
             .get(&(key.0.clone(), key.1, Some(peer)))
@@ -428,7 +432,7 @@ impl SubSyncService {
         if !valid_lease_id(id) {
             return None;
         }
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .leases
             .get(&id.to_string())
@@ -559,7 +563,13 @@ impl SubSyncService {
             lease.stream.id.clone(),
             content.to_string(),
         );
-        if let Some(hit) = self.state.lock().unwrap().decisions.get(&decision_key) {
+        if let Some(hit) = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .decisions
+            .get(&decision_key)
+        {
             return hit.clone();
         }
         let spans = timing::cue_spans(text, format);
@@ -595,11 +605,11 @@ impl SubSyncService {
             };
         }
         let decision = Arc::new(decision);
-        self.state.lock().unwrap().decisions.insert(
-            decision_key,
-            decision.clone(),
-            DECISION_CAPACITY,
-        );
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .decisions
+            .insert(decision_key, decision.clone(), DECISION_CAPACITY);
         decision
     }
 
@@ -617,7 +627,7 @@ impl SubSyncService {
     ) -> Result<Arc<CueIndex>, &'static str> {
         let key: IndexKey = (lease.file_key.clone(), lease.stream.id.clone());
         let cell = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match state.indexes.get_mut(&key).filter(|slot| slot.reusable()) {
                 Some(slot) => {
                     slot.readers += 1;

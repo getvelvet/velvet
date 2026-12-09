@@ -28,7 +28,7 @@ fn utf8Fixed(raw: []const u8, buf: []u8) []const u8 {
     return buf[0..n];
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetShaderCacheDir(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetShaderCacheDir(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     dir: jni.jstring,
@@ -43,7 +43,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetShaderCacheDir(
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeInit(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeInit(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
     width: jni.jint,
@@ -52,7 +52,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeInit(
     return engine.velvet_init(width, height);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeResize(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeResize(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
     width: jni.jint,
@@ -61,7 +61,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeResize(
     engine.velvet_resize(width, height);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeFrame(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeFrame(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
     dt_seconds: jni.jfloat,
@@ -69,7 +69,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeFrame(
     engine.velvet_frame(dt_seconds);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnDpad(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeOnDpad(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
     action_code: jni.jint,
@@ -77,7 +77,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnDpad(
     engine.velvet_on_dpad(action_code);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnDpadEx(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeOnDpadEx(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
     action_code: jni.jint,
@@ -86,7 +86,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnDpadEx(
     engine.velvet_on_dpad_ex(action_code, is_repeat != 0);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnSeekInput(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeOnSeekInput(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
     direction: jni.jint,
@@ -95,7 +95,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnSeekInput(
     engine.velvet_on_seek_input(direction, is_repeat != 0);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeRemoteSkipSegment(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeRemoteSkipSegment(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     playback_id: jni.jstring,
@@ -114,7 +114,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeRemoteSkipSegment(
     return engine.velvet_remote_skip_segment(pid.ptr, pid.len, oid.ptr, oid.len);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetHomeJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetHomeJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -127,7 +127,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetHomeJson(
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetStreamsJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetStreamsJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -140,7 +140,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetStreamsJson(
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetFeedJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetFeedJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -155,7 +155,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetFeedJson(
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetDiscoveryJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetDiscoveryJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -168,7 +168,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetDiscoveryJson(
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSeriesJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetSeriesJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -181,7 +181,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSeriesJson(
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPairingJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetPairingJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -194,7 +194,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPairingJson(
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetResumePromptJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetResumePromptJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -207,7 +207,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetResumePromptJson
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackQueueJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetPlaybackQueueJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -220,7 +220,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackQueueJso
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackState(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetPlaybackState(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     playing: jni.jboolean,
@@ -249,7 +249,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackState(
     eng.setPlaybackState(playing != 0, paused != 0, pos_secs, dur_secs, t_slice, b_slice);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSubtitleSettings(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetSubtitleSettings(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     style: jni.jstring,
@@ -278,7 +278,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSubtitleSettings
     );
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetNavSound(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetNavSound(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     sound: jni.jstring,
@@ -291,7 +291,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetNavSound(
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSettingsJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetSettingsJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -305,7 +305,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSettingsJson(
 }
 
 /// `GET /api/v1/system/update` body, verbatim (empty string clears the About notice).
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetBrainUpdateJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetBrainUpdateJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -318,7 +318,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetBrainUpdateJson(
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackTracksJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetPlaybackTracksJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -331,7 +331,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackTracksJs
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetVideoGeometryJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetVideoGeometryJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -344,7 +344,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetVideoGeometryJso
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackInfoJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetPlaybackInfoJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -357,7 +357,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackInfoJson
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetHistoryActionJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetHistoryActionJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -370,7 +370,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetHistoryActionJso
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetConnectionsJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetConnectionsJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -383,7 +383,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetConnectionsJson(
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetConnectionWallJson(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetConnectionWallJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
@@ -396,7 +396,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetConnectionWallJs
     }.call);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollNavSound(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativePollNavSound(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
 ) callconv(.c) jni.jint {
@@ -404,7 +404,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollNavSound(
     return eng.pollNavSound();
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollCommand(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativePollCommand(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
 ) callconv(.c) jni.jstring {
@@ -418,7 +418,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollCommand(
     return new_str(env, cmd.ptr);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureRgba(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeUploadTextureRgba(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     key: jni.jstring,
@@ -448,14 +448,14 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureRgba(
     eng.uploadTextureRgba(std.mem.span(k_ptr), width, height, raw_u8[0..@intCast(arr_len)]);
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeDestroy(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeDestroy(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
 ) callconv(.c) void {
     engine.velvet_destroy();
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePreloadAtlas(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativePreloadAtlas(
     _: [*c]jni.JNIEnv,
     _: jni.jclass,
 ) callconv(.c) void {
@@ -464,7 +464,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePreloadAtlas(
     };
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeFrameStatus(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeFrameStatus(
     _: [*c]jni.JNIEnv,
     _: jni.jclass,
 ) callconv(.c) jni.jint {
@@ -472,7 +472,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeFrameStatus(
     return eng.frame_status;
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureDirect(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeUploadTextureDirect(
     env: [*c]jni.JNIEnv,
     _: jni.jclass,
     key: jni.jstring,
@@ -496,7 +496,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureDirect
     return @intFromBool(eng.tryUploadTextureRgba(std.mem.span(chars), width, height, bytes[0..expected]));
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeCompressedArtFormats(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeCompressedArtFormats(
     _: [*c]jni.JNIEnv,
     _: jni.jclass,
 ) callconv(.c) jni.jint {
@@ -504,7 +504,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeCompressedArtFormat
     return eng.compressedArtFormats();
 }
 
-pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureCompressed(
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeUploadTextureCompressed(
     env: [*c]jni.JNIEnv,
     _: jni.jclass,
     key: jni.jstring,

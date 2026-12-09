@@ -19,4 +19,4 @@ awk '
     END { if (!found) exit 1 }
 ' "$scratch/ranker.c" > "$scratch/kernel.c"
 mv "$scratch/kernel.c" generated/ranker_goose.c
-sha256sum goose/ranker.goose > generated/ranker.goose.sha256
+sha256sum goose/ranker.goose generated/ranker_goose.c > generated/ranker.goose.sha256

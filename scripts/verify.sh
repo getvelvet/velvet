@@ -76,7 +76,6 @@ run_contracts_and_web() {
     if [[ -d "$ROOT/client-tv/webos/tests" ]]; then
       node --check "$ROOT/client-tv/webos/js/app.js"
       node --check "$ROOT/client-tv/webos/js/brain.js"
-      node --test "$ROOT"/client-tv/webos/tests/*.test.mjs
     fi
     if [[ -d "$ROOT/site" ]]; then
       (
@@ -89,13 +88,26 @@ run_contracts_and_web() {
       )
     fi
   else
-    echo "warn: node not found; skipping web-remote and site tests" >&2
+    echo "error: node is required for web-remote, webOS, and site verification" >&2
+    return 1
   fi
 }
 
 run_zig_tests() {
   echo "==> [zig] Core + text/UI unit tests"
   (cd "$ROOT/client-tv/engine" && zig build test --summary all)
+  echo "==> [zig] Build LG webOS Wasm32 core and run webOS tests"
+  (cd "$ROOT/client-tv/engine" && zig build wasm)
+  mkdir -p "$ROOT/client-tv/webos/wasm"
+  cp "$ROOT/client-tv/engine/zig-out/web/velvet_core.wasm" "$ROOT/client-tv/webos/wasm/velvet_core.wasm"
+  cp "$ROOT/client-tv/engine/zig-out/web/velvet_core_simd.wasm" "$ROOT/client-tv/webos/wasm/velvet_core_simd.wasm"
+  cp "$ROOT/client-tv/engine/zig-out/web/abi_layout.js" "$ROOT/client-tv/webos/js/abi_layout.js"
+  if command -v node >/dev/null 2>&1; then
+    node --test "$ROOT"/client-tv/webos/tests/*.test.mjs
+  else
+    echo "error: node is required to run LG webOS tests" >&2
+    return 1
+  fi
 }
 
 run_cross_clippy() {
@@ -159,26 +171,26 @@ run_tier1() {
   (
     cd "$ROOT/client-tv/android"
     ./gradlew --no-daemon testDebugUnitTest \
-      --tests 'dev.bread.velvet.ProtocolTest' \
-      --tests 'dev.bread.velvet.ProtocolV2Test' \
-      --tests 'dev.bread.velvet.ArtworkPlanV2Test' \
-      --tests 'dev.bread.velvet.BrainIdentityTest' \
-      --tests 'dev.bread.velvet.ResponseCacheTest' \
-      --tests 'dev.bread.velvet.NavSoundTest' \
-      --tests 'dev.bread.velvet.SelectPressTrackerTest' \
-      --tests 'dev.bread.velvet.ProgressiveSeekTrackerTest' \
-      --tests 'dev.bread.velvet.TrackCatalogTest' \
-      --tests 'dev.bread.velvet.MkvChapterReaderTest' \
-      --tests 'dev.bread.velvet.PlaybackSeriesQueueTest' \
-      --tests 'dev.bread.velvet.DeviceProfilesTest' \
-      --tests 'dev.bread.velvet.BrainDiscoveryTest' \
-      --tests 'dev.bread.velvet.TelemetryProtocolTest' \
-      --tests 'dev.bread.velvet.HealthReplyTest' \
-      --tests 'dev.bread.velvet.ProvisioningParseTest' \
-      --tests 'dev.bread.velvet.TextureQueueJvmTest' \
-      --tests 'dev.bread.velvet.NetworkAndIdsJvmTest' \
-      --tests 'dev.bread.velvet.EngineRenderPolicyTest' \
-      --tests 'dev.bread.velvet.VolumeLevelingAudioProcessorTest'
+      --tests 'tv.getvelvet.ProtocolTest' \
+      --tests 'tv.getvelvet.ProtocolV2Test' \
+      --tests 'tv.getvelvet.ArtworkPlanV2Test' \
+      --tests 'tv.getvelvet.BrainIdentityTest' \
+      --tests 'tv.getvelvet.ResponseCacheTest' \
+      --tests 'tv.getvelvet.NavSoundTest' \
+      --tests 'tv.getvelvet.SelectPressTrackerTest' \
+      --tests 'tv.getvelvet.ProgressiveSeekTrackerTest' \
+      --tests 'tv.getvelvet.TrackCatalogTest' \
+      --tests 'tv.getvelvet.MkvChapterReaderTest' \
+      --tests 'tv.getvelvet.PlaybackSeriesQueueTest' \
+      --tests 'tv.getvelvet.DeviceProfilesTest' \
+      --tests 'tv.getvelvet.BrainDiscoveryTest' \
+      --tests 'tv.getvelvet.TelemetryProtocolTest' \
+      --tests 'tv.getvelvet.HealthReplyTest' \
+      --tests 'tv.getvelvet.ProvisioningParseTest' \
+      --tests 'tv.getvelvet.TextureQueueJvmTest' \
+      --tests 'tv.getvelvet.NetworkAndIdsJvmTest' \
+      --tests 'tv.getvelvet.EngineRenderPolicyTest' \
+      --tests 'tv.getvelvet.VolumeLevelingAudioProcessorTest'
   )
 
   echo "==> Tier 1 passed in $(( $(date +%s) - t0 ))s"

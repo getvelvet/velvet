@@ -40,7 +40,7 @@ impl Tickets {
         origin: Option<String>,
         now: Instant,
     ) -> Option<String> {
-        let mut tickets = self.0.lock().unwrap();
+        let mut tickets = self.0.lock().unwrap_or_else(|e| e.into_inner());
         tickets.retain(|entry| entry.expires > now);
         if tickets.len() >= CAPACITY {
             return None;
@@ -72,7 +72,7 @@ impl Tickets {
         if ticket.len() != 64 {
             return None;
         }
-        let mut tickets = self.0.lock().unwrap();
+        let mut tickets = self.0.lock().unwrap_or_else(|e| e.into_inner());
         tickets.retain(|entry| entry.expires > now);
         // Scan all active tickets and use constant-time comparison for each value.
         let index = tickets
@@ -117,7 +117,7 @@ mod tests {
             .mint(
                 EnrolledRole::Tv("lg-ur8000".into()),
                 "hash-tv".into(),
-                Some("file://dev.bread.velvet-webos".into()),
+                Some("file://tv.getvelvet-webos".into()),
                 now,
             )
             .unwrap();
@@ -144,14 +144,14 @@ mod tests {
         );
         assert_eq!(tickets.consume(&second, None, now), None);
         assert_eq!(
-            tickets.consume(&second, Some("file://dev.bread.velvet-webos"), now),
+            tickets.consume(&second, Some("file://tv.getvelvet-webos"), now),
             Some(ConsumedTicket {
                 role: EnrolledRole::Tv("lg-ur8000".into()),
                 token_hash: "hash-tv".into(),
             })
         );
         assert_eq!(
-            tickets.consume(&second, Some("file://dev.bread.velvet-webos"), now),
+            tickets.consume(&second, Some("file://tv.getvelvet-webos"), now),
             None
         );
 
