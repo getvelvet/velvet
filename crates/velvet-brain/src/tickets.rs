@@ -117,7 +117,7 @@ mod tests {
             .mint(
                 EnrolledRole::Tv("lg-ur8000".into()),
                 "hash-tv".into(),
-                Some("file://dev.bread.velvet-webos".into()),
+                Some("file://tv.getvelvet-webos".into()),
                 now,
             )
             .unwrap();
@@ -144,14 +144,14 @@ mod tests {
         );
         assert_eq!(tickets.consume(&second, None, now), None);
         assert_eq!(
-            tickets.consume(&second, Some("file://dev.bread.velvet-webos"), now),
+            tickets.consume(&second, Some("file://tv.getvelvet-webos"), now),
             Some(ConsumedTicket {
                 role: EnrolledRole::Tv("lg-ur8000".into()),
                 token_hash: "hash-tv".into(),
             })
         );
         assert_eq!(
-            tickets.consume(&second, Some("file://dev.bread.velvet-webos"), now),
+            tickets.consume(&second, Some("file://tv.getvelvet-webos"), now),
             None
         );
 

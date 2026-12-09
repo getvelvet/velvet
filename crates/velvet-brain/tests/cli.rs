@@ -619,7 +619,7 @@ case "$1" in
     case "$2" in
       gui/*/*)
         if [ -f "$STATE" ]; then
-          printf 'gui/501/dev.bread.velvet.brain = {{\n\tstate = running\n\tpid = 4242\n}}\n'
+          printf 'gui/501/tv.getvelvet.brain = {{\n\tstate = running\n\tpid = 4242\n}}\n'
           exit 0
         fi
         exit 113
@@ -795,9 +795,9 @@ esac
     assert!(args.contains("<connect><[::1]:5555>"));
     assert!(args.contains("<-s><[::1]:5555><install><-r><-d>"));
     assert!(args.ends_with(concat!(
-        "<-s><[::1]:5555><shell><am><broadcast><-n><dev.bread.velvet/.ProvisioningReceiver>",
-        "<-a><dev.bread.velvet.ACTION_PROVISION><-f><0x20><--es><brain_url><'http://brain.test/with;semicolon'>\n",
-        "<-s><[::1]:5555><shell><am><start><-n><dev.bread.velvet/.MainActivity>\n",
+        "<-s><[::1]:5555><shell><am><broadcast><-n><tv.getvelvet/.ProvisioningReceiver>",
+        "<-a><tv.getvelvet.ACTION_PROVISION><-f><0x20><--es><brain_url><'http://brain.test/with;semicolon'>\n",
+        "<-s><[::1]:5555><shell><am><start><-n><tv.getvelvet/.MainActivity>\n",
     )));
 }
 

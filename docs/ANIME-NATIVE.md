@@ -75,5 +75,5 @@ Queryless `GET /api/v1/discovery` stays **byte-identical** for legacy clients. A
 ## 5. Verification Proof
 
 - `crates/velvet-brain/tests/anime_native_e2e.rs` verifies the full vertical slice (AniList cold lens → Franchise Spine + unaired clamping → `/api/v1/anime/discovery` → per-work prefs → SeaDex + Nyaa + Goose v2 Hi10P veto → work-native timeline with `suppress_up_next`) with **no TMDb, IMDb, or Cinemeta plugins loaded**.
-- `client-tv/android/app/src/test/java/dev/bread/velvet/AnimeTrackPolicyTest.kt` verifies Kotlin track selection against `testdata/anime-track-policy.json`, `has_hi10p_hw`, `al:`/`work:` parsing, `veto != 0` fallback skipping, and `suppress_up_next` + Fore-Edge ticks.
+- `client-tv/android/app/src/test/java/tv/getvelvet/AnimeTrackPolicyTest.kt` verifies Kotlin track selection against `testdata/anime-track-policy.json`, `has_hi10p_hw`, `al:`/`work:` parsing, `veto != 0` fallback skipping, and `suppress_up_next` + Fore-Edge ticks.
 - `client-tv/engine/src/core/tests.zig` verifies `WallClock.formatAiring`, Goose v2 candidate parsing, `SegmentKind` labels / manual-only auto-skip, `suppress_up_next`, Fore-Edge ticks, and Anime tab promotion/fallback.

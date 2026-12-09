@@ -364,7 +364,7 @@ fn ws_origin_allowed(headers: &HeaderMap, extra: &[String]) -> bool {
 /// Exact packaged TV app origins permitted on TV API CORS and `/ws/remote`.
 /// Never a wildcard `file://` match, and intentionally excluded from
 /// [`configured_origins`] so admin/setup origin checks never trust packaged TV origins.
-pub const PACKAGED_TV_ORIGINS: &[&str] = &["file://dev.bread.velvet-webos"];
+pub const PACKAGED_TV_ORIGINS: &[&str] = &["file://tv.getvelvet-webos"];
 
 fn configured_origins(state: &BrainState) -> Vec<String> {
     let tailscale_name = state.tailscale_name_url();
@@ -8911,7 +8911,7 @@ mod tests {
     async fn webos_packaged_origin_tv_ws_tickets_and_admin_isolation() {
         let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
         let client = reqwest::Client::new();
-        let webos_origin = "file://dev.bread.velvet-webos";
+        let webos_origin = "file://tv.getvelvet-webos";
 
         let tv_code = crate::identity::load_tv_pair_code(&dir).unwrap();
         let tv_token = state

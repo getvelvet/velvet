@@ -25,7 +25,7 @@ BREAD reserves the following, whether or not any of them is registered:
 
 Any public fork, custom build, package, container image, website, or app store listing has to:
 
-1. **Use your own branding.** Remove or replace everything in `assets/brand/` and its copies: the app icons, the TV launcher banner, the wordmark, the Web Remote icons and favicon, and the title card and poster. Give the app your own name (`app_name` is `Velvet` today) and, for a public APK or store release, your own Android `applicationId` instead of `dev.bread.velvet`. Pick a name that can't be confused with Velvet. Don't put "Velvet" in your project name, domain, package name, or store listing title.
+1. **Use your own branding.** Remove or replace everything in `assets/brand/` and its copies: the app icons, the TV launcher banner, the wordmark, the Web Remote icons and favicon, and the title card and poster. Give the app your own name (`app_name` is `Velvet` today) and, for a public APK or store release, your own Android `applicationId` instead of `tv.getvelvet`. Pick a name that can't be confused with Velvet. Don't put "Velvet" in your project name, domain, package name, or store listing title.
 2. **Say clearly that it's unofficial.** Your README, website, and store listing must state, where people will see it, that your project is unofficial and isn't affiliated with, endorsed by, or maintained by BREAD (`0xBreadguy`) or the Velvet project. A plain attribution line such as "An unofficial fork of the Velvet source code" is welcome alongside that statement.
 
 ## What's not allowed

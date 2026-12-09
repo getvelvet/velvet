@@ -623,7 +623,7 @@ jobs:
           bin="dist/unsigned/velvet-brain"
           chmod 0755 "$bin"
           ent="packaging/macos/entitlements.plist"
-          ident="dev.bread.velvet.brain"
+          ident="tv.getvelvet.brain"
           work="$RUNNER_TEMP/macsign"
           kc="$work/velvet-signing.keychain-db"
 
@@ -1425,7 +1425,7 @@ jobs:
           set -euo pipefail
           bash scripts/sideload-webos.sh --build --pack-only --version "$WEBOS_VERSION"
           mkdir -p dist/release
-          ipk="client-tv/webos/dist/dev.bread.velvet_${WEBOS_VERSION}_all.ipk"
+          ipk="client-tv/webos/dist/tv.getvelvet_${WEBOS_VERSION}_all.ipk"
           test -s "$ipk" || { echo "::error::missing packed LG webOS .ipk: $ipk"; exit 1; }
           cp "$ipk" dist/release/velvet-webos.ipk
           # Gate all three license files and non-inspectable production manifest inside the webOS IPK.
@@ -1433,7 +1433,7 @@ jobs:
           import io, json, subprocess, sys, tarfile
           ipk = sys.argv[1]
           data_tgz = subprocess.check_output(["ar", "p", ipk, "data.tar.gz"])
-          base = "usr/palm/applications/dev.bread.velvet"
+          base = "usr/palm/applications/tv.getvelvet"
           with tarfile.open(fileobj=io.BytesIO(data_tgz), mode="r:gz") as tf:
               members = {m.name.lstrip("./"): m for m in tf.getmembers() if m.isfile()}
               for notice in ("LICENSE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md"):

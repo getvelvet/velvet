@@ -85,7 +85,7 @@ def parse_zig_jni_exports(path: pathlib.Path) -> dict[str, tuple[list[str], str]
     text = strip_comments(path.read_text(encoding="utf-8"))
     out: dict[str, tuple[list[str], str]] = {}
     pat = re.compile(
-        r"pub\s+export\s+fn\s+Java_dev_bread_velvet_VelvetNativeBridge_(\w+)\s*\(([^)]*)\)\s*callconv\([^\)]+\)\s*([A-Za-z0-9_.]+)",
+        r"pub\s+export\s+fn\s+Java_tv_getvelvet_VelvetNativeBridge_(\w+)\s*\(([^)]*)\)\s*callconv\([^\)]+\)\s*([A-Za-z0-9_.]+)",
         re.S,
     )
     for m in pat.finditer(text):
@@ -161,7 +161,7 @@ def check_android_so_elf(so: pathlib.Path) -> None:
 
 
 def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
-    kt_path = ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/VelvetNativeBridge.kt"
+    kt_path = ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/VelvetNativeBridge.kt"
     zig_path = ROOT / "client-tv/engine/src/platform/jni.zig"
     kt = parse_kotlin_natives(kt_path)
     zig = parse_zig_jni_exports(zig_path)
@@ -184,9 +184,9 @@ def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
             if len(line.split()) >= 3
         }
         missing = [
-            f"Java_dev_bread_velvet_VelvetNativeBridge_{name}"
+            f"Java_tv_getvelvet_VelvetNativeBridge_{name}"
             for name in sorted(kt)
-            if f"Java_dev_bread_velvet_VelvetNativeBridge_{name}" not in exported
+            if f"Java_tv_getvelvet_VelvetNativeBridge_{name}" not in exported
         ]
         if missing:
             raise AssertionError(f"{so} is missing exported JNI symbols: {missing}")
@@ -195,8 +195,8 @@ def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
 
 
 def check_enum_parity() -> None:
-    proto_kt = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/VelvetProtocol.kt").read_text(encoding="utf-8")
-    nav_kt = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/NavSoundConfig.kt").read_text(encoding="utf-8")
+    proto_kt = (ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/VelvetProtocol.kt").read_text(encoding="utf-8")
+    nav_kt = (ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/NavSoundConfig.kt").read_text(encoding="utf-8")
     types_zig = (ROOT / "client-tv/engine/src/core/types.zig").read_text(encoding="utf-8")
 
     # DpadAction
@@ -248,7 +248,7 @@ def _zig_switch_strings(block: str, fn: str) -> dict[str, str]:
 def check_caption_enum_parity() -> None:
     """Settings ride the wire as strings: Kotlin CaptionStyle/CaptionColor must accept exactly
     what Zig SubtitleStyle/SubtitleColor emit, in the same order and with the same labels."""
-    cfg_kt = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/CaptionConfig.kt").read_text(encoding="utf-8")
+    cfg_kt = (ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/CaptionConfig.kt").read_text(encoding="utf-8")
     types_zig = (ROOT / "client-tv/engine/src/core/types.zig").read_text(encoding="utf-8")
     pairs = [("CaptionStyle", "SubtitleStyle"), ("CaptionColor", "SubtitleColor")]
     for kt_name, zig_name in pairs:
@@ -453,7 +453,7 @@ def check_art_container_parity() -> None:
     rs_etc2 = (ROOT / "crates/velvet-artwork/src/etc2.rs").read_text(encoding="utf-8")
     rs_art_lib = (ROOT / "crates/velvet-artwork/src/lib.rs").read_text(encoding="utf-8")
     zig_tex = (ROOT / "client-tv/engine/src/render/textures.zig").read_text(encoding="utf-8")
-    kt_etc2 = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/Etc2Art.kt").read_text(encoding="utf-8")
+    kt_etc2 = (ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/Etc2Art.kt").read_text(encoding="utf-8")
 
     def eq(name: str, values: dict[str, str]) -> None:
         if len(set(values.values())) != 1:

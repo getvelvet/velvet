@@ -44,7 +44,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEBOS_LOCAL_DIR = REPO_ROOT / "client-tv" / "webos"
-WEBOS_APP_ID = "dev.bread.velvet"
+WEBOS_APP_ID = "tv.getvelvet"
 WEBOS_REMOTE_APP_DIR = f"/media/developer/apps/usr/palm/applications/{WEBOS_APP_ID}"
 WEBOS_ALLOWED_TOP = {"appinfo.json", "index.html", "styles.css", "assets", "audio", "fonts", "js", "wasm"}
 
@@ -213,7 +213,7 @@ def evaluate_android_safety(power_out: str, window_out: str, audio_out: str, cec
         if "state:started" in line and ("USAGE_MEDIA" in line or "CONTENT_TYPE_MOVIE" in line):
             active_media_tracks.append(line.strip()[:120])
 
-    is_velvet_focused = "dev.bread.velvet" in focused_app
+    is_velvet_focused = "tv.getvelvet" in focused_app
     other_media_active = (
         wakefulness == "Awake"
         and bool(focused_app)
@@ -448,8 +448,8 @@ def probe_android_tv(
 
     _, pkg_out, _ = adb_shell(
         serial,
-        'dumpsys package dev.bread.velvet | grep -E "versionName|versionCode|lastUpdateTime|primaryCpuAbi" | head -n 8; '
-        'APK=$(pm path dev.bread.velvet | sed "s/package://"); '
+        'dumpsys package tv.getvelvet | grep -E "versionName|versionCode|lastUpdateTime|primaryCpuAbi" | head -n 8; '
+        'APK=$(pm path tv.getvelvet | sed "s/package://"); '
         'echo "APK_PATH=$APK"; '
         'if [ -n "$APK" ]; then '
         '  sha256sum "$APK"; '
@@ -514,13 +514,13 @@ def probe_android_tv(
         "hw_audio_dts": "audio/vnd.dts" in codecs_out or "AUDIO_FORMAT_DTS" in ap_out,
     }
 
-    _, mem_out, _ = adb_shell(serial, "dumpsys meminfo dev.bread.velvet 2>/dev/null | head -n 35")
+    _, mem_out, _ = adb_shell(serial, "dumpsys meminfo tv.getvelvet 2>/dev/null | head -n 35")
     report["meminfo"] = parse_android_meminfo(mem_out)
 
     # Optional non-destructive D-pad browse sweep ONLY if safe and explicitly requested
     can_sweep = allow_input and (safety["safe_for_input_now"] or (force_interrupt and not safety["is_cec_dongle"]))
     if allow_input and allow_wake and safety["wakefulness"] != "Awake" and not safety["other_media_active"]:
-        adb_shell(serial, "input keyevent KEYCODE_WAKEUP && sleep 1 && am start -n dev.bread.velvet/.MainActivity")
+        adb_shell(serial, "input keyevent KEYCODE_WAKEUP && sleep 1 && am start -n tv.getvelvet/.MainActivity")
         time.sleep(2.5)
         can_sweep = True
 
@@ -556,7 +556,7 @@ def probe_android_tv(
     velvet_crashes = [
         ln.strip()[:200]
         for ln in log_out.splitlines()
-        if ("AndroidRuntime" in ln or "DEBUG" in ln) and "dev.bread.velvet" in ln
+        if ("AndroidRuntime" in ln or "DEBUG" in ln) and "tv.getvelvet" in ln
     ]
     state_events = []
     for ln in log_out.splitlines():
@@ -626,7 +626,7 @@ except Exception as exc:
     print(json.dumps(result))
     sys.exit(0)
 
-velvet_target = next((t for t in targets if "dev.bread.velvet" in (t.get("url") or "") or t.get("description") == "dev.bread.velvet"), None)
+velvet_target = next((t for t in targets if "tv.getvelvet" in (t.get("url") or "") or t.get("description") == "tv.getvelvet"), None)
 if not velvet_target:
     result["error"] = "velvet_cdp_target_not_found"
     print(json.dumps(result))
@@ -848,7 +848,7 @@ s.close()
 for p in glob.glob("/proc/[0-9]*/cmdline"):
     try:
         cmd = open(p, "rb").read().decode("utf-8", "replace")
-        if "app-id=dev.bread.velvet" in cmd:
+        if "app-id=tv.getvelvet" in cmd:
             pid = int(p.split("/")[2])
             st = open(f"/proc/{pid}/status").read()
             rss_kb = 0

@@ -1,0 +1,1225 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package tv.getvelvet
+
+import android.net.Uri
+import android.os.SystemClock
+import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.CRC32
+
+/**
+ * Accelerates progressive Matroska (`.mkv`) playback startup on Fire TV without bypassing
+ * [PlaybackHttp]'s DNS/redirect guards:
+ *
+ * 1. **Zero-EOF-Seek Fast-Start (`FLAG_DISABLE_SEEK_FOR_CUES` + [DeferredCuesSeekMap]):**
+ *    On cold uncached `0:00` opens (and on any VKC2 capsule hit with a pre-decoded video-only
+ *    [MkvSeekIndex]), `MatroskaExtractor` skips the EOF `Cues` detour completely and rolls
+ *    straight from `EBML -> Info -> Tracks -> Cluster 1` on a single continuous HTTP GET (0 extra
+ *    RTTs, 0 closes, 0 drains). After Frame 0 renders on a cold open, a single background Range
+ *    GET hydrates video-only keyframes into [DeferredCuesSeekMap] and persists a compact VKC2
+ *    capsule (`head + SeekIndex`) for instant future resumes.
+ *
+ * 2. **Speculative Early Continuation Pre-Open on Capsule Hits:**
+ *    As soon as [armSession] hits a cached capsule (both `src=cdn` and `src=lan`), it opens the
+ *    exact continuation Range (`headBytes.size` for `0:00`, or the keyframe's `clusterFileOffset`
+ *    for mid-movie resume) on a background thread so upstream RTT + first Cluster bytes arrive in
+ *    parallel with Media3 `tracks` + OMX `vdec` initialization.
+ *
+ * 3. **Bounded-Range Keep-Alive Fallback:**
+ *    For cold uncached mid-movie resumes (`startPositionMs > 0` with no cached [MkvSeekIndex]),
+ *    falls back cleanly to stock `MatroskaExtractor` + bounded-Range keep-alive so resumes always
+ *    land accurately on the requested timestamp and save a VKC2 capsule afterward.
+ */
+internal class MkvIgnitionController(
+    cacheDir: File,
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+) {
+    private val cache = MkvIgnitionCache(File(cacheDir, "mkv-capsules"))
+    private val bgExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "velvet-mkv-bg").apply { isDaemon = true }
+    }
+
+    @Volatile private var activeSession: ArmedSession? = null
+    @Volatile private var upstreamFactoryRef: HttpDataSource.Factory? = null
+
+    /** Result of peeking a cached capsule before `/api/v1/streams/play`. */
+    internal data class PlayIgnitionHints(
+        val skipHeadBytes: Long?,
+        val resumeByteOffset: Long?,
+        val snappedStartMs: Long?,
+    )
+
+    internal class PreopenedRange(
+        val url: String,
+        val position: Long,
+        private val awaitTimeoutMs: Long = PREOPEN_AWAIT_MS,
+    ) {
+        private val lock = Any()
+        private val ready = CountDownLatch(1)
+
+        // All state transitions below are guarded by `lock`.
+        private var state: State = State.OPENING
+        private var dataSource: HttpDataSource? = null
+        private var openResult: Long = C.LENGTH_UNSET.toLong()
+        var error: Throwable? = null
+            private set
+
+        private enum class State {
+            OPENING,
+            READY,
+            CLAIMED,
+            CLOSED,
+        }
+
+        fun start(factory: HttpDataSource.Factory, executor: java.util.concurrent.Executor) {
+            val shouldRun = synchronized(lock) { state == State.OPENING }
+            if (!shouldRun) {
+                ready.countDown()
+                return
+            }
+            try {
+                executor.execute {
+                    val stillOpening = synchronized(lock) { state == State.OPENING }
+                    if (!stillOpening) {
+                        ready.countDown()
+                        return@execute
+                    }
+                    val ds = factory.createDataSource()
+                    var closeAfterUnlock = false
+                    try {
+                        val spec = DataSpec.Builder()
+                            .setUri(Uri.parse(url))
+                            .setPosition(position)
+                            .setLength(C.LENGTH_UNSET.toLong())
+                            .build()
+                        val ret = ds.open(spec)
+                        synchronized(lock) {
+                            if (state == State.OPENING) {
+                                dataSource = ds
+                                openResult = ret
+                                state = State.READY
+                            } else {
+                                // Cancelled or timed-out claim already moved state to CLOSED.
+                                closeAfterUnlock = true
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        closeAfterUnlock = true
+                        synchronized(lock) {
+                            error = t
+                            if (state == State.OPENING) state = State.CLOSED
+                        }
+                    } finally {
+                        ready.countDown()
+                        if (closeAfterUnlock) {
+                            runCatching { ds.close() }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                synchronized(lock) {
+                    error = t
+                    if (state == State.OPENING) state = State.CLOSED
+                }
+                ready.countDown()
+            }
+        }
+
+        /** Claims the pre-opened [HttpDataSource] if it matches `(url, position)`. */
+        fun claim(reqUrl: String, reqPos: Long): Pair<HttpDataSource, Long>? {
+            if (reqUrl != url || reqPos != position) return null
+            val completed = runCatching { ready.await(awaitTimeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            var toClose: HttpDataSource? = null
+            val result = synchronized(lock) {
+                if (completed && state == State.READY) {
+                    val ds = dataSource
+                    dataSource = null
+                    if (ds != null) {
+                        state = State.CLAIMED
+                        ds to openResult
+                    } else {
+                        state = State.CLOSED
+                        null
+                    }
+                } else {
+                    if (state == State.OPENING || state == State.READY) {
+                        toClose = dataSource
+                        dataSource = null
+                        state = State.CLOSED
+                    }
+                    null
+                }
+            }
+            if (toClose != null) {
+                runCatching { toClose!!.close() }
+            }
+            return result
+        }
+
+        fun cancel() {
+            val toClose = synchronized(lock) {
+                if (state == State.CLAIMED || state == State.CLOSED) {
+                    null
+                } else {
+                    val ds = dataSource
+                    dataSource = null
+                    state = State.CLOSED
+                    ds
+                }
+            }
+            // Wake any thread blocked inside `claim()` immediately instead of waiting out the timeout.
+            ready.countDown()
+            if (toClose != null) {
+                runCatching { toClose.close() }
+            }
+        }
+
+        companion object {
+            private const val PREOPEN_AWAIT_MS = 1_500L
+        }
+    }
+
+    internal class ArmedSession(
+        val url: String,
+        val capsuleKey: String?,
+        val isMkv: Boolean,
+        val isLanUrl: Boolean,
+        val fastStartEnabled: Boolean,
+        @Volatile var cachedCapsule: MkvIgnitionCapsule?,
+    ) {
+        @Volatile var knownTotalLength: Long = cachedCapsule?.totalLength ?: C.LENGTH_UNSET.toLong()
+        @Volatile var rangeSupported: Boolean = true
+        @Volatile var hasCompletedCuesProbe: Boolean = false
+        @Volatile var hasStreamedCluster: Boolean = false
+        @Volatile var capsuleInvalidated: Boolean = false
+        @Volatile var capsuleSaved: Boolean = false
+        @Volatile var deferredSeekMap: DeferredCuesSeekMap? = null
+        @Volatile var preopenedRange: PreopenedRange? = null
+
+        val capsuleHits = AtomicInteger(0)
+        val boundedReuses = AtomicInteger(0)
+        val drainedBytes = AtomicLong(0L)
+        val preopenAdopted = AtomicBoolean(false)
+        val cuesHydrationStarted = AtomicBoolean(false)
+        val firstFrameSeen = AtomicBoolean(false)
+
+        // Collected during a cold MKV open (single playback loader thread, guarded by monitor for safety).
+        private val lock = Any()
+        private var teedHead: ByteArray? = null
+        private var teedCuesOffset: Long = -1L
+        private var teedCues: ByteArray? = null
+        private var teedSeekIndex: MkvSeekIndex? = cachedCapsule?.seekIndex
+
+        fun recordHead(bytes: ByteArray) {
+            if (bytes.isEmpty()) return
+            synchronized(lock) {
+                val cur = teedHead
+                if (cur == null || bytes.size > cur.size) {
+                    teedHead = bytes
+                }
+            }
+        }
+
+        fun getTeedHead(): ByteArray? = synchronized(lock) { teedHead }
+
+        fun recordCues(offset: Long, bytes: ByteArray) {
+            if (offset <= 0L || bytes.isEmpty()) return
+            synchronized(lock) {
+                if (teedCues == null || bytes.size > teedCues!!.size) {
+                    teedCuesOffset = offset
+                    teedCues = bytes
+                }
+            }
+        }
+
+        fun recordSeekIndex(index: MkvSeekIndex) {
+            synchronized(lock) {
+                teedSeekIndex = index
+            }
+        }
+
+        fun buildSaveableCapsule(): MkvIgnitionCapsule? {
+            val key = capsuleKey ?: return null
+            val total = knownTotalLength
+            if (total <= 0L || capsuleInvalidated) return null
+            return synchronized(lock) {
+                val head = teedHead ?: return null
+                val cues = teedCues ?: ByteArray(0)
+                val cuesOff = if (cues.isNotEmpty()) teedCuesOffset else -1L
+                val parsedIndex = teedSeekIndex ?: if (cues.isNotEmpty()) {
+                    MkvEbmlParser.parseHead(head, total)?.let { h ->
+                        MkvEbmlParser.parseCues(
+                            cuesBytes = cues,
+                            segmentDataOffset = h.segmentDataOffset,
+                            timecodeScaleNs = h.timecodeScaleNs,
+                            videoTrackNumber = h.videoTrackNumber,
+                            firstClusterOffset = h.firstClusterOffset,
+                            durationUs = h.durationUs,
+                        )
+                    }
+                } else {
+                    null
+                }
+                // Once we have a compact binary SeekIndex, we no longer need to persist 1 MiB of
+                // raw EBML Cues bytes on disk — keeping capsules ~520 KiB and parse-free!
+                val storeCuesBytes = if (parsedIndex != null) ByteArray(0) else cues
+                MkvIgnitionCapsule(
+                    key = key,
+                    totalLength = total,
+                    headBytes = head,
+                    cuesOffset = cuesOff,
+                    cuesBytes = storeCuesBytes,
+                    seekIndex = parsedIndex,
+                )
+            }
+        }
+
+        fun hasBothHeadAndCues(): Boolean = synchronized(lock) {
+            teedHead != null && (teedCues != null || teedSeekIndex != null)
+        }
+
+        fun cancelPreopen() {
+            val p = preopenedRange
+            preopenedRange = null
+            p?.cancel()
+        }
+
+        fun summary(): String {
+            if (!isMkv) return "capsule=bypass"
+            val state = when {
+                capsuleInvalidated -> "invalidated"
+                capsuleHits.get() > 0 -> "hit(${capsuleHits.get()})"
+                capsuleKey != null -> "miss"
+                else -> "nokey"
+            }
+            val drainKb = drainedBytes.get() / 1024L
+            val fs = if (fastStartEnabled) 1 else 0
+            val po = if (preopenAdopted.get()) 1 else 0
+            return "capsule=$state faststart=$fs preopen=$po bounded=${boundedReuses.get()} drain_kb=$drainKb"
+        }
+    }
+
+    /** Starts loading a disk capsule off the main thread in parallel with `/api/v1/streams/play`. */
+    fun prefetchCapsuleAsync(capsuleKey: String?) {
+        if (capsuleKey == null || bgExecutor.isShutdown) return
+        if (cache.peekMemory(capsuleKey) != null) return
+        runCatching {
+            bgExecutor.execute {
+                runCatching { loadAndUpgradeCapsule(capsuleKey) }
+            }
+        }
+    }
+
+    /**
+     * Computes Brain `IgnitionHint` fields (`skip_head_bytes`, `resume_byte_offset`) and optional
+     * keyframe-snapped start timestamp from an already-loaded capsule without blocking the UI
+     * thread on disk I/O if not yet in memory.
+     */
+    fun peekPlayHints(capsuleKey: String?, startPositionSecs: Double): PlayIgnitionHints {
+        if (capsuleKey == null) return PlayIgnitionHints(null, null, null)
+        val cap = cache.peekMemory(capsuleKey) ?: return PlayIgnitionHints(null, null, null)
+        val skipHead = cap.headBytes.size.toLong().takeIf { it > 0L }
+        if (startPositionSecs > 0.5) {
+            val sync = cap.seekIndex?.findSyncPoint((startPositionSecs * 1_000_000.0).toLong())
+            if (sync != null && sync.second in 1 until cap.totalLength) {
+                return PlayIgnitionHints(
+                    skipHeadBytes = skipHead,
+                    resumeByteOffset = sync.second,
+                    snappedStartMs = (sync.first / 1000L).coerceAtLeast(0L),
+                )
+            }
+        }
+        return PlayIgnitionHints(
+            skipHeadBytes = skipHead,
+            resumeByteOffset = null,
+            snappedStartMs = null,
+        )
+    }
+
+    /**
+     * Arms the controller for the next playback item before `ExoPlayer.prepare()`.
+     * Returns the effective start position in ms (snapped to the preceding video keyframe when a
+     * cached [MkvSeekIndex] is available for a mid-movie resume).
+     */
+    fun armSession(
+        url: String,
+        capsuleKey: String?,
+        isMkv: Boolean,
+        startPositionMs: Long = 0L,
+        isLanUrl: Boolean = isLocalLanStreamUrl(url),
+        enableFastStart: Boolean = false,
+    ): Long {
+        activeSession?.cancelPreopen()
+        val loaded = if (isMkv && capsuleKey != null) loadAndUpgradeCapsule(capsuleKey) else null
+        val seekIndex = loaded?.seekIndex
+        // Fast-start (FLAG_DISABLE_SEEK_FOR_CUES) is strictly safe for:
+        //   (a) 0:00 starts (cold or cached), and
+        //   (b) mid-movie resumes when a verified video-keyframe SeekIndex is already in hand.
+        // Cold uncached mid-movie resumes use stock MatroskaExtractor so EOF Cues is read first.
+        val fastStart = enableFastStart && isMkv && (startPositionMs <= 0L || seekIndex != null)
+
+        var effectiveStartMs = startPositionMs
+        var preopenOffset: Long? = null
+        if (loaded != null && isMkv) {
+            if (startPositionMs > 500L && seekIndex != null) {
+                val sync = seekIndex.findSyncPoint(startPositionMs * 1000L)
+                if (sync != null && sync.second in 1 until loaded.totalLength) {
+                    effectiveStartMs = (sync.first / 1000L).coerceAtLeast(0L)
+                    preopenOffset = sync.second
+                }
+            } else if (startPositionMs <= 0L && loaded.headBytes.isNotEmpty() && loaded.headBytes.size.toLong() < loaded.totalLength) {
+                preopenOffset = loaded.headBytes.size.toLong()
+            }
+        }
+
+        val session = ArmedSession(
+            url = url,
+            capsuleKey = capsuleKey,
+            isMkv = isMkv,
+            isLanUrl = isLanUrl,
+            fastStartEnabled = fastStart,
+            cachedCapsule = loaded,
+        )
+
+        // Start speculative continuation GET in parallel with ExoPlayer tracks + vdec init!
+        val factory = upstreamFactoryRef
+        if (preopenOffset != null && factory != null && !bgExecutor.isShutdown) {
+            val pre = PreopenedRange(url, preopenOffset)
+            session.preopenedRange = pre
+            pre.start(factory, bgExecutor)
+        }
+
+        activeSession = session
+        return effectiveStartMs
+    }
+
+    private fun loadAndUpgradeCapsule(capsuleKey: String): MkvIgnitionCapsule? {
+        val cap = cache.load(capsuleKey) ?: return null
+        if (cap.seekIndex != null || cap.cuesBytes.isEmpty()) return cap
+        // One-time upgrade of legacy VKC1 capsule (head + raw Cues) -> VKC2 (head + compact SeekIndex).
+        val headInfo = MkvEbmlParser.parseHead(cap.headBytes, cap.totalLength) ?: return cap
+        val idx = MkvEbmlParser.parseCues(
+            cuesBytes = cap.cuesBytes,
+            segmentDataOffset = headInfo.segmentDataOffset,
+            timecodeScaleNs = headInfo.timecodeScaleNs,
+            videoTrackNumber = headInfo.videoTrackNumber,
+            firstClusterOffset = headInfo.firstClusterOffset,
+            durationUs = headInfo.durationUs,
+        ) ?: return cap
+        val upgraded = cap.copy(cuesBytes = ByteArray(0), seekIndex = idx)
+        cache.saveAsync(upgraded)
+        return upgraded
+    }
+
+    fun shouldUseFastStart(): Boolean = activeSession?.fastStartEnabled == true
+
+    /** Called by [FastStartMatroskaExtractor] when `MatroskaExtractor` hits Cluster 1. */
+    fun createDeferredSeekMap(durationUs: Long, firstClusterOffset: Long): DeferredCuesSeekMap {
+        val session = activeSession
+        val initialIdx = session?.cachedCapsule?.seekIndex
+        val map = DeferredCuesSeekMap(
+            initialDurationUs = durationUs,
+            firstClusterOffset = firstClusterOffset,
+            initialIndex = initialIdx,
+        )
+        if (session != null) {
+            session.deferredSeekMap = map
+            if (initialIdx == null && session.firstFrameSeen.get()) {
+                maybeStartDeferredCuesHydration(session)
+            }
+        } else {
+            map.markUnavailable()
+        }
+        return map
+    }
+
+    /**
+     * Called once the first video frame has been rendered. For cold `0:00` fast-start plays,
+     * kicks off the out-of-band EOF `Cues` fetch so scrubbing gets exact keyframes and future
+     * plays hit the VKC2 disk capsule — without ever stealing bandwidth from Frame 0.
+     */
+    fun onFirstFrameRendered() {
+        val session = activeSession ?: return
+        session.firstFrameSeen.set(true)
+        if (session.fastStartEnabled && session.cachedCapsule?.seekIndex == null) {
+            maybeStartDeferredCuesHydration(session)
+        }
+    }
+
+    internal fun maybeStartDeferredCuesHydration(session: ArmedSession) {
+        if (!session.fastStartEnabled || session.cachedCapsule?.seekIndex != null) return
+        if (!session.firstFrameSeen.get()) return
+        val head = session.getTeedHead() ?: return
+        val total = session.knownTotalLength
+        if (total <= HEAD_WINDOW_BYTES) {
+            session.deferredSeekMap?.markUnavailable()
+            return
+        }
+        val factory = upstreamFactoryRef ?: run {
+            session.deferredSeekMap?.markUnavailable()
+            return
+        }
+        if (bgExecutor.isShutdown) {
+            session.deferredSeekMap?.markUnavailable()
+            return
+        }
+        if (!session.cuesHydrationStarted.compareAndSet(false, true)) return
+
+        try {
+            bgExecutor.execute {
+            val map = session.deferredSeekMap
+            try {
+                val headInfo = MkvEbmlParser.parseHead(head, total)
+                if (headInfo == null || headInfo.cuesFileOffset <= 0L || headInfo.cuesFileOffset >= total) {
+                    map?.markUnavailable()
+                    return@execute
+                }
+                val cuesOff = headInfo.cuesFileOffset
+                val cuesLen = minOf(DEFERRED_CUES_MAX_BYTES, total - cuesOff)
+                val ds = factory.createDataSource()
+                val out = ByteArrayOutputStream(cuesLen.coerceAtMost(512L * 1024L).toInt())
+                try {
+                    val spec = DataSpec.Builder()
+                        .setUri(Uri.parse(session.url))
+                        .setPosition(cuesOff)
+                        .setLength(cuesLen)
+                        .build()
+                    ds.open(spec)
+                    val buf = ByteArray(32 * 1024)
+                    var remaining = cuesLen
+                    while (remaining > 0L) {
+                        val n = ds.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        remaining -= n
+                    }
+                } finally {
+                    runCatching { ds.close() }
+                }
+                val cuesBytes = out.toByteArray()
+                val seekIdx = MkvEbmlParser.parseCues(
+                    cuesBytes = cuesBytes,
+                    segmentDataOffset = headInfo.segmentDataOffset,
+                    timecodeScaleNs = headInfo.timecodeScaleNs,
+                    videoTrackNumber = headInfo.videoTrackNumber,
+                    firstClusterOffset = headInfo.firstClusterOffset,
+                    durationUs = headInfo.durationUs,
+                )
+                if (seekIdx != null && seekIdx.size > 0) {
+                    map?.install(seekIdx)
+                    session.recordCues(cuesOff, cuesBytes)
+                    session.recordSeekIndex(seekIdx)
+                    if (!session.capsuleSaved) {
+                        session.buildSaveableCapsule()?.let { cap ->
+                            session.capsuleSaved = true
+                            cache.saveAsync(cap)
+                        }
+                    }
+                } else {
+                    map?.markUnavailable()
+                }
+            } catch (_: Throwable) {
+                map?.markUnavailable()
+            }
+        }
+        } catch (_: Throwable) {
+            session.deferredSeekMap?.markUnavailable()
+        }
+    }
+
+    fun clearSession() {
+        activeSession?.cancelPreopen()
+        activeSession?.deferredSeekMap?.markUnavailable()
+        activeSession = null
+    }
+
+    /** Shuts down background executors and releases any active pre-opened upstream socket. */
+    fun release() {
+        clearSession()
+        bgExecutor.shutdownNow()
+        cache.release()
+    }
+
+    internal fun isReleased(): Boolean = bgExecutor.isShutdown && cache.isReleased()
+
+    fun currentSummary(): String = activeSession?.summary() ?: "capsule=none"
+
+    fun wrapFactory(upstreamFactory: HttpDataSource.Factory): DataSource.Factory {
+        upstreamFactoryRef = upstreamFactory
+        return DataSource.Factory {
+            MkvIgnitionDataSource(
+                upstream = upstreamFactory.createDataSource(),
+                sessionProvider = { activeSession },
+                cache = cache,
+                controller = this,
+                clockMs = clockMs,
+            )
+        }
+    }
+
+    companion object {
+        const val HEAD_WINDOW_BYTES: Long = 512L * 1024L
+        const val CUES_WINDOW_BYTES: Long = 1024L * 1024L
+        const val DEFERRED_CUES_MAX_BYTES: Long = 2L * 1024L * 1024L
+        const val CUES_TAIL_MAX_DISTANCE: Long = 4L * 1024L * 1024L
+        const val MAX_DRAIN_BYTES: Long = 512L * 1024L
+        const val MAX_DRAIN_MS: Long = 150L
+
+        fun buildCapsuleKey(infoHash: String?, fileIdx: Int?): String? {
+            val hash = infoHash?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+            return "$hash:${fileIdx ?: -1}"
+        }
+
+        fun inferContainerMimeType(url: String?, filename: String?): String? {
+            val candidates = listOfNotNull(
+                filename?.trim()?.takeIf { it.isNotEmpty() },
+                url?.substringBefore('?')?.substringBefore('#')?.substringAfterLast('/'),
+            )
+            for (name in candidates) {
+                val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+                when (ext) {
+                    "mkv", "mka", "mks" -> return MimeTypes.VIDEO_MATROSKA
+                    "mp4", "m4v" -> return MimeTypes.VIDEO_MP4
+                    "webm" -> return MimeTypes.VIDEO_WEBM
+                }
+            }
+            return null
+        }
+
+        fun isLocalLanStreamUrl(url: String?): Boolean =
+            url != null && url.contains("/api/v1/streams/lan/")
+
+        internal fun parseContentRangeTotal(headers: Map<String, List<String>>): Long {
+            val raw = headers.entries
+                .firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
+                ?.value
+                ?.firstOrNull()
+                ?: return C.LENGTH_UNSET.toLong()
+            val slash = raw.lastIndexOf('/')
+            if (slash < 0 || slash + 1 >= raw.length) return C.LENGTH_UNSET.toLong()
+            val totalStr = raw.substring(slash + 1).trim()
+            if (totalStr == "*") return C.LENGTH_UNSET.toLong()
+            return totalStr.toLongOrNull() ?: C.LENGTH_UNSET.toLong()
+        }
+    }
+}
+
+internal data class MkvIgnitionCapsule(
+    val key: String,
+    val totalLength: Long,
+    val headBytes: ByteArray,
+    val cuesOffset: Long,
+    val cuesBytes: ByteArray,
+    val seekIndex: MkvSeekIndex? = null,
+) {
+    /** Returns `(bytes, offsetWithinBytes)` if [position] falls inside a cached window, else null. */
+    fun sliceFor(position: Long): Pair<ByteArray, Int>? {
+        if (position in 0L until headBytes.size.toLong()) {
+            return headBytes to position.toInt()
+        }
+        if (cuesOffset > 0L && cuesBytes.isNotEmpty()) {
+            val rel = position - cuesOffset
+            if (rel in 0L until cuesBytes.size.toLong()) {
+                return cuesBytes to rel.toInt()
+            }
+        }
+        return null
+    }
+}
+
+internal class MkvIgnitionCache(
+    private val dir: File,
+    private val maxDiskBytes: Long = 16L * 1024L * 1024L,
+    private val maxMemEntries: Int = 4,
+) {
+    private val memLock = Any()
+    private val memLru = object : LinkedHashMap<String, MkvIgnitionCapsule>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MkvIgnitionCapsule>?): Boolean =
+            size > maxMemEntries
+    }
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "velvet-mkv-capsule-io").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+    }
+
+    fun peekMemory(key: String): MkvIgnitionCapsule? = synchronized(memLock) { memLru[key] }
+
+    fun load(key: String): MkvIgnitionCapsule? {
+        synchronized(memLock) {
+            memLru[key]?.let { return it }
+        }
+        val file = fileFor(key)
+        if (!file.isFile) return null
+        val loaded = readCapsuleFile(file, key)
+        if (loaded == null) {
+            runCatching { file.delete() }
+            return null
+        }
+        runCatching { file.setLastModified(System.currentTimeMillis()) }
+        synchronized(memLock) { memLru[key] = loaded }
+        return loaded
+    }
+
+    fun saveAsync(capsule: MkvIgnitionCapsule) {
+        synchronized(memLock) { memLru[capsule.key] = capsule }
+        if (ioExecutor.isShutdown) return
+        runCatching {
+            ioExecutor.execute {
+                runCatching { saveBlocking(capsule) }
+            }
+        }
+    }
+
+    fun saveBlocking(capsule: MkvIgnitionCapsule) {
+        synchronized(memLock) { memLru[capsule.key] = capsule }
+        if (!dir.exists()) dir.mkdirs()
+        val target = fileFor(capsule.key)
+        val tmp = File(dir, "${target.name}.tmp")
+        val payload = encodeCapsule(capsule)
+        tmp.writeBytes(payload)
+        if (!tmp.renameTo(target)) {
+            target.writeBytes(payload)
+            tmp.delete()
+        }
+        evictIfNeeded()
+    }
+
+    fun invalidate(key: String) {
+        synchronized(memLock) { memLru.remove(key) }
+        if (ioExecutor.isShutdown) return
+        runCatching {
+            ioExecutor.execute {
+                runCatching { fileFor(key).delete() }
+            }
+        }
+    }
+
+    fun release() {
+        ioExecutor.shutdown()
+    }
+
+    internal fun isReleased(): Boolean = ioExecutor.isShutdown
+
+    private fun fileFor(key: String): File {
+        val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+        val hex = digest.take(16).joinToString("") { "%02x".format(it) }
+        return File(dir, "$hex.cap")
+    }
+
+    private fun evictIfNeeded() {
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".cap") } ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= maxDiskBytes) return
+        val sorted = files.sortedBy { it.lastModified() }
+        for (f in sorted) {
+            if (total <= maxDiskBytes) break
+            val len = f.length()
+            if (f.delete()) total -= len
+        }
+    }
+
+    companion object {
+        private const val MAGIC_V1 = 0x564B4331 // "VKC1"
+        private const val MAGIC_V2 = 0x564B4332 // "VKC2"
+        private const val MAX_WINDOW_BYTES = 2 * 1024 * 1024
+
+        internal fun encodeCapsule(c: MkvIgnitionCapsule): ByteArray {
+            val idxBytes = c.seekIndex?.encode() ?: ByteArray(0)
+            val body = ByteArrayOutputStream(36 + c.headBytes.size + c.cuesBytes.size + idxBytes.size)
+            DataOutputStream(body).use { out ->
+                out.writeInt(MAGIC_V2)
+                out.writeLong(c.totalLength)
+                out.writeInt(c.headBytes.size)
+                out.write(c.headBytes)
+                out.writeLong(c.cuesOffset)
+                out.writeInt(c.cuesBytes.size)
+                out.write(c.cuesBytes)
+                out.writeInt(idxBytes.size)
+                out.write(idxBytes)
+            }
+            val bytes = body.toByteArray()
+            val crc = CRC32().apply { update(bytes) }.value.toInt()
+            val out = ByteArray(bytes.size + 4)
+            System.arraycopy(bytes, 0, out, 0, bytes.size)
+            out[bytes.size] = (crc ushr 24).toByte()
+            out[bytes.size + 1] = (crc ushr 16).toByte()
+            out[bytes.size + 2] = (crc ushr 8).toByte()
+            out[bytes.size + 3] = crc.toByte()
+            return out
+        }
+
+        internal fun readCapsuleFile(file: File, key: String): MkvIgnitionCapsule? = runCatching {
+            val raw = file.readBytes()
+            if (raw.size < 28) return null
+            val bodyLen = raw.size - 4
+            val expectedCrc = ((raw[bodyLen].toInt() and 0xFF) shl 24) or
+                ((raw[bodyLen + 1].toInt() and 0xFF) shl 16) or
+                ((raw[bodyLen + 2].toInt() and 0xFF) shl 8) or
+                (raw[bodyLen + 3].toInt() and 0xFF)
+            val actualCrc = CRC32().apply { update(raw, 0, bodyLen) }.value.toInt()
+            if (expectedCrc != actualCrc) return null
+
+            DataInputStream(raw.inputStream(0, bodyLen)).use { inp ->
+                val magic = inp.readInt()
+                if (magic != MAGIC_V1 && magic != MAGIC_V2) return null
+                val totalLen = inp.readLong()
+                if (totalLen <= 0L) return null
+                val headLen = inp.readInt()
+                if (headLen <= 0 || headLen > MAX_WINDOW_BYTES) return null
+                val head = ByteArray(headLen)
+                inp.readFully(head)
+                val cuesOff = inp.readLong()
+                val cuesLen = inp.readInt()
+                if (cuesLen < 0 || cuesLen > MAX_WINDOW_BYTES) return null
+                val cues = ByteArray(cuesLen)
+                if (cuesLen > 0) inp.readFully(cues)
+                val seekIndex = if (magic == MAGIC_V2) {
+                    val idxLen = inp.readInt()
+                    if (idxLen < 0 || idxLen > MAX_WINDOW_BYTES) return null
+                    if (idxLen > 0) {
+                        val idxRaw = ByteArray(idxLen)
+                        inp.readFully(idxRaw)
+                        MkvSeekIndex.decode(idxRaw)
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+                MkvIgnitionCapsule(
+                    key = key,
+                    totalLength = totalLen,
+                    headBytes = head,
+                    cuesOffset = cuesOff,
+                    cuesBytes = cues,
+                    seekIndex = seekIndex,
+                )
+            }
+        }.getOrNull()
+    }
+}
+
+internal class MkvIgnitionDataSource(
+    private val upstream: HttpDataSource,
+    private val sessionProvider: () -> MkvIgnitionController.ArmedSession?,
+    private val cache: MkvIgnitionCache,
+    private val controller: MkvIgnitionController? = null,
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+) : DataSource {
+
+    private enum class Mode { NONE, PASSTHROUGH, PASSTHROUGH_HEAD_TEE, BOUNDED_UPSTREAM, CAPSULE_MEMORY }
+
+    private var mode: Mode = Mode.NONE
+    private var openSpec: DataSpec? = null
+    private var currentSession: MkvIgnitionController.ArmedSession? = null
+    private var currentPos: Long = 0L
+    private var virtualTotalLength: Long = C.LENGTH_UNSET.toLong()
+
+    // Active upstream (normally `upstream`, or a pre-opened speculative HttpDataSource on capsule hit)
+    private var activeUpstream: HttpDataSource = upstream
+    private var adoptedPreopen: HttpDataSource? = null
+    private var transferListenerRef: TransferListener? = null
+
+    // BOUNDED_UPSTREAM / PASSTHROUGH_HEAD_TEE state
+    private var boundedStartPos: Long = 0L
+    private var boundedIsHead: Boolean = false
+    private var boundedRemaining: Long = 0L
+    private var teeOut: ByteArrayOutputStream? = null
+    private var upstreamOpened: Boolean = false
+
+    // CAPSULE_MEMORY state
+    private var memSlice: ByteArray? = null
+    private var memOffset: Int = 0
+    private var memUri: Uri? = null
+    private var memHeaders: Map<String, List<String>> = emptyMap()
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        transferListenerRef = transferListener
+        upstream.addTransferListener(transferListener)
+    }
+
+    @Throws(IOException::class)
+    override fun open(dataSpec: DataSpec): Long {
+        mode = Mode.NONE
+        openSpec = dataSpec
+        currentPos = dataSpec.position
+        virtualTotalLength = C.LENGTH_UNSET.toLong()
+        activeUpstream = upstream
+        adoptedPreopen = null
+        upstreamOpened = false
+        teeOut = null
+        memSlice = null
+        memHeaders = emptyMap()
+
+        val session = sessionProvider()?.takeIf { it.isMkv && it.url == dataSpec.uri.toString() }
+        currentSession = session
+
+        // Non-MKV, sidecar subtitles, or explicit bounded requests pass straight through.
+        if (session == null || dataSpec.length != C.LENGTH_UNSET.toLong()) {
+            return openPassthrough(dataSpec, session)
+        }
+
+        // 1. Check Disk Ignition Capsule first (0 WAN RTTs for head + Cues on resume/rewatch!).
+        val capsule = session.cachedCapsule?.takeIf { !session.capsuleInvalidated }
+        if (capsule != null) {
+            val hit = capsule.sliceFor(dataSpec.position)
+            if (hit != null) {
+                mode = Mode.CAPSULE_MEMORY
+                memSlice = hit.first
+                memOffset = hit.second
+                memUri = dataSpec.uri
+                virtualTotalLength = capsule.totalLength
+                val endByte = (capsule.totalLength - 1L).coerceAtLeast(dataSpec.position)
+                memHeaders = mapOf(
+                    "Content-Range" to listOf("bytes ${dataSpec.position}-$endByte/${capsule.totalLength}"),
+                    "Content-Type" to listOf(MimeTypes.VIDEO_MATROSKA),
+                )
+                session.capsuleHits.incrementAndGet()
+                return (capsule.totalLength - dataSpec.position).coerceAtLeast(0L)
+            }
+        }
+
+        // 2. Zero-EOF-Seek Fast-Start on cold 0:00 open: ONE single uninterrupted HTTP GET from
+        //    byte 0 straight through Cluster 1 (no 512 KiB cap, no close/drain, no EOF seek!),
+        //    teeing the first 512 KiB in memory for post-first-frame Cues hydration + VKC2 save.
+        val isHeadProbe = dataSpec.position == 0L
+        if (isHeadProbe && session.fastStartEnabled && capsule == null) {
+            session.hasStreamedCluster = true
+            val ret = openPassthrough(dataSpec, session)
+            val total = session.knownTotalLength.takeIf { it > 0L } ?: ret
+            if (total > 0L) {
+                session.knownTotalLength = total
+                virtualTotalLength = total
+            }
+            if (session.capsuleKey != null || session.deferredSeekMap != null) {
+                mode = Mode.PASSTHROUGH_HEAD_TEE
+                boundedIsHead = true
+                boundedStartPos = 0L
+                boundedRemaining = MkvIgnitionController.HEAD_WINDOW_BYTES
+                teeOut = ByteArrayOutputStream(64 * 1024)
+            }
+            return ret
+        }
+
+        // 3. Bounded-Range Keep-Alive during stock MKV prepare (cold uncached mid-movie resume).
+        val knownTotal = session.knownTotalLength
+        val isEofCuesProbe = !isHeadProbe &&
+            !session.hasStreamedCluster &&
+            !session.hasCompletedCuesProbe &&
+            knownTotal > MkvIgnitionController.HEAD_WINDOW_BYTES &&
+            dataSpec.position > MkvIgnitionController.HEAD_WINDOW_BYTES &&
+            dataSpec.position < knownTotal &&
+            dataSpec.position >= (knownTotal * 3L) / 4L &&
+            (knownTotal - dataSpec.position) <= MkvIgnitionController.CUES_TAIL_MAX_DISTANCE
+
+        if (session.rangeSupported && (isHeadProbe || isEofCuesProbe)) {
+            val capLen = if (isHeadProbe) {
+                MkvIgnitionController.HEAD_WINDOW_BYTES
+            } else {
+                minOf(MkvIgnitionController.CUES_WINDOW_BYTES, knownTotal - dataSpec.position)
+            }
+            val boundedSpec = dataSpec.buildUpon().setLength(capLen).build()
+            val ret = upstream.open(boundedSpec)
+            upstreamOpened = true
+            val headers = upstream.responseHeaders
+            val total = MkvIgnitionController.parseContentRangeTotal(headers)
+            val is206 = upstream.responseCode == 206 && total > 0L
+
+            if (is206 && (dataSpec.position + capLen < total || isEofCuesProbe)) {
+                val activeCapsule = session.cachedCapsule
+                if (activeCapsule != null && !session.capsuleInvalidated && total != activeCapsule.totalLength) {
+                    session.capsuleInvalidated = true
+                    session.cachedCapsule = null
+                    cache.invalidate(activeCapsule.key)
+                    closeUpstreamQuietly()
+                    throw IOException("MKV capsule size mismatch: cached=${activeCapsule.totalLength} upstream=$total")
+                }
+                session.knownTotalLength = total
+                session.boundedReuses.incrementAndGet()
+                mode = Mode.BOUNDED_UPSTREAM
+                virtualTotalLength = total
+                boundedStartPos = dataSpec.position
+                boundedIsHead = isHeadProbe
+                boundedRemaining = if (ret > 0L) ret else capLen
+                if (session.capsuleKey != null && !session.capsuleInvalidated) {
+                    teeOut = ByteArrayOutputStream(boundedRemaining.coerceAtMost(MkvIgnitionController.CUES_WINDOW_BYTES).toInt())
+                }
+                return (total - dataSpec.position).coerceAtLeast(0L)
+            } else if (upstream.responseCode != 206) {
+                session.rangeSupported = false
+                closeUpstreamQuietly()
+                return openPassthrough(dataSpec, session)
+            } else {
+                mode = Mode.PASSTHROUGH
+                if (total > 0L) {
+                    session.knownTotalLength = total
+                    virtualTotalLength = total
+                }
+                return ret
+            }
+        }
+
+        // 4. Cluster streaming open: adopt speculative pre-open if matching, else open passthrough.
+        session.hasStreamedCluster = true
+        return openPassthrough(dataSpec, session)
+    }
+
+    @Throws(IOException::class)
+    private fun openPassthrough(dataSpec: DataSpec, session: MkvIgnitionController.ArmedSession?): Long {
+        mode = Mode.PASSTHROUGH
+        val claimed = session?.preopenedRange?.claim(dataSpec.uri.toString(), dataSpec.position)
+        val ret = if (claimed != null) {
+            adoptedPreopen = claimed.first
+            activeUpstream = claimed.first
+            transferListenerRef?.let { claimed.first.addTransferListener(it) }
+            session.preopenAdopted.set(true)
+            session.preopenedRange = null
+            upstreamOpened = true
+            claimed.second
+        } else {
+            if (session != null && dataSpec.position > 0L) {
+                // Request went to a different offset than our speculative pre-open: release it immediately.
+                session.cancelPreopen()
+            }
+            activeUpstream = upstream
+            val r = upstream.open(dataSpec)
+            upstreamOpened = true
+            r
+        }
+        if (session != null) {
+            val total = MkvIgnitionController.parseContentRangeTotal(activeUpstream.responseHeaders)
+            val capsule = session.cachedCapsule
+            if (capsule != null && !session.capsuleInvalidated && total > 0L && total != capsule.totalLength) {
+                session.capsuleInvalidated = true
+                session.cachedCapsule = null
+                cache.invalidate(capsule.key)
+                closeUpstreamQuietly()
+                throw IOException("MKV capsule size mismatch: cached=${capsule.totalLength} upstream=$total")
+            } else if (total > 0L) {
+                session.knownTotalLength = total
+            }
+        }
+        return ret
+    }
+
+    @Throws(IOException::class)
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        return when (mode) {
+            Mode.NONE -> C.RESULT_END_OF_INPUT
+            Mode.PASSTHROUGH -> {
+                val n = activeUpstream.read(buffer, offset, length)
+                if (n > 0) currentPos += n
+                n
+            }
+            Mode.PASSTHROUGH_HEAD_TEE -> readPassthroughHeadTee(buffer, offset, length)
+            Mode.BOUNDED_UPSTREAM -> readBounded(buffer, offset, length)
+            Mode.CAPSULE_MEMORY -> readFromCapsule(buffer, offset, length)
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun readPassthroughHeadTee(buffer: ByteArray, offset: Int, length: Int): Int {
+        val n = activeUpstream.read(buffer, offset, length)
+        if (n > 0) {
+            currentPos += n
+            val out = teeOut
+            if (out != null && boundedRemaining > 0L) {
+                val toCopy = minOf(n.toLong(), boundedRemaining).toInt()
+                out.write(buffer, offset, toCopy)
+                boundedRemaining -= toCopy
+                if (boundedRemaining <= 0L) {
+                    val bytes = out.toByteArray()
+                    teeOut = null
+                    mode = Mode.PASSTHROUGH
+                    currentSession?.let { sess ->
+                        sess.recordHead(bytes)
+                        controller?.maybeStartDeferredCuesHydration(sess)
+                    }
+                }
+            }
+        } else if (n == C.RESULT_END_OF_INPUT) {
+            val out = teeOut
+            if (out != null && out.size() > 0) {
+                val bytes = out.toByteArray()
+                teeOut = null
+                currentSession?.let { sess ->
+                    sess.recordHead(bytes)
+                    controller?.maybeStartDeferredCuesHydration(sess)
+                }
+            }
+            mode = Mode.PASSTHROUGH
+        }
+        return n
+    }
+
+    @Throws(IOException::class)
+    private fun readBounded(buffer: ByteArray, offset: Int, length: Int): Int {
+        val n = activeUpstream.read(buffer, offset, length)
+        if (n > 0) {
+            teeOut?.write(buffer, offset, n)
+            currentPos += n
+            boundedRemaining = (boundedRemaining - n).coerceAtLeast(0L)
+            return n
+        }
+        commitTeedWindow()
+        closeUpstreamQuietly()
+        val total = virtualTotalLength
+        if (total > 0L && currentPos >= total) {
+            return C.RESULT_END_OF_INPUT
+        }
+        val spec = openSpec ?: return C.RESULT_END_OF_INPUT
+        currentSession?.hasStreamedCluster = true
+        val contSpec = spec.buildUpon()
+            .setPosition(currentPos)
+            .setLength(C.LENGTH_UNSET.toLong())
+            .build()
+        openPassthrough(contSpec, currentSession)
+        val next = activeUpstream.read(buffer, offset, length)
+        if (next > 0) currentPos += next
+        return next
+    }
+
+    @Throws(IOException::class)
+    private fun readFromCapsule(buffer: ByteArray, offset: Int, length: Int): Int {
+        val slice = memSlice ?: return C.RESULT_END_OF_INPUT
+        val avail = slice.size - memOffset
+        if (avail > 0) {
+            val toCopy = minOf(length, avail)
+            System.arraycopy(slice, memOffset, buffer, offset, toCopy)
+            memOffset += toCopy
+            currentPos += toCopy
+            return toCopy
+        }
+        val total = virtualTotalLength
+        if (total > 0L && currentPos >= total) {
+            return C.RESULT_END_OF_INPUT
+        }
+        val spec = openSpec ?: return C.RESULT_END_OF_INPUT
+        val contSpec = spec.buildUpon()
+            .setPosition(currentPos)
+            .setLength(C.LENGTH_UNSET.toLong())
+            .build()
+        memSlice = null
+        openPassthrough(contSpec, currentSession)
+        val next = activeUpstream.read(buffer, offset, length)
+        if (next > 0) currentPos += next
+        return next
+    }
+
+    override fun getUri(): Uri? = when (mode) {
+        Mode.CAPSULE_MEMORY -> memUri
+        else -> activeUpstream.uri ?: openSpec?.uri
+    }
+
+    override fun getResponseHeaders(): Map<String, List<String>> {
+        val base = when (mode) {
+            Mode.CAPSULE_MEMORY -> memHeaders
+            else -> activeUpstream.responseHeaders
+        }
+        val session = currentSession ?: return base
+        if (!session.isMkv || base.isEmpty()) return base
+        val ctEntry = base.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+        val ctVal = ctEntry?.value?.firstOrNull()?.lowercase(Locale.US)
+        if (ctVal == null || ctVal.startsWith("application/octet-stream") || ctVal.startsWith("binary/octet-stream")) {
+            val enriched = LinkedHashMap(base)
+            if (ctEntry != null) enriched.remove(ctEntry.key)
+            enriched["Content-Type"] = listOf(MimeTypes.VIDEO_MATROSKA)
+            return enriched
+        }
+        return base
+    }
+
+    @Throws(IOException::class)
+    override fun close() {
+        try {
+            if (mode == Mode.BOUNDED_UPSTREAM && upstreamOpened) {
+                // Skip tail-drain on LAN Brain URLs (1 ms local socket; draining wastes up to 150 ms).
+                if (currentSession?.isLanUrl != true) {
+                    drainBoundedRemainder()
+                }
+                commitTeedWindow()
+                if (!boundedIsHead) {
+                    currentSession?.hasCompletedCuesProbe = true
+                }
+            } else if (mode == Mode.PASSTHROUGH_HEAD_TEE) {
+                val out = teeOut
+                if (out != null && out.size() > 0) {
+                    currentSession?.recordHead(out.toByteArray())
+                }
+            }
+        } finally {
+            closeUpstreamQuietly()
+            mode = Mode.NONE
+            openSpec = null
+            memSlice = null
+            teeOut = null
+        }
+    }
+
+    private fun drainBoundedRemainder() {
+        val rem = boundedRemaining
+        if (rem <= 0L || rem > MkvIgnitionController.MAX_DRAIN_BYTES) return
+        val session = currentSession
+        val deadline = clockMs() + MkvIgnitionController.MAX_DRAIN_MS
+        val scratch = ByteArray(16 * 1024)
+        var left = rem
+        while (left > 0L && clockMs() < deadline) {
+            val toRead = minOf(scratch.size.toLong(), left).toInt()
+            val n = runCatching { activeUpstream.read(scratch, 0, toRead) }.getOrDefault(-1)
+            if (n <= 0) {
+                boundedRemaining = 0L
+                break
+            }
+            teeOut?.write(scratch, 0, n)
+            session?.drainedBytes?.addAndGet(n.toLong())
+            left -= n
+            boundedRemaining = left
+        }
+    }
+
+    private fun commitTeedWindow() {
+        val session = currentSession ?: return
+        val out = teeOut ?: return
+        teeOut = null
+        val bytes = out.toByteArray()
+        if (bytes.isEmpty()) return
+        if (boundedIsHead) {
+            session.recordHead(bytes)
+        } else {
+            session.recordCues(boundedStartPos, bytes)
+        }
+        if (session.hasBothHeadAndCues() && !session.capsuleSaved) {
+            session.buildSaveableCapsule()?.let { cap ->
+                session.capsuleSaved = true
+                cache.saveAsync(cap)
+            }
+        }
+    }
+
+    private fun closeUpstreamQuietly() {
+        if (upstreamOpened) {
+            upstreamOpened = false
+            runCatching { activeUpstream.close() }
+        }
+        adoptedPreopen = null
+        activeUpstream = upstream
+    }
+}

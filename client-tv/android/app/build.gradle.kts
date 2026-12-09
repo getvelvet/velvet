@@ -46,13 +46,13 @@ abstract class StageLicenseAssetsTask : DefaultTask() {
 val repoRoot = rootProject.layout.projectDirectory.dir("../..")
 
 android {
-    namespace = "dev.bread.velvet"
+    namespace = "tv.getvelvet"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
-        applicationId = "dev.bread.velvet"
+        applicationId = "tv.getvelvet"
         minSdk = 28
         targetSdk = 35
         versionCode = appVersionCode

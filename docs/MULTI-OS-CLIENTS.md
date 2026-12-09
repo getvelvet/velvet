@@ -94,7 +94,7 @@ client-tv/
 
 ## Security & Trust Boundaries Across Platforms
 
-- **Packaged TV origins:** Exact packaged origins (e.g. `file://dev.bread.velvet-webos`) are allowlisted ONLY for TV API CORS and `/ws/remote` — never for setup/admin origin checks or phone/remote pairing-code disclosure when `require_auth` is enabled.
+- **Packaged TV origins:** Exact packaged origins (e.g. `file://tv.getvelvet-webos`) are allowlisted ONLY for TV API CORS and `/ws/remote` — never for setup/admin origin checks or phone/remote pairing-code disclosure when `require_auth` is enabled.
 - **Revocable WS tickets:** WebSocket upgrade tickets are single-use (30 s TTL), rate-limited per issuer, bound to exact origin presence & value and enrollment token hash, and revalidated against the active enrollment store on upgrade.
 - **Client credential hygiene:** TV clients never interpolate Brain or metadata strings into `innerHTML`, validate image/media URL schemes, scope stored bearers and caches to the verified `brain_id`, and probe `/health` unauthenticated before attaching a bearer token.
 - **Dolby Vision container honesty:** LG/Tizen TVs only trigger Dolby Vision signaling from MP4/TS; DV-in-MKV falls back to HDR10 on compatible Profile 8.1/7 base layers, while Profile 5 requires a validated non-MKV path or alternate print.

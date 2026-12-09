@@ -41,7 +41,7 @@ Configure these secrets and optional variable in the **`release-signing`** GitHu
 
 ### Hardened Runtime & Wasmtime Entitlements
 
-- Both Developer ID and ad-hoc builds sign with `--options runtime --entitlements packaging/macos/entitlements.plist --identifier dev.bread.velvet.brain` **before** the smoke test so every dry run exercises the exact Hardened Runtime profile with Wasmtime 51.
+- Both Developer ID and ad-hoc builds sign with `--options runtime --entitlements packaging/macos/entitlements.plist --identifier tv.getvelvet.brain` **before** the smoke test so every dry run exercises the exact Hardened Runtime profile with Wasmtime 51.
 - [`packaging/macos/entitlements.plist`](../packaging/macos/entitlements.plist) grants **only** `com.apple.security.cs.allow-unsigned-executable-memory` (Wasmtime 51 transitions private pages via `mprotect(PROT_READ|PROT_EXEC)` without `MAP_JIT`).
 - Bare Mach-O binaries inside `.tar.gz` cannot be `stapler staple`d; Gatekeeper fetches the accepted notarization ticket online on first quarantined launch.
 

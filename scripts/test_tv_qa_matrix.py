@@ -50,7 +50,7 @@ class TvQaMatrixTests(unittest.TestCase):
 
     def test_meminfo_parser(self) -> None:
         sample = """
-        ** MEMINFO in pid 11201 [dev.bread.velvet] **
+        ** MEMINFO in pid 11201 [tv.getvelvet] **
           Native Heap     7832     7764        0
           Dalvik Heap     5610     5600        0
             GL mtrack    26404    26404        0
@@ -77,7 +77,7 @@ class TvQaMatrixTests(unittest.TestCase):
         # Asleep Chromecast dongle attached to HDMI port 4 -> flags CEC wakeup risk
         cc = qa.evaluate_android_safety(
             power_out="mWakefulness=Asleep",
-            window_out="mFocusedApp=ActivityRecord{14d046e u0 dev.bread.velvet/.MainActivity t68}",
+            window_out="mFocusedApp=ActivityRecord{14d046e u0 tv.getvelvet/.MainActivity t68}",
             audio_out="",
             cec_out="mDeviceInfo: CEC: logical_address: 0x04 physical_address: 0x4000",
         )
@@ -88,7 +88,7 @@ class TvQaMatrixTests(unittest.TestCase):
         # Awake TV with Velvet focused and no other media -> safe for input
         ok = qa.evaluate_android_safety(
             power_out="mWakefulness=Awake",
-            window_out="mCurrentFocus=Window{abc u0 dev.bread.velvet/dev.bread.velvet.MainActivity}",
+            window_out="mCurrentFocus=Window{abc u0 tv.getvelvet/tv.getvelvet.MainActivity}",
             audio_out="",
             cec_out="mDeviceInfo: CEC: logical_address: 0x00 physical_address: 0x0000",
         )

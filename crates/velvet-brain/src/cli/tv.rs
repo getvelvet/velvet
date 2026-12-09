@@ -13,9 +13,9 @@ use url::Url;
 
 use super::Output;
 
-const ACTIVITY: &str = "dev.bread.velvet/.MainActivity";
-const PROVISION_RECEIVER: &str = "dev.bread.velvet/.ProvisioningReceiver";
-const PROVISION_ACTION: &str = "dev.bread.velvet.ACTION_PROVISION";
+const ACTIVITY: &str = "tv.getvelvet/.MainActivity";
+const PROVISION_RECEIVER: &str = "tv.getvelvet/.ProvisioningReceiver";
+const PROVISION_ACTION: &str = "tv.getvelvet.ACTION_PROVISION";
 const INCLUDE_STOPPED_PACKAGES: &str = "0x20";
 const APK_DIR: &str = "client-tv/android/app/build/outputs/apk";
 const FALLBACK: &str = "On a Fire TV, allow Downloader to install unknown apps, then open https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk in Downloader.";

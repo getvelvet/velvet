@@ -215,7 +215,7 @@ velvet-brain service install --config ~/.config/velvet/velvet.toml              
 `velvet-brain service status`, `velvet-brain service restart`, or `velvet-brain service uninstall`.
 
 - **Linux:** keep the user service alive after logout with `loginctl enable-linger "$USER"` (ask first; some distros need `sudo`).
-- **macOS:** the LaunchAgent starts automatically at login (`~/Library/LaunchAgents/dev.bread.velvet.brain.plist`), logs to `~/Library/Logs/velvet/brain.log`, and includes `/opt/homebrew/bin` and `/usr/local/bin` on `PATH` so Homebrew `ffmpeg` and `adb` work out of the box. Approve macOS's **Local Network** prompt when shown, disable automatic system sleep on an always-on Mac (System Settings → Energy / Battery), and enable automatic login on headless Macs (note: FileVault disables automatic login).
+- **macOS:** the LaunchAgent starts automatically at login (`~/Library/LaunchAgents/tv.getvelvet.brain.plist`), logs to `~/Library/Logs/velvet/brain.log`, and includes `/opt/homebrew/bin` and `/usr/local/bin` on `PATH` so Homebrew `ffmpeg` and `adb` work out of the box. Approve macOS's **Local Network** prompt when shown, disable automatic system sleep on an always-on Mac (System Settings → Energy / Battery), and enable automatic login on headless Macs (note: FileVault disables automatic login).
 
 On a brand-new install the brain writes a one-time setup link (valid 30 minutes) to
 `<data_dir>/first-run-setup.url` (mode `0600`) instead of printing it in the logs. The brain revokes
@@ -369,7 +369,7 @@ If the TV doesn't appear (mDNS blocked), point it at the brain once over ADB. Th
 builds at every supported Android level (API 28 through 34+), Fire TV included:
 
 ```bash
-adb shell am broadcast -n dev.bread.velvet/.ProvisioningReceiver -a dev.bread.velvet.ACTION_PROVISION \
+adb shell am broadcast -n tv.getvelvet/.ProvisioningReceiver -a tv.getvelvet.ACTION_PROVISION \
   -f 0x20 --es brain_url http://<brain-lan-ip>:7420
 ```
 

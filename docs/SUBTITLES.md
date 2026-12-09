@@ -1,6 +1,6 @@
 # Projection Glass Subtitles
 
-Velvet renders subtitles and closed captions natively on Android Canvas through [`VelvetSubtitleView`](../client-tv/android/app/src/main/java/dev/bread/velvet/VelvetSubtitleView.kt) rather than letting Media3's stock `SubtitleView` paint raw neon CEA-608 boxes or trying to sample video through OpenGL.
+Velvet renders subtitles and closed captions natively on Android Canvas through [`VelvetSubtitleView`](../client-tv/android/app/src/main/java/tv/getvelvet/VelvetSubtitleView.kt) rather than letting Media3's stock `SubtitleView` paint raw neon CEA-608 boxes or trying to sample video through OpenGL.
 
 Because video decodes directly onto a zero-copy hardware `SurfaceView` to keep 4K HDR and Dolby Vision intact, nothing above that surface can sample video pixels for real backdrop blur. **Projection Glass** achieves the same calm, theater-room legibility cheaply: a smoked-espresso translucent glass plate with a top-lit 1 px warm ivory hairline, clipped outside-only drop shadow, HDR-safe ink that never hits blinding `#FFFFFF` (default Crisp White `#F6F6F4`, with Warm Ivory `#ECE6DC` and Cinema Gold `#F4D87B` options), and a dynamic atmospheric bottom scrim that fades out when no cues are on screen.
 
@@ -40,7 +40,7 @@ Subtitle preferences live under **Settings → Subtitles** in the TV UI, persist
 
 ### Stream Styling (`StreamStyling`)
 
-- **`Velvet` (`velvet`, default)** — Runs cues through [`CaptionNormalizer`](../client-tv/android/app/src/main/java/dev/bread/velvet/CaptionNormalizer.kt) to strip gaudy embedded stream paint (neon CEA-608/708 colors, opaque per-line black boxes, monospace/size jumps) while keeping real semantic structure:
+- **`Velvet` (`velvet`, default)** — Runs cues through [`CaptionNormalizer`](../client-tv/android/app/src/main/java/tv/getvelvet/CaptionNormalizer.kt) to strip gaudy embedded stream paint (neon CEA-608/708 colors, opaque per-line black boxes, monospace/size jumps) while keeping real semantic structure:
   - True italic font (`NotoSans-MediumItalic.ttf`) and bold weights (`NotoSans-Bold.ttf`).
   - Speaker labels (Quiet Champagne `#E9DABB`; `#FFF2C2` under Cinema Gold), muted multi-speaker tinting (the chosen Text color's ink, its speaker champagne, then cool `#C9D3D6`), italics in a softened tone of the Text color, and sound-effect / SDH styling (muted, slightly scaled down — `#C8C2B8` for Crisp White, `#BDB6AB` Warm Ivory, `#D8C68E` Cinema Gold) — toggleable via **Speaker & SFX styling** (`sub_speaker_sfx`, on by default).
   - CJK ruby annotations, line breaks, and top / bottom / positioned sign bands.
@@ -101,11 +101,11 @@ When the published timing (offset zero) already explains 80% of the winner's evi
 
 ## Implementation Files
 
-- [`client-tv/android/app/src/main/java/dev/bread/velvet/TrackCatalog.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/TrackCatalog.kt) — ISO 639-1/2(B/T) + script normalization, Media3 `codecs` format detection, smart Remux sorting/disambiguation, Latin-safe sanitization, and `PlaybackTracksJson` serialization.
-- [`client-tv/android/app/src/main/java/dev/bread/velvet/CaptionConfig.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/CaptionConfig.kt) — Enums (`CaptionStyle`, `CaptionSize`, `CaptionOpacity`, `CaptionPosition`, `StreamStyling`), `CaptionSafeRect`, and Projection Glass color/layout tokens.
-- [`client-tv/android/app/src/main/java/dev/bread/velvet/CaptionNormalizer.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/CaptionNormalizer.kt) — Semantic cue normalization, speaker-slot sampling, band resolution, and region merging.
-- [`client-tv/android/app/src/main/java/dev/bread/velvet/VelvetSubtitleView.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/VelvetSubtitleView.kt) — Native Canvas renderer, scrim/safe-rect animators, and bitmap ivory filter.
+- [`client-tv/android/app/src/main/java/tv/getvelvet/TrackCatalog.kt`](../client-tv/android/app/src/main/java/tv/getvelvet/TrackCatalog.kt) — ISO 639-1/2(B/T) + script normalization, Media3 `codecs` format detection, smart Remux sorting/disambiguation, Latin-safe sanitization, and `PlaybackTracksJson` serialization.
+- [`client-tv/android/app/src/main/java/tv/getvelvet/CaptionConfig.kt`](../client-tv/android/app/src/main/java/tv/getvelvet/CaptionConfig.kt) — Enums (`CaptionStyle`, `CaptionSize`, `CaptionOpacity`, `CaptionPosition`, `StreamStyling`), `CaptionSafeRect`, and Projection Glass color/layout tokens.
+- [`client-tv/android/app/src/main/java/tv/getvelvet/CaptionNormalizer.kt`](../client-tv/android/app/src/main/java/tv/getvelvet/CaptionNormalizer.kt) — Semantic cue normalization, speaker-slot sampling, band resolution, and region merging.
+- [`client-tv/android/app/src/main/java/tv/getvelvet/VelvetSubtitleView.kt`](../client-tv/android/app/src/main/java/tv/getvelvet/VelvetSubtitleView.kt) — Native Canvas renderer, scrim/safe-rect animators, and bitmap ivory filter.
 - [`crates/velvet-brain/src/subtitles.rs`](../crates/velvet-brain/src/subtitles.rs) — Brain OpenSubtitles v3 search and UTF-8 normalizing subtitle file proxy.
 - [`crates/velvet-brain/src/subsync.rs`](../crates/velvet-brain/src/subsync.rs) — Cue-Clock leases, stream memory, frozen decisions and status. `subsync/align.rs` is the offset/drift aligner, `subsync/timing.rs` parses and re-times SRT, WebVTT and ASS, and [`preflight/mkv/cues.rs`](../crates/velvet-brain/src/preflight/mkv/cues.rs) reads the bounded `Cues` element.
-- [`client-tv/android/app/src/main/java/dev/bread/velvet/SubtitleSync.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/SubtitleSync.kt) — `?sync=` sidecar URLs, status copy and the per-file `Original timing` choice.
+- [`client-tv/android/app/src/main/java/tv/getvelvet/SubtitleSync.kt`](../client-tv/android/app/src/main/java/tv/getvelvet/SubtitleSync.kt) — `?sync=` sidecar URLs, status copy and the per-file `Original timing` choice.
 - [`client-tv/android/README.md`](../client-tv/android/README.md#engine-contract) — `nativeSetSubtitleSettings`, `nativeSetPlaybackTracksJson`, `set_subtitle_settings`, `select_subtitle`, `select_audio`, `fetch_external_subtitles`, and `caption_safe_rect` JNI contract.

@@ -2533,7 +2533,7 @@ async fn direct_play_embedded_mkv_subtitles_are_device_bound_and_windowed() {
     let wrong_tv = client
         .get(format!("{b_base}/api/v1/streams/pid-jjk/tracks"))
         .bearer_auth(&tv2_token)
-        .header("Origin", "file://dev.bread.velvet-webos")
+        .header("Origin", "file://tv.getvelvet-webos")
         .send()
         .await
         .unwrap();
@@ -2543,7 +2543,7 @@ async fn direct_play_embedded_mkv_subtitles_are_device_bound_and_windowed() {
             .headers()
             .get("access-control-allow-origin")
             .and_then(|v| v.to_str().ok()),
-        Some("file://dev.bread.velvet-webos")
+        Some("file://tv.getvelvet-webos")
     );
     assert_eq!(
         upstream_hits.load(Ordering::Relaxed),
@@ -2564,7 +2564,7 @@ async fn direct_play_embedded_mkv_subtitles_are_device_bound_and_windowed() {
     let tracks_resp = client
         .get(format!("{b_base}/api/v1/streams/pid-jjk/tracks?start=0"))
         .bearer_auth(&tv1_token)
-        .header("Origin", "file://dev.bread.velvet-webos")
+        .header("Origin", "file://tv.getvelvet-webos")
         .send()
         .await
         .unwrap();
@@ -2574,7 +2574,7 @@ async fn direct_play_embedded_mkv_subtitles_are_device_bound_and_windowed() {
             .headers()
             .get("access-control-allow-origin")
             .and_then(|v| v.to_str().ok()),
-        Some("file://dev.bread.velvet-webos")
+        Some("file://tv.getvelvet-webos")
     );
     let body: serde_json::Value = tracks_resp.json().await.unwrap();
     assert_eq!(body["cues"], "present");
@@ -2590,7 +2590,7 @@ async fn direct_play_embedded_mkv_subtitles_are_device_bound_and_windowed() {
     let vtt_resp = client
         .get(format!("{b_base}/api/v1/streams/pid-jjk/subs/0.vtt?from=0"))
         .bearer_auth(&tv1_token)
-        .header("Origin", "file://dev.bread.velvet-webos")
+        .header("Origin", "file://tv.getvelvet-webos")
         .send()
         .await
         .unwrap();

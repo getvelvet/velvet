@@ -281,7 +281,7 @@ PATH_HINT
       ;;
   esac
 
-  if [ "$os" = "Darwin" ] && command -v launchctl >/dev/null 2>&1 && launchctl print "gui/$(id -u)/dev.bread.velvet.brain" >/dev/null 2>&1; then
+  if [ "$os" = "Darwin" ] && command -v launchctl >/dev/null 2>&1 && launchctl print "gui/$(id -u)/tv.getvelvet.brain" >/dev/null 2>&1; then
     echo
     echo "velvet: existing launchd service detected. Restart it to load the new binary:"
     echo "  velvet-brain service restart"
