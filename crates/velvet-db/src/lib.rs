@@ -105,11 +105,20 @@ const PROGRESS_COLS: &str = "media_id, kind, title, season, episode, position_se
 /// Bound for the `get_device` memo (cleared when full).
 const DEVICE_MEMO_CAPACITY: usize = 1024;
 
-/// High half of `user_version`: Velvet's migration epoch. Bump this when
-/// changing DDL or any migration fixup, including migrations in submodules.
+/// High half of `user_version`: Velvet's monotonically increasing migration
+/// epoch. Always increment by 1 when changing DDL or any migration fixup
+/// (including migrations in submodules) and never decrease it: older builds
+/// refuse databases written by a newer epoch so downgrades cannot corrupt newer
+/// state. Must stay in `1..=0x7FFF` so `(SCHEMA_EPOCH << 16)` remains a
+/// positive signed 32-bit SQLite `user_version`.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
 const SCHEMA_EPOCH: i64 = 0x5604;
+const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
+
+/// Number of pre-migration database snapshots (`<db>.pre-<epoch>`) retained
+/// alongside the live database file.
+const MAX_MIGRATION_BACKUPS: usize = 2;
 
 /// Connection tuning: a bounded 8 MiB page cache and in-memory temp B-trees.
 const PRAGMAS: &[&str] = &["PRAGMA cache_size = -8192", "PRAGMA temp_store = MEMORY"];
@@ -385,20 +394,43 @@ impl VelvetDb {
             })?;
         }
         let filename = path.to_string_lossy();
+        let existed_nonempty = std::fs::metadata(path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
         let file_before = works::search::file_id(&filename);
-        let db = Builder::new_local(&filename)
+        let mut db = Builder::new_local(&filename)
             .build()
             .await
             .with_context(|| format!("failed to open Turso database {}", path.display()))?;
-        let file_id = file_before.filter(|&id| works::search::file_id(&filename) == Some(id));
-        let conn = db
+        let mut conn = db
             .connect()
             .context("failed to connect to Turso database")?;
         configure_conn(&conn).await?;
         // Foreground writes that collide with a bulk publish wait for its
         // commit (previously they queued on the shared mutex indefinitely).
         conn.busy_timeout(FOREGROUND_BUSY_TIMEOUT)?;
+
+        let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
+        let stored_epoch = check_schema_epoch(stamp, Some(path))?;
         let is_file_backed = works::search::file_id(&filename).is_some();
+        if is_file_backed && existed_nonempty && stored_epoch < SCHEMA_EPOCH {
+            // Release all Turso handles before copying so the main file and WAL
+            // are quiescent and readable on every OS (including Windows).
+            drop(conn);
+            drop(db);
+            snapshot_before_migration(path, stored_epoch)?;
+            db = Builder::new_local(&filename)
+                .build()
+                .await
+                .with_context(|| format!("failed to reopen Turso database {}", path.display()))?;
+            conn = db
+                .connect()
+                .context("failed to reconnect to Turso database")?;
+            configure_conn(&conn).await?;
+            conn.busy_timeout(FOREGROUND_BUSY_TIMEOUT)?;
+        }
+
+        let file_id = file_before.filter(|&id| works::search::file_id(&filename) == Some(id));
         let bulk_db = is_file_backed.then(|| Arc::new(db));
         let this = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -658,7 +690,8 @@ impl VelvetDb {
     async fn migrate(&self) -> Result<()> {
         let conn = self.lock_conn().await?;
         let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
-        if stamp >> 16 == SCHEMA_EPOCH
+        let stored_epoch = check_schema_epoch(stamp, None)?;
+        if stored_epoch == SCHEMA_EPOCH
             && Some(stamp) == schema_stamp(&conn).await?
             && migration_rows_present(&conn).await?
             && !works::needs_entity_name_backfill(&conn).await?
@@ -3877,6 +3910,125 @@ async fn schema_stamp(conn: &Connection) -> Result<Option<i64>> {
     Ok(u16::try_from(cookie)
         .ok()
         .map(|cookie| (SCHEMA_EPOCH << 16) | i64::from(cookie)))
+}
+
+fn check_schema_epoch(stamp: i64, path: Option<&Path>) -> Result<i64> {
+    let stored_epoch = stamp >> 16;
+    if !(0..=SCHEMA_EPOCH).contains(&stored_epoch) {
+        let loc = path
+            .map(|p| format!(" ({})", p.display()))
+            .unwrap_or_default();
+        anyhow::bail!(
+            "refusing to open database{loc}: schema epoch {stored_epoch:#x} is newer than \
+             this Velvet build supports ({SCHEMA_EPOCH:#x}). Upgrade velvet-brain or restore \
+             a pre-migration backup (`*.pre-*`) before downgrading."
+        );
+    }
+    Ok(stored_epoch)
+}
+
+fn append_os_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+fn copy_file_atomic(src: &Path, dst: &Path) -> Result<()> {
+    let tmp = append_os_suffix(dst, &format!(".tmp-{}", std::process::id()));
+    let res = (|| -> Result<()> {
+        std::fs::copy(src, &tmp).with_context(|| {
+            format!(
+                "failed to copy pre-migration snapshot {} -> {}",
+                src.display(),
+                tmp.display()
+            )
+        })?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .with_context(|| format!("failed to sync pre-migration snapshot {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync pre-migration snapshot {}", tmp.display()))?;
+        drop(file);
+        #[cfg(windows)]
+        if dst.exists() {
+            std::fs::remove_file(dst).with_context(|| {
+                format!("failed to replace existing snapshot {}", dst.display())
+            })?;
+        }
+        std::fs::rename(&tmp, dst).with_context(|| {
+            format!(
+                "failed to publish pre-migration snapshot {} -> {}",
+                tmp.display(),
+                dst.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn snapshot_before_migration(path: &Path, stored_epoch: i64) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let db_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("database path has no valid file name")?;
+    let backup_path = parent.join(format!("{db_name}.pre-{stored_epoch:04x}"));
+    copy_file_atomic(path, &backup_path)?;
+
+    let wal_src = append_os_suffix(path, "-wal");
+    let wal_dst = append_os_suffix(&backup_path, "-wal");
+    if wal_src.is_file() {
+        copy_file_atomic(&wal_src, &wal_dst)?;
+    } else if wal_dst.exists() {
+        let _ = std::fs::remove_file(&wal_dst);
+    }
+
+    tracing::info!(
+        from_epoch = %format!("{stored_epoch:#x}"),
+        to_epoch = %format!("{SCHEMA_EPOCH:#x}"),
+        backup = %backup_path.display(),
+        "saved pre-migration database snapshot"
+    );
+    prune_migration_backups(parent, db_name, MAX_MIGRATION_BACKUPS);
+    Ok(())
+}
+
+fn prune_migration_backups(parent: &Path, db_name: &str, keep: usize) {
+    let prefix = format!("{db_name}.pre-");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut snapshots: Vec<(i64, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if suffix.ends_with("-wal") || suffix.contains(".tmp-") {
+            continue;
+        }
+        if let Ok(epoch) = i64::from_str_radix(suffix, 16) {
+            snapshots.push((epoch, entry.path()));
+        }
+    }
+    if snapshots.len() <= keep {
+        return;
+    }
+    snapshots.sort_by_key(|(epoch, _)| *epoch);
+    for (_, old_path) in &snapshots[..snapshots.len() - keep] {
+        let _ = std::fs::remove_file(old_path);
+        let _ = std::fs::remove_file(append_os_suffix(old_path, "-wal"));
+    }
 }
 
 /// Run a PRAGMA, draining any result row it returns.
@@ -7709,5 +7861,153 @@ mod tests {
         assert!(db.get_plan("plan-old").await.unwrap().is_none());
         assert!(db.get_plan("plan-new").await.unwrap().is_some());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn open_refuses_newer_schema_epoch_without_mutating_or_backing_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-downgrade-guard-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("velvet.db");
+
+        // Create a valid database, then advance its epoch past SCHEMA_EPOCH.
+        let db = VelvetDb::open(&path).await.unwrap();
+        let newer_epoch = SCHEMA_EPOCH + 1;
+        let newer_stamp = (newer_epoch << 16) | 7;
+        {
+            let conn = db.lock_conn().await.unwrap();
+            conn.execute(format!("PRAGMA user_version = {newer_stamp}"), ())
+                .await
+                .unwrap();
+        }
+        drop(db);
+
+        let err = match VelvetDb::open(&path).await {
+            Ok(_) => panic!("opening a newer-epoch database must fail"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("newer than this Velvet build supports"),
+            "unexpected downgrade error: {msg}"
+        );
+
+        // No pre-migration snapshot was written and user_version is untouched.
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".pre-"))
+            .collect();
+        assert!(backups.is_empty(), "refused open must not write snapshots");
+
+        let raw = Builder::new_local(path.to_string_lossy().as_ref())
+            .build()
+            .await
+            .unwrap();
+        let conn = raw.connect().unwrap();
+        let stamp_after = read_integer_pragma(&conn, "PRAGMA user_version")
+            .await
+            .unwrap();
+        assert_eq!(stamp_after, newer_stamp);
+        drop(conn);
+        drop(raw);
+
+        // Negative / overflow user_version is also rejected.
+        assert!(check_schema_epoch(-1, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_snapshots_db_and_wal_before_epoch_upgrade_and_retains_last_two() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-pre-migration-snap-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("velvet.db");
+
+        // Fresh open creates no pre-migration backups.
+        let db = VelvetDb::open(&path).await.unwrap();
+        let backups_fresh: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".pre-"))
+            .collect();
+        assert!(backups_fresh.is_empty(), "fresh DB must not create backups");
+
+        // Seed two older pre-migration backups (including -wal siblings) so we
+        // can verify that creating a third prunes the oldest down to 2.
+        let oldest_epoch = SCHEMA_EPOCH - 3;
+        let middle_epoch = SCHEMA_EPOCH - 2;
+        let prev_epoch = SCHEMA_EPOCH - 1;
+        let oldest_snap = dir.join(format!("velvet.db.pre-{oldest_epoch:04x}"));
+        let oldest_wal = dir.join(format!("velvet.db.pre-{oldest_epoch:04x}-wal"));
+        let middle_snap = dir.join(format!("velvet.db.pre-{middle_epoch:04x}"));
+        let middle_wal = dir.join(format!("velvet.db.pre-{middle_epoch:04x}-wal"));
+        std::fs::write(&oldest_snap, b"old-db").unwrap();
+        std::fs::write(&oldest_wal, b"old-wal").unwrap();
+        std::fs::write(&middle_snap, b"mid-db").unwrap();
+        std::fs::write(&middle_wal, b"mid-wal").unwrap();
+
+        // Simulate an existing database from the previous schema epoch.
+        {
+            let conn = db.lock_conn().await.unwrap();
+            let prev_stamp = (prev_epoch << 16) | 1;
+            conn.execute(format!("PRAGMA user_version = {prev_stamp}"), ())
+                .await
+                .unwrap();
+        }
+        drop(db);
+
+        // Ensure a pre-existing stale -wal on the target slot is cleaned up or
+        // matched cleanly against the live -wal.
+        let prev_snap = dir.join(format!("velvet.db.pre-{prev_epoch:04x}"));
+        let prev_wal = dir.join(format!("velvet.db.pre-{prev_epoch:04x}-wal"));
+        std::fs::write(&prev_wal, b"stale-wal-to-overwrite-or-remove").unwrap();
+
+        let live_wal = dir.join("velvet.db-wal");
+        let had_live_wal = live_wal.is_file();
+        let pre_bytes = std::fs::read(&path).unwrap();
+
+        let upgraded = VelvetDb::open(&path).await.unwrap();
+        let stamp_after = {
+            let conn = upgraded.lock_conn().await.unwrap();
+            read_integer_pragma(&conn, "PRAGMA user_version")
+                .await
+                .unwrap()
+        };
+        assert_eq!(stamp_after >> 16, SCHEMA_EPOCH);
+
+        // Newest backup exists with exact pre-migration bytes; oldest was pruned.
+        assert!(prev_snap.is_file(), "expected pre-migration snapshot");
+        assert_eq!(std::fs::read(&prev_snap).unwrap(), pre_bytes);
+        if had_live_wal {
+            assert!(prev_wal.is_file());
+        } else {
+            assert!(
+                !prev_wal.exists(),
+                "stale -wal must be removed when live DB has no -wal"
+            );
+        }
+        assert!(middle_snap.is_file(), "second newest backup must be kept");
+        assert!(middle_wal.is_file());
+        assert!(!oldest_snap.exists(), "oldest backup must be pruned");
+        assert!(!oldest_wal.exists(), "oldest backup -wal must be pruned");
+
+        // Re-opening at the current epoch does not create extra backups.
+        drop(upgraded);
+        let _reopened = VelvetDb::open(&path).await.unwrap();
+        let remaining: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".pre-") && !n.ends_with("-wal"))
+            .collect();
+        assert_eq!(remaining.len(), MAX_MIGRATION_BACKUPS);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
