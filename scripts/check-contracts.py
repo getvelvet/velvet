@@ -298,9 +298,13 @@ def check_toolchain_pins() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     release_yml = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     ci_yml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    rust_toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
+    cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    readme_md = (ROOT / "README.md").read_text(encoding="utf-8")
     build_zig = (ROOT / "client-tv/engine/build.zig").read_text(encoding="utf-8")
     build_zig_zon = (ROOT / "client-tv/engine/build.zig.zon").read_text(encoding="utf-8")
     gradle = (ROOT / "client-tv/android/app/build.gradle.kts").read_text(encoding="utf-8")
+    manifest_xml = (ROOT / "client-tv/android/app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
     contributing = (ROOT / ".github/CONTRIBUTING.md").read_text(encoding="utf-8")
     android_readme = (ROOT / "client-tv/android/README.md").read_text(encoding="utf-8")
 
@@ -309,10 +313,30 @@ def check_toolchain_pins() -> None:
         if len(uniq) != 1:
             raise AssertionError(f"Toolchain pin drift for {name}: {values}")
 
+    rust_ver = extract_one(ci_yml, r'RUST_VERSION:\s*"([^"]+)"', "ci.yml RUST_VERSION")
     eq("RUST_VERSION", {
         "Dockerfile": extract_one(dockerfile, r"ARG\s+RUST_VERSION=([^\s]+)", "Dockerfile RUST_VERSION"),
         "release.yml env": extract_one(release_yml, r'RUST_VERSION:\s*"([^"]+)"', "release.yml RUST_VERSION"),
-        "ci.yml": extract_one(ci_yml, r'RUST_VERSION:\s*"([^"]+)"', "ci.yml RUST_VERSION"),
+        "ci.yml": rust_ver,
+        "rust-toolchain.toml": extract_one(rust_toolchain, r'channel\s*=\s*"([^"]+)"', "rust-toolchain.toml channel"),
+    })
+    msrv = extract_one(cargo_toml, r'rust-version\s*=\s*"([^"]+)"', "Cargo.toml rust-version")
+    if tuple(int(x) for x in msrv.split(".")) > tuple(int(x) for x in rust_ver.split(".")):
+        raise AssertionError(f"Cargo.toml rust-version ({msrv}) exceeds pinned RUST_VERSION ({rust_ver})")
+    # Verify README badges/versions stay in sync with Cargo.toml and AndroidManifest.xml.
+    eq("README Wasmtime major", {
+        "Cargo.toml": extract_one(cargo_toml, r'wasmtime\s*=\s*\{\s*version\s*=\s*"(\d+)"', "Cargo.toml wasmtime"),
+        "README.md badge": extract_one(readme_md, r"Wasmtime\s+(\d+)", "README.md Wasmtime badge"),
+    })
+    eq("README Turso version", {
+        "Cargo.toml": extract_one(cargo_toml, r'turso\s*=\s*\{\s*version\s*=\s*"([^"]+)"', "Cargo.toml turso"),
+        "README.md": extract_one(readme_md, r"`turso`\s+([0-9]+\.[0-9]+)", "README.md turso version"),
+    })
+    gles_hex = int(extract_one(manifest_xml, r'glEsVersion="(0x[0-9a-fA-F]+)"', "AndroidManifest glEsVersion"), 16)
+    gles_ver = f"{(gles_hex >> 16) & 0xFFFF}.{gles_hex & 0xFFFF}"
+    eq("README GLES floor", {
+        "AndroidManifest.xml": gles_ver,
+        "README.md badge": extract_one(readme_md, r"GLES\s+([0-9]+\.[0-9]+)", "README.md GLES badge"),
     })
     # Verify release.yml passes RUST_VERSION into both Linux rustup-init and macOS/Windows rust-toolchain.
     for required_rust_ref in ('--default-toolchain "$RUST_VERSION"', "toolchain: ${{ env.RUST_VERSION }}"):
@@ -380,28 +404,49 @@ def check_toolchain_pins() -> None:
 
 def check_web_font_budgets() -> None:
     budgets = {
-        "web-remote/fonts/newsreader-regular.woff2": 48 * 1024,
-        "web-remote/fonts/inter-variable.woff2": 64 * 1024,
+        "web-remote/fonts/fraunces-variable.woff2": 48 * 1024,
+        "web-remote/fonts/plus-jakarta-sans-variable.woff2": 40 * 1024,
+        "web-remote/fonts/jetbrains-mono-variable.woff2": 40 * 1024,
+        "web-remote/fonts/noto-sans-regular.woff2": 32 * 1024,
+        "web-remote/fonts/noto-sans-medium.woff2": 32 * 1024,
+        "web-remote/fonts/noto-sans-bold.woff2": 32 * 1024,
     }
     for rel, cap in budgets.items():
         p = ROOT / rel
         size = p.stat().st_size
         if size >= cap:
             raise AssertionError(f"{rel} is {size} bytes (budget < {cap} bytes)")
+    for retired in ("web-remote/fonts/newsreader-regular.woff2", "web-remote/fonts/inter-variable.woff2"):
+        if (ROOT / retired).exists():
+            raise AssertionError(f"Retired font asset must not be bundled: {retired}")
     print("  [ok] Web remote subsetted font budgets within limits")
 
 
 def check_goose_freshness() -> None:
-    src = ROOT / "crates/velvet-ranker/goose/ranker.goose"
-    stamp = ROOT / "crates/velvet-ranker/generated/ranker.goose.sha256"
-    actual = hashlib.sha256(src.read_bytes()).hexdigest()
-    expected = stamp.read_text(encoding="utf-8").strip().split()[0]
-    if actual != expected:
-        raise AssertionError(
-            f"goose/ranker.goose changed ({actual[:12]} != {expected[:12]}); "
-            "run crates/velvet-ranker/goose/regenerate.sh to update generated/ranker_goose.c"
-        )
-    print("  [ok] Goose ranker source hash matches generated/ranker.goose.sha256")
+    ranker_dir = ROOT / "crates/velvet-ranker"
+    stamp = ranker_dir / "generated/ranker.goose.sha256"
+    entries: dict[str, str] = {}
+    for line in stamp.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        digest, rel = line.split(None, 1)
+        entries[rel.strip()] = digest.strip()
+    required = ("goose/ranker.goose", "generated/ranker_goose.c")
+    for rel in required:
+        if rel not in entries:
+            raise AssertionError(
+                f"{stamp.relative_to(ROOT)} missing hash entry for {rel}; "
+                "run crates/velvet-ranker/goose/regenerate.sh"
+            )
+        actual = hashlib.sha256((ranker_dir / rel).read_bytes()).hexdigest()
+        expected = entries[rel]
+        if actual != expected:
+            raise AssertionError(
+                f"{rel} changed ({actual[:12]} != {expected[:12]}); "
+                "run crates/velvet-ranker/goose/regenerate.sh to update generated/ranker_goose.c and its stamp"
+            )
+    print("  [ok] Goose ranker source + generated C hashes match generated/ranker.goose.sha256")
 
 
 def check_discovery_catalog_parity() -> None:
@@ -521,11 +566,18 @@ def check_android_signing_contract() -> None:
     print("  [ok] Android release signing contract: secrets, env-based passwords, fail-closed publish pin, and 16KB zipalign intact")
 
 
-def _load_release_yaml() -> dict | None:
+def _load_release_yaml() -> dict:
     try:
         import yaml  # type: ignore[import-not-found]
-    except ImportError:
-        return None
+    except ImportError as exc:
+        raise SystemExit(
+            "error: PyYAML is required by scripts/check-contracts.py to verify .github/workflows/release.yml.\n"
+            "  Install it with one of:\n"
+            "    python3 -m pip install pyyaml\n"
+            "    sudo apt install python3-yaml     # Debian/Ubuntu\n"
+            "    sudo pacman -S python-yaml        # Arch\n"
+            "    brew install pyyaml               # macOS"
+        ) from exc
     return yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
 
 
@@ -539,7 +591,6 @@ def _step_by_name(job: dict, name: str) -> dict:
 def check_macos_signing_contract() -> None:
     release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     wf = _load_release_yaml()
-    assert wf is not None, "PyYAML is required to structurally verify .github/workflows/release.yml"
     jobs = wf["jobs"]
 
     # Signing must be isolated from cargo build (`brain`) inside `environment: release-signing`.

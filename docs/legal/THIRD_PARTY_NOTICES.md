@@ -11,7 +11,7 @@ This repository vendors or bundles the following third-party source libraries, g
 
 - **Kiln** (MIT), **Clay** (zlib/libpng, bundled via Kiln), and **`stb_truetype`** (MIT or Unlicense) are permissive and GPL-compatible.
 - **Goose runtime** (Apache-2.0) can be combined into GPLv3-family works, including AGPLv3; its full license text stays with the generated code in [`GOOSE-LICENSE`](../../crates/velvet-ranker/generated/GOOSE-LICENSE).
-- **Fraunces, Plus Jakarta Sans, JetBrains Mono, Inter, Newsreader, and Noto Sans** (SIL OFL 1.1) may be bundled with software under any license, as long as the fonts aren't sold on their own.
+- **Fraunces, Plus Jakarta Sans, JetBrains Mono, and Noto Sans** (SIL OFL 1.1) may be bundled with software under any license, as long as the fonts aren't sold on their own.
 
 ## Summary
 
@@ -24,8 +24,6 @@ This repository vendors or bundles the following third-party source libraries, g
 | Fraunces | `1.000` (`SOFT=100`, `opsz=72`) | `client-tv/engine/assets/Fraunces-SoftSemiBold.ttf`, `client-tv/webos/fonts/fraunces-soft-semibold.woff2`, `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2` | SIL OFL 1.1 | Brand display, wordmark, and editorial titles across TV engine, webOS, Web Remote, and `getvelvet.tv` |
 | Plus Jakarta Sans | `2.7` | `client-tv/engine/assets/PlusJakartaSans-{Regular,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`, `client-tv/webos/fonts/plus-jakarta-sans-*.woff2`, `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | SIL OFL 1.1 | Primary UI & display typeface across TV, webOS, Web Remote, and `getvelvet.tv` |
 | JetBrains Mono | `2.304` | `client-tv/engine/assets/JetBrainsMono-Medium.ttf`, `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`, `client-tv/webos/fonts/jetbrains-mono-medium.woff2`, `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | SIL OFL 1.1 | Tabular clocks, timecodes, pair codes, and technical copy |
-| Inter | `4.1` (variable subset) | `web-remote/fonts/inter-variable.woff2` | SIL OFL 1.1 | Retained legacy Web Remote font asset |
-| Newsreader | `1.003` | `web-remote/fonts/newsreader-regular.woff2` | SIL OFL 1.1 | Retained legacy Web Remote font asset |
 | Noto Sans | `2.015` | `client-tv/android/app/src/main/assets/fonts/NotoSans-{Regular,Medium,MediumItalic,Bold,BoldItalic}.ttf`, `client-tv/webos/fonts/noto-sans-*.woff2`, `web-remote/fonts/noto-sans-*.woff2` | SIL OFL 1.1 | Android subtitles, webOS caption/script fallback, Web Remote script fallback |
 
 ---
@@ -64,7 +62,7 @@ This repository vendors or bundles the following third-party source libraries, g
 
 ## Bundled Fonts
 
-All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**. The full SIL OFL 1.1 license text is reproduced in [License Texts](#license-texts) below (and also kept in [`web-remote/fonts/Inter-OFL.txt`](../../web-remote/fonts/Inter-OFL.txt)).
+All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**. The full SIL OFL 1.1 license text is reproduced in [License Texts](#license-texts) below (and also kept in [`web-remote/fonts/Fraunces-OFL.txt`](../../web-remote/fonts/Fraunces-OFL.txt)).
 
 ### Fraunces v1.000
 
@@ -96,19 +94,6 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
   - `web-remote/fonts/jetbrains-mono-variable.woff2`
   - `site/public/assets/fonts/jetbrains-mono-variable.woff2`
 - **Copyright:** `Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)`
-- **License:** SIL Open Font License, Version 1.1
-
-### Inter 4.1 (variable subset)
-
-- **Files:** `web-remote/fonts/inter-variable.woff2`
-- **Copyright:** `Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)`
-- **License:** SIL Open Font License, Version 1.1 ([`web-remote/fonts/Inter-OFL.txt`](../../web-remote/fonts/Inter-OFL.txt))
-
-### Newsreader v1.003
-
-- **Files:**
-  - `web-remote/fonts/newsreader-regular.woff2`
-- **Copyright:** `Copyright 2020 The Newsreader Project Authors (http://github.com/productiontype/Newsreader)`
 - **License:** SIL Open Font License, Version 1.1
 
 ### Noto Sans v2.015

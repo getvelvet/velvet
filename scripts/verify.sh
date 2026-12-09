@@ -88,7 +88,8 @@ run_contracts_and_web() {
       )
     fi
   else
-    echo "warn: node not found; skipping web-remote and site tests" >&2
+    echo "error: node is required for web-remote, webOS, and site verification" >&2
+    return 1
   fi
 }
 
@@ -104,7 +105,8 @@ run_zig_tests() {
   if command -v node >/dev/null 2>&1; then
     node --test "$ROOT"/client-tv/webos/tests/*.test.mjs
   else
-    echo "warn: node not found; skipping webOS tests" >&2
+    echo "error: node is required to run LG webOS tests" >&2
+    return 1
   fi
 }
 

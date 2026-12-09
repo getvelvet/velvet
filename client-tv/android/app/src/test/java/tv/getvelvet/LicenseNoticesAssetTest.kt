@@ -53,7 +53,6 @@ class LicenseNoticesAssetTest {
         assertTrue("Expected Plus Jakarta Sans font attribution", noticesText.contains("Plus Jakarta Sans"))
         assertTrue("Expected Fraunces font attribution", noticesText.contains("Fraunces"))
         assertTrue("Expected JetBrains Mono font attribution", noticesText.contains("JetBrains Mono"))
-        assertTrue("Expected Newsreader font attribution", noticesText.contains("Newsreader"))
         assertTrue("Expected Noto Sans font attribution", noticesText.contains("Noto Sans"))
         assertTrue(
             "Expected Android Media3 & OkHttp runtime dependency notices",
