@@ -1,8 +1,8 @@
 # Velvet tiered verification workflow.
 #
-# While this repository is private, CI triggers ONLY on manual workflow_dispatch
-# to avoid exhausting private-repo GitHub Actions minutes. Run `./scripts/verify.sh`
-# locally for fast iteration (`--tier1`, `--tier2`, `--cross`, `--perf`).
+# Runs automatically on pushes to `master` and pull requests (Tier 1 default), plus
+# manual workflow_dispatch for Tier 2, single-lane runs, or perf gates. Run
+# `./scripts/verify.sh` locally for fast iteration (`--tier1`, `--tier2`, `--cross`, `--perf`).
 #
 # Dispatch modes:
 #   tier=tier1, lane=default  -> Fast Linux lanes (contracts+site, rust+wasm, zig, android).
@@ -10,12 +10,6 @@
 #   tier=tier2, lane=default  -> Full pre-merge/release sweep across all 6 lanes (incl. Windows & macOS).
 #   lane=windows|macos|...    -> Run a single lane independently (e.g. `-f lane=windows`).
 #   tier=perf                 -> Linux release-mode performance benchmark gates.
-#
-# When Velvet becomes public, uncomment `push` and `pull_request` below to make
-# `ci-gate` a required branch-protection check on `master`:
-#   push:
-#     branches: [master]
-#   pull_request:
 #
 # Supply chain: every `uses:` is pinned to a full 40-char commit SHA (release tag in
 # the trailing comment), and every downloaded toolchain archive is fetched to a file
@@ -26,6 +20,9 @@
 name: CI
 
 on:
+  push:
+    branches: [master]
+  pull_request:
   workflow_dispatch:
     inputs:
       tier:

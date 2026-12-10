@@ -78,7 +78,7 @@ node --test web-remote/app.test.mjs
 (cd site && npm ci && npm run typecheck && npm test)
 ```
 
-While the repository is private, [.github/workflows/ci.yml](.github/workflows/ci.yml) runs via manual `workflow_dispatch` (`tier=tier1|tier2|perf`, `lane=default|all|contracts|rust|windows|macos|zig|android`).
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs automatically on pushes to `master` and pull requests (Tier 1 default), and also supports manual `workflow_dispatch` (`tier=tier1|tier2|perf`, `lane=default|all|contracts|rust|windows|macos|zig|android`).
 
 ## Further reading
 
