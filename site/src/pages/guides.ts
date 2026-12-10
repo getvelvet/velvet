@@ -35,7 +35,7 @@ const GUIDES: Guide[] = [
     lede: "Add the addon links you already use. Your home computer finds the streams and picks the version each TV can play.",
     document: "STREMIO.md",
     keep: "Your stream and subtitle addons, including AIOStreams, Comet, MediaFusion, and Torrentio setups. Whether an addon works depends on what it returns, so try your usual ones first.",
-    get: "You set sources up once instead of on every device. Velvet picks the copy that fits each TV’s picture and sound, and keeps your place across screens. Your phone is the remote and the keyboard, and Watch Here plays in its browser.",
+    get: "It’s fast. Your home computer does the heavy work and the TV app is native, so menus run at 60 fps and streams start right away, even on a cheap stick. You also set sources up once instead of on every device. Velvet picks the copy that fits each TV’s picture and sound, and keeps your place across screens. Your phone is the remote and the keyboard, and Watch Here plays in its browser.",
     setup: "Install Velvet on a computer that stays on. Paste your addon link under Stream Sources on the setup page, then connect a TV or open the phone remote. If the addon returns torrents instead of ready-to-play links, you also need a playback provider connected in Velvet.",
     know: "Velvet doesn’t import your Stremio account, addon list, saved titles, or watch history, and it only uses the stream and subtitle parts of an addon. Addon links can contain your account keys, so paste them into the setup page and nowhere else.",
   },
@@ -47,7 +47,7 @@ const GUIDES: Guide[] = [
     lede: "Keep your account. Velvet connects to it, finds the streams, and picks the version each TV can play.",
     document: "DEBRID.md",
     keep: "Real-Debrid, Premiumize, and TorBox work through the optional provider pack. AllDebrid works through a compatible Stremio addon that’s set up with your account.",
-    get: "Less release-name reading. Velvet ranks the copies for your TV and sound setup and starts the best one. Your own files and Jellyfin or Plex libraries show up next to your streaming sources, and your phone is the remote.",
+    get: "It’s fast. Velvet ranks every copy for your TV and sound setup in under a second and starts the best one, so you can stop reading release names. The TV app is native and runs at 60 fps, even on a cheap stick. Your own files and Jellyfin or Plex libraries show up next to your streaming sources, and your phone is the remote.",
     setup: "Install Velvet on a computer that stays on, add the provider pack, and connect your account on the setup page. You also need a catalog to browse and a source that finds streams. Already have an addon configured with your account? Add it under Stream Sources and skip the plugin.",
     know: "Velvet is free, but your debrid account is still its own subscription. TorBox only plays cached files for now. Your provider’s rules about locations and connections still apply, including away from home.",
   },
@@ -59,7 +59,7 @@ const GUIDES: Guide[] = [
     lede: "Jellyfin keeps managing your library. Velvet connects to it and gives you another way to browse and play it, next to anything else you add.",
     document: "JELLYFIN.md",
     keep: "Your server and your files, right where they are. You don’t need a streaming account to play them.",
-    get: "Your library shows up in Velvet’s source picker, ranked for each screen’s picture and sound. Control the TV from your phone or watch in a browser with Watch Here. Watch state can go both ways, and each direction is a separate switch that stays off until you turn it on.",
+    get: "A fast way through your library. Your home computer does the heavy work and the TV app is native, so menus run at 60 fps, even on a cheap stick. Your library shows up in Velvet’s source picker, ranked for each screen’s picture and sound. Control the TV from your phone or watch in a browser with Watch Here. Watch state can go both ways, and each direction is a separate switch that stays off until you turn it on.",
     setup: "Run Velvet on an always-on computer that can reach Jellyfin. A server with a public address goes under Media Servers on the setup page. A server on your home network has to be added on the Velvet computer itself, with private-network access turned on there. Then sync the library and connect a screen.",
     know: "Velvet plays the original file and never converts it. If you count on Jellyfin transcoding for a device, test a few of those files first. Jellyfin has to be running during playback, and its other features and account settings stay in Jellyfin.",
   },
@@ -71,7 +71,7 @@ const GUIDES: Guide[] = [
     lede: "Plex keeps managing your files. Velvet connects to your server and plays that library next to your local folders and other sources.",
     document: "PLEX.md",
     keep: "Your server and your library, right where they are. You don’t need to move files or add a streaming provider.",
-    get: "Velvet ranks the available versions for your TV and sound setup. Search and control playback from your phone, or watch in a phone or laptop browser. Watch state can go both ways, and each direction is a separate switch that stays off until you turn it on.",
+    get: "A fast way through your library. Your home computer does the heavy work and the TV app is native, so menus run at 60 fps, even on a cheap stick. Velvet ranks the available versions for your TV and sound setup. Search and control playback from your phone, or watch in a phone or laptop browser. Watch state can go both ways, and each direction is a separate switch that stays off until you turn it on.",
     setup: "Run Velvet on an always-on computer that can reach Plex. A server with a public address goes under Media Servers on the setup page, with its server token. A server on your home network has to be added on the Velvet computer itself, with private-network access turned on there. Then sync the library and connect a screen.",
     know: "Velvet doesn’t ask Plex to transcode, so check the files you usually watch on each device. Plex has to stay running, and its other features and services stay in Plex. Away from home you need a way back to your Velvet computer, like Tailscale.",
   },
@@ -83,7 +83,7 @@ const GUIDES: Guide[] = [
     lede: "Velvet moves browsing, artwork, and source picking onto one home computer. The TV shows the interface and plays the file.",
     document: "KODI.md",
     keep: "Your libraries. Local folders, Jellyfin, Plex, and WebDAV all connect. For streaming, use Velvet’s provider plugins or compatible Stremio addons with your playback account. Kodi Red Light watch history has its own importer; other exports need converting to Velvet’s JSON format.",
-    get: "You set sources up once and they work on every screen. Velvet picks versions for each TV’s picture and sound, keeps your place across screens, and makes your phone the remote and keyboard.",
+    get: "It’s fast, because the TV stops doing the work. Your home computer handles sources and artwork, and the native TV app runs at 60 fps, even on a cheap stick. You set sources up once and they work on every screen. Velvet picks versions for each TV’s picture and sound, keeps your place across screens, and makes your phone the remote and keyboard.",
     setup: "Install Velvet on a computer that stays on, connect your libraries or providers, then install the TV app. Run it next to Kodi for a while and test the titles and audio formats you care about.",
     know: "Kodi addons, skins, and configuration files don’t transfer. The Red Light importer copies your history once and doesn’t keep the two in sync. Velvet is for movies, series, and anime, so check anything else your Kodi setup does before you switch.",
   },
@@ -95,7 +95,7 @@ const GUIDES: Guide[] = [
     lede: "Leave your movies and shows where they are. Point Velvet at your folders or a WebDAV server and watch from your TVs and your phone.",
     document: "LOCAL-LIBRARIES.md",
     keep: "Your storage and your files. Local folders work on Linux, macOS, and Windows. Network shares need to be mounted on the Velvet computer, and WebDAV connects as a server.",
-    get: "Velvet indexes your files so you can browse them on every screen, next to any other sources you add, and it remembers where you stopped. Your phone is the remote, or the player with Watch Here.",
+    get: "Fast browsing on every screen. Your home computer does the indexing and the TV app is native, so menus run at 60 fps, even on a cheap stick. You can browse your files next to any other sources you add, and Velvet remembers where you stopped. Your phone is the remote, or the player with Watch Here.",
     setup: "Install Velvet on a computer that stays on, add the folder on the setup page, and give Velvet permission to read it. Removable drives have their own setting. A WebDAV server with a public address goes under Media Servers. One on your home network has to be added on the Velvet computer itself, with private-network access turned on there.",
     know: "Your storage has to stay connected. Velvet doesn’t download or organize files, so there’s no Radarr, Sonarr, or Usenet integration. Each screen has to support the original video format: Watch Here can adapt audio for a browser, but not video. WebDAV progress stays in Velvet and isn’t sent back to WebDAV.",
   },
@@ -120,7 +120,7 @@ interface GuideModel {
 }
 
 const INDEX_TITLE = "Already have a setup?";
-const INDEX_LEDE = "Velvet connects to what you already use. Pick yours to see what carries over and what doesn’t.";
+const INDEX_LEDE = "Velvet connects to what you already use and makes it fast on every screen. Pick yours to see what carries over and what doesn’t.";
 const INDEX_NOTE = "Use more than one? They all work together in the same Velvet.";
 
 function navigation(): Markup {

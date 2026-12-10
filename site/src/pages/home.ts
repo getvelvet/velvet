@@ -132,7 +132,7 @@ export function renderHome(model: HomeModel): string {
     <div class="hero-copy">
       <p class="caps hero-kicker">V1 Preview <span class="dot" aria-hidden="true">·</span> Free &amp; open source</p>
       <h1 id="hero-title">Your home cinema <span class="hero-line">on every screen.</span></h1>
-      <p class="hero-lede">Run Velvet once on a computer at home. Every TV, phone, and laptop connects to it and starts the right 4K stream on the first try.</p>
+      <p class="hero-lede">Built to be fast. Menus run at 60 fps and the right 4K stream starts on the first try, even on a cheap streaming stick. Run Velvet once on a computer at home and every TV, phone, and laptop connects to it.</p>
       <p class="hero-actions">
         <a class="button button-primary button-hero" href="#install">Install Velvet</a>
         <a class="button button-hero" href="${model.repoUrl}">View on GitHub</a>
@@ -160,12 +160,12 @@ export function renderHome(model: HomeModel): string {
 
     <div class="pillars-grid">
       <article class="pillar-card">
-        <h3>Picks the right file</h3>
-        <p>Checks what your TV and soundbar can play and starts the best 4K HDR copy. Labels show what’s <strong>Optical native</strong>, <strong>Heavy for optical</strong>, or <strong>Audio unverified</strong>.</p>
+        <h3>Fast on the stick you already own</h3>
+        <p>Most TV apps do all their work on a slow stick. Velvet does the heavy work on your home computer and runs a native app on the TV, so menus run at 60 fps and playback starts right away.</p>
       </article>
       <article class="pillar-card">
-        <h3>Stays fast on cheap sticks</h3>
-        <p>Your home computer does the heavy work and the TV app is native, so menus stay quick and playback starts right away.</p>
+        <h3>Picks the right file</h3>
+        <p>Checks what your TV and soundbar can play and starts the best 4K HDR copy. Labels show what’s <strong>Optical native</strong>, <strong>Heavy for optical</strong>, or <strong>Audio unverified</strong>.</p>
       </article>
       <article class="pillar-card">
         <h3>Works in any browser</h3>
@@ -189,7 +189,7 @@ export function renderHome(model: HomeModel): string {
   <div class="wrap">
     <div class="section-head">
       <h2 id="your-setup-title">Already have a setup?</h2>
-      <p class="section-lede">Velvet connects to what you already use. Pick yours to see what carries over.</p>
+      <p class="section-lede">Velvet connects to what you already use and makes it fast on every screen. Pick yours to see what carries over.</p>
     </div>
     ${guideList()}
   </div>
@@ -432,7 +432,7 @@ export function renderHome(model: HomeModel): string {
   return layout({
     title: "Velvet · Your home cinema on every screen.",
     description:
-      "Run Velvet once on a computer at home. Free, open-source 4K playback on every TV, phone, and laptop in the house or away.",
+      "Run Velvet once on a computer at home. Fast, free, open-source 4K playback on every TV, phone, and laptop in the house or away.",
     path: "/",
     origin: model.origin,
     repoUrl: model.repoUrl,
