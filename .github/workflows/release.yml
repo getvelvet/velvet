@@ -1464,6 +1464,13 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
 
+      - name: Install ffmpeg for CompanionExoPlayerPlaybackTest fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Gradle testDebugUnitTest and assembleRelease
         shell: bash
         working-directory: client-tv/android

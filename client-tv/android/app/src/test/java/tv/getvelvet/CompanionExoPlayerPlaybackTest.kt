@@ -43,6 +43,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.IOException
 import java.io.File
 
 /**
@@ -161,7 +162,12 @@ class CompanionExoPlayerPlaybackTest {
 
     private fun runFfmpeg(vararg args: String) {
         val cmd = listOf("ffmpeg", "-hide_banner", "-loglevel", "error", "-y") + args
-        val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+        val proc = try {
+            ProcessBuilder(cmd).redirectErrorStream(true).start()
+        } catch (e: IOException) {
+            assumeTrue("ffmpeg unavailable: ${e.message}", false)
+            return
+        }
         val out = proc.inputStream.bufferedReader().readText()
         val code = proc.waitFor()
         assumeTrue("ffmpeg unavailable or failed: $out", code == 0)

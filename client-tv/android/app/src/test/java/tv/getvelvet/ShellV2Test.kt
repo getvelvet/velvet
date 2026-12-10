@@ -235,9 +235,15 @@ class ShellV2Test {
             VelvetPlaybackController.Session("https://cdn.example/a.mkv", "The Show", "", context),
             600.0, 1200.0, ended = false,
         )
+        await("progress posted and shown series refreshed") {
+            saw("POST /api/v1/progress") && fetches("/api/v1/series/105248") >= 2
+        }
         settle()
+        val seriesFetchesBeforeRevisit = fetches("/api/v1/series/105248")
         show()
-        await("series after progress") { fetches("/api/v1/series/105248") == 2 }
+        await("series revisit after progress") {
+            fetches("/api/v1/series/105248") == seriesFetchesBeforeRevisit + 1
+        }
         settle()
         feed("fast")
         settle()
