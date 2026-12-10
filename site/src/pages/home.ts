@@ -387,7 +387,7 @@ export function renderHome(model: HomeModel): string {
       <div class="community-copy">
         <p class="caps section-kicker">Built in the open</p>
         <h2 id="support-title">Free, and staying free.</h2>
-        <p class="section-lede">Velvet is open-source software built in the open. No Velvet account, no Velvet subscription. If it earns a place in your living room, sponsoring helps keep the work going.</p>
+        <p class="section-lede">Core self-hosted Velvet is free, open source, and staying that way — no account or subscription required. If it earns a place in your living room, sponsoring helps keep the work going.</p>
         <p class="support-links">
           <a href="${model.repoUrl}/blob/master/docs/ARCHITECTURE.md">How it works</a>
           <span class="dot" aria-hidden="true">·</span>
