@@ -22,7 +22,7 @@ fn bad_path() -> Value {
     error(
         "invalid_history_path",
         "Cannot read this history file",
-        "Use a regular JSON file under the MCP working directory, without parent directory components.",
+        "Use a relative path to a regular JSON file under a non-root MCP working directory, without parent directory components.",
     )
 }
 
@@ -34,26 +34,36 @@ enum Export {
 }
 
 async fn read_file(path: &Path) -> ToolResult<Vec<WatchProgress>> {
-    if path.components().any(|c| c == Component::ParentDir) {
+    let root = tokio::fs::canonicalize(".").await.map_err(|_| bad_path())?;
+    read_file_in(&root, path).await
+}
+
+async fn read_file_in(root: &Path, path: &Path) -> ToolResult<Vec<WatchProgress>> {
+    if root.parent().is_none()
+        || path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
         return Err(bad_path());
     }
-    let root = tokio::fs::canonicalize(".").await.map_err(|_| bad_path())?;
-    let path = tokio::fs::canonicalize(path)
+    let path = tokio::fs::canonicalize(root.join(path))
         .await
         .map_err(|_| bad_path())?;
-    if !path.starts_with(&root) || !tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) {
+    if !path.starts_with(root) || !tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) {
         return Err(bad_path());
     }
-    let file = tokio::fs::File::open(&path).await.map_err(|_| bad_path())?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let opened = tokio::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-            .await
-            .map_err(|_| bad_path())?;
-        if !opened.starts_with(root) {
-            return Err(bad_path());
-        }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(&path).await.map_err(|_| bad_path())?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !opened_path(&file).await?.starts_with(root) {
+        return Err(bad_path());
     }
     let meta = file.metadata().await.map_err(|_| bad_path())?;
     if !meta.is_file() {
@@ -80,6 +90,29 @@ async fn read_file(path: &Path) -> ToolResult<Vec<WatchProgress>> {
     match serde_json::from_slice(&bytes).map_err(|_| bad_history())? {
         Export::List(items) | Export::Wrapped { items } => Ok(items),
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn opened_path(file: &tokio::fs::File) -> ToolResult<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+
+    tokio::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .await
+        .map_err(|_| bad_path())
+}
+
+#[cfg(target_os = "macos")]
+async fn opened_path(file: &tokio::fs::File) -> ToolResult<std::path::PathBuf> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+
+    let mut buf = [0u8; libc::MAXPATHLEN as usize];
+    // SAFETY: the live file owns the descriptor and F_GETPATH writes at most MAXPATHLEN bytes.
+    let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    let path = std::ffi::CStr::from_bytes_until_nul(&buf).map_err(|_| bad_path())?;
+    if ret == -1 || path.to_bytes().is_empty() {
+        return Err(bad_path());
+    }
+    Ok(std::ffi::OsStr::from_bytes(path.to_bytes()).into())
 }
 
 impl McpServer {
@@ -149,5 +182,57 @@ impl McpServer {
         Ok(
             json!({"parsed":items.len(),"imported":imported,"skipped":if dry_run{0}else{items.len()-imported},"dry_run":dry_run}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn history_paths_are_relative_to_a_non_root_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("history.json");
+        std::fs::write(&file, "[]").unwrap();
+        assert!(
+            read_file_in(&root, Path::new("history.json"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for path in [&file, Path::new("../history.json")] {
+            assert_eq!(
+                read_file_in(&root, path).await.unwrap_err()["code"],
+                "invalid_history_path"
+            );
+        }
+        let fs_root = root.ancestors().last().unwrap();
+        assert_eq!(
+            read_file_in(fs_root, file.strip_prefix(fs_root).unwrap())
+                .await
+                .unwrap_err()["code"],
+            "invalid_history_path"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn history_verifies_where_the_open_handle_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sandbox = root.join("sandbox");
+        std::fs::create_dir(&sandbox).unwrap();
+        let outside = root.join("outside.json");
+        std::fs::write(&outside, "[]").unwrap();
+        std::os::unix::fs::symlink(&outside, sandbox.join("link.json")).unwrap();
+        assert_eq!(
+            read_file_in(&sandbox, Path::new("link.json"))
+                .await
+                .unwrap_err()["code"],
+            "invalid_history_path"
+        );
+        let file = tokio::fs::File::open(&outside).await.unwrap();
+        assert_eq!(opened_path(&file).await.unwrap(), outside);
     }
 }

@@ -13,7 +13,7 @@ use turso::Value as Sql;
 use url::Url;
 use velvet_proto::{MediaKind, WatchProgress};
 
-use super::{BrainClient, Output, brain_target, http_url, response_json};
+use super::{BrainClient, Output, brain_target, response_json};
 use crate::config::{self, CliOptions};
 
 #[derive(Clone, Copy, Serialize)]
@@ -103,14 +103,7 @@ pub(super) async fn run(cli: &CliOptions, options: Options) -> Result<Output> {
     let imported = if options.dry_run || rows.is_empty() {
         0
     } else {
-        let target = match options.brain {
-            Some(brain) => Some(brain),
-            None => match std::env::var("VELVET_BRAIN_URL") {
-                Ok(brain) => Some(http_url(&brain).context("invalid VELVET_BRAIN_URL")?),
-                Err(_) => None,
-            },
-        };
-        let (base, config) = brain_target(cli, target)?;
+        let (base, config) = brain_target(cli, options.brain)?;
         let client = BrainClient::new(base, config.as_ref())?;
         upload(&client, &rows, options.batch_size).await?
     };

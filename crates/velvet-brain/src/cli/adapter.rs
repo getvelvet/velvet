@@ -516,8 +516,8 @@ pub(super) async fn test(cli: &CliOptions, id: String) -> Result<Output> {
 }
 
 pub(super) async fn sync_cmd(cli: &CliOptions, id: String, brain: Option<Url>) -> Result<Output> {
-    let config = config::load_brain(cli)?;
-    let client = BrainClient::new(brain.unwrap_or_else(|| local_url(&config)), Some(&config))?;
+    let (base, config) = super::brain_target(cli, brain)?;
+    let client = BrainClient::new(base, config.as_ref())?;
     let path = format!("/api/v1/setup/adapters/{id}/sync");
     let resp = client
         .request(Method::POST, &path)

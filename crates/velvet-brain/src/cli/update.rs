@@ -1804,7 +1804,9 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(
-            downgrade_err.downcast_ref::<CliError>().map(|e| e.code),
+            downgrade_err
+                .downcast_ref::<CliError>()
+                .map(|e| e.code.as_ref()),
             Some("downgrade_refused")
         );
 
@@ -1912,7 +1914,7 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(
-            err.downcast_ref::<CliError>().map(|e| e.code),
+            err.downcast_ref::<CliError>().map(|e| e.code.as_ref()),
             Some("checksum_mismatch")
         );
         // Binary completely untouched
@@ -1988,7 +1990,7 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(
-            err.downcast_ref::<CliError>().map(|e| e.code),
+            err.downcast_ref::<CliError>().map(|e| e.code.as_ref()),
             Some("version_mismatch")
         );
         assert_eq!(fs::read(&exe_path).unwrap(), original);

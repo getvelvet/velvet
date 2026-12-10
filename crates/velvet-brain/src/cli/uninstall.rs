@@ -1374,7 +1374,7 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(
-            err.downcast_ref::<CliError>().map(|e| e.code),
+            err.downcast_ref::<CliError>().map(|e| e.code.as_ref()),
             Some("unsafe_purge_target")
         );
         assert!(real_target.join("family-video.mkv").exists());

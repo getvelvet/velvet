@@ -18,5 +18,9 @@ tokio.workspace = true
 url.workspace = true
 velvet-proto = { path = "../velvet-proto" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 axum.workspace = true
+tempfile = "3"
