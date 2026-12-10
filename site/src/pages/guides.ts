@@ -5,6 +5,8 @@ export interface Guide {
   slug: string;
   /** Short name used in lists and breadcrumbs. */
   audience: string;
+  /** Mid-sentence name for inline link rows. Defaults to the audience. */
+  inline?: string;
   title: string;
   /** One line for the setup list. */
   summary: string;
@@ -35,7 +37,7 @@ const GUIDES: Guide[] = [
     lede: "Add the addon links you already use. Your home computer finds the streams and picks the version each TV can play.",
     document: "STREMIO.md",
     keep: "Your stream and subtitle addons, including AIOStreams, Comet, MediaFusion, and Torrentio setups. Whether an addon works depends on what it returns, so try your usual ones first.",
-    get: "It’s fast. Your home computer does the heavy work and the TV app is native, so menus run at 60 fps and streams start right away, even on a cheap stick. You also set sources up once instead of on every device. Velvet picks the copy that fits each TV’s picture and sound, and keeps your place across screens. Your phone is the remote and the keyboard, and Watch Here plays in its browser.",
+    get: "It’s fast. Your home computer does the heavy work and the TV app is native, so menus run at 60 fps and streams start right away, even on a cheap stick. You also set sources up once instead of on every device. Velvet is smart about which copy to play: it picks the one that fits each TV’s picture and sound, and keeps your place across screens. Your phone is the remote and the keyboard, and Watch Here plays in its browser.",
     setup: "Install Velvet on a computer that stays on. Paste your addon link under Stream Sources on the setup page, then connect a TV or open the phone remote. If the addon returns torrents instead of ready-to-play links, you also need a playback provider connected in Velvet.",
     know: "Velvet doesn’t import your Stremio account, addon list, saved titles, or watch history, and it only uses the stream and subtitle parts of an addon. Addon links can contain your account keys, so paste them into the setup page and nowhere else.",
   },
@@ -47,7 +49,7 @@ const GUIDES: Guide[] = [
     lede: "Keep your account. Velvet connects to it, finds the streams, and picks the version each TV can play.",
     document: "DEBRID.md",
     keep: "Real-Debrid, Premiumize, and TorBox work through the optional provider pack. AllDebrid works through a compatible Stremio addon that’s set up with your account.",
-    get: "It’s fast. Velvet ranks every copy for your TV and sound setup in under a second and starts the best one, so you can stop reading release names. The TV app is native and runs at 60 fps, even on a cheap stick. Your own files and Jellyfin or Plex libraries show up next to your streaming sources, and your phone is the remote.",
+    get: "It’s fast and it’s smart. Velvet ranks every copy for your TV and sound setup in under a second and starts the best one, so you can stop reading release names. The TV app is native and runs at 60 fps, even on a cheap stick. Your own files and Jellyfin or Plex libraries show up next to your streaming sources, and your phone is the remote.",
     setup: "Install Velvet on a computer that stays on, add the provider pack, and connect your account on the setup page. You also need a catalog to browse and a source that finds streams. Already have an addon configured with your account? Add it under Stream Sources and skip the plugin.",
     know: "Velvet is free, but your debrid account is still its own subscription. TorBox only plays cached files for now. Your provider’s rules about locations and connections still apply, including away from home.",
   },
@@ -83,13 +85,14 @@ const GUIDES: Guide[] = [
     lede: "Velvet moves browsing, artwork, and source picking onto one home computer. The TV shows the interface and plays the file.",
     document: "KODI.md",
     keep: "Your libraries. Local folders, Jellyfin, Plex, and WebDAV all connect. For streaming, use Velvet’s provider plugins or compatible Stremio addons with your playback account. Kodi Red Light watch history has its own importer; other exports need converting to Velvet’s JSON format.",
-    get: "It’s fast, because the TV stops doing the work. Your home computer handles sources and artwork, and the native TV app runs at 60 fps, even on a cheap stick. You set sources up once and they work on every screen. Velvet picks versions for each TV’s picture and sound, keeps your place across screens, and makes your phone the remote and keyboard.",
+    get: "It’s fast, because the TV stops doing the work. Your home computer handles sources and artwork, and the native TV app runs at 60 fps, even on a cheap stick. You set sources up once and they work on every screen. Velvet is smart about versions, picking the right one for each TV’s picture and sound. It keeps your place across screens and makes your phone the remote and keyboard.",
     setup: "Install Velvet on a computer that stays on, connect your libraries or providers, then install the TV app. Run it next to Kodi for a while and test the titles and audio formats you care about.",
     know: "Kodi addons, skins, and configuration files don’t transfer. The Red Light importer copies your history once and doesn’t keep the two in sync. Velvet is for movies, series, and anime, so check anything else your Kodi setup does before you switch.",
   },
   {
     slug: "local-libraries",
     audience: "Your own files & WebDAV",
+    inline: "your own files",
     title: "If you have your own files",
     summary: "Watch the files you already have. No streaming account needed.",
     lede: "Leave your movies and shows where they are. Point Velvet at your folders or a WebDAV server and watch from your TVs and your phone.",
@@ -106,6 +109,11 @@ export const GUIDE_PATHS = ["/for", ...GUIDES.map((guide) => `/for/${guide.slug}
 
 export function guideForSlug(slug: string): Guide | undefined {
   return GUIDES.find((guide) => guide.slug === slug);
+}
+
+/** One inline row of guide links, for places too small for the full list. */
+export function guideLinks(): Markup {
+  return html`${GUIDES.map((guide, index) => html`${index === 0 ? "" : " · "}<a href="/for/${guide.slug}">${guide.inline ?? guide.audience}</a>`)}`;
 }
 
 export function guideList(): Markup {
