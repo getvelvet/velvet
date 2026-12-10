@@ -2,6 +2,10 @@
 
 Everything deeper than the top-level [README](../README.md) lives here, organized by subsystem so you can jump straight to what you're working on.
 
+## Coming from another setup
+
+**[What Velvet means for your setup](FOR-YOUR-SETUP.md)** — Individual guides for Stremio, debrid, Jellyfin, Plex, Kodi, and local library or WebDAV users: what you can keep, what Velvet adds, what needs setup, and what to check before switching.
+
 ## Core system
 
 - **[Product Vision, Scope & Direction](VISION.md)** — What Velvet is, what it explicitly is not, and where the project is heading next.

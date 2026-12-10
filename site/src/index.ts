@@ -23,6 +23,7 @@ import { installScript } from "./install-sh.ts";
 import { renderAway } from "./pages/away.ts";
 import { renderMessagePage } from "./pages/cla.ts";
 import { renderHome } from "./pages/home.ts";
+import { guideForSlug, renderGuide, renderGuideIndex, renderGuideIndexMarkdown, renderGuideMarkdown, type Guide } from "./pages/guides.ts";
 import { handleProbeCounts, handleProbeVote } from "./probe.ts";
 import { SKILL_MD, SKILL_NAME } from "./skill-text.ts";
 
@@ -85,6 +86,16 @@ function away(request: Request, env: Env): Response {
   return htmlResponse(body, { cacheControl, headers: new Headers({ Vary: VARY_ACCEPT }) });
 }
 
+/** /for and /for/<slug>: the setup index, or one guide. */
+function guides(request: Request, env: Env, guide?: Guide): Response {
+  const cacheControl = "public, max-age=60";
+  const model = { origin: siteOrigin(env, request), repoUrl: repoUrl(env) };
+  if (prefersMarkdown(request)) {
+    return markdownResponse(guide ? renderGuideMarkdown(model, guide) : renderGuideIndexMarkdown(model), { cacheControl, vary: VARY_ACCEPT });
+  }
+  return htmlResponse(guide ? renderGuide(model, guide) : renderGuideIndex(model), { cacheControl, headers: new Headers({ Vary: VARY_ACCEPT }) });
+}
+
 function notFound(request: Request, env: Env): Response {
   const body = renderMessagePage({
     origin: siteOrigin(env, request),
@@ -109,6 +120,8 @@ export async function handleRequest(request: Request, env: Env, deps: Deps = def
   switch (path) {
     case "/":
       return route("GET", () => home(request, env));
+    case "/for":
+      return route("GET", () => guides(request, env));
     case "/away":
       return route("GET", () => away(request, env));
     case "/connect":
@@ -172,6 +185,10 @@ export async function handleRequest(request: Request, env: Env, deps: Deps = def
     case "/.well-known/agent-skills/index.json":
       return route("GET", () => textResponse(agentSkillsIndex(siteOrigin(env, request)), "application/json"));
     default:
+      if (path.startsWith("/for/")) {
+        const guide = guideForSlug(path.slice("/for/".length));
+        if (guide) return route("GET", () => guides(request, env, guide));
+      }
       if (path.startsWith("/api/")) return jsonResponse({ ok: false, error: "not_found" }, { status: 404 });
       return notFound(request, env);
   }

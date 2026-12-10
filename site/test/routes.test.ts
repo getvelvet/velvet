@@ -18,7 +18,7 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
   assert.equal(response.status, 200);
   assert.match(response.headers.get("Content-Type") ?? "", /^text\/html; charset=utf-8/);
   const html = await response.text();
-  assert.match(html, /Your home cinema <span class="hero-line">on every screen\.<\/span>/);
+  assert.match(html, /Fast home cinema <span class="hero-line">on every screen\.<\/span>/);
   for (const dye of ["oxblood", "ochre", "teal", "bottle", "rust"]) {
     assert.match(html, new RegExp(`id="dye-${dye}" value="${dye}"`));
   }
