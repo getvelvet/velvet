@@ -756,8 +756,15 @@ def check_linux_abi_and_packaging_contract() -> None:
         raise AssertionError(f"docs/AGENT-SETUP.md glibc floor {sorted(doc_glibc)} != release.yml {glibc_floor}")
 
     # Homebrew tap-push safety guards on the actual job node.
+    # `always()` is required because `release` depends on optional skipped jobs (`docker-source`),
+    # which causes GitHub Actions' implicit `success()` to skip downstream jobs unless `always()`
+    # plus explicit `needs.meta.result == 'success' && needs.release.result == 'success'` is used.
     tap_job = jobs["homebrew-tap"]
-    if tap_job.get("if") != "needs.meta.outputs.publish == 'true' && needs.meta.outputs.prerelease == 'false'":
+    expected_tap_if = (
+        "always() && needs.meta.result == 'success' && needs.release.result == 'success' "
+        "&& needs.meta.outputs.publish == 'true' && needs.meta.outputs.prerelease == 'false'"
+    )
+    if (tap_job.get("if") or "").strip() != expected_tap_if:
         raise AssertionError(f"unexpected homebrew-tap job condition: {tap_job.get('if')!r}")
     tap_blob = json.dumps(tap_job)
     for tok in ("secrets.HOMEBREW_TAP_TOKEN", "--verify-no-downgrade", "sha256sum --check --strict HOMEBREW_SUMS.txt"):

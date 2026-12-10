@@ -2142,7 +2142,12 @@ jobs:
   homebrew-tap:
     name: Bump Homebrew tap
     needs: [meta, release]
-    if: needs.meta.outputs.publish == 'true' && needs.meta.outputs.prerelease == 'false'
+    if: >-
+      always()
+      && needs.meta.result == 'success'
+      && needs.release.result == 'success'
+      && needs.meta.outputs.publish == 'true'
+      && needs.meta.outputs.prerelease == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
