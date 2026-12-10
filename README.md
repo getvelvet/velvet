@@ -103,10 +103,10 @@ velvet-brain service install --config "$cfg"                              # syst
 Paste this into Claude Code, Codex, Nanocode, Gemini CLI, OpenCode, or Cursor on the brain host:
 
 ```text
-Set up Velvet on this machine by following https://github.com/getvelvet/velvet/blob/master/skills/velvet-setup/SKILL.md
+Set up Velvet on this machine by following https://getvelvet.tv/SKILL.md
 ```
 
-Or install the skill directly: `npx skills add getvelvet/velvet --skill velvet-setup`.
+Or install the skill directly: `npx skills add getvelvet/velvet --skill velvet-setup -y`.
 
 The [setup skill](skills/velvet-setup/SKILL.md) chooses Docker or a prebuilt binary for your OS, installs the background service, walks you through provider sign-in, sideloads the TV app, and verifies playback. Your API keys never pass through the agent — Real-Debrid and Trakt use device-code sign-in, and everything else goes into a short-lived setup page served by your own brain. See [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md) for the CLI and MCP reference.
 

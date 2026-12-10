@@ -77,7 +77,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 ## Prerequisites (Only Install What You Touch)
 
 - **Rust workspace (`crates/`):**
-  - Rust `>= 1.97` (edition 2024; CI pins `1.99` because `wasmtime` 51 requires `>= 1.97`).
+  - [`rust-toolchain.toml`](../rust-toolchain.toml) pins Rust `1.99` with Clippy and rustfmt, matching CI. The workspace MSRV is Rust `>= 1.97` (edition 2024, Wasmtime 51).
   - A host C compiler (`cc`) for compiling `crates/velvet-ranker`.
   - **Goose is NOT required** unless you are editing [`crates/velvet-ranker/goose/ranker.goose`](../crates/velvet-ranker/goose/ranker.goose). The emitted C kernel ([`crates/velvet-ranker/generated/ranker_goose.c`](../crates/velvet-ranker/generated/ranker_goose.c)) is checked in and compiled directly by `cc`. See [`crates/velvet-ranker/goose/BUILD.md`](../crates/velvet-ranker/goose/BUILD.md) for regeneration steps.
 - **TV UI engine (`client-tv/engine`):**
@@ -92,6 +92,8 @@ The codebase spans a few languages, **but you only need the toolchain for the la
   - `moon`, `wit-bindgen` (with MoonBit support), and `wasm-tools`. Exact pinned versions and SHA-256 digests are kept in [`.github/workflows/ci.yml`](workflows/ci.yml) and [`.github/workflows/release.yml`](workflows/release.yml).
 - **Web Remote (`web-remote/`):**
   - No build step and no npm dependencies. Edit HTML, CSS, or JS directly and reload `/remote`. Node.js is required to run `node --test` and `./scripts/verify.sh`.
+- **Site (`site/`):** Node.js >= 22.18 and npm. Install the locked dependencies with `npm ci` in `site/`.
+- **LG webOS (`client-tv/webos`):** Zig 0.17.1 builds the Wasm cores, and Node.js runs the shell and Wasm tests. No TV or LG SDK is required for these tests.
 - **Cross-layer contract checks (`scripts/check-contracts.py`):**
   - Python 3 with `PyYAML` (`python3 -m pip install pyyaml` or your distro's `python3-yaml` / `python-yaml` package).
 
@@ -99,7 +101,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 
 ## Running Tests Locally
 
-Run the checks that cover the layers you modified:
+Run `./scripts/verify.sh --lane NAME` for one layer (`contracts`, `rust`, `zig`, `site`, or `android`). For a broader sweep or direct commands:
 
 ```bash
 # Tiered local verification (fast PR gate vs full suite with compiled plugins + Android ABIs)
@@ -107,11 +109,22 @@ Run the checks that cover the layers you modified:
 ./scripts/verify.sh --tier2
 
 # Or run individual stacks:
-# Rust workspace lint + tests (requires compiled plugins; set VELVET_SKIP_PLUGINS=1 to skip Wasm host tests)
-./plugins/build.sh && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
+# Rust workspace, no MoonBit toolchain required
+VELVET_SKIP_PLUGINS=1 cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# Include the plugin integration tests when the MoonBit toolchain is installed
+./plugins/build.sh && VELVET_REQUIRE_PLUGINS=1 cargo test --workspace --locked
 
 # Zig TV engine unit tests (GL-free) + headless 1920x1080 EGL simulator (no TV hardware needed)
 (cd client-tv/engine && zig build test && zig build && ./zig-out/bin/velvet-sim --output-dir /tmp/velvet-sim-out)
+
+# Site (including a fresh checkout)
+(cd site && npm ci && npm run typecheck && npm test)
+
+# LG webOS shell and Wasm tests
+(cd client-tv/engine && zig build wasm)
+node --test client-tv/webos/tests/*.test.mjs
 
 # Android TV / Fire TV shell unit tests + lint
 (cd client-tv/android && ./gradlew testDebugUnitTest lintDebug)
