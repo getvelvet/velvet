@@ -27,7 +27,7 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 
 ## Operations & brand
 
-- **[Agent Setup, CLI & MCP Reference](AGENT-SETUP.md)** — `velvet-brain` setup subcommands (`init`, `doctor`, `auth`, `setup-url`, `config`, `service`, `tv`, `import`), `velvet-brain mcp` stdio tools, and the setup/diagnostics HTTP contract.
+- **[Agent Setup, CLI & MCP Reference](AGENT-SETUP.md)** — `velvet-brain` setup subcommands (`setup`, `init`, `doctor`, `auth`, `setup-url`, `config`, `library`, `adapter`, `plugin`, `addon`, `service`, `tv`, `import`, `update`, `uninstall`, `mcp`), `velvet-brain mcp` stdio tools, and the setup/diagnostics HTTP contract.
 - **[Deploying `velvet-brain` on Linux](DEPLOY-LINUX.md)** — Build/sync script, `velvet.toml` & `secrets.toml`, systemd user service with lingering, and TV sideloading.
 - **[Release Signing & Distribution](RELEASE-SIGNING.md)** — Linux `glibc 2.28` / static `musl` qualification, Apple Developer ID + notarization, Windows Authenticode (Azure Artifact Signing or PFX), and Homebrew/Scoop/WinGet manifest automation.
 - **[Watch History Import](HISTORY-IMPORT.md)** — Generic `POST /api/v1/progress/batch` endpoint, `velvet-brain import` CLI (`redlight` SQLite and canonical `json`), and MCP `velvet_import_history`.

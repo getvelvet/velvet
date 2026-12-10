@@ -6,7 +6,11 @@ mod tools;
 use anyhow::{Context, Result, ensure};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    sync::RwLock,
+    time::Duration,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use url::Url;
 
@@ -15,6 +19,8 @@ pub struct McpConfig {
     pub bearer_token: Option<String>,
     pub setup_token: Option<String>,
     pub admin_token: Option<String>,
+    /// Private token file for a local Brain. Ignored for remote origins.
+    pub admin_token_path: Option<PathBuf>,
     pub timeout: Duration,
 }
 
@@ -25,6 +31,7 @@ impl Default for McpConfig {
             bearer_token: None,
             setup_token: None,
             admin_token: None,
+            admin_token_path: None,
             timeout: Duration::from_secs(60),
         }
     }
@@ -32,14 +39,33 @@ impl Default for McpConfig {
 
 impl McpConfig {
     pub fn from_env() -> Self {
+        Self::from_env_for_brain(None)
+    }
+
+    /// Bind ambient credentials to VELVET_BRAIN_URL when configured. Without a
+    /// configured origin, only loopback can receive ambient credentials.
+    pub fn from_env_for_brain(brain: Option<&str>) -> Self {
+        Self::with_env(brain, credential_env)
+    }
+
+    fn with_env(brain: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Self {
         let mut config = Self::default();
-        if let Some(url) = credential_env("VELVET_BRAIN_URL") {
-            config.brain_url = url;
+        let env_url = env("VELVET_BRAIN_URL");
+        let target = brain.or(env_url.as_deref()).unwrap_or(&config.brain_url);
+        let parsed = Url::parse(target).ok();
+        let origin_matches = parsed.as_ref().is_some_and(|target| {
+            env_url.as_ref().is_none_or(|configured| {
+                Url::parse(configured).is_ok_and(|url| url.origin() == target.origin())
+            })
+        });
+        let scoped =
+            origin_matches && (env_url.is_some() || parsed.as_ref().is_some_and(is_loopback));
+        config.brain_url = target.to_owned();
+        if scoped {
+            config.bearer_token = env("VELVET_BEARER_TOKEN").or_else(|| env("VELVET_TOKEN"));
+            config.setup_token = env("VELVET_SETUP_TOKEN");
+            config.admin_token = env("VELVET_ADMIN_TOKEN");
         }
-        config.bearer_token =
-            credential_env("VELVET_BEARER_TOKEN").or_else(|| credential_env("VELVET_TOKEN"));
-        config.setup_token = credential_env("VELVET_SETUP_TOKEN");
-        config.admin_token = credential_env("VELVET_ADMIN_TOKEN");
         config
     }
 }
@@ -50,10 +76,62 @@ fn credential_env(name: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+pub fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip).to_canonical().is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+#[cfg(unix)]
+pub fn read_admin_token(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    // SAFETY: geteuid has no preconditions and returns the effective UID of this process.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.len() != 64
+        || meta.permissions().mode() & 0o7777 != 0o600
+        || meta.uid() != euid
+    {
+        return None;
+    }
+    let mut token = String::new();
+    file.take(65).read_to_string(&mut token).ok()?;
+    (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(token)
+}
+
+#[cfg(not(unix))]
+fn read_admin_token(_: &Path) -> Option<String> {
+    // Embedded hosts on Windows supply their NTFS ACL validator.
+    None
+}
+
+type AdminTokenReader = fn(&Path) -> Option<String>;
+const ADMIN_HEADER: &str = "x-velvet-admin-token";
+
 pub struct McpServer {
     base: Url,
     client: reqwest::Client,
     timeout: Duration,
+    admin_token: RwLock<Option<HeaderValue>>,
+    admin_token_path: Option<PathBuf>,
+    admin_token_reader: AdminTokenReader,
+}
+
+fn sensitive_header(value: &str) -> Result<HeaderValue> {
+    let mut header = HeaderValue::from_str(value).context("invalid credential header")?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
@@ -62,6 +140,13 @@ fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
 
 impl McpServer {
     pub fn new(config: McpConfig) -> Result<Self> {
+        Self::with_admin_token_reader(config, read_admin_token)
+    }
+
+    fn with_admin_token_reader(
+        config: McpConfig,
+        admin_token_reader: AdminTokenReader,
+    ) -> Result<Self> {
         let base = Url::parse(&config.brain_url).context("invalid brain URL")?;
         ensure!(
             matches!(base.scheme(), "http" | "https")
@@ -80,15 +165,16 @@ impl McpServer {
                 config.bearer_token.map(|v| format!("Bearer {v}")),
             ),
             ("x-velvet-setup-token".parse()?, config.setup_token),
-            ("x-velvet-admin-token".parse()?, config.admin_token),
         ] {
             if let Some(value) = value {
-                let mut header =
-                    HeaderValue::from_str(&value).context("invalid credential header")?;
-                header.set_sensitive(true);
-                headers.insert(name, header);
+                headers.insert(name, sensitive_header(&value)?);
             }
         }
+        let admin_token_path = config.admin_token_path.filter(|_| is_loopback(&base));
+        let admin_token = config
+            .admin_token
+            .or_else(|| admin_token_path.as_deref().and_then(admin_token_reader));
+        let admin_token = admin_token.as_deref().map(sensitive_header).transpose()?;
         let client = reqwest::Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
@@ -99,6 +185,9 @@ impl McpServer {
             base,
             client,
             timeout: config.timeout,
+            admin_token: RwLock::new(admin_token),
+            admin_token_path,
+            admin_token_reader,
         })
     }
 
@@ -158,11 +247,13 @@ impl McpServer {
                 {
                     return invalid();
                 }
-                let version = if version == "2025-03-26" {
-                    version
-                } else {
-                    "2024-11-05"
-                };
+                const LATEST: &str = "2025-11-25";
+                let version =
+                    if matches!(version, LATEST | "2025-06-18" | "2025-03-26" | "2024-11-05") {
+                        version
+                    } else {
+                        LATEST
+                    };
                 json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"velvet-mcp","version":env!("CARGO_PKG_VERSION")},"instructions":"Never ask for raw API keys in chat. Use velvet_start_device_auth or give the user the browser handoff from velvet_get_setup_url."})
             }
             "ping" => json!({}),
@@ -175,9 +266,21 @@ impl McpServer {
                     return invalid();
                 };
                 let empty = json!({});
-                let args = params.get("arguments").unwrap_or(&empty);
+                let args = match params.get("arguments") {
+                    Some(Value::Null) | None => &empty,
+                    Some(value) => value,
+                };
                 if let Err(reason) = schema::validate(&tool["inputSchema"], args) {
                     return Some(rpc_error(id, -32602, &reason));
+                }
+                if name == "velvet_import_history"
+                    && (args.get("entries").is_some() == args.get("path").is_some())
+                {
+                    return Some(rpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: supply exactly one of entries or path",
+                    ));
                 }
                 let result = self.call(name, args).await;
                 let is_error = result.is_err();
@@ -197,7 +300,15 @@ impl McpServer {
 }
 
 pub async fn run_stdio(config: McpConfig) -> Result<()> {
-    let server = McpServer::new(config)?;
+    run_stdio_with_admin_token_reader(config, read_admin_token).await
+}
+
+/// Embedded hosts can reuse their platform-specific private file verification.
+pub async fn run_stdio_with_admin_token_reader(
+    config: McpConfig,
+    reader: AdminTokenReader,
+) -> Result<()> {
+    let server = McpServer::with_admin_token_reader(config, reader)?;
     let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let mut frame = Vec::new();
@@ -236,4 +347,108 @@ pub async fn run_stdio(config: McpConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambient_credentials_are_bound_to_the_configured_origin() {
+        for (configured, selected, bearer, scoped) in [
+            (None, None, true, true),
+            (None, Some("http://127.0.0.1:9999"), true, true),
+            (None, Some("http://[::ffff:127.0.0.1]:9999"), true, true),
+            (None, Some("https://brain.example"), false, false),
+            (Some("https://brain.example"), None, true, true),
+            (
+                Some("https://brain.example:443/prefix"),
+                Some("https://brain.example/other"),
+                true,
+                true,
+            ),
+            (
+                Some("https://brain.example"),
+                Some("http://brain.example"),
+                false,
+                false,
+            ),
+            (
+                Some("https://brain.example"),
+                Some("https://brain.example:8443"),
+                false,
+                false,
+            ),
+            (
+                Some("https://brain.example"),
+                Some("https://elsewhere.example"),
+                false,
+                false,
+            ),
+            (
+                Some("http://127.0.0.1:7420"),
+                Some("http://127.0.0.1:7421"),
+                false,
+                false,
+            ),
+        ] {
+            let config = McpConfig::with_env(selected, |name| match name {
+                "VELVET_BRAIN_URL" => configured.map(str::to_owned),
+                "VELVET_TOKEN" => Some("paired".into()),
+                "VELVET_SETUP_TOKEN" | "VELVET_ADMIN_TOKEN" => Some("scoped".into()),
+                _ => None,
+            });
+            assert_eq!(
+                config.bearer_token.is_some(),
+                bearer,
+                "{configured:?} → {selected:?}"
+            );
+            assert_eq!(
+                config.admin_token.is_some(),
+                scoped,
+                "{configured:?} → {selected:?}"
+            );
+            assert_eq!(
+                config.setup_token.is_some(),
+                scoped,
+                "{configured:?} → {selected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_server_never_reads_a_local_admin_token_path() {
+        let server = McpServer::with_admin_token_reader(
+            McpConfig {
+                brain_url: "https://brain.example".into(),
+                admin_token_path: Some(PathBuf::from("admin.token")),
+                ..Default::default()
+            },
+            |_| panic!("remote server opened a local token file"),
+        )
+        .unwrap();
+        assert!(server.admin_token_path.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_admin_reader_requires_a_private_64_hex_regular_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("admin.token");
+        let link = dir.path().join("link");
+        let valid = "a".repeat(64);
+        std::fs::write(&file, &valid).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_admin_token(&file).is_none());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_admin_token(&file).as_deref(), Some(valid.as_str()));
+        symlink(&file, &link).unwrap();
+        assert!(read_admin_token(&link).is_none());
+        for invalid in ["a".repeat(63), "a".repeat(65), "z".repeat(64)] {
+            std::fs::write(&file, invalid).unwrap();
+            assert!(read_admin_token(&file).is_none());
+        }
+    }
 }

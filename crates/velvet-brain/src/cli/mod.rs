@@ -16,8 +16,9 @@ mod tv;
 mod uninstall;
 mod update;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode, header::HeaderValue}
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use url::Url;
+use velvet_mcp::is_loopback;
 
 use crate::config::{BrainConfig, CliOptions};
 
@@ -46,15 +48,18 @@ Commands:
   service install|status|restart|uninstall  Manage the per-user background service
   update                    Check for or install a verified release
   uninstall                 Stop/remove service & binary (keeps data unless --purge-data)
-  tv discover|sideload      Find TVs or install the Velvet APK
+  tv discover|sideload|profile  Find TVs, install the Velvet APK, or update a TV profile
   import redlight|json      Import watch history
   mcp                       Run the stdio MCP server for AI agents
 
 Options:
-  --config PATH             Config file (default: ./velvet.toml)
+  --config PATH             Config file (credentialed clients default to the user config or Docker's /config)
   --json                    Write one JSON result to stdout
   -h, --help                Show help (also available on each command)
-  -V, --version             Print version";
+  -V, --version             Print version
+
+For remote Brain commands, set VELVET_BRAIN_URL to the Brain origin alongside
+your token. An explicit --brain at another origin does not receive those tokens.";
 
 pub enum Command {
     Serve(CliOptions),
@@ -124,6 +129,11 @@ pub enum Command {
         host: String,
         apk: Option<PathBuf>,
         brain_url: Option<Url>,
+    },
+    TvProfile {
+        device_id: String,
+        patch: velvet_proto::DeviceProfilePatchRequest,
+        brain: Option<Url>,
     },
     Import(import::Options),
     Mcp {
@@ -232,7 +242,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "auth",
-        usage: "auth <realdebrid|trakt> [--brain URL] [--client-id ID] [--no-wait]\n       velvet-brain auth poll <realdebrid|trakt> SESSION_ID [--brain URL]\n       Use VELVET_TRAKT_CLIENT_SECRET for a Trakt client secret.",
+        usage: "auth <realdebrid|trakt> [--brain URL] [--client-id ID] [--no-wait]\n       velvet-brain auth poll <realdebrid|trakt> SESSION_ID [--brain URL]\n       Use VELVET_TRAKT_CLIENT_SECRET with a loopback Brain. Configure it on the Brain host for remote use.",
         options: &["--brain", "--client-id"],
         flags: &["--no-wait"],
     },
@@ -270,8 +280,15 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "tv",
-        usage: "tv discover\n       velvet-brain tv sideload HOST [--apk PATH] [--brain-url URL]",
-        options: &["--apk", "--brain-url"],
+        usage: "tv discover\n       velvet-brain tv sideload HOST [--apk PATH] [--brain-url URL]\n       velvet-brain tv profile DEVICE_ID --audio-output <optical_spdif|hdmi_earc|stereo_pcm> [--max-bitrate-mbps N] [--name NAME] [--brain URL]",
+        options: &[
+            "--apk",
+            "--brain-url",
+            "--audio-output",
+            "--max-bitrate-mbps",
+            "--name",
+            "--brain",
+        ],
         flags: &[],
     },
     Spec {
@@ -282,7 +299,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "mcp",
-        usage: "mcp [--brain URL]\n       Credentials can come from VELVET_BEARER_TOKEN, VELVET_TOKEN, VELVET_SETUP_TOKEN, or VELVET_ADMIN_TOKEN.",
+        usage: "mcp [--brain URL]\n       Credentials can come from VELVET_BEARER_TOKEN, VELVET_TOKEN, VELVET_SETUP_TOKEN, or VELVET_ADMIN_TOKEN.\n       For a remote Brain, set VELVET_BRAIN_URL to its origin alongside your token.",
         options: &["--brain"],
         flags: &[],
     },
@@ -719,11 +736,29 @@ impl Invocation {
                     }
                 }
                 ("tv", ["discover"]) if options.is_empty() => Command::TvDiscover,
-                ("tv", ["sideload", host]) => Command::TvSideload {
-                    host: tv::serial(host)?,
-                    apk: options.remove("--apk").map(PathBuf::from),
-                    brain_url: take_url(&mut options, "--brain-url")?,
-                },
+                ("tv", ["sideload", host])
+                    if options
+                        .keys()
+                        .all(|k| matches!(*k, "--apk" | "--brain-url")) =>
+                {
+                    Command::TvSideload {
+                        host: tv::serial(host)?,
+                        apk: options.remove("--apk").map(PathBuf::from),
+                        brain_url: take_url(&mut options, "--brain-url")?,
+                    }
+                }
+                ("tv", ["profile", device_id]) => {
+                    let brain = take_url(&mut options, "--brain")?;
+                    let patch = tv::profile_patch(&mut options)?;
+                    if !options.is_empty() {
+                        bail!("unexpected option for tv profile");
+                    }
+                    Command::TvProfile {
+                        device_id: tv::profile_device_id(device_id)?,
+                        patch,
+                        brain,
+                    }
+                }
                 ("import", [format @ ("redlight" | "json"), path]) => {
                     let batch_size = options
                         .get("--batch-size")
@@ -849,26 +884,20 @@ impl Invocation {
                 apk,
                 brain_url,
             } => tv::sideload(host, apk, brain_url).await?,
+            Command::TvProfile {
+                device_id,
+                patch,
+                brain,
+            } => tv::profile(&cli, device_id, patch, brain).await?,
             Command::Import(options) => import::run(&cli, options).await?,
             Command::Mcp { brain } => {
-                let mut config = velvet_mcp::McpConfig::from_env();
-                let loaded = crate::config::load_brain(&cli).ok();
-                if let Some(url) = brain {
-                    config.brain_url = url.to_string();
-                } else if std::env::var("VELVET_BRAIN_URL")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .is_none()
-                    && let Some(loaded) = &loaded
-                {
-                    config.brain_url = local_url(loaded).to_string();
+                let (base, loaded) = brain_target(&cli, brain)?;
+                let mut config = velvet_mcp::McpConfig::from_env_for_brain(Some(base.as_str()));
+                if config.admin_token.is_none() {
+                    config.admin_token_path = local_admin_token_path(&base, loaded.as_ref());
                 }
-                if config.admin_token.is_none()
-                    && let Ok(base) = http_url(&config.brain_url)
-                {
-                    config.admin_token = local_admin_token(&base, loaded.as_ref());
-                }
-                velvet_mcp::run_stdio(config).await?;
+                velvet_mcp::run_stdio_with_admin_token_reader(config, read_local_admin_token)
+                    .await?;
                 return Ok(0);
             }
             Command::Help(usage) => {
@@ -949,12 +978,12 @@ pub fn print(json: bool, value: Value, human: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// Typed CLI error carrying a stable snake_case machine code, optional hint, and exit code.
+/// Typed CLI error carrying a machine code, optional hint, and exit code.
 #[derive(Debug)]
 pub(crate) struct CliError {
-    pub code: &'static str,
+    pub code: Cow<'static, str>,
     pub message: String,
-    pub hint: Option<&'static str>,
+    pub hint: Option<Cow<'static, str>>,
     pub exit_code: u8,
 }
 
@@ -965,18 +994,18 @@ impl CliError {
         hint: Option<&'static str>,
     ) -> Self {
         Self {
-            code,
+            code: code.into(),
             message: message.into(),
-            hint,
+            hint: hint.map(Cow::Borrowed),
             exit_code: 1,
         }
     }
 
     pub(crate) fn usage(code: &'static str, message: impl Into<String>) -> Self {
         Self {
-            code,
+            code: code.into(),
             message: message.into(),
-            hint: Some("Run velvet-brain --help for usage."),
+            hint: Some("Run velvet-brain --help for usage.".into()),
             exit_code: 2,
         }
     }
@@ -992,15 +1021,19 @@ impl std::error::Error for CliError {}
 
 pub fn error_exit_code(error: &anyhow::Error) -> u8 {
     error
-        .downcast_ref::<CliError>()
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<CliError>())
         .map_or(1, |err| err.exit_code)
 }
 
 pub fn print_error(json: bool, usage: bool, error: &anyhow::Error) {
-    let (code, hint) = if let Some(typed) = error.downcast_ref::<CliError>() {
+    let (code, hint) = if let Some(typed) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<CliError>())
+    {
         (
-            typed.code,
-            typed.hint.unwrap_or(if typed.exit_code == 2 {
+            typed.code.as_ref(),
+            typed.hint.as_deref().unwrap_or(if typed.exit_code == 2 {
                 "Run velvet-brain --help for usage."
             } else {
                 "Run velvet-brain doctor --json to inspect local setup."
@@ -1021,14 +1054,71 @@ pub fn print_error(json: bool, usage: bool, error: &anyhow::Error) {
             None,
         );
     } else {
-        eprintln!("Error: {error:#}\n{hint}");
+        let message = sanitize_terminal_text(&format!("{error:#}"), 1024);
+        let hint = sanitize_terminal_text(hint, 512);
+        eprintln!("Error: {message}\n{hint}");
     }
 }
 
+fn sanitize_terminal_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = raw.chars().peekable();
+    let mut prev_space = true;
+    while let Some(ch) = chars.next() {
+        // Strip ANSI CSI (`ESC [ ... final`) and OSC (`ESC ] ... BEL/ST`) escape sequences.
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        }
+        if ch.is_control() || ch == '\u{007F}' {
+            if matches!(ch, '\n' | '\r' | '\t') && !prev_space && out.chars().count() < max_chars {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        prev_space = ch.is_whitespace();
+        out.push(ch);
+    }
+    out.trim_end().to_owned()
+}
+
 fn config_path(cli: &CliOptions) -> PathBuf {
-    cli.config_path
-        .clone()
-        .unwrap_or_else(crate::config::default_config_path)
+    crate::config::client_config_path(cli).unwrap_or_else(|_| crate::config::default_config_path())
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
@@ -1104,8 +1194,8 @@ fn local_url(config: &BrainConfig) -> Url {
 }
 
 fn brain_target(cli: &CliOptions, brain: Option<Url>) -> Result<(Url, Option<BrainConfig>)> {
-    let config = crate::config::load_brain(cli);
-    match brain {
+    let config = crate::config::load_client_brain(cli);
+    match configured_brain(brain)? {
         Some(url) => Ok((url, config.ok())),
         None => {
             let config = config?;
@@ -1114,28 +1204,53 @@ fn brain_target(cli: &CliOptions, brain: Option<Url>) -> Result<(Url, Option<Bra
     }
 }
 
-fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip).to_canonical().is_loopback(),
-        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-        None => false,
+fn configured_brain(brain: Option<Url>) -> Result<Option<Url>> {
+    match brain {
+        Some(brain) => Ok(Some(brain)),
+        None => std::env::var("VELVET_BRAIN_URL")
+            .ok()
+            .filter(|raw| !raw.trim().is_empty())
+            .map(|raw| http_url(raw.trim()).context("invalid VELVET_BRAIN_URL"))
+            .transpose(),
     }
 }
 
 fn local_admin_token(base: &Url, config: Option<&BrainConfig>) -> Option<String> {
+    read_local_admin_token(&local_admin_token_path(base, config)?)
+}
+
+fn local_admin_token_path(base: &Url, config: Option<&BrainConfig>) -> Option<PathBuf> {
     let config = config?;
     // Another address on the same loopback port can belong to a different service.
-    if base != &local_url(config) {
+    if !is_loopback(base) || base != &local_url(config) {
         return None;
     }
-    let path = config.data_dir.join(crate::config::ADMIN_TOKEN_FILE);
-    if !path.symlink_metadata().ok()?.is_file() {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
+    Some(config.data_dir.join(crate::config::ADMIN_TOKEN_FILE))
+}
+
+#[cfg(unix)]
+fn read_local_admin_token(path: &Path) -> Option<String> {
+    velvet_mcp::read_admin_token(path)
+}
+
+#[cfg(windows)]
+fn read_local_admin_token(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() != 64 {
+    if !meta.is_file()
+        || meta.len() != 64
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
         return None;
     }
     if !crate::fs_acl::is_private_handle(&file).ok()? {
@@ -1162,7 +1277,7 @@ impl BrainClient {
             .no_proxy()
             .build()
             .context("could not initialize HTTP client")?;
-        let credentials = velvet_mcp::McpConfig::from_env();
+        let credentials = velvet_mcp::McpConfig::from_env_for_brain(Some(base.as_str()));
         let mut scoped_headers = reqwest::header::HeaderMap::new();
         for (name, value) in [
             (
@@ -1195,6 +1310,10 @@ impl BrainClient {
             self.base.path().trim_end_matches('/'),
             path
         ));
+        self.request_url(method, target)
+    }
+
+    fn request_url(&self, method: reqwest::Method, target: Url) -> RequestBuilder {
         let request = self
             .client
             .request(method, target)
@@ -1206,37 +1325,95 @@ impl BrainClient {
     }
 }
 
-fn http_error(status: StatusCode, action: &str) -> anyhow::Error {
-    let hint = match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            " Use the local admin token or supply VELVET_ADMIN_TOKEN or a paired VELVET_BEARER_TOKEN."
+async fn response_json<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
+    let status = response.status();
+    let url = response.url().clone();
+    if !status.is_success() {
+        let withheld_note = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && ambient_credentials_withheld(&url);
+        if let Ok(body) = response_body(response, action, 16 * 1024).await
+            && let Ok(error) = serde_json::from_slice::<velvet_proto::ApiErrorBody>(&body)
+        {
+            let hint = match (error.hint, withheld_note) {
+                (Some(hint), true) => Some(Cow::Owned(format!(
+                    "{hint} Ambient env tokens were withheld for this remote --brain origin; set VELVET_BRAIN_URL to match."
+                ))),
+                (None, true) => Some(Cow::Borrowed(
+                    "Ambient env tokens were withheld for this remote --brain origin; set VELVET_BRAIN_URL to match.",
+                )),
+                (hint, false) => hint.map(Cow::Owned),
+            };
+            return Err(CliError {
+                code: error.code.into(),
+                message: error.error,
+                hint,
+                exit_code: 1,
+            }
+            .into());
         }
-        StatusCode::NOT_FOUND => " Verify the brain URL and version.",
-        StatusCode::TOO_MANY_REQUESTS => " Wait before retrying.",
-        _ => "",
-    };
-    anyhow!("{action} failed (HTTP {}).{hint}", status.as_u16())
+        let (code, hint) = match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => (
+                if status == StatusCode::UNAUTHORIZED {
+                    "unauthorized"
+                } else {
+                    "forbidden"
+                },
+                Some(if withheld_note {
+                    "Ambient env tokens were withheld for this remote --brain origin; set VELVET_BRAIN_URL to match."
+                } else {
+                    "Use the local admin token or set VELVET_BRAIN_URL and the appropriate token."
+                }),
+            ),
+            StatusCode::NOT_FOUND => ("not_found", Some("Verify the brain URL and version.")),
+            StatusCode::TOO_MANY_REQUESTS => ("rate_limited", Some("Wait before retrying.")),
+            _ => ("brain_http_error", None),
+        };
+        return Err(CliError::runtime(
+            code,
+            format!("{action} failed (HTTP {}).", status.as_u16()),
+            hint,
+        )
+        .into());
+    }
+    let body = response_body(response, action, 4 * 1024 * 1024).await?;
+    serde_json::from_slice(&body).map_err(|_| anyhow!("invalid {action} response"))
 }
 
-async fn response_json<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
-    if !response.status().is_success() {
-        return Err(http_error(response.status(), action));
+fn ambient_credentials_withheld(target: &Url) -> bool {
+    let any_token = [
+        "VELVET_ADMIN_TOKEN",
+        "VELVET_SETUP_TOKEN",
+        "VELVET_BEARER_TOKEN",
+        "VELVET_TOKEN",
+    ]
+    .iter()
+    .any(|name| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|val| !val.trim().is_empty())
+    });
+    if !any_token || is_loopback(target) {
+        return false;
     }
-    // Transport errors and untrusted upstream response bodies may contain secrets.
-    let mut response = response;
+    std::env::var("VELVET_BRAIN_URL")
+        .ok()
+        .and_then(|raw| Url::parse(raw.trim()).ok())
+        .is_none_or(|configured| configured.origin() != target.origin())
+}
+
+async fn response_body(mut response: Response, action: &str, limit: usize) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    const LIMIT: usize = 4 * 1024 * 1024;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| anyhow!("could not read {action} response"))?
     {
-        if chunk.len() > LIMIT - body.len() {
+        if chunk.len() > limit - body.len() {
             bail!("{action} response exceeded the size limit");
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| anyhow!("invalid {action} response"))
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -1245,6 +1422,25 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Invocation> {
         Invocation::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn local_admin_token_requires_loopback_and_the_configured_local_url() {
+        let config = BrainConfig {
+            bind_addr: "192.0.2.1:7420".into(),
+            ..Default::default()
+        };
+        assert!(local_admin_token_path(&local_url(&config), Some(&config)).is_none());
+        let config = BrainConfig::default();
+        let actual = local_url(&config);
+        assert!(local_admin_token_path(&actual, Some(&config)).is_some());
+        for other in [
+            "http://localhost:7420",
+            "http://127.0.0.1:7421",
+            "https://127.0.0.1:7420",
+        ] {
+            assert!(local_admin_token_path(&http_url(other).unwrap(), Some(&config)).is_none());
+        }
     }
 
     #[test]
@@ -1451,5 +1647,11 @@ mod tests {
             }
         ));
         assert!(parse(&["uninstall", "--systemd", "--launchd"]).is_err());
+    }
+
+    #[test]
+    fn terminal_sanitization_strips_ansi_osc_bidi_and_controls() {
+        let hostile = "\x1b[31mBad\x1b[0m \x1b]52;c;cHdu\x07\u{202E}txt\nline2\r\x00end";
+        assert_eq!(sanitize_terminal_text(hostile, 128), "Bad txt line2 end");
     }
 }

@@ -31,7 +31,7 @@ async fn loaded_plugins(config: &BrainConfig) -> Option<Vec<DiagnosticPlugin>> {
 }
 
 pub(super) async fn list(cli: &CliOptions) -> Result<Output> {
-    let config = config::load_brain(cli)?;
+    let config = config::load_client_brain(cli)?;
     let files = component_files(&config.plugins_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
     let loaded = loaded_plugins(&config).await;
     let mut lines = vec![format!(
@@ -88,7 +88,7 @@ pub(super) async fn install(
     source: &str,
     hash: Option<[u8; 32]>,
 ) -> Result<Output> {
-    let config = config::load_brain(cli)?;
+    let config = config::load_client_brain(cli)?;
     let artifact_cache = crate::plugin_cache_dir(&config.data_dir);
     let outcome = install_cli_source(
         &config.plugins_dir,
@@ -123,7 +123,7 @@ pub(super) async fn install(
 
 pub(super) async fn remove(cli: &CliOptions, id: &str) -> Result<Output> {
     let name = format!("{}{PLUGIN_SUFFIX}", checked_id(id)?);
-    let config = config::load_brain(cli)?;
+    let config = config::load_client_brain(cli)?;
     let path: PathBuf = config.plugins_dir.join(&name);
     {
         ensure!(

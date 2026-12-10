@@ -1,6 +1,11 @@
 ---
 name: velvet-setup
-description: Install, configure, verify, and repair Velvet (self-hosted velvet-brain streaming server + Android TV / Fire TV client) for a user end to end, without ever handling their API keys. Use when the user asks to install, set up, upgrade, troubleshoot, or connect a TV to Velvet or velvet-brain.
+description: Install, configure, upgrade, and troubleshoot Velvet on Linux, macOS, Windows, or Docker. Connect Android TV, Fire TV, or LG webOS and verify playback from providers, local folders, or Jellyfin/Plex/WebDAV.
+license: AGPL-3.0-only
+compatibility: Run commands on the brain host with the Velvet CLI or Docker Compose. TV sideloading uses ADB for Android/Fire TV or SSH for LG webOS.
+metadata:
+  author: getvelvet
+  repository: https://github.com/getvelvet/velvet
 ---
 
 # Velvet setup playbook
@@ -9,7 +14,7 @@ You are setting up **Velvet** for a user: a headless brain (`velvet-brain`) that
 machine on their network, plus a TV app that finds the brain automatically. You're done when:
 
 1. `velvet-brain` runs as a background service (systemd, launchd, Task Scheduler, or Docker) and survives reboots.
-2. `doctor` reports at least **one catalog** and **one debrid** provider with status `ok`.
+2. At least one catalog/metadata path and playback source work together: TMDb with a debrid provider or playable addon, an indexed local movie folder, or a synced Jellyfin, Plex, or WebDAV library.
 3. At least one TV shows up in the device list.
 4. A test resolve returns ranked, playable candidates.
 
@@ -21,17 +26,14 @@ Repo: https://github.com/getvelvet/velvet
 
 ## Step 0 — The Golden Secret Rule
 
-> **Never ask the user to paste a Real-Debrid, Premiumize, TorBox, AllDebrid, TMDb, Trakt, MDBList,
-> or any other credential into the chat.** Not "just this once", not "redacted", not in a file you
-> then read.
+> **Never ask for provider keys, custom Stremio addon URLs, or Jellyfin/Plex/WebDAV tokens or passwords in chat.** The user enters credentials directly on their host or in the brain's setup page.
 
-Credentials reach the brain through exactly two channels, both of which keep them out of your context:
-
-| Provider kind | Channel | Command |
-| --- | --- | --- |
-| OAuth device code (`realdebrid`, `trakt`) | User approves on the provider's site with a short code | `velvet-brain auth <provider> --json` |
-| API key (`tmdb`, `premiumize`, `torbox`, `alldebrid`, `mdblist`) | User pastes into the brain's own web page | `velvet-brain setup-url --json` → `/remote#setup?token=…` (token in the `#` fragment only) |
-| Custom Stremio addon URL (AIOStreams, Comet, MediaFusion, Torrentio) | Same web page ("Stream sources"), or the user runs `velvet-brain addon add <id>` and pastes into its hidden prompt | `velvet-brain setup-url --json` |
+| Source | User handoff |
+| --- | --- |
+| OAuth device code (`realdebrid`, `trakt`) | Start with `velvet-brain auth <provider> --no-wait --json`. Share the verification URL and user code, then run `velvet-brain auth poll <provider> <session_id> --json` at the returned interval. |
+| API key (`tmdb`, `premiumize`, `torbox`, `alldebrid`, `mdblist`) | Run `velvet-brain setup-url --json` and give the user the returned link. |
+| Custom Stremio addon | Use **Stream Sources** on the setup page, or have the user run `velvet-brain addon add <id>` in their own terminal. |
+| Jellyfin, Plex, WebDAV | Use the setup page for public HTTPS servers. For a LAN server, the user runs `velvet-brain adapter add` with `--allow-private-network` on the brain host and enters the credential at the hidden prompt (Step 3). |
 
 Addon URLs are credentials too: they embed debrid keys in the path. Never ask for one, never run
 `addon add` with a URL you were given, and never echo one back. `doctor` reports each addon by id,
@@ -46,8 +48,8 @@ Also:
 - Never put keys in command-line arguments, environment variables, compose files, or shell history on
   the user's behalf. No `velvet-brain` flag takes a secret (`--token`, `--setup-token`, and
   `--client-secret` no longer exist). Credentials for a remote brain come from environment variables
-  the **user** sets: `VELVET_ADMIN_TOKEN`, `VELVET_BEARER_TOKEN` (or `VELVET_TOKEN`),
-  `VELVET_SETUP_TOKEN`, and `VELVET_TRAKT_CLIENT_SECRET`.
+  the **user** sets (bound to `VELVET_BRAIN_URL`): `VELVET_ADMIN_TOKEN`, `VELVET_BEARER_TOKEN`
+  (or `VELVET_TOKEN`), and `VELVET_SETUP_TOKEN`. (`VELVET_TRAKT_CLIENT_SECRET` is loopback/brain-host only.)
 - Setup links carry their token after `#` (`/remote#setup?token=…`), so it never reaches a server log.
   The web remote ignores old `?setup_token=…` links; mint a fresh one instead.
 - If the user pastes a key anyway: don't repeat it, don't use it. Tell them it's now in the chat
@@ -56,7 +58,7 @@ Also:
 ## Ground rules
 
 - **Use `--json` everywhere** and parse the output. Don't scrape human text.
-- **Everything is idempotent.** `init`, `doctor`, `service install`, and `docker compose up` are safe
+- `init`, `doctor`, `service install`, and `docker compose up` are safe
   to re-run. Never delete `config/`, `data/`, `velvet.toml`, or `secrets.toml` to "start fresh".
 - **Ask before** installing system packages, using `sudo`, creating services, opening firewall ports,
   or installing an app on a TV. Explain what and why in one sentence.
@@ -64,10 +66,9 @@ Also:
   the user explicitly wants a development setup.
 - **Run `velvet …` on the brain host** (or through `docker compose exec`), as the same user as the
   brain. Every time the brain starts it writes a new random admin token to `<data_dir>/admin.token`
-  (mode `0600`, or on Windows readable only by your account). The CLI and `velvet-brain mcp` read it automatically when they target the local
-  brain; `setup-url`, `doctor`, diagnostics, and `/api/v1/admin/reload` need it. Coming from loopback
+  (mode `0600`, or on Windows readable only by your account). The CLI and `velvet-brain mcp` read it automatically for the configured loopback URL; `setup-url`, `doctor`, diagnostics, and `/api/v1/admin/reload` need it. Coming from loopback
   alone doesn't grant admin access, and proxied requests never do. From another machine the user
-  exports `VELVET_ADMIN_TOKEN` (or, on a `require_auth` brain, a paired `VELVET_BEARER_TOKEN`) and
+  sets `VELVET_BRAIN_URL` to the target origin and exports `VELVET_ADMIN_TOKEN` (or, on a `require_auth` brain, a paired `VELVET_BEARER_TOKEN`) and
   you add `--brain http://<host>:7420`.
 - If the user's agent host supports MCP, registering `velvet-brain mcp` gives you typed tools for
   steps 3–6 (`velvet_doctor`, `velvet_start_device_auth`, `velvet_test_resolve`, …). See
@@ -80,7 +81,7 @@ Also:
 ```bash
 uname -sm                              # OS + arch
 command -v docker && docker info --format '{{.ServerVersion}}' 2>/dev/null
-command -v velvet-brain && velvet-brain doctor --json 2>/dev/null | head -c 400
+if command -v velvet-brain >/dev/null; then velvet-brain doctor --json; fi
 ```
 
 On Windows, in PowerShell:
@@ -91,6 +92,7 @@ Get-Command velvet-brain -ErrorAction SilentlyContinue
 velvet-brain doctor --json 2>$null
 ```
 
+`doctor --json` exits `1` when setup is incomplete. Read the full report and its `next_steps` even on that exit code.
 If `velvet-brain` is already installed and healthy, skip to Step 3 (it's an upgrade or repair).
 
 Pick **one** install path:
@@ -112,37 +114,7 @@ Recommended one-liner (verifies SHA-256 against `SHA256SUMS.txt`, handles Rosett
 curl -fsSL https://getvelvet.tv/install.sh | bash
 ```
 
-Or run the equivalent steps directly:
-
-```bash
-(
-  set -euo pipefail
-  os="$(uname -s)"; arch="$(uname -m)"
-  if [ "$os" = Darwin ] && [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; then
-    arch=arm64
-  fi
-  case "$os $arch" in
-    "Linux x86_64")            target=x86_64-unknown-linux-gnu ;;
-    "Linux aarch64"|"Linux arm64") target=aarch64-unknown-linux-gnu ;;
-    "Darwin arm64")            target=aarch64-apple-darwin ;;
-    "Darwin x86_64")           target=x86_64-apple-darwin ;;
-    *) echo "no prebuilt binary for $os $arch"; exit 1 ;;
-  esac
-  base=https://github.com/getvelvet/velvet/releases/latest/download
-  tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' EXIT
-  cd "$tmp"
-  curl -fsSL --globoff -o "velvet-brain-$target.tar.gz" -- "$base/velvet-brain-$target.tar.gz"
-  curl -fsSL --globoff -o SHA256SUMS.txt -- "$base/SHA256SUMS.txt"
-  grep -E "^[0-9a-fA-F]{64}[[:space:]]+[*]?velvet-brain-$target.tar.gz\$" SHA256SUMS.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
-  tar xzf "velvet-brain-$target.tar.gz"
-  mkdir -p ~/.local/bin ~/.local/share/velvet/plugins ~/.config/velvet
-  install -m 0755 "velvet-brain-$target/velvet-brain" ~/.local/bin/velvet-brain
-  ln -sf velvet-brain ~/.local/bin/velvet
-  cp "velvet-brain-$target"/plugins/*.component.wasm ~/.local/share/velvet/plugins/
-  cp "velvet-brain-$target/velvet.example.toml" ~/.local/share/velvet/
-)
-```
+For a manual install, download the matching `velvet-brain-<target>.tar.gz` and `SHA256SUMS.txt` from the same GitHub release and verify the archive checksum before extracting. Linux targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. macOS uses `x86_64-apple-darwin` on Intel or `aarch64-apple-darwin` on Apple silicon (including Rosetta shells). Install the binary and `velvet` symlink in `~/.local/bin` and copy the bundled `plugins/*.component.wasm` into `~/.local/share/velvet/plugins`.
 
 Make sure `~/.local/bin` is on `PATH`:
 - macOS default (`zsh`): `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc`
@@ -160,7 +132,7 @@ VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d
 docker compose ps                         # wait for "healthy"
 ```
 
-The container scaffolds `config/velvet.toml` + `config/secrets.toml` (mode `0600`) on first start.
+The container scaffolds `config/velvet.toml` + `config/secrets.toml` (mode `0600`) on first start. Keep the same numeric UID/GID on every upgrade (or save both numeric values in the Compose directory’s `.env`).
 
 ### 1c. Prebuilt binary (Windows 10 / 11 x64)
 
@@ -176,7 +148,7 @@ run `winget install Gyan.FFmpeg` (phone and browser playback needs it).
 
 ### Command prefix and data directory for the rest of this playbook
 
-Below, `velvet …` and `<data_dir>` mean:
+Use the following prefix for CLI examples (`velvet …` or `velvet-brain …`) and the corresponding data directory:
 
 | Install | `velvet …` | `<data_dir>` (holds `admin.token`, `first-run-setup.url`) |
 | --- | --- | --- |
@@ -188,7 +160,7 @@ Below, `velvet …` and `<data_dir>` mean:
 
 ## Step 2 — Initialize and start the background service
 
-### Binary (guided single command)
+### Binary (Linux, macOS, and Windows)
 
 For interactive or agent onboarding after installing the binary, one idempotent command scaffolds
 `velvet.toml` + `secrets.toml` (`0600`), configures absolute `data_dir` and `plugins_dir`, installs
@@ -201,7 +173,7 @@ velvet-brain setup --non-interactive --json
 
 (Pass `--no-service` to skip service installation, or run `velvet-brain setup` interactively on a terminal.)
 
-Or run the individual steps explicitly:
+For manual setup on Linux or macOS:
 
 ```bash
 velvet-brain init --config ~/.config/velvet/velvet.toml --json
@@ -222,7 +194,9 @@ On a brand-new install the brain writes a one-time setup link (valid 30 minutes)
 it and deletes the file automatically once setup completes. You don't need it: `velvet setup-url
 --json` (Step 3) always mints a fresh link.
 
-### Binary (Windows)
+### Manual setup on Windows
+
+The same `velvet-brain setup --non-interactive --json` works in PowerShell. For individual steps:
 
 ```powershell
 velvet-brain init --json
@@ -251,7 +225,7 @@ If it fails: Linux `journalctl --user -u velvet-brain -n 50`; macOS `tail -n 50 
 
 ---
 
-## Step 3 — Doctor, then providers (secret-safe)
+## Step 3 — Choose and verify a media source
 
 ```bash
 velvet doctor --json --probe
@@ -261,14 +235,35 @@ Read these fields (full schema in the reference):
 
 - `needs_setup` — `true` until the essentials are configured.
 - `slots[]` — `{ slot, configured, status }`, where `status` is `missing | unchecked | ok | invalid | unreachable`.
-- `plugins[]` — loaded provider plugins. An empty list means `brain.plugins_dir` is wrong; fix that first.
+- `plugins[]` — loaded provider plugins. For plugin-backed streaming, check `brain.plugins_dir` if expected components are missing.
 - `next_steps[]` — what the brain itself suggests doing next. Prefer it over guessing.
 
-**Ready** = **TMDb** (`tmdb`, required for artwork, search, details, and trailers) **and** at least one
-plugin-backed debrid slot (`realdebrid` or `premiumize`, or another debrid plugin installed in
-`brain.plugins_dir`) with `status: "ok"`. Ask the user which debrid service they pay for; don't assume.
+**Ready** means a title from the chosen catalog resolves to playable media. Choose one of the following paths with the user.
 
-### Install playback plugins or add a stream source
+### Local movie folders
+
+Use an absolute path readable by the brain service. With Docker, bind-mount the movie folder and pass its path **inside** the container. For example:
+
+```bash
+velvet-brain library test /media/movies --json
+velvet-brain library add /media/movies --name Movies --kind movies --id movies --json
+velvet-brain library rescan movies --json
+velvet-brain library list --json
+```
+
+Use `library update <id>` to change a path or label and `library remove <id>` to detach it. MCP equivalents for inspection, preflight and scanning are `velvet_list_local_libraries`, `velvet_test_local_library` and `velvet_rescan_local_library`. Choose an indexed movie for Step 6.
+
+### Jellyfin, Plex & WebDAV adapters
+
+For public HTTPS servers, give the user a fresh `velvet-brain setup-url --json` link. For LAN servers, have the **user** run this in their own terminal on the brain host, substituting their server’s base URL and kind. The token or password goes into the hidden prompt. For WebDAV Basic auth, include `--username USER`.
+
+```text
+velvet-brain adapter add home --kind jellyfin --url <server-base-url> --allow-private-network
+```
+
+Run `velvet-brain adapter list --json`, `velvet-brain adapter test home --json`, then `velvet-brain adapter sync home --json`. Inspect the sync receipt and resolve a title from that server. MCP supports `velvet_list_adapters` and `velvet_sync_adapter` with the configured ID.
+
+### TMDb with a debrid provider or playable addon
 
 Core release builds include TMDb, Trakt, and AniList. Check `scraper_plugin_installed` and
 `debrid_plugin_installed` in doctor before setting up playback. Install the companion provider pack
@@ -295,8 +290,7 @@ velvet auth realdebrid --no-wait --json
 velvet auth poll realdebrid <session_id> --json
 ```
 
-If you're running interactively in a terminal, `velvet auth realdebrid --json` waits and polls until
-approval. On success the brain writes `secrets.toml` (`0600`) and hot-reloads. The token never passes
+Respect `retry_after_secs` on pending polls. On success the brain writes `secrets.toml` (`0600`) and hot-reloads. The token never passes
 through you. (Real-Debrid also offers a permanent token at `https://real-debrid.com/apitoken` via
 `/remote#setup` if the user prefers avoiding OAuth token expiry.)
 
@@ -319,7 +313,7 @@ own page, and the brain validates and stores them. Each slot's `docs_url` in
 
 ### Wait for ready
 
-Poll `velvet doctor --json` every 10 seconds (up to ~15 minutes). If the setup token expired, mint a new
+For provider setup, poll `velvet doctor --probe --json` every 10 seconds (up to ~15 minutes). If the setup token expired, mint a new
 URL. If a slot comes back `invalid`, tell the user which one and send a fresh setup URL. If it's
 `unreachable`, it's a network or provider outage, not a bad key.
 
@@ -327,8 +321,9 @@ URL. If a slot comes back `invalid`, tell the user which one and send a fresh se
 
 ## Step 4 — Connect TVs
 
-The TV app discovers the brain over mDNS (`_velvet._tcp.local.`) on the same LAN, with no Google
-services needed. Your job is just getting the APK onto the TV.
+### Android TV / Fire TV
+
+The Android app discovers the brain over mDNS (`_velvet._tcp.local.`) on the same LAN.
 
 **Option A — sideload over ADB (you do it).** Needs `adb` on the host (Linux: `android-tools` /
 `android-platform-tools`; macOS: `brew install --cask android-platform-tools`) and ADB debugging on the TV:
@@ -347,7 +342,7 @@ velvet-brain tv sideload 192.168.1.40 --apk ./velvet-tv.apk \
 address over ADB (the provisioning broadcast below), so the TV connects even where mDNS is blocked.
 If the TV refuses it, `sideload` fails with `provision_failed` and the APK stays installed.
 
-Run `tv` commands from a host with `adb`. The Docker image doesn't ship it, so Docker users can grab the
+Run `tv discover` and `tv sideload` from a host with `adb`. The Docker image doesn't ship it, so Docker users can grab the
 binary from Step 1a just for this, or use `adb connect <tv-ip>:5555 && adb install -r velvet-tv.apk`.
 
 **Option B — no ADB (the user does it).** Fire TV: install **Downloader** from the Appstore, enable
@@ -378,6 +373,17 @@ rejected the value (the data says why). `-f 0x20` lets the broadcast reach an ap
 opened yet. `--es brain_url auto` goes back to automatic discovery. Only the ADB shell can send this
 broadcast; other apps on the TV can't. `velvet-brain tv sideload --brain-url` runs the same broadcast for you.
 
+### LG webOS TV (Preview)
+
+Enable Developer Mode on the TV and set up SSH access from the host (`~/.config/velvet/webos_tv_key` by default, or pass `--key PATH`). From a Velvet checkout, install the prebuilt release package:
+
+```bash
+curl -fsSLO https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk
+bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv <tv-ip> [--key PATH]
+```
+
+This installs and launches the app without rebuilding Zig/Wasm. Connect it to the brain on the same LAN and confirm the TV appears in `velvet_list_devices` or `velvet doctor --json`.
+
 ---
 
 ## Step 5 — Optional: history import and audio tuning
@@ -407,29 +413,17 @@ velvet doctor --json | jq '.devices[] | {device_id, name, profile: .profile.audi
 Telemetry hints: `last_error` mentioning an audio decoder, or `audio_codec` containing `eac3`/`truehd`
 (Media3 reports MIME types such as `audio/eac3`, `audio/eac3-joc`, `audio/true-hd`, `video/hevc`) with no
 sound on an optical setup → set the device profile to `optical_spdif` so future stream resolves pick
-AC-3/DTS/PCM releases. Apply with MCP `velvet_set_device_audio_profile`, or on the brain host
-(the profile route needs the admin token; process substitution keeps it out of `ps` and shell history):
+AC-3/DTS/PCM releases. Apply with MCP `velvet_set_device_audio_profile`, or run the CLI on the brain host:
 
-```bash
-curl -fsS -X POST http://127.0.0.1:7420/api/v1/devices/<device_id>/profile \
-  -H @<(printf 'X-Velvet-Admin-Token: %s\n' "$(cat <data_dir>/admin.token)") \
-  -H 'content-type: application/json' -d '{"audio_output":"optical_spdif"}'
-```
-
-On Windows PowerShell:
-
-```powershell
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:7420/api/v1/devices/<device_id>/profile `
-  -Headers @{ 'X-Velvet-Admin-Token' = (Get-Content -Raw "$env:LOCALAPPDATA\Velvet\data\admin.token").Trim() } `
-  -ContentType 'application/json' -Body '{"audio_output":"optical_spdif"}'
+```text
+velvet-brain tv profile <device_id> --audio-output optical_spdif --json
 ```
 
 ---
 
 ## Step 6 — End-to-end verification
 
-Prefer MCP `velvet_test_resolve`. Otherwise run a resolve directly. It scrapes and ranks without starting
-playback:
+Use `velvet_search` to find a title the chosen source carries. Pass its media ID and title to `velvet_test_resolve`. For a local folder or adapter, use an item from its indexed inventory. For a provider example, this HTTP request ranks candidates without starting playback:
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:7420/api/v1/streams/resolve -H 'content-type: application/json' -d '{
@@ -439,8 +433,7 @@ curl -fsS -X POST http://127.0.0.1:7420/api/v1/streams/resolve -H 'content-type:
 velvet doctor --json | jq '{needs_setup, slots, recent_resolves: .recent_resolves[:1]}'
 ```
 
-**Pass:** `candidates > 0`, `auto_play` is set, `needs_setup` is `false`, and the newest
-`recent_resolves` entry has no `error`. Pass a real `device_id` to rank for that TV's codecs and audio path.
+**Pass:** the selected title has a playable candidate and the newest `recent_resolves` entry has no `error`. Report `needs_setup` separately: a direct-stream addon can supply playback while doctor still flags an unconfigured debrid slot. Pass a real `device_id` to rank for that TV's codecs and audio path.
 
 Finish with a short report: install path, service manager, brain URL(s) (LAN + Tailscale), providers
 configured (names and status only), TVs connected, audio profiles, and how to open the phone remote
@@ -452,8 +445,8 @@ configured (names and status only), TVs connected, audio profiles, and how to op
 
 When the user asks how to reach their home Velvet Brain while traveling (hotel, office, friend's place):
 
-1. Run `velvet-brain doctor --json` (or `velvet_doctor` via MCP). Read `tailscale_url`, `tailscale_name_url`, and `tailscale.state`.
-2. If `tailscale.state` is `"running"` and `tailscale_url` is set, answer in one message:
+1. Read `tailscale_url` and `tailscale_name_url` from CLI or MCP `velvet_doctor`. For `tailscale.state`, run CLI `velvet-brain doctor --json` on the brain host.
+2. If a Tailscale URL is available, answer in one message:
    *"Turn Tailscale on, on your phone or laptop, then open `<tailscale_url>/remote`."*
    Mention `https://getvelvet.tv/away` if they want a spare launcher or step-by-step refresher later.
 3. If `tailscale.state` is `"stopped"` or `"not_found"`, offer to start or install Tailscale on the Brain host (ask first). No `velvet.toml` edit is required afterwards — Velvet auto-detects its Tailscale IP and exact MagicDNS `.ts.net` name automatically.
@@ -476,18 +469,18 @@ When the user asks how to reach their home Velvet Brain while traveling (hotel, 
 | macOS: `service install` fails over SSH with `no_gui_session` | No logged-in GUI session (`gui/<uid>`) | The plist is installed and loads at next GUI login; for headless Macs, enable automatic login (or run `velvet-brain serve` in a session) |
 | Video plays, **no audio** on an optical soundbar | DD+/TrueHD over S/PDIF | Set the device to `optical_spdif` (Step 5) |
 | Remote access away from home | Not exposed beyond the LAN (good) | See **Away from home** above: install/start Tailscale on the brain host and device, then open `<tailscale_url>/remote` (auto-detected by `velvet-brain doctor --json` and **Phone Pairing → Away from home**, or use `https://getvelvet.tv/away`). Only set `brain.tailscale_url` manually if you want custom HTTPS via `tailscale serve`. Never port-forward 7420 to the internet |
-| `doctor` shows `plugins: []` | `brain.plugins_dir` points at the wrong place | Binary: `~/.local/share/velvet/plugins` (Linux/macOS) or `%LOCALAPPDATA%\Velvet\plugins` (Windows). Docker: built in at `/usr/share/velvet/plugins` |
+| `doctor` shows `plugins: []` | `brain.plugins_dir` points at the wrong place | Binary: `~/.local/share/velvet/plugins` (Linux/macOS) or `%LOCALAPPDATA%\Velvet\plugins` (Windows). Docker: `/data/plugins` persists in `./data`; core plugins auto-refresh from `/usr/share/velvet/plugins` |
 | Slot `invalid` after paste | Wrong or revoked key | Fresh `setup-url`; ask the user to re-copy from the provider's account page |
-| `setup-url`, `doctor`, or MCP fails with `401` / `SETUP_TOKEN_REQUIRED` | No admin token: CLI run as a different user or on another machine, `admin.token` not private, or the brain restarted since `VELVET_ADMIN_TOKEN` was exported | Run `velvet …` on the brain host as the brain's user (Docker: `docker compose exec`). Remotely, the user re-exports `VELVET_ADMIN_TOKEN` from the new `<data_dir>/admin.token`, or uses a paired `VELVET_BEARER_TOKEN` |
+| `setup-url`, `doctor`, or MCP fails with `401` / `SETUP_TOKEN_REQUIRED` | No admin token: CLI run as a different user or on another machine, `admin.token` not private, or the brain restarted since `VELVET_ADMIN_TOKEN` was exported | Run `velvet …` on the brain host as the brain's user (Docker: `docker compose exec`). Remotely, the user sets `VELVET_BRAIN_URL` to the target origin and renews `VELVET_ADMIN_TOKEN` from the new `<data_dir>/admin.token`, or uses a paired `VELVET_BEARER_TOKEN` |
 | Setup page asks for a token after opening an old link | Link used `?setup_token=…`, which is no longer accepted | Run `velvet setup-url --json` and send the fresh `#setup?token=…` link |
 | `tv sideload … --brain-url` returns `provision_failed` | TV rejected the URL, or the app is too old to have the provisioning receiver | Check the URL is `http(s)://<brain-lan-ip>:7420`, install the latest APK, and retry the `am broadcast` from Step 4 |
 | Slot `unreachable` | Provider outage or DNS/egress blocked | Retry later; check `curl -I https://api.themoviedb.org` from the host |
-| Device code expired | User took longer than `expires_in_secs` | Re-run `velvet auth <provider> --json` |
+| Device code expired | User took longer than `expires_in_secs` | Start again with `velvet auth <provider> --no-wait --json`, then `velvet auth poll <provider> <session_id> --json` |
 | Container exits with code 73 | `./config` or `./data` not writable by the container user | `sudo chown -R $(id -u):$(id -g) config data`, then `VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d` |
 | `address already in use` on 7420 | Another brain or app holds the port | `ss -ltnp \| grep 7420` (Linux) / `lsof -i :7420` (macOS) / `Get-NetTCPConnection -LocalPort 7420` (Windows); stop the duplicate |
 | APK install fails "signatures do not match" | Earlier build signed with a different key | Uninstall Velvet on the TV first, then install again (watch history lives on the brain, so nothing is lost) |
 
-**Upgrades:** Docker `docker compose pull && docker compose up -d`. Binary (Linux, macOS, Windows):
+**Upgrades:** In the Compose directory, run `docker compose pull`, then `VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d` (or use the numeric IDs saved in `.env`). Binary (Linux, macOS, Windows):
 run `velvet-brain update --check --json` to inspect, then `velvet-brain update --json` to download,
 verify SHA-256, atomically swap the binary + core plugins, and restart the running background service.
 Config, data, and companion plugins are untouched by upgrades. Finish with `velvet doctor --json`.

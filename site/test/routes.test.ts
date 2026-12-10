@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
+import { PROVIDER_PACK_URL } from "../src/env.ts";
 import { createApp, bodyOf } from "./helpers.ts";
 
 const APK = "https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk";
@@ -28,7 +29,9 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
     assert.match(html, new RegExp(`id="tab-${id}" aria-controls="install-${id}"`));
     assert.match(html, new RegExp(`id="install-${id}" aria-labelledby="tab-${id}"`));
   }
-  assert.ok(html.includes("npx skills add getvelvet/velvet --skill velvet-setup"));
+  assert.ok(html.includes("npx skills add getvelvet/velvet --skill velvet-setup -y"));
+  assert.ok(html.includes('<a href="/SKILL.md">Read the playbook it follows</a>'));
+  assert.ok(html.includes("https://github.com/getvelvet/velvet/blob/master/skills/velvet-setup/SKILL.md"));
   assert.ok(html.includes("docker compose up -d"));
   assert.ok(html.includes("curl -fsSL https://getvelvet.tv/install.sh | bash"));
   assert.ok(html.includes("getvelvet.tv/apk"));
@@ -48,7 +51,8 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, LG webOS 
   assert.ok(html.includes("/assets/screens/settings-subtitles.webp"));
   assert.ok(html.includes("Optical native") && html.includes("Heavy for optical") && html.includes("Audio unverified"));
   assert.ok(html.includes("Night mix") && html.includes("Built-in subtitles"));
-  assert.ok(html.includes("scripts/sideload-webos.sh --tv &lt;tv-ip&gt;"));
+  assert.ok(html.includes("bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv &lt;tv-ip&gt;"), "works on a fresh clone, with no Wasm build");
+  assert.ok(html.includes("https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk"));
   assert.ok(html.includes("irm https://getvelvet.tv/install.ps1 | iex"));
   assert.ok(html.includes('href="/install.ps1"'));
   assert.ok(html.includes("Linux, macOS, and Windows"));
@@ -122,7 +126,9 @@ test("GET /install.sh serves a shell script with the documented headers", async 
   assert.ok(script.includes("https://github.com/getvelvet/velvet/releases/latest/download"));
   for (const target of ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"]) assert.ok(script.includes(target));
   assert.ok(script.includes("sha256sum -c -") && script.includes("shasum -a 256 -c -"));
-  for (const step of ["velvet-brain init", "velvet-brain service install", "velvet-brain setup-url"]) assert.ok(script.includes(step));
+  for (const step of ['"$HOME/.local/bin/velvet-brain" setup\n', "--non-interactive --json", `velvet-brain plugin install ${PROVIDER_PACK_URL}`, "https://getvelvet.tv/llms.txt", "docs/AGENT-SETUP.md"]) {
+    assert.ok(script.includes(step), `missing next step: ${step}`);
+  }
   assert.ok(script.includes(`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc`));
   assert.ok(script.includes(`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bash_profile`));
   assert.ok(script.includes(`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc`));
@@ -171,13 +177,30 @@ function fixture(platform = "Linux x86_64", opts: { brainScript?: string; plugin
   return { root, release, home, bin, tmp, writeSums, tarball };
 }
 
-async function runInstaller(fx: ReturnType<typeof fixture>) {
+/** Runs the served installer against the fixture. An `undefined` override removes that variable. */
+async function runInstaller(fx: ReturnType<typeof fixture>, opts: { args?: string[]; env?: Record<string, string | undefined> } = {}) {
   const script = await (await createApp().request("/install.sh")).text();
-  return spawnSync("bash", ["-s"], {
+  const env: Record<string, string | undefined> = {
+    PATH: `${fx.bin}:${process.env.PATH}`,
+    HOME: fx.home,
+    TMPDIR: fx.tmp,
+    VELVET_RELEASE_BASE: pathToFileURL(fx.release).href,
+    VELVET_UNSAFE_ALLOW_FILE_MIRROR: "1",
+    ...opts.env,
+  };
+  return spawnSync("bash", ["-s", "--", ...(opts.args ?? [])], {
     input: script,
     encoding: "utf8",
-    env: { PATH: `${fx.bin}:${process.env.PATH}`, HOME: fx.home, TMPDIR: fx.tmp, VELVET_RELEASE_BASE: pathToFileURL(fx.release).href },
+    env: Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined)) as Record<string, string>,
   });
+}
+
+/** Puts a fake curl on the fixture's PATH that logs its arguments and fails, so nothing goes out. */
+function stubCurl(fx: ReturnType<typeof fixture>): () => string[] {
+  const log = join(fx.root, "curl.log");
+  writeFileSync(join(fx.bin, "curl"), `#!/bin/sh\necho "$*" >> "${log}"\nexit 7\n`);
+  chmodSync(join(fx.bin, "curl"), 0o755);
+  return () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
 }
 
 test("install.sh installs the brain, symlink, and plugins when the checksum matches", { skip: unixOnly }, async () => {
@@ -192,9 +215,11 @@ test("install.sh installs the brain, symlink, and plugins when the checksum matc
     assert.ok(existsSync(join(fx.home, ".local/share/velvet/plugins/tmdb.component.wasm")));
     assert.ok(existsSync(join(fx.home, ".local/share/velvet/velvet.example.toml")));
     assert.match(result.stdout, /checksum verified/);
-    assert.match(result.stdout, /velvet-brain init --config/);
-    assert.match(result.stdout, /velvet-brain service install --config/);
-    assert.match(result.stdout, /velvet-brain setup-url --config/);
+    assert.ok(result.stdout.includes('Next steps:\n\n  "$HOME/.local/bin/velvet-brain" setup\n'), "the one setup command leads, and works before a PATH reload");
+    assert.ok(result.stdout.includes("--non-interactive --json"));
+    assert.ok(result.stdout.includes(`velvet-brain plugin install ${PROVIDER_PACK_URL}`));
+    assert.ok(result.stdout.includes("https://getvelvet.tv/llms.txt"));
+    assert.match(result.stderr, /warning: installing from a local file mirror/);
     assert.deepEqual(readdirSync(fx.tmp), [], "the download directory is removed on exit");
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
@@ -231,36 +256,90 @@ test("install.sh stops on a platform without a prebuilt binary", { skip: unixOnl
   }
 });
 
-test("D5-09: install.sh trims trailing slashes on VELVET_RELEASE_BASE and enforces https/file protocols only", { skip: unixOnly }, async () => {
-  const script = await (await createApp().request("/install.sh")).text();
-  assert.ok(script.includes("--proto '=https,file' --proto-redir '=https'"), "curl must enforce https/file and https-only redirects");
-
-  // Trailing slash(es) on VELVET_RELEASE_BASE still install cleanly.
+test("install.sh trims trailing slashes on VELVET_RELEASE_BASE", { skip: unixOnly }, async () => {
   const fx = fixture();
   try {
-    const ok = spawnSync("bash", ["-s"], {
-      input: script,
-      encoding: "utf8",
-      env: { PATH: `${fx.bin}:${process.env.PATH}`, HOME: fx.home, TMPDIR: fx.tmp, VELVET_RELEASE_BASE: `${pathToFileURL(fx.release).href}///` },
-    });
+    const ok = await runInstaller(fx, { env: { VELVET_RELEASE_BASE: `${pathToFileURL(fx.release).href}///` } });
     assert.equal(ok.status, 0, ok.stderr);
     assert.ok(existsSync(join(fx.home, ".local/bin/velvet-brain")));
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
   }
+});
 
-  // Plain http:// VELVET_RELEASE_BASE is refused by curl --proto '=https,file'.
-  const httpFx = fixture();
+test("install.sh refuses any mirror that is not https, and file:// without the explicit test opt-in", { skip: unixOnly }, async () => {
+  for (const [base, allow] of [
+    ["file", undefined],
+    ["file", "0"],
+    ["file", "true"],
+    ["http://127.0.0.1:1/velvet", "1"],
+    ["ftp://127.0.0.1/velvet", "1"],
+    ["127.0.0.1/velvet", "1"],
+    ["-o/etc/passwd", "1"],
+  ] as const) {
+    const fx = fixture();
+    try {
+      const curlCalls = stubCurl(fx);
+      const result = await runInstaller(fx, {
+        env: { VELVET_RELEASE_BASE: base === "file" ? pathToFileURL(fx.release).href : base, VELVET_UNSAFE_ALLOW_FILE_MIRROR: allow },
+      });
+      assert.equal(result.status, 1, `${base} ${allow}: ${result.stderr}`);
+      assert.match(result.stderr, /refusing .*Nothing was installed/);
+      assert.deepEqual(curlCalls(), [], `${base}: refused before any download`);
+      assert.ok(!existsSync(join(fx.home, ".local")), `${base}: nothing may be installed`);
+    } finally {
+      rmSync(fx.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("install.sh downloads over HTTPS only, with timeouts and retries", { skip: unixOnly }, async () => {
+  for (const base of [undefined, "https://mirror.invalid/velvet"]) {
+    const fx = fixture();
+    try {
+      const curlCalls = stubCurl(fx);
+      // The file opt-in must not loosen a real download.
+      const result = await runInstaller(fx, { env: { VELVET_RELEASE_BASE: base } });
+      assert.notEqual(result.status, 0);
+      const [first, ...rest] = curlCalls();
+      assert.deepEqual(rest, [], "a failed download stops the install");
+      const source = base ?? "https://github.com/getvelvet/velvet/releases/latest/download";
+      assert.equal(
+        first,
+        `-fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 300 --retry 3 --globoff -o velvet-brain-x86_64-unknown-linux-gnu.tar.gz -- ${source}/velvet-brain-x86_64-unknown-linux-gnu.tar.gz`,
+      );
+      assert.deepEqual(readdirSync(fx.tmp), [], "the download directory is removed on failure");
+    } finally {
+      rmSync(fx.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("install.sh fails fast, before downloading, when HOME is missing or an argument is unknown", { skip: unixOnly }, async () => {
+  const fx = fixture();
   try {
-    const denied = spawnSync("bash", ["-s"], {
-      input: script,
-      encoding: "utf8",
-      env: { PATH: `${httpFx.bin}:${process.env.PATH}`, HOME: httpFx.home, TMPDIR: httpFx.tmp, VELVET_RELEASE_BASE: "http://127.0.0.1:1/velvet" },
-    });
-    assert.notEqual(denied.status, 0, "http:// base must be rejected");
-    assert.ok(!existsSync(join(httpFx.home, ".local")), "nothing may be installed when protocol is refused");
+    const curlCalls = stubCurl(fx);
+    for (const home of [undefined, "", "relative/home"]) {
+      const result = await runInstaller(fx, { env: { HOME: home } });
+      assert.equal(result.status, 1, `HOME=${home}`);
+      assert.match(result.stderr, /HOME must be set/);
+    }
+    for (const args of [["--yes"], ["v0.1.0"], ["--help-me"], [""], ["--dir=%s"]]) {
+      const result = await runInstaller(fx, { args });
+      assert.equal(result.status, 2, args.join(" "));
+      assert.ok(result.stderr.includes(`unknown argument: ${args[0]} (try --help)`), result.stderr);
+    }
+    for (const flag of ["-h", "--help"]) {
+      const result = await runInstaller(fx, { args: [flag], env: { HOME: undefined } });
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /^Usage:$/m);
+      assert.equal(result.stderr, "");
+    }
+    assert.deepEqual(curlCalls(), []);
+    assert.deepEqual(readdirSync(fx.home), []);
+    assert.deepEqual(readdirSync(fx.tmp), []);
   } finally {
-    rmSync(httpFx.root, { recursive: true, force: true });
+    rmSync(fx.root, { recursive: true, force: true });
   }
 });
 
@@ -292,17 +371,7 @@ test("install.sh validates staged --version before replacing live files and roll
     assert.equal(readFileSync(livePlugin, "utf8"), "wasm-v1");
 
     // 2. Attempt upgrade to a binary that fails --version -> live v1 stays untouched.
-    const script = await (await createApp().request("/install.sh")).text();
-    const resBad = spawnSync("bash", ["-s"], {
-      input: script,
-      encoding: "utf8",
-      env: {
-        PATH: `${v1.bin}:${process.env.PATH}`,
-        HOME: v1.home,
-        TMPDIR: v1.tmp,
-        VELVET_RELEASE_BASE: pathToFileURL(badV2.release).href,
-      },
-    });
+    const resBad = await runInstaller(v1, { env: { VELVET_RELEASE_BASE: pathToFileURL(badV2.release).href } });
     assert.equal(resBad.status, 1);
     assert.match(resBad.stderr, /failed its --version check\. Nothing was installed/);
     assert.equal(readFileSync(liveBin, "utf8"), "#!/bin/sh\necho velvet-v1\n");
@@ -319,16 +388,7 @@ test("install.sh validates staged --version before replacing live files and roll
     );
     chmodSync(join(v1.bin, "mv"), 0o755);
 
-    const resFail = spawnSync("bash", ["-s"], {
-      input: script,
-      encoding: "utf8",
-      env: {
-        PATH: `${v1.bin}:${process.env.PATH}`,
-        HOME: v1.home,
-        TMPDIR: v1.tmp,
-        VELVET_RELEASE_BASE: pathToFileURL(goodV2.release).href,
-      },
-    });
+    const resFail = await runInstaller(v1, { env: { VELVET_RELEASE_BASE: pathToFileURL(goodV2.release).href } });
     assert.equal(resFail.status, 1);
     assert.match(resFail.stderr, /restoring previous installation/);
     assert.equal(readFileSync(liveBin, "utf8"), "#!/bin/sh\necho velvet-v1\n");
@@ -367,7 +427,9 @@ test("GET /install.ps1 serves a PowerShell script with the documented headers an
   assert.match(script, /^[\x0A\x20-\x7E]*$/, "ASCII only so Windows PowerShell 5.1 cannot mis-decode it");
   assert.ok(script.includes("https://github.com/getvelvet/velvet/releases/latest/download"));
   assert.ok(script.includes("x86_64-pc-windows-msvc"));
-  assert.ok(script.includes("Invoke-WebRequest -Uri $source -OutFile $dest -UseBasicParsing"));
+  assert.ok(script.includes("$req.AllowAutoRedirect = $false"), "disables automatic redirects to block PS 5.1 HTTPS->HTTP downgrade");
+  assert.ok(script.includes("$req.Timeout = 300000"), "bounds download timeout");
+  assert.ok(script.includes("refusing non-HTTPS redirect"), "validates redirect targets stay HTTPS");
   assert.ok(script.includes("Tls12"));
   assert.ok(script.indexOf("Get-FileHash") < script.indexOf("ZipFile]::OpenRead"), "SHA-256 verified before reading zip");
   assert.ok(script.indexOf("ZipFile]::OpenRead") < script.indexOf("Expand-Archive"), "Zip Slip preflight runs before Expand-Archive");
@@ -381,7 +443,10 @@ test("GET /install.ps1 serves a PowerShell script with the documented headers an
     "backups are retained until plugin swaps succeed",
   );
   assert.ok(script.includes("$backups.Count - 1"), "rollback restores swapped files in reverse order");
-  for (const step of ["velvet-brain init", "velvet-brain service install", "velvet-brain doctor", "velvet-brain setup-url"]) {
+  assert.ok(script.indexOf("$baseUri.IsFile") < script.indexOf("New-Item -ItemType Directory -Path $tmp"), "the mirror is checked before anything is written");
+  assert.ok(script.includes("$env:VELVET_UNSAFE_ALLOW_FILE_MIRROR -ne '1'"));
+  assert.ok(script.includes(String.raw`schtasks.exe /Query /TN '\Velvet\VelvetBrain'`), "an existing background task is detected");
+  for (const step of ["Next steps:\n\n  velvet-brain setup\n", "velvet-brain setup --non-interactive --json", `velvet-brain plugin install ${PROVIDER_PACK_URL}`, "https://getvelvet.tv/llms.txt", "velvet-brain service restart"]) {
     assert.ok(script.includes(step), `missing next step: ${step}`);
   }
   assert.ok(script.includes("winget install Gyan.FFmpeg"));
@@ -476,7 +541,7 @@ test("install.ps1 installs verified Windows binaries and refuses tampered downlo
   };
   const savedUserPath = readUserPath();
 
-  const runPs = (fx: ReturnType<typeof psFixture>, arch = "AMD64") => {
+  const runPs = (fx: ReturnType<typeof psFixture>, arch = "AMD64", extra: Record<string, string | undefined> = {}) => {
     const scriptPath = join(fx.root, "install.ps1");
     writeFileSync(scriptPath, script, "utf8");
     const overrides: Record<string, string | undefined> = {
@@ -489,6 +554,8 @@ test("install.ps1 installs verified Windows binaries and refuses tampered downlo
       TMP: fx.tmp,
       TMPDIR: fx.tmp,
       VELVET_RELEASE_BASE: pathToFileURL(fx.release).href,
+      VELVET_UNSAFE_ALLOW_FILE_MIRROR: "1",
+      ...extra,
     };
     const overrideKeys = new Set(Object.keys(overrides).map((k) => k.toUpperCase()));
     const env: Record<string, string> = {};
@@ -516,6 +583,7 @@ test("install.ps1 installs verified Windows binaries and refuses tampered downlo
       assert.ok(existsSync(join(okFx.localAppData, "Velvet", "plugins", "tmdb.component.wasm")));
       assert.ok(existsSync(join(okFx.localAppData, "Velvet", "velvet.example.toml")));
       assert.match(res.stdout, /checksum verified/);
+      assert.match(res.stdout, /Next steps:\s+velvet-brain setup\s/);
       assert.deepEqual(readdirSync(okFx.tmp), [], "temp download directory removed on exit");
     } finally {
       rmSync(okFx.root, { recursive: true, force: true });
@@ -548,7 +616,26 @@ test("install.ps1 installs verified Windows binaries and refuses tampered downlo
       rmSync(armFx.root, { recursive: true, force: true });
     }
 
-    // 4. Staged --version preflight failure leaves existing Windows installation untouched
+    // 4. Non-HTTPS mirrors, including file:// without the explicit test opt-in
+    const mirrorFx = psFixture(engine);
+    try {
+      for (const extra of [
+        { VELVET_UNSAFE_ALLOW_FILE_MIRROR: undefined },
+        { VELVET_UNSAFE_ALLOW_FILE_MIRROR: "true" },
+        { VELVET_RELEASE_BASE: "http://127.0.0.1:1/velvet" },
+        { VELVET_RELEASE_BASE: "not a url" },
+      ]) {
+        const res = runPs(mirrorFx, "AMD64", extra);
+        assert.notEqual(res.status, 0, JSON.stringify(extra));
+        assert.match(res.stderr + res.stdout, /refusing a file:\/\/|refusing non-HTTPS|not a valid URL/);
+        assert.ok(!existsSync(join(mirrorFx.localAppData, "Velvet")), "nothing may be installed");
+        assert.deepEqual(readdirSync(mirrorFx.tmp), [], "nothing is downloaded");
+      }
+    } finally {
+      rmSync(mirrorFx.root, { recursive: true, force: true });
+    }
+
+    // 5. Staged --version preflight failure leaves existing Windows installation untouched
     if (process.platform === "win32") {
       const badBinFx = psFixture(engine, { brainBytes: Buffer.from("not-a-valid-pe-binary"), pluginBody: "wasm-bad" });
       try {
@@ -606,13 +693,13 @@ test("the home page still renders when the database is unavailable", async () =>
 
 test("commands wrap at slashes, never inside a flag, and copy as written", async () => {
   const html = await (await createApp().request("/")).text();
-  assert.ok(html.includes('data-copy-text="npx skills add getvelvet/velvet --skill velvet-setup"'), "the copied text is the plain command");
+  assert.ok(html.includes('data-copy-text="npx skills add getvelvet/velvet --skill velvet-setup -y"'), "the copied text is the plain command");
   assert.ok(html.includes('<span class="nowrap">--skill</span>'), "a flag cannot be split across lines");
   assert.ok(html.includes('https://<wbr>github.com/<wbr>getvelvet/<wbr>velvet.git'), "a URL may wrap after a slash");
   assert.ok(!html.includes("/<wbr>/"), "never between the slashes of a scheme");
   // Stripping the wrap hints gives back exactly the command text.
   const block = /<pre id="cmd-agent"[^>]*><code>([\s\S]*?)<\/code><\/pre>/.exec(html)?.[1] ?? "";
-  assert.equal(block.replace(/<[^>]+>/g, ""), "npx skills add getvelvet/velvet --skill velvet-setup");
+  assert.equal(block.replace(/<[^>]+>/g, ""), "npx skills add getvelvet/velvet --skill velvet-setup -y");
 });
 
 test("GET / leads with core value and Install before the slim Swatch separator", async () => {

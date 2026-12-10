@@ -41,8 +41,10 @@ pub(super) async fn run(
             .ok()
             .filter(|secret| !secret.trim().is_empty());
     }
-    if base.scheme() != "https" && !loopback && request.client_secret.is_some() {
-        bail!("use HTTPS or a loopback brain to pass a Trakt client secret");
+    if !loopback && request.client_secret.is_some() {
+        bail!(
+            "Configure the Trakt client secret on the Brain host and unset VELVET_TRAKT_CLIENT_SECRET before authorizing remotely"
+        );
     }
     let can_fallback = loopback && base.scheme() == "http" && base.path() == "/";
     let client = BrainClient::new(base, config.as_ref())?;
@@ -68,7 +70,7 @@ pub(super) async fn run(
             }
             let secrets_path = match config {
                 Some(config) => config.secrets_path,
-                None => config::load_brain(cli)?.secrets_path,
+                None => config::load_client_brain(cli)?.secrets_path,
             };
             let secrets = config::load_secrets(&secrets_path)?;
             let provider =
@@ -251,7 +253,13 @@ pub(super) async fn setup_url(cli: &CliOptions, brain: Option<Url>) -> Result<Ou
         .request(Method::POST, "/api/v1/setup/token")
         .send()
         .await
-        .map_err(|_| anyhow!("could not reach the brain to mint a setup URL"))?;
+        .map_err(|_| {
+            super::CliError::runtime(
+                "brain_unreachable",
+                "could not reach the brain to mint a setup URL",
+                Some("Start velvet-brain serve or verify --brain URL."),
+            )
+        })?;
     let setup: SetupTokenResponse = response_json(response, "setup token request").await?;
     let url = Url::parse(&setup.setup_url).context("brain returned an invalid setup URL")?;
     if !matches!(url.scheme(), "http" | "https")

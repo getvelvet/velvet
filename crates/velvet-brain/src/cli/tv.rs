@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -10,15 +10,80 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::Serialize;
 use serde_json::json;
 use url::Url;
+use velvet_proto::{AudioOutputProfile, DeviceProfile, DeviceProfilePatchRequest};
 
-use super::Output;
+use super::{BrainClient, Output, brain_target, response_json};
+use crate::config::CliOptions;
 
 const ACTIVITY: &str = "tv.getvelvet/.MainActivity";
 const PROVISION_RECEIVER: &str = "tv.getvelvet/.ProvisioningReceiver";
 const PROVISION_ACTION: &str = "tv.getvelvet.ACTION_PROVISION";
 const INCLUDE_STOPPED_PACKAGES: &str = "0x20";
 const APK_DIR: &str = "client-tv/android/app/build/outputs/apk";
-const FALLBACK: &str = "On a Fire TV, allow Downloader to install unknown apps, then open https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk in Downloader.";
+const FALLBACK: &str = "On a Fire TV, allow Downloader to install unknown apps, then enter code 354 5682 or open https://getvelvet.tv/apk in Downloader.";
+
+pub(super) fn profile_device_id(id: &str) -> Result<String> {
+    if !crate::remote::valid_device_field(id) || id.contains(['/', '\\', '%', '.']) {
+        bail!("invalid device ID for tv profile");
+    }
+    Ok(id.to_owned())
+}
+
+pub(super) fn profile_patch(
+    options: &mut HashMap<&str, String>,
+) -> Result<DeviceProfilePatchRequest> {
+    let audio_output = match options.remove("--audio-output").as_deref() {
+        Some("optical_spdif") => AudioOutputProfile::OpticalSpdif,
+        Some("hdmi_earc") => AudioOutputProfile::HdmiEarc,
+        Some("stereo_pcm") => AudioOutputProfile::StereoPcm,
+        _ => bail!("--audio-output must be optical_spdif, hdmi_earc, or stereo_pcm"),
+    };
+    let max_bitrate_mbps = options
+        .remove("--max-bitrate-mbps")
+        .map(|raw| {
+            raw.parse::<u16>()
+                .ok()
+                .filter(|&n| n > 0)
+                .context("--max-bitrate-mbps must be an integer between 1 and 65535")
+        })
+        .transpose()?;
+    Ok(DeviceProfilePatchRequest {
+        audio_output: Some(audio_output),
+        max_bitrate_mbps,
+        name: options.remove("--name"),
+        ..Default::default()
+    })
+}
+
+pub(super) async fn profile(
+    cli: &CliOptions,
+    device_id: String,
+    patch: DeviceProfilePatchRequest,
+    brain: Option<Url>,
+) -> Result<Output> {
+    let (base, config) = brain_target(cli, brain)?;
+    let mut target = base.clone();
+    target
+        .path_segments_mut()
+        .expect("HTTP URL")
+        .pop_if_empty()
+        .extend(["api", "v1", "devices", &device_id, "profile"]);
+    let client = BrainClient::new(base, config.as_ref())?;
+    let response = client
+        .request_url(reqwest::Method::POST, target)
+        .json(&patch)
+        .send()
+        .await
+        .map_err(|_| {
+            super::CliError::runtime(
+                "brain_unreachable",
+                "could not reach the Brain to update the TV profile",
+                Some("Start velvet-brain serve or verify --brain URL."),
+            )
+        })?;
+    let profile: DeviceProfile = response_json(response, "TV profile update").await?;
+    Ok(Output::new(&profile)?.human(format!("Updated the audio profile for {}.", profile.name)))
+}
 
 pub(super) fn serial(input: &str) -> Result<String> {
     if let Ok(addr) = input.parse::<SocketAddr>()

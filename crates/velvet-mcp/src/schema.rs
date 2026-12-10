@@ -62,9 +62,8 @@ pub fn catalog() -> &'static [Value] {
             idempotent: false,
             ..update
         };
-        // A plan writes only its own record; no screen changes.
-        let planning = Hints {
-            read_only: true,
+        let upsert = Hints {
+            idempotent: true,
             ..create
         };
         let commit = Hints {
@@ -84,11 +83,11 @@ pub fn catalog() -> &'static [Value] {
                 "last_played",
             ],
         );
-        let mut import = object(
-            json!({"path":string("Canonical JSON file inside the server working directory (50 MiB maximum)"),"entries":{"type":"array","items":progress,"description":"Canonical watch progress records"},"dry_run":{"type":"boolean","default":false,"description":"Validate and count without importing"}}),
+        let import = object(
+            json!({"path":string("Relative path to a canonical JSON file inside the server working directory (50 MiB maximum)"),"entries":{"type":"array","items":progress,"description":"Canonical watch progress records"},"dry_run":{"type":"boolean","default":false,"description":"Validate and count without importing"}}),
             &[],
         );
-        import["oneOf"] = json!([{"required":["entries"]},{"required":["path"]}]);
+        let id = |description| object(json!({"id":string(description)}), &["id"]);
         vec![
             tool(
                 "velvet_doctor",
@@ -103,7 +102,7 @@ pub fn catalog() -> &'static [Value] {
                 "velvet_start_device_auth",
                 "Start device authorization. Give the user the verification URL and code.",
                 object(
-                    json!({"provider":provider,"client_id":string("Optional OAuth application ID"),"client_secret":string("Optional OAuth application secret. Never solicit secrets in chat.")}),
+                    json!({"provider":provider,"client_id":string("Optional OAuth application ID")}),
                     &["provider"],
                 ),
                 &oauth,
@@ -172,7 +171,7 @@ pub fn catalog() -> &'static [Value] {
                     json!({"intent":choice("What the plan does",&["play","stop"]),"device_id":device,"media_id":media,"season":season,"episode":episode,"stream_id":string("Optional selected stream ID"),"start_secs":{"type":"number","minimum":0,"description":"Start here instead of the saved bookmark"},"idempotency_key":idempotency.clone()}),
                     &["intent", "device_id"],
                 ),
-                &planning,
+                &create,
             ),
             tool(
                 "velvet_commit",
@@ -194,9 +193,69 @@ pub fn catalog() -> &'static [Value] {
             ),
             tool(
                 "velvet_import_history",
-                "Validate canonical watch progress and upsert it in batches.",
+                "Validate canonical watch progress and upsert it in batches. Supply exactly one of entries or path.",
                 import,
+                &upsert,
+            ),
+            tool(
+                "velvet_list_local_libraries",
+                "List configured local media libraries and their scan status.",
+                object(json!({}), &[]),
+                &read,
+            ),
+            tool(
+                "velvet_test_local_library",
+                "Check a folder on the Brain host for local media without adding a library.",
+                object(
+                    json!({"path":string("Folder path on the Brain host"),"id":string("Existing or proposed library ID"),"removable":{"type":"boolean","description":"Whether the folder is on a removable drive"},"sentinel":string("Optional marker filename for a removable drive")}),
+                    &["path"],
+                ),
+                &read,
+            ),
+            tool(
+                "velvet_rescan_local_library",
+                "Trigger a fresh scan of a configured local media library.",
+                id("Library ID from velvet_list_local_libraries"),
+                &create,
+            ),
+            tool(
+                "velvet_list_adapters",
+                "List configured Jellyfin, Plex, and WebDAV adapters and their status.",
+                object(json!({}), &[]),
+                &read,
+            ),
+            tool(
+                "velvet_sync_adapter",
+                "Sync the catalog of a configured media server adapter.",
+                id("Adapter ID from velvet_list_adapters"),
+                &oauth,
+            ),
+            tool(
+                "velvet_list_plugins",
+                "List installed Wasm plugins and their roles.",
+                object(json!({}), &[]),
+                &read,
+            ),
+            tool(
+                "velvet_install_plugin",
+                "Download, verify, and install a plugin from a public HTTPS release URL.",
+                object(
+                    json!({"url":string("Public HTTPS release artifact URL"),"sha256":string("Optional SHA-256 digest as 64 hexadecimal digits")}),
+                    &["url"],
+                ),
+                &oauth,
+            ),
+            tool(
+                "velvet_remove_plugin",
+                "Remove an installed plugin and reload the plugin host.",
+                id("Plugin ID from velvet_list_plugins"),
                 &update,
+            ),
+            tool(
+                "velvet_update_status",
+                "Check the Brain's installed version and available update.",
+                object(json!({}), &[]),
+                &read,
             ),
         ]
     });
@@ -227,21 +286,6 @@ pub fn validate(schema: &Value, value: &Value) -> Result<(), String> {
                     return Err(format!("Invalid params: missing {key}"));
                 }
             }
-            if let Some(options) = schema["oneOf"].as_array() {
-                let count = options
-                    .iter()
-                    .filter(|s| {
-                        s["required"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .all(|k| obj.contains_key(k.as_str().unwrap()))
-                    })
-                    .count();
-                if count != 1 {
-                    return Err("Invalid params: supply exactly one of entries or path".into());
-                }
-            }
             for (key, v) in obj {
                 validate(fields.get(key).ok_or_else(invalid)?, v)?;
             }
@@ -269,4 +313,77 @@ pub fn validate(schema: &Value, value: &Value) -> Result<(), String> {
         _ => return Err(invalid()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_inputs_have_no_credential_properties() {
+        fn check(value: &Value) {
+            if let Some(object) = value.as_object() {
+                if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+                    for property in properties.keys() {
+                        let lower = property.to_ascii_lowercase();
+                        assert!(
+                            !["secret", "token", "password", "api_key"]
+                                .iter()
+                                .any(|key| lower.contains(key)),
+                            "credential property {property}"
+                        );
+                    }
+                }
+                object.values().for_each(check);
+            }
+            if let Some(items) = value.as_array() {
+                items.iter().for_each(check);
+            }
+        }
+        for tool in catalog() {
+            check(&tool["inputSchema"]);
+        }
+    }
+
+    #[test]
+    fn tool_inputs_have_no_root_composition_keywords() {
+        for tool in catalog() {
+            for keyword in ["oneOf", "anyOf", "allOf"] {
+                assert!(
+                    tool["inputSchema"].get(keyword).is_none(),
+                    "{} has root-level {keyword}",
+                    tool["name"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn annotations_describe_plan_import_and_setup_effects() {
+        for (name, read, destructive, idempotent, external) in [
+            ("plan", false, false, false, false),
+            ("import_history", false, false, true, false),
+            ("list_local_libraries", true, false, true, false),
+            ("test_local_library", true, false, true, false),
+            ("rescan_local_library", false, false, false, false),
+            ("list_adapters", true, false, true, false),
+            ("sync_adapter", false, false, false, true),
+            ("list_plugins", true, false, true, false),
+            ("install_plugin", false, false, false, true),
+            ("remove_plugin", false, true, true, false),
+            ("update_status", true, false, true, false),
+        ] {
+            let tool = catalog()
+                .iter()
+                .find(|tool| tool["name"] == format!("velvet_{name}"))
+                .unwrap();
+            assert_eq!(
+                tool["annotations"],
+                json!({
+                    "readOnlyHint": read, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": external
+                }),
+                "{name}"
+            );
+        }
+    }
 }

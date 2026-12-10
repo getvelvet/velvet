@@ -8,7 +8,7 @@ error format.
 **Two rules hold everywhere:**
 
 1. **Secrets never transit the agent.** Credentials enter through an OAuth device code
-   (`auth`, `velvet_start_device_auth`) or the brain's own setup page (`setup-url` →
+   (`auth`, `velvet_start_device_auth`), user-run host prompts (`addon add`, `adapter add`), or the brain's own setup page (`setup-url` →
    `/remote#setup?token=…`, with the token in the URL fragment only). No command, tool, or endpoint
    returns a provider secret or a custom addon URL, and no CLI flag accepts one.
 2. **JSON is additive.** New fields can appear in any object. Ignore unknown fields, and branch on
@@ -26,7 +26,7 @@ error format.
 | Data (Turso DB, artwork cache) | `~/.local/share/velvet/data` | `./data` → `/data` |
 | Local admin token | `<data_dir>/admin.token` (`0600`, new on every start) | `/data/admin.token` (`0600`) |
 | First-run setup link | `<data_dir>/first-run-setup.url` (`0600`, until setup completes) | `/data/first-run-setup.url` |
-| Plugins (`*.component.wasm`) | `~/.local/share/velvet/plugins` | `/usr/share/velvet/plugins` (built in) |
+| Plugins (`*.component.wasm`) | `~/.local/share/velvet/plugins` | `./data/plugins` → `/data/plugins` (core files refreshed from `/usr/share/velvet/plugins`) |
 | Run a command | `velvet-brain <cmd> … --config ~/.config/velvet/velvet.toml` | `docker compose exec velvet velvet <cmd> …` |
 | Service | `velvet-brain service install` (systemd user unit / launchd agent) | `restart: unless-stopped` |
 
@@ -57,12 +57,10 @@ Build arguments, volumes, and environment are documented at the top of the [`Doc
 
 ## CLI reference
 
-Binary: `velvet-brain` (symlinked as `velvet`). Every subcommand accepts `--config PATH` (default:
-`./velvet.toml`, falling back to an existing `$XDG_CONFIG_HOME/velvet/velvet.toml` /
-`~/.config/velvet/velvet.toml` on Linux/macOS or `%APPDATA%\Velvet\velvet.toml` on Windows).
+Binary: `velvet-brain` (symlinked as `velvet`). Every subcommand accepts `--config PATH`. Without `--config`, CLI subcommands and `mcp` use the trusted per-user config (`$XDG_CONFIG_HOME/velvet/velvet.toml` / `~/.config/velvet/velvet.toml` on Linux/macOS, `%APPDATA%\Velvet\velvet.toml` on Windows, or `/config/velvet.toml` inside Docker) and ignore an untrusted working-directory `./velvet.toml`; only `serve` checks `./velvet.toml` first for local checkouts.
 Commands that talk to a running brain accept `--brain URL` (default: the local brain,
 `http://127.0.0.1:7420`). `--json` prints one machine-readable JSON document on stdout; logs and
-progress go to stderr. Exit code `0` means success, `1` means runtime failure, and `2` means usage or
+progress go to stderr. Exit code `0` means success, `1` means runtime failure or an incomplete/unhealthy `doctor` report, and `2` means usage or
 confirmation error.
 
 Configuration precedence: built-in defaults < `velvet.toml` < `VELVET_*` environment variables <
@@ -74,22 +72,21 @@ No subcommand takes a secret as a flag, because argv shows up in `ps`, shell his
 accounting. The old `--token`, `--setup-token`, and `--client-secret` flags are gone.
 
 Every time `serve` starts, it writes a new random 64-hex-character admin token to
-`<data_dir>/admin.token` with mode `0600`. When the CLI or `velvet-brain mcp` targets the local brain
-(the configured local URL, or loopback on the same port), it reads that file and sends it as
-`X-Velvet-Admin-Token`. It ignores the file if the mode isn't exactly `0600` or the contents aren't a
+`<data_dir>/admin.token` with mode `0600`. The CLI and MCP read the local `admin.token` only for the configured local loopback URL. They read the file themselves and send it as
+`X-Velvet-Admin-Token`. They ignore the file if the mode isn't exactly `0600` or the contents aren't a
 64-character hex token. Run admin commands on the brain host as the brain's user; inside Docker,
 `docker compose exec velvet velvet …` reads `/data/admin.token`. Loopback alone doesn't grant admin
 access, and requests with `Forwarded` / `X-Forwarded-For` headers never count as local.
 
 For a brain on another machine, the user sets environment variables in their own shell or MCP client
-config, and you pass `--brain URL`:
+config. Set `VELVET_BRAIN_URL` to that brain’s URL. Ambient admin, setup and bearer tokens are bound to its origin (scheme, host and port). An explicit `--brain URL` targeting a different origin does not receive them.
 
 | Variable | Read by | Purpose |
 | --- | --- | --- |
 | `VELVET_ADMIN_TOKEN` | CLI, `mcp` | Admin scope on a remote brain: the contents of that brain's `admin.token`. It changes whenever the brain restarts. |
 | `VELVET_BEARER_TOKEN` (or `VELVET_TOKEN`) | CLI, `mcp` | Durable paired bearer token. It's honored only when the brain has `brain.require_auth = true`. |
-| `VELVET_SETUP_TOKEN` | CLI, `mcp` | Setup token from `setup-url`: diagnostics, devices, device profiles, custom addons, reload. It can't mint new setup tokens. |
-| `VELVET_TRAKT_CLIENT_SECRET` | brain, `auth trakt` | Secret for the user's own Trakt app (with `VELVET_TRAKT_CLIENT_ID`), when it isn't in `secrets.toml` |
+| `VELVET_SETUP_TOKEN` | CLI, `mcp` | Setup token from `setup-url`: diagnostics, devices, device profiles, custom addons, adapters, local libraries, plugins, reload. It can't mint new setup tokens. |
+| `VELVET_TRAKT_CLIENT_SECRET` | brain, `auth trakt` (loopback only) | Secret for the user's own Trakt app (with `VELVET_TRAKT_CLIENT_ID`), when it isn't in `secrets.toml`. Never forwarded to remote `--brain` URLs. |
 | `VELVET_BUILTIN_SCRAPERS` | brain | `true` / `false`. Overrides `[scrapers] builtin`; `false` runs only custom Stremio addons |
 | `VELVET_ADDON_<ID>_URL` | brain | A [custom Stremio addon](PLUGINS.md#custom-stremio-addons)'s URL (a secret). `<ID>` is the addon id upper-cased with `_` for `-`: `home-comet` → `VELVET_ADDON_HOME_COMET_URL` |
 | `VELVET_ADDON_<ID>_NAME` | brain | Optional label for that addon (defaults to the id) |
@@ -103,10 +100,25 @@ Prefer `secrets.toml` (via [`addon add`](#addon-list--addon-add--addon-remove) o
 addon URLs anyway: environment values are visible to anyone who can read the systemd unit file or run
 `docker inspect`.
 
+Adapter overrides use the same ID convention: `home-nas` becomes `HOME_NAS`. An adapter created entirely through the environment needs both kind and URL. Any adapter touched by an environment override is managed on the host and read-only over HTTP. The operator supplies credential values outside the agent.
+
+| Variable | Meaning |
+| --- | --- |
+| `VELVET_ADAPTER_<ID>_KIND` | `jellyfin`, `plex`, or `webdav` |
+| `VELVET_ADAPTER_<ID>_URL` | Server base URL or WebDAV root |
+| `VELVET_ADAPTER_<ID>_NAME` | Display label |
+| `VELVET_ADAPTER_<ID>_TOKEN` | Jellyfin / Plex access token or WebDAV bearer token |
+| `VELVET_ADAPTER_<ID>_USERNAME`, `VELVET_ADAPTER_<ID>_PASSWORD` | WebDAV Basic auth credentials |
+| `VELVET_ADAPTER_<ID>_USER_ID`, `VELVET_ADAPTER_<ID>_SERVER_ID` | Upstream user ID and pinned server identity |
+| `VELVET_ADAPTER_<ID>_ENABLED` | Enable the adapter |
+| `VELVET_ADAPTER_<ID>_ALLOW_PRIVATE_NETWORK` | Host-only opt-in for a LAN server |
+| `VELVET_ADAPTER_<ID>_SYNC_WATCH_STATE`, `VELVET_ADAPTER_<ID>_IMPORT_WATCH_STATE` | Send watch state upstream or import it during sync, respectively |
+| `VELVET_ADAPTER_<ID>_TIMEOUT_MS` | Request timeout in milliseconds (500–30000, default 10000) |
+
 ### `serve` (default)
 
 ```text
-velvet-brain [serve] [--config PATH] [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--no-web-remote]
+velvet-brain [serve] [--config PATH] [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--log-file PATH] [--no-web-remote]
 ```
 
 Runs the brain: HTTP + WebSocket on `bind_addr` (default `0.0.0.0:7420`), the `/remote` web app and
@@ -126,9 +138,10 @@ velvet-brain setup [--no-service] [--no-open] [--non-interactive] [--config PATH
 
 Idempotent single-command onboarding for a local Brain across Linux, macOS, and Windows:
 
-1. Scaffolds `velvet.toml` and `secrets.toml` (`0600` / protected NTFS DACL). When `--config` is omitted
-   and `./velvet.toml` does not exist, creates the per-user config (`~/.config/velvet/velvet.toml` on
-   Linux/macOS, `%APPDATA%\Velvet\velvet.toml` on Windows) with absolute `data_dir` and `plugins_dir`.
+1. Scaffolds `velvet.toml` and `secrets.toml` (`0600` / protected NTFS DACL). When `--config` is omitted,
+   uses the per-user config (`~/.config/velvet/velvet.toml` on Linux/macOS,
+   `%APPDATA%\Velvet\velvet.toml` on Windows) — or `/config/velvet.toml` inside Docker's `/config`
+   working directory — with absolute `data_dir` and `plugins_dir`, ignoring any `./velvet.toml` in CWD.
 2. Installs and starts (or reuses a matching running) per-user background service (`systemd`, `launchd`,
    or Windows Task Scheduler), unless `--no-service` is passed.
 3. Waits for local Brain readiness (`/health` and private `admin.token`).
@@ -168,7 +181,7 @@ configured provider, and fetches each addon's manifest, so `status` becomes `ok`
 
 JSON includes the [diagnostics report](#diagnostics-schema), `scraper_plugin_installed`,
 `debrid_plugin_installed`, `custom_addon_configured`, and `next_steps`. Surface the suggested
-commands when a provider or stream source is missing.
+commands when a provider or stream source is missing. `doctor --json` exits `1` when setup is incomplete or a health check fails. Parse the report even on this exit code.
 
 ### `library list` / `library test` / `library add` / `library update` / `library remove` / `library rescan`
 
@@ -189,6 +202,20 @@ velvet-brain library rescan [ID] [--brain URL] [--config PATH] [--json]
 `library test` runs TOCTOU-free, OS-specific pre-flight checks (macOS Privacy/TCC, `/Volumes/<Name> 1`
 mount conflicts, Windows protected roots / UNC / reparse points, Linux permissions / autofs, symlink
 escapes, sentinel presence) and exits `1` when `ok` is `false`.
+
+### `adapter list` / `adapter add` / `adapter remove` / `adapter test` / `adapter sync`
+
+```text
+velvet-brain adapter list [--probe] [--config PATH] [--json]
+velvet-brain adapter add ID --kind <jellyfin|plex|webdav> --url URL [--name NAME] [--username USER] [--user-id UID] [--allow-private-network] [--sync-watch-state] [--import-watch-state] [--timeout-ms N] [--no-validate] [--config PATH] [--json]
+velvet-brain adapter remove ID [--config PATH] [--json]
+velvet-brain adapter test ID [--config PATH] [--json]
+velvet-brain adapter sync ID [--brain URL] [--config PATH] [--json]
+```
+
+Run `list`, `add`, `remove` and `test` on the brain host. `list --probe` checks the configured servers, and `test ID` checks one connection and reports its status and visible libraries. The **user** runs `add` in their terminal with the server base URL and enters the Jellyfin/Plex token, WebDAV bearer token, or WebDAV password (with `--username`) at the hidden stdin prompt. For private servers, include `--allow-private-network`. Public HTTPS servers can also be added on the user’s `setup-url` page.
+
+`add` validates before saving by default. `remove` detaches a file-configured adapter and preserves Velvet watch history. Both request a local hot reload. `sync` asks a running brain to index the adapter and returns an inventory receipt with `state`, `scanned`, `matched`, and `unmatched`. Watch-state import and outbound sync are separate opt-ins. WebDAV does not support outbound watch-state sync.
 
 ### `plugin list` / `plugin install` / `plugin remove`
 
@@ -214,9 +241,7 @@ JSON lists the affected files, verified `sha256`, `verification` mode, and `relo
 includes live metadata under `loaded` when diagnostics are reachable.
 
 Run the command as the Brain user. In Docker, run `docker compose exec velvet velvet plugin install SOURCE`
-with an HTTPS URL or a path inside the container. To keep installs across container replacement, use a
-persistent volume for the plugin directory or install into a persistent path configured via
-`VELVET_PLUGINS_DIR`. For stream discovery you can also [configure a custom Stremio addon](#addon-list--addon-add--addon-remove).
+with an HTTPS URL or a path inside the container. The default plugin directory is `/data/plugins`, persisted via the `./data` mount. On container startup core plugins auto-refresh from `/usr/share/velvet/plugins`; companion installs survive container replacement. For stream discovery you can also [configure a custom Stremio addon](#addon-list--addon-add--addon-remove).
 
 ### `config get` / `config set`
 
@@ -253,12 +278,12 @@ velvet-brain auth <realdebrid|trakt> [--config PATH] [--brain URL] [--client-id 
 velvet-brain auth poll <realdebrid|trakt> <SESSION_ID> [--config PATH] [--brain URL] [--json]
 ```
 
-Runs the provider's OAuth2 device-code flow. It prints `verification_url` and `user_code`, polls at the
+Agents start the flow with `--no-wait --json` and run `auth poll <provider> <SESSION_ID> --json` at the returned interval. In interactive waiting mode, the CLI runs the provider’s OAuth2 device-code flow. It prints `verification_url` and `user_code`, polls at the
 provider's interval until the user approves, denies, or the code expires, then writes the token to
 `secrets.toml` (`0600`) and tells the running brain to hot-reload. The raw token never appears on
 stdout. Fields mirror `DeviceAuthStartResponse` and `DeviceAuthPollResponse` (see
 [HTTP setup endpoints](#setup-endpoints)). Trakt needs an application client ID and secret, taken from
-`secrets.toml`, `--client-id`, or `VELVET_TRAKT_CLIENT_ID`, plus `VELVET_TRAKT_CLIENT_SECRET`. There's
+`secrets.toml`, `--client-id`, or `VELVET_TRAKT_CLIENT_ID`, plus `VELVET_TRAKT_CLIENT_SECRET` (loopback / brain host only; never forwarded to remote `--brain` URLs). There's
 no secret flag.
 
 ### `setup-url`
@@ -285,9 +310,9 @@ the server.
 ### `addon list` / `addon add` / `addon remove`
 
 ```text
-velvet-brain addon list [--probe] [--config PATH]
-velvet-brain addon add <ID> [--name NAME] [--allow-private-network] [--timeout-ms N] [--no-validate] [--config PATH]
-velvet-brain addon remove <ID> [--config PATH]
+velvet-brain addon list [--probe] [--config PATH] [--json]
+velvet-brain addon add <ID> [--name NAME] [--allow-private-network] [--timeout-ms N] [--no-validate] [--config PATH] [--json]
+velvet-brain addon remove <ID> [--config PATH] [--json]
 ```
 
 Manages [custom Stremio addons](PLUGINS.md#custom-stremio-addons) (AIOStreams, self-hosted Comet,
@@ -319,8 +344,8 @@ Hand the user a `setup-url` link, or have them run `addon add` in their own term
 ### `service install`
 
 ```text
-velvet-brain service install [--systemd|--launchd|--schtasks] [--print-only] [--config PATH]
-velvet-brain service status|restart|uninstall [--systemd|--launchd|--schtasks] [--config PATH]
+velvet-brain service install [--systemd|--launchd|--schtasks] [--print-only] [--config PATH] [--json]
+velvet-brain service status|restart|uninstall [--systemd|--launchd|--schtasks] [--config PATH] [--json]
 ```
 
 Installs and manages a per-user background service: a systemd user unit on Linux, a launchd agent on
@@ -386,11 +411,12 @@ Cleanly tears down a local Velvet Brain install:
 - Typed CLI error codes: `confirmation_required` (exit `2`), `cancelled` (exit `2`),
   `unsafe_purge_target`, `service_uninstall_failed`, `brain_still_running`, `cleanup_helper_failed`.
 
-### `tv discover` / `tv sideload`
+### `tv discover` / `tv sideload` / `tv profile`
 
 ```text
 velvet-brain tv discover [--json]
 velvet-brain tv sideload <HOST> [--apk PATH] [--brain-url URL] [--json]
+velvet-brain tv profile <DEVICE_ID> --audio-output <optical_spdif|hdmi_earc|stereo_pcm> [--max-bitrate-mbps N] [--name NAME] [--brain URL] [--config PATH] [--json]
 ```
 
 `discover` scans the LAN for Android TV / Fire TV devices and lists their host, model, and whether ADB
@@ -416,6 +442,14 @@ extra clears it. On success `am broadcast` prints `result=-1` with
 `android.permission.DUMP`, which the ADB shell holds and ordinary apps can't get. Release builds
 ignore launch-intent extras (`am start … --es brain_url`); those work only on debug builds.
 
+`tv profile` sets a device’s audio output for stream ranking. Get the device ID from `doctor --json` or MCP `velvet_list_devices`. The CLI supplies the credential for the device profile route. MCP exposes the same operation as `velvet_set_device_audio_profile`.
+
+**LG webOS TV (Preview).** Enable Developer Mode and configure SSH access to the TV (`~/.config/velvet/webos_tv_key` by default, or pass `--key PATH`). Download the release asset `velvet-webos.ipk`, then run this from a Velvet checkout to install and launch it without a Zig/Wasm rebuild:
+
+```text
+bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv <tv-ip> [--key PATH]
+```
+
 ### `import`
 
 ```text
@@ -435,8 +469,8 @@ velvet-brain mcp [--brain URL] [--config PATH]
 
 Runs a Model Context Protocol server on stdio exposing the [tools below](#mcp-tools). It's a thin
 client of the brain's HTTP API, so the brain must be running. Logs go to stderr; stdout carries only
-MCP frames. Against the local brain it reads `<data_dir>/admin.token` automatically. Otherwise it takes
-credentials from `VELVET_ADMIN_TOKEN`, `VELVET_BEARER_TOKEN` / `VELVET_TOKEN`, or
+MCP frames. Pass `--config /absolute/path/to/velvet.toml` for a nonstandard install. Without that flag MCP ignores an untrusted `./velvet.toml` in its launch directory. Against the configured loopback brain it reads `<data_dir>/admin.token` automatically and reloads the local token after a `401` (for example, when the brain restarts). For remote access it takes
+origin-bound credentials from `VELVET_ADMIN_TOKEN`, `VELVET_BEARER_TOKEN` / `VELVET_TOKEN`, or
 `VELVET_SETUP_TOKEN` ([details](#credentials-local-admin-token-and-environment-variables)), never from flags.
 
 ---
@@ -447,14 +481,34 @@ Register `velvet-brain mcp` as a **stdio** server on the brain host, where it pi
 `admin.token` by itself. For Docker, run it inside the container so it reads `/data/admin.token`:
 command `docker`, args `["exec", "-i", "velvet-brain", "velvet", "mcp"]`. When the brain runs on
 another machine, add `"--brain", "http://<host>:7420"`, and have the user put a credential in the
-client's `env` block. On a `require_auth` brain, a paired `VELVET_BEARER_TOKEN` is the durable
+client's `env` block together with a matching `VELVET_BRAIN_URL`. On a `require_auth` brain, a paired `VELVET_BEARER_TOKEN` is the durable
 choice. `VELVET_ADMIN_TOKEN` works on any brain but stops working when that brain restarts.
+
+The stdio server negotiates MCP protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`.
 
 **Claude Code**
 
 ```bash
 claude mcp add velvet --scope user -- velvet-brain mcp
 ```
+
+For a Docker install, register the container command instead:
+
+```bash
+claude mcp add velvet --scope user -- docker exec -i velvet-brain velvet mcp
+```
+
+**Claude Desktop** uses `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS and `%APPDATA%\Claude\claude_desktop_config.json` on Windows. Set `command` to the actual absolute binary path. For example, on macOS:
+
+```json
+{
+  "mcpServers": {
+    "velvet": { "command": "/Users/user/.local/bin/velvet-brain", "args": ["mcp"] }
+  }
+}
+```
+
+On Windows, use `"command": "C:\\Users\\user\\AppData\\Local\\Velvet\\bin\\velvet-brain.exe"` in the same JSON. Replace `user` with the account name and restart Claude Desktop after saving.
 
 **Codex** (`~/.codex/config.toml`)
 
@@ -500,13 +554,22 @@ is for and which HTTP contract its result mirrors.
 | Tool | Purpose | Key inputs | Result |
 | --- | --- | --- | --- |
 | `velvet_doctor` | Health, slots, devices, `next_steps` | `probe` (bool) | [Diagnostics report](#diagnostics-schema) + `next_steps` |
-| `velvet_start_device_auth` | Begin OAuth device code for `realdebrid` / `trakt` | `provider` | `DeviceAuthStartResponse`: `session_id`, `user_code`, `verification_url`, `expires_in_secs`, `interval_secs` |
+| `velvet_start_device_auth` | Begin OAuth device code for `realdebrid` / `trakt` | `provider`, optional `client_id` | `DeviceAuthStartResponse`: `session_id`, `user_code`, `verification_url`, `expires_in_secs`, `interval_secs` |
 | `velvet_poll_device_auth` | Check whether the user approved | `provider`, `session_id` | `DeviceAuthPollResponse`: `status` (`pending`/`authorized`/`expired`/`denied`), `retry_after_secs` |
-| `velvet_get_setup_url` | Browser handoff for API keys and custom addon URLs | none | `SetupTokenResponse`: `setup_url`, `expires_in_secs` |
+| `velvet_get_setup_url` | Browser handoff for API keys, custom addon URLs, and media-server credentials | none | `SetupTokenResponse`: `setup_url`, `expires_in_secs` |
+| `velvet_list_local_libraries` | List configured folders and scan status | none | Local library inventory |
+| `velvet_test_local_library` | Check a folder before adding it | `path`, optional `id`, `removable`, `sentinel` | Local library diagnostic |
+| `velvet_rescan_local_library` | Request a targeted scan | `id` | Scan receipt |
+| `velvet_list_adapters` | Inspect configured media servers | none | Display-safe adapter inventory |
+| `velvet_sync_adapter` | Refresh an adapter’s inventory | `id` | Adapter sync receipt |
+| `velvet_list_plugins` | Inspect installed components | none | Plugin inventory |
+| `velvet_install_plugin` | Install a verified public HTTPS component or pack within the HTTP plugin policy | `url`, optional `sha256` | Verified install receipt |
+| `velvet_remove_plugin` | Remove an eligible third-party component | `id` | Removal receipt |
+| `velvet_update_status` | Read the brain’s cached release check | none | `UpdateStatus` |
 | `velvet_list_devices` | Connected TVs and remotes | none | `ConnectedDeviceSummary[]` with `profile` and `telemetry` |
 | `velvet_set_device_audio_profile` | Tune ranking for the audio path | `device_id`, `audio_output` (`optical_spdif`/`hdmi_earc`/`stereo_pcm`) | Updated `DeviceProfile` |
 | `velvet_test_resolve` | End-to-end scrape + debrid cache check + rank, no playback | `media_id`, `title`, `kind`, optional `tmdb_id`/`imdb_id`/`year`/`season`/`episode`/`device_id` | `StreamResolveResponse` summary: `elapsed_ms`, candidate counts, `auto_play`, top 10 ranked candidates |
-| `velvet_search` | Find a title | `query`, optional `kind` | `MediaItem[]` |
+| `velvet_search` | Find a title | `query`, optional `kind` | Compact bounded search results (`media_id`, `kind`, `title`, optional `year`, `tmdb_id`, `imdb_id`; free-text descriptions omitted) |
 | `velvet_play_on_tv` | Start a title on a TV: plans, then commits once | `device_id`, `media_id`, optional `season`/`episode`/`stream_id` | `status` (`confirmed` once the TV is playing it, `sent` when it didn't confirm within 8 s), `plan_id`, `command_id`; `device_offline` when the TV isn't connected |
 | `velvet_plan` | Preview a TV action without changing any screen | `intent` (`play`/`stop`), `device_id`, optional `media_id`/`season`/`episode`/`stream_id`/`start_secs`/`idempotency_key` | `PlanResponse`: `plan_id`, `expires_at` (120 s), `effects`, `risk`, `preconditions` |
 | `velvet_commit` | Run a plan once; retries replay the stored result | `plan_id`, optional `idempotency_key` (the plan's own) | `CommitResponse`: `state` (`confirmed`/`sent_unconfirmed`/`stale`), `replayed`; a stale plan is refused with a plain-sentence `diff` |
@@ -540,7 +603,7 @@ enough, and requests carrying `Forwarded` / `X-Forwarded-For` are never treated 
 | Routes | Accepted credentials |
 | --- | --- |
 | `POST /api/v1/setup/token` | `X-Velvet-Admin-Token`, or a paired bearer token (`require_auth` brains only) |
-| `/api/v1/diagnostics`, `GET /api/v1/devices`, `POST /api/v1/devices/{id}/profile`, `/api/v1/admin/reload`, `/api/v1/setup/addons`, `/api/v1/setup/addons/validate` | Admin token, `X-Velvet-Setup-Token`, or a paired bearer token (`require_auth` brains only) |
+| `/api/v1/diagnostics`, `GET /api/v1/devices`, `POST /api/v1/devices/{id}/profile`, `/api/v1/admin/reload`, `/api/v1/setup/addons*`, `/api/v1/setup/adapters*`, `/api/v1/setup/local-libraries*`, `/api/v1/setup/plugins*` | Admin token, `X-Velvet-Setup-Token`, or a paired bearer token (`require_auth` brains only) |
 | `/api/v1/setup/secrets`, `/api/v1/setup/validate`, `/api/v1/setup/auth/*` | Same, plus unauthenticated loopback/LAN access on an open brain until setup first completes |
 
 Without a valid credential these return `401`. Every route except `/api/v1/setup/token` uses code
@@ -565,7 +628,7 @@ Without a valid credential these return `401`. Every route except `/api/v1/setup
 | `/api/v1/setup/token` | `POST` | → `SetupTokenResponse { token, expires_in_secs, setup_url }` |
 | `/api/v1/setup/secrets` | `POST` | `SetupSecretUpdateRequest { slot, value, persist }` → `SetupSecretUpdateResponse { slot, configured, persisted, needs_setup }` |
 | `/api/v1/setup/validate` | `POST` | `SetupValidateRequest { slot, value? }` → `SetupValidateResponse { slot, valid, status }` |
-| `/api/v1/setup/auth/{provider}/start` | `POST` | `DeviceAuthStartRequest { client_id?, client_secret? }` → `DeviceAuthStartResponse` |
+| `/api/v1/setup/auth/{provider}/start` | `POST` | Agent sends `{}` or `{ client_id }` → `DeviceAuthStartResponse` |
 | `/api/v1/setup/auth/{provider}/poll` | `POST` | `DeviceAuthPollRequest { session_id }` → `DeviceAuthPollResponse { status, retry_after_secs }` |
 | `/api/v1/setup/addons` | `GET` | → `SetupAddonsResponse { builtin_scrapers, max_addons, addons: AddonInfo[] }` |
 | `/api/v1/setup/addons` | `POST` | `SetupAddonUpdateRequest { id?, name?, url?, timeout_ms?, clear, validate, persist }` → `SetupAddonUpdateResponse { id, addon, removed, persisted, validated?, warning? }` |
@@ -690,6 +753,19 @@ require `SetupToken` scope (admin token, minted setup token, or enrolled Remote 
   coalescing (`{ id, job_id, state, coalesced }`) and preserves `ScanCache` / diagnostics for unscanned
   libraries.
 
+### Media-server adapter endpoints
+
+The Jellyfin, Plex, and WebDAV setup routes require setup-token scope. Use an adapter ID to inspect, validate or sync an existing connection. When adding a public HTTPS server or updating credentials, the user enters the values in the brain’s setup page. Private-network and environment-managed adapters are configured on the host.
+
+| Method and endpoint | Request and result |
+| --- | --- |
+| `GET /api/v1/setup/adapters` | Returns `{ adapters: AdapterInfo[], max_adapters }` with display-safe origin, status and inventory information. |
+| `POST /api/v1/setup/adapters` | Create or edit with `SetupAdapterUpdateRequest` (kind, URL, credentials and optional settings). To remove, send `{ "id": "home", "clear": true }`. Returns `{ id, adapter, removed, persisted, validated?, warning? }`. |
+| `POST /api/v1/setup/adapters/validate` | Send `{ id }` to probe a saved connection, or let the setup page submit candidate connection details. Returns `valid`, `status`, visible `libraries`, and optional server details or `problem`. |
+| `POST /api/v1/setup/adapters/{id}/sync` | No body. Returns an `AdapterSyncReceipt` with state, counts and timestamps. |
+
+The separate playback route `POST /api/v1/adapters/revoke` takes `{ uid, ticket }` to revoke an individual media, artwork or subtitle ticket. It returns `204` on success or `404` if there is no matching ticket.
+
 ### Verified remote plugin endpoints
 
 The `/api/v1/setup/plugins*` routes require `SetupToken` scope (never first-run LAN) and return
@@ -726,8 +802,7 @@ The `/api/v1/setup/plugins*` routes require `SetupToken` scope (never first-run 
 | `torbox` | debrid | `api_key` | `setup-url` *(requires TorBox plugin)* |
 | `alldebrid` | debrid | `api_key` | `setup-url` *(requires AllDebrid plugin)* |
 
-**Ready to stream** = **TMDb** (`tmdb`) plus at least one plugin-backed debrid slot (`realdebrid` or
-`premiumize`, or another debrid plugin installed in `brain.plugins_dir`) with `status: "ok"`.
+**Ready to stream** means a catalog title has a working playback source: TMDb with a debrid provider or playable addon, an indexed local folder, or a synced Jellyfin/Plex/WebDAV adapter. Verify by resolving a title from that source. The provider setup flag may stay set for a direct-stream addon without a configured debrid slot.
 
 For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --json` with
 `velvet-brain auth poll <provider> <session_id> --json` (or use MCP `velvet_start_device_auth` /
@@ -781,7 +856,7 @@ For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --js
       "selected_title": "Movie.2160p.DV.HDR.AC3.5.1…", "selected_score": 9120, "error": null
     }
   ]
-  // Additional fields serialized include lan_url, tailscale_url, slots[].{label,role},
+  // Additional fields serialized include lan_url, tailscale_url, optional tailscale_name_url, slots[].{label,role},
   // devices[].{model,online,now_playing}, and recent_resolves[].{media_id,title}.
   // doctor --json also adds: brain_reachable, config_path, config_ok, secrets_path,
   // secrets_permissions_ok, and next_steps.
@@ -793,9 +868,22 @@ For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --js
 | `slots[].status` | `missing` (not configured), `unchecked` (configured, not probed), `ok`, `invalid` (provider rejected it), `unreachable` (network/provider down; not proof the key is bad) |
 | `builtin_scrapers` | Whether the bundled Torrentio/Comet/Torz scrapers run (`[scrapers] builtin`). `false` means only custom addons scrape. |
 | `addons[]` | Custom Stremio addons as [`AddonInfo`](#custom-addon-endpoints): id, label, origin, flags, `timeout_ms`, `status`. `probe=1` turns `unchecked` into `ok`, `invalid`, or `unreachable` by fetching each manifest. An entry with `problem` is misconfigured and isn't scraped. Never includes the URL. |
+| `adapters[]` | Configured media servers (omitted when empty). Includes ID, kind, display origin, signed-in state, health, and inventory counts when available. |
+| `tailscale_url`, `tailscale_name_url` | Tailnet address and optional MagicDNS URL. Available through HTTP, MCP and CLI when detected or configured. |
+| `ffmpeg`, `update` | Optional first line of the server’s FFmpeg version and cached `UpdateStatus` object. |
 | `devices[].profile.audio_output` | `optical_spdif`, `hdmi_earc`, or `stereo_pcm` (Rust: `OpticalSpdif`, `HdmiEarc`, `StereoPcm`) |
 | `devices[].telemetry` | What the TV last reported from its player; `null` until it plays something |
 | `recent_resolves[]` | Newest first; `error` is set when a resolve failed |
+
+Both MCP and CLI doctor add `next_steps`. The CLI also inspects its host and adds:
+
+| CLI field | Meaning |
+| --- | --- |
+| `tailscale` | `state` (`running`, `stopped`, `not_found`) and `source` (`config`, `detected`, `none`) |
+| `host` | OS, architecture, FFmpeg and ADB availability, with service, local library and power checks where available |
+| `readahead` | Effective mode, config source, worker limit, chunk size in KiB, and per-stream and total limits in MiB |
+| `firewall` | Optional Windows firewall status (`allowed`, `blocked`, `no_rule`, `unknown`) |
+| `scraper_plugin_installed`, `debrid_plugin_installed`, `custom_addon_configured` | Booleans indicating available plugin roles and whether a custom stream source is configured |
 
 ---
 
@@ -842,7 +930,7 @@ How to handle each status class:
   can only be https on a public host. LAN addons (`allow_private_network`) are a brain-host decision.
 - The brain is meant for your LAN or tailnet. Don't port-forward `7420` to the internet. Use Tailscale
   for remote access. Note: `brain.require_auth = true` requires a paired Bearer token (`VELVET_TOKEN` /
-  `VELVET_BEARER_TOKEN`) for non-setup MCP tools (`velvet_search`, `velvet_test_resolve`,
+  `VELVET_BEARER_TOKEN`) for non-setup MCP tools (including `velvet_update_status`, `velvet_search`, `velvet_test_resolve`,
   `velvet_play_on_tv`, `velvet_plan`, `velvet_commit`, `velvet_plan_status`, `velvet_import_history`). On TV clients, each TV enrolls once with the
   eight-digit code in `<data_dir>/tv-pairing-code` on the Brain host and pins the Brain's P-256
   identity fingerprint.

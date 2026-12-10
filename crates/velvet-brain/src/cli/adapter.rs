@@ -112,7 +112,7 @@ fn human_listing(items: &[AdapterInfo]) -> String {
 }
 
 pub(super) async fn list(cli: &CliOptions, probe: bool) -> Result<Output> {
-    let config = config::load_brain(cli)?;
+    let config = config::load_client_brain(cli)?;
     let secrets = config::inspect_secrets(&config.secrets_path)?;
     let mut items = adapters::describe_adapters(&secrets.adapters);
     if probe {
@@ -303,7 +303,7 @@ async fn reload_local_brain(config: &BrainConfig) -> bool {
 }
 
 pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output> {
-    let config = config::load_brain(cli)?;
+    let config = config::load_client_brain(cli)?;
     let scope = if options.allow_private_network {
         NetworkScope::PrivateOptIn
     } else {
@@ -433,7 +433,7 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
 }
 
 pub(super) async fn remove(cli: &CliOptions, id: String) -> Result<Output> {
-    let config = config::load_brain(cli)?;
+    let config = config::load_client_brain(cli)?;
     let removed = {
         let _lock = config::lock_for_update(&config.secrets_path)?;
         let mut secrets = config::read_secrets_file(&config.secrets_path)?;
@@ -460,7 +460,7 @@ pub(super) async fn remove(cli: &CliOptions, id: String) -> Result<Output> {
 }
 
 pub(super) async fn test(cli: &CliOptions, id: String) -> Result<Output> {
-    let config = config::load_brain(cli)?;
+    let config = config::load_client_brain(cli)?;
     let secrets = config::inspect_secrets(&config.secrets_path)?;
     let secret = secrets
         .adapters
@@ -516,15 +516,21 @@ pub(super) async fn test(cli: &CliOptions, id: String) -> Result<Output> {
 }
 
 pub(super) async fn sync_cmd(cli: &CliOptions, id: String, brain: Option<Url>) -> Result<Output> {
-    let config = config::load_brain(cli)?;
-    let client = BrainClient::new(brain.unwrap_or_else(|| local_url(&config)), Some(&config))?;
+    let (base, config) = super::brain_target(cli, brain)?;
+    let client = BrainClient::new(base, config.as_ref())?;
     let path = format!("/api/v1/setup/adapters/{id}/sync");
     let resp = client
         .request(Method::POST, &path)
         .timeout(Duration::from_secs(120))
         .send()
         .await
-        .context("could not reach Velvet Brain to run adapter sync")?;
+        .map_err(|_| {
+            super::CliError::runtime(
+                "brain_unreachable",
+                "could not reach Velvet Brain to run adapter sync",
+                Some("Start velvet-brain serve or verify --brain URL."),
+            )
+        })?;
     let receipt: AdapterSyncReceipt = response_json(resp, "adapter sync").await?;
     let human = format!(
         "Synced adapter {}: {} items ({} matched, {} unmatched).",

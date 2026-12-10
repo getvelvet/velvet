@@ -3,46 +3,51 @@
 #
 # Usage:
 #   ./scripts/verify.sh --tier1   Fast per-change/PR checks (contracts, site, Clippy,
-#                                 fast Rust, GL-free Zig, pure-JVM Android)
+#                                 fast Rust/CLI/MCP, GL-free Zig, pure-JVM Android)
 #   ./scripts/verify.sh --tier2   Full pre-merge verification (includes MoonBit
-#                                 plugin build + strict Wasm host tests, CLI/MCP,
+#                                 plugin build + strict Wasm host tests,
 #                                 full Android Robolectric, Android ABI + nm -D)
 #   ./scripts/verify.sh --cross   Cross-target Clippy for Windows & macOS locally
 #                                 (requires rustup targets + zig cc)
 #   ./scripts/verify.sh --provider-pack  Test against a companion provider-pack checkout
 #                                        (uses VELVET_PROVIDER_PACK_DIR or ../provider-pack)
+#   ./scripts/verify.sh --lane <contracts|rust|zig|site|android>  Run one tier 1 layer
+#                                 (also accepts --lane=NAME; site includes web JS checks)
 #   ./scripts/verify.sh --perf    Release-mode performance benchmark assertions
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.local/bin:$HOME/.moon/bin:$PATH"
 
-HOST_OS="$(uname -s)"
-if [ -z "${ANDROID_HOME:-}" ]; then
-  if [ -n "${ANDROID_SDK_ROOT:-}" ]; then
-    ANDROID_HOME="$ANDROID_SDK_ROOT"
-  elif [ "$HOST_OS" = "Darwin" ]; then
-    ANDROID_HOME="$HOME/Library/Android/sdk"
-  else
-    ANDROID_HOME="$HOME/Android/Sdk"
-  fi
-fi
-export ANDROID_HOME
-
-if [ -z "${JAVA_HOME:-}" ]; then
-  if [ "$HOST_OS" = "Darwin" ] && [ -x /usr/libexec/java_home ]; then
-    JAVA_HOME="$(/usr/libexec/java_home -v 17 2>/dev/null || true)"
-  fi
-  if [ -z "${JAVA_HOME:-}" ] && ! java -version 2>&1 | grep -Eq 'version "17(\.|")'; then
-    if command -v mise >/dev/null 2>&1; then
-      JAVA_HOME="$(mise where java@temurin-17 2>/dev/null || mise where java@17 2>/dev/null || mise where java 2>/dev/null || true)"
+setup_android_env() {
+  local HOST_OS
+  HOST_OS="$(uname -s)"
+  if [ -z "${ANDROID_HOME:-}" ]; then
+    if [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+      ANDROID_HOME="$ANDROID_SDK_ROOT"
+    elif [ "$HOST_OS" = "Darwin" ]; then
+      ANDROID_HOME="$HOME/Library/Android/sdk"
+    else
+      ANDROID_HOME="$HOME/Android/Sdk"
     fi
   fi
-fi
-if [ -n "${JAVA_HOME:-}" ]; then
-  export JAVA_HOME
-  export PATH="$JAVA_HOME/bin:$PATH"
-fi
+  export ANDROID_HOME
+
+  if [ -z "${JAVA_HOME:-}" ]; then
+    if [ "$HOST_OS" = "Darwin" ] && [ -x /usr/libexec/java_home ]; then
+      JAVA_HOME="$(/usr/libexec/java_home -v 17 2>/dev/null || true)"
+    fi
+    if [ -z "${JAVA_HOME:-}" ] && ! java -version 2>&1 | grep -Eq 'version "17(\.|")'; then
+      if command -v mise >/dev/null 2>&1; then
+        JAVA_HOME="$(mise where java@temurin-17 2>/dev/null || mise where java@17 2>/dev/null || mise where java 2>/dev/null || true)"
+      fi
+    fi
+  fi
+  if [ -n "${JAVA_HOME:-}" ]; then
+    export JAVA_HOME
+    export PATH="$JAVA_HOME/bin:$PATH"
+  fi
+}
 
 check_rust_version() {
   local pinned local_ver
@@ -55,8 +60,8 @@ check_rust_version() {
 
 TIER="${1:---tier1}"
 
-run_contracts_and_web() {
-  echo "==> [contracts] Hygiene, shell syntax, web-remote JS, site, and cross-layer contracts"
+run_contracts() {
+  echo "==> [contracts] Hygiene, shell syntax, and cross-layer contracts"
   for script in plugins/{build,build-component}.sh \
                 scripts/{build-all,deploy-linux,sideload-tv,sideload-webos,verify,check-hygiene}.sh; do
     bash -n "$ROOT/$script"
@@ -68,28 +73,34 @@ run_contracts_and_web() {
   if [[ -f "$ROOT/scripts/check-contracts.py" ]]; then
     python3 "$ROOT/scripts/check-contracts.py" "$@"
   fi
-  if command -v node >/dev/null 2>&1; then
-    node --check "$ROOT/web-remote/app.js"
-    if [[ -f "$ROOT/web-remote/app.test.mjs" ]]; then
-      node --test "$ROOT/web-remote/app.test.mjs"
-    fi
-    if [[ -d "$ROOT/client-tv/webos/tests" ]]; then
-      node --check "$ROOT/client-tv/webos/js/app.js"
-      node --check "$ROOT/client-tv/webos/js/brain.js"
-    fi
-    if [[ -d "$ROOT/site" ]]; then
-      (
-        cd "$ROOT/site"
-        if [[ ! -d node_modules || package-lock.json -nt node_modules ]]; then
-          npm ci --prefer-offline --no-audit --no-fund
-        fi
-        npm run typecheck
-        npm test
-      )
-    fi
-  else
-    echo "error: node is required for web-remote, webOS, and site verification" >&2
+}
+
+run_site() {
+  echo "==> [site] Web remote, webOS shell syntax, and site tests"
+  if ! command -v node >/dev/null 2>&1 || ! node -e '
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    process.exit(major > 22 || (major === 22 && minor >= 18) ? 0 : 1);
+  '; then
+    echo "error: site verification requires Node.js >= 22.18. Install Node.js 22.18 or newer and rerun ./scripts/verify.sh --lane site." >&2
     return 1
+  fi
+  node --check "$ROOT/web-remote/app.js"
+  if [[ -f "$ROOT/web-remote/app.test.mjs" ]]; then
+    node --test "$ROOT/web-remote/app.test.mjs"
+  fi
+  if [[ -d "$ROOT/client-tv/webos/tests" ]]; then
+    node --check "$ROOT/client-tv/webos/js/app.js"
+    node --check "$ROOT/client-tv/webos/js/brain.js"
+  fi
+  if [[ -d "$ROOT/site" ]]; then
+    (
+      cd "$ROOT/site"
+      if [[ ! -d node_modules || package-lock.json -nt node_modules ]]; then
+        npm ci --prefer-offline --no-audit --no-fund
+      fi
+      npm run typecheck
+      npm test
+    )
   fi
 }
 
@@ -120,7 +131,21 @@ run_cross_clippy() {
   installed="$(rustup target list --installed)"
   mkdir -p "$xcc"
   if command -v zig >/dev/null 2>&1; then
-    printf '#!/bin/sh\nexec zig cc -target x86_64-windows-gnu "$@"\n' > "$xcc/win-cc"
+    cat > "$xcc/win-cc" <<'WRAP'
+#!/bin/sh
+first=1
+for a in "$@"; do
+  if [ "$first" = 1 ]; then
+    set --
+    first=0
+  fi
+  case "$a" in
+    --target=x86_64-pc-windows-gnu) continue ;;
+  esac
+  set -- "$@" "$a"
+done
+exec zig cc -target x86_64-windows-gnu "$@"
+WRAP
     printf '#!/bin/sh\nexec zig cc -target aarch64-macos-none "$@"\n' > "$xcc/mac-arm-cc"
     chmod +x "$xcc/win-cc" "$xcc/mac-arm-cc"
   fi
@@ -143,7 +168,7 @@ run_cross_clippy() {
       cd "$ROOT"
       [[ -x "$xcc/mac-arm-cc" ]] && export CC_aarch64_apple_darwin="$xcc/mac-arm-cc"
       cargo clippy --locked --target aarch64-apple-darwin \
-        -p velvet-brain --all-targets -- -D warnings
+        -p velvet-brain -p velvet-mcp --all-targets -- -D warnings
     )
     ran=1
   else
@@ -155,18 +180,17 @@ run_cross_clippy() {
   fi
 }
 
-run_tier1() {
-  local t0
-  t0="$(date +%s)"
+run_rust_tests() {
   check_rust_version
-  run_contracts_and_web
-
-  echo "==> [rust] Workspace Clippy + fast unit tests (skipping compiled Wasm components)"
+  echo "==> [rust] Workspace Clippy + fast unit, CLI, and MCP tests (skipping compiled Wasm components)"
   (cd "$ROOT" && cargo clippy --workspace --all-targets --locked -- -D warnings)
   (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 cargo test --workspace --locked --lib)
+  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 cargo test --locked -p velvet-mcp --tests)
+  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 cargo test --locked -p velvet-brain --test cli -- --test-threads=2)
+}
 
-  run_zig_tests
-
+run_android_tests() {
+  setup_android_env
   echo "==> [android] Pure-JVM Kotlin unit tests (no Robolectric)"
   (
     cd "$ROOT/client-tv/android"
@@ -192,7 +216,16 @@ run_tier1() {
       --tests 'tv.getvelvet.EngineRenderPolicyTest' \
       --tests 'tv.getvelvet.VolumeLevelingAudioProcessorTest'
   )
+}
 
+run_tier1() {
+  local t0
+  t0="$(date +%s)"
+  run_contracts
+  run_site
+  run_rust_tests
+  run_zig_tests
+  run_android_tests
   echo "==> Tier 1 passed in $(( $(date +%s) - t0 ))s"
 }
 
@@ -210,13 +243,15 @@ run_tier2() {
 
   run_zig_tests
 
+  setup_android_env
   echo "==> [zig] Cross-compiling Android ABIs (armv7 + arm64)"
   (cd "$ROOT/client-tv/engine" && zig build android-armv7 android-arm64)
 
-  run_contracts_and_web \
+  run_contracts \
     --so "$ROOT/client-tv/engine/zig-out/android-armv7/libvelvet_engine.so" \
     --so "$ROOT/client-tv/engine/zig-out/android-arm64/libvelvet_engine.so"
 
+  run_site
   echo "==> [android] Full unit + Robolectric suite"
   (cd "$ROOT/client-tv/android" && ./gradlew --no-daemon testDebugUnitTest)
 
@@ -251,17 +286,51 @@ run_perf() {
   (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 VELVET_PERF_GATES=1 cargo test --release --workspace --locked -- --nocapture)
 }
 
+run_lane() {
+  case "$1" in
+    contracts) run_contracts ;;
+    rust) run_rust_tests ;;
+    zig) run_zig_tests ;;
+    site) run_site ;;
+    android) run_android_tests ;;
+    *) echo "Expected --lane <contracts|rust|zig|site|android>" >&2; return 2 ;;
+  esac
+}
+
 case "$TIER" in
-  --tier1) run_tier1 ;;
-  --tier2) run_tier2 ;;
-  --cross) run_cross_clippy ;;
-  --provider-pack) run_provider_pack ;;
-  --perf)  run_perf ;;
+  --lane)
+    [[ $# -eq 2 ]] || { echo "Expected: $0 --lane <contracts|rust|zig|site|android>" >&2; exit 2; }
+    run_lane "$2"
+    ;;
+  --lane=*)
+    [[ $# -eq 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_lane "${TIER#--lane=}"
+    ;;
+  --tier1)
+    [[ $# -le 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_tier1
+    ;;
+  --tier2)
+    [[ $# -eq 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_tier2
+    ;;
+  --cross)
+    [[ $# -eq 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_cross_clippy
+    ;;
+  --provider-pack)
+    [[ $# -eq 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_provider_pack
+    ;;
+  --perf)
+    [[ $# -eq 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_perf
+    ;;
   -h|--help)
-    sed -n '2,14p' "$0"
+    sed -n '2,/^set -/ { /^set -/!p; }' "$0"
     ;;
   *)
-    echo "Unknown option: $TIER (expected --tier1, --tier2, --cross, --provider-pack, or --perf)" >&2
+    echo "Unknown option: $TIER (expected --lane, --tier1, --tier2, --cross, --provider-pack, or --perf)" >&2
     exit 2
     ;;
 esac

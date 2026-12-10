@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use url::Url;
 
-use super::{BrainClient, CliError, Output, config_path, local_url, response_json};
+use super::{BrainClient, CliError, Output, configured_brain, local_url, response_json};
 use crate::config::{self, CliOptions};
 use crate::local::config_edit::{
     LibraryPatch, TomlOp, apply_offline_edit, slugify_library_id, validate_existing_library_id,
@@ -59,8 +59,9 @@ pub(super) async fn run(
     brain: Option<Url>,
     action: LibraryAction,
 ) -> Result<Output> {
+    let brain = configured_brain(brain)?;
     let external_brain = brain.is_some();
-    let cfg = config::load_brain(cli)?;
+    let cfg = config::load_client_brain(cli)?;
     let base = brain.unwrap_or_else(|| local_url(&cfg));
     let client = BrainClient::new(base, Some(&cfg))?;
 
@@ -294,7 +295,7 @@ async fn add(
             .to_owned(),
         None => slugify_library_id(&name, &cfg.local_libraries),
     };
-    let target = config_path(cli);
+    let target = config::client_config_path(cli)?;
     let protected = cfg.protected_paths(target.parent())?;
     let entry = LocalLibraryConfig {
         id: id.clone(),
@@ -396,7 +397,7 @@ async fn update(
             }
         },
     };
-    let target = config_path(cli);
+    let target = config::client_config_path(cli)?;
     let protected = cfg.protected_paths(target.parent())?;
     let snap = apply_offline_edit(
         &target,
@@ -444,7 +445,7 @@ async fn remove(
         )
         .into());
     }
-    let target = config_path(cli);
+    let target = config::client_config_path(cli)?;
     let protected = cfg.protected_paths(target.parent())?;
     apply_offline_edit(&target, &protected, TomlOp::Remove { id: id.clone() })
         .map_err(|e| anyhow::anyhow!("{e}"))?;

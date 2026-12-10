@@ -8,7 +8,7 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 
 | Path | Role |
 | --- | --- |
-| `crates/velvet-brain` | Headless Rust server (`axum`, LAN/mDNS discovery, playback proxy & LAN ignition, local libraries, web remote host, CLI) |
+| `crates/velvet-brain` | Headless Rust server (`axum`, LAN/mDNS discovery, playback proxy & LAN ignition, local libraries, Jellyfin/Plex/WebDAV adapters, Watch Here playback, web remote host, CLI) |
 | `crates/velvet-db` | Embedded Turso (`turso`) database, watch history, pins, and schema migrations |
 | `crates/velvet-plugins` | Wasmtime WASI Preview 2 / Component Model plugin host |
 | `crates/velvet-ranker` | Goose-compiled stream ranker (C11 via `cc`) |
@@ -16,16 +16,16 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 | `crates/velvet-proto`, `wit/` | Wire types and WIT v2 plugin interface contracts (**MIT-licensed**) |
 | `plugins/` | Built-in MoonBit Wasm catalog/metadata plugins (TMDb, Trakt, AniList); optional scraper/debrid plugins live in the separate MIT-licensed [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) repo |
 | `client-tv/engine` | Zig (`0.17.1`) TV UI/layout/GL/Wasm core + desktop `velvet-sim` |
-| `client-tv/android` | Kotlin Android TV / Fire TV shell (Zero-GMS, Media3 ExoPlayer, JNI bridge) |
+| `client-tv/android` | Kotlin Android TV / Fire TV shell (package `tv.getvelvet`, provisioning action `tv.getvelvet.ACTION_PROVISION`, Zero-GMS, Media3 ExoPlayer, JNI bridge) |
 | `client-tv/webos` | LG webOS TV shell (`wasm32` Zig core + retained-DOM shell) |
 | `web-remote/` | Phone web remote and setup UI served by `velvet-brain` |
-| `site/` | `getvelvet.tv` Cloudflare Worker site and installers (`/install.sh`, `/install.ps1`) |
+| `site/` | `getvelvet.tv` Cloudflare Worker site, installers (`/install.sh`, `/install.ps1`), and agent discovery (`/llms.txt`, `/SKILL.md`) |
 | `skills/velvet-setup/` | End-user setup and troubleshooting skill |
 
 ## Runtime & security gotchas
 
 - **Live `velvet.db` locking:** `velvet.db` uses embedded Turso with an exclusive whole-file lock while `velvet-brain` is running: don't query the live file directly with `sqlite3` (even `?mode=ro` + `.timeout` fails, and `?immutable=1` skips `-wal`); use the brain HTTP/MCP API, or copy `velvet.db` and `velvet.db-wal` to a temp dir for ad-hoc inspection.
-- **Golden Secret Rule:** Never read, print, commit, or pass credentials (`secrets.toml`, `admin.token`, custom addon URLs, API keys, `.jks`/`.keystore`). Inspect health via `velvet-brain doctor --json` and route user credentials through `velvet-brain auth <provider> --json` or `velvet-brain setup-url --json`.
+- **Golden Secret Rule:** Never read, print, commit, or pass credentials (`secrets.toml`, `admin.token`, custom addon URLs, media-server tokens/passwords, API keys, `.jks`/`.keystore`). Inspect health via `velvet-brain doctor --json` and route user credentials through `velvet-brain auth <provider> --no-wait --json` or `velvet-brain setup-url --json`.
 
 ## Invariants
 
@@ -36,18 +36,32 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 - **Brand & TV aesthetic:** Follow the Velvet v3 **Nap × Oxblood** visual language (`#0A0908` Mineral Obsidian ground, `#131110` Espresso / `#1C1917` Basalt surfaces, 5-dye OKLCH Swatch Book anchored in `#5C1420` Velvet Oxblood for tactile felt surfaces, `#E9DABB` Quiet Champagne reserved strictly for subtle lamplight highlights — focus rims, ambient lamp bloom, bevel sheen, and thin scrub/countdown filaments, never solid cream surface fills; `Fraunces` Soft SemiBold (`SOFT=100`, `opsz=72`) for the lowercase `velvet` lockup, display headlines & editorial titles, `Plus Jakarta Sans` for UI & body copy, `JetBrains Mono` for telemetry & CLI; zero neon or retired iris hexes). See [docs/BRAND-LANGUAGE.md](docs/BRAND-LANGUAGE.md).
 - **Repo hygiene:** Never commit local scratch directories, personal home paths, personal hostnames, secrets, signing material, or database files; `bash scripts/check-hygiene.sh` checks for tracked secret/database/signing filenames and hardcoded `/home/...` / `/Users/...` personal home paths.
 
+## Toolchain pins
+
+| Layer | Tools |
+| --- | --- |
+| Rust | Rust 1.99 via `rust-toolchain.toml` (Clippy and rustfmt) |
+| TV engine and webOS Wasm | Zig 0.17.1 |
+| Android | JDK 17 (the verifier also checks `mise`), Android SDK at `ANDROID_HOME`, NDK 27.2.12479018 |
+| Site | Node.js >= 22.18 and npm |
+| Contract checks | Python 3 + PyYAML |
+
 ## Verification
 
 Run checks unpiped and check exit codes directly:
 
 ```bash
-# Fast per-change / PR sweep (contracts, hygiene, web-remote, site, Clippy, Rust, Zig, pure-JVM Android)
+# Fast per-change / PR sweep (contracts, hygiene, web-remote, site, Clippy, Rust/CLI/MCP, Zig, pure-JVM Android)
 ./scripts/verify.sh --tier1
 
-# Full pre-merge sweep (adds MoonBit Wasm plugins, CLI/MCP, Robolectric, Android ABI nm -D)
+# Full pre-merge sweep (adds MoonBit Wasm plugins, Robolectric, Android ABI nm -D)
 ./scripts/verify.sh --tier2
 
-# Optional cross-target Clippy (Windows/macOS) or release perf gates
+# A single layer: ./scripts/verify.sh --lane <contracts|rust|zig|site|android>
+./scripts/verify.sh --lane rust
+
+# Companion plugins, cross-target Clippy (Windows/macOS), or release perf gates
+./scripts/verify.sh --provider-pack
 ./scripts/verify.sh --cross
 ./scripts/verify.sh --perf
 ```
@@ -57,10 +71,11 @@ Targeted checks for faster iteration:
 ```bash
 bash scripts/check-hygiene.sh
 python3 scripts/check-contracts.py
-VELVET_SKIP_PLUGINS=1 cargo test --workspace
+VELVET_SKIP_PLUGINS=1 cargo test --workspace --locked
 (cd client-tv/engine && zig build test)
-(cd client-tv/engine && zig build wasm)
-(cd site && npm run typecheck && npm test)
+./scripts/verify.sh --lane zig   # builds Wasm, syncs client-tv/webos/wasm/, and runs webOS tests
+node --test web-remote/app.test.mjs
+(cd site && npm ci && npm run typecheck && npm test)
 ```
 
 While the repository is private, [.github/workflows/ci.yml](.github/workflows/ci.yml) runs via manual `workflow_dispatch` (`tier=tier1|tier2|perf`, `lane=default|all|contracts|rust|windows|macos|zig|android`).

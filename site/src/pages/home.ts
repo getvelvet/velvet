@@ -55,7 +55,7 @@ function shot(name: string): string {
 }
 
 /** Splits a Downloader code for reading off a TV: 6 digits as 3+3, 7 as 3+4, 8 as 4+4. */
-function groupCode(code: string): string {
+export function groupCode(code: string): string {
   if (code.length < 6 || code.length > 8) return code;
   const head = code.length === 8 ? 4 : 3;
   return `${code.slice(0, head)} ${code.slice(head)}`;
@@ -184,7 +184,7 @@ export function renderHome(model: HomeModel): string {
 
       <div class="panel" role="tabpanel" id="install-binary" aria-labelledby="tab-binary" tabindex="0">
         <h3 class="panel-title">Mac, Windows &amp; Linux</h3>
-        <p>Prebuilt installers for Linux, macOS, and Windows 10/11. When the script finishes, it prints the command to enable background startup.</p>
+        <p>Prebuilt installers for Linux, macOS, and Windows 10/11. When the script finishes, it prints the one command that finishes setup.</p>
         <p class="caps binary-label">Linux &amp; macOS</p>
         ${command("cmd-binary", "Install Velvet on Linux or macOS", `curl -fsSL ${model.origin}/install.sh | bash`)}
         <p class="caps binary-label">Windows 10 / 11 (PowerShell)</p>
@@ -195,8 +195,8 @@ export function renderHome(model: HomeModel): string {
       <div class="panel" role="tabpanel" id="install-agent" aria-labelledby="tab-agent" tabindex="0">
         <h3 class="panel-title">With an AI agent</h3>
         <p>Hand the setup to your coding agent. The skill installs Velvet, guides you through connecting your sources, and pairs a TV without ever seeing your keys.</p>
-        ${command("cmd-agent", "Add the Velvet setup skill", `npx skills add ${model.repoSlug} --skill velvet-setup`)}
-        <p class="panel-note">Then ask it to set up Velvet on this machine. <a href="${skillUrl}">Read the playbook it follows</a>. <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
+        ${command("cmd-agent", "Add the Velvet setup skill", `npx skills add ${model.repoSlug} --skill velvet-setup -y`)}
+        <p class="panel-note">Then ask it to set up Velvet on this machine. <a href="/SKILL.md">Read the playbook it follows</a> (or see it <a href="${skillUrl}">on GitHub</a>). <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
       </div>
 
       <div class="panel" role="tabpanel" id="install-docker" aria-labelledby="tab-docker" tabindex="0">
@@ -262,7 +262,7 @@ export function renderHome(model: HomeModel): string {
             ${command(
               "cmd-webos",
               "Sideload Velvet onto an LG webOS TV",
-              `git clone --depth 1 ${cloneUrl} ~/velvet\ncd ~/velvet && bash scripts/sideload-webos.sh --tv <tv-ip>`,
+              `git clone --depth 1 ${cloneUrl} ~/velvet\ncd ~/velvet && curl -fsSLo velvet-webos.ipk ${model.repoUrl}/releases/latest/download/velvet-webos.ipk\nbash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv <tv-ip>`,
             )}
           </div>
         </details>

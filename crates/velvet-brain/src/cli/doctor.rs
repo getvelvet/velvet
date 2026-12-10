@@ -12,7 +12,7 @@ use velvet_plugins::{
 use velvet_proto::{DiagnosticPlugin, DiagnosticsReport, ProviderSlotStatus, ProviderStatus};
 
 use super::{
-    BrainClient, Output, config_path, init::advertise_urls, local_url, response_json, service,
+    BrainClient, Output, configured_brain, init::advertise_urls, local_url, response_json, service,
 };
 use crate::{
     BrainState,
@@ -150,10 +150,17 @@ struct LiveLibraryIssue {
 }
 
 pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Result<Output> {
-    let path = config_path(cli);
-    let loaded = config::load_brain(cli);
+    let brain = configured_brain(brain)?;
+    let path = config::client_config_path(cli)?;
+    let loaded = config::load_client_brain(cli);
     let config_ok = loaded.is_ok();
-    let config = loaded.unwrap_or_default();
+    let config = loaded.unwrap_or_else(|_| {
+        let mut config = config::BrainConfig::default();
+        if cli.config_path.is_none() {
+            config.anchor_client_paths(&path);
+        }
+        config
+    });
     let mut steps = Vec::new();
     let external_brain = brain.is_some();
     if !config_ok {

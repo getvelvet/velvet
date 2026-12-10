@@ -55,6 +55,9 @@ export interface Repo {
   name: string;
 }
 
+/** The optional companion pack of stream and debrid plugins, published from its own repository. */
+export const PROVIDER_PACK_URL = "https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz";
+
 export function repoOf(env: Env): Repo {
   return { owner: env.GITHUB_OWNER?.trim() || "getvelvet", name: env.GITHUB_REPO?.trim() || "velvet" };
 }

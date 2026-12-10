@@ -205,12 +205,12 @@ jobs:
           cache-on-failure: true
       - name: Clippy (Windows MSVC crates)
         shell: bash
-        run: cargo clippy --locked -p velvet-brain -p velvet-ranker -p velvet-db --all-targets -- -D warnings
-      - name: Native Windows tests (Win32 ACLs, NTFS NtCreateFile, CLI, MSVC Goose ranker, SQLite)
+        run: cargo clippy --locked -p velvet-brain -p velvet-mcp -p velvet-ranker -p velvet-db --all-targets -- -D warnings
+      - name: Native Windows tests (Win32 ACLs, NTFS NtCreateFile, CLI, MCP, MSVC Goose ranker, SQLite)
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p velvet-brain -p velvet-ranker -p velvet-db -- --test-threads=4
+          cargo test --locked -p velvet-brain -p velvet-mcp -p velvet-ranker -p velvet-db -- --test-threads=4
           if [[ ! -f target/debug/velvet-brainw.exe ]]; then
             cargo build --locked -p velvet-brain --bin velvet-brainw
           fi
@@ -240,12 +240,12 @@ jobs:
           key: ci-macos-arm64-debug
           cache-on-failure: true
       - name: Clippy (aarch64-apple-darwin)
-        run: cargo clippy --locked -p velvet-brain --all-targets -- -D warnings
+        run: cargo clippy --locked -p velvet-brain -p velvet-mcp --all-targets -- -D warnings
       - name: Clippy (x86_64-apple-darwin, Tier 2)
         if: (inputs.tier || 'tier1') == 'tier2'
-        run: cargo clippy --locked -p velvet-brain --all-targets --target x86_64-apple-darwin -- -D warnings
-      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, tools, arm64 artwork)
-        run: cargo test --locked -p velvet-brain -p velvet-artwork -- --test-threads=4
+        run: cargo clippy --locked -p velvet-brain -p velvet-mcp --all-targets --target x86_64-apple-darwin -- -D warnings
+      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, MCP, tools, arm64 artwork)
+        run: cargo test --locked -p velvet-brain -p velvet-mcp -p velvet-artwork -- --test-threads=4
 
   zig:
     name: Zig TV Engine (${{ inputs.tier || 'tier1' }})

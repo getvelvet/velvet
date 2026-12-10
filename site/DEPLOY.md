@@ -33,7 +33,12 @@ One Cloudflare Worker (`velvet-site`) with static assets and one D1 database.
 | `POST /api/cla/signout` | Clears the 15-minute signing session |
 | `POST /api/github/webhook` | Pull request events from the GitHub App |
 | `POST /api/probe/vote`, `GET /api/probe/counts` | Roadmap interest marks |
-| `GET /robots.txt` | Keeps crawlers out of `/api/` |
+| `GET /llms.txt`, `/llms-full.txt` | The setup guide as Markdown for AI agents, short and complete |
+| `GET /SKILL.md`, `/.well-known/agent-skills/velvet-setup/SKILL.md` | The velvet-setup skill |
+| `GET /.well-known/agent-skills/index.json` | Agent Skills discovery index, with the skill's SHA-256 |
+| `GET /robots.txt`, `/sitemap.xml` | Keeps crawlers out of `/api/` and lists the public pages |
+
+`/` and `/away` also answer in Markdown when a client's `Accept` header prefers `text/markdown` (responses include `Vary: Accept`; do not add a Cloudflare Cache Rule caching `/` or `/away` unless the cache key also varies on `Accept`).
 
 Everything under `/assets/` is served by Workers Assets from `public/` before the Worker runs.
 
@@ -192,6 +197,8 @@ curl -sI https://getvelvet.tv/apk | grep -i -E '^(HTTP|location|cache-control)'
 #   cache-control: no-store
 curl -fsSL https://getvelvet.tv/install.sh | bash -n && echo "installer parses"
 curl -sI https://getvelvet.tv/install.ps1 | head -n 1         # HTTP/2 200
+curl -sI https://getvelvet.tv/llms.txt | head -n 1            # HTTP/2 200
+curl -sH 'Accept: text/markdown' https://getvelvet.tv/ | head -n 1   # # Velvet
 curl -s https://getvelvet.tv/api/probe/counts                 # {"counts":{"tvos":0,...}}
 ```
 
@@ -346,6 +353,8 @@ than by local clicking. `test/helpers.ts` stands in for GitHub and Turnstile.
   `npm run sync-assets`. `npm run check-assets` fails when a bundled copy has drifted.
 - **Copy and layout:** `src/pages/`, `public/assets/site.css`. Bump `ASSET_VERSION` in
   `src/pages/layout.ts` when the stylesheet or script changes, so browsers fetch the new one.
+- **Setup skill:** edit `skills/velvet-setup/SKILL.md`, then `npm run gen-skill` (also part of
+  `npm run sync-assets`) and commit `src/skill-text.ts`. The tests fail when it has drifted.
 - **Schema:** add the next numbered file (`migrations/0003_*.sql`), then
   `npx wrangler d1 migrations apply velvet-site --remote` before deploying code that needs it.
 - **Rollback:** `npx wrangler rollback` returns to the previous Worker version. D1 has

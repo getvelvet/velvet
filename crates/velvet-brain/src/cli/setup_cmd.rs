@@ -43,10 +43,7 @@ struct FfmpegInfo {
 
 pub(super) async fn run(cli: &CliOptions, options: SetupOptions) -> Result<Output> {
     // 1. Resolve target config path and scaffold idempotently.
-    let raw_cfg = cli
-        .config_path
-        .clone()
-        .unwrap_or_else(config::preferred_user_config_path);
+    let raw_cfg = config::client_config_path(cli)?;
     let config_path = absolute(&raw_cfg)?;
     let adjacent_secrets = config_path.with_file_name("secrets.toml");
     if adjacent_secrets == config_path {

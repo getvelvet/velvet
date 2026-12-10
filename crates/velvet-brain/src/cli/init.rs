@@ -14,7 +14,7 @@ pub(super) fn run(cli: &CliOptions) -> Result<Output> {
         bail!("config path must differ from secrets.toml");
     }
     let created_config = config::scaffold_config(&path, Some(&adjacent))?;
-    let brain = config::load_brain(cli)?;
+    let brain = config::load_client_brain(cli)?;
     let secrets = absolute(&brain.secrets_path)?;
     if secrets == path || secrets.canonicalize().ok() == path.canonicalize().ok() {
         bail!("config and secrets paths must differ");

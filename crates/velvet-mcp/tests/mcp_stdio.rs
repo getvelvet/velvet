@@ -92,10 +92,10 @@ async fn http(
     let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     log.lock()
         .unwrap()
-        .push(json!({"uri":uri.to_string(),"body":payload}));
+        .push(json!({"method":method.as_str(),"uri":uri.to_string(),"body":payload}));
     let res = match (method.as_str(), uri.path()) {
         ("GET", "/api/v1/diagnostics") => {
-            json!({"slots":[{"slot":"tmdb","status":"ok","role":"catalog","configured":true},{"slot":"realdebrid","status":"missing","role":"debrid","configured":false}],"needs_setup":true,"devices":[]})
+            json!({"slots":[{"slot":"tmdb","status":"ok","role":"catalog","configured":true},{"slot":"realdebrid","status":"missing","role":"debrid","configured":false}],"needs_setup":true,"devices":[],"plugins":[{"id":"realdebrid","roles":["debrid"]}]})
         }
         ("POST", "/api/v1/setup/auth/trakt/start") => {
             json!({"session_id":"session","verification_url":"https://example.invalid","user_code":"code","expires_in_secs":200,"interval_secs":2,"access_token":"PRIVATE"})
@@ -120,12 +120,24 @@ async fn http(
                         dv_profile: (i == 1).then_some(velvet_proto::DolbyVisionProfile::Profile8),
                         ..Default::default()
                     };
-                    json!({"id":i.to_string(),"provider":"scraper","raw_title":"One","direct_url":"PRIVATE","size_bytes":23,"seeders":2,"cached":i%2==0,"parsed":parsed,"score":100-i,"optical_badge":"optical_native"})
+                    json!({"id":i.to_string(),"provider":format!("scraper\x1b\t{}", "é".repeat(220)),"raw_title":"One\r\n\x00 Two","direct_url":"PRIVATE","size_bytes":23,"seeders":2,"cached":i%2==0,"parsed":parsed,"score":100-i,"optical_badge":"optical_native"})
                 })
                 .collect();
             json!({"candidates":candidates,"auto_play":candidates[0],"elapsed_ms":20})
         }
-        ("GET", "/api/v1/search") => json!([]),
+        ("GET", "/api/v1/search") => json!([
+            {"id":"movie:1","ids":{"tmdb":1,"imdb":"tt001"},"kind":"movie","title":"One\n\r Two", "year":2026, "overview":"PRIVATE", "description":"PRIVATE"},
+            {"id":"series:2","ids":{},"kind":"series","title":"字".repeat(201)},
+        ]),
+        ("GET", "/api/v1/setup/local-libraries") => json!({"libraries":[{"id":"movies"}]}),
+        ("POST", "/api/v1/setup/local-libraries/test") => json!({"ok":true,"path":payload["path"]}),
+        ("POST", "/api/v1/setup/local-libraries/movies/rescan") => json!({"queued":true}),
+        ("GET", "/api/v1/setup/adapters") => json!({"adapters":[{"id":"jellyfin"}]}),
+        ("POST", "/api/v1/setup/adapters/jellyfin/sync") => json!({"matched":2}),
+        ("GET", "/api/v1/setup/plugins") => json!({"plugins":[{"id":"catalog"}]}),
+        ("POST", "/api/v1/setup/plugins/install") => json!({"reloaded":true}),
+        ("DELETE", "/api/v1/setup/plugins/catalog") => json!({"removed":true}),
+        ("GET", "/api/v1/system/update") => json!({"latest_version":"1.2.3"}),
         ("POST", "/api/v1/plans") => {
             let online = payload["to"] == "tv";
             let id = if payload["idempotency_key"] == "stale-key" {
@@ -232,6 +244,21 @@ fn cases() -> Vec<(&'static str, Value)> {
         ),
         ("commit", json!({"plan_id":"ab12","idempotency_key":"k1"})),
         ("plan_status", json!({"plan_id":"ab12"})),
+        ("list_local_libraries", json!({})),
+        (
+            "test_local_library",
+            json!({"path":"/movies","id":"movies","removable":true,"sentinel":".ready"}),
+        ),
+        ("rescan_local_library", json!({"id":"movies"})),
+        ("list_adapters", json!({})),
+        ("sync_adapter", json!({"id":"jellyfin"})),
+        ("list_plugins", json!({})),
+        (
+            "install_plugin",
+            json!({"url":"https://example.test/catalog.component.wasm","sha256":"aF".repeat(32)}),
+        ),
+        ("remove_plugin", json!({"id":"catalog"})),
+        ("update_status", json!({})),
     ]
 }
 #[tokio::test]
@@ -244,7 +271,7 @@ async fn all_tools_use_the_brain_wire_contract() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 22);
     assert_eq!(
         names,
         cases().iter().map(|(n, _)| format!("velvet_{n}")).collect()
@@ -284,10 +311,21 @@ async fn all_tools_use_the_brain_wire_contract() {
                 assert_eq!(value["cached_count"], 6);
                 assert_eq!(value["candidates"].as_array().unwrap().len(), 10);
                 assert_eq!(value["auto_play"]["score"], 100);
+                assert_eq!(value["auto_play"]["title"], "One Two");
+                assert_eq!(
+                    value["candidates"][0]["provider"],
+                    format!("scraper {}", "é".repeat(192))
+                );
                 assert_eq!(value["candidates"][1]["optical_badge"], "optical_native");
                 assert!(value["candidates"][1].get("parsed").is_none());
             }
-            "search" => assert_eq!(value["items"], json!([])),
+            "search" => assert_eq!(
+                value["items"],
+                json!([
+                    {"media_id":"movie:1","kind":"movie","title":"One Two","year":2026,"tmdb_id":1,"imdb_id":"tt001"},
+                    {"media_id":"series:2","kind":"series","title":"字".repeat(200)},
+                ])
+            ),
             "play_on_tv" => {
                 assert_eq!(value["status"], "sent");
                 assert_eq!(value["command_id"], "c1");
@@ -302,10 +340,33 @@ async fn all_tools_use_the_brain_wire_contract() {
                 value,
                 &json!({"parsed":501,"imported":501,"skipped":0,"dry_run":false})
             ),
+            "list_local_libraries" => assert_eq!(value["libraries"][0]["id"], "movies"),
+            "test_local_library" => assert_eq!(value["path"], "/movies"),
+            "rescan_local_library" => assert_eq!(value["queued"], true),
+            "list_adapters" => assert_eq!(value["adapters"][0]["id"], "jellyfin"),
+            "sync_adapter" => assert_eq!(value["matched"], 2),
+            "list_plugins" => assert_eq!(value["plugins"][0]["id"], "catalog"),
+            "install_plugin" => assert_eq!(value["reloaded"], true),
+            "remove_plugin" => assert_eq!(value["removed"], true),
+            "update_status" => assert_eq!(value["latest_version"], "1.2.3"),
             _ => unreachable!(),
         }
     }
     let events = log.lock().unwrap();
+    for (uri, body) in [
+        (
+            "/api/v1/setup/local-libraries/test",
+            json!({"path":"/movies","id":"movies","removable":true,"sentinel":".ready"}),
+        ),
+        (
+            "/api/v1/setup/plugins/install",
+            json!({"url":"https://example.test/catalog.component.wasm","sha256":"aF".repeat(32)}),
+        ),
+    ] {
+        assert!(events.iter().any(|event| event["method"] == "POST"
+            && event["uri"] == uri
+            && event["body"] == body));
+    }
     assert!(
         events
             .iter()
@@ -431,6 +492,147 @@ async fn history_files_and_dry_runs() {
     assert_eq!(r["result"]["structuredContent"]["code"], "invalid_history");
     assert!(log.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn tools_reject_unsafe_arguments_before_contacting_the_brain() {
+    let (url, log) = brain().await;
+    let s = server(&url);
+    let r = call(
+        &s,
+        "start_device_auth",
+        json!({"provider":"trakt","client_secret":"PRIVATE"}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602);
+    assert!(!r.to_string().contains("PRIVATE"));
+    for args in [json!({}), json!({"entries":[],"path":"history.json"})] {
+        let r = call(&s, "import_history", args).await;
+        assert_eq!(r["error"]["code"], -32602);
+        assert_eq!(
+            r["error"]["message"],
+            "Invalid params: supply exactly one of entries or path"
+        );
+    }
+    for tool in ["rescan_local_library", "sync_adapter", "remove_plugin"] {
+        for id in [".", "..", "one/two", "one\\two", "one%2ftwo", "one\ntwo"] {
+            let r = call(&s, tool, json!({"id":id})).await;
+            assert_eq!(
+                r["result"]["structuredContent"]["code"], "invalid_id",
+                "{r}"
+            );
+        }
+    }
+    for url in [
+        "http://example.test/plugin.zip",
+        "https://user:PRIVATE@example.test/plugin.zip",
+        "https://example.test/plugin.zip?key=PRIVATE",
+        "https://",
+    ] {
+        let r = call(&s, "install_plugin", json!({"url":url})).await;
+        assert_eq!(
+            r["result"]["structuredContent"]["code"], "invalid_plugin_url",
+            "{r}"
+        );
+        assert!(!r.to_string().contains("PRIVATE"));
+    }
+    for hash in ["a".repeat(63), "x".repeat(64)] {
+        let r = call(
+            &s,
+            "install_plugin",
+            json!({"url":"https://example.test/plugin.zip","sha256":hash}),
+        )
+        .await;
+        assert_eq!(
+            r["result"]["structuredContent"]["code"], "invalid_sha256",
+            "{r}"
+        );
+    }
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_reloads_a_changed_private_admin_token_once_after_401() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("admin.token");
+    let rotate = |ch: &str, mode| {
+        let next = dir.path().join("next");
+        fs::write(&next, ch.repeat(64)).unwrap();
+        fs::set_permissions(&next, Permissions::from_mode(mode)).unwrap();
+        fs::rename(next, &path).unwrap();
+    };
+    rotate("a", 0o600);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let app = Router::new().route(
+        "/api/v1/setup/local-libraries/test",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let log = log.clone();
+            async move {
+                let token = headers
+                    .get("x-velvet-admin-token")
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                log.lock().unwrap().push(token.chars().next().unwrap());
+                assert_eq!(body, json!({"path":"test"}));
+                if token == "b".repeat(64) {
+                    Json(json!({"ok":true})).into_response()
+                } else {
+                    denied()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let brain_url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let s = McpServer::new(McpConfig {
+        brain_url: brain_url.clone(),
+        admin_token_path: Some(path.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let args = json!({"path":"test"});
+    rotate("b", 0o600);
+    assert_eq!(
+        call(&s, "test_local_library", args.clone()).await["result"]["isError"],
+        false
+    );
+    assert_eq!(
+        call(&s, "test_local_library", args.clone()).await["result"]["isError"],
+        false
+    );
+    rotate("c", 0o600);
+    // The still-accepted token remains cached until an actual HTTP 401.
+    assert_eq!(
+        call(&s, "test_local_library", args.clone()).await["result"]["isError"],
+        false
+    );
+    assert_eq!(*seen.lock().unwrap(), ['a', 'b', 'b', 'b']);
+
+    let s = McpServer::new(McpConfig {
+        brain_url,
+        admin_token_path: Some(path.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    rotate("d", 0o600);
+    assert_eq!(
+        call(&s, "test_local_library", args.clone()).await["result"]["structuredContent"]["code"],
+        "unauthorized"
+    );
+    rotate("e", 0o644);
+    assert_eq!(
+        call(&s, "test_local_library", args).await["result"]["structuredContent"]["code"],
+        "unauthorized"
+    );
+    assert_eq!(*seen.lock().unwrap(), ['a', 'b', 'b', 'b', 'c', 'd', 'd']);
+    task.abort();
+}
 #[tokio::test]
 async fn standalone_mcp_reads_credentials_from_env_and_rejects_secret_flags() {
     let (url, _) = brain().await;
@@ -531,9 +733,15 @@ async fn stdio_flushes_frames_and_recovers_through_eof() {
 #[tokio::test]
 async fn versions_notifications_and_bad_envelopes() {
     let s = server("http://127.0.0.1:7420");
-    for version in ["2024-11-05", "2030-01-01"] {
+    for (version, expected) in [
+        ("2025-11-25", "2025-11-25"),
+        ("2025-06-18", "2025-06-18"),
+        ("2025-03-26", "2025-03-26"),
+        ("2024-11-05", "2024-11-05"),
+        ("2030-01-01", "2025-11-25"),
+    ] {
         let r=rpc(&s,"initialize",json!({"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"agent","version":"1"}})).await;
-        assert_eq!(r["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(r["result"]["protocolVersion"], expected);
     }
     for msg in ["42", "[]", "{}", "{\"method\":\"ping\"}"] {
         let r: Value = serde_json::from_str(&s.handle_json_line(msg).await.unwrap()).unwrap();

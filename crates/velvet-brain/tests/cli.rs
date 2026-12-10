@@ -106,6 +106,253 @@ impl Drop for Mock {
     }
 }
 
+async fn mcp_tool(command: &mut Command, name: &str) -> Value {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name}});
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    parsed(&output, 0)["result"].clone()
+}
+
+#[tokio::test]
+async fn credentialed_clients_ignore_cwd_config_unless_requested() {
+    let dir = Scratch::new();
+    let mut servers = Vec::new();
+    for name in ["user", "cwd"] {
+        servers.push(
+            Mock::serve(Router::new().route(
+                "/api/v1/setup/local-libraries",
+                get(move || async move { Json(json!({"libraries":[{"id":name}]})) }),
+            ))
+            .await,
+        );
+    }
+    #[cfg(unix)]
+    let user_config = dir.path(".config/velvet/velvet.toml");
+    #[cfg(windows)]
+    let user_config = dir.path("AppData/Roaming/Velvet/velvet.toml");
+    fs::create_dir_all(user_config.parent().unwrap()).unwrap();
+    for (path, server) in [
+        (&user_config, &servers[0]),
+        (&dir.path("velvet.toml"), &servers[1]),
+    ] {
+        fs::write(
+            path,
+            format!(
+                "[brain]\nbind_addr='{}'\n",
+                server.url.trim_start_matches("http://")
+            ),
+        )
+        .unwrap();
+    }
+
+    for (options, expected) in [(&[][..], "user"), (&["--config", "velvet.toml"][..], "cwd")] {
+        let mut args = vec!["library", "list", "--json"];
+        args.extend_from_slice(options);
+        let output = dir.run(&args).await;
+        assert_eq!(parsed(&output, 0)["libraries"][0]["id"], expected);
+        let mut args = vec!["mcp"];
+        args.extend_from_slice(options);
+        let output = mcp_tool(&mut dir.command(&args), "velvet_list_local_libraries").await;
+        assert_eq!(output["structuredContent"]["libraries"][0]["id"], expected);
+    }
+}
+
+#[tokio::test]
+async fn cli_and_mcp_send_ambient_credentials_only_to_the_selected_origin() {
+    let dir = Scratch::new();
+    let server = Mock::serve(Router::new().route(
+        "/api/v1/setup/local-libraries",
+        get(|headers: HeaderMap| async move {
+            Json(json!({"sent":[
+                headers.contains_key("authorization"),
+                headers.contains_key("x-velvet-admin-token"),
+                headers.contains_key("x-velvet-setup-token"),
+            ]}))
+        }),
+    ))
+    .await;
+    let configure = |command: &mut Command, configured: Option<&str>| {
+        command
+            .env("VELVET_ADMIN_TOKEN", "test-admin")
+            .env("VELVET_SETUP_TOKEN", "test-setup")
+            .env("VELVET_BEARER_TOKEN", "test-bearer");
+        if let Some(url) = configured {
+            command.env("VELVET_BRAIN_URL", url);
+        }
+    };
+    let matching_origin = format!("{}/prefix", server.url);
+    for (configured, expected) in [
+        (None, true),
+        (Some(matching_origin.as_str()), true),
+        (Some("https://brain.example"), false),
+    ] {
+        let mut cmd = dir.command(&["library", "list", "--brain", &server.url, "--json"]);
+        configure(&mut cmd, configured);
+        let output = cmd.output().await.unwrap();
+        assert_eq!(parsed(&output, 0)["sent"], json!(vec![expected; 3]));
+        let mut cmd = dir.command(&["mcp", "--brain", &server.url]);
+        configure(&mut cmd, configured);
+        let result = mcp_tool(&mut cmd, "velvet_list_local_libraries").await;
+        assert_eq!(
+            result["structuredContent"]["sent"],
+            json!(vec![expected; 3])
+        );
+    }
+
+    let output = dir
+        .command(&["library", "list", "--json"])
+        .env("VELVET_BRAIN_URL", &server.url)
+        .env("VELVET_SETUP_TOKEN", "test-setup")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(parsed(&output, 0)["sent"], json!([false, false, true]));
+}
+
+#[tokio::test]
+async fn trakt_client_secret_requires_loopback_even_over_https() {
+    let dir = Scratch::new();
+    for scheme in ["http", "https"] {
+        let target = format!("{scheme}://brain.invalid");
+        let output = dir
+            .command(&["auth", "trakt", "--brain", &target, "--no-wait", "--json"])
+            .env("VELVET_BRAIN_URL", &target)
+            .env("VELVET_TRAKT_CLIENT_SECRET", "private-test-value")
+            .output()
+            .await
+            .unwrap();
+        let receipt = parsed(&output, 1);
+        assert!(
+            receipt["error"]
+                .as_str()
+                .unwrap()
+                .contains("Configure the Trakt client secret on the Brain host")
+        );
+        assert!(!receipt.to_string().contains("private-test-value"));
+    }
+}
+
+#[tokio::test]
+async fn tv_profile_patches_the_device_and_preserves_brain_errors() {
+    use axum::extract::Path as RoutePath;
+    use axum::response::IntoResponse;
+    use velvet_proto::{AudioOutputProfile, DeviceProfile, DeviceProfilePatchRequest};
+
+    let dir = Scratch::new();
+    let server = Mock::serve(Router::new().route("/prefix/api/v1/devices/{device_id}/profile", post(|RoutePath(id): RoutePath<String>, Json(patch): Json<DeviceProfilePatchRequest>| async move {
+        match id.as_str() {
+            "den #1" => {
+                assert_eq!(patch.name.as_deref(), Some("Den TV"));
+                assert_eq!(patch.audio_output, Some(AudioOutputProfile::OpticalSpdif));
+                assert_eq!(patch.max_bitrate_mbps, Some(60));
+                let mut profile = DeviceProfile::fire_tv_aftdct31(id);
+                profile.name = patch.name.unwrap();
+                profile.audio_output = patch.audio_output.unwrap();
+                profile.max_bitrate_mbps = patch.max_bitrate_mbps.unwrap();
+                Json(profile).into_response()
+            }
+            "missing" => (StatusCode::NOT_FOUND, Json(json!({"code":"DEVICE_MISSING","error":"This TV is unregistered","hint":"Pair it in Settings."}))).into_response(),
+            "throttled" => (StatusCode::TOO_MANY_REQUESTS, "private upstream message").into_response(),
+            "oversized" => (StatusCode::FORBIDDEN, Json(json!({"code":"PRIVATE","error":"x".repeat(16 * 1024)}))).into_response(),
+            _ => panic!("unexpected device ID {id}"),
+        }
+    }))).await;
+    let base = format!("{}/prefix/", server.url);
+    let output = dir
+        .run(&[
+            "tv",
+            "profile",
+            "den #1",
+            "--audio-output",
+            "optical_spdif",
+            "--max-bitrate-mbps",
+            "60",
+            "--name",
+            "Den TV",
+            "--brain",
+            &base,
+            "--json",
+        ])
+        .await;
+    let receipt = parsed(&output, 0);
+    assert_eq!(receipt["device_id"], "den #1");
+    assert_eq!(receipt["audio_output"], "optical_spdif");
+    assert_eq!(receipt["max_bitrate_mbps"], 60);
+    assert_eq!(receipt["name"], "Den TV");
+
+    for (id, code) in [
+        ("missing", "DEVICE_MISSING"),
+        ("throttled", "rate_limited"),
+        ("oversized", "forbidden"),
+    ] {
+        let output = dir
+            .run(&[
+                "tv",
+                "profile",
+                id,
+                "--audio-output",
+                "stereo_pcm",
+                "--brain",
+                &base,
+                "--json",
+            ])
+            .await;
+        let receipt = parsed(&output, 1);
+        assert_eq!(receipt["code"], code);
+        if id == "missing" {
+            assert_eq!(
+                receipt,
+                json!({"code":code,"error":"This TV is unregistered","hint":"Pair it in Settings."})
+            );
+        }
+        assert!(!receipt.to_string().contains("private upstream message"));
+    }
+    for id in [".", "..", "a.b", "one/two", "one\\two", "one%2ftwo"] {
+        let output = dir
+            .run(&[
+                "tv",
+                "profile",
+                id,
+                "--audio-output",
+                "hdmi_earc",
+                "--brain",
+                &base,
+                "--json",
+            ])
+            .await;
+        assert!(
+            parsed(&output, 2)["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid device ID")
+        );
+    }
+    for options in [
+        &[][..],
+        &["--audio-output", "surround"][..],
+        &["--audio-output", "hdmi_earc", "--max-bitrate-mbps", "0"][..],
+    ] {
+        let mut args = vec!["tv", "profile", "den", "--brain", &base, "--json"];
+        args.extend_from_slice(options);
+        parsed(&dir.run(&args).await, 2);
+    }
+}
+
 #[tokio::test]
 async fn global_help_version_and_usage_errors() {
     let dir = Scratch::new();
@@ -337,10 +584,18 @@ async fn doctor_merges_live_probe_and_file_permissions() {
     ))
     .await;
     let setup = dir.run(&["init", "--json"]).await;
-    parsed(&setup, 0);
-    let result = dir
-        .run(&["doctor", "--brain", &server.url, "--probe", "--json"])
-        .await;
+    let setup = parsed(&setup, 0);
+    let config_path = setup["config_path"].as_str().unwrap();
+    let args = [
+        "doctor",
+        "--config",
+        config_path,
+        "--brain",
+        &server.url,
+        "--probe",
+        "--json",
+    ];
+    let result = dir.run(&args).await;
     let report = parsed(&result, 0);
     assert_eq!(report["brain_reachable"], true);
     assert_eq!(report["secrets_permissions_ok"], true);
@@ -352,19 +607,14 @@ async fn doctor_merges_live_probe_and_file_permissions() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir.path("secrets.toml"), fs::Permissions::from_mode(0o644)).unwrap();
-        let result = dir
-            .run(&["doctor", "--brain", &server.url, "--probe", "--json"])
-            .await;
+        let secrets_path = setup["secrets_path"].as_str().unwrap();
+        fs::set_permissions(secrets_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let result = dir.run(&args).await;
         let report = parsed(&result, 1);
         assert_eq!(report["secrets_permissions_ok"], false);
         assert!(report["next_steps"].to_string().contains("0600"));
         assert_eq!(
-            fs::metadata(dir.path("secrets.toml"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
+            fs::metadata(secrets_path).unwrap().permissions().mode() & 0o777,
             0o644
         );
     }
@@ -382,7 +632,9 @@ async fn doctor_offline_uses_config_and_never_echoes_credentials() {
     )
     .unwrap();
     fs::write(dir.path("secrets.toml"), "tmdb_api_key='test-key-keep'\n").unwrap();
-    let offline = dir.run(&["doctor", "--json"]).await;
+    let offline = dir
+        .run(&["doctor", "--config", "velvet.toml", "--json"])
+        .await;
     let report = parsed(&offline, 1);
     assert_eq!(report["brain_name"], "Offline");
     assert_eq!(report["brain_reachable"], false);
@@ -715,7 +967,10 @@ async fn tv_handles_missing_adb_and_reports_adb_device_states() {
         .unwrap();
     let failure = parsed(&output, 1);
     assert_eq!(failure["code"], "adb_missing");
-    assert!(failure["hint"].as_str().unwrap().contains("Downloader"));
+    let hint = failure["hint"].as_str().unwrap();
+    assert!(hint.contains("Downloader"));
+    assert!(hint.contains("354 5682"));
+    assert!(hint.contains("https://getvelvet.tv/apk"));
 
     script(
         &dir.path("adb"),
@@ -928,7 +1183,9 @@ async fn auth_offline_uses_local_preflight_and_keeps_detached_sessions_on_the_br
     )
     .unwrap();
 
-    let output = dir.run(&["auth", "trakt", "--json"]).await;
+    let output = dir
+        .run(&["auth", "trakt", "--config", "velvet.toml", "--json"])
+        .await;
     assert!(
         parsed(&output, 1)["error"]
             .as_str()
@@ -936,7 +1193,14 @@ async fn auth_offline_uses_local_preflight_and_keeps_detached_sessions_on_the_br
             .contains("application client ID")
     );
     let output = dir
-        .run(&["auth", "realdebrid", "--no-wait", "--json"])
+        .run(&[
+            "auth",
+            "realdebrid",
+            "--no-wait",
+            "--config",
+            "velvet.toml",
+            "--json",
+        ])
         .await;
     assert!(
         parsed(&output, 1)["error"]
@@ -975,12 +1239,16 @@ async fn mcp_subcommand_roundtrips_against_live_brain() {
     let server = tokio::spawn(async move {
         let _ = velvet_brain::http::serve(listener, state).await;
     });
-    let setup = parsed(&dir.run(&["setup-url", "--json"]).await, 0);
+    let setup = parsed(
+        &dir.run(&["setup-url", "--config", "velvet.toml", "--json"])
+            .await,
+        0,
+    );
     assert_eq!(setup["expires_in_secs"], 900);
     assert!(setup["setup_url"].as_str().unwrap().starts_with(&brain_url));
 
     let mut child = dir
-        .command(&["mcp", "--brain", &brain_url])
+        .command(&["mcp", "--brain", &brain_url, "--config", "velvet.toml"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1011,7 +1279,7 @@ async fn mcp_subcommand_roundtrips_against_live_brain() {
     let list: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(list["id"], 2);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 22);
     for name in [
         "velvet_plan",
         "velvet_commit",
@@ -1208,7 +1476,16 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
     fs::write(dir.path("pack.tgz"), &pack).unwrap();
     let hash = hex::encode(Sha256::digest(&pack));
     let install = dir
-        .run(&["plugin", "install", "pack.tgz", "--sha256", &hash, "--json"])
+        .run(&[
+            "plugin",
+            "install",
+            "pack.tgz",
+            "--sha256",
+            &hash,
+            "--config",
+            "velvet.toml",
+            "--json",
+        ])
         .await;
     let install = parsed(&install, 0);
     assert_eq!(
@@ -1223,16 +1500,40 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
     fs::create_dir(dir.path("local")).unwrap();
     fs::copy(&trakt, dir.path("local/trakt.component.wasm")).unwrap();
     fs::write(dir.path("local/broken.component.wasm"), b"\0asm").unwrap();
-    let rejected = dir.run(&["plugin", "install", "local", "--json"]).await;
+    let rejected = dir
+        .run(&[
+            "plugin",
+            "install",
+            "local",
+            "--config",
+            "velvet.toml",
+            "--json",
+        ])
+        .await;
     assert_eq!(parsed(&rejected, 1)["code"], "command_failed");
     assert!(!plugin_dir.join("trakt.component.wasm").exists());
     fs::remove_file(dir.path("local/broken.component.wasm")).unwrap();
     assert_eq!(
-        parsed(&dir.run(&["plugin", "install", "local", "--json"]).await, 0)["reloaded"],
+        parsed(
+            &dir.run(&[
+                "plugin",
+                "install",
+                "local",
+                "--config",
+                "velvet.toml",
+                "--json"
+            ])
+            .await,
+            0
+        )["reloaded"],
         true
     );
 
-    let listed = parsed(&dir.run(&["plugin", "list", "--json"]).await, 0);
+    let listed = parsed(
+        &dir.run(&["plugin", "list", "--config", "velvet.toml", "--json"])
+            .await,
+        0,
+    );
     assert_eq!(
         listed["files"],
         json!([
@@ -1244,8 +1545,15 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
     assert_eq!(listed["loaded"][0]["roles"], json!(["scraper"]));
     assert_eq!(
         parsed(
-            &dir.run(&["plugin", "remove", "scraper-v1-fixture", "--json"])
-                .await,
+            &dir.run(&[
+                "plugin",
+                "remove",
+                "scraper-v1-fixture",
+                "--config",
+                "velvet.toml",
+                "--json"
+            ])
+            .await,
             0
         )["reloaded"],
         true
@@ -1254,7 +1562,14 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
 
     server.abort();
     let offline = dir
-        .run(&["plugin", "install", trakt.to_str().unwrap(), "--json"])
+        .run(&[
+            "plugin",
+            "install",
+            trakt.to_str().unwrap(),
+            "--config",
+            "velvet.toml",
+            "--json",
+        ])
         .await;
     assert_eq!(parsed(&offline, 0)["reloaded"], false);
     assert_eq!(fs::read(secret_path).unwrap(), secrets);

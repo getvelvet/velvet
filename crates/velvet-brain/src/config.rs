@@ -106,6 +106,19 @@ impl BrainConfig {
         self.local_libraries.iter().any(|l| l.enabled)
     }
 
+    pub(crate) fn anchor_client_paths(&mut self, config_path: &Path) {
+        let parent = parent_dir(config_path);
+        for path in [
+            &mut self.data_dir,
+            &mut self.secrets_path,
+            &mut self.plugins_dir,
+        ] {
+            if path.is_relative() {
+                *path = parent.join(&*path);
+            }
+        }
+    }
+
     pub(crate) fn protected_paths(&self, config_dir: Option<&Path>) -> Result<Vec<PathBuf>> {
         let mut config_parents: Vec<PathBuf> = Vec::new();
         if let Some(dir) = config_dir {
@@ -249,22 +262,6 @@ pub(crate) fn unix_user_dirs() -> Option<UserDirs> {
 /// Preferred per-user config path for fresh guided onboarding (`velvet-brain setup`).
 /// Uses `./velvet.toml` when it already exists in CWD (source checkouts), otherwise
 /// `~/.config/velvet/velvet.toml` on Unix or `%APPDATA%\Velvet\velvet.toml` on Windows.
-pub(crate) fn preferred_user_config_path() -> PathBuf {
-    let cwd = PathBuf::from("velvet.toml");
-    if cwd.exists() {
-        return cwd;
-    }
-    #[cfg(windows)]
-    if let Some(dirs) = windows_user_dirs() {
-        return dirs.config.join("velvet.toml");
-    }
-    #[cfg(not(windows))]
-    if let Some(dirs) = unix_user_dirs() {
-        return dirs.config.join("velvet.toml");
-    }
-    cwd
-}
-
 /// Default config path when `--config` is omitted.
 ///
 /// Uses `./velvet.toml` when present in the working directory (source checkouts).
@@ -332,13 +329,50 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
 
 pub(crate) fn load_brain(cli: &CliOptions) -> Result<BrainConfig> {
     let config_path = cli.config_path.clone().unwrap_or_else(default_config_path);
+    load_brain_at(cli, &config_path, false)
+}
+
+/// Credentialed clients only discover per-user config and the Docker config mount.
+pub(crate) fn client_config_path(cli: &CliOptions) -> Result<PathBuf> {
+    if let Some(path) = &cli.config_path {
+        return Ok(path.clone());
+    }
+    #[cfg(unix)]
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(path) =
+            docker_client_config_path(&cwd, std::env::var_os("VELVET_DATA_DIR").is_some())
+    {
+        return Ok(path);
+    }
+    #[cfg(windows)]
+    let dirs = windows_user_dirs();
+    #[cfg(not(windows))]
+    let dirs = unix_user_dirs();
+    Ok(dirs
+        .context("could not locate the Velvet user config directory; use --config PATH")?
+        .config
+        .join("velvet.toml"))
+}
+
+#[cfg(unix)]
+fn docker_client_config_path(cwd: &Path, data_dir_set: bool) -> Option<PathBuf> {
+    let path = Path::new("/config/velvet.toml");
+    (cwd == Path::new("/config") && (data_dir_set || path.is_file())).then(|| path.to_path_buf())
+}
+
+pub(crate) fn load_client_brain(cli: &CliOptions) -> Result<BrainConfig> {
+    let path = client_config_path(cli)?;
+    load_brain_at(cli, &path, cli.config_path.is_none())
+}
+
+fn load_brain_at(cli: &CliOptions, config_path: &Path, anchor_paths: bool) -> Result<BrainConfig> {
     let explicit_config = cli.config_path.is_some();
     let mut brain = BrainConfig::default();
     #[cfg(windows)]
     if let Some(dirs) = windows_user_dirs() {
         let default_user_cfg = dirs.config.join("velvet.toml");
         let resolved_cfg =
-            std::path::absolute(&config_path).unwrap_or_else(|_| config_path.clone());
+            std::path::absolute(config_path).unwrap_or_else(|_| config_path.to_path_buf());
         let same_path = resolved_cfg
             .to_str()
             .zip(default_user_cfg.to_str())
@@ -351,7 +385,7 @@ pub(crate) fn load_brain(cli: &CliOptions) -> Result<BrainConfig> {
     }
 
     if config_path.exists() {
-        let text = std::fs::read_to_string(&config_path)
+        let text = std::fs::read_to_string(config_path)
             .with_context(|| format!("failed to read {}", config_path.display()))?;
         let parsed: FileConfig = toml::from_str(&text).map_err(|_| {
             anyhow!(
@@ -377,19 +411,22 @@ pub(crate) fn load_brain(cli: &CliOptions) -> Result<BrainConfig> {
     if cli.no_web_remote {
         brain.enable_web_remote = false;
     }
+    if anchor_paths {
+        brain.anchor_client_paths(config_path);
+    }
 
     // Validate against both the named config directory and its resolved target.
     brain.config_path =
-        Some(std::path::absolute(&config_path).unwrap_or_else(|_| config_path.clone()));
+        Some(std::path::absolute(config_path).unwrap_or_else(|_| config_path.to_path_buf()));
     let parent = |path: &Path| {
         path.parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
             .to_path_buf()
     };
-    brain.validate_local_libraries(Some(&parent(&config_path)))?;
+    brain.validate_local_libraries(Some(&parent(config_path)))?;
     if !brain.local_libraries.is_empty()
-        && let Ok(real) = fs::canonicalize(&config_path)
+        && let Ok(real) = fs::canonicalize(config_path)
     {
         brain.validate_local_libraries(Some(&parent(&real)))?;
     }
@@ -1465,6 +1502,16 @@ pub fn ensure_private_file(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_client_config_is_only_discovered_in_the_config_mount() {
+        assert_eq!(
+            docker_client_config_path(Path::new("/config"), true).as_deref(),
+            Some(Path::new("/config/velvet.toml"))
+        );
+        assert!(docker_client_config_path(Path::new("/tmp/example/config"), true).is_none());
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_path(name: &str) -> PathBuf {

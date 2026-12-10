@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use turso::Value as Sql;
 use url::Url;
 use velvet_proto::{MediaKind, WatchProgress};
 
-use super::{BrainClient, Output, brain_target, http_url, response_json};
+use super::{BrainClient, Output, brain_target, response_json};
 use crate::config::{self, CliOptions};
 
 #[derive(Clone, Copy, Serialize)]
@@ -103,14 +103,7 @@ pub(super) async fn run(cli: &CliOptions, options: Options) -> Result<Output> {
     let imported = if options.dry_run || rows.is_empty() {
         0
     } else {
-        let target = match options.brain {
-            Some(brain) => Some(brain),
-            None => match std::env::var("VELVET_BRAIN_URL") {
-                Ok(brain) => Some(http_url(&brain).context("invalid VELVET_BRAIN_URL")?),
-                Err(_) => None,
-            },
-        };
-        let (base, config) = brain_target(cli, target)?;
+        let (base, config) = brain_target(cli, options.brain)?;
         let client = BrainClient::new(base, config.as_ref())?;
         upload(&client, &rows, options.batch_size).await?
     };
@@ -173,7 +166,13 @@ async fn upload(client: &BrainClient, rows: &[WatchProgress], batch_size: usize)
             let response = client.request(Method::POST, "/api/v1/progress/batch")
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(std::mem::take(&mut batch)).send().await
-                .map_err(|_| anyhow!("could not reach the brain's progress batch endpoint"))?;
+                .map_err(|_| {
+                    super::CliError::runtime(
+                        "brain_unreachable",
+                        "could not reach the brain's progress batch endpoint",
+                        Some("Start velvet-brain serve or verify --brain URL."),
+                    )
+                })?;
             let receipt: Receipt = response_json(response, "history import").await?;
             if receipt.upserted > count {
                 bail!("invalid history import count");
