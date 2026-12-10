@@ -2,7 +2,7 @@
 // the same release assets, strict single-entry SHA-256 verification before
 // unpacking, archive traversal preflight, and zero-UAC per-user installation.
 
-import type { Repo } from "./env.ts";
+import { PROVIDER_PACK_URL, type Repo } from "./env.ts";
 
 export function installPs1(repo: Repo): string {
   return `# Velvet brain installer for Windows.
@@ -18,7 +18,7 @@ export function installPs1(repo: Repo): string {
 #      the bundled core plugins (TMDb, Trakt, AniList) into %LOCALAPPDATA%\\Velvet\\plugins,
 #      and adds the bin folder to your user PATH.
 # It never asks for administrator rights, never starts a service, and never asks for a key.
-# To install from a mirror of the release assets, set $env:VELVET_RELEASE_BASE to its URL.
+# To install from a mirror of the release assets, set $env:VELVET_RELEASE_BASE to its https:// URL.
 
 & {
   $ErrorActionPreference = 'Stop'
@@ -26,6 +26,19 @@ export function installPs1(repo: Repo): string {
 
   $repoUrl = 'https://github.com/${repo.owner}/${repo.name}'
   $base = if ($env:VELVET_RELEASE_BASE) { $env:VELVET_RELEASE_BASE.TrimEnd('/') } else { 'https://github.com/${repo.owner}/${repo.name}/releases/latest/download' }
+  $baseUri = $null
+  if (-not [Uri]::TryCreate($base, [UriKind]::Absolute, [ref]$baseUri)) {
+    throw "velvet: VELVET_RELEASE_BASE is not a valid URL ($base). Nothing was installed."
+  }
+  # Local files skip TLS, so a test run has to ask for them by name.
+  if ($baseUri.IsFile) {
+    if ($env:VELVET_UNSAFE_ALLOW_FILE_MIRROR -ne '1') {
+      throw "velvet: refusing a file:// VELVET_RELEASE_BASE ($base); use an https:// URL. Nothing was installed."
+    }
+    Write-Host 'velvet: warning: installing from a local file mirror (VELVET_UNSAFE_ALLOW_FILE_MIRROR=1).'
+  } elseif ($baseUri.Scheme -ne 'https') {
+    throw "velvet: refusing non-HTTPS download URL ($base). Nothing was installed."
+  }
   $target = 'x86_64-pc-windows-msvc'
   $pkgName = "velvet-brain-$target"
   $zipName = "$pkgName.zip"
@@ -70,14 +83,10 @@ export function installPs1(repo: Repo): string {
     foreach ($name in @($zipName, 'SHA256SUMS.txt')) {
       $source = "$base/$name"
       $dest = Join-Path $tmp $name
-      $uri = [Uri]$source
-      if ($uri.IsFile) {
-        Copy-Item -LiteralPath $uri.LocalPath -Destination $dest
+      if ($baseUri.IsFile) {
+        Copy-Item -LiteralPath ([Uri]$source).LocalPath -Destination $dest
       } else {
-        if ($uri.Scheme -ne 'https') {
-          throw "velvet: refusing non-HTTPS download URL ($source). Nothing was installed."
-        }
-        Invoke-WebRequest -Uri $source -OutFile $dest -UseBasicParsing
+        Invoke-WebRequest -Uri $source -OutFile $dest -UseBasicParsing -TimeoutSec 300
       }
       if ($name -eq $zipName) { Write-Host "velvet: downloaded $zipName" }
     }
@@ -273,20 +282,44 @@ export function installPs1(repo: Repo): string {
     Write-Host 'velvet: ffmpeg was not found. Watching on a phone or in a browser needs it:'
     Write-Host '  winget install Gyan.FFmpeg'
   }
+
+  # A registered background task keeps running the old binary until it is restarted.
+  if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    $taskFound = $false
+    try {
+      $taskFound = & {
+        $ErrorActionPreference = 'Continue'
+        & schtasks.exe /Query /TN '\\Velvet\\VelvetBrain' *> $null
+        $LASTEXITCODE -eq 0
+      }
+    } catch {
+      $taskFound = $false
+    }
+    $global:LASTEXITCODE = 0
+    if ($taskFound) {
+      Write-Host ''
+      Write-Host 'velvet: existing Task Scheduler service detected. Restart it to load the new binary:'
+      Write-Host '  velvet-brain service restart'
+    }
+  }
+
   Write-Host @'
 
 Next steps:
 
-  velvet-brain init
-  velvet-brain service install
-  velvet-brain doctor
-  velvet-brain setup-url
+  velvet-brain setup
 
-init writes the config, service install keeps the brain running each time you sign in,
-doctor shows what is still missing, and setup-url prints a private link for adding your
-provider keys from a phone or laptop.
+That one command writes the config, keeps the brain running each time you sign in, and prints a
+private link (and QR code) for adding your provider keys from a phone or laptop.
+AI agents: velvet-brain setup --non-interactive --json
+
+Optional companion stream and debrid plugins, once setup is done:
+
+  velvet-brain plugin install ${PROVIDER_PACK_URL}
+
+Full guide: https://getvelvet.tv/llms.txt
 '@
-  Write-Host "Full guide: $repoUrl/blob/master/docs/AGENT-SETUP.md"
+  Write-Host "CLI reference: $repoUrl/blob/master/docs/AGENT-SETUP.md"
 }
 `;
 }

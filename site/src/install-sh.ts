@@ -1,7 +1,7 @@
 // The script served at /install.sh. It mirrors skills/velvet-setup/SKILL.md section 1a and
-// adds nothing to it beyond stricter checksum handling and clearer failures.
+// adds nothing to it beyond stricter download and checksum handling and clearer failures.
 
-import type { Repo } from "./env.ts";
+import { PROVIDER_PACK_URL, type Repo } from "./env.ts";
 
 export function installScript(repo: Repo): string {
   return `#!/usr/bin/env bash
@@ -17,14 +17,78 @@ export function installScript(repo: Repo): string {
 #   4. Installs velvet-brain and the velvet symlink into ~/.local/bin, and the bundled core
 #      plugins (TMDb, Trakt, AniList) into ~/.local/share/velvet/plugins.
 # It never uses sudo, never starts a service, and never asks for a key.
-# To install from a mirror of the release assets, set VELVET_RELEASE_BASE to its URL.
+# To install from a mirror of the release assets, set VELVET_RELEASE_BASE to its https:// URL.
 set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Velvet brain installer for Linux and macOS.
+
+Usage:
+  curl -fsSL https://getvelvet.tv/install.sh | bash
+  curl -fsSL https://getvelvet.tv/install.sh | bash -s -- --help
+
+It takes no options besides -h / --help. Downloads come from the latest GitHub release and are
+checked against its SHA-256 sums before anything is installed.
+
+Environment:
+  VELVET_RELEASE_BASE   https:// URL of a mirror of the release assets
+USAGE
+}
+
+# Every download is HTTPS, redirects included, with bounded time and retries. The one exception
+# is a file:// mirror that main() has already checked was opted into.
+fetch() {
+  if [ "$velvet_file_mirror" = "1" ]; then
+    curl -fsSL --proto '=file' --globoff -o "$1" -- "$2"
+  else
+    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 --retry 3 --globoff -o "$1" -- "$2"
+  fi
+}
 
 main() {
   local base platform os arch target tarball sums_line verified tool mac_major shell_name
   local pkg plugin plugin_count staged_bin stage_suffix backup_dir swapped_manifest staged_manifest swap_idx
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        printf 'velvet: unknown argument: %s (try --help). Nothing was installed.\\n' "$1" >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  case "\${HOME:-}" in
+    /*) ;;
+    *)
+      echo "velvet: HOME must be set to your home directory. Nothing was installed." >&2
+      exit 1
+      ;;
+  esac
+
   base="\${VELVET_RELEASE_BASE:-https://github.com/${repo.owner}/${repo.name}/releases/latest/download}"
   while [ "\${base%/}" != "$base" ]; do base="\${base%/}"; done
+  velvet_file_mirror=0
+  case "$base" in
+    https://*) ;;
+    file://*)
+      # Local files skip TLS, so a test run has to ask for them by name.
+      if [ "\${VELVET_UNSAFE_ALLOW_FILE_MIRROR:-}" != "1" ]; then
+        echo "velvet: refusing a file:// VELVET_RELEASE_BASE; use an https:// URL. Nothing was installed." >&2
+        exit 1
+      fi
+      echo "velvet: warning: installing from a local file mirror (VELVET_UNSAFE_ALLOW_FILE_MIRROR=1)." >&2
+      velvet_file_mirror=1
+      ;;
+    *)
+      echo "velvet: refusing a VELVET_RELEASE_BASE that is not https://. Nothing was installed." >&2
+      exit 1
+      ;;
+  esac
 
   platform="$(uname -sm)"
   os="\${platform%% *}"
@@ -64,8 +128,8 @@ main() {
   cd "$velvet_tmp"
 
   echo "velvet: downloading $tarball"
-  curl -fsSL --proto '=https,file' --proto-redir '=https' --globoff -o "$tarball" -- "$base/$tarball"
-  curl -fsSL --proto '=https,file' --proto-redir '=https' --globoff -o SHA256SUMS.txt -- "$base/SHA256SUMS.txt"
+  fetch "$tarball" "$base/$tarball"
+  fetch SHA256SUMS.txt "$base/SHA256SUMS.txt"
 
   # Exactly one checksum line must name this tarball. Anything else is treated as tampering.
   sums_line="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+[*]?$tarball\\$" SHA256SUMS.txt || true)"
@@ -305,15 +369,18 @@ PATH_HINT
 
 Next steps:
 
-  velvet-brain init --config ~/.config/velvet/velvet.toml
-  velvet-brain config set brain.plugins_dir "$HOME/.local/share/velvet/plugins" --config ~/.config/velvet/velvet.toml
-  velvet-brain config set brain.data_dir "$HOME/.local/share/velvet/data" --config ~/.config/velvet/velvet.toml
-  velvet-brain service install --config ~/.config/velvet/velvet.toml
-  velvet-brain setup-url --config ~/.config/velvet/velvet.toml
+  "$HOME/.local/bin/velvet-brain" setup
 
-init writes the config, service install keeps the brain running across reboots, and
-setup-url prints a private link for adding your provider keys from a phone or laptop.
-Full guide: https://github.com/${repo.owner}/${repo.name}/blob/master/docs/AGENT-SETUP.md
+That one command writes the config, keeps the brain running across reboots, and prints a private
+link (and QR code) for adding your provider keys from a phone or laptop.
+AI agents: run it with --non-interactive --json.
+
+Optional companion stream and debrid plugins, once setup is done:
+
+  ~/.local/bin/velvet-brain plugin install ${PROVIDER_PACK_URL}
+
+Full guide: https://getvelvet.tv/llms.txt
+CLI reference: https://github.com/${repo.owner}/${repo.name}/blob/master/docs/AGENT-SETUP.md
 NEXT
 }
 

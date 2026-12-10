@@ -59,6 +59,7 @@ ${options.noindex ? html`<meta name="robots" content="noindex">` : html`<link re
 <meta property="og:image:height" content="675">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/assets/brand/velvet-favicon-32.svg" type="image/svg+xml">
+<link rel="alternate" type="text/markdown" href="/llms.txt" title="Markdown index for AI agents">
 <link rel="preload" href="/assets/fonts/plus-jakarta-sans-variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/assets/fonts/fraunces-variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/assets/site.css?v=${ASSET_VERSION}">

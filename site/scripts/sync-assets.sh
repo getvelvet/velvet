@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Keeps the site's bundled assets in step with the repository masters.
 #
-#   scripts/sync-assets.sh           copy masters into public/assets and regenerate src/cla/text.ts
+#   scripts/sync-assets.sh           copy masters into public/assets, regenerate src/cla/text.ts and src/skill-text.ts
 #   scripts/sync-assets.sh --check   verify every bundled copy still matches its master (exit 1 on drift)
 #
 # Byte copies: brand SVGs (assets/brand), Velvet v3 OFL fonts (web-remote/fonts), captures (docs/images).
@@ -85,8 +85,10 @@ fi
 
 if [[ "$MODE" == "check" ]]; then
   node "$SITE/scripts/gen-cla-text.mjs" --check || status=1
+  node "$SITE/scripts/gen-skill.mjs" --check || status=1
 else
   node "$SITE/scripts/gen-cla-text.mjs"
+  node "$SITE/scripts/gen-skill.mjs"
 fi
 
 if [[ "$status" -ne 0 ]]; then

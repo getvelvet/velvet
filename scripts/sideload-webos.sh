@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Package and sideload Velvet for LG webOS (`client-tv/webos/`) onto an LG TV over SSH.
 # Works with zero external SDKs (no ares-cli required) on both Developer Mode (port 9922)
-# and rooted (port 22) TVs. Rebuilds `zig build wasm` automatically when `--build` is passed.
+# and rooted (port 22) TVs. Rebuilds `zig build wasm` automatically when `--build` is passed, or
+# installs a prebuilt package (such as velvet-webos.ipk from GitHub Releases) with `--ipk PATH`.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,6 +19,17 @@ BUILD_WASM=0
 USE_ROOT=0
 DEBUG_PKG=0
 VERSION_OVERRIDE=""
+IPK_ARG=""
+
+usage() {
+  cat <<USAGE
+Usage: $0 --tv IP [--user USER] [--port PORT] [--key KEY_PATH] [--version X.Y.Z] [--root] [--build] [--debug] [--pack-only] [--no-launch]
+       $0 --ipk PATH --tv IP [--user USER] [--port PORT] [--key KEY_PATH] [--root] [--no-launch]
+
+  --ipk PATH   Install a prebuilt Velvet .ipk as is; needs no Zig build or Wasm core.
+               With --pack-only, check the package and stop.
+USAGE
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -26,13 +38,20 @@ while [[ $# -gt 0 ]]; do
     --port) SSH_PORT="$2"; shift 2 ;;
     --key) SSH_KEY="$2"; shift 2 ;;
     --version) VERSION_OVERRIDE="$2"; shift 2 ;;
+    --ipk)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --ipk needs the path of a .ipk file" >&2
+        exit 2
+      fi
+      IPK_ARG="$2"; shift 2
+      ;;
     --pack-only) PACK_ONLY=1; shift ;;
     --no-launch) NO_LAUNCH=1; shift ;;
     --build) BUILD_WASM=1; shift ;;
     --root) USE_ROOT=1; shift ;;
     --debug) DEBUG_PKG=1; shift ;;
     -h|--help)
-      echo "Usage: $0 --tv IP [--user USER] [--port PORT] [--key KEY_PATH] [--version X.Y.Z] [--root] [--build] [--debug] [--pack-only] [--no-launch]"
+      usage
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -41,6 +60,11 @@ done
 
 if [[ "$PACK_ONLY" -eq 0 && -z "$TV_IP" ]]; then
   echo "Error: pass --tv <TV_IP> or set VELVET_WEBOS_IP (or use --pack-only)" >&2
+  exit 2
+fi
+
+if [[ -n "$IPK_ARG" && ( "$BUILD_WASM" -eq 1 || "$DEBUG_PKG" -eq 1 || -n "$VERSION_OVERRIDE" ) ]]; then
+  echo "Error: --ipk installs a package as is; drop --build, --debug, and --version" >&2
   exit 2
 fi
 
@@ -58,14 +82,92 @@ if [[ "$BUILD_WASM" -eq 1 ]]; then
   node --test "$ROOT_DIR/client-tv/webos/tests/core-and-captions.test.mjs"
 fi
 
+# 1. Take a prebuilt .ipk as is (after checking it is a Velvet package), or pack one.
+if [[ -n "$IPK_ARG" ]]; then
+  if [[ -L "$IPK_ARG" ]]; then
+    echo "Error: --ipk must be a regular file, not a symlink: $IPK_ARG" >&2
+    exit 1
+  fi
+  if [[ ! -f "$IPK_ARG" ]]; then
+    echo "Error: --ipk file not found (or not a regular file): $IPK_ARG" >&2
+    exit 1
+  fi
+  # Absolute, so neither scp nor python reads a leading dash or a colon in the name as syntax.
+  IPK_PATH="$(cd "$(dirname -- "$IPK_ARG")" && pwd)/$(basename -- "$IPK_ARG")"
+  IPK_META="$(python3 -I - "$IPK_PATH" <<'PYEOF'
+import io, json, re, sys, tarfile
+
+path = sys.argv[1]
+
+
+def refuse(why):
+    raise SystemExit(f"Error: refusing {path}: {why}")
+
+
+with open(path, "rb") as fh:
+    raw = fh.read(128 * 1024 * 1024 + 1)
+if len(raw) > 128 * 1024 * 1024:
+    refuse("larger than 128 MiB")
+if not raw.startswith(b"!<arch>\n"):
+    refuse("not an .ipk (ar) archive")
+
+members = {}
+pos = 8
+while pos + 60 <= len(raw):
+    header = raw[pos : pos + 60]
+    if header[58:60] != b"`\n" or not re.fullmatch(rb"[0-9]+ *", header[48:58]):
+        refuse("corrupt ar header")
+    size = int(header[48:58])
+    body = raw[pos + 60 : pos + 60 + size]
+    if len(body) != size:
+        refuse("truncated archive")
+    members[header[:16].decode("ascii", "replace").strip().rstrip("/")] = body
+    pos += 60 + size + size % 2
+if "data.tar.gz" not in members:
+    refuse("no data.tar.gz inside")
+
+# A rooted TV unpacks this as root, so only plain files and folders under usr/palm/ may be in it.
+appinfos = []
+app_dirs = set()
+try:
+    with tarfile.open(fileobj=io.BytesIO(members["data.tar.gz"]), mode="r:gz") as tf:
+        for member in tf:
+            parts = [p for p in member.name.split("/") if p not in ("", ".")]
+            if member.name.startswith("/") or ".." in parts or parts[:2] != ["usr", "palm"][: len(parts)]:
+                refuse(f"unexpected path in package: {member.name!r}")
+            if not (member.isreg() or member.isdir()):
+                refuse(f"links and special files are not allowed: {member.name!r}")
+            if parts[2:3] == ["applications"] and len(parts) > 3:
+                app_dirs.add(parts[3])
+                if parts[4:] == ["appinfo.json"] and member.isreg():
+                    appinfos.append(json.loads(tf.extractfile(member).read(1 << 20)))
+except (tarfile.TarError, EOFError, OSError, ValueError) as exc:
+    refuse(f"unreadable package contents ({exc})")
+
+if len(appinfos) != 1 or not isinstance(appinfos[0], dict):
+    refuse("expected exactly one appinfo.json")
+app_id = str(appinfos[0].get("id", ""))
+version = str(appinfos[0].get("version", ""))
+if not re.fullmatch(r"tv\.getvelvet(?:\.[a-z0-9-]{1,32})?", app_id):
+    refuse(f"not a Velvet package (app id {app_id!r})")
+if app_dirs != {app_id}:
+    refuse("app id does not match the package layout")
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+    refuse(f"invalid version {version!r}")
+print(f"{app_id}|{version}")
+PYEOF
+)"
+  IFS="|" read -r APP_ID APP_VERSION <<< "$IPK_META"
+  echo "Using prebuilt: $IPK_PATH ($(du -h "$IPK_PATH" | cut -f1)) [id=$APP_ID version=$APP_VERSION]"
+else
 if [[ ! -f "$APP_DIR/wasm/velvet_core.wasm" ]]; then
-  echo "Error: $APP_DIR/wasm/velvet_core.wasm missing; rerun with --build" >&2
+  echo "Error: $APP_DIR/wasm/velvet_core.wasm missing; rerun with --build, or pass a release package with --ipk" >&2
   exit 1
 fi
 
 mkdir -p "$OUT_DIR"
 
-# 1. Pack .ipk cleanly from an explicit allowlist, rejecting symlinks and unsafe IDs.
+# Pack .ipk cleanly from an explicit allowlist, rejecting symlinks and unsafe IDs.
 PACK_META="$(python3 - "$APP_DIR" "$OUT_DIR" "$DEBUG_PKG" "$VERSION_OVERRIDE" <<'PYEOF'
 import io, json, os, re, sys, tarfile, time
 from pathlib import Path
@@ -163,6 +265,7 @@ PYEOF
 
 IFS="|" read -r IPK_PATH APP_ID APP_VERSION <<< "$PACK_META"
 echo "Packed: $IPK_PATH ($(du -h "$IPK_PATH" | cut -f1)) [id=$APP_ID version=$APP_VERSION debug=$DEBUG_PKG]"
+fi
 if [[ "$PACK_ONLY" -eq 1 ]]; then
   exit 0
 fi

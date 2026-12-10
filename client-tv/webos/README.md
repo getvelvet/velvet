@@ -17,6 +17,10 @@ Before building `client-tv/webos`, we ran a hardware falsification spike directl
 No `ares-cli` or Node SDK required:
 
 ```bash
+# Install a released package, with no Zig or Wasm build
+curl -fsSLO https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk
+./scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv <TV_IP>
+
 # Build Wasm core + package only -> client-tv/webos/dist/tv.getvelvet_0.1.0_all.ipk
 ./scripts/sideload-webos.sh --build --pack-only
 
