@@ -253,7 +253,13 @@ pub(super) async fn setup_url(cli: &CliOptions, brain: Option<Url>) -> Result<Ou
         .request(Method::POST, "/api/v1/setup/token")
         .send()
         .await
-        .map_err(|_| anyhow!("could not reach the brain to mint a setup URL"))?;
+        .map_err(|_| {
+            super::CliError::runtime(
+                "brain_unreachable",
+                "could not reach the brain to mint a setup URL",
+                Some("Start velvet-brain serve or verify --brain URL."),
+            )
+        })?;
     let setup: SetupTokenResponse = response_json(response, "setup token request").await?;
     let url = Url::parse(&setup.setup_url).context("brain returned an invalid setup URL")?;
     if !matches!(url.scheme(), "http" | "https")

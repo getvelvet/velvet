@@ -60,12 +60,26 @@ async fn read_file_in(root: &Path, path: &Path) -> ToolResult<Vec<WatchProgress>
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NONBLOCK);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(&path).await.map_err(|_| bad_path())?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if !opened_path(&file).await?.starts_with(root) {
         return Err(bad_path());
     }
     let meta = file.metadata().await.map_err(|_| bad_path())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(bad_path());
+        }
+    }
     if !meta.is_file() {
         return Err(bad_path());
     }
@@ -113,6 +127,49 @@ async fn opened_path(file: &tokio::fs::File) -> ToolResult<std::path::PathBuf> {
         return Err(bad_path());
     }
     Ok(std::ffi::OsStr::from_bytes(path.to_bytes()).into())
+}
+
+#[cfg(windows)]
+async fn opened_path(file: &tokio::fs::File) -> ToolResult<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+
+    const FILE_NAME_NORMALIZED: u32 = 0x0;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            hfile: *mut core::ffi::c_void,
+            lpszfilepath: *mut u16,
+            cchfilepath: u32,
+            dwflags: u32,
+        ) -> u32;
+    }
+
+    let handle = file.as_raw_handle();
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: `handle` belongs to the live file and `buf` holds `buf.len()` UTF-16 code units.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if len == 0 {
+            return Err(bad_path());
+        }
+        let len = len as usize;
+        if len < buf.len() {
+            return Ok(OsString::from_wide(&buf[..len]).into());
+        }
+        if len > 32_768 {
+            return Err(bad_path());
+        }
+        buf.resize(len + 1, 0);
+    }
 }
 
 impl McpServer {

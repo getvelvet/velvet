@@ -82,7 +82,7 @@ pub(super) async fn run(cli: &CliOptions, options: UninstallOptions) -> Result<O
     let raw_cfg = config_path(cli);
     let resolved_cfg = absolute(&raw_cfg)?;
     let cfg_exists = resolved_cfg.is_file();
-    let brain = config::load_brain(cli).ok();
+    let brain = config::load_client_brain(cli).ok();
     let invoked_exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.canonicalize().ok())

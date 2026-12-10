@@ -57,10 +57,7 @@ Build arguments, volumes, and environment are documented at the top of the [`Doc
 
 ## CLI reference
 
-Binary: `velvet-brain` (symlinked as `velvet`). Every subcommand accepts `--config PATH` (default:
-`./velvet.toml`, falling back to an existing `$XDG_CONFIG_HOME/velvet/velvet.toml` /
-`~/.config/velvet/velvet.toml` on Linux/macOS or `%APPDATA%\Velvet\velvet.toml` on Windows).
-`mcp` uses the trusted per-user config and ignores the working directory’s `./velvet.toml` unless explicitly selected with `--config PATH`.
+Binary: `velvet-brain` (symlinked as `velvet`). Every subcommand accepts `--config PATH`. Without `--config`, CLI subcommands and `mcp` use the trusted per-user config (`$XDG_CONFIG_HOME/velvet/velvet.toml` / `~/.config/velvet/velvet.toml` on Linux/macOS, `%APPDATA%\Velvet\velvet.toml` on Windows, or `/config/velvet.toml` inside Docker) and ignore an untrusted working-directory `./velvet.toml`; only `serve` checks `./velvet.toml` first for local checkouts.
 Commands that talk to a running brain accept `--brain URL` (default: the local brain,
 `http://127.0.0.1:7420`). `--json` prints one machine-readable JSON document on stdout; logs and
 progress go to stderr. Exit code `0` means success, `1` means runtime failure or an incomplete/unhealthy `doctor` report, and `2` means usage or
@@ -89,7 +86,7 @@ config. Set `VELVET_BRAIN_URL` to that brain’s URL. Ambient admin, setup and b
 | `VELVET_ADMIN_TOKEN` | CLI, `mcp` | Admin scope on a remote brain: the contents of that brain's `admin.token`. It changes whenever the brain restarts. |
 | `VELVET_BEARER_TOKEN` (or `VELVET_TOKEN`) | CLI, `mcp` | Durable paired bearer token. It's honored only when the brain has `brain.require_auth = true`. |
 | `VELVET_SETUP_TOKEN` | CLI, `mcp` | Setup token from `setup-url`: diagnostics, devices, device profiles, custom addons, reload. It can't mint new setup tokens. |
-| `VELVET_TRAKT_CLIENT_SECRET` | brain, `auth trakt` | Secret for the user's own Trakt app (with `VELVET_TRAKT_CLIENT_ID`), when it isn't in `secrets.toml` |
+| `VELVET_TRAKT_CLIENT_SECRET` | brain, `auth trakt` (loopback only) | Secret for the user's own Trakt app (with `VELVET_TRAKT_CLIENT_ID`), when it isn't in `secrets.toml`. Never forwarded to remote `--brain` URLs. |
 | `VELVET_BUILTIN_SCRAPERS` | brain | `true` / `false`. Overrides `[scrapers] builtin`; `false` runs only custom Stremio addons |
 | `VELVET_ADDON_<ID>_URL` | brain | A [custom Stremio addon](PLUGINS.md#custom-stremio-addons)'s URL (a secret). `<ID>` is the addon id upper-cased with `_` for `-`: `home-comet` → `VELVET_ADDON_HOME_COMET_URL` |
 | `VELVET_ADDON_<ID>_NAME` | brain | Optional label for that addon (defaults to the id) |
@@ -285,7 +282,7 @@ provider's interval until the user approves, denies, or the code expires, then w
 `secrets.toml` (`0600`) and tells the running brain to hot-reload. The raw token never appears on
 stdout. Fields mirror `DeviceAuthStartResponse` and `DeviceAuthPollResponse` (see
 [HTTP setup endpoints](#setup-endpoints)). Trakt needs an application client ID and secret, taken from
-`secrets.toml`, `--client-id`, or `VELVET_TRAKT_CLIENT_ID`, plus `VELVET_TRAKT_CLIENT_SECRET`. There's
+`secrets.toml`, `--client-id`, or `VELVET_TRAKT_CLIENT_ID`, plus `VELVET_TRAKT_CLIENT_SECRET` (loopback / brain host only; never forwarded to remote `--brain` URLs). There's
 no secret flag.
 
 ### `setup-url`
@@ -446,10 +443,10 @@ ignore launch-intent extras (`am start … --es brain_url`); those work only on 
 
 `tv profile` sets a device’s audio output for stream ranking. Get the device ID from `doctor --json` or MCP `velvet_list_devices`. The CLI supplies the credential for the device profile route. MCP exposes the same operation as `velvet_set_device_audio_profile`.
 
-**LG webOS TV (Preview).** Enable Developer Mode and configure SSH access to the TV. Download the release asset `velvet-webos.ipk`, then run this from a Velvet checkout to install and launch it without a Zig/Wasm rebuild:
+**LG webOS TV (Preview).** Enable Developer Mode and configure SSH access to the TV (`~/.config/velvet/webos_tv_key` by default, or pass `--key PATH`). Download the release asset `velvet-webos.ipk`, then run this from a Velvet checkout to install and launch it without a Zig/Wasm rebuild:
 
 ```text
-bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv <tv-ip>
+bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv <tv-ip> [--key PATH]
 ```
 
 ### `import`
@@ -571,7 +568,7 @@ is for and which HTTP contract its result mirrors.
 | `velvet_list_devices` | Connected TVs and remotes | none | `ConnectedDeviceSummary[]` with `profile` and `telemetry` |
 | `velvet_set_device_audio_profile` | Tune ranking for the audio path | `device_id`, `audio_output` (`optical_spdif`/`hdmi_earc`/`stereo_pcm`) | Updated `DeviceProfile` |
 | `velvet_test_resolve` | End-to-end scrape + debrid cache check + rank, no playback | `media_id`, `title`, `kind`, optional `tmdb_id`/`imdb_id`/`year`/`season`/`episode`/`device_id` | `StreamResolveResponse` summary: `elapsed_ms`, candidate counts, `auto_play`, top 10 ranked candidates |
-| `velvet_search` | Find a title | `query`, optional `kind` | `MediaItem[]` |
+| `velvet_search` | Find a title | `query`, optional `kind` | Compact bounded search results (`id`, `kind`, `title`, `year`, `media_id`; free-text descriptions omitted) |
 | `velvet_play_on_tv` | Start a title on a TV: plans, then commits once | `device_id`, `media_id`, optional `season`/`episode`/`stream_id` | `status` (`confirmed` once the TV is playing it, `sent` when it didn't confirm within 8 s), `plan_id`, `command_id`; `device_offline` when the TV isn't connected |
 | `velvet_plan` | Preview a TV action without changing any screen | `intent` (`play`/`stop`), `device_id`, optional `media_id`/`season`/`episode`/`stream_id`/`start_secs`/`idempotency_key` | `PlanResponse`: `plan_id`, `expires_at` (120 s), `effects`, `risk`, `preconditions` |
 | `velvet_commit` | Run a plan once; retries replay the stored result | `plan_id`, optional `idempotency_key` (the plan's own) | `CommitResponse`: `state` (`confirmed`/`sent_unconfirmed`/`stale`), `replayed`; a stale plan is refused with a plain-sentence `diff` |

@@ -56,7 +56,7 @@ export function prefersMarkdown(request: Request): boolean {
 
 // ---- Shared sections -------------------------------------------------------------------------
 
-const GOLDEN_RULE = `**The Golden Secret Rule:** never ask for, read, print, or pass along a credential. That covers provider API keys, debrid tokens, custom addon URLs (they embed keys), \`secrets.toml\`, and \`admin.token\`. Credentials reach Velvet two ways only: \`velvet-brain auth <realdebrid|trakt> --no-wait --json\` (the user approves a short code on the provider's site), or \`velvet-brain setup-url --json\` (the user pastes keys into their own brain's page). If a user pastes a key into chat, do not use it or repeat it; suggest they rotate it. \`velvet-brain doctor --json\` reports provider health without showing values.`;
+const GOLDEN_RULE = `**The Golden Secret Rule:** never ask for, read, print, or pass along a credential. That covers provider API keys, debrid tokens, custom addon URLs (they embed keys), Jellyfin/Plex/WebDAV tokens or passwords, \`secrets.toml\`, and \`admin.token\`. Credentials stay out of agent context via three channels: \`velvet-brain auth <realdebrid|trakt> --no-wait --json\` (device-code approval on the provider's site), \`velvet-brain setup-url --json\` (the user pastes keys/URLs into their own brain's setup page), or host-only CLI commands the user runs in their own terminal (\`velvet-brain addon add\` / \`velvet-brain adapter add\`, reading secrets from hidden stdin). If a user pastes a key into chat, do not use it or repeat it; suggest they rotate it. \`velvet-brain doctor --json\` reports health without showing values.`;
 
 function installSection(m: AgentDocsModel): string {
   return `### Linux and macOS
@@ -94,7 +94,7 @@ function setupSection(): string {
 
 Idempotent. Writes the config, installs and starts the background service (systemd, launchd, or Task Scheduler), and returns JSON whose \`setup.setup_url\` is a private, short-lived link. Give that link to the user, unchanged, so they can add their own keys. Check progress with \`velvet-brain doctor --json --probe\` and follow its \`next_steps\`.
 
-Velvet is ready to stream when \`tmdb\` and at least one debrid slot (such as \`realdebrid\` or \`premiumize\`) report \`status: "ok"\`.`;
+Velvet is ready to play when \`needs_setup\` is \`false\` and the user's chosen source is healthy: TMDb plus a debrid slot or debrid-mode Stremio addon, or local movie folders (\`library\`), or a Jellyfin/Plex/WebDAV server (\`adapter\`). Note that \`doctor --json\` exits \`1\` while setup is incomplete — parse its JSON and follow \`next_steps\`.`;
 }
 
 function providerPackSection(): string {
@@ -224,7 +224,8 @@ ${tvSection(m)}
 | \`velvet-brain auth <realdebrid\\|trakt> --no-wait --json\` | Device-code sign-in |
 | \`velvet-brain plugin list\\|install\\|remove\` | Manage plugins |
 | \`velvet-brain library list\\|test\\|add\\|update\\|remove\\|rescan\` | The user's own movie folders |
-| \`velvet-brain tv discover\\|sideload\` | Find TVs and install the app over ADB |
+| \`velvet-brain adapter list\\|add\\|test\\|sync\\|remove\` | Jellyfin, Plex, and WebDAV media servers (user runs \`add\`) |
+| \`velvet-brain tv discover\\|sideload\\|profile\` | Find TVs, sideload the APK, or set audio output profile |
 | \`velvet-brain service status\\|restart\\|uninstall\` | The background service |
 | \`velvet-brain update --check --json\` | Check for a release; drop \`--check\` to install it |
 | \`velvet-brain uninstall --dry-run --json\` | Preview removal; config and history are kept by default |
@@ -266,7 +267,7 @@ ${GOLDEN_RULE}
 1. Install the brain (below).
 2. Run \`velvet-brain setup --non-interactive --json\` and give the user \`setup.setup_url\`.
 3. Install the provider pack if they want its stream and debrid plugins.
-4. Poll \`velvet-brain doctor --json --probe\` until TMDb and one debrid slot are \`ok\`.
+4. Poll \`velvet-brain doctor --json --probe\` until \`needs_setup\` is \`false\` and the user's chosen source (TMDb + debrid/addon, local folders, or Jellyfin/Plex/WebDAV adapter) is ready.
 5. Add a TV or open \`/remote\` on a phone.
 
 ## Install
@@ -298,10 +299,10 @@ Release assets have stable names under ${m.repoUrl}/releases/latest/download/: \
 
 ## CLI reference
 
-Every command takes \`--json\` (one JSON document on stdout, logs on stderr) and \`--config PATH\`. Exit codes: \`0\` success, \`1\` runtime failure, \`2\` usage or confirmation error. Ignore JSON fields you do not know, and branch on error codes rather than prose.
+Every command takes \`--json\` (one JSON document on stdout, logs on stderr) and \`--config PATH\`. Without \`--config\`, CLI commands and \`mcp\` use the per-user config (or \`/config/velvet.toml\` in Docker) and ignore untrusted working-directory \`./velvet.toml\`. Ambient env tokens (\`VELVET_ADMIN_TOKEN\`, \`VELVET_SETUP_TOKEN\`, \`VELVET_BEARER_TOKEN\` / \`VELVET_TOKEN\`) are sent to remote \`--brain\` origins only when \`VELVET_BRAIN_URL\` matches that exact origin. Exit codes: \`0\` success, \`1\` runtime failure (or incomplete setup on \`doctor\`), \`2\` usage or confirmation error. Ignore JSON fields you do not know, and branch on error codes rather than prose.
 
 \`\`\`text
-velvet-brain [serve] [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--no-web-remote]
+velvet-brain [serve] [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--log-file PATH] [--no-web-remote]
 velvet-brain setup [--no-service] [--no-open] [--non-interactive]
 velvet-brain init
 velvet-brain doctor [--brain URL] [--probe]
@@ -315,22 +316,29 @@ velvet-brain plugin install SOURCE [--sha256 HEX]
 velvet-brain plugin remove ID
 velvet-brain addon list [--probe]
 velvet-brain addon remove ID
-velvet-brain library list
-velvet-brain library test PATH [--removable] [--sentinel NAME]
-velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed>
-velvet-brain library remove ID
-velvet-brain library rescan [ID]
+velvet-brain library list [--brain URL]
+velvet-brain library test PATH [--id ID] [--removable] [--sentinel NAME] [--brain URL]
+velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--brain URL]
+velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--brain URL]
+velvet-brain library remove ID [--brain URL]
+velvet-brain library rescan [ID] [--brain URL]
+velvet-brain adapter list [--probe]
+velvet-brain adapter add ID --kind <jellyfin|plex|webdav> --url URL [--name NAME] [--username USER] [--user-id UID] [--allow-private-network] [--sync-watch-state] [--import-watch-state] [--timeout-ms N] [--no-validate]
+velvet-brain adapter test ID
+velvet-brain adapter sync ID [--brain URL]
+velvet-brain adapter remove ID
 velvet-brain tv discover
 velvet-brain tv sideload HOST [--apk PATH] [--brain-url URL]
-velvet-brain import <redlight|json> PATH [--dry-run]
-velvet-brain service install [--print-only]
-velvet-brain service status|restart|uninstall
-velvet-brain update [--check] [--version TAG] [--no-restart]
-velvet-brain uninstall [--dry-run] [--purge-data] [--yes]
+velvet-brain tv profile DEVICE_ID --audio-output <optical_spdif|hdmi_earc|stereo_pcm> [--max-bitrate-mbps N] [--name NAME] [--brain URL]
+velvet-brain import <redlight|json> PATH [--brain URL] [--dry-run] [--batch-size N] [--dump-json PATH]
+velvet-brain service install [--systemd|--launchd|--schtasks] [--print-only]
+velvet-brain service status|restart|uninstall [--systemd|--launchd|--schtasks]
+velvet-brain update [--check] [--version TAG] [--allow-downgrade] [--no-restart]
+velvet-brain uninstall [--dry-run] [--purge-data] [--yes] [--keep-binary]
 velvet-brain mcp [--brain URL]
 \`\`\`
 
-- \`addon add\` takes a secret URL on stdin, so the user runs it themselves or uses the setup page. Agents do not.
+- \`addon add\` and \`adapter add\` read secret URLs/tokens/passwords from stdin, so the user runs them in their own terminal or uses the setup page. Agents do not.
 - \`doctor\` fields to read: \`needs_setup\`, \`slots[].status\` (\`missing\`, \`unchecked\`, \`ok\`, \`invalid\`, \`unreachable\`), \`plugins[]\`, \`devices[]\`, \`lan_url\`, \`tailscale_url\`, \`next_steps[]\`. \`unreachable\` means a network or provider outage, not a bad key.
 - \`uninstall --purge-data\` erases config and watch history. Use it only when the user asks for exactly that.
 
@@ -340,16 +348,20 @@ ${mcpSection()}
 
 | Tool | Purpose |
 | --- | --- |
-| \`velvet_doctor\` | Health, slots, devices, \`next_steps\` |
-| \`velvet_get_setup_url\` | Link for the user to add keys and addon URLs |
+| \`velvet_doctor\` | Health, slots, devices, adapters, \`next_steps\` |
+| \`velvet_get_setup_url\` | Link for the user to add keys, addon URLs, and adapters |
 | \`velvet_start_device_auth\` / \`velvet_poll_device_auth\` | Real-Debrid or Trakt sign-in |
 | \`velvet_list_devices\` | Connected TVs and remotes |
 | \`velvet_set_device_audio_profile\` | \`optical_spdif\`, \`hdmi_earc\`, or \`stereo_pcm\` for one TV |
 | \`velvet_test_resolve\` | Find and rank streams for a title without playing it |
-| \`velvet_search\` | Find a title |
-| \`velvet_plan\` / \`velvet_plan_status\` | Preview a TV action; changes nothing |
+| \`velvet_search\` | Find a title (bounded compact metadata) |
+| \`velvet_plan\` / \`velvet_plan_status\` | Preview or inspect a TV action plan |
 | \`velvet_commit\` / \`velvet_play_on_tv\` | Change what is on a TV. Only when the user asked |
-| \`velvet_import_history\` | Import watch history |
+| \`velvet_import_history\` | Import canonical watch history (entries or relative path) |
+| \`velvet_list_local_libraries\` / \`velvet_test_local_library\` / \`velvet_rescan_local_library\` | Inspect, pre-flight test, and rescan local media folders |
+| \`velvet_list_adapters\` / \`velvet_sync_adapter\` | Inspect display-safe Jellyfin/Plex/WebDAV adapters and trigger sync |
+| \`velvet_list_plugins\` / \`velvet_install_plugin\` / \`velvet_remove_plugin\` | List, SHA-256-verified HTTPS install, or remove Wasm plugins |
+| \`velvet_update_status\` | Read-only cached release update status |
 
 ## HTTP
 

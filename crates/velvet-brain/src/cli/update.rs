@@ -259,11 +259,8 @@ pub(super) async fn run(cli: &CliOptions, options: UpdateOptions) -> Result<Outp
             .context("could not resolve current executable path")?,
     );
     let primary_exe = resolve_primary_binary(&current_exe);
-    let brain_config = config::load_brain(cli).ok();
-    let config_path = cli
-        .config_path
-        .clone()
-        .unwrap_or_else(config::default_config_path);
+    let brain_config = config::load_client_brain(cli).ok();
+    let config_path = super::config_path(cli);
 
     execute_update(
         &source,

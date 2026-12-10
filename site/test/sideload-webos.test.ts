@@ -89,15 +89,16 @@ function ipk(name: string, entries: TarEntry[]): string {
   return path;
 }
 
-test("--ipk uploads the given package and installs it under its own id and version", { skip }, () => {
+test("--ipk stages and uploads a private copy and installs it under its own id, version, and sha256", { skip }, () => {
   const path = ipk("velvet-webos.ipk", goodEntries());
   const result = run("--ipk", "velvet-webos.ipk", "--tv", "192.0.2.7", "--port", "22", "--user", "root");
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Using prebuilt: .*\[id=tv\.getvelvet version=1\.2\.3\]/);
+  assert.match(result.stdout, /Using prebuilt: .*\[id=tv\.getvelvet version=1\.2\.3 sha256=[0-9a-f]{12}\]/);
   assert.match(result.stdout, /Done: tv\.getvelvet v1\.2\.3 installed on 192\.0\.2\.7/);
   assert.equal(result.calls.length, 3, "upload, install, launch");
-  assert.ok(result.calls[0]!.endsWith(` ${path} root@192.0.2.7:/tmp/tv.getvelvet_1.2.3.ipk`), result.calls[0]);
-  assert.ok(result.calls[1]!.endsWith("bash -s -- tv.getvelvet /tmp/tv.getvelvet_1.2.3.ipk"), result.calls[1]);
+  assert.ok(!result.calls[0]!.includes(` ${path} `), "uploads staged copy instead of re-opening original path");
+  assert.match(result.calls[0]!, /\/package\.ipk root@192\.0\.2\.7:\/tmp\/tv\.getvelvet_1\.2\.3\.ipk$/);
+  assert.match(result.calls[1]!, /bash -s -- tv\.getvelvet \/tmp\/tv\.getvelvet_1\.2\.3\.ipk [0-9a-f]{64}$/);
   assert.ok(result.calls[2]!.includes('applicationManager/launch \'{"id":"tv.getvelvet"}\''), result.calls[2]);
 });
 
@@ -162,4 +163,18 @@ test("--ipk rejects build options and a missing path, and --help documents it", 
   const help = run("--help");
   assert.equal(help.status, 0);
   assert.match(help.stdout, /--ipk PATH/);
+
+  const dup = join(root, "dup-ar.ipk");
+  writeFileSync(
+    dup,
+    ar([
+      ["debian-binary", Buffer.from("2.0\n")],
+      ["data.tar.gz", tgz(goodEntries())],
+      ["data.tar.gz/", tgz(goodEntries())],
+    ]),
+  );
+  const dupRes = run("--ipk", dup, "--tv", "192.0.2.7", "--port", "22");
+  assert.equal(dupRes.status, 1);
+  assert.match(dupRes.stderr, /duplicate or invalid ar member/);
+  assert.deepEqual(dupRes.calls, []);
 });

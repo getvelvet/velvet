@@ -1,10 +1,12 @@
 {
   "permissions": {
     "deny": [
+      "Read(//**/secrets.toml)",
+      "Read(//**/admin.token)",
+      "Read(//**/first-run-setup.url)",
       "Read(**/secrets.toml)",
-      "Read(secrets.toml)",
       "Read(**/admin.token)",
-      "Read(admin.token)"
+      "Read(**/first-run-setup.url)"
     ]
   }
 }

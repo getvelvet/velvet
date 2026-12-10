@@ -105,7 +105,7 @@ impl FromStr for Key {
 
 pub(super) fn get(cli: &CliOptions, key: Option<Key>) -> Result<Output> {
     // Deliberately avoid loading or repairing the secrets file.
-    let c = config::load_brain(cli)?;
+    let c = config::load_client_brain(cli)?;
     let value = json!({
         "brain": {
             "name": c.name,

@@ -84,6 +84,16 @@ test("GET /llms-full.txt stands alone, with the whole playbook embedded", async 
   assert.ok(body.endsWith(`${fence}\n`));
 });
 
+test("GET /llms-full.txt documents every MCP tool declared in velvet-mcp/src/schema.rs", async () => {
+  const schemaSrc = readFileSync(join(site, "..", "crates/velvet-mcp/src/schema.rs"), "utf8");
+  const toolNames = [...schemaSrc.matchAll(/tool\(\s*"(velvet_[a-z0-9_]+)"/g)].map((m) => m[1]!);
+  assert.ok(toolNames.length >= 22, `found ${toolNames.length} MCP tools in schema.rs`);
+  const body = (await (await createApp().request("/llms-full.txt")).text()).replace(SKILL_MD, "");
+  for (const name of toolNames) {
+    assert.ok(body.includes(`\`${name}\``), `/llms-full.txt documents MCP tool ${name}`);
+  }
+});
+
 test("agent documents leave no unfilled placeholder and no stray escape", async () => {
   for (const path of ["/llms.txt", "/llms-full.txt"]) {
     const body = (await (await createApp().request(path)).text()).replace(SKILL_MD, "");

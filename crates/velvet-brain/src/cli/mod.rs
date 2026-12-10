@@ -1021,12 +1021,16 @@ impl std::error::Error for CliError {}
 
 pub fn error_exit_code(error: &anyhow::Error) -> u8 {
     error
-        .downcast_ref::<CliError>()
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<CliError>())
         .map_or(1, |err| err.exit_code)
 }
 
 pub fn print_error(json: bool, usage: bool, error: &anyhow::Error) {
-    let (code, hint) = if let Some(typed) = error.downcast_ref::<CliError>() {
+    let (code, hint) = if let Some(typed) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<CliError>())
+    {
         (
             typed.code.as_ref(),
             typed.hint.as_deref().unwrap_or(if typed.exit_code == 2 {
@@ -1050,14 +1054,71 @@ pub fn print_error(json: bool, usage: bool, error: &anyhow::Error) {
             None,
         );
     } else {
-        eprintln!("Error: {error:#}\n{hint}");
+        let message = sanitize_terminal_text(&format!("{error:#}"), 1024);
+        let hint = sanitize_terminal_text(hint, 512);
+        eprintln!("Error: {message}\n{hint}");
     }
 }
 
+fn sanitize_terminal_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = raw.chars().peekable();
+    let mut prev_space = true;
+    while let Some(ch) = chars.next() {
+        // Strip ANSI CSI (`ESC [ ... final`) and OSC (`ESC ] ... BEL/ST`) escape sequences.
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        }
+        if ch.is_control() || ch == '\u{007F}' {
+            if matches!(ch, '\n' | '\r' | '\t') && !prev_space && out.chars().count() < max_chars {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        prev_space = ch.is_whitespace();
+        out.push(ch);
+    }
+    out.trim_end().to_owned()
+}
+
 fn config_path(cli: &CliOptions) -> PathBuf {
-    cli.config_path
-        .clone()
-        .unwrap_or_else(crate::config::default_config_path)
+    crate::config::client_config_path(cli).unwrap_or_else(|_| crate::config::default_config_path())
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
@@ -1266,14 +1327,26 @@ impl BrainClient {
 
 async fn response_json<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
     let status = response.status();
+    let url = response.url().clone();
     if !status.is_success() {
+        let withheld_note = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && ambient_credentials_withheld(&url);
         if let Ok(body) = response_body(response, action, 16 * 1024).await
             && let Ok(error) = serde_json::from_slice::<velvet_proto::ApiErrorBody>(&body)
         {
+            let hint = match (error.hint, withheld_note) {
+                (Some(hint), true) => Some(Cow::Owned(format!(
+                    "{hint} Ambient env tokens were withheld for this remote --brain origin; set VELVET_BRAIN_URL to match."
+                ))),
+                (None, true) => Some(Cow::Borrowed(
+                    "Ambient env tokens were withheld for this remote --brain origin; set VELVET_BRAIN_URL to match.",
+                )),
+                (hint, false) => hint.map(Cow::Owned),
+            };
             return Err(CliError {
                 code: error.code.into(),
                 message: error.error,
-                hint: error.hint.map(Cow::Owned),
+                hint,
                 exit_code: 1,
             }
             .into());
@@ -1285,9 +1358,11 @@ async fn response_json<T: DeserializeOwned>(response: Response, action: &str) ->
                 } else {
                     "forbidden"
                 },
-                Some(
-                    "Use the local admin token or set VELVET_BRAIN_URL and the appropriate token.",
-                ),
+                Some(if withheld_note {
+                    "Ambient env tokens were withheld for this remote --brain origin; set VELVET_BRAIN_URL to match."
+                } else {
+                    "Use the local admin token or set VELVET_BRAIN_URL and the appropriate token."
+                }),
             ),
             StatusCode::NOT_FOUND => ("not_found", Some("Verify the brain URL and version.")),
             StatusCode::TOO_MANY_REQUESTS => ("rate_limited", Some("Wait before retrying.")),
@@ -1302,6 +1377,28 @@ async fn response_json<T: DeserializeOwned>(response: Response, action: &str) ->
     }
     let body = response_body(response, action, 4 * 1024 * 1024).await?;
     serde_json::from_slice(&body).map_err(|_| anyhow!("invalid {action} response"))
+}
+
+fn ambient_credentials_withheld(target: &Url) -> bool {
+    let any_token = [
+        "VELVET_ADMIN_TOKEN",
+        "VELVET_SETUP_TOKEN",
+        "VELVET_BEARER_TOKEN",
+        "VELVET_TOKEN",
+    ]
+    .iter()
+    .any(|name| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|val| !val.trim().is_empty())
+    });
+    if !any_token || is_loopback(target) {
+        return false;
+    }
+    std::env::var("VELVET_BRAIN_URL")
+        .ok()
+        .and_then(|raw| Url::parse(raw.trim()).ok())
+        .is_none_or(|configured| configured.origin() != target.origin())
 }
 
 async fn response_body(mut response: Response, action: &str, limit: usize) -> Result<Vec<u8>> {
@@ -1550,5 +1647,11 @@ mod tests {
             }
         ));
         assert!(parse(&["uninstall", "--systemd", "--launchd"]).is_err());
+    }
+
+    #[test]
+    fn terminal_sanitization_strips_ansi_osc_bidi_and_controls() {
+        let hostile = "\x1b[31mBad\x1b[0m \x1b]52;c;cHdu\x07\u{202E}txt\nline2\r\x00end";
+        assert_eq!(sanitize_terminal_text(hostile, 128), "Bad txt line2 end");
     }
 }

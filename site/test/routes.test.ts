@@ -427,7 +427,9 @@ test("GET /install.ps1 serves a PowerShell script with the documented headers an
   assert.match(script, /^[\x0A\x20-\x7E]*$/, "ASCII only so Windows PowerShell 5.1 cannot mis-decode it");
   assert.ok(script.includes("https://github.com/getvelvet/velvet/releases/latest/download"));
   assert.ok(script.includes("x86_64-pc-windows-msvc"));
-  assert.ok(script.includes("Invoke-WebRequest -Uri $source -OutFile $dest -UseBasicParsing -TimeoutSec 300"));
+  assert.ok(script.includes("$req.AllowAutoRedirect = $false"), "disables automatic redirects to block PS 5.1 HTTPS->HTTP downgrade");
+  assert.ok(script.includes("$req.Timeout = 300000"), "bounds download timeout");
+  assert.ok(script.includes("refusing non-HTTPS redirect"), "validates redirect targets stay HTTPS");
   assert.ok(script.includes("Tls12"));
   assert.ok(script.indexOf("Get-FileHash") < script.indexOf("ZipFile]::OpenRead"), "SHA-256 verified before reading zip");
   assert.ok(script.indexOf("ZipFile]::OpenRead") < script.indexOf("Expand-Archive"), "Zip Slip preflight runs before Expand-Archive");

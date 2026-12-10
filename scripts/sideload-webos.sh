@@ -82,7 +82,15 @@ if [[ "$BUILD_WASM" -eq 1 ]]; then
   node --test "$ROOT_DIR/client-tv/webos/tests/core-and-captions.test.mjs"
 fi
 
-# 1. Take a prebuilt .ipk as is (after checking it is a Velvet package), or pack one.
+STAGE_DIR=""
+cleanup_stage() {
+  if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then
+    rm -rf "$STAGE_DIR"
+  fi
+}
+trap cleanup_stage EXIT
+
+# 1. Take a prebuilt .ipk as is (staged privately and validated before upload), or pack one.
 if [[ -n "$IPK_ARG" ]]; then
   if [[ -L "$IPK_ARG" ]]; then
     echo "Error: --ipk must be a regular file, not a symlink: $IPK_ARG" >&2
@@ -92,20 +100,37 @@ if [[ -n "$IPK_ARG" ]]; then
     echo "Error: --ipk file not found (or not a regular file): $IPK_ARG" >&2
     exit 1
   fi
-  # Absolute, so neither scp nor python reads a leading dash or a colon in the name as syntax.
-  IPK_PATH="$(cd "$(dirname -- "$IPK_ARG")" && pwd)/$(basename -- "$IPK_ARG")"
-  IPK_META="$(python3 -I - "$IPK_PATH" <<'PYEOF'
-import io, json, re, sys, tarfile
+  STAGE_DIR="$(mktemp -d)"
+  STAGED_IPK="$STAGE_DIR/package.ipk"
+  IPK_META="$(python3 -I - "$IPK_ARG" "$STAGED_IPK" <<'PYEOF'
+import hashlib, io, json, os, re, stat, sys, tarfile
 
-path = sys.argv[1]
+src_path = sys.argv[1]
+dst_path = sys.argv[2]
 
 
 def refuse(why):
-    raise SystemExit(f"Error: refusing {path}: {why}")
+    raise SystemExit(f"Error: refusing {src_path}: {why}")
 
 
-with open(path, "rb") as fh:
-    raw = fh.read(128 * 1024 * 1024 + 1)
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+try:
+    fd = os.open(src_path, flags)
+except OSError as exc:
+    refuse(f"cannot open safely ({exc})")
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        refuse("not a regular file")
+    with os.fdopen(fd, "rb") as fh:
+        raw = fh.read(128 * 1024 * 1024 + 1)
+except BaseException:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    raise
+
 if len(raw) > 128 * 1024 * 1024:
     refuse("larger than 128 MiB")
 if not raw.startswith(b"!<arch>\n"):
@@ -115,14 +140,19 @@ members = {}
 pos = 8
 while pos + 60 <= len(raw):
     header = raw[pos : pos + 60]
-    if header[58:60] != b"`\n" or not re.fullmatch(rb"[0-9]+ *", header[48:58]):
+    if header[58:60] != b"\x60\n" or not re.fullmatch(rb"[0-9]+ *", header[48:58]):
         refuse("corrupt ar header")
     size = int(header[48:58])
     body = raw[pos + 60 : pos + 60 + size]
     if len(body) != size:
         refuse("truncated archive")
-    members[header[:16].decode("ascii", "replace").strip().rstrip("/")] = body
+    member_name = header[:16].decode("ascii", "replace").strip().rstrip("/")
+    if not member_name or member_name in members:
+        refuse(f"duplicate or invalid ar member {member_name!r}")
+    members[member_name] = body
     pos += 60 + size + size % 2
+if pos != len(raw):
+    refuse("trailing bytes in ar archive")
 if "data.tar.gz" not in members:
     refuse("no data.tar.gz inside")
 
@@ -154,11 +184,17 @@ if app_dirs != {app_id}:
     refuse("app id does not match the package layout")
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
     refuse(f"invalid version {version!r}")
-print(f"{app_id}|{version}")
+
+digest = hashlib.sha256(raw).hexdigest()
+out_fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(out_fd, "wb") as out_fh:
+    out_fh.write(raw)
+print(f"{app_id}|{version}|{digest}")
 PYEOF
 )"
-  IFS="|" read -r APP_ID APP_VERSION <<< "$IPK_META"
-  echo "Using prebuilt: $IPK_PATH ($(du -h "$IPK_PATH" | cut -f1)) [id=$APP_ID version=$APP_VERSION]"
+  IFS="|" read -r APP_ID APP_VERSION IPK_SHA256 <<< "$IPK_META"
+  IPK_PATH="$STAGED_IPK"
+  echo "Using prebuilt: $IPK_ARG ($(du -h "$IPK_PATH" | cut -f1)) [id=$APP_ID version=$APP_VERSION sha256=${IPK_SHA256:0:12}]"
 else
 if [[ ! -f "$APP_DIR/wasm/velvet_core.wasm" ]]; then
   echo "Error: $APP_DIR/wasm/velvet_core.wasm missing; rerun with --build, or pass a release package with --ipk" >&2
@@ -192,7 +228,7 @@ appinfo["inspectable"] = bool(debug_pkg)
 ALLOWED_TOP = {"appinfo.json", "index.html", "styles.css", "assets", "audio", "fonts", "js", "wasm"}
 
 def ar_entry(name: str, data: bytes) -> bytes:
-    hdr = f"{name:<16}{int(time.time()):<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n".encode("ascii")
+    hdr = f"{name:<16}{int(time.time()):<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}\x60\n".encode("ascii")
     return hdr + data + (b"\n" if len(data) % 2 else b"")
 
 def make_tgz(files: dict[str, bytes]) -> bytes:
@@ -312,10 +348,19 @@ echo "Uploading to ${SSH_USER}@${TV_IP}:${SSH_PORT}..."
 scp -O "${SCP_OPTS[@]}" "$IPK_PATH" "${SSH_USER}@${TV_IP}:${REMOTE_IPK}"
 
 echo "Installing ${APP_ID} v${APP_VERSION}..."
-ssh "${SSH_OPTS[@]}" "${SSH_USER}@${TV_IP}" bash -s -- "$APP_ID" "$REMOTE_IPK" <<'REMOTE_EOF'
+ssh "${SSH_OPTS[@]}" "${SSH_USER}@${TV_IP}" bash -s -- "$APP_ID" "$REMOTE_IPK" "${IPK_SHA256:-}" <<'REMOTE_EOF'
 set -euo pipefail
 APP_ID="$1"
 REMOTE_IPK="$2"
+EXPECTED_SHA256="${3:-}"
+if [[ -n "$EXPECTED_SHA256" ]] && command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA256="$(sha256sum "$REMOTE_IPK" | awk '{print $1}')"
+  if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+    rm -f "$REMOTE_IPK"
+    echo "Error: uploaded IPK SHA-256 mismatch on TV ($ACTUAL_SHA256 != $EXPECTED_SHA256)" >&2
+    exit 1
+  fi
+fi
 # Close any running instance BEFORE replacing files / rescanning so `handlesRelaunch: true`
 # does not keep serving stale JS/CSS/Wasm from an old WebAppMgr renderer in memory.
 # Always bind stdin to /dev/null because `luna-send` can consume stdin inside `bash -s`.

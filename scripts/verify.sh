@@ -131,7 +131,21 @@ run_cross_clippy() {
   installed="$(rustup target list --installed)"
   mkdir -p "$xcc"
   if command -v zig >/dev/null 2>&1; then
-    printf '#!/bin/sh\nexec zig cc -target x86_64-windows-gnu "$@"\n' > "$xcc/win-cc"
+    cat > "$xcc/win-cc" <<'WRAP'
+#!/bin/sh
+first=1
+for a in "$@"; do
+  if [ "$first" = 1 ]; then
+    set --
+    first=0
+  fi
+  case "$a" in
+    --target=x86_64-pc-windows-gnu) continue ;;
+  esac
+  set -- "$@" "$a"
+done
+exec zig cc -target x86_64-windows-gnu "$@"
+WRAP
     printf '#!/bin/sh\nexec zig cc -target aarch64-macos-none "$@"\n' > "$xcc/mac-arm-cc"
     chmod +x "$xcc/win-cc" "$xcc/mac-arm-cc"
   fi
@@ -168,9 +182,11 @@ run_cross_clippy() {
 
 run_rust_tests() {
   check_rust_version
-  echo "==> [rust] Workspace Clippy + fast unit tests (skipping compiled Wasm components)"
+  echo "==> [rust] Workspace Clippy + fast unit, CLI, and MCP tests (skipping compiled Wasm components)"
   (cd "$ROOT" && cargo clippy --workspace --all-targets --locked -- -D warnings)
   (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 cargo test --workspace --locked --lib)
+  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 cargo test --locked -p velvet-mcp --tests)
+  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 cargo test --locked -p velvet-brain --test cli -- --test-threads=2)
 }
 
 run_android_tests() {

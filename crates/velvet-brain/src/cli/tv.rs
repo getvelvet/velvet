@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::Serialize;
 use serde_json::json;
@@ -74,7 +74,13 @@ pub(super) async fn profile(
         .json(&patch)
         .send()
         .await
-        .map_err(|_| anyhow!("could not reach the Brain to update the TV profile"))?;
+        .map_err(|_| {
+            super::CliError::runtime(
+                "brain_unreachable",
+                "could not reach the Brain to update the TV profile",
+                Some("Start velvet-brain serve or verify --brain URL."),
+            )
+        })?;
     let profile: DeviceProfile = response_json(response, "TV profile update").await?;
     Ok(Output::new(&profile)?.human(format!("Updated the audio profile for {}.", profile.name)))
 }

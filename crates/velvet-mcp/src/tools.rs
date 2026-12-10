@@ -257,12 +257,15 @@ impl McpServer {
                     .await
             }
             "velvet_sync_adapter" => {
-                self.send(self.request_with_id(
-                    Method::POST,
-                    "api/v1/setup/adapters",
-                    string("id"),
-                    Some("sync"),
-                )?)
+                self.send(
+                    self.request_with_id(
+                        Method::POST,
+                        "api/v1/setup/adapters",
+                        string("id"),
+                        Some("sync"),
+                    )?
+                    .timeout(std::time::Duration::from_secs(120)),
+                )
                 .await
             }
             "velvet_list_plugins" => {

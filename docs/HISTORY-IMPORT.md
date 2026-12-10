@@ -22,7 +22,7 @@ velvet-brain import redlight ~/watched.db --dump-json history.json --dry-run
 velvet-brain import json history.json --brain http://brain:7420
 ```
 
-For AI agents connected over stdio MCP (`velvet-brain mcp`), use the `velvet_import_history` tool with canonical JSON `entries` or a `path` under the working directory (≤ 50 MiB).
+For AI agents connected over stdio MCP (`velvet-brain mcp`), use the `velvet_import_history` tool with canonical JSON `entries` or a relative `path` under a non-root working directory (≤ 50 MiB, no parent-directory traversal).
 
 ### Flags & Environment Defaults
 

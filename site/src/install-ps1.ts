@@ -80,13 +80,68 @@ export function installPs1(repo: Repo): string {
   try {
     [Net.ServicePointManager]::SecurityProtocol = $prevTls -bor [Net.SecurityProtocolType]::Tls12
 
+    function Download-HttpsFile {
+      param([string]$UriString, [string]$DestPath)
+      $current = [Uri]$UriString
+      for ($hop = 0; $hop -le 5; $hop++) {
+        if ($current.Scheme -ne 'https') {
+          throw "velvet: refusing non-HTTPS download URL ($($current.AbsoluteUri)). Nothing was installed."
+        }
+        $req = [System.Net.HttpWebRequest]::Create($current)
+        $req.AllowAutoRedirect = $false
+        $req.Timeout = 300000
+        $req.ReadWriteTimeout = 300000
+        $req.UserAgent = 'velvet-installer'
+        $resp = $null
+        try {
+          $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        } catch [System.Net.WebException] {
+          if ($_.Exception.Response) {
+            $resp = [System.Net.HttpWebResponse]$_.Exception.Response
+          } else {
+            throw
+          }
+        }
+        try {
+          $code = [int]$resp.StatusCode
+          if ($code -in @(301, 302, 303, 307, 308)) {
+            $loc = $resp.Headers['Location']
+            if ([string]::IsNullOrWhiteSpace($loc)) {
+              throw "velvet: redirect missing Location header ($($current.AbsoluteUri)). Nothing was installed."
+            }
+            $nextUri = $null
+            if (-not [Uri]::TryCreate($current, $loc, [ref]$nextUri) -or $nextUri.Scheme -ne 'https') {
+              throw "velvet: refusing non-HTTPS redirect ($loc). Nothing was installed."
+            }
+            $current = $nextUri
+            continue
+          }
+          if ($code -ne 200) {
+            throw "velvet: download failed with HTTP $code ($($current.AbsoluteUri)). Nothing was installed."
+          }
+          $inStream = $resp.GetResponseStream()
+          $outStream = [IO.File]::Create($DestPath)
+          try {
+            $inStream.CopyTo($outStream)
+          } finally {
+            $outStream.Dispose()
+            $inStream.Dispose()
+          }
+          return
+        } finally {
+          if ($resp) { $resp.Dispose() }
+        }
+      }
+      throw "velvet: too many redirects while downloading $UriString. Nothing was installed."
+    }
+
     foreach ($name in @($zipName, 'SHA256SUMS.txt')) {
       $source = "$base/$name"
       $dest = Join-Path $tmp $name
       if ($baseUri.IsFile) {
         Copy-Item -LiteralPath ([Uri]$source).LocalPath -Destination $dest
       } else {
-        Invoke-WebRequest -Uri $source -OutFile $dest -UseBasicParsing -TimeoutSec 300
+        Download-HttpsFile -UriString $source -DestPath $dest
       }
       if ($name -eq $zipName) { Write-Host "velvet: downloaded $zipName" }
     }

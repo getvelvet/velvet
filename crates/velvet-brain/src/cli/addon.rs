@@ -100,7 +100,7 @@ fn human_listing(builtin: bool, addons: &[AddonInfo]) -> String {
 }
 
 pub(super) async fn list(cli: &CliOptions, probe: bool) -> Result<Output> {
-    let config = config::load_brain(cli)?;
+    let config = config::load_client_brain(cli)?;
     // Read-only: never repairs permissions or writes the secrets file.
     let secrets = config::inspect_secrets(&config.secrets_path)?;
     let addons = if probe {
@@ -292,7 +292,7 @@ fn env_override_warning(id: &str) -> Option<String> {
 }
 
 pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output> {
-    let config = config::load_brain(cli)?;
+    let config = config::load_client_brain(cli)?;
     let scope = if options.allow_private_network {
         NetworkScope::PrivateOptIn
     } else {
@@ -379,7 +379,7 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
 }
 
 pub(super) async fn remove(cli: &CliOptions, id: String) -> Result<Output> {
-    let config = config::load_brain(cli)?;
+    let config = config::load_client_brain(cli)?;
     let removed = {
         let _lock = config::lock_for_update(&config.secrets_path)?;
         let mut secrets = config::read_secrets_file(&config.secrets_path)?;

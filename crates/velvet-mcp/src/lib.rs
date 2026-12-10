@@ -43,7 +43,7 @@ impl McpConfig {
     }
 
     /// Bind ambient credentials to VELVET_BRAIN_URL when configured. Without a
-    /// configured origin, only loopback can receive setup and admin credentials.
+    /// configured origin, only loopback can receive ambient credentials.
     pub fn from_env_for_brain(brain: Option<&str>) -> Self {
         Self::with_env(brain, credential_env)
     }
@@ -61,10 +61,8 @@ impl McpConfig {
         let scoped =
             origin_matches && (env_url.is_some() || parsed.as_ref().is_some_and(is_loopback));
         config.brain_url = target.to_owned();
-        if origin_matches {
-            config.bearer_token = env("VELVET_BEARER_TOKEN").or_else(|| env("VELVET_TOKEN"));
-        }
         if scoped {
+            config.bearer_token = env("VELVET_BEARER_TOKEN").or_else(|| env("VELVET_TOKEN"));
             config.setup_token = env("VELVET_SETUP_TOKEN");
             config.admin_token = env("VELVET_ADMIN_TOKEN");
         }
@@ -262,7 +260,10 @@ impl McpServer {
                     return invalid();
                 };
                 let empty = json!({});
-                let args = params.get("arguments").unwrap_or(&empty);
+                let args = match params.get("arguments") {
+                    Some(Value::Null) | None => &empty,
+                    Some(value) => value,
+                };
                 if let Err(reason) = schema::validate(&tool["inputSchema"], args) {
                     return Some(rpc_error(id, -32602, &reason));
                 }
@@ -352,7 +353,7 @@ mod tests {
             (None, None, true, true),
             (None, Some("http://127.0.0.1:9999"), true, true),
             (None, Some("http://[::ffff:127.0.0.1]:9999"), true, true),
-            (None, Some("https://brain.example"), true, false),
+            (None, Some("https://brain.example"), false, false),
             (Some("https://brain.example"), None, true, true),
             (
                 Some("https://brain.example:443/prefix"),

@@ -262,22 +262,6 @@ pub(crate) fn unix_user_dirs() -> Option<UserDirs> {
 /// Preferred per-user config path for fresh guided onboarding (`velvet-brain setup`).
 /// Uses `./velvet.toml` when it already exists in CWD (source checkouts), otherwise
 /// `~/.config/velvet/velvet.toml` on Unix or `%APPDATA%\Velvet\velvet.toml` on Windows.
-pub(crate) fn preferred_user_config_path() -> PathBuf {
-    let cwd = PathBuf::from("velvet.toml");
-    if cwd.exists() {
-        return cwd;
-    }
-    #[cfg(windows)]
-    if let Some(dirs) = windows_user_dirs() {
-        return dirs.config.join("velvet.toml");
-    }
-    #[cfg(not(windows))]
-    if let Some(dirs) = unix_user_dirs() {
-        return dirs.config.join("velvet.toml");
-    }
-    cwd
-}
-
 /// Default config path when `--config` is omitted.
 ///
 /// Uses `./velvet.toml` when present in the working directory (source checkouts).

@@ -48,8 +48,8 @@ Also:
 - Never put keys in command-line arguments, environment variables, compose files, or shell history on
   the user's behalf. No `velvet-brain` flag takes a secret (`--token`, `--setup-token`, and
   `--client-secret` no longer exist). Credentials for a remote brain come from environment variables
-  the **user** sets: `VELVET_ADMIN_TOKEN`, `VELVET_BEARER_TOKEN` (or `VELVET_TOKEN`),
-  `VELVET_SETUP_TOKEN`, and `VELVET_TRAKT_CLIENT_SECRET`.
+  the **user** sets (bound to `VELVET_BRAIN_URL`): `VELVET_ADMIN_TOKEN`, `VELVET_BEARER_TOKEN`
+  (or `VELVET_TOKEN`), and `VELVET_SETUP_TOKEN`. (`VELVET_TRAKT_CLIENT_SECRET` is loopback/brain-host only.)
 - Setup links carry their token after `#` (`/remote#setup?token=…`), so it never reaches a server log.
   The web remote ignores old `?setup_token=…` links; mint a fresh one instead.
 - If the user pastes a key anyway: don't repeat it, don't use it. Tell them it's now in the chat
@@ -375,11 +375,11 @@ broadcast; other apps on the TV can't. `velvet-brain tv sideload --brain-url` ru
 
 ### LG webOS TV (Preview)
 
-Enable Developer Mode on the TV and set up SSH access from the host. From a Velvet checkout, install the prebuilt release package:
+Enable Developer Mode on the TV and set up SSH access from the host (`~/.config/velvet/webos_tv_key` by default, or pass `--key PATH`). From a Velvet checkout, install the prebuilt release package:
 
 ```bash
 curl -fsSLO https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk
-bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv <tv-ip>
+bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv <tv-ip> [--key PATH]
 ```
 
 This installs and launches the app without rebuilding Zig/Wasm. Connect it to the brain on the same LAN and confirm the TV appears in `velvet_list_devices` or `velvet doctor --json`.

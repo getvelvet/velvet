@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -166,7 +166,13 @@ async fn upload(client: &BrainClient, rows: &[WatchProgress], batch_size: usize)
             let response = client.request(Method::POST, "/api/v1/progress/batch")
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(std::mem::take(&mut batch)).send().await
-                .map_err(|_| anyhow!("could not reach the brain's progress batch endpoint"))?;
+                .map_err(|_| {
+                    super::CliError::runtime(
+                        "brain_unreachable",
+                        "could not reach the brain's progress batch endpoint",
+                        Some("Start velvet-brain serve or verify --brain URL."),
+                    )
+                })?;
             let receipt: Receipt = response_json(response, "history import").await?;
             if receipt.upserted > count {
                 bail!("invalid history import count");
