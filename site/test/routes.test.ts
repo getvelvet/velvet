@@ -18,7 +18,7 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
   assert.equal(response.status, 200);
   assert.match(response.headers.get("Content-Type") ?? "", /^text\/html; charset=utf-8/);
   const html = await response.text();
-  assert.match(html, /Press play\. <span class="hero-line">It just starts\.<\/span>/);
+  assert.match(html, /Your home cinema <span class="hero-line">on every screen\.<\/span>/);
   for (const dye of ["oxblood", "ochre", "teal", "bottle", "rust"]) {
     assert.match(html, new RegExp(`id="dye-${dye}" value="${dye}"`));
   }
@@ -59,7 +59,7 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, LG webOS 
   assert.ok(html.includes("Shipped in V1 Preview"));
   // Media-server libraries and the household Saved list shipped: they sit in the ledger, and the
   // shipped track is no longer offered as a roadmap vote (its key stays valid for stored votes).
-  assert.ok(html.includes("Jellyfin, Plex &amp; WebDAV libraries") && html.includes("Saved list"));
+  assert.ok(html.includes("Jellyfin, Plex, or WebDAV") && html.includes("Saved list"));
   assert.ok(!html.includes('value="media_adapters"'));
   assert.equal(html.match(/name="feature_keys"/g)?.length, 3);
 });
@@ -714,7 +714,7 @@ test("GET / leads with core value and Install before the slim Swatch separator",
   assert.ok(featuresIdx < installIdx, "Install follows core advantages");
   assert.ok(installIdx < galleryIdx, "Install sits above gallery");
   assert.ok(galleryIdx < swatchIdx && swatchIdx < roadmapIdx, "Swatch Book is a slim separator lower on the page");
-  assert.ok(html.includes("Away, with nothing to set up"));
+  assert.ok(html.includes("Cloud instance") && html.includes("already works today with Tailscale"));
   assert.ok(html.includes('href="/away"'));
 });
 
@@ -723,14 +723,14 @@ test("GET /away renders zero-knowledge launcher and /connect, /travel, /remote 3
   const res = await app.request("/away");
   assert.equal(res.status, 200);
   const html = await res.text();
-  assert.ok(html.includes("Your Velvet, from anywhere."));
+  assert.ok(html.includes("Reach Velvet away from home."));
   assert.ok(html.includes("http://100.101.102.103:7420/remote"));
   assert.ok(html.includes("http://&lt;tailscale-address&gt;:7420/remote"));
   assert.ok(html.includes("data-away-form novalidate hidden"), "form stays hidden without JS so GET cannot leak addresses");
   assert.ok(html.includes("Didn’t open?"));
   assert.ok(html.includes("On a hotel TV"));
   assert.ok(html.includes("Ask your home AI agent"));
-  assert.ok(html.includes("A lock icon and a shorter address"));
+  assert.ok(html.includes("HTTPS and a shorter address"));
   assert.ok(html.includes("What this page knows"));
 
   for (const alias of ["/connect", "/travel", "/remote"]) {
