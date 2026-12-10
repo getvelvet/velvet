@@ -134,7 +134,7 @@ test("GET /sitemap.xml lists the public pages, each of which answers 200, and ro
   const xml = await response.text();
   assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'));
   const locs = [...xml.matchAll(/<url><loc>([^<]+)<\/loc><\/url>/g)].map((match) => match[1]!);
-  assert.deepEqual(locs, ["/", "/away", "/cla", "/llms.txt", "/llms-full.txt", "/SKILL.md"].map((path) => `https://getvelvet.tv${path}`));
+  assert.deepEqual(locs, ["/", "/for", "/for/stremio", "/for/debrid", "/for/jellyfin", "/for/plex", "/for/kodi", "/for/local-libraries", "/away", "/cla", "/llms.txt", "/llms-full.txt", "/SKILL.md"].map((path) => `https://getvelvet.tv${path}`));
   assert.equal(SITEMAP_PATHS.length, locs.length);
   for (const loc of locs) assert.equal((await app.request(new URL(loc).pathname)).status, 200, loc);
 

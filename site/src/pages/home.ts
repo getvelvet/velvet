@@ -188,11 +188,10 @@ export function renderHome(model: HomeModel): string {
 <section class="section" id="your-setup" aria-labelledby="your-setup-title">
   <div class="wrap">
     <div class="section-head">
-      <h2 id="your-setup-title">What does Velvet mean for you?</h2>
-      <p class="section-lede">Start with the setup you already know. See what you keep, what changes, and how to connect.</p>
+      <h2 id="your-setup-title">Already have a setup?</h2>
+      <p class="section-lede">Velvet connects to what you already use. Pick yours to see what carries over.</p>
     </div>
     ${guideList()}
-    <p class="guide-index-link"><a href="/for">Explore all setups</a></p>
   </div>
 </section>
 

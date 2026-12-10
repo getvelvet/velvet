@@ -3,6 +3,7 @@
 // the same public information as the pages, in a form that needs no HTML scraping.
 
 import { PROVIDER_PACK_URL } from "./env.ts";
+import { GUIDE_PATHS } from "./pages/guides.ts";
 import { groupCode } from "./pages/home.ts";
 import { SKILL_DESCRIPTION, SKILL_MD, SKILL_NAME, SKILL_SHA256 } from "./skill-text.ts";
 
@@ -414,6 +415,7 @@ ${GOLDEN_RULE}
 
 ## More
 
+- [Coming from Stremio, Jellyfin, Plex, Kodi, debrid, or your own files](${m.origin}/for)
 - [Away from home](${m.origin}/away)
 ${linksSection(m)}
 `;
@@ -474,7 +476,7 @@ export function agentSkillsIndex(origin: string): string {
   return `${JSON.stringify(index, null, 2)}\n`;
 }
 
-export const SITEMAP_PATHS = ["/", "/away", "/cla", "/llms.txt", "/llms-full.txt", "/SKILL.md"];
+export const SITEMAP_PATHS = ["/", ...GUIDE_PATHS, "/away", "/cla", "/llms.txt", "/llms-full.txt", "/SKILL.md"];
 
 export function sitemapXml(origin: string): string {
   const escaped = origin.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
