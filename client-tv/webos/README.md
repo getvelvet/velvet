@@ -4,7 +4,7 @@ Zero-framework, 60 fps hardware-composited **Projection Room × Monolith** TV cl
 
 ## Architecture & Hardware Benchmarks (LG `50UR8000AUA`, webOS 25 / SDK `10.3.1`)
 
-Before building `client-tv/webos`, a 4-model Architecture Council ran a hardware falsification spike directly on a 1.2 GB RAM LG `50UR8000AUA` (PowerVR B-Series BXE-4-32, Chromium 120 `WebAppMgr`):
+Before building `client-tv/webos`, we ran a hardware falsification spike directly on a 1.2 GB RAM LG `50UR8000AUA` (PowerVR B-Series BXE-4-32, Chromium 120 `WebAppMgr`):
 
 - **Why GPU-composited DOM over WebGL 2.0:** While `client-tv/engine` compiled cleanly to `wasm32-freestanding` (1.5 MB, `0.50 ms` p50 layout CPU), full-screen 1080p WebGL 2.0 fragment passes on PowerVR BXE-4-32 peaked at `22.1 fps` (`66.8 ms` p95), whereas Chromium's threaded GPU-composited DOM (`translate3d` rails, zero `backdrop-filter`) held a locked **`59.2 fps` (`16.8 ms` p95)** with ~45–77 MB renderer RSS.
 - **Zero-copy 4K HDR10 MKV direct play:** LG's Starfish `<video>` (`UMSExtension`) direct-plays raw 4K 10-bit HEVC/AV1/VP9 HDR10 + AC-3/E-AC-3 `.mkv` streams straight from Debrid with zero transcoding, enumerates & live-switches embedded MKV audio tracks via `video.audioTracks`, and runs with `#app` hidden (`display: none`) during playback for zero UI compositing cost.

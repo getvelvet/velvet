@@ -1,8 +1,8 @@
 //! Shared Forced + Full subtitle classification and WebVTT/SRT interval-sweep merging.
 //!
-//! Mirrors the Fire TV `ForcedOverlayMerger` rules agreed by the 3-model council:
+//! Mirrors the Fire TV `ForcedOverlayMerger` rules:
 //! - Two-sided classification + alignment gate (safe against truncated partials and wrong-cut subs).
-//! - Team-Fable policy: strict gap + SDH-placeholder yield (never stacks two tracks simultaneously).
+//! - Never-stack policy: strict gap + SDH-placeholder yield (never stacks two tracks simultaneously).
 //! - 5-second recent-primary history + sticky per-cue duplicate suppression for offset tails.
 //! - Half-open `[start_ms, end_ms)` integer-millisecond sweep with session offset applied once.
 
@@ -406,7 +406,7 @@ pub fn classify_forced_companion(
     }
 }
 
-/// Team-Fable never-stack half-open `[start, end)` interval-sweep merger.
+/// Never-stack half-open `[start, end)` interval-sweep merger.
 ///
 /// Full owns its dialogue intervals; Forced fills gaps and yields bracketed SDH placeholder cues,
 /// with 5 s recent-primary sticky duplicate suppression and anti-flicker fragment filtering.

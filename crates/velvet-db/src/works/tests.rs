@@ -2436,7 +2436,7 @@ async fn hot_paths_stay_memory_only_and_dual_writes_stay_fast() {
 }
 
 // ---------------------------------------------------------------------------
-// Triad-review hardening (Gemini 4 Neon / GPT-6.2 Sol)
+// Review hardening regressions (batch 1)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -2664,7 +2664,7 @@ async fn tokenizer_version_bumps_rebuild_title_tokens_once() {
 }
 
 // ---------------------------------------------------------------------------
-// Implementation-review regressions (GPT-6.2 Sol probes)
+// Review hardening regressions (batch 2)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -3086,7 +3086,7 @@ async fn sparse_catalog_writes_promote_from_the_merged_item() {
 }
 
 // ---------------------------------------------------------------------------
-// Re-check regressions (GPT-6.2 Sol, second pass)
+// Review hardening regressions (batch 3)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -3299,7 +3299,7 @@ async fn a_complete_capped_spine_is_not_reported_as_truncated() {
 }
 
 // ---------------------------------------------------------------------------
-// Re-check #2 regressions (GPT-6.2 Sol, third pass)
+// Review hardening regressions (batch 4)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -3391,7 +3391,7 @@ fn frontier_prefers_known_progress_later_in_the_current_season() {
 }
 
 // ---------------------------------------------------------------------------
-// Re-check #3 regressions (GPT-6.2 Sol, fourth pass)
+// Review hardening regressions (batch 5)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -3494,7 +3494,7 @@ async fn existing_long_titles_stay_editable_and_legacy_titles_are_never_blank() 
 }
 
 // ---------------------------------------------------------------------------
-// Gemini 4 Neon implementation-review regressions (via the Governor)
+// Review hardening regressions (batch 6)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -3738,7 +3738,7 @@ async fn blank_titles_from_earlier_builds_are_repaired_on_open() {
 }
 
 // ---------------------------------------------------------------------------
-// Re-check #5 changes (GPT-6.2 Sol)
+// Review hardening regressions (batch 7)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]

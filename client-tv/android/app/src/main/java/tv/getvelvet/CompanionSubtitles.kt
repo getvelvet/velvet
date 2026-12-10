@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Automatic Forced + Full subtitle companion overlay for Fire TV (Media3 1.6.1).
  *
- * Design agreed by the 3-model architecture council (Fable 5.2, Opus 5.5, Sol 6.2):
+ * Design:
  * 1. Two plain stock [TextRenderer]s, keeping Media3's concrete `TextRenderer` hooks intact.
  * 2. [CompanionTrackSelector] subclasses [DefaultTrackSelector] with a [CompanionTrackSelectionFactory]
  *    that binds the second text renderer *after* overrides and disabled-type nulling, and *before*
@@ -513,7 +513,7 @@ class DualTextCueBridge(
 }
 
 /**
- * Stateful main-thread cue merger implementing the council's Team-Fable policy:
+ * Stateful main-thread cue merger implementing the never-stack forced-overlay policy:
  * - Strict gap + SDH-placeholder yield (never stacks two subtitle tracks simultaneously).
  * - Any bitmap cue on either side -> strict gap-fill only.
  * - 5-second recent-primary history + sticky per-cue duplicate suppression so ±300 ms offset

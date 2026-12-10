@@ -1,4 +1,4 @@
-//! End-to-end tests for GitHub issue #106 (Backend & CLI):
+//! End-to-end tests for Local Library Management & Setup APIs:
 //! - Local Library Management Setup API (`/api/v1/setup/local-libraries*`),
 //!   OS-specific pre-flight diagnostics, atomic `velvet.toml` persistence,
 //!   live scanner hot-reload, lease-bound ticket revocation, single-flight

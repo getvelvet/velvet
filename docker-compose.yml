@@ -9,7 +9,7 @@
 # Force a local build with:  docker compose up -d --build
 #
 # Config lives in ./config (velvet.toml + secrets.toml, 0600); the database,
-# artwork cache, and device profiles live in ./data. Both survive upgrades:
+# artwork cache, device profiles, and installed plugins live in ./data. Both survive upgrades:
 #   docker compose pull && docker compose up -d
 
 name: velvet

@@ -106,9 +106,9 @@ pub struct ReadAheadConfig {
     pub auto_min_size_gib: u32,
     /// Stop issuing new prefetch chunks after this many seconds with no client reads (default `5`).
     pub pause_after_secs: u64,
-    /// Evict idle ring buffers after this many seconds with no client reads (default `30`).
+    /// Evict idle ring buffers after this many seconds with no client reads (default `60`).
     pub evict_after_secs: u64,
-    /// Base stalled-frontier hedge delay in milliseconds (clamped `50..=10_000`; default `400`).
+    /// Base stalled-frontier hedge delay in milliseconds (clamped `50..=10_000`; default `1200`).
     pub hedge_delay_ms: u64,
     /// Optional per-provider concurrency overrides from `[debrid.<provider>] readahead_workers`.
     #[serde(default)]

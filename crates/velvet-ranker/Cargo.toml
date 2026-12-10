@@ -1,9 +1,13 @@
 [package]
 name = "velvet-ranker"
+description = "Zero-allocation release parser and hardware-aware stream ranker for Velvet Brain"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
 
 [dependencies]
 velvet-proto = { path = "../velvet-proto" }

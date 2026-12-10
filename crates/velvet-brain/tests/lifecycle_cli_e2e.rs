@@ -1,4 +1,4 @@
-//! End-to-end integration tests for issue #111:
+//! End-to-end integration tests for system update checks and `velvet-brain setup`:
 //! - `GET /api/v1/system/update` & `DiagnosticsReport.update` (auth, cache-only reads, opt-out)
 //! - `velvet-brain setup` (idempotent user scaffolding, live Brain setup-link minting, QR/JSON)
 //! - `velvet-brain uninstall` (default preservation, `--dry-run`, `--purge-data` confirmation & allowlist)

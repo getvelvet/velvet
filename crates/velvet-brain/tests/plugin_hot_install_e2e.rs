@@ -1,5 +1,5 @@
 //! What a plugin hot-install costs on a live brain, and what it leaves in the
-//! precompiled-artifact cache (issues #110, #120, #121).
+//! precompiled-artifact cache.
 //!
 //! The Cranelift / engine / artifact counters are process-wide, so this file
 //! holds exactly one test: nothing else in the process can move them.

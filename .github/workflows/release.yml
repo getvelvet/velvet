@@ -1916,6 +1916,8 @@ jobs:
             type=raw,value=latest,enable=${{ steps.alias-policy.outputs.promote_latest == 'true' }}
           labels: |
             org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.source=https://github.com/getvelvet/velvet
+            org.opencontainers.image.licenses=AGPL-3.0-only AND MIT
 
       - name: Build + push linux/amd64, linux/arm64
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
@@ -1925,6 +1927,7 @@ jobs:
           push: true
           tags: ${{ steps.tags.outputs.tags }}
           labels: ${{ steps.tags.outputs.labels }}
+          annotations: ${{ steps.tags.outputs.annotations }}
           build-args: |
             BRAIN_SOURCE=prebuilt
             VELVET_PLUGINS=prebuilt

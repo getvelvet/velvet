@@ -1,9 +1,13 @@
 [package]
 name = "velvet-brain"
+description = "Headless Velvet streaming brain: Axum control plane, LAN/mDNS discovery, playback proxy, web remote, and CLI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
 
 [dependencies]
 anyhow.workspace = true

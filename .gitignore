@@ -16,10 +16,27 @@ plugins/**/target/
 *.component.wasm
 *.wasm.tmp
 
-# Local runtime & secrets — NEVER commit credentials or user databases
+# Local runtime, signing material & secrets — NEVER commit credentials or user databases
 secrets.toml
+velvet.toml
+admin.token
+tv-pairing-code
+first-run-setup.url
+brain-identity.pk8
+brain-trust.json
 .env
+.env.*
 *.local.toml
+*.jks
+*.keystore
+*.p12
+*.p8
+*.pfx
+*.pem
+*.key
+*.pk8
+*.mobileprovision
+*.db
 velvet.db
 velvet.db-*
 *.db-shm

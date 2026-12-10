@@ -1,9 +1,13 @@
 [package]
 name = "velvet-artwork"
+description = "Pre-sized artwork cache, ETC2/VET2 texture encoding, and adaptive palette extraction for Velvet Brain"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
 
 [dependencies]
 anyhow.workspace = true

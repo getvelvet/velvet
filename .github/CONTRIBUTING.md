@@ -67,7 +67,9 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 | `plugins/` | MoonBit → WIT | 3 core catalog/metadata plugins (`tmdb`, `trakt`, `anilist`) + test fixtures under `fixtures/`; optional scraper/debrid plugins live in [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) (MIT) |
 | `client-tv/engine` | Zig + Clay + GLES 3.0 | TV cinema UI engine, build-time pre-baked LZ4 font atlas, shader binary cache, headless EGL simulator |
 | `client-tv/android` | Kotlin + Media3 | Zero-GMS Android TV / Fire TV shell, JNI bridge, zero-copy `SurfaceView`, Projection Glass subtitles |
+| `client-tv/webos` | Wasm32 + JS/CSS | LG webOS 6+ TV shell (`wasm32` Zig core + retained-DOM cinema UI) |
 | `web-remote/` | Vanilla HTML/CSS/JS | Self-hosted zero-install companion PWA and `/remote#setup` wizard |
+| `site/` | TypeScript (Cloudflare Worker) | `getvelvet.tv` landing page, hosted installers (`/install.sh`, `/install.ps1`, `/apk`), roadmap probe, and 1-click `/cla` |
 | `assets/brand/` | SVG / PNG | Nap × Oxblood (v3) brand identity assets (Notched Swatch mark, wordmark) and usage rules |
 
 ---

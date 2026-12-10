@@ -100,7 +100,7 @@ pub struct PlanMedia {
 }
 
 /// Start a Watch Here session directly on a phone or desktop browser without an
-/// active TV (`POST /api/v1/watch`, Issue #76). Carries no URL-capable fields:
+/// active TV (`POST /api/v1/watch`). Carries no URL-capable fields:
 /// `media.stream_id` only references server-owned candidates or addon tickets.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WatchStartRequest {

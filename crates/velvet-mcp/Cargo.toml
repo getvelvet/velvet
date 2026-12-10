@@ -1,9 +1,13 @@
 [package]
 name = "velvet-mcp"
+description = "Stdio Model Context Protocol (MCP) server for Velvet Brain setup, diagnostics, and playback control"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
 
 [dependencies]
 anyhow.workspace = true

@@ -1203,7 +1203,7 @@ impl Why {
     /// One quiet line of hardware truth for a source-picker row on this TV:
     /// `[dynamic range] · [audio] · [Dual audio] · [Community pick | source]`.
     ///
-    /// Copy follows the UI/UX triad ruling against `docs/BRAND-LANGUAGE.md`:
+    /// Copy follows `docs/BRAND-LANGUAGE.md`:
     /// the row already shows resolution, so the line does not; dynamic range is
     /// what this display will actually show; audio names the track Velvet
     /// selects for the room's output (the optical badge says what reaches the

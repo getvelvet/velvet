@@ -1,9 +1,13 @@
 [package]
 name = "velvet-db"
+description = "Embedded Turso database layer for Velvet watch history, pins, palettes, devices, and schema migrations"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
 
 [dependencies]
 anyhow.workspace = true

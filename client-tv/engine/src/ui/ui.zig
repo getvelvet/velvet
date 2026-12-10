@@ -4529,7 +4529,7 @@ pub const VelvetUi = struct {
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.fade(theme.COLOR_DIVIDER, a) });
         close();
 
-        // Inline two-stop starting-point cue row (Fable 5.2): Left/Right picks From Beginning vs Resume without stacking a second modal
+        // Inline two-stop starting-point cue row: Left/Right picks From Beginning vs Resume without stacking a second modal
         if (has_cue) {
             self.buildSourcePickerCueRow(app, a);
         }
@@ -4742,7 +4742,7 @@ pub const VelvetUi = struct {
     }
 
     // =========================================================================
-    // "THE CUE" — LOWER-THIRD TWO-STOP TIMELINE (Fable 5.2 + <18% stepped bridge)
+    // "THE CUE" — LOWER-THIRD TWO-STOP TIMELINE (<18% stepped bridge)
     // =========================================================================
     fn buildResumePromptModal(self: *VelvetUi, app: *const core.AppState) void {
         const rp = &app.resume_prompt;

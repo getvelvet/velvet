@@ -229,10 +229,11 @@ RUN apt-get update \
  && useradd --uid "${VELVET_UID}" --gid velvet --home-dir /config --no-create-home \
       --shell /usr/sbin/nologin velvet \
  && mkdir -p /config /data /usr/share/velvet/plugins \
- && chown velvet:velvet /config /data /usr/share/velvet/plugins
+ && chown velvet:velvet /config /data \
+ && chmod 0755 /usr/share/velvet/plugins
 
 COPY --from=brain /out/velvet-brain /usr/local/bin/velvet-brain
-COPY --chown=${VELVET_UID}:${VELVET_GID} --from=plugins /out/ /usr/share/velvet/plugins/
+COPY --chmod=0644 --from=plugins /out/ /usr/share/velvet/plugins/
 COPY web-remote/ /usr/share/velvet/web-remote/
 COPY docs/velvet.example.toml /usr/share/velvet/velvet.example.toml
 COPY LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE /usr/share/velvet/
@@ -268,6 +269,19 @@ MSG
   done
 fi
 
+# Keep bundled core plugins refreshed in the persistent plugins dir (/data/plugins by default)
+# so user-installed companion plugins survive container upgrades and work under any VELVET_UID.
+plugins_dir="${VELVET_PLUGINS_DIR:-/data/plugins}"
+if [ "$plugins_dir" != /usr/share/velvet/plugins ]; then
+  if [ "$needs_write" = 1 ] || [ -w "$plugins_dir" ] || [ -w "$(dirname "$plugins_dir")" ]; then
+    mkdir -p "$plugins_dir"
+    for wasm in /usr/share/velvet/plugins/*.component.wasm; do
+      [ -f "$wasm" ] || continue
+      cp -f "$wasm" "$plugins_dir/$(basename "$wasm")"
+    done
+  fi
+fi
+
 # First run: scaffold velvet.toml + secrets.toml (0600) and detect LAN/Tailscale URLs.
 # Container paths always come from VELVET_* env, so scaffolded relative paths are harmless.
 case "$1" in serve|-*) first_run_cmd=1 ;; *) first_run_cmd=0 ;; esac
@@ -286,7 +300,7 @@ EOF
 ENV HOME=/config \
     VELVET_BIND_ADDR=0.0.0.0:7420 \
     VELVET_DATA_DIR=/data \
-    VELVET_PLUGINS_DIR=/usr/share/velvet/plugins \
+    VELVET_PLUGINS_DIR=/data/plugins \
     VELVET_SECRETS_PATH=/config/secrets.toml \
     VELVET_WEB_REMOTE_DIR=/usr/share/velvet/web-remote \
     VELVET_HEALTH_URL=http://127.0.0.1:7420/health \

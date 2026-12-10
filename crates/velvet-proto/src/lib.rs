@@ -580,7 +580,7 @@ impl DeviceProfile {
 
     /// Neutral fallback profile when resolving streams without a registered device or
     /// explicit browser `ScreenCaps`. Avoids hardware-specific Dolby Vision, optical
-    /// audio, or model-keyed outcome history assumptions (Issue #80).
+    /// audio, or model-keyed outcome history assumptions.
     pub fn generic(device_id: impl Into<String>) -> Self {
         Self {
             device_id: device_id.into(),
@@ -604,7 +604,7 @@ impl DeviceProfile {
         }
     }
 
-    /// Browser-specific ranking profile derived from measured `ScreenCaps` (Issue #76).
+    /// Browser-specific ranking profile derived from measured `ScreenCaps`.
     /// Leaves `model` empty so browser resolves never inherit TV `release_outcomes`.
     pub fn for_screen(screen: &ScreenCaps, max_bitrate_mbps: u16) -> Self {
         let hevc = screen.hevc || screen.hevc_10.unwrap_or(false);
@@ -756,7 +756,7 @@ pub struct StreamResolveRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_mode: Option<String>,
     /// Measured browser capabilities when ranking for a phone or desktop screen
-    /// directly without a target TV (Issue #76).
+    /// directly without a target TV.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<ScreenCaps>,
 }

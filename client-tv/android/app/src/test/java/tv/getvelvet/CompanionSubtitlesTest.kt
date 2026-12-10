@@ -53,7 +53,7 @@ class CompanionSubtitlesTest {
 
     @Test
     fun `Media3 version pin matches verified 1_6_1 DefaultTrackSelector ordering`() {
-        // Council upgrade guard: CompanionTrackSelector relies on DefaultTrackSelector.selectTracks
+        // Media3 upgrade guard: CompanionTrackSelector relies on DefaultTrackSelector.selectTracks
         // invoking createTrackSelections after overrides/disabled-nulling and before configs[].
         assertEquals("1.6.1", MediaLibraryInfo.VERSION)
     }
@@ -199,7 +199,7 @@ class CompanionSubtitlesTest {
         )
         assertEquals(listOf("Bring me the Baron."), yielded.map { it.text.toString() })
 
-        // 3. Real English dialogue + distinct Forced line -> Team-Fable never-stack keeps primary only.
+        // 3. Real English dialogue + distinct Forced line -> never-stack policy keeps primary only.
         val noStack = merger.merge(
             listOf(cue("Hold the ridge.")),
             listOf(cue("ARRAKEEN")),

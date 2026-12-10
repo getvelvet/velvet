@@ -1,6 +1,6 @@
 #![recursion_limit = "256"]
 
-//! End-to-end mock-server integration test suite for Issue #102:
+//! End-to-end mock-server integration test suite for
 //! Jellyfin, Plex, and WebDAV media-server adapters.
 //!
 //! Exercises full Brain HTTP flows without any external network access:

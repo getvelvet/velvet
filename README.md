@@ -102,14 +102,14 @@ The [setup skill](skills/velvet-setup/SKILL.md) chooses Docker or a prebuilt bin
 ### Docker
 
 ```bash
-git clone https://github.com/getvelvet/velvet.git && cd velvet
-mkdir -p config data                                   # create these yourself so you own them
-docker compose up -d                                   # pulls multi-arch ghcr.io image (or builds locally)
-docker compose exec velvet velvet doctor               # what's configured, what's missing, what's next
-docker compose exec velvet velvet setup-url            # open the link to add provider keys
+git clone --depth 1 https://github.com/getvelvet/velvet.git && cd velvet
+mkdir -p config data                                                 # create these yourself so you own them
+VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d         # pulls multi-arch ghcr.io image (or builds locally)
+docker compose exec velvet velvet doctor                             # what's configured, what's missing, what's next
+docker compose exec velvet velvet setup-url                          # open the link to add provider keys
 ```
 
-Config lives in `./config`, and the database and artwork cache live in `./data`. On Docker Desktop (macOS/Windows), swap `network_mode: host` for the commented `ports:` block in `docker-compose.yml` (see [Docker networking](#docker-networking-synology-macos-windows)).
+Config lives in `./config`, and the database, artwork cache, and installed plugins live in `./data`. On Docker Desktop (macOS/Windows), swap `network_mode: host` for the commented `ports:` block in `docker-compose.yml` (see [Docker networking](#docker-networking-synology-macos-windows)).
 
 ### Prebuilt binary
 
@@ -128,6 +128,10 @@ irm https://getvelvet.tv/install.ps1 | iex
 Each archive bundles `velvet-brain` (plus windowless `velvet-brainw.exe` on Windows), the three core plugins, `velvet.example.toml`, and `SHA256SUMS.txt`. To add the Wasm scraper and debrid plugins, run `velvet-brain plugin install https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz` ([provider pack docs](https://github.com/getvelvet/provider-pack)).
 
 ```bash
+# One-command interactive setup (scaffolds config, installs background service, prints setup link/QR)
+velvet-brain setup
+
+# Or wire it step-by-step:
 cfg=~/.config/velvet/velvet.toml                                          # default on Windows: %APPDATA%\Velvet\velvet.toml
 velvet-brain init --config "$cfg"                                         # scaffolds velvet.toml + private secrets.toml
 velvet-brain config set brain.plugins_dir "$HOME/.local/share/velvet/plugins" --config "$cfg"
@@ -177,7 +181,7 @@ cargo test --workspace                                                          
 (cd client-tv/android && ./gradlew testDebugUnitTest)                           # Android TV / Fire TV Kotlin shell
 ```
 
-Build the container image locally with `docker build -t velvet-brain .` (see the build arguments at the top of [`Dockerfile`](Dockerfile)). Tagging `v*` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), publishing binaries, the APK, and the `ghcr.io` image.
+Build the container image locally with `docker build -t velvet-brain .` (see the build arguments at the top of [`Dockerfile`](Dockerfile)). Tagging `v*` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), publishing native binaries, `velvet-tv.apk`, `velvet-webos.ipk`, multi-arch `ghcr.io` images, and package-manager manifests (including automated `getvelvet/homebrew-tap` bumps on stable releases).
 
 #### 3. Run locally & sideload onto TVs
 
