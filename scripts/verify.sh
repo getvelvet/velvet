@@ -3,9 +3,9 @@
 #
 # Usage:
 #   ./scripts/verify.sh --tier1   Fast per-change/PR checks (contracts, site, Clippy,
-#                                 fast Rust, GL-free Zig, pure-JVM Android)
+#                                 fast Rust/CLI/MCP, GL-free Zig, pure-JVM Android)
 #   ./scripts/verify.sh --tier2   Full pre-merge verification (includes MoonBit
-#                                 plugin build + strict Wasm host tests, CLI/MCP,
+#                                 plugin build + strict Wasm host tests,
 #                                 full Android Robolectric, Android ABI + nm -D)
 #   ./scripts/verify.sh --cross   Cross-target Clippy for Windows & macOS locally
 #                                 (requires rustup targets + zig cc)
@@ -168,7 +168,7 @@ WRAP
       cd "$ROOT"
       [[ -x "$xcc/mac-arm-cc" ]] && export CC_aarch64_apple_darwin="$xcc/mac-arm-cc"
       cargo clippy --locked --target aarch64-apple-darwin \
-        -p velvet-brain --all-targets -- -D warnings
+        -p velvet-brain -p velvet-mcp --all-targets -- -D warnings
     )
     ran=1
   else
@@ -298,13 +298,34 @@ run_lane() {
 }
 
 case "$TIER" in
-  --lane) run_lane "${2:-}" ;;
-  --lane=*) run_lane "${TIER#--lane=}" ;;
-  --tier1) run_tier1 ;;
-  --tier2) run_tier2 ;;
-  --cross) run_cross_clippy ;;
-  --provider-pack) run_provider_pack ;;
-  --perf)  run_perf ;;
+  --lane)
+    [[ $# -eq 2 ]] || { echo "Expected: $0 --lane <contracts|rust|zig|site|android>" >&2; exit 2; }
+    run_lane "$2"
+    ;;
+  --lane=*)
+    [[ $# -eq 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_lane "${TIER#--lane=}"
+    ;;
+  --tier1)
+    [[ $# -le 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_tier1
+    ;;
+  --tier2)
+    [[ $# -eq 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_tier2
+    ;;
+  --cross)
+    [[ $# -eq 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_cross_clippy
+    ;;
+  --provider-pack)
+    [[ $# -eq 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_provider_pack
+    ;;
+  --perf)
+    [[ $# -eq 1 ]] || { echo "Unexpected extra argument: $2" >&2; exit 2; }
+    run_perf
+    ;;
   -h|--help)
     sed -n '2,/^set -/ { /^set -/!p; }' "$0"
     ;;

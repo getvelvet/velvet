@@ -122,9 +122,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 # Site (including a fresh checkout)
 (cd site && npm ci && npm run typecheck && npm test)
 
-# LG webOS shell and Wasm tests
-(cd client-tv/engine && zig build wasm)
-node --test client-tv/webos/tests/*.test.mjs
+# LG webOS shell and Wasm tests (builds Wasm, syncs client-tv/webos/wasm/, and runs tests)
+./scripts/verify.sh --lane zig
 
 # Android TV / Fire TV shell unit tests + lint
 (cd client-tv/android && ./gradlew testDebugUnitTest lintDebug)

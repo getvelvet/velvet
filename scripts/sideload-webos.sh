@@ -153,24 +153,41 @@ while pos + 60 <= len(raw):
     pos += 60 + size + size % 2
 if pos != len(raw):
     refuse("trailing bytes in ar archive")
+unknown_members = set(members) - {"debian-binary", "control.tar.gz", "data.tar.gz"}
+if unknown_members:
+    refuse(f"unexpected ar members: {sorted(unknown_members)!r}")
 if "data.tar.gz" not in members:
     refuse("no data.tar.gz inside")
 
-# A rooted TV unpacks this as root, so only plain files and folders under usr/palm/ may be in it.
+# A rooted TV unpacks this as root, so only plain files and folders under usr/palm/applications/<app_id>/ may be in it.
 appinfos = []
 app_dirs = set()
+total_data_size = 0
+max_data_size = 256 * 1024 * 1024
 try:
     with tarfile.open(fileobj=io.BytesIO(members["data.tar.gz"]), mode="r:gz") as tf:
         for member in tf:
             parts = [p for p in member.name.split("/") if p not in ("", ".")]
-            if member.name.startswith("/") or ".." in parts or parts[:2] != ["usr", "palm"][: len(parts)]:
+            if member.name.startswith("/") or ".." in parts:
                 refuse(f"unexpected path in package: {member.name!r}")
             if not (member.isreg() or member.isdir()):
                 refuse(f"links and special files are not allowed: {member.name!r}")
-            if parts[2:3] == ["applications"] and len(parts) > 3:
-                app_dirs.add(parts[3])
-                if parts[4:] == ["appinfo.json"] and member.isreg():
-                    appinfos.append(json.loads(tf.extractfile(member).read(1 << 20)))
+            if member.mode & 0o6000:
+                refuse(f"special mode bits are not allowed: {member.name!r}")
+            if member.size < 0:
+                refuse(f"invalid member size: {member.name!r}")
+            total_data_size += member.size
+            if total_data_size > max_data_size:
+                refuse("uncompressed package contents exceed 256 MiB")
+            if len(parts) <= 3:
+                if parts != ["usr", "palm", "applications"][: len(parts)] or not member.isdir():
+                    refuse(f"unexpected path in package: {member.name!r}")
+                continue
+            if parts[:3] != ["usr", "palm", "applications"]:
+                refuse(f"unexpected path in package: {member.name!r}")
+            app_dirs.add(parts[3])
+            if parts[4:] == ["appinfo.json"] and member.isreg():
+                appinfos.append(json.loads(tf.extractfile(member).read(1 << 20)))
 except (tarfile.TarError, EOFError, OSError, ValueError) as exc:
     refuse(f"unreadable package contents ({exc})")
 
@@ -184,6 +201,42 @@ if app_dirs != {app_id}:
     refuse("app id does not match the package layout")
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
     refuse(f"invalid version {version!r}")
+
+if "control.tar.gz" in members:
+    total_control_size = 0
+    control_files = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(members["control.tar.gz"]), mode="r:gz") as ctf:
+            for member in ctf:
+                parts = [p for p in member.name.split("/") if p not in ("", ".")]
+                if member.name.startswith("/") or ".." in parts:
+                    refuse(f"unexpected path in control archive: {member.name!r}")
+                if not (member.isreg() or member.isdir()):
+                    refuse(f"links and special files are not allowed in control archive: {member.name!r}")
+                if member.mode & 0o6000:
+                    refuse(f"special mode bits are not allowed in control archive: {member.name!r}")
+                if member.size < 0:
+                    refuse(f"invalid control member size: {member.name!r}")
+                total_control_size += member.size
+                if total_control_size > (1 << 20):
+                    refuse("uncompressed control archive exceeds 1 MiB")
+                if not parts:
+                    if not member.isdir():
+                        refuse(f"unexpected entry in control archive: {member.name!r}")
+                    continue
+                if parts != ["control"] or not member.isreg():
+                    refuse(f"unexpected entry in control archive: {member.name!r}")
+                control_files += 1
+                control_text = ctf.extractfile(member).read(1 << 20).decode("utf-8", "strict")
+                for line in control_text.splitlines():
+                    if line.startswith("Package:"):
+                        pkg = line.split(":", 1)[1].strip()
+                        if pkg != app_id:
+                            refuse(f"control Package {pkg!r} does not match app id {app_id!r}")
+    except (tarfile.TarError, EOFError, OSError, UnicodeDecodeError, ValueError) as exc:
+        refuse(f"unreadable control archive ({exc})")
+    if control_files != 1:
+        refuse("expected exactly one control file in control.tar.gz")
 
 digest = hashlib.sha256(raw).hexdigest()
 out_fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

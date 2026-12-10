@@ -264,7 +264,7 @@ impl McpServer {
                         string("id"),
                         Some("sync"),
                     )?
-                    .timeout(std::time::Duration::from_secs(120)),
+                    .timeout(self.timeout.max(std::time::Duration::from_secs(120))),
                 )
                 .await
             }
@@ -440,7 +440,12 @@ impl From<SearchItem> for SearchResult {
             title: compact_text(&item.title),
             year: item.year,
             tmdb_id: item.ids.tmdb,
-            imdb_id: item.ids.imdb.as_deref().map(compact_text),
+            imdb_id: item
+                .ids
+                .imdb
+                .as_deref()
+                .map(compact_text)
+                .filter(|s| !s.is_empty()),
         }
     }
 }
@@ -556,7 +561,10 @@ fn next_steps(report: &Value) -> ToolResult<Vec<String>> {
             .iter()
             .any(|adapter| adapter["enabled"] == true && configured(adapter))
     });
-    if !has_adapter && !addons.iter().any(configured) {
+    if report["needs_setup"].as_bool() != Some(false)
+        && !has_adapter
+        && !addons.iter().any(configured)
+    {
         let has_scrapers = plugins.iter().any(|plugin| has_role(plugin, "scraper"));
         let has_debrid = plugins.iter().any(|plugin| has_role(plugin, "debrid"));
         if !has_scrapers || !has_debrid {
@@ -640,6 +648,12 @@ mod tests {
         assert!(next_steps(&report).unwrap().is_empty());
         report["adapters"][0]["enabled"] = json!(false);
         assert!(next_steps(&report).unwrap()[0].contains("provider-pack"));
+        report["needs_setup"] = json!(false);
+        assert!(
+            next_steps(&report).unwrap().is_empty(),
+            "healthy local-library-only brain should not recommend provider-pack"
+        );
+        report["needs_setup"] = json!(true);
         report["plugins"] =
             json!([{"id":"realdebrid","roles":["debrid"]},{"id":"scraper","roles":["scraper"]}]);
         let steps = next_steps(&report).unwrap();

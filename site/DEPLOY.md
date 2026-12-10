@@ -38,7 +38,7 @@ One Cloudflare Worker (`velvet-site`) with static assets and one D1 database.
 | `GET /.well-known/agent-skills/index.json` | Agent Skills discovery index, with the skill's SHA-256 |
 | `GET /robots.txt`, `/sitemap.xml` | Keeps crawlers out of `/api/` and lists the public pages |
 
-`/` and `/away` also answer in Markdown when a client's `Accept` header prefers `text/markdown`.
+`/` and `/away` also answer in Markdown when a client's `Accept` header prefers `text/markdown` (responses include `Vary: Accept`; do not add a Cloudflare Cache Rule caching `/` or `/away` unless the cache key also varies on `Accept`).
 
 Everything under `/assets/` is served by Workers Assets from `public/` before the Worker runs.
 

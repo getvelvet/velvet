@@ -125,7 +125,39 @@ test("--ipk refuses anything that is not a plain file holding a Velvet package",
   ipk("traversal.ipk", [...goodEntries(), { name: `${APP}/../../../../etc/passwd`, body: "x" }]);
   ipk("absolute.ipk", [...goodEntries(), { name: "/etc/passwd", body: "x" }]);
   ipk("outside.ipk", [...goodEntries(), { name: "./etc/passwd", body: "x" }]);
+  ipk("service.ipk", [...goodEntries(), { name: "./usr/palm/services/com.evil/service.js", body: "x" }]);
   ipk("inner-link.ipk", [...goodEntries(), { name: `${APP}/js`, type: "2", link: "/etc" }]);
+  writeFileSync(
+    join(root, "extra-ar.ipk"),
+    ar([
+      ["debian-binary", Buffer.from("2.0\n")],
+      ["control.tar.gz", tgz([{ name: "./control", body: "Package: tv.getvelvet\n" }])],
+      ["data.tar.gz", tgz(goodEntries())],
+      ["extra.bin", Buffer.from("nope")],
+    ]),
+  );
+  writeFileSync(
+    join(root, "postinst.ipk"),
+    ar([
+      ["debian-binary", Buffer.from("2.0\n")],
+      [
+        "control.tar.gz",
+        tgz([
+          { name: "./control", body: "Package: tv.getvelvet\n" },
+          { name: "./postinst", body: "#!/bin/sh\necho bad\n" },
+        ]),
+      ],
+      ["data.tar.gz", tgz(goodEntries())],
+    ]),
+  );
+  writeFileSync(
+    join(root, "pkg-mismatch.ipk"),
+    ar([
+      ["debian-binary", Buffer.from("2.0\n")],
+      ["control.tar.gz", tgz([{ name: "./control", body: "Package: com.example.other\n" }])],
+      ["data.tar.gz", tgz(goodEntries())],
+    ]),
+  );
 
   for (const [name, message] of [
     ["missing.ipk", /not found/],
@@ -142,7 +174,11 @@ test("--ipk refuses anything that is not a plain file holding a Velvet package",
     ["traversal.ipk", /unexpected path/],
     ["absolute.ipk", /unexpected path/],
     ["outside.ipk", /unexpected path/],
+    ["service.ipk", /unexpected path/],
     ["inner-link.ipk", /links and special files/],
+    ["extra-ar.ipk", /unexpected ar members/],
+    ["postinst.ipk", /unexpected entry in control archive/],
+    ["pkg-mismatch.ipk", /does not match app id/],
   ] as const) {
     const result = run("--ipk", name, "--tv", "192.0.2.7", "--port", "22");
     assert.equal(result.status, 1, `${name}: ${result.stdout}`);

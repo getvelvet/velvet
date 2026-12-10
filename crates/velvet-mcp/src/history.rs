@@ -59,7 +59,7 @@ async fn read_file_in(root: &Path, path: &Path) -> ToolResult<Vec<WatchProgress>
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
     {
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -121,8 +121,11 @@ async fn opened_path(file: &tokio::fs::File) -> ToolResult<std::path::PathBuf> {
     let mut buf = [0u8; libc::MAXPATHLEN as usize];
     // SAFETY: the live file owns the descriptor and F_GETPATH writes at most MAXPATHLEN bytes.
     let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if ret == -1 {
+        return Err(bad_path());
+    }
     let path = std::ffi::CStr::from_bytes_until_nul(&buf).map_err(|_| bad_path())?;
-    if ret == -1 || path.to_bytes().is_empty() {
+    if path.to_bytes().is_empty() {
         return Err(bad_path());
     }
     Ok(std::ffi::OsStr::from_bytes(path.to_bytes()).into())

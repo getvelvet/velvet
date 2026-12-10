@@ -24,7 +24,7 @@ import { renderAway } from "./pages/away.ts";
 import { renderMessagePage } from "./pages/cla.ts";
 import { renderHome } from "./pages/home.ts";
 import { handleProbeCounts, handleProbeVote } from "./probe.ts";
-import { SKILL_MD } from "./skill-text.ts";
+import { SKILL_MD, SKILL_NAME } from "./skill-text.ts";
 
 const defaultDeps: Deps = {
   fetch: (input, init) => fetch(input, init),
@@ -167,7 +167,7 @@ export async function handleRequest(request: Request, env: Env, deps: Deps = def
     case "/llms-full.txt":
       return route("GET", () => markdownResponse(renderLlmsFull(agentDocsModel(request, env))));
     case "/SKILL.md":
-    case "/.well-known/agent-skills/velvet-setup/SKILL.md":
+    case `/.well-known/agent-skills/${SKILL_NAME}/SKILL.md`:
       return route("GET", () => markdownResponse(SKILL_MD));
     case "/.well-known/agent-skills/index.json":
       return route("GET", () => textResponse(agentSkillsIndex(siteOrigin(env, request)), "application/json"));

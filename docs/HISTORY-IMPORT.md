@@ -18,8 +18,8 @@ velvet-brain import redlight ~/watched.db --brain http://127.0.0.1:7420
 # Preview and export normalized JSON without touching the brain
 velvet-brain import redlight ~/watched.db --dump-json history.json --dry-run
 
-# Import canonical JSON into an auth-enabled brain (or set VELVET_TOKEN)
-velvet-brain import json history.json --brain http://brain:7420
+# Import canonical JSON into a remote auth-enabled brain (bind ambient tokens to VELVET_BRAIN_URL)
+VELVET_BRAIN_URL=http://brain:7420 VELVET_TOKEN=... velvet-brain import json history.json
 ```
 
 For AI agents connected over stdio MCP (`velvet-brain mcp`), use the `velvet_import_history` tool with canonical JSON `entries` or a relative `path` under a non-root working directory (≤ 50 MiB, no parent-directory traversal).
@@ -34,7 +34,7 @@ For AI agents connected over stdio MCP (`velvet-brain mcp`), use the `velvet_imp
 | `--dump-json PATH` | — | *(none)* | Write normalized `{"items": [...]}` JSON to `PATH` (or `-` for stdout) |
 | `--json` | — | `false` | Emit machine-readable summary JSON |
 
-Authentication uses `VELVET_TOKEN` / configured credentials (passing secrets on the CLI command line is rejected).
+Authentication uses `VELVET_TOKEN` (bound to `VELVET_BRAIN_URL` for non-loopback brains) or local configured credentials; passing secrets on the CLI command line is rejected.
 
 ## Canonical JSON Schema & Endpoint Contract
 

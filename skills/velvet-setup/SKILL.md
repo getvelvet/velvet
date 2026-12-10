@@ -30,7 +30,7 @@ Repo: https://github.com/getvelvet/velvet
 
 | Source | User handoff |
 | --- | --- |
-| OAuth device code (`realdebrid`, `trakt`) | Start with `velvet-brain auth <provider> --no-wait --json`. Share the verification URL and user code, then run `velvet auth poll <provider> <session_id> --json` at the returned interval. |
+| OAuth device code (`realdebrid`, `trakt`) | Start with `velvet-brain auth <provider> --no-wait --json`. Share the verification URL and user code, then run `velvet-brain auth poll <provider> <session_id> --json` at the returned interval. |
 | API key (`tmdb`, `premiumize`, `torbox`, `alldebrid`, `mdblist`) | Run `velvet-brain setup-url --json` and give the user the returned link. |
 | Custom Stremio addon | Use **Stream Sources** on the setup page, or have the user run `velvet-brain addon add <id>` in their own terminal. |
 | Jellyfin, Plex, WebDAV | Use the setup page for public HTTPS servers. For a LAN server, the user runs `velvet-brain adapter add` with `--allow-private-network` on the brain host and enters the credential at the hidden prompt (Step 3). |

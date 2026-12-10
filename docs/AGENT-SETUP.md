@@ -72,7 +72,7 @@ No subcommand takes a secret as a flag, because argv shows up in `ps`, shell his
 accounting. The old `--token`, `--setup-token`, and `--client-secret` flags are gone.
 
 Every time `serve` starts, it writes a new random 64-hex-character admin token to
-`<data_dir>/admin.token` with mode `0600`. The CLI and MCP use `local_admin_token` only for the configured local loopback URL. They read the file themselves and send it as
+`<data_dir>/admin.token` with mode `0600`. The CLI and MCP read the local `admin.token` only for the configured local loopback URL. They read the file themselves and send it as
 `X-Velvet-Admin-Token`. They ignore the file if the mode isn't exactly `0600` or the contents aren't a
 64-character hex token. Run admin commands on the brain host as the brain's user; inside Docker,
 `docker compose exec velvet velvet …` reads `/data/admin.token`. Loopback alone doesn't grant admin
@@ -85,7 +85,7 @@ config. Set `VELVET_BRAIN_URL` to that brain’s URL. Ambient admin, setup and b
 | --- | --- | --- |
 | `VELVET_ADMIN_TOKEN` | CLI, `mcp` | Admin scope on a remote brain: the contents of that brain's `admin.token`. It changes whenever the brain restarts. |
 | `VELVET_BEARER_TOKEN` (or `VELVET_TOKEN`) | CLI, `mcp` | Durable paired bearer token. It's honored only when the brain has `brain.require_auth = true`. |
-| `VELVET_SETUP_TOKEN` | CLI, `mcp` | Setup token from `setup-url`: diagnostics, devices, device profiles, custom addons, reload. It can't mint new setup tokens. |
+| `VELVET_SETUP_TOKEN` | CLI, `mcp` | Setup token from `setup-url`: diagnostics, devices, device profiles, custom addons, adapters, local libraries, plugins, reload. It can't mint new setup tokens. |
 | `VELVET_TRAKT_CLIENT_SECRET` | brain, `auth trakt` (loopback only) | Secret for the user's own Trakt app (with `VELVET_TRAKT_CLIENT_ID`), when it isn't in `secrets.toml`. Never forwarded to remote `--brain` URLs. |
 | `VELVET_BUILTIN_SCRAPERS` | brain | `true` / `false`. Overrides `[scrapers] builtin`; `false` runs only custom Stremio addons |
 | `VELVET_ADDON_<ID>_URL` | brain | A [custom Stremio addon](PLUGINS.md#custom-stremio-addons)'s URL (a secret). `<ID>` is the addon id upper-cased with `_` for `-`: `home-comet` → `VELVET_ADDON_HOME_COMET_URL` |
@@ -138,9 +138,10 @@ velvet-brain setup [--no-service] [--no-open] [--non-interactive] [--config PATH
 
 Idempotent single-command onboarding for a local Brain across Linux, macOS, and Windows:
 
-1. Scaffolds `velvet.toml` and `secrets.toml` (`0600` / protected NTFS DACL). When `--config` is omitted
-   and `./velvet.toml` does not exist, creates the per-user config (`~/.config/velvet/velvet.toml` on
-   Linux/macOS, `%APPDATA%\Velvet\velvet.toml` on Windows) with absolute `data_dir` and `plugins_dir`.
+1. Scaffolds `velvet.toml` and `secrets.toml` (`0600` / protected NTFS DACL). When `--config` is omitted,
+   uses the per-user config (`~/.config/velvet/velvet.toml` on Linux/macOS,
+   `%APPDATA%\Velvet\velvet.toml` on Windows) — or `/config/velvet.toml` inside Docker's `/config`
+   working directory — with absolute `data_dir` and `plugins_dir`, ignoring any `./velvet.toml` in CWD.
 2. Installs and starts (or reuses a matching running) per-user background service (`systemd`, `launchd`,
    or Windows Task Scheduler), unless `--no-service` is passed.
 3. Waits for local Brain readiness (`/health` and private `admin.token`).
@@ -568,7 +569,7 @@ is for and which HTTP contract its result mirrors.
 | `velvet_list_devices` | Connected TVs and remotes | none | `ConnectedDeviceSummary[]` with `profile` and `telemetry` |
 | `velvet_set_device_audio_profile` | Tune ranking for the audio path | `device_id`, `audio_output` (`optical_spdif`/`hdmi_earc`/`stereo_pcm`) | Updated `DeviceProfile` |
 | `velvet_test_resolve` | End-to-end scrape + debrid cache check + rank, no playback | `media_id`, `title`, `kind`, optional `tmdb_id`/`imdb_id`/`year`/`season`/`episode`/`device_id` | `StreamResolveResponse` summary: `elapsed_ms`, candidate counts, `auto_play`, top 10 ranked candidates |
-| `velvet_search` | Find a title | `query`, optional `kind` | Compact bounded search results (`id`, `kind`, `title`, `year`, `media_id`; free-text descriptions omitted) |
+| `velvet_search` | Find a title | `query`, optional `kind` | Compact bounded search results (`media_id`, `kind`, `title`, optional `year`, `tmdb_id`, `imdb_id`; free-text descriptions omitted) |
 | `velvet_play_on_tv` | Start a title on a TV: plans, then commits once | `device_id`, `media_id`, optional `season`/`episode`/`stream_id` | `status` (`confirmed` once the TV is playing it, `sent` when it didn't confirm within 8 s), `plan_id`, `command_id`; `device_offline` when the TV isn't connected |
 | `velvet_plan` | Preview a TV action without changing any screen | `intent` (`play`/`stop`), `device_id`, optional `media_id`/`season`/`episode`/`stream_id`/`start_secs`/`idempotency_key` | `PlanResponse`: `plan_id`, `expires_at` (120 s), `effects`, `risk`, `preconditions` |
 | `velvet_commit` | Run a plan once; retries replay the stored result | `plan_id`, optional `idempotency_key` (the plan's own) | `CommitResponse`: `state` (`confirmed`/`sent_unconfirmed`/`stale`), `replayed`; a stale plan is refused with a plain-sentence `diff` |

@@ -88,7 +88,7 @@ pub fn is_loopback(url: &Url) -> bool {
 #[cfg(unix)]
 pub fn read_admin_token(path: &Path) -> Option<String> {
     use std::io::Read;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -96,7 +96,13 @@ pub fn read_admin_token(path: &Path) -> Option<String> {
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() != 64 || meta.permissions().mode() & 0o7777 != 0o600 {
+    // SAFETY: geteuid has no preconditions and returns the effective UID of this process.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.len() != 64
+        || meta.permissions().mode() & 0o7777 != 0o600
+        || meta.uid() != euid
+    {
         return None;
     }
     let mut token = String::new();

@@ -51,10 +51,10 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 Run checks unpiped and check exit codes directly:
 
 ```bash
-# Fast per-change / PR sweep (contracts, hygiene, web-remote, site, Clippy, Rust, Zig, pure-JVM Android)
+# Fast per-change / PR sweep (contracts, hygiene, web-remote, site, Clippy, Rust/CLI/MCP, Zig, pure-JVM Android)
 ./scripts/verify.sh --tier1
 
-# Full pre-merge sweep (adds MoonBit Wasm plugins, CLI/MCP, Robolectric, Android ABI nm -D)
+# Full pre-merge sweep (adds MoonBit Wasm plugins, Robolectric, Android ABI nm -D)
 ./scripts/verify.sh --tier2
 
 # A single layer: ./scripts/verify.sh --lane <contracts|rust|zig|site|android>
@@ -73,8 +73,7 @@ bash scripts/check-hygiene.sh
 python3 scripts/check-contracts.py
 VELVET_SKIP_PLUGINS=1 cargo test --workspace --locked
 (cd client-tv/engine && zig build test)
-(cd client-tv/engine && zig build wasm)
-node --test client-tv/webos/tests/*.test.mjs
+./scripts/verify.sh --lane zig   # builds Wasm, syncs client-tv/webos/wasm/, and runs webOS tests
 node --test web-remote/app.test.mjs
 (cd site && npm ci && npm run typecheck && npm test)
 ```
