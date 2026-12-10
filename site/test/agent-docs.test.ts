@@ -194,7 +194,7 @@ test("/ and /away answer in Markdown only to clients that ask for it, and always
   assert.ok(home.includes("curl -fsSL https://getvelvet.tv/install.sh | bash") && home.includes("https://getvelvet.tv/llms.txt"));
   assert.ok(!/<(?:html|div|p)\b/.test(home));
   const away = await (await app.request("/away", { headers: { Accept: "text/markdown" } })).text();
-  assert.match(away, /^# Your Velvet, from anywhere\n/);
+  assert.match(away, /^# Reach Velvet away from home\n/);
   assert.ok(away.includes("tailscale_url") && away.includes("Never port-forward 7420"));
 });
 

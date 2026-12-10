@@ -398,7 +398,7 @@ ${fenced("markdown", SKILL_MD)}
 export function renderHomeMarkdown(m: AgentDocsModel): string {
   return `# Velvet
 
-**Press play. It just starts.**
+**Your home cinema on every screen.**
 
 ${SUMMARY} It picks the version of a film your TV and soundbar can actually play, and starts it. Android TV, Google TV, Fire TV, an LG webOS preview, and any phone or laptop browser.
 
@@ -421,7 +421,7 @@ ${linksSection(m)}
 
 /** The Markdown twin of /away. */
 export function renderAwayMarkdown(m: AgentDocsModel): string {
-  return `# Your Velvet, from anywhere
+  return `# Reach Velvet away from home
 
 ${awaySection(m)}
 

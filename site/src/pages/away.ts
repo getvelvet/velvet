@@ -16,8 +16,8 @@ export function renderAway(model: AwayModel): string {
   const main = html`<section class="away-hero" aria-labelledby="away-title">
   <div class="wrap away-wrap">
     <p class="caps away-kicker">Away from home</p>
-    <h1 id="away-title">Your Velvet, from anywhere.</h1>
-    <p class="away-lede">Velvet lives on your computer at home. With Tailscale switched on at both ends, your phone or laptop can reach it from a hotel room or a friend’s place. Nothing about your home is stored here.</p>
+    <h1 id="away-title">Reach Velvet away from home.</h1>
+    <p class="away-lede">Velvet runs on your computer at home. Turn on Tailscale on both devices to reach it from a hotel or a friend’s place. Nothing about your home is stored here.</p>
   </div>
 </section>
 
@@ -63,7 +63,7 @@ export function renderAway(model: AwayModel): string {
       <div class="away-panel" data-away-returned hidden>
         <p class="caps away-card-kicker">Check the connection</p>
         <h2 class="away-card-title">Didn’t open?</h2>
-        <p class="away-card-note">Your browser connects straight to your home computer, so getvelvet.tv can’t test it for you. Check four quick things:</p>
+        <p class="away-card-note">Your browser connects straight to your home computer, so this page can’t test it. Check these four things:</p>
         <ol class="steps away-checklist">
           <li>Tailscale is switched on, on this device.</li>
           <li>It’s signed in to the same account as your home computer.</li>
@@ -121,7 +121,7 @@ export function renderAway(model: AwayModel): string {
     </div>
 
     <div class="away-steps-box">
-      <h2 class="away-subhead">First time? Three steps.</h2>
+      <h2 class="away-subhead">First-time setup</h2>
       <ol class="steps">
         <li>Put Tailscale on the home computer that runs Velvet.</li>
         <li>Put Tailscale on this device and sign in to the same account.</li>
@@ -155,7 +155,7 @@ export function renderAway(model: AwayModel): string {
       </details>
 
       <details class="screen-disclosure" name="away">
-        <summary>A lock icon and a shorter address</summary>
+        <summary>HTTPS and a shorter address</summary>
         <div class="screen-disclosure-body">
           <p>Want HTTPS with no <code>:7420</code> port? On your home computer, expose Velvet privately to your tailnet with Tailscale Serve, then tell Velvet its HTTPS address:</p>
           <div class="cmd">
@@ -168,7 +168,7 @@ export function renderAway(model: AwayModel): string {
       <details class="screen-disclosure" name="away">
         <summary>What this page knows</summary>
         <div class="screen-disclosure-body">
-          <p>Nothing leaves this browser. The address you save stays in local storage on this device, and spare links from Velvet Remote pass it in the <code>#</code> fragment, which browsers never send to getvelvet.tv.</p>
+          <p>Nothing leaves this browser. The address you save stays in local storage on this device, and links from Velvet Remote pass it in the <code>#</code> fragment, which browsers never send to getvelvet.tv.</p>
         </div>
       </details>
     </div>
@@ -178,7 +178,7 @@ export function renderAway(model: AwayModel): string {
   return layout({
     title: "Away from home · Velvet",
     description:
-      "Reach your home Velvet Brain from a hotel room or anywhere with Tailscale. Zero cloud accounts, nothing stored on getvelvet.tv.",
+      "Reach your home Velvet server from a hotel or anywhere else with Tailscale. No cloud account, and nothing stored on getvelvet.tv.",
     path: "/away",
     origin: model.origin,
     repoUrl: model.repoUrl,

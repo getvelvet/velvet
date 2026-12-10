@@ -24,27 +24,46 @@ const SWATCHES: { key: string; name: string }[] = [
 ];
 
 export const TRACKS: { key: FeatureKey; title: string; line: string }[] = [
-  { key: "tvos", title: "Apple TV", line: "The living-room app, built natively for Apple TV." },
-  { key: "play_store", title: "Google Play updates", line: "A Play Store listing, so Google TV keeps itself up to date." },
+  { key: "tvos", title: "Apple TV", line: "Native app for Apple TV." },
+  { key: "play_store", title: "Google Play Store", line: "Automatic updates on Google TV without sideloading." },
   // `media_adapters` (Jellyfin, Plex, WebDAV) shipped, so it moved to SHIPPED_V1. The key stays in
   // FEATURE_KEYS because its votes live in D1; it is simply no longer offered here.
   {
     key: "cloud_relay",
-    title: "Away, with nothing to set up",
-    line: "You can already reach home with Tailscale. This would be an optional built-in way, with nothing extra to install.",
+    title: "Cloud instance",
+    line: "Away access already works today with Tailscale. This would be an optional cloud instance if you’d rather not set up Tailscale yourself.",
   },
 ];
 
 const SHIPPED_V1: { label: string; detail: string }[] = [
-  { label: "Away from home", detail: "Reach your Velvet from a hotel or friend’s place with Tailscale." },
-  { label: "Phone Watch Here & Night mix", detail: "Keep watching in Safari or Chrome, with a clear-voices mix for late nights." },
-  { label: "Built-in subtitles", detail: "Subtitles inside your movie files just work the moment you turn them on." },
-  { label: "LG TV preview", detail: "An early living-room preview for LG webOS TVs." },
-  { label: "Your own movie folders", detail: "Play folders on Linux, macOS, and Windows beside your streaming sources." },
-  { label: "Jellyfin, Plex & WebDAV libraries", detail: "Play from a Jellyfin, Plex, or WebDAV server you already run." },
-  { label: "Saved list", detail: "Save a title for later from the TV or your phone. One list for the whole house." },
-  { label: "Anime & optional wrestling", detail: "Series and seasons organized automatically, plus spoiler-free wrestling if you turn it on." },
-  { label: "Living-room captions", detail: "Minimal, Glass, Cinema, and High Contrast caption styles with a live preview." },
+  {
+    label: "Take a movie to bed",
+    detail: "Move playback from the TV to Safari or Chrome with Watch Here, and flip on Night mix to keep voices clear without waking the house.",
+  },
+  {
+    label: "Reach home from a hotel",
+    detail: "Turn on Tailscale on your home computer and phone or streaming stick to watch your library away from home.",
+  },
+  {
+    label: "Subtitles that work right away",
+    detail: "Built-in subtitles inside your movie files load as soon as you turn them on, with four caption styles and a live preview.",
+  },
+  {
+    label: "Your own files beside your streams",
+    detail: "Play local movie folders on Linux, macOS, and Windows, or connect a Jellyfin, Plex, or WebDAV server you already run.",
+  },
+  {
+    label: "One Saved list for the whole house",
+    detail: "Save something on your phone during the day and it’s waiting on the TV that night.",
+  },
+  {
+    label: "LG webOS TV preview",
+    detail: "Early living-room app for LG TVs on webOS 6 or newer, sideloaded with Developer Mode.",
+  },
+  {
+    label: "Anime and spoiler-free wrestling",
+    detail: "Series and seasons stay grouped automatically, with an optional wrestling mode that hides match results.",
+  },
 ];
 
 /** Bump when any capture under /assets/screens changes, so browsers drop the cached copy. */
@@ -110,8 +129,8 @@ export function renderHome(model: HomeModel): string {
   <div class="wrap">
     <div class="hero-copy">
       <p class="caps hero-kicker">V1 Preview <span class="dot" aria-hidden="true">·</span> Free &amp; open source</p>
-      <h1 id="hero-title">Press play. <span class="hero-line">It just starts.</span></h1>
-      <p class="hero-lede">One fast home cinema on a computer you already own — built to beat clunky, hard-to-configure single-TV boxes. Smart sourcing picks the right file on the first try, and every TV, phone, and laptop in the house (or at a hotel) just works.</p>
+      <h1 id="hero-title">Your home cinema <span class="hero-line">on every screen.</span></h1>
+      <p class="hero-lede">Run Velvet once on a computer at home. Every TV, phone, and laptop connects to it and starts the right 4K stream on the first try.</p>
       <p class="hero-actions">
         <a class="button button-primary button-hero" href="#install">Install Velvet</a>
         <a class="button button-hero" href="${model.repoUrl}">View on GitHub</a>
@@ -126,7 +145,7 @@ export function renderHome(model: HomeModel): string {
           <img class="phone-img is-active" data-phone-active src="${shot("web-remote-compact")}" width="780" height="1688" alt="Velvet Phone Remote in Velvet Oxblood, showing In the Mood for Love playing in the living room above the felt Velvet Pad touchpad.">
         </div>
       </div>
-      <figcaption class="stage-caption">Real captures. Your phone is the remote and bedside player, with nothing to install.</figcaption>
+      <figcaption class="stage-caption">Real screenshots. Open your phone browser to use it as a remote or keep watching in bed.</figcaption>
     </figure>
   </div>
 </section>
@@ -134,34 +153,32 @@ export function renderHome(model: HomeModel): string {
 <section class="section section-tight" id="features" aria-labelledby="features-title">
   <div class="wrap">
     <div class="section-head">
-      <p class="caps section-kicker">Why Velvet</p>
-      <h2 id="features-title">Fast, smart, and on every screen.</h2>
-      <p class="section-lede">Set up once on a home computer instead of wrestling a sluggish streaming stick in every room.</p>
+      <h2 id="features-title">One setup for the whole house</h2>
     </div>
 
     <div class="pillars-grid">
       <article class="pillar-card">
-        <h3>Smart sourcing, zero guesswork</h3>
-        <p>Velvet checks what your TV and soundbar can actually play, ranks every version in milliseconds, and starts the best one in 4K HDR — telling you honestly what’s <strong>Optical native</strong>, <strong>Heavy for optical</strong>, or <strong>Audio unverified</strong>.</p>
+        <h3>Picks the right file</h3>
+        <p>Checks what your TV and soundbar can play and starts the best 4K HDR copy. Labels show what’s <strong>Optical native</strong>, <strong>Heavy for optical</strong>, or <strong>Audio unverified</strong>.</p>
       </article>
       <article class="pillar-card">
-        <h3>Hyper-optimized &amp; instant</h3>
-        <p>A native compiled TV engine paired with pre-warmed streams means menus snap and movies start right away — no spinning loaders, mystery buffering, or sluggish boxes.</p>
+        <h3>Stays fast on cheap sticks</h3>
+        <p>Your home computer does the heavy work and the TV app is native, so menus stay quick and playback starts right away.</p>
       </article>
       <article class="pillar-card">
-        <h3>Every screen, including your phone</h3>
-        <p>One home Brain feeds Android TV, Google TV, Fire TV, an LG webOS preview, and any phone or laptop browser with nothing to install. Take the movie to bed with <strong>Watch Here</strong>, <strong>Night mix</strong>, and built-in subtitles.</p>
+        <h3>Works in any browser</h3>
+        <p>Open Velvet in Safari or Chrome on a phone or laptop to control the TV, or move playback to that screen with <strong>Watch Here</strong>, <strong>Night mix</strong>, and built-in subtitles.</p>
       </article>
       <article class="pillar-card">
-        <h3>Works away from home too</h3>
-        <p>Play your own movie folders, Jellyfin, Plex, WebDAV, and streaming sources from anywhere — your home Brain follows you to a hotel over Tailscale. <a href="/away">Away from home guide →</a></p>
+        <h3>Your libraries from anywhere</h3>
+        <p>Play local movie folders, Jellyfin, Plex, WebDAV, and streaming sources. Turn on Tailscale to reach your home server from a hotel. <a href="/away">Away guide →</a></p>
       </article>
     </div>
 
     <ul class="compat-strip" aria-label="Supported devices and platforms">
       <li><strong>TVs</strong> Android TV · Google TV · Fire TV · LG webOS <span class="caps preview-tag">Preview</span></li>
-      <li><strong>No install</strong> Any phone, tablet, or laptop browser</li>
-      <li><strong>Home Brain</strong> Linux, macOS, and Windows</li>
+      <li><strong>Browser</strong> Any phone, tablet, or laptop (nothing to install)</li>
+      <li><strong>Home computer</strong> Linux, macOS, and Windows</li>
     </ul>
   </div>
 </section>
@@ -169,9 +186,8 @@ export function renderHome(model: HomeModel): string {
 <section class="section" id="install" aria-labelledby="install-title">
   <div class="wrap">
     <div class="section-head">
-      <p class="caps section-kicker">Get started</p>
       <h2 id="install-title">Install Velvet</h2>
-      <p class="section-lede">Run Velvet once on a computer that stays on, then open it on your TV or phone. Screens on your Wi-Fi find it on their own.</p>
+      <p class="section-lede">Install Velvet on a computer that stays on, then open it on your TV or phone. Screens on your Wi-Fi find it on their own.</p>
     </div>
 
     <div class="tabs install-box" data-tabs>
@@ -184,7 +200,7 @@ export function renderHome(model: HomeModel): string {
 
       <div class="panel" role="tabpanel" id="install-binary" aria-labelledby="tab-binary" tabindex="0">
         <h3 class="panel-title">Mac, Windows &amp; Linux</h3>
-        <p>Prebuilt installers for Linux, macOS, and Windows 10/11. When the script finishes, it prints the one command that finishes setup.</p>
+        <p>Prebuilt installers for Linux, macOS, and Windows 10/11. The script prints the one command that finishes setup.</p>
         <p class="caps binary-label">Linux &amp; macOS</p>
         ${command("cmd-binary", "Install Velvet on Linux or macOS", `curl -fsSL ${model.origin}/install.sh | bash`)}
         <p class="caps binary-label">Windows 10 / 11 (PowerShell)</p>
@@ -270,7 +286,7 @@ export function renderHome(model: HomeModel): string {
         <details class="screen-disclosure" name="screen">
           <summary>Phone, tablet, or laptop</summary>
           <div class="screen-disclosure-body">
-            <p>Nothing to install. Scan the pairing code on your TV, or open your home computer’s Velvet address in Safari or Chrome for the remote, Browse wall, and bedside player. Away from home? <a href="/away">Reach your Velvet from anywhere</a>.</p>
+            <p>Nothing to install. Scan the pairing code on your TV, or open your home computer’s Velvet address in Safari or Chrome to control the TV or watch there. Away from home? <a href="/away">Open the away guide</a>.</p>
           </div>
         </details>
       </div>
@@ -281,26 +297,24 @@ export function renderHome(model: HomeModel): string {
 <section class="section" id="gallery" aria-labelledby="gallery-title">
   <div class="wrap">
     <div class="section-head">
-      <p class="caps section-kicker">Real screens</p>
-      <h2 id="gallery-title">Built for a dark room.</h2>
-      <p class="section-lede">Every capture below is Velvet running on real hardware — nothing mocked up.</p>
+      <h2 id="gallery-title">Real screens</h2>
     </div>
     <div class="gallery-grid">
       <figure class="screen">
         <img src="${shot("source-picker")}" width="1536" height="864" loading="lazy" alt="Choose Source dialog on Velvet TV listing five versions of a film: a 4K release highlighted as Optical native, a 7.1 surround release labeled Heavy for optical, and a 1080p release labeled Audio unverified.">
-        <figcaption><span class="caps">Choose Source <span class="dot" aria-hidden="true">·</span> Hardware-matched</span> Ranks every version for your TV and soundbar in under a second.</figcaption>
+        <figcaption><span class="caps">Choose Source</span> Ranks every copy for your TV and soundbar in under a second.</figcaption>
       </figure>
       <figure class="screen">
         <img src="${shot("detail-trailer")}" width="1920" height="1080" loading="lazy" alt="Detail view for a film: its title, one line with year, rating, runtime and end time, a synopsis, a Resume button beside Choose Source, Mute Trailer and Save, and the official trailer playing at the right with sound on.">
-        <figcaption><span class="caps">Detail <span class="dot" aria-hidden="true">·</span> Inline trailer</span> One line of details, the time it ends, and the trailer right beside it.</figcaption>
+        <figcaption><span class="caps">Detail</span> Year, runtime, end time, and the trailer next to it.</figcaption>
       </figure>
       <figure class="screen">
         <img src="${shot("playback-osd")}" width="1920" height="1080" loading="lazy" alt="Playback controls over a sunset scene: title and episode at the top, a slim progress bar and five buttons at the bottom, leaving the middle of the picture clear.">
-        <figcaption><span class="caps">Playback <span class="dot" aria-hidden="true">·</span> Clear picture</span> Controls stay at the edges so the picture stays unobstructed.</figcaption>
+        <figcaption><span class="caps">Playback</span> Controls sit at the edges and stay out of the picture.</figcaption>
       </figure>
       <figure class="screen">
         <img src="${shot("settings-subtitles")}" width="1920" height="1080" loading="lazy" alt="Velvet Subtitles settings screen showing Minimal, Glass, Cinema, and High Contrast caption styles with a live preview.">
-        <figcaption><span class="caps">Subtitles <span class="dot" aria-hidden="true">·</span> Four living-room styles</span> Minimal, Glass, Cinema, and High Contrast captions with a live preview.</figcaption>
+        <figcaption><span class="caps">Subtitles</span> Four caption styles with a live preview.</figcaption>
       </figure>
     </div>
   </div>
@@ -310,8 +324,8 @@ export function renderHome(model: HomeModel): string {
   <div class="deboss-bg" aria-hidden="true">velvet</div>
   <div class="wrap band-grid band-grid-slim">
     <div class="band-text">
-      <h2 id="band-title" class="band-title">The couch, not the curtain.</h2>
-      <p class="band-copy">Whatever you’re watching dyes the phone remote from five calm velvets, settling back to Oxblood when you stop.</p>
+      <h2 id="band-title" class="band-title">Try the theme colors</h2>
+      <p class="band-copy">Velvet shifts the remote’s color to match what’s playing, then returns to Oxblood when you stop. Pick a swatch to preview the theme here.</p>
     </div>
     <div class="swatch-panel swatch-panel-slim" data-swatch-book>
       <div class="swatch-head">
@@ -385,9 +399,8 @@ export function renderHome(model: HomeModel): string {
   <div class="wrap">
     <div class="community-box">
       <div class="community-copy">
-        <p class="caps section-kicker">Built in the open</p>
-        <h2 id="support-title">Free, and staying free.</h2>
-        <p class="section-lede">Core self-hosted Velvet is free, open source, and staying that way — no account or subscription required. If it earns a place in your living room, sponsoring helps keep the work going.</p>
+        <h2 id="support-title">Free and open source</h2>
+        <p class="section-lede">No accounts or subscriptions. If Velvet gets real use at your house, sponsoring on GitHub helps keep it going.</p>
         <p class="support-links">
           <a href="${model.repoUrl}/blob/master/docs/ARCHITECTURE.md">How it works</a>
           <span class="dot" aria-hidden="true">·</span>
@@ -405,9 +418,9 @@ export function renderHome(model: HomeModel): string {
 </section>`;
 
   return layout({
-    title: "Velvet · Press play. It just starts.",
+    title: "Velvet · Your home cinema on every screen.",
     description:
-      "Velvet is a free, private home cinema you run on a computer you already own. Smart sourcing, instant 4K playback on every TV and phone, at home or away.",
+      "Run Velvet once on a computer at home. Free, open-source 4K playback on every TV, phone, and laptop in the house or away.",
     path: "/",
     origin: model.origin,
     repoUrl: model.repoUrl,
