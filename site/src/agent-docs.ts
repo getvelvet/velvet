@@ -399,7 +399,7 @@ ${fenced("markdown", SKILL_MD)}
 export function renderHomeMarkdown(m: AgentDocsModel): string {
   return `# Velvet
 
-**Your home cinema on every screen.**
+**Fast home cinema on every screen.**
 
 ${SUMMARY} It is built to be fast: the home computer does the heavy work and the TV runs a native 60 fps app, even on a cheap streaming stick. It picks the version of a film your TV and soundbar can actually play, and starts it. Android TV, Google TV, Fire TV, an LG webOS preview, and any phone or laptop browser.
 

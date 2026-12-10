@@ -131,8 +131,8 @@ export function renderHome(model: HomeModel): string {
   <div class="wrap">
     <div class="hero-copy">
       <p class="caps hero-kicker">V1 Preview <span class="dot" aria-hidden="true">·</span> Free &amp; open source</p>
-      <h1 id="hero-title">Your home cinema <span class="hero-line">on every screen.</span></h1>
-      <p class="hero-lede">Built to be fast. Menus run at 60 fps and the right 4K stream starts on the first try, even on a cheap streaming stick. Run Velvet once on a computer at home and every TV, phone, and laptop connects to it.</p>
+      <h1 id="hero-title">Fast home cinema <span class="hero-line">on every screen.</span></h1>
+      <p class="hero-lede">Menus run at 60 fps and the right 4K stream starts on the first try, even on a cheap streaming stick. Run Velvet once on a computer at home and every TV, phone, and laptop connects to it.</p>
       <p class="hero-actions">
         <a class="button button-primary button-hero" href="#install">Install Velvet</a>
         <a class="button button-hero" href="${model.repoUrl}">View on GitHub</a>
@@ -430,7 +430,7 @@ export function renderHome(model: HomeModel): string {
 </section>`;
 
   return layout({
-    title: "Velvet · Your home cinema on every screen.",
+    title: "Velvet · Fast home cinema on every screen.",
     description:
       "Run Velvet once on a computer at home. Fast, free, open-source 4K playback on every TV, phone, and laptop in the house or away.",
     path: "/",
