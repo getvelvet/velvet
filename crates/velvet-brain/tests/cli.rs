@@ -1476,7 +1476,16 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
     fs::write(dir.path("pack.tgz"), &pack).unwrap();
     let hash = hex::encode(Sha256::digest(&pack));
     let install = dir
-        .run(&["plugin", "install", "pack.tgz", "--sha256", &hash, "--json"])
+        .run(&[
+            "plugin",
+            "install",
+            "pack.tgz",
+            "--sha256",
+            &hash,
+            "--config",
+            "velvet.toml",
+            "--json",
+        ])
         .await;
     let install = parsed(&install, 0);
     assert_eq!(
@@ -1491,16 +1500,40 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
     fs::create_dir(dir.path("local")).unwrap();
     fs::copy(&trakt, dir.path("local/trakt.component.wasm")).unwrap();
     fs::write(dir.path("local/broken.component.wasm"), b"\0asm").unwrap();
-    let rejected = dir.run(&["plugin", "install", "local", "--json"]).await;
+    let rejected = dir
+        .run(&[
+            "plugin",
+            "install",
+            "local",
+            "--config",
+            "velvet.toml",
+            "--json",
+        ])
+        .await;
     assert_eq!(parsed(&rejected, 1)["code"], "command_failed");
     assert!(!plugin_dir.join("trakt.component.wasm").exists());
     fs::remove_file(dir.path("local/broken.component.wasm")).unwrap();
     assert_eq!(
-        parsed(&dir.run(&["plugin", "install", "local", "--json"]).await, 0)["reloaded"],
+        parsed(
+            &dir.run(&[
+                "plugin",
+                "install",
+                "local",
+                "--config",
+                "velvet.toml",
+                "--json"
+            ])
+            .await,
+            0
+        )["reloaded"],
         true
     );
 
-    let listed = parsed(&dir.run(&["plugin", "list", "--json"]).await, 0);
+    let listed = parsed(
+        &dir.run(&["plugin", "list", "--config", "velvet.toml", "--json"])
+            .await,
+        0,
+    );
     assert_eq!(
         listed["files"],
         json!([
@@ -1512,8 +1545,15 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
     assert_eq!(listed["loaded"][0]["roles"], json!(["scraper"]));
     assert_eq!(
         parsed(
-            &dir.run(&["plugin", "remove", "scraper-v1-fixture", "--json"])
-                .await,
+            &dir.run(&[
+                "plugin",
+                "remove",
+                "scraper-v1-fixture",
+                "--config",
+                "velvet.toml",
+                "--json"
+            ])
+            .await,
             0
         )["reloaded"],
         true
@@ -1522,7 +1562,14 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
 
     server.abort();
     let offline = dir
-        .run(&["plugin", "install", trakt.to_str().unwrap(), "--json"])
+        .run(&[
+            "plugin",
+            "install",
+            trakt.to_str().unwrap(),
+            "--config",
+            "velvet.toml",
+            "--json",
+        ])
         .await;
     assert_eq!(parsed(&offline, 0)["reloaded"], false);
     assert_eq!(fs::read(secret_path).unwrap(), secrets);

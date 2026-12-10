@@ -62,7 +62,6 @@ async fn read_file_in(root: &Path, path: &Path) -> ToolResult<Vec<WatchProgress>
     options.custom_flags(libc::O_NONBLOCK);
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
