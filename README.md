@@ -15,12 +15,12 @@
 
 [**getvelvet.tv**](https://getvelvet.tv) · [Quick install](#getting-started) · [Real screens](#real-screens) · [Mobile & Watch Here](#phone-remote--watch-here) · [Architecture](#architecture-at-a-glance) · [Compatibility](#compatibility-scope--roadmap) · [Docs](#documentation)
 
-## Press play. It just starts — on every screen you own.
+## Fast home cinema on every screen.
 
 Velvet is a free, open-source home cinema you run on a computer you already own — built to beat sluggish, hard-to-configure single-TV boxes. A native compiled TV app streams 4K HDR straight to your TV's hardware decoder with zero video transcoding, while an always-on Rust brain keeps catalogs warm, ranks every source for your TV and soundbar, and syncs every screen in the house (or at a hotel).
 
-- **Hardware-matched 4K HDR sourcing, zero guesswork** — Ranks every release in milliseconds against each TV's actual decoders and audio path (`Optical native`, `Heavy for optical`, `Audio unverified`, DV P5/P8 vs P7/FEL, AV1, HEVC) and plays straight to `MediaCodec` with zero video transcoding.
 - **Instant native TV engine — even on low-RAM sticks** — Compiled **Zig + Clay + GLES 3.0** cinema UI (plus a `wasm32` **LG webOS** preview) backed by a headless **Rust + Turso** brain with pre-warmed rails and pre-sized `VET2`/`ETC2` artwork.
+- **Hardware-matched 4K HDR sourcing, zero guesswork** — Ranks every release in milliseconds against each TV's actual decoders and audio path (`Optical native`, `Heavy for optical`, `Audio unverified`, DV P5/P8 vs P7/FEL, AV1, HEVC) and plays straight to `MediaCodec` with zero video transcoding.
 - **Every screen, including a zero-install Phone Remote & bedside player** — Android TV, Google TV, Fire TV, LG webOS *(preview)*, plus a self-hosted `/remote` PWA in Safari/Chrome with the felt **Velvet Pad** & D-pad, **Watch Here** (`-c:v copy` remux), **Night mix** audio, and 5 adaptive **Swatch Book** dyes.
 - **All your sources, at home or away** — Sandboxed **Wasmtime 51** MoonBit plugins (`tmdb`, `trakt`, `anilist` + optional [`provider-pack`](https://github.com/getvelvet/provider-pack)), your own Stremio addons (AIOStreams, Comet, MediaFusion, Torrentio), local folders, and Jellyfin / Plex / WebDAV libraries — reachable away from home over Tailscale ([away guide](https://getvelvet.tv/away)).
 - **Built for living-room subtitles, series & anime** — Native **Projection Glass** text + bitmap (`PGS`/`VobSub`) captions with 4 styles, forced-dialogue handling, OpenSubtitles fallback, in-playback episode tray & Up Next, and native AniList anime (plus opt-in wrestling).
