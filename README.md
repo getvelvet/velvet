@@ -15,7 +15,7 @@
 
 [**getvelvet.tv**](https://getvelvet.tv) · [Quick install](#getting-started) · [Real screens](#real-screens) · [Mobile & Watch Here](#phone-remote--watch-here) · [Architecture](#architecture-at-a-glance) · [Compatibility](#compatibility-scope--roadmap) · [Docs](#documentation)
 
-## Press play. It just starts.
+## Press play. It just starts — on every screen you own.
 
 Velvet is a free, open-source home cinema you run on a computer you already own — built to beat sluggish, hard-to-configure single-TV boxes. A native compiled TV app streams 4K HDR straight to your TV's hardware decoder with zero video transcoding, while an always-on Rust brain keeps catalogs warm, ranks every source for your TV and soundbar, and syncs every screen in the house (or at a hotel).
 
