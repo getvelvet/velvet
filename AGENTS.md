@@ -19,8 +19,8 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 | `client-tv/android` | Kotlin Android TV / Fire TV shell (package `tv.getvelvet`, provisioning action `tv.getvelvet.ACTION_PROVISION`, Zero-GMS, Media3 ExoPlayer, JNI bridge) |
 | `client-tv/webos` | LG webOS TV shell (`wasm32` Zig core + retained-DOM shell) |
 | `web-remote/` | Phone web remote and setup UI served by `velvet-brain` |
-| `site/` | `getvelvet.tv` Cloudflare Worker site, installers (`/install.sh`, `/install.ps1`), and agent discovery (`/llms.txt`, `/SKILL.md`) |
-| `skills/velvet-setup/` | End-user setup and troubleshooting skill |
+| `site/` | `getvelvet.tv` Cloudflare Worker site, installers (`/install.sh`, `/install.ps1`), and agent discovery (`/llms.txt`, `/SKILL.md`, `/PROFILE.md`) |
+| `skills/` | End-user AI agent skills: guided onboarding (`velvet-setup/`) and redacted hardware/environment profiling (`velvet-profile/`) |
 
 ## Runtime & security gotchas
 

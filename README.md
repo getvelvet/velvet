@@ -32,6 +32,8 @@ Velvet is a free, open-source home cinema you run on a computer you already own 
 | **Phones & Laptops** | Zero-install browser remote & bedside player (Safari / Chrome at `/remote`) |
 | **Home Brain** | Linux (`x86_64` / `arm64`) · macOS (Apple silicon / Intel) · Windows 10/11 · Docker |
 
+*On an untested TV, NAS, or OS? [Profile your setup](#profile-an-unsupported-setup-or-tv) with the read-only `velvet-profile` skill so we can code against real hardware.*
+
 ## Real screens
 
 Real captures of Velvet running — nothing mocked up.
@@ -108,7 +110,7 @@ Set up Velvet on this machine by following https://getvelvet.tv/SKILL.md
 
 Or install the skill directly: `npx skills add getvelvet/velvet --skill velvet-setup -y`.
 
-The [setup skill](skills/velvet-setup/SKILL.md) chooses Docker or a prebuilt binary for your OS, installs the background service, walks you through provider sign-in, sideloads the TV app, and verifies playback. Your API keys never pass through the agent — Real-Debrid and Trakt use device-code sign-in, and everything else goes into a short-lived setup page served by your own brain. See [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md) for the CLI and MCP reference.
+The [setup skill](skills/velvet-setup/SKILL.md) inspects your host first, walks you through a short guided questionnaire (sources, screens, living-room sound, and optional away-from-home Tailscale), installs the background service, sideloads the TV app, and verifies playback. Your API keys never pass through the agent — Real-Debrid and Trakt use device-code sign-in, and everything else goes into a short-lived setup page served by your own brain. Running an unsupported OS, NAS, or TV setup? Run the read-only [profiling skill](skills/velvet-profile/SKILL.md) (`npx skills add getvelvet/velvet --skill velvet-profile -y` or `https://getvelvet.tv/PROFILE.md`) to generate a redacted hardware dossier for a GitHub issue. See [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md) for the CLI and MCP reference.
 
 ### Docker
 
@@ -223,6 +225,20 @@ TVs discover the brain over mDNS, which requires LAN multicast (guest Wi-Fi, AP 
   ```
 
   Run that from a machine with both `adb` and `velvet-brain` (Linux, macOS, or Windows; the Docker image doesn't bundle `adb`).
+
+### Profile an unsupported setup or TV
+
+Don't see your OS, NAS (Synology, TrueNAS, Unraid, Proxmox), TV box, or audio chain listed above — or hitting a hardware/codec quirk on an untested device? You don't need to hack together a PR: run the read-only [**`velvet-profile`**](skills/velvet-profile/SKILL.md) skill with your coding agent to generate a redacted hardware & environment dossier (`velvet-profile-v1`) we can build and test against.
+
+Paste this into Claude Code, Codex, Nanocode, Gemini CLI, OpenCode, or Cursor on your host machine:
+
+```text
+Profile my Velvet setup by following https://getvelvet.tv/PROFILE.md
+```
+
+Or install the skill directly: `npx skills add getvelvet/velvet --skill velvet-profile -y`.
+
+The profiler is strictly read-only, never touches `secrets.toml`, `admin.token`, API keys, or addon URLs, scrubs personal paths/IPs/serials, and shows you the exact dossier to review before you paste it into the [**Unsupported setup or platform profile**](https://github.com/getvelvet/velvet/issues/new?template=unsupported_setup.yml) (or [**Hardware, codec, or audio compatibility**](https://github.com/getvelvet/velvet/issues/new?template=hardware_playback.yml)) issue form.
 
 ### Roadmap
 

@@ -5,7 +5,15 @@
 import { PROVIDER_PACK_URL } from "./env.ts";
 import { GUIDE_PATHS } from "./pages/guides.ts";
 import { groupCode } from "./pages/home.ts";
-import { SKILL_DESCRIPTION, SKILL_MD, SKILL_NAME, SKILL_SHA256 } from "./skill-text.ts";
+import {
+  PROFILE_SKILL_DESCRIPTION,
+  PROFILE_SKILL_NAME,
+  PROFILE_SKILL_SHA256,
+  SKILL_DESCRIPTION,
+  SKILL_MD,
+  SKILL_NAME,
+  SKILL_SHA256,
+} from "./skill-text.ts";
 
 export interface AgentDocsModel {
   origin: string;
@@ -178,6 +186,7 @@ function awaySection(m: AgentDocsModel): string {
 function linksSection(m: AgentDocsModel): string {
   return `- [llms-full.txt](${m.origin}/llms-full.txt): this guide plus the CLI and MCP reference and the whole setup playbook
 - [SKILL.md](${m.origin}/SKILL.md): the velvet-setup skill on its own (\`npx skills add ${m.repoSlug} --skill ${SKILL_NAME} -y\`)
+- [PROFILE.md](${m.origin}/PROFILE.md): the velvet-profile skill for profiling unsupported hosts, NASes, or TV hardware (\`npx skills add ${m.repoSlug} --skill ${PROFILE_SKILL_NAME} -y\`)
 - [Agent Skills index](${m.origin}/.well-known/agent-skills/index.json)
 - [CLI, MCP, and HTTP contract](${m.repoUrl}/blob/master/docs/AGENT-SETUP.md)
 - [Architecture](${m.repoUrl}/blob/master/docs/ARCHITECTURE.md)
@@ -471,12 +480,19 @@ export function agentSkillsIndex(origin: string): string {
         url: `${origin}/SKILL.md`,
         digest: `sha256:${SKILL_SHA256}`,
       },
+      {
+        name: PROFILE_SKILL_NAME,
+        type: "skill-md",
+        description: PROFILE_SKILL_DESCRIPTION,
+        url: `${origin}/PROFILE.md`,
+        digest: `sha256:${PROFILE_SKILL_SHA256}`,
+      },
     ],
   };
   return `${JSON.stringify(index, null, 2)}\n`;
 }
 
-export const SITEMAP_PATHS = ["/", ...GUIDE_PATHS, "/away", "/cla", "/llms.txt", "/llms-full.txt", "/SKILL.md"];
+export const SITEMAP_PATHS = ["/", ...GUIDE_PATHS, "/away", "/cla", "/llms.txt", "/llms-full.txt", "/SKILL.md", "/PROFILE.md"];
 
 export function sitemapXml(origin: string): string {
   const escaped = origin.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

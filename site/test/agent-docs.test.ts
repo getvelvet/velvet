@@ -7,19 +7,35 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import worker from "../src/index.ts";
 import { SITEMAP_PATHS } from "../src/agent-docs.ts";
-import { SKILL_DESCRIPTION, SKILL_MD, SKILL_NAME, SKILL_SHA256 } from "../src/skill-text.ts";
+import {
+  PROFILE_SKILL_DESCRIPTION,
+  PROFILE_SKILL_MD,
+  PROFILE_SKILL_NAME,
+  PROFILE_SKILL_SHA256,
+  SKILL_DESCRIPTION,
+  SKILL_MD,
+  SKILL_NAME,
+  SKILL_SHA256,
+} from "../src/skill-text.ts";
 import { createApp } from "./helpers.ts";
 
 const site = join(dirname(fileURLToPath(import.meta.url)), "..");
 const MARKDOWN = "text/markdown; charset=utf-8";
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
-test("src/skill-text.ts stays in sync with skills/velvet-setup/SKILL.md", () => {
-  const source = readFileSync(join(site, "..", "skills/velvet-setup/SKILL.md"), "utf8").replace(/\r\n/g, "\n").trim() + "\n";
-  assert.equal(SKILL_MD, source, "run npm run gen-skill");
-  assert.equal(SKILL_SHA256, sha256(source));
+test("src/skill-text.ts stays in sync with skills/velvet-setup/SKILL.md and skills/velvet-profile/SKILL.md", () => {
+  const setupSource = readFileSync(join(site, "..", "skills/velvet-setup/SKILL.md"), "utf8").replace(/\r\n/g, "\n").trim() + "\n";
+  assert.equal(SKILL_MD, setupSource, "run npm run gen-skill");
+  assert.equal(SKILL_SHA256, sha256(setupSource));
   assert.equal(SKILL_NAME, "velvet-setup");
   assert.ok(SKILL_DESCRIPTION.length > 0 && SKILL_DESCRIPTION.length <= 1024);
+
+  const profileSource = readFileSync(join(site, "..", "skills/velvet-profile/SKILL.md"), "utf8").replace(/\r\n/g, "\n").trim() + "\n";
+  assert.equal(PROFILE_SKILL_MD, profileSource, "run npm run gen-skill");
+  assert.equal(PROFILE_SKILL_SHA256, sha256(profileSource));
+  assert.equal(PROFILE_SKILL_NAME, "velvet-profile");
+  assert.ok(PROFILE_SKILL_DESCRIPTION.length > 0 && PROFILE_SKILL_DESCRIPTION.length <= 1024);
+
   const check = spawnSync(process.execPath, ["scripts/gen-skill.mjs", "--check"], { cwd: site, encoding: "utf8" });
   assert.equal(check.status, 0, check.stderr);
 });
@@ -54,6 +70,7 @@ test("GET /llms.txt gives an agent everything to install, set up, and connect Ve
     "Golden Secret Rule",
     "https://getvelvet.tv/llms-full.txt",
     "https://getvelvet.tv/SKILL.md",
+    "https://getvelvet.tv/PROFILE.md",
     "https://github.com/getvelvet/velvet/blob/master/docs/AGENT-SETUP.md",
   ]) {
     assert.ok(body.includes(needle), `llms.txt mentions ${needle}`);
@@ -102,17 +119,22 @@ test("agent documents leave no unfilled placeholder and no stray escape", async 
   }
 });
 
-test("GET /SKILL.md and its well-known twin serve the skill byte for byte", async () => {
-  for (const path of ["/SKILL.md", `/.well-known/agent-skills/${SKILL_NAME}/SKILL.md`]) {
+test("GET /SKILL.md, /PROFILE.md, and their well-known twins serve each skill byte for byte", async () => {
+  for (const [path, expected] of [
+    ["/SKILL.md", SKILL_MD],
+    [`/.well-known/agent-skills/${SKILL_NAME}/SKILL.md`, SKILL_MD],
+    ["/PROFILE.md", PROFILE_SKILL_MD],
+    [`/.well-known/agent-skills/${PROFILE_SKILL_NAME}/SKILL.md`, PROFILE_SKILL_MD],
+  ] as const) {
     const response = await createApp().request(path);
     assert.equal(response.status, 200, path);
     assert.equal(response.headers.get("Content-Type"), MARKDOWN);
     assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
-    assert.equal(await response.text(), SKILL_MD);
+    assert.equal(await response.text(), expected);
   }
 });
 
-test("the Agent Skills index describes the skill, and its digest matches what its url serves", async () => {
+test("the Agent Skills index describes both skills, and each digest matches what its url serves", async () => {
   const app = createApp();
   const response = await app.request("/.well-known/agent-skills/index.json");
   assert.equal(response.status, 200);
@@ -121,9 +143,12 @@ test("the Agent Skills index describes the skill, and its digest matches what it
   assert.equal(index.$schema, "https://schemas.agentskills.io/discovery/0.2.0/schema.json");
   assert.deepEqual(index.skills, [
     { name: "velvet-setup", type: "skill-md", description: SKILL_DESCRIPTION, url: "https://getvelvet.tv/SKILL.md", digest: `sha256:${SKILL_SHA256}` },
+    { name: "velvet-profile", type: "skill-md", description: PROFILE_SKILL_DESCRIPTION, url: "https://getvelvet.tv/PROFILE.md", digest: `sha256:${PROFILE_SKILL_SHA256}` },
   ]);
-  const served = await (await app.request(new URL(index.skills[0]!.url!).pathname)).text();
-  assert.equal(`sha256:${sha256(served)}`, index.skills[0]!.digest);
+  for (const skill of index.skills) {
+    const served = await (await app.request(new URL(skill.url!).pathname)).text();
+    assert.equal(`sha256:${sha256(served)}`, skill.digest, skill.name);
+  }
 });
 
 test("GET /sitemap.xml lists the public pages, each of which answers 200, and robots.txt points at it", async () => {
@@ -134,7 +159,7 @@ test("GET /sitemap.xml lists the public pages, each of which answers 200, and ro
   const xml = await response.text();
   assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'));
   const locs = [...xml.matchAll(/<url><loc>([^<]+)<\/loc><\/url>/g)].map((match) => match[1]!);
-  assert.deepEqual(locs, ["/", "/for", "/for/stremio", "/for/debrid", "/for/jellyfin", "/for/plex", "/for/kodi", "/for/local-libraries", "/away", "/cla", "/llms.txt", "/llms-full.txt", "/SKILL.md"].map((path) => `https://getvelvet.tv${path}`));
+  assert.deepEqual(locs, ["/", "/for", "/for/stremio", "/for/debrid", "/for/jellyfin", "/for/plex", "/for/kodi", "/for/local-libraries", "/away", "/cla", "/llms.txt", "/llms-full.txt", "/SKILL.md", "/PROFILE.md"].map((path) => `https://getvelvet.tv${path}`));
   assert.equal(SITEMAP_PATHS.length, locs.length);
   for (const loc of locs) assert.equal((await app.request(new URL(loc).pathname)).status, 200, loc);
 
@@ -145,7 +170,7 @@ test("GET /sitemap.xml lists the public pages, each of which answers 200, and ro
 
 test("agent routes are read-only and answer HEAD without a body", async () => {
   const app = createApp();
-  for (const path of ["/llms.txt", "/llms-full.txt", "/SKILL.md", "/.well-known/agent-skills/index.json", "/.well-known/agent-skills/velvet-setup/SKILL.md", "/sitemap.xml", "/robots.txt"]) {
+  for (const path of ["/llms.txt", "/llms-full.txt", "/SKILL.md", "/PROFILE.md", "/.well-known/agent-skills/index.json", "/.well-known/agent-skills/velvet-setup/SKILL.md", "/.well-known/agent-skills/velvet-profile/SKILL.md", "/sitemap.xml", "/robots.txt"]) {
     assert.equal((await app.request(path, { method: "POST" })).status, 405, path);
     const head = await worker.fetch(new Request(`https://getvelvet.tv${path}`, { method: "HEAD" }), app.env);
     assert.equal(head.status, 200, path);

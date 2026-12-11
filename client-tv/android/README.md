@@ -300,7 +300,7 @@ During playback the shell forwards Back to the engine (cancelling a loading `fet
 
 ## What still needs hardware
 
-The tests cover the wire format, input handling and the standalone boot path. They can't cover any of this, so check it on both TVs:
+The tests cover the wire format, input handling and the standalone boot path. They can't cover any of this, so check it on both TVs (and if you're testing on another Android TV / Fire TV box or eARC/optical AVR, run the read-only [`velvet-profile`](../../skills/velvet-profile/SKILL.md) skill via `npx skills add getvelvet/velvet --skill velvet-profile -y` or `https://getvelvet.tv/PROFILE.md` and attach the redacted `velvet-profile-v1` dossier to a [hardware compatibility issue](https://github.com/getvelvet/velvet/issues/new?template=hardware_playback.yml)):
 
 - 4K HEVC, AV1 and Dolby Vision decode, plus HDR switching
 - the display-mode probe on non-preset boxes (does a 1080p-UI box report its 4K mode?)

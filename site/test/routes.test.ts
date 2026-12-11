@@ -29,6 +29,8 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
   assert.ok(html.includes("npx skills add getvelvet/velvet --skill velvet-setup -y"));
   assert.ok(html.includes('<a href="/SKILL.md">Read the playbook it follows</a>'));
   assert.ok(html.includes("https://github.com/getvelvet/velvet/blob/master/skills/velvet-setup/SKILL.md"));
+  assert.ok(html.includes('<a href="/PROFILE.md"><code>velvet-profile</code></a>'));
+  assert.ok(html.includes("https://github.com/getvelvet/velvet/blob/master/skills/velvet-profile/SKILL.md"));
   assert.ok(html.includes("docker compose up -d"));
   assert.ok(html.includes("curl -fsSL https://getvelvet.tv/install.sh | bash"));
   assert.ok(html.includes("getvelvet.tv/apk"));

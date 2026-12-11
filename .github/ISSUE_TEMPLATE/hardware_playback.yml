@@ -47,6 +47,6 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Device logs or capture (sanitized)
-      description: Relevant `adb logcat` lines, `velvet-brain doctor --json`, or a short photo/clip showing the issue.
+      label: Device profile, logs, or capture (sanitized)
+      description: Fastest option — paste a redacted `velvet-profile-v1` block from `https://getvelvet.tv/PROFILE.md` (`npx skills add getvelvet/velvet --skill velvet-profile -y`). You can also include relevant `adb logcat` lines, `velvet-brain doctor --json`, or a short photo/clip showing the issue.
       render: text

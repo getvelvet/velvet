@@ -55,6 +55,8 @@ Measured on an **LG 50UR8000AUA** (webOS 25 / Chromium 120, 1.2 GB shared RAM, P
 | **Web / Phone / Tablet (Watch Here)** | Vanilla JS (`web-remote/`) | Cinema instrument UI + Bedside Player | Direct play or Brain `-c:v copy` HLS/fMP4 remux + Night Mix | Single script-owned `TextTrack` + Phase 2 windowed MKV/external VTT | Zero-install at `http://<brain>:7420/remote` | **Shipped (V1)** |
 | **Roku** | Research only (no Wasm, no third-party native SDK) | Thin SceneGraph client driven by Brain-hosted `velvet_core.wasm` (via Brain's existing `wasmtime`) | Roku native MKV | Whole-file budgeted WebVTT sidecar | Developer sideload / private channel | **Research note** |
 
+**Have a TV or platform from this matrix (or one not listed)?** Run the read-only [`velvet-profile`](../skills/velvet-profile/SKILL.md) skill (`npx skills add getvelvet/velvet --skill velvet-profile -y` or point your agent at `https://getvelvet.tv/PROFILE.md`) to collect a redacted `velvet-profile-v1` capability dossier and submit it via the [Unsupported setup or platform profile](https://github.com/getvelvet/velvet/issues/new?template=unsupported_setup.yml) issue template.
+
 ---
 
 ## Direct-Play TV Embedded MKV Subtitles (Zero `ffmpeg`)
