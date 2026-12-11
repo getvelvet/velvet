@@ -160,6 +160,11 @@ html {
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   overflow-x: clip;
+  /* Phones: no font inflation in landscape, and no grey box flashed over a tapped control
+     (every control below has its own :active state instead). */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -169,7 +174,9 @@ html {
 }
 
 body {
+  /* svh is the height with the browser's address bar showing, so short pages never scroll. */
   min-height: 100vh;
+  min-height: 100svh;
   background: var(--canvas);
   color: var(--body);
   overflow-x: clip;
@@ -192,6 +199,31 @@ button {
   font-family: inherit;
   color: inherit;
   cursor: pointer;
+}
+
+/* A tap on a control is never the first half of a double-tap zoom, so it fires at once. */
+a,
+button,
+summary,
+label,
+input {
+  touch-action: manipulation;
+}
+
+/* Holding a finger on a control should not select its label. Page text stays selectable. */
+button,
+summary,
+.button {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Press feedback for plain links and disclosures, which have no button face to push in. */
+a:not(.button):active,
+summary:active,
+.link-button:active,
+.away-text-btn:active {
+  opacity: 0.64;
 }
 
 code {
@@ -254,7 +286,7 @@ strong {
 .wrap {
   max-width: var(--max);
   margin: 0 auto;
-  padding: 0 var(--gutter);
+  padding: 0 max(var(--gutter), env(safe-area-inset-right, 0px)) 0 max(var(--gutter), env(safe-area-inset-left, 0px));
 }
 
 /* ---- Skip link & sticky header ------------------------------------------------------ */
@@ -342,6 +374,7 @@ strong {
   min-height: 44px;
   padding: 0 18px;
   font-size: 14px;
+  white-space: nowrap;
 }
 
 /* ---- Buttons ------------------------------------------------------------------------ */
@@ -646,6 +679,15 @@ h3 {
   transform: none;
 }
 
+.reel-dot:active .reel-track {
+  background: color-mix(in srgb, var(--lamp) 44%, transparent);
+}
+
+/* A sideways swipe on the TV changes the screen; up and down still scrolls the page. */
+html.js .tv-frame {
+  touch-action: pan-y pinch-zoom;
+}
+
 @keyframes velvet-reel-count {
   from {
     transform: scaleX(0);
@@ -713,214 +755,6 @@ h3 {
   }
 }
 
-/* ---- Nap × Oxblood Plush Band & Swatch Book ----------------------------------------- */
-
-.nap-band {
-  position: relative;
-  overflow: hidden;
-  padding: 84px 0;
-  border-top: 1px solid rgb(245 239 234 / 0.08);
-  border-bottom: 1px solid rgb(245 239 234 / 0.08);
-  /* Sheen stays inside the top 64px above the 84px padding so text never sits on Warm Ochre sheen. */
-  background:
-    linear-gradient(180deg, color-mix(in srgb, var(--dye-sheen) 72%, transparent) 0, transparent 64px),
-    linear-gradient(118deg, var(--dye-with) 0 54%, var(--dye-against) 100%);
-  color: var(--dye-ink);
-}
-
-.deboss-bg {
-  position: absolute;
-  right: -0.02em;
-  bottom: -0.14em;
-  font-family: var(--display);
-  font-weight: 600;
-  font-size: clamp(110px, 18vw, 240px);
-  line-height: 0.88;
-  letter-spacing: -0.03em;
-  color: var(--dye-deep);
-  pointer-events: none;
-  user-select: none;
-}
-
-.band-grid {
-  position: relative;
-  z-index: 1;
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-  align-items: center;
-  gap: 48px;
-}
-
-.band-title {
-  color: var(--dye-ink);
-}
-
-.band-copy {
-  margin-top: 16px;
-  max-width: 48ch;
-  font-size: 16px;
-  line-height: 1.65;
-  color: var(--dye-ink);
-}
-
-.swatch-panel {
-  padding: 24px;
-  border-radius: var(--r-md);
-  background: #0e0c0b;
-  border: 1px solid rgb(245 239 234 / 0.14);
-}
-
-.swatch-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
-.swatch-kicker {
-  color: var(--dye-muted);
-}
-
-.swatch-active {
-  font-family: var(--mono);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--dye-ink);
-}
-
-.swatch-active-name {
-  display: none;
-}
-
-.swatch-active-name[data-for-dye="oxblood"] {
-  display: inline;
-}
-
-:root[data-dye="ochre"] .swatch-active-name,
-:root[data-dye="teal"] .swatch-active-name,
-:root[data-dye="bottle"] .swatch-active-name,
-:root[data-dye="rust"] .swatch-active-name,
-:root:has(#dye-ochre:checked) .swatch-active-name,
-:root:has(#dye-teal:checked) .swatch-active-name,
-:root:has(#dye-bottle:checked) .swatch-active-name,
-:root:has(#dye-rust:checked) .swatch-active-name {
-  display: none;
-}
-
-:root[data-dye="ochre"] .swatch-active-name[data-for-dye="ochre"],
-:root:has(#dye-ochre:checked) .swatch-active-name[data-for-dye="ochre"],
-:root[data-dye="teal"] .swatch-active-name[data-for-dye="teal"],
-:root:has(#dye-teal:checked) .swatch-active-name[data-for-dye="teal"],
-:root[data-dye="bottle"] .swatch-active-name[data-for-dye="bottle"],
-:root:has(#dye-bottle:checked) .swatch-active-name[data-for-dye="bottle"],
-:root[data-dye="rust"] .swatch-active-name[data-for-dye="rust"],
-:root:has(#dye-rust:checked) .swatch-active-name[data-for-dye="rust"] {
-  display: inline;
-}
-
-.swatch-group {
-  border: 0;
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.swatch-item {
-  position: relative;
-}
-
-.swatch-chip {
-  display: block;
-  height: 44px;
-  border-radius: var(--r-sm);
-  border: 1px solid rgb(245 239 234 / 0.18);
-  cursor: pointer;
-  transition: transform var(--press) var(--ease-out), box-shadow 180ms ease;
-}
-
-.swatch-chip:active {
-  transform: scale(0.96);
-}
-
-.swatch-oxblood {
-  background: linear-gradient(135deg, #7a1e2e 0%, #5c1420 55%, #3d0c15 100%);
-}
-
-.swatch-ochre {
-  background: linear-gradient(135deg, #b36e1e 0%, #8f5614 55%, #673c0d 100%);
-}
-
-.swatch-teal {
-  background: linear-gradient(135deg, #266e83 0%, #1a5263 55%, #113946 100%);
-}
-
-.swatch-bottle {
-  background: linear-gradient(135deg, #337958 0%, #245940 55%, #184332 100%);
-}
-
-.swatch-rust {
-  background: linear-gradient(135deg, #ae4328 0%, #8a321c 55%, #602011 100%);
-}
-
-/* Inset ring avoids border-width layout shift and stays distinct from the outer focus ring. */
-.swatch-radio:checked + .swatch-chip {
-  box-shadow:
-    inset 0 0 0 2px var(--lamp),
-    inset 0 0 0 4px rgb(10 9 8 / 0.55),
-    0 0 14px rgb(233 218 187 / 0.14);
-}
-
-.swatch-radio:focus-visible + .swatch-chip {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-}
-
-.swatch-hint {
-  margin-top: 14px;
-  font-size: 14px;
-  color: var(--dye-muted);
-}
-
-.nap-band-slim {
-  margin-top: 72px;
-  padding: 36px 0;
-  background:
-    linear-gradient(180deg, color-mix(in srgb, var(--dye-sheen) 64%, transparent) 0, transparent 32px),
-    linear-gradient(118deg, var(--dye-with) 0 54%, var(--dye-against) 100%);
-}
-
-.nap-band-slim .deboss-bg {
-  font-size: clamp(72px, 12vw, 150px);
-  bottom: -0.18em;
-}
-
-.band-grid-slim {
-  gap: 32px;
-}
-
-.band-grid-slim .band-title {
-  font-size: clamp(22px, 2.6vw, 30px);
-}
-
-.band-grid-slim .band-copy {
-  margin-top: 8px;
-  font-size: 15px;
-  line-height: 1.55;
-}
-
-.swatch-panel-slim {
-  padding: 16px 18px;
-}
-
-.swatch-panel-slim .swatch-head {
-  margin-bottom: 12px;
-}
-
-.swatch-panel-slim .swatch-chip {
-  height: 36px;
-}
-
 /* ---- Sections ----------------------------------------------------------------------- */
 
 .section {
@@ -937,11 +771,6 @@ h3 {
 
 .section-head {
   max-width: 680px;
-}
-
-.section-kicker {
-  color: var(--dye-line);
-  margin-bottom: 12px;
 }
 
 .section-lede {
@@ -1093,69 +922,7 @@ h3 {
   }
 }
 
-/* ---- Screens / captures ------------------------------------------------------------- */
-
-.screen {
-  margin: 0;
-}
-
-.screen img {
-  width: 100%;
-  border-radius: var(--r-md);
-  border: 1px solid var(--divider);
-  background: var(--deep);
-}
-
-.screen figcaption {
-  margin-top: 12px;
-}
-
-.screen figcaption:not(.caps) {
-  font-size: 14px;
-  line-height: 1.55;
-  color: var(--stone);
-}
-
-.screen figcaption.caps,
-.screen figcaption .caps {
-  display: block;
-  margin-bottom: 4px;
-  color: var(--ink);
-}
-
 /* ---- Features (Smart living room + 4 pillars) --------------------------------------- */
-
-.proof-split {
-  margin-top: 40px;
-  display: grid;
-  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
-  gap: 40px;
-  align-items: start;
-}
-
-.truth-list {
-  border-top: 1px solid var(--divider);
-}
-
-.truth-row {
-  padding: 20px 0;
-  border-bottom: 1px solid var(--rule);
-}
-
-.truth-row dt {
-  font-family: var(--mono);
-  font-size: 13px;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  color: var(--ink);
-}
-
-.truth-row dd {
-  margin-top: 6px;
-  font-size: 15px;
-  line-height: 1.6;
-  color: var(--stone);
-}
 
 .pillars-grid {
   margin-top: 32px;
@@ -1202,73 +969,6 @@ h3 {
   color: var(--ink);
   font-weight: 600;
   margin-right: 6px;
-}
-
-/* ---- Real Screens gallery ----------------------------------------------------------- */
-
-.gallery-grid {
-  margin-top: 32px;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 24px;
-}
-
-.gallery-plates {
-  margin-top: 40px;
-  display: grid;
-  gap: 32px;
-}
-
-.gallery-pair {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 28px;
-}
-
-/* ---- Platforms (single ruled 3x2 container, non-interactive cells) ------------------ */
-
-.platform-grid {
-  list-style: none;
-  margin-top: 40px;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  border-radius: var(--r-md);
-  background: var(--espresso);
-  border: 1px solid var(--divider);
-  overflow: hidden;
-}
-
-.platform-cell {
-  padding: 24px;
-  border-right: 1px solid var(--rule);
-  border-bottom: 1px solid var(--rule);
-}
-
-.platform-cell:nth-child(3n) {
-  border-right: 0;
-}
-
-.platform-cell:nth-last-child(-n + 3) {
-  border-bottom: 0;
-}
-
-.platform-top {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.platform-status {
-  color: var(--dye-line);
-  white-space: nowrap;
-}
-
-.platform-cell p {
-  margin-top: 8px;
-  font-size: 15px;
-  line-height: 1.55;
-  color: var(--stone);
 }
 
 /* ---- Install box & WAI-ARIA tabs ---------------------------------------------------- */
@@ -1558,177 +1258,7 @@ html.js .panel-title {
   color: var(--ink);
 }
 
-/* ---- Roadmap (/api/probe/vote) ------------------------------------------------------ */
-
-.probe {
-  margin-top: 36px;
-}
-
-.tracks {
-  list-style: none;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
-}
-
-.track {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 20px;
-  padding: 22px;
-  border-radius: var(--r-md);
-  background: var(--espresso);
-  border: 1px solid var(--rule);
-}
-
-.track-text p {
-  margin-top: 8px;
-  font-size: 14.5px;
-  line-height: 1.55;
-  color: var(--stone);
-}
-
-.track-text .track-count {
-  margin-top: 12px;
-  color: var(--dye-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.toggle {
-  position: relative;
-  display: flex;
-  cursor: pointer;
-}
-
-.toggle input {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  cursor: pointer;
-}
-
-.toggle-face {
-  width: 100%;
-  min-height: 44px;
-  padding: 0 14px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--border-control);
-  background: var(--deep);
-  color: var(--ink);
-  font: 600 14px/1 var(--sans);
-  transition:
-    background-color 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease,
-    transform var(--press) var(--ease-out);
-}
-
-.toggle:active .toggle-face {
-  transform: scale(0.97);
-}
-
-.toggle-on {
-  display: none;
-}
-
-.toggle-on::before {
-  content: "\2713\00a0";
-}
-
-.toggle input:checked + .toggle-face {
-  background: var(--dye-with);
-  border-color: var(--dye-line);
-  color: var(--dye-ink);
-}
-
-.toggle input:checked + .toggle-face .toggle-off {
-  display: none;
-}
-
-.toggle input:checked + .toggle-face .toggle-on {
-  display: inline;
-}
-
-.toggle input:focus-visible + .toggle-face {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .toggle:hover .toggle-face {
-    border-color: var(--stone);
-  }
-}
-
-.notify {
-  margin-top: 28px;
-  padding: 24px;
-  border-radius: var(--r-md);
-  background: var(--espresso);
-  border: 1px solid var(--rule);
-}
-
-.notify label {
-  display: block;
-  margin-bottom: 12px;
-  font-size: 15px;
-  color: var(--body);
-}
-
-.notify-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  max-width: 540px;
-}
-
-input[type="email"] {
-  flex: 1 1 240px;
-  min-width: 0;
-  min-height: 46px;
-  padding: 0 16px;
-  border: 1px solid var(--border-control);
-  border-radius: var(--r-sm);
-  background: var(--deep);
-  color: var(--ink);
-  font: 400 16px/1.2 var(--sans);
-}
-
-input[type="email"]::placeholder {
-  color: var(--pewter);
-}
-
-input[type="email"]:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
-  border-color: var(--ink);
-}
-
-.notify-hint {
-  margin-top: 10px;
-  font-size: 14px;
-  color: var(--pewter);
-}
-
-.probe-status {
-  margin-top: 10px;
-  font-size: 14.5px;
-  color: var(--ok);
-}
-
-.probe-status:empty {
-  display: none;
-}
-
-.probe-status[data-state="error"] {
-  color: var(--error);
-}
+/* ---- Notices & the human check ------------------------------------------------------ */
 
 .turnstile-slot:not(:empty) {
   margin-top: 14px;
@@ -1749,81 +1279,10 @@ input[type="email"]:focus-visible {
   color: var(--error);
 }
 
-.notice-ok {
-  border-color: rgb(154 200 162 / 0.45);
-  background: rgb(154 200 162 / 0.08);
-  color: var(--ok);
-}
-
-.shipped-ledger {
-  margin-top: 28px;
-  padding-top: 22px;
-  border-top: 1px solid var(--rule);
-}
-
-.shipped-disclosure summary {
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  min-height: 44px;
-  margin-bottom: 0;
-  color: var(--stone);
-}
-
-.shipped-disclosure[open] summary {
-  margin-bottom: 14px;
-  color: var(--ink);
-}
-
-.shipped-heading {
-  color: var(--stone);
-  margin-bottom: 14px;
-}
-
-.shipped-list {
-  list-style: none;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px 32px;
-  font-size: 15px;
-  line-height: 1.55;
-  color: var(--stone);
-}
-
-/* ---- Built in the open -------------------------------------------------------------- */
-
-.community-box {
-  padding: 40px;
-  border-radius: var(--r-lg);
-  background: var(--espresso);
-  border: 1px solid var(--divider);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 32px;
-  flex-wrap: wrap;
-}
-
-.community-copy {
-  max-width: 52ch;
-}
-
-.community-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-}
-
-.support-links {
-  margin-top: 20px;
-  font-size: 14px;
-  color: var(--stone);
-}
-
 /* ---- Footer ------------------------------------------------------------------------- */
 
 .footer {
-  padding: 36px 0 56px;
+  padding: 36px 0 calc(56px + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid var(--rule);
   font-size: 14px;
 }
@@ -1893,6 +1352,7 @@ input[type="email"]:focus-visible {
 
 .message {
   min-height: 62vh;
+  min-height: 62svh;
   display: flex;
   align-items: center;
 }
@@ -2249,7 +1709,8 @@ input[type="email"]:focus-visible {
   border-radius: var(--r-sm);
   background: var(--deep);
   color: var(--ink);
-  font: 400 15px/1.2 var(--mono);
+  /* 16px is the smallest size iOS will focus without zooming the page in. */
+  font: 400 16px/1.2 var(--mono);
 }
 
 .away-input::placeholder {
@@ -2340,8 +1801,10 @@ input[type="email"]:focus-visible {
   text-underline-offset: 0.22em;
 }
 
-.away-text-btn:hover {
-  color: var(--ink);
+@media (hover: hover) and (pointer: fine) {
+  .away-text-btn:hover {
+    color: var(--ink);
+  }
 }
 
 .away-text-btn:focus-visible {
@@ -2438,28 +1901,8 @@ input[type="email"]:focus-visible {
   .section-last {
     padding-bottom: 72px;
   }
-  .band-grid,
-  .proof-split,
-  .pillars-grid,
-  .gallery-grid,
-  .gallery-pair,
-  .shipped-list {
+  .pillars-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .platform-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .platform-cell:nth-child(3n) {
-    border-right: 1px solid var(--rule);
-  }
-  .platform-cell:nth-child(2n) {
-    border-right: 0;
-  }
-  .platform-cell:nth-last-child(-n + 3) {
-    border-bottom: 1px solid var(--rule);
-  }
-  .platform-cell:nth-last-child(-n + 2) {
-    border-bottom: 0;
   }
 }
 
@@ -2498,10 +1941,9 @@ input[type="email"]:focus-visible {
   .hero-lede {
     font-size: 17px;
   }
-  /* Hang the phone cleanly below the TV midline so it never pokes above the TV on narrow phones. */
-  .hero-stage {
-    padding-bottom: 48%;
-  }
+  /* The phone hangs below the TV on the right; the caption column on the left is kept at least
+     as tall as that overhang (0.54 of the stage width, the caption's own width), so the stage
+     ends just under the phone instead of leaving a blank band. */
   .tv-frame {
     border-width: 4px;
     border-radius: 8px;
@@ -2517,6 +1959,7 @@ input[type="email"]:focus-visible {
   }
   .stage-caption {
     width: 54%;
+    aspect-ratio: 1;
     margin-top: 14px;
     font-size: 13.5px;
   }
@@ -2536,16 +1979,7 @@ input[type="email"]:focus-visible {
       }
     }
   }
-  .nap-band {
-    padding: 44px 0;
-    background:
-      linear-gradient(180deg, color-mix(in srgb, var(--dye-sheen) 72%, transparent) 0, transparent 36px),
-      linear-gradient(118deg, var(--dye-with) 0 54%, var(--dye-against) 100%);
-  }
-  .nap-band-slim {
-    margin-top: 52px;
-    padding: 28px 0;
-  }
+
   .away-hero {
     padding: 36px 0 24px;
   }
@@ -2558,24 +1992,15 @@ input[type="email"]:focus-visible {
   .section-last {
     padding-bottom: 56px;
   }
-  .platform-grid,
-  .tracks {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .platform-cell,
-  .platform-cell:nth-child(3n),
-  .platform-cell:nth-child(2n),
-  .platform-cell:nth-last-child(-n + 3),
-  .platform-cell:nth-last-child(-n + 2) {
-    border-right: 0;
-    border-bottom: 1px solid var(--rule);
-  }
-  .platform-cell:last-child {
-    border-bottom: 0;
-  }
+
   html.js .tablist {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  /* A long tab name wraps here, so give it line spacing and room to grow instead of a fixed pill. */
+  .tablist [role="tab"] {
+    padding: 6px 10px;
+    line-height: 1.2;
   }
   .panel {
     padding: 20px;
@@ -2587,12 +2012,64 @@ input[type="email"]:focus-visible {
   .copy {
     align-self: flex-start;
   }
-  .community-box {
-    padding: 28px 22px;
-  }
+
   .cla-masthead,
   .message {
     padding: 44px 0;
+  }
+}
+
+/* ---- Touch targets ------------------------------------------------------------------ */
+
+/* Fingers need about 44px. These controls are compact for a mouse and grow for touch. */
+@media (pointer: coarse) {
+  .footer-links {
+    row-gap: 0;
+  }
+  .footer-links a,
+  .copy-inline,
+  .away-remember,
+  .away-text-btn,
+  .link-button {
+    min-height: 44px;
+  }
+  .link-button,
+  .away-text-btn {
+    display: inline-flex;
+    align-items: center;
+  }
+  .guide-breadcrumb ol {
+    row-gap: 0;
+  }
+  .guide-breadcrumb a,
+  .guide-next p + p a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+  /* A wrapped row of setup links: 36px lines, and each link's tap area fills its line exactly,
+     so neighbouring rows never overlap. */
+  .compat-links {
+    line-height: 36px;
+  }
+  .compat-links a {
+    padding-block: 9px;
+  }
+  /* Links inside a sentence keep their line; the tap area grows above and below it. */
+  .panel-note a,
+  .pillar-card a,
+  .away-hint a,
+  .screen-disclosure-body p a {
+    padding-block: 12px;
+  }
+  /* Filaments stay where they are under the TV; the invisible target around each grows. */
+  .reel-dots {
+    gap: 0;
+    margin-top: -8px;
+    margin-left: -3px;
+  }
+  .reel-dot {
+    padding: 21px 3px;
   }
 }
 
@@ -2645,19 +2122,31 @@ html[data-instant] .reel-fill {
     transition: opacity 80ms ease;
   }
   .button:active,
-  .swatch-chip:active,
   .tablist [role="tab"]:active,
-  .copy:active,
-  .toggle:active .toggle-face {
+  .copy:active {
     transform: none;
   }
   .button,
-  .swatch-chip,
   .tablist [role="tab"],
   .copy,
-  .toggle-face,
   a {
     transition-duration: 80ms;
+  }
+}
+
+/* The narrowest phones. This sits after the 640px block so it wins over it. */
+@media (max-width: 360px) {
+  /* Keep the mark, one link, and the Install button on a single row. */
+  .nav-links {
+    gap: 10px;
+  }
+  .brand-lockup {
+    height: 24px;
+  }
+  .tablist [role="tab"] {
+    padding-left: 6px;
+    padding-right: 6px;
+    font-size: 13px;
   }
 }
 

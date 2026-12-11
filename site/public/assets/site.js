@@ -103,6 +103,10 @@
       var img = slides[index];
       var src = img.getAttribute("data-src");
       if (src) {
+        // srcset first, so a phone fetches the 960px copy and never the full capture.
+        var srcset = img.getAttribute("data-srcset");
+        if (srcset) img.srcset = srcset;
+        img.removeAttribute("data-srcset");
         img.removeAttribute("data-src");
         img.src = src;
       }
@@ -159,6 +163,28 @@
       });
     });
 
+    // Touch: a sideways swipe on the TV steps through the screens. The frame keeps vertical
+    // panning (touch-action: pan-y), so a scroll that starts on it cancels the swipe instead.
+    var frame = stage.querySelector("[data-reel]");
+    var swipe = null;
+    if (frame) {
+      frame.addEventListener("pointerdown", function (event) {
+        swipe = event.pointerType === "mouse" ? null : { id: event.pointerId, x: event.clientX, y: event.clientY };
+      });
+      frame.addEventListener("pointercancel", function () {
+        swipe = null;
+      });
+      frame.addEventListener("pointerup", function (event) {
+        if (!swipe || swipe.id !== event.pointerId) return;
+        var dx = event.clientX - swipe.x;
+        var dy = event.clientY - swipe.y;
+        swipe = null;
+        if (Math.abs(dx) < 40 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+        stage.classList.remove("is-reel-auto");
+        show((current + (dx < 0 ? 1 : slides.length - 1)) % slides.length);
+      });
+    }
+
     dotsRoot.addEventListener("animationend", function (event) {
       if (event.animationName !== "velvet-reel-count" || !stage.classList.contains("is-reel-auto")) return;
       show((current + 1) % slides.length);
@@ -173,7 +199,10 @@
       }).observe(stage);
     }
 
-    if (!prefersReducedMotion()) {
+    // Rotating means fetching four more captures unasked. Skip that for anyone who asked their
+    // browser to save data; the screens are still one tap or swipe away.
+    var saveData = Boolean(window.navigator.connection && window.navigator.connection.saveData);
+    if (!prefersReducedMotion() && !saveData) {
       stage.classList.add("is-reel-auto");
       ready(1);
     }

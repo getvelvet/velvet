@@ -106,6 +106,57 @@ test("stylesheet and script stay inside the brand and CSP rules", () => {
   assert.ok(!/\beval\(|new Function|innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(js), "no script-injection sinks");
 });
 
+test("every image candidate a page offers exists on disk", async () => {
+  const html = await (await createApp().request("/")).text();
+  const candidates = [...html.matchAll(/ (?:data-)?srcset="([^"]+)"/g)].flatMap((match) => match[1]!.split(",").map((entry) => entry.trim().split(/\s+/)[0]!));
+  assert.ok(candidates.length >= 10, "found the srcset candidates");
+  for (const url of candidates) assert.ok(existsSync(join(pub, url.replace(/[?#].*$/, ""))), `${url} is offered but missing`);
+  // The phone-width copies exist to be small: each one has to beat its master by a wide margin.
+  for (const name of ["browse", "source-picker", "detail-trailer", "playback-osd", "settings-subtitles"]) {
+    const small = statSync(join(pub, `assets/screens/${name}-960.webp`)).size;
+    const full = statSync(join(pub, `assets/screens/${name}.webp`)).size;
+    assert.ok(small < full * 0.6, `${name}-960.webp (${small} B) is not much smaller than its master (${full} B)`);
+  }
+});
+
+test("the stylesheet holds up on a touch screen", () => {
+  const css = readFileSync(join(pub, "assets/site.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+
+  // A hover style outside a hover-capable query sticks after a tap on a phone.
+  let depth = 0;
+  const open: boolean[] = [];
+  let prelude = "";
+  for (const char of css) {
+    if (char === "{") {
+      const hoverQuery = /@media[^{]*\(hover:\s*hover\)/.test(prelude);
+      if (/:hover/.test(prelude)) assert.ok(open.some(Boolean), `"${prelude.trim()}" applies hover styles to touch screens`);
+      open.push(hoverQuery);
+      depth += 1;
+      prelude = "";
+    } else if (char === "}") {
+      open.pop();
+      depth -= 1;
+      prelude = "";
+    } else if (char === ";" ) {
+      prelude = "";
+    } else {
+      prelude += char;
+    }
+  }
+  assert.equal(depth, 0, "braces balance");
+
+  // iOS zooms the page into any field whose text is under 16px, and does not zoom back out.
+  const awayInput = /\.away-input\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
+  const size = /font:\s*\d+\s+(\d+(?:\.\d+)?)px/.exec(awayInput)?.[1];
+  assert.ok(size !== undefined && Number(size) >= 16, `the away address field is ${size}px; it needs 16px or more`);
+
+  assert.match(css, /-webkit-tap-highlight-color:\s*transparent/, "no grey flash on tap");
+  assert.match(css, /-webkit-text-size-adjust:\s*100%/, "no font inflation in landscape");
+  assert.match(css, /min-height:\s*100svh/, "the page fits the visible viewport, not the tallest one");
+  assert.match(css, /env\(safe-area-inset-left/, "content pads away from a landscape notch");
+  assert.ok(!/user-select:\s*none[^}]*\}/.test(/(?:^|\})\s*(?:html|body)\s*\{[^}]*\}/.exec(css)?.[0] ?? ""), "page text stays selectable");
+});
+
 test("the wrangler config carries no secrets and has a valid D1 database id", () => {
   const toml = readFileSync(join(site, "wrangler.toml"), "utf8");
   assert.match(toml, /database_id = "(?:REPLACE_WITH_D1_DATABASE_ID|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/);

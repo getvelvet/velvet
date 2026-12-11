@@ -6,7 +6,8 @@
 #
 # Byte copies: brand SVGs (assets/brand), Velvet v3 OFL fonts (web-remote/fonts), captures (docs/images).
 # Derived: brand/og-titlecard.png, a 1200x675 render of the title card for link previews
-# (needs rsvg-convert). --check verifies the master it was rendered from.
+# (needs rsvg-convert), and screens/<name>-960.webp, phone-width copies of the TV captures the
+# hero cycles through (needs ImageMagick). --check verifies the masters they were rendered from.
 set -euo pipefail
 
 SITE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,6 +40,12 @@ COPIES=(
   "docs/images/remote-rust.webp:screens/remote-rust.webp"
   "docs/images/remote-teal.webp:screens/remote-teal.webp"
 )
+
+# TV captures that also ship at phone width. A phone shows the hero TV about 350px wide, so the
+# 1920px master is several times more than it can display.
+SMALL_WIDTH=960
+SMALL=(browse source-picker detail-trailer playback-osd settings-subtitles)
+SMALL_STAMP="$SITE/scripts/screens-$SMALL_WIDTH.master.sha256"
 
 OG_MASTER="assets/brand/velvet-titlecard-16x9.svg"
 OG_OUT="brand/og-titlecard.png"
@@ -80,6 +87,34 @@ elif command -v rsvg-convert >/dev/null 2>&1; then
   printf '%s\n' "$og_sum" > "$OG_STAMP"
 elif [[ ! -f "$OUT/$OG_OUT" || "$(cat "$OG_STAMP" 2>/dev/null)" != "$og_sum" ]]; then
   echo "public/assets/$OG_OUT is missing or stale and rsvg-convert is not installed (librsvg)" >&2
+  status=1
+fi
+
+small_sums=""
+small_missing=0
+for name in "${SMALL[@]}"; do
+  if [[ -f "$ROOT/docs/images/$name.webp" ]]; then
+    small_sums+="$(sha256 "$ROOT/docs/images/$name.webp")  docs/images/$name.webp"$'\n'
+  fi
+  [[ -f "$OUT/screens/$name-$SMALL_WIDTH.webp" ]] || small_missing=1
+done
+small_stale=0
+[[ "$(cat "$SMALL_STAMP" 2>/dev/null)"$'\n' == "$small_sums" ]] || small_stale=1
+if [[ "$MODE" == "check" ]]; then
+  if [[ "$small_missing" -ne 0 ]]; then
+    echo "missing: a public/assets/screens/*-$SMALL_WIDTH.webp capture; run scripts/sync-assets.sh" >&2
+    status=1
+  elif [[ "$small_stale" -ne 0 ]]; then
+    echo "drift: a TV capture changed since its $SMALL_WIDTH px copy was rendered; run scripts/sync-assets.sh" >&2
+    status=1
+  fi
+elif command -v magick >/dev/null 2>&1; then
+  for name in "${SMALL[@]}"; do
+    magick "$ROOT/docs/images/$name.webp" -resize "${SMALL_WIDTH}x" -quality 84 -define webp:method=6 "$OUT/screens/$name-$SMALL_WIDTH.webp"
+  done
+  printf '%s' "$small_sums" > "$SMALL_STAMP"
+elif [[ "$small_missing" -ne 0 || "$small_stale" -ne 0 ]]; then
+  echo "public/assets/screens/*-$SMALL_WIDTH.webp is missing or stale and ImageMagick (magick) is not installed" >&2
   status=1
 fi
 

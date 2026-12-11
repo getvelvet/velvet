@@ -682,6 +682,19 @@ test("the home page renders without touching the database", async () => {
   assert.match(await response.text(), /Install Velvet/);
 });
 
+test("every page is set up for phones: zoom stays on, digits are not turned into phone links", async () => {
+  const app = createApp();
+  for (const path of ["/", "/for", "/for/plex", "/away", "/cla", "/nope"]) {
+    const html = await (await app.request(path)).text();
+    const viewport = /<meta name="viewport" content="([^"]*)">/.exec(html)?.[1] ?? "";
+    assert.match(viewport, /width=device-width/, `${path} sizes to the device`);
+    assert.match(viewport, /viewport-fit=cover/, `${path} can pad around a notch`);
+    assert.ok(!/user-scalable|maximum-scale|minimum-scale/.test(viewport), `${path} never blocks pinch zoom`);
+    // Without this, iOS can turn the Downloader code into a tappable phone number.
+    assert.match(html, /<meta name="format-detection" content="telephone=no/, `${path} opts out of number detection`);
+  }
+});
+
 test("commands wrap at slashes, never inside a flag, and copy as written", async () => {
   const html = await (await createApp().request("/")).text();
   assert.ok(html.includes('data-copy-text="npx skills add getvelvet/velvet --skill velvet-setup -y"'), "the copied text is the plain command");
@@ -718,6 +731,12 @@ test("the hero cycles five real captures and still shows one without JavaScript"
     assert.ok(!/ src="/.test(slide) && / hidden>$/.test(slide), "later captures are not loaded up front");
   }
   for (const slide of slides) assert.match(slide, / alt="[^"]{40,}"/);
+  // Phones get a 960px copy: the first capture through srcset, the later ones once the script asks.
+  assert.match(slides[0]!, / srcset="\/assets\/screens\/browse-960\.webp[^" ]* 960w, \/assets\/screens\/browse\.webp[^" ]* 1920w" sizes="\(max-width: 640px\)/);
+  for (const slide of slides.slice(1)) {
+    assert.match(slide, / data-srcset="\/assets\/screens\/[a-z-]+-960\.webp[^" ]* 960w, [^"]+ \d+w" sizes="/);
+    assert.ok(!/ srcset="/.test(slide), "a later capture has no live srcset until it is needed");
+  }
   assert.equal(html.match(/data-reel-dot /g)?.length, 5);
   assert.equal(html.match(/data-reel-caption/g)?.length, 5);
   assert.match(html, /<span class="reel-dots" data-reel-dots hidden>/, "the screen picker only appears once the script runs");
