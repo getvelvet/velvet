@@ -19,9 +19,6 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
   assert.match(response.headers.get("Content-Type") ?? "", /^text\/html; charset=utf-8/);
   const html = await response.text();
   assert.match(html, /Fast home cinema <span class="hero-line">on every screen\.<\/span>/);
-  for (const dye of ["oxblood", "ochre", "teal", "bottle", "rust"]) {
-    assert.match(html, new RegExp(`id="dye-${dye}" value="${dye}"`));
-  }
   assert.match(html, /role="tablist" aria-label="Install method"/);
   assert.equal(html.match(/role="tab" /g)?.length, 4);
   assert.equal(html.match(/role="tabpanel"/g)?.length, 4);
@@ -45,23 +42,17 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
   assert.equal(app.github.calls.length, 0, "the home page makes no outbound request");
 });
 
-test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, LG webOS preview, and shipped ledger", async () => {
+test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, and LG webOS preview", async () => {
   const html = await (await createApp().request("/")).text();
   assert.ok(html.includes("/assets/screens/source-picker.webp"));
   assert.ok(html.includes("/assets/screens/settings-subtitles.webp"));
   assert.ok(html.includes("Optical native") && html.includes("Heavy for optical") && html.includes("Audio unverified"));
-  assert.ok(html.includes("Night mix") && html.includes("Built-in subtitles"));
+  assert.ok(html.includes("Night mix") && html.includes("built-in subtitles"));
   assert.ok(html.includes("bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv &lt;tv-ip&gt;"), "works on a fresh clone, with no Wasm build");
   assert.ok(html.includes("https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk"));
   assert.ok(html.includes("irm https://getvelvet.tv/install.ps1 | iex"));
   assert.ok(html.includes('href="/install.ps1"'));
   assert.ok(html.includes("Linux, macOS, and Windows"));
-  assert.ok(html.includes("Shipped in V1 Preview"));
-  // Media-server libraries and the household Saved list shipped: they sit in the ledger, and the
-  // shipped track is no longer offered as a roadmap vote (its key stays valid for stored votes).
-  assert.ok(html.includes("Jellyfin, Plex, or WebDAV") && html.includes("Saved list"));
-  assert.ok(!html.includes('value="media_adapters"'));
-  assert.equal(html.match(/name="feature_keys"/g)?.length, 3);
 });
 
 test("brand rule: pages carry the Velvet v3 lockup in navigation and Notched Swatch favicon", async () => {
@@ -683,12 +674,12 @@ test("routes reject the wrong method", async () => {
   assert.equal((await app.request("/", { method: "POST" })).status, 405);
 });
 
-test("the home page still renders when the database is unavailable", async () => {
+test("the home page renders without touching the database", async () => {
   const app = createApp();
   app.db.raw.exec("DROP TABLE demand_votes");
   const response = await app.request("/");
   assert.equal(response.status, 200);
-  assert.match(await response.text(), /What should come next\?/);
+  assert.match(await response.text(), /Install Velvet/);
 });
 
 test("commands wrap at slashes, never inside a flag, and copy as written", async () => {
@@ -702,20 +693,34 @@ test("commands wrap at slashes, never inside a flag, and copy as written", async
   assert.equal(block.replace(/<[^>]+>/g, ""), "npx skills add getvelvet/velvet --skill velvet-setup -y");
 });
 
-test("GET / leads with core value and Install before the slim Swatch separator", async () => {
+test("GET / is the hero, the features, and Install, with nothing below it", async () => {
   const html = await (await createApp().request("/")).text();
   const heroIdx = html.indexOf('id="hero-title"');
   const featuresIdx = html.indexOf('id="features"');
   const installIdx = html.indexOf('id="install"');
-  const galleryIdx = html.indexOf('id="gallery"');
-  const swatchIdx = html.indexOf('id="swatch-book"');
-  const roadmapIdx = html.indexOf('id="roadmap"');
   assert.ok(heroIdx > 0 && heroIdx < featuresIdx, "Why Velvet sits immediately below hero");
   assert.ok(featuresIdx < installIdx, "Install follows core advantages");
-  assert.ok(installIdx < galleryIdx, "Install sits above gallery");
-  assert.ok(galleryIdx < swatchIdx && swatchIdx < roadmapIdx, "Swatch Book is a slim separator lower on the page");
-  assert.ok(html.includes("Cloud instance") && html.includes("already works today with Tailscale"));
+  assert.equal(html.match(/<section /g)?.length, 3, "Install is the last section");
+  for (const gone of ['id="gallery"', 'id="swatch-book"', 'id="roadmap"', 'id="support"', 'name="feature_keys"', 'name="dye"']) {
+    assert.ok(!html.includes(gone), `${gone} is no longer on the home page`);
+  }
   assert.ok(html.includes('href="/away"'));
+});
+
+test("the hero cycles five real captures and still shows one without JavaScript", async () => {
+  const html = await (await createApp().request("/")).text();
+  const slides = [...html.matchAll(/<img class="tv-img[^>]*>/g)].map((match) => match[0]);
+  assert.equal(slides.length, 5);
+  // Only the first capture is fetched with the page; the rest wait for the script, and without it stay hidden.
+  assert.match(slides[0]!, /class="tv-img is-active"[^>]* src="\/assets\/screens\/browse\.webp/);
+  for (const slide of slides.slice(1)) {
+    assert.match(slide, / data-src="\/assets\/screens\/[a-z-]+\.webp[^"]*"/);
+    assert.ok(!/ src="/.test(slide) && / hidden>$/.test(slide), "later captures are not loaded up front");
+  }
+  for (const slide of slides) assert.match(slide, / alt="[^"]{40,}"/);
+  assert.equal(html.match(/data-reel-dot /g)?.length, 5);
+  assert.equal(html.match(/data-reel-caption/g)?.length, 5);
+  assert.match(html, /<span class="reel-dots" data-reel-dots hidden>/, "the screen picker only appears once the script runs");
 });
 
 test("GET /away renders zero-knowledge launcher and /connect, /travel, /remote 302 to /away", async () => {

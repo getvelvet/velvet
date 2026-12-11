@@ -15,7 +15,6 @@ import {
   type AgentDocsModel,
 } from "./agent-docs.ts";
 import { handleClaPage, handleOAuthCallback, handleOAuthStart, handleSign, handleSignOut, handleWebhook } from "./cla/routes.ts";
-import { featureCounts, type FeatureCounts } from "./db.ts";
 import { maintainerLogin, repoOf, repoUrl, siteOrigin, type Deps, type Env } from "./env.ts";
 import { htmlResponse, jsonResponse, methodNotAllowed } from "./http.ts";
 import { installPs1 } from "./install-ps1.ts";
@@ -58,13 +57,6 @@ async function home(request: Request, env: Env): Promise<Response> {
   if (prefersMarkdown(request)) {
     return markdownResponse(renderHomeMarkdown(agentDocsModel(request, env)), { cacheControl: "public, max-age=60", vary: VARY_ACCEPT });
   }
-  let counts: FeatureCounts = { tvos: 0, play_store: 0, media_adapters: 0, cloud_relay: 0 };
-  try {
-    counts = await featureCounts(env.DB);
-  } catch {
-    // The page still renders before the database exists; counts simply stay hidden.
-  }
-  const probe = new URL(request.url).searchParams.get("probe");
   const repo = repoOf(env);
   const body = renderHome({
     origin: siteOrigin(env, request),
@@ -72,11 +64,8 @@ async function home(request: Request, env: Env): Promise<Response> {
     repoSlug: `${repo.owner}/${repo.name}`,
     sponsorsUrl: `https://github.com/sponsors/${maintainerLogin(env)}`,
     downloaderCode: downloaderCode(env),
-    counts,
-    turnstileSiteKey: env.TURNSTILE_SECRET_KEY && env.TURNSTILE_SITE_KEY ? env.TURNSTILE_SITE_KEY.trim() : null,
-    notice: probe === "thanks" || probe === "error" ? probe : null,
   });
-  return htmlResponse(body, { cacheControl: probe ? "no-store" : "public, max-age=60", headers: new Headers({ Vary: VARY_ACCEPT }) });
+  return htmlResponse(body, { cacheControl: "public, max-age=60", headers: new Headers({ Vary: VARY_ACCEPT }) });
 }
 
 function away(request: Request, env: Env): Response {
@@ -102,7 +91,7 @@ function notFound(request: Request, env: Env): Response {
     repoUrl: repoUrl(env),
     status: "Not found",
     title: "Nothing is showing here.",
-    body: "That address doesn’t lead anywhere. The front page has the install paths and the gallery.",
+    body: "That address doesn’t lead anywhere. The front page has the install paths.",
   });
   return htmlResponse(body, { status: 404 });
 }
