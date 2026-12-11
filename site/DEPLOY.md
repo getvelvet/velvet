@@ -352,6 +352,9 @@ than by local clicking. `test/helpers.ts` stands in for GitHub and Turnstile.
 
 - **Brand assets, fonts, captures:** edit the masters elsewhere in the repository, then
   `npm run sync-assets`. `npm run check-assets` fails when a bundled copy has drifted.
+  The sync also renders a 960px copy of each hero TV capture (`screens/<name>-960.webp`) for
+  phones; that step needs ImageMagick (`magick`), and the check fails if a capture changed
+  without its copy being re-rendered.
 - **Copy and layout:** `src/pages/`, `public/assets/site.css`. Bump `ASSET_VERSION` in
   `src/pages/layout.ts` when the stylesheet or script changes, so browsers fetch the new one.
 - **Agent skills:** edit `skills/velvet-setup/SKILL.md` or `skills/velvet-profile/SKILL.md`, then `npm run gen-skill` (also part of

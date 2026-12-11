@@ -106,6 +106,7 @@ export function renderAway(model: AwayModel): string {
             autocapitalize="off"
             autocorrect="off"
             spellcheck="false"
+            enterkeyhint="go"
             placeholder="100.101.102.103"
             aria-describedby="away-input-hint away-feedback"
           >

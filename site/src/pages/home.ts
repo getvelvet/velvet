@@ -62,6 +62,20 @@ function shot(name: string): string {
   return `/assets/screens/${name}.webp?v=${SCREENS_VERSION}`;
 }
 
+/** Width of the phone-sized copy scripts/sync-assets.sh renders for each hero capture. */
+const REEL_SMALL_WIDTH = 960;
+
+function reelSrcset(slide: { name: string; width: number }): string {
+  return `/assets/screens/${slide.name}-${REEL_SMALL_WIDTH}.webp?v=${SCREENS_VERSION} ${REEL_SMALL_WIDTH}w, ${shot(slide.name)} ${slide.width}w`;
+}
+
+/**
+ * How wide the hero TV is drawn. The phone value is deliberately low (the TV is about 350px
+ * there): it makes every phone, up to a 4x screen, pick the 960px copy, which is already sharper
+ * than the slot can show. Tablets and desktops get the true width and so the full capture.
+ */
+const REEL_SIZES = "(max-width: 640px) 240px, (max-width: 1099px) calc(100vw - 56px), 1040px";
+
 /** Splits a Downloader code for reading off a TV: 6 digits as 3+3, 7 as 3+4, 8 as 4+4. */
 export function groupCode(code: string): string {
   if (code.length < 6 || code.length > 8) return code;
@@ -126,13 +140,13 @@ export function renderHome(model: HomeModel): string {
       <div class="tv-frame" data-reel>
         ${REEL.map((slide, index) =>
           index === 0
-            ? html`<img class="tv-img is-active" data-hero-tv data-reel-slide src="${shot(slide.name)}" width="${slide.width}" height="${slide.height}" alt="${slide.alt}" fetchpriority="high">`
-            : html`<img class="tv-img" data-reel-slide data-src="${shot(slide.name)}" width="${slide.width}" height="${slide.height}" alt="${slide.alt}" hidden>`,
+            ? html`<img class="tv-img is-active" data-hero-tv data-reel-slide src="${shot(slide.name)}" srcset="${reelSrcset(slide)}" sizes="${REEL_SIZES}" width="${slide.width}" height="${slide.height}" alt="${slide.alt}" fetchpriority="high">`
+            : html`<img class="tv-img" data-reel-slide data-src="${shot(slide.name)}" data-srcset="${reelSrcset(slide)}" sizes="${REEL_SIZES}" width="${slide.width}" height="${slide.height}" alt="${slide.alt}" decoding="async" hidden>`,
         )}
       </div>
-      <div class="phone-float" data-hero-phone data-remote-prefix="/assets/screens/remote-" data-remote-suffix=".webp?v=${SCREENS_VERSION}">
+      <div class="phone-float">
         <div class="phone-screen-stack">
-          <img class="phone-img is-active" data-phone-active src="${shot("web-remote-compact")}" width="780" height="1688" alt="Velvet Phone Remote in Velvet Oxblood, showing In the Mood for Love playing in the living room above the felt Velvet Pad touchpad.">
+          <img class="phone-img is-active" src="${shot("web-remote-compact")}" width="780" height="1688" alt="Velvet Phone Remote in Velvet Oxblood, showing In the Mood for Love playing in the living room above the felt Velvet Pad touchpad.">
         </div>
       </div>
       <figcaption class="stage-caption">
@@ -176,7 +190,7 @@ export function renderHome(model: HomeModel): string {
       <li><strong>TVs</strong> Android TV · Google TV · Fire TV · LG webOS <span class="caps preview-tag">Preview</span></li>
       <li><strong>Browser</strong> Any phone, tablet, or laptop (nothing to install)</li>
       <li><strong>Home computer</strong> Linux, macOS, and Windows</li>
-      <li><strong>Already use</strong> ${guideLinks()}</li>
+      <li class="compat-links"><strong>Already use</strong> ${guideLinks()}</li>
     </ul>
   </div>
 </section>

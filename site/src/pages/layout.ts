@@ -1,7 +1,7 @@
 import { html, type Markup } from "./html.ts";
 
 /** Bump when site.css or site.js changes so browsers pick up the new file. */
-const ASSET_VERSION = "11";
+const ASSET_VERSION = "12";
 
 export interface LayoutOptions {
   title: string;
@@ -45,7 +45,8 @@ export function layout(options: LayoutOptions): string {
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="format-detection" content="telephone=no, date=no, address=no, email=no">
 <title>${options.title}</title>
 <meta name="description" content="${options.description}">
 <meta name="theme-color" content="#0A0908">
