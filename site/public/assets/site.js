@@ -1,46 +1,10 @@
 // getvelvet.tv progressive enhancement. Every page works without this file: tabs fall back
-// to stacked sections, the Swatch Book dyes the page via CSS :has(), the roadmap form posts
-// normally, and commands can be selected by hand.
+// to stacked sections, the hero shows its first capture, forms post normally, and commands can
+// be selected by hand.
 (function () {
   "use strict";
   var docEl = document.documentElement;
   docEl.classList.add("js");
-
-  // Apply saved dye synchronously in <head> on the home page so returning visitors never see an Oxblood flash.
-  var DYE_STORE = "velvet-site-dye";
-  var DYE_ALT = {
-    oxblood:
-      "Velvet Phone Remote in Velvet Oxblood, showing In the Mood for Love playing in the living room above the felt Velvet Pad touchpad.",
-    ochre:
-      "Velvet Phone Remote in Warm Ochre, showing Dune: Part Two playing in the living room above the felt Velvet Pad touchpad.",
-    teal:
-      "Velvet Phone Remote in Deep Teal, showing TRON: Legacy playing in the living room above the felt Velvet Pad touchpad.",
-    bottle:
-      "Velvet Phone Remote in Bottle Green, showing The Matrix playing in the living room above the felt Velvet Pad touchpad.",
-    rust:
-      "Velvet Phone Remote in Terracotta Rust, showing Fantastic Mr. Fox playing in the living room above the felt Velvet Pad touchpad.",
-  };
-
-  function readDye() {
-    try {
-      var saved = window.localStorage.getItem(DYE_STORE);
-      return saved && Object.prototype.hasOwnProperty.call(DYE_ALT, saved) ? saved : null;
-    } catch (error) {
-      return null;
-    }
-  }
-  function writeDye(key) {
-    try {
-      window.localStorage.setItem(DYE_STORE, key);
-    } catch (error) {
-      /* Private mode: dye still works for this session. */
-    }
-  }
-
-  var initialSavedDye = window.location.pathname === "/" ? readDye() : null;
-  if (initialSavedDye && initialSavedDye !== "oxblood") {
-    docEl.setAttribute("data-dye", initialSavedDye);
-  }
 
   var reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)");
   function prefersReducedMotion() {
@@ -112,113 +76,106 @@
     }
   }
 
-  // ---- Interactive 5-Dye Swatch Book & hero phone crossfade ------------------------------
-  function initSwatchBook(root) {
-    var radios = Array.prototype.slice.call(root.querySelectorAll('input[name="dye"]'));
-    var phone = document.querySelector("[data-hero-phone]");
-    var stack = phone ? phone.querySelector(".phone-screen-stack") : null;
-    var prefix = phone ? phone.getAttribute("data-remote-prefix") || "/assets/screens/remote-" : "/assets/screens/remote-";
-    var suffix = phone ? phone.getAttribute("data-remote-suffix") || ".webp" : ".webp";
-    // Oxblood is the capture the page was served with; reuse its exact URL so it is never fetched twice.
-    var served = stack ? stack.querySelector("img") : null;
-    var oxbloodSrc = (served && served.getAttribute("src")) || prefix + "oxblood" + suffix;
-    if (radios.length === 0) return;
+  // ---- Hero reel: the TV cycles through real captures -----------------------------------
+  // The filament under the TV is the clock: its CSS animation ending advances the reel, so
+  // anything that pauses the animation (hover, focus, an off-screen stage) pauses the reel too.
+  function initReel(stage) {
+    var slides = Array.prototype.slice.call(stage.querySelectorAll("[data-reel-slide]"));
+    var captions = Array.prototype.slice.call(stage.querySelectorAll("[data-reel-caption]"));
+    var dotsRoot = stage.querySelector("[data-reel-dots]");
+    var dots = dotsRoot ? Array.prototype.slice.call(dotsRoot.querySelectorAll("[data-reel-dot]")) : [];
+    if (slides.length < 2 || dots.length !== slides.length) return;
 
-    var preloaded = false;
-    function preloadAlternates() {
-      if (preloaded) return;
-      preloaded = true;
-      ["ochre", "teal", "bottle", "rust"].forEach(function (key) {
-        var img = new window.Image();
-        img.src = prefix + key + suffix;
+    var current = 0;
+    var seq = 0;
+    var leaveTimer = 0;
+
+    captions.forEach(function (caption) {
+      caption.hidden = false;
+    });
+    slides.forEach(function (slide, index) {
+      if (index !== current) slide.setAttribute("aria-hidden", "true");
+    });
+    dotsRoot.hidden = false;
+
+    // Fetches a capture the page did not serve and resolves once it can paint without a flash.
+    function ready(index) {
+      var img = slides[index];
+      var src = img.getAttribute("data-src");
+      if (src) {
+        img.removeAttribute("data-src");
+        img.src = src;
+      }
+      img.hidden = false;
+      if (!img.__ready) {
+        img.__ready = new Promise(function (resolve) {
+          if (typeof img.decode === "function") {
+            img.decode().then(resolve, resolve);
+          } else if (img.complete) {
+            resolve();
+          } else {
+            img.addEventListener("load", resolve, { once: true });
+            img.addEventListener("error", resolve, { once: true });
+          }
+        });
+      }
+      return img.__ready;
+    }
+
+    function show(index) {
+      if (index === current) return;
+      var mySeq = ++seq;
+      ready(index).then(function () {
+        if (mySeq !== seq) return;
+        var previous = current;
+        current = index;
+        window.clearTimeout(leaveTimer);
+        slides.forEach(function (slide, i) {
+          slide.classList.toggle("is-active", i === index);
+          // The outgoing capture stays solid underneath while the new one settles on top.
+          slide.classList.toggle("is-leaving", i === previous);
+          if (i === index) slide.removeAttribute("aria-hidden");
+          else slide.setAttribute("aria-hidden", "true");
+        });
+        leaveTimer = window.setTimeout(function () {
+          slides[previous].classList.remove("is-leaving");
+        }, 900);
+        captions.forEach(function (caption, i) {
+          caption.classList.toggle("is-active", i === index);
+        });
+        dots.forEach(function (dot, i) {
+          dot.classList.toggle("is-active", i === index);
+          dot.setAttribute("aria-pressed", i === index ? "true" : "false");
+        });
+        if (stage.classList.contains("is-reel-auto")) ready((index + 1) % slides.length);
       });
     }
-    root.addEventListener("pointerenter", preloadAlternates, { once: true });
-    root.addEventListener("focusin", preloadAlternates, { once: true });
 
-    var swapSeq = 0;
-    var currentDye = "oxblood";
-
-    function swapPhone(key, instant) {
-      if (!stack || key === currentDye) return;
-      currentDye = key;
-      var src = key === "oxblood" ? oxbloodSrc : prefix + key + suffix;
-      var mySeq = ++swapSeq;
-      var incoming = document.createElement("img");
-      incoming.className = "phone-img";
-      incoming.width = 780;
-      incoming.height = 1688;
-      incoming.alt = DYE_ALT[key] || DYE_ALT.oxblood;
-      incoming.src = src;
-
-      function commit() {
-        if (mySeq !== swapSeq) return;
-        var existing = Array.prototype.slice.call(stack.querySelectorAll(".phone-img"));
-        existing.forEach(function (node) {
-          node.removeAttribute("data-phone-active");
-          node.alt = "";
-        });
-        incoming.setAttribute("data-phone-active", "");
-        stack.appendChild(incoming);
-        var noAnim = instant || prefersReducedMotion() || docEl.hasAttribute("data-instant");
-        if (noAnim) {
-          incoming.classList.add("is-active");
-          existing.forEach(function (node) {
-            if (node.parentNode === stack) stack.removeChild(node);
-          });
-          return;
-        }
-        window.requestAnimationFrame(function () {
-          window.requestAnimationFrame(function () {
-            if (mySeq !== swapSeq) return;
-            incoming.classList.add("is-active");
-          });
-        });
-        window.setTimeout(function () {
-          if (mySeq !== swapSeq) return;
-          existing.forEach(function (node) {
-            if (node.parentNode === stack) stack.removeChild(node);
-          });
-        }, 360);
-      }
-
-      if (incoming.complete) {
-        commit();
-      } else if (typeof incoming.decode === "function") {
-        incoming.decode().then(commit, commit);
-      } else {
-        incoming.addEventListener("load", commit, { once: true });
-        incoming.addEventListener("error", commit, { once: true });
-      }
-    }
-
-    function applyDye(key, options) {
-      if (!Object.prototype.hasOwnProperty.call(DYE_ALT, key)) key = "oxblood";
-      if (key === "oxblood") docEl.removeAttribute("data-dye");
-      else docEl.setAttribute("data-dye", key);
-      swapPhone(key, Boolean(options && options.instant));
-      if (options && options.persist) writeDye(key);
-    }
-
-    radios.forEach(function (radio) {
-      radio.addEventListener("change", function () {
-        if (radio.checked) {
-          preloadAlternates();
-          applyDye(radio.value, { persist: true, instant: false });
-        }
+    dots.forEach(function (dot, index) {
+      dot.addEventListener("click", function () {
+        // Choosing a screen by hand stops the rotation for the rest of the visit.
+        stage.classList.remove("is-reel-auto");
+        show(index);
       });
     });
 
-    // Honor saved dye, or fall back to whichever radio the browser restored on reload.
-    var checkedRadio = radios.filter(function (r) {
-      return r.checked;
-    })[0];
-    var startDye = initialSavedDye || (checkedRadio ? checkedRadio.value : "oxblood");
-    radios.forEach(function (radio) {
-      radio.checked = radio.value === startDye;
+    dotsRoot.addEventListener("animationend", function (event) {
+      if (event.animationName !== "velvet-reel-count" || !stage.classList.contains("is-reel-auto")) return;
+      show((current + 1) % slides.length);
     });
-    if (startDye !== "oxblood") {
-      applyDye(startDye, { persist: false, instant: true });
+
+    document.addEventListener("visibilitychange", function () {
+      stage.classList.toggle("is-reel-hidden", document.hidden);
+    });
+    if (typeof window.IntersectionObserver === "function") {
+      new window.IntersectionObserver(function (entries) {
+        stage.classList.toggle("is-reel-offscreen", !entries[entries.length - 1].isIntersecting);
+      }).observe(stage);
+    }
+
+    if (!prefersReducedMotion()) {
+      stage.classList.add("is-reel-auto");
+      ready(1);
     }
   }
 
@@ -968,7 +925,7 @@
 
   document.addEventListener("DOMContentLoaded", function () {
     initHeroReveal();
-    Array.prototype.forEach.call(document.querySelectorAll("[data-swatch-book]"), initSwatchBook);
+    Array.prototype.forEach.call(document.querySelectorAll("[data-hero-stage]"), initReel);
     Array.prototype.forEach.call(document.querySelectorAll("[data-tabs]"), initTabs);
     Array.prototype.forEach.call(document.querySelectorAll("[data-copy]"), initCopy);
     Array.prototype.forEach.call(document.querySelectorAll("[data-probe]"), initProbe);

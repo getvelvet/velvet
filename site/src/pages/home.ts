@@ -1,4 +1,3 @@
-import type { FeatureCounts, FeatureKey } from "../db.ts";
 import { escapeHtml, html, trusted, type Markup } from "./html.ts";
 import { layout } from "./layout.ts";
 import { guideLinks } from "./guides.ts";
@@ -10,60 +9,49 @@ export interface HomeModel {
   sponsorsUrl: string;
   /** Validated Downloader code (digits only), or null while it has not been minted. */
   downloaderCode: string | null;
-  counts: FeatureCounts;
-  turnstileSiteKey: string | null;
-  /** Result of a no-JavaScript form post, echoed once. */
-  notice: "thanks" | "error" | null;
 }
 
-const SWATCHES: { key: string; name: string }[] = [
-  { key: "oxblood", name: "Velvet Oxblood" },
-  { key: "ochre", name: "Warm Ochre" },
-  { key: "teal", name: "Deep Teal" },
-  { key: "bottle", name: "Bottle Green" },
-  { key: "rust", name: "Terracotta Rust" },
-];
-
-export const TRACKS: { key: FeatureKey; title: string; line: string }[] = [
-  { key: "tvos", title: "Apple TV", line: "Native app for Apple TV." },
-  { key: "play_store", title: "Google Play Store", line: "Automatic updates on Google TV without sideloading." },
-  // `media_adapters` (Jellyfin, Plex, WebDAV) shipped, so it moved to SHIPPED_V1. The key stays in
-  // FEATURE_KEYS because its votes live in D1; it is simply no longer offered here.
+/** The TV captures the hero cycles through. The first is served in the page; the rest load on demand. */
+const REEL: { name: string; label: string; caption: string; width: number; height: number; alt: string }[] = [
   {
-    key: "cloud_relay",
-    title: "Cloud instance",
-    line: "Away access already works today with Tailscale. This would be an optional cloud instance if you’d rather not set up Tailscale yourself.",
-  },
-];
-
-const SHIPPED_V1: { label: string; detail: string }[] = [
-  {
-    label: "Take a movie to bed",
-    detail: "Move playback from the TV to Safari or Chrome with Watch Here, and flip on Night mix to keep voices clear without waking the house.",
+    name: "browse",
+    label: "Browse",
+    caption: "The Movies wall, with one details line for the film in focus.",
+    width: 1920,
+    height: 1080,
+    alt: "Velvet on a TV: the Movies wall with Trending selected, a six-poster row, and one details line for the focused film reading 2026, PG-13, 2h 32m, ends at 11:14 PM.",
   },
   {
-    label: "Reach home from a hotel",
-    detail: "Turn on Tailscale on your home computer and phone or streaming stick to watch your library away from home.",
+    name: "source-picker",
+    label: "Choose Source",
+    caption: "Smart ranking of every copy for your TV and soundbar, in under a second.",
+    width: 1536,
+    height: 864,
+    alt: "Choose Source dialog on Velvet TV listing five versions of a film: a 4K release highlighted as Optical native, a 7.1 surround release labeled Heavy for optical, and a 1080p release labeled Audio unverified.",
   },
   {
-    label: "Subtitles that work right away",
-    detail: "Built-in subtitles inside your movie files load as soon as you turn them on, with four caption styles and a live preview.",
+    name: "detail-trailer",
+    label: "Detail",
+    caption: "Year, runtime, end time, and the trailer next to it.",
+    width: 1920,
+    height: 1080,
+    alt: "Detail view for a film: its title, one line with year, rating, runtime and end time, a synopsis, a Resume button beside Choose Source, Mute Trailer and Save, and the official trailer playing at the right with sound on.",
   },
   {
-    label: "Your own files beside your streams",
-    detail: "Play local movie folders on Linux, macOS, and Windows, or connect a Jellyfin, Plex, or WebDAV server you already run.",
+    name: "playback-osd",
+    label: "Playback",
+    caption: "Controls sit at the edges and stay out of the picture.",
+    width: 1920,
+    height: 1080,
+    alt: "Playback controls over a sunset scene: title and episode at the top, a slim progress bar and five buttons at the bottom, leaving the middle of the picture clear.",
   },
   {
-    label: "One Saved list for the whole house",
-    detail: "Save something on your phone during the day and it’s waiting on the TV that night.",
-  },
-  {
-    label: "LG webOS TV preview",
-    detail: "Early living-room app for LG TVs on webOS 6 or newer, sideloaded with Developer Mode.",
-  },
-  {
-    label: "Anime and spoiler-free wrestling",
-    detail: "Series and seasons stay grouped automatically, with an optional wrestling mode that hides match results.",
+    name: "settings-subtitles",
+    label: "Subtitles",
+    caption: "Four caption styles with a live preview.",
+    width: 1920,
+    height: 1080,
+    alt: "Velvet Subtitles settings screen showing Minimal, Glass, Cinema, and High Contrast caption styles with a live preview.",
   },
 ];
 
@@ -109,10 +97,6 @@ function command(id: string, label: string, text: string): Markup {
     </div>`;
 }
 
-function countLabel(count: number): string {
-  return count === 1 ? "1 interested" : `${count} interested`;
-}
-
 export function renderHome(model: HomeModel): string {
   const host = new URL(model.origin).host;
   const skillUrl = `${model.repoUrl}/blob/master/skills/velvet-setup/SKILL.md`;
@@ -121,7 +105,6 @@ export function renderHome(model: HomeModel): string {
   const nav = html`<ul class="nav-links">
       <li class="nav-wide"><a href="#features">Why Velvet</a></li>
       <li class="nav-wide"><a href="/for">Your setup</a></li>
-      <li class="nav-wide"><a href="#gallery">Screens</a></li>
       <li class="nav-wide"><a href="/away">Away</a></li>
       <li><a href="${model.repoUrl}">GitHub</a></li>
       <li><a class="button button-primary nav-cta" href="#install">Install Velvet</a></li>
@@ -139,15 +122,26 @@ export function renderHome(model: HomeModel): string {
       </p>
     </div>
     <figure class="hero-stage" data-hero-stage>
-      <div class="tv-frame">
-        <img class="tv-img" data-hero-tv src="${shot("browse")}" width="1920" height="1080" alt="Velvet on a TV: the Movies wall with Trending selected, a six-poster row, and one details line for the focused film reading 2026, PG-13, 2h 32m, ends at 11:14 PM." fetchpriority="high">
+      <div class="tv-frame" data-reel>
+        ${REEL.map((slide, index) =>
+          index === 0
+            ? html`<img class="tv-img is-active" data-hero-tv data-reel-slide src="${shot(slide.name)}" width="${slide.width}" height="${slide.height}" alt="${slide.alt}" fetchpriority="high">`
+            : html`<img class="tv-img" data-reel-slide data-src="${shot(slide.name)}" width="${slide.width}" height="${slide.height}" alt="${slide.alt}" hidden>`,
+        )}
       </div>
       <div class="phone-float" data-hero-phone data-remote-prefix="/assets/screens/remote-" data-remote-suffix=".webp?v=${SCREENS_VERSION}">
         <div class="phone-screen-stack">
           <img class="phone-img is-active" data-phone-active src="${shot("web-remote-compact")}" width="780" height="1688" alt="Velvet Phone Remote in Velvet Oxblood, showing In the Mood for Love playing in the living room above the felt Velvet Pad touchpad.">
         </div>
       </div>
-      <figcaption class="stage-caption">Real screenshots. Open your phone browser to use it as a remote or keep watching in bed.</figcaption>
+      <figcaption class="stage-caption">
+        <span class="reel-dots" data-reel-dots hidden>${REEL.map(
+          (slide, index) => html`<button type="button" class="reel-dot${index === 0 ? " is-active" : ""}" data-reel-dot aria-label="Show the ${slide.label} screen" aria-pressed="${index === 0 ? "true" : "false"}"><span class="reel-track" aria-hidden="true"><span class="reel-fill"></span></span></button>`,
+        )}</span>
+        <span class="reel-captions">${REEL.map(
+          (slide, index) => html`<span class="reel-caption${index === 0 ? " is-active" : ""}" data-reel-caption${index === 0 ? "" : " hidden"}><span class="caps">${slide.label}</span> ${slide.caption}</span>`,
+        )}</span>
+      </figcaption>
     </figure>
   </div>
 </section>
@@ -186,7 +180,7 @@ export function renderHome(model: HomeModel): string {
   </div>
 </section>
 
-<section class="section" id="install" aria-labelledby="install-title">
+<section class="section section-last" id="install" aria-labelledby="install-title">
   <div class="wrap">
     <div class="section-head">
       <h2 id="install-title">Install Velvet</h2>
@@ -295,129 +289,6 @@ export function renderHome(model: HomeModel): string {
       </div>
     </div>
   </div>
-</section>
-
-<section class="section" id="gallery" aria-labelledby="gallery-title">
-  <div class="wrap">
-    <div class="section-head">
-      <h2 id="gallery-title">Real screens</h2>
-    </div>
-    <div class="gallery-grid">
-      <figure class="screen">
-        <img src="${shot("source-picker")}" width="1536" height="864" loading="lazy" alt="Choose Source dialog on Velvet TV listing five versions of a film: a 4K release highlighted as Optical native, a 7.1 surround release labeled Heavy for optical, and a 1080p release labeled Audio unverified.">
-        <figcaption><span class="caps">Choose Source</span> Smart ranking of every copy for your TV and soundbar, in under a second.</figcaption>
-      </figure>
-      <figure class="screen">
-        <img src="${shot("detail-trailer")}" width="1920" height="1080" loading="lazy" alt="Detail view for a film: its title, one line with year, rating, runtime and end time, a synopsis, a Resume button beside Choose Source, Mute Trailer and Save, and the official trailer playing at the right with sound on.">
-        <figcaption><span class="caps">Detail</span> Year, runtime, end time, and the trailer next to it.</figcaption>
-      </figure>
-      <figure class="screen">
-        <img src="${shot("playback-osd")}" width="1920" height="1080" loading="lazy" alt="Playback controls over a sunset scene: title and episode at the top, a slim progress bar and five buttons at the bottom, leaving the middle of the picture clear.">
-        <figcaption><span class="caps">Playback</span> Controls sit at the edges and stay out of the picture.</figcaption>
-      </figure>
-      <figure class="screen">
-        <img src="${shot("settings-subtitles")}" width="1920" height="1080" loading="lazy" alt="Velvet Subtitles settings screen showing Minimal, Glass, Cinema, and High Contrast caption styles with a live preview.">
-        <figcaption><span class="caps">Subtitles</span> Four caption styles with a live preview.</figcaption>
-      </figure>
-    </div>
-  </div>
-</section>
-
-<section class="nap-band nap-band-slim" id="swatch-book" aria-labelledby="band-title">
-  <div class="deboss-bg" aria-hidden="true">velvet</div>
-  <div class="wrap band-grid band-grid-slim">
-    <div class="band-text">
-      <h2 id="band-title" class="band-title">Try the theme colors</h2>
-      <p class="band-copy">Velvet shifts the remote’s color to match what’s playing, then returns to Oxblood when you stop. Pick a swatch to preview the theme here.</p>
-    </div>
-    <div class="swatch-panel swatch-panel-slim" data-swatch-book>
-      <div class="swatch-head">
-        <span class="caps swatch-kicker">Swatch Book</span>
-        <span class="swatch-active" id="activeDyeLabel" aria-hidden="true">${SWATCHES.map(
-          (swatch) => html`<span class="swatch-active-name" data-for-dye="${swatch.key}">${swatch.name}</span>`,
-        )}</span>
-      </div>
-      <fieldset class="swatch-group">
-        <legend class="sr-only">Choose a Velvet upholstery dye</legend>
-        ${SWATCHES.map(
-          (swatch, index) => html`<div class="swatch-item">
-          <input class="sr-only swatch-radio" type="radio" name="dye" id="dye-${swatch.key}" value="${swatch.key}" data-dye-name="${swatch.name}"${index === 0 ? " checked" : ""}>
-          <label class="swatch-chip swatch-${swatch.key}" for="dye-${swatch.key}"><span class="sr-only">${swatch.name}</span></label>
-        </div>`,
-        )}
-      </fieldset>
-    </div>
-  </div>
-</section>
-
-<section class="section" id="roadmap" aria-labelledby="roadmap-title">
-  <div class="wrap">
-    <div class="section-head">
-      <p class="caps section-kicker">Roadmap</p>
-      <h2 id="roadmap-title">What should come next?</h2>
-      <p class="section-lede">Three ideas are on the table. None is promised. Mark the ones you’d use.</p>
-    </div>
-
-    ${model.notice === "thanks" ? html`<p class="notice notice-ok" role="status">Noted. Thank you.</p>` : ""}
-    ${model.notice === "error" ? html`<p class="notice notice-error" role="alert">That didn’t go through. Try again in a moment.</p>` : ""}
-    <form class="probe" method="post" action="/api/probe/vote" data-probe ${model.turnstileSiteKey ? html`data-sitekey="${model.turnstileSiteKey}"` : ""}>
-      <ul class="tracks">
-        ${TRACKS.map(
-          (track) => html`<li class="track">
-          <div class="track-text">
-            <h3 id="track-${track.key}">${track.title}</h3>
-            <p id="track-${track.key}-line">${track.line}</p>
-            <p class="caps track-count" data-count="${track.key}" ${model.counts[track.key] > 0 ? "" : "hidden"}>${countLabel(model.counts[track.key])}</p>
-          </div>
-          <label class="toggle">
-            <input type="checkbox" name="feature_keys" value="${track.key}" aria-labelledby="track-${track.key}" aria-describedby="track-${track.key}-line">
-            <span class="toggle-face" aria-hidden="true"><span class="toggle-off">I’d use this</span><span class="toggle-on">Counted</span></span>
-          </label>
-        </li>`,
-        )}
-      </ul>
-      <div class="notify">
-        <label for="notify-email">Want one email when a feature you marked ships? Optional.</label>
-        <div class="notify-row">
-          <input type="email" id="notify-email" name="email" autocomplete="email" inputmode="email" maxlength="254" placeholder="you@example.com" spellcheck="false">
-          <button type="submit" class="button">Send</button>
-        </div>
-        <p class="notify-hint">Stored with your marks, used for that one note, never shared.</p>
-        <div class="turnstile-slot" data-turnstile-slot></div>
-        ${model.turnstileSiteKey ? html`<noscript><p class="notice notice-error">The human check needs JavaScript. Switch it on for this page to send your marks.</p></noscript>` : ""}
-        <p class="probe-status" data-probe-status role="status" aria-live="polite"></p>
-      </div>
-    </form>
-
-    <details class="shipped-ledger shipped-disclosure">
-      <summary class="caps shipped-heading">Shipped in V1 Preview (${SHIPPED_V1.length})</summary>
-      <ul class="shipped-list">
-        ${SHIPPED_V1.map((item) => html`<li><strong>${item.label}</strong> — ${item.detail}</li>`)}
-      </ul>
-    </details>
-  </div>
-</section>
-
-<section class="section section-last" id="support" aria-labelledby="support-title">
-  <div class="wrap">
-    <div class="community-box">
-      <div class="community-copy">
-        <h2 id="support-title">Free and open source</h2>
-        <p class="section-lede">No accounts or subscriptions. If Velvet gets real use at your house, sponsoring on GitHub helps keep it going.</p>
-        <p class="support-links">
-          <a href="${model.repoUrl}/blob/master/docs/ARCHITECTURE.md">How it works</a>
-          <span class="dot" aria-hidden="true">·</span>
-          <a href="${model.repoUrl}/blob/master/LICENSE">License</a>
-          <span class="dot" aria-hidden="true">·</span>
-          <a href="${model.repoUrl}/blob/master/docs/legal/TRADEMARK.md">Trademark policy</a>
-        </p>
-      </div>
-      <p class="community-actions">
-        <a class="button button-primary" href="${model.sponsorsUrl}">Sponsor on GitHub</a>
-        <a class="button" href="/cla">Contribute code</a>
-      </p>
-    </div>
-  </div>
 </section>`;
 
   return layout({
@@ -428,7 +299,7 @@ export function renderHome(model: HomeModel): string {
     origin: model.origin,
     repoUrl: model.repoUrl,
     bodyClass: "page-home",
-    turnstile: model.turnstileSiteKey !== null,
+    sponsorsUrl: model.sponsorsUrl,
     nav,
     main,
   });

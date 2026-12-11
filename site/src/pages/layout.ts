@@ -1,7 +1,7 @@
 import { html, type Markup } from "./html.ts";
 
 /** Bump when site.css or site.js changes so browsers pick up the new file. */
-const ASSET_VERSION = "10";
+const ASSET_VERSION = "11";
 
 export interface LayoutOptions {
   title: string;
@@ -12,6 +12,8 @@ export interface LayoutOptions {
   bodyClass: string;
   /** Loads the Turnstile script; only pages that render a widget ask for it. */
   turnstile?: boolean;
+  /** Adds a Sponsor link to the footer. */
+  sponsorsUrl?: string;
   noindex?: boolean;
   nav: Markup;
   main: Markup;
@@ -87,6 +89,7 @@ ${options.main}
       <li><a href="/for">Your setup</a></li>
       <li><a href="/away">Away from home</a></li>
       <li><a href="${options.repoUrl}">GitHub</a></li>
+      ${options.sponsorsUrl ? html`<li><a href="${options.sponsorsUrl}">Sponsor</a></li>` : ""}
       <li><a href="${options.repoUrl}/blob/master/LICENSE">License</a></li>
       <li><a href="${options.repoUrl}/blob/master/docs/legal/TRADEMARK.md">Trademark</a></li>
       <li><a href="/cla">Contributor agreement</a></li>

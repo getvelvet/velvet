@@ -514,10 +514,31 @@ h3 {
     0 0 0 1px var(--divider);
 }
 
+/* Hero reel: captures stack in the frame. The incoming one settles on top of the outgoing one,
+   which stays solid underneath, so the picture never dips to black or ghosts two screens. */
 .tv-img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
+  opacity: 0;
+  transform: scale(1.03);
+}
+
+.tv-img.is-active {
+  z-index: 2;
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity 640ms var(--ease-out),
+    transform 900ms var(--ease-out);
+}
+
+.tv-img.is-leaving {
+  z-index: 1;
+  opacity: 1;
+  transform: none;
 }
 
 .phone-float {
@@ -564,13 +585,99 @@ h3 {
   color: var(--stone);
 }
 
+.reel-captions {
+  display: grid;
+}
+
+.reel-caption {
+  grid-area: 1 / 1;
+  opacity: 0;
+  visibility: hidden;
+}
+
+.reel-caption.is-active {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 320ms var(--ease-out);
+}
+
+.reel-caption .caps {
+  margin-right: 6px;
+  color: var(--lamp);
+}
+
+.reel-dots {
+  display: flex;
+  gap: 6px;
+  margin: 0 0 4px -2px;
+}
+
+.reel-dots[hidden] {
+  display: none;
+}
+
+.reel-dot {
+  display: block;
+  width: 36px;
+  padding: 13px 2px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: none;
+  cursor: pointer;
+}
+
+.reel-track {
+  display: block;
+  height: 2px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--lamp) 22%, transparent);
+  overflow: hidden;
+}
+
+.reel-fill {
+  display: block;
+  height: 100%;
+  background: var(--lamp);
+  transform: scaleX(0);
+  transform-origin: left;
+}
+
+.reel-dot.is-active .reel-fill {
+  transform: none;
+}
+
+@keyframes velvet-reel-count {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: none;
+  }
+}
+
+.is-reel-auto .reel-dot.is-active .reel-fill {
+  animation: velvet-reel-count 5200ms linear both;
+}
+
+.hero-stage:focus-within .reel-fill,
+.is-reel-hidden .reel-fill,
+.is-reel-offscreen .reel-fill {
+  animation-play-state: paused;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hero-stage:hover .reel-fill {
+    animation-play-state: paused;
+  }
+  .reel-dot:hover .reel-track {
+    background: color-mix(in srgb, var(--lamp) 44%, transparent);
+  }
+}
+
 /* Load reveal gated behind .js + reduced-motion preference so no-JS renders immediately. */
 @media (prefers-reduced-motion: no-preference) {
   html.js .hero-stage:not(.is-lit) .tv-img {
     opacity: 0;
-  }
-  html.js .tv-img {
-    transition: opacity 480ms var(--ease-out);
   }
   html.js .hero-stage:not(.is-arrived) .phone-float {
     opacity: 0;
@@ -2413,6 +2520,10 @@ input[type="email"]:focus-visible {
     margin-top: 14px;
     font-size: 13.5px;
   }
+  .reel-caption .caps {
+    display: block;
+    margin-bottom: 2px;
+  }
   @supports (animation-timeline: view()) {
     @media (prefers-reduced-motion: no-preference) {
       @keyframes velvet-phone-depth {
@@ -2501,6 +2612,11 @@ html[data-instant] .phone-float {
   animation-duration: auto !important;
 }
 
+/* The reel's filament is a clock, not decoration: a keypress must not make it finish at once. */
+html[data-instant] .reel-fill {
+  animation-duration: 5200ms !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dye: 0ms;
@@ -2509,12 +2625,21 @@ html[data-instant] .phone-float {
   html {
     scroll-behavior: auto;
   }
-  .hero-stage .tv-img,
   .hero-stage .phone-float {
     opacity: 1 !important;
     transform: none !important;
     translate: none !important;
     animation: none !important;
+  }
+  .hero-stage .tv-img {
+    transform: none !important;
+    transition: none !important;
+  }
+  .hero-stage .tv-img.is-active {
+    opacity: 1 !important;
+  }
+  .reel-caption.is-active {
+    transition: none;
   }
   .phone-img {
     transition: opacity 80ms ease;
