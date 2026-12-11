@@ -1,7 +1,7 @@
 import type { FeatureCounts, FeatureKey } from "../db.ts";
 import { escapeHtml, html, trusted, type Markup } from "./html.ts";
 import { layout } from "./layout.ts";
-import { guideList } from "./guides.ts";
+import { guideLinks } from "./guides.ts";
 
 export interface HomeModel {
   origin: string;
@@ -164,8 +164,8 @@ export function renderHome(model: HomeModel): string {
         <p>Most TV apps do all their work on a slow stick. Velvet does the heavy work on your home computer and runs a native app on the TV, so menus run at 60 fps and playback starts right away.</p>
       </article>
       <article class="pillar-card">
-        <h3>Picks the right file</h3>
-        <p>Checks what your TV and soundbar can play and starts the best 4K HDR copy. Labels show what’s <strong>Optical native</strong>, <strong>Heavy for optical</strong>, or <strong>Audio unverified</strong>.</p>
+        <h3>Smart about what it plays</h3>
+        <p>Velvet knows what your TV and soundbar can play, so it starts the best 4K HDR copy and you don’t have to guess. Labels show what’s <strong>Optical native</strong>, <strong>Heavy for optical</strong>, or <strong>Audio unverified</strong>.</p>
       </article>
       <article class="pillar-card">
         <h3>Works in any browser</h3>
@@ -177,21 +177,12 @@ export function renderHome(model: HomeModel): string {
       </article>
     </div>
 
-    <ul class="compat-strip" aria-label="Supported devices and platforms">
+    <ul class="compat-strip" aria-label="Supported devices, platforms, and existing setups">
       <li><strong>TVs</strong> Android TV · Google TV · Fire TV · LG webOS <span class="caps preview-tag">Preview</span></li>
       <li><strong>Browser</strong> Any phone, tablet, or laptop (nothing to install)</li>
       <li><strong>Home computer</strong> Linux, macOS, and Windows</li>
+      <li><strong>Already use</strong> ${guideLinks()}</li>
     </ul>
-  </div>
-</section>
-
-<section class="section" id="your-setup" aria-labelledby="your-setup-title">
-  <div class="wrap">
-    <div class="section-head">
-      <h2 id="your-setup-title">Already have a setup?</h2>
-      <p class="section-lede">Velvet connects to what you already use and makes it fast on every screen. Pick yours to see what carries over.</p>
-    </div>
-    ${guideList()}
   </div>
 </section>
 
@@ -314,7 +305,7 @@ export function renderHome(model: HomeModel): string {
     <div class="gallery-grid">
       <figure class="screen">
         <img src="${shot("source-picker")}" width="1536" height="864" loading="lazy" alt="Choose Source dialog on Velvet TV listing five versions of a film: a 4K release highlighted as Optical native, a 7.1 surround release labeled Heavy for optical, and a 1080p release labeled Audio unverified.">
-        <figcaption><span class="caps">Choose Source</span> Ranks every copy for your TV and soundbar in under a second.</figcaption>
+        <figcaption><span class="caps">Choose Source</span> Smart ranking of every copy for your TV and soundbar, in under a second.</figcaption>
       </figure>
       <figure class="screen">
         <img src="${shot("detail-trailer")}" width="1920" height="1080" loading="lazy" alt="Detail view for a film: its title, one line with year, rating, runtime and end time, a synopsis, a Resume button beside Choose Source, Mute Trailer and Save, and the official trailer playing at the right with sound on.">
