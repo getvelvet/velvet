@@ -24,7 +24,7 @@ import { renderMessagePage } from "./pages/cla.ts";
 import { renderHome } from "./pages/home.ts";
 import { guideForSlug, renderGuide, renderGuideIndex, renderGuideIndexMarkdown, renderGuideMarkdown, type Guide } from "./pages/guides.ts";
 import { handleProbeCounts, handleProbeVote } from "./probe.ts";
-import { SKILL_MD, SKILL_NAME } from "./skill-text.ts";
+import { PROFILE_SKILL_MD, PROFILE_SKILL_NAME, SKILL_MD, SKILL_NAME } from "./skill-text.ts";
 
 const defaultDeps: Deps = {
   fetch: (input, init) => fetch(input, init),
@@ -171,6 +171,9 @@ export async function handleRequest(request: Request, env: Env, deps: Deps = def
     case "/SKILL.md":
     case `/.well-known/agent-skills/${SKILL_NAME}/SKILL.md`:
       return route("GET", () => markdownResponse(SKILL_MD));
+    case "/PROFILE.md":
+    case `/.well-known/agent-skills/${PROFILE_SKILL_NAME}/SKILL.md`:
+      return route("GET", () => markdownResponse(PROFILE_SKILL_MD));
     case "/.well-known/agent-skills/index.json":
       return route("GET", () => textResponse(agentSkillsIndex(siteOrigin(env, request)), "application/json"));
     default:

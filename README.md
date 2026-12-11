@@ -108,7 +108,7 @@ Set up Velvet on this machine by following https://getvelvet.tv/SKILL.md
 
 Or install the skill directly: `npx skills add getvelvet/velvet --skill velvet-setup -y`.
 
-The [setup skill](skills/velvet-setup/SKILL.md) chooses Docker or a prebuilt binary for your OS, installs the background service, walks you through provider sign-in, sideloads the TV app, and verifies playback. Your API keys never pass through the agent — Real-Debrid and Trakt use device-code sign-in, and everything else goes into a short-lived setup page served by your own brain. See [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md) for the CLI and MCP reference.
+The [setup skill](skills/velvet-setup/SKILL.md) inspects your host first, walks you through a short guided questionnaire (sources, screens, living-room sound, and optional away-from-home Tailscale), installs the background service, sideloads the TV app, and verifies playback. Your API keys never pass through the agent — Real-Debrid and Trakt use device-code sign-in, and everything else goes into a short-lived setup page served by your own brain. Running an unsupported OS, NAS, or TV setup? Run the read-only [profiling skill](skills/velvet-profile/SKILL.md) (`npx skills add getvelvet/velvet --skill velvet-profile -y` or `https://getvelvet.tv/PROFILE.md`) to generate a redacted hardware dossier for a GitHub issue. See [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md) for the CLI and MCP reference.
 
 ### Docker
 
