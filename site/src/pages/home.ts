@@ -100,6 +100,7 @@ function command(id: string, label: string, text: string): Markup {
 export function renderHome(model: HomeModel): string {
   const host = new URL(model.origin).host;
   const skillUrl = `${model.repoUrl}/blob/master/skills/velvet-setup/SKILL.md`;
+  const profileSkillUrl = `${model.repoUrl}/blob/master/skills/velvet-profile/SKILL.md`;
   const cloneUrl = `${model.repoUrl}.git`;
 
   const nav = html`<ul class="nav-links">
@@ -209,7 +210,7 @@ export function renderHome(model: HomeModel): string {
         <h3 class="panel-title">With an AI agent</h3>
         <p>Hand the setup to your coding agent. The skill installs Velvet, guides you through connecting your sources, and pairs a TV without ever seeing your keys.</p>
         ${command("cmd-agent", "Add the Velvet setup skill", `npx skills add ${model.repoSlug} --skill velvet-setup -y`)}
-        <p class="panel-note">Then ask it to set up Velvet on this machine. <a href="/SKILL.md">Read the playbook it follows</a> (or see it <a href="${skillUrl}">on GitHub</a>). <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
+        <p class="panel-note">Then ask it to set up Velvet on this machine. <a href="/SKILL.md">Read the playbook it follows</a> (or see it <a href="${skillUrl}">on GitHub</a>). On an unsupported OS, NAS, or TV? Use <a href="/PROFILE.md"><code>velvet-profile</code></a> (<a href="${profileSkillUrl}">GitHub</a>) to generate a redacted hardware dossier for us. <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
       </div>
 
       <div class="panel" role="tabpanel" id="install-docker" aria-labelledby="tab-docker" tabindex="0">
