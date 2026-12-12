@@ -183,6 +183,7 @@
     lastWsStateMs: 0,
     wsStateTimer: 0,
     playbackQueueCtx: null,
+    playbackSeasonGen: 0,
     _drawerKey: "",
     _drawerActiveKey: "",
     _browseTabKey: "",
@@ -237,7 +238,8 @@
 
   function stepFrame(nowMs) {
     state.rafId = 0;
-    var dt = state.lastFrameMs ? Math.min(0.1, Math.max(0.001, (nowMs - state.lastFrameMs) / 1000)) : 0.016;
+    // Wasm caps motion separately from elapsed time (up to 250 ms per tick).
+    var dt = state.lastFrameMs ? Math.max(0.001, (nowMs - state.lastFrameMs) / 1000) : 0.016;
     state.lastFrameMs = nowMs;
 
     var status = state.core.tick(dt);
@@ -260,7 +262,7 @@
         state.lowRateTimer = setTimeout(function () {
           state.lowRateTimer = 0;
           requestFrame();
-        }, 250);
+        }, 250 - 1000 / 60); // Leave one display frame for requestAnimationFrame.
       }
     }
   }
@@ -369,7 +371,7 @@
 
   function resolvePlaybackSeasonTarget(cmd, playbackQueueCtx, workSpines) {
     if (!cmd) return null;
-    var sn = cmd.season || 1;
+    var sn = cmd.season == null ? 1 : cmd.season;
     var mediaId = String(cmd.media_id || (playbackQueueCtx && playbackQueueCtx.series_id) || "");
     var tmdbId = cmd.tmdb_id ? Number(cmd.tmdb_id) : 0;
     if (!tmdbId && mediaId) {
@@ -399,7 +401,7 @@
     return null;
   }
 
-  function rememberWorkSpine(mediaId, rawAdapted) {
+  function rememberWorkSpine(mediaId, rawAdapted, forPlayback) {
     if (!mediaId || !rawAdapted) return;
     try {
       var parsed = typeof rawAdapted === "string" ? JSON.parse(rawAdapted) : rawAdapted;
@@ -408,17 +410,26 @@
       for (var i = 0; i < parsed.seasons.length; i++) {
         var s = parsed.seasons[i];
         if (s && s.season_number > 0 && s.work_id > 0) {
-          bySeason[s.season_number] = { work_id: s.work_id, name: s.name || ("Part " + s.season_number) };
+          bySeason[s.season_number] = s;
         }
       }
       state.workSpines[mediaId] = bySeason;
       if (parsed.item && parsed.item.id && parsed.item.id !== mediaId) {
         state.workSpines[parsed.item.id] = bySeason;
       }
-      if (parsed.item && parsed.item.work_id > 0) {
+      if (!forPlayback && parsed.item && parsed.item.work_id > 0) {
         state.activeWorkId = parsed.item.work_id;
       }
     } catch (_) {}
+  }
+
+  // Zig navigates a franchise by display season. Brain resolves and records
+  // each native part by its own media ID, with episode numbers local to season 1.
+  function playbackPartId(cmd) {
+    if (!cmd.season_is_spine && cmd.cmd !== "play_next_episode") return null;
+    var spine = state.workSpines[cmd.media_id];
+    var part = spine && spine[cmd.season];
+    return part ? (part.media_id || "work:" + part.work_id) : null;
   }
 
   function pushWsDeviceState() {
@@ -446,9 +457,14 @@
   }
 
   // ---------------- Stream Resolve Helpers & Multi-Source Fallback ----------------
-  function resolvePrefsForStream() {
+  function streamResolveRequest(cmd, partId) {
     var prefs = loadLocalTvPrefs();
-    var req = {};
+    var req = {
+      media_id: partId || cmd.media_id,
+      season: partId ? 1 : cmd.season,
+      episode: cmd.episode,
+      season_is_spine: !partId && !!cmd.season_is_spine
+    };
     if (prefs.audio_lang && prefs.audio_lang !== "original" && prefs.audio_lang !== "device_default") {
       req.preferred_audio_lang = prefs.audio_lang;
     }
@@ -464,14 +480,15 @@
   function pickAutoPlayCandidates(res) {
     var cands = res && Array.isArray(res.candidates) ? res.candidates : [];
     var out = [];
-    var seen = {};
+    var seen = Object.create(null);
     function add(c) {
       if (!c || !c.id || seen[c.id]) return;
-      if (c.veto_line || c.score === -2147483648) return;
+      if (c.cached !== true || !(c.score > 0) || c.veto || c.veto_line) return;
       seen[c.id] = true;
       out.push(c);
     }
-    if (res && res.auto_play) add(res.auto_play);
+    if (res) add(res.auto_play);
+    if (!out.length) return out;
     for (var i = 0; i < cands.length && out.length < 4; i++) {
       add(cands[i]);
     }
@@ -480,37 +497,62 @@
 
   function computeResumeSecs(mediaId, season, episode, startFromBeginning) {
     var meta = state.brain ? state.brain.getIndexedMedia(mediaId) : null;
-    var resumable = 0;
-    if (meta && meta.progress && !meta.progress.watched) {
-      var p = meta.progress;
-      var matchEp = (season == null || p.season == null || p.season === season) &&
-        (episode == null || p.episode == null || p.episode === episode);
-      if (matchEp && p.position_secs > 30 && p.percent < 92) {
-        resumable = p.position_secs;
-      }
+    var p = meta && meta.progress;
+    if (season != null && episode != null) {
+      var rows = meta && meta.episodes && meta.episodes[season];
+      if (rows && rows[episode] !== undefined) p = rows[episode];
+      else if (p && (p.season !== season || p.episode !== episode)) p = null;
     }
+    var resumable = p && !p.watched && p.position_secs > 30 && p.percent < 98 ? p.position_secs : 0;
     return { startSecs: startFromBeginning ? 0 : resumable, hadBookmark: resumable > 0 };
   }
 
   // ---------------- Episodic Playback Queue (Up Next, Skip Intro/Recap, Episode Tray, Post-Episode) ----------------
-  function loadPlaybackQueueForEpisode(mediaId, season, episode, playbackId) {
-    var m = /^(?:series|tv|anime):(\d+)$/.exec(String(mediaId || ""));
-    if (!m || season == null || episode == null) {
-      state.playbackQueueCtx = null;
-      return;
-    }
-    var tmdbId = parseInt(m[1], 10);
+  function fetchPlaybackSeason(brain, target) {
+    var req = target.kind === "work"
+      ? brain.getWorkSeasonRaw(target.workId, target.season, target.mediaId, target.partName)
+      : brain.getSeasonRaw(target.tmdbId, target.season);
+    return req.then(function (raw) {
+      var data = JSON.parse(raw);
+      if (data.season !== target.season || !Array.isArray(data.episodes)) throw new Error("Unexpected season");
+      return data.episodes;
+    });
+  }
+
+  function loadPlaybackQueueForEpisode(mediaId, season, episode, playbackId, partId) {
+    state.playbackQueueCtx = null;
+    var m = /^(?:series|tv|anime):(\d+)$/.exec(mediaId);
+    var nativeWork = /^(?:al|work):\d+$/.test(mediaId);
+    if ((!m && !nativeWork) || season == null || episode == null) return;
+    var brain = state.brain;
     var gen = state.playGen;
-    var isAnime = String(mediaId).indexOf("anime:") === 0 || String(mediaId).indexOf("al:") === 0;
-    Promise.all([
-      state.brain.getSeriesRaw(tmdbId, season).then(function (txt) { return JSON.parse(txt); }).catch(function () { return null; }),
-      state.brain.getSegments(mediaId, season, episode)
-    ]).then(function (parts) {
-      if (gen !== state.playGen || !state.player || !state.player.active) return;
+    var request = ++state.playbackSeasonGen;
+    var isAnime = nativeWork || mediaId.indexOf("anime:") === 0;
+    var detail = nativeWork ? brain.getWorkRaw({ mediaId: mediaId }) : brain.getSeriesRaw(Number(m[1]));
+    detail.then(function (raw) {
+      if (gen !== state.playGen || request !== state.playbackSeasonGen) return;
+      var ser = JSON.parse(raw);
+      if (nativeWork && !partId && season === 1 && Array.isArray(ser.seasons)) {
+        // A handoff can name a sequel directly using its work-local season 1.
+        for (var i = 0; i < ser.seasons.length; i++) {
+          var part = ser.seasons[i];
+          if (part.media_id === mediaId || (ser.item && part.work_id === ser.item.work_id)) {
+            season = part.season_number;
+            break;
+          }
+        }
+      }
+      var target = resolvePlaybackSeasonTarget({ media_id: mediaId, season: season }, ser);
+      if (!target) return;
+      var episodes = ser.active_season === season && Array.isArray(ser.episodes)
+        ? ser.episodes : fetchPlaybackSeason(brain, target);
+      return Promise.all([ser, episodes, brain.getSegments(mediaId, season, episode, target.workId)]);
+    }).then(function (parts) {
+      if (!parts || gen !== state.playGen || request !== state.playbackSeasonGen || !state.player || !state.player.active) return;
       var ser = parts[0];
-      var segResp = parts[1];
-      if (!ser) return;
-      var eps = Array.isArray(ser.episodes) ? ser.episodes : [];
+      if (nativeWork) rememberWorkSpine(mediaId, ser, true);
+      var eps = parts[1];
+      var segResp = parts[2];
       var curEp = null;
       var nextEp = null;
       for (var i = 0; i < eps.length; i++) {
@@ -554,7 +596,7 @@
       state.playbackQueueCtx = payload;
       state.core.feed(ABI.FeedKind.playback_queue, JSON.stringify(payload), 0);
       requestFrame();
-    });
+    }).catch(function () { /* Queue metadata is optional during playback. */ });
   }
 
   function updatePlaybackQueueFlag(patch) {
@@ -657,8 +699,8 @@
         state.activeSeriesTmdb = cmd.tmdb_id;
         state.activeWorkId = 0;
         state.seriesGen += 1;
-        (function (gen, tid, sn) {
-          brain.getSeriesRaw(tid, sn)
+        (function (gen, tid) {
+          brain.getSeriesRaw(tid)
             .then(function (raw) {
               if (gen !== state.seriesGen) return;
               core.feed(FK.series, raw, 0);
@@ -669,7 +711,7 @@
               core.feedFailed(FK.series);
               requestFrame();
             });
-        })(state.seriesGen, cmd.tmdb_id, cmd.season);
+        })(state.seriesGen, cmd.tmdb_id);
         break;
 
       case "load_season":
@@ -678,7 +720,7 @@
         if (!tid) return;
         state.seriesGen += 1;
         (function (gen, id, sn) {
-          brain.getSeasonRaw(id, sn || 1)
+          brain.getSeasonRaw(id, sn == null ? 1 : sn)
             .then(function (raw) {
               if (gen !== state.seriesGen) return;
               core.feed(FK.series, raw, 0);
@@ -730,7 +772,7 @@
 
       case "load_work_season":
         if (!brain.connected) return;
-        var wsSeason = cmd.season || 1;
+        var wsSeason = cmd.season == null ? 1 : cmd.season;
         var wsSpine = cmd.media_id && state.workSpines[cmd.media_id] ? state.workSpines[cmd.media_id][wsSeason] : null;
         var wid = cmd.work_id || (wsSpine && wsSpine.work_id) || state.activeWorkId;
         if (!wid) {
@@ -756,19 +798,22 @@
 
       case "load_playback_season":
         if (!brain.connected || !state.playbackQueueCtx) return;
+        if (cmd.media_id && cmd.media_id !== state.playbackQueueCtx.series_id) return;
         var pbTarget = resolvePlaybackSeasonTarget(cmd, state.playbackQueueCtx, state.workSpines);
         if (!pbTarget) return;
-        (function (target) {
-          var req = target.kind === "work"
-            ? brain.getWorkSeasonRaw(target.workId, target.season, target.mediaId, target.partName)
-            : brain.getSeasonRaw(target.tmdbId, target.season);
-          req.then(function (raw) {
-            var parsed = JSON.parse(raw);
-            if (parsed && Array.isArray(parsed.episodes)) {
-              updatePlaybackQueueFlag({ loaded_season: target.season, episodes: parsed.episodes });
-            }
+        (function (target, queue, gen, request) {
+          if (target.season === queue.loaded_season) return;
+          fetchPlaybackSeason(brain, target).then(function (episodes) {
+            if (gen !== state.playGen || queue !== state.playbackQueueCtx || request !== state.playbackSeasonGen) return;
+            // Moving back to the loaded season emits no command. Check live tray focus too.
+            var snapshot = core.readSnapshot(1 << ABI.Region.playback);
+            var playback = snapshot && snapshot.playback;
+            var tray = playback && playback.tray;
+            var selected = tray && tray.seasons[tray.season_idx];
+            if (!selected || selected.number !== target.season) return;
+            updatePlaybackQueueFlag({ loaded_season: target.season, episodes: episodes });
           }).catch(function () {});
-        })(pbTarget);
+        })(pbTarget, state.playbackQueueCtx, state.playGen, ++state.playbackSeasonGen);
         break;
 
       case "search":
@@ -825,22 +870,14 @@
         (function (c) {
           state.playGen += 1;
           var token = beginStreamResolve(state, c);
-          var prefs = resolvePrefsForStream();
-          var req = {
-            media_id: c.media_id,
-            season: c.season,
-            episode: c.episode,
-            season_is_spine: !!c.season_is_spine,
-            preferred_audio_lang: prefs.preferred_audio_lang,
-            preferred_subtitle_lang: prefs.preferred_subtitle_lang,
-            audio_mode: prefs.audio_mode
-          };
-          brain.resolveStreamsRaw(req)
+          var partId = playbackPartId(c);
+          brain.resolveStreamsRaw(streamResolveRequest(c, partId))
             .then(function (raw) {
               var parsed = JSON.parse(raw);
               var meta = brain.getIndexedMedia(c.media_id);
               var committed = commitStreamResolve(state, token, c, parsed, meta);
               if (!committed) return;
+              committed.resolvedSources.partId = partId;
               core.feed(FK.streams, JSON.stringify(committed.parsed), 0);
               requestFrame();
             })
@@ -891,7 +928,9 @@
       case "stop_playback":
       case "stop":
         state.playGen += 1;
+        beginStreamResolve(state, null);
         state.fallbackQueue = [];
+        state.fallbackMeta = null;
         state.playbackQueueCtx = null;
         state.player.stop(false);
         hideToast();
@@ -1325,43 +1364,40 @@
   // ---------------- Playback Launching & Multi-Source Fallback ----------------
   function startMediaPlayback(cmd) {
     var gen = ++state.playGen;
-    state.activeResolveGen += 1;
-    state.activeRequestId = null;
+    var token = beginStreamResolve(state, cmd);
+    state.fallbackQueue = [];
     var brain = state.brain;
+    var partId = playbackPartId(cmd);
     var meta = brain.getIndexedMedia(cmd.media_id);
-    var resumeInfo = computeResumeSecs(cmd.media_id, cmd.season, cmd.episode, !!cmd.start_from_beginning);
+    // Zig omits the default true for play_next_episode and false for play_media.
+    var fresh = cmd.start_from_beginning == null ? cmd.cmd === "play_next_episode" : cmd.start_from_beginning;
+    var resumeInfo = computeResumeSecs(cmd.media_id, cmd.season, cmd.episode, fresh);
+    if (typeof cmd.start_secs === "number" && isFinite(cmd.start_secs) && cmd.start_secs >= 0) {
+      resumeInfo.startSecs = cmd.start_secs;
+    }
+    var protectBookmark = resumeInfo.startSecs === 0 && resumeInfo.hadBookmark;
     var title = (meta && meta.title) || cmd.title || "";
-    var kind = (meta && meta.kind) || (cmd.season != null ? "series" : "movie");
-    var prefs = resolvePrefsForStream();
+    var kind = (meta && meta.kind) || (/^(?:al|work):/.test(cmd.media_id) ? "anime" : (cmd.season != null ? "series" : "movie"));
 
     showToast("Finding the best stream…", true);
-    brain.resolveStreamsRaw({
-      media_id: cmd.media_id,
-      season: cmd.season,
-      episode: cmd.episode,
-      season_is_spine: !!cmd.season_is_spine,
-      preferred_audio_lang: prefs.preferred_audio_lang,
-      preferred_subtitle_lang: prefs.preferred_subtitle_lang,
-      audio_mode: prefs.audio_mode
-    }).then(function (raw) {
+    brain.resolveStreamsRaw(streamResolveRequest(cmd, partId)).then(function (raw) {
       if (gen !== state.playGen) return;
       var res = JSON.parse(raw);
-      var queue = pickAutoPlayCandidates(res);
+      // A named source is an explicit choice, just like picking a row.
+      var queue = cmd.stream_id ? (res.candidates || []).filter(function (candidate) {
+        return candidate.id === cmd.stream_id;
+      }).slice(0, 1) : pickAutoPlayCandidates(res);
       if (!queue.length) {
         hideToast();
-        // Open Source Picker so user can inspect vetoed/uncached candidates instead of failing silently
-        var rid = ++state.resolveSeq;
-        res.resolve_id = rid;
         res.unsolicited = true;
-        state.resolvedSources = {
-          resolveId: rid,
-          mediaId: cmd.media_id,
-          season: cmd.season,
-          episode: cmd.episode,
-          title: title,
-          kind: kind,
-          candidates: Array.isArray(res.candidates) ? res.candidates : []
-        };
+        res.media_id = cmd.media_id;
+        res.season = cmd.season;
+        res.episode = cmd.episode;
+        res.title = title;
+        var picker = commitStreamResolve(state, token, cmd, res, { title: title, kind: kind });
+        picker.resolvedSources.partId = partId;
+        picker.resolvedSources.startSecs = resumeInfo.startSecs;
+        picker.resolvedSources.protectBookmark = protectBookmark;
         state.core.feed(ABI.FeedKind.streams, JSON.stringify(res), 0);
         requestFrame();
         return;
@@ -1371,22 +1407,24 @@
       state.fallbackBestPos = resumeInfo.startSecs;
       state.fallbackMeta = {
         mediaId: cmd.media_id,
+        partId: partId,
         kind: kind,
         season: cmd.season,
         episode: cmd.episode,
         title: title,
-        protectBookmark: !!cmd.start_from_beginning && resumeInfo.hadBookmark
+        protectBookmark: protectBookmark
       };
       return launchStreamCandidate({
         gen: gen,
         candidate: first,
         mediaId: cmd.media_id,
+        partId: partId,
         kind: kind,
         season: cmd.season,
         episode: cmd.episode,
         title: title,
         startSecs: resumeInfo.startSecs,
-        protectBookmark: !!cmd.start_from_beginning && resumeInfo.hadBookmark
+        protectBookmark: protectBookmark
       });
     }).catch(function () {
       if (gen === state.playGen) showToast("Could not resolve stream");
@@ -1404,6 +1442,7 @@
     state.activeRequestId = null;
     var src = picked.src;
     var cand = picked.candidate;
+    var partId = src && src.partId;
     var mediaId = (src && src.mediaId) || cmd.media_id || (state.player && state.player.mediaId) || "";
     var season = (src && src.season != null) ? src.season : (cmd.season != null ? cmd.season : (state.player ? state.player.season : null));
     var episode = (src && src.episode != null) ? src.episode : (cmd.episode != null ? cmd.episode : (state.player ? state.player.episode : null));
@@ -1413,7 +1452,12 @@
     // Preserve live playhead when switching source mid-playback; otherwise use resume/start_fresh
     var startSecs = 0;
     var protectBookmark = false;
-    if (state.player && state.player.active && state.player.video && state.player.mediaId === mediaId) {
+    if (src && src.startSecs != null) {
+      startSecs = src.startSecs;
+      protectBookmark = src.protectBookmark;
+    } else if (!cmd.start_from_beginning && state.player && state.player.active && state.player.video &&
+        state.player.mediaId === (partId || mediaId) && state.player.season == (partId ? 1 : season) &&
+        state.player.episode == episode) {
       startSecs = isFinite(state.player.video.currentTime) ? state.player.video.currentTime : 0;
     } else {
       var resInfo = computeResumeSecs(mediaId, season, episode, !!cmd.start_from_beginning);
@@ -1423,7 +1467,7 @@
 
     state.fallbackQueue = [];
     state.fallbackBestPos = startSecs;
-    state.fallbackMeta = { mediaId: mediaId, kind: kind, season: season, episode: episode, title: title, protectBookmark: protectBookmark };
+    state.fallbackMeta = null;
 
     showToast("Starting stream…", true);
     launchStreamCandidate({
@@ -1431,6 +1475,7 @@
       candidate: cand,
       streamId: cmd.stream_id,
       directUrl: cmd.url || (cand && cand.direct_url),
+      partId: partId,
       mediaId: mediaId,
       kind: kind,
       season: season,
@@ -1447,8 +1492,8 @@
     var gen = opts.gen || state.playGen;
     var cand = opts.candidate || null;
     var req = {
-      media_id: opts.mediaId,
-      season: opts.season,
+      media_id: opts.partId || opts.mediaId,
+      season: opts.partId ? 1 : opts.season,
       episode: opts.episode,
       stream_id: cand ? cand.id : opts.streamId
     };
@@ -1462,7 +1507,7 @@
     } else if (opts.directUrl) {
       req.direct_url = opts.directUrl;
     }
-    if (opts.startSecs > 0) req.start_secs = opts.startSecs;
+    if (opts.startSecs != null) req.start_secs = opts.startSecs;
     return brain.playStream(req)
       .then(function (reply) {
         // Stale or cancelled play: release minted lease immediately and abort
@@ -1480,14 +1525,15 @@
         var title = opts.title || (reply && reply.title) || "";
         var badge = opts.badge || (cand && cand.print) || "";
         var playbackId = (reply && reply.playback_id) || "";
+        state.playbackQueueCtx = null;
         return state.player.start({
           url: url,
           playbackId: playbackId,
           leaseId: reply && reply.lease_id ? reply.lease_id : null,
           streamId: req.stream_id || "",
-          mediaId: opts.mediaId,
+          mediaId: req.media_id,
           kind: opts.kind || "movie",
-          season: opts.season,
+          season: req.season,
           episode: opts.episode,
           title: title,
           badge: badge,
@@ -1495,9 +1541,8 @@
           protectBookmark: !!opts.protectBookmark,
           isFallback: !!opts.isFallback
         }).then(function () {
-          if (opts.season != null && opts.episode != null) {
-            loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, playbackId);
-          }
+          if (gen !== state.playGen) return;
+          loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, playbackId, opts.partId);
           pushWsDeviceState();
         });
       })
@@ -1517,6 +1562,7 @@
         gen: state.playGen,
         candidate: nextCand,
         mediaId: fm.mediaId,
+        partId: fm.partId,
         kind: fm.kind,
         season: fm.season,
         episode: fm.episode,
@@ -2377,6 +2423,9 @@
       er.appendChild(info);
 
       var markChip = makeEl("div", "ep-mark-chip", ep.watched ? "Watched" : "Mark watched");
+      markChip.dataset.z = er.dataset.z;
+      markChip.dataset.i = er.dataset.i;
+      markChip.dataset.markEpisode = "1";
       er.appendChild(markChip);
       epsEl.appendChild(er);
     }
@@ -3587,9 +3636,7 @@
       if (kc === 413) {
         ev.preventDefault();
         if (rep) return;
-        state.playGen += 1;
-        state.player.stop(false);
-        requestFrame();
+        executeCommand({ cmd: "stop" });
         return;
       }
       if (kc === 417 || kc === 412) {
@@ -3654,6 +3701,22 @@
       }
     });
 
+    function pointAt(node, click) {
+      if (!node.markEpisode) return state.core.pointer(click ? PK.click : PK.hover, node.z, node.i);
+      // Hover targets the row even on a direct click. Right selects its chip
+      // only for aired episodes. Never send OK if focus stayed on Play.
+      if (!state.core.pointer(PK.hover, node.z, node.i)) return false;
+      state.core.dpad(DA.right, false);
+      if (click) {
+        var snapshot = state.core.readSnapshot(1 << ABI.Region.series);
+        var series = snapshot && snapshot.series;
+        if (series && series.episode_idx === node.i && series.ep_focus === "mark_episode") {
+          state.core.dpad(DA.select, false);
+        }
+      }
+      return true;
+    }
+
     $("stage").addEventListener("mouseover", function (ev) {
       if (document.body.getAttribute("data-input") !== "pointer") return;
       if (!$("setup-overlay").hidden) return;
@@ -3661,7 +3724,7 @@
       if (!node) return;
       if (state.hoverTimer) clearTimeout(state.hoverTimer);
       state.hoverTimer = setTimeout(function () {
-        if (state.core.pointer(PK.hover, node.z, node.i)) requestFrame();
+        if (pointAt(node, false)) requestFrame();
       }, 120);
     });
 
@@ -3672,7 +3735,7 @@
       state.lastClickMs = Date.now();
       cancelPendingOkHold();
       if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = 0; }
-      if (state.core.pointer(PK.click, node.z, node.i)) requestFrame();
+      if (pointAt(node, true)) requestFrame();
     });
 
     // Click-to-seek on OSD scrub track
@@ -3836,7 +3899,7 @@
     var cur = el;
     while (cur && cur !== document.body) {
       if (cur.dataset && cur.dataset.z !== undefined && cur.dataset.i !== undefined) {
-        return { z: parseInt(cur.dataset.z, 10), i: parseInt(cur.dataset.i, 10) };
+        return { z: parseInt(cur.dataset.z, 10), i: parseInt(cur.dataset.i, 10), markEpisode: cur.dataset.markEpisode === "1" };
       }
       cur = cur.parentElement;
     }
@@ -3965,7 +4028,7 @@
       if (act === "play") state.player.play();
       else if (act === "pause") state.player.pause();
       else if (act === "toggle") state.player.togglePause();
-      else if (act === "stop") state.player.stop(false);
+      else if (act === "stop") executeCommand({ cmd: "stop" });
       else if (act === "seek") {
         var seekTarget = resolvePlaybackControlSeek(ev, state.player.video ? state.player.video.currentTime : 0);
         if (seekTarget !== null) state.player.seekTo(seekTarget);
@@ -3975,8 +4038,7 @@
       state.player.togglePause();
       requestFrame();
     } else if (kind === "stop") {
-      state.player.stop(false);
-      requestFrame();
+      executeCommand({ cmd: "stop" });
     } else if (kind === "play_media" && ev.media_id) {
       startMediaPlayback(ev);
     } else if (kind === "search_text" && typeof ev.query === "string") {
@@ -4031,6 +4093,12 @@
         requestFrame();
       }
     } else if (kind === "home_updated" || kind === "watch_progress" || kind === "watched_changed" || kind === "history_removed") {
+      if (kind === "history_removed" || kind === "watched_changed") {
+        state.brain.clearProgress(ev.media_id, ev.season, ev.episode);
+      } else if (kind === "watch_progress") {
+        var progress = ev.progress || ev;
+        state.brain.indexEpisode(progress.media_id, progress.season, progress.episode, progress);
+      }
       if (state.brain.connected && !(state.player && state.player.active)) {
         state.brain.getHomeRaw().then(function (r) { state.lastHomeRaw = r; state.core.feed(FK.home, r, 0); requestFrame(); }).catch(function () {});
       }
