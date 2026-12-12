@@ -7279,6 +7279,34 @@ test "D3-09: FocusSnapshot fires nav sound on saved_tab_idx, trending_strip_idx,
     while (app.popCommand()) |c| alloc.free(c);
 }
 
+test "Episode Tray retries a superseded season and plays cached rows without waiting" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 600, 3000, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    app.openEpisodeTray();
+    app.onDpad(.up);
+    drainCmds(&app);
+
+    // Neither request completes. Each return must cancel its timer and unblock OK.
+    for (0..2) |_| {
+        app.onDpad(.right);
+        try expectCmd(&app, "{\"cmd\":\"load_playback_season\",\"media_id\":\"series:77001\",\"season\":2}");
+        app.update(0.25);
+        try std.testing.expect(app.episode_tray.loading_secs > 0);
+        app.onDpad(.left);
+        try std.testing.expectEqual(@as(?u16, null), app.episode_tray.loading_season);
+        try std.testing.expectEqual(@as(f32, 0), app.episode_tray.loading_secs);
+        try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
+    }
+
+    app.onDpad(.down);
+    app.onDpad(.right);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":7");
+    try std.testing.expect(!app.episode_tray.open);
+}
+
 test "Episode Tray keeps episode focus after returning to the loaded season" {
     var app = state.AppState.init(std.testing.allocator);
     defer app.deinit();
