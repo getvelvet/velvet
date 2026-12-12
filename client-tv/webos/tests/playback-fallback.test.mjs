@@ -1,4 +1,4 @@
-// Brain error details and the play timeout (docs/AIOSTREAMS.md, sections 2 and 6).
+// Addon fallback policy, brain error details and the play timeout (docs/AIOSTREAMS.md, sections 2 and 6).
 // Needs no Wasm core: run with `node --test client-tv/webos/tests/playback-fallback.test.mjs`.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,6 +9,77 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const webosDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { BrainClient } = require(path.join(webosDir, "js/brain.js"));
+const { pruneFallbackQueue, formatPlayError, settleFailedPlay } = require(path.join(webosDir, "js/app.js"));
+
+const cand = (id, provider) => (provider === undefined ? { id } : { id, provider });
+// Three more sources from `aio` interleaved with two from `torz`.
+const queue = () => [cand("aio:2", "aio"), cand("torz:1", "torz"), cand("aio:3", "aio"), cand("torz:2", "torz"), cand("aio:4", "aio")];
+const ids = (list) => list.map((c) => c.id);
+const ALL = ["aio:2", "torz:1", "aio:3", "torz:2", "aio:4"];
+
+test("skip codes drop every queued source from the failed provider and keep the others", () => {
+  for (const code of ["ADDON_RATE_LIMITED", "ADDON_RETRY_PAUSED", "ADDON_ACCOUNT", "ADDON_BASE_URL_MISMATCH"]) {
+    assert.deepEqual(ids(pruneFallbackQueue(code, cand("aio:1", "aio"), queue(), Object.create(null))), ["torz:1", "torz:2"], code);
+  }
+});
+
+test("one-more codes allow a single further source from the failed provider", () => {
+  for (const code of ["ADDON_NOT_READY", "ADDON_SOURCE_GONE", "ADDON_STREAM_UNSUPPORTED", "ADDON_P2P_REFUSED", "ADDON_PLAYBACK_FAILED"]) {
+    const retried = Object.create(null);
+    const afterFirst = pruneFallbackQueue(code, cand("aio:1", "aio"), queue(), retried);
+    assert.deepEqual(ids(afterFirst), ["aio:2", "torz:1", "torz:2"], code);
+    // The kept retry fails the same way: nothing more from that provider.
+    const afterRetry = pruneFallbackQueue(code, afterFirst[0], afterFirst.slice(1), retried);
+    assert.deepEqual(ids(afterRetry), ["torz:1", "torz:2"], code);
+  }
+  // Each provider has its own allowance.
+  const retried = Object.create(null);
+  const narrowed = pruneFallbackQueue("ADDON_SOURCE_GONE", cand("aio:1", "aio"), queue(), retried);
+  assert.deepEqual(ids(pruneFallbackQueue("ADDON_NOT_READY", cand("torz:0", "torz"), narrowed, retried)), ["aio:2", "torz:1"]);
+});
+
+test("stop codes empty the queue", () => {
+  for (const code of ["ADDON_PLAYBACK_BUSY", "PLAYBACK_EXPIRED"]) {
+    assert.deepEqual(pruneFallbackQueue(code, cand("aio:1", "aio"), queue(), Object.create(null)), [], code);
+    assert.deepEqual(pruneFallbackQueue(code, cand("x"), queue(), Object.create(null)), [], code);
+  }
+});
+
+test("an older brain's errors leave the queue in today's order", () => {
+  for (const code of [undefined, null, "", "TORBOX_MONTHLY_LIMIT", "ADDON_NOT_FOUND", "SOMETHING_NEW", "toString", "__proto__"]) {
+    const retried = Object.create(null);
+    assert.deepEqual(ids(pruneFallbackQueue(code, cand("aio:1", "aio"), queue(), retried)), ALL, String(code));
+    assert.deepEqual(Object.keys(retried), []);
+  }
+  // A candidate with no provider cannot be grouped.
+  assert.deepEqual(ids(pruneFallbackQueue("ADDON_RATE_LIMITED", cand("x"), queue(), Object.create(null))), ALL);
+  assert.deepEqual(ids(pruneFallbackQueue("ADDON_SOURCE_GONE", cand("x", "  "), queue(), Object.create(null))), ALL);
+});
+
+test("an exhausted queue shows the brain's message and hint, and stops only a dead video", () => {
+  assert.equal(
+    formatPlayError({ status: 429, code: "ADDON_RATE_LIMITED", serverMessage: "The addon or its provider hit a limit.", hint: "Try again later." }),
+    "The addon or its provider hit a limit. Try again later.",
+  );
+  assert.equal(formatPlayError({ status: 502, serverMessage: "The addon couldn't play this." }), "The addon couldn't play this.");
+  assert.equal(formatPlayError(new Error("HTTP 500")), "Could not start stream");
+  assert.equal(formatPlayError(null), "Could not start stream");
+
+  const player = (error) => ({
+    active: true,
+    video: { error },
+    stops: [],
+    stop(alreadyReported) { this.stops.push(alreadyReported); this.active = false; },
+  });
+  const dead = player({ code: 2 });
+  assert.equal(settleFailedPlay(dead, { serverMessage: "This source is missing or incomplete. Pick another." }),
+    "This source is missing or incomplete. Pick another.");
+  assert.deepEqual(dead.stops, [false]);
+  const healthy = player(null);
+  settleFailedPlay(healthy, null);
+  assert.deepEqual(healthy.stops, []);
+  settleFailedPlay(null, null);
+});
 
 function withFetch(fetchImpl, fn) {
   const prevFetch = globalThis.fetch;
