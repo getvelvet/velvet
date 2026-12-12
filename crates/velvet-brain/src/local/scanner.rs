@@ -17,6 +17,9 @@ use super::{
 use crate::BrainState;
 use crate::preflight::{ProbeReport, facts_row};
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+thread_local! { static STEM_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 type DirectoryRevision = (i64, i64, i64, i64);
 type DirectoryCache = HashMap<PathBuf, (DirectoryRevision, Vec<OsString>)>;
 #[derive(Default)]
@@ -231,32 +234,38 @@ impl Walk<'_> {
                 fs_safe::stem_match_key(raw, self.case_sensitive)
             })
             .collect();
+        let mut owners: HashMap<&str, Vec<usize>> = HashMap::new();
+        if !sidecars.is_empty() {
+            for (index, stem) in stems.iter().enumerate() {
+                owners.entry(stem).or_default().push(index);
+            }
+        }
         for (path, rev, format) in sidecars {
             let raw_stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
             let stem = fs_safe::stem_match_key(raw_stem, self.case_sensitive);
-            let owner = stems
-                .iter()
-                .filter(|v| {
-                    stem.strip_prefix(v.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                })
-                .max_by_key(|v| v.len());
-            if let Some(owner) = owner {
-                for (video, vstem) in videos
-                    .iter_mut()
-                    .zip(&stems)
-                    .filter(|(_, vstem)| *vstem == owner)
-                {
-                    video.sidecars.push(make_sidecar(
-                        &path,
-                        rev,
-                        format.clone(),
-                        &stem[vstem.len()..],
-                    ));
+            // Peel whole suffixes only, so "Clip.10" cannot match "Clip.1".
+            let mut prefix = stem.as_str();
+            loop {
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                STEM_CHECKS.set(STEM_CHECKS.get() + 1);
+                if let Some(indices) = owners.get(prefix) {
+                    for &index in indices {
+                        videos[index].sidecars.push(make_sidecar(
+                            &path,
+                            rev,
+                            format.clone(),
+                            &stem[prefix.len()..],
+                        ));
+                    }
+                    break;
                 }
+                let Some((shorter, _)) = prefix.rsplit_once('.') else {
+                    break;
+                };
+                prefix = shorter;
             }
         }
         // Only apply folder-level `movie.nfo` when the directory completed cleanly
@@ -436,7 +445,9 @@ impl Walk<'_> {
         let old = self
             .previous
             .get(&(self.library_id.to_owned(), rel.clone()))
-            .filter(|f| f.revision == rev && f.probed_fp == probe_fingerprint(rev));
+            // The probe reads video bytes only. The inventory fingerprint also
+            // includes effective NFO metadata, which is known after the walk.
+            .filter(|f| f.revision == rev);
         let (os_hash, report) = if let Some(old) = old {
             (old.os_hash.clone(), None)
         } else {
@@ -471,7 +482,10 @@ impl Walk<'_> {
     }
 }
 
-fn probe_fingerprint(revision: FileRevision) -> i64 {
+// Keep the original fingerprint for videos without effective NFO tags.
+// Persist inputs separately from the resolved IDs, which may include aliases,
+// title matches or a manual override. Removal survives a cold scanner cache.
+fn inventory_fingerprint(revision: FileRevision, ids: Option<&nfo::NfoIds>) -> i64 {
     use sha2::{Digest, Sha256};
 
     let mut digest = Sha256::new();
@@ -483,6 +497,11 @@ fn probe_fingerprint(revision: FileRevision) -> i64 {
         revision.mtime_ns,
     ] {
         digest.update(field.to_le_bytes());
+    }
+    if let Some(ids) = ids {
+        digest.update(b"nfo");
+        digest.update(ids.tmdb.unwrap_or_default().to_le_bytes());
+        digest.update(ids.imdb.as_deref().unwrap_or_default().as_bytes());
     }
     i64::from_le_bytes(digest.finalize()[..8].try_into().expect("sha256 prefix"))
 }
@@ -698,6 +717,7 @@ pub struct PreparedScopedScan {
     pub scanned_caches: ScanCache,
     pub updated_issues: HashMap<String, Option<RootIssue>>,
     pub statuses: HashMap<String, String>,
+    pub availability_changed: bool,
 }
 
 /// Walk, probe, and verify the selected libraries without mutating Turso yet.
@@ -719,6 +739,7 @@ pub async fn prepare_scoped_scan(
             scanned_caches: ScanCache::new(),
             updated_issues: HashMap::new(),
             statuses: HashMap::new(),
+            availability_changed: false,
         });
     }
     let selected_configs: Vec<LocalLibraryConfig> = match &target_ids {
@@ -737,14 +758,15 @@ pub async fn prepare_scoped_scan(
             scanned_caches: ScanCache::new(),
             updated_issues: HashMap::new(),
             statuses: HashMap::new(),
+            availability_changed: false,
         });
     }
     let selected_set: HashSet<String> = selected_configs.iter().map(|c| c.id.clone()).collect();
-    let previous: HashMap<_, _> = db
-        .local_inventory()
-        .await?
+    let (inventory, old_sidecars) = db
+        .local_scan_inventory(target_ids.as_ref().map(|_| &selected_set))
+        .await?;
+    let previous: HashMap<_, _> = inventory
         .into_iter()
-        .filter(|f| target_ids.is_none() || selected_set.contains(&f.library_id))
         .map(|f| ((f.library_id.clone(), f.rel_path.clone()), f))
         .collect();
     let saved: HashMap<_, _> = db
@@ -768,7 +790,7 @@ pub async fn prepare_scoped_scan(
     } else {
         HashSet::new()
     };
-    let (scans, previous) = tokio::task::spawn_blocking(move || {
+    let (scans, previous, saved) = tokio::task::spawn_blocking(move || {
         let mut selected_caches = selected_caches;
         let mut roots = seeded_roots;
         let populated: HashSet<_> = previous.values().map(|f| f.library_id.as_str()).collect();
@@ -796,7 +818,7 @@ pub async fn prepare_scoped_scan(
                 (cfg, root)
             })
             .collect();
-        (scans, previous)
+        (scans, previous, saved)
     })
     .await?;
 
@@ -857,7 +879,6 @@ pub async fn prepare_scoped_scan(
         }
     }
     let mut claimed = HashSet::new();
-    let old_sidecars = db.local_sidecar_inventory().await?;
     let mut updates = Vec::new();
     let mut to_match = Vec::new();
     let mut rematch_old: HashMap<usize, Option<LocalFile>> = HashMap::new();
@@ -888,10 +909,17 @@ pub async fn prepare_scoped_scan(
                 .or(same_path_copy)
                 .or(copied)
                 .filter(|f| claimed.insert(f.file_id.clone()));
+            let parse = || matcher::parse(Path::new(&seen.path), cfg.kind);
+            let mut parsed = (seen.nfo != nfo::FileNfoCandidates::default()).then(parse);
+            let effective = parsed
+                .as_mut()
+                .and_then(|p| matcher::apply_nfo(p, &seen.nfo));
+            let fingerprint = inventory_fingerprint(seen.revision, effective);
             let same_file = old.is_some_and(|f| {
                 f.library_id == cfg.id
                     && f.rel_path == seen.path
                     && f.revision == seen.revision
+                    && f.probed_fp == fingerprint
                     && f.missing_since.is_none()
                     && seen.report.is_none()
                     && old_sidecars.get(&f.file_id).map_or(&[][..], Vec::as_slice) == seen.sidecars
@@ -917,8 +945,7 @@ pub async fn prepare_scoped_scan(
                     )
                 }
             };
-            let mut parsed = matcher::parse(Path::new(&seen.path), cfg.kind);
-            matcher::apply_nfo(&mut parsed, &seen.nfo);
+            let parsed = parsed.unwrap_or_else(parse);
             let mut file = LocalFile {
                 file_id,
                 uid,
@@ -926,7 +953,7 @@ pub async fn prepare_scoped_scan(
                 rel_path: seen.path.clone(),
                 revision: seen.revision,
                 os_hash: seen.os_hash.clone(),
-                probed_fp: probe_fingerprint(seen.revision),
+                probed_fp: fingerprint,
                 media_kind: parsed.kind.as_str().into(),
                 title: parsed.title.clone(),
                 year: parsed.year,
@@ -941,6 +968,7 @@ pub async fn prepare_scoped_scan(
             });
             let preserve_remount = exact.filter(|old| {
                 scan.remounted
+                    && old.probed_fp == inventory_fingerprint(old.revision, effective)
                     && same_hash(old, seen)
                     && old.match_state != 0
                     && old.media_kind == parsed.kind.as_str()
@@ -1105,6 +1133,12 @@ pub async fn prepare_scoped_scan(
             .collect::<Vec<_>>()
     })
     .await?;
+    let availability_changed = |lib: &LocalLibrary| {
+        let was_online = saved
+            .get(&lib.library_id)
+            .is_some_and(|old| old.status == "online");
+        was_online != (lib.status == "online")
+    };
     if !failed.is_empty() {
         // A move can span two roots. Keep the whole scanned inventory snapshot intact
         // when any contributing root vanished before this scan could commit, while
@@ -1123,6 +1157,7 @@ pub async fn prepare_scoped_scan(
             statuses.insert(lib.library_id.clone(), "offline".into());
         }
         return Ok(PreparedScopedScan {
+            availability_changed: failed.iter().any(availability_changed),
             libraries: failed,
             updates: Vec::new(),
             missing: Vec::new(),
@@ -1142,6 +1177,7 @@ pub async fn prepare_scoped_scan(
         libraries.push(scan.library);
     }
     Ok(PreparedScopedScan {
+        availability_changed: libraries.iter().any(availability_changed),
         libraries,
         updates,
         missing,
@@ -1184,6 +1220,45 @@ mod tests {
     use super::*;
     use crate::local::tests::{config, state};
     use crate::preflight::mp4;
+
+    #[test]
+    fn subtitle_owner_search_is_bounded_by_suffixes_and_keeps_all_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(&dir);
+        fs::create_dir(&cfg.path).unwrap();
+        fs::write(cfg.path.join(".mounted"), "").unwrap();
+        for i in 0..100 {
+            fs::write(cfg.path.join(format!("Clip.{i}.mp4")), mp4::local_fixture()).unwrap();
+            fs::write(cfg.path.join(format!("Clip.{i}.en.srt")), "text").unwrap();
+        }
+        let scan = || {
+            scan_root(
+                &cfg,
+                &HashMap::new(),
+                None,
+                LibraryCache::default(),
+                &HashSet::new(),
+                false,
+            )
+        };
+        STEM_CHECKS.set(0);
+        let wide = scan();
+        assert_eq!(wide.seen.len(), 100);
+        assert!(wide.seen.iter().all(|v| v.sidecars.len() == 1));
+        assert_eq!(STEM_CHECKS.get(), 200);
+
+        fs::write(cfg.path.join("Clip.mp4"), mp4::local_fixture()).unwrap();
+        fs::write(cfg.path.join("Clip.1.mkv"), mp4::local_fixture()).unwrap();
+        let nested = scan();
+        assert_eq!(nested.seen.len(), 102);
+        for video in nested.seen {
+            if video.path == "Clip.mp4" {
+                assert!(video.sidecars.is_empty());
+            } else if matches!(video.path.as_str(), "Clip.1.mp4" | "Clip.1.mkv") {
+                assert_eq!(video.sidecars[0].rel_path, "Clip.1.en.srt");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn vanished_entry_keeps_root_online_and_indexes_siblings() {

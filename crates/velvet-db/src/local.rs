@@ -280,6 +280,39 @@ impl VelvetDb {
             .await
     }
 
+    /// Read only the selected roots' files and subtitles, including missing rows
+    /// needed for move detection. Full walks use the two unfiltered queries.
+    pub async fn local_scan_inventory(
+        &self,
+        targets: Option<&std::collections::HashSet<String>>,
+    ) -> Result<(Vec<LocalFile>, HashMap<String, Vec<LocalSidecar>>)> {
+        let Some(targets) = targets else {
+            return Ok((
+                self.local_inventory().await?,
+                self.local_sidecar_inventory().await?,
+            ));
+        };
+        let mut files = Vec::new();
+        let mut sidecars = HashMap::new();
+        for id in targets {
+            files.extend(
+                self.query_local(
+                    &format!("SELECT {COLS} FROM local_files f WHERE f.library_id = ?1"),
+                    (id.as_str(),),
+                )
+                .await?,
+            );
+            sidecars.extend(
+                self.query_sidecars(
+                    "WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
+                    (id.as_str(),),
+                )
+                .await?,
+            );
+        }
+        Ok((files, sidecars))
+    }
+
     pub async fn local_file(&self, file_id: &str) -> Result<Option<LocalFile>> {
         Ok(self
             .query_local(
@@ -426,31 +459,28 @@ impl VelvetDb {
     }
 
     pub async fn local_sidecars(&self, file_id: &str) -> Result<Vec<LocalSidecar>> {
-        let mut grouped = self.query_sidecars(Some(file_id)).await?;
+        let mut grouped = self
+            .query_sidecars("WHERE file_id = ?1", (file_id,))
+            .await?;
         Ok(grouped.remove(file_id).unwrap_or_default())
     }
 
     pub async fn local_sidecar_inventory(&self) -> Result<HashMap<String, Vec<LocalSidecar>>> {
-        self.query_sidecars(None).await
+        self.query_sidecars("", ()).await
     }
 
     async fn query_sidecars(
         &self,
-        file_id: Option<&str>,
+        filter: &str,
+        params: impl turso::IntoParams,
     ) -> Result<HashMap<String, Vec<LocalSidecar>>> {
         let conn = self.lock_conn().await?;
-        let columns = "SELECT file_id, rel_path, format, lang, forced, sdh,
-                              is_default, size_bytes, mtime_ns FROM local_sidecars";
-        let mut rows = if let Some(id) = file_id {
-            conn.query(
-                &format!("{columns} WHERE file_id = ?1 ORDER BY rel_path"),
-                (id,),
-            )
-            .await?
-        } else {
-            conn.query(&format!("{columns} ORDER BY file_id, rel_path"), ())
-                .await?
-        };
+        let sql = format!(
+            "SELECT file_id, rel_path, format, lang, forced, sdh,
+                              is_default, size_bytes, mtime_ns FROM local_sidecars
+                              {filter} ORDER BY file_id, rel_path"
+        );
+        let mut rows = conn.query(&sql, params).await?;
         let mut sidecars: HashMap<String, Vec<LocalSidecar>> = HashMap::new();
         while let Some(r) = rows.next().await? {
             sidecars.entry(r.get(0)?).or_default().push(LocalSidecar {
@@ -1009,6 +1039,30 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[tokio::test]
+    async fn local_scan_inventory_limits_files_and_sidecars_to_selected_roots() {
+        let (db, _dir) = test_db("local-scope").await;
+        let mut other = library();
+        other.library_id = "other".into();
+        let mut unrelated = file(2, "Other", &["other.srt"]);
+        unrelated.file.library_id.clone_from(&other.library_id);
+        db.apply_local_scan(
+            &[library(), other],
+            &[file(1, "Here", &["z.srt", "a.srt"]), unrelated],
+            &[],
+        )
+        .await
+        .unwrap();
+        let targets = std::collections::HashSet::from(["lib".to_owned()]);
+        let (files, subs) = db.local_scan_inventory(Some(&targets)).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_id, "f001");
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs["f001"][0].rel_path, "a.srt");
+        let (all, all_subs) = db.local_scan_inventory(None).await.unwrap();
+        assert_eq!((all.len(), all_subs.len()), (2, 2));
     }
 
     #[tokio::test]

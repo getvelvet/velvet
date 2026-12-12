@@ -899,6 +899,14 @@ impl BrainState {
         if !superseded {
             let publish_started = Instant::now();
             scanner::commit_prepared_scan(&self.db, &prepared).await?;
+            if prepared.availability_changed
+                || !prepared.updates.is_empty()
+                || !prepared.missing.is_empty()
+            {
+                // A newly matched file can also change a cached remote-only
+                // result. Retire hits and make overlapping flights gather again.
+                self.prefetch.clear_resolve_cache();
+            }
             phases.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
             for (id, entry) in prepared.scanned_caches {
                 if live_ids.contains(id.as_str()) {
@@ -985,6 +993,9 @@ impl BrainState {
             .write()
             .unwrap()
             .publish(next, &plan.revoke);
+        if !plan.revoke.is_empty() {
+            self.prefetch.clear_resolve_cache();
+        }
         {
             let mut issues = self.local.root_issues.lock().expect("local root issues");
             for id in &plan.revoke {
@@ -1007,7 +1018,9 @@ impl BrainState {
         }
 
         let setup_completed = if !plan.to_scan.is_empty() {
-            self.local.scanner_wake.notify_one();
+            if !prev.iter().any(|cfg| cfg.enabled) {
+                self.local.scanner_wake.notify_one();
+            }
             let _ = self.schedule_scan(ScanScope::Only(plan.to_scan.clone()), true);
             let before = self.setup_ever_completed();
             self.persist_setup_completed_if_ready().await;

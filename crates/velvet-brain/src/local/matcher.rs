@@ -183,9 +183,12 @@ pub(crate) fn is_season_folder(name: &str) -> bool {
 
 /// Apply NFO sidecar provider IDs only when the filename/folder itself did not
 /// supply explicit TMDb/IMDb tags. Explicit filename/folder tags always win.
-pub(crate) fn apply_nfo(parsed: &mut Parsed, candidates: &nfo::FileNfoCandidates) {
+pub(crate) fn apply_nfo<'a>(
+    parsed: &mut Parsed,
+    candidates: &'a nfo::FileNfoCandidates,
+) -> Option<&'a nfo::NfoIds> {
     if parsed.tmdb.is_some() || parsed.imdb.is_some() {
-        return;
+        return None;
     }
     let chosen = match parsed.kind {
         MediaKind::Movie => candidates
@@ -213,6 +216,7 @@ pub(crate) fn apply_nfo(parsed: &mut Parsed, candidates: &nfo::FileNfoCandidates
         parsed.tmdb = ids.tmdb;
         parsed.imdb.clone_from(&ids.imdb);
     }
+    chosen
 }
 
 /// The canonical-identity lookup for one parsed local file.

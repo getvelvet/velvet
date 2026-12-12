@@ -1746,6 +1746,19 @@ async fn manual_match_api_auth_boundaries_persistence_across_force_rescan_and_cl
     assert_eq!(matched["work_id"], wid1);
     assert_eq!(matched["counts"]["matched_files"], 1);
 
+    // NFO edits must leave a manual match in charge on both scan paths.
+    write_movie_nfo(&dir.path().join("lib-a/Mystery A (2026).nfo"), 222222);
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(
+        brain
+            .db
+            .local_file(&file_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .tmdb_id,
+        Some(777001)
+    );
     // Survives a full forced rescan!
     brain.request_local_rescan().await.unwrap();
     let after_rescan = brain.db.local_file(&file_id).await.unwrap().unwrap();
@@ -1788,6 +1801,9 @@ async fn manual_match_api_auth_boundaries_persistence_across_force_rescan_and_cl
     assert_eq!(cleared["match_state"], 0);
     assert_eq!(cleared["counts"]["matched_files"], 0);
 
+    let refreshed = brain.resolve_streams(movie_request(777001)).await.unwrap();
+    assert!(!refreshed.candidates.iter().any(is_candidate));
+
     let unm_again: Value = client
         .get(format!("{base}/api/v1/local/unmatched?library_id=movies-a"))
         .send()
@@ -1801,4 +1817,226 @@ async fn manual_match_api_auth_boundaries_persistence_across_force_rescan_and_cl
     assert_eq!(unm_again["items"].as_array().unwrap().len(), 1);
 
     server.abort();
+}
+
+fn write_movie_nfo(path: &Path, id: i64) {
+    fs::write(path, format!("<movie><tmdbid>{id}</tmdbid></movie>")).unwrap();
+}
+
+#[tokio::test]
+async fn automatic_scan_tracks_effective_nfo_changes_without_reprobing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let season = cfg.path.join("Series/Season 01");
+    fs::create_dir_all(&season).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    fs::write(cfg.path.join("Feature.mp4"), mp4::local_fixture()).unwrap();
+    fs::write(season.join("Series S01E01.mp4"), mp4::local_fixture()).unwrap();
+    let movie = cfg.path.join("Feature.nfo");
+    let folder = cfg.path.join("movie.nfo");
+    let show = cfg.path.join("Series/tvshow.nfo");
+    write_movie_nfo(&movie, 111);
+    write_movie_nfo(&folder, 333);
+    fs::write(&show, "<tvshow><tmdbid>444</tmdbid></tvshow>").unwrap();
+    let brain = state(&dir, cfg.clone(), false).await;
+    let ids = |files: Vec<LocalFile>| {
+        let mut ids: Vec<_> = files.into_iter().map(|f| f.tmdb_id).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        ids(brain.db.local_inventory().await.unwrap()),
+        [Some(111), Some(444)]
+    );
+    write_movie_nfo(&movie, 222222);
+    fs::write(&show, "<tvshow><tmdbid>555555</tmdbid></tvshow>").unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(
+        ids(brain.db.local_inventory().await.unwrap()),
+        [Some(222222), Some(555555)]
+    );
+    fs::remove_file(movie).unwrap();
+    fs::remove_file(show).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(
+        ids(brain.db.local_inventory().await.unwrap()),
+        [None, Some(333)]
+    );
+    // Even a cold directory cache must detect removal while the brain was offline.
+    fs::remove_file(folder).unwrap();
+    let prepared = scanner::prepare_scoped_scan(&brain, vec![cfg], None, Default::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(prepared.updates.len(), 1);
+    assert_eq!(prepared.updates[0].file.tmdb_id, None);
+    assert!(prepared.updates[0].facts.is_none());
+}
+
+fn movie_request(id: i64) -> StreamResolveRequest {
+    serde_json::from_value(json!({"media_id":format!("movie:{id}"),"kind":"movie","title":"Feature","ids":{"tmdb":id}})).unwrap()
+}
+
+#[tokio::test]
+async fn forced_nfo_swap_refreshes_cached_and_in_flight_resolves_and_play() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    for (name, id) in [("Alpha", 111), ("Beta", 222)] {
+        fs::write(cfg.path.join(format!("{name}.mp4")), mp4::local_fixture()).unwrap();
+        write_movie_nfo(&cfg.path.join(format!("{name}.nfo")), id);
+    }
+    let brain = state(&dir, cfg.clone(), false).await;
+    let alpha = brain
+        .resolve_streams(movie_request(111))
+        .await
+        .unwrap()
+        .auto_play
+        .unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    brain.resolve_streams(movie_request(111)).await.unwrap();
+    assert_eq!(brain.prefetch.stats().cache_hits, 1);
+    let mut swap = Some(async {
+        write_movie_nfo(&cfg.path.join("Alpha.nfo"), 222);
+        write_movie_nfo(&cfg.path.join("Beta.nfo"), 111);
+        brain.request_local_rescan().await.unwrap();
+    });
+    let in_flight = brain
+        .resolve_ranked(
+            movie_request(222),
+            None,
+            crate::preflight::budget::Priority::Interactive,
+            || {
+                let once = swap.take();
+                async move {
+                    if let Some(swap) = once {
+                        swap.await;
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .auto_play
+        .unwrap();
+    let beta = brain
+        .resolve_streams(movie_request(111))
+        .await
+        .unwrap()
+        .auto_play
+        .unwrap();
+    assert_ne!(alpha.id, beta.id);
+    assert_eq!(alpha.id, in_flight.id);
+    let (base, server) = serve(brain.clone()).await;
+    let play: Value = reqwest::Client::new()
+        .post(format!("{base}/api/v1/streams/play"))
+        .json(&json!({"media_id":"movie:111","info_hash":beta.info_hash}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        play["direct_url"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("/local/media/{}?", file_id(&beta.id).unwrap()))
+    );
+    server.abort();
+}
+
+async fn publish_and_wait_for_targeted_scan(
+    brain: &Arc<BrainState>,
+    configs: Vec<LocalLibraryConfig>,
+) {
+    // Hold the worker until we have its exact receipt.
+    let cache = brain.local.scan.lock().await;
+    brain
+        .commit_live_library_transition(configs, None)
+        .await
+        .unwrap();
+    let mut receipt = brain
+        .local
+        .scheduler
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .receipt
+        .clone();
+    drop(cache);
+    let result = receipt.wait_for(Option::is_some).await.unwrap();
+    assert_eq!(*result, Some(Ok(())));
+}
+
+#[tokio::test]
+async fn adding_second_library_does_not_wake_periodic_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = config(&dir);
+    let mut second = first.clone();
+    second.id = "second".into();
+    second.path = dir.path().join("second");
+    for cfg in [&first, &second] {
+        fs::create_dir(&cfg.path).unwrap();
+        fs::write(cfg.path.join(".mounted"), "").unwrap();
+        fs::write(cfg.path.join("First.mp4"), mp4::local_fixture()).unwrap();
+    }
+    let brain = state(&dir, first.clone(), false).await;
+    publish_and_wait_for_targeted_scan(&brain, vec![first.clone(), second.clone()]).await;
+    assert!(
+        brain
+            .db
+            .local_inventory()
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.library_id == second.id)
+    );
+    assert!(futures::poll!(Box::pin(brain.local.scanner_wake.notified())).is_pending());
+
+    // Even with scoped file reads, an unselected online root is reserved.
+    second.path.clone_from(&first.path);
+    let targets = HashSet::from([second.id.clone()]);
+    let prepared = scanner::prepare_scoped_scan(
+        &brain,
+        vec![first, second],
+        Some(targets),
+        Default::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.statuses["second"], "offline");
+    assert!(prepared.updates.is_empty());
+}
+
+#[tokio::test]
+async fn first_enabled_library_starts_periodic_refresh_after_targeted_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    cfg.enabled = false;
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    fs::write(cfg.path.join("First.mp4"), mp4::local_fixture()).unwrap();
+    let brain = unscanned_state(&dir, cfg.clone(), false).await;
+    brain.spawn_local_scanner();
+    tokio::task::yield_now().await;
+    cfg.enabled = true;
+    publish_and_wait_for_targeted_scan(&brain, vec![cfg.clone()]).await;
+    assert_eq!(brain.db.local_inventory().await.unwrap().len(), 1);
+    fs::write(cfg.path.join("Later.mp4"), mp4::local_fixture()).unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while brain.db.local_inventory().await.unwrap().len() != 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

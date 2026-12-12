@@ -638,6 +638,7 @@ async fn set_file_match(
         )
     })?;
 
+    state.prefetch.clear_resolve_cache();
     let counts = state
         .db
         .local_library_counts()
