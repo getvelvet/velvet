@@ -471,7 +471,9 @@ pub(crate) async fn progress(
                 Some((source.adapter_id.clone(), source.item_uid.clone())),
                 false,
             ),
-            SourceOrigin::Http { .. } | SourceOrigin::Local(_) => (None, true),
+            SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Addon(_) => {
+                (None, true)
+            }
         },
         None => (None, false),
     };
@@ -837,6 +839,9 @@ pub(crate) async fn source_subtitles(
             }
         }
         SourceOrigin::Http { .. } => {}
+        // Subtitles are not searched for a relayed addon stream yet: the
+        // routes that would ask refuse it before they get here.
+        SourceOrigin::Addon(_) => return Some(Vec::new()),
     }
     let (kind, imdb, tmdb, season, episode) = state
         .subtitle_coordinates_for_media(media_id, season, episode)

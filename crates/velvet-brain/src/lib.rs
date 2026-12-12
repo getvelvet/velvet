@@ -1,4 +1,5 @@
 pub mod adapters;
+mod addon_media;
 pub mod anime;
 mod anime_crosswalk;
 mod anime_enrich;
@@ -131,6 +132,8 @@ pub struct BrainState {
     pub db: VelvetDb,
     pub(crate) local: local::LocalMedia,
     pub adapters: Arc<adapters::AdaptersService>,
+    /// Grants and plays of streams relayed for an addon.
+    pub(crate) addon_media: Arc<addon_media::AddonMedia>,
     air_ledgers: RwLock<HashMap<u64, Arc<series::AirLedger>>>,
     air_ledger_revision: AtomicU64,
     air_ledger_write: tokio::sync::Mutex<()>,
@@ -548,6 +551,7 @@ impl BrainState {
             db,
             local,
             adapters,
+            addon_media: Arc::new(addon_media::AddonMedia::new()?),
             plugins,
             hub: RemoteHub::default(),
             http,
@@ -712,6 +716,28 @@ impl BrainState {
         ));
         self.watch.set_allow_private(true);
         self
+    }
+
+    /// Move the clock that grants for relayed addon streams expire by.
+    #[doc(hidden)]
+    pub fn advance_addon_media_clock_for_tests(&self, by: Duration) {
+        self.addon_media.advance_clock(by);
+    }
+
+    /// How long a client of a relayed addon stream may take nothing before
+    /// it loses the stream (two minutes outside tests).
+    #[doc(hidden)]
+    pub fn set_addon_media_stall_for_tests(&self, stall: Duration) {
+        self.addon_media.set_downstream_stall(stall);
+    }
+
+    /// End the play `lease_id` of a stream relayed for an addon, when
+    /// `caller_owner` started it: its grant dies, and so does the relay
+    /// behind it once nobody else is playing it.
+    pub(crate) fn release_addon_play(&self, lease_id: uuid::Uuid, caller_owner: Option<&str>) {
+        if let Some(relay) = self.addon_media.release(lease_id, caller_owner) {
+            self.plugins.retire_relay(&relay);
+        }
     }
 
     /// Inject a custom remote artifact fetcher for deterministic plugin-install E2E tests.

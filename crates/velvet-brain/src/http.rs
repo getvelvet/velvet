@@ -260,6 +260,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .merge(crate::watch::routes::media_routes())
         .merge(crate::local::stream::media_routes())
         .merge(crate::adapters::media_routes())
+        .merge(crate::addon_media::media_routes())
         .merge(crate::lan_ignition::media_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -270,16 +271,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         // Spans record the path only (never query strings or capability tokens).
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request| {
-                let raw_path = request.uri().path();
-                let path = if raw_path == "/api/v1/streams/lan/telemetry" {
-                    raw_path
-                } else if raw_path.starts_with("/api/v1/streams/lan/") {
-                    "/api/v1/streams/lan/{token}"
-                } else if raw_path.starts_with("/api/v1/watch/") {
-                    "/api/v1/watch/{sid}"
-                } else {
-                    raw_path
-                };
+                let path = logged_path(request.uri().path());
                 tracing::debug_span!(
                     "request",
                     method = %request.method(),
@@ -289,6 +281,23 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
             }),
         )
         .with_state(state)
+}
+
+/// A request path as a span or a log line may show it: a path segment that
+/// is a capability (a LAN stream token, a Watch Here session, the id of a
+/// stream relayed for an addon) is masked.
+fn logged_path(raw_path: &str) -> &str {
+    if raw_path == "/api/v1/streams/lan/telemetry" {
+        raw_path
+    } else if raw_path.starts_with("/api/v1/streams/lan/") {
+        "/api/v1/streams/lan/{token}"
+    } else if raw_path.starts_with("/api/v1/watch/") {
+        "/api/v1/watch/{sid}"
+    } else if let Some(masked) = crate::addon_media::masked_path(raw_path) {
+        masked
+    } else {
+        raw_path
+    }
 }
 
 /// `scheme://host[:port]` of a configured URL, for the CORS/WS allowlist.
@@ -603,7 +612,7 @@ async fn require_trusted_host(
             .unwrap_or("<missing>");
         tracing::warn!(
             host = %rejected_host,
-            path = %request.uri().path(),
+            path = %logged_path(request.uri().path()),
             "rejected HTTP request with untrusted Host header"
         );
         return api_error(StatusCode::FORBIDDEN, "untrusted host").into_response();
@@ -1644,6 +1653,7 @@ fn is_private_route(path: &str) -> bool {
         "/api/v1/playback/prefs",
         "/api/v1/local",
         "/api/v1/adapters",
+        "/api/v1/addons",
         "/api/v1/wrestling",
         "/api/v1/saved",
     ]
@@ -2149,10 +2159,57 @@ pub(crate) fn playback_fallback(err: velvet_plugins::PlaybackError) -> SourceFal
     }
 }
 
-/// What the brain answers for a stream the plugin host could relay: until
-/// the media route for relays exists, the same refusal as before.
-const RELAY_NOT_SERVED: velvet_plugins::PlaybackError =
-    velvet_plugins::PlaybackError::Unsupported(velvet_plugins::Unsupported::SelfServed);
+/// What Watch Here, handoff and the brain's subtitle routes answer for a
+/// stream the brain relays for an addon: a TV plays one from the addon
+/// media route, and nothing else reads one yet (`docs/AIOSTREAMS.md`,
+/// section 5). 409, not 5xx: the brain is fine, and another source works.
+pub(crate) fn relayed_source_unsupported() -> ApiError {
+    coded_error(
+        StatusCode::CONFLICT,
+        "WATCH_HERE_UNSUPPORTED_SOURCE",
+        "This stream only plays on the TV for now.",
+        Some("Pick another source to watch it here."),
+    )
+}
+
+/// The play of a stream the addon serves itself: a brain URL, in the shape
+/// of a Jellyfin or WebDAV play. The stream's own link stays in the plugin
+/// host, so there is no hash, no debrid reservation and no LAN ignition:
+/// the brain is already in the path.
+async fn addon_relay_play(
+    state: &Arc<BrainState>,
+    headers: &HeaderMap,
+    relay: velvet_plugins::AddonRelay,
+    owner: Option<&str>,
+) -> Result<PlayOutcome, ApiError> {
+    use crate::addon_media::MediaType;
+    let filename = relay.filename().map(str::to_owned);
+    let media = filename
+        .as_deref()
+        .map_or(MediaType::Unknown, MediaType::of_filename);
+    let size = relay.size().get();
+    let play = state
+        .addon_media
+        .start_play(&relay, media, owner)
+        .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "playback unavailable"))?;
+    let url = format!("{}{}", local_media_origin(state, headers), play.path);
+    Ok(PlayOutcome {
+        body: json!({
+            "direct_url": url,
+            "filename": filename,
+            "size_bytes": size,
+            "headers": [],
+            "lease_id": play.lease_id,
+        }),
+        source: Some(crate::playhead::ResolvedSource {
+            origin: crate::watch::SourceOrigin::Addon(relay),
+            filename,
+            size_bytes: Some(size),
+            info_hash: None,
+            file_key: None,
+        }),
+    })
+}
 
 /// The wire answer for a ticketed addon stream that did not play: the codes,
 /// statuses and messages of `docs/AIOSTREAMS.md` section 2, which TV apps
@@ -2295,7 +2352,7 @@ async fn play_stream(
             crate::watch::SourceOrigin::Adapter { source, .. } => {
                 Some(format!("adapter:{}", source.item_uid))
             }
-            crate::watch::SourceOrigin::Http { .. } => None,
+            crate::watch::SourceOrigin::Http { .. } | crate::watch::SourceOrigin::Addon(_) => None,
         });
     let playback_id = crate::playhead::after_play(
         &state,
@@ -2501,10 +2558,9 @@ async fn play_stream_inner(
             .map_err(|err| playback_error(err.for_remote()))?
         {
             velvet_plugins::AddonPlayback::Direct(playback) => playback,
-            // The plugin host can relay a stream the addon serves itself;
-            // the brain has no route to serve it from yet.
-            velvet_plugins::AddonPlayback::Relay(_) => {
-                return Err(playback_error(RELAY_NOT_SERVED));
+            // A stream the addon serves itself: the brain relays it.
+            velvet_plugins::AddonPlayback::Relay(relay) => {
+                return addon_relay_play(&state, &headers, relay, owner.as_deref()).await;
             }
         };
         let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
@@ -3041,8 +3097,18 @@ pub(crate) async fn resolve_candidate_for_watch(
             .map_err(refused)?
         {
             velvet_plugins::AddonPlayback::Direct(playback) => playback,
-            // Never recorded as a plain URL: there is none to record.
-            velvet_plugins::AddonPlayback::Relay(_) => return Err(refused(RELAY_NOT_SERVED)),
+            // Watch Here cannot read a relayed stream yet. It is never
+            // recorded as a plain URL: there is none to record. The addon
+            // was asked, so the queue tries at most one more of its
+            // sources, as after any stream of its own it could not play.
+            // The relay stays: a press of play on the TV within minutes
+            // reuses it without asking the addon again.
+            velvet_plugins::AddonPlayback::Relay(_) => {
+                return Err(WatchResolveError {
+                    error: relayed_source_unsupported(),
+                    fallback: SourceFallback::OneMoreFromAddon,
+                });
+            }
         };
         return Ok(WatchResolvedSource {
             source: crate::playhead::ResolvedSource {
@@ -3399,6 +3465,9 @@ async fn release_stream(
         .preflight
         .debrid_routes
         .release_for(release.lease_id, caller_owner);
+    // The play of a stream relayed for an addon: its grant and, once nobody
+    // else is on it, its relay.
+    state.release_addon_play(release.lease_id, caller_owner);
     StatusCode::NO_CONTENT
 }
 
@@ -6208,16 +6277,85 @@ mod tests {
             "The.Matrix.1999.2160p.UHD.BluRay.x265-GRP.mkv"
         );
 
+        // The addon serves the 1080p stream itself: the brain relays it,
+        // and the TV gets a brain URL in the shape of an adapter play.
         let proxy = play(&pick("1080p")).await.unwrap();
-        assert_eq!(proxy.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(proxy.status(), StatusCode::OK);
         let text = proxy.text().await.unwrap();
-        assert_no_addon_secret("proxy refusal", &text);
-        let err: ApiErrorBody = serde_json::from_str(&text).unwrap();
-        assert_eq!(err.code, "ADDON_STREAM_UNSUPPORTED");
-        assert_eq!(err.error, "Velvet can't play this addon's own streams yet.");
+        assert_no_addon_secret("relayed play", &text);
+        assert!(!text.contains(&origin), "the addon's address: {text}");
+        let relayed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let url = relayed["direct_url"].as_str().unwrap();
+        assert!(
+            url.starts_with(&format!("{base}/api/v1/addons/media/")) && url.contains("?t="),
+            "{url}"
+        );
+        assert_eq!(relayed["headers"], json!([]));
+        assert_eq!(relayed["size_bytes"], json!(8_589_934_592u64));
+        assert_eq!(
+            relayed["filename"],
+            "The.Matrix.1999.1080p.BluRay.x264-GRP.mkv"
+        );
+        assert!(relayed.get("lan_stream_url").is_none());
+        // Its size is known without asking the addon anything more.
+        let head = client.head(url).send().await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH],
+            "8589934592",
+            "the size the addon's server reported"
+        );
 
-        // That refusal belongs to the one link: the addon's streams are
-        // still listed and its other link still plays, with no restart.
+        // The play is recorded as what it is, not as a plain URL. Nothing
+        // that reads a source for Watch Here, a handoff, a probe or
+        // subtitles has a URL to fetch, forward or emit for it, and none
+        // of them supports it yet.
+        let playback_id = relayed["playback_id"].as_str().unwrap();
+        let source = state
+            .watch
+            .source(playback_id)
+            .expect("the play was recorded");
+        assert!(matches!(
+            source.origin(),
+            crate::watch::SourceOrigin::Addon(_)
+        ));
+        assert!(source.http().is_none());
+        assert!(
+            !state.watch.upstream_allowed(&source).await,
+            "never offered to Watch Here or a catch"
+        );
+        assert!(crate::plans::probe_source(&state, &source).await.is_none());
+        let subtitles =
+            crate::playhead::source_subtitles(&state, &source, "movie:603", None, None, None, None)
+                .await;
+        assert!(subtitles.is_some_and(|found| found.is_empty()));
+        let shown = format!("{source:?}");
+        assert_no_addon_secret("the source record", &shown);
+        assert!(
+            !shown.contains(&origin) && !shown.contains("The.Matrix") && !shown.contains("://"),
+            "{shown}"
+        );
+        let (_keep, session_cancel) = tokio::sync::watch::channel(false);
+        let ctx = crate::watch::proxy::RelayCtx {
+            client: state.watch.client(),
+            allow_private: true,
+            shutdown: state.watch.shutdown_rx(),
+            session_cancel,
+            lease_hold: None,
+        };
+        let unread = crate::watch::proxy::relay(
+            ctx,
+            &source,
+            crate::watch::proxy::ByteRange::Full,
+            false,
+            "video/x-matroska",
+            |_| {},
+        )
+        .await;
+        assert_eq!(unread.status(), StatusCode::NOT_IMPLEMENTED);
+
+        // One stream's play says nothing about the addon's others: they are
+        // still listed and the debrid link still plays, with no restart.
         let text = client
             .post(format!("{base}/api/v1/streams/resolve"))
             .json(&json!({

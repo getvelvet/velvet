@@ -17,13 +17,31 @@ use crate::watch::proxy::{self, ByteRange, RELAY_IDLE, RelayCtx};
 
 const MAX_GLOBAL_RELAYS: usize = 32;
 const MAX_PER_SOURCE: usize = 8;
+/// One relayed addon file: a player holds a few ranges of it open at once
+/// (the stream, a seek, a chapter or cue read), and one leaked grant must
+/// not be able to fill its addon's eight.
+const MAX_PER_ADDON_FILE: usize = 4;
 
 /// Each source family gets its own variant. IDs are stable across generations.
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) enum RelayKey {
     Adapter(String),
+    /// A configured addon, by id: the same string as an adapter's id is
+    /// another source.
+    Addon(String),
+    /// One file an addon is relaying, under its addon's limit as well.
+    AddonFile(velvet_plugins::RelayId),
     #[cfg(test)]
     Other(String),
+}
+
+impl RelayKey {
+    fn limit(&self) -> usize {
+        match self {
+            Self::AddonFile(_) => MAX_PER_ADDON_FILE,
+            _ => MAX_PER_SOURCE,
+        }
+    }
 }
 
 pub(crate) struct RelayLimits {
@@ -34,6 +52,7 @@ pub(crate) struct RelayLimits {
 pub(crate) struct RelayPermits {
     _global: OwnedSemaphorePermit,
     _source: OwnedSemaphorePermit,
+    _file: Option<OwnedSemaphorePermit>,
 }
 
 impl RelayLimits {
@@ -44,21 +63,43 @@ impl RelayLimits {
         }
     }
 
-    pub(crate) fn try_acquire(&self, key: RelayKey) -> Option<RelayPermits> {
-        let global = self.global.clone().try_acquire_owned().ok()?;
+    /// One of `key`'s slots, when it has one free.
+    fn slot(&self, key: RelayKey) -> Option<OwnedSemaphorePermit> {
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
         sources.retain(|_, s| s.strong_count() != 0);
         let source = sources
             .get(&key)
             .and_then(Weak::upgrade)
             .unwrap_or_else(|| {
-                let source = Arc::new(Semaphore::new(MAX_PER_SOURCE));
+                let source = Arc::new(Semaphore::new(key.limit()));
                 sources.insert(key, Arc::downgrade(&source));
                 source
             });
+        source.try_acquire_owned().ok()
+    }
+
+    pub(crate) fn try_acquire(&self, key: RelayKey) -> Option<RelayPermits> {
+        let global = self.global.clone().try_acquire_owned().ok()?;
         Some(RelayPermits {
             _global: global,
-            _source: source.try_acquire_owned().ok()?,
+            _source: self.slot(key)?,
+            _file: None,
+        })
+    }
+
+    /// A slot for one stream of the file `relay` of addon `addon_id`: one
+    /// of the brain's, one of the addon's and one of the file's, or none.
+    pub(crate) fn try_acquire_addon(
+        &self,
+        addon_id: &str,
+        relay: velvet_plugins::RelayId,
+    ) -> Option<RelayPermits> {
+        let global = self.global.clone().try_acquire_owned().ok()?;
+        let source = self.slot(RelayKey::Addon(addon_id.to_owned()))?;
+        Some(RelayPermits {
+            _global: global,
+            _source: source,
+            _file: Some(self.slot(RelayKey::AddonFile(relay))?),
         })
     }
 }
@@ -140,6 +181,11 @@ impl Span {
     pub(crate) fn len(self) -> u64 {
         self.end - self.start + 1
     }
+
+    /// The first and last byte, inclusive.
+    pub(crate) fn bounds(self) -> (u64, u64) {
+        (self.start, self.end)
+    }
 }
 
 /// Adapters accept an unsolicited partial reply to Full and a shorter end
@@ -216,7 +262,8 @@ pub(crate) struct RelayPolicy {
 
 struct WatchControl {
     shutdown: watch::Receiver<bool>,
-    session_cancel: watch::Receiver<bool>,
+    /// `None` for a source with no session to end it.
+    session_cancel: Option<watch::Receiver<bool>>,
     _lease: Option<Arc<crate::watch::DebridLease>>,
 }
 
@@ -236,8 +283,26 @@ impl Relay {
             _permits: permits,
             control: ctx.map(|ctx| WatchControl {
                 shutdown: ctx.shutdown,
-                session_cancel: ctx.session_cancel,
+                session_cancel: Some(ctx.session_cancel),
                 _lease: ctx.lease_hold,
+            }),
+            policy,
+        }
+    }
+
+    /// A relay that ends when the brain shuts down, for a source outside
+    /// any Watch Here session.
+    pub(crate) fn until_shutdown(
+        permits: RelayPermits,
+        shutdown: watch::Receiver<bool>,
+        policy: RelayPolicy,
+    ) -> Self {
+        Self {
+            _permits: permits,
+            control: Some(WatchControl {
+                shutdown,
+                session_cancel: None,
+                _lease: None,
             }),
             policy,
         }
@@ -247,10 +312,18 @@ impl Relay {
         let Some(control) = &mut self.control else {
             return Some(work.await);
         };
+        let session_cancelled = async {
+            match &mut control.session_cancel {
+                Some(cancel) => {
+                    let _ = cancel.wait_for(|stop| *stop).await;
+                }
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = control.shutdown.wait_for(|stop| *stop) => None,
-            _ = control.session_cancel.wait_for(|stop| *stop) => None,
+            () = session_cancelled => None,
             result = work => Some(result),
         }
     }
@@ -380,6 +453,47 @@ mod tests {
         held.pop();
         assert!(limits.try_acquire(RelayKey::Adapter("c".into())).is_some());
         drop(held);
+        limits.assert_idle();
+    }
+
+    /// An addon and an adapter of the same id are two sources. One relayed
+    /// file takes at most four of its addon's eight, and a refusal at any
+    /// of the three limits holds on to nothing.
+    #[test]
+    fn an_addon_has_its_own_eight_and_each_of_its_files_four() {
+        use velvet_plugins::RelayId;
+        let file = |n: u8| RelayId::from_hex(&format!("{n:02x}").repeat(16)).unwrap();
+        let limits = RelayLimits::new();
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(
+                limits
+                    .try_acquire(RelayKey::Adapter("home".into()))
+                    .unwrap(),
+            );
+        }
+        for n in [1, 2] {
+            for _ in 0..4 {
+                held.push(limits.try_acquire_addon("home", file(n)).unwrap());
+            }
+            assert!(limits.try_acquire_addon("home", file(n)).is_none());
+        }
+        // The addon's eight are taken: a third file gets none, and another
+        // addon is not held back by it.
+        assert!(limits.try_acquire_addon("home", file(3)).is_none());
+        assert_eq!(limits.global.available_permits(), 16);
+        held.push(limits.try_acquire_addon("other", file(3)).unwrap());
+        // A file that ran out gave its addon's slot and the brain's back.
+        let mut fives = Vec::new();
+        for _ in 0..4 {
+            fives.push(limits.try_acquire_addon("third", file(4)).unwrap());
+        }
+        assert!(limits.try_acquire_addon("third", file(4)).is_none());
+        assert_eq!(limits.global.available_permits(), 11);
+        for _ in 0..4 {
+            fives.push(limits.try_acquire_addon("third", file(5)).unwrap());
+        }
+        drop((held, fives));
         limits.assert_idle();
     }
 

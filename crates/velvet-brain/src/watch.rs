@@ -107,6 +107,12 @@ pub(crate) enum SourceOrigin {
         source: Arc<crate::adapters::AdapterSource>,
         adapters: Arc<crate::adapters::AdaptersService>,
     },
+    /// A stream the plugin host relays for an addon (`docs/AIOSTREAMS.md`).
+    /// It has no URL here, only a handle: its bytes are read through the
+    /// plugin host. A TV plays it from the brain's addon media route.
+    /// Watch Here, handoff, probes and subtitle windows cannot read one
+    /// yet, and each of them says so instead of treating it as a URL.
+    Addon(velvet_plugins::AddonRelay),
 }
 
 /// Borrowed upstream details, available only for HTTP sources.
@@ -142,7 +148,23 @@ impl std::fmt::Debug for SourceRecord {
             .field("source_id", &self.source_id)
             .field("url", &"<redacted>")
             .field("headers", &self.http().map_or(0, |http| http.headers.len()))
-            .field("filename", &self.filename)
+            // An addon chose the name of a stream it serves itself, and can
+            // put anything in it.
+            .field(
+                "filename",
+                match self.origin() {
+                    SourceOrigin::Addon(_) => &None::<String>,
+                    _ => &self.filename,
+                },
+            )
+            // The handle prints its addon, size and kind: never its id.
+            .field(
+                "relay",
+                &match self.origin() {
+                    SourceOrigin::Addon(relay) => Some(relay),
+                    _ => None,
+                },
+            )
             .finish()
     }
 }
@@ -209,7 +231,7 @@ impl SourceRecord {
     pub(crate) fn http(&self) -> Option<HttpSource<'_>> {
         match self.origin() {
             SourceOrigin::Http { url, headers } => Some(HttpSource { url, headers }),
-            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => None,
+            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } | SourceOrigin::Addon(_) => None,
         }
     }
 
@@ -1053,9 +1075,11 @@ impl Session {
             Lane::Direct { via } => {
                 let url = match self.source.origin() {
                     SourceOrigin::Http { url, .. } if via == lanes::DirectVia::Cdn => url.clone(),
+                    // Only an HTTP source has a URL of its own to emit.
                     SourceOrigin::Http { .. }
                     | SourceOrigin::Local(_)
-                    | SourceOrigin::Adapter { .. } => {
+                    | SourceOrigin::Adapter { .. }
+                    | SourceOrigin::Addon(_) => {
                         format!("{base}/file{q}")
                     }
                 };
@@ -1430,6 +1454,11 @@ impl WatchService {
                             source.clone(),
                         )
                     }
+                    SourceOrigin::Addon(_) => {
+                        anyhow::bail!(
+                            "subtitle windows are not read from a relayed addon stream yet"
+                        )
+                    }
                     SourceOrigin::Http { url, headers } => &HttpRangeSource::new(
                         self.client().clone(),
                         url.clone(),
@@ -1560,6 +1589,9 @@ impl WatchService {
             SourceOrigin::Http { url, .. } => proxy::validate_upstream(url, self.allows_private())
                 .await
                 .is_ok(),
+            // Watch Here and handoff cannot read a relayed addon stream yet:
+            // it is never offered, so a catch stays on the TV.
+            SourceOrigin::Addon(_) => false,
         }
     }
 

@@ -432,6 +432,9 @@ pub(crate) async fn probe_source(
             };
             (facts, cue_index, true)
         }
+        // Not probed yet: reading one needs a range reader over the plugin
+        // host, and there is no URL to hand the HTTP prober.
+        SourceOrigin::Addon(_) => return None,
         SourceOrigin::Http { url, headers } => {
             if let Some(cached) = state.watch.probed(&source.source_id) {
                 return Some(cached);

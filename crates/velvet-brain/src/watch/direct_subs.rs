@@ -156,6 +156,11 @@ async fn get_or_init_entry(
         return Ok(existing);
     }
 
+    // The brain cannot read a relayed addon stream for its tracks yet.
+    if let SourceOrigin::Addon(_) = source.origin() {
+        return Err(crate::http::relayed_source_unsupported());
+    }
+
     // Refuse private/loopback upstream URLs unless private sources are explicitly permitted.
     if !state.watch.upstream_allowed(&source).await {
         return Err(api_error(
@@ -206,7 +211,7 @@ async fn get_or_init_entry(
     // Local and adapter sidecars are fast and locally indexed; seed them up front.
     let seed_sidecars = match source.origin() {
         SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => true,
-        SourceOrigin::Http { .. } => false,
+        SourceOrigin::Http { .. } | SourceOrigin::Addon(_) => false,
     };
     if seed_sidecars
         && let Some(media_id) = source.media_id.as_deref()

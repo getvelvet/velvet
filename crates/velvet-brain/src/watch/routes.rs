@@ -1772,6 +1772,8 @@ impl Session {
                 );
                 (found, preferred_tracks, false)
             }
+            // No session is started on a relayed addon stream yet.
+            SourceOrigin::Addon(_) => return,
         };
         // Never cache a transient provider error as an empty list permanently; leave
         // `externals_loaded = false` so a follow-up `GET /api/v1/watch/{sid}` retries cleanly,
@@ -1951,6 +1953,8 @@ pub(crate) async fn external_title_vtt(
             )
         }
         SourceOrigin::Adapter { .. } | SourceOrigin::Http { .. } => None,
+        // Subtitles are not served for a relayed addon stream yet.
+        SourceOrigin::Addon(_) => return None,
     };
     if let Some(bytes) = sidecar {
         let raw = String::from_utf8(bytes).ok()?;

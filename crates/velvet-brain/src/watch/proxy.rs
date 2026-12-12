@@ -361,6 +361,13 @@ pub async fn relay(
             )
             .await;
         }
+        // No session is started on a relayed addon stream yet, and nothing
+        // here has a URL to fetch for one.
+        SourceOrigin::Addon(_) => {
+            let mut response = StatusCode::NOT_IMPLEMENTED.into_response();
+            private_headers(response.headers_mut());
+            return response;
+        }
         SourceOrigin::Http { url, headers } => (url, headers),
     };
     if let (Some(total), Some(start)) = (source.size_bytes, range.start())
