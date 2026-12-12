@@ -902,6 +902,10 @@ async fn shape(response: reqwest::Response) -> (u16, Vec<(String, String)>, Stri
     (status, headers, response.text().await.unwrap())
 }
 
+// Registering a scoped subscriber updates tracing's process-wide callsite
+// filters. As in the addon log tests, keep the captures from overlapping.
+static LOG_CAPTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Collects everything written by `tracing` while installed.
 #[derive(Clone, Default)]
 struct LogSink(Arc<Mutex<Vec<u8>>>);
@@ -1315,6 +1319,7 @@ async fn only_bytes_cross_the_relay() {
 /// neither the relay's id nor the grant.
 #[tokio::test]
 async fn a_grant_opens_its_own_relay_and_every_refusal_looks_the_same() {
+    let _capture = LOG_CAPTURE.lock().await;
     let sink = LogSink::default();
     let _guard = sink.install();
 
@@ -2408,6 +2413,7 @@ async fn every_answer_under_a_media_path_is_sandboxed_and_allows_no_origin() {
 /// is not asked. The file name the addon listed appears in no log line.
 #[tokio::test]
 async fn a_third_press_is_paused_after_two_streams_that_would_not_start() {
+    let _capture = LOG_CAPTURE.lock().await;
     let sink = LogSink::default();
     let _guard = sink.install();
 
@@ -2957,6 +2963,7 @@ impl Brain {
 /// URL, its playback link or the file's target.
 #[tokio::test]
 async fn watch_here_plays_a_relayed_mp4_from_the_session_and_names_no_outside_url() {
+    let _capture = LOG_CAPTURE.lock().await;
     let sink = LogSink::default();
     let _guard = sink.install();
 
@@ -3075,12 +3082,8 @@ async fn watch_here_plays_a_relayed_mp4_from_the_session_and_names_no_outside_ur
     for (label, text) in &shown {
         assert_no_outside_url(&aio, label, text);
     }
-    // (A line of this test's own shows the capture is on. Whether a line
-    // of the brain's is there depends on which test's thread met it first.)
-    tracing::info!("the log capture of this test is on");
     let log = sink.text();
-    assert!(log.contains("the log capture of this test is on"));
-    assert!(log.len() > 1000, "the brain logged the start");
+    assert!(log.contains("relay ready"), "the brain logged the start");
     assert_names_nothing("the log", &log);
     assert!(!log.contains("Film.directmp4"), "a file name in the log");
     assert!(!log.contains("?c="), "a session capability in the log");
@@ -3625,6 +3628,7 @@ async fn a_session_stream_stops_when_the_session_the_addon_or_the_brain_goes() {
 /// returns.
 #[tokio::test]
 async fn watch_here_plays_a_relayed_stream_and_nothing_names_it() {
+    let _capture = LOG_CAPTURE.lock().await;
     let sink = LogSink::default();
     let _guard = sink.install();
 
