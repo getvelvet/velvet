@@ -33,8 +33,7 @@ use velvet_proto::{
     StreamResolveResponse,
 };
 
-#[path = "../../../testdata/plugin_components.rs"]
-mod plugin_components;
+use crate::plugin_components;
 
 fn copy_component(dest_dir: &Path, name: &str) -> bool {
     let group = if name == "anilist" { "dist" } else { "pack" };

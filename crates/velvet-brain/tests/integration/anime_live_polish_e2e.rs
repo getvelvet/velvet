@@ -24,8 +24,7 @@ use velvet_plugins::{HttpTransport, OutboundRequest, OutboundResponse, SecretCon
 use velvet_proto::anime::{AnimeDiscoveryCatalog, WorkDetailResponse, WorkUnitsResponse};
 use velvet_proto::{ExternalIds, FeedPageResponse, MediaItem, MediaKind, WatchProgress};
 
-#[path = "../../../testdata/plugin_components.rs"]
-mod plugin_components;
+use crate::plugin_components;
 
 fn copy_component(dest_dir: &Path, group: &str, name: &str) -> bool {
     let source = match std::env::var_os("VELVET_PLUGIN_FIXTURES") {

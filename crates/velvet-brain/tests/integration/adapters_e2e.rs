@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! End-to-end mock-server integration test suite for
 //! Jellyfin, Plex, and WebDAV media-server adapters.
 //!

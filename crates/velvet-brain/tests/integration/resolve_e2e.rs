@@ -89,9 +89,7 @@ impl HttpTransport for StaticTransport {
     }
 }
 
-#[path = "../../../testdata/plugin_components.rs"]
-mod plugin_components;
-use plugin_components::component;
+use crate::plugin_components::component;
 
 fn stage_playback_plugins(dir: &Path, pack: bool) -> bool {
     let components = if pack {

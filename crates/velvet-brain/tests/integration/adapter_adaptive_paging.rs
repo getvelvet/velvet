@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! Integration and adversarial tests for adaptive catalog pagination and
 //! response-cap diagnostics classification (GitHub issue #26).
 //!
