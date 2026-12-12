@@ -51,10 +51,10 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 Run checks unpiped and check exit codes directly:
 
 ```bash
-# Fast per-change / PR sweep (contracts, hygiene, web-remote, site, Clippy, Rust/CLI/MCP, Zig, pure-JVM Android)
+# Fast local per-change sweep (contracts, hygiene, packaging, web-remote, site, fmt, Clippy, fast Rust/CLI/MCP, Zig, auto-discovered pure-JVM Android)
 ./scripts/verify.sh --tier1
 
-# Full pre-merge sweep (adds MoonBit Wasm plugins, Robolectric, Android ABI nm -D)
+# Full local pre-merge sweep (adds MoonBit Wasm plugins, strict Rust tests, headless EGL sim, Android ABI nm -D, full Robolectric, release assemble + lint)
 ./scripts/verify.sh --tier2
 
 # A single layer: ./scripts/verify.sh --lane <contracts|rust|zig|site|android>
@@ -78,7 +78,7 @@ node --test web-remote/app.test.mjs
 (cd site && npm ci && npm run typecheck && npm test)
 ```
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) runs automatically on pushes to `master` and pull requests (Tier 1 default), and also supports manual `workflow_dispatch` (`tier=tier1|tier2|perf`, `lane=default|all|contracts|rust|windows|macos|zig|android`).
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs automatically on pushes to `master` and pull requests with path-scoped Tier 1 lanes (always running contracts/site, and running full Rust+MoonBit, Zig+webOS, and full Android Robolectric when affected paths change), and also supports manual `workflow_dispatch` (`tier=tier1|tier2|perf`, `lane=default|all|contracts|rust|windows|macos|zig|android`).
 
 ## Further reading
 
