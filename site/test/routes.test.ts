@@ -164,6 +164,8 @@ function fixture(platform = "Linux x86_64", opts: { brainScript?: string; plugin
   chmodSync(join(bin, "uname"), 0o755);
   writeFileSync(join(bin, "systemctl"), '#!/bin/sh\necho "$*" >> "$HOME/service.log"\n');
   chmodSync(join(bin, "systemctl"), 0o755);
+  // Darwin's mktemp -d can ignore TMPDIR without an explicit template.
+  writeFileSync(join(bin, "mktemp"), '#!/bin/sh\nexec /usr/bin/mktemp "$@" "$TMPDIR/velvet.XXXXXXXXXX"\n', { mode: 0o755 });
   const tarball = join(release, `${name}.tar.gz`);
   const writeSums = (hash: string) =>
     writeFileSync(join(release, "SHA256SUMS.txt"), `${"0".repeat(64)}  velvet-tv.apk\n${hash}  ${name}.tar.gz\n`);
@@ -451,8 +453,9 @@ exec /bin/mv "$@"
     assert.equal(existsSync(services), false);
     if (failRestore) {
       assert.equal(readFileSync(join(fx.home, "count"), "utf8"), "6\n");
-      const [dir] = readdirSync(fx.tmp);
-      const recovery = join(fx.tmp, dir!);
+      const [dir] = readdirSync(fx.tmp, { withFileTypes: true });
+      assert.ok(dir && dir.isDirectory(), `Expected a recovery directory in ${fx.tmp}. Installer stderr:\n${result.stderr}`);
+      const recovery = join(fx.tmp, dir.name);
       assert.ok(result.stderr.includes(recovery), result.stderr);
       assert.match(readFileSync(join(recovery, "backup/1"), "utf8"), /fixture-brain/);
       assert.match(readFileSync(join(recovery, "swapped"), "utf8"), /velvet-brain/);
