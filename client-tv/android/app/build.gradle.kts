@@ -97,6 +97,8 @@ android {
             val scratch = layout.buildDirectory.dir("tmp/unit-test-io").get().asFile
             it.doFirst { scratch.mkdirs() }
             it.systemProperty("java.io.tmpdir", scratch.absolutePath)
+            // Fan Robolectric/JVM suites across half the available cores (2 forks on 4-vCPU CI).
+            it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
         }
     }
 }
