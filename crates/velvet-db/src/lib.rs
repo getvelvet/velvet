@@ -4929,6 +4929,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tied_partial_imports_converge_without_restricting_live_rewinds() {
+        let (db, path) = test_db("import-rewind").await;
+        let early = sample_progress(20.0, false);
+        let mut late = sample_progress(70.0, false);
+        late.last_played = early.last_played;
+        assert_eq!(
+            db.upsert_watch_progress_batch(&[late.clone(), early.clone()])
+                .await
+                .unwrap(),
+            1
+        );
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        assert_eq!(
+            db.upsert_watch_progress_batch(std::slice::from_ref(&early))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.upsert_watch_progress_batch(std::slice::from_ref(&late))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.watch_progress(&early.media_id, None, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .percent,
+            70.0
+        );
+        assert_eq!(db.upsert_watch_progress(&early).await.unwrap(), 1);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn upsert_watch_progress_batch_rolls_back_cache_and_disk_on_failure() {
         let (db, db_path) = test_db("batch-rollback").await;
         {

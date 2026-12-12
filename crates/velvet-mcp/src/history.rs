@@ -174,30 +174,43 @@ async fn opened_path(file: &tokio::fs::File) -> ToolResult<std::path::PathBuf> {
     }
 }
 
+fn with_prefix(imported: usize, start: usize) -> impl Fn(Value) -> Value {
+    move |mut e| {
+        e["confirmed_imported"] = json!(imported);
+        e["batch_start"] = json!(start);
+        e
+    }
+}
+
+async fn prepare_import(args: &Value) -> ToolResult<(Vec<WatchProgress>, Vec<usize>)> {
+    let items: Vec<WatchProgress> = if let Some(path) = args["path"].as_str() {
+        read_file(Path::new(path)).await?
+    } else {
+        serde_json::from_value(args["entries"].clone()).map_err(|_| bad_history())?
+    };
+    // Validate the entire export before writing the first batch.
+    let mut sizes = Vec::with_capacity(items.len());
+    for item in &items {
+        if item.media_id.trim().is_empty()
+            || item.title.trim().is_empty()
+            || !(0.0..=100.0).contains(&item.percent)
+            || item.position_secs < 0.0
+            || item.duration_secs.is_some_and(|d| d < 0.0)
+        {
+            return Err(bad_history());
+        }
+        let size = serde_json::to_vec(item).map_err(|_| bad_history())?.len() + 1;
+        if size + 2 > MAX_BATCH_BYTES {
+            return Err(bad_history());
+        }
+        sizes.push(size);
+    }
+    Ok((items, sizes))
+}
+
 impl McpServer {
     pub(crate) async fn import_history(&self, args: &Value) -> ToolResult {
-        let items: Vec<WatchProgress> = if let Some(path) = args["path"].as_str() {
-            read_file(Path::new(path)).await?
-        } else {
-            serde_json::from_value(args["entries"].clone()).map_err(|_| bad_history())?
-        };
-        // Validate the entire export before writing the first batch.
-        let mut sizes = Vec::with_capacity(items.len());
-        for item in &items {
-            if item.media_id.trim().is_empty()
-                || item.title.trim().is_empty()
-                || !(0.0..=100.0).contains(&item.percent)
-                || item.position_secs < 0.0
-                || item.duration_secs.is_some_and(|d| d < 0.0)
-            {
-                return Err(bad_history());
-            }
-            let size = serde_json::to_vec(item).map_err(|_| bad_history())?.len() + 1;
-            if size + 2 > MAX_BATCH_BYTES {
-                return Err(bad_history());
-            }
-            sizes.push(size);
-        }
+        let (items, sizes) = prepare_import(args).await.map_err(with_prefix(0, 0))?;
         let dry_run = args["dry_run"] == true;
         let mut imported = 0;
         if !dry_run {
@@ -215,12 +228,7 @@ impl McpServer {
                 let req = self
                     .request(reqwest::Method::POST, "api/v1/progress/batch")
                     .json(&items[start..end]);
-                let with_prefix = |mut e: Value| {
-                    e["confirmed_imported"] = json!(imported);
-                    e["batch_start"] = json!(start);
-                    e
-                };
-                let res = self.send(req).await.map_err(with_prefix)?;
+                let res = self.send(req).await.map_err(with_prefix(imported, start))?;
                 let count = res["upserted"]
                     .as_u64()
                     .filter(|n| {
@@ -235,7 +243,7 @@ impl McpServer {
                             "Check watch history before retrying.",
                         )
                     })
-                    .map_err(with_prefix)?;
+                    .map_err(with_prefix(imported, start))?;
                 imported += count as usize;
                 start = end;
             }

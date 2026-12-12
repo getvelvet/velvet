@@ -490,6 +490,8 @@ async fn history_files_and_dry_runs() {
     )
     .await;
     assert_eq!(r["result"]["structuredContent"]["code"], "invalid_history");
+    assert_eq!(r["result"]["structuredContent"]["confirmed_imported"], 0);
+    assert_eq!(r["result"]["structuredContent"]["batch_start"], 0);
     assert!(log.lock().unwrap().is_empty());
 }
 
