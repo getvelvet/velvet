@@ -5229,6 +5229,136 @@ test("setup-token gating: locked without a token, hidden on older brains, and th
   }
 });
 
+test("Local Libraries unmatched files: parses IDs/URLs, lists files, launches Watch here, and matches via catalog or ID", async () => {
+  const { api: helpers } = loadRemoteHelpers();
+  assert.deepEqual(plain(helpers.parseManualMatchInput("693134")), { tmdb_id: 693134 });
+  assert.deepEqual(plain(helpers.parseManualMatchInput("{tmdb-90000123}")), { tmdb_id: 90000123 });
+  assert.deepEqual(plain(helpers.parseManualMatchInput("https://www.themoviedb.org/movie/693134-dune-part-two")), { tmdb_id: 693134 });
+  assert.deepEqual(plain(helpers.parseManualMatchInput("https://www.themoviedb.org/tv/95396")), { tmdb_id: 95396 });
+  assert.deepEqual(plain(helpers.parseManualMatchInput("tt15239678")), { imdb_id: "tt15239678" });
+  assert.deepEqual(plain(helpers.parseManualMatchInput("https://www.imdb.com/title/tt15239678/")), { imdb_id: "tt15239678" });
+  assert.equal(helpers.parseManualMatchInput("not an id"), null);
+  assert.equal(helpers.parseManualMatchInput("0"), null);
+  assert.equal(helpers.unmatchedEpisodeTag([{ season: 1, episode: 2 }]), "S01E02");
+  assert.equal(helpers.unmatchedEpisodeTag([{ season: 1, episode: 2 }, { season: 1, episode: 3 }]), "S01E02–E03");
+
+  const FILE_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const FILE_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const evilName = `<img src=x onerror=alert(1)> (2026).mp4`;
+  const LIB_WITH_UNMATCHED = {
+    ...LIB_ONLINE,
+    id: "movies",
+    counts: { indexed_files: 3, matched_files: 1, missing_files: 0 },
+  };
+  let watchPost = null;
+  let matchPost = null;
+  const { api, calls, sections, remote } = sourcesRemote({
+    "GET /api/v1/setup/local-libraries": jsonReply(200, { libraries: [LIB_WITH_UNMATCHED], config_writable: true, os: "linux" }),
+    "GET /api/v1/local/unmatched?library_id=movies&limit=50": jsonReply(200, {
+      items: [
+        {
+          media_id: `local:${FILE_A}`,
+          file_id: FILE_A,
+          uid: "loc:0000000000000001",
+          library_id: "movies",
+          title: "Plain Example",
+          year: 2026,
+          kind: "movie",
+          filename: "Plain Example (2026).mp4",
+          size_bytes: 2 * 1024 * 1024,
+          units: [],
+        },
+        {
+          media_id: `local:${FILE_B}`,
+          file_id: FILE_B,
+          uid: "loc:0000000000000002",
+          library_id: "movies",
+          title: evilName,
+          year: 2026,
+          kind: "movie",
+          filename: evilName,
+          size_bytes: 1500 * 1024 * 1024,
+          units: [],
+        },
+      ],
+      next: null,
+    }),
+    "GET /api/v1/search?q=Plain+Example&kind=movie": jsonReply(200, [
+      { id: "movie:90000456", kind: "movie", title: "Plain Example", year: 2026, ids: { tmdb: 90000456 } },
+    ]),
+    [`POST /api/v1/setup/local-libraries/files/${FILE_A}/match`]: (body) => {
+      matchPost = body;
+      return jsonReply(200, {
+        file_id: FILE_A,
+        library_id: "movies",
+        media_kind: "movie",
+        title: "Plain Example",
+        year: 2026,
+        tmdb_id: body.tmdb_id ?? null,
+        imdb_id: body.imdb_id ?? null,
+        work_id: null,
+        match_state: 2,
+        counts: { indexed_files: 3, matched_files: 2, missing_files: 0 },
+      });
+    },
+    "POST /api/v1/watch": (body) => {
+      watchPost = body;
+      return jsonReply(200, {
+        sid: "sid-local-1",
+        lane: "direct",
+        url: "/api/v1/watch/sid-local-1/media",
+        title: body.media.title,
+        duration_secs: 600,
+      });
+    },
+  }, { token: SETUP_TOKEN });
+
+  remote.elementById("setup-sheet").showModal();
+  await api.loadSource("libraries");
+  const card = () => byClass(sections.libraries, "source-card")[0];
+  const unmBtn = byAction(card(), "unmatched");
+  assert.ok(unmBtn, "library with unmatched files should show unmatched toggle");
+  assert.equal(textOf(unmBtn), "2 unmatched");
+
+  unmBtn.dispatch("click");
+  await settle();
+  const unmCall = calls.find((c) => c.url.startsWith("/api/v1/local/unmatched"));
+  assert.ok(unmCall, "opening unmatched fetches /api/v1/local/unmatched");
+  assert.equal(unmCall.headers["X-Velvet-Setup-Token"], undefined, "unmatched read uses standard control plane, not setup token");
+  const items = byClass(card(), "local-unmatched-item");
+  assert.equal(items.length, 2);
+  assert.match(textOf(items[0]), /Plain Example \(2026\)/);
+  assert.match(textOf(items[0]), /Plain Example \(2026\)\.mp4 · 2 MB/);
+  // XSS check: raw filename renders as plain text, never as an <img> tag.
+  const evilTitle = byClass(items[1], "local-unmatched-title")[0];
+  assert.equal(evilTitle.textContent, `${evilName} (2026)`);
+  assert.equal(evilTitle.children.length, 0);
+
+  // Open Match -> Find in catalog -> pick result -> persists via setup token and updates counts.
+  byAction(items[0], "match-unmatched").dispatch("click");
+  await settle();
+  const findBtn = byAction(card(), "search-unmatched-catalog");
+  assert.ok(findBtn);
+  findBtn.dispatch("click");
+  await settle();
+  const pickBtn = byAction(card(), "pick-unmatched-match");
+  assert.ok(pickBtn);
+  assert.match(textOf(pickBtn), /Plain Example \(2026\).*TMDb 90000456/);
+  pickBtn.dispatch("click");
+  await settle();
+  assert.deepEqual(plain(matchPost), { tmdb_id: 90000456 });
+  const matchCall = calls.find((c) => c.method === "POST" && c.url.endsWith(`/files/${FILE_A}/match`));
+  assert.equal(matchCall?.headers["X-Velvet-Setup-Token"], SETUP_TOKEN);
+  assert.equal(byClass(card(), "local-unmatched-item").length, 1);
+  assert.equal(byClass(card(), "source-stat")[0].textContent, "3 files · 2 matched");
+
+  // Watch here directly on remaining unmatched file launches /api/v1/watch and closes setup sheet.
+  byAction(byClass(card(), "local-unmatched-item")[0], "watch-unmatched").dispatch("click");
+  await settle();
+  assert.equal(watchPost?.media?.media_id, `local:${FILE_B}`);
+  assert.equal(remote.elementById("setup-sheet").open, false);
+});
+
 const PLUGIN_TMDB = { id: "tmdb", filename: "tmdb.component.wasm", name: "TMDb", version: "2.1.0", abi: "velvet:plugin@2.0.0", roles: ["catalog", "metadata"], allowed_hosts: ["api.themoviedb.org"], bundled: true, state: "loaded" };
 const PLUGIN_OPEN = { id: "opensubs", filename: "opensubs.component.wasm", name: "OpenSubtitles", version: "0.4.2", abi: "velvet:plugin@2.0.0", roles: ["subtitles"], allowed_hosts: ["api.opensubtitles.com", "dl.opensubtitles.org"], bundled: false, state: "loaded" };
 const DIGEST = "ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789";

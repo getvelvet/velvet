@@ -2918,7 +2918,7 @@
     cancelReturnToRemote();
     returnTimer = setTimeout(() => {
       returnTimer = 0;
-      for (const id of ["connection-sheet", "resume-sheet", "prints-sheet", "title-sheet", "search-sheet"]) {
+      for (const id of ["connection-sheet", "resume-sheet", "prints-sheet", "title-sheet", "search-sheet", "setup-sheet"]) {
         const dialog = $(id);
         if (dialog.open) dialog.close();
       }
@@ -9203,6 +9203,97 @@
     return { label: "Offline", tone: "warn" };
   }
 
+  function formatFileSize(bytes) {
+    const n = countOf(bytes);
+    if (n === null || n <= 0) return null;
+    if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+    if (n >= 1024 * 1024) return `${Math.max(1, Math.round(n / (1024 * 1024)))} MB`;
+    return "< 1 MB";
+  }
+
+  function unmatchedEpisodeTag(units) {
+    if (!Array.isArray(units) || !units.length) return null;
+    const first = units[0];
+    const s = countOf(first?.season);
+    const e = countOf(first?.episode);
+    if (s === null || e === null || e <= 0) return null;
+    const pad = (n) => String(n).padStart(2, "0");
+    if (units.length > 1) {
+      const last = units[units.length - 1];
+      const le = countOf(last?.episode);
+      if (countOf(last?.season) === s && le !== null && le > e) {
+        return `S${pad(s)}E${pad(e)}–E${pad(le)}`;
+      }
+    }
+    return `S${pad(s)}E${pad(e)}`;
+  }
+
+  function toUnmatchedFileInfo(raw) {
+    const fileId = cleanText(raw?.file_id);
+    const mediaId = cleanText(raw?.media_id) || (fileId ? `local:${fileId}` : null);
+    if (!fileId || !mediaId) return null;
+    const units = (Array.isArray(raw?.units) ? raw.units : [])
+      .map((u) => {
+        const season = countOf(u?.season);
+        const episode = countOf(u?.episode);
+        return season !== null && episode !== null ? { season, episode, absEpisode: countOf(u?.abs_episode) } : null;
+      })
+      .filter(Boolean);
+    const filename = cleanText(raw?.filename) || "";
+    return {
+      fileId,
+      mediaId,
+      libraryId: cleanText(raw?.library_id) || "",
+      title: cleanText(raw?.title) || filename || "Untitled",
+      year: positiveInt(raw?.year),
+      kind: (cleanText(raw?.kind) || "movie").toLowerCase(),
+      filename,
+      sizeBytes: countOf(raw?.size_bytes),
+      units,
+    };
+  }
+
+  /** Parse a user-entered TMDb ID, IMDb ID, or TMDb/IMDb URL for manual local matching. */
+  function parseManualMatchInput(raw) {
+    const value = String(raw ?? "").trim();
+    if (!value) return null;
+    const imdbUrl = value.match(/imdb\.com\/title\/(tt\d+)/i);
+    if (imdbUrl) return { imdb_id: imdbUrl[1].toLowerCase() };
+    const imdbPlain = value.match(/^(?:\{?imdb[:-]?|\[imdbid-)?(tt\d+)[}\]]?$/i);
+    if (imdbPlain) return { imdb_id: imdbPlain[1].toLowerCase() };
+    const tmdbUrl = value.match(/themoviedb\.org\/(?:movie|tv)\/(\d+)/i);
+    if (tmdbUrl) {
+      const id = positiveInt(Number(tmdbUrl[1]));
+      return id ? { tmdb_id: id } : null;
+    }
+    const tmdbPlain = value.match(/^(?:\{?tmdb[:-]?|\[tmdbid-)?(\d+)[}\]]?$/i);
+    if (tmdbPlain) {
+      const id = positiveInt(Number(tmdbPlain[1]));
+      return id ? { tmdb_id: id } : null;
+    }
+    return null;
+  }
+
+  function catalogPickMatch(item) {
+    const tmdb = positiveInt(Number(item?.ids?.tmdb))
+      || (() => {
+        const m = String(item?.id ?? "").match(/^(?:movie|series|anime):(\d+)$/i);
+        return m ? positiveInt(Number(m[1])) : null;
+      })();
+    const imdbRaw = cleanText(item?.ids?.imdb);
+    const imdb = imdbRaw && /^tt\d+$/i.test(imdbRaw) ? imdbRaw.toLowerCase() : null;
+    if (!tmdb && !imdb) return null;
+    const match = {};
+    if (tmdb) match.tmdb_id = tmdb;
+    if (imdb) match.imdb_id = imdb;
+    return {
+      title: cleanText(item?.title) || "Untitled",
+      year: positiveInt(item?.year),
+      kind: (cleanText(item?.kind) || "").toLowerCase(),
+      match,
+    };
+  }
+
   function libraryCountsLine(lib) {
     const { indexed, matched, missing } = lib.counts;
     if (indexed === 0 && missing === 0) return lib.status === "online" ? "No video files found yet" : null;
@@ -9360,6 +9451,10 @@
       LIBRARY_EXISTS: "A library with that name already exists.",
       LIBRARY_LIMIT: "Your brain has the most libraries it can hold. Remove one first.",
       INVALID_LIBRARY: "Check the folder path and name.",
+      FILE_NOT_FOUND: "That file is no longer in this folder.",
+      INVALID_FILE_ID: "That file couldn’t be matched.",
+      INVALID_MATCH: "Enter a TMDb ID (like 693134), an IMDb ID (like tt15239678), or paste a TMDb/IMDb link.",
+      MATCH_CONFLICT: "That TMDb ID and IMDb ID point to different titles.",
       INVALID_ADAPTER: "Check the server link.",
       VALIDATION_FAILED: err?.status === 502 ? "Couldn’t reach that server." : "That server didn’t accept the sign-in.",
       ADAPTER_NOT_FOUND: "That server is no longer on your brain.",
@@ -9402,11 +9497,41 @@
 
   /* --- State --- */
 
+  function newUnmatchedState() {
+    return {
+      open: false,
+      loading: false,
+      error: null,
+      moreError: null,
+      items: [],
+      next: null,
+      reqId: 0,
+      searchReqId: 0,
+      editingId: null,
+      draft: "",
+      invalidDraft: false,
+      focusMatchInput: false,
+      searching: false,
+      searchResults: [],
+      searchError: null,
+      savingId: null,
+      matchFeedback: null,
+    };
+  }
+
   function getSourceUi(key, id) {
     const src = sources[key];
     let state = src.ui.get(id);
     if (!state) {
-      state = { busy: null, confirmRemove: false, feedback: null, focusAction: null, watchScan: false, buttons: {} };
+      state = {
+        busy: null,
+        confirmRemove: false,
+        feedback: null,
+        focusAction: null,
+        watchScan: false,
+        buttons: {},
+        unmatched: key === "libraries" ? newUnmatchedState() : null,
+      };
       src.ui.set(id, state);
     }
     return state;
@@ -9780,6 +9905,16 @@
       disabled: !lib.enabled || lib.scan.state === "running" || lib.scan.state === "queued",
       onClick: () => rescanLibrary(lib),
     }));
+    const unmatchedCount = Math.max(0, lib.counts.indexed - lib.counts.matched);
+    const unm = ui.unmatched;
+    if (lib.enabled && lib.status === "online" && (unmatchedCount > 0 || unm?.open)) {
+      actions.append(sourceActionButton("libraries", lib.id, ui, {
+        action: "unmatched",
+        label: unm?.open ? "Hide unmatched" : `${formatCount(unmatchedCount)} unmatched`,
+        busyText: "Loading…",
+        onClick: () => toggleLibraryUnmatched(lib),
+      }));
+    }
     let confirmBar = null;
     if (writable) {
       const controls = sourceRemoveControls("libraries", lib, ui, {
@@ -9791,6 +9926,252 @@
     }
     card.append(actions);
     if (confirmBar) card.append(confirmBar);
+    if (lib.enabled && lib.status === "online" && unm?.open) {
+      card.append(buildUnmatchedPanel(lib, unm));
+    }
+  }
+
+  function buildUnmatchedPanel(lib, unm) {
+    const panel = element("div", "local-unmatched-panel");
+    const head = element("div", "local-unmatched-head");
+    head.append(
+      element("span", "field-label", "Unmatched files"),
+      element("span", "slot-desc", "Play directly here, or assign a TMDb / IMDb match."),
+    );
+    panel.append(head);
+    if (unm.loading && !unm.items.length) {
+      panel.append(element("p", "slot-desc", "Loading unmatched files…"));
+      return panel;
+    }
+    if (unm.error && !unm.items.length) {
+      const errBox = buildFeedbackNode({ state: "error", message: unm.error.message, hint: unm.error.hint }, `unm-err-${lib.id}`);
+      if (errBox) panel.append(errBox);
+      const retryRow = element("div", "action-row");
+      const retry = element("button", "btn-secondary btn-compact", "Try again");
+      retry.type = "button";
+      retry.dataset.action = "retry-unmatched";
+      retry.addEventListener("click", () => {
+        haptic(6);
+        loadLibraryUnmatched(lib);
+      });
+      retryRow.append(retry);
+      panel.append(retryRow);
+      return panel;
+    }
+    if (!unm.items.length && !unm.next) {
+      panel.append(element("p", "slot-desc", "Every indexed file in this folder is matched."));
+      return panel;
+    }
+    if (unm.items.length) {
+      const list = element("ul", "local-unmatched-list");
+      list.setAttribute("aria-label", `Unmatched files in ${lib.name}`);
+      const tv = tvName();
+      for (const item of unm.items) {
+        const li = element("li", "local-unmatched-item");
+        li.dataset.fileId = item.fileId;
+        const top = element("div", "local-unmatched-row");
+        const copy = element("div", "local-unmatched-copy");
+        const titleLine = element("div", "local-unmatched-title-row");
+        const titleLabel = item.year ? `${item.title} (${item.year})` : item.title;
+        titleLine.append(element("span", "local-unmatched-title", titleLabel));
+        const epTag = unmatchedEpisodeTag(item.units);
+        if (epTag) titleLine.append(element("span", "slot-tag", epTag));
+        copy.append(titleLine);
+        const size = formatFileSize(item.sizeBytes);
+        const meta = [item.filename, size].filter(Boolean).join(" · ");
+        if (meta) copy.append(element("p", "local-unmatched-meta source-mono", meta));
+        top.append(copy);
+
+        const rowActions = element("div", "local-unmatched-actions");
+        const watchBtn = element("button", "btn-secondary btn-compact", "Watch here");
+        watchBtn.type = "button";
+        watchBtn.dataset.action = "watch-unmatched";
+        watchBtn.dataset.fileId = item.fileId;
+        watchBtn.addEventListener("click", () => {
+          haptic(8);
+          watchHereTitle(
+            { mediaId: item.mediaId, kind: item.kind, title: item.title, year: item.year },
+            { button: watchBtn },
+          );
+        });
+        rowActions.append(watchBtn);
+
+        if (tv) {
+          const tvBtn = element("button", "btn-ghost btn-compact", `Play on ${tv}`);
+          tvBtn.type = "button";
+          tvBtn.dataset.action = "tv-unmatched";
+          tvBtn.dataset.fileId = item.fileId;
+          tvBtn.addEventListener("click", () => {
+            if (playOnTv({ mediaId: item.mediaId, kind: item.kind, title: item.title, year: item.year }, tvBtn)) {
+              if ($("setup-sheet")?.open) $("setup-sheet").close();
+              returnToRemote();
+            }
+          });
+          rowActions.append(tvBtn);
+        }
+
+        const editing = unm.editingId === item.fileId;
+        const matchBtn = element("button", "btn-ghost btn-compact", editing ? "Close" : "Match");
+        matchBtn.type = "button";
+        matchBtn.dataset.action = "match-unmatched";
+        matchBtn.dataset.fileId = item.fileId;
+        matchBtn.setAttribute("aria-expanded", String(editing));
+        matchBtn.addEventListener("click", () => {
+          haptic(6);
+          unm.searchReqId += 1;
+          unm.searching = false;
+          unm.invalidDraft = false;
+          if (unm.editingId === item.fileId) {
+            unm.editingId = null;
+            unm.matchFeedback = null;
+            unm.searchResults = [];
+            unm.searchError = null;
+            unm.focusMatchInput = false;
+          } else {
+            unm.editingId = item.fileId;
+            unm.draft = "";
+            unm.matchFeedback = null;
+            unm.searchResults = [];
+            unm.searchError = null;
+            unm.focusMatchInput = true;
+          }
+          rerenderSourceCard("libraries", lib.id);
+        });
+        rowActions.append(matchBtn);
+        top.append(rowActions);
+        li.append(top);
+
+        if (editing) {
+          const form = element("form", "local-match-form");
+          form.noValidate = true;
+          const field = sourceField({
+            id: `unmatched-match-${item.fileId}`,
+            label: "TMDb ID, IMDb ID, or link",
+            placeholder: "e.g. 693134, tt15239678, or paste a link",
+            mono: true,
+          });
+          field.input.value = unm.draft;
+          if (unm.invalidDraft) {
+            field.input.setAttribute("aria-invalid", "true");
+            field.input.setAttribute("aria-describedby", `feedback-unm-fb-${item.fileId}`);
+          }
+          field.input.addEventListener("input", () => {
+            unm.draft = field.input.value;
+            unm.invalidDraft = false;
+            field.input.removeAttribute("aria-invalid");
+            field.input.removeAttribute("aria-describedby");
+          });
+          const formActions = element("div", "action-row");
+          const saveBtn = element("button", "btn-primary btn-compact");
+          saveBtn.type = "submit";
+          saveBtn.dataset.action = "save-unmatched-match";
+          const saving = unm.savingId === item.fileId;
+          saveBtn.disabled = saving || unm.searching;
+          busyLabel(saveBtn, saving, "Matching…", "Save match");
+
+          const findBtn = element("button", "btn-secondary btn-compact");
+          findBtn.type = "button";
+          findBtn.dataset.action = "search-unmatched-catalog";
+          findBtn.disabled = saving || unm.searching;
+          busyLabel(findBtn, unm.searching, "Searching…", "Find in catalog");
+          findBtn.addEventListener("click", () => {
+            haptic(6);
+            searchCatalogForUnmatched(lib, item, field.input.value.trim() || item.title);
+          });
+
+          const cancelBtn = element("button", "btn-ghost btn-compact", "Cancel");
+          cancelBtn.type = "button";
+          cancelBtn.disabled = saving;
+          cancelBtn.addEventListener("click", () => {
+            haptic(6);
+            unm.searchReqId += 1;
+            unm.searching = false;
+            unm.editingId = null;
+            unm.invalidDraft = false;
+            unm.focusMatchInput = false;
+            unm.matchFeedback = null;
+            unm.searchResults = [];
+            unm.searchError = null;
+            rerenderSourceCard("libraries", lib.id);
+          });
+          formActions.append(saveBtn, findBtn, cancelBtn);
+          form.append(field.group, formActions);
+
+          form.addEventListener("submit", (event) => {
+            event.preventDefault?.();
+            haptic(8);
+            const parsed = parseManualMatchInput(field.input.value);
+            if (!parsed) {
+              unm.invalidDraft = true;
+              unm.focusMatchInput = true;
+              unm.matchFeedback = {
+                state: "error",
+                message: "Enter a TMDb ID (like 693134), an IMDb ID (like tt15239678), or paste a TMDb/IMDb link.",
+                hint: "Or tap Find in catalog to pick a title by name.",
+              };
+              rerenderSourceCard("libraries", lib.id);
+              return;
+            }
+            saveUnmatchedMatch(lib, item, parsed);
+          });
+
+          if (unm.searchError) {
+            const sfb = buildFeedbackNode({ state: "error", message: unm.searchError }, `unm-search-${item.fileId}`);
+            if (sfb) form.append(sfb);
+          } else if (unm.searchResults.length) {
+            const picks = element("div", "local-match-picks");
+            for (const pick of unm.searchResults) {
+              const label = pick.year ? `${pick.title} (${pick.year})` : pick.title;
+              const idTag = pick.match.tmdb_id ? `TMDb ${pick.match.tmdb_id}` : pick.match.imdb_id;
+              const pickBtn = element("button", "btn-secondary btn-compact local-match-pick");
+              pickBtn.type = "button";
+              pickBtn.dataset.action = "pick-unmatched-match";
+              pickBtn.disabled = saving;
+              pickBtn.append(
+                element("span", "local-match-pick-title", label),
+                element("span", "local-match-pick-id source-mono", idTag),
+              );
+              pickBtn.addEventListener("click", () => {
+                haptic(10);
+                saveUnmatchedMatch(lib, item, pick.match, label);
+              });
+              picks.append(pickBtn);
+            }
+            form.append(picks);
+          }
+
+          const mfb = buildFeedbackNode(unm.matchFeedback, `unm-fb-${item.fileId}`);
+          if (mfb) form.append(mfb);
+          li.append(form);
+        }
+        list.append(li);
+      }
+      panel.append(list);
+    }
+
+    if (unm.moreError) {
+      const moreErr = buildFeedbackNode(
+        { state: "error", message: unm.moreError.message, hint: unm.moreError.hint },
+        `unm-more-err-${lib.id}`,
+      );
+      if (moreErr) panel.append(moreErr);
+    }
+
+    if (unm.next) {
+      const moreRow = element("div", "action-row");
+      const moreBtn = element("button", "btn-secondary btn-compact");
+      moreBtn.type = "button";
+      moreBtn.dataset.action = "more-unmatched";
+      moreBtn.disabled = unm.loading;
+      busyLabel(moreBtn, unm.loading, "Loading…", unm.moreError ? "Try loading more again" : "Load more");
+      moreBtn.addEventListener("click", () => {
+        haptic(6);
+        loadLibraryUnmatched(lib, { after: unm.next });
+      });
+      moreRow.append(moreBtn);
+      panel.append(moreRow);
+    }
+    return panel;
   }
 
   function populateServerCard(card, server, ui) {
@@ -9879,11 +10260,40 @@
   function populateSourceCard(key, card, item) {
     const src = sources[key];
     const ui = getSourceUi(key, item.id);
-    const signature = JSON.stringify([item, ui.busy, ui.confirmRemove, ui.feedback, key === "libraries" ? [src.data.configWritable, src.data.os] : null]);
+    const unmSig = key === "libraries" && ui.unmatched
+      ? [
+        ui.unmatched.open,
+        ui.unmatched.loading,
+        ui.unmatched.error,
+        ui.unmatched.moreError,
+        ui.unmatched.items,
+        ui.unmatched.next,
+        ui.unmatched.editingId,
+        ui.unmatched.invalidDraft,
+        ui.unmatched.searching,
+        ui.unmatched.searchResults,
+        ui.unmatched.searchError,
+        ui.unmatched.savingId,
+        ui.unmatched.matchFeedback,
+        tvName(),
+      ]
+      : null;
+    const signature = JSON.stringify([item, ui.busy, ui.confirmRemove, ui.feedback, unmSig, key === "libraries" ? [src.data.configWritable, src.data.os] : null]);
     if (src.signatures.get(card) === signature) return;
     src.signatures.set(card, signature);
     const active = document.activeElement;
-    if (active && card.contains(active) && active.dataset?.action) ui.focusAction = active.dataset.action;
+    let savedInputFocus = null;
+    if (active && card.contains(active)) {
+      if (active.id && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+        savedInputFocus = {
+          id: active.id,
+          start: typeof active.selectionStart === "number" ? active.selectionStart : null,
+          end: typeof active.selectionEnd === "number" ? active.selectionEnd : null,
+        };
+      } else if (active.dataset?.action) {
+        ui.focusAction = active.dataset.action;
+      }
+    }
     ui.buttons = {};
     card.replaceChildren();
     if (key === "libraries") populateLibraryCard(card, item, ui);
@@ -9891,6 +10301,24 @@
     else populatePluginCard(card, item, ui);
     const fb = buildFeedbackNode(ui.feedback, `${key}-${item.id}`);
     if (fb) card.append(fb);
+    if (key === "libraries" && ui.unmatched?.focusMatchInput && ui.unmatched.editingId) {
+      ui.unmatched.focusMatchInput = false;
+      const targetInput = document.getElementById?.(`unmatched-match-${ui.unmatched.editingId}`);
+      if (targetInput && card.contains(targetInput)) {
+        targetInput.focus?.({ preventScroll: true });
+        return;
+      }
+    }
+    if (savedInputFocus) {
+      const restored = document.getElementById?.(savedInputFocus.id);
+      if (restored && card.contains(restored) && !restored.disabled) {
+        restored.focus?.({ preventScroll: true });
+        if (savedInputFocus.start !== null && savedInputFocus.end !== null && typeof restored.setSelectionRange === "function") {
+          try { restored.setSelectionRange(savedInputFocus.start, savedInputFocus.end); } catch {}
+        }
+        return;
+      }
+    }
     restoreSourceFocus(card, ui);
   }
 
@@ -10599,6 +11027,146 @@
   }
 
   /** Once a watched scan settles, say how it went in place of "Rescanning…". */
+  function toggleLibraryUnmatched(lib) {
+    const ui = getSourceUi("libraries", lib.id);
+    const unm = ui.unmatched;
+    unm.open = !unm.open;
+    ui.focusAction = "unmatched";
+    if (!unm.open) {
+      unm.searchReqId += 1;
+      unm.searching = false;
+      unm.editingId = null;
+      unm.invalidDraft = false;
+      unm.focusMatchInput = false;
+      unm.matchFeedback = null;
+      unm.searchResults = [];
+      unm.searchError = null;
+      rerenderSourceCard("libraries", lib.id);
+      return;
+    }
+    loadLibraryUnmatched(lib);
+  }
+
+  async function loadLibraryUnmatched(lib, { after = null } = {}) {
+    const ui = getSourceUi("libraries", lib.id);
+    const unm = ui.unmatched;
+    const reqId = ++unm.reqId;
+    unm.loading = true;
+    if (after) {
+      unm.moreError = null;
+    } else {
+      unm.error = null;
+      unm.moreError = null;
+      unm.items = [];
+      unm.next = null;
+    }
+    rerenderSourceCard("libraries", lib.id);
+    try {
+      const params = new URLSearchParams({ library_id: lib.id, limit: "50" });
+      if (after) params.set("after", after);
+      const data = await apiJson(`/api/v1/local/unmatched?${params}`, {
+        includeSetupToken: false,
+        timeoutMs: 12000,
+      });
+      if (reqId !== unm.reqId) return;
+      const incoming = (Array.isArray(data?.items) ? data.items : []).map(toUnmatchedFileInfo).filter(Boolean);
+      unm.items = after ? [...unm.items, ...incoming] : incoming;
+      unm.next = cleanText(data?.next);
+    } catch (err) {
+      if (reqId !== unm.reqId) return;
+      const failure = { message: err?.detail || "Couldn’t load unmatched files.", hint: err?.hint || null };
+      if (after && unm.items.length) unm.moreError = failure;
+      else unm.error = failure;
+    }
+    unm.loading = false;
+    rerenderSourceCard("libraries", lib.id);
+  }
+
+  async function searchCatalogForUnmatched(lib, item, rawQuery) {
+    const ui = getSourceUi("libraries", lib.id);
+    const unm = ui.unmatched;
+    const query = String(rawQuery ?? "").trim();
+    if (!query || unm.searching) return;
+    const reqId = ++unm.searchReqId;
+    unm.searching = true;
+    unm.searchError = null;
+    unm.searchResults = [];
+    unm.matchFeedback = null;
+    rerenderSourceCard("libraries", lib.id);
+    try {
+      const params = new URLSearchParams({ q: query });
+      params.set("kind", item.kind === "movie" ? "movie" : "tv");
+      const results = await apiJson(`/api/v1/search?${params}`, {
+        includeSetupToken: false,
+        timeoutMs: 12000,
+      });
+      if (reqId !== unm.searchReqId || unm.editingId !== item.fileId) return;
+      const picks = (Array.isArray(results) ? results : []).map(catalogPickMatch).filter(Boolean).slice(0, 5);
+      unm.searchResults = picks;
+      if (!picks.length) {
+        unm.matchFeedback = {
+          state: "info",
+          message: `No catalog matches for “${query}”.`,
+          hint: "Paste a TMDb ID, IMDb ID, or TMDb/IMDb link instead.",
+        };
+      }
+    } catch (err) {
+      if (reqId !== unm.searchReqId || unm.editingId !== item.fileId) return;
+      unm.searchError = err?.detail || "Catalog search isn’t available right now. Enter a TMDb or IMDb ID directly.";
+    } finally {
+      if (reqId === unm.searchReqId) {
+        unm.searching = false;
+        rerenderSourceCard("libraries", lib.id);
+      }
+    }
+  }
+
+  async function saveUnmatchedMatch(lib, item, matchBody, chosenLabel = null) {
+    const ui = getSourceUi("libraries", lib.id);
+    const unm = ui.unmatched;
+    if (unm.savingId) return;
+    unm.savingId = item.fileId;
+    unm.matchFeedback = null;
+    rerenderSourceCard("libraries", lib.id);
+    try {
+      const res = await apiJson(`${SOURCE_PATHS.libraries}/files/${encodeURIComponent(item.fileId)}/match`, {
+        method: "POST",
+        body: matchBody,
+        timeoutMs: 15000,
+      });
+      unm.searchReqId += 1;
+      unm.searching = false;
+      unm.savingId = null;
+      unm.editingId = null;
+      unm.draft = "";
+      unm.invalidDraft = false;
+      unm.focusMatchInput = false;
+      unm.searchResults = [];
+      unm.searchError = null;
+      unm.items = unm.items.filter((entry) => entry.fileId !== item.fileId);
+      const current = findSourceItem("libraries", lib.id);
+      if (current && res?.counts) {
+        current.counts = {
+          indexed: countOf(res.counts.indexed_files) ?? current.counts.indexed,
+          matched: countOf(res.counts.matched_files) ?? current.counts.matched,
+          missing: countOf(res.counts.missing_files) ?? current.counts.missing,
+        };
+      }
+      if (!unm.items.length && !unm.next) {
+        unm.open = false;
+      }
+      haptic(12);
+      toast(chosenLabel ? `Matched to ${chosenLabel}` : `Matched ${item.title}`);
+      rerenderSourceCard("libraries", lib.id);
+    } catch (err) {
+      unm.savingId = null;
+      if (!requestSetupUnlock(err)) {
+        unm.matchFeedback = sourceErrorFeedback(err, `Couldn’t match ${item.title}.`);
+      }
+      rerenderSourceCard("libraries", lib.id);
+    }
+  }
+
   function settleLibraryScans() {
     for (const lib of sourceItems("libraries")) {
       const ui = sources.libraries.ui.get(lib.id);
@@ -10609,6 +11177,9 @@
       ui.feedback = lib.status === "online"
         ? { state: "ok", message: "Scan finished", hint: counts }
         : { state: "warn", message: "Scan finished, but the folder isn’t online.", hint: lib.diagnostic?.issue?.remediation || null };
+      if (ui.unmatched?.open && lib.status === "online") {
+        loadLibraryUnmatched(lib);
+      }
     }
   }
 
@@ -10994,6 +11565,10 @@
     pluginVerificationLine,
     sourceErrorFeedback,
     isSourceRouteMissing,
+    parseManualMatchInput,
+    toUnmatchedFileInfo,
+    formatFileSize,
+    unmatchedEpisodeTag,
   };
 
   /* ---------- Live Diagnostics & TV Audio Tuning ---------- */
@@ -13996,11 +14571,14 @@
     haptic();
     primeVideo();
     recordWatchDiag("tap", { mode: "direct_watch" });
-    const titleObj = detail.title;
-    const art = artworkUrl(target?.poster || titleObj?.poster || detail.item?.poster);
-    const titleName = cleanString(target?.title) || cleanString(titleObj?.title) || cleanString(detail.item?.title) || "";
+    const isDirectOwned = fields.media_id.startsWith("local:") || fields.media_id.startsWith("adapter:");
+    const sameDetail = !isDirectOwned && detail.title?.mediaId === fields.media_id;
+    const titleObj = sameDetail ? detail.title : null;
+    const detailItem = sameDetail ? detail.item : null;
+    const art = artworkUrl(target?.poster || titleObj?.poster || detailItem?.poster);
+    const titleName = cleanString(target?.title) || cleanString(titleObj?.title) || cleanString(detailItem?.title) || "";
     const epTag = fields.season && fields.episode ? formatEpisodeTag(fields.season, fields.episode) : "";
-    for (const id of ["connection-sheet", "resume-sheet", "prints-sheet", "title-sheet", "search-sheet"]) {
+    for (const id of ["connection-sheet", "resume-sheet", "prints-sheet", "title-sheet", "search-sheet", "setup-sheet"]) {
       const dialog = $(id);
       if (dialog?.open) dialog.close();
     }
@@ -14010,9 +14588,9 @@
     setHold("Getting it ready…");
     render();
     try {
-      const native = Number.isInteger(target?.workId) && target.workId > 0;
+      const native = !isDirectOwned && Number.isInteger(target?.workId) && target.workId > 0;
       const kind = target?.kind === "movie" ? "movie" : native ? "anime" : (target?.kind || titleObj?.kind || undefined);
-      const ids = detail.item?.ids && typeof detail.item.ids === "object" && !native ? detail.item.ids : undefined;
+      const ids = detailItem?.ids && typeof detailItem.ids === "object" && !native ? detailItem.ids : undefined;
       const key = idempotencyKey();
       const session = await apiJson("/api/v1/watch", {
         method: "POST",
