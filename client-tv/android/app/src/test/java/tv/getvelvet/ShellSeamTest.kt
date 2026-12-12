@@ -1808,6 +1808,29 @@ class ShellSeamTest {
     }
 
     @Test
+    fun pausedDuringPickerRefreshReleasesThePendingLookupWithoutStartingAnything() {
+        pinQueue(pathOnly = true)
+        val count = resolveBodies().size
+        val gate = CountDownLatch(1)
+        resolveReply = {
+            gate.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        playStreamReply = { json("""{"code":"PIN_CONFLICT"}""").setResponseCode(409) }
+        commitPin()
+        await("refresh begins") { resolveBodies().size > count }
+        val pending = MainActivity::class.java.getDeclaredField("sourcesPending").apply { isAccessible = true }
+        assertTrue(pending.getBoolean(activity))
+        controller.pause()
+        gate.countDown()
+        await("paused refresh cleared pending lookup") { !pending.getBoolean(activity) }
+        controller.resume()
+        assertFalse(engine.streams.any { it.has("candidates") })
+        assertEquals(1, requests.count { it.first == playRequest })
+        assertEquals(1, playback.session?.context?.episode)
+    }
+
+    @Test
     fun creditsForPathOnlyInventoryKeepTheLocalKeyInsideTheConfirmation() {
         val queue = pinQueue(pathOnly = true)
         fun staged() = pinStage().apply {

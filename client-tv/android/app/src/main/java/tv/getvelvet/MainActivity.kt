@@ -4130,7 +4130,6 @@ class MainActivity :
         val play = playGeneration
         sourcesPending = true
         fun unavailable() {
-            sourcesPending = false
             showNotice("Could not refresh this episode. Open Sources again.")
         }
         resolveContext(
@@ -4140,12 +4139,17 @@ class MainActivity :
             // is unsolicited only from the engine's point of view.
             unsolicited = false,
             overVideo = playback.mode == VelvetPlaybackController.Mode.MEDIA,
-            isCurrent = { resumed && play == playGeneration && generation == sourcesGeneration },
+            isCurrent = {
+                // A voice overlay can pause without stopping. Settle only our
+                // own request, even when its reply cannot open a picker.
+                val current = generation == sourcesGeneration
+                if (current) sourcesPending = false
+                current && resumed && play == playGeneration
+            },
             done = { resolveId, target, resolved ->
                 if (resolved.engineJson.isEmpty()) {
                     unavailable()
                 } else {
-                    sourcesPending = false
                     sources = ResolvedSourceSet(resolveId, target, resolved.json, startSecs)
                     pickerMayBeOpen = true
                     sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
