@@ -2136,6 +2136,7 @@ pub(crate) fn playback_fallback(err: velvet_plugins::PlaybackError) -> SourceFal
             Refusal::NotReady | Refusal::SourceGone | Refusal::NotAVideo | Refusal::Failed,
         )
         | PlaybackError::Unsupported(_)
+        | PlaybackError::SourceChanged
         | PlaybackError::NoRedirect
         | PlaybackError::UnsafeTarget
         | PlaybackError::LeaksSecret
@@ -2143,6 +2144,11 @@ pub(crate) fn playback_fallback(err: velvet_plugins::PlaybackError) -> SourceFal
         PlaybackError::Busy => SourceFallback::Stop,
     }
 }
+
+/// What the brain answers for a stream the plugin host could relay: until
+/// the media route for relays exists, the same refusal as before.
+const RELAY_NOT_SERVED: velvet_plugins::PlaybackError =
+    velvet_plugins::PlaybackError::Unsupported(velvet_plugins::Unsupported::SelfServed);
 
 /// The wire answer for a ticketed addon stream that did not play: the codes,
 /// statuses and messages of `docs/AIOSTREAMS.md` section 2, which TV apps
@@ -2188,7 +2194,9 @@ fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
             "ADDON_ACCOUNT",
             "The addon's account was rejected. Check the addon's settings.",
         ),
-        PlaybackError::Refused(Refusal::SourceGone) => coded(
+        // A relayed file that turned into another file is gone as far as
+        // this play goes.
+        PlaybackError::Refused(Refusal::SourceGone) | PlaybackError::SourceChanged => coded(
             StatusCode::BAD_GATEWAY,
             "ADDON_SOURCE_GONE",
             "This source is missing or incomplete. Pick another.",
@@ -2474,11 +2482,19 @@ async fn play_stream_inner(
             .as_ref()
             .is_none_or(|c| c.info_hash.is_none() && c.direct_url.is_none())
     {
-        let playback = state
+        let playback = match state
             .plugins
             .resolve_playback(stream_id)
             .await
-            .map_err(|err| playback_error(err.for_remote()))?;
+            .map_err(|err| playback_error(err.for_remote()))?
+        {
+            velvet_plugins::AddonPlayback::Direct(playback) => playback,
+            // The plugin host can relay a stream the addon serves itself;
+            // the brain has no route to serve it from yet.
+            velvet_plugins::AddonPlayback::Relay(_) => {
+                return Err(playback_error(RELAY_NOT_SERVED));
+            }
+        };
         let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
         let unforwarded_loopback = peer.is_some_and(|ip| ip.is_loopback());
         let mut body = json!({
@@ -3002,14 +3018,20 @@ pub(crate) async fn resolve_candidate_for_watch(
     {
         // The addon's own verdict decides what happens to the queue, not
         // the status its error happens to map to.
-        let playback = state
+        let refused = |err: velvet_plugins::PlaybackError| WatchResolveError {
+            fallback: playback_fallback(err),
+            error: playback_error(err.for_remote()),
+        };
+        let playback = match state
             .plugins
             .resolve_playback(stream_id)
             .await
-            .map_err(|err| WatchResolveError {
-                fallback: playback_fallback(err),
-                error: playback_error(err.for_remote()),
-            })?;
+            .map_err(refused)?
+        {
+            velvet_plugins::AddonPlayback::Direct(playback) => playback,
+            // Never recorded as a plain URL: there is none to record.
+            velvet_plugins::AddonPlayback::Relay(_) => return Err(refused(RELAY_NOT_SERVED)),
+        };
         return Ok(WatchResolvedSource {
             source: crate::playhead::ResolvedSource {
                 origin: crate::watch::SourceOrigin::Http {
@@ -5958,6 +5980,13 @@ mod tests {
             (E::Expired, 410, "PLAYBACK_EXPIRED", None),
             (E::AddonChanged, 410, "PLAYBACK_EXPIRED", None),
             (E::Busy, 503, "ADDON_PLAYBACK_BUSY", None),
+            // A relayed file that became another file reads as gone.
+            (
+                E::SourceChanged,
+                502,
+                "ADDON_SOURCE_GONE",
+                Some("This source is missing or incomplete. Pick another."),
+            ),
         ];
         for (err, status, code, message) in rows {
             let ApiError(got_status, body) = playback_error(*err);
@@ -6009,6 +6038,7 @@ mod tests {
             E::Refused(Refusal::Failed),
             E::Unsupported(Unsupported::SelfServed),
             E::Unsupported(Unsupported::NotSeekable),
+            E::SourceChanged,
             E::Addon(AddonError::Status(500)),
             E::Addon(AddonError::Network),
         ] {

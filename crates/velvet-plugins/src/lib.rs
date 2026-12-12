@@ -75,7 +75,10 @@ pub use evidence::{
 };
 pub use load_stats::{LoadCounters, load_counters};
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
-pub use relay::SelfServedKind;
+pub use relay::{
+    AddonPlayback, AddonRelay, OpenedRelay, RelayBody, RelayBodyError, RelayId, RelaySpan,
+    SelfServedKind,
+};
 pub use target::{AnimeIds, ScrapeTarget};
 pub use transport::{
     ADDON_POLICY_REFUSAL, ByteStream, HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest,
@@ -121,8 +124,15 @@ pub const MAX_CONCURRENT_GUEST_CALLS: usize = 16;
 pub const MAX_CONCURRENT_ADDON_SCRAPES: usize = 8;
 /// Concurrent debrid-mode addon playback resolutions.
 pub const MAX_CONCURRENT_PLAYBACK_RESOLVES: usize = 4;
-/// How long a resolved debrid redirect is reused for the same ticket.
+/// How long what a play found is reused for the same ticket: the debrid
+/// file it was redirected to, or the relay that was started for it. A play
+/// of the same ticket after that asks the addon again, and a relay it
+/// starts is a new one: the first viewer's is left alone.
 const PLAYBACK_REUSE: Duration = Duration::from_secs(10 * 60);
+/// How long a ticket answers "busy" by itself after its stream could not
+/// be relayed for want of room. The addon was asked, and asking again may
+/// cost a download.
+const RELAY_BUSY_HOLD: Duration = Duration::from_secs(30);
 /// How far past the deadline a play waits for its attempt's answer. The
 /// attempt itself always ends by the deadline.
 const PLAYBACK_JOIN_GRACE: Duration = Duration::from_secs(1);
@@ -200,7 +210,9 @@ pub struct ResolvedPlayback {
 }
 
 /// Prints the direct URL's host and the header names only: the rest of the
-/// URL is a download capability, and a header can be one too.
+/// URL is a download capability, and a header can be one too. The file name
+/// is not printed either: whoever listed the stream chose it, and an addon
+/// can put anything in it.
 impl std::fmt::Debug for ResolvedPlayback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let host = url::Url::parse(&self.direct_url)
@@ -209,7 +221,7 @@ impl std::fmt::Debug for ResolvedPlayback {
         let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
         f.debug_struct("ResolvedPlayback")
             .field("direct_url_host", &host)
-            .field("filename", &self.filename)
+            .field("has_filename", &self.filename.is_some())
             .field("size_bytes", &self.size_bytes)
             .field("headers", &names)
             .field("selected", &self.selected)
@@ -519,6 +531,9 @@ struct Inner {
     /// What failed plays may still cost each addon: its rate-limit
     /// cool-down and its per-title retry budget.
     playback_limits: Mutex<addons::PlaybackLimits>,
+    /// Streams the addons serve themselves that are being played through
+    /// the brain. Their links never leave this crate.
+    relays: Mutex<relay::RelayRegistry>,
     /// Credential generation (see [`HostContext::generation`]).
     generation: std::sync::atomic::AtomicU64,
     /// `(provider, info hash) -> (account ref, generation)` from v2
@@ -946,7 +961,20 @@ impl Inner {
                     .iter()
                     .any(|a| a.id == id && a.url.secret_str() == base)
             });
-        *self.routes.write().unwrap() = Arc::new(routes);
+        let routes = Arc::new(routes);
+        *self.routes.write().unwrap() = routes.clone();
+        // After the routes are live, so a relay admitted meanwhile either
+        // saw the new routes or is swept here. Bodies being read and opens
+        // still waiting stop now.
+        self.relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, incarnation| {
+                routes
+                    .addons
+                    .iter()
+                    .any(|a| a.id == id && a.incarnation == incarnation)
+            });
         drop(incarnations);
     }
 }
@@ -990,12 +1018,12 @@ impl Inner {
         };
         let now = tokio::time::Instant::now();
         let (left, answer) = match outcome {
-            Ok(target) => (
+            Ok(played) => (
                 addons::TicketPlay::Resolved {
-                    target: target.clone(),
+                    played: played.clone(),
                     at: now,
                 },
-                Ok(target),
+                Ok(played),
             ),
             // A failed play belongs to this one link: the addon's other
             // streams are still offered and still play.
@@ -1016,7 +1044,11 @@ impl Inner {
                             now,
                         );
                 }
-                let memory = if failure.local { None } else { error.memory() };
+                let memory = match failure.hold {
+                    Some(wait) => Some(addons::FailureMemory::For(wait)),
+                    None if failure.local => None,
+                    None => error.memory(),
+                };
                 let left = match memory {
                     None => addons::TicketPlay::Idle,
                     Some(addons::FailureMemory::For(wait)) => addons::TicketPlay::Failed {
@@ -1043,7 +1075,7 @@ impl Inner {
         entry: &addons::TicketEntry,
         admitted: &Arc<HostContext>,
         deadline: tokio::time::Instant,
-    ) -> Result<url::Url, addons::ClassifyFailure> {
+    ) -> Result<addons::Played, addons::ClassifyFailure> {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return Err(PlaybackError::Busy.into());
@@ -1061,6 +1093,7 @@ impl Inner {
                 error,
                 retry_after: None,
                 local: true,
+                hold: None,
             });
         }
         let scope = addons::link_scope(&addon.url, addon.scope, &entry.url);
@@ -1079,20 +1112,21 @@ impl Inner {
                 tracing::warn!(addon = %addon.id, "addon playback target carries a configured credential; refused");
                 Err(PlaybackError::LeaksSecret.into())
             }
-            addons::Classified::Direct(target) => Ok(target),
-            // Nothing can play this until the brain relays it.
-            addons::Classified::SelfServed(served) => {
-                tracing::info!(
-                    addon = %addon.id,
-                    total_bytes = served.identity.total.get(),
-                    kind = ?relay::self_served_kind(&entry.url, &served.target),
-                    via = ?served.via,
-                    strong_etag = served.identity.etag.is_some(),
-                    peer_known = served.peer.is_some(),
-                    "addon serves this stream itself; refused"
-                );
-                Err(PlaybackError::Unsupported(Unsupported::SelfServed).into())
-            }
+            addons::Classified::Direct(target) => Ok(addons::Played::Direct(target)),
+            // Only the brain can play this, by relaying it: its link is a
+            // key to the addon's account and stays here.
+            addons::Classified::SelfServed(served) => self
+                .admit_relay(addon, entry, served, admitted)
+                .map(addons::Played::Relay)
+                .map_err(|error| addons::ClassifyFailure {
+                    error,
+                    retry_after: None,
+                    local: false,
+                    // No room for another relay: the addon was asked all
+                    // the same, so the ticket answers for a while before a
+                    // press asks it again.
+                    hold: (error == PlaybackError::Busy).then_some(RELAY_BUSY_HOLD),
+                }),
         }
     }
 }
@@ -1461,6 +1495,7 @@ impl PluginHost {
             )),
             playback_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PLAYBACK_RESOLVES)),
             playback_limits: Mutex::default(),
+            relays: Mutex::new(relay::RelayRegistry::new(relay::MAX_RELAYS)),
             generation: std::sync::atomic::AtomicU64::new(0),
             account_refs: Mutex::default(),
             evidence_handles: Mutex::default(),
@@ -2268,19 +2303,23 @@ impl PluginHost {
         addons::ticket_parts(stream_id).map(|(addon_id, _)| addon_id)
     }
 
-    /// Play a debrid-mode addon stream: classify the ticket's addon link
-    /// (see [`addons::classify_playback`]) and return only the URL of a
-    /// file on another host. A stream the addon serves itself is refused,
-    /// as that one link's failure. Tickets only resolve while the addon
-    /// incarnation they were minted under is the configured one: an addon
-    /// that was removed, re-pointed or re-scoped takes its tickets with it,
-    /// and adding the same URL back does not revive them.
+    /// Play a link-only addon stream: classify the ticket's addon link (see
+    /// [`addons::classify_playback`]). A file on another host comes back
+    /// as [`AddonPlayback::Direct`], with only that file's URL. A stream
+    /// the addon serves itself comes back as [`AddonPlayback::Relay`]: a
+    /// handle with no URL in it, whose bytes are read with
+    /// [`Self::open_relay`]. Anything else is that one link's failure.
+    ///
+    /// Tickets only resolve while the addon incarnation they were minted
+    /// under is the configured one: an addon that was removed, re-pointed
+    /// or re-scoped takes its tickets with it, and adding the same URL back
+    /// does not revive them.
     ///
     /// What a play may cost is limited here, because older TV apps retry
     /// blindly (`docs/AIOSTREAMS.md` section 2):
     /// - plays of one ticket share a single attempt, its failure included,
     ///   and the attempt runs to its end even if every caller gives up;
-    /// - a resolved file is reused for a few minutes, and a failure is
+    /// - what a play found is reused for a few minutes, and a failure is
     ///   repeated from memory for as long as its reason says
     ///   ([`PlaybackError`]);
     /// - a rate-limited addon's other tickets answer locally while it cools
@@ -2289,10 +2328,7 @@ impl PluginHost {
     /// - at most [`MAX_CONCURRENT_PLAYBACK_RESOLVES`] attempts run at once,
     ///   and each one, its wait for a slot included, ends by one
     ///   [`PLAYBACK_TIMEOUT`] deadline.
-    pub async fn resolve_playback(
-        &self,
-        stream_id: &str,
-    ) -> Result<ResolvedPlayback, PlaybackError> {
+    pub async fn resolve_playback(&self, stream_id: &str) -> Result<AddonPlayback, PlaybackError> {
         let deadline = tokio::time::Instant::now() + PLAYBACK_TIMEOUT;
         let ticket = addons::ticket_from_stream_id(stream_id).ok_or(PlaybackError::Expired)?;
         let entry = self
@@ -2320,25 +2356,36 @@ impl PluginHost {
         let addon = addon.ok_or(PlaybackError::AddonChanged)?;
 
         enum Step {
-            Reuse(url::Url),
+            Reuse(addons::Played),
             Join(tokio::sync::watch::Receiver<Option<addons::PlayAnswer>>),
         }
         let step = {
             let mut play = entry.play.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
-            match &*play {
-                addons::TicketPlay::Resolved { target, at }
+            // A relay is only reused while it can still be played. This
+            // press of play starts its six hours again.
+            let reusable = match &*play {
+                addons::TicketPlay::Resolved { played, at }
                     if now.duration_since(*at) < PLAYBACK_REUSE =>
                 {
-                    Step::Reuse(target.clone())
+                    match played {
+                        addons::Played::Direct(_) => Some(played.clone()),
+                        addons::Played::Relay(id) => {
+                            self.inner.replay_relay(id).then(|| played.clone())
+                        }
+                    }
                 }
-                addons::TicketPlay::Failed { error, until }
+                _ => None,
+            };
+            match (&*play, reusable) {
+                (_, Some(played)) => Step::Reuse(played),
+                (addons::TicketPlay::Failed { error, until }, _)
                     if until.is_none_or(|until| now < until) =>
                 {
                     return Err(*error);
                 }
                 // An attempt is running (its sender is alive and silent).
-                addons::TicketPlay::Flying(answer)
+                (addons::TicketPlay::Flying(answer), _)
                     if answer.borrow().is_none() && answer.has_changed().is_ok() =>
                 {
                     Step::Join(answer.clone())
@@ -2368,21 +2415,8 @@ impl PluginHost {
                 }
             }
         };
-        let target = match step {
-            // A reused target may spell neither the admitted credentials
-            // nor the ones in force now.
-            Step::Reuse(target) => {
-                if self.inner.target_leaks(&admitted, &target) {
-                    let mut play = entry.play.lock().unwrap_or_else(|e| e.into_inner());
-                    if matches!(&*play, addons::TicketPlay::Resolved { target: kept, .. } if *kept == target)
-                    {
-                        *play = addons::TicketPlay::Idle;
-                    }
-                    tracing::warn!(addon = %addon.id, "cached addon playback target carries a configured credential; refused");
-                    return Err(PlaybackError::LeaksSecret);
-                }
-                target
-            }
+        let played = match step {
+            Step::Reuse(played) => played,
             // The attempt answers by its own deadline, which is no later
             // than this play's. The grace only covers the hand-over, so a
             // play never reports its own guess over the attempt's answer.
@@ -2402,16 +2436,35 @@ impl PluginHost {
                 }
             }
         };
-        // Checked once more (cheap) against the credentials this play was
-        // admitted with and the ones in force now: a play that joined
-        // another's attempt was admitted under its own snapshot.
+        let target = match played {
+            addons::Played::Direct(target) => target,
+            // The addon can have been removed while its attempt was flying.
+            addons::Played::Relay(id) => {
+                tracing::debug!(addon = %addon.id, "addon playback link resolved to a relay");
+                return self
+                    .inner
+                    .relay_handle(&id)
+                    .map(AddonPlayback::Relay)
+                    .ok_or(PlaybackError::AddonChanged);
+            }
+        };
+        // A target handed out may spell neither the credentials this play
+        // was admitted with nor the ones in force now (cheap), whether it
+        // was just found, reused from an earlier play, or found by an
+        // attempt this play joined under another snapshot.
         if self.inner.target_leaks(&admitted, &target) {
+            let mut play = entry.play.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(&*play, addons::TicketPlay::Resolved { played: addons::Played::Direct(kept), .. } if *kept == target)
+            {
+                *play = addons::TicketPlay::Idle;
+            }
+            tracing::warn!(addon = %addon.id, "addon playback target carries a configured credential; refused");
             return Err(PlaybackError::LeaksSecret);
         }
         // The filename is scrubbed with the same pair.
         let current = self.inner.context();
         tracing::debug!(addon = %addon.id, "addon playback link resolved");
-        Ok(ResolvedPlayback {
+        Ok(AddonPlayback::Direct(ResolvedPlayback {
             direct_url: target.to_string(),
             filename: entry
                 .filename
@@ -2421,7 +2474,44 @@ impl PluginHost {
             selected: None,
             expires_at_epoch: None,
             account_scoped: false,
-        })
+        }))
+    }
+
+    /// Whether `relay` can still be opened: it is known, inside its six
+    /// hours, still the file it was made for, and its addon is still the
+    /// incarnation it was made under. Costs no request.
+    pub fn relay_is_live(&self, relay: &AddonRelay) -> bool {
+        self.inner.relay_is_live(relay)
+    }
+
+    /// The relay behind `id`, when it is live ([`Self::relay_is_live`]).
+    pub fn lookup_relay(&self, id: &RelayId) -> Option<AddonRelay> {
+        self.inner.relay_handle(id)
+    }
+
+    /// Open the bytes `span` of a relayed stream.
+    ///
+    /// One `GET` with that `Range` goes to where the stream was resolved
+    /// to, never back through the addon's playback link, and only to the
+    /// address that answered the resolve when the addon is named on a
+    /// private network. Nothing is followed. The answer must be a `206`
+    /// for exactly `span` of a file of exactly the relay's size, sent
+    /// without a content encoding, and with the `ETag` the file was
+    /// resolved with when both have a strong one. Another size or tag ends
+    /// the relay for good with [`PlaybackError::SourceChanged`]. A redirect
+    /// to one of the addon's error clips fails with that clip's reason, and
+    /// any other redirect just fails.
+    ///
+    /// `deadline` is for the response head. The body may run for hours:
+    /// the caller applies its own idle timeout. Dropping this future or the
+    /// body cancels this one range and nothing else.
+    pub async fn open_relay(
+        &self,
+        relay: &AddonRelay,
+        span: RelaySpan,
+        deadline: tokio::time::Instant,
+    ) -> Result<OpenedRelay, PlaybackError> {
+        self.inner.open_relay(relay, span, deadline).await
     }
 
     /// Subtitles from every configured addon whose `subtitles` resource

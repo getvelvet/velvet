@@ -430,8 +430,14 @@ async fn failed_plays_log_the_addon_and_a_fixed_reason_only() {
             .find(|s| s.raw_title.contains(&format!("Film.{name}.mkv")))
             .unwrap_or_else(|| panic!("no stream {name}: {streams:#?}"))
             .id;
-        let err = host.resolve_playback(id).await.unwrap_err();
-        errors.push_str(&format!("{err} {err:?}\n"));
+        // The stream the addon serves itself resolves, to a relay.
+        match host.resolve_playback(id).await {
+            Ok(played) => {
+                assert_eq!(name, "usenet");
+                errors.push_str(&format!("{played:?}\n"));
+            }
+            Err(err) => errors.push_str(&format!("{err} {err:?}\n")),
+        }
     }
     drop(_guard);
 

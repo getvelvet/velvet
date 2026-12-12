@@ -27,7 +27,10 @@
 //!   candidate carries only an opaque ticket id, and at play time the brain
 //!   classifies the link one request at a time ([`classify_playback`]) and
 //!   hands out only a redirect to another public host (the debrid CDN
-//!   file). Anything else is a failure of that one link, never of the addon;
+//!   file). A stream the addon serves itself from its own origin is relayed
+//!   instead ([`crate::relay`]): its link is a key to the addon's account,
+//!   so the brain gets a handle and bytes, never the URL. Anything else is
+//!   a failure of that one link, never of the addon;
 //! - subtitle URLs stay behind host-side subtitle tickets the same way
 //!   ([`crate::addon_subtitles`]);
 //! - the only display surface is [`velvet_proto::AddonInfo`]
@@ -1996,7 +1999,16 @@ pub(crate) struct TicketEntry {
 }
 
 /// The answer one play attempt shares with every play that joined it.
-pub(crate) type PlayAnswer = Result<Url, PlaybackError>;
+pub(crate) type PlayAnswer = Result<Played, PlaybackError>;
+
+/// What a play attempt found. Secret (may hold a URL).
+#[derive(Clone)]
+pub(crate) enum Played {
+    /// The file to hand out.
+    Direct(Url),
+    /// The relay that was started for a stream the addon serves itself.
+    Relay(crate::relay::RelayId),
+}
 
 /// What a ticket's last play left behind. Secret (may hold a URL).
 #[derive(Default)]
@@ -2006,9 +2018,10 @@ pub(crate) enum TicketPlay {
     /// An attempt is running. Plays that arrive now wait for its answer,
     /// its failure included, instead of starting another.
     Flying(tokio::sync::watch::Receiver<Option<PlayAnswer>>),
-    /// The file to hand out, reused for a few minutes.
+    /// What the play found, reused for a few minutes: the same file, or
+    /// the same relay while it can still be played.
     Resolved {
-        target: Url,
+        played: Played,
         at: tokio::time::Instant,
     },
     /// The failure to repeat without asking the addon again, until `until`
@@ -2236,9 +2249,11 @@ pub enum Refusal {
 /// Why Velvet does not play a stream the addon did answer for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unsupported {
-    /// The link answered with seekable content instead of a redirect: the
-    /// addon serves this stream itself, so the only playable URL is the
-    /// link, which carries the addon's secret and is never handed out.
+    /// The addon serves this stream itself, in a way Velvet does not relay:
+    /// from another address than the one it was configured with, or from a
+    /// route that can charge for a download every time it is asked. The
+    /// only playable URL carries the addon's secret and is never handed
+    /// out.
     SelfServed,
     /// The link answered with a whole body and ignored the range request.
     NotSeekable,
@@ -2269,6 +2284,10 @@ pub enum PlaybackError {
     /// This addon just failed twice for this title: further resolves for
     /// the pair are answered here, without asking the addon, for a while.
     RetryPaused,
+    /// The file behind a relayed stream is no longer the one that was being
+    /// played: another size, another `ETag`, another server. The relay is
+    /// over; two different files are never joined.
+    SourceChanged,
     Addon(AddonError),
 }
 
@@ -2309,6 +2328,9 @@ impl std::fmt::Display for PlaybackError {
             Self::RetryPaused => f.write_str(
                 "this addon just failed twice for this title; retries are paused for a few minutes",
             ),
+            Self::SourceChanged => {
+                f.write_str("the file behind this stream changed; pick the stream again")
+            }
             Self::Addon(err) => write!(f, "addon playback failed: {err}"),
         }
     }
@@ -2351,10 +2373,12 @@ impl PlaybackError {
             Self::Refused(Refusal::NotAVideo) | Self::Unsupported(_) | Self::BaseUrlMismatch => {
                 Some(TicketLife)
             }
+            // Only a relay that is already playing ends this way.
             Self::Expired
             | Self::AddonChanged
             | Self::Busy
             | Self::RetryPaused
+            | Self::SourceChanged
             | Self::Addon(_) => None,
         }
     }
@@ -2592,6 +2616,9 @@ pub(crate) struct ClassifyFailure {
     /// The brain answered by itself (a cool-down or a spent budget) and the
     /// addon was not asked: nothing new to remember or to count.
     pub(crate) local: bool,
+    /// Repeat this answer from the ticket for this long, whatever its kind
+    /// would be remembered for.
+    pub(crate) hold: Option<Duration>,
 }
 
 impl From<PlaybackError> for ClassifyFailure {
@@ -2600,6 +2627,7 @@ impl From<PlaybackError> for ClassifyFailure {
             error,
             retry_after: None,
             local: false,
+            hold: None,
         }
     }
 }
@@ -2809,6 +2837,34 @@ fn redirect_target(current: &Url, headers: &[(String, String)]) -> Result<Url, P
         return Err(PlaybackError::UnsafeTarget);
     }
     Ok(target)
+}
+
+/// What a redirect in answer to a byte-range request from `current` stands
+/// for. Nothing is followed and nothing is fetched: a redirect to one of
+/// the addon's own error clips is that clip's reason, and any other
+/// redirect is a plain failure.
+pub(crate) fn range_redirect_refusal(current: &Url, headers: &[(String, String)]) -> Refusal {
+    match redirect_target(current, headers) {
+        Ok(target) if same_origin(&target, current) => {
+            static_clip(&target).map_or(Refusal::Failed, clip_refusal)
+        }
+        _ => Refusal::Failed,
+    }
+}
+
+/// The one `Content-Length` a response declares, if any. More than one, or
+/// one that is not a plain number, is an error.
+pub(crate) fn declared_length(headers: &[(String, String)]) -> Result<Option<u64>, ()> {
+    match single_header(headers, "content-length")? {
+        None => Ok(None),
+        Some(value) => {
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            value.parse().map(Some).map_err(|_| ())
+        }
+    }
 }
 
 enum Hop {
@@ -3123,6 +3179,7 @@ pub(crate) async fn classify_playback(
                     error: PlaybackError::Refused(Refusal::RateLimited),
                     retry_after: retry_after(&response.headers),
                     local: false,
+                    hold: None,
                 });
             }
             401 | 403 => return Err(PlaybackError::Refused(Refusal::Account).into()),
