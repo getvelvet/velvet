@@ -2687,6 +2687,19 @@ impl PluginHost {
         self.inner.relay_handle(id)
     }
 
+    /// Take a hold on a relay that another press of play resolved, for a
+    /// play that starts on the same file: a phone catching what a TV is
+    /// playing. The addon is asked nothing. The hold is what a press gets
+    /// from [`Self::resolve_playback`]: it counts as a press, so the
+    /// relay's six hours start again, and dropping it gives it back.
+    /// Checking that the relay can still be played and holding it are one
+    /// step, so the hold is never on a relay that a viewer who just stopped
+    /// is taking away. `None` when the relay is no longer live
+    /// ([`Self::relay_ended`] says why).
+    pub fn hold_relay(&self, relay: &AddonRelay) -> Option<RelayHold> {
+        self.inner.hold_relay(relay)
+    }
+
     /// Open the bytes `span` of a relayed stream.
     ///
     /// One `GET` with that `Range` goes to where the stream was resolved

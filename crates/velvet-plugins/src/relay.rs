@@ -1259,13 +1259,41 @@ impl Inner {
             }
             relays.press(id, pressed, Instant::now())?
         };
-        let hold = RelayHold {
+        let hold = self.hold_on(&entry);
+        Some((entry.handle(&self.context()), hold))
+    }
+
+    /// The hold of a press that `entry` has just counted.
+    fn hold_on(self: &Arc<Self>, entry: &Arc<RelayEntry>) -> RelayHold {
+        RelayHold {
             host: Arc::downgrade(self),
-            entry: Arc::downgrade(&entry),
+            entry: Arc::downgrade(entry),
             id: entry.id,
             stop: entry.stop.subscribe(),
+        }
+    }
+
+    /// A hold on the relay `relay` stands for, for a play that starts on a
+    /// file another press resolved: a phone catching what a TV is playing.
+    /// It is a press like any other, so the relay's six hours start again,
+    /// and it is checked and held in one step with the registry locked,
+    /// like [`Self::press_relay`]: a hold is never taken on a relay that a
+    /// viewer who just stopped is taking away. `None` when the relay can no
+    /// longer be played. The addon is asked nothing.
+    pub(crate) fn hold_relay(self: &Arc<Self>, relay: &AddonRelay) -> Option<RelayHold> {
+        let entry = {
+            let mut relays = self.relays();
+            let known = relays.entries.get(&relay.id)?;
+            if known.addon_id != relay.addon_id
+                || known.incarnation != relay.incarnation
+                || !self.incarnation_live(&known.addon_id, known.incarnation)
+            {
+                return None;
+            }
+            let now = Instant::now();
+            relays.press(&relay.id, now, now)?
         };
-        Some((entry.handle(&self.context()), hold))
+        Some(self.hold_on(&entry))
     }
 
     pub(crate) fn relay_handle(&self, id: &RelayId) -> Option<AddonRelay> {

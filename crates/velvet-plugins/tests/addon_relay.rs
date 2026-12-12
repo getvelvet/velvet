@@ -2458,6 +2458,64 @@ async fn a_hold_on_a_relay_that_is_gone_gives_nothing_back() {
     drop(new_hold);
 }
 
+/// A second viewer that starts on a relay somebody else resolved (a phone
+/// catching what a TV plays) takes a hold of its own from the handle alone.
+/// The addon is asked nothing, the relay then outlives the first viewer and
+/// its ten minutes, and the hold counts as a press: the six hours start
+/// again. A handle of a relay that is over gets no hold.
+#[tokio::test]
+async fn a_hold_taken_from_a_handle_keeps_the_relay_like_a_press() {
+    let mock = MemoryAio::new(&names(&["film", "second"]));
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+    let id = ticket(&host, &title, "film").await;
+    let (relay, tv) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    let asked = (mock.asked("film"), mock.ranges());
+
+    // Five hours in, a phone catches the TV's play.
+    tokio::time::advance(5 * HOUR).await;
+    let phone = host.hold_relay(&relay).expect("the relay is live");
+    assert_eq!((mock.asked("film"), mock.ranges()), asked, "nothing asked");
+    drop(tv);
+    assert!(host.relay_is_live(&relay), "the phone holds it");
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+
+    // Its six hours count from the catch, not from the TV's press.
+    tokio::time::advance(6 * HOUR - SECOND).await;
+    assert!(host.relay_is_live(&relay));
+    tokio::time::advance(SECOND).await;
+    assert!(!host.relay_is_live(&relay), "six hours after the catch");
+    assert!(
+        host.hold_relay(&relay).is_none(),
+        "an ended relay is not held"
+    );
+    drop(phone);
+
+    // Given back inside the reuse window the relay stays for the next
+    // press, and given back after it the relay is retired at once.
+    let id = ticket(&host, &title, "second").await;
+    let (relay, first) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    let second = host.hold_relay(&relay).unwrap();
+    drop(first);
+    drop(second);
+    assert!(host.relay_is_live(&relay), "inside its ten minutes");
+    let third = host.hold_relay(&relay).unwrap();
+    tokio::time::advance(11 * MINUTE).await;
+    assert!(host.relay_is_live(&relay));
+    let mut stop = third.stop();
+    drop(third);
+    stop.stopped().await;
+    assert!(!host.relay_is_live(&relay));
+
+    // A handle whose addon was removed and added back holds nothing.
+    let id = ticket(&host, &title, "film").await;
+    let (old, _held) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    host.update_secrets(SecretConfig::default());
+    host.update_secrets(with_addon("aio", mock.secret(false)));
+    assert!(host.hold_relay(&old).is_none());
+}
+
 /// A relay lasts six hours from the last press of play on it. After that
 /// it opens nothing, though a body opened in time reads on to its end.
 #[tokio::test]
