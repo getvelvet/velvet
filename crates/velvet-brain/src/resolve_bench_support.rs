@@ -35,6 +35,7 @@ where
             request,
             None,
             crate::preflight::budget::Priority::Interactive,
+            crate::season::Mode::Interactive,
             after_rank,
         )
         .await

@@ -1411,6 +1411,7 @@ pub async fn set_work_audio_mode(
         .map(|e| e.work.work_id)
         .unwrap_or(work_id);
     state.db.kv_set(&work_pref_key(root_id), mode).await?;
+    state.prefetch.clear_inherited_audio();
     Ok(WorkPrefsResponse {
         work_id,
         audio_mode: mode.to_string(),

@@ -340,3 +340,57 @@ test "Long Specials season keeps the focused episode and watched action visible"
     defer alloc.free(cmd);
     try expect(std.mem.find(u8, cmd, "\"season\":0,\"episode\":129") != null);
 }
+
+const clay = @import("kiln").layout.clay.c;
+
+fn pickerTextBounds(cpu: *CpuHarness, expected: []const u8) !clay.Clay_BoundingBox {
+    var list = cpu.commands();
+    var i: i32 = 0;
+    while (i < list.length) : (i += 1) {
+        const cmd = clay.Clay_RenderCommandArray_Get(&list, i);
+        if (cmd.*.commandType != clay.CLAY_RENDER_COMMAND_TYPE_TEXT) continue;
+        const t = cmd.*.renderData.text.stringContents;
+        if (std.mem.eql(u8, t.chars[0..@intCast(t.length)], expected)) return cmd.*.boundingBox;
+    }
+    std.debug.print("missing picker text '{s}'\n", .{expected});
+    return error.MissingPickerText;
+}
+
+test "season run stays between the scroll viewport and the delayed Print with a resume cue" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    try app.setHomeJson(movie_home);
+    app.openSourcePicker("series:1", "Story", 1, 2);
+    try app.setStreamsJson(
+        \\{"unsolicited":false,"media_id":"series:1","season":1,"episode":2,"title":"Story","resolve_id":91,
+        \\ "resume_secs":240.0,"duration_secs":1440.0,"can_forget_print":true,
+        \\ "candidates":[
+        \\ {"id":"a","cached":true,"season_line":"Remembered · E2–E8 · 10/12 aired files · E9 missing tracks · Tracks unverified","print":"1080p · Web · AAC 5.1"},
+        \\ {"id":"b"},{"id":"c"},{"id":"d"},{"id":"e"},{"id":"f"},{"id":"g"},
+        \\ {"id":"h","cached":true,"season_line":"Season files unknown","print":"720p · SDR"}]}
+    );
+    try settle(cpu);
+    try expect(app.source_picker.hasInlineCue() and app.source_picker.canForgetPrint());
+    const first = try pickerTextBounds(cpu, app.source_picker.response.?.candidates[0].season_line.?);
+    const detail = try pickerTextBounds(cpu, "1080p · Web · AAC 5.1");
+    const forget = try pickerTextBounds(cpu, "Forget print");
+    const close = try pickerTextBounds(cpu, "Close");
+    try expect(detail.y + detail.height < forget.y and forget.y == close.y);
+    try expect(close.x + close.width < 1630 and close.y + close.height < 966);
+    try expect(first.height > 0 and first.y + first.height <= detail.y);
+    try expect(first.x + first.width <= 1630 and detail.y + detail.height < 936);
+    try expect((try node(cpu, "picker.start")).visible);
+    for (1..8) |_| {
+        app.onDpad(.down);
+        cpu.driver.stepOne();
+    }
+    try settle(cpu);
+    const last = try pickerTextBounds(cpu, "Season files unknown");
+    const row = try node(cpu, "picker.source.7");
+    try expect(row.focused and row.visible and row.visible_bounds.y + row.visible_bounds.h <= last.y);
+    try expectEqual(first.y, last.y);
+    try expectEqual(detail.y, (try pickerTextBounds(cpu, "720p · SDR")).y);
+}

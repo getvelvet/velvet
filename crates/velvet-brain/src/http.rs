@@ -238,6 +238,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .merge(crate::watch::direct_subs::routes())
         .merge(crate::local::stream::control_routes())
         .merge(crate::pins::routes())
+        .merge(crate::season::routes())
         .merge(admin::routes())
         .layer(compression())
         // WebSocket upgrades stay outside the compression layer.
@@ -1488,13 +1489,28 @@ async fn media_detail(
     Ok(Json(item).into_response())
 }
 
+fn check_episode_unit(episode: Option<u16>, unit: Option<u32>) -> Result<(), ApiError> {
+    if let (Some(ep), Some(u)) = (episode, unit)
+        && u > 0
+        && u32::from(ep) != u
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("conflicting episode ({ep}) and unit ({u})"),
+        ));
+    }
+    Ok(())
+}
+
 async fn resolve_stream(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    Json(mut request): Json<StreamResolveRequest>,
+    Json(input): Json<season_play::Input>,
 ) -> Result<Response, ApiError> {
+    let mut request = input.request;
+    check_episode_unit(request.episode, request.unit)?;
     let prefetch = is_prefetch_request(&headers);
     let _permit = if prefetch {
         match state.prefetch.try_acquire_prefetch() {
@@ -1521,7 +1537,12 @@ async fn resolve_stream(
         crate::preflight::budget::Priority::Interactive
     };
     match state
-        .resolve_streams_with_priority(request, screen_bitrate, priority)
+        .resolve_streams_with_priority(
+            request,
+            screen_bitrate,
+            priority,
+            season_play::mode(input.cut.as_deref(), &headers),
+        )
         .await
     {
         Ok(resp) => Ok(Json(resp).into_response()),
@@ -1805,8 +1826,16 @@ async fn subtitle_file_reply(
     Ok((StatusCode::OK, headers, Body::from(bytes)).into_response())
 }
 
+mod season_play;
+
 #[derive(Debug, Deserialize)]
 struct StreamPlayRequest {
+    cut: Option<String>,
+    season_choice: Option<String>,
+    #[serde(default)]
+    manual_choice: bool,
+    #[serde(skip)]
+    season_intent: Option<crate::season::Intent>,
     confirm_pre_resolved: Option<crate::pins::Confirmation>,
     media_id: Option<String>,
     /// The candidate id (the TV sends it alongside the candidate).
@@ -2011,7 +2040,7 @@ async fn resolve_debrid_budgeted(
         .resolve_debrid_on(provider, info_hash, selector)
         .await;
     let cleanup = outcome.take_cleanup();
-    let meter = outcome.meter;
+    let meter = &outcome.meter;
     let failure = outcome.result.as_ref().err();
     let typed_wait = match failure {
         Some(DebridFailure::RateLimited { retry_after }) => *retry_after,
@@ -2036,33 +2065,40 @@ async fn resolve_debrid_budgeted(
         state.preflight.budget.penalize(provider, cooldown);
     }
     permit.settle(f64::from(meter.requests));
-    let db = state.db.clone();
+    note_debrid_availability(state, provider, info_hash, started, &outcome);
     match outcome.result {
-        Ok(playback) => {
-            if !playback.account_scoped {
-                let (provider, hash) = (provider.to_owned(), info_hash.to_owned());
-                tokio::spawn(async move {
-                    crate::preflight::oracle::mark_ready(&db, &provider, &hash).await
-                });
-            }
-            Ok((playback, cleanup))
+        Ok(playback) => Ok((playback, cleanup)),
+        Err(_) if meter.monthly_limit => Err(TORBOX_MONTHLY_LIMIT.into()),
+        Err(_) => Err(format!("{provider}: {}", message.unwrap_or_default())),
+    }
+}
+
+pub(crate) fn note_debrid_availability(
+    state: &BrainState,
+    provider: &str,
+    info_hash: &str,
+    started: chrono::DateTime<chrono::Utc>,
+    outcome: &velvet_plugins::DebridResolveOutcome,
+) {
+    let db = state.db.clone();
+    match &outcome.result {
+        Ok(playback) if !playback.account_scoped => {
+            let (provider, hash) = (provider.to_owned(), info_hash.to_owned());
+            tokio::spawn(async move {
+                crate::preflight::oracle::mark_ready(&db, &provider, &hash).await
+            });
         }
-        Err(err) => {
-            let message = message.unwrap_or_default();
-            if err == DebridFailure::NotCached || is_definitive_miss(provider, &message) {
-                forget_failed_play(state, provider, info_hash, outcome.generation);
-                let (provider, hash) = (provider.to_owned(), info_hash.to_owned());
-                tokio::spawn(async move {
-                    crate::preflight::oracle::invalidate_ready(&db, &[provider], &hash, started)
-                        .await;
-                });
-            }
-            if meter.monthly_limit {
-                Err(TORBOX_MONTHLY_LIMIT.into())
-            } else {
-                Err(format!("{provider}: {message}"))
-            }
+        Err(err)
+            if *err == velvet_plugins::DebridFailure::NotCached
+                || is_definitive_miss(provider, &err.legacy_text(false)) =>
+        {
+            forget_failed_play(state, provider, info_hash, outcome.generation);
+            let (provider, hash) = (provider.to_owned(), info_hash.to_owned());
+            tokio::spawn(async move {
+                crate::preflight::oracle::invalidate_ready(&db, &[provider], &hash, started).await;
+            });
         }
+        _ => {}
     }
 }
 
@@ -2073,6 +2109,7 @@ async fn resolve_debrid_budgeted(
 /// generation. The `debrid_cache_state` tombstone follows.
 fn forget_failed_play(state: &BrainState, provider: &str, info_hash: &str, generation: u64) {
     if let Some(hash) = velvet_plugins::canonical_info_hash(info_hash) {
+        state.seasons.lost(provider, &hash, generation);
         state
             .preflight
             .accounts
@@ -2228,7 +2265,7 @@ async fn addon_relay_play(
             info_hash: None,
             file_key: None,
         }),
-        addon_lease: Some(play.lease_id),
+        addon_lease: Some(state.addon_media.pending_playback(&play)),
     })
 }
 
@@ -2318,7 +2355,7 @@ struct PlayOutcome {
     /// Set when the brain resolved the source itself.
     source: Option<crate::playhead::ResolvedSource>,
     /// The lease of a play of a stream relayed for an addon.
-    addon_lease: Option<uuid::Uuid>,
+    addon_lease: Option<crate::addon_media::PendingPlayback>,
 }
 
 /// Every play mints a `playback_id` and takes the household playhead lease for its
@@ -2328,8 +2365,20 @@ async fn play_stream(
     access: Option<Extension<ClientAccess>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    Json(request): Json<StreamPlayRequest>,
+    Json(mut request): Json<StreamPlayRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // Normalize native units before both playhead and provider bookkeeping.
+    // Explicit coordinates are preserved so conflicting inputs still fail.
+    if request.season_choice.is_some()
+        && request.media_id.as_deref().is_some_and(|m| {
+            crate::parse_work_id(m).is_some() || crate::parse_anilist_id(m).is_some()
+        })
+    {
+        request.season.get_or_insert(1);
+        request.episode = request
+            .episode
+            .or_else(|| u16::try_from(request.unit?).ok());
+    }
     let principal = crate::playhead::principal(
         &state,
         access.as_ref().map(|Extension(a)| a),
@@ -2382,8 +2431,8 @@ async fn play_stream(
     .await;
     // A report about this playback can end the relayed play behind it, as
     // it can release a debrid lease.
-    if let Some(lease_id) = addon_lease {
-        state.addon_media.name_playback(lease_id, &playback_id);
+    if let Some(lease) = addon_lease {
+        lease.commit(&playback_id);
     }
     body["playback_id"] = json!(playback_id);
     // Bind only the Brain-minted LAN capability, using the same identity as
@@ -2415,6 +2464,7 @@ async fn play_stream_inner(
         access.as_ref().map(|Extension(a)| a),
         request.device_id.as_deref(),
     );
+    request.season_intent = season_play::begin(&state, &request, device_id.as_deref()).await?;
     if let Some(confirm) = &request.confirm_pre_resolved {
         use crate::pins::{StageCaller, conflict, normalize_hash};
         let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
@@ -2468,22 +2518,14 @@ async fn play_stream_inner(
             peer,
             lan,
             hit.pin.spec.info_hash.clone(),
-            Some(hit.file.file_idx),
+            hit.file.torrent_index(),
             Some(episode),
             resolved,
             Some(hit),
         )
         .await;
     }
-    if let (Some(ep), Some(u)) = (request.episode, request.unit)
-        && u > 0
-        && u32::from(ep) != u
-    {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            format!("conflicting episode ({ep}) and unit ({u})"),
-        ));
-    }
+    check_episode_unit(request.episode, request.unit)?;
     let candidate = &request.candidate;
     if let Some(local) = resolve_local_play(
         &state,
@@ -2598,12 +2640,19 @@ async fn play_stream_inner(
             "headers": [],
         });
         if state.lan_ignition.eligible(lan, unforwarded_loopback)
-            && let Some(path) = state.lan_ignition.register(
+            // A ticket can redirect to a CDN without naming a verified
+            // debrid account. Never infer a provider from the TV's label.
+            && let Some(path) = state.lan_ignition.register_with_hint(
                 playback.direct_url.clone(),
                 Vec::new(),
                 playback.filename.as_deref(),
                 playback.size_bytes,
                 state.preflight.prober().allows_private(),
+                crate::lan_ignition::IgnitionHint {
+                    start_secs: request.start_secs,
+                    skip_head_bytes: request.skip_head_bytes,
+                    resume_byte_offset: request.resume_byte_offset,
+                },
             )
         {
             body["lan_stream_url"] =
@@ -2707,6 +2756,35 @@ async fn play_stream_inner(
     } else {
         request.season
     };
+    if let Some(hit) = request
+        .season_intent
+        .as_ref()
+        .and_then(|intent| intent.hit())
+        .cloned()
+    {
+        let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
+        let origin = crate::debrid_play::RouteOrigin::from_peer(lan, peer);
+        let (resolved, cleanup) = season_play::exact(&state, &hit, origin).await?;
+        let played = finish_debrid_play(
+            state,
+            headers,
+            owner,
+            device_id,
+            request,
+            peer,
+            lan,
+            info_hash,
+            hit.file.torrent_index(),
+            req_episode,
+            resolved,
+            Some(hit),
+        )
+        .await?;
+        if let Some(guard) = cleanup {
+            guard.keep();
+        }
+        return Ok(played);
+    }
     // Native cours linked to a TMDb show: a torrent's files follow either the
     // show's numbering (found by an IMDb/TMDb-numbered scraper, e.g. Frieren
     // cour 2 E2 = S01E30 in a S01E01..S01E38 pack) or the cour's own (a SeaDex
@@ -2853,12 +2931,21 @@ async fn finish_debrid_play(
     pin_hit: Option<velvet_proto::pins::PinHit>,
 ) -> Result<PlayOutcome, ApiError> {
     let (playback, resolved_provider, reservation, pending_created) = resolved;
+    // Unordered providers can confirm an old pin exactly without proving
+    // its stored torrent index. Keep that key for the binding alone.
+    let file_idx = if pin_hit.is_some() {
+        file_idx.filter(|i| playback.selected.as_ref().and_then(|s| s.file_idx) == Some(*i))
+    } else {
+        file_idx
+    };
     let candidate = request.candidate;
-    let (file_key, playback_id) = after_debrid_play(
+    let (file_key, playback_id, binding) = after_debrid_play(
         &state,
         &info_hash,
         candidate.as_ref(),
         &playback,
+        request.season_intent,
+        &resolved_provider,
         kind_for_media(request.media_id.as_deref(), request.season, request.episode),
         file_idx,
         (request.season, request.episode),
@@ -2867,7 +2954,7 @@ async fn finish_debrid_play(
         lan,
         peer,
     )
-    .await;
+    .await?;
     if let Some((memo_key, guard)) = pending_created {
         guard.keep();
         state.preflight.memo.publish(memo_key, playback.clone());
@@ -2893,6 +2980,9 @@ async fn finish_debrid_play(
         "playback_id": playback_id,
         "lease_id": lease_id,
     });
+    if let Some(id) = binding {
+        body["pin_playback_id"] = json!(id);
+    }
     if let Some(hit) = pin_hit {
         body["pin_hit"] = json!(hit);
     }
@@ -3409,13 +3499,15 @@ fn native_file_plan(
 /// Byte-truth bookkeeping after a successful debrid play (cache truth is
 /// updated inside the resolve flight): pick the canonical file key for the file actually served, register
 /// a playback attempt, remember the filename for subtitle lookups, and probe
-/// the container in the background. Returns the file key and the attempt id.
+/// the container in the background. Returns the file key, attempt id and any pin binding.
 #[allow(clippy::too_many_arguments)]
 async fn after_debrid_play(
     state: &Arc<BrainState>,
     info_hash: &str,
     candidate: Option<&StreamCandidate>,
     playback: &ResolvedPlayback,
+    intent: Option<crate::season::Intent>,
+    provider: &str,
     kind: MediaKind,
     file_idx: Option<u32>,
     (season, episode): (Option<u16>, Option<u16>),
@@ -3423,7 +3515,7 @@ async fn after_debrid_play(
     owner: Option<&str>,
     local_peer: bool,
     peer: Option<IpAddr>,
-) -> (Option<i64>, Option<String>) {
+) -> Result<(Option<i64>, Option<String>, Option<String>), ApiError> {
     use crate::preflight::{file_key, normalized_basename};
     // A debrid may serve another file than the index asked for when an
     // episode match wins, so a series index only keys facts when the served
@@ -3442,16 +3534,11 @@ async fn after_debrid_play(
         }
         _ => Some(file_key(kind, file_idx, season, episode)),
     };
-    let Some(key) = key else {
-        return (None, None);
+    let Some(key) = key.filter(|&k| kind == MediaKind::Movie || k != -1) else {
+        // A pack with neither an index nor episode coordinates is ambiguous.
+        season_play::resolved(state, intent, None, provider, playback).await?;
+        return Ok((None, None, None));
     };
-    if kind != MediaKind::Movie && key == -1 {
-        // A pack with neither an index nor episode coordinates: ambiguous.
-        return (None, None);
-    }
-    if let Some(name) = playback.filename.as_deref() {
-        state.preflight.remember_filename(name, info_hash, key);
-    }
     let model = match device_id {
         Some(id) => state
             .db
@@ -3462,10 +3549,18 @@ async fn after_debrid_play(
             .map(|profile| profile.model),
         None => None,
     };
+    let id = uuid::Uuid::new_v4();
+    let attempt_id = model.as_ref().map(|_| id.simple().to_string());
+    // A stale selection must not register an attempt or launch a probe.
+    let binding =
+        season_play::resolved(state, intent, attempt_id.as_deref(), provider, playback).await?;
+    if let Some(name) = playback.filename.as_deref() {
+        state.preflight.remember_filename(name, info_hash, key);
+    }
     let attempt = model.map(|model| {
         state
             .preflight
-            .register_attempt_for(info_hash, key, &model, owner)
+            .register_attempt_with_id(id, info_hash, key, &model, owner)
     });
     // Probe only from the viewer's own network: a debrid sees one public IP,
     // never the brain at home and a remote TV at once.
@@ -3494,7 +3589,7 @@ async fn after_debrid_play(
             )
             .await;
     }
-    (Some(key), attempt)
+    Ok((Some(key), attempt, binding))
 }
 
 #[derive(Deserialize)]
@@ -3735,6 +3830,7 @@ async fn playback_outcome(
     {
         state.adapters.byte_truth.invalidate_variant(key);
     }
+    let measurement = season_play::measurement(&request);
     let report = velvet_db::OutcomeReport {
         info_hash,
         file_idx,
@@ -3760,6 +3856,14 @@ async fn playback_outcome(
             .begin_info_hash_write(&report.info_hash);
         let result = write_state.db.record_release_outcome(&report).await;
         drop(write);
+        if result.is_ok()
+            && let Some(id) = attempt.as_deref()
+        {
+            write_state
+                .seasons
+                .recorded(&write_state, id, &report, measurement)
+                .await;
+        }
         if result.is_err()
             && let Some(id) = attempt.as_deref()
         {

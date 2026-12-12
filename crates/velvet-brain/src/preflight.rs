@@ -1835,7 +1835,26 @@ impl PreflightService {
         device_model: &str,
         owner: Option<&str>,
     ) -> String {
-        let id = uuid::Uuid::new_v4().simple().to_string();
+        self.register_attempt_with_id(
+            uuid::Uuid::new_v4(),
+            info_hash,
+            file_key,
+            device_model,
+            owner,
+        )
+    }
+
+    /// A bound play reserves its UUID before binding. Nothing is visible
+    /// to reporting or probes until that binding has succeeded.
+    pub(crate) fn register_attempt_with_id(
+        &self,
+        id: uuid::Uuid,
+        info_hash: &str,
+        file_key: i64,
+        device_model: &str,
+        owner: Option<&str>,
+    ) -> String {
+        let id = id.simple().to_string();
         let attempt = PlaybackAttempt {
             info_hash: normalize_hash(info_hash),
             file_key,

@@ -650,11 +650,12 @@
     return cleanString(error?.codedMessage) || null;
   }
 
-  async function apiJson(path, { method = "GET", body, signal, timeoutMs = 15000, includeSetupToken = true } = {}) {
+  async function apiJson(path, { method = "GET", body, signal, timeoutMs = 15000, includeSetupToken = true, picker = false } = {}) {
     const timeout = AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : null;
     const signals = [signal, timeout].filter(Boolean);
     const combined = signals.length > 1 && AbortSignal.any ? AbortSignal.any(signals) : signals[0];
     const extra = body !== undefined ? { "Content-Type": "application/json" } : {};
+    if (picker) extra["X-Velvet-Picker"] = "1";
     const headers = includeSetupToken ? setupHeaders(extra) : authHeaders({ Accept: "application/json", ...extra });
     const sentToken = headers.Authorization ? authToken : null;
     const init = { method, signal: combined, headers };
@@ -2840,6 +2841,7 @@
       episode: pair ? episode : null,
       stream_id: cleanString(target?.streamId),
     };
+    if (target?.seasonPick) fields.season_pick = target.seasonPick;
     // An explicit start (the viewer chose Resume or Start from beginning on the phone) means
     // the TV plays from there and never asks again. Absent, the TV keeps its own bookmark.
     if (Number.isFinite(target?.startSecs) && target.startSecs >= 0) fields.start_secs = Math.round(target.startSecs * 1000) / 1000;
@@ -3754,8 +3756,7 @@
       }
     }
     if (hasPin) {
-      const label = cleanString(detail.pinnedPack.title) || cleanString(detail.pinnedPack.pack_name) || "Pinned source pack";
-      setText($("title-pin-label"), `Pinned: ${label}`);
+      setText($("title-pin-label"), "Remembered print");
     }
   }
 
@@ -3813,26 +3814,40 @@
     }
   }
 
-  async function clearWorkPin() {
-    const workId = detail.activeWorkId;
-    if (!workId) return;
-    const btn = $("title-pin-clear");
-    if (btn) btn.disabled = true;
+  function printRevision(workId, pin) {
+    if (!Number.isSafeInteger(workId) || workId < 1 ||
+        !Number.isSafeInteger(pin?.pin_id) || pin.pin_id < 1 ||
+        !Number.isSafeInteger(pin.revision) || pin.revision < 0) return null;
+    return { workId, expected: { pin_id: pin.pin_id, revision: pin.revision } };
+  }
+
+  async function forgetPrint(btn, pin, failed = toast) {
+    if (!pin || btn.disabled) return false;
+    btn.disabled = true;
     try {
-      await apiJson(`/api/v1/pins/${encodeURIComponent(workId)}/clear`, {
+      await apiJson(`/api/v1/pins/${pin.workId}/clear`, {
         method: "POST",
-        body: {},
+        body: { cut: "default", expected: pin.expected },
         includeSetupToken: false,
         timeoutMs: 10000,
       });
-      detail.pinnedPack = null;
-      renderTitleWorkControls();
-      toast("Pinned source cleared");
-    } catch {
-      toast("Couldn’t clear pinned source");
+      if (detail.activeWorkId === pin.workId && detail.pinnedPack?.pin_id === pin.expected.pin_id &&
+          detail.pinnedPack.revision === pin.expected.revision) {
+        detail.pinnedPack = null;
+        renderTitleWorkControls();
+      }
+      toast("Print forgotten");
+      return true;
+    } catch (err) {
+      failed(err.status === 409 ? "This print changed. Open Sources again." : "Couldn’t forget this print");
+      return false;
     } finally {
-      if (btn) btn.disabled = false;
+      btn.disabled = false;
     }
+  }
+
+  function clearWorkPin() {
+    return forgetPrint($("title-pin-clear"), printRevision(detail.activeWorkId, detail.pinnedPack));
   }
 
   async function removeTitleFromHistory() {
@@ -4901,10 +4916,58 @@
     return gb >= 1 ? `${gb.toFixed(gb >= 10 ? 0 : 1)} GB` : `${Math.round(bytes / 1e6)} MB`;
   }
 
+  function airedSummary(plan) {
+    if (!Number.isInteger(plan.aired) || !Number.isInteger(plan.remaining)) return "Airing dates unknown";
+    const parts = [`${plan.aired} aired`, `${plan.remaining} from here`];
+    if (plan.future > 0 && Number.isInteger(plan.future)) parts.push(`${plan.future} unaired`);
+    if (plan.schedule_unknown) parts.push("Some dates unknown");
+    return parts.join(" · ");
+  }
+
+  function forgetButton(container, pin, onSuccess) {
+    const button = element("button", "text-button compact-link", "Forget print");
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      if (button.disabled) return;
+      haptic();
+      const restore = document.activeElement === button;
+      const failed = message => {
+        const note = element("span", "diag-row-hint", message);
+        note.setAttribute("role", "alert");
+        button.remove();
+        container.append(note);
+        if (restore) { note.tabIndex = -1; note.focus(); }
+      };
+      if (await forgetPrint(button, pin, failed)) await onSuccess(restore);
+    });
+    return button;
+  }
+
+  function showSeason(plan, gen, key) {
+    const bar = $("prints-season");
+    bar.replaceChildren();
+    bar.hidden = !plan;
+    if (!plan) return;
+    bar.append(element("span", "", airedSummary(plan)));
+    const pin = printRevision(plan.work_id, plan.remembered);
+    if (pin) {
+      bar.append(forgetButton(bar, pin, async restore => {
+        if (gen !== detail.printsGen || key !== printsKeyFor(printsTarget()) || !$("prints-sheet").open) return;
+        await loadPrints();
+        if (restore && gen + 1 === detail.printsGen && $("prints-sheet").open && document.activeElement === document.body) {
+          ($("print-list").querySelector(".print-play") || $("prints-retry")).focus();
+        }
+      }));
+    } else if (plan.forgotten) {
+      bar.append(element("span", "", "Automatic pinning off"));
+    }
+  }
+
   async function loadPrints() {
     const target = printsTarget();
     const status = $("prints-status");
     const list = $("print-list");
+    showSeason(null);
     $("prints-retry").hidden = true;
     if (!target) {
       setText(status, "Pick an episode first.");
@@ -4924,6 +4987,7 @@
       const dest = printsDestMode();
       const res = await apiJson("/api/v1/streams/resolve", {
         method: "POST",
+        picker: dest === "tv",
         body: streamResolveBody(
           detail.title,
           target,
@@ -4936,19 +5000,49 @@
         includeSetupToken: false,
       });
       if (gen !== detail.printsGen) return;
-      const candidates = (Array.isArray(res?.candidates) ? res.candidates : [])
-        .filter((c) => c && cleanString(c.id))
-        .slice(0, 40);
+      // Bind by input position before filtering and sorting. IDs need not
+      // be unique across suppliers. Never join on a display name.
+      const evidence = new Map();
+      if (dest === "tv" && (target.episode != null || target.unit != null)) {
+        const plan = res?.season_plan;
+        if (Array.isArray(plan?.sources)) {
+          showSeason(plan, gen, key);
+          for (const row of plan.sources) {
+            const candidate = Number.isSafeInteger(row?.index) && res.candidates?.[row.index];
+            if (candidate) evidence.set(candidate, row);
+          }
+        }
+      }
+      const all = (Array.isArray(res?.candidates) ? res.candidates : []).filter((c) => c && cleanString(c.id));
+      const candidates = all.slice(0, 40);
+      const ids = new Set(), repeated = new Set();
+      // Include hidden rows. Watch Here and older TVs only receive the id,
+      // so a duplicate outside the sheet can still change the selected file.
+      for (const c of all) {
+        const id = cleanString(c.id);
+        if (ids.has(id)) repeated.add(id);
+        ids.add(id);
+      }
       if (!candidates.length) {
         list.replaceChildren();
         setText(status, "No prints found for this one yet.");
         return;
       }
-      const autoId = cleanString(res?.auto_play?.id);
+      const best = cleanString(res?.auto_play?.id);
+      const autoId = repeated.has(best) ? null : best;
       // The TV's own pick leads, so "best first" is literally true.
       candidates.sort((a, b) => Number(b.id === autoId) - Number(a.id === autoId));
       setText(status, `${candidates.length} print${candidates.length === 1 ? "" : "s"}, best first`);
-      list.replaceChildren(...candidates.map((c) => printRow(c, target, c.id === autoId, gen, key)));
+      list.replaceChildren(...candidates.map(c => {
+        const row = evidence.get(c);
+        const pick = cleanString(row?.pick_id);
+        // v0.1.2 TVs use only stream_id. Give them a unique raw id, never
+        // a duplicate that could play the wrong file. New TVs always check
+        // the exact pick against their own fresh resolve when supplied.
+        const id = cleanString(c.id);
+        const legacy = repeated.has(id) || (row?.remembered && !pick) ? pick : id;
+        return printRow(c, target, c.id === autoId, gen, key, row?.line, legacy, pick);
+      }));
     } catch (error) {
       if (gen !== detail.printsGen || abort.signal.aborted) return;
       list.replaceChildren();
@@ -4962,7 +5056,7 @@
     }
   }
 
-  function printRow(candidate, target, isBest, gen, key) {
+  function printRow(candidate, target, isBest, gen, key, seasonLine, streamId, seasonPick) {
     const row = element("li", "print");
     if (candidate.veto) row.dataset.veto = "true";
     const button = element("button", "print-play");
@@ -4982,10 +5076,18 @@
       !candidate.cached && Number.isInteger(candidate.seeders) && candidate.seeders > 0 ? `${candidate.seeders} seeders` : null,
     ].filter(Boolean).join(" · ");
     button.append(top, name);
+    if (seasonLine) button.append(element("span", "print-season", seasonLine));
     if (facts) button.append(element("span", "print-facts", facts));
     const why = cleanString(candidate.veto_line) || cleanString(candidate.provenance);
     if (why) button.append(element("span", "print-why", why));
-    tvLabel(button, { prefix: "Play this print", lead: `${printBadges(candidate).join(", ")}. ${name.textContent}. `, aria: true });
+    if (!streamId) {
+      button.disabled = true;
+      button.append(element("span", "print-why", "Can’t identify this print. Choose another source."));
+      row.append(button);
+      return row;
+    }
+    const evidence = seasonLine ? `${seasonLine}. ` : "";
+    tvLabel(button, { prefix: "Play this print", lead: `${printBadges(candidate).join(", ")}. ${name.textContent}. ${evidence}`, aria: true });
     button.addEventListener("click", () => {
       // A print is a file for one episode, ranked for one TV: never send it
       // once the selection or the TV has moved on.
@@ -4994,7 +5096,7 @@
         loadPrints();
         return;
       }
-      const exact = { ...target, streamId: candidate.id };
+      const exact = { ...target, streamId, seasonPick };
       const dest = printsDestMode();
       const markSent = () => {
         row.dataset.sent = "true";
@@ -6823,6 +6925,7 @@
   let diagnosticsReqId = 0;
   let diagnosticsProbing = false;
   let lanTelemetryData = null;
+  let seasonData = null;
 
   /* Stream sources: custom Stremio addons. Their URLs embed debrid keys, so the only copy a URL
    * ever has on this page is the password input the viewer typed it into. */
@@ -11803,6 +11906,63 @@
     return note;
   }
 
+  // Only counters, public status labels and coordinates belong here. The
+  // picker line, opaque offer and supplier payload are deliberately ignored.
+  function seasonCard(data) {
+    if (!Array.isArray(data?.plans) || !Array.isArray(data.remembered)) return null;
+    const card = element("section", "diag-card");
+    card.append(element("h3", "diag-card-title", "Season playback"));
+    const list = element("ul", "diag-list");
+    const count = v => Number.isSafeInteger(v) && v >= 0 ? v : "–";
+    const work = id => Number.isSafeInteger(id) && id > 0 ? `Work ${id}` : "Unmapped work";
+    const statuses = { inspected: "Files checked", partial: "Partial list", unavailable: "Unavailable", saved: "Saved list" };
+    for (const plan of data.plans.slice(0, 8)) {
+      if (!plan || !Array.isArray(plan.sources)) continue;
+      const item = element("li", "diag-row");
+      const part = plan.season == null ? "Cour" : `S${count(plan.season)}`;
+      item.append(element("h4", "diag-row-name", `${work(plan.work_id)} · ${part} E${count(plan.episode)}`));
+      item.append(element("p", "diag-row-msg", airedSummary(plan)));
+      if (plan.forgotten) item.append(element("p", "diag-row-hint", "Automatic pinning off"));
+      for (const row of plan.sources.slice(0, 3)) {
+        if (!Number.isSafeInteger(row?.index) || row.index < 0) continue;
+        const status = Object.prototype.hasOwnProperty.call(statuses, row.inventory) ? statuses[row.inventory] : "Inventory unknown";
+        const bits = [`Source ${row.index + 1}`, status];
+        if (row.remembered) bits.push("Remembered");
+        if (["inspected", "partial", "saved"].includes(row.inventory)) {
+          bits.push(`${count(row.files)} files`, `${count(row.run)} in a row`, `${count(row.likely)} likely to play`);
+          // A path-only play can lack a matching per-file report on this model.
+          if (Number.isSafeInteger(row.played) && row.played > 0) bits.push(`${row.played} reported OK`);
+        }
+        for (const [units, label] of [[row.gaps, "Missing"], [row.unknown, "Unknown"], [row.missing_tracks, "Missing tracks"], [row.blocked, "Blocked"]]) {
+          if (!Array.isArray(units) || !units.length) continue;
+          const first = units.slice(0, 4).map(v => "E" + count(v)).join(", ");
+          bits.push(`${label} ${first}${units.length > 4 ? "…" : ""}`);
+        }
+        item.append(element("p", "diag-row-msg", bits.join(" · ")));
+      }
+      list.append(item);
+    }
+    for (const saved of data.remembered.slice(0, 16)) {
+      const pin = printRevision(saved?.work_id, saved?.expected);
+      if (!pin) continue;
+      const item = element("li", "diag-row");
+      const top = element("div", "diag-row-top");
+      const label = work(pin.workId);
+      const clear = forgetButton(top, pin, async restore => {
+        await loadDiagnostics();
+        if (restore && setupSheet.open && activeSetupTab === "diagnostics" && document.activeElement === document.body) {
+          $("tab-diagnostics").focus();
+        }
+      });
+      clear.setAttribute("aria-label", `Forget print for ${label}`);
+      top.append(element("span", "diag-row-name", `${label} · Remembered`), clear);
+      item.append(top);
+      list.append(item);
+    }
+    card.append(list.children.length ? list : element("p", "empty-note", "No recent season plans or remembered prints."));
+    return card;
+  }
+
   function renderDiagnostics() {
     const container = $("diag-content");
     const copyBtn = $("diag-copy");
@@ -12219,6 +12379,8 @@
       }
     }
     cards.push(tvCard);
+    const season = seasonCard(seasonData);
+    if (season) cards.push(season);
 
     // 5. Recent Stream Resolves
     const resolves = Array.isArray(d.recent_resolves) ? d.recent_resolves : [];
@@ -12287,9 +12449,10 @@
 
     try {
       const path = probe ? "/api/v1/diagnostics?probe=1" : "/api/v1/diagnostics";
-      const [data, lanRes] = await Promise.all([
+      const [data, lanRes, plans] = await Promise.all([
         apiJson(path, { timeoutMs: probe ? 30000 : 12000 }),
         apiJson("/api/v1/streams/lan/telemetry", { timeoutMs: 6000 }).catch(() => null),
+        apiJson("/api/v1/season-plans", { timeoutMs: 3000, includeSetupToken: false }).catch(() => null),
       ]);
       if (reqId !== diagnosticsReqId) return;
       diagnosticsData = data;
@@ -12301,6 +12464,7 @@
         if (dev.telemetry && typeof dev.telemetry === "object") live.telemetry = dev.telemetry;
       }
       lanTelemetryData = lanRes;
+      seasonData = plans;
       if (probe) diagnosticsProbed = true;
       if (setupToken) setupTokenPromptReason = null;
       if (setupStatus) setupStatus.setup_unlocked = true;

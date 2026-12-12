@@ -1906,6 +1906,7 @@ async fn forced_nfo_swap_refreshes_cached_and_in_flight_resolves_and_play() {
             movie_request(222),
             None,
             crate::preflight::budget::Priority::Interactive,
+            crate::season::Mode::Interactive,
             || {
                 let once = swap.take();
                 async move {

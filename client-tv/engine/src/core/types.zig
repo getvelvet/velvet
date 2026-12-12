@@ -471,6 +471,7 @@ pub const StreamCandidate = struct {
     /// The Print: "4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux" (tokens only).
     print: ?[]u8 = null,
     veto_line: ?[]u8 = null,
+    season_line: ?[]u8 = null,
     release_group: ?[]u8 = null,
 
     /// `why & 1`: the Print was read from the file itself rather than the release name.
@@ -488,12 +489,14 @@ pub const StreamCandidate = struct {
         if (self.provenance) |s| allocator.free(s);
         if (self.print) |s| allocator.free(s);
         if (self.veto_line) |s| allocator.free(s);
+        if (self.season_line) |s| allocator.free(s);
         if (self.release_group) |s| allocator.free(s);
         self.parsed.deinit(allocator);
     }
 };
 
 pub const StreamResolveResponse = struct {
+    can_forget_print: bool = false,
     elapsed_ms: u64 = 0,
     candidates: []StreamCandidate = &.{},
     media_id: ?[]u8 = null,

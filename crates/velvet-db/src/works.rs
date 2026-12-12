@@ -2652,10 +2652,7 @@ impl Ord for OrderedF64 {
 /// are excluded. Equally supported aliases (same state, provenance class,
 /// tier, and confidence) of different works are ambiguous, as are several
 /// spanned-only works without a hint: Velvet never guesses an identity.
-pub(crate) fn choose_alias(
-    mut candidates: Vec<EntityAlias>,
-    hint: Option<EpisodeHint>,
-) -> Resolution {
+pub fn choose_alias(mut candidates: Vec<EntityAlias>, hint: Option<EpisodeHint>) -> Resolution {
     // An empty hint (no season, no episode) carries no information: it must
     // resolve exactly like no hint at all.
     let hint = hint.filter(|h| h.season.is_some() || h.episode.is_some());

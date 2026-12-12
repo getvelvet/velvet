@@ -474,6 +474,7 @@ fn candidate(r: *Cursor, out: *types.StreamCandidate) Error!void {
         provenance,
         print,
         veto_line,
+        season_line,
         release_group,
     };
     while (try r.field(Key, &obj)) |key| switch (key) {
@@ -494,6 +495,7 @@ fn candidate(r: *Cursor, out: *types.StreamCandidate) Error!void {
         .provenance => out.provenance = try r.optString(),
         .print => out.print = try r.optString(),
         .veto_line => out.veto_line = try r.optString(),
+        .season_line => out.season_line = try r.optString(),
         .release_group => out.release_group = try r.optString(),
     };
     try defaultString(r.a, &out.parsed.codec, "HEVC");
@@ -512,6 +514,7 @@ pub fn parseStreamResolveResponse(a: Allocator, bytes: []const u8) !types.Stream
     defer obj.deinit(a);
     const Key = enum {
         close,
+        can_forget_print,
         candidates,
         elapsed_ms,
         media_id,
@@ -532,6 +535,7 @@ pub fn parseStreamResolveResponse(a: Allocator, bytes: []const u8) !types.Stream
         }
         switch (key) {
             .close => out.close = (try r.boolean()) orelse false,
+            .can_forget_print => out.can_forget_print = (try r.boolean()) orelse false,
             .candidates => out.candidates = try objectList(&r, types.StreamCandidate, candidate, 36),
             .elapsed_ms => out.elapsed_ms = (try r.uint(u64, std.math.maxInt(u64))) orelse 0,
             .media_id => out.media_id = try r.optString(),

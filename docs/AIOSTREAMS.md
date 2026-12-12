@@ -158,6 +158,12 @@ and FFmpeg's loopback input use the shared viewer limits. Neither receives an
 upstream link. A phone taking over a TV stream can hold the same file without
 resolving it a second time. Ending one session drops that session's hold.
 
+After a successful ticket redirects to a public CDN, Watch Here can still
+try another provider if the browser needs a handoff. It won't spend another
+grab on the same addon. For a relayed file it keeps that file for handoff.
+Direct LAN playback forwards the TV's resume hints. A CDN redirect alone
+doesn't identify the underlying debrid account.
+
 Container probes and embedded subtitle windows use bounded range reads and
 a separate pool of four slots. A container probe has up to ten seconds within
 the play deadline. FFmpeg gets a 25-second input timeout for an addon.

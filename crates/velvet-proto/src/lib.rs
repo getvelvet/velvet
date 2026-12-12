@@ -1,5 +1,6 @@
 pub mod anime;
 pub mod pins;
+pub mod season;
 pub mod timeline;
 
 use chrono::{DateTime, Utc};
@@ -771,6 +772,8 @@ pub struct StreamResolveRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamResolveResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_plan: Option<season::SeasonPlan>,
     pub elapsed_ms: u64,
     pub auto_play: Option<StreamCandidate>,
     pub candidates: Vec<StreamCandidate>,
@@ -905,6 +908,10 @@ pub enum RemoteEvent {
         season: Option<u16>,
         episode: Option<u16>,
         stream_id: Option<String>,
+        /// Scope a phone selection to the same print on the TV's own resolve.
+        /// Capable TVs must prefer this over the legacy stream id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        season_pick: Option<String>,
         /// Start here instead of the stored bookmark (a Throw back from a phone
         /// lands on its exact playhead). Additive: older TVs ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]

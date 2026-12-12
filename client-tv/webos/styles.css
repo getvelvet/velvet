@@ -2364,6 +2364,15 @@ body.playing .app {
   color: var(--dye-muted);
 }
 
+.picker-season {
+  margin-top: 14px;
+  line-height: 30px;
+  min-height: 30px;
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
 .picker-print {
   margin-top: 14px;
   padding-top: 14px;

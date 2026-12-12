@@ -110,6 +110,20 @@ impl VelvetDb {
         external_id: &str,
         hint: Option<EpisodeHint>,
     ) -> Result<Option<Resolution>> {
+        Ok(self
+            .scrape_aliases_for_external(namespace, entity_kind, external_id)
+            .await?
+            .map(|candidates| choose_alias(candidates, hint)))
+    }
+
+    /// One bounded probe for a whole season. Callers validating an episode
+    /// range must see competing spans without issuing a query per episode.
+    pub async fn scrape_aliases_for_external(
+        &self,
+        namespace: &str,
+        entity_kind: &str,
+        external_id: &str,
+    ) -> Result<Option<Vec<EntityAlias>>> {
         // Probe exactly the key the resolution below reads.
         let external_id = if namespace == "imdb" {
             external_id.trim().to_ascii_lowercase()
@@ -140,7 +154,7 @@ impl VelvetDb {
             return Ok(None);
         }
         candidates.sort_by_key(|a| a.alias_id);
-        Ok(Some(choose_alias(candidates, hint)))
+        Ok(Some(candidates))
     }
 
     /// Aliases a work holds, at most [`MAX_WORK_ALIASES`] of them read by

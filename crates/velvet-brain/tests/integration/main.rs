@@ -12,6 +12,7 @@ mod debrid_routes_e2e;
 mod evidence_lens_e2e;
 mod plugin_hot_install_e2e;
 mod resolve_e2e;
+mod season_e2e;
 mod setup_local_and_plugins_e2e;
 mod shelves_e2e;
 mod wave3a_connections_e2e;

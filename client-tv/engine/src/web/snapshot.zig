@@ -656,6 +656,8 @@ fn writePicker(s: *const AppState, w: anytype) !void {
     if (s.source_picker.response) |*resp| try w.print("{d}", .{resp.elapsed_ms}) else try w.writeAll("0");
     try w.writeAll(",\"optical_room\":");
     try jbool(w, s.effectiveAudioOutput() == .optical_spdif);
+    try w.writeAll(",\"can_forget_print\":");
+    try jbool(w, s.source_picker.canForgetPrint());
     try w.writeAll(",\"candidates\":[");
     if (s.source_picker.response) |*resp| {
         for (resp.candidates, 0..) |*c, i| {
@@ -690,6 +692,8 @@ fn writePicker(s: *const AppState, w: anytype) !void {
             try jstr(w, c.debrid_provider orelse c.provider);
             try w.writeAll(",\"optical_badge\":");
             try jstr(w, c.optical_badge.label());
+            try w.writeAll(",\"season_line\":");
+            try jopt(w, c.season_line);
             try w.writeAll(",\"print\":");
             try jopt(w, c.print);
             try w.writeAll(",\"provenance\":");

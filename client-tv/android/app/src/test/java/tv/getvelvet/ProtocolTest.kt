@@ -68,6 +68,16 @@ class ProtocolTest {
     }
 
     @Test
+    fun remotePhonePickPrefersExactIdentityOverTheLegacyId() {
+        val command = JSONObject("""{"type":"play_media","target_device_id":"tv-1","media_id":"series:9",
+            "season":1,"episode":3,"stream_id":"candidate","start_secs":42}""")
+        fun parse() = RemoteCommand.parse(command.toString(), "tv-1")
+        assertEquals(RemoteCommand.PlayMedia("series:9", 1, 3, "candidate", 42.0), parse())
+        command.put("season_pick", "season:bound")
+        assertEquals(RemoteCommand.PlayMedia("series:9", 1, 3, "season:bound", 42.0), parse())
+    }
+
+    @Test
     fun dpadCodesMatchTheJniContract() {
         assertEquals((0..11).toList(), DpadAction.entries.map { it.code })
         assertEquals(
@@ -265,6 +275,27 @@ class ProtocolTest {
 
         val blankFilename = ctx.subtitleSearchRequest(listOf("en"), "   ")
         assertTrue(!blankFilename.has("filename"))
+    }
+
+    @Test
+    fun seasonPickIsScopedToOneCandidateEvenWhenTheSupplierRepeatedItsId() {
+        val response = JSONObject("""{
+            "candidates":[{"id":"reused","filename":"A/E02.mkv"},{"id":"reused","filename":"B/E02.mkv"}],
+            "season_plan":{"work_id":71,"remembered":{"pin_id":8,"revision":3},"sources":[
+                {"index":0,"choice":"token-a","pick_id":"season:first"},
+                {"index":1,"choice":"token-b","pick_id":"season:second","remembered":true}
+            ]}}""")
+        SeasonPlayback.attach(response)
+        val engine = JSONObject(StreamPayloads.prepareForEngine(response))
+        val pick = engine.getJSONArray("candidates").getJSONObject(1).getString("id")
+        assertEquals("season:second", pick)
+        assertNull(StreamPayloads.findCandidate(response, null, "reused"))
+        assertNull(StreamPayloads.findCandidate(response, null, "season:changed"))
+        val chosen = requireNotNull(StreamPayloads.findCandidate(response, null, pick))
+        assertEquals("reused", chosen.getString("id"))
+        assertEquals("B/E02.mkv", chosen.getString("filename"))
+        assertEquals("token-b", chosen.getString("season_choice"))
+        assertTrue(SeasonPlayback.bound(chosen))
     }
 
     @Test

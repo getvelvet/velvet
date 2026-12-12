@@ -227,6 +227,7 @@ class ShellSeamTest {
                         "items":[{"id":"movie:693134","kind":"movie","title":"Dune: Part Two","poster_path":"/art/d2.jpg"}]}""",
                     )
                     path == "/api/v1/streams/resolve" -> resolveReply()
+                    path == "/api/v1/pins/71/clear" -> MockResponse().setResponseCode(204)
                     path == "/api/v1/pins/71/resolve?stage_for_play=true" -> stageReply()
                     path == "/api/v1/streams/play" -> playStreamReply(bodyText)
                     path == "/api/v1/media/movie:444" -> staleMediaReply()
@@ -1629,7 +1630,81 @@ class ShellSeamTest {
                     "confidence":1.0,"span":{"unit_kind":"episode","unit_start":2,"unit_end":2}}}}""")
     }
 
-    private fun pinQueue(): PlaybackSeriesQueue {
+    private fun withPlan(response: JSONObject): JSONObject {
+        val candidate = response.getJSONArray("candidates").getJSONObject(0)
+        candidate.remove("file_idx")
+        return response.put("season_plan", JSONObject("""{"work_id":71,"remembered":{"pin_id":8,"revision":0},
+            "sources":[{"index":0,"line":"Remembered · E2–5","remembered":true,
+                "choice":"scoped-choice","pick_id":"season:bound"}]}"""))
+    }
+
+    @Test
+    fun phonePickUsesTheCurrentOfferAndRejectsADifferentFileWithTheSameBasename() {
+        val response = withPlan(JSONObject("""{"candidates":[
+            {"id":"dup","provider":"test","debrid_provider":"premiumize","filename":"$pinPath",
+             "info_hash":"$pinHash","size_bytes":999,"cached":true,"score":100},
+            {"id":"dup","provider":"other","debrid_provider":"premiumize","filename":"Other/E02.mkv",
+             "info_hash":"$pinHash","size_bytes":999,"cached":true,"score":100}
+        ]}"""))
+        response.put("auto_play", response.getJSONArray("candidates").getJSONObject(1))
+        resolveReply = { json(response.toString()) }
+        val hit = pinStage().getJSONObject("pin_hit")
+        hit.getJSONObject("unit").put("season_num", 1)
+        val file = hit.getJSONObject("file").put("path_only", true).put("file_path", "Other/E02.mkv")
+        playStreamReply = {
+            json(JSONObject().put("direct_url", server.url("/supplier.mp4").toString()).put("lease_id", "rejected")
+                .put("playback_id", "0102").put("pin_playback_id", "01-02").put("pin_hit", hit).toString())
+        }
+        fun pick(id: String) = command("""{"cmd":"play_media","media_id":"series:1","season":1,
+            "episode":2,"stream_id":"season:$id"}""")
+        pick("expired")
+        await("stale pick goes to Sources") { engine.streams.isNotEmpty() }
+        assertFalse(saw(playRequest))
+        pick("bound")
+        await("reject conflicting file") { released("rejected") == 1 }
+        assertFalse(engine.playback?.playing == true)
+        val body = JSONObject(requests.single { it.first == playRequest }.second)
+        assertEquals("dup", body.getString("stream_id"))
+        assertEquals("scoped-choice", body.getString("season_choice"))
+        assertTrue(body.getBoolean("manual_choice"))
+        assertEquals(pinPath, body.getJSONObject("candidate").getString("filename"))
+        file.put("file_path", pinPath)
+        playStreamReply = {
+            json(JSONObject().put("direct_url", server.url("/supplier.mp4").toString()).put("lease_id", "accepted")
+                .put("playback_id", "0304").put("pin_playback_id", "03-04").put("pin_hit", hit).toString())
+        }
+        pick("bound")
+        await("adopt exact file") { playback.session?.brainPlaybackId == "0304" }
+        assertEquals(2, requests.count { it.first == playRequest })
+    }
+
+    @Test
+    fun forgetThePrintShownByThisPickerOnceAndKeepThePlaybackOfferOffZig() {
+        val picker = withPlan(JSONObject("""{"candidates":[{"id":"test:1","info_hash":"$pinHash",
+            "filename":"$pinPath","debrid_provider":"premiumize","score":25,"cached":true}]}"""))
+        resolveReply = { json(picker.toString()) }
+        command("""{"cmd":"play_media","media_id":"series:1","season":1,"episode":2}""")
+        await("choice") { engine.streams.isNotEmpty() }
+        val response = engine.streams.single()
+        assertEquals("Remembered · E2–5", response.getJSONArray("candidates").getJSONObject(0).getString("season_line"))
+        assertTrue(response.getBoolean("can_forget_print"))
+        assertFalse(response.toString().contains("scoped-choice"))
+        val id = response.getLong("resolve_id")
+        val path = "POST /api/v1/pins/71/clear"
+        command("""{"cmd":"forget_print","resolve_id":${id + 1}}""")
+        settle()
+        assertFalse(saw(path))
+        repeat(2) { command("""{"cmd":"forget_print","resolve_id":$id}""") }
+        await("forget") { saw(path) }
+        settle()
+        val body = JSONObject(requests.single { it.first == path }.second)
+        assertEquals("default", body.getString("cut"))
+        assertEquals(8L, body.getJSONObject("expected").getLong("pin_id"))
+        assertEquals(0L, body.getJSONObject("expected").getLong("revision"))
+        assertFalse(saw(playRequest))
+    }
+
+    private fun pinQueue(pathOnly: Boolean = false): PlaybackSeriesQueue {
         val home = """{"rails":[{"id":"popular","items":[
             {"id":"work:71","work_id":71,"kind":"anime","title":"Show"}]}]}"""
         activity.onHome(home, JSONObject(home), false)
@@ -1646,6 +1721,7 @@ class ShellSeamTest {
             "codec":"HEVC","audio":"AAC","channels":"2.0","hdr":"SDR","is_remux":false,"is_webdl":true,"is_cam":false}}""")
         val response = JSONObject().put("elapsed_ms", 5).put("auto_play", candidate)
             .put("candidates", org.json.JSONArray().put(candidate))
+        if (pathOnly) withPlan(response)
         requests.clear()
         resolveReply = { json(response.toString()) }
         creditsTick(queue, 1000.0 - queue.creditsWindowSecs(1000.0) - 10.0)
@@ -1674,6 +1750,46 @@ class ShellSeamTest {
             isAccessible = true
             get(activity) != null
         }
+    }
+
+    @Test
+    fun creditsForPathOnlyInventoryKeepTheLocalKeyInsideTheConfirmation() {
+        val queue = pinQueue(pathOnly = true)
+        fun staged() = pinStage().apply {
+            getJSONObject("pin_hit").getJSONObject("file").put("path_only", true).put("file_idx", 44)
+        }
+        stageReply = { json(staged().toString()) }
+        creditsTick(queue)
+        awaitStage()
+        playStreamReply = {
+            json(JSONObject().put("direct_url", server.url("/supplier.mp4").toString()).put("lease_id", "active")
+                .put("playback_id", "next").put("pin_hit", staged().getJSONObject("pin_hit")).toString())
+        }
+        commitPin()
+        await("bound") { playback.session?.brainPlaybackId == "next" }
+        val body = JSONObject(requests.single { it.first == playRequest }.second)
+        assertTrue(body.isNull("file_idx"))
+        assertEquals("scoped-choice", body.getString("season_choice"))
+        assertTrue(body.getJSONObject("candidate").isNull("file_idx"))
+        assertEquals(44L, body.getJSONObject("confirm_pre_resolved").getJSONObject("selection").getLong("file_idx"))
+    }
+
+    @Test
+    fun sameFileFromANewerPinCannotReplaceThePreResolvedNextEpisode() {
+        val queue = pinQueue(pathOnly = true)
+        stageReply = {
+            json(pinStage().apply {
+                getJSONObject("pin_hit").getJSONObject("file").put("path_only", true).put("file_idx", 44)
+                getJSONObject("pin_hit").getJSONObject("pin").put("revision", 2)
+            }.toString())
+        }
+        creditsTick(queue)
+        await("release changed stage") { released("temporary") == 1 }
+        assertFalse(saw(playRequest))
+        assertNull(MainActivity::class.java.getDeclaredField("stagedPin").run {
+            isAccessible = true
+            get(activity)
+        })
     }
 
     @Test

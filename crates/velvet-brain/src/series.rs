@@ -1463,6 +1463,42 @@ fn season_cache_key(tmdb_id: u64, season: u16) -> String {
     format!("tmdb:tv:{tmdb_id}:s:{season}")
 }
 
+/// Use only the existing detail cache. A planned count cannot tell us which
+/// episodes have aired, and a partial season page cannot supply its own total.
+pub(crate) async fn cached_season_dates(
+    state: &BrainState,
+    tmdb_id: u64,
+    season: u16,
+) -> Option<(u16, Vec<(u16, Option<NaiveDate>)>)> {
+    let now = Utc::now();
+    let count = state
+        .db
+        .kv_get_with_updated_at(&format!("tmdb:tv:{tmdb_id}"))
+        .await
+        .ok()?
+        .filter(|(show, updated)| velvet_db::is_fresh(*updated, now, show_ttl_secs(show)))
+        .and_then(|(show, _)| serde_json::from_str::<TmdbShowSummary>(&show).ok())
+        .map_or(0, |show| show.episode_count(season));
+    let (page, updated) = state
+        .db
+        .kv_get_with_updated_at(&season_cache_key(tmdb_id, season))
+        .await
+        .ok()??;
+    if !velvet_db::is_fresh(updated, now, season_ttl_secs(&page)) {
+        return None;
+    }
+    let page = serde_json::from_str::<TmdbSeasonDetail>(&page).ok()?;
+    let dates = page
+        .episodes
+        .into_iter()
+        .map(|ep| {
+            (ep.season_number.unwrap_or(season) == season && ep.episode_number > 0)
+                .then(|| (ep.episode_number, parse_air_date(ep.air_date.as_deref())))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((count, dates))
+}
+
 /// Use the same episode numbering as the detail screen without fetching TMDb on the resolve path.
 pub(crate) async fn cached_episode_runtime_secs(
     state: &BrainState,

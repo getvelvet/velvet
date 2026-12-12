@@ -614,6 +614,15 @@ class PlaybackSeriesQueue(
         return nxt
     }
 
+    var printGeneration: Long = 0
+        private set
+
+    fun forgetPreResolved() {
+        printGeneration++
+        preResolveInFlightKey = null
+        preResolved = null
+    }
+
     fun markPreResolveInFlight(season: Int, episode: Int) {
         preResolveInFlightKey = targetKey(seriesId, season, episode)
     }

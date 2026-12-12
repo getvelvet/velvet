@@ -306,6 +306,17 @@ pub const SourcePickerState = struct {
         if (reduced_motion) self.print_fade.snap(false) else self.print_fade.set(false);
     }
 
+    pub fn canForgetPrint(self: *const SourcePickerState) bool {
+        const resp = self.response orelse return false;
+        return resp.can_forget_print and self.resolve_id != null and !self.loading;
+    }
+
+    pub fn hasSeasonLine(self: *const SourcePickerState) bool {
+        const resp = self.response orelse return false;
+        for (resp.candidates) |cand| if (cand.season_line != null) return true;
+        return false;
+    }
+
     /// Candidate whose Print the slot shows (null while the slot is empty).
     pub fn printCandidate(self: *const SourcePickerState) ?*const types.StreamCandidate {
         if (!self.print_fade.visible()) return null;
@@ -7512,6 +7523,13 @@ pub const AppState = struct {
                         self.closeSourcePicker();
                     }
                 }
+            },
+            .long_select => {
+                if (!self.source_picker.canForgetPrint()) return;
+                var buf: [96]u8 = undefined;
+                const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"forget_print\",\"resolve_id\":{d}}}", .{self.source_picker.resolve_id.?}) catch return;
+                self.pushCommand(cmd);
+                self.closeSourcePicker();
             },
             .back => self.closeSourcePicker(),
             else => {},

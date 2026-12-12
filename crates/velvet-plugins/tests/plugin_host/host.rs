@@ -3698,9 +3698,7 @@ async fn debrid_v2_probe_is_contained_by_read_only_mode_and_allowances() {
     let lied = host.resolve_debrid_on("realdebrid", HASH_A, &exact).await;
     assert_eq!(
         lied.result.unwrap_err(),
-        velvet_plugins::DebridFailure::Host(
-            "served file does not match the exact selection".into()
-        )
+        velvet_plugins::DebridFailure::SelectionMismatch
     );
 }
 

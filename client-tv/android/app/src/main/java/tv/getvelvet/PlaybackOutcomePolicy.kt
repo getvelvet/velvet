@@ -26,3 +26,34 @@ object PlaybackOutcomePolicy {
 
     fun clampTickDeltaMs(deltaMs: Long): Long = deltaMs.coerceIn(0L, MAX_TICK_DELTA_MS)
 }
+
+/** Only continuous progress of the expected feature counts toward an outcome.
+ * Interruptions keep earned time, but neither a wait nor a seek bridges ticks. */
+internal class OutcomeWatch {
+    private var totalMs = 0L
+    private var previousMs: Long? = null
+    private var previousPosition = 0L
+
+    fun reset() {
+        totalMs = 0L
+        interrupt()
+    }
+
+    fun interrupt() {
+        previousMs = null
+    }
+
+    fun sample(nowMs: Long, positionMs: Long, playing: Boolean, expected: Boolean): Double? {
+        if (!playing || !expected || positionMs < 0L) {
+            interrupt()
+            return null
+        }
+        previousMs?.let { last ->
+            val progress = (positionMs - previousPosition).coerceAtLeast(0L)
+            totalMs += minOf(progress, PlaybackOutcomePolicy.clampTickDeltaMs(nowMs - last))
+        }
+        previousMs = nowMs
+        previousPosition = positionMs
+        return totalMs / 1000.0
+    }
+}
