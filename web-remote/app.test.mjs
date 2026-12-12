@@ -6315,3 +6315,147 @@ test("D5-07: Settings Preferences TV Audio Output hydrates from device_list, sur
   const cardIds = remote.elementById("prefs-tv-audio-list").children.map((c) => c.children[0].children[0].textContent);
   assert.ok(cardIds.includes("Bedroom"), "newly connected TV must appear in Preferences even after Diagnostics loaded");
 });
+
+test("Diagnostics renders Media servers card with Needs attention pill, Degraded status, adapter next steps, and plain-text escaping", async () => {
+  const evilName = "<img src=x onerror=alert(1)>";
+  const evilProblem = "adapter response exceeded size cap <script>alert(1)</script>";
+  const { remote, api } = sourcesRemote({
+    "GET /api/v1/diagnostics": () => jsonReply(200, {
+      brain_name: "Living Room Brain",
+      needs_setup: false,
+      slots: [{ slot: "tmdb", label: "TMDb", role: "catalog", configured: true, status: "ok" }],
+      plugins: [],
+      devices: [],
+      adapters: [
+        {
+          ...SERVER_JELLY,
+          id: "den-jellyfin",
+          kind: "jellyfin",
+          name: "Den",
+          origin: "http://192.168.1.20:8096",
+          enabled: true,
+          status: "invalid",
+          problem: "adapter response exceeded size cap",
+        },
+        {
+          ...SERVER_JELLY,
+          id: "untrusted-jf",
+          kind: "jellyfin",
+          name: evilName,
+          origin: "https://jf.example.com",
+          enabled: true,
+          status: "invalid",
+          problem: evilProblem,
+        },
+      ],
+    }),
+  });
+
+  api.setActiveSetupTab("diagnostics", { load: true });
+  await settle();
+
+  const diag = remote.elementById("diag-content");
+  const cards = byClass(diag, "diag-card");
+  const cardByTitle = (title) => cards.find((c) => byClass(c, "diag-card-title")[0]?.textContent === title);
+
+  // Overall status becomes Degraded (tab badge + Brain summary pill).
+  const summaryCard = cardByTitle("Living Room Brain");
+  assert.ok(summaryCard, "summary card should render");
+  const overallPill = byClass(summaryCard, "status-pill")[0];
+  assert.equal(overallPill.textContent, "Degraded");
+  assert.equal(overallPill.dataset.tone, "warn");
+  assert.equal(remote.elementById("tab-diag-badge").hidden, false);
+  assert.equal(remote.elementById("tab-diag-badge").textContent, "Degraded");
+
+  // Next steps surface the adapter problem rather than claiming it could not be reached.
+  const stepsCard = cardByTitle("Next steps");
+  assert.ok(stepsCard, "Next steps card should render for invalid adapter");
+  const stepItems = byClass(stepsCard, "next-steps-list")[0].children;
+  const stepTexts = stepItems.map((li) => li.textContent);
+  assert.ok(stepTexts.includes("Den: adapter response exceeded size cap."));
+  assert.ok(stepTexts.includes(`${evilName}: ${evilProblem}.`));
+  assert.equal(stepTexts.some((t) => /could not be reached/i.test(t)), false);
+  for (const li of stepItems) assert.equal(li.children.length, 0, "next step items must render strictly as text");
+
+  // Media servers card renders with Needs attention pill (not Unreachable), problem text, and plain-text escaping.
+  const srvCard = cardByTitle("Media servers");
+  assert.ok(srvCard, "Media servers card should render when d.adapters is non-empty");
+  const rows = byClass(srvCard, "diag-row");
+  assert.equal(rows.length, 2);
+
+  const [denRow, evilRow] = rows;
+  const denPill = byClass(denRow, "status-pill")[0];
+  assert.equal(denPill.textContent, "Needs attention");
+  assert.notEqual(denPill.textContent, "Unreachable");
+  assert.equal(denPill.dataset.tone, "error");
+  assert.equal(byClass(denRow, "diag-row-hint")[0].textContent, "adapter response exceeded size cap");
+
+  const evilNameNode = byClass(evilRow, "diag-row-name")[0];
+  const evilHintNode = byClass(evilRow, "diag-row-hint")[0];
+  assert.equal(evilNameNode.textContent, evilName);
+  assert.equal(evilNameNode.children.length, 0, "untrusted HTML in adapter name must stay plain text");
+  assert.equal(evilHintNode.textContent, evilProblem);
+  assert.equal(evilHintNode.children.length, 0, "untrusted HTML in adapter problem must stay plain text");
+});
+
+test("Diagnostics omits Media servers card when adapters is empty or absent", async () => {
+  for (const adaptersField of [[], undefined]) {
+    const payload = {
+      brain_name: "Quiet Brain",
+      needs_setup: false,
+      slots: [{ slot: "tmdb", label: "TMDb", role: "catalog", configured: true, status: "ok" }],
+      plugins: [],
+      devices: [],
+    };
+    if (adaptersField !== undefined) payload.adapters = adaptersField;
+
+    const { remote, api } = sourcesRemote({
+      "GET /api/v1/diagnostics": () => jsonReply(200, payload),
+    });
+    api.setActiveSetupTab("diagnostics", { load: true });
+    await settle();
+
+    const diag = remote.elementById("diag-content");
+    const titles = byClass(diag, "diag-card-title").map((n) => n.textContent);
+    assert.equal(titles.includes("Media servers"), false, `Media servers card must be omitted for adapters=${JSON.stringify(adaptersField)}`);
+    const summaryPill = byClass(byClass(diag, "diag-card")[0], "status-pill")[0];
+    assert.equal(summaryPill.textContent, "Healthy");
+  }
+});
+
+test("Media Server test feedback shows safety/format limit hint for size cap failures", async () => {
+  let validateReply = { valid: false, status: "invalid", problem: "adapter response exceeded size cap", lan: false };
+  const { api } = sourcesRemote({
+    "GET /api/v1/setup/adapters": () => jsonReply(200, { max_adapters: 8, adapters: [] }),
+    "POST /api/v1/setup/adapters/validate": () => jsonReply(200, validateReply),
+  });
+
+  await api.loadSource("servers");
+  const add = api.sourcesView().servers.dom.add;
+  add.addBtn.dispatch("click");
+  // Switch Jellyfin to API key mode so Test connection is enabled.
+  add.tokenToggle.dispatch("click");
+  add.url.value = "https://jf.example.com";
+  add.token.value = "api-key-test";
+
+  add.check.dispatch("click");
+  await settle();
+  assert.equal(add.testSlot.hidden, false);
+  const capHint = byClass(add.testSlot, "slot-feedback-hint")[0]?.textContent || "";
+  const capFull = textOf(add.testSlot);
+  assert.match(capFull, /adapter response exceeded size cap/);
+  assert.match(capHint, /safety or format limit/i);
+  assert.doesNotMatch(capFull, /Check the link and sign-in/i);
+  assert.doesNotMatch(capFull, /reachable/i);
+
+  // Contrasting cases: credential error still points at link/sign-in; unreachable points at reachability.
+  validateReply = { valid: false, status: "invalid", problem: "adapter rejected credentials", lan: false };
+  add.check.dispatch("click");
+  await settle();
+  assert.match(byClass(add.testSlot, "slot-feedback-hint")[0]?.textContent || "", /Check the link and sign-in\./);
+
+  validateReply = { valid: false, status: "unreachable", problem: "adapter request timed out", lan: false };
+  add.check.dispatch("click");
+  await settle();
+  assert.match(byClass(add.testSlot, "slot-feedback-hint")[0]?.textContent || "", /online and reachable/i);
+});

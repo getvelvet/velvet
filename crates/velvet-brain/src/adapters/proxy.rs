@@ -251,7 +251,12 @@ impl AdapterError {
             | Self::InvalidUrl(_)
             | Self::InvalidConfig(_)
             | Self::NotAServer(_)
-            | Self::ServerMismatch => ProviderStatus::Invalid,
+            | Self::ServerMismatch
+            | Self::TooLarge
+            | Self::InvalidResponse
+            | Self::Limit(_)
+            | Self::Unsupported(_)
+            | Self::Status(400 | 401 | 403 | 404 | 410) => ProviderStatus::Invalid,
             _ => ProviderStatus::Unreachable,
         }
     }

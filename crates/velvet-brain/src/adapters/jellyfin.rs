@@ -2,12 +2,13 @@
 //!
 //! - Auth via `Authorization: MediaBrowser ...` header (with `X-Emby-Token` compatibility).
 //! - Never places credentials in URL query strings.
-//! - Uses Jellyfin's `ItemFields` enum cleanly (`ProviderIds,MediaSources,MediaStreams,Path,Overview,Genres,DateCreated`)
+//! - Uses Jellyfin's `ItemFields` enum cleanly (`ProviderIds,MediaSources,Path,Overview,Genres,DateCreated`)
 //!   while reading DTO properties (`ProductionYear`, `RunTimeTicks`, `UserData`) directly.
+//!   (`MediaSources` already includes each source's `MediaStreams`, avoiding redundant top-level duplication.)
 //! - Resolves episode work identity via parent series `ProviderIds` (batched lookup) and
 //!   extracts real `MediaSources`/`MediaStreams` codec/HDR/DV/audio/subtitle facts for Goose v2.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use axum::http::Method;
@@ -23,15 +24,14 @@ use velvet_proto::{AdapterKind, MediaKind};
 
 use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl};
 use super::{
-    AdapterProbeResult, RawAdapterItem, RawAdapterVariant, RawWatchObservation, clamp_str,
-    normalize_audio_codec, normalize_container, normalize_sub_codec, normalize_video_codec,
-    parse_positive_i64,
+    AdapterProbeResult, AdaptivePageSizer, MAX_PAGE_REQUESTS, RawAdapterItem, RawAdapterVariant,
+    RawWatchObservation, clamp_str, normalize_audio_codec, normalize_container,
+    normalize_sub_codec, normalize_video_codec, parse_positive_i64,
 };
 use crate::preflight::{AudioTrackJson, EVIDENCE_HDR, EVIDENCE_TRACKS_COMPLETE, SubTrackJson};
 
 const MAX_API_BYTES: usize = 8 * 1024 * 1024;
 const PAGE_SIZE: usize = 500;
-const MAX_PAGES: usize = 100;
 const MAX_ITEMS: usize = 50_000;
 const TICKS_PER_SEC: f64 = 10_000_000.0;
 const TICKS_PER_MS: i64 = 10_000;
@@ -542,61 +542,120 @@ pub async fn sync_inventory(
 
     // 1. Fetch Series metadata first so episodes inherit show-level ProviderIds (Tmdb/Imdb/Tvdb).
     let mut series_providers: SeriesProviderMap = HashMap::new();
+    let mut complete = true;
     for parent_id in &parent_scopes {
+        if !complete {
+            break;
+        }
+        let mut sizer = AdaptivePageSizer::new(PAGE_SIZE, MAX_API_BYTES);
         let mut start = 0usize;
-        for _ in 0..MAX_PAGES {
-            let start_s = start.to_string();
-            let limit_s = PAGE_SIZE.to_string();
-            let mut query = vec![
-                ("Recursive", "true"),
-                ("IncludeItemTypes", "Series"),
-                ("Fields", "ProviderIds,Genres"),
-                ("StartIndex", start_s.as_str()),
-                ("Limit", limit_s.as_str()),
-            ];
-            if let Some(pid) = parent_id.as_deref() {
-                query.push(("ParentId", pid));
+        let mut requests_sent = 0usize;
+        let mut scope_seen_series = HashSet::new();
+        loop {
+            let (page, body_bytes) = loop {
+                if requests_sent >= MAX_PAGE_REQUESTS {
+                    complete = false;
+                    break (
+                        ItemsResponse {
+                            items: Vec::new(),
+                            total_record_count: 0,
+                        },
+                        0,
+                    );
+                }
+                requests_sent += 1;
+                let limit = sizer.limit();
+                let start_s = start.to_string();
+                let limit_s = limit.to_string();
+                let mut query = vec![
+                    ("Recursive", "true"),
+                    ("IncludeItemTypes", "Series"),
+                    ("Fields", "ProviderIds,Genres"),
+                    ("StartIndex", start_s.as_str()),
+                    ("Limit", limit_s.as_str()),
+                ];
+                if let Some(pid) = parent_id.as_deref() {
+                    query.push(("ParentId", pid));
+                }
+                let url = base.join_segments(&["Users", user_id, "Items"], &query)?;
+                let _slot = slots.acquire().await;
+                let resp = match http
+                    .execute_capped(
+                        secret.scope(),
+                        AdapterRequest {
+                            method: Method::GET,
+                            url,
+                            headers: headers.clone(),
+                            body: None,
+                            timeout,
+                            allow_public_media_redirect: false,
+                            webdav_root_prefix: None,
+                        },
+                        MAX_API_BYTES,
+                    )
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(AdapterError::TooLarge) => {
+                        if sizer.on_too_large().is_none() {
+                            return Err(AdapterError::TooLarge);
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                if resp.status == 401 || resp.status == 403 {
+                    return Err(AdapterError::Unauthorized);
+                }
+                if !(200..300).contains(&resp.status) {
+                    return Err(AdapterError::Status(resp.status));
+                }
+                let body_bytes = resp.body.len();
+                let page: ItemsResponse = serde_json::from_slice(&resp.body)
+                    .map_err(|_| AdapterError::InvalidResponse)?;
+                break (page, body_bytes);
+            };
+            if !complete {
+                break;
             }
-            let url = base.join_segments(&["Users", user_id, "Items"], &query)?;
-            let resp = http
-                .execute_capped(
-                    secret.scope(),
-                    AdapterRequest {
-                        method: Method::GET,
-                        url,
-                        headers: headers.clone(),
-                        body: None,
-                        timeout,
-                        allow_public_media_redirect: false,
-                        webdav_root_prefix: None,
-                    },
-                    MAX_API_BYTES,
-                )
-                .await?;
-            if resp.status == 401 || resp.status == 403 {
-                return Err(AdapterError::Unauthorized);
-            }
-            if !(200..300).contains(&resp.status) {
-                return Err(AdapterError::Status(resp.status));
-            }
-            let page: ItemsResponse =
-                serde_json::from_slice(&resp.body).map_err(|_| AdapterError::InvalidResponse)?;
             let got = page.items.len();
+            if got == 0 {
+                if start < page.total_record_count {
+                    complete = false;
+                }
+                break;
+            }
+            let mut added_in_scope = 0usize;
             for s in page.items {
+                if !series_providers.contains_key(&s.id) && series_providers.len() >= MAX_ITEMS {
+                    complete = false;
+                    break;
+                }
+                if scope_seen_series.insert(s.id.clone()) {
+                    added_in_scope += 1;
+                }
                 let (tmdb, imdb, tvdb) = extract_provider_ids(&s.provider_ids);
                 series_providers.insert(s.id, (tmdb, imdb, tvdb, s.genres));
             }
-            if got == 0 || start + got >= page.total_record_count {
+            if !complete {
+                break;
+            }
+            if added_in_scope == 0 {
+                // Non-empty page with zero new IDs in this scope means stuck pagination.
+                complete = false;
+                break;
+            }
+            if start + got >= page.total_record_count {
                 break;
             }
             start += got;
+            sizer.on_success(got, body_bytes);
         }
     }
 
     // 2. Fetch Movies and Episodes with MediaSources & MediaStreams.
     let mut raw_items = Vec::new();
     let mut seen_ids = HashSet::new();
-    let mut complete = true;
 
     for parent_id in &parent_scopes {
         if !complete {
@@ -618,59 +677,120 @@ pub async fn sync_inventory(
             },
         };
         let query = &query;
-        // Pages are requested ahead (tagged with their StartIndex) but consumed
-        // strictly in order; a page whose StartIndex is not the one the
-        // sequential walk needs (short server page) drops the speculation.
+        // Pages are requested ahead (tagged with their StartIndex and Limit)
+        // and consumed strictly in order. Any cursor mismatch (short page) or
+        // adaptive page-size change drops in-flight speculation and recalculates
+        // offsets from the exact sequential cursor `start`.
+        let mut sizer = AdaptivePageSizer::new(PAGE_SIZE, MAX_API_BYTES);
         let mut ahead = FuturesOrdered::new();
+        let mut ahead_starts = VecDeque::new();
         let mut spec_next = 0usize;
         let mut start = 0usize;
-        for page_idx in 0..MAX_PAGES {
-            let page = loop {
-                match ahead.next().await {
-                    Some((s, res)) if s == start => break res?,
-                    Some(_) => ahead = FuturesOrdered::new(),
-                    None => break query.page(start).await?,
+        let mut requests_sent = 0usize;
+        let mut scope_seen = HashSet::new();
+
+        'crawl: loop {
+            let (page, body_bytes) = loop {
+                let current_limit = sizer.limit();
+                let res = loop {
+                    match ahead.next().await {
+                        Some((s, lim, res)) => {
+                            ahead_starts.pop_front();
+                            if s == start && lim == current_limit {
+                                break res;
+                            }
+                            ahead = FuturesOrdered::new();
+                            ahead_starts.clear();
+                        }
+                        None => {
+                            if requests_sent >= MAX_PAGE_REQUESTS {
+                                complete = false;
+                                break 'crawl;
+                            }
+                            requests_sent += 1;
+                            break query.page(start, current_limit).await;
+                        }
+                    }
+                };
+                match res {
+                    Ok(ok) => break ok,
+                    Err(AdapterError::TooLarge) => {
+                        ahead = FuturesOrdered::new();
+                        ahead_starts.clear();
+                        if sizer.on_too_large().is_none() {
+                            return Err(AdapterError::TooLarge);
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(err),
                 }
             };
+
             let got = page.items.len();
             if got == 0 {
+                if start < page.total_record_count {
+                    complete = false;
+                }
                 break;
             }
 
-            let mut added_this_page = 0usize;
+            let mut added_in_scope = 0usize;
             for item in page.items {
-                if !valid_jellyfin_id(&item.id) || !seen_ids.insert(item.id.clone()) {
+                if !valid_jellyfin_id(&item.id) {
                     continue;
                 }
-                added_this_page += 1;
+                if scope_seen.insert(item.id.clone()) {
+                    added_in_scope += 1;
+                }
+                if !seen_ids.insert(item.id.clone()) {
+                    continue;
+                }
                 if let Some(converted) =
                     convert_item(item, &series_providers, secret.import_watch_state)
                 {
-                    raw_items.push(converted);
                     if raw_items.len() >= MAX_ITEMS {
                         complete = false;
                         break;
                     }
+                    raw_items.push(converted);
                 }
             }
-            if !complete || added_this_page == 0 || start + got >= page.total_record_count {
+            if !complete {
                 break;
             }
-            start += got;
-            if page_idx + 1 == MAX_PAGES {
+            if added_in_scope == 0 {
+                // Non-empty page with zero new valid IDs in this scope means stuck pagination.
                 complete = false;
                 break;
             }
-            if ahead.is_empty() {
+            if start + got >= page.total_record_count {
+                break;
+            }
+            start += got;
+
+            let limit_grew = sizer.on_success(got, body_bytes);
+            let next_limit = sizer.limit();
+            if limit_grew || ahead_starts.front().copied() != Some(start) {
+                ahead = FuturesOrdered::new();
+                ahead_starts.clear();
                 spec_next = start;
             }
-            while ahead.len() < PAGE_PREFETCH
+            let step = if limit_grew {
+                next_limit
+            } else {
+                got.min(next_limit).max(1)
+            };
+            let target_prefetch = if limit_grew { 1 } else { PAGE_PREFETCH };
+            while ahead.len() < target_prefetch
                 && spec_next < page.total_record_count
-                && page_idx + 1 + ahead.len() < MAX_PAGES
+                && requests_sent < MAX_PAGE_REQUESTS
             {
                 let s = spec_next;
-                ahead.push_back(async move { (s, query.page(s).await) });
-                spec_next += got;
+                let lim = next_limit;
+                requests_sent += 1;
+                ahead_starts.push_back(s);
+                ahead.push_back(async move { (s, lim, query.page(s, lim).await) });
+                spec_next = spec_next.saturating_add(step);
             }
         }
     }
@@ -694,16 +814,20 @@ struct ItemsQuery<'a> {
 }
 
 impl ItemsQuery<'_> {
-    /// One `Movie,Episode` page starting at `start`.
-    async fn page(&self, start: usize) -> Result<ItemsResponse, AdapterError> {
+    /// One `Movie,Episode` page starting at `start` with up to `limit` items.
+    async fn page(
+        &self,
+        start: usize,
+        limit: usize,
+    ) -> Result<(ItemsResponse, usize), AdapterError> {
         let start_s = start.to_string();
-        let limit_s = PAGE_SIZE.to_string();
+        let limit_s = limit.to_string();
         let mut query = vec![
             ("Recursive", "true"),
             ("IncludeItemTypes", "Movie,Episode"),
             (
                 "Fields",
-                "ProviderIds,MediaSources,MediaStreams,Path,Overview,Genres,DateCreated",
+                "ProviderIds,MediaSources,Path,Overview,Genres,DateCreated",
             ),
             ("EnableUserData", self.enable_user_data),
             ("StartIndex", start_s.as_str()),
@@ -738,7 +862,10 @@ impl ItemsQuery<'_> {
         if !(200..300).contains(&resp.status) {
             return Err(AdapterError::Status(resp.status));
         }
-        serde_json::from_slice(&resp.body).map_err(|_| AdapterError::InvalidResponse)
+        let body_bytes = resp.body.len();
+        let parsed =
+            serde_json::from_slice(&resp.body).map_err(|_| AdapterError::InvalidResponse)?;
+        Ok((parsed, body_bytes))
     }
 }
 

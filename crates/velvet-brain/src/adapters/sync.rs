@@ -15,7 +15,9 @@ use velvet_db::adapters::{
     AdapterItem, AdapterItemUpdate, AdapterScope, AdapterVariant, AdapterVariantUpdate,
 };
 use velvet_db::{EpisodeHint, IdentityQuery, VelvetDb};
-use velvet_proto::{AdapterKind, AdapterSyncReceipt, AdapterSyncState, MediaKind, WatchProgress};
+use velvet_proto::{
+    AdapterKind, AdapterSyncReceipt, AdapterSyncState, MediaKind, ProviderStatus, WatchProgress,
+};
 
 use super::proxy::{AdapterError, MAX_ART_RESPONSE_BYTES};
 use super::{AdaptersService, RawAdapterItem, jellyfin, plex, webdav};
@@ -431,13 +433,18 @@ pub(crate) async fn sync_adapter_timed(
     let (probe_res, raw_items, complete) = match crawled {
         Ok(res) => res,
         Err(err) => {
-            let msg = err.clone().for_remote().to_string();
+            let remote_err = err.clone().for_remote();
+            let status = match remote_err.provider_status() {
+                ProviderStatus::Invalid => "invalid",
+                _ => "unreachable",
+            };
+            let msg = remote_err.to_string();
             let pub_lock = state.adapters.publish_lock(adapter_id);
             let _pub_guard = pub_lock.lock().await;
             if state.adapters.is_generation_live(adapter_id, start_gen) {
                 let _ = state
                     .db
-                    .record_adapter_sync_error(adapter_id, secret.kind.as_str(), &msg)
+                    .record_adapter_sync_failure(adapter_id, secret.kind.as_str(), status, &msg)
                     .await;
             }
             receipt_guard.finish(AdapterSyncReceipt {
@@ -463,7 +470,7 @@ pub(crate) async fn sync_adapter_timed(
         if state.adapters.is_generation_live(adapter_id, start_gen) {
             let _ = state
                 .db
-                .record_adapter_sync_error(adapter_id, secret.kind.as_str(), &msg)
+                .record_adapter_sync_failure(adapter_id, secret.kind.as_str(), "invalid", &msg)
                 .await;
         }
         receipt_guard.finish(AdapterSyncReceipt {

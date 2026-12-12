@@ -554,12 +554,33 @@ fn next_steps(report: &Value) -> ToolResult<Vec<String>> {
             _ => {}
         }
     }
+    let adapters = report["adapters"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for adapter in adapters {
+        if adapter["enabled"] != true {
+            continue;
+        }
+        let Some(id) = adapter["id"].as_str() else {
+            continue;
+        };
+        if adapter["status"].as_str() == Some("invalid") {
+            let step = match adapter["problem"].as_str().filter(|p| !p.trim().is_empty()) {
+                Some(problem) => format!("Adapter {id}: {problem}."),
+                None => format!(
+                    "Adapter {id} failed its check; inspect it with velvet_list_adapters or velvet-brain adapter test {id}."
+                ),
+            };
+            steps.push(step);
+        }
+    }
     let configured =
         |source: &Value| !matches!(source["status"].as_str(), Some("invalid" | "missing"));
-    let has_adapter = report["adapters"].as_array().is_some_and(|adapters| {
-        adapters
-            .iter()
-            .any(|adapter| adapter["enabled"] == true && configured(adapter))
+    let has_adapter = adapters.iter().any(|adapter| {
+        adapter["enabled"] == true
+            && adapter["status"].as_str() != Some("missing")
+            && (adapter["origin"].as_str().is_some() || configured(adapter))
     });
     if report["needs_setup"].as_bool() != Some(false)
         && !has_adapter
@@ -659,5 +680,32 @@ mod tests {
         let steps = next_steps(&report).unwrap();
         assert_eq!(steps.len(), 1);
         assert!(steps[0].contains("Configure realdebrid using velvet_start_device_auth"));
+    }
+
+    #[test]
+    fn next_steps_reports_invalid_size_cap_adapter_without_demanding_provider_pack() {
+        let report = json!({
+            "slots": [],
+            "plugins": [],
+            "needs_setup": true,
+            "devices": [{}],
+            "builtin_scrapers": false,
+            "adapters": [{
+                "id": "home-jf",
+                "enabled": true,
+                "origin": "http://192.168.1.50:8096",
+                "status": "invalid",
+                "problem": "adapter response exceeded size cap"
+            }]
+        });
+        let steps = next_steps(&report).unwrap();
+        assert_eq!(
+            steps,
+            vec!["Adapter home-jf: adapter response exceeded size cap."]
+        );
+        assert!(
+            !steps.iter().any(|s| s.contains("provider-pack")),
+            "configured adapter with size-cap problem must not demand provider-pack: {steps:?}"
+        );
     }
 }
