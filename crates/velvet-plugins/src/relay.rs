@@ -30,9 +30,9 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::addons::{
-    AddonError, AioRoute, FileIdentity, NetworkScope, PlaybackError, Refusal, SelfServed,
-    StremioAddon, TicketEntry, Unsupported, aiostreams_route, base64_decode, check_host,
-    content_range, declared_length, drain_map, drain_seq, lenient_visitor, link_scope,
+    AddonError, AioRoute, Classified, FileIdentity, NetworkScope, PlaybackError, Refusal,
+    SelfServed, StremioAddon, TicketEntry, Unsupported, aiostreams_route, base64_decode,
+    check_host, content_range, declared_length, drain_map, drain_seq, lenient_visitor, link_scope,
     percent_decode, range_redirect_refusal, scope_allows_ip, strong_etag_digest,
 };
 use crate::transport::{ByteStream, StreamError, StreamRequest, identity_encoded};
@@ -45,6 +45,11 @@ const RELAY_RETENTION: Duration = Duration::from_secs(6 * 60 * 60);
 /// A relay nobody has opened this long after its play was pressed is not
 /// being watched, and may make room for a new one.
 const UNOPENED_GRACE: Duration = Duration::from_secs(10 * 60);
+/// A relay asks its playback link for a new target at most this often, and
+/// at most [`MAX_RELAY_REFRESHES`] times in its life. Each time can cost
+/// what a press of play costs.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const MAX_RELAY_REFRESHES: u8 = 2;
 
 // ---------------------------------------------------------------------------
 // What the brain sees
@@ -271,6 +276,15 @@ pub(crate) struct RelayEntry {
     incarnation: u64,
     /// The scope its range requests are made under.
     scope: NetworkScope,
+    /// The playback link the stream was resolved from. Only a refresh asks
+    /// it again; a seek never does.
+    link: Url,
+    /// What the link was listed as: the size it advertised, and the title
+    /// and addon base a refresh is charged to, like the play that came
+    /// first.
+    advertised: Option<u64>,
+    title: Arc<str>,
+    addon_base: Arc<str>,
     /// What every answer must match to be this file.
     identity: FileIdentity,
     /// Scrubbed of the credentials configured when play was pressed.
@@ -289,20 +303,40 @@ pub(crate) struct RelayEntry {
     opened: AtomicBool,
 }
 
+/// What a refresh answers everyone who waited for it.
+type RefreshAnswer = watch::Receiver<Option<Result<(), PlaybackError>>>;
+
 struct RelayState {
     /// The last press of play on this relay.
     played: Instant,
-    slot: Slot,
+    /// Where the bytes are right now, and how many times that has changed.
+    /// An answer about an older version says nothing about this one.
+    target: Arc<Url>,
+    version: u64,
+    /// Set once the file behind the relay is no longer the one it was made
+    /// for. Nothing is asked of it again, and two files are never joined.
+    dead: Option<PlaybackError>,
+    /// The refresh that is running, if one is: everyone who needs a new
+    /// target waits for its answer instead of asking for another.
+    refreshing: Option<RefreshAnswer>,
+    /// Refreshes that asked the addon, and when the last one started.
+    refreshes: u8,
+    refreshed: Option<Instant>,
 }
 
-/// Where the bytes are right now.
-enum Slot {
-    Ready {
-        target: Arc<Url>,
-    },
-    /// The file behind the relay is no longer the one it was made for.
-    /// Nothing is asked of it again, and two files are never joined.
-    Dead(PlaybackError),
+impl RelayState {
+    /// The refresh in flight, if its task is still there to answer.
+    fn refresh_in_flight(&mut self) -> Option<RefreshAnswer> {
+        let flying = self
+            .refreshing
+            .as_ref()
+            .is_some_and(|answer| answer.borrow().is_none() && answer.has_changed().is_ok());
+        if !flying {
+            // Answered, or its task is gone without answering.
+            self.refreshing = None;
+        }
+        self.refreshing.clone()
+    }
 }
 
 impl std::fmt::Debug for RelayEntry {
@@ -349,6 +383,10 @@ struct NewRelay {
     addon_id: String,
     incarnation: u64,
     scope: NetworkScope,
+    link: Url,
+    advertised: Option<u64>,
+    title: Arc<str>,
+    addon_base: Arc<str>,
     target: Url,
     identity: FileIdentity,
     filename: Option<String>,
@@ -358,8 +396,9 @@ struct NewRelay {
 
 /// The files being played through the brain, bounded by its capacity.
 ///
-/// A relay leaves when its six hours are up, when its addon's incarnation
-/// ends, or when the host shuts down. When the registry is full, a relay
+/// A relay leaves when its six hours are up (and no body opened before
+/// then is still being read), when its addon's incarnation ends, or when
+/// the host shuts down. When the registry is full, a relay
 /// that turned out to be another file, or one nobody ever opened in the
 /// ten minutes after its play was pressed, makes room. A relay that was
 /// opened is a file someone may be watching, paused or not: a new play is
@@ -387,10 +426,13 @@ impl RelayRegistry {
         }
     }
 
-    /// Relays past their six hours leave the registry. A body still being
-    /// read finishes: it was opened in time.
+    /// Relays past their six hours leave the registry. One with a body
+    /// still being read stays until the body is done, so that it can still
+    /// be stopped: the body was opened in time and may finish, but nothing
+    /// new opens ([`Self::get`]).
     fn prune(&mut self, now: Instant) {
-        self.entries.retain(|_, entry| !entry.expired(now));
+        self.entries
+            .retain(|_, entry| !entry.expired(now) || entry.bodies.load(Ordering::SeqCst) > 0);
     }
 
     /// A relay that may make room: one that is dead, else the stalest one
@@ -401,15 +443,14 @@ impl RelayRegistry {
             .filter(|entry| entry.bodies.load(Ordering::SeqCst) == 0)
             .filter_map(|entry| {
                 let state = entry.state();
-                let rank = match state.slot {
-                    Slot::Dead(_) => 0,
-                    Slot::Ready { .. }
-                        if !entry.opened.load(Ordering::SeqCst)
-                            && now.saturating_duration_since(state.played) >= UNOPENED_GRACE =>
-                    {
-                        1
-                    }
-                    Slot::Ready { .. } => return None,
+                let rank = if state.dead.is_some() {
+                    0
+                } else if !entry.opened.load(Ordering::SeqCst)
+                    && now.saturating_duration_since(state.played) >= UNOPENED_GRACE
+                {
+                    1
+                } else {
+                    return None;
                 };
                 Some((rank, state.played, entry.id))
             })
@@ -437,6 +478,10 @@ impl RelayRegistry {
             addon_id: new.addon_id,
             incarnation: new.incarnation,
             scope: new.scope,
+            link: new.link,
+            advertised: new.advertised,
+            title: new.title,
+            addon_base: new.addon_base,
             identity: new.identity,
             filename: new.filename,
             kind: new.kind,
@@ -444,9 +489,12 @@ impl RelayRegistry {
             stop: watch::Sender::new(false),
             state: Mutex::new(RelayState {
                 played: now,
-                slot: Slot::Ready {
-                    target: Arc::new(new.target),
-                },
+                target: Arc::new(new.target),
+                version: 0,
+                dead: None,
+                refreshing: None,
+                refreshes: 0,
+                refreshed: None,
             }),
             bodies: AtomicUsize::new(0),
             opened: AtomicBool::new(false),
@@ -455,9 +503,13 @@ impl RelayRegistry {
         Ok(entry)
     }
 
+    /// The relay behind `id`, while it is inside its six hours.
     fn get(&mut self, id: &RelayId, now: Instant) -> Option<Arc<RelayEntry>> {
         self.prune(now);
-        self.entries.get(id).cloned()
+        self.entries
+            .get(id)
+            .filter(|entry| !entry.expired(now))
+            .cloned()
     }
 
     /// Retire the relays of addon incarnations that are gone: `live(addon
@@ -581,15 +633,21 @@ impl Drop for OpenBody {
 /// The body of an open range: `upstream` cut to exactly the span's length.
 /// The upstream request is let go the moment the body ends, in whatever
 /// way, without waiting for the caller to drop it.
+///
+/// `framed`: the answer declared a length, and it was the span's. Its body
+/// cannot run long, so it ends with its last byte. A body with no declared
+/// length is read one step further, to see that it really ends there.
 fn relay_body(
     entry: Arc<RelayEntry>,
     span: RelaySpan,
+    framed: bool,
     upstream: ByteStream,
     stop: watch::Receiver<bool>,
 ) -> RelayBody {
     struct Reading {
         upstream: ByteStream,
         remaining: u64,
+        framed: bool,
         stop: watch::Receiver<bool>,
         _open: OpenBody,
     }
@@ -598,6 +656,7 @@ fn relay_body(
     let reading = Reading {
         upstream,
         remaining: span.byte_count(),
+        framed,
         stop,
         _open: OpenBody(entry),
     };
@@ -620,7 +679,8 @@ fn relay_body(
                     }
                     Some(Ok(chunk)) => {
                         reading.remaining -= chunk.len() as u64;
-                        return Some((Ok(chunk), Some(reading)));
+                        let done = reading.remaining == 0 && reading.framed;
+                        return Some((Ok(chunk), (!done).then_some(reading)));
                     }
                     // Everything asked for has arrived: how the
                     // connection ends after that changes nothing.
@@ -676,6 +736,10 @@ impl Inner {
             addon_id: addon.id.clone(),
             incarnation: addon.incarnation,
             scope,
+            link: ticket.url.clone(),
+            advertised: ticket.size_bytes,
+            title: ticket.title.clone(),
+            addon_base: ticket.addon_base.clone(),
             kind: self_served_kind(&ticket.url, &served.target),
             target: served.target,
             identity: served.identity,
@@ -712,8 +776,8 @@ impl Inner {
     /// still the incarnation it was made under.
     fn playable_relay(&self, id: &RelayId) -> Option<Arc<RelayEntry>> {
         let entry = self.relays().get(id, Instant::now())?;
-        let ready = matches!(entry.state().slot, Slot::Ready { .. });
-        (ready && self.incarnation_live(&entry.addon_id, entry.incarnation)).then_some(entry)
+        let alive = entry.state().dead.is_none();
+        (alive && self.incarnation_live(&entry.addon_id, entry.incarnation)).then_some(entry)
     }
 
     /// Another press of play on relay `id`, when it can still be played:
@@ -752,11 +816,10 @@ impl Inner {
             .ok_or(PlaybackError::Expired)
     }
 
-    /// Open `span` of a relayed file: one request to where the file is,
-    /// answered by `deadline` or not at all. See
-    /// [`crate::PluginHost::open_relay`].
+    /// Open `span` of a relayed file, answered by `deadline` or not at all.
+    /// See [`crate::PluginHost::open_relay`].
     pub(crate) async fn open_relay(
-        &self,
+        self: &Arc<Self>,
         relay: &AddonRelay,
         span: RelaySpan,
         deadline: Instant,
@@ -767,34 +830,278 @@ impl Inner {
             return Err(PlaybackError::Refused(Refusal::Failed));
         }
         let mut stop = entry.stop.subscribe();
-        let target = match &entry.state().slot {
-            Slot::Ready { target } => target.clone(),
-            Slot::Dead(error) => return Err(*error),
-        };
-        let (status, response) =
-            request_range(self, &entry, &target, span, deadline, &mut stop).await?;
-        match judge_range(&target, &entry.identity, span, status, &response.headers) {
-            RangeAnswer::Bytes => {}
-            RangeAnswer::Stale(status) => return Err(stale_error(status)),
-            RangeAnswer::Changed => {
-                // For good: whatever answers at this address now is not
-                // the file that was being played.
-                let error = PlaybackError::SourceChanged;
-                entry.state().slot = Slot::Dead(error);
-                tracing::warn!(addon = %entry.addon_id, "the file behind an addon relay changed; relay ended");
-                return Err(error);
+        // One request, and one more if the target had gone stale and a
+        // refresh found the file again. No byte has been handed out when
+        // the second is made.
+        let mut renewed = false;
+        let response = loop {
+            let (version, target) = current_target(&entry, deadline, &mut stop).await?;
+            let (status, response) =
+                request_range(self, &entry, &target, span, deadline, &mut stop).await?;
+            match judge_range(&target, &entry.identity, span, status, &response.headers) {
+                RangeAnswer::Bytes => break response,
+                RangeAnswer::Stale(status) if renewed => return Err(stale_error(status)),
+                RangeAnswer::Stale(status) => {
+                    drop(response);
+                    renewed = true;
+                    self.renew_target(&entry, version, status, deadline, &mut stop)
+                        .await?;
+                }
+                RangeAnswer::Changed => {
+                    // For good: whatever answers at this address now is not
+                    // the file that was being played.
+                    let error = PlaybackError::SourceChanged;
+                    entry.state().dead = Some(error);
+                    tracing::warn!(addon = %entry.addon_id, "the file behind an addon relay changed; relay ended");
+                    return Err(error);
+                }
+                RangeAnswer::Failed(error) => return Err(error),
             }
-            RangeAnswer::Failed(error) => return Err(error),
-        }
+        };
         // The addon may have been removed while its server was answering.
         if *stop.borrow() {
             return Err(PlaybackError::AddonChanged);
         }
+        let framed = matches!(declared_length(&response.headers), Ok(Some(_)));
         Ok(OpenedRelay {
             span,
             total,
-            body: relay_body(entry, span, response.body, stop),
+            body: relay_body(entry, span, framed, response.body, stop),
         })
+    }
+
+    /// Get a target newer than `seen`, the version that just answered
+    /// `status` (401, 403, 404 or 410): the link behind it may have a new
+    /// one.
+    ///
+    /// One refresh serves everyone waiting on the relay. An answer about a
+    /// version that has already been replaced starts nothing: the newer
+    /// target is simply used. A relay refreshes at most once in ten minutes
+    /// and twice in its life; past that the stale answer stands.
+    async fn renew_target(
+        self: &Arc<Self>,
+        entry: &Arc<RelayEntry>,
+        seen: u64,
+        status: u16,
+        deadline: Instant,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<(), PlaybackError> {
+        let answer = {
+            let mut state = entry.state();
+            if let Some(error) = state.dead {
+                return Err(error);
+            }
+            if state.version != seen {
+                return Ok(());
+            }
+            match state.refresh_in_flight() {
+                Some(answer) => answer,
+                None => {
+                    let now = Instant::now();
+                    let recent = state
+                        .refreshed
+                        .is_some_and(|at| now.saturating_duration_since(at) < REFRESH_INTERVAL);
+                    if recent || state.refreshes >= MAX_RELAY_REFRESHES {
+                        return Err(stale_error(status));
+                    }
+                    let before = (state.refreshes, state.refreshed);
+                    state.refreshes += 1;
+                    state.refreshed = Some(now);
+                    let (tx, answer) = watch::channel(None);
+                    state.refreshing = Some(answer.clone());
+                    // Detached: a caller that gives up must not cancel what
+                    // the others are waiting for, and what the next seek
+                    // would otherwise pay for again.
+                    tokio::spawn(refresh_flight(self.clone(), entry.clone(), before, tx));
+                    answer
+                }
+            }
+        };
+        await_refresh(answer, deadline, stop).await
+    }
+
+    /// Ask the playback link where the file is now. What it costs is
+    /// limited the way a press of play is: one resolve slot, the addon's
+    /// rate-limit cool-down, and the title's retry budget.
+    async fn refresh_target(
+        &self,
+        entry: &RelayEntry,
+        deadline: Instant,
+    ) -> Result<Url, RefreshFailure> {
+        let local = |error| RefreshFailure::Failed { error, local: true };
+        let addon = self
+            .routes()
+            .addons
+            .iter()
+            .find(|a| a.id == entry.addon_id && a.incarnation == entry.incarnation)
+            .cloned()
+            .ok_or(local(PlaybackError::AddonChanged))?;
+        // Held until the answer is in the addon's limits, as for a play.
+        let _slot = match tokio::time::timeout_at(deadline, self.playback_permits.acquire()).await {
+            Ok(Ok(slot)) => slot,
+            _ => return Err(local(PlaybackError::Busy)),
+        };
+        let limits = || {
+            self.playback_limits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        limits()
+            .admit(&entry.addon_base, &entry.title, Instant::now())
+            .map_err(local)?;
+        let scope = link_scope(&addon.url, addon.scope, &entry.link);
+        let transport = self.addon_transports.for_scope(scope);
+        let classified = crate::addons::classify_playback(
+            transport.as_ref(),
+            &addon,
+            &entry.link,
+            entry.advertised,
+            deadline,
+        )
+        .await;
+        let served = match classified {
+            Ok(Classified::SelfServed(served)) => served,
+            // A file on another host now: not the stream that was playing.
+            Ok(Classified::Direct(_)) => return Err(RefreshFailure::Changed),
+            Err(failure) => {
+                limits().record(
+                    &entry.addon_base,
+                    &entry.title,
+                    failure.error,
+                    failure.retry_after,
+                    Instant::now(),
+                );
+                return Err(match failure.error {
+                    // The addon answered with something that is not this
+                    // file on its own origin, and never will be.
+                    PlaybackError::BaseUrlMismatch | PlaybackError::Unsupported(_) => {
+                        RefreshFailure::Changed
+                    }
+                    error => RefreshFailure::Failed {
+                        error,
+                        local: false,
+                    },
+                });
+            }
+        };
+        // The classifier only calls a stream self-served on the addon's own
+        // origin. What is left to show is that it is the same file: the
+        // same size, the same strong tag when both answers had one, and for
+        // a pinned relay the same address answering.
+        let same_tag = match (entry.identity.etag, served.identity.etag) {
+            (Some(pinned), Some(now)) => pinned == now,
+            _ => true,
+        };
+        let same_address = entry.pin.is_none() || entry.pin == served.peer;
+        if served.identity.total != entry.identity.total || !same_tag || !same_address {
+            return Err(RefreshFailure::Changed);
+        }
+        Ok(served.target)
+    }
+}
+
+/// Why a refresh did not find the file again.
+enum RefreshFailure {
+    /// What the link leads to now is not the file the relay was made for.
+    Changed,
+    /// The link could not be resolved this time. `local`: the addon was
+    /// not even asked.
+    Failed { error: PlaybackError, local: bool },
+}
+
+/// The one refresh of a relay's target: ask, check, publish, tell everyone
+/// who waited. `before` is the relay's refresh count and time from before
+/// this one was started, put back if the addon is never asked.
+async fn refresh_flight(
+    inner: Arc<Inner>,
+    entry: Arc<RelayEntry>,
+    before: (u8, Option<Instant>),
+    tx: watch::Sender<Option<Result<(), PlaybackError>>>,
+) {
+    let deadline = Instant::now() + crate::PLAYBACK_TIMEOUT;
+    let mut stop = entry.stop.subscribe();
+    let outcome = tokio::select! {
+        biased;
+        _ = stopped(&mut stop) => Err(RefreshFailure::Failed {
+            error: PlaybackError::AddonChanged,
+            local: true,
+        }),
+        outcome = inner.refresh_target(&entry, deadline) => outcome,
+    };
+    let answer = {
+        let mut state = entry.state();
+        state.refreshing = None;
+        match outcome {
+            // A relay retired meanwhile gets no new target.
+            Ok(_) if *stop.borrow() => Err(PlaybackError::AddonChanged),
+            Ok(target) => {
+                state.target = Arc::new(target);
+                state.version += 1;
+                Ok(())
+            }
+            Err(RefreshFailure::Changed) => {
+                state.dead = Some(PlaybackError::SourceChanged);
+                Err(PlaybackError::SourceChanged)
+            }
+            Err(RefreshFailure::Failed { error, local }) => {
+                if local {
+                    (state.refreshes, state.refreshed) = before;
+                }
+                Err(error)
+            }
+        }
+    };
+    match answer {
+        Ok(()) => tracing::info!(addon = %entry.addon_id, "addon relay target refreshed"),
+        Err(error) => {
+            tracing::info!(addon = %entry.addon_id, reason = %error, "addon relay target did not refresh")
+        }
+    }
+    // The relay first, then the waiters: an open that arrives in between
+    // finds the answer on the relay.
+    let _ = tx.send(Some(answer));
+}
+
+/// Wait for a refresh's answer, as long as the caller's own `deadline`
+/// allows.
+async fn await_refresh(
+    mut answer: RefreshAnswer,
+    deadline: Instant,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<(), PlaybackError> {
+    let waited = tokio::select! {
+        biased;
+        _ = stopped(stop) => return Err(PlaybackError::AddonChanged),
+        waited = tokio::time::timeout_at(deadline, answer.wait_for(|answer| answer.is_some())) => waited,
+    };
+    match waited {
+        Ok(Ok(answer)) => (*answer).unwrap_or(Err(PlaybackError::Refused(Refusal::Failed))),
+        // The refresh ended without an answer (shutdown).
+        Ok(Err(_)) => Err(PlaybackError::Refused(Refusal::Failed)),
+        // The addon is still working on it.
+        Err(_) => Err(PlaybackError::Refused(Refusal::NotReady)),
+    }
+}
+
+/// Where the relay's bytes are now, once any refresh in flight has
+/// answered. A refresh that failed fails everyone who waited for it.
+async fn current_target(
+    entry: &RelayEntry,
+    deadline: Instant,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<(u64, Arc<Url>), PlaybackError> {
+    loop {
+        let answer = {
+            let mut state = entry.state();
+            if let Some(error) = state.dead {
+                return Err(error);
+            }
+            match state.refresh_in_flight() {
+                Some(answer) => answer,
+                None => return Ok((state.version, state.target.clone())),
+            }
+        };
+        await_refresh(answer, deadline, stop).await?;
     }
 }
 
@@ -1039,6 +1346,10 @@ mod tests {
             addon_id: addon.into(),
             incarnation,
             scope: NetworkScope::Public,
+            link: Url::parse(&format!("{AIO}/api/v1/debrid/playback/SENTINELauth/1")).unwrap(),
+            advertised: None,
+            title: Arc::from("movie/tt0133093"),
+            addon_base: Arc::from(AIO),
             target: Url::parse(&format!("{AIO}/api/v1/engine/stream/SENTINELtoken/f.mkv")).unwrap(),
             identity: identity(5_000_000),
             filename: Some("SENTINELname.mkv".into()),
@@ -1052,6 +1363,7 @@ mod tests {
         relay_body(
             entry.clone(),
             RelaySpan::new(0, 9).unwrap(),
+            true,
             ByteStream::new(futures::stream::pending()),
             entry.stop.subscribe(),
         )
@@ -1103,7 +1415,7 @@ mod tests {
 
         // A relay whose file changed goes first, unless a body from before
         // the change is still being read.
-        reading.state().slot = Slot::Dead(PlaybackError::SourceChanged);
+        reading.state().dead = Some(PlaybackError::SourceChanged);
         assert_eq!(admit(&mut registry).unwrap_err(), PlaybackError::Busy);
         drop(body);
         let fifth = admit(&mut registry).unwrap();
@@ -1138,10 +1450,66 @@ mod tests {
         assert_eq!(body.next().await, None);
         assert_eq!(old.bodies.load(Ordering::SeqCst), 0, "let go at once");
 
-        let mut kept = body_of(&current);
+        // A relay past its six hours opens nothing, but while a body from
+        // before is still being read it can still be stopped.
+        let mut late = body_of(&other);
+        tokio::time::advance(RELAY_RETENTION).await;
+        let now = Instant::now();
+        assert!(registry.get(&other.id, now).is_none());
+        assert!(registry.get(&current.id, now).is_none());
+        assert_eq!(registry.len(), 1, "kept only for its open body");
+        registry.retain(|addon, _| addon != "two");
+        assert_eq!(late.next().await, Some(Err(RelayBodyError::Stopped)));
+        assert_eq!(registry.len(), 0);
+
+        let fresh = registry.admit(new_relay("aio", 2), now).unwrap();
+        let mut kept = body_of(&fresh);
         drop(registry);
-        assert!(*current.stop.borrow() && *other.stop.borrow());
+        assert!(*fresh.stop.borrow());
         assert_eq!(kept.next().await, Some(Err(RelayBodyError::Stopped)));
+    }
+
+    /// A body whose answer declared the span's length ends with its last
+    /// byte and lets its upstream go at once. One with no declared length
+    /// is read a step further, and anything there is an overrun.
+    #[tokio::test]
+    async fn a_body_ends_with_its_last_byte_when_its_length_was_declared() {
+        let mut registry = RelayRegistry::new(2);
+        let entry = registry.admit(new_relay("aio", 1), Instant::now()).unwrap();
+        let chunks = |parts: &[&'static str]| {
+            let parts: Vec<Result<Bytes, StreamError>> = parts
+                .iter()
+                .map(|part| Ok(Bytes::from_static(part.as_bytes())))
+                .collect();
+            // An upstream that never ends after what it has sent.
+            ByteStream::new(futures::stream::iter(parts).chain(futures::stream::pending()))
+        };
+        let span = RelaySpan::new(0, 9).unwrap();
+        let body = |framed: bool, parts: &[&'static str]| {
+            relay_body(
+                entry.clone(),
+                span,
+                framed,
+                chunks(parts),
+                entry.stop.subscribe(),
+            )
+        };
+
+        let mut framed = body(true, &["01234", "", "56789"]);
+        assert_eq!(framed.next().await, Some(Ok(Bytes::from_static(b"01234"))));
+        assert_eq!(framed.next().await, Some(Ok(Bytes::from_static(b"56789"))));
+        assert_eq!(entry.bodies.load(Ordering::SeqCst), 0, "upstream let go");
+        assert_eq!(framed.next().await, None, "without waiting for more");
+
+        // Too much in one chunk, or after the span was complete.
+        let mut long = body(true, &["01234", "567890"]);
+        assert!(long.next().await.unwrap().is_ok());
+        assert_eq!(long.next().await, Some(Err(RelayBodyError::Overrun)));
+        assert_eq!(long.next().await, None);
+        let mut trailing = body(false, &["0123456789", "x"]);
+        assert!(trailing.next().await.unwrap().is_ok());
+        assert_eq!(trailing.next().await, Some(Err(RelayBodyError::Overrun)));
+        assert_eq!(entry.bodies.load(Ordering::SeqCst), 0);
     }
 
     #[test]

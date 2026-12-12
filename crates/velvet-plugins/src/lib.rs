@@ -2502,9 +2502,19 @@ impl PluginHost {
     /// to one of the addon's error clips fails with that clip's reason, and
     /// any other redirect just fails.
     ///
-    /// `deadline` is for the response head. The body may run for hours:
-    /// the caller applies its own idle timeout. Dropping this future or the
-    /// body cancels this one range and nothing else.
+    /// When the target answers 401, 403, 404 or 410, its link may have
+    /// expired: the playback link is asked once for a new one, by one
+    /// request shared with every other caller waiting on this relay, and
+    /// the range is asked again there. That happens at most once in ten
+    /// minutes and twice in a relay's life, and counts against the addon's
+    /// cost limits like a press of play. The new target must be on the
+    /// addon's own origin and be the same file, or the relay ends with
+    /// [`PlaybackError::SourceChanged`]. Nothing is retried once a byte has
+    /// been handed out.
+    ///
+    /// `deadline` is for the response head, any refresh included. The body
+    /// may run for hours: the caller applies its own idle timeout. Dropping
+    /// this future or the body cancels this one range and nothing else.
     pub async fn open_relay(
         &self,
         relay: &AddonRelay,

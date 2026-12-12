@@ -13,6 +13,7 @@
 //! None may appear in an error or in the `Debug` output of a public type.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -153,7 +154,28 @@ enum Engine {
     Gated,
     /// Nothing at all until the gate opens.
     GatedHead,
+    /// Nothing until the gate opens, and then a 403: an answer that comes
+    /// late, about a target that has gone stale meanwhile.
+    GatedStale,
     Status(u16),
+}
+
+/// What the playback link of one stream answers.
+#[derive(Clone, Debug, PartialEq)]
+enum Link {
+    /// A redirect to where the engine has the stream now.
+    Engine,
+    /// The same, once the gate opens.
+    Gated,
+    /// A redirect to one of AIOStreams' error clips.
+    Clip(&'static str),
+    /// A redirect to a file of another size, or under another `ETag`.
+    OtherSize,
+    OtherTag,
+    /// A redirect to the engine of an AIOStreams at another address.
+    OtherOrigin,
+    /// A redirect to a debrid CDN file.
+    Cdn,
 }
 
 struct Shared {
@@ -163,6 +185,7 @@ struct Shared {
     /// How many requests have arrived.
     arrived: tokio::sync::watch::Sender<usize>,
     engine: Mutex<HashMap<String, Engine>>,
+    link: Mutex<HashMap<String, Link>>,
     /// The engine token version each stream's playback link leads to.
     /// Older tokens answer 403.
     version: Mutex<HashMap<String, u32>>,
@@ -223,6 +246,7 @@ impl FakeAio {
             hits: Mutex::default(),
             arrived: tokio::sync::watch::Sender::new(0),
             engine: Mutex::default(),
+            link: Mutex::default(),
             version: Mutex::default(),
             gate: tokio::sync::Semaphore::new(0),
             cancelled: tokio::sync::watch::Sender::new(0),
@@ -301,6 +325,27 @@ impl FakeAio {
             .insert(name.to_string(), mode);
     }
 
+    fn link(&self, name: &str, answer: Link) {
+        self.shared
+            .link
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), answer);
+    }
+
+    /// The engine's link to stream `name` expires: the target it was
+    /// resolved to answers 403 from now on, and the playback link leads to
+    /// a new one.
+    fn expire(&self, name: &str) {
+        *self
+            .shared
+            .version
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_insert(1) += 1;
+    }
+
     /// Wait until `count` requests have arrived in all.
     async fn arrived(&self, count: usize) {
         let mut arrived = self.shared.arrived.subscribe();
@@ -376,27 +421,51 @@ impl Shared {
             // <auth>/<fallback>/<file info>/<imdb>/<name>
             let params: Vec<&str> = rest.split('/').collect();
             let (imdb, name) = (params[3], params[4]);
-            let location = engine_path(imdb, name, self.version(name));
+            let answer = self.link.lock().unwrap().get(name).cloned();
+            let answer = answer.unwrap_or(Link::Engine);
+            if answer == Link::Gated && !self.pass_gate(&mut socket).await {
+                return;
+            }
+            let engine = engine_path(imdb, name, self.version(name));
+            let flagged = |flag: &str| engine.replace("/Film.mkv", &format!(".{flag}/Film.mkv"));
+            let location = match answer {
+                Link::Engine | Link::Gated => engine,
+                Link::Clip(clip) => format!("/static/{clip}.mp4"),
+                Link::OtherSize => flagged("big"),
+                Link::OtherTag => flagged("retagged"),
+                Link::OtherOrigin => format!("https://aio-internal.example.net{engine}"),
+                Link::Cdn => format!("https://cdn.example-debrid.com/{LOCATION_SENTINEL}/Film.mkv"),
+            };
             return reply(&mut socket, "302 Found", &[("Location", location)], b"").await;
         }
         if let Some(rest) = path.strip_prefix("/api/v1/engine/stream/") {
-            // <sentinel>.<imdb>.<name>.v<version>
+            // <sentinel>.<imdb>.<name>.v<version>[.<flag>]
             let token: Vec<&str> = rest.split('/').next().unwrap().split('.').collect();
             let name = token[2];
             if token[3] != format!("v{}", self.version(name)) {
                 return reply(&mut socket, "403 Forbidden", &[], b"expired").await;
             }
-            return self.serve_film(name, range, socket).await;
+            return self
+                .serve_film(name, token.get(4).copied(), range, socket)
+                .await;
         }
         if path.starts_with("/api/v1/proxy/") {
-            return self.serve_film("proxy", range, socket).await;
+            return self.serve_film("proxy", None, range, socket).await;
         }
         // Includes `/static/<clip>.mp4` and anything a redirect points at:
         // none of it is ever supposed to be asked for.
         reply(&mut socket, "404 Not Found", &[], b"").await;
     }
 
-    async fn serve_film(&self, name: &str, range: Option<(u64, u64)>, mut socket: TcpStream) {
+    /// A range of stream `name`. `flag` makes it another file: `big` is
+    /// longer, `retagged` has another `ETag`.
+    async fn serve_film(
+        &self,
+        name: &str,
+        flag: Option<&str>,
+        range: Option<(u64, u64)>,
+        mut socket: TcpStream,
+    ) {
         let mode = self
             .engine
             .lock()
@@ -413,10 +482,18 @@ impl Shared {
             ("Content-Range", format!("bytes {first}-{last}/{total}"))
         };
         let video = ("Content-Type", "video/x-matroska".to_string());
+        let total = match flag {
+            Some("big") => FILM_BYTES + 4096,
+            _ => FILM_BYTES,
+        };
+        let tag = match flag {
+            Some("retagged") => "\"another-file\"".to_string(),
+            _ => etag(name),
+        };
         let mut headers = vec![
-            content_range(first, last, FILM_BYTES),
+            content_range(first, last, total),
             video.clone(),
-            ("ETag", etag(name)),
+            ("ETag", tag),
         ];
         let partial = "206 Partial Content";
         // A head with no length of its own: the body is chunked.
@@ -508,6 +585,11 @@ impl Shared {
             Engine::GatedHead => {
                 if self.pass_gate(&mut socket).await {
                     reply(&mut socket, partial, &headers, &body).await
+                }
+            }
+            Engine::GatedStale => {
+                if self.pass_gate(&mut socket).await {
+                    reply(&mut socket, "403 Forbidden", &[], b"expired").await
                 }
             }
             Engine::Status(status) => {
@@ -916,9 +998,15 @@ async fn a_body_that_runs_long_or_short_ends_in_an_error() {
         (Engine::Dropped, RelayBodyError::Upstream),
     ] {
         aio.engine("film", mode.clone());
+        let before = aio.arrivals();
         let opened = open(&host, &relay, first, last).await.unwrap();
         let (got, err) = read(opened).await;
         assert_eq!(err, Some(expected), "{mode:?}");
+        assert_eq!(
+            aio.arrivals(),
+            before + 1,
+            "{mode:?}: nothing is asked again once a byte was handed out"
+        );
         assert!(
             got.len() <= whole.len() && got == whole[..got.len()],
             "{mode:?}: what arrived is a true prefix ({} bytes)",
@@ -1127,6 +1215,152 @@ async fn nothing_a_caller_can_print_names_a_link_a_target_or_a_file() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Refreshing a stale target
+// ---------------------------------------------------------------------------
+
+/// When the target a stream was resolved to goes stale, the playback link
+/// is asked once for a new one, however many ranges were waiting on the old
+/// one. A caller that gives up while waiting cancels nothing for the rest.
+#[tokio::test]
+async fn concurrent_stale_answers_cause_one_refresh() {
+    let (aio, host, _dir) = fake_aio_host().await;
+    let relay = play(&host, "film").await;
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+
+    aio.expire("film");
+    // The refresh is held at the playback link until every range has had
+    // its stale answer.
+    aio.link("film", Link::Gated);
+    let before = aio.arrivals();
+    let opens: Vec<_> = (0..6u64)
+        .map(|n| {
+            let (host, relay) = (host.clone(), relay.clone());
+            tokio::spawn(async move {
+                let (first, last) = (n * 10_000, n * 10_000 + 999);
+                let opened = open(&host, &relay, first, last).await?;
+                Ok::<_, PlaybackError>(read(opened).await)
+            })
+        })
+        .collect();
+    // Six stale answers, and one request to the playback link.
+    aio.arrived(before + 7).await;
+    assert_eq!(aio.asked("film"), 2);
+    // One of the six gives up while the refresh is still out.
+    opens[5].abort();
+    aio.open_gate(1);
+    for (n, opened) in opens.into_iter().enumerate().take(5) {
+        let n = n as u64;
+        let (got, err) = opened.await.unwrap().unwrap();
+        assert_eq!(err, None);
+        assert_eq!(got, film(n * 10_000, n * 10_000 + 999), "{n}");
+    }
+    assert_eq!(aio.asked("film"), 2, "one refresh for all of them");
+    // The new target serves from now on, with no more questions.
+    aio.link("film", Link::Engine);
+    assert_eq!(
+        bytes(&host, &relay, 50_000, 50_999).await,
+        film(50_000, 50_999)
+    );
+    assert_eq!(aio.asked("film"), 2);
+    assert!(host.relay_is_live(&relay));
+}
+
+/// An answer that comes late, about a target that has been replaced since
+/// the question was asked, starts no refresh and replaces nothing: the
+/// range is simply asked of the newer target.
+#[tokio::test]
+async fn a_late_answer_for_an_old_target_starts_nothing() {
+    let (aio, host, _dir) = fake_aio_host().await;
+    let relay = play(&host, "film").await;
+
+    // One range is parked at the first target, which will answer it late.
+    aio.engine("film", Engine::GatedStale);
+    let before = aio.arrivals();
+    let late = tokio::spawn({
+        let (host, relay) = (host.clone(), relay.clone());
+        async move {
+            let opened = open(&host, &relay, 5000, 5999).await?;
+            Ok::<_, PlaybackError>(read(opened).await)
+        }
+    });
+    aio.arrived(before + 1).await;
+
+    // Meanwhile the target goes stale, and another range has it refreshed.
+    aio.engine("film", Engine::Film);
+    aio.expire("film");
+    assert_eq!(bytes(&host, &relay, 0, 999).await, film(0, 999));
+    assert_eq!(aio.asked("film"), 2);
+
+    // Now the first target answers the parked range: stale.
+    aio.open_gate(1);
+    let (got, err) = late.await.unwrap().unwrap();
+    assert_eq!(err, None);
+    assert_eq!(got, film(5000, 5999), "served by the newer target");
+    assert_eq!(aio.asked("film"), 2, "the late answer started no refresh");
+}
+
+/// A refresh must find the same file on the addon's own origin. Another
+/// size, another tag, another address or a debrid CDN link is another
+/// source: the relay ends, and nothing of it is joined to what was played.
+#[tokio::test]
+async fn a_refresh_that_finds_another_file_ends_the_relay() {
+    for answer in [
+        Link::OtherSize,
+        Link::OtherTag,
+        Link::OtherOrigin,
+        Link::Cdn,
+    ] {
+        let (aio, host, _dir) = fake_aio_host().await;
+        let relay = play(&host, "film").await;
+        assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+        aio.expire("film");
+        aio.link("film", answer.clone());
+
+        let err = open(&host, &relay, 100, 199).await.unwrap_err();
+        assert_eq!(err, PlaybackError::SourceChanged, "{answer:?}");
+        assert_names_nothing(aio.origin(), &shown(err));
+        assert_eq!(aio.asked("film"), 2);
+        assert!(!host.relay_is_live(&relay), "{answer:?}");
+        assert!(host.lookup_relay(&relay.id()).is_none());
+
+        // Over for good, without another question to anyone.
+        aio.link("film", Link::Engine);
+        let before = aio.arrivals();
+        assert_eq!(
+            open(&host, &relay, 100, 199).await.unwrap_err(),
+            PlaybackError::SourceChanged
+        );
+        assert_eq!(aio.arrivals(), before, "{answer:?}");
+    }
+}
+
+/// A refresh that is answered with an error clip fails with that clip's
+/// reason, which may pass: the relay stays. It does not ask again inside
+/// ten minutes, so until then the stale answer stands.
+#[tokio::test]
+async fn a_refresh_answered_with_a_clip_fails_with_its_reason() {
+    let (aio, host, _dir) = fake_aio_host().await;
+    let relay = play(&host, "film").await;
+    aio.expire("film");
+    aio.link("film", Link::Clip("downloading"));
+
+    let err = open(&host, &relay, 0, 99).await.unwrap_err();
+    assert_eq!(err, PlaybackError::Refused(Refusal::NotReady));
+    assert_names_nothing(aio.origin(), &shown(err));
+    assert_eq!(aio.asked("film"), 2);
+    assert_eq!(aio.hits("/static/"), 0, "the clip is not fetched");
+    assert!(host.relay_is_live(&relay));
+
+    // The link would lead to the file again, but it is not asked: the
+    // target's own answer is all there is to report.
+    aio.link("film", Link::Engine);
+    let err = open(&host, &relay, 0, 99).await.unwrap_err();
+    assert_eq!(err, PlaybackError::Refused(Refusal::Account));
+    assert_eq!(aio.asked("film"), 2);
+    assert!(host.relay_is_live(&relay));
+}
+
 /// An addon on a private network that is configured by name plays through
 /// the address that answered its resolve. (That a later answer for the
 /// name moves nothing is proven next to the registry, where the resolver
@@ -1165,6 +1399,24 @@ struct MemoryAio {
     streamed: Arc<Mutex<Vec<String>>>,
     /// When set, a streamed body sends its first half and then waits here.
     gate: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+    /// The engine token version the playback links lead to. A range asked
+    /// of an older one gets the stale status.
+    version: Arc<Mutex<u32>>,
+    stale_status: Arc<Mutex<u16>>,
+    /// What a stream's playback link answers instead of leading to the
+    /// engine.
+    links: Arc<Mutex<HashMap<String, MemoryLink>>>,
+    /// The address every buffered answer claims to come from.
+    peer: Arc<Mutex<Option<IpAddr>>>,
+    /// The address each streamed request was pinned to.
+    pins: Arc<Mutex<Vec<Option<IpAddr>>>>,
+}
+
+#[derive(Clone)]
+enum MemoryLink {
+    Clip(&'static str),
+    /// A status, with a `Retry-After`.
+    Status(u16, &'static str),
 }
 
 impl MemoryAio {
@@ -1174,7 +1426,33 @@ impl MemoryAio {
             sent: Arc::default(),
             streamed: Arc::default(),
             gate: Arc::default(),
+            version: Arc::new(Mutex::new(1)),
+            stale_status: Arc::new(Mutex::new(403)),
+            links: Arc::default(),
+            peer: Arc::default(),
+            pins: Arc::default(),
         }
+    }
+
+    fn answer_from(&self, peer: &str) {
+        *self.peer.lock().unwrap() = Some(peer.parse().unwrap());
+    }
+
+    /// Every target resolved so far goes stale.
+    fn expire(&self) {
+        *self.version.lock().unwrap() += 1;
+    }
+
+    fn stale_with(&self, status: u16) {
+        *self.stale_status.lock().unwrap() = status;
+    }
+
+    fn link(&self, name: &str, answer: Option<MemoryLink>) {
+        let mut links = self.links.lock().unwrap();
+        match answer {
+            Some(answer) => links.insert(name.to_string(), answer),
+            None => links.remove(name),
+        };
     }
 
     async fn host(&self) -> (PluginHost, TempDir) {
@@ -1232,6 +1510,8 @@ impl HttpTransport for MemoryAio {
         let path = req.url.path().to_string();
         self.sent.lock().unwrap().push(path.clone());
         let names = self.names.clone();
+        let version = *self.version.lock().unwrap();
+        let links = self.links.lock().unwrap().clone();
         Box::pin(async move {
             let head = |status: u16, headers: &[(&str, String)]| {
                 Ok(OutboundResponse {
@@ -1255,8 +1535,18 @@ impl HttpTransport for MemoryAio {
             }
             if let Some(rest) = path.strip_prefix("/api/v1/debrid/playback/") {
                 let params: Vec<&str> = rest.split('/').collect();
-                let location = engine_path(params[3], params[4], 1);
-                return head(302, &[("location", location)]);
+                return match links.get(params[4]) {
+                    Some(MemoryLink::Clip(clip)) => {
+                        head(302, &[("location", format!("/static/{clip}.mp4"))])
+                    }
+                    Some(MemoryLink::Status(status, retry_after)) => {
+                        head(*status, &[("retry-after", retry_after.to_string())])
+                    }
+                    None => {
+                        let location = engine_path(params[3], params[4], version);
+                        head(302, &[("location", location)])
+                    }
+                };
             }
             if path.starts_with("/api/v1/engine/stream/") {
                 return head(
@@ -1271,16 +1561,40 @@ impl HttpTransport for MemoryAio {
         })
     }
 
+    fn send_headers_no_redirect_with_peer(
+        &self,
+        req: OutboundRequest,
+    ) -> BoxFuture<'static, Result<(OutboundResponse, Option<IpAddr>), String>> {
+        let (sent, peer) = (self.send(req), *self.peer.lock().unwrap());
+        Box::pin(async move {
+            let mut response = sent.await?;
+            response.body = Vec::new();
+            Ok((response, peer))
+        })
+    }
+
     fn open_stream(
         &self,
         req: StreamRequest,
     ) -> BoxFuture<'static, Result<StreamResponse, StreamError>> {
+        self.pins.lock().unwrap().push(req.pin);
         self.streamed
             .lock()
             .unwrap()
             .push(req.url.path().to_string());
         let gate = self.gate.lock().unwrap().clone();
+        let current = format!(".v{}/", *self.version.lock().unwrap());
+        let stale_status = *self.stale_status.lock().unwrap();
         Box::pin(async move {
+            // A target from before the last expiry.
+            if !req.url.path().contains(&current) {
+                return Ok(StreamResponse {
+                    status: stale_status,
+                    headers: Vec::new(),
+                    peer: None,
+                    body: ByteStream::empty(),
+                });
+            }
             let range = req
                 .headers
                 .iter()
@@ -1550,5 +1864,212 @@ async fn a_relay_nobody_opened_makes_room_when_the_registry_is_full() {
     assert_eq!(
         open(&host, &relays[1], 0, 9).await.unwrap_err(),
         PlaybackError::Expired
+    );
+}
+
+/// A relay asks its playback link for a new target at most once in ten
+/// minutes and twice in its life: each time can cost what a press of play
+/// costs. Past that, a stale target's answer stands.
+#[tokio::test]
+async fn a_relay_refreshes_at_most_once_in_ten_minutes_and_twice_in_its_life() {
+    let mock = MemoryAio::new(&names(&["film"]));
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let relay = play(&host, "film").await;
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+    assert_eq!(mock.asked("film"), 1);
+    let account = PlaybackError::Refused(Refusal::Account);
+    let gone = PlaybackError::Refused(Refusal::SourceGone);
+
+    // Stale: refreshed, and the range is served by the new target.
+    mock.expire();
+    assert_eq!(bytes(&host, &relay, 100, 199).await, film(100, 199));
+    assert_eq!(mock.asked("film"), 2);
+
+    // Stale again a minute later: too soon to ask again.
+    tokio::time::advance(MINUTE).await;
+    mock.expire();
+    assert_eq!(open(&host, &relay, 0, 99).await.unwrap_err(), account);
+    tokio::time::advance(8 * MINUTE + 59 * Duration::from_secs(1)).await;
+    assert_eq!(open(&host, &relay, 0, 99).await.unwrap_err(), account);
+    assert_eq!(mock.asked("film"), 2);
+    assert!(host.relay_is_live(&relay), "stale is not gone");
+
+    // Ten minutes after the first refresh, the second.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(bytes(&host, &relay, 200, 299).await, film(200, 299));
+    assert_eq!(mock.asked("film"), 3);
+
+    // There is no third, however long it waits.
+    mock.expire();
+    mock.stale_with(404);
+    for _ in 0..3 {
+        tokio::time::advance(11 * MINUTE).await;
+        assert_eq!(open(&host, &relay, 0, 99).await.unwrap_err(), gone);
+    }
+    assert_eq!(mock.asked("film"), 3);
+}
+
+/// Each of the four statuses that mean "this target is no longer good"
+/// sends the relay back to its playback link.
+#[tokio::test]
+async fn any_stale_status_triggers_a_refresh() {
+    for status in [401, 403, 404, 410] {
+        let mock = MemoryAio::new(&names(&["film"]));
+        let (host, _dir) = mock.host().await;
+        let relay = play(&host, "film").await;
+        mock.expire();
+        mock.stale_with(status);
+        assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99), "{status}");
+        assert_eq!(mock.asked("film"), 2, "{status}");
+    }
+}
+
+/// A refresh is limited the way a press of play is. While the addon cools
+/// down after a rate limit it is not asked, and that costs the relay none
+/// of its two refreshes.
+#[tokio::test]
+async fn a_refresh_waits_out_the_addons_rate_limit_cool_down() {
+    let mock = MemoryAio::new(&names(&["film", "limited"]));
+    mock.link("limited", Some(MemoryLink::Status(429, "120")));
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+    let film_ticket = ticket(&host, &title, "film").await;
+    let relay = relay_of(host.resolve_playback(&film_ticket).await.unwrap());
+    let limited = PlaybackError::Refused(Refusal::RateLimited);
+
+    // Another of the addon's links says it is rate limited, for 120 s.
+    let other = ticket(&host, &title, "limited").await;
+    assert_eq!(host.resolve_playback(&other).await.unwrap_err(), limited);
+
+    mock.expire();
+    for _ in 0..3 {
+        assert_eq!(open(&host, &relay, 0, 99).await.unwrap_err(), limited);
+        tokio::time::advance(30 * Duration::from_secs(1)).await;
+    }
+    assert_eq!(mock.asked("film"), 1, "answered here, the addon not asked");
+    assert!(host.relay_is_live(&relay));
+
+    // Cooled down: the refresh goes out, and the relay still has both.
+    tokio::time::advance(31 * Duration::from_secs(1)).await;
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+    assert_eq!(mock.asked("film"), 2);
+    tokio::time::advance(10 * MINUTE).await;
+    mock.expire();
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+    assert_eq!(mock.asked("film"), 3);
+}
+
+/// A refresh that fails is a failed resolve for its title, like a failed
+/// play: with another one inside five minutes, the title's budget is spent
+/// and the addon is not asked about it again for a while.
+#[tokio::test]
+async fn a_failed_refresh_is_charged_to_the_titles_retry_budget() {
+    let mock = MemoryAio::new(&names(&["film", "gone", "third"]));
+    mock.link("gone", Some(MemoryLink::Clip("download_failed")));
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+    let film_ticket = ticket(&host, &title, "film").await;
+    let relay = relay_of(host.resolve_playback(&film_ticket).await.unwrap());
+    let gone = PlaybackError::Refused(Refusal::SourceGone);
+
+    // One failed play of the title.
+    let failing = ticket(&host, &title, "gone").await;
+    assert_eq!(host.resolve_playback(&failing).await.unwrap_err(), gone);
+
+    // The relay's target goes stale and its refresh fails: the second.
+    mock.expire();
+    mock.link("film", Some(MemoryLink::Clip("download_failed")));
+    assert_eq!(open(&host, &relay, 0, 99).await.unwrap_err(), gone);
+    assert_eq!(mock.asked("film"), 2);
+
+    // A third resolve for the title is answered without asking.
+    let third = ticket(&host, &title, "third").await;
+    assert_eq!(
+        host.resolve_playback(&third).await.unwrap_err(),
+        PlaybackError::RetryPaused
+    );
+    assert_eq!(mock.asked("third"), 0);
+    assert!(
+        host.relay_is_live(&relay),
+        "a failed refresh is not a changed file"
+    );
+}
+
+/// A refresh for a title whose retry budget is already spent is answered
+/// here: the addon is not asked, and the relay keeps both of its refreshes
+/// for when it may ask again.
+#[tokio::test]
+async fn a_refresh_is_paused_while_the_titles_retry_budget_is_spent() {
+    let mock = MemoryAio::new(&names(&["film", "gone", "lost"]));
+    mock.link("gone", Some(MemoryLink::Clip("download_failed")));
+    mock.link("lost", Some(MemoryLink::Clip("no_matching_file")));
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+    let film_ticket = ticket(&host, &title, "film").await;
+    let relay = relay_of(host.resolve_playback(&film_ticket).await.unwrap());
+    let gone = PlaybackError::Refused(Refusal::SourceGone);
+
+    // Two failed plays of the title spend its budget.
+    for name in ["gone", "lost"] {
+        let id = ticket(&host, &title, name).await;
+        assert_eq!(host.resolve_playback(&id).await.unwrap_err(), gone);
+    }
+
+    mock.expire();
+    for _ in 0..2 {
+        assert_eq!(
+            open(&host, &relay, 0, 99).await.unwrap_err(),
+            PlaybackError::RetryPaused
+        );
+    }
+    assert_eq!(mock.asked("film"), 1, "the addon was not asked");
+    assert!(host.relay_is_live(&relay));
+
+    // The five minutes pass, and the relay has both refreshes left.
+    tokio::time::advance(5 * MINUTE).await;
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+    assert_eq!(mock.asked("film"), 2);
+    tokio::time::advance(10 * MINUTE).await;
+    mock.expire();
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+    assert_eq!(mock.asked("film"), 3);
+}
+
+/// For an addon named on a private network, every range request carries the
+/// address that answered the resolve. A refresh answered from that address
+/// goes through; one answered from another is another source, and the relay
+/// ends rather than follow the name to a different machine.
+#[tokio::test]
+async fn a_refresh_answered_from_another_address_ends_a_pinned_relay() {
+    let mock = MemoryAio::new(&names(&["film"]));
+    mock.answer_from("192.168.7.20");
+    let (host, _dir) = mock.host_with(true).await;
+    tokio::time::pause();
+    let relay = play(&host, "film").await;
+    let pinned: Option<IpAddr> = Some("192.168.7.20".parse().unwrap());
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+
+    mock.expire();
+    assert_eq!(bytes(&host, &relay, 100, 199).await, film(100, 199));
+    assert_eq!(mock.asked("film"), 2);
+    let pins = mock.pins.lock().unwrap().clone();
+    assert_eq!(pins.len(), 3, "a range, a stale answer, the range again");
+    assert!(pins.iter().all(|pin| *pin == pinned), "{pins:?}");
+
+    // The name now leads to another machine on the home network.
+    mock.answer_from("192.168.7.99");
+    tokio::time::advance(10 * MINUTE).await;
+    mock.expire();
+    let err = open(&host, &relay, 0, 99).await.unwrap_err();
+    assert_eq!(err, PlaybackError::SourceChanged);
+    assert!(!host.relay_is_live(&relay));
+    let pins = mock.pins.lock().unwrap().clone();
+    assert!(
+        pins.iter().all(|pin| *pin == pinned),
+        "no range was ever asked of the other address: {pins:?}"
     );
 }
