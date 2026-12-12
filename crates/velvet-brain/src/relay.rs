@@ -260,11 +260,76 @@ pub(crate) struct RelayPolicy {
     pub downstream_timeout: Option<Duration>,
 }
 
+/// What ends a relayed stream before its bytes do. Every one of these
+/// reaches the stream wherever it is waiting: for the upstream to answer,
+/// for its next chunk, or for a slow client to take the last one.
 struct WatchControl {
     shutdown: watch::Receiver<bool>,
-    /// `None` for a source with no session to end it.
+    /// The Watch Here session or the play the stream belongs to, set when
+    /// that ends. `None` for a source with neither.
     session_cancel: Option<watch::Receiver<bool>>,
+    /// The relay the bytes come from being retired.
+    source_stop: Option<velvet_plugins::RelayStop>,
+    /// When what the stream was opened under runs out.
+    deadline: Option<tokio::time::Instant>,
     _lease: Option<Arc<crate::watch::DebridLease>>,
+}
+
+impl WatchControl {
+    /// Resolves when the stream has to end. A sender that is gone counts:
+    /// whatever owned it is over.
+    async fn ended(&mut self) {
+        let session = async {
+            match &mut self.session_cancel {
+                Some(cancel) => {
+                    let _ = cancel.wait_for(|stop| *stop).await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        let source = async {
+            match &mut self.source_stop {
+                Some(stop) => stop.stopped().await,
+                None => std::future::pending().await,
+            }
+        };
+        let expiry = async {
+            match self.deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = self.shutdown.wait_for(|stop| *stop) => {}
+            () = session => {}
+            () = source => {}
+            () = expiry => {}
+        }
+    }
+
+    /// The same signals for a task of its own, without the lease: that
+    /// stays with the stream.
+    fn watcher(&self) -> Self {
+        Self {
+            shutdown: self.shutdown.clone(),
+            session_cancel: self.session_cancel.clone(),
+            source_stop: self.source_stop.clone(),
+            deadline: self.deadline,
+            _lease: None,
+        }
+    }
+}
+
+/// What ends the streams of one play of a relayed addon stream, besides the
+/// brain shutting down.
+pub(crate) struct PlayEnd {
+    /// Set when the play is released, expires or loses its relay.
+    pub ended: watch::Receiver<bool>,
+    /// The relay behind the play being retired.
+    pub relay_stop: velvet_plugins::RelayStop,
+    /// When the play's grant expires.
+    pub deadline: tokio::time::Instant,
 }
 
 pub(crate) struct Relay {
@@ -284,24 +349,30 @@ impl Relay {
             control: ctx.map(|ctx| WatchControl {
                 shutdown: ctx.shutdown,
                 session_cancel: Some(ctx.session_cancel),
+                source_stop: None,
+                deadline: None,
                 _lease: ctx.lease_hold,
             }),
             policy,
         }
     }
 
-    /// A relay that ends when the brain shuts down, for a source outside
-    /// any Watch Here session.
-    pub(crate) fn until_shutdown(
+    /// A relay for one play of a stream outside any Watch Here session. It
+    /// ends when the play does, when the relay behind it is retired, when
+    /// the play's grant expires, and when the brain shuts down.
+    pub(crate) fn for_play(
         permits: RelayPermits,
         shutdown: watch::Receiver<bool>,
+        play: PlayEnd,
         policy: RelayPolicy,
     ) -> Self {
         Self {
             _permits: permits,
             control: Some(WatchControl {
                 shutdown,
-                session_cancel: None,
+                session_cancel: Some(play.ended),
+                source_stop: Some(play.relay_stop),
+                deadline: Some(play.deadline),
                 _lease: None,
             }),
             policy,
@@ -312,18 +383,9 @@ impl Relay {
         let Some(control) = &mut self.control else {
             return Some(work.await);
         };
-        let session_cancelled = async {
-            match &mut control.session_cancel {
-                Some(cancel) => {
-                    let _ = cancel.wait_for(|stop| *stop).await;
-                }
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             biased;
-            _ = control.shutdown.wait_for(|stop| *stop) => None,
-            () = session_cancelled => None,
+            () = control.ended() => None,
             result = work => Some(result),
         }
     }
@@ -339,6 +401,10 @@ impl Relay {
             return sandbox_status(StatusCode::BAD_GATEWAY);
         };
         let downstream_timeout = self.policy.downstream_timeout;
+        // The stream itself watches for its end while it reads. The task
+        // that hands chunks to the client watches too, for the time it is
+        // waiting on the client and not reading at all.
+        let watcher = self.control.as_ref().map(WatchControl::watcher);
         let state = (self, Box::pin(upstream), 0u64, live, on_bytes);
         let chunks = stream::try_unfold(
             state,
@@ -382,7 +448,7 @@ impl Relay {
         );
         let body = match downstream_timeout {
             None => Body::from_stream(chunks),
-            Some(wait) => bounded_body(chunks, wait),
+            Some(wait) => bounded_body(chunks, wait, watcher),
         };
         (status, headers, body).into_response()
     }
@@ -390,14 +456,35 @@ impl Relay {
 
 /// An unpolled body cannot time itself out. Only opt-in sources use a
 /// one-chunk queue, reserving capacity before starting the upstream idle timer.
+///
+/// While the queue is full the sender is not reading the upstream, so
+/// nothing the upstream says can end it: it holds the upstream body and its
+/// slots until the client takes a chunk, for as long as `wait`. `control`
+/// ends that wait at once when the stream is over for another reason.
 fn bounded_body(
     chunks: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
     wait: Duration,
+    control: Option<WatchControl>,
 ) -> Body {
     let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
         tokio::pin!(chunks);
-        while let Ok(Ok(slot)) = timeout(wait, tx.reserve()).await {
+        let ended = async {
+            match control {
+                Some(mut control) => control.ended().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(ended);
+        loop {
+            let slot = tokio::select! {
+                biased;
+                () = &mut ended => break,
+                slot = timeout(wait, tx.reserve()) => match slot {
+                    Ok(Ok(slot)) => slot,
+                    _ => break,
+                },
+            };
             let item = tokio::select! {
                 _ = tx.closed() => break,
                 item = chunks.next() => item,

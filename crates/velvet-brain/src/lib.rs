@@ -732,12 +732,12 @@ impl BrainState {
     }
 
     /// End the play `lease_id` of a stream relayed for an addon, when
-    /// `caller_owner` started it: its grant dies, and so does the relay
-    /// behind it once nobody else is playing it.
+    /// `caller_owner` started it: its grant opens nothing from now on, its
+    /// streams stop, and its hold on the relay is given back. The relay
+    /// itself is the plugin host's to end: it stays for another play that
+    /// holds it, and for the rest of its ten-minute reuse window.
     pub(crate) fn release_addon_play(&self, lease_id: uuid::Uuid, caller_owner: Option<&str>) {
-        if let Some(relay) = self.addon_media.release(lease_id, caller_owner) {
-            self.plugins.retire_relay(&relay);
-        }
+        self.addon_media.release(lease_id, caller_owner);
     }
 
     /// Inject a custom remote artifact fetcher for deterministic plugin-install E2E tests.

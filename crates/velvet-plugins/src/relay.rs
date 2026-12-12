@@ -40,11 +40,13 @@ use crate::{HostContext, Inner, ResolvedPlayback};
 
 /// Relays kept at once. Each holds two links and a little state.
 pub(crate) const MAX_RELAYS: usize = 256;
-/// A relay lives this long after the last press of play on it.
+/// A relay that a play holds lives this long after the last press of play
+/// on it. One that nobody holds lives until its reuse window ends
+/// ([`crate::PLAYBACK_REUSE`] from when it was made).
 const RELAY_RETENTION: Duration = Duration::from_secs(6 * 60 * 60);
 /// A relay nothing has touched for this long (no press of play, no range
-/// opened, none still being read) is not being watched, and may make room
-/// for a new one when the registry is full.
+/// opened for a viewer, none still being read) is not being watched, and
+/// may make room for a new one when the registry is full.
 const IDLE_GRACE: Duration = Duration::from_secs(10 * 60);
 /// A relay asks its playback link for a new target at most this often, and
 /// at most [`MAX_RELAY_REFRESHES`] times in its life. Each time can cost
@@ -57,13 +59,15 @@ const MAX_RELAY_REFRESHES: u8 = 2;
 // ---------------------------------------------------------------------------
 
 /// What pressing play on an addon stream came to.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum AddonPlayback {
     /// A file on another host: its URL goes to the player.
     Direct(ResolvedPlayback),
     /// A stream the addon serves itself: the brain relays it, and its URL
-    /// stays in the plugin host.
-    Relay(AddonRelay),
+    /// stays in the plugin host. The press holds the relay from the moment
+    /// it is handed out: whoever plays it keeps the [`RelayHold`] for as
+    /// long as the play lasts, and drops it when the play ends.
+    Relay(AddonRelay, RelayHold),
 }
 
 /// The id of an active relay: 128 random bits, unrelated to the candidate
@@ -210,6 +214,69 @@ impl RelaySpan {
     }
 }
 
+/// A play's hold on a relay: proof that somebody is playing the file.
+///
+/// A press of play that is answered with a relay gets one
+/// ([`AddonPlayback::Relay`]), taken in the same step that hands the relay
+/// out. A relay that is held lives for six hours from its last press. Giving
+/// the last hold back does not end the relay at once: it stays where a new
+/// press of the same stream finds it until its reuse window ends, so that
+/// stopping and pressing play again costs the addon nothing. After that, a
+/// relay nobody holds is over.
+///
+/// Dropping the hold gives it back. That is the only way, so a play that
+/// fails or is cancelled halfway through starting cannot keep one.
+pub struct RelayHold {
+    host: std::sync::Weak<Inner>,
+    /// Weak: the links of a relay that has been retired leave memory
+    /// whoever still holds this.
+    entry: std::sync::Weak<RelayEntry>,
+    id: RelayId,
+    stop: watch::Receiver<bool>,
+}
+
+impl RelayHold {
+    /// A signal that fires when the relay is retired: its addon was removed
+    /// or changed, the host is shutting down, or its time is up.
+    pub fn stop(&self) -> RelayStop {
+        RelayStop(self.stop.clone())
+    }
+}
+
+impl Drop for RelayHold {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.upgrade() {
+            host.relays().release(&self.id, &self.entry, Instant::now());
+        }
+    }
+}
+
+impl std::fmt::Debug for RelayHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelayHold(..)")
+    }
+}
+
+/// Fires when a relay is retired ([`RelayHold::stop`]). Whatever is being
+/// read from the relay through the plugin host stops by itself then; this is
+/// for what a caller keeps of its own, such as a response body it is still
+/// waiting to hand to a slow client.
+#[derive(Clone)]
+pub struct RelayStop(watch::Receiver<bool>);
+
+impl RelayStop {
+    /// Resolves once the relay has been retired: at once if it already was.
+    pub async fn stopped(&mut self) {
+        stopped(&mut self.0).await;
+    }
+}
+
+impl std::fmt::Debug for RelayStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelayStop(..)")
+    }
+}
+
 /// An open byte range of a relayed file.
 #[derive(Debug)]
 pub struct OpenedRelay {
@@ -333,6 +400,18 @@ impl std::error::Error for RelayBodyError {}
 ///    a relay whose end was counted do not count again. What the brain
 ///    decided by itself (no room, no time left, a cancelled open, an addon
 ///    that is gone) and a plain network error are never counted.
+/// 10. **A relay lasts as long as somebody plays it, and a little longer.**
+///     `holds` counts the plays on the relay ([`RelayHold`]). A press of
+///     play takes its hold in the step that hands the relay out, and
+///     giving one back is a step of the same kind: both happen with the
+///     registry locked, so no press can be answered with a relay that a
+///     release is taking away. While it is held, a relay lives six hours
+///     from its last press. With no hold on it, it lives until `reuse_until`,
+///     the end of the window in which its ticket hands it to a new press:
+///     giving the last hold back inside that window keeps the relay for the
+///     next press, which costs the addon nothing, and giving it back after
+///     the window retires the relay at once. Nothing else ends a relay
+///     because a viewer stopped.
 ///
 /// Locks are taken in the order registry, then state. The state lock is
 /// never held across an `await`, nor while the limits are locked.
@@ -361,6 +440,9 @@ pub(crate) struct RelayEntry {
     /// answered the resolve, for an addon on a private network that is
     /// named, not numbered. A name can be made to resolve elsewhere later.
     pin: Option<IpAddr>,
+    /// Until when a press of play on the ticket gets this relay again, and
+    /// so until when the relay is kept with nobody holding it (rule 10).
+    reuse_until: Instant,
     /// Set when the relay is retired: its bodies, its pending opens and its
     /// refresh stop.
     stop: watch::Sender<bool>,
@@ -376,6 +458,8 @@ type RefreshAnswer = watch::Receiver<Option<Result<(), PlaybackError>>>;
 struct RelayState {
     /// The last press of play on this relay: its six hours count from here.
     played: Instant,
+    /// The plays on the relay right now (rule 10).
+    holds: usize,
     /// The last time anything used the relay: a press of play, or the end
     /// of an open, a body or a refresh.
     last_active: Instant,
@@ -506,8 +590,12 @@ impl RelayEntry {
         *self.stop.borrow()
     }
 
-    fn expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.state().played) >= RELAY_RETENTION
+    /// Whether the relay's time is up (rule 10): six hours since its last
+    /// press, or nobody holding it once its reuse window has ended.
+    fn over(&self, now: Instant) -> bool {
+        let state = self.state();
+        now.saturating_duration_since(state.played) >= RELAY_RETENTION
+            || (state.holds == 0 && now >= self.reuse_until)
     }
 
     /// Whether an open or a refresh is using the relay right now.
@@ -670,14 +758,17 @@ struct NewRelay {
 
 /// The files being played through the brain, bounded by its capacity.
 ///
-/// A relay leaves when its six hours are up, when its addon's incarnation
-/// ends, or when the host shuts down. When the registry is full, a relay
-/// whose file turned out to be another one makes room first, and after it
-/// the relay that has gone longest without anyone touching it, once that
-/// is ten minutes or more. A relay in use, by an open waiting for its
+/// A relay leaves when its time is up (six hours from its last press of
+/// play while a play holds it, the end of its reuse window once nobody
+/// does: rule 10 of [`RelayEntry`]), when its addon's incarnation ends, or
+/// when the host shuts down. When the registry is full, a relay whose file
+/// turned out to be another one makes room first, and after it the relay
+/// that has gone longest without anyone touching it, once that is ten
+/// minutes or more: a play that was abandoned without a word does not keep
+/// its place for six hours. A relay in use, by an open waiting for its
 /// answer, a body being read or a refresh in flight, is never let go to
-/// make room, and not for its six hours either: it stays where it can be
-/// stopped, and opens nothing new. With no room to make, a new play is
+/// make room, and not because its time is up either: it stays where it can
+/// be stopped, and opens nothing new. With no room to make, a new play is
 /// refused as busy.
 ///
 /// Whatever the reason, a relay that leaves is retired first.
@@ -704,13 +795,13 @@ impl RelayRegistry {
         }
     }
 
-    /// Relays past their six hours leave the registry, unless they are in
-    /// use: an open admitted in time may get its answer and read its body
-    /// to the end, and must stay stoppable until then. Nothing new opens
-    /// on it ([`Self::get`]).
+    /// Relays whose time is up leave the registry, unless they are in use:
+    /// an open admitted in time may get its answer and read its body to
+    /// the end, and must stay stoppable until then. Nothing new opens on
+    /// it ([`Self::get`]).
     fn prune(&mut self, now: Instant) {
         self.entries.retain(|_, entry| {
-            let keep = !entry.expired(now) || entry.in_use();
+            let keep = !entry.over(now) || entry.in_use();
             if !keep {
                 entry.retire();
             }
@@ -767,9 +858,11 @@ impl RelayRegistry {
             filename: new.filename,
             kind: new.kind,
             pin: new.pin,
+            reuse_until: now + crate::PLAYBACK_REUSE,
             stop: watch::Sender::new(false),
             state: Mutex::new(RelayState {
                 played: new.played,
+                holds: 0,
                 // Nobody could have opened it before now.
                 last_active: now,
                 target: Arc::new(new.target),
@@ -790,13 +883,57 @@ impl RelayRegistry {
         Ok(entry)
     }
 
-    /// The relay behind `id`, while it is inside its six hours.
+    /// The relay behind `id`, while its time is not up.
     fn get(&mut self, id: &RelayId, now: Instant) -> Option<Arc<RelayEntry>> {
         self.prune(now);
         self.entries
             .get(id)
-            .filter(|entry| !entry.expired(now))
+            .filter(|entry| !entry.over(now))
             .cloned()
+    }
+
+    /// A press of play at `pressed` on the relay `id`: take a hold on it,
+    /// and start its six hours again. `None` when it can no longer be
+    /// played. Done with the registry locked, like [`Self::release`], which
+    /// is what makes the two one step each (rule 10 of [`RelayEntry`]).
+    fn press(&mut self, id: &RelayId, pressed: Instant, now: Instant) -> Option<Arc<RelayEntry>> {
+        let entry = self.get(id, now)?;
+        {
+            let mut state = entry.state();
+            if state.dead.is_some() {
+                return None;
+            }
+            state.holds += 1;
+            state.played = state.played.max(pressed);
+            state.last_active = state.last_active.max(now);
+        }
+        Some(entry)
+    }
+
+    /// Give back a hold on the relay `id`, when `held` is still the relay
+    /// under that id. The last hold given back after the relay's reuse
+    /// window has ended retires it there and then: whatever is still open
+    /// on it stops, and its links leave memory. Inside the window it stays
+    /// for the next press.
+    fn release(&mut self, id: &RelayId, held: &std::sync::Weak<RelayEntry>, now: Instant) {
+        let Some(entry) = self
+            .entries
+            .get(id)
+            .filter(|entry| std::ptr::eq(Arc::as_ptr(entry), held.as_ptr()))
+        else {
+            return;
+        };
+        let vacant = {
+            let mut state = entry.state();
+            state.holds = state.holds.saturating_sub(1);
+            state.holds == 0
+        };
+        if vacant
+            && now >= entry.reuse_until
+            && let Some(entry) = self.entries.remove(id)
+        {
+            entry.retire();
+        }
     }
 
     /// Retire the relays of addon incarnations that are gone: `live(addon
@@ -810,20 +947,6 @@ impl RelayRegistry {
             }
             keep
         });
-    }
-
-    /// Take the relay `id` out, when it is the one `addon_id` made under
-    /// `incarnation`: its bodies and pending opens stop, and its links
-    /// leave memory. False when there is no such relay.
-    fn retire(&mut self, id: &RelayId, addon_id: &str, incarnation: u64) -> bool {
-        let known = self
-            .entries
-            .get(id)
-            .is_some_and(|entry| entry.addon_id == addon_id && entry.incarnation == incarnation);
-        if known && let Some(entry) = self.entries.remove(id) {
-            entry.retire();
-        }
-        known
     }
 
     #[cfg(test)]
@@ -1100,21 +1223,33 @@ impl Inner {
         (alive && self.incarnation_live(&entry.addon_id, entry.incarnation)).then_some(entry)
     }
 
-    /// Whether relay `id` can still be played.
-    pub(crate) fn relay_playable(&self, id: &RelayId) -> bool {
-        self.playable_relay(id).is_some()
-    }
-
-    /// The handle of relay `id` for a press of play at `pressed`, when it
-    /// can still be played: its six hours start again from that press.
-    pub(crate) fn press_relay(&self, id: &RelayId, pressed: Instant) -> Option<AddonRelay> {
-        let entry = self.playable_relay(id)?;
-        {
-            let mut state = entry.state();
-            state.played = state.played.max(pressed);
-            state.last_active = state.last_active.max(Instant::now());
-        }
-        Some(entry.handle(&self.context()))
+    /// The handle of relay `id` for a press of play at `pressed`, and that
+    /// press's hold on it, when it can still be played: its six hours
+    /// start again from that press. The relay is checked and held in one
+    /// step (rule 10 of [`RelayEntry`]).
+    pub(crate) fn press_relay(
+        self: &Arc<Self>,
+        id: &RelayId,
+        pressed: Instant,
+    ) -> Option<(AddonRelay, RelayHold)> {
+        let entry = {
+            // With the registry held, like a new relay: a press for an
+            // addon that is being removed either sees it gone here, or
+            // holds a relay that the removal then sweeps.
+            let mut relays = self.relays();
+            let known = relays.entries.get(id)?;
+            if !self.incarnation_live(&known.addon_id, known.incarnation) {
+                return None;
+            }
+            relays.press(id, pressed, Instant::now())?
+        };
+        let hold = RelayHold {
+            host: Arc::downgrade(self),
+            entry: Arc::downgrade(&entry),
+            id: entry.id,
+            stop: entry.stop.subscribe(),
+        };
+        Some((entry.handle(&self.context()), hold))
     }
 
     pub(crate) fn relay_handle(&self, id: &RelayId) -> Option<AddonRelay> {
@@ -1126,13 +1261,6 @@ impl Inner {
         self.playable_relay(&relay.id).is_some_and(|entry| {
             entry.addon_id == relay.addon_id && entry.incarnation == relay.incarnation
         })
-    }
-
-    /// End the relay `relay` stands for. See
-    /// [`crate::PluginHost::retire_relay`].
-    pub(crate) fn retire_relay(&self, relay: &AddonRelay) -> bool {
-        self.relays()
-            .retire(&relay.id, &relay.addon_id, relay.incarnation)
     }
 
     /// Admit an open of the relay a handle stands for, or say why it no
@@ -1897,10 +2025,85 @@ mod tests {
         }
     }
 
+    /// A relay a press of play was just answered with: admitted, and held
+    /// by that press, for good unless the test gives the hold back.
     fn admit(registry: &mut RelayRegistry, addon: &str, incarnation: u64) -> Arc<RelayEntry> {
+        let now = Instant::now();
+        let entry = registry.admit(new_relay(addon, incarnation), now).unwrap();
+        registry.press(&entry.id, now, now).expect("just admitted")
+    }
+
+    /// Give back one hold on `entry`.
+    fn let_go(registry: &mut RelayRegistry, entry: &Arc<RelayEntry>) {
+        registry.release(&entry.id, &Arc::downgrade(entry), Instant::now());
+    }
+
+    /// The registry's side of a press of play, a stop and the reuse window
+    /// (rule 10 of [`RelayEntry`]).
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_is_kept_while_it_is_held_and_through_its_reuse_window() {
+        let mut registry = RelayRegistry::new(8);
+        let window = crate::PLAYBACK_REUSE;
+
+        // Never held: gone when its window ends.
+        let unheld = registry.admit(new_relay("aio", 1), Instant::now()).unwrap();
+        // Held throughout.
+        let held = admit(&mut registry, "aio", 1);
+        // Let go inside the window, and pressed again inside it.
+        let again = admit(&mut registry, "aio", 1);
+        // Let go inside the window, for good.
+        let left = admit(&mut registry, "aio", 1);
+        // Held by two, let go by one.
+        let shared = admit(&mut registry, "aio", 1);
         registry
-            .admit(new_relay(addon, incarnation), Instant::now())
-            .unwrap()
+            .press(&shared.id, Instant::now(), Instant::now())
+            .unwrap();
+
+        tokio::time::advance(window / 2).await;
+        let_go(&mut registry, &again);
+        let_go(&mut registry, &left);
+        let_go(&mut registry, &shared);
+        let now = Instant::now();
+        for entry in [&unheld, &held, &again, &left, &shared] {
+            assert!(registry.get(&entry.id, now).is_some(), "inside the window");
+            assert!(!entry.retired());
+        }
+        assert!(registry.press(&again.id, now, now).is_some());
+
+        tokio::time::advance(window / 2).await;
+        let now = Instant::now();
+        assert!(registry.get(&unheld.id, now).is_none() && unheld.retired());
+        assert!(registry.get(&left.id, now).is_none() && left.retired());
+        for entry in [&held, &again, &shared] {
+            assert!(registry.get(&entry.id, now).is_some(), "held");
+        }
+        assert!(
+            registry.press(&left.id, now, now).is_none(),
+            "nothing presses a relay that is gone"
+        );
+
+        // After the window, the last hold given back retires the relay at
+        // once. A hold that is not the last changes nothing, and neither
+        // does one given back twice.
+        let mut open = body_of(&again);
+        let_go(&mut registry, &again);
+        assert!(again.retired() && registry.len() == 2);
+        assert_eq!(open.next().await, Some(Err(RelayBodyError::Stopped)));
+        let_go(&mut registry, &again);
+        // A hold for another relay under the same id is not this one's.
+        let stranger = Arc::downgrade(&again);
+        registry.release(&held.id, &stranger, Instant::now());
+        assert!(!held.retired());
+        assert_eq!(held.state().holds, 1);
+
+        // Held, a relay still has only its six hours from the last press.
+        tokio::time::advance(RELAY_RETENTION - window - SECOND).await;
+        let now = Instant::now();
+        assert!(registry.get(&held.id, now).is_some());
+        tokio::time::advance(SECOND).await;
+        let now = Instant::now();
+        assert!(registry.get(&held.id, now).is_none() && held.retired());
+        assert!(registry.get(&shared.id, now).is_none());
     }
 
     /// An open of `entry` that is waiting for its answer, as far as the
@@ -2784,7 +2987,8 @@ mod tests {
         let host = aio.host(lookup.clone(), &dir).await;
         let streams = scrape(&host).await;
         let ticket = &streams.first().expect("the addon's one stream").id;
-        let AddonPlayback::Relay(relay) = host.resolve_playback(ticket).await.unwrap() else {
+        let AddonPlayback::Relay(relay, _hold) = host.resolve_playback(ticket).await.unwrap()
+        else {
             panic!("expected a relay");
         };
 
@@ -2830,7 +3034,8 @@ mod tests {
             let host = aio.host(lookup.clone(), &dir).await;
             let streams = scrape(&host).await;
             let ticket = &streams.first().expect("the addon's one stream").id;
-            let AddonPlayback::Relay(relay) = host.resolve_playback(ticket).await.unwrap() else {
+            let AddonPlayback::Relay(relay, _hold) = host.resolve_playback(ticket).await.unwrap()
+            else {
                 panic!("expected a relay");
             };
             assert_eq!(read_range(&host, &relay, 0, 99).await.unwrap(), film(0, 99));
@@ -2876,7 +3081,8 @@ mod tests {
         // One more honest answer, for the playback link itself.
         lookup.rebind_after(1);
         let asked = lookup.asked();
-        let AddonPlayback::Relay(relay) = host.resolve_playback(ticket).await.unwrap() else {
+        let AddonPlayback::Relay(relay, _hold) = host.resolve_playback(ticket).await.unwrap()
+        else {
             panic!("expected a relay");
         };
         assert_eq!(

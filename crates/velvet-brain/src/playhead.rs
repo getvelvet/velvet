@@ -397,6 +397,8 @@ pub(crate) async fn progress(
         let caller_owner = principal.enrolled().then_some(principal.id.as_str());
         if report.playback_stopped {
             state.preflight.debrid_routes.release_for(id, caller_owner);
+            // The same stop ends a play of a stream relayed for an addon.
+            state.release_addon_play(id, caller_owner);
         } else {
             state.preflight.debrid_routes.renew_for(id, caller_owner);
         }

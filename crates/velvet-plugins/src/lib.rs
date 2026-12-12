@@ -76,8 +76,8 @@ pub use evidence::{
 pub use load_stats::{LoadCounters, load_counters};
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
 pub use relay::{
-    AddonPlayback, AddonRelay, OpenedRelay, RelayBody, RelayBodyError, RelayId, RelaySpan,
-    SelfServedKind,
+    AddonPlayback, AddonRelay, OpenedRelay, RelayBody, RelayBodyError, RelayHold, RelayId,
+    RelaySpan, RelayStop, SelfServedKind,
 };
 pub use target::{AnimeIds, ScrapeTarget};
 pub use transport::{
@@ -127,8 +127,10 @@ pub const MAX_CONCURRENT_PLAYBACK_RESOLVES: usize = 4;
 /// How long what a play found is reused for the same ticket: the debrid
 /// file it was redirected to, or the relay that was started for it. A play
 /// of the same ticket after that asks the addon again, and a relay it
-/// starts is a new one: the first viewer's is left alone.
-const PLAYBACK_REUSE: Duration = Duration::from_secs(10 * 60);
+/// starts is a new one: the first viewer's is left alone. A relay nobody
+/// is playing is kept for exactly this long, so that stopping and pressing
+/// play again inside the window costs the addon nothing.
+pub(crate) const PLAYBACK_REUSE: Duration = Duration::from_secs(10 * 60);
 /// How long a ticket answers "busy" by itself after its stream could not
 /// be relayed for want of room. The addon was asked, and asking again may
 /// cost a download.
@@ -2380,7 +2382,22 @@ impl PluginHost {
     /// as [`AddonPlayback::Direct`], with only that file's URL. A stream
     /// the addon serves itself comes back as [`AddonPlayback::Relay`]: a
     /// handle with no URL in it, whose bytes are read with
-    /// [`Self::open_relay`]. Anything else is that one link's failure.
+    /// [`Self::open_relay`], and this press's [`RelayHold`] on it. Anything
+    /// else is that one link's failure.
+    ///
+    /// **How long a relay lasts.** The hold says that somebody is playing
+    /// the file: keep it for as long as the play lasts and drop it when the
+    /// play ends, however it ends. A relay that is held lives six hours
+    /// from its last press. Dropping the last hold does not end it at once:
+    /// it stays for the rest of the ten minutes in which a press of the
+    /// same stream is answered from memory, so stopping and pressing play
+    /// again costs the addon nothing, and a new press in that time holds it
+    /// again for another six hours. A relay nobody holds once that time is
+    /// up is retired: what is open on it stops, and its links leave memory.
+    /// Taking the hold and giving it back are each one step, so a press is
+    /// never answered with a relay that a viewer who just stopped is taking
+    /// away. There is no other way to end a relay because its viewer
+    /// stopped.
     ///
     /// Tickets only resolve while the addon incarnation they were minted
     /// under is the configured one: an addon that was removed, re-pointed
@@ -2430,29 +2447,39 @@ impl PluginHost {
         };
         let addon = addon.ok_or(PlaybackError::AddonChanged)?;
 
+        /// What this press plays.
+        enum Found {
+            Direct(url::Url),
+            /// A relay, and this press's hold on it.
+            Relay(AddonRelay, RelayHold),
+        }
         enum Step {
-            Reuse(addons::Played),
+            Reuse(Found),
             Join(tokio::sync::watch::Receiver<Option<addons::PlayAnswer>>),
         }
         let step = {
             let mut play = entry.play.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
-            // A relay is only reused while it can still be played.
+            // A relay is only reused while it can still be played, and
+            // this press holds it from the moment it is chosen: checked
+            // and held in one step, so a viewer who stops at this very
+            // moment cannot take it away in between.
             let reusable = match &*play {
                 addons::TicketPlay::Resolved { played, at }
                     if now.duration_since(*at) < PLAYBACK_REUSE =>
                 {
                     match played {
-                        addons::Played::Direct(_) => Some(played.clone()),
-                        addons::Played::Relay(id) => {
-                            self.inner.relay_playable(id).then(|| played.clone())
-                        }
+                        addons::Played::Direct(target) => Some(Found::Direct(target.clone())),
+                        addons::Played::Relay(id) => self
+                            .inner
+                            .press_relay(id, pressed)
+                            .map(|(relay, hold)| Found::Relay(relay, hold)),
                     }
                 }
                 _ => None,
             };
             match (&*play, reusable) {
-                (_, Some(played)) => Step::Reuse(played),
+                (_, Some(found)) => Step::Reuse(found),
                 (addons::TicketPlay::Failed { error, until }, _)
                     if until.is_none_or(|until| now < until) =>
                 {
@@ -2488,8 +2515,8 @@ impl PluginHost {
                 }
             }
         };
-        let played = match step {
-            Step::Reuse(played) => played,
+        let found = match step {
+            Step::Reuse(found) => found,
             // The attempt answers by its own deadline, which is no later
             // than this play's. The grace only covers the hand-over, so a
             // play never reports its own guess over the attempt's answer.
@@ -2499,35 +2526,41 @@ impl PluginHost {
                     answer.wait_for(|answer| answer.is_some()),
                 )
                 .await;
-                match waited {
+                let played = match waited {
                     Ok(Ok(answer)) => answer
                         .clone()
                         .unwrap_or(Err(PlaybackError::Refused(Refusal::Failed)))?,
                     // The attempt ended without an answer (shutdown).
                     Ok(Err(_)) => return Err(PlaybackError::Refused(Refusal::Failed)),
                     Err(_) => return Err(PlaybackError::Refused(Refusal::NotReady)),
+                };
+                match played {
+                    addons::Played::Direct(target) => Found::Direct(target),
+                    // This press of play starts the relay's six hours
+                    // again, and holds it. A relay that ended while the
+                    // attempt was flying is not handed out.
+                    addons::Played::Relay(id) => {
+                        let (relay, hold) = self
+                            .inner
+                            .press_relay(&id, pressed)
+                            .ok_or(PlaybackError::AddonChanged)?;
+                        Found::Relay(relay, hold)
+                    }
                 }
             }
         };
         // The addon can have been removed, re-pointed or re-scoped while
         // this play waited: for its attempt, or for one it joined. Nothing
         // found for an incarnation that has ended is handed out, whichever
-        // kind of answer it is.
+        // kind of answer it is. (A hold taken for it is given back here.)
         if !self.inner.incarnation_live(&addon.id, addon.incarnation) {
             return Err(PlaybackError::AddonChanged);
         }
-        let target = match played {
-            addons::Played::Direct(target) => target,
-            // This press of play starts the relay's six hours again. A
-            // relay that ended while the attempt was flying is not handed
-            // out either.
-            addons::Played::Relay(id) => {
+        let target = match found {
+            Found::Direct(target) => target,
+            Found::Relay(relay, hold) => {
                 tracing::debug!(addon = %addon.id, "addon playback link resolved to a relay");
-                return self
-                    .inner
-                    .press_relay(&id, pressed)
-                    .map(AddonPlayback::Relay)
-                    .ok_or(PlaybackError::AddonChanged);
+                return Ok(AddonPlayback::Relay(relay, hold));
             }
         };
         // A target handed out may spell neither the credentials this play
@@ -2559,9 +2592,11 @@ impl PluginHost {
         }))
     }
 
-    /// Whether `relay` can still be opened: it is known, inside its six
-    /// hours, still the file it was made for, and its addon is still the
-    /// incarnation it was made under. Costs no request.
+    /// Whether `relay` can still be opened: it is known, its time is not
+    /// up (six hours from its last press while a play holds it, the end of
+    /// its reuse window once nobody does), it is still the file it was made
+    /// for, and its addon is still the incarnation it was made under. Costs
+    /// no request.
     pub fn relay_is_live(&self, relay: &AddonRelay) -> bool {
         self.inner.relay_is_live(relay)
     }
@@ -2569,18 +2604,6 @@ impl PluginHost {
     /// The relay behind `id`, when it is live ([`Self::relay_is_live`]).
     pub fn lookup_relay(&self, id: &RelayId) -> Option<AddonRelay> {
         self.inner.relay_handle(id)
-    }
-
-    /// End `relay` now, because whoever was playing it has stopped: its
-    /// open ranges and pending opens stop, nothing opens it again, and its
-    /// links leave memory. False when it was already gone.
-    ///
-    /// A later press of play on the stream it was made for asks the addon
-    /// again and starts a new relay, which costs what a first press costs.
-    /// A caller with several viewers on one relay retires it when the last
-    /// of them has stopped.
-    pub fn retire_relay(&self, relay: &AddonRelay) -> bool {
-        self.inner.retire_relay(relay)
     }
 
     /// Open the bytes `span` of a relayed stream.

@@ -761,7 +761,11 @@ async fn a_relays_whole_life_logs_no_link_no_address_and_no_id() {
         let played = host.resolve_playback(id).await.unwrap();
         shown.push_str(&format!("{played:?}\n"));
         match played {
-            AddonPlayback::Relay(relay) => relay,
+            // Held for good, like a TV that never says it stopped.
+            AddonPlayback::Relay(relay, hold) => {
+                std::mem::forget(hold);
+                relay
+            }
             AddonPlayback::Direct(_) => panic!("{name} is served by the addon itself"),
         }
     };

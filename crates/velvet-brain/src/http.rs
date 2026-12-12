@@ -2176,22 +2176,29 @@ pub(crate) fn relayed_source_unsupported() -> ApiError {
 /// of a Jellyfin or WebDAV play. The stream's own link stays in the plugin
 /// host, so there is no hash, no debrid reservation and no LAN ignition:
 /// the brain is already in the path.
+///
+/// The play takes its place among the plays going on, with the hold its
+/// press took on the relay, before anything slow. webOS needs a real video
+/// type and Android picks its extractor from the file name, so a stream
+/// whose name does not say what it is then has its first bytes read, inside
+/// what is left of `deadline`. A play that cannot start (no room, or a
+/// relay that turned out to be over) answers like a resolve that failed
+/// the same way, and keeps nothing.
 async fn addon_relay_play(
     state: &Arc<BrainState>,
     headers: &HeaderMap,
     relay: velvet_plugins::AddonRelay,
-    owner: Option<&str>,
+    hold: velvet_plugins::RelayHold,
+    by: crate::addon_media::PlayBy<'_>,
+    deadline: tokio::time::Instant,
 ) -> Result<PlayOutcome, ApiError> {
-    // webOS needs a real video type and Android picks its extractor from
-    // the file name, so a stream whose name does not say what it is has
-    // its first bytes read.
-    let media = state.addon_media.media_type(&state.plugins, &relay).await;
-    let filename = media.file_name(relay.filename());
-    let size = relay.size().get();
     let play = state
         .addon_media
-        .start_play(&relay, media, owner)
-        .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "playback unavailable"))?;
+        .play(&state.plugins, &relay, hold, by, deadline)
+        .await
+        .map_err(|err| playback_error(err.for_remote()))?;
+    let filename = play.media.file_name(relay.filename());
+    let size = relay.size().get();
     let url = format!("{}{}", local_media_origin(state, headers), play.path);
     Ok(PlayOutcome {
         body: json!({
@@ -2208,6 +2215,7 @@ async fn addon_relay_play(
             info_hash: None,
             file_key: None,
         }),
+        addon_lease: Some(play.lease_id),
     })
 }
 
@@ -2309,6 +2317,8 @@ struct PlayOutcome {
     body: serde_json::Value,
     /// Set when the brain resolved the source itself.
     source: Option<crate::playhead::ResolvedSource>,
+    /// The lease of a play of a stream relayed for an addon.
+    addon_lease: Option<uuid::Uuid>,
 }
 
 /// Every play mints a `playback_id` and takes the household playhead lease for its
@@ -2337,6 +2347,7 @@ async fn play_stream(
     let claimed = request.device_id.clone();
     let outcome =
         play_stream_inner(state.clone(), access, connect, headers, &principal, request).await?;
+    let addon_lease = outcome.addon_lease;
     let mut body = outcome.body;
     let attempt_id = body
         .get("playback_id")
@@ -2367,6 +2378,11 @@ async fn play_stream(
         },
     )
     .await;
+    // A report about this playback can end the relayed play behind it, as
+    // it can release a debrid lease.
+    if let Some(lease_id) = addon_lease {
+        state.addon_media.name_playback(lease_id, &playback_id);
+    }
     body["playback_id"] = json!(playback_id);
     // Bind only the Brain-minted LAN capability, using the same identity as
     // the playhead lease (including plays without a preflight attempt).
@@ -2388,6 +2404,9 @@ async fn play_stream_inner(
     principal: &crate::playhead::Principal,
     mut request: StreamPlayRequest,
 ) -> Result<PlayOutcome, ApiError> {
+    // A play of an addon stream is answered by one deadline, however its
+    // time is split between the addon and a look at the file.
+    let addon_deadline = tokio::time::Instant::now() + crate::addon_media::PLAY_DEADLINE;
     let owner = principal.enrolled().then(|| principal.id.clone());
     let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
     let device_id = requesting_device(
@@ -2495,6 +2514,7 @@ async fn play_stream_inner(
             body: json!({ "direct_url": url, "filename": name, "size_bytes": size, "headers": [],
                           "playback_id": attempt }),
             source: Some(local_resolved_source(local)),
+            addon_lease: None,
         });
     }
     if let Some(adapter_src) =
@@ -2533,6 +2553,7 @@ async fn play_stream_inner(
                 "playback_id": attempt,
             }),
             source: Some(adapter_resolved_source(&state, adapter_src)),
+            addon_lease: None,
         });
     }
     // Debrid-mode addon streams carry neither a hash nor a URL, only a
@@ -2559,8 +2580,12 @@ async fn play_stream_inner(
         {
             velvet_plugins::AddonPlayback::Direct(playback) => playback,
             // A stream the addon serves itself: the brain relays it.
-            velvet_plugins::AddonPlayback::Relay(relay) => {
-                return addon_relay_play(&state, &headers, relay, owner.as_deref()).await;
+            velvet_plugins::AddonPlayback::Relay(relay, hold) => {
+                let by = crate::addon_media::PlayBy {
+                    owner: owner.as_deref(),
+                    device: &principal.id,
+                };
+                return addon_relay_play(&state, &headers, relay, hold, by, addon_deadline).await;
             }
         };
         let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
@@ -2595,6 +2620,7 @@ async fn play_stream_inner(
                 info_hash: None,
                 file_key: None,
             }),
+            addon_lease: None,
         });
     }
     let explicit_provider = request.debrid_id.take().or(request.debrid_provider.take());
@@ -2623,6 +2649,7 @@ async fn play_stream_inner(
                     "headers": [],
                 }),
                 source: None,
+                addon_lease: None,
             });
         }
         return Err(api_error(
@@ -2903,6 +2930,7 @@ async fn finish_debrid_play(
             info_hash: Some(info_hash.clone()),
             file_key,
         }),
+        addon_lease: None,
     })
 }
 
@@ -3101,9 +3129,11 @@ pub(crate) async fn resolve_candidate_for_watch(
             // recorded as a plain URL: there is none to record. The addon
             // was asked, so the queue tries at most one more of its
             // sources, as after any stream of its own it could not play.
-            // The relay stays: a press of play on the TV within minutes
-            // reuses it without asking the addon again.
-            velvet_plugins::AddonPlayback::Relay(_) => {
+            // Nothing here plays the relay, so the hold this press took is
+            // given back at once. The relay stays for the rest of its ten
+            // minutes: a press of play on the TV in that time reuses it
+            // without asking the addon again.
+            velvet_plugins::AddonPlayback::Relay(..) => {
                 return Err(WatchResolveError {
                     error: relayed_source_unsupported(),
                     fallback: SourceFallback::OneMoreFromAddon,
@@ -3465,8 +3495,8 @@ async fn release_stream(
         .preflight
         .debrid_routes
         .release_for(release.lease_id, caller_owner);
-    // The play of a stream relayed for an addon: its grant and, once nobody
-    // else is on it, its relay.
+    // The play of a stream relayed for an addon: its grant, its streams and
+    // its hold on the relay.
     state.release_addon_play(release.lease_id, caller_owner);
     StatusCode::NO_CONTENT
 }
@@ -3605,11 +3635,15 @@ async fn playback_outcome(
                             .preflight
                             .debrid_routes
                             .release_for(lease_id, caller_owner);
+                        state.release_addon_play(lease_id, caller_owner);
                     }
                     state
                         .preflight
                         .debrid_routes
                         .release_failed_attempt_for(id, caller_owner);
+                    // A play of a relayed addon stream registers no attempt,
+                    // so its failure report always comes this way.
+                    state.addon_media.release_playback(id, caller_owner);
                 }
                 return Ok(Json(json!({ "ok": true, "recorded": false })));
             }
@@ -3656,12 +3690,14 @@ async fn playback_outcome(
                 .preflight
                 .debrid_routes
                 .release_for(lease_id, caller_owner);
+            state.release_addon_play(lease_id, caller_owner);
         }
         if let Some(id) = attempt_id {
             state
                 .preflight
                 .debrid_routes
                 .release_failed_attempt_for(id, caller_owner);
+            state.addon_media.release_playback(id, caller_owner);
         }
     }
     if kind == velvet_db::PlaybackOutcomeKind::NetworkError

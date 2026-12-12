@@ -2645,7 +2645,7 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
         .find(|t| t.raw_title.contains("GRP2"))
         .unwrap();
     let relayed = host.resolve_playback(&second.id).await.unwrap();
-    let velvet_plugins::AddonPlayback::Relay(relay) = &relayed else {
+    let velvet_plugins::AddonPlayback::Relay(relay, _hold) = &relayed else {
         panic!("expected a relay: {relayed:?}");
     };
     assert_eq!(relay.size().get(), 20 * 1024 * 1024 * 1024);
@@ -2728,7 +2728,7 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
 fn direct(played: velvet_plugins::AddonPlayback) -> velvet_plugins::ResolvedPlayback {
     match played {
         velvet_plugins::AddonPlayback::Direct(file) => file,
-        velvet_plugins::AddonPlayback::Relay(relay) => panic!("expected a file, got {relay:?}"),
+        velvet_plugins::AddonPlayback::Relay(relay, _) => panic!("expected a file, got {relay:?}"),
     }
 }
 

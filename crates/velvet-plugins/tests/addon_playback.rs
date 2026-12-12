@@ -408,7 +408,7 @@ async fn ticket_of(host: &PluginHost, addon: &str, imdb: &str, name: &str) -> St
 fn direct(played: AddonPlayback) -> ResolvedPlayback {
     match played {
         AddonPlayback::Direct(file) => file,
-        AddonPlayback::Relay(relay) => panic!("expected a file, got {relay:?}"),
+        AddonPlayback::Relay(relay, _) => panic!("expected a file, got {relay:?}"),
     }
 }
 
@@ -511,7 +511,7 @@ async fn a_stream_the_addon_serves_itself_resolves_to_a_relay_without_reading_it
         "a body that never arrives must not hold the resolve ({:?})",
         started.elapsed()
     );
-    let AddonPlayback::Relay(relay) = &played else {
+    let AddonPlayback::Relay(relay, _hold) = &played else {
         panic!("expected a relay: {played:?}");
     };
     assert_eq!(relay.size().get(), FILM_BYTES);
@@ -524,7 +524,7 @@ async fn a_stream_the_addon_serves_itself_resolves_to_a_relay_without_reading_it
         assert!(!shown.contains(planted), "{planted} in {shown}");
     }
     // Pressed again, the same relay comes back and the addon is not asked.
-    let AddonPlayback::Relay(again) = host.resolve_playback(&id).await.unwrap() else {
+    let AddonPlayback::Relay(again, _hold) = host.resolve_playback(&id).await.unwrap() else {
         panic!("expected the relay again");
     };
     assert_eq!(again.id(), relay.id());

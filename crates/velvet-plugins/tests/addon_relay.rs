@@ -26,9 +26,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use velvet_plugins::{
     AddonError, AddonPlayback, AddonRelay, AddonSecret, ByteStream, HttpTransport, OpenedRelay,
-    OutboundRequest, OutboundResponse, PlaybackError, PluginHost, Refusal, RelayBodyError, RelayId,
-    RelaySpan, SecretConfig, SelfServedKind, StreamError, StreamRequest, StreamResponse,
-    Unsupported,
+    OutboundRequest, OutboundResponse, PlaybackError, PluginHost, Refusal, RelayBodyError,
+    RelayHold, RelayId, RelaySpan, SecretConfig, SelfServedKind, StreamError, StreamRequest,
+    StreamResponse, Unsupported,
 };
 use velvet_proto::{ExternalIds, MediaKind, StreamCandidate};
 
@@ -733,9 +733,20 @@ async fn ticket(host: &PluginHost, imdb: &str, name: &str) -> String {
         .clone()
 }
 
+/// The relay a press of play was answered with, held for good: a TV that
+/// never says it stopped. Most tests here are about a relay somebody is
+/// playing, and such a relay lives six hours from its last press. Tests
+/// about what a stop does keep the hold instead ([`held_relay_of`]).
 fn relay_of(played: AddonPlayback) -> AddonRelay {
+    let (relay, hold) = held_relay_of(played);
+    std::mem::forget(hold);
+    relay
+}
+
+/// The relay a press of play was answered with, and that press's hold.
+fn held_relay_of(played: AddonPlayback) -> (AddonRelay, RelayHold) {
     match played {
-        AddonPlayback::Relay(relay) => relay,
+        AddonPlayback::Relay(relay, hold) => (relay, hold),
         AddonPlayback::Direct(file) => panic!("expected a relay, got {file:?}"),
     }
 }
@@ -1486,69 +1497,6 @@ async fn removing_and_re_adding_the_addon_stops_an_open_body_and_revives_nothing
     assert!(reborn.incarnation() > relay.incarnation());
     assert_eq!(bytes(&host, &reborn, 0, 99).await, film(0, 99));
     assert!(!host.relay_is_live(&relay));
-}
-
-/// A relay whose viewer has stopped is retired: what is open stops at once,
-/// nothing opens it again, and the addon itself is untouched. The next
-/// press of play on the same stream asks the addon again, for a new relay.
-#[tokio::test]
-async fn a_retired_relay_stops_what_is_open_and_the_next_play_starts_another() {
-    let (aio, host, _dir) = fake_aio_host().await;
-    let title = fresh_title();
-    let film_ticket = ticket(&host, &title, "film").await;
-    let relay = relay_of(host.resolve_playback(&film_ticket).await.unwrap());
-    let other = relay_of(
-        host.resolve_playback(&ticket(&host, &title, "second").await)
-            .await
-            .unwrap(),
-    );
-
-    // A body with half its bytes read, and an open waiting for its head.
-    aio.engine("film", Engine::Gated);
-    let mut reading = open(&host, &relay, 0, 1999).await.unwrap();
-    assert!(reading.body.next().await.unwrap().is_ok());
-    aio.engine("film", Engine::GatedHead);
-    let before = aio.arrivals();
-    let waiting = tokio::spawn({
-        let (host, relay) = (host.clone(), relay.clone());
-        async move { open(&host, &relay, 5000, 5999).await.map(|_| ()) }
-    });
-    aio.arrived(before + 1).await;
-
-    assert!(host.retire_relay(&relay));
-    let stopped = loop {
-        match reading.body.next().await {
-            Some(Ok(_)) => {}
-            Some(Err(err)) => break err,
-            None => panic!("a stopped body must not end as if complete"),
-        }
-    };
-    assert_eq!(stopped, RelayBodyError::Stopped);
-    assert!(waiting.await.unwrap().is_err());
-    aio.cancelled(2).await;
-    assert!(!host.relay_is_live(&relay));
-    assert!(host.lookup_relay(&relay.id()).is_none());
-    assert!(
-        !host.retire_relay(&relay),
-        "there is nothing left to retire"
-    );
-    let before = aio.arrivals();
-    assert_eq!(
-        open(&host, &relay, 0, 99).await.unwrap_err(),
-        PlaybackError::Expired
-    );
-    assert_eq!(aio.arrivals(), before, "a retired relay asks for nothing");
-
-    // The addon's other relay plays on.
-    assert!(host.relay_is_live(&other));
-    assert_eq!(bytes(&host, &other, 0, 99).await, film(0, 99));
-
-    // The same stream again: the addon is asked, and a new relay starts.
-    aio.engine("film", Engine::Film);
-    let again = relay_of(host.resolve_playback(&film_ticket).await.unwrap());
-    assert_ne!(again.id(), relay.id());
-    assert_eq!(aio.asked("film"), 2);
-    assert_eq!(bytes(&host, &again, 0, 99).await, film(0, 99));
 }
 
 /// The planted values appear in no error and in no `Debug` output, of the
@@ -2332,6 +2280,176 @@ async fn a_second_play_after_ten_minutes_leaves_the_first_body_intact() {
     assert_eq!(seen, film(0, 1999));
     assert_eq!(bytes(&host, &first, 2000, 2999).await, film(2000, 2999));
     assert_eq!(mock.asked("film"), 2);
+}
+
+/// A viewer who stops gives the press's hold back. The relay is not retired
+/// there and then: for the rest of the ten minutes in which its ticket is
+/// answered from memory it stays, and pressing play again gets it back
+/// without the addon being asked. That press holds it again, for six hours
+/// more. Once nobody holds it and the ten minutes are over, it is retired:
+/// what is open stops, nothing opens it, and the next press asks the addon.
+/// (Stopping used to retire the relay at once, so stopping and pressing
+/// play again cost a resolve every time.)
+#[tokio::test]
+async fn stopping_and_pressing_play_again_inside_ten_minutes_asks_the_addon_nothing() {
+    let mock = MemoryAio::new(&names(&["film"]));
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+    let id = ticket(&host, &title, "film").await;
+    let (relay, hold) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+
+    // Three minutes in, the viewer stops.
+    tokio::time::advance(3 * MINUTE).await;
+    drop(hold);
+    assert!(host.relay_is_live(&relay), "kept for the next press");
+    assert_eq!(host.relay_ended(&relay), None);
+
+    // Two minutes later, play is pressed again: the same relay, and the
+    // addon is asked nothing.
+    tokio::time::advance(2 * MINUTE).await;
+    let (again, hold) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    assert_eq!(again.id(), relay.id());
+    assert_eq!(mock.asked("film"), 1, "the addon was not asked");
+    assert_eq!(bytes(&host, &again, 100, 199).await, film(100, 199));
+
+    // Held again, it has its six hours back, counted from that press.
+    tokio::time::advance(6 * HOUR - MINUTE).await;
+    assert!(
+        host.relay_is_live(&relay),
+        "five hours and fifty-nine minutes"
+    );
+    // The viewer stops long after the ten minutes: retired there and then.
+    let gate = mock.gate_bodies();
+    let mut reading = open(&host, &relay, 0, 1999).await.unwrap();
+    assert!(reading.body.next().await.unwrap().is_ok());
+    let mut stop = hold.stop();
+    drop(hold);
+    stop.stopped().await;
+    assert_eq!(
+        reading.body.next().await,
+        Some(Err(RelayBodyError::Stopped))
+    );
+    assert!(!host.relay_is_live(&relay));
+    assert!(host.lookup_relay(&relay.id()).is_none());
+    assert_eq!(host.relay_ended(&relay), Some(PlaybackError::Expired));
+    let before = mock.ranges();
+    assert_eq!(
+        open(&host, &relay, 0, 99).await.unwrap_err(),
+        PlaybackError::Expired
+    );
+    assert_eq!(mock.ranges(), before, "a retired relay asks for nothing");
+    drop(gate);
+    mock.ungate_bodies();
+
+    // The next press asks the addon, for a new relay. (Six hours on, the
+    // stream has to be listed again first.)
+    let id = ticket(&host, &title, "film").await;
+    let (next, _hold) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    assert_ne!(next.id(), relay.id());
+    assert_eq!(mock.asked("film"), 2);
+    assert_eq!(bytes(&host, &next, 0, 99).await, film(0, 99));
+}
+
+/// A relay nobody holds is gone when its ten minutes end, not before: a
+/// press of play that nobody followed up, or a viewer who stopped and did
+/// not come back.
+#[tokio::test]
+async fn a_relay_nobody_holds_is_gone_when_its_reuse_window_ends() {
+    let mock = MemoryAio::new(&names(&["film"]));
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let id = ticket(&host, &fresh_title(), "film").await;
+    let (relay, hold) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    drop(hold);
+
+    tokio::time::advance(10 * MINUTE - SECOND).await;
+    assert!(host.relay_is_live(&relay));
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+    tokio::time::advance(SECOND).await;
+    assert!(!host.relay_is_live(&relay), "the window is over");
+    assert!(host.lookup_relay(&relay.id()).is_none());
+    assert_eq!(
+        open(&host, &relay, 0, 99).await.unwrap_err(),
+        PlaybackError::Expired
+    );
+    let (next, _hold) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    assert_ne!(next.id(), relay.id());
+    assert_eq!(
+        mock.asked("film"),
+        2,
+        "after the window, the addon is asked"
+    );
+}
+
+/// Two screens on one relay. The second pressed play inside the ten
+/// minutes and got the first one's relay. When the first one stops, long
+/// after those ten minutes, the relay stays: the second still holds it.
+/// It is retired when the last of them stops. (The first to stop used to
+/// take the file away from a screen that had not finished starting.)
+#[tokio::test]
+async fn a_relay_stays_while_any_of_its_viewers_holds_it() {
+    let mock = MemoryAio::new(&names(&["film"]));
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let id = ticket(&host, &fresh_title(), "film").await;
+    let (relay, first) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    tokio::time::advance(9 * MINUTE).await;
+    let (same, second) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    assert_eq!(same.id(), relay.id());
+    assert_eq!(mock.asked("film"), 1);
+
+    // The second screen is in the middle of a range when the first stops.
+    tokio::time::advance(2 * MINUTE).await;
+    let gate = mock.gate_bodies();
+    let mut watching = open(&host, &relay, 0, 1999).await.unwrap();
+    let mut seen = watching.body.next().await.unwrap().unwrap().to_vec();
+    drop(first);
+    assert!(host.relay_is_live(&relay), "the second screen holds it");
+    gate.add_permits(1);
+    let (rest, err) = read(watching).await;
+    assert_eq!(err, None);
+    seen.extend_from_slice(&rest);
+    assert_eq!(seen, film(0, 1999));
+    mock.ungate_bodies();
+    assert_eq!(bytes(&host, &relay, 2000, 2999).await, film(2000, 2999));
+
+    // The last one stops.
+    let mut stop = second.stop();
+    drop(second);
+    stop.stopped().await;
+    assert!(!host.relay_is_live(&relay));
+    assert_eq!(mock.asked("film"), 1, "nothing asked the addon again");
+}
+
+/// A hold says nothing once its relay is gone: giving it back after the
+/// addon was removed, or after the host itself is gone, does nothing, and
+/// it never counts against the relay a new press started.
+#[tokio::test]
+async fn a_hold_on_a_relay_that_is_gone_gives_nothing_back() {
+    let mock = MemoryAio::new(&names(&["film"]));
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+    let id = ticket(&host, &title, "film").await;
+    let (old, old_hold) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    let mut stop = old_hold.stop();
+
+    // The addon is removed and added back: the relay is retired, and its
+    // hold's signal says so.
+    host.update_secrets(SecretConfig::default());
+    stop.stopped().await;
+    assert!(!host.relay_is_live(&old));
+    host.update_secrets(with_addon("aio", mock.secret(false)));
+    let id = ticket(&host, &title, "film").await;
+    let (new, new_hold) = held_relay_of(host.resolve_playback(&id).await.unwrap());
+    drop(old_hold);
+    tokio::time::advance(11 * MINUTE).await;
+    assert!(host.relay_is_live(&new), "its own hold is untouched");
+
+    drop(host);
+    drop(new_hold);
 }
 
 /// A relay lasts six hours from the last press of play on it. After that
@@ -3651,7 +3769,7 @@ async fn a_resolve_that_outlives_its_addon_returns_nothing_and_leaves_no_trace()
     let before = mock.asked("cdn");
     match host.resolve_playback(&id).await.unwrap() {
         AddonPlayback::Direct(file) => assert_eq!(file.direct_url, MEMORY_CDN),
-        AddonPlayback::Relay(_) => panic!("a debrid file"),
+        AddonPlayback::Relay(..) => panic!("a debrid file"),
     }
     assert_eq!(mock.asked("cdn"), before + 1);
 }

@@ -264,7 +264,12 @@ impl FakeAio {
     }
 
     /// Hold the engine's answers for `name` halfway, until the gate opens.
+    /// The gate is shut first: permits left over from an earlier `let_go`
+    /// would let these answers straight through.
     fn hold(&self, name: &str) {
+        self.shared
+            .gate
+            .forget_permits(tokio::sync::Semaphore::MAX_PERMITS);
         self.shared.gated.lock().unwrap().insert(name.to_string());
     }
 
@@ -639,25 +644,59 @@ async fn drain(mut response: reqwest::Response) -> Result<usize, usize> {
     }
 }
 
-/// A stream being read: its head is in, and the fake holds the rest back.
-async fn held_stream(brain: &Brain, url: &str) -> reqwest::Response {
-    let mut response = brain.get(url, Some("bytes=0-199999")).await;
-    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
-    assert!(response.chunk().await.unwrap().is_some(), "the first bytes");
-    response
+/// How much a held stream asks for.
+const HELD_BYTES: usize = 200_000;
+
+/// A stream being read: its head is in, its first bytes have been read,
+/// and the fake holds the second half back.
+struct Held {
+    response: reqwest::Response,
+    /// What the head declared, read before any of the body was.
+    declared: usize,
+    /// How much of the body has been read so far.
+    read: usize,
 }
 
-/// A stream that was stopped must not look complete: its body breaks off,
-/// or comes up short of what its head declared.
-async fn assert_cut_short(response: reqwest::Response) {
+async fn held_stream(brain: &Brain, url: &str) -> Held {
+    let mut response = brain
+        .get(url, Some(&format!("bytes=0-{}", HELD_BYTES - 1)))
+        .await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
     let declared = response.content_length().expect("a declared length") as usize;
-    match tokio::time::timeout(Duration::from_secs(30), drain(response))
-        .await
-        .expect("a stopped stream ends, it does not hang")
-    {
-        Ok(read) => assert!(read < declared, "the body ended as if complete"),
-        Err(read) => assert!(read < declared),
+    assert_eq!(declared, HELD_BYTES);
+    let first = response.chunk().await.unwrap().expect("the first bytes");
+    Held {
+        response,
+        declared,
+        read: first.len(),
     }
+}
+
+impl Held {
+    /// Read the rest. How much of the body arrived in all.
+    async fn finish(self) -> usize {
+        let rest = tokio::time::timeout(Duration::from_secs(30), drain(self.response))
+            .await
+            .expect("the stream ends, it does not hang");
+        self.read + rest.unwrap_or_else(|read| read)
+    }
+}
+
+/// A stream that was stopped must not look complete: counting the bytes
+/// read before it was stopped, fewer arrive than its head declared.
+async fn assert_cut_short(held: Held) {
+    let declared = held.declared;
+    let arrived = held.finish().await;
+    assert!(
+        arrived < declared,
+        "a stopped stream delivered all {declared} of its bytes"
+    );
+}
+
+/// A stream nobody stopped delivers every byte its head declared.
+async fn assert_complete(held: Held) {
+    let declared = held.declared;
+    assert_eq!(held.finish().await, declared, "the stream was cut short");
 }
 
 /// Everything a refusal says: its status, its headers (but for the date)
@@ -1320,11 +1359,13 @@ async fn removing_the_addon_stops_a_stream_and_kills_its_grant() {
     assert_eq!(bytes, film("film", 10, 109));
 }
 
-/// `/streams/release` ends the play it names: its grant opens nothing, its
-/// stream stops, and its relay is retired once nobody else is on it. A
-/// second screen on the same relay plays on until it releases too.
+/// `/streams/release` ends the play it names, there and then: its grant
+/// opens nothing, and its stream stops while the addon's server is still
+/// holding the next bytes back. A second screen on the same relay plays on
+/// until it releases too. The relay itself is kept for the rest of its ten
+/// minutes, so pressing play again asks the addon nothing.
 #[tokio::test]
-async fn releasing_a_play_kills_its_grant_and_retires_its_relay() {
+async fn releasing_a_play_kills_its_grant_and_stops_its_stream_at_once() {
     let (aio, brain) = aio_and_brain().await;
     let title = fresh_title();
     let candidate = brain.candidate(&title, "film").await;
@@ -1346,7 +1387,12 @@ async fn releasing_a_play_kills_its_grant_and_retires_its_relay() {
         StatusCode::OK
     );
 
+    // The gate is still shut when the first screen releases: its stream
+    // ends without the addon's server sending another byte, and the brain
+    // lets go of that upstream request.
     brain.release(&first.lease_id).await;
+    assert_cut_short(first_stream).await;
+    aio.cancelled(1).await;
     assert_eq!(
         brain.get(&first.url, Some("bytes=0-99")).await.status(),
         StatusCode::NOT_FOUND,
@@ -1356,7 +1402,8 @@ async fn releasing_a_play_kills_its_grant_and_retires_its_relay() {
         brain.client.head(&first.url).send().await.unwrap().status(),
         StatusCode::NOT_FOUND
     );
-    // The other screen is still on the relay.
+    // The other screen is still on the relay, and its stream runs to its
+    // end once the fake lets it.
     assert_eq!(
         brain
             .client
@@ -1367,17 +1414,12 @@ async fn releasing_a_play_kills_its_grant_and_retires_its_relay() {
             .status(),
         StatusCode::OK
     );
-    // Its stream goes on when the fake does; the released one is cut.
-    aio.shared.gate.add_permits(2);
-    assert_cut_short(first_stream).await;
-    assert!(
-        drain(second_stream).await.is_ok(),
-        "the other screen's stream runs to its end"
-    );
+    aio.shared.gate.add_permits(1);
+    assert_complete(second_stream).await;
     let third_stream = held_stream(&brain, &second.url).await;
 
-    // Releasing twice changes nothing. Releasing the last play retires
-    // the relay: its stream stops and its grant is dead.
+    // Releasing twice changes nothing. Releasing the last play stops its
+    // stream and kills its grant.
     brain.release(&first.lease_id).await;
     assert_eq!(
         brain
@@ -1391,6 +1433,7 @@ async fn releasing_a_play_kills_its_grant_and_retires_its_relay() {
     );
     brain.release(&second.lease_id).await;
     assert_cut_short(third_stream).await;
+    aio.cancelled(2).await;
     assert_eq!(
         brain
             .client
@@ -1401,16 +1444,116 @@ async fn releasing_a_play_kills_its_grant_and_retires_its_relay() {
             .status(),
         StatusCode::NOT_FOUND
     );
-    assert_eq!(aio.asked("film"), 1, "nothing so far asked the addon again");
 
-    // The next press of play asks the addon, and starts a new relay.
+    // Nobody is on the relay now. It is kept for the rest of its ten
+    // minutes: the next press of play gets it back under a new grant, and
+    // the addon is not asked. (Releasing used to retire the relay, so
+    // stopping and pressing play again cost a resolve every time.)
     aio.let_go("film");
     let again = brain.play_candidate(&title, &candidate).await;
-    assert_ne!(again.capabilities().0, first.capabilities().0);
-    assert_eq!(aio.asked("film"), 2);
+    assert_eq!(again.capabilities().0, first.capabilities().0);
+    assert_eq!(aio.asked("film"), 1, "the addon was not asked again");
     let (status, _, bytes) = brain.range(&again.url, "bytes=5-54").await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(bytes, film("film", 5, 54));
+    // The grants that were released stay dead.
+    for released in [&first, &second] {
+        assert_eq!(
+            brain.get(&released.url, Some("bytes=0-99")).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
+/// A TV that reports `playback_stopped`, or that its play failed, ends the
+/// play the way an explicit release does: by the lease it was given, and
+/// for a failed play by the playback's id as well. A report that the play
+/// went well ends nothing.
+#[tokio::test]
+async fn a_stop_or_a_failure_report_releases_the_play() {
+    let (aio, brain) = aio_and_brain().await;
+    let title = fresh_title();
+    let candidate = brain.candidate(&title, "film").await;
+    let live = |played: &Played| {
+        let (brain, url) = (&brain, played.url.clone());
+        async move { brain.client.head(&url).send().await.unwrap().status() }
+    };
+    let post = |path: &'static str, body: Value| {
+        let brain = &brain;
+        async move {
+            let response = brain
+                .client
+                .post(brain.url(path))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                response.status().is_success(),
+                "{path}: {}",
+                response.status()
+            );
+        }
+    };
+    let progress = |played: &Played, stopped: bool| {
+        json!({
+            "media_id": title.media_id, "kind": "movie", "title": "Fake Film",
+            "position_secs": 120.0,
+            "duration_secs": 7200.0, "percent": 1.6, "watched": false,
+            "last_played": "2026-12-12T10:00:00Z",
+            "playback_id": played.body["playback_id"],
+            "lease_id": played.lease_id, "playback_stopped": stopped,
+        })
+    };
+
+    // A progress heartbeat keeps the play, and a stop ends it.
+    let stopped = brain.play_candidate(&title, &candidate).await;
+    let other = brain.play_candidate(&title, &candidate).await;
+    aio.hold("film");
+    let stream = held_stream(&brain, &stopped.url).await;
+    post("/api/v1/progress", progress(&stopped, false)).await;
+    assert_eq!(live(&stopped).await, StatusCode::OK);
+    post("/api/v1/progress", progress(&stopped, true)).await;
+    assert_eq!(live(&stopped).await, StatusCode::NOT_FOUND);
+    assert_cut_short(stream).await;
+    assert_eq!(
+        live(&other).await,
+        StatusCode::OK,
+        "another play is untouched"
+    );
+
+    // A report that the play is going well ends nothing. One that it
+    // failed ends it, by its lease.
+    let failed = brain.play_candidate(&title, &candidate).await;
+    let outcome = |played: &Played, result: &str, lease: bool| {
+        let mut body = json!({
+            "result": result, "playback_id": played.body["playback_id"],
+            "media_id": title.media_id,
+        });
+        if lease {
+            body["lease_id"] = json!(played.lease_id);
+        }
+        body
+    };
+    post("/api/v1/playback/outcome", outcome(&failed, "ok", true)).await;
+    assert_eq!(live(&failed).await, StatusCode::OK);
+    post(
+        "/api/v1/playback/outcome",
+        outcome(&failed, "network_error", true),
+    )
+    .await;
+    assert_eq!(live(&failed).await, StatusCode::NOT_FOUND);
+
+    // And by the playback's id alone, from a client that sends no lease.
+    let unleased = brain.play_candidate(&title, &candidate).await;
+    post(
+        "/api/v1/playback/outcome",
+        outcome(&unleased, "decoder_error", false),
+    )
+    .await;
+    assert_eq!(live(&unleased).await, StatusCode::NOT_FOUND);
+    assert_eq!(live(&other).await, StatusCode::OK);
+    assert_eq!(aio.asked("film"), 1, "none of this asked the addon again");
 }
 
 /// When the brain shuts down, a stream in progress ends.
@@ -1616,17 +1759,24 @@ async fn an_addons_streams_are_limited_apart_from_an_adapters() {
     for name in ["film", "second", "third"] {
         aio.let_go(name);
     }
-    assert!(drain(late).await.is_ok());
+    assert_complete(late).await;
     for stream in held {
-        assert!(drain(stream).await.is_ok());
+        assert_complete(stream).await;
+    }
+    // Every slot came back, not just one of them: the same eight streams
+    // can be held open at once again, and no ninth.
+    for name in ["film", "second"] {
+        aio.hold(name);
     }
     let mut again = Vec::new();
     for _ in 0..4 {
-        let (status, _, bytes) = brain.range(&first.url, "bytes=0-99").await;
-        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
-        again.push(bytes);
+        again.push(held_stream(&brain, &first.url).await);
     }
-    assert!(again.iter().all(|bytes| *bytes == film("film", 0, 99)));
+    refused_quickly("a fifth stream of one file, again", first.url.clone()).await;
+    for _ in 0..4 {
+        again.push(held_stream(&brain, &second.url).await);
+    }
+    refused_quickly("a ninth stream on one addon, once more", third.url.clone()).await;
 }
 
 /// Send a `GET` over a socket of its own and read the response head, and
