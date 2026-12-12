@@ -36,6 +36,7 @@ mod scrape_target;
 mod segments;
 pub mod series;
 pub mod setup;
+mod sparse_probe;
 pub mod subsync;
 pub(crate) mod subtitle_merge;
 pub mod subtitles;

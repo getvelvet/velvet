@@ -27,6 +27,7 @@ use crate::relay::{
     Relay, RelayKey, RelayPolicy, sandbox_headers, sandbox_status, unsatisfiable,
     validate_content_range,
 };
+use crate::sparse_probe::ProbeReply;
 use crate::watch::proxy::{ByteRange, HEADER_WAIT, RelayCtx};
 
 pub const VIDEO_TICKET_TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -1056,18 +1057,12 @@ pub(crate) async fn read_adapter_range(
     Ok((reply.bytes, Some(reply.total)))
 }
 
-pub(crate) struct AdapterRangeReply {
-    pub bytes: Vec<u8>,
-    pub total: u64,
-    pub validator: Option<[u8; 32]>,
-}
-
 pub(crate) async fn read_adapter_probe_range(
     adapters: &super::AdaptersService,
     source: &AdapterSource,
     offset: u64,
     len: usize,
-) -> Result<AdapterRangeReply> {
+) -> Result<ProbeReply> {
     read_adapter_range_reply(adapters, source, offset, len, false).await
 }
 
@@ -1077,7 +1072,7 @@ async fn read_adapter_range_reply(
     offset: u64,
     len: usize,
     require_partial: bool,
-) -> Result<AdapterRangeReply> {
+) -> Result<ProbeReply> {
     let (secret, generation) = adapters
         .active_runtime(&source.adapter_id)
         .ok_or_else(|| anyhow::anyhow!("adapter unavailable"))?;
@@ -1111,7 +1106,7 @@ async fn read_adapter_range_reply(
         if resp.body.len() != expected {
             anyhow::bail!("adapter range body length mismatch");
         }
-        return Ok(AdapterRangeReply {
+        return Ok(ProbeReply {
             bytes: resp.body,
             total: span.total,
             validator,
@@ -1128,7 +1123,7 @@ async fn read_adapter_range_reply(
         {
             anyhow::bail!("adapter 200 Content-Length mismatch ({advertised} != {total})");
         }
-        return Ok(AdapterRangeReply {
+        return Ok(ProbeReply {
             bytes: resp.body,
             total,
             validator,
