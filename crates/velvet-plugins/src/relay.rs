@@ -32,8 +32,8 @@ use url::Url;
 use crate::addons::{
     AddonError, AioRoute, Classified, FileIdentity, NetworkScope, PlaybackError, Refusal,
     SelfServed, StremioAddon, TicketEntry, Unsupported, aiostreams_route, base64_decode,
-    check_host, content_range, declared_length, drain_map, drain_seq, lenient_visitor, link_scope,
-    percent_decode, range_redirect_refusal, scope_allows_ip, strong_etag_digest,
+    content_range, declared_length, drain_map, drain_seq, lenient_visitor, link_reachable,
+    link_scope, percent_decode, range_redirect_refusal, scope_allows_ip, strong_etag,
 };
 use crate::transport::{ByteStream, StreamError, StreamRequest, identity_encoded};
 use crate::{HostContext, Inner, ResolvedPlayback};
@@ -596,7 +596,11 @@ fn judge_range(
             if total != identity.total {
                 return RangeAnswer::Changed;
             }
-            if let (Some(pinned), Some(sent)) = (identity.etag, strong_etag_digest(headers))
+            // Two tags, or one that cannot be read, is not "no tag".
+            let Ok(sent) = strong_etag(headers) else {
+                return failed;
+            };
+            if let (Some(pinned), Some(sent)) = (identity.etag, sent)
                 && pinned != sent
             {
                 return RangeAnswer::Changed;
@@ -977,6 +981,9 @@ impl Inner {
             &addon,
             &entry.link,
             entry.advertised,
+            // Every request of a pinned relay's refresh goes to the address
+            // its ranges go to, or is not sent.
+            entry.pin,
             deadline,
         )
         .await;
@@ -1142,8 +1149,11 @@ async fn request_range(
     if budget.is_zero() {
         return Err(timed_out);
     }
-    // An address literal never reaches the resolver that filters names.
-    check_host(target, entry.scope).map_err(|_| PlaybackError::Addon(AddonError::Blocked))?;
+    // The transport checks this too. A transport that is not ours might
+    // not, and an address literal never reaches a resolver that filters.
+    if !link_reachable(target, entry.scope) {
+        return Err(PlaybackError::Addon(AddonError::Blocked));
+    }
     let request = StreamRequest {
         url: target.clone(),
         headers: vec![(
@@ -1538,7 +1548,9 @@ mod tests {
         let target =
             Url::parse(&format!("{AIO}/api/v1/engine/stream/SENTINELtoken/f.mkv")).unwrap();
         let tagged = |tag: &str| -> [u8; 32] {
-            strong_etag_digest(&[("etag".to_string(), tag.to_string())]).unwrap()
+            strong_etag(&[("etag".to_string(), tag.to_string())])
+                .unwrap()
+                .unwrap()
         };
         let pinned = FileIdentity {
             total: NonZeroU64::new(1000).unwrap(),
@@ -1579,6 +1591,17 @@ mod tests {
             (&[("Content-Range", "bytes 100-199/*")][..], failed),
             (&[][..], failed),
             (&[RANGE, RANGE][..], failed),
+            // A total no file has is not a total to compare.
+            (
+                &[("Content-Range", "bytes 100-199/1099511627777")][..],
+                failed,
+            ),
+            // A tag that cannot be read is not "no tag": two of them, one
+            // without its quotes, one cut short.
+            (&[RANGE, ("ETag", "\"v1\""), ("ETag", "\"v1\"")][..], failed),
+            (&[RANGE, ("ETag", "v1")][..], failed),
+            (&[RANGE, ("ETag", "\"v1")][..], failed),
+            (&[RANGE, ("ETag", "\"bad\u{FFFD}byte\"")][..], failed),
             // A body that would run short or long, or is not the bytes.
             (&[RANGE, ("Content-Length", "99")][..], failed),
             (
@@ -1639,12 +1662,40 @@ mod tests {
 
     use crate::transport::{Lookup, ReqwestTransport};
     use std::net::SocketAddr;
+    use std::sync::atomic::AtomicU32;
 
-    /// Where `aio.home.test` is: the fake addon at first, and after the
-    /// flip the IPv6 loopback, where nothing listens.
+    /// Where `aio.home.test` is: the fake addon, except for the lookups
+    /// numbered in `elsewhere`, which are answered with the IPv6 loopback.
+    /// Nothing of the fake addon listens there.
     struct Rebinding {
-        rebound: AtomicBool,
         asked: AtomicUsize,
+        elsewhere: Mutex<std::ops::Range<usize>>,
+    }
+
+    impl Rebinding {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                asked: AtomicUsize::new(0),
+                elsewhere: Mutex::new(0..0),
+            })
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+
+        /// From now on the name points at another machine, for the next
+        /// `lookups` lookups (and back at the addon after them).
+        fn rebind_for(&self, lookups: usize) {
+            let next = self.asked();
+            *self.elsewhere.lock().unwrap() = next..next.saturating_add(lookups);
+        }
+
+        /// The name points at another machine after `lookups` more
+        /// lookups, and stays there.
+        fn rebind_after(&self, lookups: usize) {
+            *self.elsewhere.lock().unwrap() = self.asked() + lookups..usize::MAX;
+        }
     }
 
     impl Lookup for Rebinding {
@@ -1652,8 +1703,8 @@ mod tests {
             &self,
             _host: String,
         ) -> futures::future::BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
-            self.asked.fetch_add(1, Ordering::SeqCst);
-            let addr = match self.rebound.load(Ordering::SeqCst) {
+            let number = self.asked.fetch_add(1, Ordering::SeqCst);
+            let addr = match self.elsewhere.lock().unwrap().contains(&number) {
                 false => "127.0.0.1:0",
                 true => "[::1]:0",
             };
@@ -1667,65 +1718,202 @@ mod tests {
         (first..=last).map(|at| (at * 7 + at / 251) as u8).collect()
     }
 
-    /// A one-stream AIOStreams: a listing, a playback link that redirects
-    /// to the engine, and the engine serving ranges of the film.
-    async fn tiny_aio() -> (u16, tokio::task::JoinHandle<()>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    return;
-                };
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let mut len = 0;
-                    while !buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
-                        match socket.read(&mut buf[len..]).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => len += n,
-                        }
-                    }
-                    let head = String::from_utf8_lossy(&buf[..len]).to_string();
-                    let path = head.split_whitespace().nth(1).unwrap_or("/");
-                    let range = head
-                        .lines()
-                        .find(|line| line.to_ascii_lowercase().starts_with("range:"))
-                        .and_then(|line| line.split_once('=')?.1.trim().split_once('-'))
-                        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)));
-                    let (status, headers, body) = if path.ends_with(".json") {
-                        let body = format!(
-                            r#"{{"streams":[{{"name":"AIO","description":"📄 Film.mkv\n💾 2 MB","url":"http://aio.home.test:{port}/play/1"}}]}}"#
-                        );
-                        ("200 OK", String::new(), body.into_bytes())
-                    } else if path == "/play/1" {
-                        (
-                            "302 Found",
-                            "Location: /api/v1/engine/stream/token/Film.mkv\r\n".into(),
-                            Vec::new(),
-                        )
-                    } else if let (true, Some((first, last))) =
-                        (path.starts_with("/api/v1/engine/"), range)
-                    {
-                        (
-                            "206 Partial Content",
-                            format!("Content-Range: bytes {first}-{last}/{FILM_BYTES}\r\n"),
-                            film(first, last),
-                        )
-                    } else {
-                        ("404 Not Found", String::new(), Vec::new())
-                    };
-                    let head = format!(
-                        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = socket.write_all(head.as_bytes()).await;
-                    let _ = socket.write_all(&body).await;
-                });
+    /// A one-stream AIOStreams on `127.0.0.1`: a listing, a playback link
+    /// that redirects to the engine, and the engine serving ranges of the
+    /// film from the token the link leads to now.
+    struct TinyAio {
+        port: u16,
+        /// The engine token the playback link leads to. Older ones answer
+        /// 403.
+        version: Arc<AtomicU32>,
+        /// Connections made to the same port on the IPv6 loopback, where a
+        /// name that was made to point elsewhere leads. `None` on a machine
+        /// without one: a request sent there is then refused, and fails.
+        strayed: Option<Arc<AtomicUsize>>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    impl Drop for TinyAio {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
             }
-        });
-        (port, task)
+        }
+    }
+
+    impl TinyAio {
+        async fn start() -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let version = Arc::new(AtomicU32::new(1));
+            let serving = version.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let version = serving.load(Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let mut len = 0;
+                        while !buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+                            match socket.read(&mut buf[len..]).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => len += n,
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&buf[..len]).to_string();
+                        let path = head.split_whitespace().nth(1).unwrap_or("/");
+                        let range = head
+                            .lines()
+                            .find(|line| line.to_ascii_lowercase().starts_with("range:"))
+                            .and_then(|line| line.split_once('=')?.1.trim().split_once('-'))
+                            .and_then(|(a, b)| {
+                                Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
+                            });
+                        let current = format!("/api/v1/engine/stream/token-v{version}/Film.mkv");
+                        let (status, headers, body) = if path.ends_with(".json") {
+                            let body = format!(
+                                r#"{{"streams":[{{"name":"AIO","description":"📄 Film.mkv\n💾 2 MB","url":"http://aio.home.test:{port}/play/1"}}]}}"#
+                            );
+                            ("200 OK", String::new(), body.into_bytes())
+                        } else if path == "/play/1" {
+                            ("302 Found", format!("Location: {current}\r\n"), Vec::new())
+                        } else if let (true, Some((first, last))) = (path == current, range) {
+                            (
+                                "206 Partial Content",
+                                format!("Content-Range: bytes {first}-{last}/{FILM_BYTES}\r\n"),
+                                film(first, last),
+                            )
+                        } else if path.starts_with("/api/v1/engine/") {
+                            ("403 Forbidden", String::new(), Vec::new())
+                        } else {
+                            ("404 Not Found", String::new(), Vec::new())
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                    });
+                }
+            });
+            let mut tasks = vec![server];
+            let strayed = match tokio::net::TcpListener::bind(("::1", port)).await {
+                Ok(other) => {
+                    let strayed = Arc::new(AtomicUsize::new(0));
+                    let count = strayed.clone();
+                    tasks.push(tokio::spawn(async move {
+                        while other.accept().await.is_ok() {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }));
+                    Some(strayed)
+                }
+                Err(_) => None,
+            };
+            Self {
+                port,
+                version,
+                strayed,
+                tasks,
+            }
+        }
+
+        /// The engine's link expires: the target a relay was resolved to
+        /// answers 403 from now on, and the playback link leads to a new
+        /// one.
+        fn expire(&self) {
+            self.version.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn strayed(&self) -> usize {
+            self.strayed
+                .as_ref()
+                .map_or(0, |strayed| strayed.load(Ordering::SeqCst))
+        }
+
+        /// A host with this addon configured by name under the
+        /// private-network opt-in, on the production transport with
+        /// `lookup` for a resolver.
+        async fn host(&self, lookup: Arc<Rebinding>, dir: &std::path::Path) -> crate::PluginHost {
+            let private: Arc<dyn crate::HttpTransport> = Arc::new(
+                ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, lookup)
+                    .unwrap(),
+            );
+            std::fs::create_dir_all(dir).unwrap();
+            let secrets = crate::SecretConfig {
+                addons: [(
+                    "home".to_string(),
+                    crate::AddonSecret {
+                        url: format!(
+                            "http://aio.home.test:{}/SENTINELconfig0123456789",
+                            self.port
+                        ),
+                        allow_private_network: true,
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            crate::PluginHost::load_inner(
+                dir,
+                secrets,
+                private.clone(),
+                crate::AddonTransports {
+                    public: private.clone(),
+                    private,
+                },
+                crate::CompileCache::None,
+            )
+            .await
+            .unwrap()
+        }
+    }
+
+    fn scratch_dir(what: &str) -> std::path::PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        std::env::temp_dir().join(format!(
+            "velvet-relay-{what}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    async fn scrape(host: &crate::PluginHost) -> Vec<velvet_proto::StreamCandidate> {
+        let ids = velvet_proto::ExternalIds {
+            imdb: Some("tt0133093".into()),
+            ..Default::default()
+        };
+        host.scrape_all(
+            &ids,
+            velvet_proto::MediaKind::Movie,
+            "Film",
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn read_range(
+        host: &crate::PluginHost,
+        relay: &AddonRelay,
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<u8>, PlaybackError> {
+        let span = relay.span(first, last).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut opened = host.open_relay(relay, span, deadline).await?;
+        let mut got = Vec::new();
+        while let Some(chunk) = opened.body.next().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        Ok(got)
     }
 
     /// An addon on a private network that is configured by name: its relay
@@ -1733,91 +1921,118 @@ mod tests {
     /// is later made to point somewhere else (DNS rebinding) moves nothing.
     #[tokio::test]
     async fn a_relay_of_a_named_private_addon_stays_on_the_address_that_answered() {
-        let (port, server) = tiny_aio().await;
-        let lookup = Arc::new(Rebinding {
-            rebound: AtomicBool::new(false),
-            asked: AtomicUsize::new(0),
-        });
-        let private: Arc<dyn crate::HttpTransport> = Arc::new(
-            ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, lookup.clone())
-                .unwrap(),
-        );
-        let dir = std::env::temp_dir().join(format!("velvet-relay-pin-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let secrets = crate::SecretConfig {
-            addons: [(
-                "home".to_string(),
-                crate::AddonSecret {
-                    url: format!("http://aio.home.test:{port}/SENTINELconfig0123456789"),
-                    allow_private_network: true,
-                    ..Default::default()
-                },
-            )]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        };
-        let host = crate::PluginHost::load_inner(
-            &dir,
-            secrets,
-            private.clone(),
-            crate::AddonTransports {
-                public: private.clone(),
-                private,
-            },
-            crate::CompileCache::None,
-        )
-        .await
-        .unwrap();
-        let ids = velvet_proto::ExternalIds {
-            imdb: Some("tt0133093".into()),
-            ..Default::default()
-        };
-        let scrape = || {
-            host.scrape_all(
-                &ids,
-                velvet_proto::MediaKind::Movie,
-                "Film",
-                None,
-                None,
-                None,
-            )
-        };
-        let streams = scrape().await;
+        let aio = TinyAio::start().await;
+        let lookup = Rebinding::new();
+        let dir = scratch_dir("pin");
+        let host = aio.host(lookup.clone(), &dir).await;
+        let streams = scrape(&host).await;
         let ticket = &streams.first().expect("the addon's one stream").id;
         let AddonPlayback::Relay(relay) = host.resolve_playback(ticket).await.unwrap() else {
             panic!("expected a relay");
         };
 
         // The name now points at another machine.
-        lookup.rebound.store(true, Ordering::SeqCst);
-        let asked = lookup.asked.load(Ordering::SeqCst);
-        let deadline = || Instant::now() + Duration::from_secs(10);
+        lookup.rebind_after(0);
+        let asked = lookup.asked();
         for (first, last) in [
             (0, 999),
             (1_000_000, 1_000_999),
             (FILM_BYTES - 5, FILM_BYTES - 1),
         ] {
-            let span = relay.span(first, last).unwrap();
-            let mut opened = host.open_relay(&relay, span, deadline()).await.unwrap();
-            let mut got = Vec::new();
-            while let Some(chunk) = opened.body.next().await {
-                got.extend_from_slice(&chunk.unwrap());
-            }
-            assert_eq!(got, film(first, last));
+            assert_eq!(
+                read_range(&host, &relay, first, last).await.unwrap(),
+                film(first, last)
+            );
         }
         assert_eq!(
-            lookup.asked.load(Ordering::SeqCst),
+            lookup.asked(),
             asked,
             "a pinned range never asks where the name is"
         );
+        assert_eq!(aio.strayed(), 0);
         // Anything that does ask is sent to the other machine: the pin is
         // what kept the relay where it was.
-        assert!(scrape().await.is_empty());
-        assert!(lookup.asked.load(Ordering::SeqCst) > asked);
-        server.abort();
+        assert!(scrape(&host).await.is_empty());
+        assert!(lookup.asked() > asked);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A refresh sends the playback link, which is a key to the addon's
+    /// account. For a pinned relay every one of its requests goes to the
+    /// address the relay is pinned to, so a name that has been made to
+    /// point at another machine gets none of them: not all of them, and
+    /// not just the first with the rest sent to the right place, which
+    /// would even have passed for a successful refresh.
+    #[tokio::test]
+    async fn a_refresh_of_a_pinned_relay_never_follows_the_name_to_another_address() {
+        // The name leads elsewhere for good, or for one lookup only.
+        for lookups_elsewhere in [usize::MAX, 1] {
+            let aio = TinyAio::start().await;
+            let lookup = Rebinding::new();
+            let dir = scratch_dir("refresh");
+            let host = aio.host(lookup.clone(), &dir).await;
+            let streams = scrape(&host).await;
+            let ticket = &streams.first().expect("the addon's one stream").id;
+            let AddonPlayback::Relay(relay) = host.resolve_playback(ticket).await.unwrap() else {
+                panic!("expected a relay");
+            };
+            assert_eq!(read_range(&host, &relay, 0, 99).await.unwrap(), film(0, 99));
+
+            lookup.rebind_for(lookups_elsewhere);
+            let asked = lookup.asked();
+            aio.expire();
+            // Stale, refreshed through the playback link, and served by the
+            // new target: all of it at the pinned address.
+            assert_eq!(
+                read_range(&host, &relay, 100, 199).await.unwrap(),
+                film(100, 199),
+                "{lookups_elsewhere}"
+            );
+            assert_eq!(
+                lookup.asked(),
+                asked,
+                "{lookups_elsewhere}: no request of the refresh asked where the name is"
+            );
+            assert_eq!(
+                aio.strayed(),
+                0,
+                "{lookups_elsewhere}: the other address was sent nothing"
+            );
+            assert!(host.relay_is_live(&relay));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The first resolve has no address to be pinned to yet. It takes the
+    /// one its first request reached, and sends the requests after it
+    /// there: a name that moves between the playback link and the redirect
+    /// it answers with moves nothing.
+    #[tokio::test]
+    async fn the_hops_of_a_first_resolve_stay_on_the_address_the_first_one_reached() {
+        let aio = TinyAio::start().await;
+        let lookup = Rebinding::new();
+        let dir = scratch_dir("latch");
+        let host = aio.host(lookup.clone(), &dir).await;
+        let streams = scrape(&host).await;
+        let ticket = &streams.first().expect("the addon's one stream").id;
+
+        // One more honest answer, for the playback link itself.
+        lookup.rebind_after(1);
+        let asked = lookup.asked();
+        let AddonPlayback::Relay(relay) = host.resolve_playback(ticket).await.unwrap() else {
+            panic!("expected a relay");
+        };
+        assert_eq!(
+            lookup.asked(),
+            asked + 1,
+            "only the first request asked where the name is"
+        );
+        assert_eq!(aio.strayed(), 0);
+        assert_eq!(read_range(&host, &relay, 0, 99).await.unwrap(), film(0, 99));
+        assert_eq!(lookup.asked(), asked + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Planted where an NZB URL carries an indexer's API key.
     const NZB_SENTINEL: &str = "SENTINELindexerAPIKEY";
 

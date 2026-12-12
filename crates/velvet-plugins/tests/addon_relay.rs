@@ -1732,6 +1732,21 @@ impl HttpTransport for MemoryAio {
         })
     }
 
+    /// Answered as from the address it was held to, unless the mock was
+    /// told to claim another.
+    fn send_headers_no_redirect_pinned(
+        &self,
+        req: OutboundRequest,
+        pin: IpAddr,
+    ) -> BoxFuture<'static, Result<(OutboundResponse, Option<IpAddr>), String>> {
+        let (sent, peer) = (self.send(req), *self.peer.lock().unwrap());
+        Box::pin(async move {
+            let mut response = sent.await?;
+            response.body = Vec::new();
+            Ok((response, peer.or(Some(pin))))
+        })
+    }
+
     fn open_stream(
         &self,
         req: StreamRequest,
@@ -1965,9 +1980,18 @@ async fn a_full_registry_refuses_a_new_play_before_evicting_a_watched_file() {
     );
     assert!(relays.iter().all(|relay| host.relay_is_live(relay)));
 
-    // Past their six hours they are gone, and there is room again.
+    // Past their six hours they are gone, and there is room again. The
+    // tickets are six hours old as well by now, so the search is run again:
+    // the same links get the same ids.
     tokio::time::advance(HOUR + MINUTE).await;
     assert!(relays.iter().all(|relay| !host.relay_is_live(relay)));
+    assert_eq!(
+        host.resolve_playback(&tickets[CAPACITY + 2])
+            .await
+            .unwrap_err(),
+        PlaybackError::Expired
+    );
+    scrape(&host, &two).await;
     let fresh = relay_of(host.resolve_playback(&tickets[CAPACITY + 2]).await.unwrap());
     assert!(host.relay_is_live(&fresh));
 }

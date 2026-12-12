@@ -16,7 +16,7 @@ use futures::stream::{BoxStream, Stream};
 use url::Url;
 use velvet_proto::net::is_public_ip;
 
-use crate::addons::{NetworkScope, scope_allows_ip};
+use crate::addons::{NetworkScope, link_reachable, scope_allows_ip};
 
 /// Maximum response body handed back to a plugin.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -249,10 +249,12 @@ pub trait HttpTransport: Send + Sync + 'static {
     /// One request, no redirect followed, no body read: only the status and
     /// headers come back, with automatic content decoding off so
     /// `Content-Encoding` and `Content-Length` are seen as the server sent
-    /// them. Every header value is kept (a repeated `Location` comes back
-    /// twice; a value that is not text comes back with replacement
-    /// characters instead of vanishing). Used to classify an addon playback
-    /// link one hop at a time, where a body can be a whole film.
+    /// them. Every header value is kept, and none loses a byte: a repeated
+    /// `Location` comes back twice, and a value that is not text comes back
+    /// with its other bytes escaped ([`header_text`]), never dropped and
+    /// never replaced by something two different values would share. Used
+    /// to classify an addon playback link one hop at a time, where a body
+    /// can be a whole film.
     ///
     /// The default sends through [`HttpTransport::send_no_redirect`] and
     /// discards the body, which suits transports that answer from memory
@@ -285,11 +287,31 @@ pub trait HttpTransport: Send + Sync + 'static {
         Box::pin(async move { Ok((sent.await?, None)) })
     }
 
+    /// [`HttpTransport::send_headers_no_redirect_with_peer`], sent to the
+    /// address `pin` and nowhere else, whatever the name in the URL
+    /// resolves to now. `pin` must be an address the transport's network
+    /// scope allows. A relay's refresh uses it to ask the playback link
+    /// again without following its name to another machine.
+    ///
+    /// The default refuses, with [`ADDON_POLICY_REFUSAL`]: a transport that
+    /// cannot promise the address must not send the request anywhere.
+    fn send_headers_no_redirect_pinned(
+        &self,
+        req: OutboundRequest,
+        pin: IpAddr,
+    ) -> BoxFuture<'static, Result<(OutboundResponse, Option<IpAddr>), String>> {
+        drop((req, pin));
+        Box::pin(async { Err(ADDON_POLICY_REFUSAL.to_string()) })
+    }
+
     /// Open one response and hand back its head and its unread body: a
     /// `GET` with `Accept-Encoding: identity`, no redirect followed, no
     /// proxy, no cookies, no `Referer`, no retry and no content decoding,
-    /// with DNS answers filtered by the transport's network scope. A
-    /// successful response that declares any other `Content-Encoding` is
+    /// with DNS answers filtered by the transport's network scope. The URL
+    /// itself is held to that scope too, whoever the caller is: a scheme,
+    /// a login, a port or an address literal the scope does not allow is
+    /// [`StreamError::Blocked`], with nothing sent. A successful response
+    /// that declares any other `Content-Encoding` is
     /// [`StreamError::Encoded`]. `head_timeout` covers the wait for the head
     /// only; the body can run for hours. Used to relay byte ranges of a
     /// stream an addon serves itself.
@@ -615,19 +637,48 @@ fn response_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Every header value, in order. Values that are not text are kept with
-/// replacement characters, so a caller that counts or validates a header
-/// (one `Location`, one `Content-Range`) cannot be fooled by a value that
-/// would otherwise silently disappear.
-fn response_headers_lossy(resp: &reqwest::Response) -> Vec<(String, String)> {
+/// Marks an escaped byte in [`header_text`]. No header value can carry it:
+/// HTTP allows no control character there but the tab.
+const HEADER_ESCAPE: char = '\u{1}';
+
+/// A header value as text, without losing a byte. Text stays as it is. A
+/// byte that is not part of any text comes out as [`HEADER_ESCAPE`] and two
+/// hex digits, so two values that differ in any byte differ as text too.
+///
+/// A lossy conversion would put the same replacement character in place of
+/// every such byte. Two different `ETag`s would then look alike, and a
+/// check that compares them would pass for another file.
+pub(crate) fn header_text(value: &[u8]) -> String {
+    fn escape(out: &mut String, byte: u8) {
+        out.push(HEADER_ESCAPE);
+        out.push_str(&format!("{byte:02x}"));
+    }
+    let mut out = String::with_capacity(value.len());
+    for chunk in value.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            // Never sent by a real server. Escaped all the same, so the
+            // marker only ever means "an escaped byte follows".
+            if c == HEADER_ESCAPE {
+                escape(&mut out, HEADER_ESCAPE as u8);
+            } else {
+                out.push(c);
+            }
+        }
+        for byte in chunk.invalid() {
+            escape(&mut out, *byte);
+        }
+    }
+    out
+}
+
+/// Every header value, in order, each as [`header_text`]: a caller that
+/// counts, validates or compares a header (one `Location`, one
+/// `Content-Range`, the same `ETag`) cannot be fooled by a value that
+/// silently disappeared or lost the bytes that told it apart.
+fn response_headers_as_sent(resp: &reqwest::Response) -> Vec<(String, String)> {
     resp.headers()
         .iter()
-        .map(|(k, v)| {
-            (
-                k.as_str().to_string(),
-                String::from_utf8_lossy(v.as_bytes()).into_owned(),
-            )
-        })
+        .map(|(k, v)| (k.as_str().to_string(), header_text(v.as_bytes())))
         .collect()
 }
 
@@ -652,6 +703,26 @@ fn body_stream(resp: reqwest::Response) -> ByteStream {
     }))
 }
 
+/// The head of a response and the address it came from. Dropping the
+/// response without reading it closes the body stream: a stalled or endless
+/// body costs nothing.
+fn head_and_peer(
+    started: BoxFuture<'static, Result<reqwest::Response, String>>,
+) -> BoxFuture<'static, Result<(OutboundResponse, Option<IpAddr>), String>> {
+    Box::pin(async move {
+        let resp = started.await?;
+        let peer = resp.remote_addr().map(|addr| addr.ip());
+        Ok((
+            OutboundResponse {
+                status: resp.status().as_u16(),
+                headers: response_headers_as_sent(&resp),
+                body: Vec::new(),
+            },
+            peer,
+        ))
+    })
+}
+
 impl HttpTransport for ReqwestTransport {
     fn send_headers_no_redirect(
         &self,
@@ -665,31 +736,44 @@ impl HttpTransport for ReqwestTransport {
         &self,
         req: OutboundRequest,
     ) -> BoxFuture<'static, Result<(OutboundResponse, Option<IpAddr>), String>> {
-        let started = Self::start_on(self.head_only.clone(), req);
-        Box::pin(async move {
-            // Dropping the response without reading it closes the body
-            // stream: a stalled or endless body costs nothing.
-            let resp = started.await?;
-            let peer = resp.remote_addr().map(|addr| addr.ip());
-            Ok((
-                OutboundResponse {
-                    status: resp.status().as_u16(),
-                    headers: response_headers_lossy(&resp),
-                    body: Vec::new(),
-                },
-                peer,
-            ))
-        })
+        head_and_peer(Self::start_on(self.head_only.clone(), req))
+    }
+
+    fn send_headers_no_redirect_pinned(
+        &self,
+        req: OutboundRequest,
+        pin: IpAddr,
+    ) -> BoxFuture<'static, Result<(OutboundResponse, Option<IpAddr>), String>> {
+        let client = match &self.streaming {
+            // Only an addon transport knows a scope to hold the pin to.
+            Some(streaming) if link_reachable(&req.url, streaming.scope) => {
+                streaming.pinned_client(&req.url, pin)
+            }
+            _ => Err(StreamError::Blocked),
+        };
+        match client {
+            Ok(client) => head_and_peer(Self::start_on(client, req)),
+            Err(StreamError::Blocked) => Box::pin(async { Err(ADDON_POLICY_REFUSAL.to_string()) }),
+            Err(err) => Box::pin(async move { Err(err.to_string()) }),
+        }
     }
 
     fn open_stream(
         &self,
         req: StreamRequest,
     ) -> BoxFuture<'static, Result<StreamResponse, StreamError>> {
-        let client = match (&self.streaming, req.pin) {
-            (None, _) => Err(StreamError::Unsupported),
-            (Some(_), None) => Ok(self.head_only.clone()),
-            (Some(streaming), Some(ip)) => streaming.pinned_client(&req.url, ip),
+        let client = match &self.streaming {
+            None => Err(StreamError::Unsupported),
+            // Checked here, not left to the caller. The resolver that
+            // filters by scope is never asked about an address literal, and
+            // nothing else looks at the scheme, the login or the port.
+            Some(streaming) if !link_reachable(&req.url, streaming.scope) => {
+                Err(StreamError::Blocked)
+            }
+            Some(streaming) => match req.pin {
+                None => Ok(self.head_only.clone()),
+                Some(ip) => streaming.pinned_client(&req.url, ip),
+            },
         };
         Box::pin(async move {
             let mut builder = client?.get(req.url);
@@ -706,7 +790,7 @@ impl HttpTransport for ReqwestTransport {
                 Ok(Err(_)) => return Err(StreamError::Network),
                 Err(_) => return Err(StreamError::Timeout),
             };
-            let headers = response_headers_lossy(&resp);
+            let headers = response_headers_as_sent(&resp);
             if resp.status().is_success() && !identity_encoded(&headers) {
                 return Err(StreamError::Encoded);
             }
@@ -1560,6 +1644,307 @@ mod tests {
                 .unwrap_err(),
             StreamError::Blocked
         );
+        server.abort();
+    }
+
+    /// A server that counts the connections made to it and answers each
+    /// request with one byte of a film.
+    async fn counting_server() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connections.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let reply = "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-0/9000000\r\ncontent-length: 1\r\nconnection: close\r\n\r\nx";
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (port, connections, task)
+    }
+
+    /// `open_stream` holds the URL to its own scope, whoever calls it and
+    /// whether or not a pin comes with it. The resolver that filters by
+    /// scope never sees an address literal, and nothing else looks at the
+    /// scheme, the login or the port: so a URL the scope does not allow is
+    /// refused here, before a name is looked up or a connection made.
+    #[tokio::test]
+    async fn a_stream_refuses_a_url_its_scope_does_not_allow_before_connecting() {
+        let (port, connections, server) = counting_server().await;
+        let lookup = Arc::new(Elsewhere(Default::default()));
+        let public =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::Public, lookup.clone()).unwrap();
+        let private =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, lookup.clone())
+                .unwrap();
+        let stream = |url: String| StreamRequest {
+            url: Url::parse(&url).unwrap(),
+            headers: Vec::new(),
+            head_timeout: Duration::from_secs(5),
+            pin: None,
+        };
+        let on_public = [
+            // The cloud metadata address, and its other spellings.
+            "https://169.254.169.254/latest/meta-data".to_string(),
+            "https://[fd00:ec2::254]/latest".to_string(),
+            "https://[::ffff:169.254.169.254]/latest".to_string(),
+            // Loopback and the home network, as literals.
+            format!("https://127.0.0.1:{port}/film"),
+            format!("http://127.0.0.1:{port}/film"),
+            format!("https://[::1]:{port}/film"),
+            "https://192.168.1.20/film".to_string(),
+            "https://localhost/film".to_string(),
+            // Plain http, even to a public name.
+            format!("http://rebind.example.com:{port}/film"),
+            // A login, and a port that is none.
+            "https://user:secret@cdn.example.com/film".to_string(),
+            "https://user@cdn.example.com/film".to_string(),
+            "https://cdn.example.com:0/film".to_string(),
+        ];
+        for url in &on_public {
+            let started = std::time::Instant::now();
+            let err = public.open_stream(stream(url.clone())).await.unwrap_err();
+            assert_eq!(err, StreamError::Blocked, "{url}");
+            assert!(started.elapsed() < Duration::from_secs(1), "{url}");
+        }
+        // The private-network opt-in allows http and the home network. It
+        // still does not reach the metadata address, send a login or use
+        // port 0.
+        let on_private = [
+            "http://169.254.169.254/latest/meta-data".to_string(),
+            "http://[fe80::1]/film".to_string(),
+            "http://100.100.100.200/latest".to_string(),
+            format!("http://user:secret@127.0.0.1:{port}/film"),
+            "http://127.0.0.1:0/film".to_string(),
+            "ftp://127.0.0.1/film".to_string(),
+        ];
+        for url in &on_private {
+            let err = private.open_stream(stream(url.clone())).await.unwrap_err();
+            assert_eq!(err, StreamError::Blocked, "{url}");
+        }
+        // A pin does not excuse the URL it comes with.
+        let mut pinned = stream(format!("http://user:secret@rebind.example.com:{port}/film"));
+        pinned.pin = Some("127.0.0.1".parse().unwrap());
+        assert_eq!(
+            private.open_stream(pinned).await.unwrap_err(),
+            StreamError::Blocked
+        );
+        let mut pinned = stream(format!("http://rebind.example.com:{port}/film"));
+        pinned.pin = Some("127.0.0.1".parse().unwrap());
+        assert_eq!(
+            public.open_stream(pinned).await.unwrap_err(),
+            StreamError::Blocked
+        );
+
+        let made = std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(connections.load(made), 0, "no connection was made");
+        assert_eq!(lookup.0.load(made), 0, "and no name was looked up");
+
+        // The same loopback address is fine where the scope allows it.
+        let opened = private
+            .open_stream(stream(format!("http://127.0.0.1:{port}/film")))
+            .await
+            .unwrap();
+        assert_eq!(opened.status, 206);
+        assert_eq!(connections.load(made), 1);
+        server.abort();
+    }
+
+    /// A pinned probe goes to its address without asking the resolver, and
+    /// is refused where a pinned stream would be.
+    #[tokio::test]
+    async fn a_pinned_probe_connects_to_its_address_only() {
+        let (port, connections, server) = counting_server().await;
+        let lookup = Arc::new(Elsewhere(Default::default()));
+        let made = std::sync::atomic::Ordering::SeqCst;
+        let private =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, lookup.clone())
+                .unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let (head, peer) = private
+            .send_headers_no_redirect_pinned(get(port, "/play/1"), loopback)
+            .await
+            .unwrap();
+        assert_eq!(
+            (head.status, head.body.len(), peer),
+            (206, 0, Some(loopback))
+        );
+        assert_eq!(
+            lookup.0.load(made),
+            0,
+            "a pinned probe never resolves the name"
+        );
+        assert_eq!(connections.load(made), 1);
+
+        // Unpinned, the same request follows the resolver, to nowhere.
+        assert!(
+            private
+                .send_headers_no_redirect_with_peer(get(port, "/play/1"))
+                .await
+                .is_err()
+        );
+        assert_eq!(lookup.0.load(made), 1);
+
+        // A pin the scope forbids, a URL it forbids, an address literal
+        // (which is its own pin), and transports that hold no scope at all.
+        let refused = |sent: Result<(OutboundResponse, Option<IpAddr>), String>| {
+            assert_eq!(sent.unwrap_err(), ADDON_POLICY_REFUSAL);
+        };
+        refused(
+            private
+                .send_headers_no_redirect_pinned(
+                    get(port, "/play/1"),
+                    "169.254.169.254".parse().unwrap(),
+                )
+                .await,
+        );
+        let mut login = get(port, "/play/1");
+        login.url = Url::parse(&format!("http://user:secret@rebind.example.com:{port}/")).unwrap();
+        refused(
+            private
+                .send_headers_no_redirect_pinned(login, loopback)
+                .await,
+        );
+        let mut literal = get(port, "/play/1");
+        literal.url = Url::parse(&format!("http://127.0.0.1:{port}/play/1")).unwrap();
+        refused(
+            private
+                .send_headers_no_redirect_pinned(literal, loopback)
+                .await,
+        );
+        let public =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::Public, lookup.clone()).unwrap();
+        refused(
+            public
+                .send_headers_no_redirect_pinned(get(port, "/play/1"), loopback)
+                .await,
+        );
+        refused(
+            ReqwestTransport::new()
+                .unwrap()
+                .send_headers_no_redirect_pinned(get(port, "/play/1"), loopback)
+                .await,
+        );
+        let buffered = BufferOnly(Default::default());
+        refused(
+            buffered
+                .send_headers_no_redirect_pinned(get(port, "/play/1"), loopback)
+                .await,
+        );
+        assert_eq!(buffered.0.load(made), 0, "nothing was sent");
+        assert_eq!(connections.load(made), 1, "none of these connected");
+        assert_eq!(lookup.0.load(made), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn header_text_keeps_text_and_escapes_every_other_byte_one_to_one() {
+        // Text, ASCII or not, is itself.
+        for text in [
+            "bytes 0-0/10",
+            "\"abc\"",
+            "W/\"é\"",
+            "",
+            "tab\there",
+            "\u{FFFD}",
+        ] {
+            assert_eq!(header_text(text.as_bytes()), text);
+        }
+        // Anything else is escaped byte by byte, in place.
+        assert_eq!(header_text(b"\"\xff\xfe\""), "\"\u{1}ff\u{1}fe\"");
+        assert_eq!(header_text(b"a\xc3"), "a\u{1}c3", "a sequence cut short");
+        assert_eq!(header_text(b"\xc3\xa9\xe9"), "é\u{1}e9");
+        // Values that differ in any byte differ as text, where a lossy
+        // conversion makes them the same.
+        let values: [&[u8]; 7] = [
+            b"\"\xff\"",
+            b"\"\xfe\"",
+            b"\"\xff\xff\"",
+            b"\"\xc3\xa9\"",
+            b"\"\xe9\"",
+            b"\"\xef\xbf\xbd\"",
+            b"\"\x01ff\"",
+        ];
+        for (n, one) in values.iter().enumerate() {
+            for other in &values[n + 1..] {
+                assert_ne!(header_text(one), header_text(other), "{one:?} {other:?}");
+            }
+        }
+        assert_eq!(
+            String::from_utf8_lossy(values[0]),
+            String::from_utf8_lossy(values[1]),
+            "what the lossy conversion did"
+        );
+        // The marker itself never passes for an escape it did not make.
+        assert_eq!(header_text(b"\x01ff"), "\u{1}01ff");
+        assert_ne!(header_text(b"\x01ff"), header_text(b"\xff"));
+    }
+
+    /// Header bytes that are not text reach the caller of a probe and of a
+    /// stream alike: two `ETag`s that differ only in such a byte are still
+    /// two tags, and a repeated one still comes back twice.
+    #[tokio::test]
+    async fn header_bytes_that_are_not_text_survive_a_probe_and_a_stream() {
+        use tokio::io::AsyncWriteExt;
+        let (port, server) = serve_raw(|head, mut socket| async move {
+            let tag: &[u8] = match request_path(&head) {
+                "/one" => b"etag: \"\xff\xfe\"\r\n",
+                "/two" => b"etag: \"\xff\xfd\"\r\n",
+                "/twice" => b"etag: \"a\"\r\nETag: \"a\"\r\n",
+                _ => b"",
+            };
+            let mut reply =
+                b"HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-0/9000000\r\n".to_vec();
+            reply.extend_from_slice(tag);
+            reply.extend_from_slice(b"content-length: 1\r\nconnection: close\r\n\r\nx");
+            let _ = socket.write_all(&reply).await;
+        })
+        .await;
+        let transport = private_transport();
+        let tags = |headers: &[(String, String)]| -> Vec<String> {
+            headers
+                .iter()
+                .filter(|(name, _)| name == "etag")
+                .map(|(_, value)| value.clone())
+                .collect()
+        };
+        let mut seen = Vec::new();
+        for path in ["/one", "/two", "/twice", "/none"] {
+            let (probed, _) = transport
+                .send_headers_no_redirect_with_peer(get(port, path))
+                .await
+                .unwrap();
+            let streamed = transport.open_stream(stream_of(port, path)).await.unwrap();
+            assert_eq!(tags(&probed.headers), tags(&streamed.headers), "{path}");
+            seen.push((
+                tags(&streamed.headers),
+                crate::addons::strong_etag(&streamed.headers),
+            ));
+        }
+        assert_eq!(seen[0].0, ["\"\u{1}ff\u{1}fe\""]);
+        assert_eq!(seen[1].0, ["\"\u{1}ff\u{1}fd\""]);
+        let (one, two) = (seen[0].1.unwrap(), seen[1].1.unwrap());
+        assert!(
+            one.is_some() && two.is_some() && one != two,
+            "two different tags"
+        );
+        assert_eq!(seen[2].0.len(), 2, "a repeated tag comes back twice");
+        assert!(seen[2].1.is_err(), "and is not a tag to go by");
+        assert_eq!(seen[3].1, Ok(None));
         server.abort();
     }
 

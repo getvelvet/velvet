@@ -82,6 +82,9 @@ const MIN_MEDIA_BYTES: u64 = 1024 * 1024;
 /// smaller than this is not the file it claimed to be.
 const MIN_LARGE_MEDIA_BYTES: u64 = 8 * 1024 * 1024;
 const LARGE_ADVERTISED_BYTES: u64 = 100 * 1024 * 1024;
+/// The largest file a `Content-Range` may claim: 1 TiB. No video is longer,
+/// and a total near `u64::MAX` is a server testing the arithmetic.
+pub(crate) const MAX_MEDIA_BYTES: u64 = 1 << 40;
 /// Playback tickets live this long after the resolve that minted them.
 const TICKET_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 /// Upper bound on stored tickets (oldest evicted first).
@@ -2015,7 +2018,9 @@ pub(crate) struct TicketEntry {
     /// copy of the entry, so TV retries and repeated presses never ask the
     /// addon twice.
     pub(crate) play: Arc<std::sync::Mutex<TicketPlay>>,
-    created: std::time::Instant,
+    /// On Tokio's clock, like everything else a play is timed by, so a
+    /// test that moves the clock moves the ticket's six hours too.
+    created: tokio::time::Instant,
 }
 
 /// The answer one play attempt shares with every play that joined it.
@@ -2071,7 +2076,7 @@ pub(crate) struct PlaybackTickets {
     key: [u8; 32],
     entries: std::collections::HashMap<String, TicketEntry>,
     /// Insertion/refresh records; stale records are skipped when pruning.
-    order: std::collections::VecDeque<(String, std::time::Instant)>,
+    order: std::collections::VecDeque<(String, tokio::time::Instant)>,
 }
 
 impl std::fmt::Debug for PlaybackTickets {
@@ -2134,7 +2139,7 @@ impl PlaybackTickets {
         })
     }
 
-    fn prune(&mut self, now: std::time::Instant) {
+    fn prune(&mut self, now: tokio::time::Instant) {
         while let Some((id, at)) = self.order.front() {
             match self.entries.get(id) {
                 // A newer record exists for this ticket (it was refreshed).
@@ -2187,7 +2192,7 @@ impl PlaybackTickets {
             ],
         );
         let ticket: String = mac[..16].iter().map(|b| format!("{b:02x}")).collect();
-        let now = std::time::Instant::now();
+        let now = tokio::time::Instant::now();
         match self.entries.get_mut(&ticket) {
             Some(entry) => {
                 // An expired ticket starts over: what it remembered about a
@@ -2226,9 +2231,10 @@ impl PlaybackTickets {
     }
 
     pub(crate) fn get(&self, ticket: &str) -> Option<TicketEntry> {
+        let now = tokio::time::Instant::now();
         self.entries
             .get(ticket)
-            .filter(|e| e.created.elapsed() < TICKET_TTL)
+            .filter(|e| now.duration_since(e.created) < TICKET_TTL)
             .cloned()
     }
 
@@ -2512,9 +2518,19 @@ impl PlaybackLimits {
             let kept = self.cooldowns.entry(base.clone()).or_insert(until);
             *kept = (*kept).max(until);
         }
-        if error.memory().is_none() {
-            return;
+        // A cool-down that has run out says nothing any more. `admit` only
+        // drops the one it is asked about, and an addon nobody plays again
+        // is never asked about.
+        self.cooldowns.retain(|_, until| now < *until);
+        if error.memory().is_some() {
+            self.charge(base, title, now);
         }
+    }
+
+    /// Count one failed resolve against `title`'s budget, whatever it
+    /// failed with. For what [`Self::record`] does not see as a failure of
+    /// the link: a relay whose file turned out to be another one.
+    pub(crate) fn charge(&mut self, base: &Arc<str>, title: &Arc<str>, now: tokio::time::Instant) {
         self.budget.retain(|_, failures| {
             failures
                 .last()
@@ -2542,6 +2558,12 @@ impl PlaybackLimits {
     pub(crate) fn retain(&mut self, live: impl Fn(&str) -> bool) {
         self.cooldowns.retain(|base, _| live(base));
         self.budget.retain(|(base, _), _| live(base));
+    }
+
+    /// How many cool-downs and budgeted titles are held.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> (usize, usize) {
+        (self.cooldowns.len(), self.budget.len())
     }
 }
 
@@ -2643,8 +2665,9 @@ fn leaks_secret(base: &Url, link: &Url, target: &Url) -> bool {
 pub(crate) struct ClassifyFailure {
     pub(crate) error: PlaybackError,
     pub(crate) retry_after: Option<Duration>,
-    /// The brain answered by itself (a cool-down or a spent budget) and the
-    /// addon was not asked: nothing new to remember or to count.
+    /// The brain answered by itself (a cool-down, a spent budget, no time
+    /// left, an addon that is gone) and the link was not asked: nothing new
+    /// to remember or to count.
     pub(crate) local: bool,
     /// Repeat this answer from the ticket for this long, whatever its kind
     /// would be remembered for.
@@ -3003,7 +3026,8 @@ fn media_type_video_like(headers: &[(String, String)]) -> bool {
 
 /// `(first, last, total)` from the one `Content-Range: bytes
 /// first-last/total` a `206` must carry: plain digits, with `first <= last <
-/// total`.
+/// total` and a total of at most [`MAX_MEDIA_BYTES`]. Every total read from
+/// a response comes through here, so none is ever larger.
 pub(crate) fn content_range(headers: &[(String, String)]) -> Option<(u64, u64, NonZeroU64)> {
     let value = single_header(headers, "content-range").ok()??.trim();
     let (unit, range) = value.split_once(char::is_whitespace)?;
@@ -3019,7 +3043,7 @@ pub(crate) fn content_range(headers: &[(String, String)]) -> Option<(u64, u64, N
         text.parse().ok()
     };
     let (first, last, total) = (number(first)?, number(last)?, number(total)?);
-    if first > last || last >= total {
+    if first > last || last >= total || total > MAX_MEDIA_BYTES {
         return None;
     }
     Some((first, last, NonZeroU64::new(total)?))
@@ -3034,19 +3058,52 @@ fn partial_total(headers: &[(String, String)]) -> Option<NonZeroU64> {
     }
 }
 
-/// SHA-256 of the response's strong `ETag`: one header, a quoted tag, not
-/// marked weak. A weak tag promises nothing about the bytes, so it is no
-/// identity at all.
-pub(crate) fn strong_etag_digest(headers: &[(String, String)]) -> Option<[u8; 32]> {
+/// A response whose `ETag` cannot be read as one validator: more than one
+/// header, or a value that is not an entity-tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnreadableEtag;
+
+/// The response's strong validator: SHA-256 of its `ETag`, when that is one
+/// strong entity-tag (`"..."`).
+///
+/// `Ok(None)` is a response that makes no promise about its bytes: it has
+/// no `ETag`, or a weak one (`W/"..."`). That is not the same as an `ETag`
+/// that cannot be read, which is an error: taking two tags, an unquoted
+/// one or a broken one for "no validator" would let the file change
+/// unnoticed.
+///
+/// The digest is of the value as the transport handed it over. The
+/// production transport renders header bytes one-to-one
+/// ([`crate::transport::header_text`]), so two tags that differ in any
+/// byte, text or not, have different digests. A replacement character can
+/// only come from a transport that did lose bytes, and is refused.
+pub(crate) fn strong_etag(
+    headers: &[(String, String)],
+) -> Result<Option<[u8; 32]>, UnreadableEtag> {
     use sha2::{Digest, Sha256};
-    let value = single_header(headers, "etag").ok()??.trim();
-    let tag = value.strip_prefix('"')?.strip_suffix('"')?;
-    // A byte that was not text arrives as a replacement character, which
-    // would make two different tags look alike.
-    if tag.contains(['"', '\u{FFFD}']) {
-        return None;
+    let Some(value) = single_header(headers, "etag").map_err(|()| UnreadableEtag)? else {
+        return Ok(None);
+    };
+    // Only the space and tab HTTP allows around a header value come off.
+    let value = value.trim_matches([' ', '\t']);
+    let (weak, quoted) = match value.strip_prefix("W/") {
+        Some(quoted) => (true, quoted),
+        None => (false, value),
+    };
+    let tag = quoted
+        .strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+        .ok_or(UnreadableEtag)?;
+    if tag.contains('"') {
+        return Err(UnreadableEtag);
     }
-    Some(Sha256::digest(value.as_bytes()).into())
+    if weak {
+        return Ok(None);
+    }
+    if tag.contains('\u{FFFD}') {
+        return Err(UnreadableEtag);
+    }
+    Ok(Some(Sha256::digest(value.as_bytes()).into()))
 }
 
 /// A `206` to the one-byte range request, answered by `current` (reached
@@ -3087,12 +3144,12 @@ fn classify_partial(
     if aiostreams_route(current) == Some(AioRoute::Playback) {
         return Err(PlaybackError::Unsupported(Unsupported::SelfServed));
     }
+    // A relay is held to this validator for as long as it plays: one that
+    // cannot be read is no start for it.
+    let etag = strong_etag(headers).map_err(|_| failed)?;
     Ok(Classified::SelfServed(SelfServed {
         target: current.clone(),
-        identity: FileIdentity {
-            total,
-            etag: strong_etag_digest(headers),
-        },
+        identity: FileIdentity { total, etag },
         via,
         peer,
     }))
@@ -3111,18 +3168,27 @@ fn classify_full(headers: &[(String, String)]) -> PlaybackError {
     }
 }
 
+/// Why a classifier request got no answer.
+enum Unanswered {
+    /// The deadline had passed before the request could be sent: nothing
+    /// was asked of anyone.
+    NotSent,
+    Failed(PlaybackError),
+}
+
 /// One classifier request: `GET` with `Range: bytes=0-0` and
 /// `Accept-Encoding: identity`, nothing followed, no body read. AIOStreams
-/// answers `HEAD` with 405 on its playback route.
+/// answers `HEAD` with 405 on its playback route. With `pin`, the request
+/// goes to that address or nowhere.
 async fn probe_link(
     transport: &dyn HttpTransport,
     url: &Url,
+    pin: Option<IpAddr>,
     deadline: tokio::time::Instant,
-) -> Result<(crate::OutboundResponse, Option<IpAddr>), PlaybackError> {
-    let not_ready = PlaybackError::Refused(Refusal::NotReady);
+) -> Result<(crate::OutboundResponse, Option<IpAddr>), Unanswered> {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return Err(not_ready);
+        return Err(Unanswered::NotSent);
     }
     let request = OutboundRequest {
         method: "GET".into(),
@@ -3136,15 +3202,22 @@ async fn probe_link(
         // reads as "still working", never as a transport failure.
         timeout: remaining + crate::transport::TRANSPORT_GRACE,
     };
-    let sent = transport.send_headers_no_redirect_with_peer(request);
+    let sent = match pin {
+        Some(pin) => transport.send_headers_no_redirect_pinned(request, pin),
+        None => transport.send_headers_no_redirect_with_peer(request),
+    };
     match tokio::time::timeout_at(deadline, sent).await {
         Ok(Ok(probed)) => Ok(probed),
-        Ok(Err(err)) if err == crate::transport::ADDON_POLICY_REFUSAL => {
-            Err(PlaybackError::Addon(AddonError::Blocked))
-        }
-        Ok(Err(_)) => Err(PlaybackError::Addon(AddonError::Network)),
+        Ok(Err(err)) if err == crate::transport::ADDON_POLICY_REFUSAL => Err(Unanswered::Failed(
+            PlaybackError::Addon(AddonError::Blocked),
+        )),
+        Ok(Err(_)) => Err(Unanswered::Failed(PlaybackError::Addon(
+            AddonError::Network,
+        ))),
         // The addon is probably still fetching the release.
-        Err(_) => Err(not_ready),
+        Err(_) => Err(Unanswered::Failed(PlaybackError::Refused(
+            Refusal::NotReady,
+        ))),
     }
 }
 
@@ -3156,23 +3229,63 @@ async fn probe_link(
 /// ([`Classified::Direct`]; it is not fetched). Seekable video on the
 /// addon's own origin is [`Classified::SelfServed`]. Everything else is a
 /// failure of this one link.
+///
+/// A failure is `local` when the link was never asked: it could not be, or
+/// the deadline had passed before the first request was sent. That costs
+/// the addon nothing, so it is not remembered and not counted.
+///
+/// **One address.** An addon under the private-network opt-in that is
+/// configured by name can be made to resolve to another machine on the
+/// home network between one request and the next. The link is a key to
+/// the addon's account, so every request after the first goes to the
+/// address that answered the first, or is not sent. `pin` names that
+/// address from the start: a relay's refresh is held to the one its range
+/// requests go to, first request included.
 pub(crate) async fn classify_playback(
     transport: &dyn HttpTransport,
     addon: &StremioAddon,
     link: &Url,
     advertised_size: Option<u64>,
+    pin: Option<IpAddr>,
     deadline: tokio::time::Instant,
 ) -> Result<Classified, ClassifyFailure> {
+    let unasked = |error| ClassifyFailure {
+        error,
+        retry_after: None,
+        local: true,
+        hold: None,
+    };
     let scope = link_scope(&addon.url, addon.scope, link);
     if !link_reachable(link, scope) {
-        return Err(PlaybackError::Addon(AddonError::Blocked).into());
+        return Err(unasked(PlaybackError::Addon(AddonError::Blocked)));
     }
+    // Every followed hop is on the link's own origin, so on its host.
+    let named = scope == NetworkScope::PrivateOptIn && matches!(link.host(), Some(Host::Domain(_)));
+    if pin.is_some() && !named {
+        // Only a named host is ever pinned: this is a mistake, not a link.
+        return Err(unasked(PlaybackError::Addon(AddonError::Blocked)));
+    }
+    let mut pin = pin;
     let mut current = link.clone();
     current.set_fragment(None);
     let mut requested: Vec<Url> = Vec::with_capacity(MAX_PLAYBACK_FOLLOWS + 1);
     loop {
         requested.push(current.clone());
-        let (response, peer) = probe_link(transport, &current, deadline).await?;
+        let (response, peer) = match probe_link(transport, &current, pin, deadline).await {
+            Ok(probed) => probed,
+            // The brain ran out of time before asking the link anything.
+            Err(Unanswered::NotSent) if requested.len() == 1 => {
+                return Err(unasked(PlaybackError::Busy));
+            }
+            // The addon was asked, and is probably still working on it.
+            Err(Unanswered::NotSent) => {
+                return Err(PlaybackError::Refused(Refusal::NotReady).into());
+            }
+            Err(Unanswered::Failed(error)) => return Err(error.into()),
+        };
+        if named && pin.is_none() {
+            pin = peer;
+        }
         match response.status {
             301 | 302 | 303 | 307 | 308 => {
                 let target = redirect_target(&current, &response.headers)?;
@@ -3183,6 +3296,11 @@ pub(crate) async fn classify_playback(
                         if requested.len() > MAX_PLAYBACK_FOLLOWS || requested.contains(&next) =>
                     {
                         return Err(PlaybackError::NoRedirect.into());
+                    }
+                    // The transport cannot say which address answered, so
+                    // the next request cannot be held to it.
+                    Hop::Follow(_) if named && pin.is_none() => {
+                        return Err(PlaybackError::Addon(AddonError::Network).into());
                     }
                     Hop::Follow(next) => current = next,
                 }
@@ -4130,6 +4248,8 @@ mod tests {
         /// The address every answer claims to come from.
         peer: Option<IpAddr>,
         seen: std::sync::Arc<std::sync::Mutex<Vec<OutboundRequest>>>,
+        /// The address each request was held to, in order.
+        pins: std::sync::Arc<std::sync::Mutex<Vec<Option<IpAddr>>>>,
     }
 
     fn head(status: u16, headers: &[(&str, &str)]) -> Head {
@@ -4210,8 +4330,21 @@ mod tests {
             'static,
             Result<(crate::OutboundResponse, Option<IpAddr>), String>,
         > {
+            self.pins.lock().unwrap().push(None);
             let (sent, peer) = (self.send_headers_no_redirect(req), self.peer);
             Box::pin(async move { Ok((sent.await?, peer)) })
+        }
+        fn send_headers_no_redirect_pinned(
+            &self,
+            req: OutboundRequest,
+            pin: IpAddr,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<(crate::OutboundResponse, Option<IpAddr>), String>,
+        > {
+            self.pins.lock().unwrap().push(Some(pin));
+            let sent = self.send_headers_no_redirect(req);
+            Box::pin(async move { Ok((sent.await?, Some(pin))) })
         }
     }
 
@@ -4262,7 +4395,7 @@ mod tests {
         advertised: Option<u64>,
     ) -> Result<Classified, PlaybackError> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        classify_playback(script, addon, link, advertised, deadline)
+        classify_playback(script, addon, link, advertised, None, deadline)
             .await
             .map_err(|failure| failure.error)
     }
@@ -4853,29 +4986,67 @@ mod tests {
         assert_eq!(inline.peer, None, "a transport that knows no address");
         assert_eq!(inline.identity.etag, Some(digest), "the same tag");
 
-        // Only one quoted, strong tag is an identity.
-        let digest_of = |etags: &[&str]| {
+        // One quoted, strong tag is an identity. A weak one, or none, is
+        // an answer that makes no promise about its bytes.
+        let read = |etags: &[&str]| {
             let headers: Vec<(String, String)> = etags
                 .iter()
                 .map(|tag| ("etag".to_string(), tag.to_string()))
                 .collect();
-            strong_etag_digest(&headers)
+            strong_etag(&headers)
         };
-        assert_eq!(digest_of(&[tag.as_str()]), Some(digest));
-        assert_eq!(digest_of(&[&format!("  {tag} ")]), Some(digest), "trimmed");
-        assert_ne!(digest_of(&["\"another\""]), Some(digest));
-        for none in [
-            &[][..],
-            &["W/\"SENTINELetag\""][..],
-            &["w/\"SENTINELetag\""][..],
-            &["SENTINELetag"][..],
-            &["\"unterminated"][..],
-            &["\"a\"b\""][..],
-            &["\"bad\u{FFFD}byte\""][..],
+        assert_eq!(read(&[tag.as_str()]), Ok(Some(digest)));
+        assert_eq!(read(&[&format!("  {tag}\t")]), Ok(Some(digest)), "trimmed");
+        assert_ne!(read(&["\"another\""]), Ok(Some(digest)));
+        assert!(
+            matches!(read(&["\"\""]), Ok(Some(_))),
+            "an empty tag is a tag"
+        );
+        for none in [&[][..], &["W/\"SENTINELetag\""][..], &["W/\"\""][..]] {
+            assert_eq!(read(none), Ok(None), "{none:?}");
+        }
+        // A tag that cannot be read is neither. Taking it for "no tag"
+        // would let the file change without anyone noticing.
+        for unreadable in [
             &["\"one\"", "\"two\""][..],
+            &["\"same\"", "\"same\""][..],
+            &["\"strong\"", "W/\"weak\""][..],
+            &["SENTINELetag"][..],
+            &["w/\"SENTINELetag\""][..],
+            &["W/SENTINELetag"][..],
+            &["\"unterminated"][..],
+            &["unopened\""][..],
+            &["\"a\"b\""][..],
+            &["W/\"a\"b\""][..],
+            &["\""][..],
             &[""][..],
+            // What a transport that lost bytes would hand over: two tags
+            // that differ only there would look the same.
+            &["\"bad\u{FFFD}byte\""][..],
         ] {
-            assert_eq!(digest_of(none), None, "{none:?}");
+            assert_eq!(read(unreadable), Err(UnreadableEtag), "{unreadable:?}");
+        }
+        // Bytes that are not text arrive escaped one-to-one by the
+        // transport, and tags that differ only in them stay different.
+        let binary = |bytes: &[u8]| {
+            let text = crate::transport::header_text(bytes);
+            strong_etag(&[("ETag".to_string(), text)]).unwrap().unwrap()
+        };
+        assert_ne!(binary(b"\"\xff\xfe\""), binary(b"\"\xff\xfd\""));
+        assert_ne!(binary(b"\"\xff\""), binary(b"\"\xfe\""));
+        assert_eq!(binary(b"\"\xff\xfe\""), binary(b"\"\xff\xfe\""));
+        assert_ne!(binary(b"\"\xc3\xa9\""), binary(b"\"\xe9\""), "text and not");
+
+        // A stream whose tag cannot be read is not relayed at all.
+        for etags in [&["\"one\"", "\"two\""][..], &["unquoted"][..]] {
+            let mut headers = film.to_vec();
+            headers.extend(etags.iter().map(|tag| ("ETag", *tag)));
+            let script = Script::always(206, &headers);
+            assert_eq!(
+                classify(&script, &addon, &proxy, None).await.unwrap_err(),
+                PlaybackError::Refused(Refusal::Failed),
+                "{etags:?}"
+            );
         }
     }
 
@@ -4923,9 +5094,10 @@ mod tests {
         assert_eq!(range("bytes 0-0/1"), Some((0, 0, 1)));
         assert_eq!(range("bytes 100-199/5000"), Some((100, 199, 5000)));
         assert_eq!(range("BYTES  7-7/8 "), Some((7, 7, 8)));
+        // A terabyte is the longest file there is.
         assert_eq!(
-            range("bytes 0-18446744073709551614/18446744073709551615"),
-            Some((0, u64::MAX - 1, u64::MAX))
+            range("bytes 0-1099511627775/1099511627776"),
+            Some((0, MAX_MEDIA_BYTES - 1, MAX_MEDIA_BYTES))
         );
         for bad in [
             "bytes 5-4/10",
@@ -4940,6 +5112,8 @@ mod tests {
             "bytes 0-9/1e3",
             "bytes 0 - 9/10",
             "bytes 0-9/18446744073709551616",
+            "bytes 0-9/1099511627777",
+            "bytes 0-18446744073709551614/18446744073709551615",
             "items 0-9/10",
             "bytes=0-9/10",
             "0-9/10",
@@ -5066,20 +5240,139 @@ mod tests {
         let started = std::time::Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
         assert_eq!(
-            classify_playback(&script, &addon, &link, None, deadline)
+            classify_playback(&script, &addon, &link, None, None, deadline)
                 .await
                 .unwrap_err(),
             PlaybackError::Refused(Refusal::NotReady).into()
         );
         assert!(started.elapsed() < Duration::from_secs(5));
-        // The deadline is shared by every hop: none is started after it.
+    }
+
+    /// The deadline is shared by every hop: none is started after it. When
+    /// it has passed before the link itself was asked, nothing was asked of
+    /// the addon at all: that is the brain being busy, not the addon being
+    /// slow, and it is neither remembered nor counted. (This used to be
+    /// `NotReady`, which charged the title for a request that was never
+    /// sent.) After the link has answered, running out of time is the
+    /// addon's doing.
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_that_passes_before_anything_is_sent_costs_nothing() {
+        let (addon, link) = aio_addon();
         let script = Script::redirect("/next");
         let past = tokio::time::Instant::now();
+        let failure = classify_playback(&script, &addon, &link, None, None, past)
+            .await
+            .unwrap_err();
+        assert_eq!((failure.error, failure.local), (PlaybackError::Busy, true));
+        assert!(script.urls().is_empty(), "nothing was sent");
+
+        // The link answers just inside the deadline, and its redirect
+        // cannot be followed in what is left.
+        let script = Script {
+            delay: Duration::from_secs(5),
+            ..Script::redirect("/next")
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let failure = classify_playback(&script, &addon, &link, None, None, deadline)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error, PlaybackError::Refused(Refusal::NotReady));
+        assert!(!failure.local, "the addon was asked");
+        assert_eq!(script.urls().len(), 1);
+
+        // A link that could never be asked says nothing about the addon
+        // either.
+        let unreachable = Url::parse("http://169.254.169.254/latest").unwrap();
+        let failure = classify_playback(
+            &Script::redirect("/next"),
+            &addon,
+            &unreachable,
+            None,
+            None,
+            deadline + Duration::from_secs(60),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
-            classify_playback(&script, &addon, &link, None, past)
-                .await
-                .unwrap_err(),
-            PlaybackError::Refused(Refusal::NotReady).into()
+            (failure.error, failure.local),
+            (PlaybackError::Addon(AddonError::Blocked), true)
+        );
+    }
+
+    /// An addon under the private-network opt-in that is configured by
+    /// name: every request after the first is held to the address that
+    /// answered the first, and a refresh is held to its relay's address
+    /// from the first request on. An addon that is numbered, or public,
+    /// needs no such thing.
+    #[tokio::test]
+    async fn the_hops_of_a_named_private_addon_are_held_to_one_address() {
+        const NAMED: &str = "http://aio.home.test:3000";
+        let addon = torrentio_addon(
+            NetworkScope::PrivateOptIn,
+            &format!("{NAMED}/stremio/{AIO_SENTINEL}"),
+        );
+        let link = Url::parse(&format!("{NAMED}/api/v1/debrid/playback/{AIO_SENTINEL}/1")).unwrap();
+        let film = [
+            ("Content-Range", "bytes 0-0/21474836480"),
+            ("Content-Type", "video/x-matroska"),
+        ];
+        let hop = format!("{NAMED}/hop");
+        let engine = format!("{NAMED}/api/v1/engine/stream/token/Film.mkv");
+        let script = |peer: Option<&str>| Script {
+            peer: peer.map(|peer| peer.parse().unwrap()),
+            ..Script::redirect(&hop)
+                .on(&hop, 302, &[("Location", engine.as_str())])
+                .on(&engine, 206, &film)
+        };
+        let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+        let home: IpAddr = "192.168.7.20".parse().unwrap();
+
+        // A first resolve: the first request goes where the name leads,
+        // the two after it to the address that answered.
+        let first = script(Some("192.168.7.20"));
+        let found = classify_playback(&first, &addon, &link, None, None, deadline()).await;
+        let Ok(Classified::SelfServed(served)) = found else {
+            panic!("{found:?}");
+        };
+        assert_eq!(served.peer, Some(home));
+        assert_eq!(*first.pins.lock().unwrap(), [None, Some(home), Some(home)]);
+
+        // A refresh: every request to the relay's own address.
+        let refresh = script(Some("192.168.7.99"));
+        let found = classify_playback(&refresh, &addon, &link, None, Some(home), deadline()).await;
+        assert!(matches!(found, Ok(Classified::SelfServed(_))), "{found:?}");
+        assert_eq!(*refresh.pins.lock().unwrap(), [Some(home); 3]);
+
+        // A transport that cannot say who answered cannot be held to
+        // anyone: the second request is not sent.
+        let blind = script(None);
+        let failure = classify_playback(&blind, &addon, &link, None, None, deadline())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error, PlaybackError::Addon(AddonError::Network));
+        assert_eq!(blind.urls(), [link.as_str()]);
+
+        // An addon at a numbered address is its own pin, and a pin for
+        // one is a mistake that sends nothing.
+        let (numbered, numbered_link) = aio_addon();
+        let script = Script::redirect(CDN);
+        let found = classify_playback(&script, &numbered, &numbered_link, None, None, deadline());
+        assert!(matches!(found.await, Ok(Classified::Direct(_))));
+        assert_eq!(*script.pins.lock().unwrap(), [None]);
+        let script = Script::redirect(CDN);
+        let failure = classify_playback(
+            &script,
+            &numbered,
+            &numbered_link,
+            None,
+            Some(home),
+            deadline(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (failure.error, failure.local),
+            (PlaybackError::Addon(AddonError::Blocked), true)
         );
         assert!(script.urls().is_empty());
     }
@@ -5379,8 +5672,8 @@ mod tests {
         assert!(!format!("{incarnations:?}").contains("SENTINEL"));
     }
 
-    #[test]
-    fn a_link_under_two_titles_is_two_tickets_and_an_expired_ticket_starts_over() {
+    #[tokio::test(start_paused = true)]
+    async fn a_link_under_two_titles_is_two_tickets_and_an_expired_ticket_starts_over() {
         let addon = torrentio_addon(
             NetworkScope::Public,
             "https://tio.example.org/cfgcfgcfgcfgcfg",
@@ -5414,14 +5707,10 @@ mod tests {
             error: PlaybackError::BaseUrlMismatch,
             until: None,
         };
-        // `Instant` cannot go back this far on a machine that booted less
-        // than six hours ago (Windows and macOS count from boot).
-        let Some(long_ago) =
-            std::time::Instant::now().checked_sub(TICKET_TTL + Duration::from_secs(1))
-        else {
-            return;
-        };
-        store.entries.get_mut(&first).unwrap().created = long_ago;
+        // Tickets are timed on Tokio's clock, so six hours can pass here.
+        tokio::time::advance(TICKET_TTL - Duration::from_secs(1)).await;
+        assert!(store.get(&first).is_some(), "a second short of six hours");
+        tokio::time::advance(Duration::from_secs(1)).await;
         assert!(store.get(&first).is_none(), "the ticket has expired");
         assert_eq!(store.mint(&addon, &link, &film), first);
         assert!(matches!(
@@ -5466,6 +5755,47 @@ mod tests {
         limits.record(&base, &title(MAX_BUDGET_ENTRIES), gone, None, later);
         assert_eq!(limits.budget.len(), MAX_BUDGET_ENTRIES);
         assert!(!limits.budget.contains_key(&(base.clone(), title(1))));
+    }
+
+    /// A cool-down that has run out is dropped the next time anything is
+    /// recorded, whoever it is for: `admit` only drops the one it is asked
+    /// about, and an addon nobody plays again is never asked about. And a
+    /// charge counts against a title's budget whatever it is for.
+    #[test]
+    fn a_spent_cool_down_is_swept_and_a_charge_counts_like_a_failure() {
+        let aio: Arc<str> = Arc::from("https://aio.example.com/SECRETCONFIG");
+        let other: Arc<str> = Arc::from("https://other.example.com/SECRETCONFIG");
+        let title: Arc<str> = Arc::from("movie/tt0133093");
+        let limited = PlaybackError::Refused(Refusal::RateLimited);
+        let now = tokio::time::Instant::now();
+        let secs = Duration::from_secs;
+
+        let mut limits = PlaybackLimits::default();
+        limits.record(&aio, &title, limited, Some(secs(30)), now);
+        limits.record(&other, &title, limited, Some(secs(300)), now);
+        assert_eq!(limits.cooldowns.len(), 2);
+        // A failure that sets no cool-down of its own sweeps the spent one.
+        let network = PlaybackError::Addon(AddonError::Network);
+        limits.record(&other, &title, network, None, now + secs(31));
+        assert_eq!(limits.cooldowns.len(), 1);
+        assert!(limits.cooldowns.contains_key(&other));
+        limits.record(&aio, &title, network, None, now + secs(301));
+        assert_eq!(limits.held().0, 0);
+
+        // `SourceChanged` is not a failure `record` charges for: a relay
+        // that ends that way is charged by name.
+        let mut limits = PlaybackLimits::default();
+        limits.record(&aio, &title, PlaybackError::SourceChanged, None, now);
+        assert_eq!(limits.held(), (0, 0));
+        limits.charge(&aio, &title, now);
+        assert_eq!(limits.admit(&aio, &title, now + secs(1)), Ok(()));
+        limits.charge(&aio, &title, now + secs(1));
+        assert_eq!(
+            limits.admit(&aio, &title, now + secs(2)),
+            Err(PlaybackError::RetryPaused)
+        );
+        assert_eq!(limits.admit(&other, &title, now + secs(2)), Ok(()));
+        assert_eq!(limits.admit(&aio, &title, now + secs(301)), Ok(()));
     }
 
     #[test]

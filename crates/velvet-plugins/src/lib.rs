@@ -1103,6 +1103,7 @@ impl Inner {
             addon,
             &entry.url,
             entry.size_bytes,
+            None,
             deadline,
         )
         .await?;
