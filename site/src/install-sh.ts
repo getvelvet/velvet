@@ -195,57 +195,63 @@ main() {
   swap_idx=0
 
   cleanup_staged() {
-    local p
+    local p failed=0
     if [ -f "$staged_manifest" ]; then
       while IFS= read -r p; do
-        [ -n "$p" ] && rm -f "$p" 2>/dev/null || true
-      done < "$staged_manifest"
+        rm -f "$p" || failed=1
+      done < "$staged_manifest" || failed=1
     fi
+    return "$failed"
   }
 
   backup_target() {
-    local target="$1"
-    swap_idx=$((swap_idx + 1))
+    local target="$1" idx=$((swap_idx + 1))
     if [ -L "$target" ]; then
-      readlink "$target" > "$backup_dir/$swap_idx" || return 1
-      printf '%s\\tsymlink\\t%s\\n' "$swap_idx" "$target" >> "$swapped_manifest" || return 1
+      readlink "$target" > "$backup_dir/$idx" || return 1
+      printf '%s\\tsymlink\\t%s\\n' "$idx" "$target" >> "$swapped_manifest" || return 1
     elif [ -f "$target" ]; then
-      cp -p "$target" "$backup_dir/$swap_idx" || return 1
-      printf '%s\\tfile\\t%s\\n' "$swap_idx" "$target" >> "$swapped_manifest" || return 1
+      cp -p "$target" "$backup_dir/$idx" || return 1
+      printf '%s\\tfile\\t%s\\n' "$idx" "$target" >> "$swapped_manifest" || return 1
     else
-      printf '%s\\tabsent\\t%s\\n' "$swap_idx" "$target" >> "$swapped_manifest" || return 1
+      printf '%s\\tabsent\\t%s\\n' "$idx" "$target" >> "$swapped_manifest" || return 1
     fi
+    swap_idx=$idx
   }
 
-  rollback_install() {
-    local i line idx kind target backup_file link_target
-    cleanup_staged
-    i="$swap_idx"
-    while [ "$i" -ge 1 ]; do
-      line="$(grep "^$i	" "$swapped_manifest" 2>/dev/null || true)"
-      if [ -n "$line" ]; then
-        IFS='	' read -r idx kind target <<EOF
-$line
-EOF
-        backup_file="$backup_dir/$idx"
-        if [ "$kind" = "file" ] && [ -f "$backup_file" ]; then
-          if [ -x "$backup_file" ]; then
-            install -m 0755 "$backup_file" "$target" 2>/dev/null || cp -p "$backup_file" "$target" 2>/dev/null || true
-          else
-            cp -p "$backup_file" "$target" 2>/dev/null || true
-          fi
-        elif [ "$kind" = "symlink" ] && [ -f "$backup_file" ]; then
-          link_target="$(cat "$backup_file" 2>/dev/null || true)"
-          if [ -n "$link_target" ]; then
-            rm -f "$target" 2>/dev/null || true
-            ln -s "$link_target" "$target" 2>/dev/null || true
-          fi
-        elif [ "$kind" = "absent" ]; then
-          rm -f "$target" 2>/dev/null || true
-        fi
-      fi
-      i=$((i - 1))
+  restore_target() {
+    local i="$1" line idx kind target backup_file link_target stage
+    line="$(grep "^$i	" "$swapped_manifest")" || return 1
+    IFS='	' read -r idx kind target <<< "$line" || return 1
+    backup_file="$backup_dir/$idx"
+    stage="$target$stage_suffix"
+    # Restore through a fresh inode too. Keep the backup intact if rename fails.
+    rm -f "$stage" || return 1
+    case "$kind" in
+      absent) rm -f "$target"; return $? ;;
+      file) cp -p "$backup_file" "$stage" || return 1 ;;
+      symlink)
+        link_target="$(cat "$backup_file")" || return 1
+        ln -s "$link_target" "$stage" || return 1
+        ;;
+      *) return 1 ;;
+    esac
+    mv -f "$stage" "$target"
+  }
+
+  abort_swap() {
+    # One reverse pass, even if another signal arrives or a restore fails.
+    trap '' HUP INT TERM
+    local status="$1" i failed=0
+    echo "velvet: installation failed while replacing files; restoring previous installation." >&2
+    for ((i=swap_idx; i>0; i--)); do
+      restore_target "$i" || failed=1
     done
+    cleanup_staged || failed=1
+    if [ "$failed" -ne 0 ]; then
+      trap - EXIT
+      echo "velvet: rollback incomplete. Recovery files and manifest retained in $velvet_tmp" >&2
+    fi
+    exit "$status"
   }
 
   perform_swap() {
@@ -270,7 +276,7 @@ EOF
 
     for plugin in "$pkg"/plugins/*.component.wasm; do
       [ -f "$plugin" ] || continue
-      plugin_name="$(basename "$plugin")"
+      plugin_name="\${plugin##*/}"
       plugin_stage="$HOME/.local/share/velvet/plugins/$plugin_name$stage_suffix"
       printf '%s\\n' "$plugin_stage" >> "$staged_manifest" || return 1
       cp "$plugin" "$plugin_stage" || return 1
@@ -288,7 +294,7 @@ EOF
 
     for plugin in "$pkg"/plugins/*.component.wasm; do
       [ -f "$plugin" ] || continue
-      plugin_name="$(basename "$plugin")"
+      plugin_name="\${plugin##*/}"
       plugin_target="$HOME/.local/share/velvet/plugins/$plugin_name"
       plugin_stage="$plugin_target$stage_suffix"
       backup_target "$plugin_target" || return 1
@@ -299,11 +305,11 @@ EOF
     mv -f "$example_stage" "$example_target" || return 1
   }
 
-  if ! perform_swap; then
-    echo "velvet: installation failed while replacing files; restoring previous installation." >&2
-    rollback_install
-    exit 1
-  fi
+  trap 'abort_swap 129' HUP
+  trap 'abort_swap 130' INT
+  trap 'abort_swap 143' TERM
+  perform_swap || abort_swap 1
+  trap - HUP INT TERM
   cleanup_staged
 
   if [ "$os" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then

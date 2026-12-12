@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -144,7 +144,7 @@ function sha256(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-function fixture(platform = "Linux x86_64", opts: { brainScript?: string; pluginBody?: string; exampleBody?: string } = {}) {
+function fixture(platform = "Linux x86_64", opts: { brainScript?: string; pluginBody?: string; extraPlugin?: boolean; exampleBody?: string } = {}) {
   const root = mkdtempSync(join(tmpdir(), "velvet-install-"));
   const release = join(root, "release");
   const home = join(root, "home");
@@ -155,12 +155,15 @@ function fixture(platform = "Linux x86_64", opts: { brainScript?: string; plugin
   mkdirSync(bin);
   writeFileSync(join(release, name, "velvet-brain"), opts.brainScript ?? "#!/bin/sh\necho fixture-brain\n");
   writeFileSync(join(release, name, "plugins", "tmdb.component.wasm"), opts.pluginBody ?? "wasm");
+  if (opts.extraPlugin) writeFileSync(join(release, name, "plugins", "trakt.component.wasm"), "new");
   writeFileSync(join(release, name, "velvet.example.toml"), opts.exampleBody ?? "[brain]\n");
   assert.equal(spawnSync("tar", ["-C", release, "-czf", join(release, `${name}.tar.gz`), name]).status, 0);
   rmSync(join(release, name), { recursive: true });
   // A stand-in uname pins the platform so the test behaves the same on any host.
   writeFileSync(join(bin, "uname"), `#!/bin/sh\necho "${platform}"\n`);
   chmodSync(join(bin, "uname"), 0o755);
+  writeFileSync(join(bin, "systemctl"), '#!/bin/sh\necho "$*" >> "$HOME/service.log"\n');
+  chmodSync(join(bin, "systemctl"), 0o755);
   const tarball = join(release, `${name}.tar.gz`);
   const writeSums = (hash: string) =>
     writeFileSync(join(release, "SHA256SUMS.txt"), `${"0".repeat(64)}  velvet-tv.apk\n${hash}  ${name}.tar.gz\n`);
@@ -183,6 +186,8 @@ async function runInstaller(fx: ReturnType<typeof fixture>, opts: { args?: strin
   };
   return spawnSync("bash", ["-s", "--", ...(opts.args ?? [])], {
     input: script,
+    timeout: 10000,
+    killSignal: "SIGKILL",
     encoding: "utf8",
     env: Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined)) as Record<string, string>,
   });
@@ -405,6 +410,66 @@ test("install.sh validates staged --version before replacing live files and roll
     rmSync(goodV2.root, { recursive: true, force: true });
   }
 });
+
+for (const scenario of ["upgrade", "first install", "final rename", "restore failure"]) {
+  test(`install.sh handles TERM during ${scenario}`, { skip: unixOnly }, async (t) => {
+    const fx = fixture();
+    const v2 = fixture(undefined, { brainScript: "#!/bin/sh\necho v2\n", pluginBody: "v2", extraPlugin: true, exampleBody: "v2" });
+    t.after(() => {
+      for (const f of [fx, v2]) rmSync(f.root, { recursive: true, force: true });
+    });
+    const first = scenario === "first install";
+    const bin = join(fx.home, ".local/bin");
+    const share = join(fx.home, ".local/share/velvet");
+    const services = join(fx.home, "service.log");
+    if (!first) {
+      const installed = await runInstaller(fx);
+      assert.equal(installed.status, 0, installed.stderr);
+      assert.match(installed.stdout, /existing systemd service/);
+      rmSync(services);
+      // A distinct, working link makes a missed restore observable.
+      rmSync(join(bin, "velvet"));
+      symlinkSync("./velvet-brain", join(bin, "velvet"));
+      writeFileSync(join(share, "plugins/custom.component.wasm"), "custom");
+    }
+    const failRestore = scenario === "restore failure";
+    writeFileSync(join(fx.bin, "mv"), `#!/bin/sh
+count=$(cat "$HOME/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$HOME/count"
+if [ "$count" -eq ${scenario === "final rename" ? 5 : 3} ]; then
+  ${scenario === "final rename" ? '/bin/mv "$@" || exit 1' : ""}
+  kill -TERM "$PPID"
+  exit 0
+fi
+${failRestore ? 'if [ "$count" -gt 3 ]; then kill -TERM "$PPID"; exit 1; fi' : ""}
+exec /bin/mv "$@"
+`, { mode: 0o755 });
+    const result = await runInstaller(fx, { env: { VELVET_RELEASE_BASE: pathToFileURL(v2.release).href } });
+    assert.equal(result.status, 143, result.stderr);
+    assert.doesNotMatch(result.stdout, /installed velvet-brain|service restart/);
+    assert.equal(existsSync(services), false);
+    if (failRestore) {
+      assert.equal(readFileSync(join(fx.home, "count"), "utf8"), "6\n");
+      const [dir] = readdirSync(fx.tmp);
+      const recovery = join(fx.tmp, dir!);
+      assert.ok(result.stderr.includes(recovery), result.stderr);
+      assert.match(readFileSync(join(recovery, "backup/1"), "utf8"), /fixture-brain/);
+      assert.match(readFileSync(join(recovery, "swapped"), "utf8"), /velvet-brain/);
+      return;
+    }
+    assert.deepEqual(readdirSync(fx.tmp), []);
+    assert.deepEqual(readdirSync(bin).sort(), first ? [] : ["velvet", "velvet-brain"]);
+    assert.deepEqual(readdirSync(share).sort(), first ? ["plugins"] : ["plugins", "velvet.example.toml"]);
+    assert.deepEqual(readdirSync(join(share, "plugins")).sort(), first ? [] : ["custom.component.wasm", "tmdb.component.wasm"]);
+    if (!first) {
+      assert.equal(readlinkSync(join(bin, "velvet")), "./velvet-brain");
+      assert.equal(spawnSync(join(bin, "velvet"), { encoding: "utf8" }).stdout, "fixture-brain\n");
+      assert.equal(readFileSync(join(share, "plugins/tmdb.component.wasm"), "utf8"), "wasm");
+      assert.equal(readFileSync(join(share, "velvet.example.toml"), "utf8"), "[brain]\n");
+    }
+  });
+}
 
 // ---- Windows PowerShell installer (/install.ps1) ---------------------------------------------
 
