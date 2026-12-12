@@ -66,7 +66,7 @@ use futures::StreamExt;
 use remote::RemoteHub;
 use subtle::ConstantTimeEq;
 use velvet_artwork::{
-    ArtworkVariant, CachedArtwork, extract_adaptive_palette_from_path, fetch_and_cache,
+    ArtworkCache, ArtworkVariant, CachedArtwork, extract_adaptive_palette_from_path,
     public_artwork_client, sha256_hex,
 };
 use velvet_db::{EnrolledRole, ShowWatchState, UpNextPick, VelvetDb};
@@ -138,6 +138,7 @@ pub struct BrainState {
     pub http: reqwest::Client,
     /// Public-IP-only client with per-hop redirect validation for artwork.
     pub artwork_http: reqwest::Client,
+    artwork_cache: ArtworkCache,
     pub subtitles: Arc<subtitles::SubtitleService>,
     segments: segments::SegmentService,
     pub started: Instant,
@@ -529,6 +530,7 @@ impl BrainState {
             wrestling_write: tokio::sync::Mutex::new(()),
             update_checker,
             plugin_install: plugin_install::PluginInstallService::default(),
+            artwork_cache: ArtworkCache::new(&config.data_dir),
             config,
             secrets: RwLock::new(secrets),
             secret_updates: Mutex::new(()),
@@ -2308,42 +2310,26 @@ impl BrainState {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if let Some(origin) = test_origin {
-                let parsed = velvet_artwork::validate_artwork_url(url).ok()?;
-                let key = velvet_artwork::artwork_cache_key_bytes(variant, url);
-                let hash = velvet_artwork::sha256_hex(&key);
-                let path =
-                    velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, &hash);
-                if let Some((width, height)) = velvet_artwork::known_cached(&path) {
-                    return Some(CachedArtwork {
-                        variant,
-                        sha256: hash,
-                        path,
-                        width,
-                        height,
-                    });
-                }
-                let target = format!("{origin}{}", parsed.path());
-                let bytes = self
-                    .http
-                    .get(&target)
-                    .send()
+                return self
+                    .artwork_cache
+                    .fetch_with(variant, url, |parsed| async move {
+                        let target = reqwest::Url::parse(&format!("{origin}{}", parsed.path()))?;
+                        velvet_artwork::download_capped(
+                            &self.http,
+                            target,
+                            velvet_artwork::MAX_ARTWORK_BYTES,
+                        )
+                        .await
+                    })
                     .await
-                    .ok()?
-                    .error_for_status()
-                    .ok()?
-                    .bytes()
-                    .await
-                    .ok()?;
-                let data_dir = self.config.data_dir.clone();
-                return tokio::task::spawn_blocking(move || {
-                    velvet_artwork::cache_image_bytes(&data_dir, variant, &key, &bytes).ok()
-                })
-                .await
-                .ok()
-                .flatten();
+                    .ok();
             }
         }
-        match fetch_and_cache(&self.artwork_http, &self.config.data_dir, variant, url).await {
+        match self
+            .artwork_cache
+            .fetch(&self.artwork_http, variant, url)
+            .await
+        {
             Ok(cached) => Some(cached),
             Err(err) => {
                 tracing::debug!(variant = variant.as_str(), url, error = %err, "artwork prewarm failed");

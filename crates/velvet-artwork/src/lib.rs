@@ -16,6 +16,8 @@ use velvet_proto::net::is_public_ip;
 
 mod ambient;
 pub mod etc2;
+mod fetch;
+pub use fetch::{ArtworkCache, fetch_and_cache};
 mod jpeg_encode;
 mod jpeg_stream;
 #[cfg(target_arch = "x86_64")]
@@ -1177,60 +1179,6 @@ pub fn validate_artwork_url(raw: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-pub async fn fetch_and_cache(
-    client: &reqwest::Client,
-    data_dir: &Path,
-    variant: ArtworkVariant,
-    url: &str,
-) -> Result<CachedArtwork> {
-    let key = artwork_cache_key_bytes(variant, url);
-    let hash = sha256_hex(&key);
-    let path = artwork_cache_path(data_dir, variant, &hash);
-    // Already verified by this process: zero syscalls.
-    if let Some((width, height)) = known_cached(&path) {
-        return Ok(CachedArtwork {
-            variant,
-            sha256: hash,
-            path,
-            width,
-            height,
-        });
-    }
-    {
-        // One open: header + container integrity (no full pixel decode);
-        // legacy lossless opaque files get a one-time local transcode.
-        // Missing, corrupt or truncated files fall through to re-fetch.
-        let probe_path = path.clone();
-        let dims = tokio::task::spawn_blocking(move || {
-            match inspect_cached_artwork(&probe_path, variant) {
-                CachedProbe::Valid(w, h) => {
-                    remember_cached(&probe_path, (w, h));
-                    Some((w, h))
-                }
-                CachedProbe::Legacy => upgrade_legacy_artwork(&probe_path, variant).ok().flatten(),
-                CachedProbe::Invalid => None,
-            }
-        })
-        .await
-        .context("artwork cache probe task panicked")?;
-        if let Some((width, height)) = dims {
-            return Ok(CachedArtwork {
-                variant,
-                sha256: hash,
-                path,
-                width,
-                height,
-            });
-        }
-    }
-    let parsed = validate_artwork_url(url)?;
-    let bytes = download_capped(client, parsed, MAX_ARTWORK_BYTES).await?;
-    let data_dir = data_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || cache_image_bytes(&data_dir, variant, &key, &bytes))
-        .await
-        .context("artwork decode task panicked")?
-}
-
 /// GET `url`, streaming the body and aborting as soon as it exceeds `cap`.
 pub async fn download_capped(
     client: &reqwest::Client,
@@ -2106,6 +2054,83 @@ mod tests {
             "application/octet-stream"
         );
         assert_eq!(sniff_content_type(b""), "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn failed_artwork_download_is_shared_then_retried() {
+        use ArtworkVariant::{Backdrop, Landscape};
+        let dir = temp_dir("fetch-retry");
+        let cache = ArtworkCache::new(&dir);
+        let url = "https://example.org/artwork.png";
+        let hits = AtomicUsize::new(0);
+        let fail = |_| async {
+            hits.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Err(anyhow!("origin unavailable"))
+        };
+        let (one, two, three) = tokio::join!(
+            cache.fetch_with(Landscape, url, fail),
+            cache.fetch_with(Backdrop, url, fail),
+            cache.fetch_with(Landscape, url, fail),
+        );
+        for result in [one, two, three] {
+            assert_eq!(result.unwrap_err().to_string(), "origin unavailable");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let image = encode_jpeg(&photo_like(400, 240), 80).unwrap();
+        let load = |_| async {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Ok(image.clone())
+        };
+        let (wide, hero) = tokio::join!(
+            cache.fetch_with(Landscape, url, load),
+            cache.fetch_with(Backdrop, url, load),
+        );
+        let (wide, hero) = (wide.unwrap(), hero.unwrap());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_ne!(wide.sha256, hero.sha256);
+        assert_eq!(
+            cached_dimensions(&wide.path).unwrap(),
+            Landscape.target_size()
+        );
+        assert_eq!(
+            cached_dimensions(&hero.path).unwrap(),
+            Backdrop.target_size()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cancelling_artwork_download_allows_a_waiter_to_finish() {
+        let dir = temp_dir("fetch-cancel");
+        let cache = ArtworkCache::new(&dir);
+        let url = "https://example.org/poster.jpg";
+        let started = tokio::sync::Notify::new();
+        let mut first = Box::pin(cache.fetch_with(ArtworkVariant::Poster, url, |_| async {
+            started.notify_one();
+            std::future::pending().await
+        }));
+        tokio::select! {
+            _ = &mut first => panic!("download should be pending"),
+            _ = started.notified() => {}
+        }
+        let mut next = Box::pin(cache.fetch_with(ArtworkVariant::Poster, url, |_| async {
+            encode_jpeg(&photo_like(300, 450), 80)
+        }));
+        // Poll the follower once before cancelling the initial request.
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("waiter should be pending"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(first);
+        let poster = tokio::time::timeout(std::time::Duration::from_secs(5), next)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(poster.variant, ArtworkVariant::Poster);
+        assert!(poster.path.is_file());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
