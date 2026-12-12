@@ -405,10 +405,14 @@ impl Relay {
         }
     }
 
-    pub(crate) fn respond<E: Send + 'static>(
+    pub(crate) fn respond<
+        E: Send + 'static,
+        S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+    >(
         self,
         head: MediaHead,
-        upstream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+        upstream: S,
+        on_upstream_idle: fn(&S, Duration),
         live: impl Fn() -> bool + Send + 'static,
         on_bytes: impl Fn(u64) + Send + 'static,
     ) -> Response {
@@ -436,7 +440,10 @@ impl Relay {
                 else {
                     return Ok(None);
                 };
-                let Some(chunk) = next.map_err(|_| io::Error::other("upstream idle timeout"))?
+                let Some(chunk) = next.map_err(|_| {
+                    on_upstream_idle(upstream.as_ref().get_ref(), RELAY_IDLE);
+                    io::Error::other("upstream idle timeout")
+                })?
                 else {
                     if expected.is_some_and(|len| streamed < len) {
                         return Err(io::Error::new(
@@ -699,6 +706,7 @@ mod tests {
                 Ok::<_, ()>(Bytes::from_static(b"a")),
                 Ok(Bytes::from_static(b"b")),
             ]),
+            |_, _| panic!("a downstream stall is not an upstream timeout"),
             || true,
             |_| {},
         );

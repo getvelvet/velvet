@@ -291,13 +291,49 @@ pub struct OpenedRelay {
 /// covers, or an error. It stops when its addon is removed or changed, and
 /// when the plugin host shuts down. Dropping it closes the upstream
 /// request.
-pub struct RelayBody(BoxStream<'static, Result<Bytes, RelayBodyError>>);
+pub struct RelayBody {
+    stream: BoxStream<'static, Result<Bytes, RelayBodyError>>,
+    // Keep the open admitted through the first poll result, even for a
+    // one-chunk range. The host may shut down while the body is alive.
+    start: Option<(std::sync::Weak<Inner>, Activity)>,
+}
+
+impl RelayBody {
+    /// Report the caller's upstream read timeout before dropping the body.
+    /// Cancellation and downstream stalls are not upstream failures.
+    pub fn upstream_timed_out(&self, idle: Duration) {
+        self.failed_start(PlaybackError::Addon(AddonError::Timeout(
+            idle.as_millis() as u64
+        )));
+    }
+
+    fn failed_start(&self, error: PlaybackError) {
+        if let Some((host, active)) = &self.start
+            && let Some(host) = host.upgrade()
+        {
+            host.charge_failed_start(active, error, None);
+        }
+    }
+}
 
 impl Stream for RelayBody {
     type Item = Result<Bytes, RelayBodyError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.as_mut().poll_next(cx)
+        let next = self.stream.as_mut().poll_next(cx);
+        if let Poll::Ready(result) = &next
+            && let Some((_, active)) = &self.start
+        {
+            // A 206 alone doesn't start playback. From the first actual
+            // bytes on, a failed range is a failed seek (rule 9).
+            match result {
+                Some(Ok(_)) => active.state().delivered = true,
+                Some(Err(RelayBodyError::Stopped)) | None => {}
+                Some(Err(_)) => self.failed_start(PlaybackError::Refused(Refusal::Failed)),
+            }
+            self.start = None;
+        }
+        next
     }
 }
 
@@ -393,7 +429,7 @@ impl std::error::Error for RelayBodyError {}
 /// 9. **A start that fails is charged once.** A relay that resolved and
 ///    then would not open is as expensive to retry as one that did not
 ///    resolve. The first time the addon's server refuses a viewer's range,
-///    times out opening it, or closes the body without delivering a byte
+///    times out opening or reading it, or closes it without delivering a byte
 ///    to any viewer, that is counted against the title like a failed
 ///    resolve. `start_charged` makes it once: ranges asked at the
 ///    same moment, later retries, a refresh whose failure was counted and
@@ -1078,25 +1114,21 @@ fn relay_body(
     stop: watch::Receiver<bool>,
 ) -> RelayBody {
     struct Reading {
-        host: std::sync::Weak<Inner>,
         upstream: ByteStream,
         remaining: u64,
         framed: bool,
         stop: watch::Receiver<bool>,
-        /// No byte has been handed on yet.
-        untouched: bool,
-        active: Activity,
+        _active: Activity,
     }
+    let start = (active.purpose == Purpose::Viewer).then(|| (host, active.clone()));
     let reading = Reading {
-        host,
         upstream,
         remaining: span.byte_count(),
         framed,
         stop,
-        untouched: true,
-        active,
+        _active: active,
     };
-    RelayBody(Box::pin(futures::stream::unfold(
+    let stream = Box::pin(futures::stream::unfold(
         Some(reading),
         |reading| async move {
             let mut reading = reading?;
@@ -1115,13 +1147,6 @@ fn relay_body(
                     }
                     Some(Ok(chunk)) => {
                         reading.remaining -= chunk.len() as u64;
-                        // The file has started for a viewer: from here on a
-                        // range that fails is a seek that failed (rule 9).
-                        if std::mem::take(&mut reading.untouched)
-                            && reading.active.purpose == Purpose::Viewer
-                        {
-                            reading.active.state().delivered = true;
-                        }
                         let done = reading.remaining == 0 && reading.framed;
                         return Some((Ok(chunk), (!done).then_some(reading)));
                     }
@@ -1131,23 +1156,11 @@ fn relay_body(
                     Some(Err(_)) => RelayBodyError::Upstream,
                     None => RelayBodyError::Truncated,
                 };
-                // A 206 alone doesn't start playback. Count a broken first
-                // body once, just like a refused range. Cancellation and
-                // dropping a body never take this path. A weak reference
-                // lets a body outlive host shutdown without keeping it alive.
-                if reading.untouched
-                    && let Some(host) = reading.host.upgrade()
-                {
-                    host.charge_failed_start(
-                        &reading.active,
-                        PlaybackError::Refused(Refusal::Failed),
-                        None,
-                    );
-                }
                 return Some((Err(error), None));
             }
         },
-    )))
+    ));
+    RelayBody { stream, start }
 }
 
 impl Inner {

@@ -941,6 +941,7 @@ async fn relay_adapter_media(
             length,
         },
         chunks,
+        |_, _| {},
         live,
         on_bytes,
     )

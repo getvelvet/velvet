@@ -230,6 +230,7 @@ impl AddonSources {
                 length: Some(span.len()),
             },
             opened.body,
+            velvet_plugins::RelayBody::upstream_timed_out,
             || true,
             on_bytes,
         )

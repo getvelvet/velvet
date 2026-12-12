@@ -2732,7 +2732,8 @@ impl PluginHost {
     /// handed out.
     ///
     /// `deadline` is for the response head, any refresh included. The body
-    /// may run for hours: the caller applies its own idle timeout. Dropping
+    /// may run for hours. The caller applies its own idle timeout and
+    /// reports an elapsed read via [`RelayBody::upstream_timed_out`]. Dropping
     /// this future or the body cancels this one range and nothing else.
     ///
     /// From the moment it is admitted until its body is dropped, an open
@@ -2742,14 +2743,14 @@ impl PluginHost {
     /// This is a viewer's open: someone is playing the file. A stream that
     /// resolved and then will not start is as expensive to retry as one
     /// that did not resolve, so the first time the addon's server refuses
-    /// such an open, or does not answer it by `deadline`, on a relay no
+    /// an open, misses `deadline` or fails to send data on a relay no
     /// viewer has had a byte of, that is counted against the title's retry
     /// budget before the error comes back: once per relay, however many
     /// ranges failed together or were tried again, and not again for a
     /// failure a refresh or the relay's end already counted. A rate limit
     /// starts the addon's cool-down for as long as its server asked. What
-    /// the brain decides by itself, an open that is dropped, and a network
-    /// error are not counted, and neither is anything once a viewer has had
+    /// the brain decides by itself, a dropped open and a connection failure
+    /// before headers do not count. Neither does anything once a viewer has had
     /// a byte: after that a failed range is a failed seek. To look at the
     /// file without playing it, use [`Self::probe_relay`].
     pub async fn open_relay(

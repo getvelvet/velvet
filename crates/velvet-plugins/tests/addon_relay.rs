@@ -1752,6 +1752,8 @@ enum Range {
     Film,
     /// Correct range headers and an immediate EOF.
     EmptyBody,
+    /// Correct range headers, followed by a permanently silent body.
+    IdleBody,
     /// The right bytes of a file of another size.
     OtherTotal,
     /// The right bytes under this tag.
@@ -2144,7 +2146,9 @@ impl HttpTransport for MemoryAio {
                     });
                 }
                 Range::Unreachable => return Err(StreamError::Network),
-                Range::Film | Range::EmptyBody => (FILM_BYTES, *this.tag.lock().unwrap()),
+                Range::Film | Range::EmptyBody | Range::IdleBody => {
+                    (FILM_BYTES, *this.tag.lock().unwrap())
+                }
                 Range::OtherTotal => (FILM_BYTES + 4096, *this.tag.lock().unwrap()),
                 Range::Tagged(tag) => (FILM_BYTES, Some(tag)),
             };
@@ -2182,10 +2186,10 @@ impl HttpTransport for MemoryAio {
                 status: 206,
                 headers: headers(sent),
                 peer: None,
-                body: if answer == Range::EmptyBody {
-                    ByteStream::empty()
-                } else {
-                    ByteStream::new(chunks)
+                body: match answer {
+                    Range::EmptyBody => ByteStream::empty(),
+                    Range::IdleBody => ByteStream::new(futures::stream::pending()),
+                    _ => ByteStream::new(chunks),
                 },
             })
         })
@@ -3548,7 +3552,10 @@ async fn a_viewer_receiving_headers_but_no_video_is_one_failed_start() {
     let mock = start_mock();
     let (host, _dir) = mock.host().await;
     tokio::time::pause();
-    for case in ["start", "cancel", "probe", "seek"] {
+    for (case, answer) in ["start", "cancel", "probe", "seek"]
+        .into_iter()
+        .flat_map(|case| [Range::EmptyBody, Range::IdleBody].map(|answer| (case, answer)))
+    {
         let title = fresh_title();
         let id = ticket(&host, &title, "film").await;
         let relay = relay_of(host.resolve_playback(&id).await.unwrap());
@@ -3556,9 +3563,9 @@ async fn a_viewer_receiving_headers_but_no_video_is_one_failed_start() {
             mock.engine(Range::Film);
             assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
         }
-        mock.engine(Range::EmptyBody);
+        mock.engine(answer.clone());
         for _ in 0..3 {
-            let opened = if case == "probe" {
+            let mut opened = if case == "probe" {
                 host.probe_relay(&relay, span(100, 199), soon())
                     .await
                     .unwrap()
@@ -3567,6 +3574,14 @@ async fn a_viewer_receiving_headers_but_no_video_is_one_failed_start() {
             };
             if case == "cancel" {
                 drop(opened);
+            } else if answer == Range::IdleBody {
+                let idle = 30 * SECOND;
+                assert!(
+                    tokio::time::timeout(idle, opened.body.next())
+                        .await
+                        .is_err()
+                );
+                opened.body.upstream_timed_out(idle);
             } else {
                 assert_eq!(
                     read(opened).await,
@@ -3576,7 +3591,11 @@ async fn a_viewer_receiving_headers_but_no_video_is_one_failed_start() {
         }
         mock.engine(Range::Status(500));
         let left = failed_starts_until_paused(&mock, &host, &title).await;
-        assert_eq!(left, if case == "start" { 1 } else { 2 }, "{case}");
+        assert_eq!(
+            left,
+            if case == "start" { 1 } else { 2 },
+            "{case} {answer:?}"
+        );
     }
 }
 

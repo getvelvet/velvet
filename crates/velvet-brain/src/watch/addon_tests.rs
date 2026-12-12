@@ -63,9 +63,8 @@ struct AioState {
     /// permit for them.
     park: Mutex<usize>,
     heads: Semaphore,
-    /// When set, a body stops after its first chunk until the gate has a
-    /// permit.
-    bodies: Mutex<Option<Arc<Semaphore>>>,
+    /// Hold a body after the given number of chunks until the gate opens.
+    bodies: Mutex<Option<(u64, Arc<Semaphore>)>>,
     /// Range bodies that are open right now.
     open_bodies: Arc<AtomicUsize>,
 }
@@ -124,11 +123,9 @@ impl Aio {
         self.0.heads.add_permits(count);
     }
 
-    /// From now on a body stops after its first chunk, until the returned
-    /// gate gets a permit.
-    fn hold_bodies(&self) -> Arc<Semaphore> {
+    fn hold_bodies_after(&self, chunks: u64) -> Arc<Semaphore> {
         let gate = Arc::new(Semaphore::new(0));
-        *self.0.bodies.lock().unwrap() = Some(gate.clone());
+        *self.0.bodies.lock().unwrap() = Some((chunks, gate.clone()));
         gate
     }
 
@@ -283,10 +280,8 @@ impl HttpTransport for Aio {
                     if at > last {
                         return None;
                     }
-                    // Held back once, after the first chunk: the rest
-                    // follows freely.
                     let gate = match gate {
-                        Some(gate) if at != first => {
+                        Some((chunks, gate)) if at - first >= chunks * CHUNK => {
                             gate.acquire().await.unwrap().forget();
                             None
                         }
@@ -514,6 +509,34 @@ async fn drain(response: axum::response::Response) -> (Vec<u8>, bool) {
 // ---------------------------------------------------------------------------
 // Serving
 // ---------------------------------------------------------------------------
+
+/// A 206 with a silent body costs a start. The shared relay must report
+/// its upstream idle timeout to the plugin host before it drops the body.
+#[tokio::test]
+async fn a_silent_first_range_on_watch_here_counts_once_against_the_title() {
+    let rig = Rig::new(vec![("one", mp4()), ("two", mp4()), ("three", mp4())]).await;
+    let title = fresh_title();
+    let _gate = rig.aio.hold_bodies_after(0);
+    for name in ["one", "two"] {
+        let (relay, hold) = rig.resolve(&title, name).await;
+        let session = rig.session(rig.source(&relay), hold);
+        for _ in 0..2 {
+            let response = rig.file(&session, ByteRange::Span(0, 99)).await;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            let started = tokio::time::Instant::now();
+            assert_eq!(drain(response).await, (vec![], false));
+            assert!(took(started.elapsed(), proxy::RELAY_IDLE));
+        }
+    }
+    let ticket = rig.ticket(&title, "three").await;
+    assert!(matches!(
+        rig.plugins.resolve_playback(&ticket).await,
+        Err(velvet_plugins::PlaybackError::RetryPaused)
+    ));
+    assert_eq!(rig.aio.asked("three"), 0);
+    assert_eq!(rig.aio.open_bodies(), 0);
+    rig.limits.assert_idle();
+}
 
 /// A session on a relayed stream serves its bytes from its own file route,
 /// by every kind of range, with headers the brain wrote. Its wire
@@ -781,7 +804,7 @@ async fn probes_take_no_playback_slot_and_viewers_take_no_probe_slot() {
 
     // Four viewers' ranges of this file are open: the file's share of the
     // playback slots. A fifth is refused, and a look is not.
-    let gate = rig.aio.hold_bodies();
+    let gate = rig.aio.hold_bodies_after(1);
     let mut open = Vec::new();
     for _ in 0..4 {
         let response = rig.file(&session, ByteRange::Span(0, 199_999)).await;
@@ -868,7 +891,7 @@ async fn ending_the_session_removing_the_addon_or_shutting_down_stops_a_stream_a
         let rig = Rig::new(vec![("mp4", mp4())]).await;
         let (relay, hold) = rig.resolve(&fresh_title(), "mp4").await;
         let session = rig.session(rig.source(&relay), hold);
-        let gate = rig.aio.hold_bodies();
+        let gate = rig.aio.hold_bodies_after(1);
 
         let response = rig.file(&session, ByteRange::Span(0, 499_999)).await;
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
