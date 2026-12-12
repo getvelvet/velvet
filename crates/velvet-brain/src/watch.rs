@@ -2769,7 +2769,9 @@ impl WatchService {
             audio_index: audio_index.unwrap_or_default(),
             audio_channels,
             playlist,
-            out_dir: scratch.path().to_path_buf(),
+            // spawn() already runs in this generation's scratch directory.
+            // Repeating a relative data_dir here would nest it inside itself.
+            out_dir: PathBuf::from("."),
             pace_readrate: info.supports_readrate_initial_burst,
             rw_timeout: match session.source.origin() {
                 SourceOrigin::Addon { .. } => supervisor::ADDON_RW_TIMEOUT,

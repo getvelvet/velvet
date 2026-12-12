@@ -1071,6 +1071,11 @@ async fn ffmpeg_reads_the_loopback_with_longer_waits_and_is_told_nothing_of_the_
     assert!(addon_argv.contains("-i http://127.0.0.1:"), "{addon_argv}");
     assert!(addon_argv.contains(&format!("/src/{}?k=", session.sid)));
     assert!(addon_argv.contains("-protocol_whitelist http,tcp"));
+    // Both jobs write in their own working directory, even with a relative
+    // data_dir. Neither output should repeat the generation's path.
+    for argv in [addon_argv, plain_argv] {
+        assert!(argv.ends_with("-hls_segment_filename ./%d.m4s ./index.m3u8"));
+    }
     for named in [
         "SENTINEL",
         "aio.example.com",
