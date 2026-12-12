@@ -18,7 +18,7 @@ const ids = (list) => list.map((c) => c.id);
 const ALL = ["aio:2", "torz:1", "aio:3", "torz:2", "aio:4"];
 
 test("skip codes drop every queued source from the failed provider and keep the others", () => {
-  for (const code of ["ADDON_RATE_LIMITED", "ADDON_RETRY_PAUSED", "ADDON_ACCOUNT", "ADDON_BASE_URL_MISMATCH"]) {
+  for (const code of ["ADDON_RATE_LIMITED", "ADDON_RETRY_PAUSED", "ADDON_ACCOUNT", "ADDON_BASE_URL_MISMATCH", "PLAYBACK_EXPIRED"]) {
     assert.deepEqual(ids(pruneFallbackQueue(code, cand("aio:1", "aio"), queue(), Object.create(null))), ["torz:1", "torz:2"], code);
   }
 });
@@ -39,7 +39,7 @@ test("one-more codes allow a single further source from the failed provider", ()
 });
 
 test("stop codes empty the queue", () => {
-  for (const code of ["ADDON_PLAYBACK_BUSY", "PLAYBACK_EXPIRED"]) {
+  for (const code of ["ADDON_PLAYBACK_BUSY"]) {
     assert.deepEqual(pruneFallbackQueue(code, cand("aio:1", "aio"), queue(), Object.create(null)), [], code);
     assert.deepEqual(pruneFallbackQueue(code, cand("x"), queue(), Object.create(null)), [], code);
   }

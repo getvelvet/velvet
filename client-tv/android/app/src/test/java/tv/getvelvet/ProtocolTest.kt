@@ -344,7 +344,13 @@ class ProtocolTest {
 
     @Test
     fun skipCodesDropEveryQueuedSourceFromTheFailedProviderOnly() {
-        for (code in listOf("ADDON_RATE_LIMITED", "ADDON_RETRY_PAUSED", "ADDON_ACCOUNT", "ADDON_BASE_URL_MISMATCH")) {
+        for (code in listOf(
+            "ADDON_RATE_LIMITED",
+            "ADDON_RETRY_PAUSED",
+            "ADDON_ACCOUNT",
+            "ADDON_BASE_URL_MISMATCH",
+            "PLAYBACK_EXPIRED",
+        )) {
             assertEquals(code, AutoFallbackPolicy.Effect.SKIP_PROVIDER, AutoFallbackPolicy.effectOf(code))
             assertEquals(code, listOf("torz:1", "torz:2"), pruneIds(code, cand("aio:1", "aio"), fallbackQueue()))
         }
@@ -375,7 +381,7 @@ class ProtocolTest {
 
     @Test
     fun stopCodesEmptyTheQueue() {
-        for (code in listOf("ADDON_PLAYBACK_BUSY", "PLAYBACK_EXPIRED")) {
+        for (code in listOf("ADDON_PLAYBACK_BUSY")) {
             assertEquals(code, AutoFallbackPolicy.Effect.STOP, AutoFallbackPolicy.effectOf(code))
             assertEquals(code, emptyList<String>(), pruneIds(code, cand("aio:1", "aio"), fallbackQueue()))
         }
@@ -394,7 +400,7 @@ class ProtocolTest {
         // A failed candidate with no provider cannot be grouped, so only STOP narrows the queue.
         assertEquals(all, pruneIds("ADDON_RATE_LIMITED", cand("x", null), fallbackQueue()))
         assertEquals(all, pruneIds("ADDON_SOURCE_GONE", cand("x", " "), fallbackQueue()))
-        assertEquals(emptyList<String>(), pruneIds("PLAYBACK_EXPIRED", cand("x", null), fallbackQueue()))
+        assertEquals(emptyList<String>(), pruneIds("ADDON_PLAYBACK_BUSY", cand("x", null), fallbackQueue()))
     }
 
     @Test

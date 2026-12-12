@@ -498,14 +498,16 @@
 
   // What a failed /api/v1/streams/play does to the rest of an automatic play's queue
   // (docs/AIOSTREAMS.md, section 2), keyed on each candidate's `provider`.
+  // An expired link costs nothing to skip, and sources from other providers may still be good.
   var FALLBACK_SKIP_PROVIDER = {
-    ADDON_RATE_LIMITED: true, ADDON_RETRY_PAUSED: true, ADDON_ACCOUNT: true, ADDON_BASE_URL_MISMATCH: true
+    ADDON_RATE_LIMITED: true, ADDON_RETRY_PAUSED: true, ADDON_ACCOUNT: true, ADDON_BASE_URL_MISMATCH: true,
+    PLAYBACK_EXPIRED: true
   };
   var FALLBACK_ONE_MORE = {
     ADDON_NOT_READY: true, ADDON_SOURCE_GONE: true, ADDON_STREAM_UNSUPPORTED: true, ADDON_P2P_REFUSED: true,
     ADDON_PLAYBACK_FAILED: true
   };
-  var FALLBACK_STOP = { ADDON_PLAYBACK_BUSY: true, PLAYBACK_EXPIRED: true };
+  var FALLBACK_STOP = { ADDON_PLAYBACK_BUSY: true };
 
   function candidateProvider(cand) {
     var p = cand && typeof cand.provider === "string" ? cand.provider.trim() : "";

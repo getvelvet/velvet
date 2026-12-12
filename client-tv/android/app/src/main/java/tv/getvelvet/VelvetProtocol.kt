@@ -2178,12 +2178,14 @@ object AutoFallbackPolicy {
     }
 
     fun effectOf(code: String?): Effect = when (code) {
-        "ADDON_RATE_LIMITED", "ADDON_RETRY_PAUSED", "ADDON_ACCOUNT", "ADDON_BASE_URL_MISMATCH" ->
-            Effect.SKIP_PROVIDER
+        // An expired link costs nothing to skip, and sources from other providers may still be good.
+        "ADDON_RATE_LIMITED", "ADDON_RETRY_PAUSED", "ADDON_ACCOUNT", "ADDON_BASE_URL_MISMATCH",
+        "PLAYBACK_EXPIRED",
+        -> Effect.SKIP_PROVIDER
         "ADDON_NOT_READY", "ADDON_SOURCE_GONE", "ADDON_STREAM_UNSUPPORTED", "ADDON_P2P_REFUSED",
         "ADDON_PLAYBACK_FAILED",
         -> Effect.ONE_MORE_FROM_PROVIDER
-        "ADDON_PLAYBACK_BUSY", "PLAYBACK_EXPIRED" -> Effect.STOP
+        "ADDON_PLAYBACK_BUSY" -> Effect.STOP
         else -> Effect.UNCHANGED
     }
 

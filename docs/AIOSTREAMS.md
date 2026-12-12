@@ -147,11 +147,11 @@ Network errors and expired tickets do not count against the budget. The numbers 
 
 | Code | Other sources from the same addon | Sources from other addons |
 | :--- | :--- | :--- |
-| `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`, `ADDON_ACCOUNT`, `ADDON_BASE_URL_MISMATCH` | Skip all | Continue |
+| `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`, `ADDON_ACCOUNT`, `ADDON_BASE_URL_MISMATCH`, `PLAYBACK_EXPIRED` | Skip all | Continue |
 | `ADDON_NOT_READY`, `ADDON_SOURCE_GONE`, `ADDON_STREAM_UNSUPPORTED`, `ADDON_P2P_REFUSED`, `ADDON_PLAYBACK_FAILED` | Try at most one more | Continue |
-| `ADDON_PLAYBACK_BUSY`, `PLAYBACK_EXPIRED` | Stop | Stop |
+| `ADDON_PLAYBACK_BUSY` | Stop | Stop |
 
-A source the user picked by hand never falls through to another. It reports its own error.
+An expired link costs nothing to skip, and that addon's other links are as old. A source the user picked by hand never falls through to another. It reports its own error.
 
 Watch Here's loop in `watch/routes.rs` currently stops on any 503 or 410 and continues on everything else, which gets `RateLimited` and `Account` backwards. It should decide from a typed outcome, not from the HTTP status.
 
