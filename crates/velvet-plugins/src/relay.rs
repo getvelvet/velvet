@@ -393,13 +393,13 @@ impl std::error::Error for RelayBodyError {}
 /// 9. **A start that fails is charged once.** A relay that resolved and
 ///    then would not open is as expensive to retry as one that did not
 ///    resolve. The first time the addon's server refuses a viewer's range,
-///    or does not answer it in time, on a relay no viewer has had a byte
-///    of, that is counted against the title like a failed resolve, before
-///    the open returns. `start_charged` makes it once: ranges asked at the
+///    times out opening it, or closes the body without delivering a byte
+///    to any viewer, that is counted against the title like a failed
+///    resolve. `start_charged` makes it once: ranges asked at the
 ///    same moment, later retries, a refresh whose failure was counted and
 ///    a relay whose end was counted do not count again. What the brain
 ///    decided by itself (no room, no time left, a cancelled open, an addon
-///    that is gone) and a plain network error are never counted.
+///    that is gone) and a connection failure before headers are never counted.
 /// 10. **A relay lasts as long as somebody plays it, and a little longer.**
 ///     `holds` counts the plays on the relay ([`RelayHold`]). A press of
 ///     play takes its hold in the step that hands the relay out, and
@@ -1070,6 +1070,7 @@ fn stale_error(status: u16) -> PlaybackError {
 /// cannot run long, so it ends with its last byte. A body with no declared
 /// length is read one step further, to see that it really ends there.
 fn relay_body(
+    host: std::sync::Weak<Inner>,
     active: Activity,
     span: RelaySpan,
     framed: bool,
@@ -1077,6 +1078,7 @@ fn relay_body(
     stop: watch::Receiver<bool>,
 ) -> RelayBody {
     struct Reading {
+        host: std::sync::Weak<Inner>,
         upstream: ByteStream,
         remaining: u64,
         framed: bool,
@@ -1086,6 +1088,7 @@ fn relay_body(
         active: Activity,
     }
     let reading = Reading {
+        host,
         upstream,
         remaining: span.byte_count(),
         framed,
@@ -1128,6 +1131,19 @@ fn relay_body(
                     Some(Err(_)) => RelayBodyError::Upstream,
                     None => RelayBodyError::Truncated,
                 };
+                // A 206 alone doesn't start playback. Count a broken first
+                // body once, just like a refused range. Cancellation and
+                // dropping a body never take this path. A weak reference
+                // lets a body outlive host shutdown without keeping it alive.
+                if reading.untouched
+                    && let Some(host) = reading.host.upgrade()
+                {
+                    host.charge_failed_start(
+                        &reading.active,
+                        PlaybackError::Refused(Refusal::Failed),
+                        None,
+                    );
+                }
                 return Some((Err(error), None));
             }
         },
@@ -1399,7 +1415,14 @@ impl Inner {
                     return Ok(OpenedRelay {
                         span,
                         total: total.get(),
-                        body: relay_body(active, span, framed, response.body, stop),
+                        body: relay_body(
+                            Arc::downgrade(self),
+                            active,
+                            span,
+                            framed,
+                            response.body,
+                            stop,
+                        ),
                     });
                 }
                 Commit::Obsolete => drop(response),
@@ -2115,6 +2138,7 @@ mod tests {
     /// A body being read from `entry`, as far as the registry can tell.
     fn body_of(entry: &Arc<RelayEntry>) -> RelayBody {
         relay_body(
+            std::sync::Weak::new(),
             open_of(entry),
             RelaySpan::new(0, 9).unwrap(),
             true,
@@ -2337,6 +2361,7 @@ mod tests {
         let span = RelaySpan::new(0, 9).unwrap();
         let body = |framed: bool, parts: &[&'static str]| {
             relay_body(
+                std::sync::Weak::new(),
                 open_of(&entry),
                 span,
                 framed,
