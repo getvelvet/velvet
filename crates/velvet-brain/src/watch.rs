@@ -109,7 +109,13 @@ pub(crate) enum SourceOrigin {
     },
 }
 
-/// A source the brain resolved itself (debrid or a ticketed addon) for a TV play.
+/// Borrowed upstream details, available only for HTTP sources.
+pub(crate) struct HttpSource<'a> {
+    pub url: &'a str,
+    pub headers: &'a [(String, String)],
+}
+
+/// A source the brain resolved itself for playback.
 #[derive(Clone)]
 pub struct SourceRecord {
     /// The `playback_id` of the play that resolved it.
@@ -135,7 +141,7 @@ impl std::fmt::Debug for SourceRecord {
         f.debug_struct("SourceRecord")
             .field("source_id", &self.source_id)
             .field("url", &"<redacted>")
-            .field("headers", &self.headers().len())
+            .field("headers", &self.http().map_or(0, |http| http.headers.len()))
             .field("filename", &self.filename)
             .finish()
     }
@@ -196,36 +202,14 @@ impl SourceRecord {
         self
     }
 
-    pub(crate) fn url(&self) -> &str {
-        match &self.origin {
-            SourceOrigin::Http { url, .. } => url,
-            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => "",
-        }
+    pub(crate) fn origin(&self) -> &SourceOrigin {
+        &self.origin
     }
 
-    pub(crate) fn headers(&self) -> &[(String, String)] {
-        match &self.origin {
-            SourceOrigin::Http { headers, .. } => headers,
-            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => &[],
-        }
-    }
-
-    pub(crate) fn local(&self) -> Option<&Arc<crate::local::stream::LocalSource>> {
-        match &self.origin {
-            SourceOrigin::Local(source) => Some(source),
-            SourceOrigin::Http { .. } | SourceOrigin::Adapter { .. } => None,
-        }
-    }
-
-    pub(crate) fn adapter(
-        &self,
-    ) -> Option<(
-        &Arc<crate::adapters::AdapterSource>,
-        &Arc<crate::adapters::AdaptersService>,
-    )> {
-        match &self.origin {
-            SourceOrigin::Adapter { source, adapters } => Some((source, adapters)),
-            SourceOrigin::Http { .. } | SourceOrigin::Local(_) => None,
+    pub(crate) fn http(&self) -> Option<HttpSource<'_>> {
+        match self.origin() {
+            SourceOrigin::Http { url, headers } => Some(HttpSource { url, headers }),
+            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => None,
         }
     }
 
@@ -243,11 +227,14 @@ impl SourceRecord {
             return container;
         }
         // Unprobed handoffs keep their filename-based content type.
-        let name = self
+        let Some(name) = self
             .filename
             .as_deref()
-            .unwrap_or_else(|| self.url())
-            .to_ascii_lowercase();
+            .or_else(|| self.http().map(|http| http.url))
+        else {
+            return Container::Mkv;
+        };
+        let name = name.to_ascii_lowercase();
         let name = name.split('?').next().unwrap_or_default();
         if name.ends_with(".mp4") || name.ends_with(".m4v") || name.ends_with(".mov") {
             Container::Mp4
@@ -948,14 +935,6 @@ impl Session {
         self.rev.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn source_url(&self) -> &str {
-        self.source.url()
-    }
-
-    pub(crate) fn source_headers(&self) -> &[(String, String)] {
-        self.source.headers()
-    }
-
     pub(crate) fn sync_peer(&self) -> Option<IpAddr> {
         *self.sync_peer.lock().unwrap()
     }
@@ -1071,12 +1050,17 @@ impl Session {
         let q = self.media_query_for(revision);
         let base = format!("/api/v1/watch/{}", self.sid);
         let (url, playlist) = match plan.lane {
-            Lane::Direct {
-                via: lanes::DirectVia::Cdn,
-            } if self.source.local().is_none() && self.source.adapter().is_none() => {
-                (Some(self.source.url().to_owned()), None)
+            Lane::Direct { via } => {
+                let url = match self.source.origin() {
+                    SourceOrigin::Http { url, .. } if via == lanes::DirectVia::Cdn => url.clone(),
+                    SourceOrigin::Http { .. }
+                    | SourceOrigin::Local(_)
+                    | SourceOrigin::Adapter { .. } => {
+                        format!("{base}/file{q}")
+                    }
+                };
+                (Some(url), None)
             }
-            Lane::Direct { .. } => (Some(format!("{base}/file{q}")), None),
             Lane::Remux { playlist, .. } => (
                 Some(format!("{base}/index.m3u8{q}")),
                 Some(match playlist {
@@ -1438,55 +1422,34 @@ impl WatchService {
                 let from_ms = (u64::from(window_idx) * SUB_WINDOW_MS) as i64;
                 let to_ms = ((u64::from(window_idx) + 1) * SUB_WINDOW_MS) as i64;
                 let hdr_cache = self.cluster_hdr_cache_for(&src.source.source_id);
-                let extracted = if let Some(local) = src.source.local() {
-                    let range_src = LocalRangeSource::new(local.clone());
-                    extract_window(
-                        &range_src as &dyn RangeSource,
-                        src.cue_index,
-                        track,
-                        from_ms,
-                        to_ms,
-                        &hdr_cache,
-                        DEFAULT_WINDOW_BYTE_BUDGET,
-                    )
-                    .await?
-                } else if let Some((adapter_src, adapters)) = src.source.adapter() {
-                    let range_src = crate::adapters::proxy::AdapterRangeSource::new(
-                        adapters.clone(),
-                        adapter_src.clone(),
-                    );
-                    extract_window(
-                        &range_src as &dyn RangeSource,
-                        src.cue_index,
-                        track,
-                        from_ms,
-                        to_ms,
-                        &hdr_cache,
-                        DEFAULT_WINDOW_BYTE_BUDGET,
-                    )
-                    .await?
-                } else {
-                    let validator = self.sub_validator_for(&src.source.source_id);
-                    let range_src = HttpRangeSource::new(
+                let range_src: &dyn RangeSource = match src.source.origin() {
+                    SourceOrigin::Local(local) => &LocalRangeSource::new(local.clone()),
+                    SourceOrigin::Adapter { source, adapters } => {
+                        &crate::adapters::proxy::AdapterRangeSource::new(
+                            adapters.clone(),
+                            source.clone(),
+                        )
+                    }
+                    SourceOrigin::Http { url, headers } => &HttpRangeSource::new(
                         self.client().clone(),
-                        src.source.url().to_owned(),
-                        src.source.headers().to_vec(),
+                        url.clone(),
+                        headers.clone(),
                         self.sub_range_permits.clone(),
                         self.allows_private(),
                         src.source.size_bytes,
-                        validator,
-                    );
-                    extract_window(
-                        &range_src as &dyn RangeSource,
-                        src.cue_index,
-                        track,
-                        from_ms,
-                        to_ms,
-                        &hdr_cache,
-                        DEFAULT_WINDOW_BYTE_BUDGET,
-                    )
-                    .await?
+                        self.sub_validator_for(&src.source.source_id),
+                    ),
                 };
+                let extracted = extract_window(
+                    range_src,
+                    src.cue_index,
+                    track,
+                    from_ms,
+                    to_ms,
+                    &hdr_cache,
+                    DEFAULT_WINDOW_BYTE_BUDGET,
+                )
+                .await?;
                 let mut total_bytes = 0usize;
                 let mut capped =
                     Vec::with_capacity(extracted.events.len().min(MAX_SUB_WINDOW_EVENTS));
@@ -1589,17 +1552,15 @@ impl WatchService {
     /// Does `source`'s upstream pass the host checks (scheme, no userinfo, no loopback or
     /// private address, literal or resolved)? A source that fails is never offered.
     pub async fn upstream_allowed(&self, source: &SourceRecord) -> bool {
-        if let Some(local) = source.local() {
-            return local.check().await.is_ok();
+        match source.origin() {
+            SourceOrigin::Local(local) => local.check().await.is_ok(),
+            SourceOrigin::Adapter { source, adapters } => adapters
+                .active_runtime(&source.adapter_id)
+                .is_some_and(|(_, g)| g == source.generation),
+            SourceOrigin::Http { url, .. } => proxy::validate_upstream(url, self.allows_private())
+                .await
+                .is_ok(),
         }
-        if let Some((adapter_src, adapters)) = source.adapter() {
-            return adapters
-                .active_runtime(&adapter_src.adapter_id)
-                .is_some_and(|(_, g)| g == adapter_src.generation);
-        }
-        proxy::validate_upstream(source.url(), self.allows_private())
-            .await
-            .is_ok()
     }
 
     fn startup_deadline(&self) -> Duration {

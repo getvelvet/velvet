@@ -31,8 +31,8 @@ use super::proxy;
 #[cfg(test)]
 use super::regular_file;
 use super::{
-    MediaAccess, NewSession, ProbedSource, Session, SessionMeta, SourceRecord, StartIdempotency,
-    WatchError, WatchService, hls, read_scratch,
+    MediaAccess, NewSession, ProbedSource, Session, SessionMeta, SourceOrigin, SourceRecord,
+    StartIdempotency, WatchError, WatchService, hls, read_scratch,
 };
 use crate::{BrainState, ClientAccess};
 
@@ -1759,25 +1759,20 @@ impl Session {
             return;
         }
         let preferred = self.meta.preferred_subtitle_lang.as_deref();
-        let is_local = self.source.local().is_some();
-        let is_adapter = self.source.adapter().is_some();
-        if is_local || is_adapter {
-            if let Some(mut found) = crate::playhead::session_subtitles(state, self).await {
-                sort_subtitles(&mut found, preferred);
-                let mut subs = self.subtitles.lock().unwrap_or_else(|e| e.into_inner());
-                for sub in found {
-                    let id = subs.next_id();
-                    subs.entries
-                        .push(super::make_external_sub_entry(id, sub, true));
-                }
-                subs.externals_loaded = true;
+        let (found, preferred_tracks, sidecars) = match self.source.origin() {
+            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => (
+                crate::playhead::session_subtitles(state, self).await,
+                Vec::new(),
+                true,
+            ),
+            SourceOrigin::Http { .. } => {
+                let (found, preferred_tracks) = tokio::join!(
+                    crate::playhead::session_subtitles(state, self),
+                    preferred_session_subtitles(state, self),
+                );
+                (found, preferred_tracks, false)
             }
-            return;
-        }
-        let (found, preferred_tracks) = tokio::join!(
-            crate::playhead::session_subtitles(state, self),
-            preferred_session_subtitles(state, self),
-        );
+        };
         // Never cache a transient provider error as an empty list permanently; leave
         // `externals_loaded = false` so a follow-up `GET /api/v1/watch/{sid}` retries cleanly,
         // while any embedded MKV tracks remain published and playable throughout.
@@ -1790,7 +1785,7 @@ impl Session {
         for sub in found {
             let id = subs.next_id();
             subs.entries
-                .push(super::make_external_sub_entry(id, sub, false));
+                .push(super::make_external_sub_entry(id, sub, sidecars));
         }
         subs.externals_loaded = true;
     }
@@ -1943,17 +1938,21 @@ pub(crate) async fn external_title_vtt(
     siblings: &[ExternalSubtitle],
     sync_peer: Option<IpAddr>,
 ) -> Option<String> {
-    if let Some(local) = source.local() {
-        let bytes = crate::local::stream::watch_subtitle(state, local, subtitle).await?;
-        let raw = String::from_utf8(bytes).ok()?;
-        return Some(super::subtitle_text::to_webvtt(raw.as_bytes(), "text/vtt").unwrap_or(raw));
-    }
-    if let Some((adapter_src, adapters)) = source.adapter()
-        && subtitle.url.starts_with("/api/v1/adapters/subs/")
-    {
-        let bytes =
-            crate::adapters::proxy::fetch_watch_subtitle(state, adapters, adapter_src, subtitle)
-                .await?;
+    let sidecar = match source.origin() {
+        SourceOrigin::Local(local) => {
+            Some(crate::local::stream::watch_subtitle(state, local, subtitle).await?)
+        }
+        SourceOrigin::Adapter { source, adapters }
+            if subtitle.url.starts_with("/api/v1/adapters/subs/") =>
+        {
+            Some(
+                crate::adapters::proxy::fetch_watch_subtitle(state, adapters, source, subtitle)
+                    .await?,
+            )
+        }
+        SourceOrigin::Adapter { .. } | SourceOrigin::Http { .. } => None,
+    };
+    if let Some(bytes) = sidecar {
         let raw = String::from_utf8(bytes).ok()?;
         return Some(super::subtitle_text::to_webvtt(raw.as_bytes(), "text/vtt").unwrap_or(raw));
     }
@@ -2192,13 +2191,14 @@ async fn preferred_session_subtitles(
         && let (Some(hash), Some(key)) =
             (session.source.info_hash.as_deref(), session.source.file_key)
         && session.source.demuxer() == "matroska"
+        && let Some(http) = session.source.http()
     {
         state.subsync.remember_stream(
             &crate::preflight::normalize_hash(hash),
             key,
             peer,
-            session.source_url(),
-            session.source_headers(),
+            http.url,
+            http.headers,
         );
         state
             .lease_subtitle_sync(&request, &mut response.subtitles, peer)

@@ -36,7 +36,7 @@ use velvet_proto::{
 
 use crate::playhead::Principal;
 use crate::watch::lanes::{self, Env, Lane, LanePlan, Locality, SourceFacts};
-use crate::watch::{NewSession, ProbedSource, SessionMeta, SourceRecord};
+use crate::watch::{NewSession, ProbedSource, SessionMeta, SourceOrigin, SourceRecord};
 use crate::{BrainState, ClientAccess};
 
 /// A plan is good for this long.
@@ -410,76 +410,45 @@ pub(crate) async fn probe_source(
     state: &BrainState,
     source: &SourceRecord,
 ) -> Option<Arc<ProbedSource>> {
-    if let Some((adapter, adapters)) = source.adapter() {
-        // A sync can retire the remembered playback revision without changing
-        // the adapter runtime generation.
-        let current = adapters
-            .load_source(&state.db, &adapter.variant_uid)
-            .await
-            .ok()??;
-        let same_revision = |current: &crate::adapters::AdapterSource| {
-            current.generation == adapter.generation
-                && current.revision == adapter.revision
-                && current.size_bytes == adapter.size_bytes
-        };
-        if !same_revision(&current) {
-            return None;
+    let (facts, cue_index, cache) = match source.origin() {
+        SourceOrigin::Adapter {
+            source: adapter,
+            adapters,
+        } => {
+            return probe_remembered_adapter(state, &source.source_id, adapter, adapters).await;
         }
-        if let Some(cached) = state.watch.probed(&source.source_id)
-            && cached.facts.container != crate::preflight::model::Container::Mkv
-        {
-            return Some(cached);
+        SourceOrigin::Local(local) => {
+            if let Some(cached) = state.watch.probed(&source.source_id) {
+                return Some(cached);
+            }
+            let report = local.probe().await?;
+            let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
+            let cue_index = if facts.container == crate::preflight::model::Container::Mkv
+                && facts.cues == crate::preflight::CuesState::Present
+            {
+                local.read_cue_index().await.map(Arc::new)
+            } else {
+                None
+            };
+            (facts, cue_index, true)
         }
-        let probe = probe_adapter(adapter, adapters).await?;
-        let current = adapters
-            .load_source(&state.db, &adapter.variant_uid)
-            .await
-            .ok()??;
-        if !same_revision(&current) {
-            return None;
+        SourceOrigin::Http { url, headers } => {
+            if let Some(cached) = state.watch.probed(&source.source_id) {
+                return Some(cached);
+            }
+            let (report, cues) = state
+                .preflight
+                .prober()
+                .probe_with_cues(url, headers, PROBE_BUDGET)
+                .await
+                .ok()?;
+            let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
+            let cue_index = cues.map(|read| Arc::new(read.index));
+            let cache =
+                report.facts.cues != crate::preflight::CuesState::Present || cue_index.is_some();
+            (facts, cue_index, cache)
         }
-        if probe.facts.container != crate::preflight::model::Container::Mkv {
-            return Some(
-                state
-                    .watch
-                    .remember_probe(&source.source_id, Arc::unwrap_or_clone(probe)),
-            );
-        }
-        return Some(probe);
-    }
-    if let Some(cached) = state.watch.probed(&source.source_id) {
-        return Some(cached);
-    }
-    if let Some(local) = source.local() {
-        let report = local.probe().await?;
-        let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
-        let cue_index = if facts.container == crate::preflight::model::Container::Mkv
-            && facts.cues == crate::preflight::CuesState::Present
-        {
-            local.read_cue_index().await.map(Arc::new)
-        } else {
-            None
-        };
-        let keyframes_ms = cue_index
-            .as_ref()
-            .map(|idx| idx.keyframes_ms.clone())
-            .filter(|k| k.len() >= 2);
-        return Some(state.watch.remember_probe(
-            &source.source_id,
-            ProbedSource {
-                facts,
-                keyframes_ms,
-                cue_index,
-            },
-        ));
-    }
-    let prober = state.preflight.prober();
-    let (report, cues) = prober
-        .probe_with_cues(source.url(), source.headers(), PROBE_BUDGET)
-        .await
-        .ok()?;
-    let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
-    let cue_index = cues.map(|read| Arc::new(read.index));
+    };
     let keyframes_ms = cue_index
         .as_ref()
         .map(|idx| idx.keyframes_ms.clone())
@@ -489,10 +458,54 @@ pub(crate) async fn probe_source(
         keyframes_ms,
         cue_index,
     };
-    if report.facts.cues == crate::preflight::CuesState::Present && probed.cue_index.is_none() {
-        return Some(Arc::new(probed));
+    Some(if cache {
+        state.watch.remember_probe(&source.source_id, probed)
+    } else {
+        Arc::new(probed)
+    })
+}
+
+async fn probe_remembered_adapter(
+    state: &BrainState,
+    source_id: &str,
+    adapter: &crate::adapters::AdapterSource,
+    adapters: &crate::adapters::AdaptersService,
+) -> Option<Arc<ProbedSource>> {
+    // A sync can retire the remembered playback revision without changing
+    // the adapter runtime generation.
+    let current = adapters
+        .load_source(&state.db, &adapter.variant_uid)
+        .await
+        .ok()??;
+    let same_revision = |current: &crate::adapters::AdapterSource| {
+        current.generation == adapter.generation
+            && current.revision == adapter.revision
+            && current.size_bytes == adapter.size_bytes
+    };
+    if !same_revision(&current) {
+        return None;
     }
-    Some(state.watch.remember_probe(&source.source_id, probed))
+    if let Some(cached) = state.watch.probed(source_id)
+        && cached.facts.container != crate::preflight::model::Container::Mkv
+    {
+        return Some(cached);
+    }
+    let probe = probe_adapter(adapter, adapters).await?;
+    let current = adapters
+        .load_source(&state.db, &adapter.variant_uid)
+        .await
+        .ok()??;
+    if !same_revision(&current) {
+        return None;
+    }
+    if probe.facts.container != crate::preflight::model::Container::Mkv {
+        return Some(
+            state
+                .watch
+                .remember_probe(source_id, Arc::unwrap_or_clone(probe)),
+        );
+    }
+    Some(probe)
 }
 
 pub(crate) async fn probe_adapter(

@@ -19,7 +19,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use super::SourceRecord;
+use super::{SourceOrigin, SourceRecord};
 
 /// One parsed single `Range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,27 +350,26 @@ pub async fn relay(
     content_type: &'static str,
     on_bytes: impl Fn(u64) + Send + Sync + 'static,
 ) -> Response {
-    if let Some(local) = source.local() {
-        return crate::local::stream::relay(local.clone(), range, head, Some(ctx), on_bytes).await;
-    }
-    if let Some((adapter_src, adapters)) = source.adapter() {
-        return crate::adapters::proxy::relay_for_service(
-            adapters,
-            adapter_src,
-            range,
-            head,
-            ctx,
-            on_bytes,
-        )
-        .await;
-    }
+    let (url, headers) = match source.origin() {
+        SourceOrigin::Local(local) => {
+            return crate::local::stream::relay(local.clone(), range, head, Some(ctx), on_bytes)
+                .await;
+        }
+        SourceOrigin::Adapter { source, adapters } => {
+            return crate::adapters::proxy::relay_for_service(
+                adapters, source, range, head, ctx, on_bytes,
+            )
+            .await;
+        }
+        SourceOrigin::Http { url, headers } => (url, headers),
+    };
     if let (Some(total), Some(start)) = (source.size_bytes, range.start())
         && start >= total
     {
         return unsatisfiable(Some(total));
     }
     // Checked before any fetch: IP literals never pass through the public-only resolver.
-    let Ok(url) = validate_upstream(source.url(), ctx.allow_private).await else {
+    let Ok(url) = validate_upstream(url, ctx.allow_private).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let mut shutdown = ctx.shutdown;
@@ -381,7 +380,7 @@ pub async fn relay(
     }
     let ask = if head { ByteRange::Span(0, 0) } else { range };
     let mut request = ctx.client.get(url);
-    for (name, value) in source.headers() {
+    for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
     }
     if let Some(value) = ask.header() {
