@@ -650,18 +650,22 @@ impl BrainState {
 
     pub fn spawn_local_scanner(self: &Arc<Self>) {
         let state = self.clone();
+        // Existing libraries need a startup scan. Live additions already queue
+        // their own forced scan, so waking an idle worker only starts its timer.
+        let startup = state.has_local_libraries();
         tokio::spawn(async move {
+            if startup && let Err(err) = state.scan_local_libraries().await {
+                tracing::warn!(error = %err, "local inventory refresh failed");
+            }
             loop {
-                if state.has_local_libraries() {
-                    if let Err(err) = state.scan_local_libraries().await {
-                        tracing::warn!(error = %err, "local inventory refresh failed");
-                    }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(300)) => {}
-                        _ = state.local.scanner_wake.notified() => {}
-                    }
-                } else {
+                while !state.has_local_libraries() {
                     state.local.scanner_wake.notified().await;
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                if state.has_local_libraries()
+                    && let Err(err) = state.scan_local_libraries().await
+                {
+                    tracing::warn!(error = %err, "local inventory refresh failed");
                 }
             }
         });
