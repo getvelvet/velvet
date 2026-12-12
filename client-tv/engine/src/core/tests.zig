@@ -495,6 +495,7 @@ test "Hide watched drops Brain-stamped watched titles from browse feeds and keep
     try std.testing.expectEqual(@as(usize, 2), app.gridCount());
     try std.testing.expectEqualStrings("movie:2", app.gridItem(0).?.id);
     try std.testing.expectEqualStrings("movie:4", app.gridItem(1).?.id);
+    try std.testing.expect(!app.feed_ids.contains("movie:1"));
     try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":2,\"append\":true}");
 
     const page2 = try feedJson(alloc, "popular_movies", 2, true, 10, 18, "movie");
@@ -502,6 +503,14 @@ test "Hide watched drops Brain-stamped watched titles from browse feeds and keep
     try app.setFeedJson(page2, true);
     try std.testing.expectEqual(@as(usize, 20), app.gridCount());
     try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand()); // enough rows now
+
+    // A filtered ID can reappear unwatched. A hidden duplicate must not mask it.
+    try app.setFeedJson(
+        \\{"feed":"popular_movies","page":3,"items":[{"id":"movie:1","watched":true},
+        \\{"id":"movie:1","title":"Available"},{"id":"movie:2"},{"id":"movie:3","watched":true}]}
+    , true);
+    try std.testing.expectEqual(@as(usize, 21), app.gridCount());
+    try std.testing.expectEqualStrings("Available", app.gridItem(20).?.title);
 
     // History and Saved feeds always keep every title.
     try std.testing.expect(app.hidesWatchedIn("popular_movies"));
@@ -516,6 +525,7 @@ test "Hide watched drops Brain-stamped watched titles from browse feeds and keep
     try std.testing.expectEqual(types.FilterTab.continue_watching, app.tab);
     drainCmds(&app);
     try app.setSettingsJson("{\"hide_watched\":false}");
+    try std.testing.expectEqual(@as(u32, 0), app.feed_ids.count());
     try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
     app.onDpad(.right); // trending
     drainCmds(&app);
@@ -5101,6 +5111,8 @@ test "cross-PR: Detail Undo defers History refresh until close and local removal
     drainCmds(&app);
     try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:10\",\"removal_id\":\"rm-10\",\"removed_rows\":1}");
     try std.testing.expect(app.history_spliced_dirty);
+    try std.testing.expect(!app.feed_ids.contains("movie:10"));
+    try std.testing.expect(app.feed_ids.contains("movie:20"));
 
     // Undo while Detail is open must NOT fire load_feed mid-Detail; it fires when Detail closes.
     app.onDpad(.select);
@@ -7265,4 +7277,168 @@ test "D3-09: FocusSnapshot fires nav sound on saved_tab_idx, trending_strip_idx,
     try std.testing.expectEqual(@as(usize, 1), app.trending_strip_idx);
     try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
     while (app.popCommand()) |c| alloc.free(c);
+}
+
+test "Episode Tray retries a superseded season and plays cached rows without waiting" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 600, 3000, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    app.openEpisodeTray();
+    app.onDpad(.up);
+    drainCmds(&app);
+
+    // Neither request completes. Each return must cancel its timer and unblock OK.
+    for (0..2) |_| {
+        app.onDpad(.right);
+        try expectCmd(&app, "{\"cmd\":\"load_playback_season\",\"media_id\":\"series:77001\",\"season\":2}");
+        app.update(0.25);
+        try std.testing.expect(app.episode_tray.loading_secs > 0);
+        app.onDpad(.left);
+        try std.testing.expectEqual(@as(?u16, null), app.episode_tray.loading_season);
+        try std.testing.expectEqual(@as(f32, 0), app.episode_tray.loading_secs);
+        try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
+    }
+
+    app.onDpad(.down);
+    app.onDpad(.right);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":7");
+    try std.testing.expect(!app.episode_tray.open);
+}
+
+test "Episode Tray keeps episode focus after returning to the loaded season" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 600, 3000, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    app.playback.osd_timer = 0;
+    app.osd_alpha.snap(0);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.playback_tray_seasons, app.focus_zone);
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(?u16, 2), app.episode_tray.loading_season);
+    app.onDpad(.left);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 0), app.episode_tray.season_idx);
+    app.onDpad(.right);
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_S2_JSON);
+    try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 3), app.episode_tray.episode_idx);
+    try std.testing.expectEqual(@as(?u16, null), app.episode_tray.loading_season);
+    try std.testing.expectEqual(@as(usize, 0), app.episode_tray.season_idx);
+    try std.testing.expectEqual(@as(u16, 1), app.playback_queue.payload.?.loaded_season);
+}
+
+fn trayQueue(comptime season: u16) []const u8 {
+    const n = std.fmt.comptimePrint("{d}", .{season});
+    return
+    \\{"active":true,"series_id":"series:77001","current_season":1,"current_episode":6,
+    \\"seasons":[{"season_number":1},{"season_number":2},{"season_number":3}],
+    \\"loaded_season":
+    ++ n ++ ",\"episodes\":[{\"season\":" ++ n ++ ",\"episode\":1,\"title\":\"First\"}]}";
+}
+
+test "Episode Tray accepts only the last requested season in either reply order" {
+    for ([_]bool{ false, true }) |late| {
+        var app = state.AppState.init(std.testing.allocator);
+        defer app.deinit();
+        app.setPlaybackState(true, false, 600, 3000, "The Glass Coast", "4K");
+        try app.setPlaybackQueueJson(trayQueue(1));
+        app.playback.osd_timer = 0;
+        app.osd_alpha.snap(0);
+        for (0..3) |_| app.onDpad(.down);
+        app.onDpad(.up);
+        app.onDpad(.right);
+        app.onDpad(.right);
+        app.onDpad(.down);
+        try std.testing.expectEqual(@as(?u16, 3), app.episode_tray.loading_season);
+        if (!late) {
+            try app.setPlaybackQueueJson(trayQueue(2));
+            try std.testing.expectEqual(@as(u16, 1), app.playback_queue.payload.?.loaded_season);
+            try std.testing.expectEqual(@as(?u16, 3), app.episode_tray.loading_season);
+        }
+        try app.setPlaybackQueueJson(trayQueue(3));
+        if (late) try app.setPlaybackQueueJson(trayQueue(2));
+        try std.testing.expectEqual(@as(u16, 3), app.playback_queue.payload.?.loaded_season);
+        try std.testing.expectEqual(@as(?u16, null), app.episode_tray.loading_season);
+        try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
+    }
+}
+
+test "Feed keeps the first occurrence across pages and forgets replaced IDs" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    app.onDpad(.up);
+    app.onDpad(.right);
+    app.onDpad(.right);
+    drainCmds(&app);
+    const first =
+        \\{"feed":"popular_movies","page":1,"items":[{"id":"movie:1","title":"First"},{"id":"movie:1","title":"Duplicate"}]}
+    ;
+    const second =
+        \\{"feed":"popular_movies","page":2,"items":[{"id":"movie:1"},{"id":"movie:2"},{"id":"movie:2"}]}
+    ;
+    try app.setFeedJson(first, false);
+    try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+    try app.setFeedJson(second, true);
+    try app.setFeedJson(second, true);
+    try std.testing.expectEqual(@as(usize, 2), app.gridCount());
+    try std.testing.expectEqualStrings("First", app.gridItem(0).?.title);
+    try app.setFeedJson(first, false);
+    try app.setFeedJson(second, true);
+    try std.testing.expectEqualStrings("movie:2", app.gridItem(1).?.id);
+}
+
+test "Feed allocation failure preserves the previous page and its index" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var app = state.AppState.init(a);
+            defer app.deinit();
+            app.section = .saved;
+            const first =
+                \\{"feed":"saved_all","items":[{"id":"movie:1"}]}
+            ;
+            const second =
+                \\{"feed":"saved_all","page":2,"items":[{"id":"movie:2"},{"id":"movie:3"},{"id":"movie:4"},
+                \\{"id":"movie:5"},{"id":"movie:6"},{"id":"movie:7"},{"id":"movie:8"}]}
+            ;
+            try app.setFeedJson(first, false);
+            try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+            app.setFeedJson(second, true) catch |err| {
+                try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+                try std.testing.expectEqual(@as(u32, 1), app.feed_ids.count());
+                try std.testing.expect(app.feed_ids.contains("movie:1"));
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 8), app.gridCount());
+            app.setFeedJson(first, false) catch |err| {
+                try std.testing.expectEqual(@as(usize, 8), app.gridCount());
+                try std.testing.expect(app.feed_ids.contains("movie:8"));
+                return err;
+            };
+        }
+    }.run, .{});
+}
+
+test "Feed keeps old IDs and page order across repeated buffer growth" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.section = .saved;
+    for (0..100) |i| {
+        const page = try feedJson(alloc, "saved_all", @intCast(i + 1), i < 99, 19 * i, 20, "movie");
+        defer alloc.free(page);
+        try app.setFeedJson(page, i != 0);
+        try std.testing.expectEqual(19 * (i + 1) + 1, app.gridCount());
+    }
+    const replay = try feedJson(alloc, "saved_all", 101, false, 0, 20, "movie");
+    defer alloc.free(replay);
+    try app.setFeedJson(replay, true);
+    try std.testing.expectEqual(@as(usize, 1901), app.gridCount());
+    try std.testing.expectEqualStrings("movie:1900", app.gridItem(1900).?.id);
 }
