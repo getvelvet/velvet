@@ -1113,6 +1113,22 @@ impl Inner {
                 Err(PlaybackError::LeaksSecret.into())
             }
             addons::Classified::Direct(target) => Ok(addons::Played::Direct(target)),
+            // A torrent on the addon's own engine downloads, and may
+            // upload, from wherever the addon runs: often the user's home.
+            // Refused before anything is kept for it, unless the host
+            // allowed it for this addon. The addon was asked all the same,
+            // so the refusal is remembered on the ticket and counts against
+            // the title's budget, like any other refused resolve. A stream
+            // whose links do not say what it is cannot be told apart from
+            // Usenet, and is relayed (`docs/AIOSTREAMS.md`, section 9).
+            addons::Classified::SelfServed(served)
+                if !addon.allow_p2p_engine
+                    && relay::self_served_kind(&entry.url, &served.target)
+                        == SelfServedKind::Torrent =>
+            {
+                tracing::info!(addon = %addon.id, "addon would stream a torrent from its own engine; refused");
+                Err(PlaybackError::P2pRefused.into())
+            }
             // Only the brain can play this, by relaying it: its link is a
             // key to the addon's account and stays here.
             addons::Classified::SelfServed(served) => self

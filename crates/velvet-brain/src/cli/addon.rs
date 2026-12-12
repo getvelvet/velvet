@@ -30,6 +30,10 @@ pub struct AddOptions {
     pub id: String,
     pub name: Option<String>,
     pub allow_private_network: bool,
+    /// Let the addon's own engine stream torrents (`docs/AIOSTREAMS.md`,
+    /// section 9). Like the private-network opt-in, only this command on
+    /// the brain host can set it.
+    pub allow_p2p_engine: bool,
     pub timeout_ms: Option<u64>,
     pub validate: bool,
 }
@@ -335,6 +339,7 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
             .and_then(sanitize_label)
             .or(manifest_name),
         allow_private_network: options.allow_private_network,
+        allow_p2p_engine: options.allow_p2p_engine,
         timeout_ms: options.timeout_ms,
         ..Default::default()
     };

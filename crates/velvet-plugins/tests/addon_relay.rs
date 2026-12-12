@@ -831,7 +831,16 @@ async fn a_play_and_twenty_seeks_ask_the_playback_link_once() {
 /// itself is its own target: its seeks go to the link.
 #[tokio::test]
 async fn the_kind_of_a_stream_is_read_from_its_links() {
-    let (aio, host, _dir) = fake_aio_host().await;
+    // The host allowed this addon's engine to stream torrents, so one plays.
+    let aio = FakeAio::start().await;
+    let dir = empty_plugin_dir();
+    let allowed = AddonSecret {
+        allow_p2p_engine: true,
+        ..aio.secret()
+    };
+    let host = PluginHost::load_from_dir(&dir.0, with_addon("aio", allowed))
+        .await
+        .unwrap();
     for (name, kind) in [
         ("film", SelfServedKind::Usenet),
         ("torrent", SelfServedKind::Torrent),
@@ -848,6 +857,93 @@ async fn the_kind_of_a_stream_is_read_from_its_links() {
         2,
         "the probe and the one range, both to the proxy link itself"
     );
+}
+
+/// A torrent that AIOStreams' own engine would stream downloads, and may
+/// upload, from wherever AIOStreams runs. It is refused unless the host
+/// allowed it for the addon: nothing is kept for it, the answer is
+/// remembered on its ticket, and it counts against the title's retry
+/// budget like any other refused resolve. Streams of another kind, and ones
+/// whose links do not say, play. Allowing it is a new incarnation of the
+/// addon: what was made under the old setting ends, and a torrent plays.
+#[tokio::test]
+async fn an_engine_torrent_is_refused_unless_the_host_allows_it() {
+    let (aio, host, _dir) = fake_aio_host().await;
+    let title = fresh_title();
+    let torrent = ticket(&host, &title, "torrent").await;
+    let refused = host.resolve_playback(&torrent).await.unwrap_err();
+    assert_eq!(refused, PlaybackError::P2pRefused);
+    assert_names_nothing(aio.origin(), &shown(refused));
+    assert_eq!(
+        aio.hits("/api/v1/engine/stream/"),
+        1,
+        "the one byte the classifier asked for, and nothing after it"
+    );
+    // The ticket answers by itself from now on.
+    assert_eq!(
+        host.resolve_playback(&torrent).await.unwrap_err(),
+        PlaybackError::P2pRefused
+    );
+    assert_eq!(aio.asked("torrent"), 1);
+
+    // A Usenet stream of the same title plays, and so does one whose
+    // file-info AIOStreams' store took: it cannot be told from Usenet.
+    let usenet = relay_of(
+        host.resolve_playback(&ticket(&host, &title, "film").await)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(usenet.kind(), SelfServedKind::Usenet);
+    let hashed = relay_of(
+        host.resolve_playback(&ticket(&host, &title, "hashed").await)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(hashed.kind(), SelfServedKind::Unknown);
+
+    // The refusal was one of the two this title is allowed: one more failed
+    // resolve, and the addon is not asked about the title for a while.
+    aio.link("second", Link::Clip("download_failed"));
+    assert_eq!(
+        host.resolve_playback(&ticket(&host, &title, "second").await)
+            .await
+            .unwrap_err(),
+        PlaybackError::Refused(Refusal::SourceGone)
+    );
+    let before = aio.arrivals();
+    assert_eq!(
+        host.resolve_playback(&ticket(&host, &title, "proxy").await)
+            .await
+            .unwrap_err(),
+        PlaybackError::RetryPaused
+    );
+    assert_eq!(aio.arrivals(), before + 1, "only the listing was asked for");
+
+    // The host allows the engine's torrents for this addon.
+    host.update_secrets(with_addon(
+        "aio",
+        AddonSecret {
+            allow_p2p_engine: true,
+            ..aio.secret()
+        },
+    ));
+    assert!(
+        !host.relay_is_live(&usenet),
+        "a relay made under the old setting ends with it"
+    );
+    assert_eq!(
+        host.resolve_playback(&torrent).await.unwrap_err(),
+        PlaybackError::Expired
+    );
+    let other_title = fresh_title();
+    let relay = relay_of(
+        host.resolve_playback(&ticket(&host, &other_title, "torrent").await)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(relay.kind(), SelfServedKind::Torrent);
+    assert!(relay.incarnation() > usenet.incarnation());
+    assert_eq!(bytes(&host, &relay, 100, 4195).await, film(100, 4195));
 }
 
 /// A redirect in the middle of a stream is an error clip or an attack. A

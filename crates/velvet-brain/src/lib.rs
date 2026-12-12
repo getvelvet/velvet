@@ -4396,8 +4396,10 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
             if timeout_ms.is_some() {
                 addon.timeout_ms = *timeout_ms;
             }
-            // The HTTP API can only ever create public addons.
+            // The HTTP API can only ever create public addons, and never
+            // one whose own engine may stream torrents.
             addon.allow_private_network = false;
+            addon.allow_p2p_engine = false;
             config::set_addon(secrets, id, addon);
         }
     }

@@ -190,9 +190,14 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "addon",
-        usage: "addon list [--probe]\n       velvet-brain addon add ID [--name NAME] [--allow-private-network] [--timeout-ms N] [--no-validate] < url.txt\n       velvet-brain addon remove ID\n       The addon URL is a secret: it is read from stdin (hidden prompt on a terminal), never from arguments.",
+        usage: "addon list [--probe]\n       velvet-brain addon add ID [--name NAME] [--allow-private-network] [--allow-p2p-engine] [--timeout-ms N] [--no-validate] < url.txt\n       velvet-brain addon remove ID\n       The addon URL is a secret: it is read from stdin (hidden prompt on a terminal), never from arguments.\n       --allow-p2p-engine lets this addon's own engine stream torrents, which download on the connection the addon runs on. Velvet refuses those streams without it.",
         options: &["--name", "--timeout-ms"],
-        flags: &["--probe", "--allow-private-network", "--no-validate"],
+        flags: &[
+            "--probe",
+            "--allow-private-network",
+            "--allow-p2p-engine",
+            "--no-validate",
+        ],
     },
     Spec {
         name: "library",
@@ -435,6 +440,7 @@ impl Invocation {
                         id: addon::checked_id(id)?,
                         name: options.remove("--name"),
                         allow_private_network: options.contains_key("--allow-private-network"),
+                        allow_p2p_engine: options.contains_key("--allow-p2p-engine"),
                         timeout_ms: options
                             .remove("--timeout-ms")
                             .map(|raw| addon::checked_timeout(&raw))
@@ -1557,11 +1563,26 @@ mod tests {
             .command,
             Command::AddonAdd(addon::AddOptions {
                 allow_private_network: true,
+                allow_p2p_engine: false,
                 timeout_ms: Some(8000),
                 validate: true,
                 ..
             })
         ));
+        // A host-side opt-in, like the private-network one: only `addon add`.
+        assert!(matches!(
+            parse(&["addon", "add", "aio", "--allow-p2p-engine"])
+                .unwrap()
+                .command,
+            Command::AddonAdd(addon::AddOptions {
+                allow_private_network: false,
+                allow_p2p_engine: true,
+                ..
+            })
+        ));
+        assert!(parse(&["addon", "list", "--allow-p2p-engine"]).is_err());
+        assert!(parse(&["addon", "remove", "aio", "--allow-p2p-engine"]).is_err());
+        assert!(parse(&["adapter", "list", "--allow-p2p-engine"]).is_err());
         assert!(matches!(
             parse(&["addon", "list", "--probe"]).unwrap().command,
             Command::AddonList { probe: true }

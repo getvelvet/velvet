@@ -2131,11 +2131,15 @@ pub(crate) fn playback_fallback(err: velvet_plugins::PlaybackError) -> SourceFal
         | PlaybackError::Expired
         | PlaybackError::AddonChanged => SourceFallback::SkipAddon,
         // This one source's problem. One more from the addon is worth a
-        // try; a third would spend what the retry budget protects.
+        // try; a third would spend what the retry budget protects. An
+        // engine torrent the host has not allowed is one of these: the
+        // addon's next source may be Usenet or debrid. The TV apps apply
+        // the same row to `ADDON_P2P_REFUSED` already.
         PlaybackError::Refused(
             Refusal::NotReady | Refusal::SourceGone | Refusal::NotAVideo | Refusal::Failed,
         )
         | PlaybackError::Unsupported(_)
+        | PlaybackError::P2pRefused
         | PlaybackError::SourceChanged
         | PlaybackError::NoRedirect
         | PlaybackError::UnsafeTarget
@@ -2221,6 +2225,14 @@ fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
             "ADDON_BASE_URL_MISMATCH",
             "This addon serves video from a different address than the one Velvet was given. \
              Add it to Velvet under the address AIOStreams itself uses.",
+        ),
+        // 409, like `ADDON_NOT_READY`: the brain is fine, and the answer
+        // is the host's to change (`addon add --allow-p2p-engine`).
+        PlaybackError::P2pRefused => coded(
+            StatusCode::CONFLICT,
+            "ADDON_P2P_REFUSED",
+            "This stream would download a torrent on the addon's own connection. \
+             Velvet doesn't play those unless you allow it.",
         ),
         PlaybackError::Refused(Refusal::Failed)
         | PlaybackError::NoRedirect
@@ -5956,6 +5968,14 @@ mod tests {
                 ),
             ),
             (
+                E::P2pRefused,
+                409,
+                "ADDON_P2P_REFUSED",
+                Some(
+                    "This stream would download a torrent on the addon's own connection. Velvet doesn't play those unless you allow it.",
+                ),
+            ),
+            (
                 E::Refused(Refusal::Failed),
                 502,
                 "ADDON_PLAYBACK_FAILED",
@@ -6016,6 +6036,7 @@ mod tests {
             "ADDON_NOT_READY"
             | "ADDON_SOURCE_GONE"
             | "ADDON_STREAM_UNSUPPORTED"
+            | "ADDON_P2P_REFUSED"
             | "ADDON_PLAYBACK_FAILED" => SourceFallback::OneMoreFromAddon,
             "ADDON_PLAYBACK_BUSY" => SourceFallback::Stop,
             other => panic!("no row for {other}"),
@@ -6027,6 +6048,7 @@ mod tests {
             E::Busy,
             E::RetryPaused,
             E::BaseUrlMismatch,
+            E::P2pRefused,
             E::NoRedirect,
             E::UnsafeTarget,
             E::LeaksSecret,
@@ -6048,7 +6070,7 @@ mod tests {
         }
         assert_eq!(
             seen.len(),
-            10,
+            11,
             "every code of the table is covered: {seen:?}"
         );
         // The policy is the error's meaning, not its status: 429 skips the

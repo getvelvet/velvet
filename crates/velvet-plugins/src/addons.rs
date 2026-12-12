@@ -128,6 +128,11 @@ pub struct AddonSecret {
     /// Never settable through the HTTP setup API.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_private_network: bool,
+    /// Host-only opt-in: play a torrent that the addon's own engine would
+    /// download on the addon's connection (`docs/AIOSTREAMS.md`, section
+    /// 9). Never settable through the HTTP setup API.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_p2p_engine: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// Came from `VELVET_ADDON_*` environment variables; never persisted.
@@ -154,6 +159,7 @@ impl std::fmt::Debug for AddonSecret {
         f.debug_struct("AddonSecret")
             .field("name", &self.name)
             .field("allow_private_network", &self.allow_private_network)
+            .field("allow_p2p_engine", &self.allow_p2p_engine)
             .field("timeout_ms", &self.timeout_ms)
             .field("from_env", &self.from_env)
             .field("problem", &self.problem)
@@ -170,11 +176,14 @@ impl AddonSecret {
         }
     }
 
-    /// Only the brain host may change env-sourced, private-network, or
-    /// malformed (hand-edited) addons.
+    /// Only the brain host may change env-sourced, private-network,
+    /// torrent-engine, or malformed (hand-edited) addons: a setting given
+    /// on the host for one addon must not pass to whatever URL the setup
+    /// page puts under its id.
     pub fn managed_on_host(&self) -> bool {
         self.from_env
             || self.allow_private_network
+            || self.allow_p2p_engine
             || self.preserved_toml.is_some()
             || self.problem.is_some()
     }
@@ -557,6 +566,8 @@ pub(crate) struct StremioAddon {
     pub(crate) scope: NetworkScope,
     pub(crate) timeout: Duration,
     pub(crate) from_env: bool,
+    /// The host allowed this addon's own engine to stream torrents.
+    pub(crate) allow_p2p_engine: bool,
     /// Which configuration of this addon id this is ([`Incarnations`]).
     /// Zero until the addon is published in a host's routes.
     pub(crate) incarnation: u64,
@@ -565,22 +576,27 @@ pub(crate) struct StremioAddon {
 /// Numbers each configured addon, so that what was made for one
 /// configuration of an addon dies with it.
 ///
-/// An addon keeps its number for as long as its id, its normalized URL and
-/// its network scope stay as they are: a reload of other credentials, a
-/// new label or a new timeout changes nothing. Removing it, pointing it at
-/// another URL or changing its private-network setting ends that number
-/// for good, and adding the same URL back gets a new one. Comparing URLs
+/// An addon keeps its number for as long as its id, its normalized URL,
+/// its network scope and its torrent-engine setting stay as they are: a
+/// reload of other credentials, a new label or a new timeout changes
+/// nothing. Removing it, pointing it at another URL or changing its
+/// private-network or torrent-engine setting ends that number for good,
+/// and adding the same URL back gets a new one. Comparing URLs
 /// could not tell a re-added addon from the one that was removed, so a
 /// ticket or a relay from before the removal would have come back to life.
 ///
 /// Secret (holds addon base URLs).
 #[derive(Default)]
 pub(crate) struct Incarnations {
-    /// Addon id -> its base URL, scope and number.
-    live: std::collections::HashMap<String, (Arc<str>, NetworkScope, u64)>,
+    /// Addon id -> its base URL, what the host allowed it, and its number.
+    live: std::collections::HashMap<String, (Arc<str>, HostGrants, u64)>,
     /// The last number handed out. Numbers start at 1 and are never reused.
     last: u64,
 }
+
+/// What only the brain host can allow an addon: changing either one is a
+/// new incarnation, so nothing made under the old setting outlives it.
+type HostGrants = (NetworkScope, bool);
 
 impl std::fmt::Debug for Incarnations {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -600,8 +616,9 @@ impl Incarnations {
             .iter()
             .map(|addon| {
                 let base = addon.url.secret_str();
+                let grants: HostGrants = (addon.scope, addon.allow_p2p_engine);
                 let (base, number) = match self.live.get(&addon.id) {
-                    Some((kept, scope, number)) if &**kept == base && *scope == addon.scope => {
+                    Some((kept, granted, number)) if &**kept == base && *granted == grants => {
                         (kept.clone(), *number)
                     }
                     _ => {
@@ -609,7 +626,7 @@ impl Incarnations {
                         (Arc::from(base), self.last)
                     }
                 };
-                live.insert(addon.id.clone(), (base, addon.scope, number));
+                live.insert(addon.id.clone(), (base, grants, number));
                 Arc::new(StremioAddon {
                     incarnation: number,
                     ..(**addon).clone()
@@ -629,7 +646,9 @@ impl StremioAddon {
             origin: Some(self.url.origin()),
             private_network: self.scope == NetworkScope::PrivateOptIn,
             from_env: self.from_env,
-            managed_on_host: self.from_env || self.scope == NetworkScope::PrivateOptIn,
+            managed_on_host: self.from_env
+                || self.scope == NetworkScope::PrivateOptIn
+                || self.allow_p2p_engine,
             timeout_ms: self.timeout.as_millis() as u64,
             status,
             problem: None,
@@ -688,6 +707,7 @@ pub(crate) fn resolve_addons(
                 scope: secret.scope(),
                 timeout,
                 from_env: secret.from_env,
+                allow_p2p_engine: secret.allow_p2p_engine,
                 incarnation: 0,
             })),
             (problem, normalized) => {
@@ -2273,6 +2293,10 @@ pub enum PlaybackError {
     /// The addon serves this stream from its own server, at a different
     /// address than the one Velvet was given for the addon.
     BaseUrlMismatch,
+    /// The addon's own engine would download this stream as a torrent, on
+    /// the connection the addon runs on, and the host has not allowed
+    /// that for this addon.
+    P2pRefused,
     /// The addon redirected to its own host (or ran out of redirect hops).
     NoRedirect,
     /// The redirect target is not an allowed destination.
@@ -2317,6 +2341,9 @@ impl std::fmt::Display for PlaybackError {
             Self::BaseUrlMismatch => f.write_str(
                 "this addon serves video from a different address than the one Velvet was given",
             ),
+            Self::P2pRefused => {
+                f.write_str("this stream would download a torrent on the addon's own connection")
+            }
             Self::NoRedirect => f.write_str("the addon did not redirect to a playable file"),
             Self::UnsafeTarget => {
                 f.write_str("the addon redirected to a destination Velvet does not play")
@@ -2369,10 +2396,13 @@ impl PlaybackError {
             Self::Refused(Refusal::Account | Refusal::RateLimited) => {
                 Some(For(Duration::from_secs(120)))
             }
-            // Nothing about these can change while the ticket lives.
-            Self::Refused(Refusal::NotAVideo) | Self::Unsupported(_) | Self::BaseUrlMismatch => {
-                Some(TicketLife)
-            }
+            // Nothing about these can change while the ticket lives. The
+            // torrent-engine setting cannot either: changing it is a new
+            // incarnation of the addon, with new tickets.
+            Self::Refused(Refusal::NotAVideo)
+            | Self::Unsupported(_)
+            | Self::BaseUrlMismatch
+            | Self::P2pRefused => Some(TicketLife),
             // Only a relay that is already playing ends this way.
             Self::Expired
             | Self::AddonChanged
@@ -4193,6 +4223,7 @@ mod tests {
             scope,
             timeout: DEFAULT_ADDON_TIMEOUT,
             from_env: false,
+            allow_p2p_engine: false,
             incarnation: 1,
         }
     }
@@ -5339,6 +5370,12 @@ mod tests {
         // The same URL under another id is another addon.
         let renamed = incarnations.assign(&[addon("aio2", BASE, public)]);
         assert_eq!(numbers(&renamed), [7]);
+        // A new torrent-engine setting on the same URL and scope.
+        let allowed = incarnations.assign(&[Arc::new(StremioAddon {
+            allow_p2p_engine: true,
+            ..(*addon("aio2", BASE, public)).clone()
+        })]);
+        assert_eq!(numbers(&allowed), [8]);
         assert!(!format!("{incarnations:?}").contains("SENTINEL"));
     }
 
