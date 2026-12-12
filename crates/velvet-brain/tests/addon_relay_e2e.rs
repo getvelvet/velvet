@@ -1674,6 +1674,69 @@ async fn a_client_that_stops_reading_frees_its_slot() {
 }
 
 // ---------------------------------------------------------------------------
+// What the file is
+// ---------------------------------------------------------------------------
+
+/// A stream whose name does not say what it is has its first bytes read:
+/// it is served as that container, and its play names a file a player can
+/// tell the container from. The upstream's own type is never copied.
+#[tokio::test]
+async fn a_stream_with_no_usable_name_gets_its_type_from_its_bytes() {
+    let (aio, brain) = aio_and_brain().await;
+    let title = fresh_title();
+    for (name, mime, filename) in [
+        // No file name at all.
+        ("baremkv", "video/x-matroska", "video.mkv".to_string()),
+        // A name with no video extension keeps its name, and gains one.
+        (
+            "baremp4",
+            "video/mp4",
+            format!("Film.baremp4.2160p · {} MB.mp4", FILM_BYTES / MIB),
+        ),
+    ] {
+        let played = brain.play(&title, name).await;
+        assert_eq!(played.body["filename"], json!(filename), "{name}");
+        assert_eq!(played.body["size_bytes"], json!(FILM_BYTES));
+        // The fake calls every file Matroska: the brain looked for itself.
+        let head = brain.client.head(&played.url).send().await.unwrap();
+        assert_eq!(
+            header_text(head.headers(), "content-type").as_deref(),
+            Some(mime),
+            "{name}"
+        );
+        let response = brain.get(&played.url, Some("bytes=0-63")).await;
+        assert_eq!(
+            header_text(response.headers(), "content-type").as_deref(),
+            Some(mime),
+            "{name}"
+        );
+        assert_eq!(response.bytes().await.unwrap().to_vec(), film(name, 0, 63));
+        // The look was one range of the resolved file, never the link.
+        assert_eq!(aio.asked(name), 1, "{name}");
+        let ranges: Vec<_> = aio
+            .engine_heads(name)
+            .iter()
+            .map(|head| requested_range(head).unwrap())
+            .collect();
+        assert_eq!(ranges, [(0, 0), (0, 4095), (0, 63)], "{name}");
+        // A second press does not look again.
+        let again = brain.play(&title, name).await;
+        assert_eq!(again.body["filename"], json!(filename));
+        assert_eq!(aio.engine_heads(name).len(), 3, "{name}");
+    }
+
+    // A file that is neither: served as bytes, under the name it has.
+    let plain = brain.play(&title, "plain").await;
+    assert_eq!(plain.body["filename"], "Film.plain.2160p.mkv");
+    // A name with a video extension is believed, and nothing is read.
+    assert_eq!(
+        aio.engine_heads("plain").len(),
+        1,
+        "only the classifier's probe"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Torrents from the addon's own engine
 // ---------------------------------------------------------------------------
 

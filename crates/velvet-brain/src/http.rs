@@ -2182,11 +2182,11 @@ async fn addon_relay_play(
     relay: velvet_plugins::AddonRelay,
     owner: Option<&str>,
 ) -> Result<PlayOutcome, ApiError> {
-    use crate::addon_media::MediaType;
-    let filename = relay.filename().map(str::to_owned);
-    let media = filename
-        .as_deref()
-        .map_or(MediaType::Unknown, MediaType::of_filename);
+    // webOS needs a real video type and Android picks its extractor from
+    // the file name, so a stream whose name does not say what it is has
+    // its first bytes read.
+    let media = state.addon_media.media_type(&state.plugins, &relay).await;
+    let filename = media.file_name(relay.filename());
     let size = relay.size().get();
     let play = state
         .addon_media

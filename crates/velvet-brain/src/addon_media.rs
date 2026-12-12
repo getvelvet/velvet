@@ -20,11 +20,13 @@ use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::get;
+use futures::StreamExt;
 use ring::hmac;
-use velvet_plugins::{AddonError, AddonRelay, PlaybackError, Refusal, RelayId};
+use velvet_plugins::{AddonError, AddonRelay, PlaybackError, PluginHost, Refusal, RelayId};
 
 use crate::BrainState;
 use crate::local::stream::request_range;
+use crate::preflight::model::Container;
 use crate::relay::{
     MediaHead, Relay, RelayLimits, RelayPolicy, Span, allowlisted_video_mime, head_response,
     sandbox_status, unsatisfiable,
@@ -42,10 +44,20 @@ const HEAD_WAIT: Duration = Duration::from_secs(20);
 /// the slot and the upstream connection. A paused player comes back with a
 /// `Range` request.
 const DOWNSTREAM_STALL: Duration = Duration::from_secs(120);
+/// How much of a file with no usable name is read to tell what it is, and
+/// how long that may take, the wait for a probe slot included.
+const SNIFF_BYTES: u64 = 4096;
+const SNIFF_WAIT: Duration = Duration::from_secs(8);
+/// Probes of this kind at once. They have their own small pool and take no
+/// playback slot.
+const SNIFF_SLOTS: usize = 2;
 /// Plays remembered for `/streams/release`, and released grants remembered
 /// until they would have expired anyway.
 const MAX_PLAYS: usize = 1024;
 const MAX_REVOKED_GRANTS: usize = 16_384;
+/// Files whose kind was read from their first bytes.
+const MAX_SNIFFED: usize = 512;
+
 const GRANT_VERSION: u8 = 1;
 /// Version, media type, addon incarnation, expiry, nonce.
 const GRANT_PAYLOAD_LEN: usize = 1 + 1 + 8 + 8 + 16;
@@ -57,8 +69,8 @@ const GRANT_DOMAIN: &[u8] = b"velvet/addon-media/v1\0";
 // What a relayed file is served as
 // ---------------------------------------------------------------------------
 
-/// The container of a relayed file, as far as its name tells. It picks the
-/// `Content-Type`, which is never the upstream's.
+/// The container of a relayed file, as far as the brain could tell. It
+/// picks the `Content-Type`, which is never the upstream's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MediaType {
     Unknown,
@@ -95,6 +107,7 @@ impl MediaType {
             .find(|media| media.byte() == byte)
     }
 
+    /// The extension a player infers this container from.
     fn extension(self) -> Option<&'static str> {
         match self {
             Self::Unknown => None,
@@ -112,12 +125,36 @@ impl MediaType {
     }
 
     /// What a file name's extension says, when it is a video extension.
-    pub(crate) fn of_filename(name: &str) -> Self {
+    fn of_filename(name: &str) -> Self {
         let mime = allowlisted_video_mime(None, name);
         Self::KNOWN
             .into_iter()
             .find(|media| media.mime() == mime)
             .unwrap_or(Self::Unknown)
+    }
+
+    fn of_container(container: Container) -> Self {
+        match container {
+            Container::Mkv => Self::Matroska,
+            Container::Mp4 => Self::Mp4,
+            Container::Ts => Self::MpegTs,
+            Container::Avi => Self::Avi,
+            Container::Unknown => Self::Unknown,
+        }
+    }
+
+    /// The file name a play reports: the stream's own when its extension
+    /// already says what the file is, and otherwise one that ends in the
+    /// extension of what the file turned out to be. Android picks its
+    /// extractor from this name.
+    pub(crate) fn file_name(self, listed: Option<&str>) -> Option<String> {
+        let listed = listed.map(str::trim).filter(|name| !name.is_empty());
+        match (listed, self.extension()) {
+            (Some(name), _) if Self::of_filename(name) != Self::Unknown => Some(name.to_owned()),
+            (Some(name), Some(extension)) => Some(format!("{name}.{extension}")),
+            (None, Some(extension)) => Some(format!("video.{extension}")),
+            (name, None) => name.map(str::to_owned),
+        }
     }
 }
 
@@ -281,11 +318,13 @@ pub(crate) struct StartedPlay {
     pub(crate) lease_id: uuid::Uuid,
 }
 
-/// The brain's side of relayed addon streams: grants, and the plays they
-/// were given to.
+/// The brain's side of relayed addon streams: grants, the plays they were
+/// given to, and what the files turned out to be.
 pub(crate) struct AddonMedia {
     tickets: AddonMediaTickets,
     plays: Mutex<HashMap<uuid::Uuid, Play>>,
+    sniffed: Mutex<HashMap<RelayId, MediaType>>,
+    sniffs: tokio::sync::Semaphore,
     /// [`DOWNSTREAM_STALL`], in milliseconds. Only tests shorten it.
     stall_ms: AtomicU64,
 }
@@ -295,6 +334,8 @@ impl AddonMedia {
         Ok(Self {
             tickets: AddonMediaTickets::new()?,
             plays: Mutex::new(HashMap::new()),
+            sniffed: Mutex::new(HashMap::new()),
+            sniffs: tokio::sync::Semaphore::new(SNIFF_SLOTS),
             stall_ms: AtomicU64::new(DOWNSTREAM_STALL.as_millis() as u64),
         })
     }
@@ -357,6 +398,62 @@ impl AddonMedia {
             .values()
             .any(|other| other.relay.id() == play.relay.id() && other.grant.expires_at > now);
         (!shared).then_some(play.relay)
+    }
+
+    /// What `relay`'s file is: what its name's extension says, or else what
+    /// its first bytes say. `Unknown` when neither tells.
+    ///
+    /// The bytes come through the plugin host like any range of the file,
+    /// from where the stream was resolved to and never through the addon's
+    /// playback link.
+    pub(crate) async fn media_type(&self, plugins: &PluginHost, relay: &AddonRelay) -> MediaType {
+        let named = relay
+            .filename()
+            .map_or(MediaType::Unknown, MediaType::of_filename);
+        if named != MediaType::Unknown {
+            return named;
+        }
+        let known = |sniffed: &HashMap<RelayId, MediaType>| sniffed.get(&relay.id()).copied();
+        if let Some(media) = known(&self.sniffed.lock().unwrap_or_else(|e| e.into_inner())) {
+            return media;
+        }
+        let deadline = tokio::time::Instant::now() + SNIFF_WAIT;
+        let Some(head) = self.read_head(plugins, relay, deadline).await else {
+            // Not remembered: the next play looks again.
+            return MediaType::Unknown;
+        };
+        let media = MediaType::of_container(crate::preflight::sniff(&head));
+        let mut sniffed = self.sniffed.lock().unwrap_or_else(|e| e.into_inner());
+        if sniffed.len() >= MAX_SNIFFED {
+            sniffed.retain(|id, _| plugins.lookup_relay(id).is_some());
+            if sniffed.len() >= MAX_SNIFFED {
+                sniffed.clear();
+            }
+        }
+        sniffed.insert(relay.id(), media);
+        media
+    }
+
+    /// The first few kilobytes of `relay`'s file, by `deadline`.
+    async fn read_head(
+        &self,
+        plugins: &PluginHost,
+        relay: &AddonRelay,
+        deadline: tokio::time::Instant,
+    ) -> Option<Vec<u8>> {
+        let read = async {
+            let _slot = self.sniffs.acquire().await.ok()?;
+            let last = (relay.size().get() - 1).min(SNIFF_BYTES - 1);
+            let span = relay.span(0, last)?;
+            let mut opened = plugins.open_relay(relay, span, deadline).await.ok()?;
+            let mut head = Vec::with_capacity(span.byte_count() as usize);
+            // The body is exactly the span, or an error.
+            while let Some(chunk) = opened.body.next().await {
+                head.extend_from_slice(&chunk.ok()?);
+            }
+            Some(head)
+        };
+        tokio::time::timeout_at(deadline, read).await.ok().flatten()
     }
 
     /// Whether the play behind this grant was released while its stream
@@ -545,6 +642,30 @@ mod tests {
         assert_eq!(MediaType::Unknown.mime(), "application/octet-stream");
         assert_eq!(MediaType::Matroska.mime(), "video/x-matroska");
         assert_eq!(MediaType::Mp4.mime(), "video/mp4");
+
+        // A name that already says what the file is stays as it is.
+        let name = |media: MediaType, listed| media.file_name(listed);
+        assert_eq!(
+            name(MediaType::Matroska, Some("Film.mkv")).as_deref(),
+            Some("Film.mkv")
+        );
+        assert_eq!(
+            name(MediaType::Mp4, Some("Film.mkv · 22 GB")).as_deref(),
+            Some("Film.mkv · 22 GB.mp4")
+        );
+        assert_eq!(
+            name(MediaType::Matroska, None).as_deref(),
+            Some("video.mkv")
+        );
+        assert_eq!(
+            name(MediaType::Mp4, Some("  ")).as_deref(),
+            Some("video.mp4")
+        );
+        assert_eq!(
+            name(MediaType::Unknown, Some("Film")).as_deref(),
+            Some("Film")
+        );
+        assert_eq!(name(MediaType::Unknown, None), None);
     }
 
     #[test]
