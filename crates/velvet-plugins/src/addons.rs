@@ -314,6 +314,8 @@ pub enum AddonUrlError {
     Userinfo,
     Query,
     NoHost,
+    /// Port 0 is not a destination.
+    Port,
     LocalHostname,
     PrivateAddress,
     ForbiddenAddress,
@@ -333,6 +335,7 @@ impl std::fmt::Display for AddonUrlError {
             Self::Userinfo => "addon URL must not contain a username or password",
             Self::Query => "addon URL must not contain a ?query string",
             Self::NoHost => "addon URL has no host",
+            Self::Port => "addon URL must not use port 0",
             Self::LocalHostname => {
                 "local or single-label hostnames need allow_private_network on the brain host"
             }
@@ -389,6 +392,9 @@ pub fn normalize_addon_url(raw: &str, scope: NetworkScope) -> Result<AddonUrl, A
         None => {}
     }
     url.set_fragment(None);
+    if url.port() == Some(0) {
+        return Err(AddonUrlError::Port);
+    }
     check_host(&url, scope)?;
     if url.cannot_be_a_base() {
         return Err(AddonUrlError::Unparseable);
@@ -413,8 +419,14 @@ pub(crate) fn check_host(url: &Url, scope: NetworkScope) -> Result<(), AddonUrlE
     match url.host() {
         None => Err(AddonUrlError::NoHost),
         Some(Host::Domain(domain)) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            if domain.is_empty() {
+            // One trailing dot is the DNS root. Anything left ending in a
+            // dot has an empty label: not a name to hand to a resolver, and
+            // never the same host as its dotless spelling.
+            let domain = domain
+                .strip_suffix('.')
+                .unwrap_or(domain)
+                .to_ascii_lowercase();
+            if domain.is_empty() || domain.ends_with('.') {
                 Err(AddonUrlError::NoHost)
             } else if scope == NetworkScope::Public && is_local_hostname(&domain) {
                 Err(AddonUrlError::LocalHostname)
@@ -473,7 +485,9 @@ const METADATA_V6: [u16; 8] = [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
 /// Private-network opt-in still refuses link-local (169.254/16 cloud
 /// metadata, fe80::/10), known metadata addresses, unspecified, multicast,
 /// broadcast and reserved space, and IPv6 forms that can smuggle those
-/// (IPv4-compatible, NAT64, Teredo; 6to4 is judged by its embedded IPv4).
+/// (IPv4-compatible, IPv4-translated `::ffff:0:0/96`, NAT64, Teredo; 6to4
+/// is judged by its embedded IPv4), plus deprecated site-local `fec0::/10`
+/// and the discard prefix `100::/64`.
 pub(crate) fn private_scope_ip_allowed(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -502,7 +516,10 @@ pub(crate) fn private_scope_ip_allowed(ip: IpAddr) -> bool {
             !(v6.is_unspecified()
                 || v6.is_multicast()
                 || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
                 || seg[..6] == [0; 6]
+                || seg[..6] == [0, 0, 0, 0, 0xffff, 0]
+                || seg[..4] == [0x0100, 0, 0, 0]
                 || (seg[0] == 0x64 && seg[1] == 0xff9b)
                 || (seg[0] == 0x2001 && seg[1] == 0)
                 || seg == METADATA_V6)
@@ -1785,24 +1802,32 @@ impl std::fmt::Debug for PlaybackLink {
 }
 
 /// The scope a playback link is held to. Only a link on the addon's own
-/// host and port inherits a private-network opt-in: an aggregator passing
-/// through an upstream addon's link (or a hostile one naming a router or
-/// `127.0.0.1`) never turns the opt-in into a LAN-wide GET.
+/// origin (scheme, host and port) inherits a private-network opt-in: an
+/// aggregator passing through an upstream addon's link (or a hostile one
+/// naming a router or `127.0.0.1`) never turns the opt-in into a LAN-wide
+/// GET, and an https addon never gets a plain http link on its own port.
 pub(crate) fn link_scope(base: &AddonUrl, scope: NetworkScope, link: &Url) -> NetworkScope {
-    if scope == NetworkScope::PrivateOptIn
-        && host_key(link) == host_key(&base.base)
-        && link.port_or_known_default() == base.base.port_or_known_default()
-    {
+    if scope == NetworkScope::PrivateOptIn && same_origin(link, &base.base) {
         NetworkScope::PrivateOptIn
     } else {
         NetworkScope::Public
     }
 }
 
-/// Lower-cased host without a trailing dot, for same-host comparisons.
-fn host_key(url: &Url) -> Option<String> {
+/// Same scheme, host ([`host_key`]) and effective port.
+pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && host_key(a).is_some()
+        && host_key(a) == host_key(b)
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Lower-cased host without its trailing root dot, for same-host
+/// comparisons. At most one dot is dropped: `host..` has an empty label and
+/// is never the same host as `host`.
+pub(crate) fn host_key(url: &Url) -> Option<String> {
     url.host_str()
-        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .map(|h| h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase())
 }
 
 /// An addon-supplied link (playback or subtitle) the host may request later:
@@ -1823,13 +1848,14 @@ pub(crate) fn admit_link(
     (url.as_str().len() <= max_bytes && link_reachable(&url, scope)).then_some(url)
 }
 
-/// Scheme, userinfo and host checks for a link held to `scope`.
+/// Scheme, userinfo, port and host checks for a link held to `scope`.
 pub(crate) fn link_reachable(url: &Url, scope: NetworkScope) -> bool {
     let scheme_ok =
         url.scheme() == "https" || (url.scheme() == "http" && scope == NetworkScope::PrivateOptIn);
     scheme_ok
         && url.username().is_empty()
         && url.password().is_none()
+        && url.port() != Some(0)
         && check_host(url, scope).is_ok()
 }
 
@@ -2978,6 +3004,98 @@ mod tests {
         ] {
             assert!(private_scope_ip_allowed(ok.parse().unwrap()), "{ok}");
         }
+    }
+
+    /// The private-network opt-in covers the addon's own origin and nothing
+    /// that merely looks like it: not the same host and port over another
+    /// scheme, not an IPv6 spelling of a refused address, not port 0, and
+    /// not a host with an empty trailing label.
+    #[test]
+    fn link_rules_hold_scheme_ipv6_forms_port_zero_and_trailing_dots() {
+        // An https addon on a private address cannot emit a plain http link
+        // on the same host and port.
+        let tls = normalize_addon_url("https://192.168.1.20:8443/cfg", NetworkScope::PrivateOptIn)
+            .unwrap();
+        let admit = |base: &AddonUrl, raw: &str| {
+            admit_link(base, NetworkScope::PrivateOptIn, raw, MAX_LINK_BYTES).is_some()
+        };
+        assert!(admit(&tls, "https://192.168.1.20:8443/play/a"));
+        assert!(!admit(&tls, "http://192.168.1.20:8443/play/a"));
+        let downgrade = Url::parse("http://192.168.1.20:8443/play/a").unwrap();
+        assert_eq!(
+            link_scope(&tls, NetworkScope::PrivateOptIn, &downgrade),
+            NetworkScope::Public
+        );
+        let plain =
+            normalize_addon_url("http://aio.lan:8000/cfg", NetworkScope::PrivateOptIn).unwrap();
+        assert!(admit(&plain, "http://aio.lan:8000/play/a"));
+        assert!(!admit(&plain, "https://aio.lan:8000/play/a"));
+
+        // IPv4-translated (::ffff:0:0/96), site-local (fec0::/10) and the
+        // discard prefix (100::/64) are refused even with the opt-in.
+        for bad in [
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:192.168.1.1",
+            "::ffff:0:a9fe:a9fe",
+            "fec0::1",
+            "feff:ffff::1",
+            "100::1",
+            "100::ffff:ffff:ffff:ffff",
+        ] {
+            assert!(!private_scope_ip_allowed(bad.parse().unwrap()), "{bad}");
+        }
+        for ok in ["fd00::1", "::1", "::ffff:192.168.1.1", "100:0:0:1::1"] {
+            assert!(private_scope_ip_allowed(ok.parse().unwrap()), "{ok}");
+        }
+        for bad in [
+            "http://[::ffff:0:a9fe:a9fe]/",
+            "http://[fec0::1]:8000/",
+            "http://[100::1]/",
+        ] {
+            assert_eq!(private(bad), Err(AddonUrlError::ForbiddenAddress), "{bad}");
+        }
+
+        // Port 0 is never a destination.
+        assert_eq!(private("http://aio.lan:0/cfg"), Err(AddonUrlError::Port));
+        assert_eq!(
+            public("https://aio.example.com:0/cfg"),
+            Err(AddonUrlError::Port)
+        );
+        let public_base =
+            normalize_addon_url("https://aio.example.com/cfg", NetworkScope::Public).unwrap();
+        assert!(admit(&public_base, "https://cdn.example.com/f.mkv"));
+        assert!(!admit(&public_base, "https://cdn.example.com:0/f.mkv"));
+
+        // One trailing dot is the DNS root and names the same host; a second
+        // one is an empty label, which is neither the addon's host nor a
+        // host at all.
+        assert!(admit(&plain, "http://aio.lan.:8000/play/a"));
+        assert!(!admit(&plain, "http://aio.lan..:8000/play/a"));
+        let doubled = Url::parse("http://aio.lan..:8000/play/a").unwrap();
+        assert_eq!(doubled.host_str(), Some("aio.lan.."));
+        assert_eq!(
+            link_scope(&plain, NetworkScope::PrivateOptIn, &doubled),
+            NetworkScope::Public
+        );
+        assert_eq!(
+            private("http://aio.lan..:8000/cfg"),
+            Err(AddonUrlError::NoHost)
+        );
+        assert_eq!(
+            public("https://aio.example.com../cfg"),
+            Err(AddonUrlError::NoHost)
+        );
+        assert!(!admit(&public_base, "https://cdn.example.com../f.mkv"));
+        assert!(crate::transport::same_origin_hop_allowed(
+            &Url::parse("http://aio.lan:8000/a").unwrap(),
+            &Url::parse("http://aio.lan.:8000/b").unwrap(),
+            1
+        ));
+        assert!(!crate::transport::same_origin_hop_allowed(
+            &Url::parse("http://aio.lan:8000/a").unwrap(),
+            &Url::parse("http://aio.lan..:8000/b").unwrap(),
+            1
+        ));
     }
 
     struct Fixed(u16, &'static str);

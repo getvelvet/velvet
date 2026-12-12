@@ -410,19 +410,14 @@ pub(crate) fn redirect_hop_allowed(original: &Url, next: &Url, previous_hops: us
 /// Addon redirects: within the hop budget, same scheme + host + port, no
 /// userinfo. Unlike [`redirect_hop_allowed`] this keeps `http` for
 /// private-network addons (the original URL already passed the scope check).
+/// Hosts compare without their one trailing root dot (`host..` is another
+/// host).
 pub(crate) fn same_origin_hop_allowed(original: &Url, next: &Url, previous_hops: usize) -> bool {
     if previous_hops > MAX_REDIRECT_HOPS || !next.username().is_empty() || next.password().is_some()
     {
         return false;
     }
-    let host = |u: &Url| {
-        u.host_str()
-            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-    };
-    original.scheme() == next.scheme()
-        && host(original).is_some()
-        && host(original) == host(next)
-        && original.port_or_known_default() == next.port_or_known_default()
+    crate::addons::same_origin(original, next)
 }
 
 /// Name lookup behind [`ScopedResolver`] (swappable in tests to simulate DNS
