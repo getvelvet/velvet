@@ -1718,7 +1718,12 @@ jobs:
           assert doctor.get("brain_reachable") is True, doctor
           assert doctor.get("config_ok") is True, doctor
           assert d_plugins == expected, f"doctor plugins {d_plugins} != {expected}"
+          ffmpeg = doctor.get("host", {}).get("ffmpeg", {})
+          assert ffmpeg.get("available") is True, f"ffmpeg missing in container doctor: {ffmpeg}"
+          assert ffmpeg.get("version"), f"ffmpeg version missing in container doctor: {ffmpeg}"
           PY
+          ffmpeg_ver="$(docker exec "$SMOKE_NAME" ffmpeg -hide_banner -version)"
+          printf '%s\n' "${ffmpeg_ver%%$'\n'*}"
           remote_html="$(curl -fsS "http://127.0.0.1:$SMOKE_PORT/remote")"
           grep -q '<html' <<< "$remote_html"
           docker exec "$SMOKE_NAME" ls -l /usr/share/velvet/plugins
@@ -1805,7 +1810,12 @@ jobs:
           assert doctor.get("brain_reachable") is True, doctor
           assert doctor.get("config_ok") is True, doctor
           assert d_plugins == expected, f"doctor plugins {d_plugins} != {expected}"
+          ffmpeg = doctor.get("host", {}).get("ffmpeg", {})
+          assert ffmpeg.get("available") is True, f"ffmpeg missing in container doctor: {ffmpeg}"
+          assert ffmpeg.get("version"), f"ffmpeg version missing in container doctor: {ffmpeg}"
           PY
+          ffmpeg_ver="$(docker exec "$SMOKE_NAME" ffmpeg -hide_banner -version)"
+          printf '%s\n' "${ffmpeg_ver%%$'\n'*}"
           remote_html="$(curl -fsS "http://127.0.0.1:$SMOKE_PORT/remote")"
           grep -q '<html' <<< "$remote_html"
           docker exec "$SMOKE_NAME" ls -l /usr/share/velvet/plugins

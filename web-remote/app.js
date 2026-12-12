@@ -1762,7 +1762,12 @@
     const view = catchRowFor(device, plan);
     const truth = view?.truth || "Checking what plays here…";
     setText($("watch-ready-truth"), truth);
-    setText($("watch-ready-note"), `Pauses ${device?.name || "the TV"} and picks up right where you are.`);
+    const readyNote = plan?.preview?.handoff_reason === "ffmpeg_missing"
+      ? "Install FFmpeg on your Velvet Brain to play in this browser, or open an external player link here."
+      : plan?.preview?.lane === "handoff"
+        ? `${device?.name || "The TV"} keeps playing until you open this print in another app.`
+        : `Pauses ${device?.name || "the TV"} and picks up right where you are.`;
+    setText($("watch-ready-note"), readyNote);
     const commitLabel = $("watch-ready-commit-label");
     const rawTitle = view?.title || "Watch here";
     const splitAt = rawTitle.indexOf(" · ");
@@ -11792,8 +11797,13 @@
     const facts = element("dl", "facts");
     if (Number.isFinite(d.uptime_secs)) fact(facts, "Uptime", uptime(d.uptime_secs));
     if (d.ranker) fact(facts, "Ranker", d.ranker);
-    if (d.ffmpeg?.version || typeof d.ffmpeg?.available === "boolean") {
-      fact(facts, "FFmpeg", d.ffmpeg.available ? (d.ffmpeg.version || "Available") : "Not found");
+    if (typeof d.ffmpeg === "string" && d.ffmpeg.trim()) {
+      fact(facts, "FFmpeg", d.ffmpeg.trim());
+    } else if (d.ffmpeg && typeof d.ffmpeg === "object" && (d.ffmpeg.version || typeof d.ffmpeg.available === "boolean")) {
+      const available = typeof d.ffmpeg.available === "boolean" ? d.ffmpeg.available : Boolean(d.ffmpeg.version);
+      fact(facts, "FFmpeg", available ? (d.ffmpeg.version || "Available") : "Not found (needed for browser playback)");
+    } else {
+      fact(facts, "FFmpeg", "Not found (needed for browser playback)");
     }
     if (d.lan_url) fact(facts, "LAN", d.lan_url);
     if (d.tailscale_url) {
@@ -13137,6 +13147,14 @@
     return caps;
   }
 
+  /** Stage message shown when a Watch Here session hands off to an external player. */
+  function handoffHoldText(session) {
+    if (session?.handoff_reason === "ffmpeg_missing") {
+      return "Browser playback needs FFmpeg on your Velvet Brain. Install FFmpeg and restart it, or open this print below.";
+    }
+    return session?.truth || "This print plays best in another app";
+  }
+
   /** How this screen plays a session: the file itself, native HLS, the MSE feeder, or another app. */
   function watchLaneFor(session, caps, supports = mseSupports) {
     if (!session?.url) return { kind: "handoff" };
@@ -13830,7 +13848,7 @@
     const lane = watchLaneFor(session, screenCaps());
     watch.lane = lane;
     if (lane.kind === "handoff") {
-      setHold(session.truth || "This print plays best in another app");
+      setHold(handoffHoldText(session));
       renderWatch();
       return;
     }
@@ -16304,6 +16322,7 @@
       progressBody,
       screenCaps,
       watchLaneFor,
+      handoffHoldText,
       parseMediaPlaylist,
       segmentIndexAt,
       playerIdFor,

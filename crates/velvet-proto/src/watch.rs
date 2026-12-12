@@ -236,10 +236,28 @@ pub enum WatchLane {
     Unavailable,
 }
 
+/// Why a print fell back to an external player instead of playing in the browser.
+/// Additive wire hint; unknown values deserialize to [`HandoffReason::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffReason {
+    /// Velvet Brain does not have FFmpeg available to repackage this print for the browser.
+    FfmpegMissing,
+    /// This print's codec, HDR/Dolby Vision format, or container needs an external player here.
+    IncompatibleMedia,
+    /// This browser lacks the playback APIs required to play this print in-browser.
+    BrowserUnsupported,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlanPreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<WatchLane>,
+    /// Why a `handoff` lane couldn't play in the browser (`None` on browser-playable lanes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_reason: Option<HandoffReason>,
     /// A short print label ("4K HDR10 · Atmos", "1080p").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub print: Option<String>,
@@ -402,6 +420,9 @@ pub struct WatchSession {
     /// The playhead lease id this screen reports progress under once it claims.
     pub playback_id: String,
     pub lane: WatchLane,
+    /// Why a `handoff` lane couldn't play in the browser (`None` on browser-playable lanes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_reason: Option<HandoffReason>,
     /// Brain-relative media URL: an HLS playlist (`remux`) or ranged file (`direct`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -593,6 +614,49 @@ mod tests {
         assert_eq!(unknown_sub.origin, Some(SubtitleOrigin::Unknown));
         assert_eq!(unknown_sub.role, Some(SubtitleRole::Unknown));
         assert!(!unknown_sub.progressive);
+    }
+
+    #[test]
+    fn handoff_reason_is_additive_and_forward_compatible() {
+        let legacy_preview: PlanPreview = serde_json::from_value(json!({
+            "lane": "handoff",
+            "truth": "This print plays best in VLC"
+        }))
+        .unwrap();
+        assert_eq!(legacy_preview.handoff_reason, None);
+        assert!(
+            to_value(&legacy_preview)
+                .unwrap()
+                .get("handoff_reason")
+                .is_none()
+        );
+
+        let ffmpeg_missing = PlanPreview {
+            lane: Some(WatchLane::Handoff),
+            handoff_reason: Some(HandoffReason::FfmpegMissing),
+            truth: Some("Needs FFmpeg on Velvet Brain · Open in VLC".into()),
+            ..Default::default()
+        };
+        let wire = to_value(&ffmpeg_missing).unwrap();
+        assert_eq!(wire["handoff_reason"], "ffmpeg_missing");
+        assert_eq!(
+            serde_json::from_value::<PlanPreview>(wire).unwrap(),
+            ffmpeg_missing
+        );
+
+        let future_session: WatchSession = serde_json::from_value(json!({
+            "sid": "s1",
+            "playback_id": "p1",
+            "lane": "handoff",
+            "handoff_reason": "some_future_reason",
+            "start_secs": 0.0,
+            "title": "Dune",
+            "truth": "This print plays best in VLC",
+            "media_id": "movie:1",
+            "idle_secs": 60
+        }))
+        .unwrap();
+        assert_eq!(future_session.handoff_reason, Some(HandoffReason::Unknown));
     }
 
     #[test]

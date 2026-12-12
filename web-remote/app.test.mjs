@@ -6589,3 +6589,86 @@ test("Media Server test feedback shows safety/format limit hint for size cap fai
   await settle();
   assert.match(byClass(add.testSlot, "slot-feedback-hint")[0]?.textContent || "", /online and reachable/i);
 });
+
+test("Watch Here and Diagnostics distinguish missing FFmpeg from incompatible media", async () => {
+  const mkvPlan = {
+    plan_id: "plan-ffmpeg",
+    expires_at: "2099-01-01T00:00:00Z",
+    intent: "catch",
+    risk: "medium",
+    effects: [],
+    preconditions: { room_rev: 1, online: true },
+    preview: {
+      lane: "handoff",
+      handoff_reason: "ffmpeg_missing",
+      truth: "Needs FFmpeg on Velvet Brain · Open in VLC",
+      start_secs: 60,
+    },
+  };
+  const mkvSession = {
+    ...SESSION,
+    lane: "handoff",
+    handoff_reason: "ffmpeg_missing",
+    url: undefined,
+    truth: "Needs FFmpeg on Velvet Brain · Open in VLC",
+  };
+  let diagPayload = {
+    version: "0.1.0",
+    brain_name: "Brain",
+    uptime_secs: 42,
+    ranker: "goose-c",
+    plugins: [],
+    devices: [TV],
+  };
+
+  const { remote } = watchRemote(catchRoutes({
+    "POST /api/v1/plans": () => [200, mkvPlan],
+    "POST /api/v1/plans/plan-ffmpeg/commit": () => [200, {
+      plan_id: "plan-ffmpeg",
+      command_id: "cmd-1",
+      state: "confirmed",
+      watch: mkvSession,
+    }],
+    "GET /api/v1/watch/s1": () => [200, mkvSession],
+    "GET /api/v1/diagnostics": () => [200, diagPayload],
+  }), { dom: true });
+  const { api } = remote;
+
+  // Helper copy distinguishes missing FFmpeg from codec incompatibility and legacy servers.
+  assert.match(api.handoffHoldText(mkvSession), /FFmpeg on your Velvet Brain/);
+  assert.equal(
+    api.handoffHoldText({ lane: "handoff", handoff_reason: "incompatible_media", truth: "This print plays best in VLC" }),
+    "This print plays best in VLC",
+  );
+  assert.equal(api.handoffHoldText({ lane: "handoff" }), "This print plays best in another app");
+
+  await api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+
+  // Pre-catch row and Watch Ready confirmation show the actionable FFmpeg truth before opening the player.
+  assert.equal(remote.elementById("catch-truth").textContent, "Needs FFmpeg on Velvet Brain · Open in VLC");
+  remote.elementById("mode-here").dispatch("click");
+  await settle();
+  assert.equal(remote.elementById("watch-ready-truth").textContent, "Needs FFmpeg on Velvet Brain · Open in VLC");
+  assert.match(remote.elementById("watch-ready-note").textContent, /Install FFmpeg on your Velvet Brain/);
+
+  // Committing enters handoff state with the clear stage message instead of generic VLC-only text.
+  remote.elementById("watch-ready-commit").dispatch("click");
+  await settle();
+  assert.equal(remote.elementById("watch").dataset.state, "handoff");
+  assert.equal(remote.elementById("watch-truth").textContent, "Needs FFmpeg on Velvet Brain · Open in VLC");
+  assert.match(remote.elementById("watch-hold").textContent, /Browser playback needs FFmpeg on your Velvet Brain/);
+
+  // Diagnostics renders both missing FFmpeg (omitted string field) and present FFmpeg (string version).
+  api.openSetupSheet("diagnostics");
+  await settle();
+  await settle();
+  assert.match(textOf(remote.elementById("diag-content")), /FFmpeg.*Not found \(needed for browser playback\)/);
+
+  diagPayload = { ...diagPayload, ffmpeg: "ffmpeg version 5.1.9-0+deb12u1" };
+  api.setActiveSetupTab("diagnostics", { load: true });
+  await settle();
+  await settle();
+  assert.match(textOf(remote.elementById("diag-content")), /FFmpeg.*ffmpeg version 5\.1\.9-0\+deb12u1/);
+});

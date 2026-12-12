@@ -221,9 +221,10 @@ LABEL org.opencontainers.image.title="velvet-brain" \
       org.opencontainers.image.version="${VERSION}"
 
 # ca-certificates: HTTPS to catalogs/debrid CDNs. curl: HEALTHCHECK + debugging.
+# ffmpeg: Watch Here MKV/audio remuxing into fMP4 HLS for browser/phone playback.
 # tini: PID 1 that forwards SIGTERM so `docker stop` is clean and fast.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl tini \
+ && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg tini \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid "${VELVET_GID}" velvet \
  && useradd --uid "${VELVET_UID}" --gid velvet --home-dir /config --no-create-home \

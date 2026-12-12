@@ -31,6 +31,20 @@ pub struct FfmpegInfo {
     pub path: PathBuf,
     /// First line of `ffmpeg -version` (diagnostics only).
     pub version: String,
+    /// True when this `ffmpeg` binary supports `-readrate_initial_burst` (FFmpeg 6.1+).
+    /// Older builds (such as Debian Bookworm's FFmpeg 5.1) omit `-readrate` /
+    /// `-readrate_initial_burst` and rely on Velvet's closed-loop loopback pacing so
+    /// startup stays instant instead of failing with an unrecognized option.
+    pub supports_readrate_initial_burst: bool,
+}
+
+/// Detect whether `ffmpeg -hide_banner -h long` advertises `-readrate_initial_burst`.
+pub(crate) fn parse_readrate_initial_burst_support(help_output: &str) -> bool {
+    help_output.lines().any(|line| {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|tok| tok == "-readrate_initial_burst")
+    })
 }
 
 /// Find and probe `ffmpeg` (`VELVET_FFMPEG`, `PATH`, and macOS Homebrew fallbacks). `None` when absent.
@@ -59,7 +73,27 @@ pub async fn probe_ffmpeg() -> Option<FfmpegInfo> {
         .chars()
         .take(120)
         .collect();
-    Some(FfmpegInfo { path, version })
+    let supports_readrate_initial_burst = tokio::time::timeout(
+        Duration::from_secs(3),
+        process::tokio_command(&path)
+            .arg("-hide_banner")
+            .arg("-h")
+            .arg("long")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .filter(|out| out.status.success())
+    .is_some_and(|out| parse_readrate_initial_burst_support(&String::from_utf8_lossy(&out.stdout)));
+    Some(FfmpegInfo {
+        path,
+        version,
+        supports_readrate_initial_burst,
+    })
 }
 
 /// One remux generation's inputs (all brain-owned).
@@ -78,6 +112,10 @@ pub struct RemuxArgs {
     pub audio_channels: Option<u8>,
     pub playlist: PlaylistKind,
     pub out_dir: PathBuf,
+    /// Emit `-readrate 2 -readrate_initial_burst 36` when supported by the probed `ffmpeg`
+    /// binary (FFmpeg 6.1+). When false (e.g. Debian Bookworm FFmpeg 5.1), omit both flags
+    /// so startup bursts immediately while the loopback relay enforces closed-loop pacing.
+    pub pace_readrate: bool,
 }
 
 /// The dialogue-forward night mix: centre-weighted stereo, then gentle compression and
@@ -110,14 +148,18 @@ pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
         "http,tcp",
         "-rw_timeout",
         "10000000",
-        "-readrate",
-        "2",
-        "-readrate_initial_burst",
-        "36",
     ]
     .iter()
     .map(|s| (*s).to_string())
     .collect();
+    if args.pace_readrate {
+        argv.extend([
+            "-readrate".into(),
+            "2".into(),
+            "-readrate_initial_burst".into(),
+            "36".into(),
+        ]);
+    }
     if let Some(seek) = args.seek_secs.filter(|s| *s > 0.0) {
         argv.extend([
             "-noaccurate_seek".into(),
@@ -311,6 +353,7 @@ mod tests {
             audio_channels: Some(6),
             playlist: PlaylistKind::Vod,
             out_dir: PathBuf::from("/data/watch/s1/gen-2"),
+            pace_readrate: true,
         }
     }
 
@@ -369,5 +412,29 @@ mod tests {
             night_filter(Some(2)).split(',').next(),
             Some("aformat=channel_layouts=stereo")
         );
+    }
+
+    #[test]
+    fn older_ffmpeg_without_readrate_burst_omits_readrate_flags_cleanly() {
+        let argv = remux_argv(&RemuxArgs {
+            pace_readrate: false,
+            ..args()
+        });
+        let joined = argv.join(" ");
+        assert!(joined.contains("-protocol_whitelist http,tcp"));
+        assert!(joined.contains("-rw_timeout 10000000"));
+        assert!(!joined.contains("-readrate"));
+        assert!(!joined.contains("-readrate_initial_burst"));
+
+        let bookworm_5_1_help = "\
+-re                 read input at native frame rate; equivalent to -readrate 1\n\
+-readrate speed     read input at specified rate\n";
+        assert!(!parse_readrate_initial_burst_support(bookworm_5_1_help));
+
+        let modern_6_1_plus_help = "\
+-readrate <speed>   read input at specified rate\n\
+-readrate_initial_burst <seconds>  The initial amount of input to burst read\n";
+        assert!(parse_readrate_initial_burst_support(modern_6_1_plus_help));
+        assert!(!parse_readrate_initial_burst_support(""));
     }
 }

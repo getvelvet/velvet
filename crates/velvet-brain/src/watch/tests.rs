@@ -550,6 +550,7 @@ fn fake(name: &str, body: &str) -> Fake {
     service.set_ffmpeg_for_tests(Some(FfmpegInfo {
         path: script,
         version: "fake".into(),
+        supports_readrate_initial_burst: true,
     }));
     service.set_startup_deadline_for_tests(Duration::from_millis(600));
     Fake { service, data, log }
@@ -585,6 +586,7 @@ impl Fake {
                 audio: lanes::AudioPlan::Aac { night: false },
                 playlist,
             },
+            handoff_reason: None,
             truth: "Same print · Stereo for headphones".into(),
             print: String::new(),
             mime: Some("video/mp4; codecs=\"avc1.64001f,mp4a.40.2\"".into()),
@@ -991,6 +993,7 @@ async fn catch_and_audio_routes_preserve_track_choices_and_restart_remuxes() {
                 lane: Lane::Direct {
                     via: lanes::DirectVia::Brain,
                 },
+                handoff_reason: None,
                 truth: String::new(),
                 print: String::new(),
                 mime: None,
@@ -1125,6 +1128,7 @@ async fn an_ffmpeg_that_exits_at_once_fails_fast_without_looping_or_leaking() {
     missing.set_ffmpeg_for_tests(Some(FfmpegInfo {
         path: rig.data.join("no-such-ffmpeg"),
         version: "x".into(),
+        supports_readrate_initial_burst: true,
     }));
     let unstartable = Fake {
         service: missing.clone(),
@@ -1705,9 +1709,24 @@ fn browser_shortlist_reserves_lightest_over_cap_fallback_and_excludes_hard_vetoe
         ),
         cand("cam_bad", 500_000_000, i32::MIN, velvet_ranker::VETO_CAM),
     ];
-    let picked = routes::browser_shortlist(&list, &screen);
+    let picked = routes::browser_shortlist(&list, &screen, true);
     let ids: Vec<&str> = picked.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(ids, vec!["ok1", "ok2", "heavy_light"]);
+
+    // Without FFmpeg, a direct-playable MP4 is prioritized ahead of 3 MKVs so auto-pick
+    // never crowds out a browser-playable print.
+    let mut mp4_cand = cand("mp4_direct", 1_400_000_000, 90, 0);
+    mp4_cand.filename = Some("Movie.2024.1080p.WEB-DL.H264.AAC.mp4".into());
+    let no_ffmpeg_list = vec![
+        cand("mkv1", 1_000_000_000, 120, 0),
+        cand("mkv2", 1_100_000_000, 110, 0),
+        cand("mkv3", 1_200_000_000, 100, 0),
+        mp4_cand,
+    ];
+    let picked_no_ffmpeg = routes::browser_shortlist(&no_ffmpeg_list, &screen, false);
+    assert_eq!(picked_no_ffmpeg[0].id, "mp4_direct");
+    let picked_with_ffmpeg = routes::browser_shortlist(&no_ffmpeg_list, &screen, true);
+    assert_eq!(picked_with_ffmpeg[0].id, "mkv1");
 
     // Sole over-link cached print still plays (never empty / NO_SOURCE), while CAM stays excluded.
     let sole = vec![
@@ -1719,7 +1738,7 @@ fn browser_shortlist_reserves_lightest_over_cap_fallback_and_excludes_hard_vetoe
             velvet_ranker::VETO_OVER_LINK,
         ),
     ];
-    let picked_sole = routes::browser_shortlist(&sole, &screen);
+    let picked_sole = routes::browser_shortlist(&sole, &screen, true);
     assert_eq!(picked_sole.len(), 1);
     assert_eq!(picked_sole[0].id, "only_remux");
 
@@ -2138,6 +2157,7 @@ async fn embedded_mkv_subtitles_serve_windowed_vtt_hls_segments_and_keep_idle_cl
                     },
                     audio: AudioPlan::Copy,
                 },
+                handoff_reason: None,
                 truth: "Same print".into(),
                 print: "1080p".into(),
                 mime: Some("video/mp4; codecs=\"avc1.640028,mp4a.40.2\"".into()),
@@ -2723,4 +2743,369 @@ async fn event_remux_paces_lead_prunes_behind_and_bounds_scratch() {
     );
 
     rig.service.shutdown().await;
+}
+
+#[tokio::test]
+async fn real_ffmpeg_remux_without_readrate_burst_matches_bookworm_5_1_argv() {
+    let Some(mut info) = supervisor::probe_ffmpeg().await else {
+        eprintln!("skipping: no usable ffmpeg on this machine");
+        return;
+    };
+    let dir = scratch("bookworm-5-1");
+    let mkv = dir.join("avc-aac.mkv");
+    let status = tokio::process::Command::new(&info.path)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "12",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "48",
+            "-keyint_min",
+            "48",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-cluster_time_limit",
+            "2000",
+        ])
+        .arg(&mkv)
+        .status()
+        .await;
+    if !matches!(status, Ok(s) if s.success()) {
+        eprintln!("skipping: ffmpeg/libx264 unavailable");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let size_bytes = std::fs::metadata(&mkv).unwrap().len();
+    let url = serve_file(mkv.clone()).await;
+    let prober = crate::preflight::Prober::for_local_testing();
+    let report = prober.probe(&url, &[]).await.unwrap();
+    let facts = lanes::SourceFacts::from_container(&report.facts, None);
+    let read = prober
+        .read_cue_index(&url, &[], Duration::from_secs(5))
+        .await;
+    let keyframes_ms = read
+        .ok()
+        .map(|cue| cue.index.keyframes_ms)
+        .filter(|ks| ks.len() >= 2);
+    assert!(
+        keyframes_ms.is_some(),
+        "fixture MKV must carry >=2 Cues keyframes for VOD remux"
+    );
+
+    // Simulate Debian Bookworm FFmpeg 5.1 (no `-readrate_initial_burst` option).
+    info.supports_readrate_initial_burst = false;
+    let service = Arc::new(WatchService::new(&dir.join("data")).unwrap());
+    service.set_allow_private(true);
+    service.set_ffmpeg_for_tests(Some(info));
+
+    let plan = lanes::plan_lane(
+        &facts,
+        &chrome(),
+        &Env {
+            ffmpeg: true,
+            locality: Locality::Lan,
+        },
+        false,
+    );
+    assert!(matches!(plan.lane, Lane::Remux { .. }));
+    assert_eq!(plan.handoff_reason, None);
+    assert_eq!(plan.truth, "Same print");
+
+    let duration_secs = facts.duration_ms.map(|ms| ms as f64 / 1000.0);
+    let source = SourceRecord::new(
+        "bookworm-mkv".into(),
+        url,
+        vec![],
+        Some("avc-aac.mkv".into()),
+        Some(size_bytes),
+        None,
+        None,
+        (Some("movie:25".into()), None, None),
+    )
+    .with_facts(&facts);
+    let session = service
+        .create_session(NewSession {
+            source,
+            plan,
+            keyframes_ms,
+            cue_index: None,
+            start_secs: 0.0,
+            meta: SessionMeta {
+                title: "Issue 25 MKV".into(),
+                media_id: "movie:25".into(),
+                duration_secs,
+                ..Default::default()
+            },
+            owner_principal: "lan:test".into(),
+            playback_id: "pb-25".into(),
+            audio_channels: Some(2),
+            debrid_lease: None,
+        })
+        .unwrap();
+
+    let init = service.vod_file(&session, None).await.unwrap();
+    let init_bytes = read_scratch(init).await.unwrap();
+    assert!(init_bytes.windows(4).any(|w| w == b"ftyp"));
+    assert!(init_bytes.windows(4).any(|w| w == b"moov"));
+
+    let seg0 = service.vod_file(&session, Some(0)).await.unwrap();
+    let seg0_bytes = read_scratch(seg0).await.unwrap();
+    assert!(seg0_bytes.windows(4).any(|w| w == b"moof"));
+    assert!(seg0_bytes.windows(4).any(|w| w == b"mdat"));
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn issue_25_mkv_without_ffmpeg_reports_ffmpeg_missing_in_plan_and_session() {
+    use velvet_proto::{
+        CommitResponse, DeviceProfile, HandoffReason, NowPlayingState, PlanResponse, RemoteEvent,
+        WatchLane,
+    };
+
+    let Some(info) = supervisor::probe_ffmpeg().await else {
+        eprintln!("skipping: no usable ffmpeg on this machine");
+        return;
+    };
+    let dir = scratch("issue-25-no-ffmpeg");
+    let mkv = dir.join("sample.mkv");
+    let status = tokio::process::Command::new(&info.path)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ])
+        .arg(&mkv)
+        .status()
+        .await;
+    if !matches!(status, Ok(s) if s.success()) {
+        eprintln!("skipping: ffmpeg/libx264 unavailable");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let size_bytes = std::fs::metadata(&mkv).unwrap().len();
+    let url = serve_file(mkv.clone()).await;
+    let prober = crate::preflight::Prober::for_local_testing();
+    let mkv_report = prober.probe(&url, &[]).await.unwrap();
+    let mkv_facts = lanes::SourceFacts::from_container(&mkv_report.facts, None);
+
+    let brain_data = dir.join("brain-data");
+    std::fs::create_dir_all(&brain_data).unwrap();
+    let config = crate::config::BrainConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: brain_data.clone(),
+        plugins_dir: brain_data.join("plugins"),
+        secrets_path: brain_data.join("secrets.toml"),
+        ..Default::default()
+    };
+    let state = Arc::new(
+        crate::BrainState::new(config, velvet_plugins::SecretConfig::default())
+            .await
+            .unwrap(),
+    );
+    state.watch.set_allow_private(true);
+    state.watch.set_ffmpeg_for_tests(None);
+
+    let tv_id = "tv-issue25";
+    let playback_id = "pb-mkv-25";
+    state.watch.remember_source(SourceRecord::new(
+        playback_id.into(),
+        url,
+        vec![],
+        Some("sample.mkv".into()),
+        Some(size_bytes),
+        None,
+        None,
+        (Some("movie:25".into()), None, None),
+    ));
+    state.watch.remember_probe(
+        playback_id,
+        ProbedSource {
+            facts: mkv_facts,
+            keyframes_ms: None,
+            cue_index: None,
+        },
+    );
+    let (tv, _rx) = state.hub.connect().unwrap();
+    state.hub.handle_event(
+        tv,
+        RemoteEvent::RegisterDevice {
+            profile: DeviceProfile::fire_tv_aftdct31(tv_id),
+        },
+    );
+    state.hub.handle_event(
+        tv,
+        RemoteEvent::DeviceState {
+            device_id: tv_id.into(),
+            device_name: "Living Room".into(),
+            screen: "player".into(),
+            telemetry: None,
+            now_playing: Some(NowPlayingState {
+                media_id: "movie:25".into(),
+                title: "Issue 25 Sample".into(),
+                subtitle: None,
+                position_secs: 10.0,
+                duration_secs: 4.0,
+                paused: false,
+                stream_badge: String::new(),
+                playback_id: Some(playback_id.into()),
+                next_episode: None,
+                skip_offer: None,
+                audio_track: None,
+                subtitle_track: None,
+                season: None,
+                episode: None,
+            }),
+        },
+    );
+
+    let brain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", brain_listener.local_addr().unwrap());
+    let brain_app = Router::new()
+        .merge(crate::plans::routes())
+        .merge(routes::control_routes())
+        .merge(routes::media_routes())
+        .with_state(state.clone());
+    let brain_task = tokio::spawn(async move {
+        let _ = axum::serve(brain_listener, brain_app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let plan: PlanResponse = client
+        .post(format!("{base}/api/v1/plans"))
+        .json(&serde_json::json!({
+            "intent": "catch",
+            "from": tv_id,
+            "screen": chrome(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plan.preview.lane, Some(WatchLane::Handoff));
+    assert_eq!(
+        plan.preview.handoff_reason,
+        Some(HandoffReason::FfmpegMissing)
+    );
+    assert_eq!(
+        plan.preview.truth.as_deref(),
+        Some("Needs FFmpeg on Velvet Brain · Open in VLC")
+    );
+
+    let commit: CommitResponse = client
+        .post(format!("{base}/api/v1/plans/{}/commit", plan.plan_id))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let watch = commit.watch.expect("handoff commit returns watch session");
+    assert_eq!(watch.lane, WatchLane::Handoff);
+    assert_eq!(watch.handoff_reason, Some(HandoffReason::FfmpegMissing));
+    assert_eq!(watch.truth, "Needs FFmpeg on Velvet Brain · Open in VLC");
+
+    // Rewrap the same H.264/AAC tracks into an MP4 sibling and verify catch upgrades to Direct
+    // even with FFmpeg still absent.
+    let mp4 = dir.join("sample.mp4");
+    let mp4_status = tokio::process::Command::new(&info.path)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
+        .arg(&mkv)
+        .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
+        .arg(&mp4)
+        .status()
+        .await
+        .unwrap();
+    assert!(mp4_status.success());
+    let mp4_size = std::fs::metadata(&mp4).unwrap().len();
+    let mp4_url = serve_file(mp4.clone()).await;
+    let mp4_report = prober.probe(&mp4_url, &[]).await.unwrap();
+    let mp4_facts = lanes::SourceFacts::from_container(&mp4_report.facts, Some(*b"avc1"));
+    state.watch.remember_source(SourceRecord::new(
+        "pb-mp4-sibling".into(),
+        mp4_url,
+        vec![],
+        Some("sample.mp4".into()),
+        Some(mp4_size),
+        None,
+        None,
+        (Some("movie:25".into()), None, None),
+    ));
+    state.watch.remember_probe(
+        "pb-mp4-sibling",
+        ProbedSource {
+            facts: mp4_facts,
+            keyframes_ms: None,
+            cue_index: None,
+        },
+    );
+    let sibling_plan: PlanResponse = client
+        .post(format!("{base}/api/v1/plans"))
+        .json(&serde_json::json!({
+            "intent": "catch",
+            "from": tv_id,
+            "screen": chrome(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sibling_plan.preview.lane, Some(WatchLane::Direct));
+    assert_eq!(sibling_plan.preview.handoff_reason, None);
+
+    state.watch.shutdown().await;
+    brain_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

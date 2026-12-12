@@ -132,7 +132,7 @@ decode (`ScreenCaps`) and what the print is (`crates/velvet-brain/src/watch/lane
 | --- | --- | --- |
 | `direct` | A verified, seekable MP4 whose codecs this screen decodes | "Same print" |
 | `remux` | MKV or MP4 the screen can't take as a file. The video is copied into fMP4 HLS, with audio copied or turned into stereo AAC (or the Night mix) | "Same print" · "Same print · Stereo for headphones" · "Same print · Night mix" |
-| `sibling` / `handoff` | Dolby Vision 5, HDR on an SDR screen, or a codec the screen can't decode | "This print plays best in Infuse" (VLC off Apple) |
+| `sibling` / `handoff` | Dolby Vision 5, HDR on an SDR screen, a codec/container the screen can't decode (`incompatible_media`), a browser lacking MSE/HLS (`browser_unsupported`), or a remuxable print when FFmpeg isn't installed on the brain (`ffmpeg_missing`) | "This print plays best in Infuse" (VLC off Apple) · "Needs FFmpeg on Velvet Brain · Open in Infuse" (VLC off Apple) |
 | `unavailable` | The TV's source isn't one the brain owns (it never passes a client-supplied URL to ffmpeg), or its address fails the upstream check below | "This one only plays on the TV" |
 
 **Upstream check.** Before the brain fetches or remuxes a source, it checks the URL: `http` or

@@ -13,9 +13,10 @@
 //!   panel, a codec the screen lacks): a timing-identical lighter print plays instead.
 //! * `Handoff` — no in-browser lane: a ranged ticket for Infuse / VLC / IINA.
 //!
-//! Viewer copy never names a lane, a container or a tool.
+//! Viewer copy avoids internal pipeline jargon (lanes, containers, remux/HLS); when FFmpeg
+//! is missing on Velvet Brain, it says so plainly alongside the external-player fallback.
 
-use velvet_proto::{ScreenCaps, WatchAudioTrack, WatchLane};
+use velvet_proto::{HandoffReason, ScreenCaps, WatchAudioTrack, WatchLane};
 
 use crate::preflight::model::{AudioTrack, Container};
 use crate::preflight::{AudioCodec, ContainerFacts, CuesState, HdrFormat, VideoCodec};
@@ -400,6 +401,8 @@ impl Lane {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LanePlan {
     pub lane: Lane,
+    /// Why a `Handoff` (or unresolved `Sibling`) couldn't play in-browser.
+    pub handoff_reason: Option<HandoffReason>,
     /// Viewer truth line.
     pub truth: String,
     pub print: String,
@@ -450,14 +453,24 @@ fn screen_plays_hls(screen: &ScreenCaps) -> bool {
     screen.native_hls || screen.mse
 }
 
-/// "This print plays best in Infuse" on Apple screens, VLC elsewhere.
-pub fn handoff_truth(screen: &ScreenCaps) -> String {
-    let player = if screen.apple.unwrap_or_else(|| native_hls_first(screen)) {
+fn handoff_player(screen: &ScreenCaps) -> &'static str {
+    if screen.apple.unwrap_or_else(|| native_hls_first(screen)) {
         "Infuse"
     } else {
         "VLC"
-    };
+    }
+}
+
+/// "This print plays best in Infuse" on Apple screens, VLC elsewhere.
+pub fn handoff_truth(screen: &ScreenCaps) -> String {
+    let player = handoff_player(screen);
     format!("This print plays best in {player}")
+}
+
+/// Truth line when a browser-compatible print only needs FFmpeg on Velvet Brain.
+pub fn ffmpeg_missing_truth(screen: &ScreenCaps) -> String {
+    let player = handoff_player(screen);
+    format!("Needs FFmpeg on Velvet Brain · Open in {player}")
 }
 
 fn mime_for(src: &SourceFacts, audio: AudioPlan) -> String {
@@ -489,8 +502,12 @@ fn mime_for(src: &SourceFacts, audio: AudioPlan) -> String {
 /// Plan one print for one screen.
 pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool) -> LanePlan {
     let print = src.print_label();
-    let plan = |lane: Lane, truth: String, mime: Option<String>| LanePlan {
+    let plan = |lane: Lane,
+                handoff_reason: Option<HandoffReason>,
+                truth: String,
+                mime: Option<String>| LanePlan {
         lane,
+        handoff_reason,
         truth,
         print: print.clone(),
         mime,
@@ -502,6 +519,7 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
             Lane::Sibling {
                 reason: SiblingReason::DolbyVision5,
             },
+            Some(HandoffReason::IncompatibleMedia),
             handoff_truth(screen),
             None,
         );
@@ -511,6 +529,7 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
             Lane::Sibling {
                 reason: SiblingReason::HdrOnSdr,
             },
+            Some(HandoffReason::IncompatibleMedia),
             handoff_truth(screen),
             None,
         );
@@ -520,6 +539,7 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
             Lane::Sibling {
                 reason: SiblingReason::Codec,
             },
+            Some(HandoffReason::IncompatibleMedia),
             handoff_truth(screen),
             None,
         );
@@ -555,19 +575,18 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
             || native_hls_first(screen)
             || main_audio.is_none_or(|codec| codec == AudioCodec::Aac))
         && (!wants_non_default_audio || !(env.ffmpeg && screen_plays_hls(screen)));
-    if mp4_ok && direct_audio && !night {
+    let direct_night_ok = !night || !(env.ffmpeg && screen_plays_hls(screen));
+    if mp4_ok && direct_audio && direct_night_ok {
         let via = if env.locality == Locality::Lan {
             DirectVia::Cdn
         } else {
             DirectVia::Brain
         };
-        return plan(Lane::Direct { via }, "Same print".into(), None);
+        return plan(Lane::Direct { via }, None, "Same print".into(), None);
     }
 
-    if env.ffmpeg
-        && screen_plays_hls(screen)
-        && matches!(src.container, Container::Mkv | Container::Mp4)
-    {
+    let remuxable_container = matches!(src.container, Container::Mkv | Container::Mp4);
+    if env.ffmpeg && screen_plays_hls(screen) && remuxable_container {
         let video = VideoCopy {
             tag_hvc1: src.vcodec == Some(VideoCodec::Hevc),
             strip_dv: src.dv_profile == Some(7),
@@ -599,11 +618,25 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
                 audio,
                 playlist,
             },
+            None,
             truth.into(),
             mime,
         );
     }
-    plan(Lane::Handoff, handoff_truth(screen), None)
+    if remuxable_container && screen_plays_hls(screen) && !env.ffmpeg {
+        return plan(
+            Lane::Handoff,
+            Some(HandoffReason::FfmpegMissing),
+            ffmpeg_missing_truth(screen),
+            None,
+        );
+    }
+    let reason = if remuxable_container && !screen_plays_hls(screen) {
+        HandoffReason::BrowserUnsupported
+    } else {
+        HandoffReason::IncompatibleMedia
+    };
+    plan(Lane::Handoff, Some(reason), handoff_truth(screen), None)
 }
 
 /// Same cut: running times within 2 s and the same frame-rate family (23.976/24,
@@ -1075,34 +1108,93 @@ mod tests {
     }
 
     #[test]
-    fn without_ffmpeg_or_hls_the_viewer_is_offered_an_external_player() {
+    fn without_ffmpeg_or_hls_the_viewer_is_offered_an_external_player_with_exact_reason() {
         let no_ffmpeg = Env {
             ffmpeg: false,
             locality: Locality::Lan,
         };
         let plan = plan_lane(&mkv_hevc(), &safari(), &no_ffmpeg, false);
         assert_eq!(plan.lane, Lane::Handoff);
-        assert_eq!(plan.truth, "This print plays best in Infuse");
-        let no_hls = ScreenCaps {
-            mse: false,
-            ..chrome_sdr()
-        };
+        assert_eq!(plan.handoff_reason, Some(HandoffReason::FfmpegMissing));
+        assert_eq!(plan.truth, "Needs FFmpeg on Velvet Brain · Open in Infuse");
+
         let sdr_avc_mkv = SourceFacts {
             container: Container::Mkv,
             ..mp4_avc()
         };
+        let chrome_no_ffmpeg = plan_lane(&sdr_avc_mkv, &chrome_sdr(), &no_ffmpeg, false);
+        assert_eq!(chrome_no_ffmpeg.lane, Lane::Handoff);
+        assert_eq!(
+            chrome_no_ffmpeg.handoff_reason,
+            Some(HandoffReason::FfmpegMissing)
+        );
+        assert_eq!(
+            chrome_no_ffmpeg.truth,
+            "Needs FFmpeg on Velvet Brain · Open in VLC"
+        );
+
+        // Compatible MP4 still plays direct even without FFmpeg (including when night_mix is requested).
+        let mp4_direct = plan_lane(&mp4_avc(), &chrome_sdr(), &no_ffmpeg, false);
+        assert!(matches!(mp4_direct.lane, Lane::Direct { .. }));
+        assert_eq!(mp4_direct.handoff_reason, None);
+        let mp4_direct_night = plan_lane(&mp4_avc(), &chrome_sdr(), &no_ffmpeg, true);
+        assert!(matches!(mp4_direct_night.lane, Lane::Direct { .. }));
+        assert_eq!(mp4_direct_night.handoff_reason, None);
+
+        // Codec/HDR incompatibilities still blame the print, not missing FFmpeg.
+        let hdr_on_sdr = plan_lane(&mkv_hevc(), &chrome_sdr(), &no_ffmpeg, false);
+        assert_eq!(
+            hdr_on_sdr.lane,
+            Lane::Sibling {
+                reason: SiblingReason::HdrOnSdr
+            }
+        );
+        assert_eq!(
+            hdr_on_sdr.handoff_reason,
+            Some(HandoffReason::IncompatibleMedia)
+        );
+        assert_eq!(hdr_on_sdr.truth, "This print plays best in VLC");
+
+        // Non-remuxable containers (e.g. AVI) blame the media even when FFmpeg is absent.
+        let avi = SourceFacts {
+            container: Container::Avi,
+            ..mp4_avc()
+        };
+        let avi_plan = plan_lane(&avi, &chrome_sdr(), &no_ffmpeg, false);
+        assert_eq!(avi_plan.lane, Lane::Handoff);
+        assert_eq!(
+            avi_plan.handoff_reason,
+            Some(HandoffReason::IncompatibleMedia)
+        );
+        assert_eq!(avi_plan.truth, "This print plays best in VLC");
+
+        // A browser without MSE or native HLS gets BrowserUnsupported even when FFmpeg is absent.
+        let no_hls = ScreenCaps {
+            mse: false,
+            ..chrome_sdr()
+        };
+        let no_hls_plan = plan_lane(&sdr_avc_mkv, &no_hls, &no_ffmpeg, false);
+        assert_eq!(no_hls_plan.lane, Lane::Handoff);
+        assert_eq!(
+            no_hls_plan.handoff_reason,
+            Some(HandoffReason::BrowserUnsupported)
+        );
+        assert_eq!(no_hls_plan.truth, "This print plays best in VLC");
+
         let plan = plan_lane(&sdr_avc_mkv, &no_hls, &env(Locality::Lan), false);
         assert_eq!(plan.lane, Lane::Handoff);
+        assert_eq!(plan.handoff_reason, Some(HandoffReason::BrowserUnsupported));
         assert_eq!(plan.truth, "This print plays best in VLC");
         for lane in [plan.lane, Lane::Unavailable] {
             let _ = lane.wire();
         }
-        // No viewer copy ever names the machinery.
+        // No viewer copy ever names internal pipeline machinery.
         for truth in [
             plan.truth,
+            chrome_no_ffmpeg.truth,
             plan_lane(&mkv_hevc(), &safari(), &env(Locality::Lan), true).truth,
         ] {
-            for jargon in ["Remux", "HLS", "ffmpeg", "remux", "hls"] {
+            for jargon in ["Remux", "HLS", "remux", "hls", "transcode", "demux"] {
                 assert!(!truth.contains(jargon), "{truth}");
             }
         }

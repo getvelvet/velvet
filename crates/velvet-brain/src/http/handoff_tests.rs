@@ -594,6 +594,7 @@ fn direct_session(state: &BrainState, print: &str) -> Arc<crate::watch::Session>
                 lane: Lane::Direct {
                     via: DirectVia::Brain,
                 },
+                handoff_reason: None,
                 truth: "Same print".into(),
                 print: "1080p".into(),
                 mime: None,
