@@ -154,6 +154,8 @@ struct PlexContainer {
     machine_identifier: Option<String>,
     #[serde(default, deserialize_with = "de_opt_usize_or_str")]
     total_size: Option<usize>,
+    #[serde(default, deserialize_with = "de_opt_usize_or_str")]
+    offset: Option<usize>,
     #[serde(rename = "Directory", default)]
     directory: Vec<PlexDirectory>,
     #[serde(rename = "Metadata", default)]
@@ -346,6 +348,7 @@ fn container_from_xml(root: &XmlNode) -> PlexContainer {
         version: root.attr("version").map(str::to_owned),
         machine_identifier: root.attr("machineIdentifier").map(str::to_owned),
         total_size: root.attr("totalSize").and_then(|s| s.parse().ok()),
+        offset: root.attr("offset").and_then(|s| s.parse().ok()),
         directory: Vec::new(),
         metadata: Vec::new(),
     };
@@ -809,6 +812,7 @@ async fn fetch_paged_metadata(
     let mut sizer = AdaptivePageSizer::new(PAGE_SIZE, MAX_API_BYTES);
     let mut start = 0usize;
     let mut requests_sent = 0usize;
+    let mut total = None;
     let mut complete = true;
 
     loop {
@@ -881,36 +885,31 @@ async fn fetch_paged_metadata(
         let body_bytes = resp.body.len();
         let container = parse_plex_container(&resp.body)?;
         let got = container.metadata.len();
-        let total = container.total_size.or(header_total);
-        if got == 0 {
-            if let Some(t) = total
-                && start < t
-            {
-                complete = false;
-            }
-            break;
-        }
-        let mut newly_added = 0usize;
-        for m in container.metadata {
-            if seen_keys.insert(m.rating_key.clone()) {
-                if out.len() >= MAX_ITEMS {
-                    complete = false;
-                    break;
-                }
-                newly_added += 1;
-                out.push(m);
-            }
-        }
-        if !complete {
-            break;
-        }
-        if newly_added == 0 {
-            // Repeated page with no forward progress: stop and mark incomplete.
+        if container.offset.is_some_and(|offset| offset != start) {
             complete = false;
             break;
         }
+        // Some servers only send the total on page one. A moving total or a
+        // repeated key means this crawl isn't a reliable replacement snapshot.
+        for advertised in [container.total_size, header_total].into_iter().flatten() {
+            if total.is_some_and(|previous| previous != advertised) {
+                return Ok((out, false));
+            }
+            total = Some(advertised);
+        }
+        if got == 0 {
+            complete = total.is_none_or(|t| out.len() == t);
+            break;
+        }
+        for m in container.metadata {
+            if out.len() >= MAX_ITEMS || !seen_keys.insert(m.rating_key.clone()) {
+                return Ok((out, false));
+            }
+            out.push(m);
+        }
         if let Some(t) = total {
-            if start + got >= t {
+            if out.len() >= t {
+                complete = out.len() == t;
                 break;
             }
         } else if got < requested_limit {
