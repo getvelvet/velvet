@@ -507,6 +507,10 @@ struct Inner {
     /// Concurrent custom-addon scrapes across all resolves, bounding the
     /// memory held by in-flight addon responses.
     addon_permits: Arc<Semaphore>,
+    /// The number of each configured addon's current incarnation, assigned
+    /// when routes are published. Locked through the publication, so the
+    /// numbers and the routes that carry them change as one.
+    incarnations: Mutex<addons::Incarnations>,
     /// Debrid-mode addon links behind ticketed candidate ids.
     tickets: Arc<Mutex<PlaybackTickets>>,
     /// Concurrent ticket resolutions (each may make an addon add a torrent
@@ -908,7 +912,23 @@ impl Inner {
         }
     }
 
-    fn publish_routes(&self, routes: PluginRoutes) {
+    fn publish_routes(&self, mut routes: PluginRoutes) {
+        // Every addon that stays as it was keeps its incarnation; one that
+        // is new, re-added, re-pointed or re-scoped gets a number never
+        // used before. Held until the routes are live.
+        let mut incarnations = self.incarnations.lock().unwrap_or_else(|e| e.into_inner());
+        routes.addons = incarnations.assign(&routes.addons).into();
+        // Tickets of an incarnation that is gone can never resolve again:
+        // their links leave memory now, not when they would have expired.
+        self.tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, incarnation| {
+                routes
+                    .addons
+                    .iter()
+                    .any(|a| a.id == id && a.incarnation == incarnation)
+            });
         // Forget cached addon state when the addon is removed, re-pointed, or
         // shadowed by a newly installed plugin of the same id.
         self.playback_limits
@@ -927,6 +947,7 @@ impl Inner {
                     .any(|a| a.id == id && a.url.secret_str() == base)
             });
         *self.routes.write().unwrap() = Arc::new(routes);
+        drop(incarnations);
     }
 }
 
@@ -1433,6 +1454,7 @@ impl PluginHost {
             addon_transports,
             builtin_scrapers: AtomicBool::new(true),
             addon_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ADDON_SCRAPES)),
+            incarnations: Mutex::default(),
             tickets: Arc::new(Mutex::new(
                 addons::PlaybackTickets::new()
                     .context("system randomness unavailable for playback tickets")?,
@@ -2249,8 +2271,10 @@ impl PluginHost {
     /// Play a debrid-mode addon stream: classify the ticket's addon link
     /// (see [`addons::classify_playback`]) and return only the URL of a
     /// file on another host. A stream the addon serves itself is refused,
-    /// as that one link's failure. Tickets only resolve while their addon is
-    /// configured with the same URL.
+    /// as that one link's failure. Tickets only resolve while the addon
+    /// incarnation they were minted under is the configured one: an addon
+    /// that was removed, re-pointed or re-scoped takes its tickets with it,
+    /// and adding the same URL back does not revive them.
     ///
     /// What a play may cost is limited here, because older TV apps retry
     /// blindly (`docs/AIOSTREAMS.md` section 2):
@@ -2289,7 +2313,7 @@ impl PluginHost {
                 .routes()
                 .addons
                 .iter()
-                .find(|a| a.id == entry.addon_id && a.url.secret_str() == &*entry.addon_base)
+                .find(|a| a.id == entry.addon_id && a.incarnation == entry.incarnation)
                 .cloned();
             (addon, ctx.clone())
         };

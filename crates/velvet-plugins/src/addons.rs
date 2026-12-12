@@ -554,6 +554,68 @@ pub(crate) struct StremioAddon {
     pub(crate) scope: NetworkScope,
     pub(crate) timeout: Duration,
     pub(crate) from_env: bool,
+    /// Which configuration of this addon id this is ([`Incarnations`]).
+    /// Zero until the addon is published in a host's routes.
+    pub(crate) incarnation: u64,
+}
+
+/// Numbers each configured addon, so that what was made for one
+/// configuration of an addon dies with it.
+///
+/// An addon keeps its number for as long as its id, its normalized URL and
+/// its network scope stay as they are: a reload of other credentials, a
+/// new label or a new timeout changes nothing. Removing it, pointing it at
+/// another URL or changing its private-network setting ends that number
+/// for good, and adding the same URL back gets a new one. Comparing URLs
+/// could not tell a re-added addon from the one that was removed, so a
+/// ticket or a relay from before the removal would have come back to life.
+///
+/// Secret (holds addon base URLs).
+#[derive(Default)]
+pub(crate) struct Incarnations {
+    /// Addon id -> its base URL, scope and number.
+    live: std::collections::HashMap<String, (Arc<str>, NetworkScope, u64)>,
+    /// The last number handed out. Numbers start at 1 and are never reused.
+    last: u64,
+}
+
+impl std::fmt::Debug for Incarnations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Incarnations")
+            .field("live", &self.live.len())
+            .field("last", &self.last)
+            .finish()
+    }
+}
+
+impl Incarnations {
+    /// Number `addons`, the complete set about to be published, and forget
+    /// every addon that is not among them.
+    pub(crate) fn assign(&mut self, addons: &[Arc<StremioAddon>]) -> Vec<Arc<StremioAddon>> {
+        let mut live = std::collections::HashMap::with_capacity(addons.len());
+        let numbered = addons
+            .iter()
+            .map(|addon| {
+                let base = addon.url.secret_str();
+                let (base, number) = match self.live.get(&addon.id) {
+                    Some((kept, scope, number)) if &**kept == base && *scope == addon.scope => {
+                        (kept.clone(), *number)
+                    }
+                    _ => {
+                        self.last += 1;
+                        (Arc::from(base), self.last)
+                    }
+                };
+                live.insert(addon.id.clone(), (base, addon.scope, number));
+                Arc::new(StremioAddon {
+                    incarnation: number,
+                    ..(**addon).clone()
+                })
+            })
+            .collect();
+        self.live = live;
+        numbered
+    }
 }
 
 impl StremioAddon {
@@ -623,6 +685,7 @@ pub(crate) fn resolve_addons(
                 scope: secret.scope(),
                 timeout,
                 from_env: secret.from_env,
+                incarnation: 0,
             })),
             (problem, normalized) => {
                 let problem = problem.unwrap_or_else(|| match &normalized {
@@ -1912,8 +1975,11 @@ pub(crate) fn parse_playback_links(
 #[derive(Clone)]
 pub(crate) struct TicketEntry {
     pub(crate) addon_id: String,
-    /// The addon's normalized base URL when the ticket was minted: a ticket
-    /// only resolves while the addon is still configured with this URL.
+    /// The addon's incarnation when the ticket was minted: a ticket only
+    /// resolves while that incarnation is the configured one.
+    pub(crate) incarnation: u64,
+    /// The addon's normalized base URL when the ticket was minted. What a
+    /// failed play may cost is counted per base URL ([`PlaybackLimits`]).
     pub(crate) addon_base: Arc<str>,
     pub(crate) url: Url,
     pub(crate) filename: Option<String>,
@@ -1965,7 +2031,9 @@ impl std::fmt::Debug for TicketEntry {
 /// [`MAX_TICKETS`] (oldest first) and [`TICKET_TTL`]. Ticket ids are an
 /// HMAC of the link under a per-boot key: the same link always gets the
 /// same id (stable across resolves, deduplicated, one entry), and ids
-/// reveal nothing and cannot be predicted without the key.
+/// reveal nothing and cannot be predicted without the key. The addon's
+/// incarnation is part of the id, so an addon that was removed and added
+/// back mints new ids and its old ones stay dead.
 pub(crate) struct PlaybackTickets {
     key: [u8; 32],
     entries: std::collections::HashMap<String, TicketEntry>,
@@ -2079,6 +2147,7 @@ impl PlaybackTickets {
             &self.key,
             &[
                 addon.id.as_bytes(),
+                &addon.incarnation.to_be_bytes(),
                 base.as_bytes(),
                 link.url.as_str().as_bytes(),
                 title.as_bytes(),
@@ -2106,6 +2175,7 @@ impl PlaybackTickets {
                     ticket.clone(),
                     TicketEntry {
                         addon_id: addon.id.clone(),
+                        incarnation: addon.incarnation,
                         addon_base,
                         url: link.url.clone(),
                         filename: link.raw.filename.clone(),
@@ -2127,6 +2197,16 @@ impl PlaybackTickets {
             .get(ticket)
             .filter(|e| e.created.elapsed() < TICKET_TTL)
             .cloned()
+    }
+
+    /// Drop the tickets of addon incarnations that are gone: `live(addon
+    /// id, incarnation)` says which are still configured. Their links leave
+    /// memory with them.
+    pub(crate) fn retain(&mut self, live: impl Fn(&str, u64) -> bool) {
+        self.entries
+            .retain(|_, entry| live(&entry.addon_id, entry.incarnation));
+        let entries = &self.entries;
+        self.order.retain(|(id, _)| entries.contains_key(id));
     }
 
     #[cfg(test)]
@@ -4056,6 +4136,7 @@ mod tests {
             scope,
             timeout: DEFAULT_ADDON_TIMEOUT,
             from_env: false,
+            incarnation: 1,
         }
     }
 
@@ -5126,6 +5207,82 @@ mod tests {
             .map(|e| e.addon_base.as_ptr())
             .collect();
         assert_eq!(bases.len(), 1, "one shared copy of the addon base URL");
+
+        // The same addon URL under a later incarnation mints another id,
+        // and tickets of an incarnation that is gone are dropped.
+        let readded = StremioAddon {
+            incarnation: addon.incarnation + 1,
+            ..addon.clone()
+        };
+        let reborn = store.mint(&readded, &relink(20), &title);
+        assert_ne!(reborn, kept);
+        assert_eq!(store.get(&reborn).unwrap().incarnation, readded.incarnation);
+        store.retain(|id, incarnation| id == "tio" && incarnation == readded.incarnation);
+        assert_eq!(store.len(), 1);
+        assert!(store.get(&kept).is_none() && store.get(&reborn).is_some());
+        assert!(
+            store.order.len() <= store.len(),
+            "no record is kept for a dropped ticket"
+        );
+    }
+
+    #[test]
+    fn an_incarnation_lasts_as_long_as_the_id_url_and_scope_do() {
+        fn addon(id: &str, base: &str, scope: NetworkScope) -> Arc<StremioAddon> {
+            Arc::new(StremioAddon {
+                id: id.into(),
+                incarnation: 0,
+                ..torrentio_addon(scope, base)
+            })
+        }
+        const BASE: &str = "https://aio.example.com/SENTINELconfig0123456789";
+        let numbers = |addons: &[Arc<StremioAddon>]| -> Vec<u64> {
+            addons.iter().map(|a| a.incarnation).collect()
+        };
+        let public = NetworkScope::Public;
+        let mut incarnations = Incarnations::default();
+
+        let first = incarnations.assign(&[
+            addon("aio", BASE, public),
+            addon("two", "https://two.example.com/cfg", public),
+        ]);
+        assert_eq!(numbers(&first), [1, 2]);
+
+        // Published again unchanged (another credential was reloaded), or
+        // with a new label and timeout: the same addons.
+        let relabelled = Arc::new(StremioAddon {
+            name: "Renamed".into(),
+            timeout: Duration::from_secs(9),
+            ..(*addon("aio", BASE, public)).clone()
+        });
+        let again = incarnations.assign(&[
+            relabelled,
+            addon("two", "https://two.example.com/cfg", public),
+        ]);
+        assert_eq!(numbers(&again), [1, 2]);
+        assert_eq!(again[0].name, "Renamed");
+
+        // A new URL, and a new private-network setting on the same URL.
+        let repointed = incarnations.assign(&[
+            addon("aio", "https://aio.example.com/OTHERconfig", public),
+            addon(
+                "two",
+                "https://two.example.com/cfg",
+                NetworkScope::PrivateOptIn,
+            ),
+        ]);
+        assert_eq!(numbers(&repointed), [3, 4]);
+        // Pointing back at the first URL does not bring number 1 back.
+        let back = incarnations.assign(&[addon("aio", BASE, public)]);
+        assert_eq!(numbers(&back), [5]);
+        // Removed, then added again with the very same URL.
+        assert!(incarnations.assign(&[]).is_empty());
+        let readded = incarnations.assign(&[addon("aio", BASE, public)]);
+        assert_eq!(numbers(&readded), [6]);
+        // The same URL under another id is another addon.
+        let renamed = incarnations.assign(&[addon("aio2", BASE, public)]);
+        assert_eq!(numbers(&renamed), [7]);
+        assert!(!format!("{incarnations:?}").contains("SENTINEL"));
     }
 
     #[test]

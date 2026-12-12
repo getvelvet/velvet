@@ -785,6 +785,86 @@ async fn a_cached_target_is_checked_against_the_current_secrets_before_reuse() {
     assert_eq!(mock.asked(&title, "cdn"), 1, "refused without asking again");
 }
 
+/// A ticket belongs to one incarnation of its addon. Reloading something
+/// else leaves it alone. Removing the addon, re-pointing it or changing its
+/// private-network setting ends it, and adding the very same URL back does
+/// not bring it back: a URL comparison could not tell those two addons
+/// apart.
+#[tokio::test]
+async fn an_addon_removed_and_added_back_with_the_same_url_revives_no_ticket() {
+    let mock = MockAio::new(&["cdn"], |_| Scripted::redirect(CDN));
+    let (host, _dir) = mock.host().await;
+    let title = fresh_title();
+    let both = |aio: AddonSecret| SecretConfig {
+        addons: [
+            ("aio".to_string(), aio),
+            ("two".to_string(), MockAio::secret(SECOND_CONFIG)),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let only_two = || with_addon("two", MockAio::secret(SECOND_CONFIG));
+    let old = ticket(&host, &title, "cdn").await;
+    let neighbour = ticket_of(&host, "two", &title, "cdn").await;
+    assert_eq!(host.resolve_playback(&old).await.unwrap().direct_url, CDN);
+
+    // Another credential is reloaded, then the addon gets a new label and
+    // timeout: the same addon, the same ticket.
+    host.update_secrets(SecretConfig {
+        tmdb_api_key: Some("an-unrelated-key".into()),
+        ..both(MockAio::secret(ADDON_SENTINEL))
+    });
+    host.update_secrets(both(AddonSecret {
+        name: Some("Renamed".into()),
+        timeout_ms: Some(9_000),
+        ..MockAio::secret(ADDON_SENTINEL)
+    }));
+    assert_eq!(host.resolve_playback(&old).await.unwrap().direct_url, CDN);
+    assert_eq!(ticket(&host, &title, "cdn").await, old, "ids are stable");
+
+    // Removed, then added back with the same URL.
+    host.update_secrets(only_two());
+    assert_eq!(
+        host.resolve_playback(&old).await.unwrap_err(),
+        PlaybackError::Expired
+    );
+    host.update_secrets(both(MockAio::secret(ADDON_SENTINEL)));
+    assert_eq!(
+        host.resolve_playback(&old).await.unwrap_err(),
+        PlaybackError::Expired,
+        "the same URL again revives nothing"
+    );
+    // The addon that is configured now lists the link under a new id, and
+    // listing it does not revive the old one either.
+    let reborn = ticket(&host, &title, "cdn").await;
+    assert_ne!(reborn, old);
+    assert_eq!(
+        host.resolve_playback(&reborn).await.unwrap().direct_url,
+        CDN
+    );
+    assert_eq!(
+        host.resolve_playback(&old).await.unwrap_err(),
+        PlaybackError::Expired
+    );
+
+    // The same URL with the private-network setting switched on is another
+    // addon as far as its tickets go.
+    host.update_secrets(both(AddonSecret {
+        allow_private_network: true,
+        ..MockAio::secret(ADDON_SENTINEL)
+    }));
+    assert_eq!(
+        host.resolve_playback(&reborn).await.unwrap_err(),
+        PlaybackError::Expired
+    );
+    // None of this touched the other addon.
+    assert_eq!(
+        host.resolve_playback(&neighbour).await.unwrap().direct_url,
+        CDN
+    );
+}
+
 // ---------------------------------------------------------------------------
 // What a failed play may cost (section 2), on a paused clock
 // ---------------------------------------------------------------------------

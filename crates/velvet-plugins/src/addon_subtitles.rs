@@ -864,6 +864,7 @@ mod tests {
             scope,
             timeout: DEFAULT_ADDON_TIMEOUT,
             from_env: false,
+            incarnation: 1,
         }
     }
 

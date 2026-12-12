@@ -2619,7 +2619,8 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
         );
     }
 
-    // Re-pointing the addon (new key/config) invalidates its old tickets.
+    // Re-pointing the addon (new key/config) ends its old tickets, and
+    // their links leave memory with them: the id is simply unknown now.
     host.update_secrets(with_addons(
         secrets(),
         &[(
@@ -2629,18 +2630,20 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
     ));
     assert_eq!(
         host.resolve_playback(&first.id).await.unwrap_err(),
-        velvet_plugins::PlaybackError::AddonChanged
+        velvet_plugins::PlaybackError::Expired
     );
+    // Pointing it back at the same URL is a new incarnation of the addon:
+    // a ticket from before does not come back to life.
     host.update_secrets(with_addons(secrets(), &[("aio", addon(&addon_url))]));
     assert_eq!(
-        host.resolve_playback(&first.id).await.unwrap().direct_url,
-        CDN_URL,
-        "same URL again: ticket valid"
+        host.resolve_playback(&first.id).await.unwrap_err(),
+        velvet_plugins::PlaybackError::Expired,
+        "same URL again: the old ticket stays dead"
     );
     host.update_secrets(secrets());
     assert_eq!(
         host.resolve_playback(&first.id).await.unwrap_err(),
-        velvet_plugins::PlaybackError::AddonChanged
+        velvet_plugins::PlaybackError::Expired
     );
     for err in [
         velvet_plugins::PlaybackError::Expired,
