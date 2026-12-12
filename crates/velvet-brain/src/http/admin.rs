@@ -274,6 +274,11 @@ async fn index() -> Json<serde_json::Value> {
             "Trigger a single-flight targeted rescan for one local library",
         ),
         (
+            "POST",
+            "/api/v1/setup/local-libraries/files/{file_id}/match",
+            "Manually set or clear the catalog identity of an indexed local file",
+        ),
+        (
             "GET",
             "/api/v1/setup/plugins",
             "List installed and loaded Wasm plugins",
@@ -1476,6 +1481,7 @@ mod tests {
             let path = entry["path"].as_str().unwrap();
             let concrete = path
                 .replace("{id}", "sample")
+                .replace("{file_id}", "00000000000000000000000000000000")
                 .replace("{provider}", "realdebrid");
             if concrete == "/api/v1/setup/status" {
                 assert!(scoped_access(&method, &concrete).is_none());

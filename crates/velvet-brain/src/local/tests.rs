@@ -1118,3 +1118,687 @@ fn macos_permission_denied_classification_includes_privacy_hint() {
             .is_some_and(|h| h.contains("Privacy & Security"))
     );
 }
+
+#[tokio::test]
+async fn issue_27_repro_nfo_and_tmdb_matching_on_fresh_empty_db() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    cfg.kind = LocalLibraryKind::Movies;
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+
+    // Exact 3-file scenario from issue #27 on a fresh DB with an empty works catalog.
+    fs::write(
+        cfg.path.join("Plain Example (2026).mp4"),
+        mp4::local_fixture(),
+    )
+    .unwrap();
+    fs::write(
+        cfg.path.join("Sidecar Example (2026).mp4"),
+        mp4::local_fixture(),
+    )
+    .unwrap();
+    fs::write(
+        cfg.path.join("Sidecar Example (2026).nfo"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<movie>
+  <title>Sidecar Example</title>
+  <year>2026</year>
+  <tmdbid>90000124</tmdbid>
+  <actor><name>Someone</name><tmdbid>999999</tmdbid></actor>
+</movie>"#,
+    )
+    .unwrap();
+    fs::write(
+        cfg.path.join("Tagged Example (2026) {tmdb-90000123}.mp4"),
+        mp4::local_fixture(),
+    )
+    .unwrap();
+
+    // Start a mock TMDb search server.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    let tmdb_app = axum::Router::new().route(
+        "/search/movie",
+        axum::routing::get(
+            move |axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>| {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let q = params.get("query").map(String::as_str).unwrap_or("");
+                    if q.eq_ignore_ascii_case("Plain Example") {
+                        axum::Json(json!({
+                            "results": [
+                                { "id": 90000125, "title": "Plain Example", "release_date": "2026-06-01" },
+                                { "id": 90000999, "title": "Plain Example: Making Of", "release_date": "2026-06-02" }
+                            ]
+                        }))
+                    } else {
+                        axum::Json(json!({ "results": [] }))
+                    }
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tmdb_addr = listener.local_addr().unwrap();
+    let tmdb_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, tmdb_app).await;
+    });
+
+    // Phase A: no TMDb key configured -> NFO and filename tag both match offline; plain file stays unmatched.
+    let brain_cfg = BrainConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: dir.path().join("data"),
+        plugins_dir: dir.path().join("plugins"),
+        secrets_path: dir.path().join("secrets.toml"),
+        builtin_scrapers: false,
+        require_auth: false,
+        tmdb_api_base: Some(format!("http://{tmdb_addr}")),
+        local_libraries: vec![cfg.clone()],
+        ..Default::default()
+    };
+    let brain = Arc::new(
+        BrainState::new(brain_cfg, SecretConfig::default())
+            .await
+            .unwrap(),
+    );
+    brain.initialize().await.unwrap();
+    brain.scan_local_libraries().await.unwrap();
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "no TMDb calls without a key"
+    );
+    let inv = brain.db.local_inventory().await.unwrap();
+    assert_eq!(inv.len(), 3);
+    let tagged = inv
+        .iter()
+        .find(|f| f.rel_path.starts_with("Tagged"))
+        .unwrap();
+    let sidecar = inv
+        .iter()
+        .find(|f| f.rel_path.starts_with("Sidecar"))
+        .unwrap();
+    let plain = inv
+        .iter()
+        .find(|f| f.rel_path.starts_with("Plain"))
+        .unwrap();
+    assert_eq!(tagged.tmdb_id, Some(90000123));
+    assert_eq!(tagged.match_state, 1);
+    assert_eq!(sidecar.tmdb_id, Some(90000124));
+    assert_eq!(sidecar.match_state, 1);
+    assert_eq!(plain.tmdb_id, None);
+    assert_eq!(plain.match_state, 0);
+
+    // Sidecar movie is immediately discoverable via Browse stream resolution!
+    let (base, server) = serve(brain.clone()).await;
+    let client = reqwest::Client::new();
+    let resolve: StreamResolveResponse = client
+        .post(format!("{base}/api/v1/streams/resolve"))
+        .json(&json!({"media_id": "movie:90000124", "kind": "movie", "title": "Sidecar Example", "ids": {"tmdb": 90000124}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        resolve.auto_play.as_ref().map(|c| c.provider.as_str()),
+        Some("local")
+    );
+
+    // Phase B: configure TMDb key and rescan -> Plain Example (2026) now matches!
+    brain
+        .update_secret_slot("tmdb", Some("test-tmdb-v3-key".into()), false)
+        .unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let inv = brain.db.local_inventory().await.unwrap();
+    let plain_now = inv
+        .iter()
+        .find(|f| f.rel_path.starts_with("Plain"))
+        .unwrap();
+    assert_eq!(plain_now.tmdb_id, Some(90000125));
+    assert_eq!(plain_now.match_state, 1);
+
+    let resolve_plain: StreamResolveResponse = client
+        .post(format!("{base}/api/v1/streams/resolve"))
+        .json(&json!({"media_id": "movie:90000125", "kind": "movie", "title": "Plain Example", "ids": {"tmdb": 90000125}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        resolve_plain
+            .auto_play
+            .as_ref()
+            .map(|c| c.provider.as_str()),
+        Some("local")
+    );
+
+    // Second scan is completely idempotent: zero new TMDb calls!
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    server.abort();
+    tmdb_srv.abort();
+}
+
+#[tokio::test]
+async fn nfo_adversarial_isolation_symlinks_oversized_xxe_utf16_and_tvshow_inheritance() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+
+    // 1. Flat directory with 2+ movies + stray movie.nfo -> MUST NOT cross-contaminate!
+    let flat = cfg.path.join("FlatMovies");
+    fs::create_dir(&flat).unwrap();
+    fs::write(flat.join("Alpha (2024).mp4"), mp4::local_fixture()).unwrap();
+    fs::write(flat.join("Beta (2025).mp4"), mp4::local_fixture()).unwrap();
+    fs::write(
+        flat.join("movie.nfo"),
+        "<movie><tmdbid>111111</tmdbid></movie>",
+    )
+    .unwrap();
+
+    // 2. Single-movie folder with movie.nfo -> matches!
+    let solo = cfg.path.join("Solo (2024)");
+    fs::create_dir(&solo).unwrap();
+    fs::write(solo.join("Solo (2024).mp4"), mp4::local_fixture()).unwrap();
+    fs::write(
+        solo.join("movie.nfo"),
+        "<movie><tmdbid>222222</tmdbid></movie>",
+    )
+    .unwrap();
+
+    // 3. Explicit filename tag overrides conflicting NFO (never mixes NFO imdbid in!).
+    fs::write(
+        cfg.path.join("Override (2024) {tmdb-333333}.mp4"),
+        mp4::local_fixture(),
+    )
+    .unwrap();
+    fs::write(
+        cfg.path.join("Override (2024) {tmdb-333333}.nfo"),
+        "<movie><tmdbid>444444</tmdbid><imdbid>tt9999999</imdbid></movie>",
+    )
+    .unwrap();
+
+    // 4. Symlinked NFO escaping root -> ignored safely.
+    let outside = dir.path().join("outside.nfo");
+    fs::write(&outside, "<movie><tmdbid>555555</tmdbid></movie>").unwrap();
+    fs::write(cfg.path.join("Symlinked (2024).mp4"), mp4::local_fixture()).unwrap();
+    symlink(&outside, cfg.path.join("Symlinked (2024).nfo")).unwrap();
+
+    // 5. Oversized NFO (> 256 KiB), binary garbage NFO, and malformed XML -> unmatched, no failure.
+    fs::write(cfg.path.join("Oversized (2024).mp4"), mp4::local_fixture()).unwrap();
+    let huge = format!(
+        "<movie><tmdbid>666666</tmdbid><plot>{}</plot></movie>",
+        "A".repeat(300_000)
+    );
+    fs::write(cfg.path.join("Oversized (2024).nfo"), huge).unwrap();
+
+    fs::write(cfg.path.join("Binary (2024).mp4"), mp4::local_fixture()).unwrap();
+    fs::write(
+        cfg.path.join("Binary (2024).nfo"),
+        [0u8, 1, 2, 3, 255, 0, 10],
+    )
+    .unwrap();
+
+    fs::write(cfg.path.join("Malformed (2024).mp4"), mp4::local_fixture()).unwrap();
+    fs::write(
+        cfg.path.join("Malformed (2024).nfo"),
+        "<movie><tmdbid>12345",
+    )
+    .unwrap();
+
+    // 6. UTF-16 LE BOM NFO and XXE NFO -> safely parsed.
+    fs::write(cfg.path.join("Utf16 (2024).mp4"), mp4::local_fixture()).unwrap();
+    let mut u16_bytes = vec![0xFFu8, 0xFE];
+    for unit in "<movie><tmdbid>777777</tmdbid></movie>".encode_utf16() {
+        u16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(cfg.path.join("Utf16 (2024).nfo"), u16_bytes).unwrap();
+
+    fs::write(cfg.path.join("Xxe (2024).mp4"), mp4::local_fixture()).unwrap();
+    fs::write(
+        cfg.path.join("Xxe (2024).nfo"),
+        r#"<!DOCTYPE movie [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><movie><title>&xxe;</title><tmdbid>777778</tmdbid></movie>"#,
+    )
+    .unwrap();
+
+    // 7. Series tvshow.nfo inheritance into Season 01 + ignoring <episodedetails> IDs,
+    //    while NOT leaking tvshow.nfo into non-season sibling subdirectories.
+    let show = cfg.path.join("Severance");
+    let s1 = show.join("Season 01");
+    let unrelated = show.join("Other Show");
+    fs::create_dir_all(&s1).unwrap();
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(
+        show.join("tvshow.nfo"),
+        "<tvshow><tmdbid>95396</tmdbid><imdbid>tt11280740</imdbid></tvshow>",
+    )
+    .unwrap();
+    fs::write(s1.join("Severance S01E01.mp4"), mp4::local_fixture()).unwrap();
+    fs::write(
+        s1.join("Severance S01E01.nfo"),
+        "<episodedetails><tmdbid>888888</tmdbid><imdbid>tt11484208</imdbid></episodedetails>",
+    )
+    .unwrap();
+    fs::write(
+        unrelated.join("Other Show S01E01.mp4"),
+        mp4::local_fixture(),
+    )
+    .unwrap();
+
+    let brain = state(&dir, cfg, false).await;
+    let inv = brain.db.local_inventory().await.unwrap();
+    let by_path = |p: &str| {
+        inv.iter()
+            .find(|f| f.rel_path == p)
+            .unwrap_or_else(|| panic!("missing {p}"))
+    };
+
+    assert_eq!(by_path("FlatMovies/Alpha (2024).mp4").match_state, 0);
+    assert_eq!(by_path("FlatMovies/Beta (2025).mp4").match_state, 0);
+    assert_eq!(by_path("Solo (2024)/Solo (2024).mp4").tmdb_id, Some(222222));
+
+    let ov = by_path("Override (2024) {tmdb-333333}.mp4");
+    assert_eq!(ov.tmdb_id, Some(333333));
+    assert_eq!(ov.imdb_id, None);
+
+    assert_eq!(by_path("Symlinked (2024).mp4").match_state, 0);
+    assert_eq!(by_path("Oversized (2024).mp4").match_state, 0);
+    assert_eq!(by_path("Binary (2024).mp4").match_state, 0);
+    assert_eq!(by_path("Malformed (2024).mp4").match_state, 0);
+    assert_eq!(by_path("Utf16 (2024).mp4").tmdb_id, Some(777777));
+    assert_eq!(by_path("Xxe (2024).mp4").tmdb_id, Some(777778));
+
+    let ep = by_path("Severance/Season 01/Severance S01E01.mp4");
+    assert_eq!(ep.tmdb_id, Some(95396));
+    assert_eq!(ep.imdb_id.as_deref(), Some("tt11280740"));
+
+    assert_eq!(
+        by_path("Severance/Other Show/Other Show S01E01.mp4").match_state,
+        0,
+        "tvshow.nfo must not leak into non-season subdirectories"
+    );
+}
+
+#[tokio::test]
+async fn tmdb_lookup_negative_cache_ambiguity_and_rate_limit_circuit_breaker() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    cfg.kind = LocalLibraryKind::Movies;
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+
+    fs::write(cfg.path.join("Dune.mp4"), mp4::local_fixture()).unwrap();
+    fs::write(
+        cfg.path.join("Unknown Flick (2026).mp4"),
+        mp4::local_fixture(),
+    )
+    .unwrap();
+    for i in 0..8 {
+        fs::write(
+            cfg.path.join(format!("Burst Film {i} (2026).mp4")),
+            mp4::local_fixture(),
+        )
+        .unwrap();
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let rate_limit = Arc::new(AtomicBool::new(true));
+    let calls_c = calls.clone();
+    let rl_c = rate_limit.clone();
+    let tmdb_app = axum::Router::new().route(
+        "/search/movie",
+        axum::routing::get(
+            move |axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>| {
+                let calls = calls_c.clone();
+                let rl = rl_c.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if rl.load(Ordering::Acquire) {
+                        return (StatusCode::TOO_MANY_REQUESTS, axum::Json(json!({ "status_message": "rate limited" })));
+                    }
+                    let q = params.get("query").map(String::as_str).unwrap_or("");
+                    if q.eq_ignore_ascii_case("Dune") {
+                        return (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "results": [
+                                    { "id": 841, "title": "Dune", "release_date": "1984-12-14" },
+                                    { "id": 438631, "title": "Dune", "release_date": "2021-10-22" }
+                                ]
+                            })),
+                        );
+                    }
+                    if q.eq_ignore_ascii_case("Burst Film 0") {
+                        return (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "results": [
+                                    { "id": 500001, "title": "Burst Film 0", "release_date": "2026-01-15" }
+                                ]
+                            })),
+                        );
+                    }
+                    (StatusCode::OK, axum::Json(json!({ "results": [] })))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tmdb_addr = listener.local_addr().unwrap();
+    let tmdb_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, tmdb_app).await;
+    });
+
+    let brain_cfg = BrainConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: dir.path().join("data"),
+        plugins_dir: dir.path().join("plugins"),
+        secrets_path: dir.path().join("secrets.toml"),
+        builtin_scrapers: false,
+        require_auth: false,
+        tmdb_api_base: Some(format!("http://{tmdb_addr}")),
+        local_libraries: vec![cfg],
+        ..Default::default()
+    };
+    let secrets = SecretConfig {
+        tmdb_api_key: Some("test-key".into()),
+        ..Default::default()
+    };
+    let brain = Arc::new(BrainState::new(brain_cfg, secrets).await.unwrap());
+    brain.initialize().await.unwrap();
+
+    // First scan hits 429: circuit breaker caps requests to <= concurrency (4) out of 10 files!
+    brain.scan_local_libraries().await.unwrap();
+    let after_429 = calls.load(Ordering::SeqCst);
+    assert!(
+        (1..=4).contains(&after_429),
+        "circuit breaker should stop after <= 4 concurrent calls on 429, got {after_429}"
+    );
+    assert_eq!(brain.db.local_inventory().await.unwrap().len(), 10);
+
+    // Non-forced scan while circuit breaker cooldown is open makes ZERO additional calls!
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        after_429,
+        "cross-scan circuit breaker must prevent hammering TMDb during cooldown"
+    );
+
+    // Recover mock TMDb and force rescan -> clears circuit breaker + Retryable backoff and runs cleanly.
+    rate_limit.store(false, Ordering::Release);
+    brain.request_local_rescan().await.unwrap();
+    let after_recovery = calls.load(Ordering::SeqCst);
+    // 10 files: Dune (no year -> 1 call), Burst Film 0 (matched on 1st call -> 1 call),
+    // Unknown Flick + Burst Films 1..7 (8 year-filtered misses -> 1 filtered + 1 ±1 fallback = 16 calls).
+    assert_eq!(after_recovery, after_429 + 18);
+
+    let inv = brain.db.local_inventory().await.unwrap();
+    assert_eq!(
+        inv.iter()
+            .find(|f| f.rel_path == "Dune.mp4")
+            .unwrap()
+            .match_state,
+        0,
+        "ambiguous Dune without year must stay unmatched"
+    );
+    assert_eq!(
+        inv.iter()
+            .find(|f| f.rel_path == "Unknown Flick (2026).mp4")
+            .unwrap()
+            .match_state,
+        0
+    );
+    assert_eq!(
+        inv.iter()
+            .find(|f| f.rel_path == "Burst Film 0 (2026).mp4")
+            .unwrap()
+            .tmdb_id,
+        Some(500001)
+    );
+
+    // Another normal scan -> negative cache prevents ANY repeat TMDb API calls!
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        after_recovery,
+        "negative cache must suppress repeat TMDb calls on rescan"
+    );
+
+    tmdb_srv.abort();
+}
+
+#[tokio::test]
+async fn manual_match_api_auth_boundaries_persistence_across_force_rescan_and_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lib_a = config(&dir);
+    lib_a.id = "movies-a".into();
+    lib_a.kind = LocalLibraryKind::Movies;
+    lib_a.path = dir.path().join("lib-a");
+    let mut lib_b = config(&dir);
+    lib_b.id = "movies-b".into();
+    lib_b.kind = LocalLibraryKind::Movies;
+    lib_b.path = dir.path().join("lib-b");
+    fs::create_dir(&lib_a.path).unwrap();
+    fs::create_dir(&lib_b.path).unwrap();
+    fs::write(lib_a.path.join(".mounted"), "").unwrap();
+    fs::write(lib_b.path.join(".mounted"), "").unwrap();
+    fs::write(
+        lib_a.path.join("Mystery A (2026).mp4"),
+        mp4::local_fixture(),
+    )
+    .unwrap();
+    fs::write(
+        lib_b.path.join("Mystery B (2026).mp4"),
+        mp4::local_fixture(),
+    )
+    .unwrap();
+
+    let brain_cfg = BrainConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: dir.path().join("data"),
+        plugins_dir: dir.path().join("plugins"),
+        secrets_path: dir.path().join("secrets.toml"),
+        builtin_scrapers: false,
+        require_auth: false,
+        local_libraries: vec![lib_a, lib_b],
+        ..Default::default()
+    };
+    let brain = Arc::new(
+        BrainState::new(brain_cfg, SecretConfig::default())
+            .await
+            .unwrap(),
+    );
+    brain.initialize().await.unwrap();
+    brain.scan_local_libraries().await.unwrap();
+
+    // Seed two distinct works to verify conflict rejection.
+    let w1: velvet_proto::works::WorkRecord = serde_json::from_value(json!({
+        "entity_kind": "movie", "domain": "movie", "canonical_title": "One"
+    }))
+    .unwrap();
+    let w2: velvet_proto::works::WorkRecord = serde_json::from_value(json!({
+        "entity_kind": "movie", "domain": "movie", "canonical_title": "Two"
+    }))
+    .unwrap();
+    let wid1 = brain.db.create_work(&w1).await.unwrap();
+    let wid2 = brain.db.create_work(&w2).await.unwrap();
+    brain
+        .db
+        .upsert_alias(&velvet_proto::works::EntityAlias::new(
+            "tmdb", "movie", "777001", wid1,
+        ))
+        .await
+        .unwrap();
+    brain
+        .db
+        .upsert_alias(&velvet_proto::works::EntityAlias::new(
+            "imdb",
+            "movie",
+            "tt0777002",
+            wid2,
+        ))
+        .await
+        .unwrap();
+
+    let (base, server) = serve(brain.clone()).await;
+    let client = reqwest::Client::new();
+
+    // library_id filtering on /api/v1/local/unmatched.
+    let unm_a: Value = client
+        .get(format!("{base}/api/v1/local/unmatched?library_id=movies-a"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unm_a["items"].as_array().unwrap().len(), 1);
+    let file_id = unm_a["items"][0]["file_id"].as_str().unwrap().to_owned();
+    assert_eq!(unm_a["items"][0]["library_id"], "movies-a");
+
+    // Auth boundary: missing setup token -> 401 even when require_auth is false.
+    let unauth = client
+        .post(format!(
+            "{base}/api/v1/setup/local-libraries/files/{file_id}/match"
+        ))
+        .json(&json!({ "tmdb_id": 777001 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let setup_token = brain.mint_setup_token().unwrap().token;
+
+    // Untrusted origin -> 403.
+    let bad_origin = client
+        .post(format!(
+            "{base}/api/v1/setup/local-libraries/files/{file_id}/match"
+        ))
+        .header("X-Velvet-Setup-Token", &setup_token)
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "tmdb_id": 777001 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+    // Invalid inputs -> 400 / 422 / 404.
+    let bad_id = client
+        .post(format!(
+            "{base}/api/v1/setup/local-libraries/files/not-hex/match"
+        ))
+        .header("X-Velvet-Setup-Token", &setup_token)
+        .json(&json!({ "tmdb_id": 777001 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
+
+    let conflict = client
+        .post(format!(
+            "{base}/api/v1/setup/local-libraries/files/{file_id}/match"
+        ))
+        .header("X-Velvet-Setup-Token", &setup_token)
+        .json(&json!({ "tmdb_id": 777001, "imdb_id": "tt0777002" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Valid manual match -> match_state=2, resolves work_id, leaves unmatched, survives force rescan!
+    let matched: Value = client
+        .post(format!(
+            "{base}/api/v1/setup/local-libraries/files/{file_id}/match"
+        ))
+        .header("X-Velvet-Setup-Token", &setup_token)
+        .json(&json!({ "tmdb_id": 777001 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(matched["match_state"], MATCH_STATE_MANUAL);
+    assert_eq!(matched["tmdb_id"], 777001);
+    assert_eq!(matched["work_id"], wid1);
+    assert_eq!(matched["counts"]["matched_files"], 1);
+
+    // Survives a full forced rescan!
+    brain.request_local_rescan().await.unwrap();
+    let after_rescan = brain.db.local_file(&file_id).await.unwrap().unwrap();
+    assert_eq!(after_rescan.match_state, MATCH_STATE_MANUAL);
+    assert_eq!(after_rescan.tmdb_id, Some(777001));
+    assert_eq!(after_rescan.work_id, Some(wid1));
+
+    // Discoverable in Browse stream resolution!
+    let resolve: StreamResolveResponse = client
+        .post(format!("{base}/api/v1/streams/resolve"))
+        .json(&json!({"media_id": "movie:777001", "kind": "movie", "title": "One", "ids": {"tmdb": 777001}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        resolve.auto_play.as_ref().map(|c| c.provider.as_str()),
+        Some("local")
+    );
+
+    // Clear resets match_state back to 0 and file reappears in unmatched.
+    let cleared: Value = client
+        .post(format!(
+            "{base}/api/v1/setup/local-libraries/files/{file_id}/match"
+        ))
+        .header("X-Velvet-Setup-Token", &setup_token)
+        .json(&json!({ "clear": true }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared["match_state"], 0);
+    assert_eq!(cleared["counts"]["matched_files"], 0);
+
+    let unm_again: Value = client
+        .get(format!("{base}/api/v1/local/unmatched?library_id=movies-a"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unm_again["items"].as_array().unwrap().len(), 1);
+
+    server.abort();
+}

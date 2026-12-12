@@ -9,10 +9,12 @@ mod fs_safe;
 #[cfg(target_os = "macos")]
 mod fs_safe_darwin;
 pub(crate) mod matcher;
+pub(crate) mod nfo;
 pub(crate) mod preflight;
 mod probe;
 mod scanner;
 pub(crate) mod stream;
+pub(crate) mod tmdb_lookup;
 mod windows_policy;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -42,6 +44,9 @@ pub struct LocalScanPhaseTimes {
 
 /// Maximum pre-flight directory test calls allowed per minute.
 pub(crate) const PREFLIGHT_TESTS_PER_MINUTE: usize = 20;
+
+pub(crate) const MATCH_STATE_UNMATCHED: i64 = 0;
+pub(crate) const MATCH_STATE_MANUAL: i64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RootIssue {
@@ -489,13 +494,14 @@ struct ScanScheduler {
 pub(crate) struct LocalMedia {
     libraries: RwLock<LibrarySnapshot>,
     edit_lock: AsyncMutex<()>,
-    publish_gate: AsyncMutex<()>,
+    pub(crate) publish_gate: AsyncMutex<()>,
     scan: AsyncMutex<scanner::ScanCache>,
     scheduler: Mutex<ScanScheduler>,
     root_issues: Mutex<HashMap<String, RootIssue>>,
     preflight_permits: Arc<Semaphore>,
     test_rate: Mutex<VecDeque<Instant>>,
     pub(crate) scanner_wake: Arc<Notify>,
+    pub(crate) tmdb_cache: Mutex<tmdb_lookup::TmdbLookupCache>,
     pub tickets: stream::Tickets,
 }
 
@@ -511,8 +517,16 @@ impl LocalMedia {
             preflight_permits: Arc::new(Semaphore::new(2)),
             test_rate: Mutex::new(VecDeque::new()),
             scanner_wake: Arc::new(Notify::new()),
+            tmdb_cache: Default::default(),
             tickets: stream::Tickets::new()?,
         })
+    }
+
+    pub(crate) fn clear_tmdb_cache(&self) {
+        self.tmdb_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries_clear();
     }
 }
 
@@ -871,8 +885,7 @@ impl BrainState {
             }
         }
         let prepared =
-            scanner::prepare_scoped_scan(&self.db, configs, target_ids, selected_caches, force)
-                .await?;
+            scanner::prepare_scoped_scan(self, configs, target_ids, selected_caches, force).await?;
         phases.walk_probe_ms = walk_started.elapsed().as_secs_f64() * 1000.0;
 
         // Coordinate DB commit + cache + issue publication with live config

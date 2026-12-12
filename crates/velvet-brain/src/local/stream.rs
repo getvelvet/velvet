@@ -429,6 +429,7 @@ async fn revoke(
 struct UnmatchedQuery {
     after: Option<String>,
     limit: Option<u16>,
+    library_id: Option<String>,
 }
 
 async fn unmatched(
@@ -442,24 +443,51 @@ async fn unmatched(
             "invalid cursor",
         ));
     }
+    let library_id = q
+        .library_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(lib_id) = library_id {
+        if lib_id.len() > 128 || lib_id.chars().any(char::is_control) {
+            return Err(crate::http::api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid library_id",
+            ));
+        }
+        if state.local_config(lib_id).is_none() {
+            return Ok(Json(json!({ "items": [], "next": Value::Null })));
+        }
+    }
     let limit = usize::from(q.limit.unwrap_or(100).clamp(1, 200));
     let files = state
         .db
-        .local_unmatched(after, limit as i64 + 1)
+        .local_unmatched(after, limit as i64 + 1, library_id)
         .await
         .map_err(db_error)?;
     let next = (files.len() > limit).then(|| files[limit - 1].file_id.clone());
-    let mut items = Vec::new();
-    for file in files
+    let visible: Vec<&LocalFile> = files
         .iter()
         .take(limit)
         .filter(|f| state.local_config(&f.library_id).is_some())
-    {
+        .collect();
+    let file_ids: Vec<&str> = visible.iter().map(|f| f.file_id.as_str()).collect();
+    let units_by_file = state
+        .db
+        .local_units_for_files(&file_ids)
+        .await
+        .map_err(db_error)?;
+    let mut items = Vec::with_capacity(visible.len());
+    for file in visible {
+        let units = units_by_file
+            .get(&file.file_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         items.push(json!({
             "media_id": format!("local:{}", file.file_id), "file_id": file.file_id, "uid": file.uid,
             "library_id": file.library_id, "title": file.title, "year": file.year, "kind": file.media_kind,
             "filename": filename(file), "size_bytes": file.revision.size_bytes,
-            "units": state.db.local_units(&file.file_id).await.map_err(db_error)?,
+            "units": units,
         }));
     }
     Ok(Json(json!({ "items": items, "next": next })))

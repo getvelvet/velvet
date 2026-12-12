@@ -312,11 +312,53 @@ impl VelvetDb {
             lookup.season, lookup.episode, lookup.abs_episode]).await
     }
 
-    pub async fn local_unmatched(&self, after: &str, limit: i64) -> Result<Vec<LocalFile>> {
+    pub async fn local_unmatched(
+        &self,
+        after: &str,
+        limit: i64,
+        library_id: Option<&str>,
+    ) -> Result<Vec<LocalFile>> {
         self.query_local(
-            &format!("SELECT {COLS} {LIVE} AND f.match_state = 0 AND f.file_id > ?1 ORDER BY f.file_id LIMIT ?2"),
-            (after, limit),
-        ).await
+            &format!(
+                "SELECT {COLS} {LIVE} AND f.match_state = 0 AND f.file_id > ?1 \
+                 AND (?2 IS NULL OR f.library_id = ?2) ORDER BY f.file_id LIMIT ?3"
+            ),
+            params![after, library_id, limit],
+        )
+        .await
+    }
+
+    /// Persist a manual match (or reset back to unmatched when `match_state == 0`)
+    /// for a live indexed local file. Returns `Ok(None)` if the file is missing or unknown.
+    pub async fn local_set_match(
+        &self,
+        file_id: &str,
+        tmdb_id: Option<i64>,
+        imdb_id: Option<&str>,
+        work_id: Option<i64>,
+        match_state: i64,
+    ) -> Result<Option<LocalFile>> {
+        let updated = self
+            .write_tx("failed to update local file match", async move |conn| {
+                let changed = conn
+                    .execute(
+                        "UPDATE local_files
+                         SET tmdb_id = ?2, imdb_id = ?3, work_id = ?4, match_state = ?5
+                         WHERE file_id = ?1 AND missing_since IS NULL
+                           AND EXISTS (
+                             SELECT 1 FROM local_libraries l
+                             WHERE l.library_id = local_files.library_id AND l.status = 'online'
+                           )",
+                        params![file_id, tmdb_id, imdb_id, work_id, match_state],
+                    )
+                    .await?;
+                Ok(changed > 0)
+            })
+            .await?;
+        if !updated {
+            return Ok(None);
+        }
+        self.local_file(file_id).await
     }
 
     async fn query_local(
@@ -746,8 +788,12 @@ const UPSERT_FILE: &str = "INSERT INTO local_files VALUES (?1,?2,?3,?4,?5,?6,?7,
      ON CONFLICT(file_id) DO UPDATE SET library_id=excluded.library_id, rel_path=excluded.rel_path,
      dev=excluded.dev, ino=excluded.ino, size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns,
      os_hash=excluded.os_hash, probed_fp=excluded.probed_fp, media_kind=excluded.media_kind, title=excluded.title,
-     year=excluded.year, tmdb_id=excluded.tmdb_id, imdb_id=excluded.imdb_id, work_id=excluded.work_id,
-     match_state=excluded.match_state, missing_since=NULL, indexed_at=excluded.indexed_at";
+     year=excluded.year,
+     tmdb_id=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.tmdb_id ELSE excluded.tmdb_id END,
+     imdb_id=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.imdb_id ELSE excluded.imdb_id END,
+     work_id=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.work_id ELSE excluded.work_id END,
+     match_state=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.match_state ELSE excluded.match_state END,
+     missing_since=NULL, indexed_at=excluded.indexed_at";
 const DELETE_FILE_UNITS: &str = "DELETE FROM local_file_units WHERE file_id=?1";
 const INSERT_FILE_UNIT: &str = "INSERT INTO local_file_units VALUES (?1,?2,?3,?4)";
 const DELETE_FILE_SIDECARS: &str = "DELETE FROM local_sidecars WHERE file_id=?1";
