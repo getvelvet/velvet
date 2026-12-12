@@ -529,6 +529,19 @@ impl From<&RoomPrefs> for KernelRoom {
     }
 }
 
+impl TruthCodec {
+    fn kernel_code(self) -> u8 {
+        match self {
+            Self::Avc => 1,
+            Self::Hevc => 2,
+            Self::Av1 => 3,
+            Self::Vp9 => 4,
+            Self::Mpeg2 => 5,
+            Self::Vc1 => 6,
+        }
+    }
+}
+
 impl From<&ContainerTruth> for KernelTruth {
     fn from(truth: &ContainerTruth) -> Self {
         let mut flags = T_PRESENT;
@@ -558,15 +571,7 @@ impl From<&ContainerTruth> for KernelTruth {
             flags,
             height: truth.height,
             audio_mask: truth.audio_codec_mask,
-            codec: match truth.vcodec {
-                Some(TruthCodec::Avc) => 1,
-                Some(TruthCodec::Hevc) => 2,
-                Some(TruthCodec::Av1) => 3,
-                Some(TruthCodec::Vp9) => 4,
-                Some(TruthCodec::Mpeg2) => 5,
-                Some(TruthCodec::Vc1) => 6,
-                None => 0,
-            },
+            codec: truth.vcodec.map_or(0, TruthCodec::kernel_code),
             bit_depth: truth.bit_depth,
             hdr: match truth.hdr {
                 Some(TruthHdr::Sdr) => 1,
@@ -894,8 +899,10 @@ pub fn rank_candidates_v2(
             candidate.seeders,
         );
         let why = Why(result.why);
-        if why.verified() {
-            why.overlay(parsed);
+        if why.verified()
+            && let Some(truth) = &signal.truth
+        {
+            why.overlay(parsed, truth);
         }
         candidate.parsed = (*parsed).into();
         candidate.score = result.compat_score();
@@ -1158,7 +1165,15 @@ impl Why {
     }
 
     /// Write the verified codes before allocating the protocol strings.
-    fn overlay(self, parsed: &mut KernelRelease) {
+    fn overlay(self, parsed: &mut KernelRelease, truth: &ContainerTruth) {
+        // The packed Why word doesn't carry the codec or exact bit depth.
+        // Mirror Goose's per-field overrides after scoring, retaining unknowns from the name.
+        if let Some(codec) = truth.vcodec {
+            parsed.codec = codec.kernel_code();
+        }
+        if truth.bit_depth != 0 {
+            parsed.bit_depth = truth.bit_depth;
+        }
         let height = self.height();
         if height != 0 {
             parsed.height = height;

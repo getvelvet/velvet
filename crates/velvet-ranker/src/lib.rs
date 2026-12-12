@@ -201,6 +201,7 @@ impl From<KernelRelease> for ParsedRelease {
                 .get(usize::from(parsed.codec))
                 .unwrap_or(&"UNKNOWN")
                 .to_string(),
+            bit_depth: (parsed.bit_depth != 0).then_some(parsed.bit_depth),
             hdr: lookup_name(&HDR, parsed.hdr).unwrap_or("SDR").into(),
             dv_profile: DV_PROFILES
                 .iter()

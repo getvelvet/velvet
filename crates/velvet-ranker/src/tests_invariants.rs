@@ -503,6 +503,7 @@ fn legacy_scorer_goldens_are_unchanged() {
                 resolution: res,
                 codec: codec.into(),
                 hdr: hdr.into(),
+                bit_depth: None,
                 dv_profile: None,
                 audio: audio.into(),
                 channels: ch.into(),

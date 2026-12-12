@@ -543,13 +543,15 @@ fn predict_browser_playable(candidate: &StreamCandidate, screen: &ScreenCaps) ->
     if hdr == "DV" && parsed.dv_profile != Some(velvet_proto::DolbyVisionProfile::Profile8) {
         return false;
     }
-    let fields =
-        velvet_ranker::parse_kernel_fields(&candidate.raw_title, candidate.filename.as_deref());
-    let is_10bit = if fields.bit_depth > 0 {
-        fields.bit_depth > 8
-    } else {
-        is_hdr
-    };
+    // Older candidates lack a depth. Only consult the name when the ranker has none.
+    let depth = parsed
+        .bit_depth
+        .filter(|&depth| depth != 0)
+        .unwrap_or_else(|| {
+            velvet_ranker::parse_kernel_fields(&candidate.raw_title, candidate.filename.as_deref())
+                .bit_depth
+        });
+    let is_10bit = if depth > 0 { depth > 8 } else { is_hdr };
     match parsed.codec.as_str() {
         "AVC" => !is_10bit,
         "HEVC" if is_10bit => screen.hevc_10.unwrap_or(screen.hevc),
@@ -2374,5 +2376,58 @@ mod tests {
             "8-bit AV1 screen stays AV1-capable for ranking"
         );
         assert!(!profile.supports_hdr10, "HDR10 requires 10-bit decode");
+    }
+
+    fn assert_verified_avc_shortlisted(name: &str) {
+        use velvet_ranker::{
+            CandidateSignals, ContainerTruth, DeviceCaps, RoomPrefs, TruthCodec, TruthHdr,
+        };
+        let screen = ScreenCaps {
+            mse: true,
+            hevc: false,
+            ..Default::default()
+        };
+        let caps = DeviceCaps::from(&velvet_proto::DeviceProfile::for_screen(&screen, 40));
+        let mut rows = vec![test_candidate("verified", name, "AVC", "SDR", 0, 10)];
+        for id in ["low1", "low2", "low3"] {
+            rows.push(test_candidate(
+                id,
+                "Film.720p.WEB-DL.x264.AAC",
+                "AVC",
+                "SDR",
+                0,
+                1,
+            ));
+        }
+        let signals = [CandidateSignals {
+            truth: Some(ContainerTruth {
+                vcodec: Some(TruthCodec::Avc),
+                height: 1080,
+                bit_depth: 8,
+                hdr: Some(TruthHdr::Sdr),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        velvet_ranker::rank_candidates_v2(&mut rows, &caps, &RoomPrefs::default(), &signals);
+        assert_eq!(rows[0].id, "verified");
+        assert_eq!(rows[0].veto, 0);
+        assert_eq!(rows[0].parsed.codec, "AVC");
+        assert_eq!(rows[0].parsed.bit_depth, Some(8));
+        let picked = browser_shortlist(&rows, &screen, true);
+        let ids: Vec<_> = picked.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids.first(), Some(&"verified"), "{ids:?}");
+        assert!(predict_browser_playable(&rows[0], &screen));
+    }
+
+    #[test]
+    fn browser_respects_verified_codec_over_release_name() {
+        assert_verified_avc_shortlisted("Film.1080p.BluRay.HEVC.AAC");
+    }
+
+    #[test]
+    fn browser_respects_verified_8bit_over_release_name() {
+        assert_verified_avc_shortlisted("Film.1080p.BluRay.10bit.x264.AAC");
     }
 }

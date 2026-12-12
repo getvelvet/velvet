@@ -1380,6 +1380,7 @@ async fn start_catch(
             }
             .unwrap_or_else(|| match reason {
                 HandoffReason::FfmpegMissing => lanes::ffmpeg_missing_truth(&screen),
+                HandoffReason::HdrOnSdr => lanes::hdr_on_sdr_truth(&screen),
                 _ => lanes::handoff_truth(&screen),
             });
             LanePlan {

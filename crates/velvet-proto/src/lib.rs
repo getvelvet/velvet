@@ -725,7 +725,10 @@ pub enum DolbyVisionProfile {
 pub struct ParsedRelease {
     pub resolution: u16, // 2160, 1080, 720, 480
     pub codec: String,   // "HEVC", "AV1", "AVC", "UNKNOWN"
-    pub hdr: String,     // "DV", "DV+HDR10", "HDR10+", "HDR10", "HLG", "SDR"
+    /// Effective video depth in bits, when known from the release or container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
+    pub hdr: String, // "DV", "DV+HDR10", "HDR10+", "HDR10", "HLG", "SDR"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dv_profile: Option<DolbyVisionProfile>,
     pub audio: String,    // "AC3", "DTS", "EAC3", "TRUEHD", "AAC", "PCM", "UNKNOWN"
@@ -1651,6 +1654,22 @@ mod tests {
             "on_focus_rgb": [0, 0, 0], "focus_rgb": [255, 100, 100]
         }
     }"#;
+
+    #[test]
+    fn release_depth_is_optional_on_the_wire() {
+        let mut legacy = serde_json::to_value(ParsedRelease::default()).unwrap();
+        assert!(legacy.get("bit_depth").is_none());
+        assert_eq!(
+            serde_json::from_value::<ParsedRelease>(legacy.clone())
+                .unwrap()
+                .bit_depth,
+            None
+        );
+        legacy["bit_depth"] = 8.into();
+        let parsed = serde_json::from_value::<ParsedRelease>(legacy.clone()).unwrap();
+        assert_eq!(parsed.bit_depth, Some(8));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+    }
 
     #[test]
     fn mark_watched_requests_accept_minimal_tv_and_explicit_phone_shapes() {
