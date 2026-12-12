@@ -1021,14 +1021,16 @@ impl Inner {
         }
     }
 
-    /// A ticket's one play attempt: wait for a slot, classify the link, and
-    /// leave the answer on the ticket and with everyone who joined, all by
-    /// `deadline`. A failure is accounted to the addon's limits.
+    /// A ticket's one play attempt, for a play pressed at `pressed`: wait
+    /// for a slot, classify the link, and leave the answer on the ticket
+    /// and with everyone who joined, all by `deadline`. A failure is
+    /// accounted to the addon's limits.
     async fn fly_playback(
         self: Arc<Self>,
         addon: Arc<StremioAddon>,
         entry: addons::TicketEntry,
         admitted: Arc<HostContext>,
+        pressed: tokio::time::Instant,
         deadline: tokio::time::Instant,
         tx: tokio::sync::watch::Sender<Option<addons::PlayAnswer>>,
     ) {
@@ -1038,7 +1040,7 @@ impl Inner {
         let slot = tokio::time::timeout_at(deadline, self.playback_permits.acquire()).await;
         let outcome = match &slot {
             Ok(Ok(_)) => {
-                self.classify_ticket(&addon, &entry, &admitted, deadline)
+                self.classify_ticket(&addon, &entry, &admitted, pressed, deadline)
                     .await
             }
             // No slot in time: the brain is busy, and nothing was asked of
@@ -1122,6 +1124,7 @@ impl Inner {
         addon: &StremioAddon,
         entry: &addons::TicketEntry,
         admitted: &Arc<HostContext>,
+        pressed: tokio::time::Instant,
         deadline: tokio::time::Instant,
     ) -> Result<addons::Played, addons::ClassifyFailure> {
         let unasked = |error| addons::ClassifyFailure {
@@ -1185,7 +1188,7 @@ impl Inner {
             // Only the brain can play this, by relaying it: its link is a
             // key to the addon's account and stays here.
             addons::Classified::SelfServed(served) => self
-                .admit_relay(addon, entry, served, admitted)
+                .admit_relay(addon, entry, served, admitted, pressed)
                 .map(addons::Played::Relay)
                 .map_err(|error| addons::ClassifyFailure {
                     error,
@@ -2407,7 +2410,10 @@ impl PluginHost {
     ///   and each one, its wait for a slot included, ends by one
     ///   [`PLAYBACK_TIMEOUT`] deadline.
     pub async fn resolve_playback(&self, stream_id: &str) -> Result<AddonPlayback, PlaybackError> {
-        let deadline = tokio::time::Instant::now() + PLAYBACK_TIMEOUT;
+        // The press of play: the deadline and a relay's six hours both
+        // count from here, however long the addon takes to answer.
+        let pressed = tokio::time::Instant::now();
+        let deadline = pressed + PLAYBACK_TIMEOUT;
         let ticket = addons::ticket_from_stream_id(stream_id).ok_or(PlaybackError::Expired)?;
         let entry = self
             .inner
@@ -2440,8 +2446,7 @@ impl PluginHost {
         let step = {
             let mut play = entry.play.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
-            // A relay is only reused while it can still be played. This
-            // press of play starts its six hours again.
+            // A relay is only reused while it can still be played.
             let reusable = match &*play {
                 addons::TicketPlay::Resolved { played, at }
                     if now.duration_since(*at) < PLAYBACK_REUSE =>
@@ -2449,7 +2454,7 @@ impl PluginHost {
                     match played {
                         addons::Played::Direct(_) => Some(played.clone()),
                         addons::Played::Relay(id) => {
-                            self.inner.replay_relay(id).then(|| played.clone())
+                            self.inner.relay_playable(id).then(|| played.clone())
                         }
                     }
                 }
@@ -2484,6 +2489,7 @@ impl PluginHost {
                         addon.clone(),
                         entry.clone(),
                         admitted.clone(),
+                        pressed,
                         deadline,
                         tx,
                     ));
@@ -2521,13 +2527,14 @@ impl PluginHost {
         }
         let target = match played {
             addons::Played::Direct(target) => target,
-            // A relay that ended while the attempt was flying is not handed
+            // This press of play starts the relay's six hours again. A
+            // relay that ended while the attempt was flying is not handed
             // out either.
             addons::Played::Relay(id) => {
                 tracing::debug!(addon = %addon.id, "addon playback link resolved to a relay");
                 return self
                     .inner
-                    .relay_handle(&id)
+                    .press_relay(&id, pressed)
                     .map(AddonPlayback::Relay)
                     .ok_or(PlaybackError::AddonChanged);
             }
@@ -2592,25 +2599,37 @@ impl PluginHost {
     /// address that answered the resolve when the addon is named on a
     /// private network. Nothing is followed. The answer must be a `206`
     /// for exactly `span` of a file of exactly the relay's size, sent
-    /// without a content encoding, and with the `ETag` the file was
-    /// resolved with when both have a strong one. Another size or tag ends
-    /// the relay for good with [`PlaybackError::SourceChanged`]. A redirect
-    /// to one of the addon's error clips fails with that clip's reason, and
-    /// any other redirect just fails.
+    /// without a content encoding. Its `ETag`, when it has a strong one,
+    /// must be the first strong one any answer for this relay carried; one
+    /// that cannot be read (two of them, or not an entity-tag) fails the
+    /// answer. Another size or tag ends the relay for good with
+    /// [`PlaybackError::SourceChanged`], and counts once against its
+    /// title's retry budget, like a failed play. A redirect to one of the
+    /// addon's error clips fails with that clip's reason, and any other
+    /// redirect just fails.
     ///
     /// When the target answers 401, 403, 404 or 410, its link may have
     /// expired: the playback link is asked once for a new one, by one
     /// request shared with every other caller waiting on this relay, and
-    /// the range is asked again there. That happens at most once in ten
-    /// minutes and twice in a relay's life, and counts against the addon's
-    /// cost limits like a press of play. The new target must be on the
-    /// addon's own origin and be the same file, or the relay ends with
-    /// [`PlaybackError::SourceChanged`]. Nothing is retried once a byte has
-    /// been handed out.
+    /// the range is asked again there. Every range that was asked before
+    /// that refresh gets its answer, a failure included. It happens at
+    /// most once in ten minutes and twice in a relay's life, and counts
+    /// against the addon's cost limits like a press of play. For a relay
+    /// pinned to an address, every request of the refresh goes to that
+    /// address too. The new target must be on the addon's own origin and
+    /// be the same file, or the relay ends with
+    /// [`PlaybackError::SourceChanged`]. An answer that comes in about a
+    /// target that has since been replaced is discarded, and the range is
+    /// asked of the new one. Nothing is retried once a byte has been
+    /// handed out.
     ///
     /// `deadline` is for the response head, any refresh included. The body
     /// may run for hours: the caller applies its own idle timeout. Dropping
     /// this future or the body cancels this one range and nothing else.
+    ///
+    /// From the moment it is admitted until its body is dropped, an open
+    /// keeps its relay where removing the addon or dropping the host stops
+    /// it, even past the relay's six hours.
     pub async fn open_relay(
         &self,
         relay: &AddonRelay,
