@@ -61,6 +61,7 @@
     holdTimer: 0,
     sleep: { step: "off", until: 0, bookmark: null, timer: 0 },
     resumeAt: null,
+    timerStopped: false,
     rotate: 0,
     subId: -1,
     subTouched: false, // the viewer chose subtitles by hand: never auto-pick over that
@@ -14731,6 +14732,7 @@
     watch.mutRunning = false;
     watch.mutPlayIntent = null;
     watch.mutResumeTarget = null;
+    watch.timerStopped = false;
     watch.resumeAt = null;
     watch.subId = -1;
     watch.activeTrackEl = null;
@@ -14848,6 +14850,8 @@
   function reportProgress({ bookmark = null } = {}) {
     const session = watch.session;
     if (!session || !watch.claimed) return Promise.resolve(null);
+    // Pause, ended and close can all follow the same timer stop.
+    if (watch.timerStopped && bookmark === null) return watch.reportChain;
     watch.seq += 1;
     const body = progressBody(session, {
       position: titleTime(),
@@ -14948,6 +14952,7 @@
     watch.mutRunning = false;
     watch.mutPlayIntent = null;
     watch.mutResumeTarget = null;
+    watch.timerStopped = false;
     watch.resumeAt = null;
     watch.rotate = 0;
     watch.sending = false;
@@ -15103,6 +15108,7 @@
   /** Sleep: pause, let the screen sleep, never mark it watched, remember where the timer was set. */
   function fireSleep() {
     const bookmark = watch.sleep.bookmark;
+    watch.timerStopped = true;
     clearTimeout(watch.sleep.timer);
     watch.sleep = { step: "off", until: 0, bookmark: null, timer: 0 };
     pauseVideo({ report: false });
@@ -16135,6 +16141,7 @@
   });
   watchVideo.addEventListener("playing", () => {
     if (!watchMedia || watchMedia.resuming || watchMedia.failed) return;
+    if (!watchVideo.paused) watch.timerStopped = false;
     watchMedia.playing = true;
     setPlayIntent(true);
     watch.pausedAt = 0;

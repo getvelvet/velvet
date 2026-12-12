@@ -1074,8 +1074,29 @@ test("Sleep pauses, never marks watched, tags the timer bookmark and offers Doze
   const plain = api.progressBody(SESSION, { position: 7000, duration: 7440, seq: 9, audience: { kind: "everyone" } });
   assert.equal(plain.watched, true);
   assert.equal("timer_bookmark_secs" in plain, false);
+  video.paused = false;
+  video.dispatch("playing");
+  video.currentTime = 7000;
   remote.elementById("watch-stop").dispatch("click");
   await settle();
+  assert.equal(sent("/api/v1/progress").at(-1).body.watched, true);
+});
+
+test("closing after sleep sends no second progress report", async () => {
+  const { remote, video, sent } = await caught();
+  const api = remote.api;
+  video.currentTime = 4380;
+  api.setSleep(15);
+  video.currentTime = 7000;
+  video.paused = false;
+  await api.fireSleep();
+  await settle();
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+  const updates = sent("/api/v1/progress").map(r => r.body);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].watched, false);
+  assert.equal(updates[0].timer_bookmark_secs, 4380);
 });
 
 test("Rotate turns the stage 90° for watching on your side", async () => {
