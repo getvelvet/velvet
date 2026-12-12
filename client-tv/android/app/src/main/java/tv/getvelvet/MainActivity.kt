@@ -3996,7 +3996,7 @@ class MainActivity :
         val chosen = if (streamId != null) {
             StreamPayloads.findCandidate(response, null, streamId)
         } else {
-            val primary = response.optJSONObject("auto_play")
+            val primary = response.optJSONObject("auto_play")?.takeIf(StreamPayloads::isAutoPlayEligible)
             val all = response.optJSONArray("candidates")?.objects().orEmpty()
             for (cand in StreamPayloads.selectAutoPlayFallbacks(primary, all, MAX_AUTO_FALLBACKS)) {
                 autoPlayFallbacks.addLast(cand)

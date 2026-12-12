@@ -325,6 +325,31 @@ class ProtocolTest {
         assertEquals(listOf("torrentio:pack:2"), packPicked.map { it.getString("id") })
     }
 
+    // ---- Ticketed addon links in automatic play (docs/AIOSTREAMS.md, section 8) --------------
+
+    @Test
+    fun automaticPlaySkipsUncachedAddonLinksWithoutUsingFallbackSlots() {
+        fun addon(n: Int, cached: Any?) = JSONObject()
+            .put("id", "aio:play:${n.toString().repeat(32)}")
+            .put("provider", "aio")
+            .put("score", 10)
+            .put("cached", cached)
+        val primary = addon(1, true)
+        val manual = listOf(
+            addon(2, false),
+            addon(3, null),
+            addon(4, "true"),
+            addon(5, true).put("score", 0),
+            addon(6, true).put("veto", 1),
+            addon(7, true).put("veto_line", "Unsupported codec"),
+        )
+        assertTrue(StreamPayloads.isAutoPlayEligible(primary))
+        for (candidate in manual) assertFalse(StreamPayloads.isAutoPlayEligible(candidate))
+        val ready = listOf(addon(8, true), addon(9, true))
+        val candidates = listOf(primary) + manual + ready
+        assertEquals(ready, StreamPayloads.selectAutoPlayFallbacks(primary, candidates, maxFallbacks = 2))
+    }
+
     // ---- Fallback policy (docs/AIOSTREAMS.md, section 2) -------------------------------------
 
     private fun cand(id: String, provider: String?) =

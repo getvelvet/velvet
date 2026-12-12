@@ -9,13 +9,34 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const webosDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { BrainClient } = require(path.join(webosDir, "js/brain.js"));
-const { pruneFallbackQueue, formatPlayError, settleFailedPlay } = require(path.join(webosDir, "js/app.js"));
+const { pruneFallbackQueue, formatPlayError, settleFailedPlay, pickAutoPlayCandidates } = require(
+  path.join(webosDir, "js/app.js"),
+);
 
 const cand = (id, provider) => (provider === undefined ? { id } : { id, provider });
 // Three more sources from `aio` interleaved with two from `torz`.
 const queue = () => [cand("aio:2", "aio"), cand("torz:1", "torz"), cand("aio:3", "aio"), cand("torz:2", "torz"), cand("aio:4", "aio")];
 const ids = (list) => list.map((c) => c.id);
 const ALL = ["aio:2", "torz:1", "aio:3", "torz:2", "aio:4"];
+
+// Ticketed addon links in automatic play (docs/AIOSTREAMS.md, section 8).
+test("automatic play needs a cached, ranked top pick and skips ineligible backups", () => {
+  const addon = (n, cached) => ({ id: `aio:play:${String(n).repeat(32)}`, provider: "aio", score: 10, cached });
+  const top = { id: "torz:aaaa", info_hash: "aaaa", cached: true, score: 12 };
+  const ready = addon(1, true);
+  const manual = [
+    addon(2, false), addon(3), addon(4, "true"),
+    { ...addon(5, true), score: 0 }, { ...addon(6, true), veto: 1 },
+    { ...addon(7, true), veto_line: "Unsupported codec" },
+    { id: "torz:bbbb", cached: false, score: 9 },
+  ];
+  const candidates = [top, ...manual, ready, ready, addon(8, true)];
+  for (const auto_play of [undefined, ...manual]) {
+    assert.deepEqual(pickAutoPlayCandidates({ auto_play, candidates }), []);
+  }
+  assert.deepEqual(ids(pickAutoPlayCandidates({ auto_play: top, candidates })),
+    [top.id, ready.id, addon(8, true).id]);
+});
 
 test("skip codes drop every queued source from the failed provider and keep the others", () => {
   for (const code of ["ADDON_RATE_LIMITED", "ADDON_RETRY_PAUSED", "ADDON_ACCOUNT", "ADDON_BASE_URL_MISMATCH", "PLAYBACK_EXPIRED"]) {

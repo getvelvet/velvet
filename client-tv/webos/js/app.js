@@ -478,6 +478,8 @@
     return req;
   }
 
+  // An automatic pick can spend an indexer download. Apply the same rule to
+  // the first pick and every backup. Manual picks stay available.
   function pickAutoPlayCandidates(res) {
     var cands = res && Array.isArray(res.candidates) ? res.candidates : [];
     var out = [];
@@ -4324,6 +4326,7 @@
       commitStreamResolve: commitStreamResolve,
       failStreamResolve: failStreamResolve,
       selectResolvedStream: selectResolvedStream,
+      pickAutoPlayCandidates: pickAutoPlayCandidates,
       pruneFallbackQueue: pruneFallbackQueue,
       formatPlayError: formatPlayError,
       settleFailedPlay: settleFailedPlay

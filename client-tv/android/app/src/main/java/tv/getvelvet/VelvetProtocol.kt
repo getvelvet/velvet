@@ -1444,6 +1444,11 @@ object StreamPayloads {
             .firstNotNullOfOrNull { response.str(it) }
             ?.takeIf { BrainUrls.isHttp(it) }
 
+    /** An automatic addon pick can spend an indexer download. Require a real boolean for every pick. */
+    fun isAutoPlayEligible(candidate: JSONObject): Boolean =
+        candidate.opt("cached") == true && candidate.optInt("score", 0) > 0 &&
+            candidate.optInt("veto", 0) == 0 && candidate.str("veto_line").isNullOrBlank()
+
     /**
      * Picks up to [maxFallbacks] ranked fallback candidates after [primary], skipping duplicates
      * that resolve to the same stream (matching `id`, `direct_url`, or `(info_hash, debrid_provider)`).
@@ -1505,8 +1510,7 @@ object StreamPayloads {
         for (candidate in candidates) {
             if (picked.size >= maxFallbacks) break
             // Match Brain auto-play eligibility. Manual picks still see the full response.
-            if (!candidate.optBoolean("cached") || candidate.optInt("score", 0) <= 0) continue
-            if (candidate.optInt("veto", 0) != 0) continue
+            if (!isAutoPlayEligible(candidate)) continue
             val id = candidate.str("id") ?: continue
             val url = directUrlKey(candidate)
             if (id in seenIds || (url != null && url in seenUrls) || isDuplicateHash(candidate)) {
