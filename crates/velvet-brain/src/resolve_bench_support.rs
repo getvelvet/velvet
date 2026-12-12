@@ -93,7 +93,7 @@ pub async fn probe_adapter_play(
     let source = state.watch.source(playback_id)?;
     match source.origin() {
         SourceOrigin::Adapter { source, adapters } => plans::probe_adapter(source, adapters).await,
-        SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Addon(_) => None,
+        SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Addon { .. } => None,
     }
 }
 

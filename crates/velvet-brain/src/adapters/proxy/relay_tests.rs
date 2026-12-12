@@ -367,6 +367,8 @@ async fn watch_cancellation_releases_pending_opens_and_active_transfers() {
             shutdown,
             session_cancel,
             lease_hold: None,
+            source_stop: None,
+            supervised_reader: false,
         };
         let opening = f.open(ByteRange::Full, false, None, Some(ctx));
         if during_open {

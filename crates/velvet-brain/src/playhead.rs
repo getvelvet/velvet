@@ -473,7 +473,7 @@ pub(crate) async fn progress(
                 Some((source.adapter_id.clone(), source.item_uid.clone())),
                 false,
             ),
-            SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Addon(_) => {
+            SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Addon { .. } => {
                 (None, true)
             }
         },
@@ -840,10 +840,9 @@ pub(crate) async fn source_subtitles(
                 return Some(tracks);
             }
         }
-        SourceOrigin::Http { .. } => {}
-        // Subtitles are not searched for a relayed addon stream yet: the
-        // routes that would ask refuse it before they get here.
-        SourceOrigin::Addon(_) => return Some(Vec::new()),
+        // The ordinary search by title. A relayed addon stream has no
+        // sidecar files, and no hash or URL for a Cue-Clock lease below.
+        SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => {}
     }
     let (kind, imdb, tmdb, season, episode) = state
         .subtitle_coordinates_for_media(media_id, season, episode)
@@ -866,7 +865,10 @@ pub(crate) async fn source_subtitles(
     let Ok(mut response) = state.search_subtitles_for_peer(request.clone(), peer).await else {
         return None;
     };
+    // Subtitle sync reads the stream by its URL: only a source that has one
+    // or is the brain's own file gets a lease.
     if peer.is_some()
+        && source.addon_relay().is_none()
         && let (Some(hash), Some(key)) = (source.info_hash.as_deref(), source.file_key)
         && source.demuxer() == "matroska"
     {

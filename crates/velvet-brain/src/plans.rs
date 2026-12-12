@@ -410,6 +410,18 @@ pub(crate) async fn probe_source(
     state: &BrainState,
     source: &SourceRecord,
 ) -> Option<Arc<ProbedSource>> {
+    probe_source_by(state, source, None).await
+}
+
+/// [`probe_source`], for a caller that has to answer by `wait_until`. Only
+/// a relayed addon stream's probe is slow enough for that to matter: the
+/// probe runs on to its own deadline for whoever asks next, and this caller
+/// plans with what is known.
+pub(crate) async fn probe_source_by(
+    state: &BrainState,
+    source: &SourceRecord,
+    wait_until: Option<tokio::time::Instant>,
+) -> Option<Arc<ProbedSource>> {
     let (facts, cue_index, cache) = match source.origin() {
         SourceOrigin::Adapter {
             source: adapter,
@@ -432,9 +444,15 @@ pub(crate) async fn probe_source(
             };
             (facts, cue_index, true)
         }
-        // Not probed yet: reading one needs a range reader over the plugin
-        // host, and there is no URL to hand the HTTP prober.
-        SourceOrigin::Addon(_) => return None,
+        // There is no URL to hand the HTTP prober: the sparse parser reads
+        // bounded ranges through the plugin host, as looks at the file.
+        // What it found is remembered by relay, behind a liveness check,
+        // so a catch and the tracks route of the TV's play share one read.
+        SourceOrigin::Addon { relay, addons } => {
+            let budget = tokio::time::Instant::now() + addons.probe_budget();
+            let wait_until = wait_until.map_or(budget, |until| until.min(budget));
+            return addons.probe(relay, wait_until).await;
+        }
         SourceOrigin::Http { url, headers } => {
             if let Some(cached) = state.watch.probed(&source.source_id) {
                 return Some(cached);
@@ -1325,6 +1343,15 @@ async fn start_catch(
     record: &PlanRecord,
 ) -> Option<Arc<crate::watch::Session>> {
     let source = state.watch.source(record.source_id.as_deref()?)?;
+    // A catch of a relayed addon stream plays the TV play's relay and asks
+    // the addon nothing. The plan may be two minutes old: the relay is
+    // checked again here and held in the same step, by a hold of the
+    // session's own. A relay that has ended since is a stale plan, answered
+    // at once.
+    let addon_hold = match source.origin() {
+        SourceOrigin::Addon { relay, addons } => Some(addons.hold(relay)?),
+        SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => None,
+    };
     let screen = record.request.screen.clone().unwrap_or_default();
     let env = Env {
         ffmpeg: state.watch.ffmpeg().await.is_some(),
@@ -1451,6 +1478,7 @@ async fn start_catch(
             playback_id,
             audio_channels: facts.as_ref().and_then(|facts| facts.main_audio?.channels),
             debrid_lease: None,
+            addon_hold,
         })
         .ok()?;
     session.set_sync_peer(sync_peer);

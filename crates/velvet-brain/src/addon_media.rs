@@ -49,12 +49,13 @@ const GRANT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 /// up at 45 s, and the resolve alone may take 41 of them.
 pub(crate) const PLAY_DEADLINE: Duration = Duration::from_secs(42);
 /// The addon's server gets this long to answer a range with its head, a
-/// refresh of the stream's link included. Android's player gives up at 30 s.
-const HEAD_WAIT: Duration = Duration::from_secs(20);
+/// refresh of the stream's link included. Android's player gives up at 30 s,
+/// and the `ffmpeg` of a Watch Here session at 25 s.
+pub(crate) const HEAD_WAIT: Duration = Duration::from_secs(20);
 /// A client that takes nothing for this long loses its stream, and with it
 /// the slot and the upstream connection. A paused player comes back with a
 /// `Range` request.
-const DOWNSTREAM_STALL: Duration = Duration::from_secs(120);
+pub(crate) const DOWNSTREAM_STALL: Duration = Duration::from_secs(120);
 /// How much of a file with no usable name is read to tell what it is, and
 /// how long that may take, the wait for a probe slot included.
 const SNIFF_BYTES: u64 = 4096;
@@ -163,6 +164,18 @@ impl MediaType {
             Container::Ts => Self::MpegTs,
             Container::Avi => Self::Avi,
             Container::Unknown => Self::Unknown,
+        }
+    }
+
+    /// The container the brain's own readers know this as. WebM is
+    /// Matroska to them.
+    pub(crate) fn container(self) -> Container {
+        match self {
+            Self::Unknown => Container::Unknown,
+            Self::Matroska | Self::Webm => Container::Mkv,
+            Self::Mp4 => Container::Mp4,
+            Self::MpegTs => Container::Ts,
+            Self::Avi => Container::Avi,
         }
     }
 
@@ -824,6 +837,38 @@ impl AddonMedia {
         }
     }
 
+    /// What `relay`'s file is as far as is known right now, without
+    /// looking: what its name's extension says, or else what a look at its
+    /// first bytes found. `Unknown` when neither has told. Costs no
+    /// request.
+    pub(crate) fn known_type(&self, relay: &AddonRelay) -> MediaType {
+        let named = relay
+            .filename()
+            .map_or(MediaType::Unknown, MediaType::of_filename);
+        if named != MediaType::Unknown {
+            return named;
+        }
+        match self.sniffed().get(&relay.id()) {
+            Some(Sniff::Known(media)) => *media,
+            _ => MediaType::Unknown,
+        }
+    }
+
+    /// Remember what `head`, the first bytes of `relay`'s file, says it
+    /// is. A reader that already has those bytes (the container probe of a
+    /// Watch Here session) spares the next press of play its own look. A
+    /// look that is running keeps its place: its waiters get its answer.
+    pub(crate) fn note_head(&self, relay: &AddonRelay, head: &[u8]) {
+        let mut sniffed = self.sniffed();
+        let flying = matches!(
+            sniffed.get(&relay.id()),
+            Some(Sniff::Flying(answer)) if answer.borrow().is_none() && answer.has_changed().is_ok()
+        );
+        if !flying && (sniffed.len() < MAX_SNIFFED || sniffed.contains_key(&relay.id())) {
+            sniffed.insert(relay.id(), Sniff::Known(MediaType::of_head(head)));
+        }
+    }
+
     /// One look at `relay`'s first bytes, for everyone waiting on `tx`.
     async fn sniff(
         self: Arc<Self>,
@@ -1062,7 +1107,7 @@ async fn serve_media(
 
 /// Why a range did not open, as a status and nothing else. The reason goes
 /// to the log by its fixed text, with the addon's id.
-fn open_failed(relay: &AddonRelay, err: PlaybackError) -> Response {
+pub(crate) fn open_failed(relay: &AddonRelay, err: PlaybackError) -> Response {
     let err = err.for_remote();
     tracing::info!(addon = %relay.addon_id(), reason = %err, "addon relay range did not open");
     sandbox_status(match err {

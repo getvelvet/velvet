@@ -1,5 +1,6 @@
 pub mod adapters;
 mod addon_media;
+mod addon_source;
 pub mod anime;
 mod anime_crosswalk;
 mod anime_enrich;
@@ -134,6 +135,9 @@ pub struct BrainState {
     pub adapters: Arc<adapters::AdaptersService>,
     /// Grants and plays of streams relayed for an addon.
     pub(crate) addon_media: Arc<addon_media::AddonMedia>,
+    /// What Watch Here, handoff, probes and subtitle windows read a
+    /// relayed addon stream through.
+    pub(crate) addon_sources: Arc<addon_source::AddonSources>,
     air_ledgers: RwLock<HashMap<u64, Arc<series::AirLedger>>>,
     air_ledger_revision: AtomicU64,
     air_ledger_write: tokio::sync::Mutex<()>,
@@ -531,6 +535,12 @@ impl BrainState {
             tracing::warn!(error = %format!("{err:#}"), "local library startup reconcile failed");
         }
         let local = local::LocalMedia::new(config.local_libraries.clone())?;
+        let addon_media = Arc::new(addon_media::AddonMedia::new()?);
+        let addon_sources = Arc::new(addon_source::AddonSources::new(
+            plugins.clone(),
+            adapters.relay_limits.clone(),
+            addon_media.clone(),
+        ));
         Ok(Self {
             wrestling_enabled: AtomicBool::new(wrestling_enabled),
             wrestling_write: tokio::sync::Mutex::new(()),
@@ -552,7 +562,8 @@ impl BrainState {
             db,
             local,
             adapters,
-            addon_media: Arc::new(addon_media::AddonMedia::new()?),
+            addon_media,
+            addon_sources,
             plugins,
             hub: RemoteHub::default(),
             http,
@@ -730,6 +741,13 @@ impl BrainState {
     #[doc(hidden)]
     pub fn set_addon_media_stall_for_tests(&self, stall: Duration) {
         self.addon_media.set_downstream_stall(stall);
+    }
+
+    /// How long the container probe of a relayed addon stream may take (ten
+    /// seconds outside tests).
+    #[doc(hidden)]
+    pub fn set_addon_probe_budget_for_tests(&self, budget: Duration) {
+        self.addon_sources.set_probe_budget(budget);
     }
 
     /// End the play `lease_id` of a stream relayed for an addon, when

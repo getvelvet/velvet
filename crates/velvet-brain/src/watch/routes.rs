@@ -1172,6 +1172,10 @@ async fn start_watch(
         facts: Option<lanes::SourceFacts>,
         plan: LanePlan,
         reservation: Option<crate::debrid_play::Reservation>,
+        /// The hold on the relay of a relayed addon stream: the session's,
+        /// if this candidate becomes one. Dropped with a candidate that
+        /// does not, which gives it back.
+        addon_hold: Option<velvet_plugins::RelayHold>,
         over_cap: bool,
     }
 
@@ -1189,6 +1193,10 @@ async fn start_watch(
         if explicit_stream_id.is_none() && !queue.admit(addon) {
             continue;
         }
+        // A start on an addon's stream is answered by one deadline, as a
+        // TV's play is: what the resolve leaves of it is what a look at the
+        // file may take.
+        let answer_by = tokio::time::Instant::now() + crate::addon_media::PLAY_DEADLINE;
         // Always resolve through `resolve_candidate_for_watch` so file selection (`file_key`)
         // and Brain's LAN egress route reservation (`debrid_routes`) are enforced consistently.
         let (resolved, over_cap) = match choice {
@@ -1220,7 +1228,7 @@ async fn start_watch(
                 *over_cap,
             ),
         };
-        let (source, reservation) = match resolved {
+        let (source, reservation, addon_hold) = match resolved {
             Ok(out) => {
                 let source_id = uuid::Uuid::new_v4().simple().to_string();
                 let record = SourceRecord::from_origin(
@@ -1232,7 +1240,7 @@ async fn start_watch(
                     out.source.file_key,
                     (Some(wire_media_id.clone()), wire_season, wire_episode),
                 );
-                (record, out.reservation)
+                (record, out.reservation, out.addon_hold)
             }
             Err(err) => {
                 // A source picked by hand never falls through to another: it
@@ -1251,7 +1259,26 @@ async fn start_watch(
             continue;
         }
         state.watch.remember_source(source.clone());
-        let probed = crate::plans::probe_source(&state, &source).await;
+        // One resolve per tap (`docs/AIOSTREAMS.md`, section 5). A stream
+        // the brain relays from an addon has been paid for by now: the
+        // resolve may have cost its owner an indexer download, and the next
+        // source of that addon would cost another. So it is the one this
+        // tap plays, whatever its probe says: a probe that runs out of
+        // time, or a print this browser cannot play, plans a hand-off to
+        // an external player with what is known. It never moves on to
+        // resolve another candidate.
+        let relayed = source.addon_relay().is_some();
+        let probed = if relayed {
+            // With under a second left to answer in, no look is started.
+            let left = answer_by.saturating_duration_since(tokio::time::Instant::now());
+            if left < std::time::Duration::from_secs(1) {
+                None
+            } else {
+                crate::plans::probe_source_by(&state, &source, Some(answer_by)).await
+            }
+        } else {
+            crate::plans::probe_source(&state, &source).await
+        };
         let facts = probed
             .as_deref()
             .map(|probe| track_hints.select_audio(probe));
@@ -1299,9 +1326,10 @@ async fn start_watch(
             facts,
             plan,
             reservation,
+            addon_hold,
             over_cap,
         };
-        if is_browser_playable {
+        if is_browser_playable || relayed {
             winner = Some(candidate_plan);
             break;
         }
@@ -1412,6 +1440,7 @@ async fn start_watch(
         playback_id: playback_id.clone(),
         audio_channels,
         debrid_lease,
+        addon_hold: chosen.addon_hold,
     }) {
         Ok(session) => session,
         Err(err) => {
@@ -1702,7 +1731,10 @@ pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
                     // ffmpeg's reads are not viewer consumption: no idle renewal here.
                     let head = method == Method::HEAD;
                     let response = proxy::relay(
-                        service.relay_ctx_for(&session),
+                        proxy::RelayCtx {
+                            supervised_reader: true,
+                            ..service.relay_ctx_for(&session)
+                        },
                         &session.source,
                         range,
                         head,
@@ -1765,15 +1797,16 @@ impl Session {
                 Vec::new(),
                 true,
             ),
-            SourceOrigin::Http { .. } => {
+            // The ordinary search by title, for a relayed addon stream too:
+            // it has no sidecar files, and neither search leases a subtitle
+            // sync for a source without a URL.
+            SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => {
                 let (found, preferred_tracks) = tokio::join!(
                     crate::playhead::session_subtitles(state, self),
                     preferred_session_subtitles(state, self),
                 );
                 (found, preferred_tracks, false)
             }
-            // No session is started on a relayed addon stream yet.
-            SourceOrigin::Addon(_) => return,
         };
         // Never cache a transient provider error as an empty list permanently; leave
         // `externals_loaded = false` so a follow-up `GET /api/v1/watch/{sid}` retries cleanly,
@@ -1952,9 +1985,11 @@ pub(crate) async fn external_title_vtt(
                     .await?,
             )
         }
-        SourceOrigin::Adapter { .. } | SourceOrigin::Http { .. } => None,
-        // Subtitles are not served for a relayed addon stream yet.
-        SourceOrigin::Addon(_) => return None,
+        // No sidecar: the subtitle is fetched from the provider that
+        // listed it. (A relayed addon stream never has a sidecar.)
+        SourceOrigin::Adapter { .. } | SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => {
+            None
+        }
     };
     if let Some(bytes) = sidecar {
         let raw = String::from_utf8(bytes).ok()?;
@@ -1992,7 +2027,13 @@ pub(crate) async fn external_title_vtt(
             bytes = merged_bytes;
         }
     }
-    let bytes = match subtitle.sync_id.as_deref() {
+    // A sync lease is only ever given for a source with a URL of its own
+    // (`source_subtitles`): a relayed addon stream has none to read here.
+    let bytes = match subtitle
+        .sync_id
+        .as_deref()
+        .filter(|_| source.addon_relay().is_none())
+    {
         Some(lease) => {
             state
                 .subsync
@@ -2194,7 +2235,7 @@ async fn preferred_session_subtitles(
     if peer.is_some()
         && let (Some(hash), Some(key)) =
             (session.source.info_hash.as_deref(), session.source.file_key)
-        && session.source.demuxer() == "matroska"
+        && session.source.is_matroska()
         && let Some(http) = session.source.http()
     {
         state.subsync.remember_stream(

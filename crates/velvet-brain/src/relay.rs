@@ -361,7 +361,10 @@ impl Relay {
             control: ctx.map(|ctx| WatchControl {
                 shutdown: ctx.shutdown,
                 session_cancel: Some(ctx.session_cancel),
-                source_stop: None,
+                // A session on a relayed addon stream holds its relay: when
+                // that is retired, a sender blocked on a slow client ends
+                // too. The session's own lifetime is its deadline.
+                source_stop: ctx.source_stop,
                 deadline: None,
                 _lease: ctx.lease_hold,
             }),

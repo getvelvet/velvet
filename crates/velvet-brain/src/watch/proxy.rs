@@ -171,6 +171,13 @@ pub struct RelayCtx<'a> {
     pub shutdown: tokio::sync::watch::Receiver<bool>,
     pub session_cancel: tokio::sync::watch::Receiver<bool>,
     pub(crate) lease_hold: Option<std::sync::Arc<super::DebridLease>>,
+    /// Fires when the relay behind a session on an addon's stream is
+    /// retired: its addon was removed or changed, or its time is up.
+    pub(crate) source_stop: Option<velvet_plugins::RelayStop>,
+    /// The reader is the session's own `ffmpeg`, which the brain supervises
+    /// and stops itself: a relayed addon stream does not time it out for
+    /// reading slowly, as it does a client that went away.
+    pub(crate) supervised_reader: bool,
 }
 
 /// Headers every relayed media reply carries: never cached, never a Referer onward.
@@ -361,12 +368,13 @@ pub async fn relay(
             )
             .await;
         }
-        // No session is started on a relayed addon stream yet, and nothing
-        // here has a URL to fetch for one.
-        SourceOrigin::Addon(_) => {
-            let mut response = StatusCode::NOT_IMPLEMENTED.into_response();
-            private_headers(response.headers_mut());
-            return response;
+        // An addon's stream has no URL here: the plugin host opens the
+        // range, and the shared relay engine streams it. The browser's file
+        // route and `ffmpeg`'s loopback input both come through this.
+        SourceOrigin::Addon { relay, addons } => {
+            return addons
+                .relay(relay, range, head, content_type, ctx, on_bytes)
+                .await;
         }
         SourceOrigin::Http { url, headers } => (url, headers),
     };
@@ -492,7 +500,7 @@ pub async fn relay(
 }
 
 /// While lead pacing is engaged on a loopback `ffmpeg` relay, trickle 1 KiB every 2 s
-/// (512 B/s): stays well inside `ffmpeg`'s 10 s `-rw_timeout` while halting scratch disk
+/// (512 B/s): stays well inside `ffmpeg`'s `-rw_timeout` (10 s or more) while halting scratch disk
 /// growth identically on Linux, macOS, and Windows.
 const PACE_TRICKLE_BYTES: usize = 1024;
 pub(crate) const PACE_TRICKLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -678,6 +686,8 @@ mod tests {
             shutdown: rx,
             session_cancel: srx,
             lease_hold: None,
+            source_stop: None,
+            supervised_reader: false,
         };
         let reply = relay(
             ctx,
@@ -727,6 +737,8 @@ mod tests {
             shutdown: rx,
             session_cancel: srx,
             lease_hold: None,
+            source_stop: None,
+            supervised_reader: false,
         };
         let stopper = async {
             tokio::time::sleep(Duration::from_millis(150)).await;

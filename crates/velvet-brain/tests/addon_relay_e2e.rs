@@ -10,8 +10,13 @@
 //! Sentinel values are planted in the addon URL, the playback link and the
 //! resolved target. None may appear in a response or a log line, and neither
 //! may a relay's id or its grant outside the one field a play returns.
+//!
+//! The second half is the same stream in Watch Here and in a TV-to-phone
+//! handoff (section 5): the brain reads it through the plugin host for the
+//! browser's file route, for `ffmpeg`, for its container probe and for
+//! subtitles. Those tests give the fake real files to serve.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -123,9 +128,11 @@ fn file_info(name: &str) -> String {
 
 /// How a stream is listed. Two have no name a player could tell a container
 /// from: one has no file name at all, the other a name with no extension.
-fn listed(name: &str) -> String {
-    let megabytes = total_of(name) / MIB;
+fn listed(name: &str, total: u64) -> String {
+    let megabytes = (total / MIB).max(1);
     match name {
+        // A real MP4, for a browser to play as it is.
+        "directmp4" => format!("📄 Film.directmp4.1080p.mp4\n💾 {megabytes} MB"),
         "baremkv" | "barewebm" | "badebml" | "bareunknown" => {
             format!("Film {name} 2160p\n💾 {megabytes} MB")
         }
@@ -135,13 +142,13 @@ fn listed(name: &str) -> String {
     }
 }
 
-fn listing(origin: &str, imdb: &str) -> String {
-    let streams: Vec<_> = NAMES
+fn listing(origin: &str, imdb: &str, names: &[(String, u64)]) -> String {
+    let streams: Vec<_> = names
         .iter()
-        .map(|name| {
+        .map(|(name, total)| {
             json!({
                 "name": "[RD+] Fake AIO\n2160p",
-                "description": listed(name),
+                "description": listed(name, *total),
                 "url": format!(
                     "{origin}/api/v1/debrid/playback/{LINK_SENTINEL}/-/{}/{imdb}/{name}",
                     file_info(name)
@@ -171,7 +178,19 @@ struct Shared {
     /// Streams whose engine answers the classifier's one byte and refuses
     /// every range after it.
     refused: Mutex<HashSet<String>>,
+    /// Real files the fake serves, by stream name. Every other stream is
+    /// made of [`film`]'s bytes.
+    files: HashMap<String, Arc<Vec<u8>>>,
+    /// When set, the engine answers the classifier's one byte and leaves
+    /// every other range without an answer.
+    silent: std::sync::atomic::AtomicBool,
+    /// Whether the addon has a manifest and serves subtitles.
+    subtitles: bool,
 }
+
+/// In the URL of the subtitle the fake lists.
+const SUBTITLE_SENTINEL: &str = "SENTINELsubtitleKEY0123456789";
+const SUBTITLE_SRT: &str = "1\r\n00:00:01,000 --> 00:00:03,000\r\nAn external line\r\n";
 
 struct FakeAio {
     shared: Arc<Shared>,
@@ -209,6 +228,12 @@ fn path_of(head: &str) -> &str {
 
 impl FakeAio {
     async fn start() -> Self {
+        Self::with_files(Vec::new(), false).await
+    }
+
+    /// A fake that also lists and serves `files`, each a real media file,
+    /// and with `subtitles` has a manifest and a subtitle for every title.
+    async fn with_files(files: Vec<(&str, Vec<u8>)>, subtitles: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let shared = Arc::new(Shared {
             origin: format!("http://{}", listener.local_addr().unwrap()),
@@ -218,6 +243,12 @@ impl FakeAio {
             gate: tokio::sync::Semaphore::new(0),
             cancelled: tokio::sync::watch::Sender::new(0),
             refused: Mutex::default(),
+            files: files
+                .into_iter()
+                .map(|(name, bytes)| (name.to_string(), Arc::new(bytes)))
+                .collect(),
+            silent: std::sync::atomic::AtomicBool::new(false),
+            subtitles,
         });
         let task = tokio::spawn({
             let shared = shared.clone();
@@ -307,6 +338,27 @@ impl FakeAio {
         self.shared.refused.lock().unwrap().insert(name.to_string());
     }
 
+    /// From now on the engine answers no range but the classifier's.
+    fn go_silent(&self, silent: bool) {
+        self.shared.silent.store(silent, Ordering::SeqCst);
+    }
+
+    /// The ranges asked of stream `name`, in order.
+    fn ranges(&self, name: &str) -> Vec<(u64, u64)> {
+        self.engine_heads(name)
+            .iter()
+            .filter_map(|head| requested_range(head))
+            .collect()
+    }
+
+    /// Requests made to any playback link.
+    fn links_asked(&self) -> usize {
+        self.heads()
+            .iter()
+            .filter(|head| path_of(head).starts_with("/api/v1/debrid/playback/"))
+            .count()
+    }
+
     /// Wait until `count` engine answers have lost their client.
     async fn cancelled(&self, count: usize) {
         let mut cancelled = self.shared.cancelled.subscribe();
@@ -318,16 +370,83 @@ impl FakeAio {
 }
 
 impl Shared {
+    /// The size of stream `name`.
+    fn total(&self, name: &str) -> u64 {
+        match self.files.get(name) {
+            Some(file) => file.len() as u64,
+            None => total_of(name),
+        }
+    }
+
+    /// The bytes `first..=last` of stream `name`.
+    fn bytes(&self, name: &str, first: u64, last: u64) -> Vec<u8> {
+        match self.files.get(name) {
+            Some(file) => file[first as usize..=last as usize].to_vec(),
+            None => film(name, first, last),
+        }
+    }
+
+    /// The streams listed for every title, with their sizes.
+    fn names(&self) -> Vec<(String, u64)> {
+        let mut names: Vec<(String, u64)> = NAMES
+            .iter()
+            .map(|name| (name.to_string(), total_of(name)))
+            .collect();
+        let mut files: Vec<_> = self.files.keys().cloned().collect();
+        files.sort();
+        names.extend(files.into_iter().map(|name| {
+            let total = self.total(&name);
+            (name, total)
+        }));
+        names
+    }
+
     async fn serve(&self, head: String, mut socket: TcpStream) {
         let path = path_of(&head).to_string();
         self.heads.lock().unwrap().push(head.clone());
         self.arrived.send_modify(|n| *n += 1);
 
+        let json_reply = |body: String| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        if self.subtitles {
+            if path == format!("/{ADDON_SENTINEL}/manifest.json") {
+                let body = json!({
+                    "id": "org.fake.aio", "version": "1.0.0", "name": "Fake AIO",
+                    "resources": ["stream", "subtitles"], "types": ["movie"], "idPrefixes": ["tt"]
+                });
+                let _ = socket
+                    .write_all(json_reply(body.to_string()).as_bytes())
+                    .await;
+                return;
+            }
+            if path.starts_with(&format!("/{ADDON_SENTINEL}/subtitles/movie/")) {
+                let body = json!({"subtitles": [{
+                    "id": "fake-en", "lang": "eng",
+                    "url": format!("{}/subs/{SUBTITLE_SENTINEL}/film.srt", self.origin),
+                }]});
+                let _ = socket
+                    .write_all(json_reply(body.to_string()).as_bytes())
+                    .await;
+                return;
+            }
+            if path == format!("/subs/{SUBTITLE_SENTINEL}/film.srt") {
+                let out = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-subrip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{SUBTITLE_SRT}",
+                    SUBTITLE_SRT.len()
+                );
+                let _ = socket.write_all(out.as_bytes()).await;
+                return;
+            }
+        }
         if let Some(imdb) = path
             .strip_prefix(&format!("/{ADDON_SENTINEL}/stream/movie/"))
             .and_then(|id| id.strip_suffix(".json"))
         {
-            let body = listing(&self.origin, imdb);
+            let body = listing(&self.origin, imdb, &self.names());
             let out = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -369,7 +488,13 @@ impl Shared {
                 .await;
             return;
         }
-        let total = total_of(name);
+        // No answer at all, for as long as the brain keeps asking.
+        if (first, last) != (0, 0) && self.silent.load(Ordering::SeqCst) {
+            closed(&mut socket).await;
+            self.cancelled.send_modify(|n| *n += 1);
+            return;
+        }
+        let total = self.total(name);
         let span = last - first + 1;
         let mut out = format!(
             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{last}/{total}\r\nContent-Length: {span}\r\nETag: \"{name}-v1\"\r\nConnection: close\r\n"
@@ -406,7 +531,7 @@ impl Shared {
                 last
             };
             let end = stop.min(at + 64 * 1024 - 1);
-            if socket.write_all(&film(name, at, end)).await.is_err() {
+            if socket.write_all(&self.bytes(name, at, end)).await.is_err() {
                 self.cancelled.send_modify(|n| *n += 1);
                 return;
             }
@@ -497,6 +622,16 @@ async fn brain(secrets: SecretConfig) -> Brain {
 /// A fake AIOStreams and a brain with it configured as addon `aio`.
 async fn aio_and_brain() -> (FakeAio, Brain) {
     let aio = FakeAio::start().await;
+    let brain = brain(with_addons(&[("aio", aio.secret())])).await;
+    (aio, brain)
+}
+
+/// The same, with real `files` for the fake to serve.
+async fn aio_with_files_and_brain(
+    files: Vec<(&str, Vec<u8>)>,
+    subtitles: bool,
+) -> (FakeAio, Brain) {
+    let aio = FakeAio::with_files(files, subtitles).await;
     let brain = brain(with_addons(&[("aio", aio.secret())])).await;
     (aio, brain)
 }
@@ -2360,15 +2495,1101 @@ async fn an_engine_torrent_is_refused_unless_the_host_allows_it() {
 }
 
 // ---------------------------------------------------------------------------
-// Watch Here, and what is never shown
+// Real files
 // ---------------------------------------------------------------------------
 
-/// Watch Here cannot read a relayed stream yet and says so, for a source
-/// picked by hand and for an automatic one. No response and no log line
-/// along the way names the addon's URL, its playback link, the resolved
-/// target, a relay's id or a grant, but for the one field a play returns.
+/// Media files small enough to build by hand and real enough for the
+/// brain's parsers: an MP4 a browser plays as it is, and a Matroska file
+/// with an embedded subtitle track and the cues that find its lines.
+mod media {
+    fn bx(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        [
+            ((payload.len() + 8) as u32).to_be_bytes().to_vec(),
+            typ.to_vec(),
+            payload.to_vec(),
+        ]
+        .concat()
+    }
+
+    fn full(typ: &[u8; 4], flags: u32, payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8];
+        p.extend(&flags.to_be_bytes()[1..]);
+        p.extend_from_slice(payload);
+        bx(typ, &p)
+    }
+
+    fn mvhd(timescale: u32, duration: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 8];
+        p.extend(timescale.to_be_bytes());
+        p.extend(duration.to_be_bytes());
+        p.resize(96, 0);
+        full(b"mvhd", 0, &p)
+    }
+
+    fn tkhd(id: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 8];
+        p.extend(id.to_be_bytes());
+        p.resize(72, 0);
+        p.extend((1280u32 << 16).to_be_bytes());
+        p.extend((720u32 << 16).to_be_bytes());
+        full(b"tkhd", 3, &p)
+    }
+
+    fn mdhd(timescale: u32, lang: &[u8; 3]) -> Vec<u8> {
+        let mut p = vec![0u8; 8];
+        p.extend(timescale.to_be_bytes());
+        p.extend((timescale * 60).to_be_bytes());
+        let packed = (u16::from(lang[0] - 0x60) << 10)
+            | (u16::from(lang[1] - 0x60) << 5)
+            | u16::from(lang[2] - 0x60);
+        p.extend(packed.to_be_bytes());
+        p.extend([0, 0]);
+        full(b"mdhd", 0, &p)
+    }
+
+    fn hdlr(handler: &[u8; 4]) -> Vec<u8> {
+        let mut p = vec![0u8; 4];
+        p.extend(handler);
+        p.extend([0u8; 12]);
+        p.extend(b"Handler\0");
+        full(b"hdlr", 0, &p)
+    }
+
+    /// An `avc1` sample entry, 1280 by 720.
+    fn visual() -> Vec<u8> {
+        let mut p = vec![0u8; 6];
+        p.extend(1u16.to_be_bytes());
+        p.extend([0u8; 16]);
+        p.extend(1280u16.to_be_bytes());
+        p.extend(720u16.to_be_bytes());
+        p.extend([0, 0x48, 0, 0, 0, 0x48, 0, 0, 0, 0, 0, 0, 0, 1]);
+        p.extend([0u8; 32]);
+        p.extend([0, 0x18, 0xFF, 0xFF]);
+        bx(b"avc1", &p)
+    }
+
+    /// An `mp4a` sample entry: stereo AAC-LC at 48 kHz.
+    fn audio() -> Vec<u8> {
+        let asc = [0x11u8, 0x90];
+        let mut dsi = vec![5, asc.len() as u8];
+        dsi.extend(asc);
+        let mut dcd = vec![
+            4,
+            (13 + dsi.len()) as u8,
+            0x40,
+            0x15,
+            0,
+            0,
+            0,
+            0,
+            0x01,
+            0xF4,
+            0,
+            0,
+            0x01,
+            0xF4,
+            0,
+        ];
+        dcd.extend(&dsi);
+        let mut es = vec![3, (3 + dcd.len() + 3) as u8, 0, 1, 0];
+        es.extend(&dcd);
+        es.extend([6, 1, 2]);
+        let mut p = vec![0u8; 6];
+        p.extend(1u16.to_be_bytes());
+        p.extend([0u8; 8]);
+        p.extend(2u16.to_be_bytes());
+        p.extend(16u16.to_be_bytes());
+        p.extend([0u8; 4]);
+        p.extend((48000u32 << 16).to_be_bytes());
+        p.extend(full(b"esds", 0, &es));
+        bx(b"mp4a", &p)
+    }
+
+    fn trak(id: u32, handler: &[u8; 4], timescale: u32, lang: &[u8; 3], entry: Vec<u8>) -> Vec<u8> {
+        let mut stsd = 1u32.to_be_bytes().to_vec();
+        stsd.extend(entry);
+        let stbl = bx(b"stbl", &full(b"stsd", 0, &stsd));
+        let mdia = bx(
+            b"mdia",
+            &[mdhd(timescale, lang), hdlr(handler), bx(b"minf", &stbl)].concat(),
+        );
+        bx(b"trak", &[tkhd(id), mdia].concat())
+    }
+
+    /// H.264 and AAC in MP4, the index behind a megabyte and a half of
+    /// media: about 1.5 MiB.
+    pub fn mp4() -> Vec<u8> {
+        let frames: Vec<u8> = (0..3 * 512 * 1024u32)
+            .map(|at| (at.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let moov = bx(
+            b"moov",
+            &[
+                mvhd(1000, 5_400_000),
+                trak(1, b"vide", 24000, b"und", visual()),
+                trak(2, b"soun", 48000, b"eng", audio()),
+            ]
+            .concat(),
+        );
+        [
+            bx(b"ftyp", b"isom\x00\x00\x02\x00isomiso2avc1mp41"),
+            bx(b"mdat", &frames),
+            moov,
+        ]
+        .concat()
+    }
+
+    fn id_bytes(id: u32) -> Vec<u8> {
+        let bytes = id.to_be_bytes();
+        let skip = bytes.iter().position(|&b| b != 0).unwrap_or(3);
+        bytes[skip..].to_vec()
+    }
+
+    /// An EBML element with an eight-byte size.
+    fn el(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = id_bytes(id);
+        let mut size = (payload.len() as u64).to_be_bytes();
+        size[0] = 0x01;
+        out.extend_from_slice(&size);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn uint(id: u32, value: u64) -> Vec<u8> {
+        el(id, &value.to_be_bytes())
+    }
+
+    fn text(id: u32, value: &str) -> Vec<u8> {
+        el(id, value.as_bytes())
+    }
+
+    fn track(number: u64, kind: u64, codec: &str, lang: &str, extra: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = [
+            uint(0xD7, number),
+            uint(0x83, kind),
+            text(0x86, codec),
+            text(0x22_B59C, lang),
+        ]
+        .concat();
+        for element in extra {
+            body.extend_from_slice(element);
+        }
+        el(0xAE, &body)
+    }
+
+    /// A subtitle line of track 3, as an ASS event in a block group.
+    fn line(payload: &[u8]) -> Vec<u8> {
+        let mut body = vec![0x80 | 3, 0x00, 0x00, 0x00];
+        body.extend_from_slice(payload);
+        el(0xA0, &el(0xA1, &body))
+    }
+
+    /// Matroska as a remux tool writes it: seek head, info, tracks (video,
+    /// audio and an English ASS track), one cluster with two subtitle
+    /// lines, at 0:05 and 2:10, the cues that address them, and padding to
+    /// a size no addon's error clip has.
+    pub fn subtitled_mkv() -> Vec<u8> {
+        const INFO: u32 = 0x1549_A966;
+        const TRACKS: u32 = 0x1654_AE6B;
+        const CUES: u32 = 0x1C53_BB6B;
+        let ass = "[Script Info]\nWrapStyle: 0\n\n[V4+ Styles]\nFormat: Name, Bold, Italic, Underline, Alignment\nStyle: Default,0,0,0,2\n";
+        let info = el(INFO, &uint(0x2A_D7B1, 1_000_000));
+        let tracks = el(
+            TRACKS,
+            &[
+                track(1, 1, "V_MPEG4/ISO/AVC", "und", &[]),
+                track(2, 2, "A_AAC", "jpn", &[]),
+                track(
+                    3,
+                    17,
+                    "S_TEXT/ASS",
+                    "eng",
+                    &[text(0x536E, "Full Subtitles"), el(0x63A2, ass.as_bytes())],
+                ),
+            ]
+            .concat(),
+        );
+        let seek = |target: u32, at: u64| {
+            el(
+                0x4DBB,
+                &[el(0x53AB, &id_bytes(target)), uint(0x53AC, at)].concat(),
+            )
+        };
+        let seek_head = |info_at, tracks_at, cues_at| {
+            el(
+                0x114D_9B74,
+                &[
+                    seek(INFO, info_at),
+                    seek(TRACKS, tracks_at),
+                    seek(CUES, cues_at),
+                ]
+                .concat(),
+            )
+        };
+        let info_at = seek_head(0, 0, 0).len() as u64;
+        let tracks_at = info_at + info.len() as u64;
+        let cluster_at = tracks_at + tracks.len() as u64;
+
+        let mut cluster = uint(0xE7, 0);
+        let first = cluster.len() as u64;
+        cluster.extend(line(b"1,0,Default,,0,0,0,,First window line"));
+        let second = cluster.len() as u64;
+        cluster.extend(line(b"2,0,Default,,0,0,0,,Second window sign"));
+        let cluster = el(0x1F43_B675, &cluster);
+
+        let cue = |at_ms: u64, for_ms: u64, block: u64| {
+            el(
+                0xBB,
+                &[
+                    uint(0xB3, at_ms),
+                    el(
+                        0xB7,
+                        &[
+                            uint(0xF7, 3),
+                            uint(0xF1, cluster_at),
+                            uint(0xF0, block),
+                            uint(0xB2, for_ms),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            )
+        };
+        let cues = el(
+            CUES,
+            &[cue(5_000, 2_000, first), cue(130_000, 2_500, second)].concat(),
+        );
+        let cues_at = cluster_at + cluster.len() as u64;
+        let padding = el(0xEC, &vec![0u8; 5 * 256 * 1024]);
+        [
+            el(0x1A45_DFA3, &text(0x4282, "matroska")),
+            el(
+                0x1853_8067,
+                &[
+                    seek_head(info_at, tracks_at, cues_at),
+                    info,
+                    tracks,
+                    cluster,
+                    cues,
+                    padding,
+                ]
+                .concat(),
+            ),
+        ]
+        .concat()
+    }
+
+    /// Twenty seconds of H.264 and stereo AAC in Matroska, made by the
+    /// machine's own `ffmpeg`: a file a browser needs remuxed. `None` when
+    /// there is no usable `ffmpeg` here.
+    pub fn ffmpeg_mkv(dir: &std::path::Path) -> Option<Vec<u8>> {
+        let out = dir.join("fixture.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                "20",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-b:v",
+                "2500k",
+                "-minrate",
+                "2500k",
+                "-g",
+                "48",
+                "-keyint_min",
+                "48",
+                "-sc_threshold",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-ac",
+                "2",
+            ])
+            .arg(&out)
+            .status()
+            .ok()?;
+        let bytes = status.success().then(|| std::fs::read(&out).ok())??;
+        // Smaller than this and the addon classifier takes it for an
+        // error clip.
+        (bytes.len() > 5 * 256 * 1024).then_some(bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Watch Here
+// ---------------------------------------------------------------------------
+
+/// A browser that plays H.264 and AAC through Media Source Extensions.
+fn browser() -> Value {
+    json!({
+        "mse": true, "hevc": true, "hdr_display": false,
+        "audio_decode": ["aac"], "containers": ["mp4", "hls_fmp4"], "max_height": 1080
+    })
+}
+
+/// A response to a client names nothing outside the brain: no URL with a
+/// scheme, nothing of the addon's, and no grant or media path of a TV's
+/// play.
+fn assert_no_outside_url(aio: &FakeAio, label: &str, shown: &str) {
+    assert_names_no_address(aio, label, shown);
+    for outside in ["://", MEDIA_PATH, "?t=", SUBTITLE_SENTINEL] {
+        assert!(
+            !shown.contains(outside),
+            "{label} shows {outside:?}: {shown}"
+        );
+    }
+}
+
+impl Brain {
+    /// Start Watch Here on `title`: on the stream picked by hand, or from
+    /// the automatic queue.
+    async fn watch(&self, title: &Title, stream_id: Option<&Value>) -> reqwest::Response {
+        let mut media = json!({
+            "media_id": title.media_id, "kind": "movie", "title": "Fake Film", "year": 2024,
+            "ids": {"tmdb": title.tmdb, "imdb": title.imdb},
+        });
+        if let Some(stream_id) = stream_id {
+            media["stream_id"] = stream_id.clone();
+        }
+        self.client
+            .post(self.url("/api/v1/watch"))
+            .json(&json!({ "media": media, "screen": browser() }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// The session a start answered with, and the raw response.
+    async fn watch_ok(&self, title: &Title, stream_id: Option<&Value>) -> (Value, String) {
+        let response = self.watch(title, stream_id).await;
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        (serde_json::from_str(&text).unwrap(), text)
+    }
+
+    /// `POST` to a control route of a Watch Here session.
+    async fn control(&self, sid: &str, what: &str) -> reqwest::Response {
+        self.client
+            .post(self.url(&format!("/api/v1/watch/{sid}/{what}")))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// The WebVTT of a listed subtitle, from `from` seconds when given.
+    async fn vtt(&self, sub: &Value, from: Option<u32>) -> String {
+        let listed = sub["vtt_url"].as_str().unwrap();
+        // A session's URLs carry its capability already.
+        let join = if listed.contains('?') { '&' } else { '?' };
+        let from = from.map_or(String::new(), |from| format!("{join}from={from}"));
+        let url = self.url(&format!("{listed}{from}"));
+        let response = self.client.get(url).send().await.unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        text
+    }
+
+    /// The external-player ticket URL of session `sid`: its file route.
+    async fn ticket(&self, sid: &str) -> String {
+        let response = self.control(sid, "handoff").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        self.url(body["url"].as_str().unwrap())
+    }
+}
+
+/// Watch Here plays a relayed MP4 as it is, from the session's own file
+/// route: the session names no URL outside the brain, and the bytes come
+/// through the plugin host. A start costs the addon one press of play and
+/// a few looks at the file, and the stream then plays on a TV without the
+/// addon being asked again. No response and no log line names the addon's
+/// URL, its playback link or the file's target.
 #[tokio::test]
-async fn watch_here_answers_unsupported_and_nothing_names_the_stream() {
+async fn watch_here_plays_a_relayed_mp4_from_the_session_and_names_no_outside_url() {
+    let sink = LogSink::default();
+    let _guard = sink.install();
+
+    let file = media::mp4();
+    let (aio, brain) = aio_with_files_and_brain(vec![("directmp4", file.clone())], false).await;
+    let total = file.len() as u64;
+    let title = fresh_title();
+    let mut shown: Vec<(&str, String)> = Vec::new();
+    let picked = brain.candidate(&title, "directmp4").await;
+
+    let (session, text) = brain.watch_ok(&title, Some(&picked["id"])).await;
+    assert_eq!(session["lane"], "direct", "{text}");
+    let sid = session["sid"].as_str().unwrap().to_string();
+    let path = session["url"].as_str().expect("a direct lane has a URL");
+    assert!(
+        path.starts_with(&format!("/api/v1/watch/{sid}/file?c=")),
+        "the session's own file route: {path}"
+    );
+    assert_eq!(session["truth"], "Same print");
+    shown.push(("the session", text));
+
+    // What the start cost the addon: one press of play, the classifier's
+    // one byte, and the container probe's looks (the head of the file,
+    // then its index behind the media). No refresh, and nothing read as a
+    // viewer.
+    assert_eq!(aio.asked("directmp4"), 1);
+    assert_eq!(aio.links_asked(), 1, "one resolve for one tap");
+    let start = aio.ranges("directmp4");
+    assert_eq!(start[0], (0, 0), "the classifier's byte");
+    assert_eq!(start[1], (0, 65_535), "the probe's head");
+    assert_eq!(
+        start.len(),
+        3,
+        "a byte for the classifier and two looks for the probe: {start:?}"
+    );
+    let looked: u64 = start.iter().map(|(first, last)| last - first + 1).sum();
+    assert!(looked < total / 2, "the probe read {looked} of {total}");
+
+    // The file route: ranges, the whole file, and a `HEAD` from memory.
+    let url = brain.url(path);
+    let last = total - 1;
+    for (range, first, end) in [
+        ("bytes=1000-4999".to_string(), 1000, 4999),
+        (format!("bytes={}-", last - 499), last - 499, last),
+        ("bytes=-300".to_string(), last - 299, last),
+    ] {
+        let response = brain.get(&url, Some(&range)).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+        assert_eq!(
+            header_text(response.headers(), "content-range"),
+            Some(format!("bytes {first}-{end}/{total}"))
+        );
+        assert_eq!(
+            header_text(response.headers(), "content-type").as_deref(),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            header_text(response.headers(), "cache-control").as_deref(),
+            Some("private, no-store")
+        );
+        assert!(response.bytes().await.unwrap() == file[first as usize..=end as usize]);
+    }
+    let whole = brain.get(&url, None).await;
+    assert_eq!(whole.status(), StatusCode::OK);
+    assert_eq!(whole.content_length(), Some(total));
+    assert!(whole.bytes().await.unwrap() == file[..]);
+    let before = aio.arrivals();
+    let head = brain.client.head(&url).send().await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        header_text(head.headers(), "content-length"),
+        Some(total.to_string())
+    );
+    let outside = brain.get(&url, Some(&format!("bytes={total}-"))).await;
+    assert_eq!(outside.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(aio.arrivals(), before, "answered from the pinned size");
+    // Without the session's capability the route is not there at all.
+    let bare = brain.url(&format!("/api/v1/watch/{sid}/file"));
+    assert_eq!(brain.get(&bare, None).await.status(), StatusCode::NOT_FOUND);
+
+    // The session's own description, and an external player's ticket.
+    let info = brain
+        .client
+        .get(brain.url(&format!("/api/v1/watch/{sid}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(info.status(), StatusCode::OK);
+    shown.push(("the session, asked again", info.text().await.unwrap()));
+    let ticket = brain.ticket(&sid).await;
+    let (status, _, bytes) = brain.range(&ticket, "bytes=64-1087").await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes, file[64..=1087]);
+
+    // The same stream on a TV: the relay is the one this press made.
+    let played = brain.play_candidate(&title, &picked).await;
+    assert_eq!(aio.asked("directmp4"), 1, "the addon is not asked again");
+    assert_eq!(played.body["filename"], "Film.directmp4.1080p.mp4");
+
+    // The session ends: its routes are gone. The TV's play holds the
+    // relay, so the file is still there for it.
+    assert_eq!(
+        brain.control(&sid, "end").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(brain.get(&url, None).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        brain.get(&ticket, None).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let (status, _, bytes) = brain.range(&played.url, "bytes=0-99").await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes, file[..100]);
+    assert_eq!(aio.links_asked(), 1);
+
+    for (label, text) in &shown {
+        assert_no_outside_url(&aio, label, text);
+    }
+    // (A line of this test's own shows the capture is on. Whether a line
+    // of the brain's is there depends on which test's thread met it first.)
+    tracing::info!("the log capture of this test is on");
+    let log = sink.text();
+    assert!(log.contains("the log capture of this test is on"));
+    assert!(log.len() > 1000, "the brain logged the start");
+    assert_names_nothing("the log", &log);
+    assert!(!log.contains("Film.directmp4"), "a file name in the log");
+    assert!(!log.contains("?c="), "a session capability in the log");
+}
+
+/// One resolve per tap. The addon resolves a stream and then answers none
+/// of the brain's looks at the file. The start does not move on to resolve
+/// another source, which could cost its owner another download: it keeps
+/// the stream it has, and plans a hand-off to an external player with what
+/// is known. A second tap finds the same relay and the same answer, and
+/// asks the addon nothing at all. The session plays once the addon
+/// answers.
+#[tokio::test]
+async fn a_probe_that_times_out_keeps_its_source_and_resolves_no_other() {
+    let (aio, brain) = aio_and_brain().await;
+    brain
+        .state
+        .set_addon_probe_budget_for_tests(Duration::from_millis(400));
+    aio.go_silent(true);
+    let title = fresh_title();
+
+    let (session, text) = brain.watch_ok(&title, None).await;
+    assert_eq!(session["lane"], "handoff", "{text}");
+    assert_eq!(session["handoff_reason"], "incompatible_media", "{text}");
+    assert!(session["url"].is_null(), "{text}");
+    assert_no_outside_url(&aio, "the session", &text);
+    assert_eq!(aio.links_asked(), 1, "one resolve for one tap");
+    let link = aio
+        .heads()
+        .into_iter()
+        .find(|head| path_of(head).starts_with("/api/v1/debrid/playback/"))
+        .unwrap();
+    let name = path_of(&link).rsplit('/').next().unwrap().to_string();
+    assert_eq!(
+        aio.ranges(&name),
+        [(0, 0), (0, 65_535)],
+        "the classifier's byte, and one look that got no answer"
+    );
+
+    // Tapped again: the relay and what is known about it are reused.
+    let before = aio.arrivals();
+    let (again, text) = brain.watch_ok(&title, None).await;
+    assert_eq!(again["lane"], "handoff", "{text}");
+    assert_eq!(aio.links_asked(), 1);
+    assert_eq!(
+        aio.heads()[before..]
+            .iter()
+            .filter(|head| path_of(head).starts_with("/api/v1/engine/stream/"))
+            .count(),
+        0,
+        "a probe that just failed is not repeated"
+    );
+
+    // A stream picked by hand is slow the same way, and is kept the same
+    // way: it reports no error and falls through to nothing.
+    let other = NAMES.iter().find(|other| **other != name).unwrap();
+    let picked = brain.candidate(&title, other).await;
+    let (by_hand, text) = brain.watch_ok(&title, Some(&picked["id"])).await;
+    assert_eq!(by_hand["lane"], "handoff", "{text}");
+    assert_eq!(aio.links_asked(), 2);
+
+    // The addon answers again: the first session's file plays in an
+    // external player, from the stream that tap resolved.
+    aio.go_silent(false);
+    let ticket = brain.ticket(session["sid"].as_str().unwrap()).await;
+    let (status, _, bytes) = brain.range(&ticket, "bytes=64-1087").await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes, film(&name, 64, 1087));
+    assert_eq!(
+        aio.links_asked(),
+        2,
+        "playing asks the playback link nothing"
+    );
+}
+
+/// A relayed Matroska file is remuxed for the browser by `ffmpeg`, which
+/// reads it from the brain's loopback and nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relayed_mkv_is_remuxed_by_ffmpeg_reading_the_loopback() {
+    let scratch = tempfile::tempdir().unwrap();
+    let made = {
+        let dir = scratch.path().to_path_buf();
+        tokio::task::spawn_blocking(move || media::ffmpeg_mkv(&dir))
+            .await
+            .unwrap()
+    };
+    let Some(file) = made else {
+        eprintln!("skipping: no usable ffmpeg/libx264 on this machine");
+        return;
+    };
+    let total = file.len() as u64;
+    let (aio, brain) = aio_with_files_and_brain(vec![("remuxmkv", file)], false).await;
+    if brain.state.watch.probe().await.is_none() {
+        eprintln!("skipping: the brain found no ffmpeg");
+        return;
+    }
+    let title = fresh_title();
+    let picked = brain.candidate(&title, "remuxmkv").await;
+    let (session, text) = brain.watch_ok(&title, Some(&picked["id"])).await;
+    assert_eq!(session["lane"], "remux", "{text}");
+    assert_no_outside_url(&aio, "the session", &text);
+    let sid = session["sid"].as_str().unwrap().to_string();
+    let playlist_path = session["url"].as_str().unwrap();
+    assert!(playlist_path.starts_with(&format!("/api/v1/watch/{sid}/index.m3u8?c=")));
+    let looks = aio.ranges("remuxmkv");
+    assert!(
+        !looks.contains(&(0, total - 1)),
+        "nothing has read the file as a viewer yet: {looks:?}"
+    );
+
+    let slow = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let playlist = slow
+        .get(brain.url(playlist_path))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(playlist.starts_with("#EXTM3U"), "{playlist}");
+    // The first segment's URIs, whichever kind of playlist this is.
+    let uri = |wanted: &str| {
+        let line = playlist
+            .lines()
+            .find(|line| line.contains(wanted))
+            .unwrap_or_else(|| panic!("no {wanted} in {playlist}"));
+        let uri = line
+            .split_once("URI=\"")
+            .map_or(line, |(_, rest)| rest.split('"').next().unwrap());
+        brain.url(&format!("/api/v1/watch/{sid}/{uri}"))
+    };
+    let init = slow.get(uri("init.mp4")).send().await.unwrap();
+    let status = init.status();
+    let bytes = init.bytes().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(&bytes[4..8], b"ftyp", "an fMP4 init segment");
+    let segment = slow.get(uri("0.m4s")).send().await.unwrap();
+    assert_eq!(segment.status(), StatusCode::OK);
+    assert!(!segment.bytes().await.unwrap().is_empty());
+
+    assert!(
+        aio.ranges("remuxmkv").contains(&(0, total - 1)),
+        "ffmpeg's opening read went through the relay"
+    );
+    assert_eq!(aio.asked("remuxmkv"), 1, "and never back through the link");
+
+    assert_eq!(
+        brain.control(&sid, "end").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(brain.state.watch.running_children().await, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Tracks and subtitles
+// ---------------------------------------------------------------------------
+
+/// The tracks and subtitle routes of a TV's play are how webOS gets every
+/// subtitle it shows. For a relayed play they list the file's embedded
+/// tracks, read by looks at the file, and the subtitles an ordinary search
+/// by title finds; both serve their text. Nothing is read as a viewer, the
+/// playback link is not asked again, and when the play's relay is over the
+/// answer is the one an expired stream gets.
+#[tokio::test]
+async fn a_relayed_play_has_its_embedded_and_external_subtitles() {
+    let (aio, brain) =
+        aio_with_files_and_brain(vec![("cuesmkv", media::subtitled_mkv())], true).await;
+    let title = fresh_title();
+    // The title is one the brain knows by its IMDb id, as a browsed one is.
+    let known: velvet_proto::MediaItem = serde_json::from_value(json!({
+        "id": title.media_id, "ids": {"tmdb": title.tmdb, "imdb": title.imdb, "trakt": null},
+        "kind": "movie", "title": "Fake Film", "year": 2024, "premiered": null, "overview": "",
+        "rating": null, "mdblist_score": null, "runtime_mins": null, "certification": null,
+        "director": null, "genres": [], "poster_path": null, "landscape_path": null,
+        "backdrop_path": null, "clearlogo_path": null, "trailer_youtube_key": null,
+        "palette": {"focus_rgb": [1, 2, 3], "ambient_rgb": [1, 2, 3], "on_focus_rgb": [1, 2, 3]},
+        "progress": null
+    }))
+    .unwrap();
+    brain.state.db.upsert_catalog_item(&known).await.unwrap();
+
+    let played = brain.play(&title, "cuesmkv").await;
+    let playback_id = played.body["playback_id"].as_str().unwrap().to_string();
+    assert_eq!(aio.ranges("cuesmkv"), [(0, 0)], "the classifier's byte");
+    let route = |rest: &str| brain.url(&format!("/api/v1/streams/{playback_id}/{rest}"));
+    let mut shown: Vec<(&str, String)> = Vec::new();
+
+    let response = brain
+        .client
+        .get(route("tracks?externals=1"))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let tracks: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(tracks["cues"], "present", "{text}");
+    assert_eq!(tracks["externals_pending"], false, "{text}");
+    let listed = tracks["subtitles"].as_array().unwrap();
+    let of = |origin: &str| {
+        listed
+            .iter()
+            .find(|sub| sub["origin"] == origin)
+            .unwrap_or_else(|| panic!("no {origin} subtitle: {text}"))
+    };
+    let embedded = of("embedded");
+    assert_eq!(embedded["lang"], "en");
+    assert_eq!(embedded["progressive"], true);
+    let external = of("online");
+    assert_eq!(external["lang"], "en");
+    shown.push(("the tracks", text.clone()));
+    // The probe looked at the file's head and at its cues. Nothing was
+    // read as a viewer, and the playback link was not asked.
+    let looks = aio.ranges("cuesmkv");
+    assert_eq!(looks[1], (0, 65_535));
+    assert!(looks.len() <= 5, "{looks:?}");
+    assert_eq!(aio.asked("cuesmkv"), 1);
+
+    // The embedded track's lines, a window at a time.
+    let first = brain.vtt(embedded, Some(0)).await;
+    assert!(first.starts_with("WEBVTT"), "{first}");
+    assert!(first.contains("First window line"), "{first}");
+    assert!(!first.contains("Second window sign"), "{first}");
+    let second = brain.vtt(embedded, Some(120)).await;
+    assert!(second.contains("Second window sign"), "{second}");
+    let window_looks = aio.ranges("cuesmkv").len() - looks.len();
+    assert!(
+        (1..=4).contains(&window_looks),
+        "a subtitle window is a look or two: {window_looks}"
+    );
+    // The external one, fetched from the provider that listed it.
+    let outside = brain.vtt(external, None).await;
+    assert!(outside.contains("An external line"), "{outside}");
+    shown.extend([
+        ("an embedded window", first),
+        ("another", second),
+        ("the external subtitle", outside),
+    ]);
+    assert_eq!(aio.asked("cuesmkv"), 1);
+    // The TV's own stream was not held up by any of it.
+    let (status, _, _) = brain.range(&played.url, "bytes=0-99").await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    for (label, text) in &shown {
+        assert_no_outside_url(&aio, label, text);
+    }
+
+    // The same file in Watch Here: the session lists the embedded track
+    // from its first answer and serves its lines, and finds the external
+    // one when it is asked about itself. The relay is the TV play's, and
+    // what the probe found is remembered: the start asks the playback link
+    // nothing.
+    let picked = brain.candidate(&title, "cuesmkv").await;
+    let (session, text) = brain.watch_ok(&title, Some(&picked["id"])).await;
+    assert_no_outside_url(&aio, "the session", &text);
+    let sid = session["sid"].as_str().unwrap();
+    let embedded = session["subtitles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|sub| sub["origin"] == "embedded")
+        .unwrap_or_else(|| panic!("no embedded subtitle: {text}"));
+    assert!(
+        embedded["vtt_url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("/api/v1/watch/{sid}/subs/"))
+    );
+    let lines = brain.vtt(embedded, Some(0)).await;
+    assert!(lines.contains("First window line"), "{lines}");
+    let info = brain
+        .client
+        .get(brain.url(&format!("/api/v1/watch/{sid}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(info.status(), StatusCode::OK);
+    let text = info.text().await.unwrap();
+    assert_no_outside_url(&aio, "the session, asked again", &text);
+    let info: Value = serde_json::from_str(&text).unwrap();
+    let external = info["subtitles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|sub| sub["origin"] == "online")
+        .unwrap_or_else(|| panic!("no external subtitle: {text}"));
+    let outside = brain.vtt(external, None).await;
+    assert!(outside.contains("An external line"), "{outside}");
+    assert_eq!(aio.asked("cuesmkv"), 1);
+    assert_eq!(aio.links_asked(), 1);
+
+    // The addon is removed: the play's relay is over, and so are its
+    // tracks, with the answer an expired stream gets.
+    brain.configure(&SecretConfig::default());
+    let gone = brain.client.get(route("tracks")).send().await.unwrap();
+    assert_eq!(gone.status(), StatusCode::GONE);
+    let text = gone.text().await.unwrap();
+    assert!(text.contains("PLAYBACK_EXPIRED"), "{text}");
+    assert_no_outside_url(&aio, "the refusal", &text);
+}
+
+// ---------------------------------------------------------------------------
+// Handoff
+// ---------------------------------------------------------------------------
+
+/// A TV on the brain's hub, playing `playback_id` of `title` at ten minutes.
+/// The TV is there for as long as what this returns is kept: its side of
+/// the socket.
+fn tv_playing(
+    brain: &Brain,
+    title: &Title,
+    playback_id: &str,
+) -> tokio::sync::mpsc::Receiver<String> {
+    use velvet_proto::{DeviceProfile, NowPlayingState, RemoteEvent};
+    let (conn, rx) = brain.state.hub.connect().unwrap();
+    let mut profile = DeviceProfile::fire_tv_aftdct31("tv-lr");
+    profile.name = "Living Room".into();
+    brain
+        .state
+        .hub
+        .handle_event(conn, RemoteEvent::RegisterDevice { profile });
+    brain.state.hub.handle_event(
+        conn,
+        RemoteEvent::DeviceState {
+            device_id: "tv-lr".into(),
+            device_name: "Living Room".into(),
+            screen: "player".into(),
+            now_playing: Some(NowPlayingState {
+                media_id: title.media_id.clone(),
+                title: "Fake Film".into(),
+                subtitle: None,
+                position_secs: 600.0,
+                duration_secs: 5400.0,
+                paused: false,
+                stream_badge: "1080p".into(),
+                playback_id: Some(playback_id.to_string()),
+                next_episode: None,
+                skip_offer: None,
+                audio_track: None,
+                subtitle_track: None,
+                season: None,
+                episode: None,
+            }),
+            telemetry: None,
+        },
+    );
+    rx
+}
+
+impl Brain {
+    /// Plan a catch of what the TV plays, as this browser.
+    async fn plan_catch(&self) -> Value {
+        let response = self
+            .client
+            .post(self.url("/api/v1/plans"))
+            .json(&json!({"intent": "catch", "from": "tv-lr", "screen": browser()}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Commit `plan`: the status, the answer and its raw text.
+    async fn commit(&self, plan: &Value) -> (StatusCode, Value, String) {
+        let plan_id = plan["plan_id"].as_str().unwrap();
+        let response = self
+            .client
+            .post(self.url(&format!("/api/v1/plans/{plan_id}/commit")))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap(), text)
+    }
+}
+
+/// A phone catches a relayed stream a TV is playing. The catch plays the
+/// TV play's relay with a hold of its own: the addon's playback link is not
+/// asked, the phone starts in the same file five seconds before the TV,
+/// and it plays on after the TV has stopped. A plan whose relay ends before
+/// the commit is answered as stale at once, and a plan made after that
+/// offers nothing.
+#[tokio::test]
+async fn a_phone_catches_a_relayed_tv_play_on_its_relay_and_an_ended_relay_is_stale() {
+    let file = media::mp4();
+    let (aio, brain) = aio_with_files_and_brain(vec![("directmp4", file.clone())], false).await;
+    let title = fresh_title();
+    let played = brain.play(&title, "directmp4").await;
+    let playback_id = played.body["playback_id"].as_str().unwrap();
+    let _tv = tv_playing(&brain, &title, playback_id);
+    let tv_ranges = aio.ranges("directmp4").len();
+
+    let plan = brain.plan_catch().await;
+    assert_eq!(plan["preview"]["lane"], "direct", "{plan}");
+    assert_eq!(plan["preview"]["start_secs"], 595.0, "{plan}");
+    let (status, commit, text) = brain.commit(&plan).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(commit["state"], "confirmed", "{text}");
+    let watch = &commit["watch"];
+    let sid = watch["sid"].as_str().unwrap().to_string();
+    assert_eq!(watch["lane"], "direct");
+    assert_eq!(watch["from_device"], "tv-lr");
+    assert_eq!(watch["start_secs"], 595.0);
+    let path = watch["url"].as_str().unwrap();
+    assert!(path.starts_with(&format!("/api/v1/watch/{sid}/file?c=")));
+    assert_no_outside_url(&aio, "the catch", &text);
+    assert_no_outside_url(&aio, "the plan", &plan.to_string());
+    // The catch asked the addon for nothing but looks at the file: the
+    // probe's few ranges, once for the plan and the commit together.
+    assert_eq!(aio.links_asked(), 1, "the TV's press was the only one");
+    let looks = &aio.ranges("directmp4")[tv_ranges..];
+    assert_eq!(looks.len(), 2, "the probe's two looks: {looks:?}");
+    assert_eq!(looks[0], (0, 65_535));
+
+    // It plays from the middle of the same file.
+    let url = brain.url(path);
+    let middle = file.len() / 2;
+    let range = format!("bytes={middle}-{}", middle + 999);
+    let (status, _, bytes) = brain.range(&url, &range).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes, file[middle..middle + 1000]);
+
+    // The TV stops and releases its play. The phone holds the relay.
+    brain.release(&played.lease_id).await;
+    assert_eq!(
+        brain.get(&played.url, Some("bytes=0-9")).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let (status, _, bytes) = brain.range(&url, "bytes=0-99").await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes, file[..100]);
+    assert_eq!(aio.links_asked(), 1);
+
+    // A second catch is planned, and the addon is removed before it is
+    // committed: its relay has ended. The commit is stale, and says so
+    // without waiting for anything.
+    let plan = brain.plan_catch().await;
+    assert_eq!(plan["preview"]["lane"], "direct", "{plan}");
+    brain.configure(&SecretConfig::default());
+    let committed = tokio::time::timeout(Duration::from_secs(10), brain.commit(&plan))
+        .await
+        .expect("a stale catch is answered, it does not hang");
+    let (status, commit, text) = committed;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(commit["state"], "stale", "{text}");
+    assert!(commit["watch"].is_null(), "{text}");
+    assert_no_outside_url(&aio, "the stale commit", &text);
+    // The first catch's stream ended with the relay, and its session is
+    // swept with it.
+    assert!(
+        !brain
+            .get(&url, Some("bytes=0-9"))
+            .await
+            .status()
+            .is_success()
+    );
+    brain.state.watch.reap_once().await;
+    assert!(brain.state.watch.session(&sid).is_none());
+    // Planned now, there is nothing to catch on this screen.
+    let plan = brain.plan_catch().await;
+    assert_eq!(plan["preview"]["lane"], "unavailable", "{plan}");
+    let (status, _, _) = brain.commit(&plan).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(aio.links_asked(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Stopping a session's stream over the wire
+// ---------------------------------------------------------------------------
+
+/// A browser is in the middle of a range of the session's file when the
+/// session ends: the stream stops there, short of what its head declared,
+/// and the addon's connection is let go. The addon removed and the brain
+/// shut down do the same.
+#[tokio::test]
+async fn a_session_stream_stops_when_the_session_the_addon_or_the_brain_goes() {
+    for ending in ["session", "addon", "shutdown"] {
+        let (aio, mut brain) = aio_and_brain().await;
+        let title = fresh_title();
+        let picked = brain.candidate(&title, "film").await;
+        let (session, _) = brain.watch_ok(&title, Some(&picked["id"])).await;
+        let sid = session["sid"].as_str().unwrap().to_string();
+        let url = brain.ticket(&sid).await;
+
+        aio.hold("film");
+        let held = held_stream(&brain, &url).await;
+        match ending {
+            "session" => {
+                assert_eq!(
+                    brain.control(&sid, "end").await.status(),
+                    StatusCode::NO_CONTENT
+                );
+            }
+            "addon" => brain.configure(&SecretConfig::default()),
+            _ => {
+                let _ = brain.stop.take().unwrap().send(());
+            }
+        }
+        aio.cancelled(1).await;
+        assert_cut_short(held).await;
+        if ending == "addon" {
+            // Its relay is over: nothing more opens, and the sweep takes
+            // the session and its hold.
+            assert_eq!(
+                brain.get(&url, Some("bytes=0-9")).await.status(),
+                StatusCode::GONE
+            );
+            brain.state.watch.reap_once().await;
+            assert!(brain.state.watch.session(&sid).is_none());
+        }
+        aio.let_go("film");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What is never shown
+// ---------------------------------------------------------------------------
+
+/// Watch Here plays a relayed stream, picked by hand or from the automatic
+/// queue, and each tap resolves one source. No response and no log line
+/// along the way names the addon's URL, its playback link, the resolved
+/// target, a relay's id or a grant, but for the one field a TV's play
+/// returns.
+#[tokio::test]
+async fn watch_here_plays_a_relayed_stream_and_nothing_names_it() {
     let sink = LogSink::default();
     let _guard = sink.install();
 
@@ -2384,60 +3605,32 @@ async fn watch_here_answers_unsupported_and_nothing_names_the_stream() {
         .find(|c| c["raw_title"].as_str().unwrap().contains("second"))
         .unwrap()
         .clone();
-    let media = json!({
-        "media_id": title.media_id, "kind": "movie", "title": "Fake Film", "year": 2024,
-        "ids": {"tmdb": title.tmdb, "imdb": title.imdb},
-    });
-    let screen = json!({
-        "mse": true, "hevc": true, "hdr_display": false,
-        "audio_decode": ["aac"], "containers": ["mp4", "hls_fmp4"], "max_height": 1080
-    });
 
-    // A source picked by hand reports its own answer.
-    let mut by_hand = media.clone();
-    by_hand["stream_id"] = picked["id"].clone();
-    let response = brain
-        .client
-        .post(brain.url("/api/v1/watch"))
-        .json(&json!({ "media": by_hand, "screen": screen }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let text = response.text().await.unwrap();
-    let body: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(body["code"], "WATCH_HERE_UNSUPPORTED_SOURCE", "{text}");
-    assert!(body.get("sid").is_none() && body.get("url").is_none());
+    // A source picked by hand. The fake's films are not media files, so
+    // the probe learns nothing and the plan is a hand-off to an external
+    // player, which plays the session's file route.
+    let (session, text) = brain.watch_ok(&title, Some(&picked["id"])).await;
+    assert_eq!(session["lane"], "handoff", "{text}");
     shown.push(("the picked watch response", text));
     assert_eq!(aio.asked("second"), 1);
+    let ticket = brain.ticket(session["sid"].as_str().unwrap()).await;
+    let (status, _, bytes) = brain.range(&ticket, "bytes=0-4095").await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes, film("second", 0, 4095));
 
-    // The automatic queue: every source of this addon is one it serves
-    // itself, so it tries one more of them and stops with the same answer.
-    let asked_before = aio.arrivals();
-    let response = brain
-        .client
-        .post(brain.url("/api/v1/watch"))
-        .json(&json!({ "media": media, "screen": screen }))
-        .send()
-        .await
-        .unwrap();
-    let status = response.status();
-    let text = response.text().await.unwrap();
-    assert_eq!(status, StatusCode::CONFLICT, "{text}");
-    let body: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(body["code"], "WATCH_HERE_UNSUPPORTED_SOURCE", "{text}");
+    // The automatic queue: one source is resolved, and it is the one the
+    // session plays. Every source of this addon would cost a resolve.
+    let asked_before = aio.links_asked();
+    let (session, text) = brain.watch_ok(&title, None).await;
+    assert_eq!(session["lane"], "handoff", "{text}");
     shown.push(("the automatic watch response", text));
-    let playback_links = aio.heads()[asked_before..]
-        .iter()
-        .filter(|head| path_of(head).starts_with("/api/v1/debrid/playback/"))
-        .count();
     assert!(
-        playback_links <= 2,
-        "at most one more source of the addon was asked: {playback_links}"
+        aio.links_asked() - asked_before <= 1,
+        "one tap, at most one resolve"
     );
 
-    // The stream Watch Here could not read still plays on a TV, from the
-    // relay that press already made: the addon is not asked again.
+    // The same stream on a TV, from the relay that press already made:
+    // the addon is not asked again.
     let played = brain.play_candidate(&title, &picked).await;
     assert_eq!(aio.asked("second"), 1);
     let (id, grant) = played.capabilities();
@@ -2445,7 +3638,8 @@ async fn watch_here_answers_unsupported_and_nothing_names_the_stream() {
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(bytes, film("second", 0, 4095));
 
-    // The brain's own subtitle routes for a TV's play do not read one yet.
+    // The TV play's tracks: nothing embedded could be read from a file
+    // that is not one, and the answer says so without an error.
     let playback_id = played.body["playback_id"].as_str().unwrap();
     let tracks = brain
         .client
@@ -2453,9 +3647,11 @@ async fn watch_here_answers_unsupported_and_nothing_names_the_stream() {
         .send()
         .await
         .unwrap();
-    assert_eq!(tracks.status(), StatusCode::CONFLICT);
+    assert_eq!(tracks.status(), StatusCode::OK);
     let text = tracks.text().await.unwrap();
-    assert!(text.contains("WATCH_HERE_UNSUPPORTED_SOURCE"), "{text}");
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["subtitles"], json!([]), "{text}");
+    assert!(!text.contains("WATCH_HERE_UNSUPPORTED_SOURCE"), "{text}");
     shown.push(("the tracks response", text));
 
     // Refusals and failures along the way.
@@ -2471,6 +3667,12 @@ async fn watch_here_answers_unsupported_and_nothing_names_the_stream() {
     let response = brain.press(&title, &torrent).await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     shown.push(("a refused torrent", response.text().await.unwrap()));
+    // Watch Here refuses the torrent the way a TV's play does.
+    let response = brain.watch(&title, Some(&torrent["id"])).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let text = response.text().await.unwrap();
+    assert!(text.contains("ADDON_P2P_REFUSED"), "{text}");
+    shown.push(("a torrent refused to Watch Here", text));
     brain.release(&played.lease_id).await;
     let response = brain.get(&played.url, None).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);

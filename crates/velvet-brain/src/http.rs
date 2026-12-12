@@ -2179,19 +2179,6 @@ pub(crate) fn playback_fallback(err: velvet_plugins::PlaybackError) -> SourceFal
     }
 }
 
-/// What Watch Here, handoff and the brain's subtitle routes answer for a
-/// stream the brain relays for an addon: a TV plays one from the addon
-/// media route, and nothing else reads one yet (`docs/AIOSTREAMS.md`,
-/// section 5). 409, not 5xx: the brain is fine, and another source works.
-pub(crate) fn relayed_source_unsupported() -> ApiError {
-    coded_error(
-        StatusCode::CONFLICT,
-        "WATCH_HERE_UNSUPPORTED_SOURCE",
-        "This stream only plays on the TV for now.",
-        Some("Pick another source to watch it here."),
-    )
-}
-
 /// The play of a stream the addon serves itself: a brain URL, in the shape
 /// of a Jellyfin or WebDAV play. The stream's own link stays in the plugin
 /// host, so there is no hash, no debrid reservation and no LAN ignition:
@@ -2228,8 +2215,14 @@ async fn addon_relay_play(
             "headers": [],
             "lease_id": play.lease_id,
         }),
+        // Remembered for a later catch, and for the tracks route of this
+        // play: a handle and what reads it, never a URL. The play's hold on
+        // the relay stays with the play; a catch takes one of its own.
         source: Some(crate::playhead::ResolvedSource {
-            origin: crate::watch::SourceOrigin::Addon(relay),
+            origin: crate::watch::SourceOrigin::Addon {
+                relay,
+                addons: state.addon_sources.clone(),
+            },
             filename,
             size_bytes: Some(size),
             info_hash: None,
@@ -2245,7 +2238,7 @@ async fn addon_relay_play(
 /// link, its redirect target, a clip name or an upstream body.
 ///
 /// `ADDON_NOT_READY` is 409, not 503: 503 means the brain itself is busy.
-fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
+pub(crate) fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
     use velvet_plugins::{PlaybackError, Refusal, Unsupported};
     const PICK_ANOTHER: &str = "Pick another stream, or check the addon's settings.";
     let coded = |status, message: &str| coded_error(status, err.code(), message, None);
@@ -2371,7 +2364,9 @@ async fn play_stream(
             crate::watch::SourceOrigin::Adapter { source, .. } => {
                 Some(format!("adapter:{}", source.item_uid))
             }
-            crate::watch::SourceOrigin::Http { .. } | crate::watch::SourceOrigin::Addon(_) => None,
+            crate::watch::SourceOrigin::Http { .. } | crate::watch::SourceOrigin::Addon { .. } => {
+                None
+            }
         });
     let playback_id = crate::playhead::after_play(
         &state,
@@ -3064,6 +3059,10 @@ fn adapter_resolved_source(
 pub(crate) struct WatchResolvedSource {
     pub(crate) source: crate::playhead::ResolvedSource,
     pub(crate) reservation: Option<crate::debrid_play::Reservation>,
+    /// For a stream the brain relays from an addon: the hold this press
+    /// took on the relay. The session that plays the source keeps it, and
+    /// dropping it anywhere before that gives it back.
+    pub(crate) addon_hold: Option<velvet_plugins::RelayHold>,
 }
 
 /// Why a source did not resolve for Watch Here: the answer to give if it is
@@ -3103,12 +3102,14 @@ pub(crate) async fn resolve_candidate_for_watch(
         return Ok(WatchResolvedSource {
             source: local_resolved_source(local),
             reservation: None,
+            addon_hold: None,
         });
     }
     if let Some(adapter_src) = resolve_adapter_play(state, stream_id, candidate).await? {
         return Ok(WatchResolvedSource {
             source: adapter_resolved_source(state, adapter_src),
             reservation: None,
+            addon_hold: None,
         });
     }
     let ticketed = candidate
@@ -3132,18 +3133,33 @@ pub(crate) async fn resolve_candidate_for_watch(
             .map_err(refused)?
         {
             velvet_plugins::AddonPlayback::Direct(playback) => playback,
-            // Watch Here cannot read a relayed stream yet. It is never
-            // recorded as a plain URL: there is none to record. The addon
-            // was asked, so the queue tries at most one more of its
-            // sources, as after any stream of its own it could not play.
-            // Nothing here plays the relay, so the hold this press took is
-            // given back at once. The relay stays for the rest of its ten
-            // minutes: a press of play on the TV in that time reuses it
-            // without asking the addon again.
-            velvet_plugins::AddonPlayback::Relay(..) => {
-                return Err(WatchResolveError {
-                    error: relayed_source_unsupported(),
-                    fallback: SourceFallback::OneMoreFromAddon,
+            // A stream the addon serves itself: the brain relays it. It is
+            // recorded as what it is, a handle with no URL, never as a
+            // plain URL. Every refusal a TV's play gets came back from the
+            // resolve above, the same way. There is no hash, no debrid
+            // reservation and no grant: the session's own capability opens
+            // its file route. The hold this press took goes to the session
+            // that plays the source; if none does, dropping it gives it
+            // back, and the relay stays for the rest of its ten minutes.
+            velvet_plugins::AddonPlayback::Relay(relay, hold) => {
+                // A relay that ended while it was being handed out opens
+                // nothing: the answer is why.
+                if let Some(ended) = state.addon_sources.ended(&relay) {
+                    return Err(refused(ended));
+                }
+                return Ok(WatchResolvedSource {
+                    source: crate::playhead::ResolvedSource {
+                        filename: relay.filename().map(str::to_owned),
+                        size_bytes: Some(relay.size().get()),
+                        info_hash: None,
+                        file_key: None,
+                        origin: crate::watch::SourceOrigin::Addon {
+                            relay,
+                            addons: state.addon_sources.clone(),
+                        },
+                    },
+                    reservation: None,
+                    addon_hold: Some(hold),
                 });
             }
         };
@@ -3159,6 +3175,7 @@ pub(crate) async fn resolve_candidate_for_watch(
                 file_key: None,
             },
             reservation: None,
+            addon_hold: None,
         });
     }
 
@@ -3198,6 +3215,7 @@ pub(crate) async fn resolve_candidate_for_watch(
                     file_key: None,
                 },
                 reservation: None,
+                addon_hold: None,
             });
         }
         return Err(coded_error(
@@ -3330,6 +3348,7 @@ pub(crate) async fn resolve_candidate_for_watch(
             file_key,
         },
         reservation,
+        addon_hold: None,
     })
 }
 
@@ -6442,10 +6461,10 @@ mod tests {
             "the size the addon's server reported"
         );
 
-        // The play is recorded as what it is, not as a plain URL. Nothing
-        // that reads a source for Watch Here, a handoff, a probe or
-        // subtitles has a URL to fetch, forward or emit for it, and none
-        // of them supports it yet.
+        // The play is recorded as what it is, not as a plain URL: a handle
+        // with no URL or headers to fetch, forward or emit. Watch Here, a
+        // handoff, a probe and the subtitle routes read it through the
+        // plugin host, for as long as its relay is live.
         let playback_id = relayed["playback_id"].as_str().unwrap();
         let source = state
             .watch
@@ -6453,42 +6472,59 @@ mod tests {
             .expect("the play was recorded");
         assert!(matches!(
             source.origin(),
-            crate::watch::SourceOrigin::Addon(_)
+            crate::watch::SourceOrigin::Addon { .. }
         ));
         assert!(source.http().is_none());
         assert!(
-            !state.watch.upstream_allowed(&source).await,
-            "never offered to Watch Here or a catch"
+            state.watch.upstream_allowed(&source).await,
+            "its relay is live: a catch may read it"
         );
-        assert!(crate::plans::probe_source(&state, &source).await.is_none());
-        let subtitles =
-            crate::playhead::source_subtitles(&state, &source, "movie:603", None, None, None, None)
-                .await;
-        assert!(subtitles.is_some_and(|found| found.is_empty()));
         let shown = format!("{source:?}");
         assert_no_addon_secret("the source record", &shown);
         assert!(
             !shown.contains(&origin) && !shown.contains("The.Matrix") && !shown.contains("://"),
             "{shown}"
         );
-        let (_keep, session_cancel) = tokio::sync::watch::channel(false);
-        let ctx = crate::watch::proxy::RelayCtx {
+        // This addon answers every range with the classifier's one byte,
+        // so nothing of the file can be read: the probe finds nothing, and
+        // the source is left as it was, with a name that says what it is.
+        assert!(crate::plans::probe_source(&state, &source).await.is_none());
+        assert_eq!(source.content_type(), "video/x-matroska");
+        // (A session that is gone ends its streams: this one stays.)
+        let (_session, session_cancel) = tokio::sync::watch::channel(false);
+        let session_ctx = || crate::watch::proxy::RelayCtx {
             client: state.watch.client(),
             allow_private: true,
             shutdown: state.watch.shutdown_rx(),
-            session_cancel,
+            session_cancel: session_cancel.clone(),
             lease_hold: None,
+            source_stop: None,
+            supervised_reader: false,
         };
-        let unread = crate::watch::proxy::relay(
-            ctx,
+        // A `HEAD` is answered from the size pinned at resolve time, and a
+        // range that is not the one asked for is refused.
+        let described = crate::watch::proxy::relay(
+            session_ctx(),
             &source,
             crate::watch::proxy::ByteRange::Full,
-            false,
-            "video/x-matroska",
+            true,
+            source.content_type(),
             |_| {},
         )
         .await;
-        assert_eq!(unread.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(described.status(), StatusCode::OK);
+        assert_eq!(described.headers()[header::CONTENT_LENGTH], "8589934592");
+        let unread = crate::watch::proxy::relay(
+            session_ctx(),
+            &source,
+            crate::watch::proxy::ByteRange::Span(0, 1023),
+            false,
+            source.content_type(),
+            |_| {},
+        )
+        .await;
+        assert_eq!(unread.status(), StatusCode::BAD_GATEWAY);
+        state.adapters.relay_limits.assert_idle();
 
         // One stream's play says nothing about the addon's others: they are
         // still listed and the debrid link still plays, with no restart.

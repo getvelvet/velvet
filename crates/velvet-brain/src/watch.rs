@@ -27,6 +27,8 @@
 //! and the file are each opened `O_NOFOLLOW` relative to the one before (`openat`), so a
 //! planted symlink anywhere below the root is refused.
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod addon_tests;
 pub(crate) mod direct_subs;
 pub mod hls;
 pub mod lanes;
@@ -108,11 +110,14 @@ pub(crate) enum SourceOrigin {
         adapters: Arc<crate::adapters::AdaptersService>,
     },
     /// A stream the plugin host relays for an addon (`docs/AIOSTREAMS.md`).
-    /// It has no URL here, only a handle: its bytes are read through the
-    /// plugin host. A TV plays it from the brain's addon media route.
-    /// Watch Here, handoff, probes and subtitle windows cannot read one
-    /// yet, and each of them says so instead of treating it as a URL.
-    Addon(velvet_plugins::AddonRelay),
+    /// It has no URL and no headers here, only a handle: its bytes are
+    /// read through the plugin host. A TV plays it from the brain's addon
+    /// media route. Watch Here, handoff, probes and subtitle windows read
+    /// it through `addons`.
+    Addon {
+        relay: velvet_plugins::AddonRelay,
+        addons: Arc<crate::addon_source::AddonSources>,
+    },
 }
 
 /// Borrowed upstream details, available only for HTTP sources.
@@ -153,7 +158,7 @@ impl std::fmt::Debug for SourceRecord {
             .field(
                 "filename",
                 match self.origin() {
-                    SourceOrigin::Addon(_) => &None::<String>,
+                    SourceOrigin::Addon { .. } => &None::<String>,
                     _ => &self.filename,
                 },
             )
@@ -161,7 +166,7 @@ impl std::fmt::Debug for SourceRecord {
             .field(
                 "relay",
                 &match self.origin() {
-                    SourceOrigin::Addon(relay) => Some(relay),
+                    SourceOrigin::Addon { relay, .. } => Some(relay),
                     _ => None,
                 },
             )
@@ -231,7 +236,19 @@ impl SourceRecord {
     pub(crate) fn http(&self) -> Option<HttpSource<'_>> {
         match self.origin() {
             SourceOrigin::Http { url, headers } => Some(HttpSource { url, headers }),
-            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } | SourceOrigin::Addon(_) => None,
+            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } | SourceOrigin::Addon { .. } => {
+                None
+            }
+        }
+    }
+
+    /// The relay behind a source the brain relays from an addon.
+    pub(crate) fn addon_relay(&self) -> Option<&velvet_plugins::AddonRelay> {
+        match self.origin() {
+            SourceOrigin::Addon { relay, .. } => Some(relay),
+            SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => {
+                None
+            }
         }
     }
 
@@ -247,6 +264,12 @@ impl SourceRecord {
     fn container(&self) -> Container {
         if let Some(container) = self.verified_container {
             return container;
+        }
+        // A file an addon serves itself is whatever its name's extension or
+        // its first bytes have said, and unknown until one of them has: it
+        // is never assumed to be Matroska.
+        if let SourceOrigin::Addon { relay, addons } = self.origin() {
+            return addons.container(relay);
         }
         // Unprobed handoffs keep their filename-based content type.
         let Some(name) = self
@@ -277,6 +300,13 @@ impl SourceRecord {
 
     pub fn demuxer(&self) -> &'static str {
         supervisor::demuxer(self.container())
+    }
+
+    /// Whether the file is Matroska as far as the brain can tell. (The
+    /// demuxer of a file nothing has told apart is Matroska's, which says
+    /// what `ffmpeg` would be given and not what the file is.)
+    pub(crate) fn is_matroska(&self) -> bool {
+        self.container() != Container::Unknown && self.demuxer() == "matroska"
     }
 }
 
@@ -871,6 +901,10 @@ pub struct Session {
     paced: tokio::sync::watch::Sender<bool>,
     /// Drop-owned debrid route lease shared with active relays (released once teardown cancels & drains relays).
     debrid_lease: Mutex<Option<Arc<DebridLease>>>,
+    /// The session's hold on the relay of a stream the brain relays from an
+    /// addon: it keeps the relay for as long as the session plays, and is
+    /// given back at teardown by being dropped.
+    addon_hold: Mutex<Option<velvet_plugins::RelayHold>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -1008,6 +1042,38 @@ impl Session {
         let _ = self.debrid_lease.lock().unwrap().take();
     }
 
+    /// Give back the session's hold on its addon relay. The relay itself
+    /// is the plugin host's to end: it stays for another play that holds
+    /// it, and for the rest of its ten-minute reuse window.
+    pub(crate) fn release_addon_hold(&self) {
+        let hold = self
+            .addon_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(hold);
+    }
+
+    /// Fires when the relay this session holds is retired.
+    fn addon_stop(&self) -> Option<velvet_plugins::RelayStop> {
+        self.addon_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(velvet_plugins::RelayHold::stop)
+    }
+
+    /// The session's source is a relayed addon stream whose relay is over:
+    /// nothing more can be read for it, by anyone.
+    fn addon_relay_over(&self) -> bool {
+        match self.source.origin() {
+            SourceOrigin::Addon { relay, addons } => !addons.is_live(relay),
+            SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => {
+                false
+            }
+        }
+    }
+
     /// Check a presented capability (constant time). Tickets past their TTL are dropped.
     pub fn access(&self, presented: Option<&str>) -> MediaAccess {
         let Some(presented) = presented.filter(|p| !p.is_empty()) else {
@@ -1075,11 +1141,13 @@ impl Session {
             Lane::Direct { via } => {
                 let url = match self.source.origin() {
                     SourceOrigin::Http { url, .. } if via == lanes::DirectVia::Cdn => url.clone(),
-                    // Only an HTTP source has a URL of its own to emit.
+                    // Only an HTTP source has a URL of its own to emit. An
+                    // addon's stream is always the session's file route,
+                    // whatever the plan said about the CDN.
                     SourceOrigin::Http { .. }
                     | SourceOrigin::Local(_)
                     | SourceOrigin::Adapter { .. }
-                    | SourceOrigin::Addon(_) => {
+                    | SourceOrigin::Addon { .. } => {
                         format!("{base}/file{q}")
                     }
                 };
@@ -1182,6 +1250,9 @@ pub struct NewSession {
     pub playback_id: String,
     pub audio_channels: Option<u8>,
     pub(crate) debrid_lease: Option<DebridLease>,
+    /// The session's hold on its addon relay, for a source the brain
+    /// relays from an addon.
+    pub(crate) addon_hold: Option<velvet_plugins::RelayHold>,
 }
 
 /// Why a watch operation could not be completed.
@@ -1454,11 +1525,9 @@ impl WatchService {
                             source.clone(),
                         )
                     }
-                    SourceOrigin::Addon(_) => {
-                        anyhow::bail!(
-                            "subtitle windows are not read from a relayed addon stream yet"
-                        )
-                    }
+                    // Looks at the file through the plugin host's probe
+                    // path, in the pool probes have to themselves.
+                    SourceOrigin::Addon { relay, addons } => &addons.ranges(relay),
                     SourceOrigin::Http { url, headers } => &HttpRangeSource::new(
                         self.client().clone(),
                         url.clone(),
@@ -1575,6 +1644,8 @@ impl WatchService {
             shutdown: self.stopping.subscribe(),
             session_cancel: session.cancelled.subscribe(),
             lease_hold: session.debrid_lease_handle(),
+            source_stop: session.addon_stop(),
+            supervised_reader: false,
         }
     }
 
@@ -1589,9 +1660,9 @@ impl WatchService {
             SourceOrigin::Http { url, .. } => proxy::validate_upstream(url, self.allows_private())
                 .await
                 .is_ok(),
-            // Watch Here and handoff cannot read a relayed addon stream yet:
-            // it is never offered, so a catch stays on the TV.
-            SourceOrigin::Addon(_) => false,
+            // A relayed addon stream has no URL to check: it can be read
+            // while its relay is live. Costs no request.
+            SourceOrigin::Addon { relay, addons } => addons.is_live(relay),
         }
     }
 
@@ -1961,6 +2032,7 @@ impl WatchService {
             cancelled: tokio::sync::watch::channel(false).0,
             paced: tokio::sync::watch::channel(false).0,
             debrid_lease: Mutex::new(new.debrid_lease.map(Arc::new)),
+            addon_hold: Mutex::new(new.addon_hold),
         });
         let evicted = {
             let mut sessions = self.sessions.lock().unwrap();
@@ -1981,6 +2053,8 @@ impl WatchService {
             // drops its debrid route lease once relays unwind, and sweeps its scratch.
             old.revoke_tickets();
             old.cancel_relays();
+            // Given back with the streams stopped, not after the child is reaped.
+            old.release_addon_hold();
             tokio::spawn(async move {
                 old.close_claim_gate().await;
                 stop_generation(&old).await;
@@ -2118,6 +2192,9 @@ impl WatchService {
             Some(session) => {
                 session.revoke_tickets();
                 session.cancel_relays();
+                // The session's streams are stopping: its hold on an addon
+                // relay goes back now, before anything slow.
+                session.release_addon_hold();
                 session.close_claim_gate().await;
                 stop_generation(&session).await;
                 session.release_debrid_lease();
@@ -2151,6 +2228,7 @@ impl WatchService {
         for session in sessions {
             session.revoke_tickets();
             session.cancel_relays();
+            session.release_addon_hold();
             session.close_claim_gate().await;
             stop_generation(&session).await;
             session.release_debrid_lease();
@@ -2180,7 +2258,13 @@ impl WatchService {
     pub async fn reap_once(&self) {
         let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
         for session in sessions {
-            if session.last_seen.lock().unwrap().elapsed() > SESSION_TTL {
+            // A session whose addon relay is over (its addon was removed or
+            // changed, the file turned out to be another one, its six hours
+            // are up) can play nothing more: its streams stopped with the
+            // relay, and the session goes too, child and hold with it.
+            if session.last_seen.lock().unwrap().elapsed() > SESSION_TTL
+                || session.addon_relay_over()
+            {
                 self.end_session(&session.sid).await;
             } else if session.media_idle() > IDLE_TEARDOWN {
                 // Teardown and park happen under the slot lock, and a poll checks the park
@@ -2633,6 +2717,11 @@ impl WatchService {
             return Err(WatchError::NotFound);
         };
         if *self.stopping.borrow() {
+            return Err(WatchError::Failed);
+        }
+        // Nothing can be read for a relay that is over: no child is started
+        // to find that out from its first request.
+        if session.addon_relay_over() {
             return Err(WatchError::Failed);
         }
         if due

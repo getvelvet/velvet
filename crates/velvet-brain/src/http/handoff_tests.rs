@@ -615,6 +615,7 @@ fn direct_session(state: &BrainState, print: &str) -> Arc<crate::watch::Session>
             playback_id: "pb-direct".into(),
             audio_channels: None,
             debrid_lease: None,
+            addon_hold: None,
         })
         .unwrap()
 }
