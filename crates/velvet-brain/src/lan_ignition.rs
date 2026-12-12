@@ -1492,19 +1492,13 @@ async fn relay_direct_single(
         private_headers(headers);
     }
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    let service = svc.readahead.clone();
-    let lane = session.lane.clone();
-    tokio::spawn(async move {
-        service
-            .relay_sequential(
-                &lane,
-                main_seq,
-                crate::readahead::response_body(upstream),
-                expected_len,
-                &tx,
-            )
-            .await;
-    });
+    tokio::spawn(svc.readahead.clone().relay_sequential(
+        session.lane.clone(),
+        main_seq,
+        crate::readahead::response_body(upstream),
+        expected_len,
+        tx,
+    ));
     builder
         .body(Body::from_stream(receiver_stream(rx)))
         .unwrap_or_else(|_| private_status(StatusCode::INTERNAL_SERVER_ERROR))
@@ -1531,12 +1525,13 @@ async fn stream_upstream_into(
         return;
     };
     svc.readahead
+        .clone()
         .relay_sequential(
-            &session.lane,
+            session.lane.clone(),
             main_seq,
             crate::readahead::response_body(resp),
             len,
-            tx,
+            tx.clone(),
         )
         .await;
 }

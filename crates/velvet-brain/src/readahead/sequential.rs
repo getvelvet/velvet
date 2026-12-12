@@ -280,45 +280,50 @@ type Output = mpsc::Sender<io::Result<Bytes>>;
 impl ReadAheadService {
     /// Forward an already-opened, validated response. Only a current main
     /// request in buffer mode may read past the normal bounded output pipe.
-    pub async fn relay_sequential(
-        &self,
-        lane: &PlaybackLane,
+    pub fn relay_sequential(
+        self: Arc<Self>,
+        lane: Arc<PlaybackLane>,
         main_seq: Option<u64>,
         body: RangeByteStream,
         expected_len: Option<u64>,
-        tx: &Output,
-    ) {
+        tx: Output,
+    ) -> impl Future<Output = ()> {
         let mut shutdown = self.subscribe_shutdown();
         let seq = main_seq.filter(|_| self.config.mode == ReadAheadMode::Buffer);
-        let mut input = Input {
-            body,
-            frame: Bytes::new(),
-            remaining: expected_len,
-            metrics: None,
-        };
-        tokio::select! {
-            biased;
-            _ = tx.closed() => (),
-            _ = shutdown.wait_for(|s| *s) => (),
-            _ = lane.superseded(seq) => (),
-            _ = async {
-                let result = match seq.and_then(|n| Reserve::admit(self, lane, n)) {
-                    Some(reserve) => {
-                        input.metrics = Some(self.metrics.clone());
-                        self.pump(reserve, &mut input, tx).await
+        // Subscribe synchronously, before a direct response can expose its
+        // headers. A simultaneous tail probe must already see an active main.
+        let superseded = lane.superseded(seq);
+        async move {
+            let mut input = Input {
+                body,
+                frame: Bytes::new(),
+                remaining: expected_len,
+                metrics: None,
+            };
+            tokio::select! {
+                biased;
+                _ = tx.closed() => (),
+                _ = shutdown.wait_for(|s| *s) => (),
+                _ = superseded => (),
+                _ = async {
+                    let result = match seq.and_then(|n| Reserve::admit(&self, &lane, n)) {
+                        Some(reserve) => {
+                            input.metrics = Some(self.metrics.clone());
+                            self.pump(reserve, &mut input, &tx).await
+                        }
+                        None => {
+                            // An unadmitted viewer still gets the ordinary pipe.
+                            // Apply the same idle limit to a blocked main response.
+                            let idle = seq.map(|_| Duration::from_secs(self.config.evict_after_secs));
+                            passthrough(&mut input, &tx, idle).await
+                        },
+                    };
+                    drop(input);
+                    if let Err(error) = result {
+                        let _ = tx.send(Err(error)).await;
                     }
-                    None => {
-                        // An unadmitted viewer still gets the ordinary pipe.
-                        // Apply the same idle limit to a blocked main response.
-                        let idle = seq.map(|_| Duration::from_secs(self.config.evict_after_secs));
-                        passthrough(&mut input, tx, idle).await
-                    },
-                };
-                drop(input);
-                if let Err(error) = result {
-                    let _ = tx.send(Err(error)).await;
-                }
-            } => (),
+                } => (),
+            }
         }
     }
 

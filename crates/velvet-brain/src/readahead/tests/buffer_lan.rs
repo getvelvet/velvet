@@ -142,8 +142,15 @@ async fn direct_seek_replaces_blocked_response_but_head_cues_and_suffix_do_not()
     until(|| stats.bytes_sent.load(Ordering::Acquire) == IGNITION).await;
     let first = get(&state, &path, &format!("bytes={}-", 6 * MIB)).await;
     assert_eq!(first.status(), StatusCode::PARTIAL_CONTENT);
-    until(|| svc.telemetry_snapshot().buffered_bytes_ahead >= MIB).await;
+    // ExoPlayer may ask for Cues as soon as it has the response headers,
+    // before the freshly spawned relay has had even one poll.
     assert_eq!(stats.requests.load(Ordering::Acquire), 2);
+    let tail = get(&state, &path, &format!("bytes={}-", TOTAL - MIB)).await;
+    assert_eq!(svc.telemetry_snapshot().probe_bypasses, 1);
+    let bytes = to_bytes(tail.into_body(), MIB as usize).await.unwrap();
+    assert_eq!(bytes.len() as u64, MIB);
+    verify_synth(&bytes, TOTAL - MIB);
+    until(|| svc.telemetry_snapshot().buffered_bytes_ahead >= MIB).await;
     assert_eq!(get(&state, &path, "HEAD").await.status(), StatusCode::OK);
     for (range, start, len) in [
         ("bytes=0-255".to_string(), 0, 256),
@@ -153,7 +160,6 @@ async fn direct_seek_replaces_blocked_response_but_head_cues_and_suffix_do_not()
             12 * MIB,
             2 * MIB,
         ),
-        (format!("bytes={}-", TOTAL - MIB), TOTAL - MIB, MIB),
     ] {
         let resp = get(&state, &path, &range).await;
         assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "{range}");
@@ -288,8 +294,55 @@ async fn replacement_source_only_retires_the_same_tvs_reserve_on_main_play() {
     let state = test_brain_state_with_ignition(svc.clone()).await;
     let (url, _stats, server) =
         start_throttled_http_server(TOTAL, SyntheticFaultPlan::default()).await;
-    let a = register(&svc, url.clone());
-    svc.bind_playback(&a, &state.hub, "tv-a".into(), "film-1".into());
+    // Seed only the resolved URL. Use the real play route to mint and bind
+    // the LAN capability, including the no-preflight-attempt case.
+    let hash = "ab".repeat(20);
+    state.preflight.memo.publish(
+        (
+            Some("fixture".into()),
+            hash.clone(),
+            None,
+            None,
+            None,
+            true,
+            state.plugins.credential_generation(),
+        ),
+        velvet_plugins::ResolvedPlayback {
+            direct_url: url.clone(),
+            filename: Some("movie.mkv".into()),
+            size_bytes: Some(TOTAL),
+            headers: vec![],
+            selected: None,
+            expires_at_epoch: None,
+            account_scoped: false,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let play_url = format!(
+        "http://{}/api/v1/streams/play",
+        listener.local_addr().unwrap()
+    );
+    let router = crate::http::create_router(state.clone()).layer(axum::Extension(
+        axum::extract::ConnectInfo("192.168.1.55:50000".parse::<SocketAddr>().unwrap()),
+    ));
+    let api = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let reply: serde_json::Value = reqwest::Client::new()
+        .post(play_url)
+        .json(&serde_json::json!({
+            "debrid_id":"fixture", "info_hash":hash, "device_id":"tv-a"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    api.abort();
+    let a = reqwest::Url::parse(reply["lan_stream_url"].as_str().unwrap()).unwrap();
+    let playback_id = reply["playback_id"].as_str().unwrap();
+    assert!(!playback_id.is_empty());
     let (tv, _rx) = state.hub.connect().unwrap();
     state
         .hub
@@ -303,11 +356,12 @@ async fn replacement_source_only_retires_the_same_tvs_reserve_on_main_play() {
     .unwrap();
     state_event["device_id"] = "tv-a".into();
     state_event["now_playing"]["duration_secs"] = 80.into();
+    state_event["now_playing"]["playback_id"] = playback_id.into();
     let ten_seconds = TOTAL / 8;
     state
         .handle_remote_event(tv, serde_json::from_value(state_event).unwrap())
         .await;
-    let _held = get(&state, &a, &format!("bytes={}-", 7 * MIB)).await;
+    let _held = get(&state, a.path(), &format!("bytes={}-", 7 * MIB)).await;
     until(|| svc.telemetry_snapshot().buffered_bytes_ahead == ten_seconds).await;
     let b = register(&svc, url.clone());
     svc.bind_playback(&b, &state.hub, "tv-b".into(), "other".into());

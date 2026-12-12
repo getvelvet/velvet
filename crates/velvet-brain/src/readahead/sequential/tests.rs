@@ -38,12 +38,11 @@ fn start(
 ) -> (mpsc::Receiver<io::Result<Bytes>>, JoinHandle<()>) {
     let seq = lane.begin_main_request();
     let (tx, rx) = mpsc::channel(1);
-    let svc = svc.clone();
-    let lane = lane.clone();
-    let task = tokio::spawn(async move {
-        svc.relay_sequential(&lane, Some(seq), input, expected, &tx)
-            .await;
-    });
+    let task =
+        tokio::spawn(
+            svc.clone()
+                .relay_sequential(lane.clone(), Some(seq), input, expected, tx),
+        );
     (rx, task)
 }
 
