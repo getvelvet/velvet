@@ -36,7 +36,7 @@
 //! - the only display surface is [`velvet_proto::AddonInfo`]
 //!   (id, label, `scheme://host[:port]`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -46,7 +46,7 @@ use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 use velvet_proto::net::{is_local_hostname, is_public_ip};
-use velvet_proto::{AddonInfo, MediaKind, ProviderStatus};
+use velvet_proto::{AddonInfo, AddonPlayResult, MediaKind, ProviderStatus};
 
 mod stream_data;
 use stream_data::{LenientObject, Signal, StreamData};
@@ -595,7 +595,10 @@ pub(crate) struct StremioAddon {
 #[derive(Default)]
 pub(crate) struct Incarnations {
     /// Addon id -> its base URL, what the host allowed it, and its number.
-    live: std::collections::HashMap<String, (Arc<str>, HostGrants, u64)>,
+    live: HashMap<String, (Arc<str>, HostGrants, u64)>,
+    /// Completed ticket resolutions per incarnation, newest first. Only
+    /// fixed codes and the monotonic time of the answer belong here.
+    recent: HashMap<u64, VecDeque<(tokio::time::Instant, &'static str)>>,
     /// The last number handed out. Numbers start at 1 and are never reused.
     last: u64,
 }
@@ -614,10 +617,13 @@ impl std::fmt::Debug for Incarnations {
 }
 
 impl Incarnations {
+    const HISTORY_SIZE: usize = 6;
+    const HISTORY_WINDOW: Duration = Duration::from_secs(3600);
+
     /// Number `addons`, the complete set about to be published, and forget
     /// every addon that is not among them.
     pub(crate) fn assign(&mut self, addons: &[Arc<StremioAddon>]) -> Vec<Arc<StremioAddon>> {
-        let mut live = std::collections::HashMap::with_capacity(addons.len());
+        let mut live = HashMap::with_capacity(addons.len());
         let numbered = addons
             .iter()
             .map(|addon| {
@@ -639,8 +645,45 @@ impl Incarnations {
                 })
             })
             .collect();
+        self.recent
+            .retain(|number, _| live.values().any(|(_, _, n)| n == number));
         self.live = live;
         numbered
+    }
+
+    pub(crate) fn record_play(
+        &mut self,
+        addon: &StremioAddon,
+        error: Option<PlaybackError>,
+    ) -> Result<(), PlaybackError> {
+        if !matches!(self.live.get(&addon.id), Some((_, _, n)) if *n == addon.incarnation) {
+            return Err(PlaybackError::AddonChanged);
+        }
+        let plays = self.recent.entry(addon.incarnation).or_default();
+        plays.truncate(Self::HISTORY_SIZE - 1);
+        plays.push_front((
+            tokio::time::Instant::now(),
+            error.map_or("RESOLVED", PlaybackError::code),
+        ));
+        Ok(())
+    }
+
+    pub(crate) fn describe_plays(&self, active: &[Arc<StremioAddon>], listing: &mut [AddonInfo]) {
+        let now = tokio::time::Instant::now();
+        for addon in active {
+            if let Some(plays) = self.recent.get(&addon.incarnation)
+                && let Some(info) = listing.iter_mut().find(|info| info.id == addon.id)
+            {
+                info.recent_plays = plays
+                    .iter()
+                    .take_while(|(at, _)| now.duration_since(*at) < Self::HISTORY_WINDOW)
+                    .map(|(at, code)| AddonPlayResult {
+                        age_secs: now.duration_since(*at).as_secs(),
+                        code: (*code).into(),
+                    })
+                    .collect();
+            }
+        }
     }
 }
 
@@ -659,6 +702,7 @@ impl StremioAddon {
             status,
             problem: None,
             sample_note: None,
+            recent_plays: Vec::new(),
         }
     }
 }
@@ -734,6 +778,7 @@ pub(crate) fn resolve_addons(
                     status: ProviderStatus::Invalid,
                     problem: Some(problem),
                     sample_note: None,
+                    recent_plays: Vec::new(),
                 });
                 continue;
             }
@@ -2468,7 +2513,7 @@ impl std::fmt::Display for PlaybackError {
             Self::Refused(Refusal::NotAVideo) => f.write_str("that entry isn't a video"),
             Self::Refused(Refusal::Failed) => f.write_str("the addon couldn't play this"),
             Self::Unsupported(Unsupported::SelfServed) => {
-                f.write_str("Velvet can't play this addon's own streams yet")
+                f.write_str("Velvet can't relay video from this address")
             }
             Self::Unsupported(Unsupported::NotSeekable) => f.write_str("this stream can't seek"),
             Self::BaseUrlMismatch => f.write_str(
@@ -2499,6 +2544,27 @@ impl std::fmt::Display for PlaybackError {
 impl std::error::Error for PlaybackError {}
 
 impl PlaybackError {
+    /// The same closed set of codes for the HTTP response and diagnostics.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Expired | Self::AddonChanged => "PLAYBACK_EXPIRED",
+            Self::Busy => "ADDON_PLAYBACK_BUSY",
+            Self::Refused(Refusal::NotReady) => "ADDON_NOT_READY",
+            Self::Refused(Refusal::RateLimited) => "ADDON_RATE_LIMITED",
+            Self::RetryPaused => "ADDON_RETRY_PAUSED",
+            Self::Refused(Refusal::Account) => "ADDON_ACCOUNT",
+            Self::Refused(Refusal::SourceGone) | Self::SourceChanged => "ADDON_SOURCE_GONE",
+            Self::Unsupported(_) | Self::Refused(Refusal::NotAVideo) => "ADDON_STREAM_UNSUPPORTED",
+            Self::BaseUrlMismatch => "ADDON_BASE_URL_MISMATCH",
+            Self::P2pRefused => "ADDON_P2P_REFUSED",
+            Self::Refused(Refusal::Failed)
+            | Self::NoRedirect
+            | Self::UnsafeTarget
+            | Self::LeaksSecret
+            | Self::Addon(_) => "ADDON_PLAYBACK_FAILED",
+        }
+    }
+
     /// As shown to HTTP/MCP callers (see [`AddonError::for_remote`]).
     pub fn for_remote(self) -> Self {
         match self {

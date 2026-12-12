@@ -2247,67 +2247,56 @@ async fn addon_relay_play(
 /// `ADDON_NOT_READY` is 409, not 503: 503 means the brain itself is busy.
 fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
     use velvet_plugins::{PlaybackError, Refusal, Unsupported};
-    const PICK_ANOTHER: &str = "Pick another stream, or check the addon's debrid settings.";
-    let coded = |status, code, message: &str| coded_error(status, code, message, None);
+    const PICK_ANOTHER: &str = "Pick another stream, or check the addon's settings.";
+    let coded = |status, message: &str| coded_error(status, err.code(), message, None);
     match err {
         // Unchanged since before the classifier.
         PlaybackError::Expired | PlaybackError::AddonChanged => coded_error(
             StatusCode::GONE,
-            "PLAYBACK_EXPIRED",
+            err.code(),
             err,
             Some("Resolve streams again and pick a fresh result."),
         ),
         PlaybackError::Busy => coded_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "ADDON_PLAYBACK_BUSY",
+            err.code(),
             err,
             Some(PICK_ANOTHER),
         ),
         PlaybackError::Refused(Refusal::NotReady) => coded(
             StatusCode::CONFLICT,
-            "ADDON_NOT_READY",
             "The addon is still fetching this. Try again in a minute, or pick another source.",
         ),
         PlaybackError::Refused(Refusal::RateLimited) => coded(
             StatusCode::TOO_MANY_REQUESTS,
-            "ADDON_RATE_LIMITED",
             "The addon or its provider hit a limit.",
         ),
         PlaybackError::RetryPaused => coded(
             StatusCode::TOO_MANY_REQUESTS,
-            "ADDON_RETRY_PAUSED",
             "This addon just failed twice for this title. Velvet paused retries for a few minutes.",
         ),
         PlaybackError::Refused(Refusal::Account) => coded(
             StatusCode::BAD_GATEWAY,
-            "ADDON_ACCOUNT",
             "The addon's account was rejected. Check the addon's settings.",
         ),
         // A relayed file that turned into another file is gone as far as
         // this play goes.
         PlaybackError::Refused(Refusal::SourceGone) | PlaybackError::SourceChanged => coded(
             StatusCode::BAD_GATEWAY,
-            "ADDON_SOURCE_GONE",
             "This source is missing or incomplete. Pick another.",
         ),
         PlaybackError::Unsupported(Unsupported::SelfServed) => coded(
             StatusCode::BAD_GATEWAY,
-            "ADDON_STREAM_UNSUPPORTED",
-            "Velvet can't play this addon's own streams yet.",
+            "Velvet can't relay video from this address. Pick another source.",
         ),
-        PlaybackError::Unsupported(Unsupported::NotSeekable) => coded(
-            StatusCode::BAD_GATEWAY,
-            "ADDON_STREAM_UNSUPPORTED",
-            "This stream can't seek.",
-        ),
-        PlaybackError::Refused(Refusal::NotAVideo) => coded(
-            StatusCode::BAD_GATEWAY,
-            "ADDON_STREAM_UNSUPPORTED",
-            "That entry isn't a video.",
-        ),
+        PlaybackError::Unsupported(Unsupported::NotSeekable) => {
+            coded(StatusCode::BAD_GATEWAY, "This stream can't seek.")
+        }
+        PlaybackError::Refused(Refusal::NotAVideo) => {
+            coded(StatusCode::BAD_GATEWAY, "That entry isn't a video.")
+        }
         PlaybackError::BaseUrlMismatch => coded(
             StatusCode::BAD_GATEWAY,
-            "ADDON_BASE_URL_MISMATCH",
             "This addon serves video from a different address than the one Velvet was given. \
              Add it to Velvet under the address AIOStreams itself uses.",
         ),
@@ -2315,7 +2304,6 @@ fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
         // is the host's to change (`addon add --allow-p2p-engine`).
         PlaybackError::P2pRefused => coded(
             StatusCode::CONFLICT,
-            "ADDON_P2P_REFUSED",
             "This stream would download a torrent on the addon's own connection. \
              Velvet doesn't play those unless you allow it.",
         ),
@@ -2325,7 +2313,7 @@ fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
         | PlaybackError::LeaksSecret
         | PlaybackError::Addon(_) => coded_error(
             StatusCode::BAD_GATEWAY,
-            "ADDON_PLAYBACK_FAILED",
+            err.code(),
             "The addon couldn't play this.",
             Some(PICK_ANOTHER),
         ),
@@ -2576,9 +2564,8 @@ async fn play_stream_inner(
             addon_lease: None,
         });
     }
-    // Debrid-mode addon streams carry neither a hash nor a URL, only a
-    // ticketed id: the brain follows the addon's link (which embeds its
-    // debrid key) and returns just the redirect target.
+    // Ticketed addon streams carry only an id. The plugin host resolves
+    // the link to a public file or a relay held for this play.
     let ticketed = candidate
         .as_ref()
         .map(|candidate| candidate.id.as_str())
@@ -6163,7 +6150,7 @@ mod tests {
                 E::Unsupported(Unsupported::SelfServed),
                 502,
                 "ADDON_STREAM_UNSUPPORTED",
-                Some("Velvet can't play this addon's own streams yet."),
+                Some("Velvet can't relay video from this address. Pick another source."),
             ),
             (
                 E::Unsupported(Unsupported::NotSeekable),

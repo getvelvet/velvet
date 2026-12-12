@@ -636,14 +636,14 @@ async fn diagnostics(
         )
     };
     let addons = async {
-        if query.probe == 1 {
+        let granted = if query.probe == 1 {
             // Diagnostics probes share the addon probe budget, so they
             // cannot bypass the validation rate limit.
-            let granted = state.take_addon_probes(state.plugins.active_addon_count());
-            state.plugins.diagnose_addons(granted).await
+            state.take_addon_probes(state.plugins.active_addon_count())
         } else {
-            state.plugins.custom_addons()
-        }
+            0
+        };
+        state.plugins.diagnose_addons(granted).await
     };
     let slots = futures::future::join_all(inputs.into_iter().map(|(spec, configured, probe)| {
         let http = &state.provider_http;

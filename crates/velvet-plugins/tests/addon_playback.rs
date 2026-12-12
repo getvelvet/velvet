@@ -939,6 +939,55 @@ fn refused(reason: Refusal) -> PlaybackError {
 }
 
 #[tokio::test]
+async fn diagnostics_count_completed_presses_without_probing_or_remembering_links() {
+    let mock = MockAio::new(&["wait", "cdn"], |name| match name {
+        "wait" => Scripted::clip("downloading"),
+        _ => Scripted::redirect(CDN),
+    });
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+    let wait = ticket(&host, &title, "wait").await;
+    let cdn = ticket(&host, &title, "cdn").await;
+    for _ in 0..7 {
+        assert_eq!(
+            host.resolve_playback(&wait).await.unwrap_err(),
+            refused(Refusal::NotReady)
+        );
+    }
+    tokio::time::advance(Duration::from_secs(5)).await;
+    host.resolve_playback(&cdn).await.unwrap();
+    assert_eq!(mock.asked(&title, "wait"), 1);
+    let before = mock.hosts();
+    let listing = host.diagnose_addons(0).await;
+    assert_eq!(mock.hosts(), before);
+    let plays = &listing.iter().find(|a| a.id == "aio").unwrap().recent_plays;
+    assert_eq!(plays.len(), 6);
+    assert_eq!(json!(plays[0]), json!({"code":"RESOLVED","age_secs":0}));
+    for play in &plays[1..] {
+        assert_eq!(json!(play), json!({"code":"ADDON_NOT_READY","age_secs":5}));
+    }
+    assert!(
+        listing
+            .iter()
+            .find(|a| a.id == "two")
+            .unwrap()
+            .recent_plays
+            .is_empty()
+    );
+    assert!(
+        host.custom_addons()
+            .iter()
+            .all(|a| a.recent_plays.is_empty())
+    );
+    tokio::time::advance(Duration::from_secs(3595)).await;
+    assert_eq!(host.diagnose_addons(0).await[0].recent_plays.len(), 1);
+    host.update_secrets(SecretConfig::default());
+    host.update_secrets(with_addon("aio", MockAio::secret(ADDON_SENTINEL)));
+    assert!(host.diagnose_addons(0).await[0].recent_plays.is_empty());
+}
+
+#[tokio::test]
 async fn plays_of_one_ticket_share_a_single_attempt_and_its_answer() {
     let mock = MockAio::new(&["gone", "cdn", "slow"], |name| match name {
         "gone" => Scripted::clip("download_failed").after(Duration::from_millis(300)),

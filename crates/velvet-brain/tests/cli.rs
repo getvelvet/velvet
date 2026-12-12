@@ -725,7 +725,12 @@ async fn doctor_live_sample_notes_do_not_fail_a_healthy_configuration() {
             let mut report = live_diagnostics();
             report["addons"] = json!([{
                 "id":"aio","name":"Sample","private_network":false,"from_env":false,"managed_on_host":false,
-                "timeout_ms":5000,"status":"ok","sample_note":"In AIOStreams, use the AIOStreams service instead of NNTP."
+                "timeout_ms":5000,"status":"ok","sample_note":"In AIOStreams, use the AIOStreams service instead of NNTP.",
+                "recent_plays":[
+                    {"age_secs":2,"code":"RESOLVED"},
+                    {"age_secs":6,"code":"ADDON_BASE_URL_MISMATCH"},
+                    {"age_secs":12,"code":"ADDON_BASE_URL_MISMATCH"}
+                ]
             }]);
             Json(report)
         }),
@@ -745,6 +750,8 @@ async fn doctor_live_sample_notes_do_not_fail_a_healthy_configuration() {
     let report = parsed(&output, 0);
     let steps = report["next_steps"].to_string();
     assert!(steps.contains("aio") && steps.contains("instead of NNTP"));
+    assert!(steps.contains("2 of the last 3 play requests returned ADDON_BASE_URL_MISMATCH"));
+    assert!(steps.contains("BASE_URL") && !steps.contains("RESOLVED"));
 }
 
 #[tokio::test]

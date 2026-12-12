@@ -2301,15 +2301,16 @@ impl PluginHost {
         self.probe_listing(limit, false).await
     }
 
-    /// Like manifest probes, charged once per addon. A sample only follows
-    /// a successful probe and uses the very same configured addon snapshot.
+    /// Include recent ticket resolutions even with a zero probe budget.
+    /// A sample only follows a successful probe of the same addon snapshot.
     pub async fn diagnose_addons(&self, limit: usize) -> Vec<AddonInfo> {
         self.probe_listing(limit, true).await
     }
 
     async fn probe_listing(&self, limit: usize, sample: bool) -> Vec<AddonInfo> {
         let routes = self.inner.routes();
-        self.inner
+        let mut listing = self
+            .inner
             .addon_transports
             .probe_listing(
                 routes.addon_listing.to_vec(),
@@ -2317,7 +2318,15 @@ impl PluginHost {
                 Some(&self.inner.caps),
                 sample,
             )
-            .await
+            .await;
+        if sample {
+            self.inner
+                .incarnations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .describe_plays(&routes.addons, &mut listing);
+        }
+        listing
     }
 
     /// Probe one configured addon; `None` when no addon has this id.
@@ -2421,7 +2430,6 @@ impl PluginHost {
         // The press of play: the deadline and a relay's six hours both
         // count from here, however long the addon takes to answer.
         let pressed = tokio::time::Instant::now();
-        let deadline = pressed + PLAYBACK_TIMEOUT;
         let ticket = addons::ticket_from_stream_id(stream_id).ok_or(PlaybackError::Expired)?;
         let entry = self
             .inner
@@ -2446,7 +2454,23 @@ impl PluginHost {
             (addon, ctx.clone())
         };
         let addon = addon.ok_or(PlaybackError::AddonChanged)?;
+        let result = self.resolve_ticket(&addon, entry, admitted, pressed).await;
+        self.inner
+            .incarnations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_play(&addon, result.as_ref().err().copied())?;
+        result
+    }
 
+    async fn resolve_ticket(
+        &self,
+        addon: &Arc<StremioAddon>,
+        entry: addons::TicketEntry,
+        admitted: Arc<HostContext>,
+        pressed: tokio::time::Instant,
+    ) -> Result<AddonPlayback, PlaybackError> {
+        let deadline = pressed + PLAYBACK_TIMEOUT;
         /// What this press plays.
         enum Found {
             Direct(url::Url),

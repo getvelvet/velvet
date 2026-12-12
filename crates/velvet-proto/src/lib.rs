@@ -1206,6 +1206,16 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
+/// One completed request to resolve a ticketed addon link. A successful
+/// resolution does not tell us whether the device decoded any video.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonPlayResult {
+    /// `RESOLVED` or the fixed error code returned by streams/play.
+    pub code: String,
+    /// Seconds since the brain answered, measured on its monotonic clock.
+    pub age_secs: u64,
+}
+
 /// Display-safe view of a user-configured Stremio-protocol scraper addon.
 ///
 /// Addon URLs routinely embed debrid API keys or private config blobs in the
@@ -1231,6 +1241,9 @@ pub struct AddonInfo {
     /// Non-fatal sample advice from diagnostics with probing enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_note: Option<String>,
+    /// Live diagnostics only. Newest first, with no title or device data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_plays: Vec<AddonPlayResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

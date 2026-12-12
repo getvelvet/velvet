@@ -680,14 +680,48 @@ async fn inspect_macos_power() -> Option<PowerCheck> {
     None
 }
 
-/// Next steps for misconfigured or unreachable custom addons. Only ids,
-/// labels and origins are printed.
+/// Summarize recent ticket resolutions separately from addon health. A
+/// failed link does not mean the addon or its other links stopped working.
+fn addon_play_advice(addon: &velvet_proto::AddonInfo, steps: &mut Vec<String>) {
+    let mut counts = std::collections::BTreeMap::new();
+    for play in &addon.recent_plays {
+        let advice = match play.code.as_str() {
+            "ADDON_NOT_READY" => {
+                "Wait a minute for the addon to finish fetching, or pick another source."
+            }
+            "ADDON_RATE_LIMITED" | "ADDON_RETRY_PAUSED" => "Wait a few minutes before retrying.",
+            "ADDON_ACCOUNT" => "Check the provider account in the addon's settings.",
+            "ADDON_BASE_URL_MISMATCH" => "Add the addon using the address in AIOStreams' BASE_URL.",
+            "ADDON_P2P_REFUSED" => {
+                "Pick a Usenet or debrid source. The addon's own torrent engine needs host approval."
+            }
+            "ADDON_PLAYBACK_BUSY" => "Wait for another stream to finish starting.",
+            "PLAYBACK_EXPIRED" => "Search again for a fresh link.",
+            "ADDON_STREAM_UNSUPPORTED" => "Choose a video that supports seeking.",
+            "ADDON_SOURCE_GONE" | "ADDON_PLAYBACK_FAILED" => "Pick another source.",
+            _ => continue,
+        };
+        *counts.entry((&play.code, advice)).or_insert(0) += 1;
+    }
+    for ((code, advice), count) in counts {
+        let id = &addon.id;
+        let total = addon.recent_plays.len();
+        steps.push(if total == 1 {
+            format!("The last play request for {id} returned {code}. {advice}")
+        } else {
+            format!("For {id}, {count} of the last {total} play requests returned {code}. {advice}")
+        });
+    }
+}
+
+/// Next steps for misconfigured or unreachable custom addons.
 fn addon_steps(diagnostics: &DiagnosticsReport, probe: bool, steps: &mut Vec<String>) -> bool {
     let mut ok = true;
     for addon in &diagnostics.addons {
         if probe && let Some(note) = &addon.sample_note {
             steps.push(format!("Custom addon {}. {note}", addon.id));
         }
+        addon_play_advice(addon, steps);
         match addon.status {
             ProviderStatus::Invalid => {
                 ok = false;
