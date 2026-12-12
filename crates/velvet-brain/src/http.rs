@@ -1804,6 +1804,7 @@ async fn subtitle_file_reply(
 
 #[derive(Debug, Deserialize)]
 struct StreamPlayRequest {
+    confirm_pre_resolved: Option<crate::pins::Confirmation>,
     media_id: Option<String>,
     /// The candidate id (the TV sends it alongside the candidate).
     stream_id: Option<String>,
@@ -2167,7 +2168,6 @@ async fn play_stream(
         &headers,
         peer_ip(connect.as_ref()),
     );
-    let owner = principal.enrolled().then(|| principal.id.clone());
     let media_id = request.media_id.clone();
     let season = request.season;
     let episode = request.episode.or_else(|| {
@@ -2178,7 +2178,7 @@ async fn play_stream(
     });
     let claimed = request.device_id.clone();
     let outcome =
-        play_stream_inner(state.clone(), access, connect, headers, owner, request).await?;
+        play_stream_inner(state.clone(), access, connect, headers, &principal, request).await?;
     let mut body = outcome.body;
     let attempt_id = body
         .get("playback_id")
@@ -2218,10 +2218,75 @@ async fn play_stream_inner(
     access: Option<Extension<ClientAccess>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    owner: Option<String>,
-    request: StreamPlayRequest,
+    principal: &crate::playhead::Principal,
+    mut request: StreamPlayRequest,
 ) -> Result<PlayOutcome, ApiError> {
+    let owner = principal.enrolled().then(|| principal.id.clone());
     let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
+    let device_id = requesting_device(
+        access.as_ref().map(|Extension(a)| a),
+        request.device_id.as_deref(),
+    );
+    if let Some(confirm) = &request.confirm_pre_resolved {
+        use crate::pins::{StageCaller, conflict, normalize_hash};
+        let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
+        let caller = StageCaller::new(&state, principal, lan, peer, device_id.as_deref())
+            .ok_or_else(conflict)?;
+        let stage = state.play_stages.take(&confirm.stage_id, &caller)?;
+        let candidate = request.candidate.as_ref().ok_or_else(conflict)?;
+        let episode = u16::try_from(confirm.target.unit).map_err(|_| conflict())?;
+        if request.direct_url.is_some()
+            || request
+                .stream_id
+                .as_ref()
+                .is_some_and(|id| id != &candidate.id)
+            || request.season.is_some_and(|s| s != 1)
+            || request.episode.is_none() && request.unit.is_none()
+            || request.episode.is_some_and(|ep| ep != episode)
+            || request.unit.is_some_and(|u| u != confirm.target.unit)
+            || request
+                .file_idx
+                .is_some_and(|idx| idx != confirm.selection.file_idx)
+            || request.info_hash.as_deref().is_some_and(|h| {
+                normalize_hash(h).as_ref() != Some(&confirm.selection.identity.info_hash)
+            })
+            || [request.debrid_id.as_ref(), request.debrid_provider.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|id| Some(id) != candidate.debrid_provider.as_ref())
+        {
+            return Err(conflict());
+        }
+        let (hit, playback, reservation) = stage
+            .commit(
+                &state,
+                confirm,
+                request.media_id.as_deref().ok_or_else(conflict)?,
+                candidate,
+            )
+            .await?;
+        let resolved = (
+            playback,
+            hit.pin.spec.provider_id.clone(),
+            reservation,
+            None,
+        );
+        return finish_debrid_play(
+            state,
+            headers,
+            owner,
+            device_id,
+            request,
+            peer,
+            lan,
+            hit.pin.spec.info_hash.clone(),
+            Some(hit.file.file_idx),
+            Some(episode),
+            resolved,
+            Some(hit),
+        )
+        .await;
+    }
     if let (Some(ep), Some(u)) = (request.episode, request.unit)
         && u > 0
         && u32::from(ep) != u
@@ -2231,11 +2296,7 @@ async fn play_stream_inner(
             format!("conflicting episode ({ep}) and unit ({u})"),
         ));
     }
-    let device_id = requesting_device(
-        access.as_ref().map(|Extension(a)| a),
-        request.device_id.as_deref(),
-    );
-    let candidate = request.candidate;
+    let candidate = &request.candidate;
     if let Some(local) = resolve_local_play(
         &state,
         request.stream_id.as_deref(),
@@ -2362,16 +2423,16 @@ async fn play_stream_inner(
             }),
         });
     }
-    let explicit_provider = request.debrid_id.or(request.debrid_provider);
+    let explicit_provider = request.debrid_id.take().or(request.debrid_provider.take());
     let file_idx = request
         .file_idx
         .or_else(|| candidate.as_ref().and_then(|candidate| candidate.file_idx));
-    let direct_url = request.direct_url.or_else(|| {
+    let direct_url = request.direct_url.take().or_else(|| {
         candidate
             .as_ref()
             .and_then(|candidate| candidate.direct_url.clone())
     });
-    let info_hash = request.info_hash.or_else(|| {
+    let info_hash = request.info_hash.take().or_else(|| {
         candidate
             .as_ref()
             .and_then(|candidate| candidate.info_hash.clone())
@@ -2550,13 +2611,47 @@ async fn play_stream_inner(
         }
         result = play.resolve(&state, (season, episode)).await;
     }
-    let (playback, resolved_provider, reservation, pending_created) = result.map_err(|err| {
+    let resolved = result.map_err(|err| {
         if err.contains(TORBOX_MONTHLY_LIMIT) {
             torbox_monthly_limit()
         } else {
             api_error(StatusCode::BAD_GATEWAY, err)
         }
     })?;
+    finish_debrid_play(
+        state,
+        headers,
+        owner,
+        device_id,
+        request,
+        peer,
+        lan,
+        info_hash,
+        file_idx,
+        req_episode,
+        resolved,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_debrid_play(
+    state: Arc<BrainState>,
+    headers: HeaderMap,
+    owner: Option<String>,
+    device_id: Option<String>,
+    request: StreamPlayRequest,
+    peer: Option<IpAddr>,
+    lan: bool,
+    info_hash: String,
+    file_idx: Option<u32>,
+    req_episode: Option<u16>,
+    resolved: PlayResolveResult,
+    pin_hit: Option<velvet_proto::pins::PinHit>,
+) -> Result<PlayOutcome, ApiError> {
+    let (playback, resolved_provider, reservation, pending_created) = resolved;
+    let candidate = request.candidate;
     let (file_key, playback_id) = after_debrid_play(
         &state,
         &info_hash,
@@ -2596,6 +2691,9 @@ async fn play_stream_inner(
         "playback_id": playback_id,
         "lease_id": lease_id,
     });
+    if let Some(hit) = pin_hit {
+        body["pin_hit"] = json!(hit);
+    }
     let unforwarded_loopback = !forwarded(&headers) && peer.is_some_and(|ip| ip.is_loopback());
     let ignition_hint = crate::lan_ignition::IgnitionHint {
         start_secs: request.start_secs,
@@ -3143,6 +3241,7 @@ async fn release_stream(
         None,
     );
     let caller_owner = principal.enrolled().then_some(principal.id.as_str());
+    state.play_stages.cancel(release.lease_id, caller_owner);
     state
         .preflight
         .debrid_routes

@@ -19,7 +19,7 @@ use velvet_db::pins::{MAX_FILE_BYTES, MAX_PIN_FILES, PinBindMode, PinFault, PinF
 use velvet_proto::pins::{
     FileIdentity, InventoryFile, NumberingScheme, PinClearRequest, PinFile, PinFileState, PinHit,
     PinInventory, PinLookupRequest, PinNextFrom, PinNextRequest, PinQuarantineReport,
-    PinQuarantineRequest, PinResolveRequest, PinResolveResponse, PinScope, PinUnit,
+    PinQuarantineRequest, PinResolveRequest, PinResolveResponse, PinScope, PinSelection, PinUnit,
     PinUpsertRequest, PinUpsertResponse, ResolvedPinUrl, UnitSpan,
 };
 use velvet_proto::{UnitKind, WatchCut};
@@ -252,12 +252,264 @@ async fn forgive(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct ResolveQuery {
+    #[serde(default)]
+    stage_for_play: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Confirmation {
+    pub stage_id: String,
+    pub work_id: i64,
+    pub target: PinUnit,
+    pub selection: PinSelection,
+}
+
+pub(crate) fn conflict() -> ApiError {
+    api_error(StatusCode::CONFLICT, "staged pin is no longer eligible")
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct StageCaller {
+    owner: Option<String>,
+    viewer: Option<String>,
+    peer: IpAddr,
+    origin: crate::debrid_play::RouteOrigin,
+}
+
+impl StageCaller {
+    pub fn new(
+        state: &BrainState,
+        principal: &crate::playhead::Principal,
+        lan: bool,
+        peer: Option<IpAddr>,
+        claimed: Option<&str>,
+    ) -> Option<Self> {
+        let tv = if principal.enrolled() {
+            principal.tv.as_deref()
+        } else {
+            claimed
+        };
+        Some(Self {
+            owner: principal.enrolled().then(|| principal.id.clone()),
+            viewer: crate::playhead::tv_viewer(state, tv),
+            peer: peer?,
+            origin: crate::debrid_play::RouteOrigin::from_peer(lan, peer),
+        })
+    }
+}
+
+const STAGE_LIMIT: usize = 64;
+const STAGE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub(crate) struct PlayStages {
+    entries: std::sync::Mutex<std::collections::VecDeque<Stage>>,
+    #[cfg(test)]
+    resolver: Option<Arc<dyn ExactResolver + Send>>,
+}
+
+pub(crate) struct Stage {
+    id: String,
+    caller: StageCaller,
+    hit: PinHit,
+    primary: ResolvedPinUrl,
+    deadline: Instant,
+    lease: Option<Uuid>,
+    routes: crate::debrid_play::DebridRoutes,
+    timer: tokio::task::AbortHandle,
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.timer.abort();
+        if let Some(id) = self.lease {
+            self.routes.release(id);
+        }
+    }
+}
+
+impl PlayStages {
+    fn insert(state: &Arc<BrainState>, caller: StageCaller, response: &mut PinResolveResponse) {
+        let hit = &response.pin_hit;
+        let Some(primary) = response.primary.as_ref() else {
+            return;
+        };
+        let Some(expiry) = primary.expires_at else {
+            return;
+        };
+        let Ok(remaining) = (expiry - Utc::now()).to_std() else {
+            return;
+        };
+        if remaining.is_zero()
+            || primary.provider_id == "local"
+            || primary.provider_id != hit.pin.spec.provider_id
+            || hit.unit.unit_kind != UnitKind::Episode
+            || hit.unit.season_num.is_some()
+            || u16::try_from(hit.unit.unit).is_err()
+        {
+            return;
+        }
+        // Use monotonic time for the age limit and also enforce the provider's wall clock.
+        let deadline = Instant::now() + remaining.min(STAGE_TTL);
+        let id = Uuid::new_v4().to_string();
+        let weak = Arc::downgrade(state);
+        let key = id.clone();
+        let mut entries = state.play_stages.entries.lock().unwrap();
+        entries.retain(|s| s.caller != caller);
+        if entries.len() >= STAGE_LIMIT {
+            entries.pop_front();
+        }
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(state) = weak.upgrade() {
+                state
+                    .play_stages
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .retain(|s| s.id != key);
+            }
+        });
+        entries.push_back(Stage {
+            id: id.clone(),
+            caller,
+            hit: hit.clone(),
+            primary: primary.clone(),
+            deadline,
+            lease: response.lease_id.as_deref().and_then(|id| id.parse().ok()),
+            routes: state.preflight.debrid_routes.clone(),
+            timer: timer.abort_handle(),
+        });
+        response.stage_id = Some(id);
+    }
+
+    pub fn cancel(&self, lease: Uuid, owner: Option<&str>) {
+        self.entries
+            .lock()
+            .unwrap()
+            .retain(|s| s.lease != Some(lease) || s.caller.owner.as_deref() != owner);
+    }
+
+    // Remove under one lock before any await. A failed or cancelled commit cannot be replayed.
+    pub fn take(&self, id: &str, caller: &StageCaller) -> Result<Stage, ApiError> {
+        let mut entries = self.entries.lock().unwrap();
+        let index = entries
+            .iter()
+            .position(|s| s.id == id && &s.caller == caller)
+            .ok_or_else(conflict)?;
+        entries
+            .remove(index)
+            .filter(Stage::fresh)
+            .ok_or_else(conflict)
+    }
+}
+
+impl Stage {
+    fn fresh(&self) -> bool {
+        Instant::now() < self.deadline && self.primary.expires_at.is_some_and(|at| at > Utc::now())
+    }
+
+    pub async fn commit(
+        self,
+        state: &BrainState,
+        confirm: &Confirmation,
+        media: &str,
+        candidate: &velvet_proto::StreamCandidate,
+    ) -> Result<
+        (
+            PinHit,
+            velvet_plugins::ResolvedPlayback,
+            Option<crate::debrid_play::Reservation>,
+        ),
+        ApiError,
+    > {
+        let hit = &self.hit;
+        let spec = &hit.pin.spec;
+        if !self.fresh()
+            || hit.pin.work_id != confirm.work_id
+            || hit.unit != confirm.target
+            || hit.selection() != confirm.selection
+            || candidate.score <= 0
+            || !candidate.cached
+            || candidate.veto != 0
+            || candidate.direct_url.is_some()
+            || candidate.debrid_provider.as_ref() != Some(&spec.provider_id)
+            || candidate.file_idx != Some(hit.file.file_idx)
+            || candidate.size_bytes != hit.file.byte_length
+            || candidate
+                .filename
+                .as_deref()
+                .and_then(normalize_path)
+                .as_ref()
+                != Some(&hit.file.file_path)
+            || candidate
+                .info_hash
+                .as_deref()
+                .and_then(normalize_hash)
+                .as_ref()
+                != Some(&spec.info_hash)
+            || !(media.starts_with("work:") || media.starts_with("al:"))
+            || state.resolve_native_work_id(media).await != Some(confirm.work_id)
+        {
+            return Err(conflict());
+        }
+        let reservation = self
+            .lease
+            .map(|_| self.routes.reserve(&spec.provider_id, self.caller.origin))
+            .transpose()
+            .map_err(|_| conflict())?;
+        // A fresh, server-chosen binding forces the DB to check the active revision
+        // instead of resuming a previous selection after a replacement.
+        let binding = Uuid::new_v4().to_string();
+        if !self.fresh() {
+            return Err(conflict());
+        }
+        let bound = state
+            .db
+            .bind_print_pin(
+                confirm.work_id,
+                spec.cut,
+                hit.unit,
+                hit.pin.revision,
+                &binding,
+                PinBindMode::Selection(&confirm.selection),
+            )
+            .await
+            .map_err(|_| conflict())?;
+        if !self.fresh() || bound.pin.spec.provider_id != spec.provider_id {
+            return Err(conflict());
+        }
+        state
+            .db
+            .finish_print_pin_play(confirm.work_id, &binding)
+            .await
+            .map_err(|_| conflict())?;
+        if !self.fresh() {
+            return Err(conflict());
+        }
+        let playback = velvet_plugins::ResolvedPlayback {
+            direct_url: self.primary.direct_url.clone(),
+            headers: self.primary.headers.clone(),
+            filename: Some(hit.file.file_path.clone()),
+            size_bytes: Some(hit.file.byte_length),
+            selected: None,
+            expires_at_epoch: self.primary.expires_at.map(|at| at.timestamp() as u64),
+            account_scoped: true,
+        };
+        Ok((bound, playback, reservation))
+    }
+}
+
 async fn resolve(
     State(state): State<Arc<BrainState>>,
     Path(work): Path<i64>,
     access: Option<Extension<ClientAccess>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
+    Query(query): Query<ResolveQuery>,
     Json(req): Json<PinResolveRequest>,
 ) -> axum::response::Response {
     let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
@@ -270,8 +522,24 @@ async fn resolve(
     );
     let owner = principal.enrolled().then_some(principal.id.as_str());
     let base = crate::http::local_media_origin(&state, &headers);
+    let stage = query.stage_for_play && matches!(req, PinResolveRequest::CreditsWindow { .. });
+    let caller = stage
+        .then(|| StageCaller::new(&state, &principal, lan, peer, None))
+        .flatten();
     let response = match resolve_pin(&state, work, req, lan, peer, owner, &base).await {
-        Ok(response) => Json(response).into_response(),
+        Ok(mut response) => {
+            if let Some(caller) = caller {
+                PlayStages::insert(&state, caller, &mut response);
+            }
+            // A staging client cannot consume a link without a handle.
+            if stage
+                && response.stage_id.is_none()
+                && let Some(lease) = response.lease_id.take().and_then(|id| id.parse().ok())
+            {
+                state.preflight.debrid_routes.release(lease);
+            }
+            Json(response).into_response()
+        }
         Err(error) => error.into_response(),
     };
     ([(header::CACHE_CONTROL, "private, no-store")], response).into_response()
@@ -286,7 +554,15 @@ async fn resolve_pin(
     owner: Option<&str>,
     local_origin: &str,
 ) -> Result<PinResolveResponse, ApiError> {
-    resolve_pin_with(state, work, req, lan, peer, owner, local_origin, None).await
+    #[cfg(test)]
+    let resolver = state
+        .play_stages
+        .resolver
+        .as_deref()
+        .map(|r| r as &dyn ExactResolver);
+    #[cfg(not(test))]
+    let resolver = None;
+    resolve_pin_with(state, work, req, lan, peer, owner, local_origin, resolver).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -458,6 +734,7 @@ async fn resolve_pin_with(
             .to_string()
     });
     Ok(PinResolveResponse {
+        stage_id: None,
         pin_hit: hit,
         resolved_at: Utc::now(),
         primary,
@@ -494,7 +771,7 @@ fn normalize_identity(identity: FileIdentity) -> Result<FileIdentity, ApiError> 
     })
 }
 
-fn normalize_hash(hash: &str) -> Option<String> {
+pub(crate) fn normalize_hash(hash: &str) -> Option<String> {
     let hash = hash.trim();
     if let Some(uid) = crate::local::local_uid(hash) {
         return Some(uid.into());
@@ -2422,6 +2699,351 @@ mod tests {
         api_task.abort();
     }
 
+    #[tokio::test]
+    async fn missing_stage_never_falls_through_to_ordinary_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, work) = test_brain(dir.path()).await;
+        let (api, task) = server(crate::http::create_router(state)).await;
+        let client = reqwest::Client::new();
+        let root = format!("{api}/api/v1/streams");
+        let hit = fixture_hit();
+        let mut request = json!({"media_id":format!("work:{work}"),"episode":1,
+            "direct_url":"https://cdn.example/ordinary"});
+        assert_eq!(
+            post_json(&client, &root, "play", &request).await.status(),
+            StatusCode::OK
+        );
+        request["confirm_pre_resolved"] = json!({"stage_id":Uuid::new_v4(),"work_id":work,
+            "target":hit.unit,"selection":hit.selection()});
+        assert_eq!(
+            post_json(&client, &root, "play", &request).await.status(),
+            StatusCode::CONFLICT
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn stages_are_scoped_bounded_and_expire_even_without_a_play() {
+        use crate::debrid_play::RouteOrigin;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = test_brain(dir.path()).await;
+        tokio::time::pause();
+        let caller = || StageCaller {
+            owner: Some("tv:fixture".into()),
+            viewer: Some("viewer".into()),
+            peer: "192.168.1.2".parse().unwrap(),
+            origin: RouteOrigin::Lan,
+        };
+        let mut response = PinResolveResponse {
+            stage_id: None,
+            pin_hit: fixture_hit(),
+            resolved_at: Utc::now(),
+            primary: Some(ResolvedPinUrl {
+                provider_id: "premiumize".into(),
+                direct_url: "https://cdn.example/file".into(),
+                headers: vec![],
+                expires_at: None,
+            }),
+            fallback_url: None,
+            lease_id: None,
+        };
+        PlayStages::insert(&state, caller(), &mut response);
+        assert!(response.stage_id.is_none());
+        response.primary.as_mut().unwrap().expires_at =
+            Some(Utc::now() + chrono::Duration::minutes(1));
+        PlayStages::insert(&state, caller(), &mut response);
+        let id = response.stage_id.take().unwrap();
+        let stages = &state.play_stages;
+        for other in [
+            StageCaller {
+                owner: None,
+                ..caller()
+            },
+            StageCaller {
+                viewer: None,
+                ..caller()
+            },
+            StageCaller {
+                peer: "192.168.1.3".parse().unwrap(),
+                ..caller()
+            },
+            StageCaller {
+                origin: RouteOrigin::Remote(Some(caller().peer)),
+                ..caller()
+            },
+        ] {
+            assert!(stages.take(&id, &other).is_err());
+        }
+        tokio::time::advance(STAGE_TTL).await;
+        assert!(stages.take(&id, &caller()).is_err());
+        for n in 0..=STAGE_LIMIT {
+            PlayStages::insert(
+                &state,
+                StageCaller {
+                    owner: Some(format!("tv:{n}")),
+                    ..caller()
+                },
+                &mut response,
+            );
+        }
+        assert_eq!(stages.entries.lock().unwrap().len(), STAGE_LIMIT);
+        // Let the paused runtime run every expiry task before waking the assertion.
+        tokio::time::sleep(STAGE_TTL + Duration::from_secs(1)).await;
+        assert!(stages.entries.lock().unwrap().is_empty());
+        response.primary.as_mut().unwrap().expires_at =
+            Some(Utc::now() + chrono::Duration::seconds(2));
+        PlayStages::insert(&state, caller(), &mut response);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            stages
+                .take(response.stage_id.as_ref().unwrap(), &caller())
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn credits_stage_commits_once_through_http_and_rechecks_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, work) = test_brain(dir.path()).await;
+        let resolver = Arc::new(MockResolver {
+            mutating: false,
+            delay: Duration::ZERO,
+            calls: 0.into(),
+            url: "https://cdn.example/staged",
+        });
+        Arc::get_mut(&mut state).unwrap().play_stages.resolver = Some(resolver.clone());
+        state
+            .db
+            .upsert_alias(&velvet_proto::works::EntityAlias::new(
+                "anilist", "anime", "42", work,
+            ))
+            .await
+            .unwrap();
+        let app = crate::http::create_router(state.clone()).layer(Extension(ConnectInfo(
+            "127.0.0.1:1234".parse::<SocketAddr>().unwrap(),
+        )));
+        let (api, task) = server(app).await;
+        let root = format!("{api}/api/v1/pins/{work}");
+        let streams = format!("{api}/api/v1/streams");
+        let client = reqwest::Client::new();
+        let mut pack = json!({"provider_id":"realdebrid","info_hash":HASH,
+            "numbering_scheme":"cour_relative","files":[
+            {"file_idx":0,"file_path":"Pack/E01.mkv","byte_length":500}]});
+        let installed: PinUpsertResponse = post_json(&client, &root, "upsert", &pack)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let credits = json!({"intent":"credits_window","cut":"default","target":{"unit_kind":"episode","unit":1}});
+        let ordinary: Value = post_json(&client, &root, "resolve", &credits)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(ordinary.get("stage_id").is_none());
+        let release = async |lease: &Value| {
+            assert!(lease.is_string());
+            assert_eq!(
+                post_json(&client, &streams, "release", &json!({"lease_id":lease}))
+                    .await
+                    .status(),
+                StatusCode::NO_CONTENT
+            );
+        };
+        release(&ordinary["lease_id"]).await;
+        // Without a direct peer there is no reusable handle or lingering route.
+        let (unknown, unknown_task) = server(crate::http::create_router(state.clone())).await;
+        let unscoped: Value = post_json(
+            &client,
+            &format!("{unknown}/api/v1/pins/{work}"),
+            "resolve?stage_for_play=true",
+            &credits,
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert!(unscoped.get("stage_id").is_none());
+        assert!(unscoped.get("lease_id").is_none());
+        unknown_task.abort();
+        let stage = async || {
+            let response = post_json(&client, &root, "resolve?stage_for_play=true", &credits)
+                .await
+                .error_for_status()
+                .unwrap();
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+            let resolved: PinResolveResponse = response.json().await.unwrap();
+            let request = json!({"media_id":"al:42","unit":1,"candidate":{
+                "id":"fixture","provider":"scraper","raw_title":"fixture","seeders":1,
+                "parsed":velvet_proto::ParsedRelease::default(),"optical_badge":"unknown",
+                "filename":"/./Pack\\E01.mkv","size_bytes":500,"info_hash":HASH,
+                "file_idx":0,"debrid_provider":"realdebrid","cached":true,"score":10},
+                "confirm_pre_resolved":{"stage_id":resolved.stage_id.unwrap(),"work_id":work,
+                "target":resolved.pin_hit.unit,"selection":resolved.pin_hit.selection()}});
+            (request, json!(resolved.lease_id))
+        };
+        let rejected = async |req: &Value| {
+            assert_eq!(
+                post_json(&client, &streams, "play", req).await.status(),
+                StatusCode::CONFLICT
+            );
+        };
+        // Dropping a claimed stage before commit must free its provisional route.
+        let (abandoned, _) = stage().await;
+        let peer = "127.0.0.1".parse().unwrap();
+        let caller = StageCaller {
+            owner: None,
+            viewer: crate::playhead::tv_viewer(&state, None),
+            peer,
+            origin: crate::debrid_play::RouteOrigin::Remote(Some(peer)),
+        };
+        let handle = abandoned["confirm_pre_resolved"]["stage_id"]
+            .as_str()
+            .unwrap();
+        drop(state.play_stages.take(handle, &caller).ok().unwrap());
+        assert!(
+            state
+                .preflight
+                .debrid_routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Lan)
+                .is_ok()
+        );
+        rejected(&abandoned).await;
+        let (cancelled, lease) = stage().await;
+        release(&lease).await;
+        rejected(&cancelled).await;
+        let (old, _) = stage().await;
+        let (request, provisional) = stage().await;
+        rejected(&old).await;
+        assert_eq!(
+            state.db.print_pin(work, WatchCut::Default).await.unwrap(),
+            installed.inventory
+        );
+        let calls = resolver.calls.load(Ordering::Relaxed);
+        let (a, b) = tokio::join!(
+            post_json(&client, &streams, "play", &request),
+            post_json(&client, &streams, "play", &request)
+        );
+        let (ok, other) = if a.status().is_success() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert_eq!(other.status(), StatusCode::CONFLICT);
+        let reply: Value = ok.error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(reply["direct_url"], resolver.url);
+        assert_eq!(reply["headers"], json!([["X-Fixture", "synthetic"]]));
+        let playhead = state
+            .db
+            .playhead_by_playback(reply["playback_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            playhead.key,
+            velvet_db::PlayheadKey::for_media("household", "al:42", None, Some(1))
+        );
+        assert_ne!(reply["lease_id"], provisional);
+        let bound: PinHit = serde_json::from_value(reply["pin_hit"].clone()).unwrap();
+        assert_eq!(
+            json!(bound.selection()),
+            request["confirm_pre_resolved"]["selection"]
+        );
+        assert_eq!(bound.unit.unit, 1);
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), calls);
+        release(&provisional).await;
+        let routes = &state.preflight.debrid_routes;
+        assert!(
+            routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Lan)
+                .is_err()
+        );
+        release(&reply["lease_id"]).await;
+        assert!(
+            routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Lan)
+                .is_ok()
+        );
+
+        let (mut native, _) = stage().await;
+        native["media_id"] = json!(format!("work:{work}"));
+        native["season"] = json!(1);
+        native["episode"] = json!(1);
+        native["file_idx"] = json!(0);
+        native["info_hash"] = json!(HASH);
+        native["stream_id"] = json!("fixture");
+        let played: Value = post_json(&client, &streams, "play", &native)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(played["pin_hit"]["pin"]["work_id"], work);
+        release(&played["lease_id"]).await;
+
+        for (key, value) in [
+            ("debrid_provider", json!("premiumize")),
+            ("filename", json!("Other/E01.mkv")),
+            ("file_idx", json!(1)),
+            ("size_bytes", json!(501)),
+            ("info_hash", json!("a".repeat(40))),
+            ("score", json!(0)),
+            ("cached", json!(false)),
+            ("veto", json!(1)),
+            ("direct_url", json!("https://cdn.example/other")),
+        ] {
+            let (mut req, _) = stage().await;
+            req["candidate"][key] = value;
+            rejected(&req).await;
+        }
+        let (mut req, _) = stage().await;
+        req["media_id"] = json!(format!("work:{}", work + 1));
+        rejected(&req).await;
+        let (mut wrong_selection, _) = stage().await;
+        wrong_selection["confirm_pre_resolved"]["selection"]["revision"] = json!(999);
+        rejected(&wrong_selection).await;
+        let (mut wrong_target, _) = stage().await;
+        wrong_target["confirm_pre_resolved"]["target"]["unit"] = json!(2);
+        wrong_target["unit"] = json!(2);
+        rejected(&wrong_target).await;
+        let (stale, _) = stage().await;
+        pack["expected"] = json!(installed.inventory.pin.revision);
+        pack["release_group"] = json!("replacement");
+        let updated: PinUpsertResponse = post_json(&client, &root, "upsert", &pack)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        rejected(&stale).await;
+        let (mut quarantined, _) = stage().await;
+        quarantined["media_id"] = json!(format!("work:{work}"));
+        let report = json!({"from":"active","expected":updated.inventory.pin.revision,
+            "file_idx":0,"reason":"inventory_mismatch"});
+        post_json(&client, &root, "quarantine", &report)
+            .await
+            .error_for_status()
+            .unwrap();
+        rejected(&quarantined).await;
+        assert!(
+            routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Lan)
+                .is_ok()
+        );
+        task.abort();
+    }
+
     fn fixture_hit() -> PinHit {
         serde_json::from_value(json!({
             "pin":{"pin_id":1,"revision":0,"work_id":1,"info_hash":HASH,"provider_id":"premiumize",
@@ -2451,9 +3073,9 @@ mod tests {
                     identity: hit.identity(),
                     url: ResolvedPinUrl {
                         direct_url: self.url.into(),
-                        provider_id: "fixture".into(),
-                        headers: Vec::new(),
-                        expires_at: None,
+                        provider_id: hit.pin.spec.provider_id.clone(),
+                        headers: vec![("X-Fixture".into(), "synthetic".into())],
+                        expires_at: Some(Utc::now() + chrono::Duration::minutes(1)),
                     },
                     cleanup: None,
                 })
