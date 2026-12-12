@@ -277,9 +277,10 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         .addons
         .iter()
         .any(|a| !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing));
-    let adapter_configured = diagnostics.adapters.iter().any(|a| {
-        a.enabled && !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing)
-    });
+    let adapter_configured = diagnostics
+        .adapters
+        .iter()
+        .any(|a| a.enabled && a.origin.is_some() && a.status != ProviderStatus::Missing);
     let local_only = !external_brain
         && (config.has_local_libraries() || adapter_configured)
         && !diagnostics.needs_setup;
@@ -340,6 +341,7 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         }
     }
     let addons_ok = addon_steps(&diagnostics, probe, &mut steps);
+    let adapters_ok = adapter_steps(&diagnostics, probe, &mut steps);
     let streams_available = local_only
         || (scraper_plugin_installed && diagnostics.builtin_scrapers)
         || custom_addon_configured;
@@ -358,7 +360,8 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         && (local_only || debrid_plugin_installed)
         && !diagnostics.needs_setup
         && probe_ok
-        && addons_ok;
+        && addons_ok
+        && adapters_ok;
     Output::new(Doctor {
         diagnostics,
         brain_reachable,
@@ -699,6 +702,39 @@ fn addon_steps(diagnostics: &DiagnosticsReport, probe: bool, steps: &mut Vec<Str
                     "Check connectivity to custom addon {} ({}) and retry doctor --probe.",
                     addon.id,
                     addon.origin.as_deref().unwrap_or("unknown origin")
+                ));
+            }
+            _ => {}
+        }
+    }
+    ok
+}
+
+/// Next steps for misconfigured, cap-limited, or unreachable media-server adapters.
+/// Only ids, origins, and sanitized problem descriptions are printed.
+fn adapter_steps(diagnostics: &DiagnosticsReport, probe: bool, steps: &mut Vec<String>) -> bool {
+    let mut ok = true;
+    for adapter in &diagnostics.adapters {
+        if !adapter.enabled {
+            continue;
+        }
+        match adapter.status {
+            ProviderStatus::Invalid => {
+                ok = false;
+                steps.push(match &adapter.problem {
+                    Some(problem) => format!("Adapter {}: {problem}.", adapter.id),
+                    None => format!(
+                        "Adapter {} failed its check; inspect it with `velvet-brain adapter test {}`.",
+                        adapter.id, adapter.id
+                    ),
+                });
+            }
+            ProviderStatus::Unreachable if probe => {
+                ok = false;
+                steps.push(format!(
+                    "Check connectivity to adapter {} ({}) and retry doctor --probe.",
+                    adapter.id,
+                    adapter.origin.as_deref().unwrap_or("unknown origin")
                 ));
             }
             _ => {}

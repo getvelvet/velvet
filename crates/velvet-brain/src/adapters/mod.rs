@@ -56,6 +56,98 @@ use crate::http::{ApiError, api_error, coded_error};
 /// Upper bound on one adapter's in-flight sync requests (crawl + artwork).
 const MAX_SYNC_REQUESTS_PER_ADAPTER: usize = 8;
 
+/// Hard upper bound on HTTP page requests issued for a single paginated crawl
+/// (including `TooLarge` retries and speculative prefetches). Allows a full
+/// `50_000`-item library to finish even if adaptive sizing shrinks pages down
+/// to ~15 items, while preventing an adversarial 1-item-per-page server from
+/// causing unbounded request DoS.
+pub(crate) const MAX_PAGE_REQUESTS: usize = 4_000;
+
+/// Adaptive page-size controller shared by Jellyfin and Plex catalog crawls.
+///
+/// Starts at `initial` (500) and halves down to `1` whenever a page exceeds the
+/// 8 MiB response cap (`AdapterError::TooLarge`). After four consecutive full
+/// pages that stay under a quarter of the cap (`<= 2 MiB`), it cautiously
+/// doubles back up so a single outlier item does not trap the rest of a large
+/// library at tiny page sizes; if growing back up hits `TooLarge` repeatedly,
+/// the ceiling locks below the failing size to prevent oscillation.
+#[derive(Debug, Clone)]
+pub(crate) struct AdaptivePageSizer {
+    current: usize,
+    ceiling: usize,
+    min_limit_seen: usize,
+    grow_threshold_bytes: usize,
+    small_streak: usize,
+    reverts: u8,
+    in_shrink_cascade: bool,
+}
+
+impl AdaptivePageSizer {
+    const GROW_STREAK_REQUIRED: usize = 4;
+    const MAX_GROWTH_REVERTS: u8 = 2;
+
+    pub(crate) fn new(initial: usize, max_api_bytes: usize) -> Self {
+        let initial = initial.max(1);
+        Self {
+            current: initial,
+            ceiling: initial,
+            min_limit_seen: initial,
+            grow_threshold_bytes: max_api_bytes / 4,
+            small_streak: 0,
+            reverts: 0,
+            in_shrink_cascade: false,
+        }
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.current
+    }
+
+    /// Shrink the page size after an `AdapterError::TooLarge`.
+    /// Returns `None` when already at `1` item per page (cannot shrink further).
+    pub(crate) fn on_too_large(&mut self) -> Option<usize> {
+        if self.current <= 1 {
+            return None;
+        }
+        let failed = self.current;
+        let next = (failed / 2).max(1);
+        if !self.in_shrink_cascade && failed > self.min_limit_seen {
+            self.reverts = self.reverts.saturating_add(1);
+            if self.reverts >= Self::MAX_GROWTH_REVERTS {
+                self.ceiling = self.ceiling.min(next);
+            }
+        }
+        self.in_shrink_cascade = true;
+        self.min_limit_seen = self.min_limit_seen.min(next);
+        self.current = next;
+        self.small_streak = 0;
+        Some(next)
+    }
+
+    /// Record a successful page response (`got` items in `body_bytes`).
+    /// Returns `true` if `limit()` grew so callers can reset speculative offsets.
+    pub(crate) fn on_success(&mut self, got: usize, body_bytes: usize) -> bool {
+        self.in_shrink_cascade = false;
+        if got >= self.current
+            && self.current < self.ceiling
+            && body_bytes <= self.grow_threshold_bytes
+        {
+            self.small_streak += 1;
+            if self.small_streak >= Self::GROW_STREAK_REQUIRED {
+                self.small_streak = 0;
+                let grown = self.current.saturating_mul(2).min(self.ceiling);
+                if grown > self.current {
+                    self.current = grown;
+                    return true;
+                }
+            }
+        } else {
+            self.small_streak = 0;
+        }
+        false
+    }
+}
+
 const UID_KEY_FILE: &str = "adapter-uid.key";
 const ADAPTER_CANDIDATE_PREFIX: &str = "adapter:";
 
@@ -593,23 +685,28 @@ impl AdaptersService {
         for (id, secret) in entries {
             let scope = scopes.get(&id);
             let mut info = describe_one(&id, &secret, scope);
-            if probe
-                && secret.enabled
-                && secret.problem.is_none()
-                && info.status != ProviderStatus::Invalid
-            {
+            let url_valid = AdapterUrl::parse(&secret.url, secret.scope()).is_ok();
+            if probe && secret.enabled && secret.problem.is_none() && url_valid {
                 let device_id = self.device_id_for(&id);
                 match adapter_impl(secret.kind)
                     .probe(&self.http, &secret, &device_id)
                     .await
                 {
                     Ok(res) => {
-                        info.status = ProviderStatus::Ok;
                         if res.server_version.is_some() {
                             info.server_version = res.server_version;
                         }
                         if !res.libraries.is_empty() {
                             info.libraries = res.libraries;
+                        }
+                        // A live probe verifies reachability and credentials, not catalog
+                        // pagination. Preserve catalog sync cap/limit problems so
+                        // diagnostics doesn't hide them as `ok` or mislabel them `unreachable`.
+                        if scope.is_some_and(is_catalog_sync_problem) {
+                            info.status = ProviderStatus::Invalid;
+                        } else {
+                            info.status = ProviderStatus::Ok;
+                            info.problem = None;
                         }
                     }
                     Err(err) => {
@@ -740,11 +837,25 @@ pub fn describe_one(
     } else if let Some(sc) = scope {
         if sc.status == "ok" {
             ProviderStatus::Ok
-        } else if sc.status == "error" {
+        } else if sc.status == "invalid" {
             if problem.is_none() {
                 problem = sc.last_error.clone();
             }
-            ProviderStatus::Unreachable
+            ProviderStatus::Invalid
+        } else if sc.status == "unreachable" || sc.status == "error" {
+            if problem.is_none() {
+                problem = sc.last_error.clone();
+            }
+            if sc.status == "error"
+                && sc
+                    .last_error
+                    .as_deref()
+                    .is_some_and(is_non_reachability_sync_error)
+            {
+                ProviderStatus::Invalid
+            } else {
+                ProviderStatus::Unreachable
+            }
         } else {
             ProviderStatus::Unchecked
         }
@@ -1235,17 +1346,70 @@ fn checked_adapter_id(raw: &str) -> Result<String, ApiError> {
     Ok(id.to_owned())
 }
 
+fn is_non_reachability_sync_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("exceeded size cap")
+        || lower.contains("rejected credentials")
+        || lower.contains("unexpected response")
+        || lower.contains("safety limit")
+        || lower.contains("scan was incomplete")
+        || lower.contains("identity changed")
+        || lower.contains("endpoint is not a ")
+        || lower.contains("unsupported adapter operation")
+        || lower.contains("library was not found")
+        || lower.contains("matched no views")
+        || lower.contains("returned http 400")
+        || lower.contains("returned http 401")
+        || lower.contains("returned http 403")
+        || lower.contains("returned http 404")
+        || lower.contains("returned http 410")
+}
+
+/// True when the persisted scope failed for a sync-only reason that a live
+/// `probe()` (identity + views check) does not re-verify.
+fn is_catalog_sync_problem(scope: &velvet_db::adapters::AdapterScope) -> bool {
+    let is_invalid = scope.status == "invalid"
+        || (scope.status == "error"
+            && scope
+                .last_error
+                .as_deref()
+                .is_some_and(is_non_reachability_sync_error));
+    if !is_invalid {
+        return false;
+    }
+    scope.last_error.as_deref().is_some_and(|msg| {
+        let lower = msg.to_ascii_lowercase();
+        !(lower.contains("rejected credentials")
+            || lower.contains("endpoint is not a ")
+            || lower.contains("identity changed"))
+    })
+}
+
 fn adapter_validation_error(err: AdapterError) -> ApiError {
     let err = err.for_remote();
-    let (status, hint) = match err.provider_status() {
-        ProviderStatus::Unreachable => (
-            StatusCode::BAD_GATEWAY,
-            "Check that the media server is online and reachable from the brain, then retry.",
-        ),
-        _ => (
+    let (status, hint) = match &err {
+        AdapterError::TooLarge => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Check the server URL and credentials.",
+            "The server answered, but a response exceeded Velvet's 8 MiB safety cap even at 1 item per page. Check for unusually large item metadata on the media server.",
         ),
+        AdapterError::Limit(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This server hit Velvet's sync safety limits. Filter specific libraries on the adapter to keep syncs bounded.",
+        ),
+        AdapterError::InvalidResponse => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The server answered, but the response format was unexpected. Check the server version and any reverse proxy.",
+        ),
+        _ => match err.provider_status() {
+            ProviderStatus::Unreachable => (
+                StatusCode::BAD_GATEWAY,
+                "Check that the media server is online and reachable from the brain, then retry.",
+            ),
+            _ => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Check the server URL and credentials.",
+            ),
+        },
     };
     coded_error(
         status,
@@ -1831,5 +1995,240 @@ pub(crate) fn normalize_sub_codec(codec: Option<&str>) -> &'static str {
         "hdmv_pgs_subtitle" | "pgs" | "pgssub" => "pgs",
         "dvd_subtitle" | "vobsub" => "vobsub",
         _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velvet_db::adapters::AdapterScope;
+
+    const CAP_8_MIB: usize = 8 * 1024 * 1024;
+    const TWO_MIB: usize = 2 * 1024 * 1024;
+
+    #[test]
+    fn adaptive_page_sizer_halves_down_to_one_then_returns_none() {
+        let mut sizer = AdaptivePageSizer::new(500, CAP_8_MIB);
+        assert_eq!(sizer.limit(), 500);
+
+        let expected = [250, 125, 62, 31, 15, 7, 3, 1];
+        for next in expected {
+            assert_eq!(sizer.on_too_large(), Some(next));
+            assert_eq!(sizer.limit(), next);
+        }
+        assert_eq!(sizer.on_too_large(), None);
+        assert_eq!(sizer.limit(), 1);
+        // Repeated TooLarge at 1 stays None and 1.
+        assert_eq!(sizer.on_too_large(), None);
+        assert_eq!(sizer.limit(), 1);
+    }
+
+    #[test]
+    fn adaptive_page_sizer_recovers_after_four_small_full_pages_and_short_page_resets_streak() {
+        let mut sizer = AdaptivePageSizer::new(500, CAP_8_MIB);
+        assert_eq!(sizer.on_too_large(), Some(250));
+        assert_eq!(sizer.on_too_large(), Some(125));
+
+        // 3 small full pages do not yet grow.
+        for _ in 0..3 {
+            assert!(!sizer.on_success(125, 512 * 1024));
+            assert_eq!(sizer.limit(), 125);
+        }
+
+        // A short page (got < current) must NOT increment or preserve the growth streak.
+        assert!(!sizer.on_success(124, 64 * 1024));
+        assert_eq!(sizer.limit(), 125);
+
+        // Need a fresh 4 consecutive small full pages now.
+        for _ in 0..3 {
+            assert!(!sizer.on_success(125, TWO_MIB));
+            assert_eq!(sizer.limit(), 125);
+        }
+        // A page just above 2 MiB resets the streak as well.
+        assert!(!sizer.on_success(125, TWO_MIB + 1));
+        assert_eq!(sizer.limit(), 125);
+
+        for _ in 0..3 {
+            assert!(!sizer.on_success(125, TWO_MIB));
+            assert_eq!(sizer.limit(), 125);
+        }
+        assert!(sizer.on_success(125, TWO_MIB));
+        assert_eq!(sizer.limit(), 250);
+
+        // Another 4 small full pages grow back to the initial ceiling (500).
+        for _ in 0..3 {
+            assert!(!sizer.on_success(250, 256 * 1024));
+            assert_eq!(sizer.limit(), 250);
+        }
+        assert!(sizer.on_success(250, 256 * 1024));
+        assert_eq!(sizer.limit(), 500);
+
+        // Already at ceiling: never grows past 500.
+        for _ in 0..8 {
+            assert!(!sizer.on_success(500, 64 * 1024));
+            assert_eq!(sizer.limit(), 500);
+        }
+    }
+
+    #[test]
+    fn adaptive_page_sizer_locks_ceiling_after_two_growth_reverts() {
+        let mut sizer = AdaptivePageSizer::new(500, CAP_8_MIB);
+        // Initial shrink cascade (500 -> 250 -> 125) must not count as growth reverts.
+        assert_eq!(sizer.on_too_large(), Some(250));
+        assert_eq!(sizer.on_too_large(), Some(125));
+
+        // First recovery growth to 250, then revert #1 back to 125.
+        for _ in 0..3 {
+            assert!(!sizer.on_success(125, 256 * 1024));
+        }
+        assert!(sizer.on_success(125, 256 * 1024));
+        assert_eq!(sizer.limit(), 250);
+        assert_eq!(sizer.on_too_large(), Some(125));
+
+        // Second recovery growth to 250, then revert #2 back to 125 -> ceiling locks at 125.
+        for _ in 0..3 {
+            assert!(!sizer.on_success(125, 256 * 1024));
+        }
+        assert!(sizer.on_success(125, 256 * 1024));
+        assert_eq!(sizer.limit(), 250);
+        assert_eq!(sizer.on_too_large(), Some(125));
+
+        // Oscillation guard: subsequent small full pages never grow past locked ceiling 125.
+        for _ in 0..20 {
+            assert!(!sizer.on_success(125, 64 * 1024));
+            assert_eq!(sizer.limit(), 125);
+        }
+    }
+
+    #[test]
+    fn adapter_error_provider_status_classification() {
+        let invalid_cases = [
+            AdapterError::TooLarge,
+            AdapterError::InvalidResponse,
+            AdapterError::Limit("max_items"),
+            AdapterError::Unsupported("sidecar subtitles"),
+            AdapterError::Unauthorized,
+            AdapterError::InvalidUrl("bad url"),
+            AdapterError::InvalidConfig("bad config"),
+            AdapterError::NotAServer(AdapterKind::Jellyfin),
+            AdapterError::ServerMismatch,
+            AdapterError::Status(400),
+            AdapterError::Status(401),
+            AdapterError::Status(403),
+            AdapterError::Status(404),
+            AdapterError::Status(410),
+        ];
+        for err in invalid_cases {
+            assert_eq!(
+                err.provider_status(),
+                ProviderStatus::Invalid,
+                "expected Invalid for {err:?}"
+            );
+        }
+
+        let unreachable_cases = [
+            AdapterError::Network,
+            AdapterError::Timeout,
+            AdapterError::Blocked,
+            AdapterError::Tls,
+            AdapterError::Redirected,
+            AdapterError::Status(500),
+            AdapterError::Status(502),
+            AdapterError::Status(503),
+            AdapterError::Status(429),
+        ];
+        for err in unreachable_cases {
+            assert_eq!(
+                err.provider_status(),
+                ProviderStatus::Unreachable,
+                "expected Unreachable for {err:?}"
+            );
+        }
+    }
+
+    fn test_adapter_secret() -> AdapterSecret {
+        AdapterSecret {
+            kind: AdapterKind::Jellyfin,
+            url: "http://127.0.0.1:8096".into(),
+            name: Some("Living Room".into()),
+            token: Some("tok".into()),
+            allow_private_network: true,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn test_scope(status: &str, last_error: Option<&str>) -> AdapterScope {
+        AdapterScope {
+            adapter_id: "home-jf".into(),
+            kind: "jellyfin".into(),
+            server_id: Some("srv1".into()),
+            server_name: Some("Living Room".into()),
+            server_version: Some("10.10.3".into()),
+            status: status.into(),
+            last_sync_at: Some("2026-01-01T00:00:00Z".into()),
+            sync_ms: Some(120),
+            item_count: 10,
+            matched_count: 10,
+            unmatched_count: 0,
+            libraries: vec!["Movies".into()],
+            last_error: last_error.map(str::to_owned),
+            scope_key: "scope".into(),
+        }
+    }
+
+    #[test]
+    fn describe_one_classifies_invalid_unreachable_and_legacy_error_rows() {
+        let secret = test_adapter_secret();
+
+        let invalid = describe_one(
+            "home-jf",
+            &secret,
+            Some(&test_scope(
+                "invalid",
+                Some("adapter response exceeded size cap"),
+            )),
+        );
+        assert_eq!(invalid.status, ProviderStatus::Invalid);
+        assert_eq!(
+            invalid.problem.as_deref(),
+            Some("adapter response exceeded size cap")
+        );
+
+        let unreachable = describe_one(
+            "home-jf",
+            &secret,
+            Some(&test_scope("unreachable", Some("adapter request failed"))),
+        );
+        assert_eq!(unreachable.status, ProviderStatus::Unreachable);
+        assert_eq!(
+            unreachable.problem.as_deref(),
+            Some("adapter request failed")
+        );
+
+        let legacy_cap = describe_one(
+            "home-jf",
+            &secret,
+            Some(&test_scope(
+                "error",
+                Some("adapter response exceeded size cap"),
+            )),
+        );
+        assert_eq!(legacy_cap.status, ProviderStatus::Invalid);
+        assert_eq!(
+            legacy_cap.problem.as_deref(),
+            Some("adapter response exceeded size cap")
+        );
+
+        let legacy_net = describe_one(
+            "home-jf",
+            &secret,
+            Some(&test_scope("error", Some("adapter request failed"))),
+        );
+        assert_eq!(legacy_net.status, ProviderStatus::Unreachable);
+        assert_eq!(
+            legacy_net.problem.as_deref(),
+            Some("adapter request failed")
+        );
     }
 }

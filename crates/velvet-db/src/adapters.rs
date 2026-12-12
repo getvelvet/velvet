@@ -420,12 +420,25 @@ impl VelvetDb {
         kind: &str,
         error: &str,
     ) -> Result<()> {
+        self.record_adapter_sync_failure(adapter_id, kind, "error", error)
+            .await
+    }
+
+    /// Record a classified failed sync attempt (`"invalid"` or `"unreachable"`)
+    /// on `adapter_scopes` without touching previously published inventory.
+    pub async fn record_adapter_sync_failure(
+        &self,
+        adapter_id: &str,
+        kind: &str,
+        status: &str,
+        error: &str,
+    ) -> Result<()> {
         let conn = self.lock_write_conn().await?;
         conn.execute(
             "INSERT INTO adapter_scopes (adapter_id, kind, status, last_error)
-             VALUES (?1, ?2, 'error', ?3)
-             ON CONFLICT(adapter_id) DO UPDATE SET status = 'error', last_error = excluded.last_error",
-            params![adapter_id, kind, error],
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(adapter_id) DO UPDATE SET status = excluded.status, last_error = excluded.last_error",
+            params![adapter_id, kind, status, error],
         )
         .await?;
         Ok(())

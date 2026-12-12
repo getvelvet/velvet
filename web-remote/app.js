@@ -10245,7 +10245,9 @@
     }
     const hint = res.status === "unreachable"
       ? "Check that the server is online and reachable from your brain."
-      : "Check the link and sign-in.";
+      : (/size cap|safety limit|unexpected response/i.test(res.problem || "")
+        ? "The server answered, but its response hit a Velvet safety or format limit."
+        : "Check the link and sign-in.");
     return buildFeedbackNode({ state: "error", message: res.problem || "That server didn’t accept the connection.", hint }, "servers-test");
   }
 
@@ -11178,9 +11180,11 @@
       : (Array.isArray(d.providers) ? d.providers : []);
     // Custom Stremio addons (newer brains only), reduced to display-safe AddonInfo fields.
     const diagAddons = Array.isArray(d.addons) ? d.addons.map(toAddonInfo).filter(Boolean) : null;
+    const diagAdapters = Array.isArray(d.adapters) ? d.adapters.map(toServerInfo).filter(Boolean) : [];
     const hasProviderFault = providers.some(
       (p) => p && (p.status === "invalid" || p.status === "unreachable"),
-    ) || (diagAddons || []).some((a) => a.status === "invalid" || a.status === "unreachable");
+    ) || (diagAddons || []).some((a) => a.status === "invalid" || a.status === "unreachable")
+      || diagAdapters.some((a) => a.enabled && (a.status === "invalid" || a.status === "unreachable"));
     const noScrapers = d.builtin_scrapers === false && !(diagAddons || []).some(addonIsUsable);
     const derivedStatus = d.status
       || (d.needs_setup ? "needs_setup" : (hasProviderFault || noScrapers ? "degraded" : "ok"));
@@ -11284,6 +11288,16 @@
               derived.push(`${addon.name} could not be reached during live check — retry shortly.`);
             }
           }
+          for (const adapter of diagAdapters) {
+            if (!adapter.enabled) continue;
+            if (adapter.status === "invalid") {
+              derived.push(adapter.problem
+                ? `${adapter.name}: ${adapter.problem}.`
+                : `${adapter.name} needs attention — check its settings or run Sync now in Setup.`);
+            } else if (adapter.status === "unreachable") {
+              derived.push(`${adapter.name} could not be reached — check that the server is online and retry.`);
+            }
+          }
           return derived;
         })();
     if (noScrapers && !nextSteps.some((step) => /scraper/i.test(String(step)))) {
@@ -11385,6 +11399,43 @@
         srcCard.append(element("p", "empty-note", "No Stremio addons added yet. Add one in Setup."));
       }
       cards.push(srcCard);
+    }
+
+    // 3c. Media servers (Jellyfin, Plex, WebDAV adapters)
+    if (diagAdapters.length > 0) {
+      const srvCard = element("section", "diag-card");
+      const srvHead = element("div", "diag-card-head");
+      srvHead.append(
+        element("h3", "diag-card-title", "Media servers"),
+        element("span", "diag-card-sub", diagnosticsProbed ? "Live check" : "Cached status"),
+      );
+      srvCard.append(srvHead);
+
+      const list = element("ul", "diag-list");
+      for (const adapter of diagAdapters) {
+        const li = element("li", "diag-row");
+        const top = element("div", "diag-row-top");
+        const nameWrap = element("span");
+        nameWrap.append(
+          element("span", "diag-row-name", adapter.name),
+          element("span", "diag-row-role", serverKindLabel(adapter.kind)),
+        );
+        const info = !adapter.enabled
+          ? { label: "Off", tone: "muted" }
+          : (adapter.status === "invalid"
+            ? { label: "Needs attention", tone: "error" }
+            : formatStatusPill(adapter.status));
+        const pill = element("span", "status-pill", info.label);
+        pill.dataset.tone = info.tone;
+        top.append(nameWrap, pill);
+        li.append(top);
+        const detail = [adapter.origin, serverCountsLine(adapter)].filter(Boolean).join(" · ");
+        if (detail) li.append(element("p", "diag-row-msg", detail));
+        if (adapter.problem) li.append(element("p", "diag-row-hint", adapter.problem));
+        list.append(li);
+      }
+      srvCard.append(list);
+      cards.push(srvCard);
     }
 
     // 4. Connected TVs & Audio Tuning

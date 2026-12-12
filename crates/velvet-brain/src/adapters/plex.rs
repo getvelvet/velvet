@@ -24,15 +24,14 @@ use velvet_proto::{AdapterKind, MediaKind};
 use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl};
 use super::xml::{XmlNode, parse_xml};
 use super::{
-    AdapterProbeResult, RawAdapterItem, RawAdapterVariant, RawWatchObservation, clamp_str,
-    normalize_audio_codec, normalize_container, normalize_sub_codec, normalize_video_codec,
-    parse_positive_i64,
+    AdapterProbeResult, AdaptivePageSizer, MAX_PAGE_REQUESTS, RawAdapterItem, RawAdapterVariant,
+    RawWatchObservation, clamp_str, normalize_audio_codec, normalize_container,
+    normalize_sub_codec, normalize_video_codec, parse_positive_i64,
 };
 use crate::preflight::{AudioTrackJson, EVIDENCE_HDR, EVIDENCE_TRACKS_COMPLETE, SubTrackJson};
 
 const MAX_API_BYTES: usize = 8 * 1024 * 1024;
 const PAGE_SIZE: usize = 500;
-const MAX_PAGES: usize = 100;
 const MAX_ITEMS: usize = 50_000;
 
 fn plex_headers(
@@ -640,11 +639,11 @@ pub async fn sync_inventory(
                         continue;
                     }
                     if let Some(raw) = convert_plex_item(item, None, secret.import_watch_state) {
-                        raw_items.push(raw);
                         if raw_items.len() >= MAX_ITEMS {
                             complete = false;
                             break;
                         }
+                        raw_items.push(raw);
                     }
                 }
             }
@@ -663,11 +662,11 @@ pub async fn sync_inventory(
                         .as_deref()
                         .and_then(|k| show_map.get(k));
                     if let Some(raw) = convert_plex_item(ep, parent, secret.import_watch_state) {
-                        raw_items.push(raw);
                         if raw_items.len() >= MAX_ITEMS {
                             complete = false;
                             break;
                         }
+                        raw_items.push(raw);
                     }
                 }
             }
@@ -757,7 +756,8 @@ async fn fetch_section(
 
     let (episodes, ep_complete) = match leaves {
         Ok((eps, c)) if !eps.is_empty() || show_keys.is_empty() => (eps, c),
-        _ => {
+        leaves_err => {
+            let section_too_large = matches!(leaves_err, Err(AdapterError::TooLarge));
             // Fallback: bounded concurrent per-show allLeaves, kept in show order.
             // Index-based so the stream closure takes no borrowed argument
             // (keeps the sync future provably `Send`).
@@ -778,8 +778,13 @@ async fn fetch_section(
                         all_eps.extend(eps);
                         all_ok &= c;
                     }
+                    Err(AdapterError::TooLarge) => return Err(AdapterError::TooLarge),
+                    Err(AdapterError::Unauthorized) => return Err(AdapterError::Unauthorized),
                     Err(_) => all_ok = false,
                 }
+            }
+            if !all_ok && section_too_large {
+                return Err(AdapterError::TooLarge);
             }
             (all_eps, all_ok)
         }
@@ -801,35 +806,55 @@ async fn fetch_paged_metadata(
 ) -> Result<(Vec<PlexMetadata>, bool), AdapterError> {
     let mut out = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut sizer = AdaptivePageSizer::new(PAGE_SIZE, MAX_API_BYTES);
     let mut start = 0usize;
+    let mut requests_sent = 0usize;
     let mut complete = true;
 
-    for page_idx in 0..MAX_PAGES {
-        let start_s = start.to_string();
-        let size_s = PAGE_SIZE.to_string();
-        let url = base.join_segments(
-            segments,
-            &[
-                ("includeGuids", "1"),
-                ("X-Plex-Container-Start", &start_s),
-                ("X-Plex-Container-Size", &size_s),
-            ],
-        )?;
-        let resp = http
-            .execute_capped(
-                scope,
-                AdapterRequest {
-                    method: Method::GET,
-                    url,
-                    headers: headers.to_vec(),
-                    body: None,
-                    timeout,
-                    allow_public_media_redirect: false,
-                    webdav_root_prefix: None,
-                },
-                MAX_API_BYTES,
-            )
-            .await?;
+    loop {
+        let (resp, requested_limit) = loop {
+            if requests_sent >= MAX_PAGE_REQUESTS {
+                complete = false;
+                return Ok((out, complete));
+            }
+            requests_sent += 1;
+            let limit = sizer.limit();
+            let start_s = start.to_string();
+            let size_s = limit.to_string();
+            let url = base.join_segments(
+                segments,
+                &[
+                    ("includeGuids", "1"),
+                    ("X-Plex-Container-Start", &start_s),
+                    ("X-Plex-Container-Size", &size_s),
+                ],
+            )?;
+            match http
+                .execute_capped(
+                    scope,
+                    AdapterRequest {
+                        method: Method::GET,
+                        url,
+                        headers: headers.to_vec(),
+                        body: None,
+                        timeout,
+                        allow_public_media_redirect: false,
+                        webdav_root_prefix: None,
+                    },
+                    MAX_API_BYTES,
+                )
+                .await
+            {
+                Ok(resp) => break (resp, limit),
+                Err(AdapterError::TooLarge) => {
+                    if sizer.on_too_large().is_none() {
+                        return Err(AdapterError::TooLarge);
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         if resp.status == 401 || resp.status == 403 {
             return Err(AdapterError::Unauthorized);
         }
@@ -853,6 +878,7 @@ async fn fetch_paged_metadata(
             complete = false;
             break;
         }
+        let body_bytes = resp.body.len();
         let container = parse_plex_container(&resp.body)?;
         let got = container.metadata.len();
         let total = container.total_size.or(header_total);
@@ -867,9 +893,16 @@ async fn fetch_paged_metadata(
         let mut newly_added = 0usize;
         for m in container.metadata {
             if seen_keys.insert(m.rating_key.clone()) {
+                if out.len() >= MAX_ITEMS {
+                    complete = false;
+                    break;
+                }
                 newly_added += 1;
                 out.push(m);
             }
+        }
+        if !complete {
+            break;
         }
         if newly_added == 0 {
             // Repeated page with no forward progress: stop and mark incomplete.
@@ -880,14 +913,12 @@ async fn fetch_paged_metadata(
             if start + got >= t {
                 break;
             }
-        } else if got < PAGE_SIZE {
+        } else if got < requested_limit {
             // No total header/body field, but server returned a short final page.
             break;
         }
         start += got;
-        if page_idx + 1 == MAX_PAGES {
-            complete = false;
-        }
+        sizer.on_success(got, body_bytes);
     }
     Ok((out, complete))
 }
