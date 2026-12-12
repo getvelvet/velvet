@@ -1,5 +1,7 @@
 //! Deterministic read-ahead playback simulator. Run the release example with
 //! no arguments to validate all traces, or with `--scored-only` during tuning.
+//! `--buffer-only` compares the ordinary LAN relay with and without a
+//! sequential reserve, using a finite TV buffer and a wall-clock CDN trace.
 //! The baseline revision also accepts `--baseline` to record the known bounded
 //! EOF probe regression, including the resulting player reconnect.
 use std::future::Future;
@@ -17,6 +19,9 @@ use velvet_brain::readahead::{
     ReadAheadService, RequestClass, UpstreamFault, UpstreamSpec, classify_request,
     parse_retry_after,
 };
+
+#[path = "readahead_bench/playback.rs"]
+mod playback;
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
@@ -49,6 +54,7 @@ enum OriginPlan {
     Straggler,
     Shared,
     Holdout,
+    Playback(playback::Scenario, Instant),
 }
 
 #[derive(Default)]
@@ -127,7 +133,7 @@ impl RangeTransport for Origin {
                     state.stats.early_starts += 1;
                 }
                 match self.plan {
-                    OriginPlan::Plain => {}
+                    OriginPlan::Plain | OriginPlan::Playback(..) => {}
                     OriginPlan::Straggler => {
                         if start == 4 * MIB && !state.stats.delayed {
                             delay += Duration::from_secs(3);
@@ -202,6 +208,14 @@ impl RangeTransport for Origin {
             headers.insert(header::ETAG, HeaderValue::from_static("\"bench-v1\""));
             let headers_at = Instant::now();
             let socket = socket.unwrap();
+            if let OriginPlan::Playback(scenario, started) = self.plan {
+                return Ok(RangeResponse {
+                    status: StatusCode::PARTIAL_CONTENT,
+                    headers,
+                    final_url: None,
+                    body: playback::cdn_body(socket, start, end, scenario, started),
+                });
+            }
             let body = stream::unfold((start, socket), move |(offset, socket)| async move {
                 if offset > end {
                     return None;
@@ -316,7 +330,7 @@ fn lane(service: &ReadAheadService, bitrate: u64) -> Arc<PlaybackLane> {
             false,
             Some("torbox".into()),
         )),
-        Some(bitrate * 1_000_000),
+        (bitrate > 0).then_some(bitrate * 1_000_000),
     )
 }
 
@@ -582,6 +596,10 @@ fn metric(name: &str, value: f64) {
 
 #[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--buffer-only") {
+        playback::compare().await;
+        return;
+    }
     let mut cfg = ReadAheadConfig {
         mode: ReadAheadMode::Auto,
         ..ReadAheadConfig::default()
@@ -638,5 +656,8 @@ async fn main() {
         )
         .await;
         metric("holdout_composite", holdout.composite());
+        if !baseline {
+            playback::compare().await;
+        }
     }
 }

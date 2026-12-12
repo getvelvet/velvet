@@ -17,7 +17,7 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 - **[Goose Ranker Kernel](../crates/velvet-ranker/goose/BUILD.md)** — Zero-allocation C release parser and optical/HDR/codec scorer embedded in `crates/velvet-ranker`.
 - **[Byte Truth](BYTE-TRUTH.md)** — Container preflight (64 KiB Range probes, Matroska/MP4/HEVC/Dolby Vision parsing), Goose v2 vetoes, lexicographic key and provenance, the debrid budget pool, cache truth, and closed-loop playback outcomes.
 - **[Print Pins & Structural Timeline v2](PINS-AND-TIMELINE.md)** — Pack inventory and playback binding, exact-file verification, IntroDB/AniSkip/chapter timeline merging, Up Next stinger suppression, Chapter Snap, and seamless binge adoption.
-- **[LAN Read-Ahead Benchmark](READAHEAD-BENCHMARK.md)** — Deterministic `readahead_bench` simulator, composite scoring, tuning sweeps, and anti-ban hardening for the LAN parallel-range read-ahead proxy.
+- **[LAN Read-Ahead Benchmark](READAHEAD-BENCHMARK.md)** — How to enable single-response buffering, measure CDN dips on a finite TV buffer and test the parallel-range scheduler.
 
 ## TV client & companion remote
 
