@@ -28,6 +28,8 @@ import subprocess
 import sys
 import tempfile
 
+from ndk_tools import binutil
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 KOTLIN_TO_JNI_PARAM = {
@@ -113,8 +115,10 @@ def check_android_so_elf(so: pathlib.Path) -> None:
     `-femulated-tls` globals) rides ordinary ABS/GLOB_DAT/JUMP_SLOT relocations and stays allowed.
     """
 
+    reader = binutil("readelf")
+
     def readelf(*flags: str) -> str:
-        return subprocess.run(["readelf", *flags, str(so)], capture_output=True, text=True, check=True).stdout
+        return subprocess.run([reader, *flags, str(so)], capture_output=True, text=True, check=True).stdout
 
     header = readelf("-hW")
     machine = re.search(r"^\s*Machine:\s*(.+?)\s*$", header, re.M)
@@ -152,7 +156,7 @@ def check_android_so_elf(so: pathlib.Path) -> None:
         kinds = sorted({line.split()[2] for line in tls_relocs})
         problems.append(f"{len(tls_relocs)} TLS relocation(s) {kinds}")
 
-    undef = subprocess.run(["nm", "-D", "-u", str(so)], capture_output=True, text=True, check=True).stdout
+    undef = subprocess.run([binutil("nm"), "-D", "-u", str(so)], capture_output=True, text=True, check=True).stdout
     tls_imports = [line.split()[-1] for line in undef.splitlines() if line.strip() and "__tls_get_addr" in line]
     if tls_imports:
         problems.append(f"API 29+ ELF TLS import(s) {tls_imports}")
@@ -178,7 +182,7 @@ def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
     for so in so_paths:
         if not so.exists():
             raise AssertionError(f"Expected built shared library missing: {so}")
-        res = subprocess.run(["nm", "-D", "--defined-only", str(so)], capture_output=True, text=True, check=True)
+        res = subprocess.run([binutil("nm"), "-D", "--defined-only", str(so)], capture_output=True, text=True, check=True)
         exported = {
             line.split()[-1]
             for line in res.stdout.splitlines()

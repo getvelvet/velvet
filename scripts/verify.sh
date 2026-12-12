@@ -166,14 +166,31 @@ done
 exec zig cc -target x86_64-windows-gnu "$@"
 WRAP
     printf '#!/bin/sh\nexec zig cc -target aarch64-macos-none "$@"\n' > "$xcc/mac-arm-cc"
-    chmod +x "$xcc/win-cc" "$xcc/mac-arm-cc"
+    printf '#!/bin/sh\nexec zig ar "$@"\n' > "$xcc/zig-ar"
+    chmod +x "$xcc/win-cc" "$xcc/mac-arm-cc" "$xcc/zig-ar"
   fi
   local ran=0
   if grep -qx "x86_64-pc-windows-gnu" <<<"$installed"; then
     echo "==> [cross] Clippy for x86_64-pc-windows-gnu"
     (
       cd "$ROOT"
-      [[ -x "$xcc/win-cc" ]] && export CC_x86_64_pc_windows_gnu="$xcc/win-cc"
+      if command -v zig >/dev/null 2>&1; then
+        export CC_x86_64_pc_windows_gnu="${CC_x86_64_pc_windows_gnu:-$xcc/win-cc}"
+        # The native macOS archiver cannot index Windows COFF objects.
+        if [[ "$(uname -s)" == Darwin && -z "${AR_x86_64_pc_windows_gnu:-${TARGET_AR:-${AR:-}}}" ]]; then
+          export AR_x86_64_pc_windows_gnu="$xcc/zig-ar"
+        fi
+      fi
+      # Turso runs an unprefixed windres for the Windows version resource.
+      # Keep the adapter local to this target and preserve the LLVM driver name.
+      if ! command -v windres >/dev/null 2>&1; then
+        VELVET_WINDRES="$(python3 "$ROOT/scripts/ndk_tools.py")"
+        export VELVET_WINDRES
+        mkdir -p "$xcc/win-tools"
+        printf '#!/bin/sh\nexec "$VELVET_WINDRES" --target=pe-x86-64 "$@"\n' > "$xcc/win-tools/windres"
+        chmod +x "$xcc/win-tools/windres"
+        export PATH="$xcc/win-tools:$PATH"
+      fi
       cargo clippy --locked --target x86_64-pc-windows-gnu \
         -p velvet-brain -p velvet-db -p velvet-mcp -p velvet-plugins --all-targets -- -D warnings
     )
@@ -185,7 +202,10 @@ WRAP
     echo "==> [cross] Clippy for aarch64-apple-darwin"
     (
       cd "$ROOT"
-      [[ -x "$xcc/mac-arm-cc" ]] && export CC_aarch64_apple_darwin="$xcc/mac-arm-cc"
+      # Native Apple Clang accepts cc-rs's arm64-apple-macosx target.
+      if [[ "$(uname -s)" != Darwin ]] && command -v zig >/dev/null 2>&1; then
+        export CC_aarch64_apple_darwin="${CC_aarch64_apple_darwin:-$xcc/mac-arm-cc}"
+      fi
       cargo clippy --locked --target aarch64-apple-darwin \
         -p velvet-brain -p velvet-mcp --all-targets -- -D warnings
     )
