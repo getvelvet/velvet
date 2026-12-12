@@ -666,6 +666,54 @@ async fn doctor_offline_uses_config_and_never_echoes_credentials() {
 }
 
 #[tokio::test]
+async fn doctor_reports_opt_in_read_ahead_and_environment_precedence() {
+    let dir = Scratch::new();
+    let server = Mock::serve(Router::new().route(
+        "/api/v1/diagnostics",
+        get(|| async { Json(live_diagnostics()) }),
+    ))
+    .await;
+    for (file, env, ignition, mode, source) in [
+        ("", "", "", "off", "default"),
+        ("buffer", "", "", "buffer", "config"),
+        ("auto", "", "", "auto", "config"),
+        ("on", "", "", "on", "config"),
+        ("off", "buffer", "", "buffer", "env"),
+        ("buffer", "auto", "", "auto", "env"),
+        ("buffer", "true", "", "on", "env"),
+        ("buffer", "off", "", "off", "env"),
+        ("buffer", "typo", "", "off", "env"),
+        ("on", "buffer", "off", "off", "disabled_by_ignition"),
+    ] {
+        let mut toml = String::from("[playback.readahead]\n");
+        if !file.is_empty() {
+            toml.push_str(&format!("mode = '{file}'\n"));
+        }
+        fs::write(dir.path("velvet.toml"), toml).unwrap();
+        let mut command = dir.command(&[
+            "doctor",
+            "--config",
+            "velvet.toml",
+            "--brain",
+            &server.url,
+            "--json",
+        ]);
+        if !env.is_empty() {
+            command.env("VELVET_LAN_READAHEAD", env);
+        }
+        if !ignition.is_empty() {
+            command.env("VELVET_LAN_IGNITION", ignition);
+        }
+        let report = parsed(&command.output().await.unwrap(), 0);
+        let config = &report["readahead"];
+        assert_eq!(config["mode"], mode);
+        assert_eq!(config["source"], source);
+        assert_eq!(config["max_stream_mib"], 64);
+        assert_eq!(config["max_total_mib"], 192);
+    }
+}
+
+#[tokio::test]
 async fn auth_no_wait_and_wait_use_device_session_and_keep_secrets_out_of_output() {
     let dir = Scratch::new();
     let polls = Arc::new(Mutex::new(Vec::new()));

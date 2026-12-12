@@ -30,6 +30,7 @@
     "screen": "player",
     "now_playing": {
       "media_id": "movie:693134",
+      "playback_id": "film-1",
       "title": "Dune: Part Two",
       "subtitle": null,
       "position_secs": 61.5,
@@ -45,7 +46,17 @@
       "height": 2160,
       "dropped_frames": 0,
       "last_error": null,
-      "updated_at": "2026-11-28T18:00:00Z"
+      "updated_at": "2026-11-28T18:00:00Z",
+      "buffer": {
+        "buffered_ms": 6250,
+        "loading": true,
+        "started": true,
+        "seek_recovery": false,
+        "seek_recovery_ms": 400,
+        "rebuffering": false,
+        "rebuffer_count": 1,
+        "rebuffer_ms": 225
+      }
     }
   },
   {

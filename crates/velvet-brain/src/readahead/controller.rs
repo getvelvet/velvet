@@ -445,7 +445,7 @@ async fn run_controller(
                         high_runway_since = None;
                     }
                 }
-                ReadAheadMode::Off => break,
+                ReadAheadMode::Off | ReadAheadMode::Buffer => break,
             }
         }
 

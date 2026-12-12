@@ -20,6 +20,8 @@ use crate::readahead::{
 };
 use crate::watch::proxy::Upstream;
 
+mod buffer_lan;
+
 /// Deterministic synthetic byte generator for multi-GiB virtual files with zero RAM backing.
 #[inline]
 fn synth_byte(offset: u64) -> u8 {
@@ -50,8 +52,9 @@ struct SyntheticFaultPlan {
     per_socket_bytes_per_sec: Option<u64>,
     /// Fixed TTFB delay before writing headers.
     ttfb_delay: Duration,
-    /// Return 429 on these 1-based global request ordinals (`Retry-After: 1`).
+    /// Return 429 on these 1-based global request ordinals.
     rate_limit_ordinals: Vec<usize>,
+    retry_after_secs: Option<u64>,
     /// Return 403 on all requests.
     always_403: bool,
     /// Return 200 OK instead of 206 Partial Content.
@@ -68,6 +71,8 @@ struct SyntheticFaultPlan {
     redirect_after: Option<usize>,
     /// Optional delay after first N bytes (for cut-through TTFB test).
     mid_delay_after: Option<(usize, Duration)>,
+    /// Hold the ignition response after its first write until the test sees the first LAN bytes.
+    first_write_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Default)]
@@ -76,6 +81,8 @@ struct SyntheticStats {
     active_conns: AtomicUsize,
     peak_concurrent_conns: AtomicUsize,
     requests: AtomicUsize,
+    active_requests: AtomicUsize,
+    peak_requests: AtomicUsize,
     status_429: AtomicUsize,
     bytes_sent: AtomicU64,
 }
@@ -192,6 +199,15 @@ async fn serve_throttled_connection(
             }
         }
 
+        struct Request<'a>(&'a SyntheticStats);
+        impl Drop for Request<'_> {
+            fn drop(&mut self) {
+                self.0.active_requests.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _request = Request(&stats);
+        let active = stats.active_requests.fetch_add(1, Ordering::AcqRel) + 1;
+        stats.peak_requests.fetch_max(active, Ordering::AcqRel);
         let ord = stats.requests.fetch_add(1, Ordering::AcqRel) + 1;
 
         if !plan.ttfb_delay.is_zero() {
@@ -212,7 +228,10 @@ async fn serve_throttled_connection(
 
         if plan.rate_limit_ordinals.contains(&ord) {
             stats.status_429.fetch_add(1, Ordering::Relaxed);
-            let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+            let retry = plan.retry_after_secs.unwrap_or(1);
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+            );
             if writer.write_all(resp.as_bytes()).await.is_err() {
                 return;
             }
@@ -225,20 +244,24 @@ async fn serve_throttled_connection(
             tokio::time::sleep(stall_dur).await;
         }
 
-        // Parse simple `bytes=a-b` or `bytes=a-`.
+        // Parse the three single-range forms, including suffix probes.
         let (start, end, ranged) = if let Some(raw) = range_hdr.as_deref()
             && let Some(spec) = raw.strip_prefix("bytes=")
             && let Some((a, b)) = spec.split_once('-')
         {
-            let a: u64 = a.parse().unwrap_or(0);
-            let b: u64 = if b.is_empty() {
-                total_size - 1
+            if a.is_empty() {
+                (
+                    total_size.saturating_sub(b.parse().unwrap()),
+                    total_size - 1,
+                    true,
+                )
             } else {
-                b.parse::<u64>()
+                let end = b
+                    .parse::<u64>()
                     .unwrap_or(total_size - 1)
-                    .min(total_size - 1)
-            };
-            (a, b, true)
+                    .min(total_size - 1);
+                (a.parse().unwrap(), end, true)
+            }
         } else {
             (0, total_size - 1, false)
         };
@@ -301,6 +324,13 @@ async fn serve_throttled_connection(
             stats
                 .bytes_sent
                 .fetch_add(chunk_len as u64, Ordering::Relaxed);
+
+            if ord == 1
+                && sent == chunk_len as u64
+                && let Some(gate) = &plan.first_write_gate
+            {
+                gate.notified().await;
+            }
 
             if !mid_delayed
                 && let Some((after_bytes, delay)) = plan.mid_delay_after
@@ -1231,10 +1261,25 @@ async fn global_memory_cap_and_max_streams_enforced_and_released_immediately_on_
 
 #[tokio::test]
 async fn direct_lan_peer_enforced_on_lan_stream_route_and_wan_gets_404() {
+    for mode in [ReadAheadMode::Off, ReadAheadMode::Buffer] {
+        check_direct_lan_gate(mode).await;
+    }
+}
+
+async fn check_direct_lan_gate(mode: ReadAheadMode) {
     let total_size: u64 = 2 * 1024 * 1024;
     let (url, _stats, srv) =
         start_throttled_http_server(total_size, SyntheticFaultPlan::default()).await;
-    let svc = Arc::new(LanIgnitionService::with_enabled(true).unwrap());
+    let svc = Arc::new(
+        LanIgnitionService::with_enabled_and_readahead(
+            true,
+            ReadAheadConfig {
+                mode,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
     let path = svc
         .register(url, Vec::new(), Some("LanOnly.mkv"), Some(total_size), true)
         .unwrap();
@@ -1327,6 +1372,10 @@ async fn security_ssrf_redaction_strict_config_and_provider_caps() {
     // 3. Strict mode parsing & safe opt-in defaults
     assert_eq!(ReadAheadConfig::default().mode, ReadAheadMode::Off);
     assert_eq!(ReadAheadMode::parse_strict("off"), Some(ReadAheadMode::Off));
+    assert_eq!(
+        ReadAheadMode::parse_strict(" Buffer "),
+        Some(ReadAheadMode::Buffer)
+    );
     assert_eq!(
         ReadAheadMode::parse_strict("auto"),
         Some(ReadAheadMode::Auto)

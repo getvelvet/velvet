@@ -139,7 +139,7 @@ pub(crate) fn principal(
 /// that TV, and any other credential (an enrolled remote) speaks for no TV, whatever
 /// `device_id` it claims — so a phone can never write as, or take a lease as, a TV. Only an
 /// open-LAN peer (no credential at all) is taken at its word.
-fn speaking_tv(principal: &Principal, claimed: Option<&str>) -> Option<String> {
+pub(crate) fn speaking_tv(principal: &Principal, claimed: Option<&str>) -> Option<String> {
     if principal.enrolled() {
         return principal.tv.clone();
     }
