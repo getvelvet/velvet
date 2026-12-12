@@ -964,6 +964,9 @@ test "Saved: left drawer section switches All / Movies / TV Shows / Anime feeds,
     try t.expectEqual(@as(usize, 1), app.feed.?.items.len);
     try t.expectEqualStrings("series:777", app.feed.?.items[0].id);
 
+    try t.expect(!app.feed_ids.contains("movie:693134"));
+    try t.expect(app.feed_ids.contains("series:777"));
+
     // Shell failure rolls saved state back and schedules refresh on Detail close.
     try app.setHistoryActionJson("{\"action\":\"set_saved\",\"ok\":false,\"media_id\":\"movie:693134\",\"saved\":false}");
     try t.expect(app.detail_item.?.saved);
@@ -972,5 +975,6 @@ test "Saved: left drawer section switches All / Movies / TV Shows / Anime feeds,
 
     // Cross-screen external_saved unsaving splices series:777 out live.
     try app.setHistoryActionJson("{\"action\":\"external_saved\",\"ok\":true,\"media_id\":\"series:777\",\"saved\":false}");
+    try t.expectEqual(@as(u32, 0), app.feed_ids.count());
     try t.expectEqual(@as(usize, 0), app.feed.?.items.len);
 }

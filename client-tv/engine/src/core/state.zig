@@ -985,6 +985,8 @@ pub const AppState = struct {
     // Data from Velvet Brain
     home: ?types.HomeSnapshot = null,
     initial_home_loaded: bool = false,
+    // Keys borrow separately allocated item IDs. Remove them before releasing items.
+    feed_ids: std.StringHashMapUnmanaged(void) = .empty,
     feed: ?types.HomeRail = null, // active paginated feed (id = feed key)
     feed_page: u32 = 0,
     feed_has_more: bool = false,
@@ -1265,8 +1267,7 @@ pub const AppState = struct {
     pub fn deinit(self: *AppState) void {
         if (self.home) |*h| h.deinit(self.allocator);
         self.home = null;
-        if (self.feed) |*f| f.deinit(self.allocator);
-        self.feed = null;
+        self.clearFeed();
         if (self.discovery) |*d| d.deinit(self.allocator);
         self.discovery = null;
         if (self.detail_item) |*d| d.deinit(self.allocator);
@@ -1991,6 +1992,13 @@ pub const AppState = struct {
         self.syncBackdrop(false);
     }
 
+    fn clearFeed(self: *AppState) void {
+        self.feed_ids.deinit(self.allocator);
+        self.feed_ids = .empty;
+        if (self.feed) |*f| f.deinit(self.allocator);
+        self.feed = null;
+    }
+
     /// `velvet_proto::FeedPageResponse` — replaces (append=false) or extends (append=true) the active feed.
     pub fn setFeedJson(self: *AppState, json_bytes: []const u8, append: bool) !void {
         var page = json_parse.parseFeedPage(self.allocator, json_bytes) catch |err| {
@@ -2012,8 +2020,7 @@ pub const AppState = struct {
         const want = self.desiredFeedKey(&want_buf);
         if (want.len == 0 or !std.mem.eql(u8, page.feed, want)) return; // stale page for another tab/section
         self.feed_failed = false;
-        const hid = self.dropWatchedFromPage(&page);
-        defer if (hid > 0) self.topUpThinFeed();
+        const hide = self.hidesWatchedIn(page.feed);
 
         if (append) {
             const feed: *types.HomeRail = if (self.feed) |*f| f else return;
@@ -2027,45 +2034,38 @@ pub const AppState = struct {
                 self.requestFeed(1, false);
                 return;
             }
-            var fresh: usize = 0;
-            for (page.items, 0..) |*it, i| {
-                if (!railContains(feed.items, it.id) and !railContains(page.items[0..i], it.id)) fresh += 1;
-            }
-            if (fresh > 0) {
-                const old_len = feed.items.len;
-                const grown = if (old_len == 0)
-                    try self.allocator.alloc(types.MediaItem, fresh)
-                else
-                    try self.allocator.realloc(feed.items, old_len + fresh);
-                var w = old_len;
-                for (page.items) |*it| {
-                    if (railContains(grown[0..w], it.id)) {
-                        it.deinit(self.allocator);
-                    } else {
-                        grown[w] = it.*;
-                        w += 1;
-                    }
-                }
-                feed.items = grown;
-            } else {
-                for (page.items) |*it| it.deinit(self.allocator);
-            }
-            // Items moved/freed individually: release only the container slices.
-            if (page.items.len > 0) self.allocator.free(page.items);
+            // Reserve both buffers before borrowing any page IDs. A failed growth
+            // leaves the previous feed intact and the entire page owned by the caller.
+            try self.feed_ids.ensureUnusedCapacity(self.allocator, @intCast(page.items.len));
+            var list = std.ArrayList(types.MediaItem).fromOwnedSlice(feed.allocatedItems());
+            list.items.len = feed.items.len;
+            try list.ensureUnusedCapacity(self.allocator, page.items.len);
+            const dropped = self.mergeFeedItems(&list, page.items, hide);
+            feed.items = list.items;
+            feed.items_capacity = list.capacity;
+            self.allocator.free(page.items);
             page.items = &.{};
             self.feed_page = @max(self.feed_page, page.page);
             self.feed_has_more = page.has_more;
             self.feed_loading = false;
+            if (dropped) self.topUpThinFeed();
             return;
         }
 
-        if (self.feed) |*old| old.deinit(self.allocator);
+        var ids: std.StringHashMapUnmanaged(void) = .empty;
+        try ids.ensureUnusedCapacity(self.allocator, @intCast(page.items.len));
+        self.clearFeed();
+        self.feed_ids = ids;
+        // Compact the first page directly into its own allocation.
+        var list = std.ArrayList(types.MediaItem).initBuffer(page.items);
+        const dropped = self.mergeFeedItems(&list, page.items, hide);
         self.feed = .{
             .id = page.feed,
             .section = page.section,
             .title = page.title,
             .card_style = .poster,
-            .items = page.items,
+            .items = list.items,
+            .items_capacity = list.capacity,
         };
         page_owned = false;
         self.feed_page = page.page;
@@ -2076,6 +2076,7 @@ pub const AppState = struct {
         self.clampSelection();
         self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
+        if (dropped) self.topUpThinFeed();
         self.snapGridScroll(); // dataset replaced: never animate from a deep scroll into a short grid
     }
 
@@ -2087,29 +2088,22 @@ pub const AppState = struct {
             !std.mem.startsWith(u8, feed_id, "saved_");
     }
 
-    /// Drops Brain-stamped `watched` titles from an incoming browse page; returns how many.
-    /// Out of memory leaves the page whole (showing a watched title beats losing the page).
-    fn dropWatchedFromPage(self: *AppState, page: *types.FeedPage) usize {
-        if (!self.hidesWatchedIn(page.feed)) return 0;
-        var hid: usize = 0;
-        for (page.items) |*it| hid += @intFromBool(it.watched);
-        if (hid == 0) return 0;
-        const kept = self.allocator.alloc(types.MediaItem, page.items.len - hid) catch return 0;
-        var w: usize = 0;
-        for (page.items) |*it| {
-            if (it.watched) {
+    /// The destination may start at the beginning of the incoming page. Each
+    /// write then lands at or before the current read position.
+    fn mergeFeedItems(self: *AppState, list: *std.ArrayList(types.MediaItem), items: []types.MediaItem, hide: bool) bool {
+        var dropped = false;
+        for (items) |*it| {
+            if ((hide and it.watched) or self.feed_ids.getOrPutAssumeCapacity(it.id).found_existing) {
                 it.deinit(self.allocator);
+                dropped = true;
             } else {
-                kept[w] = it.*;
-                w += 1;
+                list.appendAssumeCapacity(it.*);
             }
         }
-        self.allocator.free(page.items);
-        page.items = kept;
-        return hid;
+        return dropped;
     }
 
-    /// Hiding watched titles can leave a page too short to scroll into the next one: keep
+    /// Filtering watched titles or duplicates can leave a page too short to scroll into the next one: keep
     /// paging until the grid holds a few rows (or the feed runs out).
     fn topUpThinFeed(self: *AppState) void {
         if (!self.isFeedActive() or !self.feed_has_more or self.feedPendingForCurrent()) return;
@@ -2127,8 +2121,7 @@ pub const AppState = struct {
         if (self.screen_mode == .browse and self.isFeedActive()) {
             self.requestFeed(1, false);
         } else {
-            f.deinit(self.allocator);
-            self.feed = null;
+            self.clearFeed();
             self.feed_has_more = false;
             self.browse_feed_stale = true;
         }
@@ -2483,7 +2476,7 @@ pub const AppState = struct {
                         if (i < self.focused_item_idx and mediaIdsMatch(it.id, media_id)) removed_before_focus += 1;
                     }
                 }
-                const rem = spliceMatchingFromRail(self.allocator, f, media_id);
+                const rem = spliceMatchingFromRail(self.allocator, f, media_id, &self.feed_ids);
                 if (rem != null) {
                     self.history_spliced_dirty = true;
                     if (active_is_feed) active_removed_idx = rem;
@@ -2507,7 +2500,7 @@ pub const AppState = struct {
                             if (i < self.focused_item_idx and mediaIdsMatch(it.id, media_id)) removed_before_focus += 1;
                         }
                     }
-                    const rem = spliceMatchingFromRail(self.allocator, r, media_id);
+                    const rem = spliceMatchingFromRail(self.allocator, r, media_id, null);
                     if (is_active and rem != null) active_removed_idx = rem;
                 } else {
                     for (r.items) |*it| {
@@ -6942,7 +6935,7 @@ pub const AppState = struct {
                             if (i < self.focused_item_idx and mediaIdsMatch(it.id, media_id)) removed_before_focus += 1;
                         }
                     }
-                    const rem = spliceMatchingFromRail(self.allocator, f, media_id);
+                    const rem = spliceMatchingFromRail(self.allocator, f, media_id, &self.feed_ids);
                     if (rem != null) {
                         self.saved_spliced_dirty = true;
                         if (active_is_feed) {
@@ -10068,43 +10061,23 @@ fn isContinueWatchingRail(r: *const types.HomeRail) bool {
         std.mem.eql(u8, r.section, "continue");
 }
 
-fn spliceMatchingFromRail(allocator: std.mem.Allocator, rail: *types.HomeRail, media_id: []const u8) ?usize {
+fn spliceMatchingFromRail(allocator: std.mem.Allocator, rail: *types.HomeRail, media_id: []const u8, ids: ?*std.StringHashMapUnmanaged(void)) ?usize {
     var first_removed: ?usize = null;
     var keep: usize = 0;
     for (rail.items, 0..) |*it, i| {
         if (mediaIdsMatch(it.id, media_id)) {
             if (first_removed == null) first_removed = i;
+            if (ids) |index| _ = index.remove(it.id);
+            it.deinit(allocator);
         } else {
+            if (keep != i) rail.items[keep] = it.*;
             keep += 1;
         }
     }
     if (first_removed == null) return null;
-    if (keep == 0) {
-        for (rail.items) |*it| it.deinit(allocator);
-        allocator.free(rail.items);
-        rail.items = &.{};
-        return first_removed;
-    }
-    const fresh = allocator.alloc(types.MediaItem, keep) catch return null;
-    var w: usize = 0;
-    for (rail.items) |*it| {
-        if (mediaIdsMatch(it.id, media_id)) {
-            it.deinit(allocator);
-        } else {
-            fresh[w] = it.*;
-            w += 1;
-        }
-    }
-    allocator.free(rail.items);
-    rail.items = fresh;
+    rail.items_capacity = rail.items_capacity orelse rail.items.len;
+    rail.items.len = keep;
     return first_removed;
-}
-
-fn railContains(items: []const types.MediaItem, id: []const u8) bool {
-    for (items) |*it| {
-        if (std.mem.eql(u8, it.id, id)) return true;
-    }
-    return false;
 }
 
 /// Work-graph media ids (`al:<anilist>` / `work:<velvet work>`): the AniList Franchise Spine.

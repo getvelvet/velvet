@@ -495,6 +495,7 @@ test "Hide watched drops Brain-stamped watched titles from browse feeds and keep
     try std.testing.expectEqual(@as(usize, 2), app.gridCount());
     try std.testing.expectEqualStrings("movie:2", app.gridItem(0).?.id);
     try std.testing.expectEqualStrings("movie:4", app.gridItem(1).?.id);
+    try std.testing.expect(!app.feed_ids.contains("movie:1"));
     try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":2,\"append\":true}");
 
     const page2 = try feedJson(alloc, "popular_movies", 2, true, 10, 18, "movie");
@@ -502,6 +503,14 @@ test "Hide watched drops Brain-stamped watched titles from browse feeds and keep
     try app.setFeedJson(page2, true);
     try std.testing.expectEqual(@as(usize, 20), app.gridCount());
     try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand()); // enough rows now
+
+    // A filtered ID can reappear unwatched. A hidden duplicate must not mask it.
+    try app.setFeedJson(
+        \\{"feed":"popular_movies","page":3,"items":[{"id":"movie:1","watched":true},
+        \\{"id":"movie:1","title":"Available"},{"id":"movie:2"},{"id":"movie:3","watched":true}]}
+    , true);
+    try std.testing.expectEqual(@as(usize, 21), app.gridCount());
+    try std.testing.expectEqualStrings("Available", app.gridItem(20).?.title);
 
     // History and Saved feeds always keep every title.
     try std.testing.expect(app.hidesWatchedIn("popular_movies"));
@@ -516,6 +525,7 @@ test "Hide watched drops Brain-stamped watched titles from browse feeds and keep
     try std.testing.expectEqual(types.FilterTab.continue_watching, app.tab);
     drainCmds(&app);
     try app.setSettingsJson("{\"hide_watched\":false}");
+    try std.testing.expectEqual(@as(u32, 0), app.feed_ids.count());
     try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
     app.onDpad(.right); // trending
     drainCmds(&app);
@@ -5101,6 +5111,8 @@ test "cross-PR: Detail Undo defers History refresh until close and local removal
     drainCmds(&app);
     try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:10\",\"removal_id\":\"rm-10\",\"removed_rows\":1}");
     try std.testing.expect(app.history_spliced_dirty);
+    try std.testing.expect(!app.feed_ids.contains("movie:10"));
+    try std.testing.expect(app.feed_ids.contains("movie:20"));
 
     // Undo while Detail is open must NOT fire load_feed mid-Detail; it fires when Detail closes.
     app.onDpad(.select);
@@ -7327,4 +7339,78 @@ test "Episode Tray accepts only the last requested season in either reply order"
         try std.testing.expectEqual(@as(?u16, null), app.episode_tray.loading_season);
         try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
     }
+}
+
+test "Feed keeps the first occurrence across pages and forgets replaced IDs" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    app.onDpad(.up);
+    app.onDpad(.right);
+    app.onDpad(.right);
+    drainCmds(&app);
+    const first =
+        \\{"feed":"popular_movies","page":1,"items":[{"id":"movie:1","title":"First"},{"id":"movie:1","title":"Duplicate"}]}
+    ;
+    const second =
+        \\{"feed":"popular_movies","page":2,"items":[{"id":"movie:1"},{"id":"movie:2"},{"id":"movie:2"}]}
+    ;
+    try app.setFeedJson(first, false);
+    try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+    try app.setFeedJson(second, true);
+    try app.setFeedJson(second, true);
+    try std.testing.expectEqual(@as(usize, 2), app.gridCount());
+    try std.testing.expectEqualStrings("First", app.gridItem(0).?.title);
+    try app.setFeedJson(first, false);
+    try app.setFeedJson(second, true);
+    try std.testing.expectEqualStrings("movie:2", app.gridItem(1).?.id);
+}
+
+test "Feed allocation failure preserves the previous page and its index" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var app = state.AppState.init(a);
+            defer app.deinit();
+            app.section = .saved;
+            const first =
+                \\{"feed":"saved_all","items":[{"id":"movie:1"}]}
+            ;
+            const second =
+                \\{"feed":"saved_all","page":2,"items":[{"id":"movie:2"},{"id":"movie:3"},{"id":"movie:4"},
+                \\{"id":"movie:5"},{"id":"movie:6"},{"id":"movie:7"},{"id":"movie:8"}]}
+            ;
+            try app.setFeedJson(first, false);
+            try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+            app.setFeedJson(second, true) catch |err| {
+                try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+                try std.testing.expectEqual(@as(u32, 1), app.feed_ids.count());
+                try std.testing.expect(app.feed_ids.contains("movie:1"));
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 8), app.gridCount());
+            app.setFeedJson(first, false) catch |err| {
+                try std.testing.expectEqual(@as(usize, 8), app.gridCount());
+                try std.testing.expect(app.feed_ids.contains("movie:8"));
+                return err;
+            };
+        }
+    }.run, .{});
+}
+
+test "Feed keeps old IDs and page order across repeated buffer growth" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.section = .saved;
+    for (0..100) |i| {
+        const page = try feedJson(alloc, "saved_all", @intCast(i + 1), i < 99, 19 * i, 20, "movie");
+        defer alloc.free(page);
+        try app.setFeedJson(page, i != 0);
+        try std.testing.expectEqual(19 * (i + 1) + 1, app.gridCount());
+    }
+    const replay = try feedJson(alloc, "saved_all", 101, false, 0, 20, "movie");
+    defer alloc.free(replay);
+    try app.setFeedJson(replay, true);
+    try std.testing.expectEqual(@as(usize, 1901), app.gridCount());
+    try std.testing.expectEqualStrings("movie:1900", app.gridItem(1900).?.id);
 }

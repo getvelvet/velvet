@@ -404,12 +404,19 @@ pub const HomeRail = struct {
     card_style: CardStyle = .poster,
     items: []MediaItem = &.{},
 
+    /// Allocated length when paging or splicing has left spare item slots.
+    items_capacity: ?usize = null,
+
+    pub fn allocatedItems(self: *HomeRail) []MediaItem {
+        return self.items.ptr[0 .. self.items_capacity orelse self.items.len];
+    }
+
     pub fn deinit(self: *HomeRail, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
         allocator.free(self.section);
         allocator.free(self.title);
         for (self.items) |*item| item.deinit(allocator);
-        if (self.items.len > 0) allocator.free(self.items);
+        allocator.free(self.allocatedItems());
     }
 };
 
