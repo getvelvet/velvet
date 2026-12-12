@@ -25,8 +25,9 @@ playback source to an existing Velvet setup, keep the catalog you have.
    contain account details. Paste it directly into Velvet, never into chat,
    a bug report or a shell command.
 3. For a public HTTPS address, run `velvet-brain setup-url` on the Brain
-   computer. Open the private page, go to **Stream Sources → Add a Stremio
-   addon**, paste the link and choose **Add addon**.
+   computer. Open the private page, choose **Stream Sources → Add addon**,
+   paste the link and choose **Save & Verify**. When first-time setup
+   finishes, Velvet locks settings again. You can start watching.
 4. For an instance on your home network, localhost or Tailscale, use the
    following command on the Brain computer **instead of step 3**. Paste the
    link at the hidden prompt. Use the actual HTTP or HTTPS link for a local

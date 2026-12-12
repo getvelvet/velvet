@@ -8081,8 +8081,9 @@
     groups.replaceChildren(...fragments);
   }
 
-  async function loadSetupStatus({ silent = false } = {}) {
+  async function loadSetupStatus({ silent = false, afterAddonSave = false } = {}) {
     const reqId = ++setupStatusReqId;
+    const tokenAtStart = setupToken;
     if (!silent && !setupStatus) {
       $("setup-loading").hidden = false;
       renderInlineAlert($("setup-error"), null);
@@ -8097,6 +8098,17 @@
       const data = await apiJson("/api/v1/setup/status", { timeoutMs: 12000 });
       if (reqId !== setupStatusReqId) return;
       setupUnsupported = false;
+      // Completing first-run setup revokes its links. Refresh the public
+      // status before asking for a protected addon list with that token.
+      if (setupStatus?.needs_setup === true && data.needs_setup === false
+          && data.setup_token_required && data.setup_unlocked === false && setupToken === tokenAtStart) {
+        setSetupToken(null);
+        setupTokenPromptReason = null;
+        addonsReqId++;
+        addonsData = null;
+      } else if (afterAddonSave) {
+        loadAddons();
+      }
       setupStatus = data;
       for (const slot of Array.isArray(data?.slots) ? data.slots : []) {
         if (slot && !slot.configured) {
@@ -8573,11 +8585,8 @@
       const res = await apiJson("/api/v1/setup/addons", { method: "POST", body, timeoutMs: 30000 });
       // The brain has the link now; scrub it from the page right away.
       clearAddonFormInputs();
-      loadSetupStatus({ silent: true });
-      if (gen !== addonForm.gen) {
-        loadAddons();
-        return;
-      }
+      loadSetupStatus({ silent: true, afterAddonSave: true });
+      if (gen !== addonForm.gen) return;
       const info = toAddonInfo(res?.addon);
       const id = info?.id || cleanText(res?.id);
       const label = info?.name || name || "Addon";
@@ -8604,7 +8613,6 @@
       // The form just closed under the cursor: land on the new card instead of the page body.
       const newCard = id ? addonCardNodes.get(id) : null;
       (newCard?.querySelector("button:not(:disabled)") || dom.addBtn)?.focus();
-      loadAddons();
     } catch (err) {
       if (gen !== addonForm.gen) return;
       addonForm.busy = null;

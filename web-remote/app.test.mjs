@@ -6503,6 +6503,44 @@ test("D5-07: Settings Preferences TV Audio Output hydrates from device_list, sur
   assert.ok(cardIds.includes("Bedroom"), "newly connected TV must appear in Preferences even after Diagnostics loaded");
 });
 
+test("saving the last playback addon completes setup and relocks without reporting a rejected link", async () => {
+  let saved = false;
+  const addon = { id: "aio", name: "AIOStreams", playback_links: true, status: "ok" };
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, {
+      needs_setup: !saved,
+      setup_token_required: saved,
+      setup_unlocked: !saved,
+      playback_addon_configured: saved,
+      slots: [{ slot: "tmdb", label: "TMDb", role: "catalog", auth_mode: "api_key", configured: true }],
+    }),
+    "GET /api/v1/setup/addons": () => saved
+      ? jsonReply(401, { code: "SETUP_TOKEN_INVALID" })
+      : jsonReply(200, { addons: [] }),
+    "POST /api/v1/setup/addons": () => {
+      saved = true;
+      return jsonReply(200, { addon, persisted: true, validated: true });
+    },
+  }, { token: "a".repeat(64) });
+  api.openSetupSheet("setup");
+  await settle();
+  assert.equal(api.setupView.unlocked, true);
+  const groups = remote.elementById("setup-groups");
+  const section = findAll(groups, (node) => node.id === "addon-section")[0];
+  findAll(section, (node) => node.textContent === "Add addon")[0].dispatch("click");
+  const input = findAll(section, (node) => node.id === "addon-url")[0];
+  input.value = "https://example.invalid/manifest.json";
+  byClass(section, "secret-form")[0].dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(saved, true);
+  assert.equal(input.value, "");
+  assert.equal(api.setupView.status.needs_setup, false);
+  assert.equal(api.setupView.unlocked, false);
+  assert.equal(remote.elementById("setup-token-gate").hidden, false);
+  assert.equal(remote.elementById("setup-token-error").hidden, true);
+  assert.equal(calls.filter((c) => c.method === "GET" && c.url === "/api/v1/setup/addons").length, 1);
+});
+
 test("Diagnostics shows only the latest known addon link result and keeps playback separate from catalog setup", async () => {
   const { remote, api, calls } = sourcesRemote({
     "GET /api/v1/diagnostics": () => jsonReply(200, {
