@@ -1182,6 +1182,7 @@ class VelvetPlaybackController(
         val resumePosMs = p.currentPosition.coerceAtLeast(0L)
         val wasPlaying = p.playWhenReady
         // Release the old renderer configuration even if the new track has the same format.
+        bufferTracker.reprepare(SystemClock.elapsedRealtime())
         p.stop()
         p.setMediaItem(item, resumePosMs)
         p.prepare()
@@ -1369,6 +1370,7 @@ class VelvetPlaybackController(
         // Stop the unmerged period before changing track parameters so ExoPlayer cannot fire a
         // stale pre-merge onTracksChanged that would consume reapplyManualAudioAfterMerge or
         // pendingSelectSubtitleId against the outgoing TrackGroups.
+        bufferTracker.reprepare(SystemClock.elapsedRealtime())
         p.stop()
         // MergingMediaPeriod prefixes primary audio TrackGroup IDs with "0:", invalidating any
         // prior TrackSelectionOverride keyed to the unmerged group; re-apply it once merged tracks load.

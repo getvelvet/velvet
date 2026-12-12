@@ -52,6 +52,7 @@
         "loading": true,
         "started": true,
         "seek_recovery": false,
+        "seek_recovery_ms": 400,
         "rebuffering": false,
         "rebuffer_count": 1,
         "rebuffer_ms": 225

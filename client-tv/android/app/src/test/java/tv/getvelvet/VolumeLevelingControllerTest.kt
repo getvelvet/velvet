@@ -5,6 +5,7 @@ package tv.getvelvet
 import android.media.MediaFormat
 import android.view.SurfaceView
 import androidx.media3.common.C
+import androidx.media3.common.FlagSet
 import androidx.media3.common.text.Cue
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
@@ -447,6 +448,56 @@ class VolumeLevelingControllerTest {
     }
 
     @Test
+    fun controllerAttributesBufferWaitsAndSeekRecoveryToTheRenderedItem() {
+        val playback = PlaybackFixture()
+        playback.load()
+        val controller = playback.controller
+        fun sample() = checkNotNull(controller.currentBuffer())
+        fun advance(ms: Long) = org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(ms))
+        playback.events(Player.STATE_READY)
+        playback.events(Player.STATE_BUFFERING)
+        assertFalse(sample().started)
+        playback.analytics.onRenderedFirstFrame(frameOf(playback.item!!.mediaId), Any(), SystemClock.elapsedRealtime())
+        playback.positionMs = 12_000
+        playback.bufferedPositionMs = 18_000
+        playback.events(Player.STATE_READY)
+        assertTrue(sample().started)
+        assertEquals(6000L, sample().bufferedMs)
+        assertFalse(sample().loading)
+        playback.bufferedPositionMs = 12_000
+        playback.events(Player.STATE_BUFFERING)
+        advance(240)
+        assertTrue(sample().loading)
+        assertTrue(sample().rebuffering)
+        assertEquals(240L, sample().rebufferMs)
+        playback.playWhenReady = false
+        playback.events(Player.STATE_BUFFERING)
+        advance(100)
+        playback.playWhenReady = true
+        playback.events(Player.STATE_READY)
+        val pos = Player.PositionInfo(null, 0, playback.item, null, 0, 12_000, 12_000, C.INDEX_UNSET, C.INDEX_UNSET)
+        playback.callbacks.onPositionDiscontinuity(pos, pos, Player.DISCONTINUITY_REASON_SEEK)
+        playback.events(Player.STATE_BUFFERING)
+        advance(130)
+        assertTrue(sample().seekRecovery)
+        playback.events(Player.STATE_READY)
+        assertEquals(130L, sample().seekRecoveryMs)
+        assertEquals(1L, sample().rebufferCount)
+        assertEquals(240L, sample().rebufferMs)
+        playback.load("next")
+        assertFalse(sample().started)
+        assertEquals(0L, sample().rebufferCount)
+        assertNull(sample().seekRecoveryMs)
+    }
+
+    private fun frameOf(mediaId: String?): AnalyticsListener.EventTime {
+        val timeline = mediaId?.let {
+            SinglePeriodTimeline(C.TIME_UNSET, false, false, false, null, MediaItem.Builder().setMediaId(it).build())
+        } ?: Timeline.EMPTY
+        return AnalyticsListener.EventTime(0L, timeline, 0, null, 0L, timeline, 0, null, 0L, 0L)
+    }
+
+    @Test
     fun aFirstFrameCountsOnlyForItsOwnItemAndOnlyAfterItBegan() {
         val playback = PlaybackFixture()
         playback.load("outgoing")
@@ -455,12 +506,6 @@ class VolumeLevelingControllerTest {
         val successorId = playback.item!!.mediaId
         assertTrue(outgoingId != successorId)
         val startedAt = SystemClock.elapsedRealtime()
-        fun frameOf(mediaId: String?): AnalyticsListener.EventTime {
-            val timeline = mediaId?.let {
-                SinglePeriodTimeline(C.TIME_UNSET, false, false, false, null, MediaItem.Builder().setMediaId(it).build())
-            } ?: Timeline.EMPTY
-            return AnalyticsListener.EventTime(0L, timeline, 0, null, 0L, timeline, 0, null, 0L, 0L)
-        }
 
         // The outgoing episode's frame, delivered after the player already reports the successor.
         playback.analytics.onRenderedFirstFrame(frameOf(outgoingId), Any(), startedAt + 5)
@@ -579,6 +624,8 @@ class VolumeLevelingControllerTest {
     private class PlaybackFixture {
         var item: MediaItem? = null
         var positionMs = 0L
+        var bufferedPositionMs = 0L
+        private var state = Player.STATE_BUFFERING
         var playWhenReady = false
         var parameters = TrackSelectionParameters.DEFAULT
         var prepares = 0
@@ -591,7 +638,11 @@ class VolumeLevelingControllerTest {
                 "getCurrentPosition" -> positionMs
                 "getCurrentTracks" -> tracks
                 "getDuration" -> C.TIME_UNSET
-                "getPlaybackState" -> Player.STATE_BUFFERING
+                "getPlaybackState" -> state
+                "getBufferedPosition" -> bufferedPositionMs
+                "isPlaying" -> state == Player.STATE_READY && playWhenReady
+                "isLoading" -> state == Player.STATE_BUFFERING
+                "getPlaybackSuppressionReason" -> Player.PLAYBACK_SUPPRESSION_REASON_NONE
                 "getPlayWhenReady" -> playWhenReady
                 "getTrackSelectionParameters" -> parameters
                 "getRendererCount" -> 2
@@ -649,6 +700,11 @@ class VolumeLevelingControllerTest {
         val callbacks = field("playerListener").get(controller) as Player.Listener
         val analytics = field("analyticsListener").get(controller) as AnalyticsListener
         val processor = field("levelingProcessor").get(controller) as VolumeLevelingAudioProcessor
+
+        fun events(newState: Int) {
+            state = newState
+            callbacks.onEvents(player, Player.Events(FlagSet.Builder().add(Player.EVENT_PLAYBACK_STATE_CHANGED).build()))
+        }
 
         fun load(filename: String = "feature") {
             assertTrue(controller.playMedia(

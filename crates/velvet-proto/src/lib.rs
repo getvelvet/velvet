@@ -1085,6 +1085,8 @@ pub struct PlaybackBuffer {
     /// Playback has actually run after startup.
     pub started: bool,
     pub seek_recovery: bool,
+    /// Elapsed since the last seek, frozen when that item reached READY again.
+    pub seek_recovery_ms: Option<u64>,
     pub rebuffering: bool,
     /// Mid-play waits only, cumulative for this item including any current wait.
     pub rebuffer_count: u64,

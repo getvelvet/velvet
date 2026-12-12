@@ -8,6 +8,7 @@ data class PlaybackBuffer(
     val loading: Boolean,
     val started: Boolean,
     val seekRecovery: Boolean,
+    val seekRecoveryMs: Long?,
     val rebuffering: Boolean,
     val rebufferCount: Long,
     val rebufferMs: Long,
@@ -17,6 +18,7 @@ data class PlaybackBuffer(
         .put("loading", loading)
         .put("started", started)
         .put("seek_recovery", seekRecovery)
+        .put("seek_recovery_ms", seekRecoveryMs ?: JSONObject.NULL)
         .put("rebuffering", rebuffering)
         .put("rebuffer_count", rebufferCount)
         .put("rebuffer_ms", rebufferMs)
@@ -29,22 +31,32 @@ data class PlaybackBuffer(
 internal class PlaybackBufferTracker {
     private var started = false
     private var playing = false
-    private var seeking = false
+    private var seekStart: Long? = null
+    private var lastRecoveryMs: Long? = null
     private var waitStart: Long? = null
     private var waits = 0L
     private var elapsed = 0L
 
     fun seek(now: Long) {
+        reprepare(now)
+        seekStart = now
+    }
+
+    /** An explicit renderer/sidecar restart is neither a stall nor a new item. */
+    fun reprepare(now: Long) {
         finishWait(now)
         playing = false
-        seeking = true
+        seekStart = null
     }
 
     /** Only a transition from actual playback can open a wait. A pause or
      * suppression disarms it until playback really resumes. */
     fun observe(now: Long, ready: Boolean, playingVideo: Boolean, waitingToPlay: Boolean) {
-        if (ready) seeking = false
-        if (waitingToPlay && !seeking) {
+        if (ready && seekStart != null) {
+            lastRecoveryMs = recoveryMs(now)
+            seekStart = null
+        }
+        if (waitingToPlay && seekStart == null) {
             if (playing) {
                 waitStart = now
                 waits++
@@ -57,6 +69,7 @@ internal class PlaybackBufferTracker {
     }
 
     private fun activeMs(now: Long) = waitStart?.let { (now - it).coerceAtLeast(0L) } ?: 0L
+    private fun recoveryMs(now: Long) = seekStart?.let { (now - it).coerceAtLeast(0L) } ?: lastRecoveryMs
 
     private fun finishWait(now: Long) {
         elapsed += activeMs(now)
@@ -72,6 +85,8 @@ internal class PlaybackBufferTracker {
             val end = if (duration > 0L) minOf(duration, bufferedPosition) else bufferedPosition
             (end - position).coerceAtLeast(0L)
         }
-        return PlaybackBuffer(ahead, loading, started, seeking, waitStart != null, waits, elapsed + activeMs(now))
+        return PlaybackBuffer(
+            ahead, loading, started, seekStart != null, recoveryMs(now), waitStart != null, waits, elapsed + activeMs(now),
+        )
     }
 }

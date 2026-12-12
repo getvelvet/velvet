@@ -30,6 +30,7 @@ class PlaybackBufferTest {
         tracker.observe(200, ready = true, playingVideo = false, waitingToPlay = false)
         waitForData(300) // Still before the first frame.
         assertFalse(sample(600).started)
+        assertNull(sample(600).seekRecoveryMs)
         play(700)
         pause(750)
         waitForData(820)
@@ -39,10 +40,29 @@ class PlaybackBufferTest {
         tracker.seek(1200)
         waitForData(1300)
         assertTrue(sample(1750).seekRecovery)
+        assertEquals(550L, sample(1750).seekRecoveryMs)
         play(1900)
         assertFalse(sample(1900).seekRecovery)
+        assertEquals(700L, sample(2500).seekRecoveryMs)
         assertEquals(0L, sample(1900).rebufferCount)
         assertEquals(0L, sample(1900).rebufferMs)
+    }
+
+    @Test
+    fun sameItemRendererRestartsDoNotMasqueradeAsPlaybackWaitsOrSeeks() {
+        play(10)
+        waitForData(20)
+        tracker.reprepare(30)
+        waitForData(50)
+        play(500)
+        tracker.reprepare(550)
+        waitForData(600)
+        val state = sample(650)
+        assertTrue(state.started)
+        assertFalse(state.rebuffering)
+        assertEquals(1L, state.rebufferCount)
+        assertEquals(10L, state.rebufferMs)
+        assertNull(state.seekRecoveryMs)
     }
 
     @Test
@@ -71,6 +91,8 @@ class PlaybackBufferTest {
         play(1)
         waitForData(10)
         play(235)
+        tracker.seek(250)
+        play(650)
         val events = JSONArray(File("../../../testdata/contract/remote_events.json").readText())
         val event = (0 until events.length()).map(events::getJSONObject).first { it.getString("type") == "device_state" }
         val playing = event.getJSONObject("now_playing")
