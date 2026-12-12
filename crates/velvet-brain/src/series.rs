@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use velvet_artwork::ArtworkVariant;
-use velvet_db::{UpNextPick, normalize_watched};
+use velvet_db::UpNextPick;
 use velvet_proto::{
     DiscoveryCatalog, DiscoveryCategory, EpisodeItem, FeedPageResponse, MediaItem, MediaKind,
     NextUpEpisode, SeasonEpisodesResponse, SeasonSummary, SeriesDetailResponse, WatchProgress,
@@ -659,7 +659,7 @@ pub async fn fetch_series_detail(
     let predicted_progress = || all_progress.iter().filter(|p| p.season == Some(predicted));
     let predicted_next = predicted.checked_add(1).filter(|_| {
         predicted_progress().any(|p| p.watched)
-            && !predicted_progress().any(|p| !p.watched && p.percent > 1.0 && p.percent < 95.0)
+            && !predicted_progress().any(|p| !p.watched && p.percent > 1.0)
     });
     struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
     impl<T> AbortOnDrop<T> {
@@ -712,7 +712,7 @@ pub async fn fetch_series_detail(
 
     // Apply the anime completion threshold once the real kind is known.
     for row in &mut all_progress {
-        normalize_watched(row, Some(item.kind));
+        state.db.normalize_watched(row, Some(item.kind));
     }
 
     // Regular seasons first, Specials/Season 0 last.
@@ -794,7 +794,7 @@ pub async fn fetch_series_detail(
             .count() as u16;
         let in_progress_episode = all_progress
             .iter()
-            .filter(|p| p.season == Some(snum) && !p.watched && p.percent > 1.0 && p.percent < 95.0)
+            .filter(|p| p.season == Some(snum) && !p.watched && p.percent > 1.0)
             .max_by_key(|p| p.last_played)
             .and_then(|p| p.episode);
         seasons.push(SeasonSummary {
@@ -1110,7 +1110,7 @@ fn next_season_needed(
     let in_progress = active_episodes.iter().any(|ep| {
         ep.progress
             .as_ref()
-            .is_some_and(|p| !p.watched && p.percent > 1.0 && p.percent < 95.0)
+            .is_some_and(|p| !p.watched && p.percent > 1.0)
     });
     if in_progress {
         return None;
@@ -1172,7 +1172,7 @@ fn compute_next_up(
     if let Some(ep) = active_episodes.iter().find(|ep| {
         ep.progress
             .as_ref()
-            .is_some_and(|p| !p.watched && p.percent > 1.0 && p.percent < 95.0)
+            .is_some_and(|p| !p.watched && p.percent > 1.0)
     }) {
         let secs = ep.progress.as_ref().map(|p| p.position_secs).unwrap_or(0.0);
         return Some(NextUpEpisode {
@@ -1280,7 +1280,7 @@ async fn series_progress(
 ) -> Result<Vec<WatchProgress>> {
     let mut rows = state.db.series_watch_progress(tmdb_id).await?;
     for row in &mut rows {
-        normalize_watched(row, kind_hint);
+        state.db.normalize_watched(row, kind_hint);
     }
     Ok(rows)
 }
@@ -1548,8 +1548,8 @@ fn title_watched(state: &BrainState, item: &MediaItem, today: NaiveDate) -> bool
     // Same normalization as `latest_progress`: each row's own kind first (anime
     // rows finish at 88%), then the card's.
     for row in &mut rows {
-        normalize_watched(row, None);
-        normalize_watched(row, Some(item.kind));
+        state.db.normalize_watched(row, None);
+        state.db.normalize_watched(row, Some(item.kind));
     }
     let Some(anchor) = rows
         .iter()

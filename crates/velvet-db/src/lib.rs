@@ -113,7 +113,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// positive signed 32-bit SQLite `user_version`.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x5604;
+const SCHEMA_EPOCH: i64 = 0x5605;
 const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
 
 /// Number of pre-migration database snapshots (`<db>.pre-<epoch>`) retained
@@ -162,6 +162,9 @@ struct DbCache {
     /// `media_id`. Loaded once at open; maintained on every upsert, so
     /// progress lookups for home/feeds/search/detail never touch SQL.
     progress: RwLock<HashMap<String, Vec<WatchProgress>>>,
+    // A timer decision belongs to a specific receipt, independent of the
+    // disposable playback lease. Acquire after progress when both are held.
+    timer_stops: RwLock<HashSet<TimerStop>>,
     /// `catalog_rails` payloads in `position, id` order.
     rails: RwLock<Option<Arc<Vec<HomeRail>>>>,
     rail_count: RwLock<Option<u64>>,
@@ -238,26 +241,66 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TimerStop(String, Option<u16>, Option<u16>, DateTime<Utc>);
+
+impl From<&WatchProgress> for TimerStop {
+    fn from(p: &WatchProgress) -> Self {
+        Self(p.media_id.clone(), p.season, p.episode, p.last_played)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HistorySnapshotRow {
+    #[serde(flatten)]
+    progress: WatchProgress,
+    #[serde(default)]
+    timer_stopped: bool,
+}
+
 impl DbCache {
+    fn timer_stopped(&self, row: &WatchProgress) -> bool {
+        let stops = read(&self.timer_stops);
+        !stops.is_empty() && stops.contains(&TimerStop::from(row))
+    }
+
+    fn normalize_watched(&self, row: &mut WatchProgress, kind: Option<MediaKind>) {
+        if !row.watched
+            && row.percent >= watched_threshold(MediaKind::Anime)
+            && !self.timer_stopped(row)
+        {
+            normalize_watched(row, kind);
+        }
+    }
+
     /// Mirror one row the database just inserted/updated.
-    fn store_progress(&self, progress: &WatchProgress) {
-        self.store_progress_many(std::slice::from_ref(&progress));
+    fn store_progress(&self, progress: &WatchProgress, bridge: &works::LegacyBridge) {
+        self.store_progress_many(std::slice::from_ref(&progress), bridge);
     }
 
     /// Mirror rows in write order under one cache write lock.
-    fn store_progress_many(&self, written: &[&WatchProgress]) {
+    fn store_progress_many(&self, written: &[&WatchProgress], bridge: &works::LegacyBridge) {
         if written.is_empty() {
             return;
         }
         let mut map = write(&self.progress);
+        let mut stops = write(&self.timer_stops);
         for progress in written {
             let rows = map.entry(progress.media_id.clone()).or_default();
             match rows
                 .iter_mut()
                 .find(|r| r.season == progress.season && r.episode == progress.episode)
             {
-                Some(row) => *row = (*progress).clone(),
+                Some(row) => {
+                    if !stops.is_empty() {
+                        stops.remove(&TimerStop::from(&*row));
+                    }
+                    *row = (*progress).clone();
+                }
                 None => rows.push((*progress).clone()),
+            }
+            if bridge.timer_stopped(progress) {
+                stops.insert(TimerStop::from(*progress));
             }
         }
     }
@@ -275,7 +318,7 @@ impl DbCache {
             .iter()
             .find(|r| r.season == season && r.episode == episode)?
             .clone();
-        normalize_watched(&mut progress, None);
+        self.normalize_watched(&mut progress, None);
         Some(progress)
     }
 
@@ -296,7 +339,7 @@ impl DbCache {
                 .iter()
                 .find(|r| r.season.is_none() && r.episode.is_none())?
                 .clone();
-            normalize_watched(&mut progress, None);
+            self.normalize_watched(&mut progress, None);
             return Some(progress);
         }
         let aliases: Vec<String> = match show_alias_raw(id) {
@@ -316,8 +359,8 @@ impl DbCache {
             }
         }
         let mut progress = best?.clone();
-        normalize_watched(&mut progress, None);
-        normalize_watched(&mut progress, Some(kind));
+        self.normalize_watched(&mut progress, None);
+        self.normalize_watched(&mut progress, Some(kind));
         Some(progress)
     }
 
@@ -616,13 +659,22 @@ impl VelvetDb {
 
     async fn load_caches_from(&self, conn: &Connection) -> Result<()> {
         let mut rows = conn
-            .query(&format!("SELECT {PROGRESS_COLS} FROM watch_progress"), ())
+            .query(
+                &format!("SELECT {PROGRESS_COLS}, timer_stopped FROM watch_progress"),
+                (),
+            )
             .await
             .context("failed to load watch progress")?;
+        let mut timers = HashSet::new();
         let mut progress: HashMap<String, Vec<WatchProgress>> = HashMap::new();
         while let Some(row) = rows.next().await? {
             match raw_row_to_progress(&row) {
-                Ok(p) => progress.entry(p.media_id.clone()).or_default().push(p),
+                Ok(p) => {
+                    if row.get::<i64>(10)? != 0 {
+                        timers.insert(TimerStop::from(&p));
+                    }
+                    progress.entry(p.media_id.clone()).or_default().push(p);
+                }
                 Err(err) => tracing::warn!(error = %err, "skipping malformed watch_progress row"),
             }
         }
@@ -679,7 +731,11 @@ impl VelvetDb {
             }
         }
         let saved = saved::load_cache(conn).await?;
-        *write(&self.cache.progress) = progress;
+        {
+            let mut map = write(&self.cache.progress);
+            *write(&self.cache.timer_stops) = timers;
+            *map = progress;
+        }
         *write(&self.cache.enrolled) = enrolled;
         *write(&self.cache.enrolled_tvs) = enrolled_tvs;
         *write(&self.cache.tombstones) = tombstones;
@@ -730,6 +786,7 @@ impl VelvetDb {
                     duration_secs REAL,
                     percent REAL NOT NULL DEFAULT 0,
                     watched INTEGER NOT NULL DEFAULT 0,
+                    timer_stopped INTEGER NOT NULL DEFAULT 0,
                     last_played TEXT NOT NULL,
                     PRIMARY KEY (media_id, season, episode)
                 );
@@ -849,6 +906,25 @@ impl VelvetDb {
             .await?;
         }
         works::migrate(conn).await?;
+        for table in ["watch_progress", "watch_receipts"] {
+            let mut cols = conn
+                .query(format!("PRAGMA table_info({table})"), ())
+                .await?;
+            let mut present = false;
+            while let Some(row) = cols.next().await? {
+                present |= row.get::<String>(1)? == "timer_stopped";
+            }
+            drop(cols);
+            if !present {
+                conn.execute(
+                    format!(
+                        "ALTER TABLE {table} ADD COLUMN timer_stopped INTEGER NOT NULL DEFAULT 0"
+                    ),
+                    (),
+                )
+                .await?;
+            }
+        }
         pins::migrate(conn).await?;
         saved::migrate(conn).await?;
         conn.execute_batch(plans::SCHEMA)
@@ -988,7 +1064,7 @@ impl VelvetDb {
             .context("failed to begin watch progress transaction")?;
         let mut bridge = works::LegacyBridge::new();
         let result: Result<u64> = async {
-            let changed = upsert_watch_progress_conn(conn, progress).await?;
+            let changed = upsert_watch_progress_conn(conn, progress, false).await?;
             if changed > 0 {
                 bridge.note_written(progress);
                 bridge.flush(conn, &self.cache).await?;
@@ -1003,7 +1079,7 @@ impl VelvetDb {
                     "failed to commit watch progress transaction",
                     || {
                         if changed > 0 {
-                            self.cache.store_progress(progress);
+                            self.cache.store_progress(progress, &bridge);
                         }
                         bridge.publish(&self.cache);
                     },
@@ -1054,8 +1130,33 @@ impl VelvetDb {
             let fence = works::playheads::ReceiptFence::scan(&conn).await?;
             let mut changed = 0u64;
             let mut written = Vec::new();
-            for progress in eligible.into_iter().filter(|p| fence.admits(p)) {
-                let n = upsert_watch_progress_conn(&conn, progress).await?;
+            // Choose one winner per unit before writing. Compare with committed
+            // rows under the same writer gate so splitting or replaying batches
+            // cannot demote a tie. Live edits use a separate write path.
+            let mut winners = Vec::<&WatchProgress>::new();
+            let mut indices = HashMap::new();
+            for row in eligible.into_iter().filter(|p| fence.admits(p)) {
+                let key = (&row.media_id, row.season, row.episode);
+                let index = *indices.entry(key).or_insert(winners.len());
+                if index == winners.len() {
+                    winners.push(row);
+                } else if import_order(row, winners[index]).is_gt() {
+                    winners[index] = row;
+                }
+            }
+            {
+                let map = read(&self.cache.progress);
+                winners.retain(|row| {
+                    map.get(&row.media_id)
+                        .and_then(|rows| {
+                            rows.iter()
+                                .find(|r| r.season == row.season && r.episode == row.episode)
+                        })
+                        .is_none_or(|old| import_order(row, old).is_gt())
+                });
+            }
+            for progress in winners {
+                let n = upsert_watch_progress_conn(&conn, progress, false).await?;
                 if n > 0 {
                     written.push(progress);
                     bridge.note_written(progress);
@@ -1072,9 +1173,7 @@ impl VelvetDb {
                     &conn,
                     "failed to commit watch progress batch transaction",
                     || {
-                        // Applied in batch order after commit: later rows for the
-                        // same key win, exactly as the sequential UPDATEs did.
-                        self.cache.store_progress_many(&written);
+                        self.cache.store_progress_many(&written, &bridge);
                         bridge.publish(&self.cache);
                     },
                 )
@@ -1340,7 +1439,7 @@ impl VelvetDb {
             for (tk, spellings, survivors) in &affected_titles {
                 bridge.note_cleared(tk, spellings, now);
                 for row in survivors {
-                    bridge.note_written(row);
+                    bridge.note_progress(row, self.cache.timer_stopped(row));
                 }
             }
             bridge.flush(&conn, &self.cache).await?;
@@ -1354,7 +1453,9 @@ impl VelvetDb {
                     "failed to commit watch progress delete transaction",
                     || {
                         let mut map = write(&self.cache.progress);
+                        let mut timers = write(&self.cache.timer_stops);
                         for row in &deleted {
+                            timers.remove(&TimerStop::from(row));
                             if let Some(rows) = map.get_mut(&row.media_id) {
                                 rows.retain(|r| {
                                     !(r.season == row.season && r.episode == row.episode)
@@ -1364,6 +1465,7 @@ impl VelvetDb {
                                 }
                             }
                         }
+                        drop(timers);
                         drop(map);
                         bridge.publish(&self.cache);
                     },
@@ -1376,6 +1478,11 @@ impl VelvetDb {
                 Err(err)
             }
         }
+    }
+
+    /// Apply thresholds to a stored row unless this exact receipt was a timer stop.
+    pub fn normalize_watched(&self, row: &mut WatchProgress, kind: Option<MediaKind>) {
+        self.cache.normalize_watched(row, kind);
     }
 
     pub async fn watch_progress(
@@ -1406,7 +1513,7 @@ impl VelvetDb {
         drop(map);
         out.sort_by_key(|p| (p.season, p.episode));
         for p in &mut out {
-            normalize_watched(p, None);
+            self.normalize_watched(p, None);
         }
         Ok(out)
     }
@@ -1568,7 +1675,7 @@ impl VelvetDb {
             return Ok(None);
         };
         let payload: String = row.get(0)?;
-        let mut item: MediaItem = serde_json::from_str(&payload)
+        let mut item = decode_catalog_item(&payload)
             .with_context(|| format!("catalog item {id} contains invalid JSON"))?;
         self.stamp_saved_item(&mut item);
         Ok(Some(item))
@@ -1608,7 +1715,7 @@ impl VelvetDb {
             while let Some(row) = rows.next().await? {
                 let id: String = row.get(0)?;
                 if let Ok(payload) = row.get::<String>(1)
-                    && let Ok(item) = serde_json::from_str(&payload)
+                    && let Ok(item) = decode_catalog_item(&payload)
                 {
                     out.insert(id, item);
                 } else {
@@ -1651,7 +1758,7 @@ impl VelvetDb {
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
             let payload: String = row.get(0)?;
-            out.push(serde_json::from_str(&payload).context("catalog item contains invalid JSON")?);
+            out.push(decode_catalog_item(&payload).context("catalog item contains invalid JSON")?);
         }
         Ok(out)
     }
@@ -1829,10 +1936,12 @@ impl VelvetDb {
         let mut rails = Vec::new();
         while let Some(row) = rows.next().await? {
             let payload: String = row.get(0)?;
-            rails.push(
-                serde_json::from_str::<HomeRail>(&payload)
-                    .context("catalog rail contains invalid JSON")?,
-            );
+            let mut rail = serde_json::from_str::<HomeRail>(&payload)
+                .context("catalog rail contains invalid JSON")?;
+            for item in &mut rail.items {
+                clear_catalog_progress(item);
+            }
+            rails.push(rail);
         }
         let rails = Arc::new(rails);
         *write(&self.cache.rails) = Some(rails.clone());
@@ -2570,7 +2679,7 @@ impl VelvetDb {
     where
         F: Fn(&ShowWatchState<'_>) -> Option<UpNextPick>,
     {
-        let in_progress = |r: &WatchProgress| !r.watched && r.percent > 1.0 && r.percent < 95.0;
+        let in_progress = |r: &WatchProgress| !r.watched && r.percent > 1.0;
         let mut raw_groups = self.raw_continue_groups();
         // A legacy `anime:<tmdb>` bookmark whose AniList franchise has newer native
         // progress (even a finished franchise) is history, never a card to replay.
@@ -2603,7 +2712,7 @@ impl VelvetDb {
         for mut group in raw_groups {
             if group.is_movie {
                 for row in &mut group.rows {
-                    normalize_watched(row, Some(MediaKind::Movie));
+                    self.normalize_watched(row, Some(MediaKind::Movie));
                 }
                 let winning = &group.rows[group.winning];
                 if in_progress(winning) {
@@ -2628,7 +2737,7 @@ impl VelvetDb {
                 Some(MediaKind::Series)
             };
             for row in &mut group.rows {
-                normalize_watched(row, kind_hint);
+                self.normalize_watched(row, kind_hint);
             }
             if let Some((progress, sort_at, up_next)) =
                 Self::evaluate_show_card(&group, &in_progress, &resolve_up_next)
@@ -2687,7 +2796,7 @@ impl VelvetDb {
                 PreEvaluated::NeedsCatalog(mut group) => {
                     let item = Self::materialize_continue_item(&group, &payloads);
                     for row in &mut group.rows {
-                        normalize_watched(row, Some(item.kind));
+                        self.normalize_watched(row, Some(item.kind));
                     }
                     let Some((progress, sort_at, up_next)) =
                         Self::evaluate_show_card(&group, &in_progress, &resolve_up_next)
@@ -2840,7 +2949,7 @@ impl VelvetDb {
                 if let std::collections::hash_map::Entry::Vacant(slot) = rows_by_tmdb.entry(tmdb) {
                     let mut rows = self.series_watch_progress(tmdb).await?;
                     for row in &mut rows {
-                        normalize_watched(row, Some(MediaKind::Anime));
+                        self.normalize_watched(row, Some(MediaKind::Anime));
                     }
                     slot.insert(rows);
                 }
@@ -2950,7 +3059,7 @@ impl VelvetDb {
                 Some(MediaKind::Series)
             };
             for row in &mut group.rows {
-                normalize_watched(row, kind_hint);
+                self.normalize_watched(row, kind_hint);
             }
             if let Some((tmdb_id, anchor)) = group.watched_anchor()
                 && let Some(season) = anchor.season
@@ -2964,7 +3073,7 @@ impl VelvetDb {
             for mut group in borderline {
                 let item = Self::materialize_continue_item(&group, &payloads);
                 for row in &mut group.rows {
-                    normalize_watched(row, Some(item.kind));
+                    self.normalize_watched(row, Some(item.kind));
                 }
                 if let Some((tmdb_id, anchor)) = group.watched_anchor()
                     && let Some(season) = anchor.season
@@ -3185,18 +3294,17 @@ impl VelvetDb {
         } else {
             payloads.get(title_key).map(|p| (title_key.to_string(), p))
         };
-        catalog_entry.and_then(
-            |(id, payload)| match serde_json::from_str::<MediaItem>(payload) {
-                Ok(item) => Some(item),
-                Err(err) => {
-                    tracing::warn!(%id, error = %err, "skipping malformed history catalog payload");
-                    None
-                }
-            },
-        )
+        catalog_entry.and_then(|(id, payload)| match decode_catalog_item(payload) {
+            Ok(item) => Some(item),
+            Err(err) => {
+                tracing::warn!(%id, error = %err, "skipping malformed history catalog payload");
+                None
+            }
+        })
     }
 
     fn materialize_history_entry(
+        &self,
         title_key: &str,
         mut winning_row: WatchProgress,
         any_anime_row: bool,
@@ -3220,7 +3328,7 @@ impl VelvetDb {
             }
         };
 
-        normalize_watched(&mut winning_row, Some(kind_hint));
+        self.normalize_watched(&mut winning_row, Some(kind_hint));
 
         let mut item = catalog_item.unwrap_or_else(|| fallback_item_for_progress(&winning_row));
         if item.kind != MediaKind::Movie && any_anime_row {
@@ -3277,7 +3385,7 @@ impl VelvetDb {
             let mut entries: Vec<MediaItem> = slice
                 .iter()
                 .map(|(k, row, any_anime)| {
-                    Self::materialize_history_entry(k, row.clone(), *any_anime, &payloads)
+                    self.materialize_history_entry(k, row.clone(), *any_anime, &payloads)
                 })
                 .collect();
             entries.sort_by(|a, b| {
@@ -3309,7 +3417,7 @@ impl VelvetDb {
             let keys: Vec<&str> = chunk.iter().map(|(k, _, _)| k.as_str()).collect();
             let payloads = self.fetch_catalog_payloads_for_keys(&keys).await?;
             for (k, row, any_anime) in chunk {
-                let item = Self::materialize_history_entry(k, row.clone(), *any_anime, &payloads);
+                let item = self.materialize_history_entry(k, row.clone(), *any_anime, &payloads);
                 let keep = match section {
                     "anime" => item.kind != MediaKind::Movie && item_is_anime(&item),
                     "tv" => item.kind != MediaKind::Movie && !item_is_anime(&item),
@@ -3372,7 +3480,7 @@ impl VelvetDb {
             let mut batch_entries: Vec<MediaItem> = chunk
                 .iter()
                 .map(|(k, row, any_anime)| {
-                    Self::materialize_history_entry(k, row.clone(), *any_anime, &payloads)
+                    self.materialize_history_entry(k, row.clone(), *any_anime, &payloads)
                 })
                 .collect();
             batch_entries.sort_by(|a, b| {
@@ -3459,7 +3567,11 @@ impl VelvetDb {
                 .await
                 .context("failed to delete watch progress rows")?;
             if !rows.is_empty() {
-                let rows_json = serde_json::to_string(&rows)
+                let snapshot: Vec<_> = rows.iter().map(|row| HistorySnapshotRow {
+                    timer_stopped: self.cache.timer_stopped(row),
+                    progress: row.clone(),
+                }).collect();
+                let rows_json = serde_json::to_string(&snapshot)
                     .context("failed to encode removed watch progress rows")?;
                 conn.execute(
                     r#"
@@ -3517,7 +3629,9 @@ impl VelvetDb {
                     || {
                         {
                             let mut map = write(&self.cache.progress);
+                            let mut timers = write(&self.cache.timer_stops);
                             for alias in &aliases {
+                                timers.retain(|stop| &stop.0 != alias);
                                 map.remove(alias);
                             }
                         }
@@ -3628,15 +3742,23 @@ impl VelvetDb {
             return Ok(None);
         }
 
-        let rows: Vec<WatchProgress> = serde_json::from_str(&rows_json)
+        let snapshot: Vec<HistorySnapshotRow> = serde_json::from_str(&rows_json)
             .context("history removal snapshot contains invalid JSON")?;
+        let timers: HashSet<_> = snapshot
+            .iter()
+            .filter(|r| r.timer_stopped)
+            .map(|r| TimerStop::from(&r.progress))
+            .collect();
+        let rows: Vec<_> = snapshot.into_iter().map(|r| r.progress).collect();
         let kind_hint = kind_hint_for_title(&conn, &title_key, &media_id, &rows).await;
         let snapshot_latest = rows
             .iter()
             .max_by(|a, b| progress_recency_cmp(a, b))
             .cloned()
             .map(|mut p| {
-                normalize_watched(&mut p, kind_hint);
+                if !timers.contains(&TimerStop::from(&p)) {
+                    normalize_watched(&mut p, kind_hint);
+                }
                 p
             });
         let latest_for_title = || {
@@ -3649,7 +3771,7 @@ impl VelvetDb {
                 .max_by(|a, b| progress_recency_cmp(a, b))
                 .cloned()
                 .map(|mut p| {
-                    normalize_watched(&mut p, kind_hint);
+                    self.normalize_watched(&mut p, kind_hint);
                     p
                 })
                 .or_else(|| snapshot_latest.clone())
@@ -3688,10 +3810,11 @@ impl VelvetDb {
             bridge.note_tombstone_lifted(&title_key);
             let mut written = Vec::with_capacity(rows.len());
             for progress in &rows {
-                let changed = upsert_watch_progress_conn(&conn, progress).await?;
+                let timed = timers.contains(&TimerStop::from(progress));
+                let changed = upsert_watch_progress_conn(&conn, progress, timed).await?;
                 if changed > 0 {
                     written.push(progress.clone());
-                    bridge.note_written(progress);
+                    bridge.note_progress(progress, timed);
                 }
             }
             conn.execute(
@@ -3719,7 +3842,7 @@ impl VelvetDb {
                     || {
                         write(&self.cache.tombstones).remove(&title_key);
                         let refs: Vec<&WatchProgress> = written.iter().collect();
-                        self.cache.store_progress_many(&refs);
+                        self.cache.store_progress_many(&refs, &bridge);
                         bridge.publish(&self.cache);
                     },
                 )
@@ -4038,18 +4161,39 @@ async fn run_pragma(conn: &Connection, pragma: &str) -> Result<()> {
     Ok(())
 }
 
+/// Import only. Newest wins, then watched. Resolve remaining ties by
+/// progress and stable metadata so even conflicting exports converge.
+fn import_order(a: &WatchProgress, b: &WatchProgress) -> std::cmp::Ordering {
+    a.last_played
+        .cmp(&b.last_played)
+        .then_with(|| a.watched.cmp(&b.watched))
+        .then_with(|| a.percent.total_cmp(&b.percent))
+        .then_with(|| a.position_secs.total_cmp(&b.position_secs))
+        .then_with(|| {
+            a.duration_secs
+                .partial_cmp(&b.duration_secs)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .then_with(|| a.title.cmp(&b.title))
+        .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+}
+
 /// Insert or update one legacy row: a newer-or-equal `last_played` that
 /// changes anything wins. One cached statement; returns rows changed
 /// (0 when the stored row is newer or identical).
-async fn upsert_watch_progress_conn(conn: &Connection, progress: &WatchProgress) -> Result<u64> {
+async fn upsert_watch_progress_conn(
+    conn: &Connection,
+    progress: &WatchProgress,
+    timer_stopped: bool,
+) -> Result<u64> {
     let season = progress.season.map(i64::from).unwrap_or(-1);
     let episode = progress.episode.map(i64::from).unwrap_or(-1);
     conn.prepare_cached(
         r#"
         INSERT INTO watch_progress (
             media_id, kind, title, season, episode, position_secs, duration_secs,
-            percent, watched, last_played
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            percent, watched, last_played, timer_stopped
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         ON CONFLICT (media_id, season, episode) DO UPDATE SET
             kind = excluded.kind,
             title = excluded.title,
@@ -4057,6 +4201,7 @@ async fn upsert_watch_progress_conn(conn: &Connection, progress: &WatchProgress)
             duration_secs = excluded.duration_secs,
             percent = excluded.percent,
             watched = excluded.watched,
+            timer_stopped = excluded.timer_stopped,
             last_played = excluded.last_played
         WHERE watch_progress.last_played <= excluded.last_played
           AND (
@@ -4064,6 +4209,7 @@ async fn upsert_watch_progress_conn(conn: &Connection, progress: &WatchProgress)
             watch_progress.position_secs != excluded.position_secs OR
             watch_progress.duration_secs IS NOT excluded.duration_secs OR
             watch_progress.percent != excluded.percent OR watch_progress.watched != excluded.watched OR
+            watch_progress.timer_stopped != excluded.timer_stopped OR
             watch_progress.last_played != excluded.last_played
           )
         "#,
@@ -4081,6 +4227,7 @@ async fn upsert_watch_progress_conn(conn: &Connection, progress: &WatchProgress)
         f64::from(progress.percent),
         if progress.watched { 1i64 } else { 0i64 },
         progress.last_played.to_rfc3339(),
+        i64::from(timer_stopped),
     ))
     .await
     .context("failed to upsert watch progress")
@@ -4563,6 +4710,20 @@ async fn commit_or_rollback(conn: &Connection, context: &'static str) -> Result<
     Ok(())
 }
 
+// Older payloads can contain a whole Saved or Continue Watching card.
+// Only the history projection can supply these fields, including after undo.
+fn clear_catalog_progress(item: &mut MediaItem) {
+    item.progress = None;
+    item.watched = false;
+    item.up_next = None;
+}
+
+fn decode_catalog_item(payload: &str) -> serde_json::Result<MediaItem> {
+    let mut item = serde_json::from_str(payload)?;
+    clear_catalog_progress(&mut item);
+    Ok(item)
+}
+
 /// Upsert catalog items on an already-locked connection, merging each incoming
 /// item with any stored row (one batched `SELECT ... IN (...)` per chunk) and
 /// returning the merged items in input order.
@@ -4632,7 +4793,7 @@ async fn upsert_catalog_items_conn(
             Some(existing) => merge_catalog_item(existing, item.clone()),
             None => item.clone(),
         };
-        merged.up_next = None;
+        clear_catalog_progress(&mut merged);
         if item.rating_source == Some(velvet_proto::RatingSource::Tmdb)
             && let Some(tmdb) = item.ids.tmdb
         {
@@ -4872,6 +5033,45 @@ mod tests {
         assert_eq!(saved.percent, 75.0);
 
         let _ = std::fs::remove_file(db_path);
+    }
+
+    #[tokio::test]
+    async fn tied_partial_imports_converge_without_restricting_live_rewinds() {
+        let (db, path) = test_db("import-rewind").await;
+        let early = sample_progress(20.0, false);
+        let mut late = sample_progress(70.0, false);
+        late.last_played = early.last_played;
+        assert_eq!(
+            db.upsert_watch_progress_batch(&[late.clone(), early.clone()])
+                .await
+                .unwrap(),
+            1
+        );
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        assert_eq!(
+            db.upsert_watch_progress_batch(std::slice::from_ref(&early))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.upsert_watch_progress_batch(std::slice::from_ref(&late))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.watch_progress(&early.media_id, None, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .percent,
+            70.0
+        );
+        assert_eq!(db.upsert_watch_progress(&early).await.unwrap(), 1);
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
@@ -7868,6 +8068,44 @@ mod tests {
         assert!(db.get_plan("plan-old").await.unwrap().is_none());
         assert!(db.get_plan("plan-new").await.unwrap().is_some());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn previous_epoch_progress_and_receipts_keep_normal_completion_thresholds() {
+        let dir = temp_path("timer-migration");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("velvet.db");
+        let db = VelvetDb::open(&path).await.unwrap();
+        db.upsert_watch_progress(&sample_progress(94.0, false))
+            .await
+            .unwrap();
+        {
+            let conn = db.lock_write_conn().await.unwrap();
+            for table in ["watch_progress", "watch_receipts"] {
+                conn.execute(format!("ALTER TABLE {table} DROP COLUMN timer_stopped"), ())
+                    .await
+                    .unwrap();
+            }
+            conn.execute(
+                format!("PRAGMA user_version = {}", (SCHEMA_EPOCH - 1) << 16),
+                (),
+            )
+            .await
+            .unwrap();
+        }
+        drop(db);
+        for _ in 0..2 {
+            let db = VelvetDb::open(&path).await.unwrap();
+            assert!(
+                db.watch_progress("movie:693134", None, None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .watched
+            );
+            assert!(db.recent_watch_receipts(HOUSEHOLD_VIEWER, 1).await.unwrap()[0].watched);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
