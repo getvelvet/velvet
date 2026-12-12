@@ -584,11 +584,23 @@ pub(super) fn replace_truth_lead(truth: &str, lead: &str) -> String {
     }
 }
 
+/// Cheap filename/title hint for direct-playable MP4 containers when FFmpeg is absent.
+fn is_likely_direct_mp4(candidate: &StreamCandidate) -> bool {
+    let check = |raw: &str| {
+        let lower = raw.trim().to_ascii_lowercase();
+        let clean = lower.split('?').next().unwrap_or_default();
+        clean.ends_with(".mp4") || clean.ends_with(".m4v")
+    };
+    candidate.filename.as_deref().is_some_and(check) || check(&candidate.raw_title)
+}
+
 /// Prioritize up to 3 cached candidates for browser auto-pick:
-/// 1. Unvetoed, positively scored, predicted browser-playable prints.
-/// 2. Unvetoed, positively scored prints.
-/// 3. Soft-vetoed (`VETO_OVER_RESOLUTION | VETO_OVER_LINK` only) cached prints, lightest first.
-/// 4. Compatibility-vetoed cached prints whose byte probe (`plan_lane`) can verify playability
+/// 1. When FFmpeg is unavailable, likely-MP4 unvetoed predicted-playable prints first so
+///    Direct-playable MP4s are never crowded out by MKVs that would fall back to Handoff.
+/// 2. Unvetoed, positively scored, predicted browser-playable prints.
+/// 3. Unvetoed, positively scored prints.
+/// 4. Soft-vetoed (`VETO_OVER_RESOLUTION | VETO_OVER_LINK` only) cached prints, lightest first.
+/// 5. Compatibility-vetoed cached prints whose byte probe (`plan_lane`) can verify playability
 ///    or offer handoff — NEVER CAM, 3D SBS, ambiguous identity, wrong language/sub, broken
 ///    container/seekability, ordered chapters, or prior failed outcomes.
 ///
@@ -598,6 +610,7 @@ pub(super) fn replace_truth_lead(truth: &str, lead: &str) -> String {
 pub(super) fn browser_shortlist(
     candidates: &[StreamCandidate],
     screen: &ScreenCaps,
+    ffmpeg: bool,
 ) -> Vec<StreamCandidate> {
     const SOFT_BROWSER_VETOS: u32 =
         velvet_ranker::VETO_OVER_RESOLUTION | velvet_ranker::VETO_OVER_LINK;
@@ -614,6 +627,7 @@ pub(super) fn browser_shortlist(
     soft_candidates.sort_by_key(|c| {
         (
             !predict_browser_playable(c, screen),
+            !ffmpeg && !is_likely_direct_mp4(c),
             if c.size_bytes > 0 {
                 c.size_bytes
             } else {
@@ -634,6 +648,17 @@ pub(super) fn browser_shortlist(
             picked.push(cand.clone());
         }
     };
+    if !ffmpeg {
+        for c in candidates.iter().filter(|c| {
+            c.cached
+                && c.veto == 0
+                && c.score > 0
+                && predict_browser_playable(c, screen)
+                && is_likely_direct_mp4(c)
+        }) {
+            push_up_to(c, primary_cap);
+        }
+    }
     for c in candidates
         .iter()
         .filter(|c| c.cached && c.veto == 0 && c.score > 0 && predict_browser_playable(c, screen))
@@ -650,6 +675,17 @@ pub(super) fn browser_shortlist(
         push_up_to(fallback, 3);
     }
     // Refill any remaining slots from unvetoed, then soft-vetoed (lightest first), then probe-resolvable.
+    if !ffmpeg {
+        for c in candidates.iter().filter(|c| {
+            c.cached
+                && c.veto == 0
+                && c.score > 0
+                && predict_browser_playable(c, screen)
+                && is_likely_direct_mp4(c)
+        }) {
+            push_up_to(c, 3);
+        }
+    }
     for c in candidates
         .iter()
         .filter(|c| c.cached && c.veto == 0 && c.score > 0 && predict_browser_playable(c, screen))
@@ -1038,7 +1074,7 @@ async fn start_watch(
             .candidates
             .iter()
             .any(|c| c.cached && (c.veto & velvet_ranker::VETO_OVER_LINK) != 0);
-        browser_shortlist(&resolved.candidates, &request.screen)
+        browser_shortlist(&resolved.candidates, &request.screen, env.ffmpeg)
             .into_iter()
             .map(|c| {
                 let over_cap = (c.veto & velvet_ranker::VETO_OVER_LINK) != 0;
@@ -1182,6 +1218,9 @@ async fn start_watch(
                 if matches!(plan.lane, Lane::Sibling { .. }) {
                     plan = LanePlan {
                         lane: Lane::Handoff,
+                        handoff_reason: plan
+                            .handoff_reason
+                            .or(Some(velvet_proto::HandoffReason::IncompatibleMedia)),
                         truth: plan.truth,
                         print: plan.print,
                         mime: None,
@@ -1191,6 +1230,7 @@ async fn start_watch(
             }
             None => LanePlan {
                 lane: Lane::Handoff,
+                handoff_reason: Some(velvet_proto::HandoffReason::IncompatibleMedia),
                 truth: lanes::handoff_truth(&request.screen),
                 print: String::new(),
                 mime: None,
@@ -1209,7 +1249,12 @@ async fn start_watch(
             winner = Some(candidate_plan);
             break;
         }
-        if fallback_handoff.is_none() {
+        let upgrades_to_ffmpeg_missing = fallback_handoff.as_ref().is_some_and(|prev| {
+            prev.plan.handoff_reason != Some(velvet_proto::HandoffReason::FfmpegMissing)
+                && candidate_plan.plan.handoff_reason
+                    == Some(velvet_proto::HandoffReason::FfmpegMissing)
+        });
+        if fallback_handoff.is_none() || upgrades_to_ffmpeg_missing {
             fallback_handoff = Some(candidate_plan);
         }
     }
@@ -2286,7 +2331,7 @@ mod tests {
                 i32::MIN,
             ),
         ];
-        let picked = browser_shortlist(&candidates, &screen);
+        let picked = browser_shortlist(&candidates, &screen, true);
         assert_eq!(
             picked.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             vec!["overlink"]

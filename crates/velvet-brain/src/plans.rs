@@ -29,7 +29,7 @@ use serde_json::json;
 use velvet_db::PlayheadKey;
 use velvet_db::plans::{CommitDecision, InsertPlan, StoredPlan};
 use velvet_proto::{
-    Audience, CommitRequest, CommitResponse, CommitState, ConnectedDeviceSummary,
+    Audience, CommitRequest, CommitResponse, CommitState, ConnectedDeviceSummary, HandoffReason,
     IDEMPOTENCY_KEY_MAX, PlanIntent, PlanPreconditions, PlanPreview, PlanRequest, PlanResponse,
     PlanRisk, PlanStatus, PlaybackAction, RemoteEvent, ScreenCaps, WatchLane,
 };
@@ -526,6 +526,7 @@ async fn plan_catch_lane(
     let Some(probed) = probe_source(state, source).await else {
         let plan = LanePlan {
             lane: Lane::Handoff,
+            handoff_reason: Some(HandoffReason::IncompatibleMedia),
             truth: lanes::handoff_truth(screen),
             print: String::new(),
             mime: None,
@@ -540,7 +541,9 @@ async fn plan_catch_lane(
     {
         *playlist = lanes::PlaylistKind::Event;
     }
-    if let Lane::Sibling { .. } = plan.lane {
+    if matches!(plan.lane, Lane::Sibling { .. })
+        || plan.handoff_reason == Some(HandoffReason::FfmpegMissing)
+    {
         let others: Vec<SourceRecord> = state
             .watch
             .sources_for_unit(title_key, source.season, source.episode)
@@ -563,6 +566,9 @@ async fn plan_catch_lane(
         }
         plan = LanePlan {
             lane: Lane::Handoff,
+            handoff_reason: plan
+                .handoff_reason
+                .or(Some(HandoffReason::IncompatibleMedia)),
             truth: plan.truth,
             print: plan.print,
             mime: None,
@@ -739,7 +745,7 @@ async fn build_plan(
                 &playback_prefs,
             )
             .await;
-            let (lane, truth, print, source_id) = match &source {
+            let (lane, handoff_reason, truth, print, source_id) = match &source {
                 Some(source) => {
                     let (plan, source_id) = plan_catch_lane(
                         state,
@@ -751,8 +757,12 @@ async fn build_plan(
                         &catch_tracks,
                     )
                     .await;
+                    let wire_lane = plan.lane.wire();
                     (
-                        plan.lane.wire(),
+                        wire_lane,
+                        (wire_lane == WatchLane::Handoff)
+                            .then_some(plan.handoff_reason)
+                            .flatten(),
                         plan.truth,
                         Some(plan.print).filter(|p| !p.is_empty()),
                         Some(source_id),
@@ -760,6 +770,7 @@ async fn build_plan(
                 }
                 None => (
                     WatchLane::Unavailable,
+                    None,
                     "This one only plays on the TV".to_string(),
                     None,
                     None,
@@ -784,6 +795,7 @@ async fn build_plan(
                     },
                     PlanPreview {
                         lane: Some(lane),
+                        handoff_reason,
                         print,
                         start_secs: Some(start),
                         audience: audience.clone(),
@@ -890,6 +902,7 @@ async fn build_plan(
                     },
                     PlanPreview {
                         lane: None,
+                        handoff_reason: None,
                         print: None,
                         start_secs: start,
                         audience: audience.clone(),
@@ -1337,6 +1350,12 @@ async fn start_catch(
                 || matches!(plan.lane, Lane::Sibling { .. })
             {
                 plan.lane = Lane::Handoff;
+                plan.handoff_reason = record
+                    .response
+                    .preview
+                    .handoff_reason
+                    .or(plan.handoff_reason)
+                    .or(Some(HandoffReason::IncompatibleMedia));
             }
             if record.response.preview.lane == Some(WatchLane::Direct)
                 && let Lane::Direct { .. } = plan.lane
@@ -1348,12 +1367,29 @@ async fn start_catch(
             plan.truth = record.response.preview.truth.clone().unwrap_or(plan.truth);
             plan
         }
-        None => LanePlan {
-            lane: Lane::Handoff,
-            truth: lanes::handoff_truth(&screen),
-            print: String::new(),
-            mime: None,
-        },
+        None => {
+            let reason = record
+                .response
+                .preview
+                .handoff_reason
+                .unwrap_or(HandoffReason::IncompatibleMedia);
+            let truth = if record.response.preview.lane == Some(WatchLane::Handoff) {
+                record.response.preview.truth.clone()
+            } else {
+                None
+            }
+            .unwrap_or_else(|| match reason {
+                HandoffReason::FfmpegMissing => lanes::ffmpeg_missing_truth(&screen),
+                _ => lanes::handoff_truth(&screen),
+            });
+            LanePlan {
+                lane: Lane::Handoff,
+                handoff_reason: Some(reason),
+                truth,
+                print: String::new(),
+                mime: None,
+            }
+        }
     };
     let playback_id = uuid::Uuid::new_v4().simple().to_string();
     let source = match &facts {

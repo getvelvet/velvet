@@ -1124,6 +1124,9 @@ impl Session {
             sid: self.sid.clone(),
             playback_id: self.playback_id.clone(),
             lane: plan.lane.wire(),
+            handoff_reason: (plan.lane == Lane::Handoff)
+                .then_some(plan.handoff_reason)
+                .flatten(),
             url,
             playlist,
             mime: plan.mime.clone(),
@@ -2673,6 +2676,7 @@ impl WatchService {
             audio_channels,
             playlist,
             out_dir: scratch.path().to_path_buf(),
+            pace_readrate: info.supports_readrate_initial_burst,
         };
         let argv = supervisor::remux_argv(&args);
         // Recompute remaining budget after tearing down the old generation and binding

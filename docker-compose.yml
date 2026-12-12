@@ -35,9 +35,9 @@ services:
     # ports:
     #   - "7420:7420"
     #
-    # Note: the slim container image does not bundle `yt-dlp`; inline trailers
-    # fall back to Piped/Invidious unless you run a native host install with
-    # `yt-dlp` on PATH.
+    # Note: the container image bundles `ffmpeg` for Watch Here browser/phone
+    # playback, but does not bundle `yt-dlp`; inline trailers fall back to
+    # Piped/Invidious unless you run a native host install with `yt-dlp` on PATH.
 
     # Run as the owner of ./config and ./data. Override when your uid isn't 1000:
     #   VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d
