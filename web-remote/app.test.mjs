@@ -4138,17 +4138,17 @@ test("opt-in Wrestling: hidden with zero discovery calls while off, a fourth Bro
   const discoveryCalls = () => calls.filter((c) => c.url.startsWith("/api/v1/wrestling/discovery"));
   const radio = remote.elementById("browse-section-wrestling");
 
-  // The shipped markup hides Wrestling; the 4-up control stays Movies · Series · Anime · Saved until Wrestling shows (5-up).
+  // The shipped markup hides Wrestling; the single-row segmented control adapts cleanly between 4 and 5 visible sections without hardcoded column offsets.
   const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
   assert.match(html, /<button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="wrestling" id="browse-section-wrestling" hidden>Wrestling<\/button>/);
   assert.match(html, /<section class="setup-library" id="setup-library"[^>]*hidden>/);
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
-  assert.match(css, /\.segmented \{[^}]*grid-template-columns: repeat\(4, minmax\(0, 1fr\)\);/);
-  assert.match(css, /\.segmented::before \{[^}]*width: calc\(\(100% - 20px\) \/ 4\);/);
-  assert.ok(css.includes('.segmented:has(> #browse-section-wrestling:not([hidden])) { grid-template-columns: repeat(5, minmax(0, 1fr)); }'));
-  assert.ok(css.includes('.segmented:has(> #browse-section-wrestling:not([hidden]))::before { width: calc((100% - 24px) / 5); }'));
-  assert.match(css, /\.segmented:has\(> #browse-section-wrestling:not\(\[hidden\]\)\[aria-checked="true"\]\)::before \{\s*transform: translateX\(calc\(300% \+ 12px\)\);/);
-  assert.match(css, /\.segmented:has\(> #browse-section-wrestling:not\(\[hidden\]\)\):has\(> \[data-section="saved"\]\[aria-checked="true"\]\)::before \{\s*transform: translateX\(calc\(400% \+ 16px\)\);/);
+  assert.match(css, /\.segmented \{[^}]*display: flex;[^}]*flex-wrap: nowrap;/);
+  assert.match(css, /\.segmented::before \{[^}]*width: var\(--thumb-w\);[^}]*height: var\(--thumb-h\);/);
+  assert.doesNotMatch(css, /\.segmented::before \{[^}]*bottom:\s*4px;/, "thumb must match only the active button's height, never stretch across the container");
+  assert.match(css, /\.segmented:has\(> #browse-section-wrestling:not\(\[hidden\]\)\) \[role="radio"\] \{[^}]*font-size: 13\.5px;/);
+  assert.match(css, /\.segmented:not\(\[data-thumb-measured="true"\]\)::before \{ display: none; \}/);
+  assert.match(css, /\.segmented:not\(\[data-thumb-measured="true"\]\) \[role="radio"\]\[aria-checked="true"\] \{/);
 
   // Off: hidden before and after the brain answers, and Browse never asks for Wrestling.
   assert.equal(radio.hidden, true);
@@ -6936,4 +6936,88 @@ test("Watch Here and Diagnostics distinguish missing FFmpeg from incompatible me
   await settle();
   await settle();
   assert.match(textOf(remote.elementById("diag-content")), /FFmpeg.*ffmpeg version 5\.1\.9-0\+deb12u1/);
+});
+
+test("Browse category switcher: each section is discretely selectable and the measured highlight tracks only that single button", async () => {
+  const remote = loadRemoteHelpers({
+    fetchImpl: async (url) => {
+      const u = new URL(url, "http://127.0.0.1:7420");
+      if (u.pathname === "/api/v1/discovery") return jsonReply(200, { categories: [{ id: "movies_trending", label: "Trending", section: "movies", group: "trending" }] });
+      if (u.pathname === "/api/v1/anime/discovery") return jsonReply(200, { categories: [{ id: "anime_trending", label: "Trending", section: "anime", group: "trending" }] });
+      if (u.pathname === "/api/v1/wrestling/discovery") return jsonReply(200, { categories: [{ id: "wrestling_this_week", label: "This Week", section: "wrestling", group: "trending" }] });
+      if (u.pathname === "/api/v1/home") return jsonReply(200, { rails: [] });
+      if (u.pathname.startsWith("/api/v1/feed/")) return jsonReply(200, { items: [], has_more: false });
+      return jsonReply(404, {});
+    },
+  });
+  const { api } = remote;
+  const seg = remote.elementById("browse-sections");
+  const makeRadio = (section, id) => {
+    const btn = id ? remote.elementById(id) : remote.sandbox.document.createElement("button");
+    btn.dataset.section = section;
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", section === "movies" ? "true" : "false");
+    btn.tabIndex = section === "movies" ? 0 : -1;
+    btn.hidden = section === "wrestling";
+    return btn;
+  };
+  const buttons = [
+    makeRadio("movies"),
+    makeRadio("tv"),
+    makeRadio("anime"),
+    makeRadio("wrestling", "browse-section-wrestling"),
+    makeRadio("saved"),
+  ];
+  seg.children = buttons;
+  seg.clientLeft = 1;
+  seg.clientTop = 1;
+  seg.scrollLeft = 0;
+  seg.scrollTop = 0;
+  const setStyle = new Map();
+  seg.style.setProperty = (k, v) => setStyle.set(k, v);
+
+  // Unmeasured layout falls back to direct per-button CSS highlight (hides ::before).
+  seg.getBoundingClientRect = () => ({ left: 16, top: 100, width: 358, height: 54 });
+  for (const btn of buttons) btn.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+  api.syncBrowseSectionThumb();
+  assert.equal(seg.dataset.thumbMeasured, "false");
+
+  // Give the 4 visible single-row buttons realistic 390px phone rects.
+  const boxes = {
+    movies: { left: 21, top: 105, width: 88, height: 44 },
+    tv: { left: 113, top: 105, width: 82, height: 44 },
+    anime: { left: 199, top: 105, width: 85, height: 44 },
+    saved: { left: 288, top: 105, width: 81, height: 44 },
+  };
+  for (const btn of buttons) {
+    btn.getBoundingClientRect = () => (btn.hidden ? { left: 0, top: 0, width: 0, height: 0 } : boxes[btn.dataset.section]);
+  }
+
+  for (const section of ["movies", "tv", "anime", "saved"]) {
+    api.selectSection(section, { force: true });
+    const checked = buttons.filter((b) => b.getAttribute("aria-checked") === "true").map((b) => b.dataset.section);
+    const focusable = buttons.filter((b) => b.tabIndex === 0).map((b) => b.dataset.section);
+    assert.deepEqual(checked, [section], `only ${section} should be checked`);
+    assert.deepEqual(focusable, [section], `only ${section} should be focusable`);
+    assert.equal(seg.dataset.thumbMeasured, "true");
+    assert.equal(setStyle.get("--thumb-x"), `${(boxes[section].left - 17).toFixed(1)}px`);
+    assert.equal(setStyle.get("--thumb-y"), "4.0px");
+    assert.equal(setStyle.get("--thumb-w"), `${boxes[section].width.toFixed(1)}px`);
+    assert.equal(setStyle.get("--thumb-h"), "44.0px");
+    assert.equal(setStyle.get("--thumb-o"), "1");
+  }
+
+  // Enabling and then disabling Wrestling while selected cleanly returns exclusive selection to Movies.
+  boxes.wrestling = { left: 210, top: 105, width: 77, height: 44 };
+  api.applyWrestling({ enabled: true, rev: 1 });
+  api.selectSection("wrestling", { force: true });
+  assert.deepEqual(buttons.filter((b) => b.getAttribute("aria-checked") === "true").map((b) => b.dataset.section), ["wrestling"]);
+  assert.equal(setStyle.get("--thumb-x"), `${(boxes.wrestling.left - 17).toFixed(1)}px`);
+  assert.equal(setStyle.get("--thumb-w"), "77.0px");
+
+  api.applyWrestling({ enabled: false, rev: 2 });
+  assert.equal(remote.elementById("browse-section-wrestling").hidden, true);
+  assert.deepEqual(buttons.filter((b) => b.getAttribute("aria-checked") === "true").map((b) => b.dataset.section), ["movies"]);
+  assert.equal(setStyle.get("--thumb-x"), `${(boxes.movies.left - 17).toFixed(1)}px`);
+  assert.equal(setStyle.get("--thumb-w"), "88.0px");
 });
