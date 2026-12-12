@@ -482,13 +482,15 @@ class VelvetPlaybackController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            Log.w(TAG, "Playback error ${error.errorCodeName}", error)
+            // Never pass the exception itself: its cause chain carries the stream URL and capability.
+            val described = PlaybackErrors.describe(error.errorCodeName, error.message, error.cause?.message)
+            Log.w(TAG, PlaybackErrors.logLine(error.errorCodeName, error.message, error.cause?.message))
             if (retryWithoutVolumeLeveling(error)) return
             val failedMode = mode
             val failedSession = session
             // A trailer failing says nothing about the feature, so only features are kept.
             if (failedMode == Mode.MEDIA) {
-                telemetry.onError(PlaybackErrors.describe(error.errorCodeName, error.message, error.cause?.message))
+                telemetry.onError(described)
                 logMediaState("playback_error", "error_code" to error.errorCodeName)
                 if (listener.canFallbackFromMediaError()) {
                     holdMediaForFallback()

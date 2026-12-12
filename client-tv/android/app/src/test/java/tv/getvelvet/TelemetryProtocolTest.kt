@@ -181,6 +181,24 @@ class TelemetryProtocolTest {
     }
 
     @Test
+    fun playerErrorLogLineCarriesNoMediaCapability() {
+        val line = PlaybackErrors.logLine(
+            "ERROR_CODE_IO_BAD_HTTP_STATUS",
+            "Response code: 403",
+            "Unable to open http://192.168.1.5:7420/api/v1/addons/media/r1?t=CAPABILITY123 " +
+                "and /api/v1/adapters/media/u1?t=RELCAP&c=COMPANION9 sync=SYNC77",
+        )
+        assertTrue(line, line.startsWith("Playback error ERROR_CODE_IO_BAD_HTTP_STATUS: Response code: 403"))
+        for (secret in listOf("CAPABILITY123", "RELCAP", "COMPANION9", "SYNC77", "192.168.1.5")) {
+            assertFalse(line, line.contains(secret))
+        }
+        assertEquals(
+            "/media/u1?t=<redacted>&c=<redacted> sync=<redacted> format=mkv",
+            PlaybackErrors.sanitize("/media/u1?t=RELCAP&c=COMPANION9 sync=SYNC77 format=mkv"),
+        )
+    }
+
+    @Test
     fun errorsFallBackToTheCodeAndAreCapped() {
         assertEquals("ERROR_CODE_DECODING_FAILED", PlaybackErrors.describe("ERROR_CODE_DECODING_FAILED", null, "  "))
         assertEquals("ERROR_CODE_TIMEOUT", PlaybackErrors.describe("ERROR_CODE_TIMEOUT", "ERROR_CODE_TIMEOUT"))

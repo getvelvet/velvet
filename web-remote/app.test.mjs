@@ -31,6 +31,7 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
       removeAttribute(name) { attrs.delete(name); },
       classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
       children: [],
+      get childElementCount() { return this.children.length; },
       style: { setProperty() {}, removeProperty() {} },
       dataset: {},
       querySelector() { return noopEl(); },
@@ -626,6 +627,22 @@ test("playFields sends season and episode only as a valid pair", () => {
   assert.equal(api.formatEpisodeTag(0, null), "Specials");
 });
 
+test("addon sample lines keep the brain’s advice and explain skipped streams", () => {
+  const { api } = loadRemoteHelpers();
+  assert.equal(api.addonSampleLine({}), null);
+  assert.equal(api.addonSampleLine({ sample_streams: 0, sample_torrents: 0 }), "Sample search: 0 streams · 0 torrents");
+  for (const [key, reason, warning] of [
+    ["nzb_only", "NZB only", "In AIOStreams, use the AIOStreams service instead of NNTP."],
+    ["base_url_mismatch", "on a different host", "Add the addon to Velvet under the address AIOStreams itself uses (its BASE_URL)."],
+    ["login", "with a login", "Turn on AIOStreams' proxy for that service, so AIOStreams serves it."],
+  ]) {
+    const line = api.addonSampleLine({ sample_streams: 2, sample_links: 1, [`sample_${key}`]: 1, warning });
+    assert.equal(line, `Sample search: 2 streams · 1 debrid link · 1 ${reason}. ${warning}`);
+  }
+  assert.equal(api.addonSampleLine({ sample_streams: 3, sample_no_size: 1, sample_unreachable: 2, sample_login: 0 }),
+    "Sample search: 3 streams · 1 without a size · 2 unreachable");
+});
+
 test("stremio:// manifest links normalize to https and nothing else changes", () => {
   const { api } = loadRemoteHelpers();
   assert.equal(api.normalizeAddonUrl("stremio://torrentio.strem.fun/manifest.json"), "https://torrentio.strem.fun/manifest.json");
@@ -732,6 +749,11 @@ test("printBadges and readinessSteps summarize prints and setup", () => {
   const status = { slots: [{ role: "catalog", slot: "tmdb", configured: true }] };
   assert.deepEqual(plain(api.readinessSteps(status, [{ online: false }], 1)).map((s) => s.done), [true, true, false]);
   assert.deepEqual(plain(api.readinessSteps(status, [{ online: true }], 0)).map((s) => s.done), [true, false, true]);
+  const playback = { ...status, playback_addon_configured: true, scraper_plugin_installed: false, debrid_plugin_installed: false };
+  assert.equal(api.readinessSteps(playback, [], 0)[1].done, true, "locked list still shows playback");
+  assert.equal(api.needsProviderPack(playback), false);
+  assert.equal(api.readinessSteps({ ...status, playback_addon_configured: false }, [], 1)[1].done, false,
+    "a subtitle or info-hash addon cannot supply playback by itself");
 });
 
 test("shared prose without a link waits for an explicit Search", async () => {
@@ -6479,6 +6501,71 @@ test("D5-07: Settings Preferences TV Audio Output hydrates from device_list, sur
   api.renderPreferences();
   const cardIds = remote.elementById("prefs-tv-audio-list").children.map((c) => c.children[0].children[0].textContent);
   assert.ok(cardIds.includes("Bedroom"), "newly connected TV must appear in Preferences even after Diagnostics loaded");
+});
+
+test("saving the last playback addon completes setup and relocks without reporting a rejected link", async () => {
+  let saved = false;
+  const addon = { id: "aio", name: "AIOStreams", playback_links: true, status: "ok" };
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, {
+      needs_setup: !saved,
+      setup_token_required: saved,
+      setup_unlocked: !saved,
+      playback_addon_configured: saved,
+      slots: [{ slot: "tmdb", label: "TMDb", role: "catalog", auth_mode: "api_key", configured: true }],
+    }),
+    "GET /api/v1/setup/addons": () => saved
+      ? jsonReply(401, { code: "SETUP_TOKEN_INVALID" })
+      : jsonReply(200, { addons: [] }),
+    "POST /api/v1/setup/addons": () => {
+      saved = true;
+      return jsonReply(200, { addon, persisted: true, validated: true });
+    },
+  }, { token: "a".repeat(64) });
+  api.openSetupSheet("setup");
+  await settle();
+  assert.equal(api.setupView.unlocked, true);
+  const groups = remote.elementById("setup-groups");
+  const section = findAll(groups, (node) => node.id === "addon-section")[0];
+  findAll(section, (node) => node.textContent === "Add addon")[0].dispatch("click");
+  const input = findAll(section, (node) => node.id === "addon-url")[0];
+  input.value = "https://example.invalid/manifest.json";
+  byClass(section, "secret-form")[0].dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(saved, true);
+  assert.equal(input.value, "");
+  assert.equal(api.setupView.status.needs_setup, false);
+  assert.equal(api.setupView.unlocked, false);
+  assert.equal(remote.elementById("setup-token-gate").hidden, false);
+  assert.equal(remote.elementById("setup-token-error").hidden, true);
+  assert.equal(calls.filter((c) => c.method === "GET" && c.url === "/api/v1/setup/addons").length, 1);
+});
+
+test("Diagnostics shows only the latest known addon link result and keeps playback separate from catalog setup", async () => {
+  const { remote, api, calls } = sourcesRemote({
+    "GET /api/v1/diagnostics": () => jsonReply(200, {
+      brain_name: "Living Room Brain", needs_setup: true, builtin_scrapers: false,
+      slots: [{ role: "catalog", slot: "tmdb", configured: false }],
+      addons: [
+        { id: "aio", playback_links: true, recent_plays: [
+          { code: "ADDON_RATE_LIMITED", age_secs: 123, message: "private upstream text" },
+          { code: "ADDON_ACCOUNT", age_secs: 500 },
+        ] },
+        { id: "other", recent_plays: [{ code: "RESOLVED", age_secs: 0 }] },
+        { id: "unknown", recent_plays: [{ code: "private upstream text", age_secs: 1 }] },
+        { id: "bad-age", recent_plays: [{ code: "ADDON_ACCOUNT", age_secs: "private upstream text" }] },
+        { id: "old" },
+      ],
+    }),
+  });
+  api.setActiveSetupTab("diagnostics", { load: true });
+  await settle();
+  const text = textOf(remote.elementById("diag-content"));
+  assert.match(text, /ADDON_RATE_LIMITED · 2m ago\. Wait a few minutes/);
+  assert.match(text, /Video link resolved just now/);
+  assert.match(text, /Add a TMDb key/);
+  assert.doesNotMatch(text, /ADDON_ACCOUNT|private upstream|playback provider|Debrid provider/);
+  assert.equal(calls.filter((call) => call.url.includes("probe")).length, 0);
 });
 
 test("Diagnostics renders Media servers card with Needs attention pill, Degraded status, adapter next steps, and plain-text escaping", async () => {

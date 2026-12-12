@@ -36,7 +36,7 @@ const GUIDES: Guide[] = [
     summary: "Add your stream and subtitle addons once and every screen can use them.",
     lede: "Add the addon links you already use. Your home computer finds the streams and picks the version each TV can play.",
     document: "STREMIO.md",
-    keep: "Your stream and subtitle addons, including AIOStreams, Comet, MediaFusion, and Torrentio setups. Whether an addon works depends on what it returns, so try your usual ones first.",
+    keep: "Compatible stream and subtitle addons, including AIOStreams, Comet, MediaFusion, and Torrentio. For Usenet, choose the AIOStreams service so your instance serves the video. Velvet can’t play a bare NZB.",
     get: "It’s fast. Your home computer does the heavy work and the TV app is native, so menus run at 60 fps and streams start right away, even on a cheap stick. You also set sources up once instead of on every device. Velvet is smart about which copy to play: it picks the one that fits each TV’s picture and sound, and keeps your place across screens. Your phone is the remote and the keyboard, and Watch Here plays in its browser.",
     setup: "Install Velvet on a computer that stays on. Paste your addon link under Stream Sources on the setup page, then connect a TV or open the phone remote. If the addon returns torrents instead of ready-to-play links, you also need a playback provider connected in Velvet.",
     know: "Velvet doesn’t import your Stremio account, addon list, saved titles, or watch history, and it only uses the stream and subtitle parts of an addon. Addon links can contain your account keys, so paste them into the setup page and nowhere else.",
@@ -100,7 +100,7 @@ const GUIDES: Guide[] = [
     keep: "Your storage and your files. Local folders work on Linux, macOS, and Windows. Network shares need to be mounted on the Velvet computer, and WebDAV connects as a server.",
     get: "Fast browsing on every screen. Your home computer does the indexing and the TV app is native, so menus run at 60 fps, even on a cheap stick. You can browse your files next to any other sources you add, and Velvet remembers where you stopped. Your phone is the remote, or the player with Watch Here.",
     setup: "Install Velvet on a computer that stays on, add the folder on the setup page, and give Velvet permission to read it. Removable drives have their own setting. A WebDAV server with a public address goes under Media Servers. One on your home network has to be added on the Velvet computer itself, with private-network access turned on there.",
-    know: "Your storage has to stay connected. Velvet doesn’t download or organize files, so there’s no Radarr, Sonarr, or Usenet integration. Each screen has to support the original video format: Watch Here can adapt audio for a browser, but not video. WebDAV progress stays in Velvet and isn’t sent back to WebDAV.",
+    know: "Your storage has to stay connected. Velvet doesn’t manage downloads or organize files. You can play Usenet video served by AIOStreams. Each screen has to support the original video format: Watch Here can adapt audio for a browser, but not video. WebDAV progress stays in Velvet and isn’t sent back to WebDAV.",
   },
 ];
 

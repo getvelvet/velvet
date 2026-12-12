@@ -328,6 +328,7 @@ pub struct AdaptersService {
     pub(crate) byte_truth: byte_truth::ByteTruthCache,
     uid_key: hmac::Key,
     brain_id: String,
+    pub(crate) relay_limits: Arc<crate::relay::RelayLimits>,
     pub http: AdapterHttp,
     pub tickets: AdapterTickets,
     next_generation: AtomicU64,
@@ -335,7 +336,7 @@ pub struct AdaptersService {
     sync_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// Per-adapter cap on concurrent upstream requests issued by inventory
     /// syncs (crawl pages, PROPFINDs, artwork). Deliberately separate from the
-    /// playback `per_adapter_relays` so a sync can never starve playback.
+    /// playback relay limits so a sync can never starve playback.
     sync_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
     publish_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     sync_receipts: Mutex<HashMap<String, AdapterSyncReceipt>>,
@@ -404,6 +405,7 @@ impl AdaptersService {
             byte_truth: byte_truth::ByteTruthCache::default(),
             uid_key: hmac::Key::new(hmac::HMAC_SHA256, &uid_key_bytes),
             brain_id,
+            relay_limits: Arc::new(crate::relay::RelayLimits::new()),
             http: AdapterHttp::new()?,
             tickets: AdapterTickets::new()?,
             next_generation: AtomicU64::new(1),

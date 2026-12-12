@@ -30,6 +30,10 @@ pub struct AddOptions {
     pub id: String,
     pub name: Option<String>,
     pub allow_private_network: bool,
+    /// Let the addon's own engine stream torrents (`docs/AIOSTREAMS.md`,
+    /// section 9). Like the private-network opt-in, only this command on
+    /// the brain host can set it.
+    pub allow_p2p_engine: bool,
     pub timeout_ms: Option<u64>,
     pub validate: bool,
 }
@@ -304,6 +308,7 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
     let mut warnings = Vec::new();
     let mut manifest_name = None;
     let mut validated = None;
+    let mut playback_links = false;
     if options.validate {
         let prober = AddonProber::new()?;
         let probe = prober.probe(&url, scope).await.map_err(|err| match err {
@@ -314,17 +319,13 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
         })?;
         manifest_name = probe.name;
         validated = Some(true);
-        if let Ok(sample) = prober
-            .sample(&url, scope, addon_timeout(options.timeout_ms))
-            .await
-            && sample.streams > 0
-            && sample.torrents == 0
-            && sample.links == 0
+        if probe.has_streams
+            && let Ok(sample) = prober
+                .sample(&url, scope, addon_timeout(options.timeout_ms))
+                .await
         {
-            warnings.push(format!(
-                "The addon returned {} streams but none are playable in Velvet: no torrents and no debrid links with a known size. Check the addon's configuration.",
-                sample.streams
-            ));
+            playback_links = sample.links > 0;
+            warnings.extend(sample.unplayable_warning());
         }
     }
     let addon = AddonSecret {
@@ -335,6 +336,8 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
             .and_then(sanitize_label)
             .or(manifest_name),
         allow_private_network: options.allow_private_network,
+        allow_p2p_engine: options.allow_p2p_engine,
+        playback_links,
         timeout_ms: options.timeout_ms,
         ..Default::default()
     };

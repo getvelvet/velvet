@@ -419,6 +419,9 @@ fn to_ms(ticks: u64, scale_ns: u64) -> Option<i64> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::indexed_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::super::super::model::SubCodec;
     use super::*;
@@ -552,6 +555,10 @@ mod tests {
             }
         }
         panic!("reader never settled: {windows:?}")
+    }
+
+    pub(crate) fn indexed_fixture() -> Vec<u8> {
+        remux(1_000_000, &standard_points(), 1 << 20).bytes
     }
 
     fn standard_points() -> Vec<Vec<u8>> {

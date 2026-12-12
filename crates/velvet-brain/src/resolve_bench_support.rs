@@ -91,8 +91,10 @@ pub async fn probe_adapter_play(
     playback_id: &str,
 ) -> Option<Arc<ProbedSource>> {
     let source = state.watch.source(playback_id)?;
-    let (adapter, service) = source.adapter()?;
-    plans::probe_adapter(adapter, service).await
+    match source.origin() {
+        SourceOrigin::Adapter { source, adapters } => plans::probe_adapter(source, adapters).await,
+        SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Addon { .. } => None,
+    }
 }
 
 /// Set candidate cache parameters on a fresh replay instance.

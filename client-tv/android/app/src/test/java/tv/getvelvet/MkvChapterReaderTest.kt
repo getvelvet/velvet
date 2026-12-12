@@ -155,6 +155,11 @@ class MkvChapterReaderTest {
             val before = rangeCalls
             assertTrue(MkvChapterReader.fetchChapters(server.url("/movie.mp4").toString(), client).isEmpty())
             assertEquals(before, rangeCalls)
+
+            // A brain addon relay serving the same file gets no chapter requests at all.
+            val relay = server.url("/api/v1/addons/media/0123456789abcdef?t=grant").toString()
+            assertTrue(MkvChapterReader.fetchChapters(relay, client).isEmpty())
+            assertEquals(before, rangeCalls)
         } finally {
             server.shutdown()
         }
@@ -471,5 +476,70 @@ class MkvChapterReaderTest {
         assertEquals(3, MkvChapterReader.displayLanguageRank(listOf("ita")))
         // "enm" (Middle English) is not English for a chapter list.
         assertEquals(3, MkvChapterReader.displayLanguageRank(listOf("enm")))
+    }
+
+    // ---- Brain addon relays (docs/AIOSTREAMS.md, section 6) ------------------------------------
+
+    @Test
+    fun brainAddonMediaUrlsAreKnownByPathOnAnyHost() {
+        for (url in listOf(
+            "http://192.168.1.20:7420/api/v1/addons/media/abc123?t=grant",
+            "https://brain.example.ts.net/api/v1/addons/media/abc123?t=grant",
+            "http://[fd00::1]:7420/api/v1/addons/media/abc123",
+            "HTTP://BRAIN.LAN:7420/api/v1/addons/media/abc123",
+        )) {
+            assertTrue(url, BrainUrls.isAddonMediaUrl(url))
+        }
+        for (url in listOf(
+            null,
+            "",
+            "not a url",
+            "/api/v1/addons/media/abc123",
+            "http://192.168.1.20:7420/api/v1/streams/lan/abc123",
+            "http://192.168.1.20:7420/api/v1/addons/media",
+            "http://192.168.1.20:7420/api/v1/addons/mediax/abc123",
+            "http://192.168.1.20:7420/x/api/v1/addons/media/abc123",
+            "https://cdn.example/dl/movie.mkv?next=/api/v1/addons/media/abc123",
+            "https://cdn.example/dl/movie.mkv#/api/v1/addons/media/abc123",
+        )) {
+            assertFalse(url.toString(), BrainUrls.isAddonMediaUrl(url))
+        }
+    }
+
+    @Test
+    fun chapterProbeSkipsAddonRelaysAndJudgesOtherUrlsAsBefore() {
+        assertFalse(MkvChapterReader.isProbeEligibleUrl("http://brain.lan:7420/api/v1/addons/media/abc123?t=grant"))
+        assertFalse(MkvChapterReader.isProbeEligibleUrl("http://brain.lan:7420/api/v1/addons/media/movie.mkv"))
+        assertTrue(MkvChapterReader.isProbeEligibleUrl("http://brain.lan:7420/api/v1/streams/lan/abc123"))
+        assertTrue(MkvChapterReader.isProbeEligibleUrl("https://cdn.example/dl/abc123?token=x"))
+        assertTrue(MkvChapterReader.isProbeEligibleUrl("https://cdn.example/dl/movie.mkv"))
+        assertFalse(MkvChapterReader.isProbeEligibleUrl("https://cdn.example/dl/movie.mp4"))
+    }
+
+    private fun armed(url: String, isLanUrl: Boolean = MkvIgnitionController.isLocalLanStreamUrl(url)) =
+        MkvIgnitionController.ArmedSession(
+            url = url,
+            capsuleKey = null,
+            isMkv = true,
+            isLanUrl = isLanUrl,
+            fastStartEnabled = false,
+            cachedCapsule = null,
+        )
+
+    @Test
+    fun mkvIgnitionNeitherDrainsNorPreopensAnAddonRelay() {
+        val relay = armed("http://brain.lan:7420/api/v1/addons/media/abc123?t=grant")
+        assertTrue(relay.isAddonRelay)
+        assertFalse(relay.drainsBoundedRemainder)
+        assertFalse(relay.mayPreopen)
+
+        // Everything else is as before: a LAN brain stream skips only the drain, a CDN does both.
+        val lan = armed("http://brain.lan:7420/api/v1/streams/lan/abc123")
+        assertFalse(lan.isAddonRelay)
+        assertFalse(lan.drainsBoundedRemainder)
+        assertTrue(lan.mayPreopen)
+        val cdn = armed("https://cdn.example/dl/movie.mkv")
+        assertTrue(cdn.drainsBoundedRemainder)
+        assertTrue(cdn.mayPreopen)
     }
 }

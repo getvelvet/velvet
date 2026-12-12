@@ -28,7 +28,7 @@ use velvet_proto::{
     Audience, AudienceKind, PlaybackAction, RemoteEvent, WatchLeaseState, WatchProgress,
 };
 
-use crate::watch::{Session, SourceRecord};
+use crate::watch::{Session, SourceOrigin, SourceRecord};
 use crate::{BrainState, ClientAccess};
 
 /// Lease owners that are not TVs carry this prefix on `owner_device`.
@@ -235,7 +235,7 @@ fn lease_state(playhead: &Playhead) -> WatchLeaseState {
 
 /// A source the brain resolved itself (never a client-supplied URL).
 pub(crate) struct ResolvedSource {
-    pub origin: crate::watch::SourceOrigin,
+    pub origin: SourceOrigin,
     pub filename: Option<String>,
     pub size_bytes: Option<u64>,
     pub info_hash: Option<String>,
@@ -397,6 +397,8 @@ pub(crate) async fn progress(
         let caller_owner = principal.enrolled().then_some(principal.id.as_str());
         if report.playback_stopped {
             state.preflight.debrid_routes.release_for(id, caller_owner);
+            // The same stop ends a play of a stream relayed for an addon.
+            state.release_addon_play(id, caller_owner);
         } else {
             state.preflight.debrid_routes.renew_for(id, caller_owner);
         }
@@ -466,9 +468,14 @@ pub(crate) async fn progress(
                 .source(pid)
                 .or_else(|| state.watch.session_source_by_playback_id(pid))
         }) {
-        Some(src) => match src.adapter() {
-            Some((a, _)) => (Some((a.adapter_id.clone(), a.item_uid.clone())), false),
-            None => (None, true), // Debrid or local disk play: never scrobble to an external adapter.
+        Some(src) => match src.origin() {
+            SourceOrigin::Adapter { source, .. } => (
+                Some((source.adapter_id.clone(), source.item_uid.clone())),
+                false,
+            ),
+            SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Addon { .. } => {
+                (None, true)
+            }
         },
         None => (None, false),
     };
@@ -799,35 +806,43 @@ pub(crate) async fn source_subtitles(
     preferred_subtitle_lang: Option<&str>,
     peer: Option<std::net::IpAddr>,
 ) -> Option<Vec<velvet_proto::ExternalSubtitle>> {
-    if let Some(local) = source.local() {
-        let sidecars = state
-            .db
-            .local_sidecars(&local.file.file_id)
-            .await
-            .unwrap_or_default();
-        let langs = [
-            preferred_subtitle_lang.unwrap_or("en").to_string(),
-            "en".into(),
-        ];
-        return Some(crate::local::stream::subtitles_for(
-            &state.local.tickets,
-            local,
-            &sidecars,
-            &langs,
-        ));
-    }
-    if let Some((adapter_src, adapters)) = source.adapter() {
-        let langs = [
-            preferred_subtitle_lang.unwrap_or("en").to_string(),
-            "en".into(),
-        ];
-        if let Ok(tracks) = adapters
-            .subtitle_tracks(&state.db, &adapter_src.variant_uid, &langs)
-            .await
-            && !tracks.is_empty()
-        {
-            return Some(tracks);
+    match source.origin() {
+        SourceOrigin::Local(local) => {
+            let sidecars = state
+                .db
+                .local_sidecars(&local.file.file_id)
+                .await
+                .unwrap_or_default();
+            let langs = [
+                preferred_subtitle_lang.unwrap_or("en").to_string(),
+                "en".into(),
+            ];
+            return Some(crate::local::stream::subtitles_for(
+                &state.local.tickets,
+                local,
+                &sidecars,
+                &langs,
+            ));
         }
+        SourceOrigin::Adapter {
+            source: adapter,
+            adapters,
+        } => {
+            let langs = [
+                preferred_subtitle_lang.unwrap_or("en").to_string(),
+                "en".into(),
+            ];
+            if let Ok(tracks) = adapters
+                .subtitle_tracks(&state.db, &adapter.variant_uid, &langs)
+                .await
+                && !tracks.is_empty()
+            {
+                return Some(tracks);
+            }
+        }
+        // The ordinary search by title. A relayed addon stream has no
+        // sidecar files, and no hash or URL for a Cue-Clock lease below.
+        SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => {}
     }
     let (kind, imdb, tmdb, season, episode) = state
         .subtitle_coordinates_for_media(media_id, season, episode)
@@ -850,17 +865,22 @@ pub(crate) async fn source_subtitles(
     let Ok(mut response) = state.search_subtitles_for_peer(request.clone(), peer).await else {
         return None;
     };
+    // Subtitle sync reads the stream by its URL: only a source that has one
+    // or is the brain's own file gets a lease.
     if peer.is_some()
+        && source.addon_relay().is_none()
         && let (Some(hash), Some(key)) = (source.info_hash.as_deref(), source.file_key)
         && source.demuxer() == "matroska"
     {
-        state.subsync.remember_stream(
-            &crate::preflight::normalize_hash(hash),
-            key,
-            peer,
-            source.url(),
-            source.headers(),
-        );
+        if let Some(http) = source.http() {
+            state.subsync.remember_stream(
+                &crate::preflight::normalize_hash(hash),
+                key,
+                peer,
+                http.url,
+                http.headers,
+            );
+        }
         state
             .lease_subtitle_sync(&request, &mut response.subtitles, peer)
             .await;

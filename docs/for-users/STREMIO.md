@@ -14,12 +14,14 @@ Your Velvet Brain handles source discovery and ranks versions for each TV's pict
 
 Install the Brain on a computer that stays on. Open Velvet's private setup page and add your compatible addon under **Stream Sources**. Connect a TV or open the Phone Remote.
 
-An addon that returns ready-to-play links uses the account configured with that addon. An addon that returns torrent results needs a compatible playback provider configured in Velvet as well.
+An addon that returns video links uses the account you set up with it. For Usenet, follow the [AIOStreams setup and playback check](AIOSTREAMS.md). Choose the **AIOStreams** service so the addon serves the video. The **NNTP** option alone sends an NZB that Velvet can’t play.
+
+An addon that returns torrent hashes needs a compatible playback provider configured in Velvet as well.
 
 ## What to know before switching
 
 Connecting an addon doesn't import your Stremio account, addon list, saved titles, or watch history. Velvet uses supported stream and subtitle resources from the addons you add; it doesn't reproduce every Stremio addon feature.
 
-Keep addon links private: they can contain account credentials. Enter them directly in Velvet's setup page.
+Keep addon links private. They can contain account credentials. Enter them directly in Velvet's setup page.
 
 [Install Velvet](https://getvelvet.tv/#install) · [Addon compatibility and setup](../PLUGINS.md#custom-stremio-addons) · [Other setups](../FOR-YOUR-SETUP.md)

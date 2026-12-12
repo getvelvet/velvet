@@ -894,6 +894,56 @@
     });
   };
 
+  // The play request waits on the brain's own 40 s addon deadline, so it gets a little longer.
+  var PLAY_TIMEOUT_MS = 50000;
+  var MAX_ERROR_BODY_CHARS = 4096;
+
+  function cleanErrorText(value) {
+    if (typeof value !== "string") return null;
+    var text = value.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]/g, function (ch) {
+      return /\s/.test(ch) ? " " : "";
+    }).replace(/\s+/g, " ").trim();
+    if (text.length > 240) text = text.slice(0, 240).trim();
+    return text || null;
+  }
+
+  // Copies the brain's `{ code, error, hint }` onto a failed request's error. `message` and
+  // `status` stay as they were, so callers that only look at those see no change.
+  function readBrainError(err, body) {
+    var parsed = null;
+    if (typeof body === "string" && body && body.length <= MAX_ERROR_BODY_CHARS) {
+      try { parsed = JSON.parse(body); } catch (_) { parsed = null; }
+    }
+    if (!parsed || typeof parsed !== "object") return err;
+    if (typeof parsed.code === "string" && /^[A-Z0-9_]{1,64}$/.test(parsed.code)) err.code = parsed.code;
+    var message = cleanErrorText(parsed.error);
+    var hint = cleanErrorText(parsed.hint);
+    if (message) err.serverMessage = message;
+    if (hint) err.hint = hint;
+    return err;
+  }
+
+  // Rejects with `err.timeout = true` after `timeoutMs`, aborting the fetch where the TV can.
+  function withTimeout(promise, timeoutMs, ctrl) {
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        if (ctrl) {
+          try { ctrl.abort(); } catch (_) {}
+        }
+        var err = new Error("Brain request timed out");
+        err.timeout = true;
+        reject(err);
+      }, timeoutMs);
+      promise.then(function (val) {
+        clearTimeout(timer);
+        resolve(val);
+      }, function (err) {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+  }
+
   BrainClient.prototype.requestRaw = function (path, opts) {
     var self = this;
     if (!this.baseUrl) return Promise.reject(new Error("Brain not connected"));
@@ -927,7 +977,10 @@
       signal: o.signal
     };
     if (o.keepalive) fetchOpts.keepalive = true;
-    return fetch(resolved.href, fetchOpts).then(function (r) {
+    var timeoutMs = o.timeoutMs > 0 ? o.timeoutMs : 0;
+    var ctrl = timeoutMs && !o.signal && typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (ctrl) fetchOpts.signal = ctrl.signal;
+    var pending = fetch(resolved.href, fetchOpts).then(function (r) {
       if (r.status === 401 && sameOrigin) {
         self.requireAuth = true;
         self._emitStatus();
@@ -935,10 +988,15 @@
       if (!r.ok) {
         var err = new Error("HTTP " + r.status);
         err.status = r.status;
-        throw err;
+        return r.text().then(function (body) {
+          throw readBrainError(err, body);
+        }, function () {
+          throw err;
+        });
       }
       return r.text();
     });
+    return timeoutMs ? withTimeout(pending, timeoutMs, ctrl) : pending;
   };
 
   BrainClient.prototype.requestJson = function (path, opts) {
@@ -1304,7 +1362,7 @@
     var payload = extend(req, {
       device_id: this.deviceProfile ? this.deviceProfile.device_id : undefined
     });
-    return this.postJson("/api/v1/streams/play", payload);
+    return this.postJson("/api/v1/streams/play", payload, { timeoutMs: PLAY_TIMEOUT_MS });
   };
 
   BrainClient.prototype.releaseStream = function (leaseId, keepalive) {

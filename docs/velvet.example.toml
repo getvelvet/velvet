@@ -70,7 +70,7 @@ online = true
 # VELVET_MDBLIST_API_KEY, VELVET_PREMIUMIZE_API_KEY, VELVET_REALDEBRID_API_KEY,
 # VELVET_TORBOX_API_KEY, VELVET_ALLDEBRID_API_KEY
 # Custom Stremio addons: VELVET_ADDON_<ID>_URL (plus _NAME, _TIMEOUT_MS,
-# _ALLOW_PRIVATE_NETWORK), where <ID> is the addon id upper-cased with `_`
+# _ALLOW_PRIVATE_NETWORK, _PLAYBACK_LINKS, _ALLOW_P2P_ENGINE). Uppercase the id and use `_`
 # for `-` (home-comet -> VELVET_ADDON_HOME_COMET_URL). Prefer secrets.toml:
 # env values show up in systemd unit files, launchd plists, and `docker inspect`.
 path = "./secrets.toml"
@@ -90,9 +90,11 @@ path = "./secrets.toml"
 # url = "http://192.168.1.20:8000/<config>/manifest.json"
 # allow_private_network = true   # host-only: allows http + LAN/loopback/Tailscale
 #
-# P2P/torrent mode and debrid mode both work: torrents resolve through
-# Velvet's debrid accounts; debrid links play through the brain, so the
-# addon's key never reaches your TV.
+# Torrent hashes need a debrid account in Velvet. Addons can also supply
+# video links directly. The Brain relays seekable video served by AIOStreams.
+# The setup page and CLI save playback_links = true when a sample finds
+# video links. The addon's own torrent engine requires a separate host
+# opt-in (allow_p2p_engine = true). Leave it off for Usenet.
 
 # Local libraries are configured on the Brain host (Linux or macOS) or in a Linux container.
 # Use an absolute directory with no symlink components and a stable ID per root.

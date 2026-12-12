@@ -258,7 +258,7 @@ If it fails: Linux `journalctl --user -u velvet-brain -n 50`; macOS `tail -n 50 
 ## `[2/4] Sources` — Step 3: Wire up the user's media sources
 
 ```bash
-velvet doctor --json --probe
+velvet doctor --json
 ```
 
 Read these fields (full schema in the reference):
@@ -266,6 +266,7 @@ Read these fields (full schema in the reference):
 - `needs_setup` — `true` until the essentials are configured.
 - `slots[]` — `{ slot, configured, status }`, where `status` is `missing | unchecked | ok | invalid | unreachable`.
 - `plugins[]` — loaded provider plugins. For plugin-backed streaming, check `brain.plugins_dir` if expected components are missing.
+- `addons[].playback_links` — the addon supplied video links during setup or the operator marked it as playable. A missing flag can mean the sample search found nothing. Link resolution results appear in `addons[].recent_plays` on a running Brain.
 - `next_steps[]` — what the brain itself suggests doing next. Prefer it over guessing.
 
 **Ready** means a title from the chosen catalog resolves to playable media. Follow only the path(s) the user chose in the questionnaire.
@@ -295,13 +296,17 @@ Run `velvet-brain adapter list --json`, `velvet-brain adapter test home --json`,
 
 ### TMDb with a debrid provider or playable addon
 
-Core release builds include TMDb, Trakt, and AniList. Check `scraper_plugin_installed` and `debrid_plugin_installed` in doctor before setting up playback. Install the companion provider pack from `https://github.com/getvelvet/provider-pack` (or a local archive the user already trusts) on the Brain host using the service's config:
+Core release builds include TMDb, Trakt, and AniList. An addon that provides video links can handle playback on its own. For a public HTTPS addon, use **Stream Sources** on the setup page. Keep the manifest link private. For a private server, have the user run `velvet-brain addon add <id> --allow-private-network` on the Brain computer and paste the link at the hidden prompt.
+
+For [Usenet through AIOStreams](https://github.com/getvelvet/velvet/blob/master/docs/for-users/AIOSTREAMS.md), keep the indexer and provider in AIOStreams and choose its **AIOStreams** service. The **NNTP** service sends an NZB that Velvet can't play. Adding the addon or checking it with `--probe` can spend a search. A real play can spend a grab and provider bandwidth. Have the user choose one known-good result to test when they're ready.
+
+For plugin-backed streaming or torrent results, check `scraper_plugin_installed` and `debrid_plugin_installed` in doctor. If needed, install the companion provider pack from `https://github.com/getvelvet/provider-pack` (or a local archive the user already trusts) on the Brain host using the service's config:
 
 ```sh
 velvet-brain plugin install https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz --json
 ```
 
-Use the command prefix and config path for the chosen install. `plugin list --json` shows files and loaded roles. If the Brain is stopped, it loads the new components on the next start. For custom Stremio streams, open the setup sheet and use **Stream Sources**. Debrid-mode addons can play through the account configured in that addon.
+Use the command prefix and config path for the chosen install. `plugin list --json` shows files and loaded roles. If the Brain is stopped, it loads the new components on the next start.
 
 ### OAuth device code: Real-Debrid, Trakt
 
@@ -327,7 +332,7 @@ Give the user the returned `setup_url` (it looks like `http://<lan-ip>:7420/remo
 
 ### Wait for ready
 
-For provider setup, poll `velvet doctor --probe --json` every 10 seconds (up to ~15 minutes). If the setup token expired, mint a new URL. If a slot comes back `invalid`, tell the user which one and send a fresh setup URL. If it's `unreachable`, it's a network or provider outage, not a bad key.
+For provider setup, poll `velvet doctor --json` every 10 seconds (up to ~15 minutes). Leave `--probe` out of the loop. It can run a sample search on every stream addon. Use it once for a fresh provider check if needed. If the setup token expired, mint a new URL. If a slot comes back `invalid`, tell the user which one and send a fresh setup URL. If it's `unreachable`, it's a network or provider outage, not a bad key.
 
 ---
 
@@ -436,7 +441,7 @@ curl -fsS -X POST http://127.0.0.1:7420/api/v1/streams/resolve -H 'content-type:
 velvet doctor --json | jq '{needs_setup, slots, recent_resolves: .recent_resolves[:1]}'
 ```
 
-**Pass:** the selected title has a playable candidate and the newest `recent_resolves` entry has no `error`. Report `needs_setup` separately: a direct-stream addon can supply playback while doctor still flags an unconfigured debrid slot. Pass a real `device_id` to rank for that TV's codecs and audio path.
+**Pass:** the selected title has a playable candidate and the newest `recent_resolves` entry has no `error`. Report `needs_setup` separately. TMDb and a configured addon with video links satisfy setup. If an older addon lacks the playback flag, re-adding it repeats the sample search. Pass a real `device_id` to rank for that TV's codecs and audio path.
 
 Finish with the compact **Velvet is ready** receipt card (keep every line ≤ 58 chars, omitting any secret values):
 

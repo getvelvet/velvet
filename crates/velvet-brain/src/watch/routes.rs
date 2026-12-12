@@ -31,8 +31,8 @@ use super::proxy;
 #[cfg(test)]
 use super::regular_file;
 use super::{
-    MediaAccess, NewSession, ProbedSource, Session, SessionMeta, SourceRecord, StartIdempotency,
-    WatchError, WatchService, hls, read_scratch,
+    MediaAccess, NewSession, ProbedSource, Session, SessionMeta, SourceOrigin, SourceRecord,
+    StartIdempotency, WatchError, WatchService, hls, read_scratch,
 };
 use crate::{BrainState, ClientAccess};
 
@@ -609,6 +609,52 @@ fn is_likely_direct_mp4(candidate: &StreamCandidate) -> bool {
 /// When both unvetoed candidates and a predicted-playable over-cap fallback exist, reserves
 /// the 3rd probe slot for the lightest playable over-cap fallback so unplayable or decoy
 /// in-budget candidates can never crowd out a sole playable heavy print.
+/// Which sources of an automatic Watch Here queue are still worth resolving
+/// after earlier ones failed (`docs/AIOSTREAMS.md` section 2). An addon's
+/// rate limit, paused retries, rejected account or wrong address rules out
+/// its other sources; any other addon failure leaves it one more try.
+/// Sources that are not addon tickets, and other addons, are unaffected.
+#[derive(Default)]
+struct SourceQueue {
+    /// Tries left for an addon's ticketed sources once one has failed.
+    tries_left: std::collections::HashMap<String, u8>,
+}
+
+impl SourceQueue {
+    /// Whether to resolve the next source, from `addon` if it is an addon
+    /// ticket. Counts the try.
+    fn admit(&mut self, addon: Option<&str>) -> bool {
+        match addon.and_then(|addon| self.tries_left.get_mut(addon)) {
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Record that the source just tried failed. True when the whole queue
+    /// stops and that failure is the answer.
+    fn failed(&mut self, addon: Option<&str>, fallback: crate::http::SourceFallback) -> bool {
+        use crate::http::SourceFallback;
+        match (fallback, addon) {
+            (SourceFallback::Stop, _) => return true,
+            (SourceFallback::SkipAddon, Some(addon)) => {
+                self.tries_left.insert(addon.to_string(), 0);
+            }
+            // The first failure grants one more try; that try's own failure
+            // finds the count already spent.
+            (SourceFallback::OneMoreFromAddon, Some(addon)) => {
+                self.tries_left.entry(addon.to_string()).or_insert(1);
+            }
+            (SourceFallback::Continue, _)
+            | (SourceFallback::SkipAddon | SourceFallback::OneMoreFromAddon, None) => {}
+        }
+        false
+    }
+}
+
 pub(super) fn browser_shortlist(
     candidates: &[StreamCandidate],
     screen: &ScreenCaps,
@@ -1126,14 +1172,31 @@ async fn start_watch(
         facts: Option<lanes::SourceFacts>,
         plan: LanePlan,
         reservation: Option<crate::debrid_play::Reservation>,
+        /// The hold on the relay of a relayed addon stream: the session's,
+        /// if this candidate becomes one. Dropped with a candidate that
+        /// does not, which gives it back.
+        addon_hold: Option<velvet_plugins::RelayHold>,
         over_cap: bool,
     }
 
     let mut winner: Option<PlannedCandidate> = None;
     let mut fallback_handoff: Option<PlannedCandidate> = None;
     let mut last_error: Option<crate::http::ApiError> = None;
+    let mut queue = SourceQueue::default();
 
     for choice in &choices {
+        // The addon behind a ticketed source: failures are judged per addon.
+        let addon = match choice {
+            CandidateChoice::Ticketed(id) => velvet_plugins::PluginHost::playback_stream_addon(id),
+            CandidateChoice::Resolved { .. } => None,
+        };
+        if explicit_stream_id.is_none() && !queue.admit(addon) {
+            continue;
+        }
+        // A start on an addon's stream is answered by one deadline, as a
+        // TV's play is: what the resolve leaves of it is what a look at the
+        // file may take.
+        let answer_by = tokio::time::Instant::now() + crate::addon_media::PLAY_DEADLINE;
         // Always resolve through `resolve_candidate_for_watch` so file selection (`file_key`)
         // and Brain's LAN egress route reservation (`debrid_routes`) are enforced consistently.
         let (resolved, over_cap) = match choice {
@@ -1165,7 +1228,7 @@ async fn start_watch(
                 *over_cap,
             ),
         };
-        let (source, reservation) = match resolved {
+        let (source, reservation, addon_hold) = match resolved {
             Ok(out) => {
                 let source_id = uuid::Uuid::new_v4().simple().to_string();
                 let record = SourceRecord::from_origin(
@@ -1177,18 +1240,17 @@ async fn start_watch(
                     out.source.file_key,
                     (Some(wire_media_id.clone()), wire_season, wire_episode),
                 );
-                (record, out.reservation)
+                (record, out.reservation, out.addon_hold)
             }
             Err(err) => {
-                // Missing debrid credentials or expired explicit pick fail immediately.
-                if matches!(
-                    err.status(),
-                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE
-                ) || explicit_stream_id.is_some()
-                {
-                    return err.into_response();
+                // A source picked by hand never falls through to another: it
+                // reports its own error. In an automatic queue the failure's
+                // own meaning decides (never its HTTP status): stop, skip the
+                // addon's other sources, or allow it one more.
+                if explicit_stream_id.is_some() || queue.failed(addon, err.fallback) {
+                    return err.error.into_response();
                 }
-                last_error = Some(err);
+                last_error = Some(err.error);
                 continue;
             }
         };
@@ -1197,7 +1259,26 @@ async fn start_watch(
             continue;
         }
         state.watch.remember_source(source.clone());
-        let probed = crate::plans::probe_source(&state, &source).await;
+        // One resolve per tap (`docs/AIOSTREAMS.md`, section 5). A stream
+        // the brain relays from an addon has been paid for by now: the
+        // resolve may have cost its owner an indexer download, and the next
+        // source of that addon would cost another. So it is the one this
+        // tap plays, whatever its probe says: a probe that runs out of
+        // time, or a print this browser cannot play, plans a hand-off to
+        // an external player with what is known. It never moves on to
+        // resolve another candidate.
+        let relayed = source.addon_relay().is_some();
+        let probed = if relayed {
+            // With under a second left to answer in, no look is started.
+            let left = answer_by.saturating_duration_since(tokio::time::Instant::now());
+            if left < std::time::Duration::from_secs(1) {
+                None
+            } else {
+                crate::plans::probe_source_by(&state, &source, Some(answer_by)).await
+            }
+        } else {
+            crate::plans::probe_source(&state, &source).await
+        };
         let facts = probed
             .as_deref()
             .map(|probe| track_hints.select_audio(probe));
@@ -1245,9 +1326,10 @@ async fn start_watch(
             facts,
             plan,
             reservation,
+            addon_hold,
             over_cap,
         };
-        if is_browser_playable {
+        if is_browser_playable || relayed {
             winner = Some(candidate_plan);
             break;
         }
@@ -1358,6 +1440,7 @@ async fn start_watch(
         playback_id: playback_id.clone(),
         audio_channels,
         debrid_lease,
+        addon_hold: chosen.addon_hold,
     }) {
         Ok(session) => session,
         Err(err) => {
@@ -1648,7 +1731,10 @@ pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
                     // ffmpeg's reads are not viewer consumption: no idle renewal here.
                     let head = method == Method::HEAD;
                     let response = proxy::relay(
-                        service.relay_ctx_for(&session),
+                        proxy::RelayCtx {
+                            supervised_reader: true,
+                            ..service.relay_ctx_for(&session)
+                        },
                         &session.source,
                         range,
                         head,
@@ -1705,25 +1791,23 @@ impl Session {
             return;
         }
         let preferred = self.meta.preferred_subtitle_lang.as_deref();
-        let is_local = self.source.local().is_some();
-        let is_adapter = self.source.adapter().is_some();
-        if is_local || is_adapter {
-            if let Some(mut found) = crate::playhead::session_subtitles(state, self).await {
-                sort_subtitles(&mut found, preferred);
-                let mut subs = self.subtitles.lock().unwrap_or_else(|e| e.into_inner());
-                for sub in found {
-                    let id = subs.next_id();
-                    subs.entries
-                        .push(super::make_external_sub_entry(id, sub, true));
-                }
-                subs.externals_loaded = true;
+        let (found, preferred_tracks, sidecars) = match self.source.origin() {
+            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => (
+                crate::playhead::session_subtitles(state, self).await,
+                Vec::new(),
+                true,
+            ),
+            // The ordinary search by title, for a relayed addon stream too:
+            // it has no sidecar files, and neither search leases a subtitle
+            // sync for a source without a URL.
+            SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => {
+                let (found, preferred_tracks) = tokio::join!(
+                    crate::playhead::session_subtitles(state, self),
+                    preferred_session_subtitles(state, self),
+                );
+                (found, preferred_tracks, false)
             }
-            return;
-        }
-        let (found, preferred_tracks) = tokio::join!(
-            crate::playhead::session_subtitles(state, self),
-            preferred_session_subtitles(state, self),
-        );
+        };
         // Never cache a transient provider error as an empty list permanently; leave
         // `externals_loaded = false` so a follow-up `GET /api/v1/watch/{sid}` retries cleanly,
         // while any embedded MKV tracks remain published and playable throughout.
@@ -1736,7 +1820,7 @@ impl Session {
         for sub in found {
             let id = subs.next_id();
             subs.entries
-                .push(super::make_external_sub_entry(id, sub, false));
+                .push(super::make_external_sub_entry(id, sub, sidecars));
         }
         subs.externals_loaded = true;
     }
@@ -1889,17 +1973,25 @@ pub(crate) async fn external_title_vtt(
     siblings: &[ExternalSubtitle],
     sync_peer: Option<IpAddr>,
 ) -> Option<String> {
-    if let Some(local) = source.local() {
-        let bytes = crate::local::stream::watch_subtitle(state, local, subtitle).await?;
-        let raw = String::from_utf8(bytes).ok()?;
-        return Some(super::subtitle_text::to_webvtt(raw.as_bytes(), "text/vtt").unwrap_or(raw));
-    }
-    if let Some((adapter_src, adapters)) = source.adapter()
-        && subtitle.url.starts_with("/api/v1/adapters/subs/")
-    {
-        let bytes =
-            crate::adapters::proxy::fetch_watch_subtitle(state, adapters, adapter_src, subtitle)
-                .await?;
+    let sidecar = match source.origin() {
+        SourceOrigin::Local(local) => {
+            Some(crate::local::stream::watch_subtitle(state, local, subtitle).await?)
+        }
+        SourceOrigin::Adapter { source, adapters }
+            if subtitle.url.starts_with("/api/v1/adapters/subs/") =>
+        {
+            Some(
+                crate::adapters::proxy::fetch_watch_subtitle(state, adapters, source, subtitle)
+                    .await?,
+            )
+        }
+        // No sidecar: the subtitle is fetched from the provider that
+        // listed it. (A relayed addon stream never has a sidecar.)
+        SourceOrigin::Adapter { .. } | SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => {
+            None
+        }
+    };
+    if let Some(bytes) = sidecar {
         let raw = String::from_utf8(bytes).ok()?;
         return Some(super::subtitle_text::to_webvtt(raw.as_bytes(), "text/vtt").unwrap_or(raw));
     }
@@ -1935,7 +2027,13 @@ pub(crate) async fn external_title_vtt(
             bytes = merged_bytes;
         }
     }
-    let bytes = match subtitle.sync_id.as_deref() {
+    // A sync lease is only ever given for a source with a URL of its own
+    // (`source_subtitles`): a relayed addon stream has none to read here.
+    let bytes = match subtitle
+        .sync_id
+        .as_deref()
+        .filter(|_| source.addon_relay().is_none())
+    {
         Some(lease) => {
             state
                 .subsync
@@ -2137,14 +2235,15 @@ async fn preferred_session_subtitles(
     if peer.is_some()
         && let (Some(hash), Some(key)) =
             (session.source.info_hash.as_deref(), session.source.file_key)
-        && session.source.demuxer() == "matroska"
+        && session.source.is_matroska()
+        && let Some(http) = session.source.http()
     {
         state.subsync.remember_stream(
             &crate::preflight::normalize_hash(hash),
             key,
             peer,
-            session.source_url(),
-            session.source_headers(),
+            http.url,
+            http.headers,
         );
         state
             .lease_subtitle_sync(&request, &mut response.subtitles, peer)
@@ -2288,6 +2387,57 @@ mod tests {
             print: None,
             release_group: None,
         }
+    }
+
+    #[test]
+    fn a_failed_source_rules_out_only_what_its_meaning_says() {
+        use crate::http::SourceFallback::{Continue, OneMoreFromAddon, SkipAddon, Stop};
+        let (aio, other) = (Some("aio"), Some("other"));
+
+        // A rate limit, paused retries, a rejected account or a wrong
+        // address: none of the addon's other sources is tried.
+        let mut queue = SourceQueue::default();
+        assert!(queue.admit(aio));
+        assert!(!queue.failed(aio, SkipAddon), "the queue itself goes on");
+        assert!(!queue.admit(aio) && !queue.admit(aio));
+        // Other addons, and sources that are not addon tickets, go on.
+        assert!(queue.admit(other) && queue.admit(None));
+
+        // Any other addon failure: one more source from it, then no more,
+        // however that one ends.
+        let mut queue = SourceQueue::default();
+        assert!(queue.admit(aio));
+        assert!(!queue.failed(aio, OneMoreFromAddon));
+        assert!(queue.admit(aio), "one more");
+        assert!(!queue.failed(aio, OneMoreFromAddon));
+        assert!(!queue.admit(aio), "never a third");
+        assert!(queue.admit(other));
+        let mut queue = SourceQueue::default();
+        assert!(queue.admit(aio));
+        assert!(!queue.failed(aio, OneMoreFromAddon));
+        assert!(queue.admit(aio));
+        assert!(
+            !queue.admit(aio),
+            "the one more try was used, even if it worked"
+        );
+        // One more is never a way back in after the addon was ruled out.
+        let mut queue = SourceQueue::default();
+        assert!(queue.admit(aio));
+        assert!(!queue.failed(aio, OneMoreFromAddon));
+        assert!(queue.admit(aio));
+        assert!(!queue.failed(aio, SkipAddon));
+        assert!(!queue.admit(aio));
+
+        // A busy brain or a stale selection ends the queue, for any source.
+        let mut queue = SourceQueue::default();
+        assert!(queue.failed(aio, Stop) && queue.failed(None, Stop));
+        // Failures that are not an addon's verdict rule nothing out.
+        let mut queue = SourceQueue::default();
+        for _ in 0..5 {
+            assert!(queue.admit(None));
+            assert!(!queue.failed(None, Continue));
+        }
+        assert!(queue.admit(aio));
     }
 
     #[test]

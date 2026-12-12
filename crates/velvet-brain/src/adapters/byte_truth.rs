@@ -9,18 +9,17 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::AdaptersService;
-use super::proxy::{AdapterRangeReply, AdapterSource, AdapterTickets, read_adapter_probe_range};
-use crate::preflight::model::{
-    AudioTrack, Container, ContainerFacts, CuesState, SparseBytes, Step, SubTrack,
+use super::proxy::{AdapterSource, AdapterTickets, read_adapter_probe_range};
+use crate::preflight::model::{AudioTrack, Container, ContainerFacts, CuesState, SubTrack};
+use crate::preflight::{HEAD_WINDOW, PROBE_BUDGET, cues, mkv};
+use crate::sparse_probe::{
+    Changed, Parsed, ProbeRanges, ProbeReply as AdapterRangeReply, SparseProbe,
 };
-use crate::preflight::{HEAD_WINDOW, MAX_NEED, PROBE_BUDGET, cues, mkv, mp4, sniff};
 
 const HEAD_CHECK: usize = 4096;
 const CACHE_ENTRIES: usize = 64;
 const PROTECTED_ENTRIES: usize = CACHE_ENTRIES * 3 / 4;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
-const PROBE_BYTES: usize = 8 * 1024 * 1024;
-const PROBE_RANGES: usize = 24;
 const MAX_FLIGHTS: usize = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -391,6 +390,26 @@ fn head_digest(head: &[u8]) -> [u8; 32] {
     Sha256::digest(&head[..head.len().min(HEAD_CHECK)]).into()
 }
 
+struct AdapterProbe<'a> {
+    adapters: &'a AdaptersService,
+    source: &'a AdapterSource,
+}
+
+impl ProbeRanges for AdapterProbe<'_> {
+    fn read(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> futures::future::BoxFuture<'_, Result<AdapterRangeReply>> {
+        Box::pin(read_adapter_probe_range(
+            self.adapters,
+            self.source,
+            offset,
+            len,
+        ))
+    }
+}
+
 async fn probe_ranges(
     adapters: &AdaptersService,
     source: &AdapterSource,
@@ -403,101 +422,35 @@ async fn probe_ranges(
     } else {
         HEAD_WINDOW as usize
     };
-    let head = tokio::time::timeout_at(
-        deadline,
-        read_adapter_probe_range(adapters, source, 0, first),
-    )
-    .await??;
+    let ranges = AdapterProbe { adapters, source };
+    let probe = SparseProbe::start(&ranges, first, deadline).await?;
+    let head = probe.head();
     if source.size_bytes > 0 && source.size_bytes != head.total {
         invalidate();
         bail!("adapter size changed");
     }
     if let Some(entry) = cached {
-        if entry.matches(&head) {
+        if entry.matches(head) {
             return Ok(Probe::Hit);
         }
         invalidate();
     }
-    let size = head.total;
     let validator = head.validator;
     let digest = head_digest(&head.bytes);
-    let mut read = Reader {
-        adapters,
-        source,
-        validator,
-        deadline,
-        bytes_left: PROBE_BYTES - head.bytes.len(),
-        ranges_left: PROBE_RANGES - 1,
-        sparse: SparseBytes::new(Some(size)),
-        size,
-    };
-    read.sparse.insert(0, head.bytes);
-    if first == HEAD_CHECK {
-        read.fetch(vec![(0, HEAD_WINDOW)]).await?;
-    }
-    let container = sniff(read.sparse.available_from(0));
-    let mut complete = true;
-    let mut facts = loop {
-        let (step, settle): (Step, fn(&SparseBytes) -> Option<ContainerFacts>) = match container {
-            Container::Mkv => (
-                mkv::probe_step(&read.sparse, None).0,
-                mkv::parse_mkv_partial,
-            ),
-            Container::Mp4 => (mp4::parse_mp4(&read.sparse), mp4::parse_mp4_partial),
-            Container::Unknown => bail!("unsupported adapter container"),
-            container => {
-                break ContainerFacts {
-                    container,
-                    ..ContainerFacts::default()
-                };
-            }
-        };
-        let needs = match step {
-            Step::Done(facts) => break facts,
-            Step::Fail(_) => bail!("invalid adapter container"),
-            Step::Need { offset, len } => vec![(offset, len)],
-            Step::NeedMany(needs) => needs,
-        };
-        if !read.fetch(needs).await? {
-            complete = false;
-            break settle(&read.sparse)
-                .ok_or_else(|| anyhow::anyhow!("adapter probe budget exhausted"))?;
-        }
-    };
-    let cues = if container == Container::Mkv && facts.cues == CuesState::Present {
-        loop {
-            let needs = match cues::read_cues(&read.sparse) {
-                cues::CueStep::Done(index) => break Some(Arc::new(index)),
-                cues::CueStep::Fail(_) => break None,
-                cues::CueStep::Need { offset, len } => vec![(offset, len)],
-                cues::CueStep::NeedMany(needs) => needs,
-            };
-            match read.fetch(needs).await {
-                Ok(true) => {}
-                Err(error) if error.is::<Changed>() => return Err(error),
-                _ => break None,
-            }
-        }
-    } else {
-        None
-    };
-    if container != Container::Mkv {
-        facts.cues = CuesState::Absent;
-    }
-    facts.size_bytes = Some(size);
+    let Parsed {
+        facts,
+        cues,
+        seek_positions,
+        complete,
+    } = probe.parse().await?;
     let cacheable = complete
-        && container == Container::Mkv
+        && facts.container == Container::Mkv
         && facts.tracks_complete
         && (facts.vcodec.is_some() || !facts.audio_tracks.is_empty())
         && (facts.cues == CuesState::Absent
             || cues
                 .as_ref()
                 .is_some_and(|index| !index.keyframes_ms.is_empty() || !index.tracks.is_empty()));
-    let seek_positions = if cacheable {
-        mkv::seek_positions(&read.sparse)
-    } else {
-        [None; 5]
-    };
     Ok(Probe::Read(
         Arc::new(Truth {
             facts,
@@ -509,71 +462,6 @@ async fn probe_ranges(
         cacheable,
     ))
 }
-
-struct Reader<'a> {
-    adapters: &'a AdaptersService,
-    source: &'a AdapterSource,
-    sparse: SparseBytes,
-    validator: Option<[u8; 32]>,
-    size: u64,
-    deadline: Instant,
-    bytes_left: usize,
-    ranges_left: usize,
-}
-
-impl Reader<'_> {
-    async fn fetch(&mut self, needs: Vec<(u64, u64)>) -> Result<bool> {
-        let needs = needs
-            .into_iter()
-            .map(|(at, len)| (at, len.min(self.size.saturating_sub(at)).min(MAX_NEED)))
-            .collect();
-        let mut batch = Vec::new();
-        for (at, len) in crate::preflight::coalesce_windows(needs) {
-            let covered = self.sparse.available_from(at).len().min(len as usize);
-            let missing = len as usize - covered;
-            if missing == 0 {
-                continue;
-            }
-            if self.ranges_left == 0 || missing > self.bytes_left {
-                break;
-            }
-            let start = at + covered as u64;
-            self.bytes_left -= missing;
-            self.ranges_left -= 1;
-            batch.push((start, missing));
-        }
-        if batch.is_empty() {
-            return Ok(false);
-        }
-        let replies =
-            tokio::time::timeout_at(
-                self.deadline,
-                futures::future::join_all(batch.iter().map(|&(at, len)| {
-                    read_adapter_probe_range(self.adapters, self.source, at, len)
-                })),
-            )
-            .await?;
-        for ((at, _), reply) in batch.into_iter().zip(replies) {
-            let reply = reply?;
-            if reply.total != self.size || reply.validator != self.validator {
-                return Err(Changed.into());
-            }
-            self.sparse.insert(at, reply.bytes);
-        }
-        Ok(true)
-    }
-}
-
-#[derive(Debug)]
-struct Changed;
-
-impl std::fmt::Display for Changed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("adapter changed between probe ranges")
-    }
-}
-
-impl std::error::Error for Changed {}
 
 #[cfg(test)]
 mod tests {

@@ -7,14 +7,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{Path as RoutePath, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use ring::hmac;
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
 use url::Url;
 use velvet_plugins::egress::{
     check_host, refused_by_policy, same_origin_hop_allowed, scoped_client_builder,
@@ -24,7 +22,13 @@ use velvet_proto::{AdapterKind, ProviderStatus};
 
 use crate::BrainState;
 use crate::local::stream::request_range;
-use crate::watch::proxy::{self, ByteRange, HEADER_WAIT, RELAY_IDLE, RelayCtx};
+pub use crate::relay::allowlisted_video_mime;
+use crate::relay::{
+    Relay, RelayKey, RelayPolicy, sandbox_headers, sandbox_status, unsatisfiable,
+    validate_content_range,
+};
+use crate::sparse_probe::ProbeReply;
+use crate::watch::proxy::{ByteRange, HEADER_WAIT, RelayCtx};
 
 pub const VIDEO_TICKET_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 pub const ART_TICKET_TTL: Duration = Duration::from_secs(60 * 60);
@@ -34,8 +38,6 @@ const MAX_REDIRECT_HOPS: usize = 3;
 const MAX_API_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ART_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_SUB_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_GLOBAL_RELAYS: usize = 32;
-const MAX_PER_ADAPTER_RELAYS: usize = 8;
 
 const TICKET_VERSION: u8 = 1;
 const TICKET_PAYLOAD_LEN: usize = 1 + 1 + 2 + 8 + 8 + 16 + 16; // 52 bytes
@@ -288,8 +290,6 @@ pub struct AdapterResponse {
 pub struct AdapterHttp {
     public: reqwest::Client,
     private: reqwest::Client,
-    global_relays: Arc<Semaphore>,
-    per_adapter_relays: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
 }
 
 impl AdapterHttp {
@@ -302,12 +302,7 @@ impl AdapterHttp {
             .tcp_nodelay(true)
             .no_gzip()
             .build()?;
-        Ok(Self {
-            public,
-            private,
-            global_relays: Arc::new(Semaphore::new(MAX_GLOBAL_RELAYS)),
-            per_adapter_relays: Arc::new(Mutex::new(HashMap::new())),
-        })
+        Ok(Self { public, private })
     }
 
     #[cfg(test)]
@@ -329,12 +324,7 @@ impl AdapterHttp {
         .tcp_nodelay(true)
         .no_gzip()
         .build()?;
-        Ok(Self {
-            public,
-            private,
-            global_relays: Arc::new(Semaphore::new(MAX_GLOBAL_RELAYS)),
-            per_adapter_relays: Arc::new(Mutex::new(HashMap::new())),
-        })
+        Ok(Self { public, private })
     }
 
     fn client_for(&self, scope: NetworkScope) -> &reqwest::Client {
@@ -342,16 +332,6 @@ impl AdapterHttp {
             NetworkScope::Public => &self.public,
             NetworkScope::PrivateOptIn => &self.private,
         }
-    }
-
-    fn adapter_semaphore(&self, adapter_id: &str) -> Arc<Semaphore> {
-        let mut map = self
-            .per_adapter_relays
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.entry(adapter_id.to_owned())
-            .or_insert_with(|| Arc::new(Semaphore::new(MAX_PER_ADAPTER_RELAYS)))
-            .clone()
     }
 
     /// Execute an API/metadata/artwork request with strict manual redirect validation
@@ -757,40 +737,6 @@ impl AdapterSource {
     }
 }
 
-/// Server-controlled Content-Type allowlist (never copies upstream Content-Type,
-/// preventing stored XSS on Brain's origin).
-pub fn allowlisted_video_mime(container: Option<&str>, filename: &str) -> &'static str {
-    let ext = filename
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase());
-    let hint = container
-        .map(|c| c.trim().to_ascii_lowercase())
-        .or(ext)
-        .unwrap_or_default();
-    match hint.as_str() {
-        "mkv" | "matroska" => "video/x-matroska",
-        "mp4" | "m4v" | "mov" | "qt" => "video/mp4",
-        "webm" => "video/webm",
-        "ts" | "m2ts" | "mpegts" => "video/mp2t",
-        "avi" => "video/x-msvideo",
-        _ => "application/octet-stream",
-    }
-}
-
-fn sandbox_headers(headers: &mut HeaderMap) {
-    proxy::private_headers(headers);
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("sandbox; default-src 'none'"),
-    );
-}
-
-fn sandbox_status(status: StatusCode) -> Response {
-    let mut resp = status.into_response();
-    sandbox_headers(resp.headers_mut());
-    resp
-}
-
 /// Capability-authenticated adapter media and subtitle routes.
 /// Mounted outside CORS and bearer auth (like `local::stream::media_routes`),
 /// inside `require_trusted_host` and `private_route_headers`.
@@ -838,11 +784,7 @@ async fn serve_media(
     }
     let range = match request_range(&headers) {
         Ok(r) => r,
-        Err(_) => {
-            let mut r = proxy::unsatisfiable((source.size_bytes > 0).then_some(source.size_bytes));
-            sandbox_headers(r.headers_mut());
-            return r;
-        }
+        Err(_) => return unsatisfiable((source.size_bytes > 0).then_some(source.size_bytes)),
     };
     relay_adapter_media(
         state.adapters.clone(),
@@ -908,36 +850,6 @@ fn total_from_content_range(value: Option<&HeaderValue>) -> Option<u64> {
         .ok()
 }
 
-/// Validate that an upstream `Content-Range` header is well-formed `bytes A-B/T`
-/// (with `A <= B < T`) and matches the requested byte range.
-fn validate_content_range(
-    value: Option<&HeaderValue>,
-    requested: ByteRange,
-) -> Option<(u64, u64, u64)> {
-    let raw = value?.to_str().ok()?.trim();
-    let spec = raw.strip_prefix("bytes ")?;
-    let (span, total_str) = spec.split_once('/')?;
-    let (start_str, end_str) = span.split_once('-')?;
-    let start: u64 = start_str.trim().parse().ok()?;
-    let end: u64 = end_str.trim().parse().ok()?;
-    let total: u64 = total_str.trim().parse().ok()?;
-    if start > end || end >= total {
-        return None;
-    }
-    match requested {
-        ByteRange::Full => Some((start, end, total)),
-        ByteRange::From(req_start) => (start == req_start).then_some((start, end, total)),
-        ByteRange::Span(req_start, req_end) => {
-            let expected_end = req_end.min(total - 1);
-            (start == req_start && end == expected_end).then_some((start, end, total))
-        }
-        ByteRange::Suffix(n) => {
-            let expected_start = total.saturating_sub(n);
-            (start == expected_start && end == total - 1).then_some((start, end, total))
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn relay_adapter_media(
     adapters: Arc<super::AdaptersService>,
@@ -950,18 +862,21 @@ async fn relay_adapter_media(
     ctx: Option<RelayCtx<'_>>,
     on_bytes: impl Fn(u64) + Send + Sync + 'static,
 ) -> Response {
-    let http = &adapters.http;
-    let global_permit = match http.global_relays.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => return sandbox_status(StatusCode::SERVICE_UNAVAILABLE),
+    let Some(permits) = adapters
+        .relay_limits
+        .try_acquire(RelayKey::Adapter(source.adapter_id.clone()))
+    else {
+        return sandbox_status(StatusCode::SERVICE_UNAVAILABLE);
     };
-    let adapter_permit = match http
-        .adapter_semaphore(&source.adapter_id)
-        .try_acquire_owned()
-    {
-        Ok(p) => p,
-        Err(_) => return sandbox_status(StatusCode::SERVICE_UNAVAILABLE),
-    };
+    // The inventory size is a hint. Preserve unpinned framing and demand-driven reads.
+    let mut relay = Relay::new(
+        permits,
+        ctx,
+        RelayPolicy {
+            pinned_size: None,
+            downstream_timeout: None,
+        },
+    );
 
     let ask = if head { ByteRange::Span(0, 0) } else { range };
     let Ok(mut req) = super::build_media_request(secret, source, range_header(ask)) else {
@@ -969,225 +884,67 @@ async fn relay_adapter_media(
     };
     // Streaming relays use RELAY_IDLE/HEADER_WAIT instead of a short total timeout.
     req.timeout = Duration::from_secs(6 * 60 * 60);
-    let scope = secret.scope();
-
-    let mut shutdown = ctx.as_ref().map(|c| c.shutdown.clone());
-    let mut session_cancel = ctx.as_ref().map(|c| c.session_cancel.clone());
-    let lease_hold = ctx.and_then(|c| c.lease_hold);
-    if shutdown.as_ref().is_some_and(|s| *s.borrow())
-        || session_cancel.as_ref().is_some_and(|s| *s.borrow())
+    let send = adapters
+        .http
+        .send_following_safe_redirects(secret.scope(), req);
+    let upstream = match relay
+        .until_cancelled(tokio::time::timeout(HEADER_WAIT, send))
+        .await
     {
-        return sandbox_status(StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    let send_fut = http.send_following_safe_redirects(scope, req);
-    let upstream = if let (Some(sh), Some(sc)) = (&mut shutdown, &mut session_cancel) {
-        tokio::select! {
-            biased;
-            _ = sh.wait_for(|stop| *stop) => return sandbox_status(StatusCode::SERVICE_UNAVAILABLE),
-            _ = sc.wait_for(|stop| *stop) => return sandbox_status(StatusCode::SERVICE_UNAVAILABLE),
-            res = tokio::time::timeout(HEADER_WAIT, send_fut) => match res {
-                Ok(Ok(r)) => r,
-                Ok(Err(AdapterError::Timeout)) | Err(_) => return sandbox_status(StatusCode::GATEWAY_TIMEOUT),
-                Ok(Err(_)) => return sandbox_status(StatusCode::BAD_GATEWAY),
-            }
+        None => return sandbox_status(StatusCode::SERVICE_UNAVAILABLE),
+        Some(Ok(Ok(response))) => response,
+        Some(Ok(Err(AdapterError::Timeout)) | Err(_)) => {
+            return sandbox_status(StatusCode::GATEWAY_TIMEOUT);
         }
-    } else {
-        match tokio::time::timeout(HEADER_WAIT, send_fut).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(AdapterError::Timeout)) | Err(_) => {
-                return sandbox_status(StatusCode::GATEWAY_TIMEOUT);
-            }
-            Ok(Err(_)) => return sandbox_status(StatusCode::BAD_GATEWAY),
-        }
+        Some(Ok(Err(_))) => return sandbox_status(StatusCode::BAD_GATEWAY),
     };
 
-    let status = upstream.status();
-    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        let total = total_from_content_range(upstream.headers().get(header::CONTENT_RANGE))
-            .or((source.size_bytes > 0).then_some(source.size_bytes));
-        let mut r = proxy::unsatisfiable(total);
-        sandbox_headers(r.headers_mut());
-        return r;
-    }
-    if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
-        return sandbox_status(StatusCode::BAD_GATEWAY);
-    }
-
-    let mut out_headers = HeaderMap::new();
-    sandbox_headers(&mut out_headers);
-    out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    out_headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(source.content_type()),
-    );
-
-    if head {
-        let total = if status == reqwest::StatusCode::PARTIAL_CONTENT {
-            let Some((_, _, total)) = validate_content_range(
-                upstream.headers().get(header::CONTENT_RANGE),
-                ByteRange::Span(0, 0),
-            ) else {
+    let known_size = (source.size_bytes > 0).then_some(source.size_bytes);
+    let content_range = upstream.headers().get(header::CONTENT_RANGE);
+    let span = match upstream.status() {
+        StatusCode::RANGE_NOT_SATISFIABLE => {
+            return unsatisfiable(total_from_content_range(content_range).or(known_size));
+        }
+        StatusCode::PARTIAL_CONTENT => {
+            let Some(span) = validate_content_range(content_range, ask) else {
                 return sandbox_status(StatusCode::BAD_GATEWAY);
             };
-            Some(total)
-        } else {
-            upstream
-                .content_length()
-                .or((source.size_bytes > 0).then_some(source.size_bytes))
-        };
-        if let Some(total) = total
-            && let Ok(val) = HeaderValue::from_str(&total.to_string())
-        {
-            out_headers.insert(header::CONTENT_LENGTH, val);
+            Some(span)
         }
-        return (StatusCode::OK, out_headers).into_response();
-    }
-
-    let partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
-    if range != ByteRange::Full && !partial {
-        // Upstream ignored Range and returned 200 full body: refuse so a seeking player
-        // never receives byte 0 when it asked for mid-file.
-        let mut r = proxy::unsatisfiable((source.size_bytes > 0).then_some(source.size_bytes));
-        sandbox_headers(r.headers_mut());
-        return r;
-    }
-    let expected_len: Option<u64> = if partial {
-        let Some((start, end, total)) =
-            validate_content_range(upstream.headers().get(header::CONTENT_RANGE), range)
-        else {
-            return sandbox_status(StatusCode::BAD_GATEWAY);
-        };
-        let len = end - start + 1;
-        if let Some(cl) = upstream.content_length()
-            && cl != len
-        {
-            return sandbox_status(StatusCode::BAD_GATEWAY);
-        }
-        if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
-            out_headers.insert(header::CONTENT_RANGE, cr);
-        }
-        out_headers.insert(header::CONTENT_LENGTH, len.into());
-        Some(len)
-    } else if let Some(cl) = upstream.content_length() {
-        out_headers.insert(header::CONTENT_LENGTH, cl.into());
-        Some(cl)
-    } else {
-        None
+        // Never send byte zero to a seeking player when the server ignored Range.
+        StatusCode::OK if !head && range != ByteRange::Full => return unsatisfiable(known_size),
+        StatusCode::OK => None,
+        _ => return sandbox_status(StatusCode::BAD_GATEWAY),
     };
+    let mime = source.content_type();
+    let length = upstream.content_length();
+    if head {
+        let total = span.map(|s| s.total).or(length).or(known_size);
+        return crate::relay::head_response(mime, total);
+    }
 
     let adapter_id = source.adapter_id.clone();
-    struct RelayState<F> {
-        upstream: Option<reqwest::Response>,
-        adapters: Arc<super::AdaptersService>,
-        adapter_id: String,
-        expected_gen: u64,
-        ticket_nonce: Option<[u8; 16]>,
-        expected_len: Option<u64>,
-        streamed: u64,
-        on_bytes: F,
-        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-        session_cancel: Option<tokio::sync::watch::Receiver<bool>>,
-        _lease_hold: Option<Arc<crate::watch::DebridLease>>,
-        _gp: tokio::sync::OwnedSemaphorePermit,
-        _ap: tokio::sync::OwnedSemaphorePermit,
-    }
-
-    let state = RelayState {
-        upstream: Some(upstream),
-        adapters,
-        adapter_id,
-        expected_gen,
-        ticket_nonce,
-        expected_len,
-        streamed: 0,
-        on_bytes,
-        shutdown,
-        session_cancel,
-        _lease_hold: lease_hold,
-        _gp: global_permit,
-        _ap: adapter_permit,
-    };
-
-    let stream = futures::stream::unfold(state, |mut st| async move {
-        let mut upstream = st.upstream.take()?;
-        // Abort promptly if the adapter was removed, rotated, or the ticket was revoked.
-        if !st
-            .adapters
-            .is_generation_live(&st.adapter_id, st.expected_gen)
-            || st
-                .ticket_nonce
+    let live = move || {
+        adapters.is_generation_live(&adapter_id, expected_gen)
+            && !ticket_nonce
                 .as_ref()
-                .is_some_and(|n| st.adapters.tickets.is_nonce_revoked(n))
-        {
-            return Some((
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "adapter stream revoked",
-                )),
-                st,
-            ));
-        }
-        let next = if let (Some(sh), Some(sc)) = (&mut st.shutdown, &mut st.session_cancel) {
-            tokio::select! {
-                biased;
-                _ = sh.wait_for(|stop| *stop) => return None,
-                _ = sc.wait_for(|stop| *stop) => return None,
-                n = tokio::time::timeout(RELAY_IDLE, upstream.chunk()) => n,
-            }
-        } else {
-            tokio::time::timeout(RELAY_IDLE, upstream.chunk()).await
-        };
-        match next {
-            Ok(Ok(Some(bytes))) => {
-                let n = bytes.len() as u64;
-                st.streamed = st.streamed.saturating_add(n);
-                if let Some(exp) = st.expected_len
-                    && st.streamed > exp
-                {
-                    return Some((
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "adapter upstream exceeded advertised range length",
-                        )),
-                        st,
-                    ));
-                }
-                (st.on_bytes)(n);
-                st.upstream = Some(upstream);
-                Some((Ok::<_, std::io::Error>(bytes), st))
-            }
-            Ok(Ok(None)) => {
-                if let Some(exp) = st.expected_len
-                    && st.streamed < exp
-                {
-                    return Some((
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "adapter upstream truncated advertised range",
-                        )),
-                        st,
-                    ));
-                }
-                None
-            }
-            Ok(Err(_)) => Some((
-                Err(std::io::Error::other("adapter upstream read failed")),
-                st,
-            )),
-            Err(_) => Some((
-                Err(std::io::Error::other("adapter upstream idle timeout")),
-                st,
-            )),
-        }
-    });
-
-    let code = if partial {
-        StatusCode::PARTIAL_CONTENT
-    } else {
-        StatusCode::OK
+                .is_some_and(|n| adapters.tickets.is_nonce_revoked(n))
     };
-    (code, out_headers, Body::from_stream(stream)).into_response()
+    let chunks = futures::stream::try_unfold(upstream, |mut response| async move {
+        Ok::<_, reqwest::Error>(response.chunk().await?.map(|bytes| (bytes, response)))
+    });
+    relay.respond(
+        crate::relay::MediaHead {
+            range,
+            mime,
+            span,
+            length,
+        },
+        chunks,
+        |_, _| {},
+        live,
+        on_bytes,
+    )
 }
 
 async fn serve_subtitle(
@@ -1301,18 +1058,12 @@ pub(crate) async fn read_adapter_range(
     Ok((reply.bytes, Some(reply.total)))
 }
 
-pub(crate) struct AdapterRangeReply {
-    pub bytes: Vec<u8>,
-    pub total: u64,
-    pub validator: Option<[u8; 32]>,
-}
-
 pub(crate) async fn read_adapter_probe_range(
     adapters: &super::AdaptersService,
     source: &AdapterSource,
     offset: u64,
     len: usize,
-) -> Result<AdapterRangeReply> {
+) -> Result<ProbeReply> {
     read_adapter_range_reply(adapters, source, offset, len, false).await
 }
 
@@ -1322,7 +1073,7 @@ async fn read_adapter_range_reply(
     offset: u64,
     len: usize,
     require_partial: bool,
-) -> Result<AdapterRangeReply> {
+) -> Result<ProbeReply> {
     let (secret, generation) = adapters
         .active_runtime(&source.adapter_id)
         .ok_or_else(|| anyhow::anyhow!("adapter unavailable"))?;
@@ -1348,18 +1099,17 @@ async fn read_adapter_range_reply(
     }
     let validator = adapter_validator(&resp.headers);
     if resp.status == 206 {
-        let Some((s, e, total)) =
-            validate_content_range(resp.headers.get(header::CONTENT_RANGE), ask)
+        let Some(span) = validate_content_range(resp.headers.get(header::CONTENT_RANGE), ask)
         else {
             anyhow::bail!("invalid adapter Content-Range");
         };
-        let expected = (e - s + 1) as usize;
+        let expected = span.len() as usize;
         if resp.body.len() != expected {
             anyhow::bail!("adapter range body length mismatch");
         }
-        return Ok(AdapterRangeReply {
+        return Ok(ProbeReply {
             bytes: resp.body,
-            total,
+            total: span.total,
             validator,
         });
     }
@@ -1374,7 +1124,7 @@ async fn read_adapter_range_reply(
         {
             anyhow::bail!("adapter 200 Content-Length mismatch ({advertised} != {total})");
         }
-        return Ok(AdapterRangeReply {
+        return Ok(ProbeReply {
             bytes: resp.body,
             total,
             validator,
@@ -1422,3 +1172,6 @@ impl crate::preflight::mkv::subblocks::RangeSource for AdapterRangeSource {
         })
     }
 }
+
+#[cfg(test)]
+mod relay_tests;

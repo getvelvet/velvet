@@ -100,6 +100,11 @@
   const WATCH_FORWARD_SECS = 30;
   const WATCH_BEHIND_SECS = 20;
   const CATCH_PLAN_RETRY_MS = 30000;
+  // A catch plan probes the print the TV is playing, and its commit may probe it again.
+  // A stream the brain relays from an addon answers slower than a CDN (the probe alone
+  // may take 10 s), so the plan gets 20 s and the commit 35 s.
+  const CATCH_PLAN_TIMEOUT_MS = 20000;
+  const CATCH_COMMIT_TIMEOUT_MS = 35000;
   const WATCHED_PERCENT = 90; // mirrors the TV's WATCHED_PERCENT_TV
   const SLEEP_STEPS = ["off", 15, 30, 45, "episode"];
   const ROTATE_STEPS = [0, 90, 270];
@@ -6949,12 +6954,10 @@
 
     banner.hidden = !needsSetup || setupBannerDismissed;
     if (needsSetup) {
-      const { hasCatalog, hasDebrid } = computeEssentials(setupStatus);
-      const usableAddons = (addonsData?.addons || []).filter(addonIsUsable).length;
-      const steps = readinessSteps(setupStatus, [...devices.values()], usableAddons);
-      let detail = "Connect a catalog key and a debrid provider to stream.";
-      if (hasCatalog && !hasDebrid) detail = "Catalog is ready. Connect Real-Debrid or another debrid provider to stream.";
-      else if (!hasCatalog && hasDebrid) detail = "Debrid is ready. Add a TMDb API key to load movies and shows.";
+      const steps = readinessSteps(setupStatus, [...devices.values()], usableAddonCount());
+      let detail = "Add a TMDb key and connect a playback provider or an addon with video links.";
+      if (steps[0].done && !steps[1].done) detail = "Catalog is ready. Connect a playback provider or an addon with video links.";
+      else if (!steps[0].done && steps[1].done) detail = "Playback is ready. Add a TMDb key to load movies and shows.";
       setText($("setup-banner-detail"), detail);
       tabBadge.hidden = false;
       tabBadge.dataset.tone = "accent";
@@ -7900,9 +7903,12 @@
    */
   function readinessSteps(status, deviceList = [], usableAddons = 0) {
     const { hasCatalog, hasDebrid } = computeEssentials(status);
+    // Older Brains only report the addon list. New ones distinguish playable
+    // links from subtitle-only and hash-only sources, even with setup locked.
+    const addonPlayback = status?.playback_addon_configured ?? (usableAddons > 0);
     return [
       { step: "catalog", label: "Catalog", done: hasCatalog },
-      { step: "playback", label: "Playback", done: hasDebrid || usableAddons > 0 },
+      { step: "playback", label: "Playback", done: hasDebrid || addonPlayback },
       { step: "tv", label: "TV", done: deviceList.some((d) => d && d.online === true) },
     ];
   }
@@ -7910,8 +7916,7 @@
   function renderReadiness() {
     const strip = $("setup-readiness");
     if (!strip || !setupStatus) return;
-    const usable = (addonsData?.addons || []).filter(addonIsUsable).length;
-    const steps = readinessSteps(setupStatus, [...devices.values()], usable);
+    const steps = readinessSteps(setupStatus, [...devices.values()], usableAddonCount());
     const next = steps.find((s) => !s.done);
     for (const step of steps) {
       const node = strip.querySelector(`[data-step="${step.step}"]`);
@@ -7934,8 +7939,7 @@
       return;
     }
     panel.hidden = false;
-    const usable = (addonsData?.addons || []).filter(addonIsUsable).length;
-    const steps = readinessSteps(setupStatus, [...devices.values()], usable);
+    const steps = readinessSteps(setupStatus, [...devices.values()], usableAddonCount());
     const next = steps.find((step) => !step.done);
     const streamReady = steps[0].done && steps[1].done && setupStatus.needs_setup !== true;
     const allReady = streamReady && !next;
@@ -7973,7 +7977,8 @@
   }
 
   function needsProviderPack(status) {
-    return status?.scraper_plugin_installed === false || status?.debrid_plugin_installed === false;
+    return !status?.playback_addon_configured &&
+      (status?.scraper_plugin_installed === false || status?.debrid_plugin_installed === false);
   }
 
   function renderSetupTab() {
@@ -8076,8 +8081,9 @@
     groups.replaceChildren(...fragments);
   }
 
-  async function loadSetupStatus({ silent = false } = {}) {
+  async function loadSetupStatus({ silent = false, afterAddonSave = false } = {}) {
     const reqId = ++setupStatusReqId;
+    const tokenAtStart = setupToken;
     if (!silent && !setupStatus) {
       $("setup-loading").hidden = false;
       renderInlineAlert($("setup-error"), null);
@@ -8092,6 +8098,17 @@
       const data = await apiJson("/api/v1/setup/status", { timeoutMs: 12000 });
       if (reqId !== setupStatusReqId) return;
       setupUnsupported = false;
+      // Completing first-run setup revokes its links. Refresh the public
+      // status before asking for a protected addon list with that token.
+      if (setupStatus?.needs_setup === true && data.needs_setup === false
+          && data.setup_token_required && data.setup_unlocked === false && setupToken === tokenAtStart) {
+        setSetupToken(null);
+        setupTokenPromptReason = null;
+        addonsReqId++;
+        addonsData = null;
+      } else if (afterAddonSave) {
+        loadAddons();
+      }
       setupStatus = data;
       for (const slot of Array.isArray(data?.slots) ? data.slots : []) {
         if (slot && !slot.configured) {
@@ -8175,6 +8192,34 @@
     }
   }
 
+  // Resolution is a link check. Only the player knows if a frame was decoded.
+  // Restrict the result to known codes and an age, never upstream text.
+  const addonPlayAdvice = new Map([
+    ["RESOLVED", "Video link resolved"],
+    ["ADDON_ACCOUNT", "Check the provider account in the addon."],
+    ["ADDON_BASE_URL_MISMATCH", "Use the address in AIOStreams’ BASE_URL when adding the addon."],
+    ["ADDON_NOT_READY", "Give the addon time to prepare this video."],
+    ["ADDON_P2P_REFUSED", "Pick a Usenet or debrid source."],
+    ["ADDON_PLAYBACK_BUSY", "Wait for the other stream to start."],
+    ["ADDON_PLAYBACK_FAILED", "Try another source."],
+    ["ADDON_RATE_LIMITED", "Wait a few minutes before retrying."],
+    ["ADDON_RETRY_PAUSED", "Wait a few minutes before retrying."],
+    ["ADDON_SOURCE_GONE", "Pick another source."],
+    ["ADDON_STREAM_UNSUPPORTED", "Choose a video that supports seeking."],
+    ["PLAYBACK_EXPIRED", "Search again for a fresh link."],
+  ]);
+
+  function latestAddonLink(plays) {
+    const latest = Array.isArray(plays) ? plays[0] : null;
+    const advice = addonPlayAdvice.get(latest?.code);
+    const age = latest?.age_secs;
+    if (!advice || !Number.isInteger(age) || age < 0 || age >= 3600) return null;
+    const when = age < 60 ? "just now" : `${Math.floor(age / 60)}m ago`;
+    return latest.code === "RESOLVED"
+      ? `${advice} ${when}`
+      : `${latest.code} · ${when}. ${advice}`;
+  }
+
   /** Keep only display-safe AddonInfo fields, so nothing else the brain sends can ever render. */
   function toAddonInfo(raw) {
     if (!raw || typeof raw !== "object") return null;
@@ -8189,6 +8234,8 @@
       private_network: privateNetwork,
       from_env: fromEnv,
       managed_on_host: raw.managed_on_host === true || privateNetwork || fromEnv,
+      playback_links: raw.playback_links === true,
+      latest_link: latestAddonLink(raw.recent_plays),
       status: (cleanText(raw.status) || "unchecked").toLowerCase(),
       problem: cleanText(raw.problem),
     };
@@ -8206,6 +8253,10 @@
   /** An addon that can actually scrape: not rejected and not missing its link. */
   function addonIsUsable(addon) {
     return addon.status !== "invalid" && addon.status !== "missing";
+  }
+
+  function usableAddonCount() {
+    return (addonsData?.addons || []).filter(addonIsUsable).length;
   }
 
   function addonAtLimit() {
@@ -8237,7 +8288,18 @@
     const parts = [plural(res.sample_streams, "stream")];
     if (Number.isInteger(res.sample_torrents)) parts.push(plural(res.sample_torrents, "torrent"));
     if (Number.isInteger(res.sample_links) && res.sample_links > 0) parts.push(plural(res.sample_links, "debrid link"));
-    return `Sample search: ${parts.join(" · ")}`;
+    for (const [count, label] of [
+      [res.sample_nzb_only, "NZB only"],
+      [res.sample_base_url_mismatch, "on a different host"],
+      [res.sample_login, "with a login"],
+      [res.sample_no_size, "without a size"],
+      [res.sample_unreachable, "unreachable"],
+    ]) {
+      if (Number.isInteger(count) && count > 0) parts.push(`${count} ${label}`);
+    }
+    const warning = cleanText(res.warning);
+    const line = `Sample search: ${parts.join(" · ")}`;
+    return warning ? `${line}. ${warning}` : line;
   }
 
   /** The brain's `error` + `hint` when it sent them; a calm fallback per contract code otherwise. */
@@ -8367,7 +8429,7 @@
       const sample = addonSampleLine(res);
       if (valid) {
         ui.feedback = warning
-          ? { state: "warn", message: warning, hint: sample }
+          ? { state: "warn", message: `${addon.name} verified`, hint: sample || warning }
           : { state: "ok", message: `${addon.name} verified`, hint: sample };
         haptic(12);
         if (!warning) toast(`${addon.name} verified`);
@@ -8410,6 +8472,7 @@
         body: { id: addon.id, clear: true },
         timeoutMs: 15000,
       });
+      loadSetupStatus({ silent: true });
       if (addonsData) addonsData.addons = addonsData.addons.filter((a) => a.id !== addon.id);
       addonUiState.delete(addon.id);
       haptic(10);
@@ -8464,7 +8527,7 @@
         if (manifestName && !dom.name.value.trim()) dom.name.value = manifestName.slice(0, ADDON_NAME_MAX);
         const found = manifestName ? `Found “${manifestName}”` : "This addon link works";
         addonForm.feedback = warning
-          ? { state: "warn", message: warning, hint: [found, sample].filter(Boolean).join(". ") }
+          ? { state: "warn", message: found, hint: sample || warning }
           : { state: "ok", message: found, hint: sample };
         haptic(12);
       } else {
@@ -8522,10 +8585,8 @@
       const res = await apiJson("/api/v1/setup/addons", { method: "POST", body, timeoutMs: 30000 });
       // The brain has the link now; scrub it from the page right away.
       clearAddonFormInputs();
-      if (gen !== addonForm.gen) {
-        loadAddons();
-        return;
-      }
+      loadSetupStatus({ silent: true, afterAddonSave: true });
+      if (gen !== addonForm.gen) return;
       const info = toAddonInfo(res?.addon);
       const id = info?.id || cleanText(res?.id);
       const label = info?.name || name || "Addon";
@@ -8552,7 +8613,6 @@
       // The form just closed under the cursor: land on the new card instead of the page body.
       const newCard = id ? addonCardNodes.get(id) : null;
       (newCard?.querySelector("button:not(:disabled)") || dom.addBtn)?.focus();
-      loadAddons();
     } catch (err) {
       if (gen !== addonForm.gen) return;
       addonForm.busy = null;
@@ -8655,9 +8715,9 @@
       element(
         "p",
         "slot-desc",
-        "P2P/torrent mode and debrid mode both work. Debrid links play through your brain, so the addon’s key never reaches your TV.",
+        "For Usenet, choose the AIOStreams service in your addon. Velvet plays video links and uses your debrid provider for torrent results.",
       ),
-      buildHostCommandLine("LAN addons (http://192.168…) are added on the brain host with ", "velvet-brain addon add", "."),
+      buildHostCommandLine("For a private AIOStreams server, run this on your Brain computer and paste the link at the prompt. ", "velvet-brain addon add aiostreams --allow-private-network", ""),
     );
 
     const actions = element("div", "action-row");
@@ -11858,7 +11918,11 @@
       : (() => {
           const derived = [];
           if (d.needs_setup) {
-            derived.push("Add at least one catalog provider (TMDb) and one Debrid provider in Setup.");
+            const { hasCatalog, hasDebrid } = computeEssentials({ slots: providers });
+            if (!hasCatalog) derived.push("Add a TMDb key in Setup for the catalog.");
+            if (!hasDebrid && !diagAddons?.some((a) => a.playback_links && addonIsUsable(a))) {
+              derived.push("Connect a playback provider or add a Stremio addon with video links in Setup.");
+            }
           }
           for (const p of providers) {
             if (p && p.status === "invalid") {
@@ -11978,6 +12042,7 @@
         li.append(top);
         if (addon.origin) li.append(element("p", "diag-row-msg addon-origin", addon.origin));
         if (addon.problem) li.append(element("p", "diag-row-hint", addon.problem));
+        if (addon.latest_link) li.append(element("p", "diag-row-hint", addon.latest_link));
         list.append(li);
       }
       if (list.childElementCount > 0) srcCard.append(list);
@@ -14534,7 +14599,7 @@
       method: "POST",
       body: { intent: "catch", from: device.id, screen: screenCaps() },
       includeSetupToken: false,
-      timeoutMs: 8000,
+      timeoutMs: CATCH_PLAN_TIMEOUT_MS,
     })
       .then((plan) => { watch.catchPlan = { ...plan, key, at: Date.now() }; })
       .catch(() => { watch.catchPlan = { key, at: Date.now(), failed: true }; })
@@ -14599,7 +14664,7 @@
         method: "POST",
         body: { intent: "catch", from: device.id, screen: screenCaps(), idempotency_key: key },
         includeSetupToken: false,
-        timeoutMs: 10000,
+        timeoutMs: CATCH_PLAN_TIMEOUT_MS,
       });
       if (watch.startGen !== startGen) return;
       if (plan?.preview?.lane === "unavailable") {
@@ -14609,7 +14674,7 @@
         method: "POST",
         body: { idempotency_key: key },
         includeSetupToken: false,
-        timeoutMs: 20000,
+        timeoutMs: CATCH_COMMIT_TIMEOUT_MS,
       });
       if (watch.startGen !== startGen) {
         releaseOrphanSession(commit?.watch);
@@ -16309,6 +16374,7 @@
       streamResolveBody,
       printBadges,
       normalizeAddonUrl,
+      addonSampleLine,
       needsProviderPack,
       readinessSteps,
       applyLocationIntent,

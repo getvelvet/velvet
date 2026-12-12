@@ -27,6 +27,8 @@
 //! and the file are each opened `O_NOFOLLOW` relative to the one before (`openat`), so a
 //! planted symlink anywhere below the root is refused.
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod addon_tests;
 pub(crate) mod direct_subs;
 pub mod hls;
 pub mod lanes;
@@ -62,6 +64,10 @@ use supervisor::{FfmpegInfo, RemuxArgs, Supervised};
 
 /// A generation must write its init segment within this.
 pub const STARTUP_DEADLINE: Duration = Duration::from_secs(15);
+/// The same, for a stream the brain relays from an addon: the addon may
+/// still be fetching the part of the file `ffmpeg` asks for first
+/// (`docs/AIOSTREAMS.md`, section 5).
+pub const ADDON_STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 /// No media bytes fetched for this long: the child and scratch go.
 pub const IDLE_TEARDOWN: Duration = Duration::from_secs(60);
 /// A session record (metadata, capability) outlives its child this long, so a paused
@@ -107,9 +113,24 @@ pub(crate) enum SourceOrigin {
         source: Arc<crate::adapters::AdapterSource>,
         adapters: Arc<crate::adapters::AdaptersService>,
     },
+    /// A stream the plugin host relays for an addon (`docs/AIOSTREAMS.md`).
+    /// It has no URL and no headers here, only a handle: its bytes are
+    /// read through the plugin host. A TV plays it from the brain's addon
+    /// media route. Watch Here, handoff, probes and subtitle windows read
+    /// it through `addons`.
+    Addon {
+        relay: velvet_plugins::AddonRelay,
+        addons: Arc<crate::addon_source::AddonSources>,
+    },
 }
 
-/// A source the brain resolved itself (debrid or a ticketed addon) for a TV play.
+/// Borrowed upstream details, available only for HTTP sources.
+pub(crate) struct HttpSource<'a> {
+    pub url: &'a str,
+    pub headers: &'a [(String, String)],
+}
+
+/// A source the brain resolved itself for playback.
 #[derive(Clone)]
 pub struct SourceRecord {
     /// The `playback_id` of the play that resolved it.
@@ -135,8 +156,24 @@ impl std::fmt::Debug for SourceRecord {
         f.debug_struct("SourceRecord")
             .field("source_id", &self.source_id)
             .field("url", &"<redacted>")
-            .field("headers", &self.headers().len())
-            .field("filename", &self.filename)
+            .field("headers", &self.http().map_or(0, |http| http.headers.len()))
+            // An addon chose the name of a stream it serves itself, and can
+            // put anything in it.
+            .field(
+                "filename",
+                match self.origin() {
+                    SourceOrigin::Addon { .. } => &None::<String>,
+                    _ => &self.filename,
+                },
+            )
+            // The handle prints its addon, size and kind: never its id.
+            .field(
+                "relay",
+                &match self.origin() {
+                    SourceOrigin::Addon { relay, .. } => Some(relay),
+                    _ => None,
+                },
+            )
             .finish()
     }
 }
@@ -196,36 +233,26 @@ impl SourceRecord {
         self
     }
 
-    pub(crate) fn url(&self) -> &str {
-        match &self.origin {
-            SourceOrigin::Http { url, .. } => url,
-            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => "",
+    pub(crate) fn origin(&self) -> &SourceOrigin {
+        &self.origin
+    }
+
+    pub(crate) fn http(&self) -> Option<HttpSource<'_>> {
+        match self.origin() {
+            SourceOrigin::Http { url, headers } => Some(HttpSource { url, headers }),
+            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } | SourceOrigin::Addon { .. } => {
+                None
+            }
         }
     }
 
-    pub(crate) fn headers(&self) -> &[(String, String)] {
-        match &self.origin {
-            SourceOrigin::Http { headers, .. } => headers,
-            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => &[],
-        }
-    }
-
-    pub(crate) fn local(&self) -> Option<&Arc<crate::local::stream::LocalSource>> {
-        match &self.origin {
-            SourceOrigin::Local(source) => Some(source),
-            SourceOrigin::Http { .. } | SourceOrigin::Adapter { .. } => None,
-        }
-    }
-
-    pub(crate) fn adapter(
-        &self,
-    ) -> Option<(
-        &Arc<crate::adapters::AdapterSource>,
-        &Arc<crate::adapters::AdaptersService>,
-    )> {
-        match &self.origin {
-            SourceOrigin::Adapter { source, adapters } => Some((source, adapters)),
-            SourceOrigin::Http { .. } | SourceOrigin::Local(_) => None,
+    /// The relay behind a source the brain relays from an addon.
+    pub(crate) fn addon_relay(&self) -> Option<&velvet_plugins::AddonRelay> {
+        match self.origin() {
+            SourceOrigin::Addon { relay, .. } => Some(relay),
+            SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => {
+                None
+            }
         }
     }
 
@@ -242,12 +269,21 @@ impl SourceRecord {
         if let Some(container) = self.verified_container {
             return container;
         }
+        // A file an addon serves itself is whatever its name's extension or
+        // its first bytes have said, and unknown until one of them has: it
+        // is never assumed to be Matroska.
+        if let SourceOrigin::Addon { relay, addons } = self.origin() {
+            return addons.container(relay);
+        }
         // Unprobed handoffs keep their filename-based content type.
-        let name = self
+        let Some(name) = self
             .filename
             .as_deref()
-            .unwrap_or_else(|| self.url())
-            .to_ascii_lowercase();
+            .or_else(|| self.http().map(|http| http.url))
+        else {
+            return Container::Mkv;
+        };
+        let name = name.to_ascii_lowercase();
         let name = name.split('?').next().unwrap_or_default();
         if name.ends_with(".mp4") || name.ends_with(".m4v") || name.ends_with(".mov") {
             Container::Mp4
@@ -268,6 +304,13 @@ impl SourceRecord {
 
     pub fn demuxer(&self) -> &'static str {
         supervisor::demuxer(self.container())
+    }
+
+    /// Whether the file is Matroska as far as the brain can tell. (The
+    /// demuxer of a file nothing has told apart is Matroska's, which says
+    /// what `ffmpeg` would be given and not what the file is.)
+    pub(crate) fn is_matroska(&self) -> bool {
+        self.container() != Container::Unknown && self.demuxer() == "matroska"
     }
 }
 
@@ -862,6 +905,10 @@ pub struct Session {
     paced: tokio::sync::watch::Sender<bool>,
     /// Drop-owned debrid route lease shared with active relays (released once teardown cancels & drains relays).
     debrid_lease: Mutex<Option<Arc<DebridLease>>>,
+    /// The session's hold on the relay of a stream the brain relays from an
+    /// addon: it keeps the relay for as long as the session plays, and is
+    /// given back at teardown by being dropped.
+    addon_hold: Mutex<Option<velvet_plugins::RelayHold>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -948,14 +995,6 @@ impl Session {
         self.rev.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn source_url(&self) -> &str {
-        self.source.url()
-    }
-
-    pub(crate) fn source_headers(&self) -> &[(String, String)] {
-        self.source.headers()
-    }
-
     pub(crate) fn sync_peer(&self) -> Option<IpAddr> {
         *self.sync_peer.lock().unwrap()
     }
@@ -1005,6 +1044,38 @@ impl Session {
 
     pub(crate) fn release_debrid_lease(&self) {
         let _ = self.debrid_lease.lock().unwrap().take();
+    }
+
+    /// Give back the session's hold on its addon relay. The relay itself
+    /// is the plugin host's to end: it stays for another play that holds
+    /// it, and for the rest of its ten-minute reuse window.
+    pub(crate) fn release_addon_hold(&self) {
+        let hold = self
+            .addon_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(hold);
+    }
+
+    /// Fires when the relay this session holds is retired.
+    fn addon_stop(&self) -> Option<velvet_plugins::RelayStop> {
+        self.addon_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(velvet_plugins::RelayHold::stop)
+    }
+
+    /// The session's source is a relayed addon stream whose relay is over:
+    /// nothing more can be read for it, by anyone.
+    fn addon_relay_over(&self) -> bool {
+        match self.source.origin() {
+            SourceOrigin::Addon { relay, addons } => !addons.is_live(relay),
+            SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => {
+                false
+            }
+        }
     }
 
     /// Check a presented capability (constant time). Tickets past their TTL are dropped.
@@ -1071,12 +1142,21 @@ impl Session {
         let q = self.media_query_for(revision);
         let base = format!("/api/v1/watch/{}", self.sid);
         let (url, playlist) = match plan.lane {
-            Lane::Direct {
-                via: lanes::DirectVia::Cdn,
-            } if self.source.local().is_none() && self.source.adapter().is_none() => {
-                (Some(self.source.url().to_owned()), None)
+            Lane::Direct { via } => {
+                let url = match self.source.origin() {
+                    SourceOrigin::Http { url, .. } if via == lanes::DirectVia::Cdn => url.clone(),
+                    // Only an HTTP source has a URL of its own to emit. An
+                    // addon's stream is always the session's file route,
+                    // whatever the plan said about the CDN.
+                    SourceOrigin::Http { .. }
+                    | SourceOrigin::Local(_)
+                    | SourceOrigin::Adapter { .. }
+                    | SourceOrigin::Addon { .. } => {
+                        format!("{base}/file{q}")
+                    }
+                };
+                (Some(url), None)
             }
-            Lane::Direct { .. } => (Some(format!("{base}/file{q}")), None),
             Lane::Remux { playlist, .. } => (
                 Some(format!("{base}/index.m3u8{q}")),
                 Some(match playlist {
@@ -1174,6 +1254,9 @@ pub struct NewSession {
     pub playback_id: String,
     pub audio_channels: Option<u8>,
     pub(crate) debrid_lease: Option<DebridLease>,
+    /// The session's hold on its addon relay, for a source the brain
+    /// relays from an addon.
+    pub(crate) addon_hold: Option<velvet_plugins::RelayHold>,
 }
 
 /// Why a watch operation could not be completed.
@@ -1330,8 +1413,9 @@ impl Drop for StartKeyGuard {
 
 pub struct WatchService {
     root: PathBuf,
-    /// [`STARTUP_DEADLINE`] (tests shorten it).
-    startup_deadline: Mutex<Duration>,
+    /// [`STARTUP_DEADLINE`], and [`ADDON_STARTUP_DEADLINE`] for a relayed
+    /// addon stream (tests shorten both).
+    startup_deadline: Mutex<(Duration, Duration)>,
     /// Flipped once at shutdown: relays end, idle reaping stops.
     stopping: tokio::sync::watch::Sender<bool>,
     sources: Mutex<HashMap<String, SourceRecord>>,
@@ -1363,7 +1447,7 @@ impl WatchService {
         }
         Ok(Self {
             root,
-            startup_deadline: Mutex::new(STARTUP_DEADLINE),
+            startup_deadline: Mutex::new((STARTUP_DEADLINE, ADDON_STARTUP_DEADLINE)),
             stopping: tokio::sync::watch::channel(false).0,
             sources: Mutex::new(HashMap::new()),
             probed: Mutex::new(HashMap::new()),
@@ -1438,55 +1522,37 @@ impl WatchService {
                 let from_ms = (u64::from(window_idx) * SUB_WINDOW_MS) as i64;
                 let to_ms = ((u64::from(window_idx) + 1) * SUB_WINDOW_MS) as i64;
                 let hdr_cache = self.cluster_hdr_cache_for(&src.source.source_id);
-                let extracted = if let Some(local) = src.source.local() {
-                    let range_src = LocalRangeSource::new(local.clone());
-                    extract_window(
-                        &range_src as &dyn RangeSource,
-                        src.cue_index,
-                        track,
-                        from_ms,
-                        to_ms,
-                        &hdr_cache,
-                        DEFAULT_WINDOW_BYTE_BUDGET,
-                    )
-                    .await?
-                } else if let Some((adapter_src, adapters)) = src.source.adapter() {
-                    let range_src = crate::adapters::proxy::AdapterRangeSource::new(
-                        adapters.clone(),
-                        adapter_src.clone(),
-                    );
-                    extract_window(
-                        &range_src as &dyn RangeSource,
-                        src.cue_index,
-                        track,
-                        from_ms,
-                        to_ms,
-                        &hdr_cache,
-                        DEFAULT_WINDOW_BYTE_BUDGET,
-                    )
-                    .await?
-                } else {
-                    let validator = self.sub_validator_for(&src.source.source_id);
-                    let range_src = HttpRangeSource::new(
+                let range_src: &dyn RangeSource = match src.source.origin() {
+                    SourceOrigin::Local(local) => &LocalRangeSource::new(local.clone()),
+                    SourceOrigin::Adapter { source, adapters } => {
+                        &crate::adapters::proxy::AdapterRangeSource::new(
+                            adapters.clone(),
+                            source.clone(),
+                        )
+                    }
+                    // Looks at the file through the plugin host's probe
+                    // path, in the pool probes have to themselves.
+                    SourceOrigin::Addon { relay, addons } => &addons.ranges(relay),
+                    SourceOrigin::Http { url, headers } => &HttpRangeSource::new(
                         self.client().clone(),
-                        src.source.url().to_owned(),
-                        src.source.headers().to_vec(),
+                        url.clone(),
+                        headers.clone(),
                         self.sub_range_permits.clone(),
                         self.allows_private(),
                         src.source.size_bytes,
-                        validator,
-                    );
-                    extract_window(
-                        &range_src as &dyn RangeSource,
-                        src.cue_index,
-                        track,
-                        from_ms,
-                        to_ms,
-                        &hdr_cache,
-                        DEFAULT_WINDOW_BYTE_BUDGET,
-                    )
-                    .await?
+                        self.sub_validator_for(&src.source.source_id),
+                    ),
                 };
+                let extracted = extract_window(
+                    range_src,
+                    src.cue_index,
+                    track,
+                    from_ms,
+                    to_ms,
+                    &hdr_cache,
+                    DEFAULT_WINDOW_BYTE_BUDGET,
+                )
+                .await?;
                 let mut total_bytes = 0usize;
                 let mut capped =
                     Vec::with_capacity(extracted.events.len().min(MAX_SUB_WINDOW_EVENTS));
@@ -1583,32 +1649,42 @@ impl WatchService {
             shutdown: self.stopping.subscribe(),
             session_cancel: session.cancelled.subscribe(),
             lease_hold: session.debrid_lease_handle(),
+            source_stop: session.addon_stop(),
+            supervised_reader: false,
         }
     }
 
     /// Does `source`'s upstream pass the host checks (scheme, no userinfo, no loopback or
     /// private address, literal or resolved)? A source that fails is never offered.
     pub async fn upstream_allowed(&self, source: &SourceRecord) -> bool {
-        if let Some(local) = source.local() {
-            return local.check().await.is_ok();
+        match source.origin() {
+            SourceOrigin::Local(local) => local.check().await.is_ok(),
+            SourceOrigin::Adapter { source, adapters } => adapters
+                .active_runtime(&source.adapter_id)
+                .is_some_and(|(_, g)| g == source.generation),
+            SourceOrigin::Http { url, .. } => proxy::validate_upstream(url, self.allows_private())
+                .await
+                .is_ok(),
+            // A relayed addon stream has no URL to check: it can be read
+            // while its relay is live. Costs no request.
+            SourceOrigin::Addon { relay, addons } => addons.is_live(relay),
         }
-        if let Some((adapter_src, adapters)) = source.adapter() {
-            return adapters
-                .active_runtime(&adapter_src.adapter_id)
-                .is_some_and(|(_, g)| g == adapter_src.generation);
-        }
-        proxy::validate_upstream(source.url(), self.allows_private())
-            .await
-            .is_ok()
     }
 
-    fn startup_deadline(&self) -> Duration {
-        *self.startup_deadline.lock().unwrap()
+    /// How long a request of `session` waits for its generation's output.
+    fn startup_deadline(&self, session: &Session) -> Duration {
+        let (plain, addon) = *self.startup_deadline.lock().unwrap();
+        match session.source.origin() {
+            SourceOrigin::Addon { .. } => addon,
+            SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => {
+                plain
+            }
+        }
     }
 
     #[doc(hidden)]
     pub fn set_startup_deadline_for_tests(&self, deadline: Duration) {
-        *self.startup_deadline.lock().unwrap() = deadline;
+        *self.startup_deadline.lock().unwrap() = (deadline, deadline);
     }
 
     /// `ffmpeg`, probed once (at boot via [`Self::probe`]).
@@ -1968,6 +2044,7 @@ impl WatchService {
             cancelled: tokio::sync::watch::channel(false).0,
             paced: tokio::sync::watch::channel(false).0,
             debrid_lease: Mutex::new(new.debrid_lease.map(Arc::new)),
+            addon_hold: Mutex::new(new.addon_hold),
         });
         let evicted = {
             let mut sessions = self.sessions.lock().unwrap();
@@ -1988,6 +2065,8 @@ impl WatchService {
             // drops its debrid route lease once relays unwind, and sweeps its scratch.
             old.revoke_tickets();
             old.cancel_relays();
+            // Given back with the streams stopped, not after the child is reaped.
+            old.release_addon_hold();
             tokio::spawn(async move {
                 old.close_claim_gate().await;
                 stop_generation(&old).await;
@@ -2125,6 +2204,9 @@ impl WatchService {
             Some(session) => {
                 session.revoke_tickets();
                 session.cancel_relays();
+                // The session's streams are stopping: its hold on an addon
+                // relay goes back now, before anything slow.
+                session.release_addon_hold();
                 session.close_claim_gate().await;
                 stop_generation(&session).await;
                 session.release_debrid_lease();
@@ -2158,6 +2240,7 @@ impl WatchService {
         for session in sessions {
             session.revoke_tickets();
             session.cancel_relays();
+            session.release_addon_hold();
             session.close_claim_gate().await;
             stop_generation(&session).await;
             session.release_debrid_lease();
@@ -2187,7 +2270,13 @@ impl WatchService {
     pub async fn reap_once(&self) {
         let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
         for session in sessions {
-            if session.last_seen.lock().unwrap().elapsed() > SESSION_TTL {
+            // A session whose addon relay is over (its addon was removed or
+            // changed, the file turned out to be another one, its six hours
+            // are up) can play nothing more: its streams stopped with the
+            // relay, and the session goes too, child and hold with it.
+            if session.last_seen.lock().unwrap().elapsed() > SESSION_TTL
+                || session.addon_relay_over()
+            {
                 self.end_session(&session.sid).await;
             } else if session.media_idle() > IDLE_TEARDOWN {
                 // Teardown and park happen under the slot lock, and a poll checks the park
@@ -2302,7 +2391,7 @@ impl WatchService {
             Some(n) => n,
             None => hls::segment_at(segments, session.start_secs()),
         };
-        let deadline = Instant::now() + self.startup_deadline();
+        let deadline = Instant::now() + self.startup_deadline(session);
         let mut spawned_gen: Option<u32> = None;
         loop {
             {
@@ -2470,7 +2559,7 @@ impl WatchService {
         session: &Arc<Session>,
         revision: u32,
     ) -> Result<Option<(u32, PathBuf, String)>, WatchError> {
-        let deadline = Instant::now() + self.startup_deadline();
+        let deadline = Instant::now() + self.startup_deadline(session);
         let mut spawned_gen: Option<u32> = None;
         loop {
             {
@@ -2552,7 +2641,7 @@ impl WatchService {
         generation: u32,
         segment: Option<u32>,
     ) -> Result<PathBuf, WatchError> {
-        let deadline = Instant::now() + self.startup_deadline();
+        let deadline = Instant::now() + self.startup_deadline(session);
         loop {
             {
                 let mut slot = lock_slot_until(&session.slot, deadline).await?;
@@ -2613,7 +2702,7 @@ impl WatchService {
             return false;
         }
         slot.last_progress
-            .is_some_and(|(_, at)| at.elapsed() >= self.startup_deadline())
+            .is_some_and(|(_, at)| at.elapsed() >= self.startup_deadline(session))
     }
 
     /// Replace the session's generation with one starting at segment `start`, due by the
@@ -2640,6 +2729,11 @@ impl WatchService {
             return Err(WatchError::NotFound);
         };
         if *self.stopping.borrow() {
+            return Err(WatchError::Failed);
+        }
+        // Nothing can be read for a relay that is over: no child is started
+        // to find that out from its first request.
+        if session.addon_relay_over() {
             return Err(WatchError::Failed);
         }
         if due
@@ -2675,8 +2769,16 @@ impl WatchService {
             audio_index: audio_index.unwrap_or_default(),
             audio_channels,
             playlist,
-            out_dir: scratch.path().to_path_buf(),
+            // spawn() already runs in this generation's scratch directory.
+            // Repeating a relative data_dir here would nest it inside itself.
+            out_dir: PathBuf::from("."),
             pace_readrate: info.supports_readrate_initial_burst,
+            rw_timeout: match session.source.origin() {
+                SourceOrigin::Addon { .. } => supervisor::ADDON_RW_TIMEOUT,
+                SourceOrigin::Http { .. }
+                | SourceOrigin::Local(_)
+                | SourceOrigin::Adapter { .. } => supervisor::RW_TIMEOUT,
+            },
         };
         let argv = supervisor::remux_argv(&args);
         // Recompute remaining budget after tearing down the old generation and binding

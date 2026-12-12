@@ -277,6 +277,13 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         .addons
         .iter()
         .any(|a| !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing));
+    let playback_addon = diagnostics.addons.iter().any(|addon| {
+        addon.playback_links
+            && !matches!(
+                addon.status,
+                ProviderStatus::Invalid | ProviderStatus::Missing
+            )
+    });
     let adapter_configured = diagnostics
         .adapters
         .iter()
@@ -293,13 +300,16 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         {
             steps.push("Enable installed scrapers with velvet-brain config set scrapers.builtin true, or add a custom Stremio addon.".into());
         }
-        if !debrid_plugin_installed {
+        if !debrid_plugin_installed && !playback_addon {
             steps.push("For torrent playback, run velvet-brain plugin install <pack.tar.gz>, then connect your provider.".into());
         }
     }
 
     if diagnostics.needs_setup {
         for (slot, role) in [("tmdb", "catalog"), ("realdebrid", "debrid")] {
+            if role == "debrid" && playback_addon {
+                continue;
+            }
             if !diagnostics.slots.iter().any(|s| {
                 s.configured
                     && if slot == "tmdb" {
@@ -333,10 +343,15 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         }
         if !local_only {
             probe_ok = ["catalog", "debrid"].iter().all(|role| {
-                diagnostics
-                    .slots
-                    .iter()
-                    .any(|slot| &slot.role == role && slot.status == ProviderStatus::Ok)
+                (*role == "debrid"
+                    && diagnostics
+                        .addons
+                        .iter()
+                        .any(|addon| addon.playback_links && addon.status == ProviderStatus::Ok))
+                    || diagnostics
+                        .slots
+                        .iter()
+                        .any(|slot| &slot.role == role && slot.status == ProviderStatus::Ok)
             });
         }
     }
@@ -357,7 +372,7 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         && secrets_ok
         && plugins_ok
         && streams_available
-        && (local_only || debrid_plugin_installed)
+        && (local_only || playback_addon || debrid_plugin_installed)
         && !diagnostics.needs_setup
         && probe_ok
         && addons_ok
@@ -680,11 +695,48 @@ async fn inspect_macos_power() -> Option<PowerCheck> {
     None
 }
 
-/// Next steps for misconfigured or unreachable custom addons. Only ids,
-/// labels and origins are printed.
+/// Summarize recent ticket resolutions separately from addon health. A
+/// failed link does not mean the addon or its other links stopped working.
+fn addon_play_advice(addon: &velvet_proto::AddonInfo, steps: &mut Vec<String>) {
+    let mut counts = std::collections::BTreeMap::new();
+    for play in &addon.recent_plays {
+        let advice = match play.code.as_str() {
+            "ADDON_NOT_READY" => {
+                "Wait a minute for the addon to finish fetching, or pick another source."
+            }
+            "ADDON_RATE_LIMITED" | "ADDON_RETRY_PAUSED" => "Wait a few minutes before retrying.",
+            "ADDON_ACCOUNT" => "Check the provider account in the addon's settings.",
+            "ADDON_BASE_URL_MISMATCH" => "Add the addon using the address in AIOStreams' BASE_URL.",
+            "ADDON_P2P_REFUSED" => {
+                "Pick a Usenet or debrid source. The addon's own torrent engine needs host approval."
+            }
+            "ADDON_PLAYBACK_BUSY" => "Wait for another stream to finish starting.",
+            "PLAYBACK_EXPIRED" => "Search again for a fresh link.",
+            "ADDON_STREAM_UNSUPPORTED" => "Choose a video that supports seeking.",
+            "ADDON_SOURCE_GONE" | "ADDON_PLAYBACK_FAILED" => "Pick another source.",
+            _ => continue,
+        };
+        *counts.entry((&play.code, advice)).or_insert(0) += 1;
+    }
+    for ((code, advice), count) in counts {
+        let id = &addon.id;
+        let total = addon.recent_plays.len();
+        steps.push(if total == 1 {
+            format!("The last play request for {id} returned {code}. {advice}")
+        } else {
+            format!("For {id}, {count} of the last {total} play requests returned {code}. {advice}")
+        });
+    }
+}
+
+/// Next steps for misconfigured or unreachable custom addons.
 fn addon_steps(diagnostics: &DiagnosticsReport, probe: bool, steps: &mut Vec<String>) -> bool {
     let mut ok = true;
     for addon in &diagnostics.addons {
+        if probe && let Some(note) = &addon.sample_note {
+            steps.push(format!("Custom addon {}. {note}", addon.id));
+        }
+        addon_play_advice(addon, steps);
         match addon.status {
             ProviderStatus::Invalid => {
                 ok = false;
@@ -807,7 +859,7 @@ async fn offline(
     let addons = async {
         if probe {
             match AddonProber::new() {
-                Ok(prober) => prober.probe_all(&secrets.addons).await,
+                Ok(prober) => prober.diagnose_addons(&secrets.addons).await,
                 Err(_) => describe_addons(&secrets.addons),
             }
         } else {
@@ -842,7 +894,10 @@ async fn offline(
             require_auth: config.require_auth,
             needs_setup: !config.has_local_libraries()
                 && !has_enabled_adapter
-                && BrainState::secrets_need_setup(&secrets),
+                && BrainState::secrets_need_setup(
+                    &secrets,
+                    addons.iter().any(|a| a.playback_links),
+                ),
             ranker: velvet_ranker::kernel_engine_name().into(),
             plugins,
             slots,

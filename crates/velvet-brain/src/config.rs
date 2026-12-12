@@ -1159,7 +1159,14 @@ fn parse_adapter_entry(value: toml::Value) -> AdapterSecret {
     }
 }
 
-const ADDON_KEYS: &[&str] = &["url", "name", "allow_private_network", "timeout_ms"];
+const ADDON_KEYS: &[&str] = &[
+    "url",
+    "name",
+    "allow_private_network",
+    "allow_p2p_engine",
+    "playback_links",
+    "timeout_ms",
+];
 
 /// Parse one `[addons.<id>]` entry leniently: problems (wrong types, unknown
 /// keys) are recorded on the entry, which keeps its original TOML so it is
@@ -1181,7 +1188,9 @@ fn parse_addon_entry(value: toml::Value) -> AddonSecret {
         };
         return preserve(
             &value,
-            format!("{shown}; expected url, name, allow_private_network, timeout_ms"),
+            format!(
+                "{shown}; expected url, name, allow_private_network, allow_p2p_engine, playback_links, timeout_ms"
+            ),
         );
     }
     match AddonSecret::deserialize(value.clone()) {
@@ -1189,7 +1198,7 @@ fn parse_addon_entry(value: toml::Value) -> AddonSecret {
         Ok(addon) => addon,
         Err(_) => preserve(
             &value,
-            "expected url and name as strings, allow_private_network as true/false, timeout_ms as an integer"
+            "expected url and name as strings, allow_private_network, allow_p2p_engine and playback_links as true/false, timeout_ms as an integer"
                 .into(),
         ),
     }
@@ -1434,11 +1443,19 @@ pub(crate) fn apply_adapter_env(
     }
 }
 
-/// Apply `VELVET_ADDON_<ID>_URL|_NAME|_ALLOW_PRIVATE_NETWORK|_TIMEOUT_MS`.
+/// Apply
+/// `VELVET_ADDON_<ID>_URL|_NAME|_ALLOW_PRIVATE_NETWORK|_ALLOW_P2P_ENGINE|_PLAYBACK_LINKS|_TIMEOUT_MS`.
 /// `<ID>` is the addon id upper-cased with `_` for `-`. Touched addons are
 /// marked `from_env`: they are read-only over HTTP and never persisted.
 fn apply_addon_env(secrets: &mut SecretConfig, vars: impl IntoIterator<Item = (String, String)>) {
-    const SUFFIXES: &[&str] = &["_ALLOW_PRIVATE_NETWORK", "_TIMEOUT_MS", "_NAME", "_URL"];
+    const SUFFIXES: &[&str] = &[
+        "_ALLOW_PRIVATE_NETWORK",
+        "_ALLOW_P2P_ENGINE",
+        "_PLAYBACK_LINKS",
+        "_TIMEOUT_MS",
+        "_NAME",
+        "_URL",
+    ];
     let mut found: BTreeMap<String, Vec<(&'static str, String)>> = BTreeMap::new();
     for (key, value) in vars {
         let Some(rest) = key.strip_prefix("VELVET_ADDON_") else {
@@ -1464,14 +1481,32 @@ fn apply_addon_env(secrets: &mut SecretConfig, vars: impl IntoIterator<Item = (S
         addon.from_env = true;
         addon.problem = None;
         addon.preserved_toml = None;
+        // A different install link must not inherit a saved sample. Apply
+        // the explicit environment setting below regardless of env order.
+        if values
+            .iter()
+            .any(|(suffix, value)| *suffix == "_URL" && value != &addon.url)
+        {
+            addon.playback_links = false;
+        }
         for (suffix, value) in values {
             match suffix {
                 "_URL" => addon.url = value,
+                "_PLAYBACK_LINKS" => match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => addon.playback_links = true,
+                    "0" | "false" | "no" | "off" => addon.playback_links = false,
+                    _ => addon.problem = Some("PLAYBACK_LINKS must be true or false".into()),
+                },
                 "_NAME" => addon.name = Some(value),
                 "_ALLOW_PRIVATE_NETWORK" => match value.to_ascii_lowercase().as_str() {
                     "1" | "true" | "yes" | "on" => addon.allow_private_network = true,
                     "0" | "false" | "no" | "off" => addon.allow_private_network = false,
                     _ => addon.problem = Some("ALLOW_PRIVATE_NETWORK must be true or false".into()),
+                },
+                "_ALLOW_P2P_ENGINE" => match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => addon.allow_p2p_engine = true,
+                    "0" | "false" | "no" | "off" => addon.allow_p2p_engine = false,
+                    _ => addon.problem = Some("ALLOW_P2P_ENGINE must be true or false".into()),
                 },
                 _ => match value.parse::<u64>() {
                     Ok(ms) => addon.timeout_ms = Some(ms),
@@ -1822,6 +1857,34 @@ url = "https://n.example.com/x"
     }
 
     #[test]
+    fn addon_playback_hint_is_specific_to_the_saved_url() {
+        let mut secrets = SecretConfig::default();
+        let addon = parse_addon_entry(
+            toml::from_str("url = 'https://aio.example.com/first'\nplayback_links = true\n")
+                .unwrap(),
+        );
+        assert!(addon.playback_links && addon.problem.is_none());
+        secrets.addons.insert("aio".into(), addon);
+        let variable =
+            |key: &str, value: &str| (format!("VELVET_ADDON_AIO_{key}"), value.to_string());
+        apply_addon_env(&mut secrets, [variable("NAME", "New name")]);
+        assert!(secrets.addons["aio"].playback_links);
+        apply_addon_env(
+            &mut secrets,
+            [variable("URL", "https://aio.example.com/another")],
+        );
+        assert!(!secrets.addons["aio"].playback_links);
+        apply_addon_env(
+            &mut secrets,
+            [
+                variable("PLAYBACK_LINKS", "true"),
+                variable("URL", "https://aio.example.com/third"),
+            ],
+        );
+        assert!(secrets.addons["aio"].playback_links);
+    }
+
+    #[test]
     fn non_table_addon_entries_survive_saves_and_unsafe_rewrites_are_refused() {
         let dir = temp_path("addon-shapes");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1882,6 +1945,49 @@ url = "https://n.example.com/x"
         );
         assert!(write_secrets_atomic(&path, &secrets).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The torrent-engine opt-in is a host setting like the private-network
+    /// one: read from the file and the environment, written back only when
+    /// set, and enough by itself to keep the setup page off the addon.
+    #[test]
+    fn the_torrent_engine_setting_is_read_written_and_host_managed() {
+        let entry: toml::Value = toml::from_str(
+            "url = \"https://aio.example.com/SECRETCFG\"\nallow_p2p_engine = true\n",
+        )
+        .unwrap();
+        let addon = parse_addon_entry(entry);
+        assert!(addon.allow_p2p_engine && addon.problem.is_none());
+        assert!(addon.managed_on_host() && !addon.allow_private_network);
+        let written = toml::to_string(&addon).unwrap();
+        assert!(written.contains("allow_p2p_engine = true"), "{written}");
+        let plain = AddonSecret {
+            allow_p2p_engine: false,
+            ..addon.clone()
+        };
+        assert!(!toml::to_string(&plain).unwrap().contains("p2p"));
+        assert!(!plain.managed_on_host());
+        let wrong: toml::Value = toml::from_str(
+            "url = \"https://aio.example.com/SECRETCFG\"\nallow_p2p_engine = \"yes\"\n",
+        )
+        .unwrap();
+        let problem = parse_addon_entry(wrong).problem.unwrap();
+        assert!(problem.contains("allow_p2p_engine") && !problem.contains("SECRETCFG"));
+
+        let mut secrets = SecretConfig::default();
+        let vars = [
+            ("VELVET_ADDON_AIO_URL", "https://env.example.com/SECRETENV"),
+            ("VELVET_ADDON_AIO_ALLOW_P2P_ENGINE", "true"),
+            ("VELVET_ADDON_BAD_URL", "https://bad.example.com/"),
+            ("VELVET_ADDON_BAD_ALLOW_P2P_ENGINE", "perhaps"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        apply_addon_env(&mut secrets, vars);
+        assert!(secrets.addons["aio"].allow_p2p_engine);
+        assert_eq!(
+            secrets.addons["bad"].problem.as_deref(),
+            Some("ALLOW_P2P_ENGINE must be true or false")
+        );
     }
 
     #[test]

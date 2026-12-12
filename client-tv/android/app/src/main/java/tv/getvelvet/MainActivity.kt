@@ -228,6 +228,9 @@ class MainActivity :
 
     /** Remaining ranked candidates to auto-try if #1 is a fake/corrupt/unplayable container. */
     private val autoPlayFallbacks = ArrayDeque<JSONObject>()
+
+    /** Providers that already spent their one extra try in the current automatic play. */
+    private val autoPlayRetriedProviders = HashSet<String>()
     private var autoPlayContext: PlayContext? = null
     private val autoFallbackPosition = AutoFallbackPosition()
     private var autoFallbackSession: VelvetPlaybackController.Session? = null
@@ -1962,6 +1965,7 @@ class MainActivity :
         playGeneration++
         bingeCommit = null
         autoPlayFallbacks.clear()
+        autoPlayRetriedProviders.clear()
         autoPlayContext = null
         autoFallbackSession = null
         autoFallbackPosition.reset()
@@ -3982,6 +3986,7 @@ class MainActivity :
         val protectedBookmarkSecs = if (startFromBeginning) context.resumeSecs() else 0.0
         val startSecs = initialStart ?: context.resumeSecs()
         autoPlayFallbacks.clear()
+        autoPlayRetriedProviders.clear()
         autoPlayContext = null
         autoFallbackSession = null
         autoFallbackPosition.reset(startSecs)
@@ -3991,7 +3996,7 @@ class MainActivity :
         val chosen = if (streamId != null) {
             StreamPayloads.findCandidate(response, null, streamId)
         } else {
-            val primary = response.optJSONObject("auto_play")
+            val primary = response.optJSONObject("auto_play")?.takeIf(StreamPayloads::isAutoPlayEligible)
             val all = response.optJSONArray("candidates")?.objects().orEmpty()
             for (cand in StreamPayloads.selectAutoPlayFallbacks(primary, all, MAX_AUTO_FALLBACKS)) {
                 autoPlayFallbacks.addLast(cand)
@@ -4300,18 +4305,21 @@ class MainActivity :
                 start(url, playResponse, lease, headers)
             } else {
                 lease?.release(brain::releasePlaybackLease)
+                val error = result.exceptionOrNull()
+                val brainError = error as? BrainHttpFailure
+                applyAutoFallbackPolicy(generation, brainError?.code, candidate)
                 if (!tryNextAutoFallback(generation)) {
                     finishPendingPlay()
                     closeResumePromptOverlay()
                     releaseHeldFallbackPlayback()
-                    val error = result.exceptionOrNull()
-                    val brainError = error as? BrainHttpFailure
-                    val notice = if (brainError?.code == "TORBOX_MONTHLY_LIMIT" && brainError.serverMessage != null) {
-                        listOfNotNull(brainError.serverMessage, brainError.hint).joinToString(" ")
-                    } else {
-                        "Could not open that source: ${error?.message ?: "no playable URL"}"
-                    }
-                    showNotice(notice)
+                    showNotice(
+                        AutoFallbackPolicy.failureNotice(
+                            brainError?.code,
+                            brainError?.serverMessage,
+                            brainError?.hint,
+                            error?.message,
+                        ),
+                    )
                     if (brainError?.code == "TORBOX_MONTHLY_LIMIT") {
                         brain.sendEvent(JSONObject()
                             .put("type", "playback_failed")
@@ -4321,6 +4329,16 @@ class MainActivity :
                 }
             }
         }
+    }
+
+    /** Narrows the automatic play's queue by what the brain said about the failed [candidate]. */
+    private fun applyAutoFallbackPolicy(generation: Int, code: String?, candidate: JSONObject) {
+        if (generation != playGeneration || generation != autoPlayFallbackGen) return
+        val kept = AutoFallbackPolicy.prune(code, candidate, autoPlayFallbacks.toList(), autoPlayRetriedProviders)
+        if (kept.size == autoPlayFallbacks.size) return
+        Log.i(TAG, "Fallback queue narrowed after ${code ?: "error"}: ${autoPlayFallbacks.size} -> ${kept.size}")
+        autoPlayFallbacks.clear()
+        autoPlayFallbacks.addAll(kept)
     }
 
     private fun tryNextAutoFallback(generation: Int): Boolean {

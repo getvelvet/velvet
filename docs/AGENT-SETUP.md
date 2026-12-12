@@ -92,6 +92,8 @@ config. Set `VELVET_BRAIN_URL` to that brain’s URL. Ambient admin, setup and b
 | `VELVET_ADDON_<ID>_NAME` | brain | Optional label for that addon (defaults to the id) |
 | `VELVET_ADDON_<ID>_TIMEOUT_MS` | brain | Optional per-addon timeout, 500–15000 ms (default 5000) |
 | `VELVET_ADDON_<ID>_ALLOW_PRIVATE_NETWORK` | brain | `true` lets that addon use plain http and LAN/loopback/Tailscale addresses (host-only opt-in) |
+| `VELVET_ADDON_<ID>_PLAYBACK_LINKS` | brain | `true` indicates that this addon supplies video links for setup readiness. It grants no access. |
+| `VELVET_ADDON_<ID>_ALLOW_P2P_ENGINE` | brain | `true` lets this addon's own engine stream torrents using its connection. Host-only, off by default. |
 | `VELVET_NO_UPDATE_CHECK` | brain | `1` / `true` disables the background GitHub release check (also configurable via `brain.update_check = false` or `VELVET_UPDATE_CHECK=false`) |
 | `VELVET_RELEASE_BASE` | `update` | Optional flat public HTTPS mirror base URL for release assets (`<base>/<asset>` and `<base>/SHA256SUMS.txt`; requires `--version TAG`) |
 
@@ -175,9 +177,10 @@ velvet-brain doctor [--config PATH] [--brain URL] [--probe] [--json]
 ```
 
 A full health report: config and paths, the running brain, loaded plugins, provider slot status,
-custom Stremio addons, and connected devices. `--probe` makes live, rate-limit-friendly calls to each
-configured provider, and fetches each addon's manifest, so `status` becomes `ok`, `invalid`, or
-`unreachable` instead of `unchecked`. It never prints secret values or addon URLs.
+custom Stremio addons, and connected devices. A running Brain can include recent addon link results
+without making any requests. `--probe` contacts configured providers and checks addon manifests.
+For a stream addon it also tries a sample search. This can use indexer search quota. It never
+opens a playback link. Check `status` for manifest health and `sample_note` for setup advice.
 
 JSON includes the [diagnostics report](#diagnostics-schema), `scraper_plugin_installed`,
 `debrid_plugin_installed`, `custom_addon_configured`, and `next_steps`. Surface the suggested
@@ -311,7 +314,7 @@ the server.
 
 ```text
 velvet-brain addon list [--probe] [--config PATH] [--json]
-velvet-brain addon add <ID> [--name NAME] [--allow-private-network] [--timeout-ms N] [--no-validate] [--config PATH] [--json]
+velvet-brain addon add <ID> [--name NAME] [--allow-private-network] [--allow-p2p-engine] [--timeout-ms N] [--no-validate] [--config PATH] [--json]
 velvet-brain addon remove <ID> [--config PATH] [--json]
 ```
 
@@ -324,14 +327,17 @@ user. For Docker, that's `docker compose exec velvet velvet addon …`.
 - `add` reads the URL from stdin: a hidden prompt on a terminal, or piped input otherwise. It never
   accepts the URL as an argument, because argv leaks through `ps` and shell history. It checks the
   addon's manifest first unless you pass `--no-validate`, and warns when a sample scrape returns
-  nothing playable (no torrents and no debrid links). Adding an id that already exists replaces that
-  entry. `--timeout-ms` takes
+  unusable results. If the sample finds video links, the Brain saves `playback_links = true`.
+  Adding an id that already exists replaces its entry and flags. `--timeout-ms` takes
   500–15000 (default 5000). Ids are 1–32 lowercase letters, digits, or dashes, and can't reuse a
   plugin id or credential slot.
 - `--allow-private-network` lets the addon use plain http and LAN, loopback, Tailscale, or ULA
   addresses, for an addon running on your own network. It's a host-operator flag: the HTTP setup API
   can never set it, and addons that have it are read-only over HTTP. Link-local and cloud-metadata
   addresses stay blocked either way.
+- `--allow-p2p-engine` opts into the addon's own torrent engine. Only the host can grant this,
+  and it makes the addon read-only over HTTP. For Usenet, leave it off and keep the torrent
+  engine disabled on the AIOStreams server. See the [setup guide](for-users/AIOSTREAMS.md).
 - `remove` deletes the addon's entry from `secrets.toml`.
 
 After writing the file, the CLI asks the running local brain to reload (`POST /api/v1/admin/reload`).
@@ -580,12 +586,9 @@ is for and which HTTP contract its result mirrors.
 for that. `velvet_plan` is safe to call first: it previews the effects and touches nothing. Plans,
 commits and the phone handoff are described in [HANDOFF.md](HANDOFF.md).
 
-Custom Stremio addons have no MCP tool, on purpose. Their URLs carry the user's debrid key, so agents
-never handle them. Call `velvet_get_setup_url` and let the user paste the URL into the brain's page in
-their browser. `velvet_doctor` reports `builtin_scrapers` and each addon's status (`probe: true` fetches
-the manifests), so use it to confirm the addon landed.
-
----
+The user adds a Stremio addon in Velvet's setup page or at a hidden prompt on the host. Never ask
+for an install link. Use `velvet_get_setup_url` for the private setup page and `velvet_doctor` for
+the resulting status. Check recent link results before requesting a probe that may use search quota.
 
 ## HTTP API
 
@@ -624,7 +627,7 @@ Without a valid credential these return `401`. Every route except `/api/v1/setup
 
 | Endpoint | Method | Body → Response |
 | --- | --- | --- |
-| `/api/v1/setup/status` | `GET` | → `SetupStatusResponse { needs_setup, require_auth, slots: SetupSlotInfo[] }` |
+| `/api/v1/setup/status` | `GET` | → `SetupStatusResponse { needs_setup, require_auth, playback_addon_configured, slots: SetupSlotInfo[] }` |
 | `/api/v1/setup/token` | `POST` | → `SetupTokenResponse { token, expires_in_secs, setup_url }` |
 | `/api/v1/setup/secrets` | `POST` | `SetupSecretUpdateRequest { slot, value, persist }` → `SetupSecretUpdateResponse { slot, configured, persisted, needs_setup }` |
 | `/api/v1/setup/validate` | `POST` | `SetupValidateRequest { slot, value? }` → `SetupValidateResponse { slot, valid, status }` |
@@ -666,8 +669,9 @@ user asked to remove don't involve the URL.
   "origin": "https://aio.example.com", // scheme://host[:port], never the path; null when the URL is invalid
   "private_network": false,            // host-only allow_private_network opt-in
   "from_env": false,                   // defined through VELVET_ADDON_* variables
-  "managed_on_host": false,            // private_network or from_env: read-only over HTTP
+  "managed_on_host": false,            // environment, host-only grants or a malformed entry
   "timeout_ms": 5000,
+  "playback_links": true,              // optional hint for setup readiness
   "status": "unchecked",               // same values as slots[].status
   "problem": "…"                       // optional; fixed text, never the URL
 }
@@ -695,21 +699,35 @@ user asked to remove don't involve the URL.
   `secrets.toml` are clamped instead).
 
 `POST /api/v1/setup/addons/validate` takes `{ "id" }` for a configured addon or `{ "url" }` for a
-candidate. It fetches `<base>/manifest.json`, which must be a JSON object whose `resources` include
-`stream`, and runs one sample scrape of a well-known title. `sample_streams` counts what came back,
-`sample_torrents` the info-hash streams Velvet's debrid plugins resolve, and `sample_links` the
-debrid-mode playback links the brain can play for the addon. `manifest_name` can prefill the label.
-When the addon returns streams but none of either kind, `warning` says so.
+candidate. A manifest must advertise `stream` or `subtitles`. Only a stream addon gets a sample
+search. `sample_streams` is the result count. `sample_torrents` and `sample_links` count torrent
+hashes and usable video links. Optional counts explain other results, including `sample_nzb_only`,
+`sample_login`, `sample_base_url_mismatch`, `sample_no_size` and `sample_unreachable`. Surface
+`warning` even for a mixed sample. `manifest_name` can prefill the label.
 
-Debrid-mode streams reach clients as candidates with an opaque id (`<addon>:play:<ticket>`), no
-`info_hash`, and no `direct_url`. `POST /api/v1/streams/play` with that `stream_id`/candidate makes
-the brain request the addon's link (which embeds its debrid key) and return only the first
-cross-origin redirect target, the debrid file URL. Errors: `410 PLAYBACK_EXPIRED` (ticket older than
-6 hours, evicted, or its addon was changed or removed; resolve again), `502 ADDON_PLAYBACK_FAILED`
-(the addon failed, streams through its own proxy, or redirected somewhere Velvet won't hand out), and
-`503 ADDON_PLAYBACK_BUSY` (too many addon streams starting at once; retry). The id of a given stream is
-stable across resolves, so a `stream_id` from `velvet_test_resolve` still matches when the TV
-re-resolves.
+An addon link arrives as a candidate with an opaque `<addon>:play:<ticket>` id and no `info_hash`
+or `direct_url`. `POST /api/v1/streams/play` resolves that ticket only when the user wants playback.
+It can use provider bandwidth and indexer grabs. On success the player gets an eligible public
+file or a private Brain URL. Use the returned lease for release. Never share or log either URL.
+A ticket can expire or be evicted. Changing the addon can invalidate it earlier.
+
+Live diagnostics can include `addons[].recent_plays`, the last six ticket resolutions within the
+past hour, newest first. Each contains only `code` and `age_secs`. `RESOLVED` means a link was
+obtained, with no guarantee of a decoded frame. Cached outcomes count as requests. This history
+is in memory and is discarded when the addon is removed or replaced. Errors alone do not turn a
+healthy manifest into a failed probe.
+
+| Playback status | Code | What to do |
+| --- | --- | --- |
+| 409 | `ADDON_NOT_READY` | Wait for preparation or pick a different source. |
+| 409 | `ADDON_P2P_REFUSED` | Choose a Usenet or debrid result. Leave the host's torrent policy alone. |
+| 410 | `PLAYBACK_EXPIRED` | Resolve the title again. |
+| 429 | `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED` | Wait a few minutes. Avoid retry loops. |
+| 502 | `ADDON_ACCOUNT` | Have the user check their account in the addon. |
+| 502 | `ADDON_BASE_URL_MISMATCH` | Match the configured scheme, host and port to AIOStreams' `BASE_URL`. |
+| 502 | `ADDON_STREAM_UNSUPPORTED` | Choose a seekable video. Check for a proxy stripping byte ranges. |
+| 502 | `ADDON_SOURCE_GONE`, `ADDON_PLAYBACK_FAILED` | Choose a different source. |
+| 503 | `ADDON_PLAYBACK_BUSY` | Let another stream finish starting. |
 
 Addon error codes (same `ApiErrorBody` as [Errors](#errors); `error` is fixed text and never echoes the
 URL):
@@ -718,11 +736,11 @@ URL):
 | --- | --- | --- | --- |
 | `400` | `INVALID_ADDON` | Missing or malformed URL, bad id, or a private/LAN URL sent over HTTP | Have the user fix the input on the setup page |
 | `404` | `ADDON_NOT_FOUND` | No addon with that id | Re-list with `GET /api/v1/setup/addons` |
-| `409` | `ADDON_MANAGED_ON_HOST` | The addon is env-sourced or uses `allow_private_network` | Show `hint`: edit `secrets.toml` or `VELVET_ADDON_*` on the brain host |
+| `409` | `ADDON_MANAGED_ON_HOST` | The addon is env-sourced or has a host-only network or torrent grant | Show `hint`: edit `secrets.toml` or `VELVET_ADDON_*` on the brain host |
 | `409` | `ADDON_MANAGED_ON_HOST` | Also returned for hand-edited entries that `secrets.toml` can't parse | Fix the entry on the brain host |
 | `409` | `ADDON_LIMIT` | Already at `max_addons` (16) | Remove one first |
 | `409` | `ADDON_EXISTS` | Two creates raced for the same derived id | Retry |
-| `422` | `VALIDATION_FAILED` | The manifest isn't a Stremio stream addon, or the addon rejected the request | Check the URL came from the addon's configure page |
+| `422` | `VALIDATION_FAILED` | The manifest offers neither streams nor subtitles, or the addon rejected the request | Check the URL came from the addon's configure page |
 | `502` | `VALIDATION_FAILED` | The addon was unreachable or timed out | Treat as `unreachable`; retry later |
 | `429` | `RATE_LIMITED` | Addon probe budget spent (30 per minute) | Wait a minute, then retry |
 
@@ -802,7 +820,11 @@ The `/api/v1/setup/plugins*` routes require `SetupToken` scope (never first-run 
 | `torbox` | debrid | `api_key` | `setup-url` *(requires TorBox plugin)* |
 | `alldebrid` | debrid | `api_key` | `setup-url` *(requires AllDebrid plugin)* |
 
-**Ready to stream** means a catalog title has a working playback source: TMDb with a debrid provider or playable addon, an indexed local folder, or a synced Jellyfin/Plex/WebDAV adapter. Verify by resolving a title from that source. The provider setup flag may stay set for a direct-stream addon without a configured debrid slot.
+**Ready to stream** means the user has TMDb and a debrid provider or playback addon, an indexed
+local folder, or a synced Jellyfin/Plex/WebDAV adapter. With a playback addon, check
+`playback_addon_configured` on setup status or `addons[].playback_links` in diagnostics. A missing
+debrid plugin alone does not mean setup failed. A subtitle or hash-only addon cannot supply video
+on its own. A sample search can miss a working addon. See [setup detection](PLUGINS.md#behaviour).
 
 For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --json` with
 `velvet-brain auth poll <provider> <session_id> --json` (or use MCP `velvet_start_device_auth` /

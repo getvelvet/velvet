@@ -175,6 +175,7 @@
     activeRequestId: null,
     resolvedSources: null,
     fallbackQueue: [],
+    fallbackRetried: Object.create(null),
     fallbackMeta: null,
     fallbackBestPos: 0,
     lastHomeRaw: "",
@@ -477,6 +478,8 @@
     return req;
   }
 
+  // An automatic pick can spend an indexer download. Apply the same rule to
+  // the first pick and every backup. Manual picks stay available.
   function pickAutoPlayCandidates(res) {
     var cands = res && Array.isArray(res.candidates) ? res.candidates : [];
     var out = [];
@@ -493,6 +496,54 @@
       add(cands[i]);
     }
     return out;
+  }
+
+  // What a failed /api/v1/streams/play does to the rest of an automatic play's queue
+  // (docs/AIOSTREAMS.md, section 2), keyed on each candidate's `provider`.
+  // An expired link costs nothing to skip, and sources from other providers may still be good.
+  var FALLBACK_SKIP_PROVIDER = {
+    ADDON_RATE_LIMITED: true, ADDON_RETRY_PAUSED: true, ADDON_ACCOUNT: true, ADDON_BASE_URL_MISMATCH: true,
+    PLAYBACK_EXPIRED: true
+  };
+  var FALLBACK_ONE_MORE = {
+    ADDON_NOT_READY: true, ADDON_SOURCE_GONE: true, ADDON_STREAM_UNSUPPORTED: true, ADDON_P2P_REFUSED: true,
+    ADDON_PLAYBACK_FAILED: true
+  };
+  var FALLBACK_STOP = { ADDON_PLAYBACK_BUSY: true };
+
+  function candidateProvider(cand) {
+    var p = cand && typeof cand.provider === "string" ? cand.provider.trim() : "";
+    return p || null;
+  }
+
+  // Returns the queue to keep after `failed` failed with `code`. `retried` maps providers that
+  // already spent their one extra try in this play; it is updated in place. Codes outside the
+  // table, and no code, keep today's order.
+  function pruneFallbackQueue(code, failed, queue, retried) {
+    var list = Array.isArray(queue) ? queue : [];
+    var key = code && Object.prototype.hasOwnProperty.call(FALLBACK_STOP, code) ? "stop" :
+      code && Object.prototype.hasOwnProperty.call(FALLBACK_SKIP_PROVIDER, code) ? "skip" :
+      code && Object.prototype.hasOwnProperty.call(FALLBACK_ONE_MORE, code) ? "one" : "";
+    if (key === "stop") return [];
+    var provider = candidateProvider(failed);
+    if (!key || !provider) return list;
+    if (key === "one" && !retried[provider]) {
+      retried[provider] = true;
+      var kept = false;
+      return list.filter(function (c) {
+        if (candidateProvider(c) !== provider) return true;
+        if (kept) return false;
+        kept = true;
+        return true;
+      });
+    }
+    return list.filter(function (c) { return candidateProvider(c) !== provider; });
+  }
+
+  // The brain's own message and hint when it sent one.
+  function formatPlayError(err) {
+    if (err && err.serverMessage) return err.hint ? err.serverMessage + " " + err.hint : err.serverMessage;
+    return "Could not start stream";
   }
 
   function computeResumeSecs(mediaId, season, episode, startFromBeginning) {
@@ -931,6 +982,7 @@
         beginStreamResolve(state, null);
         state.fallbackQueue = [];
         state.fallbackMeta = null;
+        state.fallbackRetried = Object.create(null);
         state.playbackQueueCtx = null;
         state.player.stop(false);
         hideToast();
@@ -1404,6 +1456,7 @@
       }
       var first = queue.shift();
       state.fallbackQueue = queue;
+      state.fallbackRetried = Object.create(null);
       state.fallbackBestPos = resumeInfo.startSecs;
       state.fallbackMeta = {
         mediaId: cmd.media_id,
@@ -1466,6 +1519,7 @@
     }
 
     state.fallbackQueue = [];
+    state.fallbackRetried = Object.create(null);
     state.fallbackBestPos = startSecs;
     state.fallbackMeta = null;
 
@@ -1520,7 +1574,8 @@
           opts.directUrl || (cand && cand.direct_url);
         if (!url) {
           if (reply && reply.lease_id) brain.releaseStream(reply.lease_id);
-          return tryNextFallback(opts.startSecs || 0);
+          failStreamCandidate(cand, null, opts.startSecs || 0);
+          return;
         }
         var title = opts.title || (reply && reply.title) || "";
         var badge = opts.badge || (cand && cand.print) || "";
@@ -1546,10 +1601,30 @@
           pushWsDeviceState();
         });
       })
-      .catch(function () {
+      .catch(function (err) {
         if (gen !== state.playGen) return;
-        tryNextFallback(opts.startSecs || 0);
+        failStreamCandidate(cand, err, opts.startSecs || 0);
       });
+  }
+
+  // A play failed: narrow the queue by what the brain said, try the next source, and when
+  // nothing is left, clear a dead video element and say why.
+  function failStreamCandidate(cand, err, pos) {
+    var code = err && err.code ? err.code : null;
+    if (cand && state.fallbackQueue && state.fallbackQueue.length) {
+      state.fallbackQueue = pruneFallbackQueue(code, cand, state.fallbackQueue, state.fallbackRetried);
+    }
+    if (tryNextFallback(pos)) return;
+    showToast(settleFailedPlay(state.player, err));
+  }
+
+  // Nothing is left to try. A fallback started from a video error keeps the failed element up,
+  // so it is stopped; a video that is still playing stays. Returns the text to show.
+  function settleFailedPlay(player, err) {
+    if (player && player.active && player.video && player.video.error) {
+      player.stop(false);
+    }
+    return formatPlayError(err);
   }
 
   function tryNextFallback(currentPos) {
@@ -1557,7 +1632,7 @@
     if (state.fallbackQueue && state.fallbackQueue.length > 0 && state.fallbackMeta) {
       var nextCand = state.fallbackQueue.shift();
       var fm = state.fallbackMeta;
-      showToast("Switching to backup stream…");
+      showToast("Switching to backup stream…", true);
       launchStreamCandidate({
         gen: state.playGen,
         candidate: nextCand,
@@ -4250,7 +4325,11 @@
       beginStreamResolve: beginStreamResolve,
       commitStreamResolve: commitStreamResolve,
       failStreamResolve: failStreamResolve,
-      selectResolvedStream: selectResolvedStream
+      selectResolvedStream: selectResolvedStream,
+      pickAutoPlayCandidates: pickAutoPlayCandidates,
+      pruneFallbackQueue: pruneFallbackQueue,
+      formatPlayError: formatPlayError,
+      settleFailedPlay: settleFailedPlay
     };
   } else if (typeof document !== "undefined") {
     if (document.readyState === "loading") {

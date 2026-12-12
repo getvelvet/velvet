@@ -1206,6 +1206,16 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
+/// One completed request to resolve a ticketed addon link. A successful
+/// resolution does not tell us whether the device decoded any video.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonPlayResult {
+    /// `RESOLVED` or the fixed error code returned by streams/play.
+    pub code: String,
+    /// Seconds since the brain answered, measured on its monotonic clock.
+    pub age_secs: u64,
+}
+
 /// Display-safe view of a user-configured Stremio-protocol scraper addon.
 ///
 /// Addon URLs routinely embed debrid API keys or private config blobs in the
@@ -1228,6 +1238,15 @@ pub struct AddonInfo {
     /// Fixed description of a configuration problem; never echoes the URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Non-fatal sample advice from diagnostics with probing enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_note: Option<String>,
+    /// The saved configuration supplies playback links without a Velvet debrid account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub playback_links: bool,
+    /// Live diagnostics only. Newest first, with no title or device data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_plays: Vec<AddonPlayResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1300,6 +1319,17 @@ pub struct SetupAddonValidateResponse {
     /// Debrid-mode playback links in the sample (played through the brain).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_links: Option<usize>,
+    /// Reasons sampled entries were skipped. Only counts cross the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_nzb_only: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_login: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_base_url_mismatch: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_no_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_unreachable: Option<usize>,
     /// Non-fatal advice, e.g. none of the sampled streams are playable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -1533,6 +1563,9 @@ pub struct SetupStatusResponse {
     pub scraper_plugin_installed: bool,
     #[serde(default)]
     pub debrid_plugin_installed: bool,
+    /// Available even when the addon list requires an unlocked setup session.
+    #[serde(default)]
+    pub playback_addon_configured: bool,
     #[serde(default)]
     pub setup_token_required: bool,
     #[serde(default)]

@@ -135,11 +135,16 @@ decode (`ScreenCaps`) and what the print is (`crates/velvet-brain/src/watch/lane
 | `sibling` / `handoff` | Dolby Vision 5, HDR on an SDR screen, a codec/container the screen can't decode (`incompatible_media`), a browser lacking MSE/HLS (`browser_unsupported`), or a remuxable print when FFmpeg isn't installed on the brain (`ffmpeg_missing`) | "This print plays best in Infuse" (VLC off Apple) · "Needs FFmpeg on Velvet Brain · Open in Infuse" (VLC off Apple) |
 | `unavailable` | The TV's source isn't one the brain owns (it never passes a client-supplied URL to ffmpeg), or its address fails the upstream check below | "This one only plays on the TV" |
 
-**Upstream check.** Before the brain fetches or remuxes a source, it checks the URL: `http` or
-`https` only, no userinfo, and an IP literal or every address the host resolves to must be public
-(not loopback, private, link-local or the like). A catch whose source fails offers no lane, and a
-relay of one answers `502` without fetching anything. (`set_allow_private` relaxes this for a
-brain that serves a LAN-only library.)
+A catch of an [addon relay](AIOSTREAMS.md#5-watch-here-and-handoff) uses the TV's existing
+relay and takes its own hold. The phone can keep playing after the TV stops. The Brain reads
+through the addon host under that addon's network settings. FFmpeg sees only the Brain's loopback
+route. If the phone can't play this video, Watch Here offers the same file to an external player
+without resolving another source.
+
+**Upstream check for HTTP sources.** The Brain accepts only `http` or `https` URLs without userinfo.
+An IP literal and every address a hostname resolves to must be public. If this check fails, a catch
+offers no playback option and a relay returns `502` without fetching the file. For a LAN-only
+library, `set_allow_private` relaxes the address check.
 
 The `direct` lane reads the MP4 sample entry: HEVC goes direct only when it is tagged `hvc1`
 (Safari won't play `hev1` as a file), and anything else is remuxed.

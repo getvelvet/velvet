@@ -19,7 +19,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use super::SourceRecord;
+use super::{SourceOrigin, SourceRecord};
 
 /// One parsed single `Range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +171,13 @@ pub struct RelayCtx<'a> {
     pub shutdown: tokio::sync::watch::Receiver<bool>,
     pub session_cancel: tokio::sync::watch::Receiver<bool>,
     pub(crate) lease_hold: Option<std::sync::Arc<super::DebridLease>>,
+    /// Fires when the relay behind a session on an addon's stream is
+    /// retired: its addon was removed or changed, or its time is up.
+    pub(crate) source_stop: Option<velvet_plugins::RelayStop>,
+    /// The reader is the session's own `ffmpeg`, which the brain supervises
+    /// and stops itself: a relayed addon stream does not time it out for
+    /// reading slowly, as it does a client that went away.
+    pub(crate) supervised_reader: bool,
 }
 
 /// Headers every relayed media reply carries: never cached, never a Referer onward.
@@ -350,27 +357,34 @@ pub async fn relay(
     content_type: &'static str,
     on_bytes: impl Fn(u64) + Send + Sync + 'static,
 ) -> Response {
-    if let Some(local) = source.local() {
-        return crate::local::stream::relay(local.clone(), range, head, Some(ctx), on_bytes).await;
-    }
-    if let Some((adapter_src, adapters)) = source.adapter() {
-        return crate::adapters::proxy::relay_for_service(
-            adapters,
-            adapter_src,
-            range,
-            head,
-            ctx,
-            on_bytes,
-        )
-        .await;
-    }
+    let (url, headers) = match source.origin() {
+        SourceOrigin::Local(local) => {
+            return crate::local::stream::relay(local.clone(), range, head, Some(ctx), on_bytes)
+                .await;
+        }
+        SourceOrigin::Adapter { source, adapters } => {
+            return crate::adapters::proxy::relay_for_service(
+                adapters, source, range, head, ctx, on_bytes,
+            )
+            .await;
+        }
+        // An addon's stream has no URL here: the plugin host opens the
+        // range, and the shared relay engine streams it. The browser's file
+        // route and `ffmpeg`'s loopback input both come through this.
+        SourceOrigin::Addon { relay, addons } => {
+            return addons
+                .relay(relay, range, head, content_type, ctx, on_bytes)
+                .await;
+        }
+        SourceOrigin::Http { url, headers } => (url, headers),
+    };
     if let (Some(total), Some(start)) = (source.size_bytes, range.start())
         && start >= total
     {
         return unsatisfiable(Some(total));
     }
     // Checked before any fetch: IP literals never pass through the public-only resolver.
-    let Ok(url) = validate_upstream(source.url(), ctx.allow_private).await else {
+    let Ok(url) = validate_upstream(url, ctx.allow_private).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let mut shutdown = ctx.shutdown;
@@ -381,7 +395,7 @@ pub async fn relay(
     }
     let ask = if head { ByteRange::Span(0, 0) } else { range };
     let mut request = ctx.client.get(url);
-    for (name, value) in source.headers() {
+    for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
     }
     if let Some(value) = ask.header() {
@@ -486,7 +500,7 @@ pub async fn relay(
 }
 
 /// While lead pacing is engaged on a loopback `ffmpeg` relay, trickle 1 KiB every 2 s
-/// (512 B/s): stays well inside `ffmpeg`'s 10 s `-rw_timeout` while halting scratch disk
+/// (512 B/s): stays well inside `ffmpeg`'s `-rw_timeout` (10 s or more) while halting scratch disk
 /// growth identically on Linux, macOS, and Windows.
 const PACE_TRICKLE_BYTES: usize = 1024;
 pub(crate) const PACE_TRICKLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -672,6 +686,8 @@ mod tests {
             shutdown: rx,
             session_cancel: srx,
             lease_hold: None,
+            source_stop: None,
+            supervised_reader: false,
         };
         let reply = relay(
             ctx,
@@ -721,6 +737,8 @@ mod tests {
             shutdown: rx,
             session_cancel: srx,
             lease_hold: None,
+            source_stop: None,
+            supervised_reader: false,
         };
         let stopper = async {
             tokio::time::sleep(Duration::from_millis(150)).await;

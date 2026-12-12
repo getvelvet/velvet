@@ -262,6 +262,7 @@ fn new_session(rig: &Rig, start: f64) -> NewSession {
         playback_id: "catch-1".into(),
         audio_channels: rig.probed.facts.main_audio.and_then(|track| track.channels),
         debrid_lease: None,
+        addon_hold: None,
     }
 }
 
@@ -609,6 +610,7 @@ impl Fake {
                 playback_id: "catch-fake".into(),
                 audio_channels: Some(2),
                 debrid_lease: None,
+                addon_hold: None,
             })
             .unwrap()
     }
@@ -1006,6 +1008,7 @@ async fn catch_and_audio_routes_preserve_track_choices_and_restart_remuxes() {
             playback_id: "direct".into(),
             audio_channels: Some(2),
             debrid_lease: None,
+            addon_hold: None,
         })
         .unwrap();
     let direct_audio = client
@@ -2177,6 +2180,7 @@ async fn embedded_mkv_subtitles_serve_windowed_vtt_hls_segments_and_keep_idle_cl
             playback_id: "pb-emb".into(),
             audio_channels: Some(2),
             debrid_lease: None,
+            addon_hold: None,
         })
         .unwrap();
 
@@ -2864,6 +2868,7 @@ async fn real_ffmpeg_remux_without_readrate_burst_matches_bookworm_5_1_argv() {
             playback_id: "pb-25".into(),
             audio_channels: Some(2),
             debrid_lease: None,
+            addon_hold: None,
         })
         .unwrap();
 

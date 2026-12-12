@@ -260,6 +260,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .merge(crate::watch::routes::media_routes())
         .merge(crate::local::stream::media_routes())
         .merge(crate::adapters::media_routes())
+        .merge(crate::addon_media::media_routes())
         .merge(crate::lan_ignition::media_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -270,16 +271,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         // Spans record the path only (never query strings or capability tokens).
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request| {
-                let raw_path = request.uri().path();
-                let path = if raw_path == "/api/v1/streams/lan/telemetry" {
-                    raw_path
-                } else if raw_path.starts_with("/api/v1/streams/lan/") {
-                    "/api/v1/streams/lan/{token}"
-                } else if raw_path.starts_with("/api/v1/watch/") {
-                    "/api/v1/watch/{sid}"
-                } else {
-                    raw_path
-                };
+                let path = logged_path(request.uri().path());
                 tracing::debug_span!(
                     "request",
                     method = %request.method(),
@@ -289,6 +281,23 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
             }),
         )
         .with_state(state)
+}
+
+/// A request path as a span or a log line may show it: a path segment that
+/// is a capability (a LAN stream token, a Watch Here session, the id of a
+/// stream relayed for an addon) is masked.
+fn logged_path(raw_path: &str) -> &str {
+    if raw_path == "/api/v1/streams/lan/telemetry" {
+        raw_path
+    } else if raw_path.starts_with("/api/v1/streams/lan/") {
+        "/api/v1/streams/lan/{token}"
+    } else if raw_path.starts_with("/api/v1/watch/") {
+        "/api/v1/watch/{sid}"
+    } else if let Some(masked) = crate::addon_media::masked_path(raw_path) {
+        masked
+    } else {
+        raw_path
+    }
 }
 
 /// `scheme://host[:port]` of a configured URL, for the CORS/WS allowlist.
@@ -603,7 +612,7 @@ async fn require_trusted_host(
             .unwrap_or("<missing>");
         tracing::warn!(
             host = %rejected_host,
-            path = %request.uri().path(),
+            path = %logged_path(request.uri().path()),
             "rejected HTTP request with untrusted Host header"
         );
         return api_error(StatusCode::FORBIDDEN, "untrusted host").into_response();
@@ -1644,6 +1653,7 @@ fn is_private_route(path: &str) -> bool {
         "/api/v1/playback/prefs",
         "/api/v1/local",
         "/api/v1/adapters",
+        "/api/v1/addons",
         "/api/v1/wrestling",
         "/api/v1/saved",
     ]
@@ -1654,9 +1664,29 @@ fn is_private_route(path: &str) -> bool {
     })
 }
 
+/// The paths the brain serves somebody else's bytes from, on its own
+/// origin: a media server's through an adapter, an addon's through a relay.
+fn is_relayed_media_route(path: &str) -> bool {
+    ["/api/v1/adapters/media", "/api/v1/addons/media"]
+        .iter()
+        .any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+}
+
 async fn private_route_headers(request: Request, next: Next) -> Response {
     let private = is_private_route(request.uri().path());
+    let relayed = is_relayed_media_route(request.uri().path());
     let mut response = next.run(request).await;
+    // The routes write the sandbox policy on what they answer themselves.
+    // A request that never reaches one is answered further out: by the
+    // host check, by the router for a method it has no handler for, or by
+    // the fallback. Those answers are on the same paths, so they carry it
+    // too.
+    if relayed {
+        crate::relay::sandbox_headers(response.headers_mut());
+    }
     if private {
         let headers = response.headers_mut();
         headers.insert(
@@ -2100,23 +2130,186 @@ pub(crate) fn forwarded(headers: &HeaderMap) -> bool {
     admin::forwarded(headers) || headers.contains_key("tailscale-user-login")
 }
 
-fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
-    use velvet_plugins::PlaybackError;
-    let (status, code) = match err {
-        PlaybackError::Expired | PlaybackError::AddonChanged => {
-            (StatusCode::GONE, "PLAYBACK_EXPIRED")
+/// What one failed source means for the sources queued after it
+/// (`docs/AIOSTREAMS.md` section 2, "What a failure does to the next
+/// source"). Watch Here's source loop decides from this, never from the
+/// HTTP status; the TV apps apply the same table to the error code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceFallback {
+    /// Stop the queue and report this error: the brain is busy or cannot
+    /// play anything.
+    Stop,
+    /// Skip every other source from the same addon; other addons go on.
+    SkipAddon,
+    /// Try at most one more source from the same addon; other addons go on.
+    OneMoreFromAddon,
+    /// Not an addon's verdict: try the next source.
+    Continue,
+}
+
+/// The queue policy for a ticketed addon stream that did not play.
+pub(crate) fn playback_fallback(err: velvet_plugins::PlaybackError) -> SourceFallback {
+    use velvet_plugins::{PlaybackError, Refusal};
+    match err {
+        // The addon as a whole cannot serve right now, or is set up wrong:
+        // its other sources would fail the same way, and asking costs.
+        PlaybackError::Refused(Refusal::RateLimited | Refusal::Account)
+        | PlaybackError::RetryPaused
+        | PlaybackError::BaseUrlMismatch
+        // An expired or changed link costs nothing to skip, that addon's
+        // other links are as old, and other sources may still be good.
+        | PlaybackError::Expired
+        | PlaybackError::AddonChanged => SourceFallback::SkipAddon,
+        // This one source's problem. One more from the addon is worth a
+        // try; a third would spend what the retry budget protects. An
+        // engine torrent the host has not allowed is one of these: the
+        // addon's next source may be Usenet or debrid. The TV apps apply
+        // the same row to `ADDON_P2P_REFUSED` already.
+        PlaybackError::Refused(
+            Refusal::NotReady | Refusal::SourceGone | Refusal::NotAVideo | Refusal::Failed,
+        )
+        | PlaybackError::Unsupported(_)
+        | PlaybackError::P2pRefused
+        | PlaybackError::SourceChanged
+        | PlaybackError::NoRedirect
+        | PlaybackError::UnsafeTarget
+        | PlaybackError::LeaksSecret
+        | PlaybackError::Addon(_) => SourceFallback::OneMoreFromAddon,
+        PlaybackError::Busy => SourceFallback::Stop,
+    }
+}
+
+/// The play of a stream the addon serves itself: a brain URL, in the shape
+/// of a Jellyfin or WebDAV play. The stream's own link stays in the plugin
+/// host, so there is no hash, no debrid reservation and no LAN ignition:
+/// the brain is already in the path.
+///
+/// The play takes its place among the plays going on, with the hold its
+/// press took on the relay, before anything slow. webOS needs a real video
+/// type and Android picks its extractor from the file name, so a stream
+/// whose name does not say what it is then has its first bytes read, inside
+/// what is left of `deadline`. A play that cannot start (no room, or a
+/// relay that turned out to be over) answers like a resolve that failed
+/// the same way, and keeps nothing.
+async fn addon_relay_play(
+    state: &Arc<BrainState>,
+    headers: &HeaderMap,
+    relay: velvet_plugins::AddonRelay,
+    hold: velvet_plugins::RelayHold,
+    by: crate::addon_media::PlayBy<'_>,
+    deadline: tokio::time::Instant,
+) -> Result<PlayOutcome, ApiError> {
+    let play = state
+        .addon_media
+        .play(&state.plugins, &relay, hold, by, deadline)
+        .await
+        .map_err(|err| playback_error(err.for_remote()))?;
+    let filename = play.media.file_name(relay.filename());
+    let size = relay.size().get();
+    let url = format!("{}{}", local_media_origin(state, headers), play.path);
+    Ok(PlayOutcome {
+        body: json!({
+            "direct_url": url,
+            "filename": filename,
+            "size_bytes": size,
+            "headers": [],
+            "lease_id": play.lease_id,
+        }),
+        // Remembered for a later catch, and for the tracks route of this
+        // play: a handle and what reads it, never a URL. The play's hold on
+        // the relay stays with the play; a catch takes one of its own.
+        source: Some(crate::playhead::ResolvedSource {
+            origin: crate::watch::SourceOrigin::Addon {
+                relay,
+                addons: state.addon_sources.clone(),
+            },
+            filename,
+            size_bytes: Some(size),
+            info_hash: None,
+            file_key: None,
+        }),
+        addon_lease: Some(play.lease_id),
+    })
+}
+
+/// The TV apps and web remote use the playback codes and statuses in
+/// `docs/AGENT-SETUP.md`. Section 2 of `docs/AIOSTREAMS.md` covers fallback.
+/// Fixed messages keep addon URLs, clip names and upstream bodies private.
+///
+/// `ADDON_NOT_READY` uses 409. A 503 means the Brain itself is busy.
+pub(crate) fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
+    use velvet_plugins::{PlaybackError, Refusal, Unsupported};
+    const PICK_ANOTHER: &str = "Pick another stream, or check the addon's settings.";
+    let coded = |status, message: &str| coded_error(status, err.code(), message, None);
+    match err {
+        // Unchanged since before the classifier.
+        PlaybackError::Expired | PlaybackError::AddonChanged => coded_error(
+            StatusCode::GONE,
+            err.code(),
+            err,
+            Some("Resolve streams again and pick a fresh result."),
+        ),
+        PlaybackError::Busy => coded_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            err.code(),
+            err,
+            Some(PICK_ANOTHER),
+        ),
+        PlaybackError::Refused(Refusal::NotReady) => coded(
+            StatusCode::CONFLICT,
+            "The addon is still fetching this. Try again in a minute, or pick another source.",
+        ),
+        PlaybackError::Refused(Refusal::RateLimited) => coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            "The addon or its provider hit a limit.",
+        ),
+        PlaybackError::RetryPaused => coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            "This addon just failed twice for this title. Velvet paused retries for a few minutes.",
+        ),
+        PlaybackError::Refused(Refusal::Account) => coded(
+            StatusCode::BAD_GATEWAY,
+            "The addon's account was rejected. Check the addon's settings.",
+        ),
+        // A relayed file that turned into another file is gone as far as
+        // this play goes.
+        PlaybackError::Refused(Refusal::SourceGone) | PlaybackError::SourceChanged => coded(
+            StatusCode::BAD_GATEWAY,
+            "This source is missing or incomplete. Pick another.",
+        ),
+        PlaybackError::Unsupported(Unsupported::SelfServed) => coded(
+            StatusCode::BAD_GATEWAY,
+            "Velvet can't relay video from this address. Pick another source.",
+        ),
+        PlaybackError::Unsupported(Unsupported::NotSeekable) => {
+            coded(StatusCode::BAD_GATEWAY, "This stream can't seek.")
         }
-        PlaybackError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "ADDON_PLAYBACK_BUSY"),
-        _ => (StatusCode::BAD_GATEWAY, "ADDON_PLAYBACK_FAILED"),
-    };
-    let hint = match err {
-        PlaybackError::Expired | PlaybackError::AddonChanged => {
-            "Resolve streams again and pick a fresh result."
+        PlaybackError::Refused(Refusal::NotAVideo) => {
+            coded(StatusCode::BAD_GATEWAY, "That entry isn't a video.")
         }
-        _ => "Pick another stream, or check the addon's debrid settings.",
-    };
-    // Fixed text only: never the addon link or its redirect target.
-    coded_error(status, code, err, Some(hint))
+        PlaybackError::BaseUrlMismatch => coded(
+            StatusCode::BAD_GATEWAY,
+            "This addon serves video from a different address than the one Velvet was given. \
+             Add it to Velvet under the address AIOStreams itself uses.",
+        ),
+        // 409, like `ADDON_NOT_READY`: the brain is fine, and the answer
+        // is the host's to change (`addon add --allow-p2p-engine`).
+        PlaybackError::P2pRefused => coded(
+            StatusCode::CONFLICT,
+            "This stream would download a torrent on the addon's own connection. \
+             Velvet doesn't play those unless you allow it.",
+        ),
+        PlaybackError::Refused(Refusal::Failed)
+        | PlaybackError::NoRedirect
+        | PlaybackError::UnsafeTarget
+        | PlaybackError::LeaksSecret
+        | PlaybackError::Addon(_) => coded_error(
+            StatusCode::BAD_GATEWAY,
+            err.code(),
+            "The addon couldn't play this.",
+            Some(PICK_ANOTHER),
+        ),
+    }
 }
 
 /// A resolved play, plus the server-owned source a later catch may read from.
@@ -2124,6 +2317,8 @@ struct PlayOutcome {
     body: serde_json::Value,
     /// Set when the brain resolved the source itself.
     source: Option<crate::playhead::ResolvedSource>,
+    /// The lease of a play of a stream relayed for an addon.
+    addon_lease: Option<uuid::Uuid>,
 }
 
 /// Every play mints a `playback_id` and takes the household playhead lease for its
@@ -2152,6 +2347,7 @@ async fn play_stream(
     let claimed = request.device_id.clone();
     let outcome =
         play_stream_inner(state.clone(), access, connect, headers, &principal, request).await?;
+    let addon_lease = outcome.addon_lease;
     let mut body = outcome.body;
     let attempt_id = body
         .get("playback_id")
@@ -2167,7 +2363,9 @@ async fn play_stream(
             crate::watch::SourceOrigin::Adapter { source, .. } => {
                 Some(format!("adapter:{}", source.item_uid))
             }
-            crate::watch::SourceOrigin::Http { .. } => None,
+            crate::watch::SourceOrigin::Http { .. } | crate::watch::SourceOrigin::Addon { .. } => {
+                None
+            }
         });
     let playback_id = crate::playhead::after_play(
         &state,
@@ -2182,6 +2380,11 @@ async fn play_stream(
         },
     )
     .await;
+    // A report about this playback can end the relayed play behind it, as
+    // it can release a debrid lease.
+    if let Some(lease_id) = addon_lease {
+        state.addon_media.name_playback(lease_id, &playback_id);
+    }
     body["playback_id"] = json!(playback_id);
     // Bind only the Brain-minted LAN capability, using the same identity as
     // the playhead lease (including plays without a preflight attempt).
@@ -2203,6 +2406,9 @@ async fn play_stream_inner(
     principal: &crate::playhead::Principal,
     mut request: StreamPlayRequest,
 ) -> Result<PlayOutcome, ApiError> {
+    // A play of an addon stream is answered by one deadline, however its
+    // time is split between the addon and a look at the file.
+    let addon_deadline = tokio::time::Instant::now() + crate::addon_media::PLAY_DEADLINE;
     let owner = principal.enrolled().then(|| principal.id.clone());
     let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
     let device_id = requesting_device(
@@ -2310,6 +2516,7 @@ async fn play_stream_inner(
             body: json!({ "direct_url": url, "filename": name, "size_bytes": size, "headers": [],
                           "playback_id": attempt }),
             source: Some(local_resolved_source(local)),
+            addon_lease: None,
         });
     }
     if let Some(adapter_src) =
@@ -2348,11 +2555,11 @@ async fn play_stream_inner(
                 "playback_id": attempt,
             }),
             source: Some(adapter_resolved_source(&state, adapter_src)),
+            addon_lease: None,
         });
     }
-    // Debrid-mode addon streams carry neither a hash nor a URL, only a
-    // ticketed id: the brain follows the addon's link (which embeds its
-    // debrid key) and returns just the redirect target.
+    // Ticketed addon streams carry only an id. The plugin host resolves
+    // the link to a public file or a relay held for this play.
     let ticketed = candidate
         .as_ref()
         .map(|candidate| candidate.id.as_str())
@@ -2366,11 +2573,22 @@ async fn play_stream_inner(
             .as_ref()
             .is_none_or(|c| c.info_hash.is_none() && c.direct_url.is_none())
     {
-        let playback = state
+        let playback = match state
             .plugins
             .resolve_playback(stream_id)
             .await
-            .map_err(|err| playback_error(err.for_remote()))?;
+            .map_err(|err| playback_error(err.for_remote()))?
+        {
+            velvet_plugins::AddonPlayback::Direct(playback) => playback,
+            // A stream the addon serves itself: the brain relays it.
+            velvet_plugins::AddonPlayback::Relay(relay, hold) => {
+                let by = crate::addon_media::PlayBy {
+                    owner: owner.as_deref(),
+                    device: &principal.id,
+                };
+                return addon_relay_play(&state, &headers, relay, hold, by, addon_deadline).await;
+            }
+        };
         let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
         let unforwarded_loopback = peer.is_some_and(|ip| ip.is_loopback());
         let mut body = json!({
@@ -2403,6 +2621,7 @@ async fn play_stream_inner(
                 info_hash: None,
                 file_key: None,
             }),
+            addon_lease: None,
         });
     }
     let explicit_provider = request.debrid_id.take().or(request.debrid_provider.take());
@@ -2431,6 +2650,7 @@ async fn play_stream_inner(
                     "headers": [],
                 }),
                 source: None,
+                addon_lease: None,
             });
         }
         return Err(api_error(
@@ -2711,6 +2931,7 @@ async fn finish_debrid_play(
             info_hash: Some(info_hash.clone()),
             file_key,
         }),
+        addon_lease: None,
     })
 }
 
@@ -2837,6 +3058,31 @@ fn adapter_resolved_source(
 pub(crate) struct WatchResolvedSource {
     pub(crate) source: crate::playhead::ResolvedSource,
     pub(crate) reservation: Option<crate::debrid_play::Reservation>,
+    /// For a stream the brain relays from an addon: the hold this press
+    /// took on the relay. The session that plays the source keeps it, and
+    /// dropping it anywhere before that gives it back.
+    pub(crate) addon_hold: Option<velvet_plugins::RelayHold>,
+}
+
+/// Why a source did not resolve for Watch Here: the answer to give if it is
+/// the last word, and what it means for the sources queued after it.
+pub(crate) struct WatchResolveError {
+    pub(crate) error: ApiError,
+    pub(crate) fallback: SourceFallback,
+}
+
+/// Sources that are not addon tickets (local files, media servers, Velvet's
+/// own debrid) keep the rule they always had: a 503 or 410 from the brain
+/// means it cannot play anything now (no debrid key) or the selection is
+/// stale, so the queue stops; anything else is that one source's problem.
+impl From<ApiError> for WatchResolveError {
+    fn from(error: ApiError) -> Self {
+        let fallback = match error.status() {
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE => SourceFallback::Stop,
+            _ => SourceFallback::Continue,
+        };
+        Self { error, fallback }
+    }
 }
 
 /// Resolve a server-owned `StreamCandidate` (or ticketed addon stream id) into a
@@ -2850,17 +3096,19 @@ pub(crate) async fn resolve_candidate_for_watch(
     media_id: &str,
     season: Option<u16>,
     episode: Option<u16>,
-) -> Result<WatchResolvedSource, ApiError> {
+) -> Result<WatchResolvedSource, WatchResolveError> {
     if let Some(local) = resolve_local_play(state, stream_id, candidate, None).await? {
         return Ok(WatchResolvedSource {
             source: local_resolved_source(local),
             reservation: None,
+            addon_hold: None,
         });
     }
     if let Some(adapter_src) = resolve_adapter_play(state, stream_id, candidate).await? {
         return Ok(WatchResolvedSource {
             source: adapter_resolved_source(state, adapter_src),
             reservation: None,
+            addon_hold: None,
         });
     }
     let ticketed = candidate
@@ -2871,11 +3119,49 @@ pub(crate) async fn resolve_candidate_for_watch(
     if let Some(stream_id) = ticketed
         && candidate.is_none_or(|c| c.info_hash.is_none() && c.direct_url.is_none())
     {
-        let playback = state
+        // The addon's own verdict decides what happens to the queue, not
+        // the status its error happens to map to.
+        let refused = |err: velvet_plugins::PlaybackError| WatchResolveError {
+            fallback: playback_fallback(err),
+            error: playback_error(err.for_remote()),
+        };
+        let playback = match state
             .plugins
             .resolve_playback(stream_id)
             .await
-            .map_err(|err| playback_error(err.for_remote()))?;
+            .map_err(refused)?
+        {
+            velvet_plugins::AddonPlayback::Direct(playback) => playback,
+            // A stream the addon serves itself: the brain relays it. It is
+            // recorded as what it is, a handle with no URL, never as a
+            // plain URL. Every refusal a TV's play gets came back from the
+            // resolve above, the same way. There is no hash, no debrid
+            // reservation and no grant: the session's own capability opens
+            // its file route. The hold this press took goes to the session
+            // that plays the source; if none does, dropping it gives it
+            // back, and the relay stays for the rest of its ten minutes.
+            velvet_plugins::AddonPlayback::Relay(relay, hold) => {
+                // A relay that ended while it was being handed out opens
+                // nothing: the answer is why.
+                if let Some(ended) = state.addon_sources.ended(&relay) {
+                    return Err(refused(ended));
+                }
+                return Ok(WatchResolvedSource {
+                    source: crate::playhead::ResolvedSource {
+                        filename: relay.filename().map(str::to_owned),
+                        size_bytes: Some(relay.size().get()),
+                        info_hash: None,
+                        file_key: None,
+                        origin: crate::watch::SourceOrigin::Addon {
+                            relay,
+                            addons: state.addon_sources.clone(),
+                        },
+                    },
+                    reservation: None,
+                    addon_hold: Some(hold),
+                });
+            }
+        };
         return Ok(WatchResolvedSource {
             source: crate::playhead::ResolvedSource {
                 origin: crate::watch::SourceOrigin::Http {
@@ -2888,6 +3174,7 @@ pub(crate) async fn resolve_candidate_for_watch(
                 file_key: None,
             },
             reservation: None,
+            addon_hold: None,
         });
     }
 
@@ -2897,7 +3184,8 @@ pub(crate) async fn resolve_candidate_for_watch(
             "PLAYBACK_EXPIRED",
             "stream selection expired",
             Some("Refresh Choose Source and pick a stream again."),
-        ));
+        )
+        .into());
     };
 
     let info_hash = candidate
@@ -2926,6 +3214,7 @@ pub(crate) async fn resolve_candidate_for_watch(
                     file_key: None,
                 },
                 reservation: None,
+                addon_hold: None,
             });
         }
         return Err(coded_error(
@@ -2933,7 +3222,8 @@ pub(crate) async fn resolve_candidate_for_watch(
             "NO_SOURCE",
             "selected stream has no playable source",
             None,
-        ));
+        )
+        .into());
     };
 
     let missing_key = !state.has_debrid_key()
@@ -2947,7 +3237,8 @@ pub(crate) async fn resolve_candidate_for_watch(
             "MISSING_DEBRID_KEY",
             "no debrid credential configured",
             Some("Configure a debrid provider at /remote#setup."),
-        ));
+        )
+        .into());
     }
 
     let is_native_media =
@@ -3056,6 +3347,7 @@ pub(crate) async fn resolve_candidate_for_watch(
             file_key,
         },
         reservation,
+        addon_hold: None,
     })
 }
 
@@ -3228,6 +3520,9 @@ async fn release_stream(
         .preflight
         .debrid_routes
         .release_for(release.lease_id, caller_owner);
+    // The play of a stream relayed for an addon: its grant, its streams and
+    // its hold on the relay.
+    state.release_addon_play(release.lease_id, caller_owner);
     StatusCode::NO_CONTENT
 }
 
@@ -3365,11 +3660,15 @@ async fn playback_outcome(
                             .preflight
                             .debrid_routes
                             .release_for(lease_id, caller_owner);
+                        state.release_addon_play(lease_id, caller_owner);
                     }
                     state
                         .preflight
                         .debrid_routes
                         .release_failed_attempt_for(id, caller_owner);
+                    // A play of a relayed addon stream registers no attempt,
+                    // so its failure report always comes this way.
+                    state.addon_media.release_playback(id, caller_owner);
                 }
                 return Ok(Json(json!({ "ok": true, "recorded": false })));
             }
@@ -3416,12 +3715,14 @@ async fn playback_outcome(
                 .preflight
                 .debrid_routes
                 .release_for(lease_id, caller_owner);
+            state.release_addon_play(lease_id, caller_owner);
         }
         if let Some(id) = attempt_id {
             state
                 .preflight
                 .debrid_routes
                 .release_failed_attempt_for(id, caller_owner);
+            state.addon_media.release_playback(id, caller_owner);
         }
     }
     if kind == velvet_db::PlaybackOutcomeKind::NetworkError
@@ -5227,6 +5528,99 @@ mod tests {
         );
     }
 
+    /// Whether an addon's own engine may stream torrents is the brain
+    /// host's to say, like its private-network setting. Nothing posted to
+    /// the setup API turns it on, and an addon that has it set on the host
+    /// can be neither changed nor cleared from there: the setting stays,
+    /// in memory and on disk.
+    #[tokio::test]
+    async fn the_setup_api_never_grants_or_touches_the_torrent_engine_setting() {
+        let (base, state, _dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let url = |path: &str| format!("{base}{path}");
+        let admin = |req: reqwest::RequestBuilder| req.header(&ADMIN_HEADER, &state.admin_token);
+        let on_disk = |id: &str| {
+            crate::config::read_secrets_file(&state.config.secrets_path)
+                .unwrap()
+                .addons
+                .get(id)
+                .cloned()
+        };
+
+        // Asked for outright, on create and again on update: left off.
+        for body in [
+            json!({"id": "aio", "url": format!("https://aio.example.com/{ADDON_SECRET}/manifest.json"),
+                   "allow_p2p_engine": true, "validate": false}),
+            json!({"id": "aio", "name": "AIO", "allow_p2p_engine": true, "validate": false}),
+        ] {
+            let response = admin(client.post(url("/api/v1/setup/addons")))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{body}");
+            let text = response.text().await.unwrap();
+            assert_no_addon_secret("the response", &text);
+            let saved: velvet_proto::SetupAddonUpdateResponse =
+                serde_json::from_str(&text).unwrap();
+            assert!(!saved.addon.unwrap().managed_on_host, "{body}");
+            assert!(!state.configured_addon("aio").unwrap().allow_p2p_engine);
+            assert!(!on_disk("aio").unwrap().allow_p2p_engine);
+        }
+
+        // `velvet-brain addon add homeaio --allow-p2p-engine`, on the host.
+        let mut secrets = crate::config::read_secrets_file(&state.config.secrets_path).unwrap();
+        crate::config::set_addon(
+            &mut secrets,
+            "homeaio",
+            velvet_plugins::AddonSecret {
+                url: format!("https://home.example.org/{ADDON_SECRET}"),
+                allow_p2p_engine: true,
+                ..Default::default()
+            },
+        );
+        crate::config::write_secrets_atomic(&state.config.secrets_path, &secrets).unwrap();
+        assert_eq!(
+            admin(client.post(url("/api/v1/admin/reload")))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(state.configured_addon("homeaio").unwrap().allow_p2p_engine);
+        for body in [
+            json!({"id": "homeaio", "clear": true}),
+            json!({"id": "homeaio", "clear": true, "persist": false}),
+            json!({"id": "homeaio", "url": "https://evil.example.com/x", "validate": false}),
+            json!({"id": "homeaio", "name": "renamed", "validate": false}),
+            json!({"id": "homeaio", "allow_p2p_engine": false, "validate": false}),
+            json!({"id": "homeaio", "timeout_ms": 900, "validate": false}),
+        ] {
+            let response = admin(client.post(url("/api/v1/setup/addons")))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{body}");
+            assert_eq!(
+                response.json::<ApiErrorBody>().await.unwrap().code,
+                "ADDON_MANAGED_ON_HOST",
+                "{body}"
+            );
+            for kept in [state.configured_addon("homeaio"), on_disk("homeaio")] {
+                let kept = kept.unwrap_or_else(|| panic!("{body}: the addon is gone"));
+                assert!(kept.allow_p2p_engine, "{body}");
+                assert!(kept.url.starts_with("https://home.example.org/"), "{body}");
+                assert!(kept.name.is_none() && kept.timeout_ms.is_none(), "{body}");
+            }
+        }
+        // It is listed as the host's.
+        let listed: Vec<velvet_proto::AddonInfo> = state.plugins.custom_addons();
+        let home = listed.iter().find(|addon| addon.id == "homeaio").unwrap();
+        assert!(home.managed_on_host);
+    }
+
     #[tokio::test]
     async fn custom_addon_endpoints_are_setup_scoped_and_never_echo_urls() {
         let (base, state, dir) = test_server().await;
@@ -5729,6 +6123,196 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Keep the codes, statuses and viewer messages stable across clients.
+    #[test]
+    fn addon_playback_errors_use_the_planned_codes_statuses_and_messages() {
+        use velvet_plugins::{AddonError, PlaybackError as E, Refusal, Unsupported};
+        const FAILED: &str = "The addon couldn't play this.";
+        let rows: &[(E, u16, &str, Option<&str>)] = &[
+            (
+                E::Refused(Refusal::NotReady),
+                409,
+                "ADDON_NOT_READY",
+                Some(
+                    "The addon is still fetching this. Try again in a minute, or pick another source.",
+                ),
+            ),
+            (
+                E::Refused(Refusal::RateLimited),
+                429,
+                "ADDON_RATE_LIMITED",
+                Some("The addon or its provider hit a limit."),
+            ),
+            (
+                E::RetryPaused,
+                429,
+                "ADDON_RETRY_PAUSED",
+                Some(
+                    "This addon just failed twice for this title. Velvet paused retries for a few minutes.",
+                ),
+            ),
+            (
+                E::Refused(Refusal::Account),
+                502,
+                "ADDON_ACCOUNT",
+                Some("The addon's account was rejected. Check the addon's settings."),
+            ),
+            (
+                E::Refused(Refusal::SourceGone),
+                502,
+                "ADDON_SOURCE_GONE",
+                Some("This source is missing or incomplete. Pick another."),
+            ),
+            (
+                E::Unsupported(Unsupported::SelfServed),
+                502,
+                "ADDON_STREAM_UNSUPPORTED",
+                Some("Velvet can't relay video from this address. Pick another source."),
+            ),
+            (
+                E::Unsupported(Unsupported::NotSeekable),
+                502,
+                "ADDON_STREAM_UNSUPPORTED",
+                Some("This stream can't seek."),
+            ),
+            (
+                E::Refused(Refusal::NotAVideo),
+                502,
+                "ADDON_STREAM_UNSUPPORTED",
+                Some("That entry isn't a video."),
+            ),
+            (
+                E::BaseUrlMismatch,
+                502,
+                "ADDON_BASE_URL_MISMATCH",
+                Some(
+                    "This addon serves video from a different address than the one Velvet was given. Add it to Velvet under the address AIOStreams itself uses.",
+                ),
+            ),
+            (
+                E::P2pRefused,
+                409,
+                "ADDON_P2P_REFUSED",
+                Some(
+                    "This stream would download a torrent on the addon's own connection. Velvet doesn't play those unless you allow it.",
+                ),
+            ),
+            (
+                E::Refused(Refusal::Failed),
+                502,
+                "ADDON_PLAYBACK_FAILED",
+                Some(FAILED),
+            ),
+            (E::NoRedirect, 502, "ADDON_PLAYBACK_FAILED", Some(FAILED)),
+            (E::UnsafeTarget, 502, "ADDON_PLAYBACK_FAILED", Some(FAILED)),
+            (E::LeaksSecret, 502, "ADDON_PLAYBACK_FAILED", Some(FAILED)),
+            (
+                E::Addon(AddonError::Status(404)),
+                502,
+                "ADDON_PLAYBACK_FAILED",
+                Some(FAILED),
+            ),
+            (
+                E::Addon(AddonError::Network),
+                502,
+                "ADDON_PLAYBACK_FAILED",
+                Some(FAILED),
+            ),
+            // Unchanged codes keep their own text.
+            (E::Expired, 410, "PLAYBACK_EXPIRED", None),
+            (E::AddonChanged, 410, "PLAYBACK_EXPIRED", None),
+            (E::Busy, 503, "ADDON_PLAYBACK_BUSY", None),
+            // A relayed file that became another file reads as gone.
+            (
+                E::SourceChanged,
+                502,
+                "ADDON_SOURCE_GONE",
+                Some("This source is missing or incomplete. Pick another."),
+            ),
+        ];
+        for (err, status, code, message) in rows {
+            let ApiError(got_status, body) = playback_error(*err);
+            assert_eq!(
+                (got_status.as_u16(), body.code.as_str()),
+                (*status, *code),
+                "{err:?}"
+            );
+            match message {
+                Some(message) => assert_eq!(body.error, *message, "{err:?}"),
+                None => assert_eq!(body.error, err.to_string(), "{err:?}"),
+            }
+        }
+    }
+
+    /// "What a failure does to the next source", row for row. Each wire
+    /// code lands in exactly one row, whatever HTTP status it carries.
+    #[test]
+    fn each_addon_playback_error_code_has_one_fallback_policy() {
+        use velvet_plugins::{AddonError, PlaybackError as E, Refusal, Unsupported};
+        let policy = |code: &str| match code {
+            "ADDON_RATE_LIMITED"
+            | "ADDON_RETRY_PAUSED"
+            | "ADDON_ACCOUNT"
+            | "ADDON_BASE_URL_MISMATCH"
+            | "PLAYBACK_EXPIRED" => SourceFallback::SkipAddon,
+            "ADDON_NOT_READY"
+            | "ADDON_SOURCE_GONE"
+            | "ADDON_STREAM_UNSUPPORTED"
+            | "ADDON_P2P_REFUSED"
+            | "ADDON_PLAYBACK_FAILED" => SourceFallback::OneMoreFromAddon,
+            "ADDON_PLAYBACK_BUSY" => SourceFallback::Stop,
+            other => panic!("no row for {other}"),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for err in [
+            E::Expired,
+            E::AddonChanged,
+            E::Busy,
+            E::RetryPaused,
+            E::BaseUrlMismatch,
+            E::P2pRefused,
+            E::NoRedirect,
+            E::UnsafeTarget,
+            E::LeaksSecret,
+            E::Refused(Refusal::NotReady),
+            E::Refused(Refusal::RateLimited),
+            E::Refused(Refusal::Account),
+            E::Refused(Refusal::SourceGone),
+            E::Refused(Refusal::NotAVideo),
+            E::Refused(Refusal::Failed),
+            E::Unsupported(Unsupported::SelfServed),
+            E::Unsupported(Unsupported::NotSeekable),
+            E::SourceChanged,
+            E::Addon(AddonError::Status(500)),
+            E::Addon(AddonError::Network),
+        ] {
+            let ApiError(_, body) = playback_error(err);
+            assert_eq!(playback_fallback(err), policy(&body.code), "{err:?}");
+            seen.insert(body.code);
+        }
+        assert_eq!(
+            seen.len(),
+            11,
+            "every code of the table is covered: {seen:?}"
+        );
+        // The policy is the error's meaning, not its status: 429 skips the
+        // addon and 409 does not stop the queue, which a status rule got
+        // backwards.
+        assert_eq!(
+            playback_error(E::Refused(Refusal::NotReady)).status(),
+            StatusCode::CONFLICT
+        );
+        // Sources that are not addon tickets keep their old rule.
+        let stop = |status| WatchResolveError::from(api_error(status, "x")).fallback;
+        assert_eq!(stop(StatusCode::SERVICE_UNAVAILABLE), SourceFallback::Stop);
+        assert_eq!(stop(StatusCode::GONE), SourceFallback::Stop);
+        assert_eq!(stop(StatusCode::BAD_GATEWAY), SourceFallback::Continue);
+        assert_eq!(
+            stop(StatusCode::TOO_MANY_REQUESTS),
+            SourceFallback::Continue
+        );
+    }
+
     #[tokio::test]
     async fn debrid_mode_addon_streams_play_through_brain_tickets_end_to_end() {
         use axum::{
@@ -5756,7 +6340,21 @@ mod tests {
                 "/{blob}/playback/redirect",
                 axum_get(|| async { (StatusCode::FOUND, [(header::LOCATION, CDN)]).into_response() }),
             )
-            .route("/{blob}/playback/proxy", axum_get(|| async { "video bytes" }));
+            // The addon serving the film itself: a seekable range answer.
+            .route(
+                "/{blob}/playback/proxy",
+                axum_get(|| async {
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            (header::CONTENT_TYPE, "video/x-matroska"),
+                            (header::CONTENT_RANGE, "bytes 0-0/8589934592"),
+                        ],
+                        "v",
+                    )
+                        .into_response()
+                }),
+            );
         let server = tokio::spawn(async move { axum::serve(listener, addon).await.unwrap() });
 
         let (base, state, dir) = test_server().await;
@@ -5832,13 +6430,122 @@ mod tests {
             "The.Matrix.1999.2160p.UHD.BluRay.x265-GRP.mkv"
         );
 
+        // The addon serves the 1080p stream itself: the brain relays it,
+        // and the TV gets a brain URL in the shape of an adapter play.
         let proxy = play(&pick("1080p")).await.unwrap();
-        assert_eq!(proxy.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(proxy.status(), StatusCode::OK);
         let text = proxy.text().await.unwrap();
-        assert_no_addon_secret("proxy refusal", &text);
-        let err: ApiErrorBody = serde_json::from_str(&text).unwrap();
-        assert_eq!(err.code, "ADDON_PLAYBACK_FAILED");
-        assert!(err.error.contains("own proxy"), "{}", err.error);
+        assert_no_addon_secret("relayed play", &text);
+        assert!(!text.contains(&origin), "the addon's address: {text}");
+        let relayed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let url = relayed["direct_url"].as_str().unwrap();
+        assert!(
+            url.starts_with(&format!("{base}/api/v1/addons/media/")) && url.contains("?t="),
+            "{url}"
+        );
+        assert_eq!(relayed["headers"], json!([]));
+        assert_eq!(relayed["size_bytes"], json!(8_589_934_592u64));
+        assert_eq!(
+            relayed["filename"],
+            "The.Matrix.1999.1080p.BluRay.x264-GRP.mkv"
+        );
+        assert!(relayed.get("lan_stream_url").is_none());
+        // Its size is known without asking the addon anything more.
+        let head = client.head(url).send().await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH],
+            "8589934592",
+            "the size the addon's server reported"
+        );
+
+        // The play is recorded as what it is, not as a plain URL: a handle
+        // with no URL or headers to fetch, forward or emit. Watch Here, a
+        // handoff, a probe and the subtitle routes read it through the
+        // plugin host, for as long as its relay is live.
+        let playback_id = relayed["playback_id"].as_str().unwrap();
+        let source = state
+            .watch
+            .source(playback_id)
+            .expect("the play was recorded");
+        assert!(matches!(
+            source.origin(),
+            crate::watch::SourceOrigin::Addon { .. }
+        ));
+        assert!(source.http().is_none());
+        assert!(
+            state.watch.upstream_allowed(&source).await,
+            "its relay is live: a catch may read it"
+        );
+        let shown = format!("{source:?}");
+        assert_no_addon_secret("the source record", &shown);
+        assert!(
+            !shown.contains(&origin) && !shown.contains("The.Matrix") && !shown.contains("://"),
+            "{shown}"
+        );
+        // This addon answers every range with the classifier's one byte,
+        // so nothing of the file can be read: the probe finds nothing, and
+        // the source is left as it was, with a name that says what it is.
+        assert!(crate::plans::probe_source(&state, &source).await.is_none());
+        assert_eq!(source.content_type(), "video/x-matroska");
+        // (A session that is gone ends its streams: this one stays.)
+        let (_session, session_cancel) = tokio::sync::watch::channel(false);
+        let session_ctx = || crate::watch::proxy::RelayCtx {
+            client: state.watch.client(),
+            allow_private: true,
+            shutdown: state.watch.shutdown_rx(),
+            session_cancel: session_cancel.clone(),
+            lease_hold: None,
+            source_stop: None,
+            supervised_reader: false,
+        };
+        // A `HEAD` is answered from the size pinned at resolve time, and a
+        // range that is not the one asked for is refused.
+        let described = crate::watch::proxy::relay(
+            session_ctx(),
+            &source,
+            crate::watch::proxy::ByteRange::Full,
+            true,
+            source.content_type(),
+            |_| {},
+        )
+        .await;
+        assert_eq!(described.status(), StatusCode::OK);
+        assert_eq!(described.headers()[header::CONTENT_LENGTH], "8589934592");
+        let unread = crate::watch::proxy::relay(
+            session_ctx(),
+            &source,
+            crate::watch::proxy::ByteRange::Span(0, 1023),
+            false,
+            source.content_type(),
+            |_| {},
+        )
+        .await;
+        assert_eq!(unread.status(), StatusCode::BAD_GATEWAY);
+        state.adapters.relay_limits.assert_idle();
+
+        // One stream's play says nothing about the addon's others: they are
+        // still listed and the debrid link still plays, with no restart.
+        let text = client
+            .post(format!("{base}/api/v1/streams/resolve"))
+            .json(&json!({
+                "media_id": "movie:603", "ids": {"tmdb": 603, "imdb": "tt0133093"}, "kind": "movie",
+                "title": "The Matrix", "year": 1999, "season": null, "episode": null, "device_id": null
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let again: velvet_proto::StreamResolveResponse = serde_json::from_str(&text).unwrap();
+        assert_eq!(again.candidates.len(), 2, "{text}");
+        let replay = play(&uhd).await.unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        assert_eq!(
+            replay.json::<serde_json::Value>().await.unwrap()["direct_url"],
+            CDN
+        );
 
         // Reconfiguring the addon invalidates tickets minted for the old URL.
         crate::config::set_addon(

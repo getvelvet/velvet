@@ -26,7 +26,7 @@ use super::routes::{
     embedded_window_vtt, external_title_vtt, resolve_preferred_subtitle_lang, sort_subtitles,
 };
 use super::{
-    CueIndex, SUB_WINDOW_SECS, SessionSubKind, SessionSubs, SourceRecord, SubSource,
+    CueIndex, SUB_WINDOW_SECS, SessionSubKind, SessionSubs, SourceOrigin, SourceRecord, SubSource,
     compute_auto_subtitle, display_ordered_subtitles_with_url, make_external_sub_entry,
     seed_embedded_subtitles,
 };
@@ -146,6 +146,16 @@ async fn get_or_init_entry(
     })?;
     authorize_source(access, &source)?;
 
+    // A relayed addon stream is read through its relay, and a relay that is
+    // over can show no track: the play it belonged to has ended, and the
+    // answer is the one an expired stream gets. Asked before anything
+    // remembered is used; it costs no request.
+    if let SourceOrigin::Addon { relay, addons } = source.origin()
+        && let Some(ended) = addons.ended(relay)
+    {
+        return Err(crate::http::playback_error(ended.for_remote()));
+    }
+
     if let Some(existing) = state
         .watch
         .direct_subs()
@@ -204,7 +214,12 @@ async fn get_or_init_entry(
 
     let mut subs = seed_embedded_subtitles(cue_index.as_deref());
     // Local and adapter sidecars are fast and locally indexed; seed them up front.
-    if (source.local().is_some() || source.adapter().is_some())
+    // (A relayed addon stream has none.)
+    let seed_sidecars = match source.origin() {
+        SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => true,
+        SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => false,
+    };
+    if seed_sidecars
         && let Some(media_id) = source.media_id.as_deref()
         && let Some(local_subs) = crate::playhead::source_subtitles(
             state,
@@ -382,7 +397,7 @@ async fn direct_tracks(
 
     let cues = match entry.cue_index.as_ref() {
         Some(idx) if idx.tracks.iter().any(|t| t.addressable) => "present",
-        _ if entry.source.demuxer() == "matroska" => "absent",
+        _ if entry.source.is_matroska() => "absent",
         _ => "unknown",
     };
 

@@ -1235,9 +1235,16 @@ fn match_encoded(data: &[u8], start: usize, secret: &[u8]) -> Option<usize> {
 pub(crate) struct SecretMatcher {
     literal: Option<aho_corasick::AhoCorasick>,
     decoded: Option<aho_corasick::AhoCorasick>,
+    /// Both pattern sets without regard to ASCII case, for
+    /// [`Self::contains_any_case`].
+    folded: Option<aho_corasick::AhoCorasick>,
     /// An automaton could not be built: every check fails closed.
     broken: bool,
 }
+
+/// Shortest secret matched without regard to case. A shorter one could
+/// match an ordinary word in a URL.
+const MIN_FOLDED_SECRET: usize = 10;
 
 impl SecretMatcher {
     pub(crate) fn new(needles: &[Vec<u8>], values: &[Vec<u8>]) -> Self {
@@ -1256,11 +1263,55 @@ impl SecretMatcher {
             built
         };
         let (literal, decoded) = (build(needles), build(values));
+        let long: Vec<&[u8]> = needles
+            .iter()
+            .chain(values)
+            .filter(|p| p.len() >= MIN_FOLDED_SECRET)
+            .map(Vec::as_slice)
+            .collect();
+        let folded = (!long.is_empty())
+            .then(|| {
+                let built = aho_corasick::AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .build(long)
+                    .ok();
+                broken |= built.is_none();
+                built
+            })
+            .flatten();
         Self {
             literal,
             decoded,
+            folded,
             broken,
         }
+    }
+
+    /// [`Self::contains`], and also any secret of at least
+    /// [`MIN_FOLDED_SECRET`] bytes spelled in another letter case. For a URL
+    /// about to be handed to a client: a URL parser lower-cases the host, so
+    /// a key placed there no longer matches byte for byte.
+    pub(crate) fn contains_any_case(&self, data: &[u8]) -> bool {
+        if self.contains(data) {
+            return true;
+        }
+        let Some(folded) = &self.folded else {
+            return false;
+        };
+        if folded.is_match(data) {
+            return true;
+        }
+        if memchr::memchr2(b'%', b'\\', data).is_none() {
+            return false;
+        }
+        let mut decoded = Vec::with_capacity(data.len());
+        let mut i = 0;
+        while i < data.len() {
+            let (scalar, next) = decode_at(data, i);
+            decoded.extend_from_slice(scalar.as_slice());
+            i = next;
+        }
+        folded.is_match(&decoded)
     }
 
     pub(crate) fn contains(&self, data: &[u8]) -> bool {
@@ -2310,5 +2361,29 @@ mod tests {
                 "{secret} missing from matcher"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod any_case_tests {
+    use super::*;
+
+    #[test]
+    fn a_url_check_finds_a_long_secret_in_any_letter_case() {
+        let key = b"RDKEY0123456789abcdefA".to_vec();
+        let short = b"Ab3".to_vec();
+        let matcher = SecretMatcher::new(&[key.clone(), short.clone()], &[key, short]);
+        // Byte for byte, as before.
+        assert!(matcher.contains(b"https://cdn.example.net/RDKEY0123456789abcdefA/f.mkv"));
+        assert!(!matcher.contains(b"https://rdkey0123456789abcdefa.cdn.example.net/f.mkv"));
+        // A URL parser lower-cases the host; the URL check still sees it.
+        assert!(matcher.contains_any_case(b"https://rdkey0123456789abcdefa.cdn.example.net/f.mkv"));
+        assert!(matcher.contains_any_case(b"https://cdn.example.net/dl/RDKEY0123456789ABCDEFA"));
+        // Percent-escapes are read through, in either case.
+        assert!(matcher.contains_any_case(b"https://cdn.example.net/dl/%72dkey0123456789abcdefa"));
+        // A short secret is only ever matched exactly: `ab3` is a word.
+        assert!(matcher.contains_any_case(b"https://cdn.example.net/Ab3/f.mkv"));
+        assert!(!matcher.contains_any_case(b"https://cdn.example.net/ab3/f.mkv"));
+        assert!(!matcher.contains_any_case(b"https://cdn.example.net/d/XYZ/f.mkv"));
     }
 }

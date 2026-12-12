@@ -323,9 +323,7 @@ class ShellSeamTest {
         requests.filter { it.first == "POST /api/v1/streams/resolve" }.map { JSONObject(it.second) }
 
     private fun playEpisode() {
-        resolveReply = {
-            json("""{"auto_play":{"id":"s1","direct_url":"${server.url("/movie.mp4")}"},"candidates":[]}""")
-        }
+        resolveReply = ::playableResolve
         command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5}""")
         await("playback") { engine.playback?.playing == true }
         requests.clear()
@@ -490,6 +488,21 @@ class ShellSeamTest {
     }
 
     @Test
+    fun addonWithNoCacheEvidenceWaitsForManualSelectionEvenIfSuggestedForAutoPlay() {
+        val id = "aio:play:${"a".repeat(32)}"
+        val pick = """{"id":"$id","provider":"aio","score":900}"""
+        resolveReply = { json("""{"auto_play":$pick,"candidates":[$pick]}""") }
+        command("""{"cmd":"play_media","media_id":"series:1","season":1,"episode":2}""")
+        await("manual source picker") { engine.streams.isNotEmpty() }
+        val resolveId = engine.streams.single().getLong("resolve_id")
+        assertFalse(saw(playRequest))
+        command("""{"cmd":"play_stream","stream_id":"$id","resolve_id":$resolveId}""")
+        await("explicit addon selection") { saw(playRequest) }
+        val body = JSONObject(requests.single { it.first == playRequest }.second)
+        assertEquals(id, body.getString("stream_id"))
+    }
+
+    @Test
     fun playStreamUsesAuthoritativeContextTitleAndRejectsStaleResolveId() {
         resolveReply = {
             json("""{"auto_play":null,"candidates":[{"id":"wf1","direct_url":"${server.url("/movie.mp4")}"}]}""")
@@ -563,9 +576,7 @@ class ShellSeamTest {
         command("""{"cmd":"fetch_streams","media_id":"movie:7","request_id":1}""")
         await("first resolve") { saw("POST /api/v1/streams/resolve") }
 
-        resolveReply = {
-            json("""{"auto_play":{"id":"s1","direct_url":"${server.url("/movie.mp4")}"},"candidates":[]}""")
-        }
+        resolveReply = ::playableResolve
         command("""{"cmd":"play_media","media_id":"series:1","season":1,"episode":1}""")
         await("playback") { engine.playback?.playing == true }
         settle()
@@ -1072,9 +1083,7 @@ class ShellSeamTest {
 
     @Test
     fun episodePlaybackLooksUpSegmentsAndSettlesEvenWhenTheBrainLacksTheEndpoint() {
-        resolveReply = {
-            json("""{"auto_play":{"id":"s1","direct_url":"${server.url("/movie.mp4")}"},"candidates":[]}""")
-        }
+        resolveReply = ::playableResolve
         command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5}""")
         await("playback") { engine.playback?.playing == true }
         await("segment lookup") { saw("GET /api/v1/series/1/season/3/episode/5/segments") }
@@ -1425,8 +1434,10 @@ class ShellSeamTest {
         )
     }
 
-    private fun playableResolve() =
-        json("""{"auto_play":{"id":"one","direct_url":"${server.url("/movie.mp4")}"},"candidates":[]}""")
+    private fun playableResolve(): MockResponse {
+        val pick = """{"id":"one","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}"""
+        return json("""{"auto_play":$pick,"candidates":[$pick]}""")
+    }
 
     @Test
     fun manualSameEpisodeSwitchKeepsProtectedBookmarkForDirectAndBrainSources() {
@@ -2021,7 +2032,7 @@ class ShellSeamTest {
         val print = "4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux"
         resolveReply = {
             json(
-                """{"auto_play":{"id":"p1","direct_url":"${server.url("/movie.mp4")}","print":"$print","why":3},
+                """{"auto_play":{"id":"p1","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900,"print":"$print","why":3},
                     "candidates":[]}""",
             )
         }

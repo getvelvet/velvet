@@ -1,4 +1,6 @@
 pub mod adapters;
+mod addon_media;
+mod addon_source;
 pub mod anime;
 mod anime_crosswalk;
 mod anime_enrich;
@@ -27,6 +29,7 @@ pub mod preflight;
 pub(crate) mod process;
 pub mod providers;
 pub mod readahead;
+mod relay;
 pub mod remote;
 #[doc(hidden)]
 pub mod resolve_bench_support;
@@ -35,6 +38,7 @@ mod scrape_target;
 mod segments;
 pub mod series;
 pub mod setup;
+mod sparse_probe;
 pub mod subsync;
 pub(crate) mod subtitle_merge;
 pub mod subtitles;
@@ -129,6 +133,11 @@ pub struct BrainState {
     pub db: VelvetDb,
     pub(crate) local: local::LocalMedia,
     pub adapters: Arc<adapters::AdaptersService>,
+    /// Grants and plays of streams relayed for an addon.
+    pub(crate) addon_media: Arc<addon_media::AddonMedia>,
+    /// What Watch Here, handoff, probes and subtitle windows read a
+    /// relayed addon stream through.
+    pub(crate) addon_sources: Arc<addon_source::AddonSources>,
     air_ledgers: RwLock<HashMap<u64, Arc<series::AirLedger>>>,
     air_ledger_revision: AtomicU64,
     air_ledger_write: tokio::sync::Mutex<()>,
@@ -281,6 +290,7 @@ pub enum AddonChange {
     /// derived from a name must never replace another addon's URL).
     Upsert {
         url: Option<String>,
+        playback_links: bool,
         name: Option<String>,
         timeout_ms: Option<u64>,
         create_only: bool,
@@ -525,6 +535,12 @@ impl BrainState {
             tracing::warn!(error = %format!("{err:#}"), "local library startup reconcile failed");
         }
         let local = local::LocalMedia::new(config.local_libraries.clone())?;
+        let addon_media = Arc::new(addon_media::AddonMedia::new()?);
+        let addon_sources = Arc::new(addon_source::AddonSources::new(
+            plugins.clone(),
+            adapters.relay_limits.clone(),
+            addon_media.clone(),
+        ));
         Ok(Self {
             wrestling_enabled: AtomicBool::new(wrestling_enabled),
             wrestling_write: tokio::sync::Mutex::new(()),
@@ -546,6 +562,8 @@ impl BrainState {
             db,
             local,
             adapters,
+            addon_media,
+            addon_sources,
             plugins,
             hub: RemoteHub::default(),
             http,
@@ -710,6 +728,35 @@ impl BrainState {
         ));
         self.watch.set_allow_private(true);
         self
+    }
+
+    /// Move the clock that grants for relayed addon streams expire by.
+    #[doc(hidden)]
+    pub fn advance_addon_media_clock_for_tests(&self, by: Duration) {
+        self.addon_media.advance_clock(by);
+    }
+
+    /// How long a client of a relayed addon stream may take nothing before
+    /// it loses the stream (two minutes outside tests).
+    #[doc(hidden)]
+    pub fn set_addon_media_stall_for_tests(&self, stall: Duration) {
+        self.addon_media.set_downstream_stall(stall);
+    }
+
+    /// How long the container probe of a relayed addon stream may take (ten
+    /// seconds outside tests).
+    #[doc(hidden)]
+    pub fn set_addon_probe_budget_for_tests(&self, budget: Duration) {
+        self.addon_sources.set_probe_budget(budget);
+    }
+
+    /// End the play `lease_id` of a stream relayed for an addon, when
+    /// `caller_owner` started it: its grant opens nothing from now on, its
+    /// streams stop, and its hold on the relay is given back. The relay
+    /// itself is the plugin host's to end: it stays for another play that
+    /// holds it, and for the rest of its ten-minute reuse window.
+    pub(crate) fn release_addon_play(&self, lease_id: uuid::Uuid, caller_owner: Option<&str>) {
+        self.addon_media.release(lease_id, caller_owner);
     }
 
     /// Inject a custom remote artifact fetcher for deterministic plugin-install E2E tests.
@@ -1017,13 +1064,14 @@ impl BrainState {
         })
     }
 
-    pub(crate) fn secrets_need_setup(secrets: &SecretConfig) -> bool {
+    pub(crate) fn secrets_need_setup(secrets: &SecretConfig, playback_addon: bool) -> bool {
         secret_for_slot("tmdb", secrets).is_none()
-            || !KNOWN_SLOTS.iter().any(|spec| {
-                spec.role == "debrid"
-                    && matches!(spec.name, "realdebrid" | "premiumize" | "torbox")
-                    && secret_for_slot(spec.name, secrets).is_some()
-            })
+            || !playback_addon
+                && !KNOWN_SLOTS.iter().any(|spec| {
+                    spec.role == "debrid"
+                        && matches!(spec.name, "realdebrid" | "premiumize" | "torbox")
+                        && secret_for_slot(spec.name, secrets).is_some()
+                })
     }
 
     pub(crate) fn secrets_need_setup_for_plugins(
@@ -1031,7 +1079,8 @@ impl BrainState {
         plugins: &PluginHost,
     ) -> bool {
         secret_for_slot("tmdb", secrets).is_none()
-            || !Self::secrets_have_debrid_for_plugins(secrets, plugins)
+            || (!Self::secrets_have_debrid_for_plugins(secrets, plugins)
+                && !plugins.has_playback_addon(&secrets.addons))
     }
 
     pub fn needs_setup(&self) -> bool {
@@ -1209,7 +1258,16 @@ impl BrainState {
 
     fn publish_secrets(&self, secrets: SecretConfig) {
         let mut current = self.secrets.write().unwrap_or_else(|e| e.into_inner());
+        let addons_before = self.plugins.addon_incarnations();
         self.plugins.update_secrets(secrets.clone());
+        // An addon that was removed, re-pointed or re-scoped took its
+        // tickets with it. The ranked results the brain remembers for a
+        // title still list them, for two minutes: a search would hand out
+        // candidates that can only answer "expired". They are dropped, and
+        // a search that is gathering right now gathers again.
+        if self.plugins.addon_incarnations() != addons_before {
+            self.prefetch.clear_resolve_cache();
+        }
         let invalidated = self.adapters.replace_configs(&secrets.adapters);
         if !invalidated.is_empty()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -4370,6 +4428,7 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
         }
         AddonChange::Upsert {
             url,
+            playback_links,
             name,
             timeout_ms,
             create_only,
@@ -4382,7 +4441,10 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
             }
             let mut addon = existing.cloned().unwrap_or_default();
             match url {
-                Some(url) => addon.url = url.clone(),
+                Some(url) => {
+                    addon.url = url.clone();
+                    addon.playback_links = *playback_links;
+                }
                 None if addon.url.trim().is_empty() => {
                     return Err(AddonChangeError::MissingUrl.into());
                 }
@@ -4394,8 +4456,10 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
             if timeout_ms.is_some() {
                 addon.timeout_ms = *timeout_ms;
             }
-            // The HTTP API can only ever create public addons.
+            // The HTTP API can only ever create public addons, and never
+            // one whose own engine may stream torrents.
             addon.allow_private_network = false;
+            addon.allow_p2p_engine = false;
             config::set_addon(secrets, id, addon);
         }
     }

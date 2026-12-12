@@ -177,7 +177,14 @@ impl HttpTransport for MockTransport {
             if !reply.delay.is_zero() {
                 tokio::time::sleep(reply.delay).await;
             }
-            let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+            let mut headers = Vec::new();
+            if !reply
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            {
+                headers.push(("content-type".to_string(), "application/json".to_string()));
+            }
             headers.extend(reply.location.map(|l| ("location".to_string(), l)));
             headers.extend(reply.headers);
             Ok(OutboundResponse {
@@ -1984,6 +1991,57 @@ async fn custom_addons_run_concurrently_with_per_addon_timeouts_and_merge() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn diagnostics_share_one_deadline_and_keep_sample_failures_out_of_manifest_status() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/manifest.json" => Reply::json(json!({"resources":["stream"]})).after(5000),
+        "/stream/movie/tt0111161.json" => match req.url.host_str().unwrap() {
+            "empty.example.com" => Reply::json(json!({"streams":[]})),
+            "failed.example.com" => Reply::status(500, "SENTINEL"),
+            "slow.example.com" => Reply::json(json!({"streams":[{"infoHash":"ab"}]})).after(5000),
+            _ => panic!("unbudgeted sample"),
+        },
+        _ => panic!("a probe does not play"),
+    });
+    let host = load(
+        &dir,
+        with_addons(
+            SecretConfig::default(),
+            &[
+                ("empty", addon("https://empty.example.com")),
+                ("failed", addon("https://failed.example.com")),
+                ("slow", addon("https://slow.example.com")),
+                ("unused", addon("https://unused.example.com")),
+            ],
+        ),
+        &mock,
+    )
+    .await;
+    let start = tokio::time::Instant::now();
+    let result = host.diagnose_addons(3).await;
+    assert!(start.elapsed() >= Duration::from_secs(8) && start.elapsed() < Duration::from_secs(9));
+    assert_eq!(mock.requests().len(), 6);
+    assert!(
+        result[..3]
+            .iter()
+            .all(|info| info.status == ProviderStatus::Ok)
+    );
+    assert!(
+        result[0]
+            .sample_note
+            .as_deref()
+            .unwrap()
+            .contains("no streams")
+    );
+    for info in &result[1..3] {
+        assert!(info.sample_note.as_deref().unwrap().contains("failed"));
+    }
+    assert_eq!(result[3].status, ProviderStatus::Unchecked);
+    assert!(result[3].sample_note.is_none());
+    assert!(!format!("{result:?}").contains("SENTINEL"));
+}
+
 #[tokio::test]
 async fn private_network_addons_need_the_opt_in_and_probe_their_manifest() {
     let dir = empty_plugin_dir();
@@ -2400,7 +2458,17 @@ fn debrid_link(n: u32, seeders: u32) -> Value {
 }
 
 fn debrid_mock() -> MockTransport {
-    MockTransport::new(|req| match req.url.path() {
+    // The addon serving the second film itself: a seekable range answer.
+    debrid_mock_answering(|| {
+        Reply::status(206, "v")
+            .header("content-type", "video/x-matroska")
+            .header("content-range", "bytes 0-0/21474836480")
+    })
+}
+
+/// The debrid-mode addon, with `second` as the answer of its second link.
+fn debrid_mock_answering(second: fn() -> Reply) -> MockTransport {
+    MockTransport::new(move |req| match req.url.path() {
         p if p.ends_with("/stream/movie/tt0133093.json") => Reply::json(json!({"streams": [
             debrid_link(1, 40),
             debrid_link(1, 41),
@@ -2409,9 +2477,7 @@ fn debrid_mock() -> MockTransport {
             {"name": "[⛔️] AIO", "description": "Debrid key expired", "url": format!("https://aio.example.com/{ADDON_SECRET}/notice")},
         ]})),
         p if p.ends_with("/1") && p.starts_with("/playback/") => Reply::redirect(CDN_URL),
-        p if p.ends_with("/2") && p.starts_with("/playback/") => {
-            Reply::raw(b"video bytes".to_vec())
-        }
+        p if p.ends_with("/2") && p.starts_with("/playback/") => second(),
         _ => Reply::status(404, "{}"),
     })
 }
@@ -2465,7 +2531,8 @@ async fn a_redirect_carrying_a_decoded_config_credential_is_refused() {
         host.resolve_playback(&ticket.id).await.unwrap_err(),
         velvet_plugins::PlaybackError::LeaksSecret
     );
-    // Refused before caching: asking again checks again.
+    // A refusal is never kept as something to play: asking again refuses
+    // again.
     assert_eq!(
         host.resolve_playback(&ticket.id).await.unwrap_err(),
         velvet_plugins::PlaybackError::LeaksSecret
@@ -2525,7 +2592,7 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
         .find(|t| t.raw_title.contains("GRP1"))
         .unwrap();
     let before = mock.requests().len();
-    let played = host.resolve_playback(&first.id).await.unwrap();
+    let played = direct(host.resolve_playback(&first.id).await.unwrap());
     assert_eq!(played.direct_url, CDN_URL);
     assert_eq!(
         played.filename.as_deref(),
@@ -2543,7 +2610,7 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
         format!("https://aio.example.com/playback/{ADDON_SECRET}/1")
     );
     assert_eq!(
-        host.resolve_playback(&first.id).await.unwrap().direct_url,
+        direct(host.resolve_playback(&first.id).await.unwrap()).direct_url,
         CDN_URL
     );
     assert_eq!(
@@ -2570,17 +2637,26 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
     };
     assert_eq!(ids(&again), ids(&streams));
 
-    // A link that serves bytes itself (proxy mode) can't be handed out, and
-    // that addon's debrid links are skipped from then on.
+    // A link that serves bytes itself is never handed out: what comes back
+    // is a relay handle with the file's exact size and no URL in it. The
+    // addon's other links are still offered.
     let second = tickets
         .iter()
         .find(|t| t.raw_title.contains("GRP2"))
         .unwrap();
+    let relayed = host.resolve_playback(&second.id).await.unwrap();
+    let velvet_plugins::AddonPlayback::Relay(relay, _hold) = &relayed else {
+        panic!("expected a relay: {relayed:?}");
+    };
+    assert_eq!(relay.size().get(), 20 * 1024 * 1024 * 1024);
+    assert_eq!(relay.addon_id(), "aio");
     assert_eq!(
-        host.resolve_playback(&second.id).await.unwrap_err(),
-        velvet_plugins::PlaybackError::ProxyOnly
+        relay.filename(),
+        Some("The.Matrix.1999.2160p.UHD.BluRay.x265-GRP2.mkv")
     );
-    let after_proxy = host
+    assert!(host.relay_is_live(relay));
+    assert_no_addon_secret("relay handle", &format!("{relayed:?} {:?}", relay.id()));
+    let after_refusal = host
         .scrape_all(
             &matrix_ids(),
             MediaKind::Movie,
@@ -2590,16 +2666,10 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
             None,
         )
         .await;
-    assert!(
-        after_proxy
-            .iter()
-            .all(|s| !PluginHost::is_playback_stream(&s.id)),
-        "{after_proxy:#?}"
-    );
     assert_eq!(
-        after_proxy.len(),
-        1,
-        "torrents from the same addon still work"
+        ids(&after_refusal),
+        ids(&streams),
+        "a relayed link does not remove the addon's streams: {after_refusal:#?}"
     );
 
     // Forged or re-labelled ids never resolve.
@@ -2616,8 +2686,9 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
         );
     }
 
-    // Re-pointing the addon (new key/config) invalidates its old tickets and
-    // forgets the proxy verdict for the old URL.
+    // Re-pointing the addon (new key/config) ends its old tickets and its
+    // relays, and their links leave memory with them: the ticket id is
+    // simply unknown now.
     host.update_secrets(with_addons(
         secrets(),
         &[(
@@ -2627,24 +2698,88 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
     ));
     assert_eq!(
         host.resolve_playback(&first.id).await.unwrap_err(),
-        velvet_plugins::PlaybackError::AddonChanged
+        velvet_plugins::PlaybackError::Expired
     );
+    assert!(!host.relay_is_live(relay) && host.lookup_relay(&relay.id()).is_none());
+    // Pointing it back at the same URL is a new incarnation of the addon:
+    // a ticket or a relay from before does not come back to life.
     host.update_secrets(with_addons(secrets(), &[("aio", addon(&addon_url))]));
+    assert!(!host.relay_is_live(relay) && host.lookup_relay(&relay.id()).is_none());
     assert_eq!(
-        host.resolve_playback(&first.id).await.unwrap().direct_url,
-        CDN_URL,
-        "same URL again: ticket valid"
+        host.resolve_playback(&first.id).await.unwrap_err(),
+        velvet_plugins::PlaybackError::Expired,
+        "same URL again: the old ticket stays dead"
     );
     host.update_secrets(secrets());
     assert_eq!(
         host.resolve_playback(&first.id).await.unwrap_err(),
-        velvet_plugins::PlaybackError::AddonChanged
+        velvet_plugins::PlaybackError::Expired
     );
     for err in [
         velvet_plugins::PlaybackError::Expired,
-        velvet_plugins::PlaybackError::ProxyOnly,
+        velvet_plugins::PlaybackError::Unsupported(velvet_plugins::Unsupported::SelfServed),
+        velvet_plugins::PlaybackError::SourceChanged,
     ] {
         assert_no_addon_secret("playback error", &err.to_string());
+    }
+}
+
+/// The file a play was handed: these links lead to another host.
+fn direct(played: velvet_plugins::AddonPlayback) -> velvet_plugins::ResolvedPlayback {
+    match played {
+        velvet_plugins::AddonPlayback::Direct(file) => file,
+        velvet_plugins::AddonPlayback::Relay(relay, _) => panic!("expected a file, got {relay:?}"),
+    }
+}
+
+/// One failed play used to disable every link of its addon until restart.
+/// It now belongs to the link that failed: a link that was never played
+/// before still plays straight afterwards, on the same host.
+#[tokio::test]
+async fn a_failed_play_is_followed_by_a_working_play_from_the_same_addon() {
+    let dir = empty_plugin_dir();
+    // The second film ignores the range request: it cannot seek.
+    let mock = debrid_mock_answering(|| {
+        Reply::status(200, "v")
+            .header("content-type", "video/x-matroska")
+            .header("content-length", "21474836480")
+    });
+    let addon_url = format!("https://aio.example.com/stremio/0d3c/{ADDON_SECRET}/manifest.json");
+    let host = load(
+        &dir,
+        with_addons(secrets(), &[("aio", addon(&addon_url))]),
+        &mock,
+    )
+    .await;
+    let ids = matrix_ids();
+    let scrape = || host.scrape_all(&ids, MediaKind::Movie, "The Matrix", Some(1999), None, None);
+    let streams = scrape().await;
+    let ticket = |release: &str| {
+        streams
+            .iter()
+            .find(|s| PluginHost::is_playback_stream(&s.id) && s.raw_title.contains(release))
+            .unwrap_or_else(|| panic!("no ticket for {release}: {streams:#?}"))
+            .id
+            .clone()
+    };
+    let (working, failing) = (ticket("GRP1"), ticket("GRP2"));
+
+    // The failing link first, twice: nothing about it is addon-wide.
+    for _ in 0..2 {
+        let err = host.resolve_playback(&failing).await.unwrap_err();
+        assert_eq!(
+            err,
+            velvet_plugins::PlaybackError::Unsupported(velvet_plugins::Unsupported::NotSeekable)
+        );
+        assert_no_addon_secret("playback error", &format!("{err} {err:?}"));
+    }
+    let played = direct(host.resolve_playback(&working).await.unwrap());
+    assert_eq!(played.direct_url, CDN_URL);
+
+    // The addon's links, the failed one included, are still offered.
+    let again = scrape().await;
+    for id in [&working, &failing] {
+        assert!(again.iter().any(|s| &s.id == id), "{again:#?}");
     }
 }
 

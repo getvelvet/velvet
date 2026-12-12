@@ -554,6 +554,101 @@ async fn config_preserves_comments_and_resolves_effective_values_without_loading
     );
 }
 
+#[tokio::test]
+async fn addon_add_explains_unusable_streams_without_requesting_playback() {
+    let dir = Scratch::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    let addon = Mock::serve(Router::new().fallback(get(move |uri: axum::http::Uri| {
+        requests.lock().unwrap().push(uri.path().to_string());
+        async move {
+            Json(match uri.path() {
+                "/manifest.json" => json!({"resources":["stream"]}),
+                "/stream/movie/tt0111161.json" => json!({"streams":[
+                    {"nzbUrl":"SENTINEL-key","servers":["SENTINEL-login"]},
+                    {"url":"https://SENTINEL-login@cdn.example.com/video"},
+                    {"url":"https://other.example.com/api/v1/engine/stream/SENTINEL"}
+                ]}),
+                _ => panic!("unexpected addon request"),
+            })
+        }
+    })))
+    .await;
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    fs::write(
+        dir.path("velvet.toml"),
+        format!("[brain]\nbind_addr='{address}'\n"),
+    )
+    .unwrap();
+    let mut child = dir
+        .command(&[
+            "addon",
+            "add",
+            "aio",
+            "--allow-private-network",
+            "--config",
+            "velvet.toml",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{}/manifest.json\n", addon.url).as_bytes())
+        .await
+        .unwrap();
+    let result = child.wait_with_output().await.unwrap();
+    let report = parsed(&result, 0);
+    assert_eq!(report["validated"], true);
+    let warnings = report["warnings"].to_string();
+    for fix in [
+        "AIOStreams service instead of NNTP",
+        "BASE_URL",
+        "Turn on AIOStreams' proxy",
+    ] {
+        assert!(warnings.contains(fix));
+    }
+    assert!(!report.to_string().contains("SENTINEL"));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("SENTINEL"));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["/manifest.json", "/stream/movie/tt0111161.json"]
+    );
+    seen.lock().unwrap().clear();
+    let plain = dir
+        .run(&["doctor", "--config", "velvet.toml", "--json"])
+        .await;
+    let report = parsed(&plain, 1);
+    assert_eq!(report["brain_reachable"], false);
+    assert_eq!(report["addons"][0]["status"], "unchecked");
+    assert!(seen.lock().unwrap().is_empty());
+    let probe = dir
+        .run(&["doctor", "--config", "velvet.toml", "--probe", "--json"])
+        .await;
+    let report = parsed(&probe, 1);
+    assert_eq!(report["addons"][0]["status"], "ok");
+    assert!(!report.to_string().contains("SENTINEL"));
+    let steps = report["next_steps"].to_string();
+    for fix in [
+        "AIOStreams service instead of NNTP",
+        "BASE_URL",
+        "Turn on AIOStreams' proxy",
+    ] {
+        assert!(steps.contains(fix));
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["/manifest.json", "/stream/movie/tt0111161.json"]
+    );
+}
+
 fn live_diagnostics() -> Value {
     json!({
         "version": "test", "brain_name": "Test brain", "uptime_secs": 42,
@@ -618,6 +713,83 @@ async fn doctor_merges_live_probe_and_file_permissions() {
             0o644
         );
     }
+}
+
+#[tokio::test]
+async fn doctor_accepts_a_catalog_and_playback_addon_without_a_provider_pack() {
+    let dir = Scratch::new();
+    let server = Mock::serve(Router::new().route(
+        "/api/v1/diagnostics",
+        get(|| async {
+            let mut report = live_diagnostics();
+            report["slots"].as_array_mut().unwrap().truncate(1);
+            report["plugins"].as_array_mut().unwrap().truncate(1);
+            report["addons"] = json!([{
+                "id":"aio", "name":"Home", "private_network":true, "managed_on_host":true,
+                "from_env":false, "timeout_ms":5000, "status":"ok", "playback_links":true
+            }]);
+            Json(report)
+        }),
+    ))
+    .await;
+    let setup = parsed(&dir.run(&["init", "--json"]).await, 0);
+    for probe in [false, true] {
+        let mut args = vec![
+            "doctor",
+            "--config",
+            setup["config_path"].as_str().unwrap(),
+            "--brain",
+            &server.url,
+            "--json",
+        ];
+        if probe {
+            args.push("--probe");
+        }
+        let report = parsed(&dir.run(&args).await, 0);
+        assert_eq!(report["debrid_plugin_installed"], false);
+        assert_eq!(report["custom_addon_configured"], true);
+        let steps = report["next_steps"].to_string();
+        assert!(!steps.contains("plugin install") && !steps.contains("auth realdebrid"));
+    }
+}
+
+#[tokio::test]
+async fn doctor_live_sample_notes_do_not_fail_a_healthy_configuration() {
+    let dir = Scratch::new();
+    let server = Mock::serve(Router::new().route(
+        "/api/v1/diagnostics",
+        get(|query: RawQuery| async move {
+            assert_eq!(query.0.as_deref(), Some("probe=1"));
+            let mut report = live_diagnostics();
+            report["addons"] = json!([{
+                "id":"aio","name":"Sample","private_network":false,"from_env":false,"managed_on_host":false,
+                "timeout_ms":5000,"status":"ok","sample_note":"In AIOStreams, use the AIOStreams service instead of NNTP.",
+                "recent_plays":[
+                    {"age_secs":2,"code":"RESOLVED"},
+                    {"age_secs":6,"code":"ADDON_BASE_URL_MISMATCH"},
+                    {"age_secs":12,"code":"ADDON_BASE_URL_MISMATCH"}
+                ]
+            }]);
+            Json(report)
+        }),
+    )).await;
+    let setup = parsed(&dir.run(&["init", "--json"]).await, 0);
+    let output = dir
+        .run(&[
+            "doctor",
+            "--config",
+            setup["config_path"].as_str().unwrap(),
+            "--brain",
+            &server.url,
+            "--probe",
+            "--json",
+        ])
+        .await;
+    let report = parsed(&output, 0);
+    let steps = report["next_steps"].to_string();
+    assert!(steps.contains("aio") && steps.contains("instead of NNTP"));
+    assert!(steps.contains("2 of the last 3 play requests returned ADDON_BASE_URL_MISMATCH"));
+    assert!(steps.contains("BASE_URL") && !steps.contains("RESOLVED"));
 }
 
 #[tokio::test]

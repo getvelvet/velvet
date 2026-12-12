@@ -864,6 +864,8 @@ mod tests {
             scope,
             timeout: DEFAULT_ADDON_TIMEOUT,
             from_env: false,
+            allow_p2p_engine: false,
+            incarnation: 1,
         }
     }
 

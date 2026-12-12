@@ -815,6 +815,16 @@ object BrainUrls {
     /** The Brain's own listen port, assumed when a bare host comes without one. */
     const val DEFAULT_PORT = 7420
 
+    private const val ADDON_MEDIA_PATH = "/api/v1/addons/media/"
+
+    /**
+     * A stream the brain relays from an addon (`<brain>/api/v1/addons/media/<id>?t=…`), known by
+     * its path on any host. Each byte of one may come through the relay from the addon's Usenet
+     * provider, so the player asks it only for what playback needs.
+     */
+    fun isAddonMediaUrl(url: String?): Boolean =
+        url?.toHttpUrlOrNull()?.encodedPath?.startsWith(ADDON_MEDIA_PATH) == true
+
     /**
      * Accepts "host", "host:port" or a full http(s) URL; returns it without a trailing slash,
      * query or fragment. A bare host without a scheme or port gets `http://` and `:7420`; an
@@ -1444,6 +1454,11 @@ object StreamPayloads {
             .firstNotNullOfOrNull { response.str(it) }
             ?.takeIf { BrainUrls.isHttp(it) }
 
+    /** An automatic addon pick can spend an indexer download. Require a real boolean for every pick. */
+    fun isAutoPlayEligible(candidate: JSONObject): Boolean =
+        candidate.opt("cached") == true && candidate.optInt("score", 0) > 0 &&
+            candidate.optInt("veto", 0) == 0 && candidate.str("veto_line").isNullOrBlank()
+
     /**
      * Picks up to [maxFallbacks] ranked fallback candidates after [primary], skipping duplicates
      * that resolve to the same stream (matching `id`, `direct_url`, or `(info_hash, debrid_provider)`).
@@ -1505,8 +1520,7 @@ object StreamPayloads {
         for (candidate in candidates) {
             if (picked.size >= maxFallbacks) break
             // Match Brain auto-play eligibility. Manual picks still see the full response.
-            if (!candidate.optBoolean("cached") || candidate.optInt("score", 0) <= 0) continue
-            if (candidate.optInt("veto", 0) != 0) continue
+            if (!isAutoPlayEligible(candidate)) continue
             val id = candidate.str("id") ?: continue
             val url = directUrlKey(candidate)
             if (id in seenIds || (url != null && url in seenUrls) || isDuplicateHash(candidate)) {
@@ -2157,11 +2171,98 @@ data class PlaybackTelemetry(
     }
 }
 
+/**
+ * What a failed `/api/v1/streams/play` does to the rest of an automatic play's fallback queue
+ * (docs/AIOSTREAMS.md, section 2). Queued candidates are grouped by their `provider` (the addon
+ * or scraper id). Codes outside the table, and failures with no code, leave the queue as it was.
+ */
+object AutoFallbackPolicy {
+    enum class Effect {
+        /** Drop every queued candidate from the failed provider; other providers continue. */
+        SKIP_PROVIDER,
+
+        /** Keep at most one more candidate from the failed provider; other providers continue. */
+        ONE_MORE_FROM_PROVIDER,
+
+        /** Drop the whole queue. */
+        STOP,
+
+        /** Today's behaviour: try the next candidate in order. */
+        UNCHANGED,
+    }
+
+    fun effectOf(code: String?): Effect = when (code) {
+        // An expired link costs nothing to skip, and sources from other providers may still be good.
+        "ADDON_RATE_LIMITED", "ADDON_RETRY_PAUSED", "ADDON_ACCOUNT", "ADDON_BASE_URL_MISMATCH",
+        "PLAYBACK_EXPIRED",
+        -> Effect.SKIP_PROVIDER
+        "ADDON_NOT_READY", "ADDON_SOURCE_GONE", "ADDON_STREAM_UNSUPPORTED", "ADDON_P2P_REFUSED",
+        "ADDON_PLAYBACK_FAILED",
+        -> Effect.ONE_MORE_FROM_PROVIDER
+        "ADDON_PLAYBACK_BUSY" -> Effect.STOP
+        else -> Effect.UNCHANGED
+    }
+
+    /**
+     * The queue to keep after a candidate from [failedProvider] failed with [code].
+     * [retriedProviders] remembers which providers already spent their one extra try in this
+     * automatic play; it is updated in place and must be cleared when the play is.
+     */
+    fun <T> prune(
+        code: String?,
+        failedProvider: String?,
+        queue: List<T>,
+        retriedProviders: MutableSet<String>,
+        providerOf: (T) -> String?,
+    ): List<T> {
+        val provider = failedProvider?.trim()?.takeIf { it.isNotEmpty() }
+        fun sameProvider(item: T) = provider != null && providerOf(item)?.trim() == provider
+        return when (effectOf(code)) {
+            Effect.UNCHANGED -> queue
+            Effect.STOP -> emptyList()
+            Effect.SKIP_PROVIDER -> queue.filterNot(::sameProvider)
+            Effect.ONE_MORE_FROM_PROVIDER -> {
+                if (provider == null) return queue
+                if (!retriedProviders.add(provider)) return queue.filterNot(::sameProvider)
+                var kept = false
+                queue.filter { item ->
+                    if (!sameProvider(item)) {
+                        true
+                    } else if (!kept) {
+                        kept = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    fun prune(
+        code: String?,
+        failed: JSONObject,
+        queue: List<JSONObject>,
+        retriedProviders: MutableSet<String>,
+    ): List<JSONObject> = prune(code, failed.str("provider"), queue, retriedProviders) { it.str("provider") }
+
+    /** The notice shown when a play fails and nothing is left to try. */
+    fun failureNotice(code: String?, serverMessage: String?, hint: String?, fallbackMessage: String?): String = when {
+        code == "TORBOX_MONTHLY_LIMIT" && serverMessage != null -> listOfNotNull(serverMessage, hint).joinToString(" ")
+        serverMessage != null -> listOfNotNull("Could not open that source: $serverMessage", hint).joinToString(" ")
+        else -> "Could not open that source: ${fallbackMessage ?: "no playable URL"}"
+    }
+}
+
 /** Short, log-safe descriptions of playback failures. */
 object PlaybackErrors {
     private const val MAX_CHARS = 200
     private val URL = Regex("""(?i)\b(?:https?|wss?|rtmp|ftp)://\S+""")
-    private val SECRET = Regex("""(?i)\b(token|access_token|apikey|api_key|key|auth|password|secret|sig|signature)=[^\s&;,]+""")
+
+    // `t`, `c` and `sync` carry brain media capabilities on relative URIs that escape [URL].
+    private val SECRET = Regex(
+        """(?i)\b(token|access_token|apikey|api_key|key|auth|password|secret|sig|signature|t|c|sync)=[^\s&;,]+""",
+    )
     private val WHITESPACE = Regex("""\s+""")
 
     /**
@@ -2178,6 +2279,12 @@ object PlaybackErrors {
         val text = if (detail.isEmpty()) codeName else "$codeName: $detail"
         return if (text.length <= MAX_CHARS) text else text.take(MAX_CHARS - 1).trimEnd() + "…"
     }
+
+    /**
+     * The one log line for a player error: the code name and the sanitized description. The raw
+     * exception is never logged, since its cause chain carries the stream URL.
+     */
+    fun logLine(codeName: String, vararg details: String?): String = "Playback error ${describe(codeName, *details)}"
 
     fun sanitize(text: String): String =
         SECRET.replace(URL.replace(text, "<url>")) { "${it.groupValues[1]}=<redacted>" }

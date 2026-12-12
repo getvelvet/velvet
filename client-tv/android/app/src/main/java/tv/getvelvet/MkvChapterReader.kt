@@ -211,8 +211,12 @@ object MkvChapterReader {
      * Fetches MKV chapters from [url] using bounded HTTP Range requests through [callFactory].
      * Returns an empty list for non-MKV containers, missing chapters, or any I/O error.
      */
-    /** False for known non-Matroska extensions (`.mp4`, `.m3u8`, etc.) that never carry EBML chapters. */
+    /**
+     * False for known non-Matroska extensions (`.mp4`, `.m3u8`, etc.) that never carry EBML chapters,
+     * and for a brain addon relay, where chapters would cost extra range requests through the relay.
+     */
     fun isProbeEligibleUrl(url: String): Boolean {
+        if (BrainUrls.isAddonMediaUrl(url)) return false
         val pathPart = url.substringBefore('?').substringBefore('#')
         val ext = pathPart.substringAfterLast('/', "").substringAfterLast('.', "").lowercase()
         return ext !in NON_MKV_EXTENSIONS
