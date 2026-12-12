@@ -72,7 +72,7 @@ This needs a new `HttpTransport` method that neither follows redirects nor reads
 
 **Rules, in order, for each response:**
 
-*A redirect* (301, 302, 303, 307 or 308 only). There must be exactly one `Location`, at most 4096 bytes, joined against the URL that returned it. A target with a login, port 0, or a scheme other than http or https is `UnsafeTarget`. Then:
+*A redirect* (301, 302, 303, 307 or 308 only). There must be exactly one `Location`, at most 4096 bytes as sent, with no control characters, joined against the URL that returned it. A target with a login, port 0, a scheme other than http or https, or an IPv4 address written as IPv6 (`[::ffff:a.b.c.d]`) is `UnsafeTarget`. Then:
 
 | Target | Result |
 | :--- | :--- |
@@ -82,6 +82,8 @@ This needs a new `HttpTransport` method that neither follows redirects nor reads
 | Another host, with an AIOStreams self-served path (`/api/v1/engine/stream/`, `/api/v1/usenet/stream/`, `/api/v1/proxy/`, `/static/<name>.mp4`) | `BaseUrlMismatch`. Never handed out. |
 | Another host that is public https and passes the secret checks | `Direct`: hand out the URL, as now. It is not fetched. |
 | Another host that fails those checks | `UnsafeTarget` or `LeaksSecret`, as now |
+
+AIOStreams' paths are matched the way its router reads them: without regard to case, and percent-decoded. The secret checks cover a target's host name as well as its path and query, and ignore letter case for any secret of ten characters or more, because a URL parser lower-cases the host.
 
 *A `206`.* It must have identity encoding, one valid `Content-Range: bytes 0-0/N` with N above zero, and a type that is not a playlist, HTML, JSON or text. Then:
 

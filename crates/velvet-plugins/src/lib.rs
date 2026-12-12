@@ -181,7 +181,7 @@ pub struct LoadedPluginInfo {
     pub allowed_hosts: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedPlayback {
     pub direct_url: String,
     pub filename: Option<String>,
@@ -195,6 +195,26 @@ pub struct ResolvedPlayback {
     /// account (an account-ref resolve): its success says nothing about the
     /// provider's shared cache, so it must not be recorded as cache truth.
     pub account_scoped: bool,
+}
+
+/// Prints the direct URL's host and the header names only: the rest of the
+/// URL is a download capability, and a header can be one too.
+impl std::fmt::Debug for ResolvedPlayback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let host = url::Url::parse(&self.direct_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string));
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("ResolvedPlayback")
+            .field("direct_url_host", &host)
+            .field("filename", &self.filename)
+            .field("size_bytes", &self.size_bytes)
+            .field("headers", &names)
+            .field("selected", &self.selected)
+            .field("expires_at_epoch", &self.expires_at_epoch)
+            .field("account_scoped", &self.account_scoped)
+            .finish()
+    }
 }
 
 /// Per-provider debrid cache answers for one batch of hashes.
@@ -914,9 +934,10 @@ impl Inner {
     /// included).
     fn target_leaks(&self, admitted: &Arc<HostContext>, target: &url::Url) -> bool {
         let current = self.context();
-        [admitted, &current]
-            .iter()
-            .any(|ctx| ctx.secret_matcher.contains(target.as_str().as_bytes()))
+        [admitted, &current].iter().any(|ctx| {
+            ctx.secret_matcher
+                .contains_any_case(target.as_str().as_bytes())
+        })
     }
 
     /// A ticket's one play attempt: wait for a slot, classify the link, and
@@ -2347,12 +2368,14 @@ impl PluginHost {
                 }
             }
         };
-        // One final snapshot for both fields: the target is checked against
-        // it again (cheap) and the filename scrubbed with it.
-        let current = self.inner.context();
-        if current.secret_matcher.contains(target.as_str().as_bytes()) {
+        // Checked once more (cheap) against the credentials this play was
+        // admitted with and the ones in force now: a play that joined
+        // another's attempt was admitted under its own snapshot.
+        if self.inner.target_leaks(&admitted, &target) {
             return Err(PlaybackError::LeaksSecret);
         }
+        // The filename is scrubbed with the same pair.
+        let current = self.inner.context();
         tracing::debug!(addon = %addon.id, "addon playback link resolved");
         Ok(ResolvedPlayback {
             direct_url: target.to_string(),

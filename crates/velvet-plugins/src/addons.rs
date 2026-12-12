@@ -2481,7 +2481,18 @@ fn leaks_secret(base: &Url, link: &Url, target: &Url) -> bool {
             .into_iter()
             .filter(|t| secret_like(t) && base_text.contains(t.as_str())),
     );
-    let target_text = url_tokens(target).join("/");
+    // The target's host counts too: a key can sit in a subdomain, where
+    // the URL parser has lower-cased it (as `url_tokens` does the rest).
+    let mut target_tokens = url_tokens(target);
+    if let Some(host) = target.host_str() {
+        target_tokens.extend(
+            host.to_ascii_lowercase()
+                .split('.')
+                .filter(|label| !label.is_empty())
+                .map(str::to_string),
+        );
+    }
+    let target_text = target_tokens.join("/");
     secrets
         .iter()
         .any(|secret| target_text.contains(secret.as_str()))
@@ -2529,11 +2540,12 @@ pub(crate) enum Classified {
     SelfServed { total: std::num::NonZeroU64 },
 }
 
-/// Prints the handed-out host at most: the rest of a URL can carry a key.
+/// Prints no part of a URL: any of it can carry a key.
 impl std::fmt::Debug for Classified {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Direct(url) => write!(f, "Direct({})", url.host_str().unwrap_or("")),
+            // Not even the host: nothing has checked it for a key yet.
+            Self::Direct(_) => f.write_str("Direct(..)"),
             Self::SelfServed { total } => write!(f, "SelfServed({total} bytes)"),
         }
     }
@@ -2555,22 +2567,29 @@ fn clip_refusal(name: &str) -> Refusal {
     }
 }
 
-/// `<name>` when the path is exactly `/static/<name>.mp4`: where AIOStreams
-/// keeps the clips it redirects a failed play to.
-fn static_clip(url: &Url) -> Option<&str> {
-    let name = url.path().strip_prefix("/static/")?.strip_suffix(".mp4")?;
+/// `<name>` when `path` is exactly `/static/<name>.mp4`.
+fn clip_name(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("/static/")?.strip_suffix(".mp4")?;
     (!name.is_empty() && !name.contains('/')).then_some(name)
 }
 
+/// `<name>` when the path is exactly `/static/<name>.mp4`: where AIOStreams
+/// keeps the clips it redirects a failed play to.
+fn static_clip(url: &Url) -> Option<&str> {
+    clip_name(url.path())
+}
+
 /// A path AIOStreams serves media or clips from itself: its Usenet and
-/// torrent engine, its built-in proxy, and its error clips.
+/// torrent engine, its built-in proxy, and its error clips. Read the way
+/// its router reads it: without regard to case, percent-decoded.
 fn aiostreams_self_served_path(url: &Url) -> bool {
     const PREFIXES: [&str; 3] = [
         "/api/v1/engine/stream/",
         "/api/v1/usenet/stream/",
         "/api/v1/proxy/",
     ];
-    PREFIXES.iter().any(|prefix| url.path().starts_with(prefix)) || static_clip(url).is_some()
+    let path = percent_decode(url.path()).to_ascii_lowercase();
+    PREFIXES.iter().any(|prefix| path.starts_with(prefix)) || clip_name(&path).is_some()
 }
 
 fn header_values<'a>(
@@ -2600,16 +2619,25 @@ fn single_header<'a>(
 /// http(s) URL with no login and a real port.
 fn redirect_target(current: &Url, headers: &[(String, String)]) -> Result<Url, PlaybackError> {
     let raw = match single_header(headers, "location") {
-        Ok(Some(raw)) => raw.trim(),
+        Ok(Some(raw)) => raw,
         Ok(None) => return Err(PlaybackError::NoRedirect),
         Err(()) => return Err(PlaybackError::UnsafeTarget),
     };
+    // Measured as sent: padding must not smuggle an oversized value past
+    // the limit.
+    if raw.len() > MAX_LINK_BYTES {
+        return Err(PlaybackError::UnsafeTarget);
+    }
+    // Only the space and tab HTTP allows around a header value come off.
+    // `str::trim` would also strip control characters and exotic spaces
+    // before the check below could see them.
+    let raw = raw.trim_matches([' ', '\t']);
     if raw.is_empty() {
         return Err(PlaybackError::NoRedirect);
     }
     // A control character or a byte that was not text has no place in a
     // URL; the parser would quietly drop some of them.
-    if raw.len() > MAX_LINK_BYTES || raw.chars().any(|c| c.is_control() || c == '\u{FFFD}') {
+    if raw.chars().any(|c| c.is_control() || c == '\u{FFFD}') {
         return Err(PlaybackError::UnsafeTarget);
     }
     let target = current.join(raw).map_err(|_| PlaybackError::UnsafeTarget)?;
@@ -2649,6 +2677,12 @@ fn judge_redirect(
         let mut next = target;
         next.set_fragment(None);
         return Ok(Hop::Follow(next));
+    }
+    // `[::ffff:a.b.c.d]` is the IPv4 host `a.b.c.d` under another name,
+    // which the same-host rule below cannot see. No CDN is addressed this
+    // way.
+    if matches!(target.host(), Some(url::Host::Ipv6(v6)) if v6.to_ipv4_mapped().is_some()) {
+        return Err(PlaybackError::UnsafeTarget);
     }
     // The link's or the addon's own host on another scheme or port is the
     // addon pointing back at itself: not followed (the scope and any private
@@ -4879,6 +4913,138 @@ mod tests {
         limits.record(&base, &title(MAX_BUDGET_ENTRIES), gone, None, later);
         assert_eq!(limits.budget.len(), MAX_BUDGET_ENTRIES);
         assert!(!limits.budget.contains_key(&(base.clone(), title(1))));
+    }
+
+    #[test]
+    fn a_location_is_measured_and_checked_before_anything_is_trimmed_off_it() {
+        let current = Url::parse("https://aio.example.com/cfg/play/1").unwrap();
+        let location = |value: String| vec![("location".to_string(), value)];
+        let target = |value: &str| redirect_target(&current, &location(value.to_string()));
+        // The space and tab HTTP allows around a value come off.
+        assert_eq!(
+            target(" \t/next \t").unwrap().as_str(),
+            "https://aio.example.com/next"
+        );
+        assert_eq!(target(" \t ").unwrap_err(), PlaybackError::NoRedirect);
+        // A control character or an exotic space at either end is not
+        // quietly dropped.
+        for odd in [
+            "\u{0085}/next",
+            "/next\u{0085}",
+            "\n/next",
+            "/next\r",
+            "\u{000b}/next",
+        ] {
+            assert_eq!(
+                target(odd).unwrap_err(),
+                PlaybackError::UnsafeTarget,
+                "{odd:?}"
+            );
+        }
+        // Padding does not get an oversized value past the limit.
+        let padded = format!("{}/next", " ".repeat(MAX_LINK_BYTES));
+        assert_eq!(target(&padded).unwrap_err(), PlaybackError::UnsafeTarget);
+        let wide = format!("{}/next", "\u{3000}".repeat(MAX_LINK_BYTES / 2));
+        assert_eq!(target(&wide).unwrap_err(), PlaybackError::UnsafeTarget);
+    }
+
+    #[test]
+    fn a_key_in_the_targets_host_and_an_aiostreams_path_in_disguise_are_caught() {
+        let base = Url::parse("https://tio.example.org/realdebrid=RDKEY0123456789abcdefA").unwrap();
+        let link =
+            Url::parse("https://tio.example.org/realdebrid=RDKEY0123456789abcdefA/play/1").unwrap();
+        let leaks = |target: &str| leaks_secret(&base, &link, &Url::parse(target).unwrap());
+        // The parser lower-cases a host, so the key no longer matches byte
+        // for byte.
+        assert!(leaks(
+            "https://RDKEY0123456789abcdefA.cdn.example.net/f.mkv"
+        ));
+        assert!(leaks("https://a.rdkey0123456789abcdefa.example.net/f.mkv"));
+        assert!(!leaks(
+            "https://abc.download.example-debrid.com/d/XYZ/f.mkv"
+        ));
+
+        // AIOStreams' router ignores case and percent-encoding.
+        let own = |path: &str| {
+            aiostreams_self_served_path(
+                &Url::parse(&format!("https://b.example.net{path}")).unwrap(),
+            )
+        };
+        for path in [
+            "/api/v1/engine/stream/tok/f.mkv",
+            "/API/v1/Usenet/stream/tok",
+            "/%61pi/v1/proxy/tok",
+            "/Static/downloading.mp4",
+            "/static/%64ownloading.MP4",
+        ] {
+            assert!(own(path), "{path}");
+        }
+        for path in [
+            "/d/XYZ/f.mkv",
+            "/static/a/b.mp4",
+            "/api/v1/stream/x",
+            "/static/x.mkv",
+        ] {
+            assert!(!own(path), "{path}");
+        }
+        // Only the exact spelling names an error clip on the addon's own
+        // origin; anything else there is followed and judged by its size.
+        let clip = |path: &str| {
+            let url = Url::parse(&format!("https://b.example.net{path}")).unwrap();
+            static_clip(&url).map(str::to_string)
+        };
+        assert_eq!(
+            clip("/static/downloading.mp4").as_deref(),
+            Some("downloading")
+        );
+        assert_eq!(clip("/Static/downloading.mp4"), None);
+    }
+
+    #[test]
+    fn an_ipv4_host_under_its_ipv6_name_is_never_handed_out() {
+        let addon = torrentio_addon(NetworkScope::Public, "https://203.0.114.10/cfgcfgcfgcfgcfg");
+        let link = Url::parse("https://203.0.114.10/cfgcfgcfgcfgcfg/play/1").unwrap();
+        let judge = |target: &str| {
+            judge_redirect(
+                &addon,
+                &link,
+                &link,
+                Url::parse(target).unwrap(),
+                NetworkScope::Public,
+            )
+            .map(|_| ())
+        };
+        // The addon's own address, spelled as IPv4-mapped IPv6.
+        assert_eq!(
+            judge("https://[::ffff:203.0.114.10]/dl/f.mkv"),
+            Err(PlaybackError::UnsafeTarget)
+        );
+        // Any other host spelled that way, too: no CDN is.
+        assert_eq!(
+            judge("https://[::ffff:198.51.101.7]/dl/f.mkv"),
+            Err(PlaybackError::UnsafeTarget)
+        );
+        assert_eq!(
+            judge("https://203.0.114.10:8443/dl/f.mkv"),
+            Err(PlaybackError::NoRedirect)
+        );
+        assert!(matches!(
+            judge_redirect(
+                &addon,
+                &link,
+                &link,
+                Url::parse("https://abc.download.example-debrid.com/d/XYZ/f.mkv").unwrap(),
+                NetworkScope::Public,
+            ),
+            Ok(Hop::Direct(_))
+        ));
+        assert_eq!(
+            format!(
+                "{:?}",
+                Classified::Direct(Url::parse("https://key.example.net/f").unwrap())
+            ),
+            "Direct(..)"
+        );
     }
 
     #[test]

@@ -66,11 +66,24 @@ pub(crate) fn refused_by_policy(err: &(dyn std::error::Error + 'static)) -> bool
     false
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct OutboundResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+/// Prints the status, the header names and the body length only: a
+/// `Location`, a cookie or a body can carry a key.
+impl std::fmt::Debug for OutboundResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("OutboundResponse")
+            .field("status", &self.status)
+            .field("headers", &names)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 /// Pluggable HTTP transport. Production uses [`ReqwestTransport`]; tests
@@ -550,6 +563,26 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_response_prints_no_header_value_and_no_body() {
+        let response = OutboundResponse {
+            status: 302,
+            headers: vec![
+                (
+                    "location".into(),
+                    "https://cdn.example.net/SENTINELtarget".into(),
+                ),
+                ("set-cookie".into(), "session=SENTINELcookie".into()),
+            ],
+            body: b"SENTINELbody".to_vec(),
+        };
+        let shown = format!("{response:?}");
+        assert!(!shown.contains("SENTINEL"), "{shown}");
+        assert!(
+            shown.contains("302") && shown.contains("location") && shown.contains("set-cookie")
+        );
+    }
 
     // Full IP-range classification lives in `velvet_proto::tests::shared_ssrf_vectors_match_is_public_ip`.
 

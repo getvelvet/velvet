@@ -442,6 +442,11 @@ async fn every_redirect_status_and_three_hops_end_at_the_file_which_is_never_fet
             Some(format!("Fake.Film.{name}.mkv").as_str())
         );
         assert_eq!(aio.hits(&format!("/play/{title}/{name}")), 1, "{name}");
+        // Printed, a play shows where the file is but not the link to it:
+        // the path is the download capability.
+        let shown = format!("{played:?}");
+        assert!(shown.contains("abc.download.example-debrid.com"), "{shown}");
+        assert!(!shown.contains("/d/XYZ"), "{shown}");
     }
     assert_eq!(
         aio.hits("/hop/hops/"),
