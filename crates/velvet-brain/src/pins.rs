@@ -337,12 +337,11 @@ impl PlayStages {
         let Some(primary) = response.primary.as_ref() else {
             return;
         };
-        let Some(expiry) = primary.expires_at else {
-            return;
-        };
-        let Ok(remaining) = (expiry - Utc::now()).to_std() else {
-            return;
-        };
+        // The WIT link expiry is optional. A reported deadline may shorten
+        // the local reuse window, but its absence must never extend it.
+        let remaining = primary.expires_at.map_or(STAGE_TTL, |expiry| {
+            (expiry - Utc::now()).to_std().unwrap_or_default()
+        });
         if remaining.is_zero()
             || primary.provider_id == "local"
             || primary.provider_id != hit.pin.spec.provider_id
@@ -409,7 +408,7 @@ impl PlayStages {
 
 impl Stage {
     fn fresh(&self) -> bool {
-        Instant::now() < self.deadline && self.primary.expires_at.is_some_and(|at| at > Utc::now())
+        Instant::now() < self.deadline && self.primary.expires_at.is_none_or(|at| at > Utc::now())
     }
 
     pub async fn commit(
@@ -2533,7 +2532,9 @@ mod tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
         struct Provider {
+            calls: Arc<AtomicUsize>,
             started: Arc<tokio::sync::Notify>,
             release: Arc<tokio::sync::Notify>,
             hold: Arc<std::sync::atomic::AtomicBool>,
@@ -2543,6 +2544,7 @@ mod tests {
                 &self,
                 req: velvet_plugins::OutboundRequest,
             ) -> BoxFuture<'static, Result<velvet_plugins::OutboundResponse, String>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
                 let (started, release, hold) = (
                     self.started.clone(),
                     self.release.clone(),
@@ -2586,6 +2588,7 @@ mod tests {
                     ..Default::default()
                 },
                 Arc::new(Provider {
+                    calls: calls.clone(),
                     started: started.clone(),
                     release: release.clone(),
                     hold: hold.clone(),
@@ -2603,7 +2606,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        let (api, api_task) = server(crate::http::create_router(state.clone())).await;
+        let app = crate::http::create_router(state.clone()).layer(Extension(ConnectInfo(
+            "127.0.0.1:1234".parse::<SocketAddr>().unwrap(),
+        )));
+        let (api, api_task) = server(app).await;
         let root = format!("{api}/api/v1/pins/{work}");
         let client = reqwest::Client::new();
         let mut pack = json!({"provider_id":"premiumize","info_hash":HASH,
@@ -2619,14 +2625,14 @@ mod tests {
             .unwrap();
         let target = json!({"unit_kind":"episode","unit":1});
         let credits = json!({"intent":"credits_window","target":target});
-        let reply = post_json(&client, &root, "resolve", &credits)
+        let reply = post_json(&client, &root, "resolve?stage_for_play=true", &credits)
             .await
             .error_for_status()
             .unwrap();
         assert_eq!(reply.headers()[header::CACHE_CONTROL], "private, no-store");
         let provisional: PinResolveResponse = reply.json().await.unwrap();
         assert_eq!(
-            provisional.primary.unwrap().direct_url,
+            provisional.primary.as_ref().unwrap().direct_url,
             format!("https://cdn.example/{HASH}")
         );
         assert_eq!(
@@ -2658,6 +2664,36 @@ mod tests {
                 .last_used_at
                 > installed.inventory.pin.last_used_at
         );
+
+        // The core WIT fixture verifies the exact file but omits the optional
+        // link expiry. Its stage must still work within the local age limit.
+        if group == "dist-test" {
+            assert!(provisional.primary.as_ref().unwrap().expires_at.is_none());
+        }
+        let handle = provisional.stage_id.expect("verified credits-window stage");
+        let before = calls.load(Ordering::Relaxed);
+        let streams = format!("{api}/api/v1/streams");
+        let play = json!({"media_id":format!("work:{work}"),"unit":1,"candidate":{
+            "id":"fixture","provider":"scraper","raw_title":"fixture","seeders":1,
+            "parsed":velvet_proto::ParsedRelease::default(),"optical_badge":"unknown",
+            "filename":"Pack/E01.mkv","size_bytes":500,"info_hash":HASH,
+            "file_idx":0,"debrid_provider":"premiumize","cached":true,"score":10},
+            "confirm_pre_resolved":{"stage_id":handle,"work_id":work,"target":target,
+            "selection":provisional.pin_hit.selection()}});
+        let committed: Value = post_json(&client, &streams, "play", &play)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            committed["direct_url"],
+            format!("https://cdn.example/{HASH}")
+        );
+        assert_eq!(committed["pin_hit"]["file"]["file_path"], "Pack/E01.mkv");
+        assert!(committed["playback_id"].is_string());
+        assert_eq!(calls.load(Ordering::Relaxed), before);
 
         hold.store(true, Ordering::Relaxed);
         let pending = tokio::spawn({
@@ -2747,13 +2783,20 @@ mod tests {
             fallback_url: None,
             lease_id: None,
         };
+        // No provider deadline still has a hard, monotonic 30 second limit.
+        let stages = &state.play_stages;
+        PlayStages::insert(&state, caller(), &mut response);
+        let no_expiry = response.stage_id.take().unwrap();
+        tokio::time::advance(STAGE_TTL).await;
+        assert!(stages.take(&no_expiry, &caller()).is_err());
+        response.primary.as_mut().unwrap().expires_at =
+            Some(Utc::now() - chrono::Duration::seconds(1));
         PlayStages::insert(&state, caller(), &mut response);
         assert!(response.stage_id.is_none());
         response.primary.as_mut().unwrap().expires_at =
             Some(Utc::now() + chrono::Duration::minutes(1));
         PlayStages::insert(&state, caller(), &mut response);
         let id = response.stage_id.take().unwrap();
-        let stages = &state.play_stages;
         for other in [
             StageCaller {
                 owner: None,
