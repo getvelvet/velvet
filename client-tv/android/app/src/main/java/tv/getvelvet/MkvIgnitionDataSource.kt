@@ -205,6 +205,19 @@ internal class MkvIgnitionController(
         val fastStartEnabled: Boolean,
         @Volatile var cachedCapsule: MkvIgnitionCapsule?,
     ) {
+        /** A brain addon relay: no request that only speeds things up, and no drain. */
+        val isAddonRelay: Boolean = BrainUrls.isAddonMediaUrl(url)
+
+        /**
+         * Whether closing a bounded window reads its remainder to keep the connection. Not on a LAN
+         * brain stream (a 1 ms local socket gains nothing) nor on an addon relay (the bytes may come
+         * from Usenet through the relay).
+         */
+        val drainsBoundedRemainder: Boolean get() = !isLanUrl && !isAddonRelay
+
+        /** Whether a speculative continuation may be opened before the player asks for it. */
+        val mayPreopen: Boolean get() = !isAddonRelay
+
         @Volatile var knownTotalLength: Long = cachedCapsule?.totalLength ?: C.LENGTH_UNSET.toLong()
         @Volatile var rangeSupported: Boolean = true
         @Volatile var hasCompletedCuesProbe: Boolean = false
@@ -401,7 +414,7 @@ internal class MkvIgnitionController(
 
         // Start speculative continuation GET in parallel with ExoPlayer tracks + vdec init!
         val factory = upstreamFactoryRef
-        if (preopenOffset != null && factory != null && !bgExecutor.isShutdown) {
+        if (preopenOffset != null && session.mayPreopen && factory != null && !bgExecutor.isShutdown) {
             val pre = PreopenedRange(url, preopenOffset)
             session.preopenedRange = pre
             pre.start(factory, bgExecutor)
@@ -1151,8 +1164,8 @@ internal class MkvIgnitionDataSource(
     override fun close() {
         try {
             if (mode == Mode.BOUNDED_UPSTREAM && upstreamOpened) {
-                // Skip tail-drain on LAN Brain URLs (1 ms local socket; draining wastes up to 150 ms).
-                if (currentSession?.isLanUrl != true) {
+                // No tail-drain on LAN brain streams or addon relays (see ArmedSession.drainsBoundedRemainder).
+                if (currentSession?.drainsBoundedRemainder != false) {
                     drainBoundedRemainder()
                 }
                 commitTeedWindow()

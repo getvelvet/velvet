@@ -185,6 +185,100 @@ class MkvIgnitionDataSourceTest {
     }
 
     @Test
+    fun addonRelayHeadWindowClosesWithoutDraining() {
+        val totalSize = 6 * 1024 * 1024
+        val payload = syntheticFile(totalSize)
+        val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val server = rangeServer(payload, requests)
+        val client = OkHttpClient.Builder().build()
+        val upstreamFactory = OkHttpDataSource.Factory(client)
+
+        fun drainKbAfterHeadRead(path: String): String {
+            val url = server.url(path).toString()
+            val controller = MkvIgnitionController(tempFolder.newFolder())
+            val ds = controller.wrapFactory(upstreamFactory).createDataSource()
+            controller.armSession(url, capsuleKey = null, isMkv = true)
+            assertEquals(totalSize.toLong(), ds.open(DataSpec(Uri.parse(url))))
+            assertArrayEquals(payload.copyOfRange(0, 32 * 1024), readFully(ds, 32 * 1024))
+            ds.close()
+            return controller.currentSummary().substringAfter("drain_kb=")
+        }
+
+        try {
+            // Both take the bounded head window; only the CDN reads the rest of it on close.
+            assertEquals("480", drainKbAfterHeadRead("/movie.mkv"))
+            assertEquals("0", drainKbAfterHeadRead("/api/v1/addons/media/0123456789abcdef?t=grant"))
+            assertEquals(2, requests.size)
+            assertEquals("bytes=0-${MkvIgnitionController.HEAD_WINDOW_BYTES - 1}", requests[1].getHeader("Range"))
+        } finally {
+            server.shutdown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun addonRelayIsNeverPreopenedFromACapsule() {
+        val totalSize = 6 * 1024 * 1024
+        val payload = syntheticFile(totalSize)
+        val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val server = rangeServer(payload, requests)
+        val cacheDir = tempFolder.newFolder("cache-relay")
+        val client = OkHttpClient.Builder().build()
+        val upstreamFactory = OkHttpDataSource.Factory(client)
+        val key = MkvIgnitionController.buildCapsuleKey("0123456789abcdef0123456789abcdef01234567", 0)!!
+
+        fun awaitRequests(count: Int) {
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < deadline && requests.size < count) Thread.sleep(20)
+        }
+
+        try {
+            // Save a head + Cues capsule for the key, as an earlier play would.
+            val cdn = server.url("/movie.mkv").toString()
+            val seed = MkvIgnitionController(cacheDir)
+            seed.armSession(cdn, key, isMkv = true)
+            val ds = seed.wrapFactory(upstreamFactory).createDataSource()
+            ds.open(DataSpec(Uri.parse(cdn)))
+            readFully(ds, 32 * 1024)
+            ds.close()
+            val cuesPos = (totalSize - 256 * 1024).toLong()
+            ds.open(DataSpec.Builder().setUri(cdn).setPosition(cuesPos).build())
+            readFully(ds, 64 * 1024)
+            ds.close()
+            val capsuleDir = cacheDir.resolve("mkv-capsules")
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < deadline &&
+                capsuleDir.listFiles { f -> f.name.endsWith(".cap") }.orEmpty().isEmpty()
+            ) {
+                Thread.sleep(20)
+            }
+
+            // A CDN URL with that capsule is pre-opened at the end of the cached head...
+            requests.clear()
+            val withCdn = MkvIgnitionController(cacheDir)
+            withCdn.wrapFactory(upstreamFactory)
+            withCdn.armSession(server.url("/cdn-edge-2/movie.mkv").toString(), key, isMkv = true)
+            awaitRequests(1)
+            assertEquals(1, requests.size)
+            withCdn.release()
+
+            // ...an addon relay is not.
+            requests.clear()
+            val withRelay = MkvIgnitionController(cacheDir)
+            withRelay.wrapFactory(upstreamFactory)
+            withRelay.armSession(server.url("/api/v1/addons/media/0123456789abcdef?t=grant").toString(), key, isMkv = true)
+            Thread.sleep(300)
+            assertEquals(0, requests.size)
+            withRelay.release()
+        } finally {
+            server.shutdown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
     fun seamlessContinuationPastHeadWindowReadsAllBytesWithoutPrematureEof() {
         val totalSize = 2 * 1024 * 1024
         val payload = syntheticFile(totalSize)

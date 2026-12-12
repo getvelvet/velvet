@@ -815,6 +815,16 @@ object BrainUrls {
     /** The Brain's own listen port, assumed when a bare host comes without one. */
     const val DEFAULT_PORT = 7420
 
+    private const val ADDON_MEDIA_PATH = "/api/v1/addons/media/"
+
+    /**
+     * A stream the brain relays from an addon (`<brain>/api/v1/addons/media/<id>?t=…`), known by
+     * its path on any host. Each byte of one may come through the relay from the addon's Usenet
+     * provider, so the player asks it only for what playback needs.
+     */
+    fun isAddonMediaUrl(url: String?): Boolean =
+        url?.toHttpUrlOrNull()?.encodedPath?.startsWith(ADDON_MEDIA_PATH) == true
+
     /**
      * Accepts "host", "host:port" or a full http(s) URL; returns it without a trailing slash,
      * query or fragment. A bare host without a scheme or port gets `http://` and `:7420`; an
