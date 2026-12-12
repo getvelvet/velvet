@@ -1,4 +1,5 @@
-//! Opt-in Brain LAN Parallel-Range Read-Ahead Proxy for High-Bitrate VBR Spikes.
+//! Opt-in Brain LAN read-ahead. `buffer` reads ahead on the ordinary sequential
+//! response only. The separate `auto` and `on` modes can dispatch parallel ranges.
 //!
 //! Unifies with [`crate::lan_ignition`] to eliminate mid-movie `STATE_BUFFERING` stalls on
 //! memory-constrained 32-bit TVs (e.g. 40 MiB ExoPlayer heap cap) when sustained VBR bursts
@@ -15,13 +16,14 @@
 //!   `Bytes::from_owner` chunks, with guaranteed per-stream frontier headroom so speculative
 //!   workers can never deadlock or starve any playback cursor.
 //! - **Debrid safety & opt-in defaults:** Defaults to `ReadAheadMode::Off` (explicit opt-in
-//!   via `[playback.readahead]` in `velvet.toml` or `VELVET_LAN_READAHEAD=auto|on`), strictly
+//!   via `[playback.readahead]` in `velvet.toml` or `VELVET_LAN_READAHEAD=buffer|auto|on`), strictly
 //!   gated by `direct_lan_peer`, per-provider concurrency caps, `429`/`Retry-After` circuit
 //!   breaking, and atomic `206`/`Content-Range`/validator verification.
 
 mod clock;
 pub mod controller;
 pub mod ring;
+mod sequential;
 
 #[cfg(test)]
 mod tests;
@@ -31,7 +33,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -44,13 +46,15 @@ use crate::watch::proxy::{Upstream, validate_upstream};
 
 use self::ring::{Generation, MemoryBudget, StreamBudget};
 
-/// How the Brain LAN parallel-range read-ahead proxy behaves for eligible direct-LAN streams.
+/// How the Brain reads ahead for eligible direct-LAN streams.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadAheadMode {
     /// Disabled (default): existing `lan_ignition` head/Cues prefetch + single-stream splice.
     #[default]
     Off,
+    /// Maintain a time-sized reserve on the existing sequential response. No range workers.
+    Buffer,
     /// Starts with one buffered worker and scales up to parallel workers when high bitrate or
     /// frontier starvation is detected.
     Auto,
@@ -64,6 +68,7 @@ impl ReadAheadMode {
     pub fn parse_strict(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" | "0" | "false" | "no" => Some(Self::Off),
+            "buffer" => Some(Self::Buffer),
             "auto" => Some(Self::Auto),
             "on" | "1" | "true" | "yes" => Some(Self::On),
             _ => None,
@@ -714,29 +719,31 @@ impl RangeTransport for ReqwestRangeTransport {
                 return Err(UpstreamFault::UnexpectedStatus(status.as_u16()));
             }
 
-            let stream = futures::stream::unfold(resp, |mut resp| async move {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => Some((Ok(chunk), resp)),
-                    Ok(None) => None,
-                    Err(err) => {
-                        let fault = if err.is_timeout() {
-                            UpstreamFault::Timeout
-                        } else {
-                            UpstreamFault::BodyIo
-                        };
-                        Some((Err(fault), resp))
-                    }
-                }
-            });
-
             Ok(RangeResponse {
                 status,
                 headers,
                 final_url,
-                body: Box::pin(stream),
+                body: response_body(resp),
             })
         })
     }
+}
+
+pub(crate) fn response_body(resp: reqwest::Response) -> RangeByteStream {
+    Box::pin(futures::stream::unfold(resp, |mut resp| async move {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => Some((Ok(chunk), resp)),
+            Ok(None) => None,
+            Err(err) => {
+                let fault = if err.is_timeout() {
+                    UpstreamFault::Timeout
+                } else {
+                    UpstreamFault::BodyIo
+                };
+                Some((Err(fault), resp))
+            }
+        }
+    }))
 }
 
 /// Per-provider concurrency limiter and 429 circuit breaker shared across the whole brain.
@@ -913,6 +920,7 @@ pub struct ReadAheadMetrics {
     pub delivered_bytes: AtomicU64,
     pub discarded_bytes: AtomicU64,
     pub buffered_bytes_ahead: AtomicU64,
+    pub reserve_target_bytes: AtomicU64,
     pub reanchors: AtomicU64,
     pub probe_bypasses: AtomicU64,
     pub retries: AtomicU64,
@@ -990,6 +998,7 @@ pub struct ReadAheadTelemetrySnapshot {
     pub reserved_bytes: u64,
     pub peak_reserved_bytes: u64,
     pub buffered_bytes_ahead: u64,
+    pub reserve_target_bytes: u64,
     pub sessions_armed: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
@@ -1017,13 +1026,15 @@ pub struct PlaybackLane {
     pub effective_max_workers: usize,
     pub avg_bitrate_bps: Option<u64>,
     pub baseline: Mutex<EntityBaseline>,
+    viewer: OnceLock<sequential::Viewer>,
     ttfb_ewma_ms: AtomicU64,
     metrics: Arc<ReadAheadMetrics>,
     state: Mutex<LaneState>,
 }
 
 struct LaneState {
-    main_seq: u64,
+    main_seq: watch::Sender<u64>,
+    sequential_seq: Option<u64>,
     next_gen_id: u64,
     active_gen: Option<(u64, Arc<Generation>)>,
     /// Owned `max_streams` slot permit held by this lane while it has an active generation;
@@ -1067,10 +1078,12 @@ impl PlaybackLane {
             effective_max_workers: effective_max_workers.max(1),
             avg_bitrate_bps,
             baseline: Mutex::new(EntityBaseline::default()),
+            viewer: OnceLock::new(),
             ttfb_ewma_ms: AtomicU64::new(0),
             metrics,
             state: Mutex::new(LaneState {
-                main_seq: 0,
+                main_seq: watch::channel(0).0,
+                sequential_seq: None,
                 next_gen_id: 1,
                 active_gen: None,
                 stream_permit: None,
@@ -1130,23 +1143,72 @@ impl PlaybackLane {
         self.baseline.lock().expect("lane baseline lock").total_size
     }
 
+    /// Apply the same provider deadline to ignition, probes, seeks and
+    /// single-response splices as to explicit parallel fetches.
+    pub(crate) fn observe_throttle(&self, response: &reqwest::Response) -> Option<Duration> {
+        let retry = parse_retry_after(response.headers().get(header::RETRY_AFTER));
+        let limited = response.status() == StatusCode::TOO_MANY_REQUESTS;
+        if !limited && !(response.status() == StatusCode::SERVICE_UNAVAILABLE && retry.is_some()) {
+            return None;
+        }
+        let now = clock::now();
+        let (wait, new) = self.provider_limiter.record_rate_limit(retry, now);
+        if limited {
+            if new {
+                self.metrics.rate_limits_429.fetch_add(1, Ordering::Relaxed);
+            }
+            self.record_session_429(now);
+        }
+        Some(
+            self.provider_limiter
+                .retry_after_remaining(now)
+                .unwrap_or(wait),
+        )
+    }
+
     /// Assigns a fresh monotonic sequence number to a new main playback request so any older
     /// in-flight ignition pump knows it has been superseded and cannot clobber the newer seek.
     pub fn begin_main_request(&self) -> u64 {
-        let mut g = self.state.lock().expect("lane state lock");
-        g.main_seq = g.main_seq.wrapping_add(1).max(1);
-        g.main_seq
+        let g = self.state.lock().expect("lane state lock");
+        let next = g.main_seq.borrow().wrapping_add(1).max(1);
+        g.main_seq.send_replace(next);
+        next
     }
 
     pub fn is_current_main(&self, seq: u64) -> bool {
-        self.state.lock().expect("lane state lock").main_seq == seq
+        *self
+            .state
+            .lock()
+            .expect("lane state lock")
+            .main_seq
+            .borrow()
+            == seq
+    }
+
+    /// Subscribe before handing a response to a task. The subscription also
+    /// marks a main response as live during ignition and slotless fallback.
+    /// Probes have no sequence and never join or invalidate this group.
+    pub(crate) fn superseded(&self, seq: Option<u64>) -> impl Future<Output = ()> + use<> {
+        let watch = seq.map(|n| {
+            let state = self.state.lock().expect("lane state lock");
+            (n, state.main_seq.subscribe())
+        });
+        async move {
+            if let Some((n, mut rx)) = watch {
+                let _ = rx.wait_for(|current| *current != n).await;
+            } else {
+                std::future::pending().await
+            }
+        }
     }
 
     pub fn has_active_generation(&self) -> bool {
         let g = self.state.lock().expect("lane state lock");
-        g.active_gen
-            .as_ref()
-            .is_some_and(|(_, generation)| !generation.is_stopped())
+        g.main_seq.receiver_count() > 0
+            || g.sequential_seq.is_some()
+            || g.active_gen
+                .as_ref()
+                .is_some_and(|(_, generation)| !generation.is_stopped())
     }
 
     pub fn active_cursor(&self) -> Option<u64> {
@@ -1233,7 +1295,7 @@ impl PlaybackLane {
         let (id, prev) = {
             let mut g = self.state.lock().expect("lane state lock");
             if let Some(seq) = expected_seq
-                && g.main_seq != seq
+                && *g.main_seq.borrow() != seq
             {
                 return Err(FallbackReason::Superseded);
             }
@@ -1284,6 +1346,9 @@ impl PlaybackLane {
     pub fn cancel_active(&self) {
         let prev = {
             let mut g = self.state.lock().expect("lane state lock");
+            let next = g.main_seq.borrow().wrapping_add(1).max(1);
+            g.main_seq.send_replace(next);
+            g.sequential_seq = None;
             self.release_admission(&mut g.stream_permit);
             g.active_gen.take()
         };
@@ -1380,6 +1445,10 @@ impl ReadAheadService {
 
     pub fn is_enabled(&self) -> bool {
         self.config.mode != ReadAheadMode::Off
+    }
+
+    pub fn uses_parallel_ranges(&self) -> bool {
+        matches!(self.config.mode, ReadAheadMode::Auto | ReadAheadMode::On)
     }
 
     pub fn metrics(&self) -> &Arc<ReadAheadMetrics> {
@@ -1496,7 +1565,7 @@ impl ReadAheadService {
         is_reanchor: bool,
         expected_seq: Option<u64>,
     ) -> Result<controller::ReadAheadStream, FallbackReason> {
-        if !self.is_enabled() {
+        if !self.uses_parallel_ranges() {
             return Err(FallbackReason::Disabled);
         }
         if self.is_shutting_down() {
@@ -1586,6 +1655,7 @@ impl ReadAheadService {
             reserved_bytes: self.global_budget.used_bytes(),
             peak_reserved_bytes: self.global_budget.peak_bytes(),
             buffered_bytes_ahead: self.metrics.buffered_bytes_ahead.load(Ordering::Relaxed),
+            reserve_target_bytes: self.metrics.reserve_target_bytes.load(Ordering::Relaxed),
             sessions_armed: self.metrics.sessions_armed.load(Ordering::Relaxed),
             cache_hits: hits,
             cache_misses: misses,

@@ -51,7 +51,7 @@ use crate::readahead::{
     ReadAheadTelemetrySnapshot, RequestClass, UpstreamFault, UpstreamSpec, classify_request,
 };
 use crate::watch::proxy::{
-    ByteRange, HEADER_WAIT, RELAY_IDLE, Upstream, parse_range, private_headers, unsatisfiable,
+    ByteRange, HEADER_WAIT, Upstream, parse_range, private_headers, unsatisfiable,
     validate_upstream,
 };
 
@@ -288,7 +288,7 @@ struct IgnitionSession {
     total_size: AtomicU64,
     primary: Mutex<Option<Arc<ProgressiveSpan>>>,
     cues: Mutex<Option<Arc<ProgressiveSpan>>>,
-    /// Parallel-range sliding-window read-ahead lane (opt-in via `[playback.readahead]`).
+    /// One budget and request sequence for this capability, across all seeks.
     lane: Arc<PlaybackLane>,
 }
 
@@ -630,6 +630,36 @@ impl LanIgnitionService {
         (s.created_at.elapsed() < SESSION_TTL).then_some(s)
     }
 
+    pub(crate) fn bind_playback(
+        &self,
+        url: &str,
+        hub: &crate::remote::RemoteHub,
+        device: String,
+        playback_id: String,
+    ) {
+        if self.readahead.config().mode == ReadAheadMode::Buffer
+            && let Some((_, path)) = url.split_once("/api/v1/streams/lan/")
+            && let Some((token, _)) = path.split_once('/')
+            && let Some(session) = self.get_session(token)
+        {
+            session.lane.bind_viewer(hub.clone(), device, playback_id);
+        }
+    }
+
+    fn begin_main(&self, session: &IgnitionSession) -> u64 {
+        // A new resolution may be staged and never played. Retire the old
+        // source only when this TV actually starts the newer main response.
+        if let Some(device) = session.lane.device_id() {
+            let sessions = self.sessions.lock().expect("lan ignition sessions");
+            for old in sessions.values() {
+                if old.created_at < session.created_at && old.lane.device_id() == Some(device) {
+                    old.cancel_all();
+                }
+            }
+        }
+        session.lane.begin_main_request()
+    }
+
     async fn run_ignition_prefetch(
         self: Arc<Self>,
         session: Arc<IgnitionSession>,
@@ -762,7 +792,7 @@ pub(crate) async fn serve_lan_stream(
                 .await;
             }
             let Some(total) = session.known_total() else {
-                return relay_direct_single(&state.lan_ignition, &session, range).await;
+                return relay_direct_single(&state.lan_ignition, &session, range, None).await;
             };
             let start = total.saturating_sub(n);
             (start, Some(total.saturating_sub(1)), true)
@@ -775,6 +805,7 @@ pub(crate) async fn serve_lan_stream(
         return unsatisfiable(Some(total));
     }
 
+    let buffering = state.lan_ignition.readahead.config().mode == ReadAheadMode::Buffer;
     let main_active = session.lane.has_active_generation();
     let req_class = classify_request(
         start,
@@ -786,7 +817,15 @@ pub(crate) async fn serve_lan_stream(
 
     // Metadata/EOF probes (`SeekHead`, `Cues`, small bounded reads, suffix ranges, or near-EOF
     // tail reads while main playback is active) NEVER cancel or thrash the active read-ahead ring.
-    if req_class == RequestClass::BypassProbe {
+    // Android's deferred MKV Cues fetch can be up to 2 MiB, and can
+    // outlive the cached Cues span or sit well before the EOF window.
+    let cues = session
+        .get_cues()
+        .filter(|span| start >= span.start_offset && start < span.start_offset + span.max_len);
+    if req_class == RequestClass::BypassProbe
+        || cues.is_some()
+        || (buffering && bounded_end.is_some_and(|end| end - start < CUES_PREFETCH_MAX))
+    {
         if main_active {
             state
                 .lan_ignition
@@ -795,9 +834,7 @@ pub(crate) async fn serve_lan_stream(
                 .probe_bypasses
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(cues) = session.get_cues()
-            && start >= cues.start_offset
-            && start < cues.start_offset + cues.max_len
+        if let Some(cues) = cues
             && let Some(resp) = try_serve_from_span_inner(
                 &state.lan_ignition,
                 &session,
@@ -827,32 +864,12 @@ pub(crate) async fn serve_lan_stream(
         {
             return resp;
         }
-        return relay_direct_single(&state.lan_ignition, &session, range).await;
-    }
-
-    // Serve EOF Cues cut-through span BEFORE bumping `main_seq` so an unbounded Cues probe
-    // (especially when parallel read-ahead is Off) can never poison an active 0..4.5 MiB primary
-    // playback stream and truncate its post-span splice.
-    if let Some(cues) = session.get_cues()
-        && start >= cues.start_offset
-        && start < cues.start_offset + cues.max_len
-        && let Some(resp) = try_serve_from_span_inner(
-            &state.lan_ignition,
-            &session,
-            &cues,
-            start,
-            bounded_end,
-            is_ranged,
-            None,
-        )
-        .await
-    {
-        return resp;
+        return relay_direct_single(&state.lan_ignition, &session, range, None).await;
     }
 
     // Assign a monotonic sequence number for this main playback request BEFORE awaiting so any
     // older in-flight ignition pump knows it has been superseded and cannot clobber a newer seek.
-    let main_seq = session.lane.begin_main_request();
+    let main_seq = state.lan_ignition.begin_main(&session);
 
     // 1. Primary cut-through span (0..4.5 MiB, capsule continuation, or resume cluster):
     //    emits HTTP 206 headers + chunks immediately as bytes arrive and hands off seamlessly
@@ -881,7 +898,7 @@ pub(crate) async fn serve_lan_stream(
     if bounded_end.is_none() && is_ranged {
         session.cancel_primary_prefetch();
     }
-    if state.lan_ignition.readahead.is_enabled()
+    if state.lan_ignition.readahead.uses_parallel_ranges()
         && let Some(total) = session.lane.confirmed_total()
         && session.lane.fallback_reason().is_none()
     {
@@ -908,13 +925,13 @@ pub(crate) async fn serve_lan_stream(
         }
     }
 
-    // 4. Direct single streaming relay over Brain's warm TLS pool.
+    // 3. Direct single streaming relay over Brain's warm TLS pool.
     let direct_range = if bounded_end.is_none() && is_ranged {
         ByteRange::From(start)
     } else {
         range
     };
-    relay_direct_single(&state.lan_ignition, &session, direct_range).await
+    relay_direct_single(&state.lan_ignition, &session, direct_range, Some(main_seq)).await
 }
 
 async fn handle_head(svc: &LanIgnitionService, session: &Arc<IgnitionSession>) -> Response {
@@ -936,7 +953,10 @@ async fn handle_head(svc: &LanIgnitionService, session: &Arc<IgnitionSession>) -
                 return private_status(StatusCode::BAD_GATEWAY);
             };
             let client = svc.upstream.client(session.allow_private);
-            match fetch_total_size(client, &url, &session.upstream_headers).await {
+            if let Some(wait) = session.lane.provider_limiter.retry_after_remaining_now() {
+                return retry_later(wait);
+            }
+            match fetch_total_size(client, &url, session).await {
                 Some(t) => {
                     session.record_total(t);
                     t
@@ -990,13 +1010,21 @@ async fn try_serve_from_span_inner(
     }
 
     let mut rx = span.progress_tx.subscribe();
-    let wait_res = tokio::time::timeout(
-        PREFETCH_WAIT_CAP,
-        rx.wait_for(|p| {
-            p.failed || (p.total_size.is_some() && (p.bytes_ready > rel_start || p.done))
-        }),
-    )
-    .await;
+    let mut superseded = Box::pin(
+        session
+            .lane
+            .superseded(main_seq.filter(|_| svc.readahead.config().mode == ReadAheadMode::Buffer)),
+    );
+    let wait_res = tokio::select! {
+        biased;
+        _ = &mut superseded => return Some(private_status(StatusCode::GONE)),
+        result = tokio::time::timeout(
+            PREFETCH_WAIT_CAP,
+            rx.wait_for(|p| {
+                p.failed || (p.total_size.is_some() && (p.bytes_ready > rel_start || p.done))
+            }),
+        ) => result,
+    };
 
     let snap = match wait_res {
         Ok(Ok(p)) => *p,
@@ -1040,10 +1068,10 @@ async fn try_serve_from_span_inner(
     let span_planned_end_excl = (span.start_offset + span.max_len).min(total);
     let can_handoff = main_seq.is_some()
         && snap.partial_ok
-        && svc.readahead.is_enabled()
+        && svc.readahead.uses_parallel_ranges()
         && session.lane.fallback_reason().is_none()
         && span_planned_end_excl <= req_end;
-    tokio::spawn(async move {
+    let pump = async move {
         let mut cursor = start;
         let mut watch_rx = span_clone.progress_tx.subscribe();
         let mut handoff_armed = false;
@@ -1157,7 +1185,23 @@ async fn try_serve_from_span_inner(
             } else {
                 ByteRange::From(cursor)
             };
-            stream_upstream_into(&svc_clone, &sess_clone, range, req_end, total, &tx).await;
+            stream_upstream_into(
+                &svc_clone,
+                &sess_clone,
+                range,
+                req_end,
+                total,
+                main_seq,
+                &tx,
+            )
+            .await;
+        }
+    };
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = superseded => (),
+            _ = pump => (),
         }
     });
 
@@ -1179,7 +1223,15 @@ async fn stream_into_span(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut cancel_rx = span.cancel_tx.subscribe();
-    if *cancel_rx.borrow() || *shutdown_rx.borrow() || span.max_len == 0 {
+    if *cancel_rx.borrow()
+        || *shutdown_rx.borrow()
+        || span.max_len == 0
+        || session
+            .lane
+            .provider_limiter
+            .retry_after_remaining_now()
+            .is_some()
+    {
         span.finish(true);
         return;
     }
@@ -1210,6 +1262,7 @@ async fn stream_into_span(
         }
     };
 
+    session.lane.observe_throttle(&resp);
     let status = resp.status();
     let partial = status == StatusCode::PARTIAL_CONTENT;
     if !partial && !(status == StatusCode::OK && start == 0) {
@@ -1276,10 +1329,10 @@ async fn stream_into_span(
 async fn fetch_total_size(
     client: &reqwest::Client,
     url: &reqwest::Url,
-    headers: &[(String, String)],
+    session: &IgnitionSession,
 ) -> Option<u64> {
     let mut req = client.get(url.clone());
-    for (k, v) in headers {
+    for (k, v) in &session.upstream_headers {
         req = req.header(k.as_str(), v.as_str());
     }
     req = req.header(header::RANGE, "bytes=0-0");
@@ -1287,6 +1340,7 @@ async fn fetch_total_size(
         .await
         .ok()?
         .ok()?;
+    session.lane.observe_throttle(&resp);
     if resp.status() == StatusCode::PARTIAL_CONTENT {
         total_from_content_range(resp.headers().get(header::CONTENT_RANGE))
     } else if resp.status() == StatusCode::OK {
@@ -1296,135 +1350,160 @@ async fn fetch_total_size(
     }
 }
 
+enum RelayError {
+    Status(StatusCode),
+    Unsatisfiable(Option<u64>),
+    Throttled(Duration),
+}
+
+impl IntoResponse for RelayError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(code) => private_status(code),
+            Self::Unsatisfiable(total) => unsatisfiable(total),
+            Self::Throttled(wait) => retry_later(wait),
+        }
+    }
+}
+
+/// Open exactly one response on the existing warm client. A direct seek and
+/// the post-ignition splice share validation, cooldown and cancellation.
+async fn open_relay(
+    svc: &LanIgnitionService,
+    session: &IgnitionSession,
+    range: ByteRange,
+    main_seq: Option<u64>,
+    splice: Option<(u64, u64)>, // already advertised (end, total)
+) -> Result<(reqwest::Response, Option<u64>), RelayError> {
+    let mut shutdown = svc.shutdown_tx.subscribe();
+    let lane = &session.lane;
+    let request = async {
+        let Ok(url) = validate_upstream(&session.upstream_url, session.allow_private).await else {
+            return Err(RelayError::Status(StatusCode::BAD_GATEWAY));
+        };
+        let mut req = svc.upstream.client(session.allow_private).get(url);
+        for (k, v) in &session.upstream_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(hdr) = range_header(range) {
+            req = req.header(header::RANGE, hdr);
+        }
+
+        // Recheck the shared deadline after sleeping. A long Retry-After
+        // must never turn into an early request at the header timeout.
+        let deadline = tokio::time::Instant::now() + HEADER_WAIT;
+        while let Some(wait) = lane.provider_limiter.retry_after_remaining_now() {
+            if tokio::time::Instant::now() + wait > deadline {
+                return Err(RelayError::Throttled(wait));
+            }
+            tokio::time::sleep(wait).await;
+        }
+        match tokio::time::timeout(HEADER_WAIT, req.send()).await {
+            Ok(Ok(r)) => Ok(r),
+            Ok(Err(_)) => Err(RelayError::Status(StatusCode::BAD_GATEWAY)),
+            Err(_) => Err(RelayError::Status(StatusCode::GATEWAY_TIMEOUT)),
+        }
+    };
+    let resp = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|s| *s) => return Err(RelayError::Status(StatusCode::SERVICE_UNAVAILABLE)),
+        _ = lane.superseded(main_seq) => {
+            return Err(RelayError::Status(StatusCode::GONE));
+        }
+        result = request => result?,
+    };
+
+    if let Some(wait) = lane.observe_throttle(&resp) {
+        return Err(RelayError::Throttled(wait));
+    }
+    let len = match resp.status() {
+        StatusCode::PARTIAL_CONTENT => {
+            let (start, end) = match range {
+                ByteRange::Full => (0, u64::MAX),
+                ByteRange::From(start) => (start, u64::MAX),
+                ByteRange::Span(start, end) => (start, end),
+                ByteRange::Suffix(n) => {
+                    let total = total_from_content_range(resp.headers().get(header::CONTENT_RANGE))
+                        .ok_or(RelayError::Status(StatusCode::BAD_GATEWAY))?;
+                    (total.saturating_sub(n), u64::MAX)
+                }
+            };
+            let expected_end = splice.map_or(end, |(e, _)| e);
+            let expected_total = splice.map(|(_, t)| t);
+            let cr = if main_seq.is_some() {
+                lane.verify_and_record_partial(resp.headers(), start, expected_end, expected_total)
+            } else {
+                // A probe may consult but never replace the playback baseline.
+                lane.baseline
+                    .lock()
+                    .expect("lane baseline lock")
+                    .verify_partial(resp.headers(), start, expected_end, expected_total)
+            }
+            .map_err(|_| RelayError::Status(StatusCode::BAD_GATEWAY))?;
+            if main_seq.is_some() {
+                session.record_total(cr.total);
+            }
+            Some(cr.len())
+        }
+        StatusCode::OK if range == ByteRange::Full && splice.is_none() => resp.content_length(),
+        StatusCode::OK => return Err(RelayError::Unsatisfiable(session.known_total())),
+        StatusCode::RANGE_NOT_SATISFIABLE => {
+            return Err(RelayError::Unsatisfiable(total_from_content_range(
+                resp.headers().get(header::CONTENT_RANGE),
+            )));
+        }
+        _ => return Err(RelayError::Status(StatusCode::BAD_GATEWAY)),
+    };
+    Ok((resp, len))
+}
+
+fn retry_later(wait: Duration) -> Response {
+    let mut resp = private_status(StatusCode::SERVICE_UNAVAILABLE);
+    resp.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(wait.as_secs_f64().ceil() as u64),
+    );
+    resp
+}
+
 async fn relay_direct_single(
     svc: &LanIgnitionService,
     session: &Arc<IgnitionSession>,
     range: ByteRange,
+    main_seq: Option<u64>,
 ) -> Response {
-    let mut shutdown_rx = svc.shutdown_tx.subscribe();
-    if *shutdown_rx.borrow() {
-        return private_status(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    // Honor provider-wide `Retry-After` cooldown even across reconnects / direct fallback.
-    if let Some(wait) = session.lane.provider_limiter.retry_after_remaining_now() {
-        let bounded = wait.min(HEADER_WAIT);
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.wait_for(|s| *s) => return private_status(StatusCode::SERVICE_UNAVAILABLE),
-            _ = tokio::time::sleep(bounded) => {}
-        }
-    }
-    let Ok(url) = validate_upstream(&session.upstream_url, session.allow_private).await else {
-        return private_status(StatusCode::BAD_GATEWAY);
+    let (upstream, expected_len) = match open_relay(svc, session, range, main_seq, None).await {
+        Ok(result) => result,
+        Err(err) => return err.into_response(),
     };
-    let client = svc.upstream.client(session.allow_private);
-    let mut req = client.get(url);
-    for (k, v) in &session.upstream_headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    if let Some(hdr) = range_header(range) {
-        req = req.header(header::RANGE, hdr);
-    }
-    let upstream = tokio::select! {
-        biased;
-        _ = shutdown_rx.wait_for(|s| *s) => return private_status(StatusCode::SERVICE_UNAVAILABLE),
-        res = tokio::time::timeout(HEADER_WAIT, req.send()) => match res {
-            Ok(Ok(r)) => r,
-            Ok(Err(_)) => return private_status(StatusCode::BAD_GATEWAY),
-            Err(_) => return private_status(StatusCode::GATEWAY_TIMEOUT),
-        }
-    };
-    if upstream.status() == StatusCode::PARTIAL_CONTENT
-        && let Some(cr) = crate::readahead::parse_content_range_strict(
-            upstream.headers().get(header::CONTENT_RANGE),
-        )
-    {
-        session.record_total(cr.total);
-        // Only establish baseline when no primary span or active generation is already running
-        // so a bypass probe can never seed a conflicting representation ahead of main playback.
-        if !session.lane.has_active_generation() && session.lane.confirmed_total().is_none() {
-            let _ =
-                session
-                    .lane
-                    .verify_and_record_partial(upstream.headers(), cr.start, cr.end, None);
-        }
-    } else if range != ByteRange::Full && upstream.status() == StatusCode::OK {
-        // An upstream ignoring Range would hand a seeking player byte 0; refuse cleanly.
-        drop(upstream);
-        return unsatisfiable(session.known_total());
-    }
-    stream_reqwest_passthrough(session.content_type, upstream, shutdown_rx)
-}
-
-fn stream_reqwest_passthrough(
-    content_type: &'static str,
-    mut upstream: reqwest::Response,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> Response {
-    let status =
-        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        return unsatisfiable(total_from_content_range(
-            upstream.headers().get(header::CONTENT_RANGE),
-        ));
-    }
-    if !matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
-        return private_status(StatusCode::BAD_GATEWAY);
-    }
-    let mut builder = Response::builder().status(status);
+    let mut builder = Response::builder().status(upstream.status());
     if let Some(headers) = builder.headers_mut() {
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(session.content_type),
+        );
         headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        // Intentionally omit upstream ETag/Last-Modified so buffer-served and passthrough replies
-        // stay consistent and never leak CDN node validators.
+        // Never echo upstream ETag/Last-Modified or CDN-specific headers.
         for name in [header::CONTENT_LENGTH, header::CONTENT_RANGE] {
-            if let Some(val) = upstream.headers().get(name.as_str())
-                && let Ok(hv) = HeaderValue::from_bytes(val.as_bytes())
-            {
-                headers.insert(name, hv);
+            if let Some(val) = upstream.headers().get(&name) {
+                headers.insert(name, val.clone());
             }
         }
         private_headers(headers);
     }
-    let expected_len = upstream.content_length();
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let service = svc.readahead.clone();
+    let lane = session.lane.clone();
     tokio::spawn(async move {
-        let mut forwarded = 0u64;
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = tx.closed() => return,
-                _ = shutdown_rx.wait_for(|s| *s) => return,
-                res = tokio::time::timeout(RELAY_IDLE, upstream.chunk()) => res,
-            };
-            match next {
-                Ok(Ok(Some(chunk))) if !chunk.is_empty() => {
-                    forwarded = forwarded.saturating_add(chunk.len() as u64);
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        return;
-                    }
-                }
-                Ok(Ok(Some(_))) => {}
-                Ok(Ok(None)) => {
-                    if let Some(expected) = expected_len
-                        && forwarded < expected
-                    {
-                        let _ = tx
-                            .send(Err(std::io::Error::other(
-                                "upstream relay truncated before Content-Length",
-                            )))
-                            .await;
-                    }
-                    break;
-                }
-                Ok(Err(_)) | Err(_) => {
-                    let _ = tx
-                        .send(Err(std::io::Error::other("upstream relay error")))
-                        .await;
-                    return;
-                }
-            }
-        }
+        service
+            .relay_sequential(
+                &lane,
+                main_seq,
+                crate::readahead::response_body(upstream),
+                expected_len,
+                &tx,
+            )
+            .await;
     });
     builder
         .body(Body::from_stream(receiver_stream(rx)))
@@ -1437,165 +1516,29 @@ async fn stream_upstream_into(
     range: ByteRange,
     expected_end: u64,
     expected_total: u64,
+    main_seq: Option<u64>,
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) {
-    let mut shutdown_rx = svc.shutdown_tx.subscribe();
-    if *shutdown_rx.borrow() {
-        let _ = tx
-            .send(Err(std::io::Error::other("brain shutting down")))
-            .await;
-        return;
-    }
-    if let Some(wait) = session.lane.provider_limiter.retry_after_remaining_now() {
-        let bounded = wait.min(HEADER_WAIT);
-        let stopped = tokio::select! {
-            biased;
-            _ = tx.closed() => true,
-            _ = shutdown_rx.wait_for(|s| *s) => true,
-            _ = tokio::time::sleep(bounded) => false,
-        };
-        if stopped {
-            let _ = tx
-                .send(Err(std::io::Error::other("splice cancelled")))
-                .await;
-            return;
-        }
-    }
-    let Ok(url) = validate_upstream(&session.upstream_url, session.allow_private).await else {
-        let _ = tx
-            .send(Err(std::io::Error::other("upstream refused")))
-            .await;
-        return;
-    };
-    let client = svc.upstream.client(session.allow_private);
-    let mut req = client.get(url);
-    for (k, v) in &session.upstream_headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    if let Some(hdr) = range_header(range) {
-        req = req.header(header::RANGE, hdr);
-    }
-    let resp_opt = tokio::select! {
+    let response = tokio::select! {
         biased;
-        _ = tx.closed() => Err("client disconnected"),
-        _ = shutdown_rx.wait_for(|s| *s) => Err("brain shutting down"),
-        res = tokio::time::timeout(HEADER_WAIT, req.send()) => match res {
-            Ok(Ok(r)) => Ok(r),
-            _ => Err("upstream splice failed"),
-        }
+        _ = tx.closed() => return,
+        result = open_relay(svc, session, range, main_seq, Some((expected_end, expected_total))) => result,
     };
-    let mut resp = match resp_opt {
-        Ok(r) => r,
-        Err(msg) => {
-            let _ = tx.send(Err(std::io::Error::other(msg))).await;
-            return;
-        }
+    let Ok((resp, len)) = response else {
+        let _ = tx
+            .send(Err(std::io::Error::other("upstream range splice failed")))
+            .await;
+        return;
     };
-    // Strictly require 206 Partial Content with validated Content-Range AND matching representation
-    // validators + exact advertised end & total so a splice can never stitch bytes from two files
-    // or end cleanly short of the already-advertised Content-Length!
-    let expected_start = match range {
-        ByteRange::Full => 0,
-        ByteRange::From(s) | ByteRange::Span(s, _) => s,
-        ByteRange::Suffix(n) => expected_total.saturating_sub(n),
-    };
-    let expected_len = expected_end
-        .saturating_sub(expected_start)
-        .saturating_add(1);
-    match range {
-        ByteRange::Full => {
-            if !resp.status().is_success() {
-                let _ = tx
-                    .send(Err(std::io::Error::other("upstream splice status")))
-                    .await;
-                return;
-            }
-        }
-        ByteRange::From(_) | ByteRange::Span(_, _) | ByteRange::Suffix(_) => {
-            if resp.status() != StatusCode::PARTIAL_CONTENT {
-                let _ = tx
-                    .send(Err(std::io::Error::other("upstream refused range splice")))
-                    .await;
-                return;
-            }
-            if session
-                .lane
-                .verify_and_record_partial(
-                    resp.headers(),
-                    expected_start,
-                    expected_end,
-                    Some(expected_total),
-                )
-                .is_err()
-            {
-                let _ = tx
-                    .send(Err(std::io::Error::other(
-                        "mismatched upstream splice representation",
-                    )))
-                    .await;
-                return;
-            }
-        }
-    }
-    let mut forwarded = 0u64;
-    loop {
-        let next = tokio::select! {
-            biased;
-            _ = tx.closed() => return,
-            _ = shutdown_rx.wait_for(|s| *s) => None,
-            res = tokio::time::timeout(RELAY_IDLE, resp.chunk()) => Some(res),
-        };
-        let Some(next) = next else {
-            let _ = tx
-                .send(Err(std::io::Error::other("brain shutting down")))
-                .await;
-            return;
-        };
-        match next {
-            Ok(Ok(Some(chunk))) if !chunk.is_empty() => {
-                let remaining = expected_len.saturating_sub(forwarded);
-                if remaining == 0 {
-                    let _ = tx
-                        .send(Err(std::io::Error::other("upstream splice overrun")))
-                        .await;
-                    return;
-                }
-                let overrun = (chunk.len() as u64) > remaining;
-                let slice = if overrun {
-                    chunk.slice(..remaining as usize)
-                } else {
-                    chunk
-                };
-                forwarded = forwarded.saturating_add(slice.len() as u64);
-                if tx.send(Ok(slice)).await.is_err() {
-                    return;
-                }
-                if overrun {
-                    let _ = tx
-                        .send(Err(std::io::Error::other("upstream splice overrun")))
-                        .await;
-                    return;
-                }
-            }
-            Ok(Ok(Some(_))) => {}
-            Ok(Ok(None)) => {
-                if forwarded < expected_len {
-                    let _ = tx
-                        .send(Err(std::io::Error::other(
-                            "upstream splice truncated before Content-Length",
-                        )))
-                        .await;
-                }
-                break;
-            }
-            Ok(Err(_)) | Err(_) => {
-                let _ = tx
-                    .send(Err(std::io::Error::other("upstream splice read error")))
-                    .await;
-                return;
-            }
-        }
-    }
+    svc.readahead
+        .relay_sequential(
+            &session.lane,
+            main_seq,
+            crate::readahead::response_body(resp),
+            len,
+            tx,
+        )
+        .await;
 }
 
 fn locate_mkv_cues_offset(head: &[u8], total_size: u64) -> Option<u64> {
@@ -1737,7 +1680,16 @@ fn build_readahead_spliced_response(
         } else {
             ByteRange::From(cursor)
         };
-        stream_upstream_into(&svc_clone, &sess_clone, range, req_end, total, &tx).await;
+        stream_upstream_into(
+            &svc_clone,
+            &sess_clone,
+            range,
+            req_end,
+            total,
+            Some(main_seq),
+            &tx,
+        )
+        .await;
     });
     build_stream_response(
         session.content_type,

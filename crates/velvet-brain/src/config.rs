@@ -68,7 +68,7 @@ pub struct BrainConfig {
     pub config_path: Option<PathBuf>,
     pub debrid: HashMap<String, DebridProviderConfig>,
     pub local_libraries: Vec<LocalLibraryConfig>,
-    /// Opt-in LAN parallel-range read-ahead proxy settings (`[playback.readahead]`).
+    /// Opt-in LAN sequential or parallel read-ahead (`[playback.readahead]`).
     pub readahead: crate::readahead::ReadAheadConfig,
 }
 
@@ -1272,7 +1272,7 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
             None => {
                 tracing::warn!(
                     value = %raw,
-                    "unrecognized VELVET_LAN_READAHEAD value; expected off, auto, or on — keeping read-ahead off"
+                    "unrecognized VELVET_LAN_READAHEAD value; expected off, buffer, auto, or on — keeping read-ahead off"
                 );
                 config.readahead.mode = crate::readahead::ReadAheadMode::Off;
                 config.readahead.source = crate::readahead::ReadAheadConfigSource::Env;

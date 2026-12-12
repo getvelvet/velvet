@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use uuid::Uuid;
-use velvet_proto::{ConnectedDeviceSummary, DeviceProfile, DeviceTelemetry, RemoteEvent};
+use velvet_proto::{
+    ConnectedDeviceSummary, DeviceProfile, DeviceTelemetry, PlaybackBuffer, RemoteEvent,
+};
 
 /// Per-connection outbound queue depth; a client that falls this far behind
 /// is evicted instead of growing memory without bound.
@@ -80,17 +83,58 @@ struct DeviceEntry {
     summary: ConnectedDeviceSummary,
     connection_id: Option<Uuid>,
     /// Registration makes the TV reachable. Only a state report confirms playback or idle.
-    reported: bool,
+    reported_at: Option<Instant>,
     /// When Tonight's audience was chosen (it decays at the next 4 AM).
     audience_set: Option<chrono::DateTime<chrono::Local>>,
 }
 
+/// Only the fields usable by a matching, live playback. The decoder's
+/// `updated_at` can stay constant for hours, so age samples by receipt.
+#[derive(Clone, Copy)]
+pub(crate) struct PlaybackSample {
+    pub at: Instant,
+    pub duration_secs: f64,
+    pub paused: bool,
+    pub buffer: Option<PlaybackBuffer>,
+}
+
 impl DeviceEntry {
+    /// Allow a little slack around Android's one-second playback tick
+    /// and ten-second paused heartbeat. Use the same freshness rule for
+    /// diagnostics and read-ahead, independent of the device clock.
+    fn fresh_playback(&self) -> Option<(&str, PlaybackSample)> {
+        self.connection_id?;
+        let playing = self.summary.now_playing.as_ref()?;
+        let id = playing.playback_id.as_deref().filter(|s| !s.is_empty())?;
+        let at = self.reported_at?;
+        let age = tokio::time::Instant::now()
+            .into_std()
+            .saturating_duration_since(at);
+        let ttl = std::time::Duration::from_secs(if playing.paused { 12 } else { 4 });
+        (age <= ttl).then(|| {
+            (
+                id,
+                PlaybackSample {
+                    at,
+                    duration_secs: playing.duration_secs,
+                    paused: playing.paused,
+                    buffer: self.summary.telemetry.as_ref().and_then(|t| t.buffer),
+                },
+            )
+        })
+    }
+
     /// The summary as every screen sees it (an audience only counts while it has a time).
     fn live_summary(&self) -> ConnectedDeviceSummary {
         let mut summary = self.summary.clone();
         if self.audience_set.is_none() {
             summary.audience = None;
+        }
+        if let Some(t) = &mut summary.telemetry
+            && t.buffer.is_some()
+            && self.fresh_playback().is_none()
+        {
+            t.buffer = None;
         }
         summary
     }
@@ -204,6 +248,9 @@ impl RemoteHub {
             {
                 device.connection_id = None;
                 device.summary.online = false;
+                if let Some(t) = &mut device.summary.telemetry {
+                    t.buffer = None;
+                }
                 // A TV that sleeps ends Guest night (and any named audience).
                 if device.summary.audience.take().is_some() {
                     device.summary.room_rev = device.summary.room_rev.wrapping_add(1).max(1);
@@ -243,8 +290,8 @@ impl RemoteHub {
                         return;
                     }
                     let before = entry.summary.clone();
-                    let first_report = !entry.reported;
-                    entry.reported = true;
+                    let first_report = entry.reported_at.is_none();
+                    entry.reported_at = Some(tokio::time::Instant::now().into_std());
                     let room_moved = before.screen.as_deref().unwrap_or_default() != screen
                         || before.now_playing.as_ref().map(playback_identity)
                             != now_playing.as_ref().map(playback_identity);
@@ -253,8 +300,14 @@ impl RemoteHub {
                     }
                     if let Some(mut telemetry) = telemetry {
                         clamp_telemetry(&mut telemetry);
+                        if now_playing.is_none() {
+                            telemetry.buffer = None;
+                        }
                         telemetry.updated_at.get_or_insert_with(chrono::Utc::now);
                         entry.summary.telemetry = Some(telemetry);
+                    } else if let Some(t) = &mut entry.summary.telemetry {
+                        // Keep the last decoder failure, never reuse a previous heartbeat.
+                        t.buffer = None;
                     }
                     entry.summary.online = true;
                     entry.summary.now_playing = now_playing;
@@ -344,7 +397,7 @@ impl RemoteHub {
             }
             let entry = upsert_profile(&mut inner, profile);
             if entry.connection_id != Some(connection_id) {
-                entry.reported = false;
+                entry.reported_at = None;
                 entry.summary.screen = None;
                 entry.summary.now_playing = None;
                 entry.summary.telemetry = None;
@@ -363,6 +416,16 @@ impl RemoteHub {
         self.device_summary(device_id, false)
     }
 
+    pub(crate) fn playback_sample(
+        &self,
+        device_id: &str,
+        playback_id: &str,
+    ) -> Option<PlaybackSample> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (id, sample) = inner.devices.get(device_id)?.fresh_playback()?;
+        (id == playback_id).then_some(sample)
+    }
+
     /// An empty summary before the first report cannot confirm a Stop.
     pub(crate) fn reported_device(&self, device_id: &str) -> Option<ConnectedDeviceSummary> {
         self.device_summary(device_id, true)
@@ -376,7 +439,7 @@ impl RemoteHub {
         let (summary, decayed) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let device = inner.devices.get_mut(device_id)?;
-            if require_report && (device.connection_id.is_none() || !device.reported) {
+            if require_report && (device.connection_id.is_none() || device.reported_at.is_none()) {
                 return None;
             }
             let decayed = device.decay(chrono::Local::now());
@@ -895,7 +958,7 @@ fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEn
                 audience: None,
             },
             connection_id: None,
-            reported: false,
+            reported_at: None,
             audience_set: None,
         });
     entry.summary.name.clone_from(&profile.name);
@@ -1244,6 +1307,66 @@ mod tests {
             },
         );
         assert!(phone_rx.try_recv().unwrap().contains("\"detail\""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buffer_samples_follow_the_registered_socket_and_exact_playback_only() {
+        let hub = RemoteHub::default();
+        let (tv, _rx) = hub.connect().unwrap();
+        let (other, _other_rx) = hub.connect().unwrap();
+        assert!(hub.register_device(tv, DeviceProfile::fire_tv_aftdct31("tv-1")));
+        let events: Vec<RemoteEvent> = serde_json::from_str(include_str!(
+            "../../../testdata/contract/remote_events.json"
+        ))
+        .unwrap();
+        let mut state = events
+            .into_iter()
+            .find(|e| matches!(e, RemoteEvent::DeviceState { .. }))
+            .unwrap();
+        hub.handle_event(other, state.clone());
+        assert!(hub.playback_sample("tv-1", "film-1").is_none());
+        hub.handle_event(tv, state.clone());
+        assert!(hub.playback_sample("tv-1", "film-2").is_none());
+        assert!(hub.playback_sample("tv-2", "film-1").is_none());
+        let sample = hub.playback_sample("tv-1", "film-1").unwrap();
+        assert_eq!(sample.buffer.unwrap().buffered_ms, Some(6250));
+        assert_eq!(sample.duration_secs, 9960.0);
+        assert!(!sample.paused);
+
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        assert!(hub.playback_sample("tv-1", "film-1").is_none());
+        let t = hub.device("tv-1").unwrap().telemetry.unwrap();
+        assert!(t.buffer.is_none());
+        assert!(t.video_codec.is_some());
+        hub.handle_event(tv, state.clone());
+        let sample = hub.playback_sample("tv-1", "film-1").unwrap();
+        let RemoteEvent::DeviceState { telemetry, .. } = &mut state else {
+            unreachable!()
+        };
+        *telemetry = None;
+        hub.handle_event(other, state.clone());
+        assert_eq!(hub.playback_sample("tv-1", "film-1").unwrap().at, sample.at);
+        hub.handle_event(tv, state.clone());
+        assert!(
+            hub.playback_sample("tv-1", "film-1")
+                .unwrap()
+                .buffer
+                .is_none()
+        );
+        let RemoteEvent::DeviceState { now_playing, .. } = &mut state else {
+            unreachable!()
+        };
+        now_playing.as_mut().unwrap().playback_id = Some("film-2".into());
+        hub.handle_event(tv, state);
+        assert!(hub.playback_sample("tv-1", "film-1").is_none());
+        assert!(
+            hub.playback_sample("tv-1", "film-2")
+                .unwrap()
+                .buffer
+                .is_none()
+        );
+        hub.disconnect(tv);
+        assert!(hub.playback_sample("tv-1", "film-2").is_none());
     }
 
     #[tokio::test]
