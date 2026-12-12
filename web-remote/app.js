@@ -100,6 +100,11 @@
   const WATCH_FORWARD_SECS = 30;
   const WATCH_BEHIND_SECS = 20;
   const CATCH_PLAN_RETRY_MS = 30000;
+  // A catch plan probes the print the TV is playing, and its commit may probe it again.
+  // A stream the brain relays from an addon answers slower than a CDN (the probe alone
+  // may take 10 s), so the plan gets 20 s and the commit 35 s.
+  const CATCH_PLAN_TIMEOUT_MS = 20000;
+  const CATCH_COMMIT_TIMEOUT_MS = 35000;
   const WATCHED_PERCENT = 90; // mirrors the TV's WATCHED_PERCENT_TV
   const SLEEP_STEPS = ["off", 15, 30, 45, "episode"];
   const ROTATE_STEPS = [0, 90, 270];
@@ -14551,7 +14556,7 @@
       method: "POST",
       body: { intent: "catch", from: device.id, screen: screenCaps() },
       includeSetupToken: false,
-      timeoutMs: 8000,
+      timeoutMs: CATCH_PLAN_TIMEOUT_MS,
     })
       .then((plan) => { watch.catchPlan = { ...plan, key, at: Date.now() }; })
       .catch(() => { watch.catchPlan = { key, at: Date.now(), failed: true }; })
@@ -14616,7 +14621,7 @@
         method: "POST",
         body: { intent: "catch", from: device.id, screen: screenCaps(), idempotency_key: key },
         includeSetupToken: false,
-        timeoutMs: 10000,
+        timeoutMs: CATCH_PLAN_TIMEOUT_MS,
       });
       if (watch.startGen !== startGen) return;
       if (plan?.preview?.lane === "unavailable") {
@@ -14626,7 +14631,7 @@
         method: "POST",
         body: { idempotency_key: key },
         includeSetupToken: false,
-        timeoutMs: 20000,
+        timeoutMs: CATCH_COMMIT_TIMEOUT_MS,
       });
       if (watch.startGen !== startGen) {
         releaseOrphanSession(commit?.watch);

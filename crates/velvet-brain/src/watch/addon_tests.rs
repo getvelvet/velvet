@@ -963,6 +963,143 @@ async fn a_catch_holds_the_tv_plays_relay_and_an_ended_relay_gives_no_hold() {
     assert!(!rig.watch.upstream_allowed(&remembered).await);
 }
 
+// ---------------------------------------------------------------------------
+// What `ffmpeg` is given
+// ---------------------------------------------------------------------------
+
+/// A remux of a relayed stream starts `ffmpeg` on the brain's loopback URL
+/// and nothing else: no argument names the addon, its link or the file's
+/// target. It gets 25 s a read and its first output 30 s, where every other
+/// source keeps 10 s and 15 s. A relay that is over starts no child at all.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ffmpeg_reads_the_loopback_with_longer_waits_and_is_told_nothing_of_the_addon() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::unpaused(vec![("mkv", mkv())]).await;
+    let (relay, hold) = rig.resolve(&fresh_title(), "mkv").await;
+    let dir = rig._dir.path();
+    let log = dir.join("spawns.log");
+    let script = dir.join("ffmpeg");
+    // Logs its arguments and writes an event playlist, then idles.
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nfor last; do :; done\nd=$(dirname \"$last\")\nprintf 'i' > \"$d/init.mp4\"\nprintf 's' > \"$d/0.m4s\"\nprintf '#EXTM3U\\n#EXT-X-VERSION:7\\n#EXT-X-TARGETDURATION:4\\n#EXT-X-PLAYLIST-TYPE:EVENT\\n#EXT-X-MAP:URI=\"init.mp4\"\\n#EXTINF:4.0,\\n0.m4s\\n' > \"$last\"\nexec sleep 30\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    rig.watch.set_ffmpeg_for_tests(Some(FfmpegInfo {
+        path: script,
+        version: "fake".into(),
+        supports_readrate_initial_burst: true,
+    }));
+
+    let remux = Lane::Remux {
+        video: lanes::VideoCopy {
+            tag_hvc1: false,
+            strip_dv: false,
+        },
+        audio: lanes::AudioPlan::Aac { night: false },
+        playlist: PlaylistKind::Event,
+    };
+    let source = rig.source(&relay);
+    let session = rig.session_on(source, hold, remux);
+    assert_eq!(
+        rig.watch.startup_deadline(&session),
+        Duration::from_secs(30)
+    );
+    let plain = rig
+        .watch
+        .create_session(NewSession {
+            source: SourceRecord::new(
+                "pb-plain".into(),
+                "http://127.0.0.1:9/m.mkv".into(),
+                Vec::new(),
+                Some("m.mkv".into()),
+                None,
+                None,
+                None,
+                (None, None, None),
+            ),
+            plan: session.plan(),
+            keyframes_ms: None,
+            cue_index: None,
+            start_secs: 0.0,
+            meta: SessionMeta::default(),
+            owner_principal: "remote:test".into(),
+            playback_id: "plain".into(),
+            audio_channels: Some(2),
+            debrid_lease: None,
+            addon_hold: None,
+        })
+        .unwrap();
+    assert_eq!(rig.watch.startup_deadline(&plain), Duration::from_secs(15));
+
+    let (_, playlist) = rig.watch.event_playlist(&session).await.unwrap();
+    assert!(playlist.contains("0.m4s"));
+    rig.watch.event_playlist(&plain).await.unwrap();
+    let spawns = std::fs::read_to_string(&log).unwrap();
+    let mut lines = spawns.lines();
+    let (addon_argv, plain_argv) = (lines.next().unwrap(), lines.next().unwrap());
+    assert!(addon_argv.contains("-rw_timeout 25000000"), "{addon_argv}");
+    assert!(plain_argv.contains("-rw_timeout 10000000"), "{plain_argv}");
+    assert!(addon_argv.contains("-i http://127.0.0.1:"), "{addon_argv}");
+    assert!(addon_argv.contains(&format!("/src/{}?k=", session.sid)));
+    assert!(addon_argv.contains("-protocol_whitelist http,tcp"));
+    for named in [
+        "SENTINEL",
+        "aio.example.com",
+        "/play/",
+        "/files/",
+        "https://",
+        &relay.id().to_hex(),
+    ] {
+        assert!(!spawns.contains(named), "{named} in {spawns}");
+    }
+
+    // The loopback serves the relay's bytes to whoever holds the token in
+    // that URL, and only to them.
+    let url = addon_argv
+        .split_whitespace()
+        .find(|arg| arg.starts_with("http://127.0.0.1:"))
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let read = client
+        .get(url)
+        .header(header::RANGE, "bytes=0-4095")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(read.bytes().await.unwrap()[..], rig.aio.file("mkv")[..4096]);
+    let wrong = client
+        .get(format!("{url}x"))
+        .header(header::RANGE, "bytes=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+    assert_eq!(rig.aio.asked("mkv"), 1);
+
+    // The addon goes: the open generation is not respawned on a relay that
+    // is over, and no child is started to find that out.
+    rig.plugins.update_secrets(SecretConfig::default());
+    let spawned = std::fs::read_to_string(&log).unwrap().lines().count();
+    rig.watch.reposition(&session, Some(30.0)).await;
+    assert_eq!(
+        rig.watch.event_playlist(&session).await.unwrap_err(),
+        WatchError::Failed
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        spawned
+    );
+    rig.watch.shutdown().await;
+    rig.limits.assert_idle();
+}
+
 /// A source's debug output shows its relay's addon, size and kind, and
 /// never the file name the addon chose for it.
 #[tokio::test]

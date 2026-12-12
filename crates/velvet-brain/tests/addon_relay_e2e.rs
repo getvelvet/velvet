@@ -184,6 +184,10 @@ struct Shared {
     /// When set, the engine answers the classifier's one byte and leaves
     /// every other range without an answer.
     silent: std::sync::atomic::AtomicBool,
+    /// Streams whose engine takes this long over the first range that runs
+    /// to the end of the file: a player's opening read of a file the addon
+    /// has not fetched yet.
+    cold: Mutex<HashMap<String, Duration>>,
     /// Whether the addon has a manifest and serves subtitles.
     subtitles: bool,
 }
@@ -248,6 +252,7 @@ impl FakeAio {
                 .map(|(name, bytes)| (name.to_string(), Arc::new(bytes)))
                 .collect(),
             silent: std::sync::atomic::AtomicBool::new(false),
+            cold: Mutex::default(),
             subtitles,
         });
         let task = tokio::spawn({
@@ -341,6 +346,20 @@ impl FakeAio {
     /// From now on the engine answers no range but the classifier's.
     fn go_silent(&self, silent: bool) {
         self.shared.silent.store(silent, Ordering::SeqCst);
+    }
+
+    /// The engine takes `wait` over the next opening read of `name`.
+    fn cold_start(&self, name: &str, wait: Duration) {
+        self.shared
+            .cold
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), wait);
+    }
+
+    /// Whether the opening read of `name` has been made to wait.
+    fn warmed(&self, name: &str) -> bool {
+        !self.shared.cold.lock().unwrap().contains_key(name)
     }
 
     /// The ranges asked of stream `name`, in order.
@@ -495,6 +514,17 @@ impl Shared {
             return;
         }
         let total = self.total(name);
+        // The addon is still fetching what a player asks for first. This
+        // wait is the scenario itself, not a way to order the test.
+        if last == total - 1 && first == 0 {
+            let wait = self.cold.lock().unwrap().remove(name);
+            if let Some(wait) = wait {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = closed(&mut socket) => return,
+                }
+            }
+        }
         let span = last - first + 1;
         let mut out = format!(
             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{last}/{total}\r\nContent-Length: {span}\r\nETag: \"{name}-v1\"\r\nConnection: close\r\n"
@@ -3127,9 +3157,12 @@ async fn a_probe_that_times_out_keeps_its_source_and_resolves_no_other() {
 }
 
 /// A relayed Matroska file is remuxed for the browser by `ffmpeg`, which
-/// reads it from the brain's loopback and nowhere else.
+/// reads it from the brain's loopback and nowhere else. The addon takes
+/// twelve seconds over the opening read, as one that is still fetching the
+/// file does: `ffmpeg` waits for it and the session starts, where a plain
+/// URL's ten-second read timeout would have given up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_relayed_mkv_is_remuxed_by_ffmpeg_reading_the_loopback() {
+async fn a_relayed_mkv_is_remuxed_by_ffmpeg_through_a_twelve_second_cold_start() {
     let scratch = tempfile::tempdir().unwrap();
     let made = {
         let dir = scratch.path().to_path_buf();
@@ -3161,6 +3194,7 @@ async fn a_relayed_mkv_is_remuxed_by_ffmpeg_reading_the_loopback() {
         "nothing has read the file as a viewer yet: {looks:?}"
     );
 
+    aio.cold_start("remuxmkv", Duration::from_secs(12));
     let slow = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(60))
@@ -3200,6 +3234,7 @@ async fn a_relayed_mkv_is_remuxed_by_ffmpeg_reading_the_loopback() {
     assert_eq!(segment.status(), StatusCode::OK);
     assert!(!segment.bytes().await.unwrap().is_empty());
 
+    assert!(aio.warmed("remuxmkv"), "the opening read was made to wait");
     assert!(
         aio.ranges("remuxmkv").contains(&(0, total - 1)),
         "ffmpeg's opening read went through the relay"

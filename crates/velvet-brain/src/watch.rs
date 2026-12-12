@@ -64,6 +64,10 @@ use supervisor::{FfmpegInfo, RemuxArgs, Supervised};
 
 /// A generation must write its init segment within this.
 pub const STARTUP_DEADLINE: Duration = Duration::from_secs(15);
+/// The same, for a stream the brain relays from an addon: the addon may
+/// still be fetching the part of the file `ffmpeg` asks for first
+/// (`docs/AIOSTREAMS.md`, section 5).
+pub const ADDON_STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 /// No media bytes fetched for this long: the child and scratch go.
 pub const IDLE_TEARDOWN: Duration = Duration::from_secs(60);
 /// A session record (metadata, capability) outlives its child this long, so a paused
@@ -1409,8 +1413,9 @@ impl Drop for StartKeyGuard {
 
 pub struct WatchService {
     root: PathBuf,
-    /// [`STARTUP_DEADLINE`] (tests shorten it).
-    startup_deadline: Mutex<Duration>,
+    /// [`STARTUP_DEADLINE`], and [`ADDON_STARTUP_DEADLINE`] for a relayed
+    /// addon stream (tests shorten both).
+    startup_deadline: Mutex<(Duration, Duration)>,
     /// Flipped once at shutdown: relays end, idle reaping stops.
     stopping: tokio::sync::watch::Sender<bool>,
     sources: Mutex<HashMap<String, SourceRecord>>,
@@ -1442,7 +1447,7 @@ impl WatchService {
         }
         Ok(Self {
             root,
-            startup_deadline: Mutex::new(STARTUP_DEADLINE),
+            startup_deadline: Mutex::new((STARTUP_DEADLINE, ADDON_STARTUP_DEADLINE)),
             stopping: tokio::sync::watch::channel(false).0,
             sources: Mutex::new(HashMap::new()),
             probed: Mutex::new(HashMap::new()),
@@ -1666,13 +1671,20 @@ impl WatchService {
         }
     }
 
-    fn startup_deadline(&self) -> Duration {
-        *self.startup_deadline.lock().unwrap()
+    /// How long a request of `session` waits for its generation's output.
+    fn startup_deadline(&self, session: &Session) -> Duration {
+        let (plain, addon) = *self.startup_deadline.lock().unwrap();
+        match session.source.origin() {
+            SourceOrigin::Addon { .. } => addon,
+            SourceOrigin::Http { .. } | SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => {
+                plain
+            }
+        }
     }
 
     #[doc(hidden)]
     pub fn set_startup_deadline_for_tests(&self, deadline: Duration) {
-        *self.startup_deadline.lock().unwrap() = deadline;
+        *self.startup_deadline.lock().unwrap() = (deadline, deadline);
     }
 
     /// `ffmpeg`, probed once (at boot via [`Self::probe`]).
@@ -2379,7 +2391,7 @@ impl WatchService {
             Some(n) => n,
             None => hls::segment_at(segments, session.start_secs()),
         };
-        let deadline = Instant::now() + self.startup_deadline();
+        let deadline = Instant::now() + self.startup_deadline(session);
         let mut spawned_gen: Option<u32> = None;
         loop {
             {
@@ -2547,7 +2559,7 @@ impl WatchService {
         session: &Arc<Session>,
         revision: u32,
     ) -> Result<Option<(u32, PathBuf, String)>, WatchError> {
-        let deadline = Instant::now() + self.startup_deadline();
+        let deadline = Instant::now() + self.startup_deadline(session);
         let mut spawned_gen: Option<u32> = None;
         loop {
             {
@@ -2629,7 +2641,7 @@ impl WatchService {
         generation: u32,
         segment: Option<u32>,
     ) -> Result<PathBuf, WatchError> {
-        let deadline = Instant::now() + self.startup_deadline();
+        let deadline = Instant::now() + self.startup_deadline(session);
         loop {
             {
                 let mut slot = lock_slot_until(&session.slot, deadline).await?;
@@ -2690,7 +2702,7 @@ impl WatchService {
             return false;
         }
         slot.last_progress
-            .is_some_and(|(_, at)| at.elapsed() >= self.startup_deadline())
+            .is_some_and(|(_, at)| at.elapsed() >= self.startup_deadline(session))
     }
 
     /// Replace the session's generation with one starting at segment `start`, due by the
@@ -2759,6 +2771,12 @@ impl WatchService {
             playlist,
             out_dir: scratch.path().to_path_buf(),
             pace_readrate: info.supports_readrate_initial_burst,
+            rw_timeout: match session.source.origin() {
+                SourceOrigin::Addon { .. } => supervisor::ADDON_RW_TIMEOUT,
+                SourceOrigin::Http { .. }
+                | SourceOrigin::Local(_)
+                | SourceOrigin::Adapter { .. } => supervisor::RW_TIMEOUT,
+            },
         };
         let argv = supervisor::remux_argv(&args);
         // Recompute remaining budget after tearing down the old generation and binding

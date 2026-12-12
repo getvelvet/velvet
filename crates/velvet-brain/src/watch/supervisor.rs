@@ -25,6 +25,12 @@ use super::lanes::{AudioPlan, PlaylistKind, VideoCopy};
 pub const MAX_FFMPEG: usize = 2;
 /// Grace between `SIGTERM` and `SIGKILL`.
 pub const TERM_GRACE: Duration = Duration::from_secs(2);
+/// How long `ffmpeg` waits on a read of its input before it gives up.
+pub const RW_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same, when the input is a stream the brain relays from an addon:
+/// the addon may take most of the 20 s it has to answer a range with its
+/// head (`docs/AIOSTREAMS.md`, section 5).
+pub const ADDON_RW_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfmpegInfo {
@@ -116,6 +122,8 @@ pub struct RemuxArgs {
     /// binary (FFmpeg 6.1+). When false (e.g. Debian Bookworm FFmpeg 5.1), omit both flags
     /// so startup bursts immediately while the loopback relay enforces closed-loop pacing.
     pub pace_readrate: bool,
+    /// `-rw_timeout`: [`RW_TIMEOUT`], or [`ADDON_RW_TIMEOUT`] for a relayed addon stream.
+    pub rw_timeout: Duration,
 }
 
 /// The dialogue-forward night mix: centre-weighted stereo, then gentle compression and
@@ -147,11 +155,12 @@ pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
         "-protocol_whitelist",
         "http,tcp",
         "-rw_timeout",
-        "10000000",
     ]
     .iter()
     .map(|s| (*s).to_string())
     .collect();
+    // Microseconds.
+    argv.push(args.rw_timeout.as_micros().to_string());
     if args.pace_readrate {
         argv.extend([
             "-readrate".into(),
@@ -354,6 +363,27 @@ mod tests {
             playlist: PlaylistKind::Vod,
             out_dir: PathBuf::from("/data/watch/s1/gen-2"),
             pace_readrate: true,
+            rw_timeout: RW_TIMEOUT,
+        }
+    }
+
+    /// A stream the brain relays from an addon gets 25 s a read where every
+    /// other source gets 10: nothing else about the command changes.
+    #[test]
+    fn a_relayed_addon_stream_gets_a_longer_read_timeout_and_nothing_else() {
+        let plain = remux_argv(&args());
+        let addon = remux_argv(&RemuxArgs {
+            rw_timeout: ADDON_RW_TIMEOUT,
+            ..args()
+        });
+        let at = plain.iter().position(|a| a == "-rw_timeout").unwrap() + 1;
+        assert_eq!(
+            (plain[at].as_str(), addon[at].as_str()),
+            ("10000000", "25000000")
+        );
+        assert_eq!(plain.len(), addon.len());
+        for (i, (a, b)) in plain.iter().zip(&addon).enumerate() {
+            assert!(i == at || a == b, "{a} / {b}");
         }
     }
 
