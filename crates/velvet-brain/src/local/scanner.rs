@@ -17,6 +17,9 @@ use super::{
 use crate::BrainState;
 use crate::preflight::{ProbeReport, facts_row};
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+thread_local! { static STEM_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 type DirectoryRevision = (i64, i64, i64, i64);
 type DirectoryCache = HashMap<PathBuf, (DirectoryRevision, Vec<OsString>)>;
 #[derive(Default)]
@@ -231,32 +234,38 @@ impl Walk<'_> {
                 fs_safe::stem_match_key(raw, self.case_sensitive)
             })
             .collect();
+        let mut owners: HashMap<&str, Vec<usize>> = HashMap::new();
+        if !sidecars.is_empty() {
+            for (index, stem) in stems.iter().enumerate() {
+                owners.entry(stem).or_default().push(index);
+            }
+        }
         for (path, rev, format) in sidecars {
             let raw_stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
             let stem = fs_safe::stem_match_key(raw_stem, self.case_sensitive);
-            let owner = stems
-                .iter()
-                .filter(|v| {
-                    stem.strip_prefix(v.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                })
-                .max_by_key(|v| v.len());
-            if let Some(owner) = owner {
-                for (video, vstem) in videos
-                    .iter_mut()
-                    .zip(&stems)
-                    .filter(|(_, vstem)| *vstem == owner)
-                {
-                    video.sidecars.push(make_sidecar(
-                        &path,
-                        rev,
-                        format.clone(),
-                        &stem[vstem.len()..],
-                    ));
+            // Peel whole suffixes only, so "Clip.10" cannot match "Clip.1".
+            let mut prefix = stem.as_str();
+            loop {
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                STEM_CHECKS.set(STEM_CHECKS.get() + 1);
+                if let Some(indices) = owners.get(prefix) {
+                    for &index in indices {
+                        videos[index].sidecars.push(make_sidecar(
+                            &path,
+                            rev,
+                            format.clone(),
+                            &stem[prefix.len()..],
+                        ));
+                    }
+                    break;
                 }
+                let Some((shorter, _)) = prefix.rsplit_once('.') else {
+                    break;
+                };
+                prefix = shorter;
             }
         }
         // Only apply folder-level `movie.nfo` when the directory completed cleanly
@@ -740,11 +749,11 @@ pub async fn prepare_scoped_scan(
         });
     }
     let selected_set: HashSet<String> = selected_configs.iter().map(|c| c.id.clone()).collect();
-    let previous: HashMap<_, _> = db
-        .local_inventory()
-        .await?
+    let (inventory, old_sidecars) = db
+        .local_scan_inventory(target_ids.as_ref().map(|_| &selected_set))
+        .await?;
+    let previous: HashMap<_, _> = inventory
         .into_iter()
-        .filter(|f| target_ids.is_none() || selected_set.contains(&f.library_id))
         .map(|f| ((f.library_id.clone(), f.rel_path.clone()), f))
         .collect();
     let saved: HashMap<_, _> = db
@@ -857,7 +866,6 @@ pub async fn prepare_scoped_scan(
         }
     }
     let mut claimed = HashSet::new();
-    let old_sidecars = db.local_sidecar_inventory().await?;
     let mut updates = Vec::new();
     let mut to_match = Vec::new();
     let mut rematch_old: HashMap<usize, Option<LocalFile>> = HashMap::new();
@@ -1231,6 +1239,45 @@ mod tests {
                 .iter()
                 .any(|f| f.rel_path == "Vanished.mp4" && f.missing_since.is_some())
         );
+    }
+
+    #[test]
+    fn subtitle_owner_search_is_bounded_by_suffixes_and_keeps_all_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(&dir);
+        fs::create_dir(&cfg.path).unwrap();
+        fs::write(cfg.path.join(".mounted"), "").unwrap();
+        for i in 0..100 {
+            fs::write(cfg.path.join(format!("Clip.{i}.mp4")), mp4::local_fixture()).unwrap();
+            fs::write(cfg.path.join(format!("Clip.{i}.en.srt")), "text").unwrap();
+        }
+        let scan = || {
+            scan_root(
+                &cfg,
+                &HashMap::new(),
+                None,
+                LibraryCache::default(),
+                &HashSet::new(),
+                false,
+            )
+        };
+        STEM_CHECKS.set(0);
+        let wide = scan();
+        assert_eq!(wide.seen.len(), 100);
+        assert!(wide.seen.iter().all(|v| v.sidecars.len() == 1));
+        assert_eq!(STEM_CHECKS.get(), 200);
+
+        fs::write(cfg.path.join("Clip.mp4"), mp4::local_fixture()).unwrap();
+        fs::write(cfg.path.join("Clip.1.mkv"), mp4::local_fixture()).unwrap();
+        let nested = scan();
+        assert_eq!(nested.seen.len(), 102);
+        for video in nested.seen {
+            if video.path == "Clip.mp4" {
+                assert!(video.sidecars.is_empty());
+            } else if matches!(video.path.as_str(), "Clip.1.mp4" | "Clip.1.mkv") {
+                assert_eq!(video.sidecars[0].rel_path, "Clip.1.en.srt");
+            }
+        }
     }
 
     #[tokio::test]
