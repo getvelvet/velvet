@@ -792,3 +792,27 @@ async fn offline_tv_and_partial_import_report_confirmed_state() {
     // The offline plan, the stale plan and commit, and the two import batches.
     assert_eq!(log.lock().unwrap().len(), 5);
 }
+
+#[tokio::test]
+async fn import_keeps_confirmed_count_on_incomplete_receipt() {
+    let app = Router::new().route(
+        "/api/v1/progress/batch",
+        post(|Json(items): Json<Vec<Value>>| async move {
+            if items.len() == 500 {
+                Json(json!({"ok":true, "received":500, "upserted":497}))
+            } else {
+                Json(json!({"ok":true, "received":1}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s = server(&format!("http://{}", listener.local_addr().unwrap()));
+    let handle = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    let entries = vec![progress(); 501];
+    let r = call(&s, "import_history", json!({"entries":entries})).await;
+    handle.abort();
+    let error = &r["result"]["structuredContent"];
+    assert_eq!(error["code"], "invalid_import_receipt");
+    assert_eq!(error["confirmed_imported"], 497, "{error}");
+    assert_eq!(error["batch_start"], 500);
+}

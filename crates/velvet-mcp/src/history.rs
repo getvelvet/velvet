@@ -215,11 +215,12 @@ impl McpServer {
                 let req = self
                     .request(reqwest::Method::POST, "api/v1/progress/batch")
                     .json(&items[start..end]);
-                let res = self.send(req).await.map_err(|mut e| {
+                let with_prefix = |mut e: Value| {
                     e["confirmed_imported"] = json!(imported);
                     e["batch_start"] = json!(start);
                     e
-                })?;
+                };
+                let res = self.send(req).await.map_err(with_prefix)?;
                 let count = res["upserted"]
                     .as_u64()
                     .filter(|n| {
@@ -233,7 +234,8 @@ impl McpServer {
                             "Unrecognized import receipt",
                             "Check watch history before retrying.",
                         )
-                    })?;
+                    })
+                    .map_err(with_prefix)?;
                 imported += count as usize;
                 start = end;
             }

@@ -1850,7 +1850,7 @@ async fn dual_write_keeps_the_projection_in_lockstep_with_legacy_history() {
         })
         .chain([film("movie:77", 40.0, 60), film("movie:77", 45.0, 61)])
         .collect();
-    assert_eq!(db.upsert_watch_progress_batch(&batch).await.unwrap(), 42);
+    assert_eq!(db.upsert_watch_progress_batch(&batch).await.unwrap(), 41);
     for show in 500..504 {
         assert_eq!(
             projection(&db, legacy_work(&db, &format!("series:{show}")).await)

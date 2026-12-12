@@ -1054,7 +1054,32 @@ impl VelvetDb {
             let fence = works::playheads::ReceiptFence::scan(&conn).await?;
             let mut changed = 0u64;
             let mut written = Vec::new();
-            for progress in eligible.into_iter().filter(|p| fence.admits(p)) {
+            // Choose one winner per unit before writing. Compare with committed
+            // rows under the same writer gate so splitting or replaying batches
+            // cannot demote a tie. Live edits use a separate write path.
+            let mut winners = Vec::<&WatchProgress>::new();
+            let mut indices = HashMap::new();
+            for row in eligible.into_iter().filter(|p| fence.admits(p)) {
+                let key = (&row.media_id, row.season, row.episode);
+                let index = *indices.entry(key).or_insert(winners.len());
+                if index == winners.len() {
+                    winners.push(row);
+                } else if import_order(row, winners[index]).is_gt() {
+                    winners[index] = row;
+                }
+            }
+            {
+                let map = read(&self.cache.progress);
+                winners.retain(|row| {
+                    map.get(&row.media_id)
+                        .and_then(|rows| {
+                            rows.iter()
+                                .find(|r| r.season == row.season && r.episode == row.episode)
+                        })
+                        .is_none_or(|old| import_order(row, old).is_gt())
+                });
+            }
+            for progress in winners {
                 let n = upsert_watch_progress_conn(&conn, progress).await?;
                 if n > 0 {
                     written.push(progress);
@@ -1072,8 +1097,6 @@ impl VelvetDb {
                     &conn,
                     "failed to commit watch progress batch transaction",
                     || {
-                        // Applied in batch order after commit: later rows for the
-                        // same key win, exactly as the sequential UPDATEs did.
                         self.cache.store_progress_many(&written);
                         bridge.publish(&self.cache);
                     },
@@ -4036,6 +4059,23 @@ async fn run_pragma(conn: &Connection, pragma: &str) -> Result<()> {
     let mut rows = conn.query(pragma, ()).await?;
     while rows.next().await?.is_some() {}
     Ok(())
+}
+
+/// Import only. Newest wins, then watched. Resolve remaining ties by
+/// progress and stable metadata so even conflicting exports converge.
+fn import_order(a: &WatchProgress, b: &WatchProgress) -> std::cmp::Ordering {
+    a.last_played
+        .cmp(&b.last_played)
+        .then_with(|| a.watched.cmp(&b.watched))
+        .then_with(|| a.percent.total_cmp(&b.percent))
+        .then_with(|| a.position_secs.total_cmp(&b.position_secs))
+        .then_with(|| {
+            a.duration_secs
+                .partial_cmp(&b.duration_secs)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .then_with(|| a.title.cmp(&b.title))
+        .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
 }
 
 /// Insert or update one legacy row: a newer-or-equal `last_played` that

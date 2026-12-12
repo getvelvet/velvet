@@ -867,4 +867,66 @@ mod tests {
                 .is_some_and(|p| p.watched)
         );
     }
+
+    #[tokio::test]
+    async fn history_import_prefers_watched_on_ties_across_batches() {
+        let (base, state, _root) = server(false, false).await;
+        let client = reqwest::Client::new();
+        for (i, order) in [[true, false], [false, true]].into_iter().enumerate() {
+            for split in [true, false] {
+                let id = format!("movie:{}", 1 + i * 2 + usize::from(split));
+                let rows = order.map(|watched| {
+                    json!({"media_id":id,"kind":"movie","title":"History",
+                    "position_secs":if watched {100.0}else{25.0}, "duration_secs":100.0,
+                    "percent":if watched {100.0}else{25.0}, "watched":watched,
+                    "last_played":"2026-05-22T18:15:00Z"})
+                });
+                let mut counts = Vec::new();
+                for _ in 0..2 {
+                    for chunk in rows.chunks(if split { 1 } else { 2 }) {
+                        let reply = client
+                            .post(format!("{base}/api/v1/progress/batch"))
+                            .json(chunk)
+                            .send()
+                            .await
+                            .unwrap()
+                            .error_for_status()
+                            .unwrap()
+                            .json::<Value>()
+                            .await
+                            .unwrap();
+                        counts.push(reply["upserted"].as_u64().unwrap());
+                    }
+                }
+                let saved = state
+                    .db
+                    .watch_progress(&id, None, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(saved.watched, "{order:?} split={split} {counts:?}");
+                assert_eq!(counts[counts.len() / 2..].iter().sum::<u64>(), 0);
+                if !split {
+                    assert_eq!(counts[0], 1);
+                }
+                let (status, _, _) = post(
+                    &base,
+                    json!({
+                        "media_id":id, "kind":"movie", "title":"History",
+                        "watched":false, "scope":"title"
+                    }),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert!(
+                    state
+                        .db
+                        .watch_progress(&id, None, None)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
 }
