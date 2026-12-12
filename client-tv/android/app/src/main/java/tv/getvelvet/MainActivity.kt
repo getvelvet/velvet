@@ -219,7 +219,7 @@ class MainActivity :
         val resolveId: Long,
         val context: PlayContext,
         val response: JSONObject,
-        val fromBeginning: Boolean,
+        val initialStartSecs: Double? = null,
     )
 
     /** The most recent resolve, which `play_stream` commands pick from. */
@@ -2655,6 +2655,9 @@ class MainActivity :
                     // The phone either picked an exact start (Resume / Start over) or quick-played
                     // from a card without asking; either way the TV must not raise its own Resume
                     // modal, which strands someone holding only the phone. Quick-play auto-resumes.
+                    // Restart is encoded as an explicit zero. Protect an existing bookmark
+                    // on early exit just as the local Start Fresh action does.
+                    startFromBeginning = command.startSecs == 0.0,
                     resumeConfirmed = command.startSecs == null,
                     startAtOverride = command.startSecs,
                 )
@@ -3868,8 +3871,8 @@ class MainActivity :
                 return
             }
             val freshCtx = episodeProgress.apply(ctx)
-            val startSecs = startAtOverride ?: if (startFromBeginning) 0.0 else freshCtx.resumeSecs()
-            launchFromResolved(resolveId, freshCtx, resolved, generation, startSecs, streamId, startFromBeginning)
+            val initialStart = startAtOverride ?: if (startFromBeginning) 0.0 else null
+            launchFromResolved(resolveId, freshCtx, resolved, generation, initialStart, streamId, startFromBeginning)
         }
 
         fun failResolved(reason: String) {
@@ -3942,13 +3945,13 @@ class MainActivity :
         context: PlayContext,
         resolved: VelvetBrainClient.ResolvedStreams,
         generation: Int,
-        startSecs: Double,
+        initialStart: Double?,
         streamId: String? = null,
         startFromBeginning: Boolean = false,
     ) {
         val response = resolved.json
         val protectedBookmarkSecs = if (startFromBeginning) context.resumeSecs() else 0.0
-        sources = ResolvedSourceSet(resolveId, context, response, startFromBeginning)
+        val startSecs = initialStart ?: context.resumeSecs()
         autoPlayFallbacks.clear()
         autoPlayContext = null
         autoFallbackSession = null
@@ -3970,6 +3973,8 @@ class MainActivity :
             autoPlayFallbackGen = generation
             primary
         }
+        // Only a picker awaiting the initial choice owns the requested start.
+        sources = ResolvedSourceSet(resolveId, context, response, if (chosen == null) initialStart else null)
         if (chosen != null) {
             playCandidate(
                 chosen,
@@ -4033,7 +4038,7 @@ class MainActivity :
                     ),
                 )
             } else {
-                sources = ResolvedSourceSet(resolveId, context, resolved.json, fromBeginning = false)
+                sources = ResolvedSourceSet(resolveId, context, resolved.json)
                 answered(resolved.engineJson)
             }
         }
@@ -4097,7 +4102,8 @@ class MainActivity :
             return
         }
         val context = resolved?.context?.takeIf { candidate != null } ?: playback.session?.context
-        val fromBeginning = resolved?.fromBeginning == true
+        val initialStart = resolved?.initialStartSecs?.takeIf { candidate != null }
+        if (initialStart != null) sources = resolved.copy(initialStartSecs = null)
         cancelPending(closeEnginePicker = false)
         val generation = playGeneration
 
@@ -4105,12 +4111,13 @@ class MainActivity :
         // to start from the beginning (via the Resume / Start Fresh prompt or fallback picker).
         val activeSession = playback.session
         val current = activeSession?.context
-        val switching = context != null && current != null &&
+        val switching = initialStart == null && context != null && current != null &&
             MediaIds.normalize(current.mediaId) == MediaIds.normalize(context.mediaId) &&
             current.season == context.season && current.episode == context.episode
-        val startFresh = command.startFromBeginning || (candidate != null && fromBeginning)
+        val startFresh = command.startFromBeginning || initialStart == 0.0
         val startAt = when {
             startFresh -> 0.0
+            initialStart != null -> initialStart
             switching -> playback.snapshot().positionSecs
             else -> context?.resumeSecs() ?: 0.0
         }
@@ -4908,23 +4915,18 @@ class MainActivity :
         val queue = playbackQueue ?: return
         if (MediaIds.normalize(queue.seriesId) != MediaIds.normalize(command.mediaId)) return
         val tmdbId = queue.tmdbId.takeIf { it > 0 } ?: MediaRef.parse(command.mediaId).tmdbId
+        if (queue.requestSeason(command.season)) {
+            pushPlaybackQueueJson(queue)
+            requestQueueOverlayArt(queue)
+            sendDeviceStateIfActive()
+            return
+        }
         if (tmdbId == null) {
             val workId = queue.workIdForSeason(command.season)
                 ?: workSpineByMediaId[command.mediaId]?.get(command.season)
                 ?: return
             fetchQueueWorkSeason(queue, workId, command.season, playbackQueueGeneration, selectLoadedSeason = true, requestArt = true)
             return
-        }
-        val existingEps = queue.episodesFor(command.season)
-        if (existingEps.isNotEmpty()) {
-            // Even when episodes are cached in memory, re-merge/select via ResponseCache or select directly.
-            val cached = responses.get(ResponseCache.seasonKey(tmdbId, command.season))
-            if (cached != null) {
-                runCatching { queue.mergeSeason(command.season, JSONObject(cached), selectLoadedSeason = true) }
-                pushPlaybackQueueJson(queue)
-                requestQueueOverlayArt(queue)
-                return
-            }
         }
         fetchQueueSeason(queue, tmdbId, command.season, playbackQueueGeneration, selectLoadedSeason = true, requestArt = true)
     }

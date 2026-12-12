@@ -133,6 +133,7 @@ class PlaybackSeriesQueue(
 
     private val seasons: MutableList<JSONObject> = mutableListOf()
     private val episodesBySeason: MutableMap<Int, List<JSONObject>> = HashMap()
+    private var requestedSeason: Int? = null
     var loadedSeason: Int = currentSeason
         private set
 
@@ -164,6 +165,7 @@ class PlaybackSeriesQueue(
             currentSeason = context.season ?: currentSeason
         }
         currentEpisode = context.episode ?: currentEpisode
+        requestedSeason = null
         loadedSeason = currentSeason
         ended = false
         resetSegments()
@@ -428,11 +430,20 @@ class PlaybackSeriesQueue(
         refreshCurrentEpisodeMetadata()
     }
 
+    /** Record intent before any fetch, including a return to a season already in this queue. */
+    fun requestSeason(season: Int): Boolean {
+        requestedSeason = season
+        if (episodesFor(season).isEmpty()) return false
+        loadedSeason = season
+        return true
+    }
+
     fun mergeSeason(season: Int, seasonJson: JSONObject, selectLoadedSeason: Boolean = true) {
         val eps = seasonJson.optJSONArray("episodes")?.objects().orEmpty()
             .sortedBy { it.optInt("episode", 0) }
         episodesBySeason[season] = eps
-        if (selectLoadedSeason) {
+        // Late replies still populate the cache, but cannot move the episode tray.
+        if (selectLoadedSeason && (requestedSeason == null || requestedSeason == season)) {
             loadedSeason = season
         }
         refreshCurrentEpisodeMetadata()

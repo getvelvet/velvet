@@ -42,7 +42,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 @Config(sdk = [28])
 class PlaybackNetworkGuardTest {
     /**
-     * Stands in for a public CDN. It listens on 127.0.0.2, which only these tests treat as
+     * Stands in for a public CDN. Its DNS identity is 127.0.0.2, which only these tests treat as
      * public: a real public address can't be served locally. Everything else uses real rules.
      */
     private val cdn = Server()
@@ -72,9 +72,13 @@ class PlaybackNetworkGuardTest {
         }
     }
 
+    // macOS does not bind unconfigured loopback aliases. Remap only the mock CDN socket,
+    // preserving distinct DNS answers and the original connectStart observations.
+    private val routes = mutableMapOf<Pair<InetAddress, Int>, InetSocketAddress>()
     private val calls = PlaybackHttp.callFactory(
         brainUrl = { brainUrl },
         base = PlaybackHttp.baseClient().newBuilder()
+            .socketFactory(RemapSocketFactory(routes))
             .eventListener(object : EventListener() {
                 override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
                     connects += inetSocketAddress
@@ -87,7 +91,8 @@ class PlaybackNetworkGuardTest {
 
     @Before
     fun start() {
-        cdn.start(cdnAddress)
+        cdn.start(loopback)
+        routes[cdnAddress to cdn.port] = InetSocketAddress(loopback, cdn.port)
         lan.start(loopback)
         brain.start(loopback)
         brainUrl = "http://brain.tailnet.example:${brain.port}"

@@ -224,7 +224,7 @@ class ShellSeamTest {
                         "items":[{"id":"movie:693134","kind":"movie","title":"Dune: Part Two","poster_path":"/art/d2.jpg"}]}""",
                     )
                     path == "/api/v1/streams/resolve" -> resolveReply()
-                    path == "/api/v1/streams/play" -> playStreamReply(requests.last().second)
+                    path == "/api/v1/streams/play" -> playStreamReply(bodyText)
                     path == "/api/v1/media/movie:444" -> staleMediaReply()
                     path == "/api/v1/progress" -> progressReply()
                     path == "/api/v1/history/remove" -> historyRemoveReply(bodyText)
@@ -239,6 +239,16 @@ class ShellSeamTest {
                     path == "/api/v1/series/1/season/3" -> series1SeasonThreeReply()
                     path == "/api/v1/series/7" -> series7Reply()
                     path == "/api/v1/series/204" -> MockResponse().setResponseCode(204)
+                    path == "/api/v1/series/7/season/3" -> json(
+                        """{"media_id":"series:7","tmdb_id":7,"season":3,"episodes":[{"season":3,"episode":1}]}""",
+                    )
+                    path == "/api/v1/works/71" -> json(
+                        """{"work_id":71,"item":{"id":"work:71","kind":"anime","title":"Show"},
+                            "spine":[{"work_id":71},{"work_id":72},{"work_id":73}],
+                            "units":[{"unit":1},{"unit":2}]}""",
+                    )
+                    path.startsWith("/api/v1/works/72/units?") -> seasonTwoReply()
+                    path.startsWith("/api/v1/works/73/units?") -> json("""{"units":[{"unit":1}]}""")
                     path == "/api/v1/series/7/season/2" -> seasonTwoReply()
                     path.startsWith("/api/v1/series/") && path.endsWith("/segments") -> segmentsReply()
                     // A movie that stays buffering for as long as the test runs.
@@ -605,8 +615,8 @@ class ShellSeamTest {
     fun aBlockedAutoPlaySourceFallsBackToTheNextOne() {
         resolveReply = {
             json(
-                """{"auto_play":{"id":"bad","direct_url":"http://10.0.0.9/a.mkv"},
-                    "candidates":[{"id":"good","direct_url":"${server.url("/movie.mp4")}"}]}""",
+                """{"auto_play":{"id":"bad","cached":true,"score":200,"direct_url":"http://10.0.0.9/a.mkv"},
+                    "candidates":[{"id":"good","cached":true,"score":100,"direct_url":"${server.url("/movie.mp4")}"}]}""",
             )
         }
         command("""{"cmd":"play_media","media_id":"movie:7"}""")
@@ -2472,6 +2482,215 @@ class ShellSeamTest {
         await("newer playback started") {
             activity.playbackMode == VelvetPlaybackController.Mode.MEDIA && playbackController.session != null
         }
+    }
+
+    private fun remoteWire(wire: String) {
+        activity.onRemoteCommand(requireNotNull(RemoteCommand.parse(wire, "fixture-tv")))
+    }
+
+    @Test
+    fun namedSourceHonorsHandoffStart() {
+        resolveReply = {
+            json("""{"auto_play":null,"candidates":[{"id":"alternative","direct_url":"${server.url("/movie.mp4")}"}]}""")
+        }
+        remoteWire("""{"target_device_id":"fixture-tv","type":"play_media","media_id":"movie:9001","stream_id":"alternative","start_secs":600}""")
+        await("named source started") { playback.session != null }
+        assertEquals(600.0, playback.snapshot().positionSecs, 0.5)
+    }
+
+    @Test
+    fun phoneStartOverPreservesBookmarkOnEarlyExit() = checkPhoneRestart(false)
+
+    @Test
+    fun phoneStartOverSurvivesPickerWithBookmark() = checkPhoneRestart(true)
+
+    private fun checkPhoneRestart(picker: Boolean) {
+        val home = """{"rails":[{"id":"continue_watching","section":"movies","items":[
+            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Feature",
+             "progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}
+        ]}]}"""
+        activity.onHome(home, JSONObject(home), false)
+        resolveReply = if (picker) {
+            { json("""{"candidates":[{"id":"manual","direct_url":"${server.url("/movie.mp4")}"}]}""") }
+        } else ::playableResolve
+        remoteWire("""{"target_device_id":"fixture-tv","type":"play_media","media_id":"movie:9001","start_secs":0}""")
+        if (picker) {
+            await("source chooser") { engine.streams.isNotEmpty() }
+            val id = engine.streams.single().getLong("resolve_id")
+            command("""{"cmd":"play_stream","stream_id":"manual","resolve_id":$id}""")
+        }
+        await("phone restart") { playback.session != null }
+        assertEquals(0.0, playback.snapshot().positionSecs, 0.5)
+        val session = playback.session!!
+        assertEquals(1846.0, session.protectedBookmarkSecs, 0.001)
+        requests.clear()
+        activity.onMediaClosing(session, 15.0, 7260.0, ended = false)
+        settle()
+        val reports = requests.filter { it.first == "POST /api/v1/progress" }
+            .map { JSONObject(it.second).getDouble("position_secs") }
+        assertTrue("unexpected progress reports $reports", reports.isEmpty())
+    }
+
+    @Test
+    fun noAutomaticRetryOfUncachedPrintAfterDecoderFailure() {
+        resolveReply = {
+            json("""{"auto_play":{"id":"primary","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":400},
+                "candidates":[{"id":"primary","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":400},
+                {"id":"cold","info_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cached":false,"score":300}]}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+        await("playing") { playback.session != null && engine.playback?.playing == true }
+        requests.clear()
+        playerListener.onPlayerError(PlaybackException("decode", null, PlaybackException.ERROR_CODE_DECODING_FAILED))
+        await("decoder failure ends playback") { playback.mode == VelvetPlaybackController.Mode.IDLE }
+        val retries = requests.filter { it.first == "POST /api/v1/streams/play" }
+            .map { JSONObject(it.second).optString("stream_id") }
+        assertEquals(emptyList<String>(), retries)
+        remoteWire("""{"target_device_id":"fixture-tv","type":"play_media","media_id":"series:7","season":1,"episode":1,"stream_id":"cold"}""")
+        await("manual selection") { saw("POST /api/v1/streams/play") }
+        val play = requests.single { it.first == "POST /api/v1/streams/play" }
+        assertEquals("cold", JSONObject(play.second).getString("stream_id"))
+    }
+
+    @Test
+    fun remoteStopCancelsAnOutstandingResolve() {
+        val gate = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        resolveReply = {
+            check(gate.await(30, TimeUnit.SECONDS))
+            returned.countDown()
+            playableResolve()
+        }
+        try {
+            remoteWire("""{"target_device_id":"fixture-tv","type":"play_media","media_id":"series:7","season":1,"episode":1,"start_secs":600}""")
+            await("pending resolve") { saw("POST /api/v1/streams/resolve") }
+            remoteWire("""{"target_device_id":"fixture-tv","type":"playback_control","action":"stop"}""")
+        } finally {
+            gate.countDown()
+        }
+        await("reply") { returned.count == 0L }
+        settle()
+        assertNull(playback.session)
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        assertTrue(engine.playbackStates.none { it.playing })
+    }
+
+    @Test
+    fun lateSeasonCannotReplaceNewerSelection() = checkSeasonOrder("series:7", 3)
+
+    @Test
+    fun latePartCannotReplaceNewerWorkSelection() = checkSeasonOrder("work:71", 3)
+
+    @Test
+    fun returningToCachedSeasonSupersedesPendingLoad() = checkSeasonOrder("series:7", 1)
+
+    @Test
+    fun returningToCachedWorkPartSupersedesPendingLoad() = checkSeasonOrder("work:71", 1)
+
+    private fun checkSeasonOrder(mediaId: String, last: Int) {
+        val work = mediaId == "work:71"
+        val home = """{"rails":[{"id":"popular","items":[
+            {"id":"work:71","work_id":71,"kind":"anime","title":"Show"}]}]}"""
+        activity.onHome(home, JSONObject(home), false)
+        series7Reply = { json("""{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"Show"},
+            "seasons":[{"season_number":1,"episode_count":2},{"season_number":2,"episode_count":1},
+            {"season_number":3,"episode_count":1}],"active_season":1,
+            "episodes":[{"season":1,"episode":1},{"season":1,"episode":2}]}""") }
+        resolveReply = ::playableResolve
+        command("""{"cmd":"play_media","media_id":"$mediaId","season":1,"episode":1}""")
+        await("queue populated") { engine.playbackQueues.any { it.optJSONArray("episodes")?.length() == 2 } }
+        val queue = MainActivity::class.java.getDeclaredField("playbackQueue").run {
+            isAccessible = true
+            get(activity) as PlaybackSeriesQueue
+        }
+        fun select(season: Int) = command(
+            """{"cmd":"load_playback_season","media_id":"$mediaId","season":$season}""",
+        )
+        val gate = CountDownLatch(1)
+        if (last == 1) {
+            select(3)
+            await("away from initial season") { queue.loadedSeason == 3 }
+        }
+        val started = CountDownLatch(1)
+        seasonTwoReply = {
+            started.countDown()
+            check(gate.await(30, TimeUnit.SECONDS))
+            json(if (work) """{"units":[{"unit":1}]}""" else SEASON_TWO)
+        }
+        try {
+            select(2)
+            await("pending season two") { started.count == 0L }
+            select(last)
+            await("latest selection") { engine.playbackQueues.last().optInt("loaded_season") == last }
+        } finally {
+            gate.countDown()
+        }
+        await("late reply cached") { queue.episodesFor(2).isNotEmpty() }
+        assertEquals(last, engine.playbackQueues.last().getInt("loaded_season"))
+        select(2)
+        assertEquals(2, engine.playbackQueues.last().getInt("loaded_season"))
+        val route = if (work) "/works/72/units" else "/series/7/season/2"
+        assertEquals(1, requests.count { route in it.first })
+    }
+
+    @Test
+    fun specialsAndExplicitHandoffSurvivePlaybackLaunch() {
+        resolveReply = { json("""{"candidates":[{"id":"one","provider":"test"}]}""") }
+        remoteWire("""{"target_device_id":"fixture-tv","type":"play_media","media_id":"series:7","season":0,"episode":1,"stream_id":"one","start_secs":600}""")
+        await("playing special") { playback.session != null }
+        assertEquals(0, resolveBodies().single().getInt("season"))
+        val play = JSONObject(requests.single { it.first == "POST /api/v1/streams/play" }.second)
+        assertEquals(0, play.getInt("season"))
+        assertEquals(1, play.getInt("episode"))
+        assertEquals(600.0, play.getDouble("start_secs"), 0.001)
+        assertEquals(0, playback.session!!.context!!.season)
+        assertEquals(600.0, playback.snapshot().positionSecs, 0.5)
+    }
+
+    @Test
+    fun handoffStartSurvivesTheFallbackPicker() {
+        resolveReply = {
+            json("""{"auto_play":null,"candidates":[{"id":"alternative","direct_url":"${server.url("/movie.mp4")}"},{"id":"next","direct_url":"${server.url("/movie.mp4?next")}"}]}""")
+        }
+        remoteWire("""{"target_device_id":"fixture-tv","type":"play_media","media_id":"movie:9001","start_secs":600}""")
+        await("source chooser") { engine.streams.isNotEmpty() }
+        val resolveId = engine.streams.single().getLong("resolve_id")
+        command(
+            """{"cmd":"play_stream","stream_id":"alternative","url":"${server.url("/movie.mp4")}","title":"Film","badge":"HD","resolve_id":$resolveId}""",
+        )
+        await("manual choice started") { playback.session != null }
+        assertEquals(600.0, playback.snapshot().positionSecs, 0.5)
+        playback.seekTo(725.0)
+        command("""{"cmd":"play_stream","stream_id":"next","resolve_id":$resolveId}""")
+        await("live switch") { playback.session?.url?.endsWith("?next") == true }
+        assertEquals(725.0, playback.snapshot().positionSecs, 0.5)
+    }
+
+    @Test
+    fun stopAfterResolveReleasesLatePlayExactlyOnce() {
+        resolveReply = {
+            json("""{"auto_play":{"id":"chosen","cached":true,"score":400},"candidates":[]}""")
+        }
+        val gate = CountDownLatch(1)
+        playStreamReply = {
+            check(gate.await(30, TimeUnit.SECONDS))
+            json("""{"direct_url":"${server.url("/movie.mp4")}","lease_id":"late-lease"}""")
+        }
+        try {
+            remoteWire("""{"target_device_id":"fixture-tv","type":"play_media","media_id":"movie:9001","start_secs":600}""")
+            await("play in flight") { saw("POST /api/v1/streams/play") }
+            remoteWire("""{"target_device_id":"fixture-tv","type":"playback_control","action":"stop"}""")
+        } finally {
+            gate.countDown()
+        }
+        await("lease released") { saw("POST /api/v1/streams/release") }
+        settle()
+        val releases = requests.filter { it.first == "POST /api/v1/streams/release" }
+            .map { JSONObject(it.second).getString("lease_id") }
+        assertEquals(listOf("late-lease"), releases)
+        assertNull(playback.session)
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        assertTrue(engine.playbackStates.none { it.playing })
     }
 
     private companion object {
