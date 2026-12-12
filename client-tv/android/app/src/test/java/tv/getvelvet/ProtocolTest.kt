@@ -268,27 +268,42 @@ class ProtocolTest {
     }
 
     @Test
+    fun automaticFallbackRequiresPositiveCachedNonVetoedCandidate() {
+        val candidates = listOf(
+            """{"id":"cold","score":10,"cached":false}""",
+            """{"id":"unknown","score":10}""",
+            """{"id":"unranked","cached":true}""",
+            """{"id":"zero","score":0,"cached":true}""",
+            """{"id":"penalized","score":-1,"cached":true}""",
+            """{"id":"veto","score":10,"cached":true,"veto":8}""",
+            """{"id":"ready","score":1,"cached":true}""",
+        ).map { JSONObject(it) }
+        val picks = StreamPayloads.selectAutoPlayFallbacks(null, candidates, maxFallbacks = 1)
+        assertEquals("ready", picks.single().getString("id"))
+    }
+
+    @Test
     fun selectAutoPlayFallbacksDeduplicatesByContentHashAndDirectUrl() {
         val primary = JSONObject(
-            """{"id":"torz:aaaa","info_hash":"aaaa","debrid_provider":"premiumize"}""",
+            """{"cached":true,"score":100,"id":"torz:aaaa","info_hash":"aaaa","debrid_provider":"premiumize"}""",
         )
         val candidates = listOf(
             primary,
             // Stereoscopic prints remain selectable manually, but do not consume a fallback slot.
-            JSONObject("""{"id":"stereo","score":-2147483648}"""),
+            JSONObject("""{"cached":true,"id":"stereo","score":-2147483648}"""),
             // Same torrent hash + debrid provider from another scraper (with file_idx): must be skipped.
-            JSONObject("""{"id":"torrentio:aaaa:0","info_hash":"AAAA","file_idx":0,"debrid_provider":"premiumize"}"""),
+            JSONObject("""{"cached":true,"score":100,"id":"torrentio:aaaa:0","info_hash":"AAAA","file_idx":0,"debrid_provider":"premiumize"}"""),
             // Unique torrent hash #2.
-            JSONObject("""{"id":"torz:bbbb","info_hash":"bbbb","debrid_provider":"premiumize"}"""),
+            JSONObject("""{"cached":true,"score":100,"id":"torz:bbbb","info_hash":"bbbb","debrid_provider":"premiumize"}"""),
             // Duplicate of #2 from torrentio: must be skipped.
-            JSONObject("""{"id":"torrentio:bbbb:0","info_hash":"bbbb","file_idx":0,"debrid_provider":"premiumize"}"""),
+            JSONObject("""{"cached":true,"score":100,"id":"torrentio:bbbb:0","info_hash":"bbbb","file_idx":0,"debrid_provider":"premiumize"}"""),
             // Same hash as primary on a DIFFERENT debrid provider: valid CDN failover, keep.
-            JSONObject("""{"id":"torz:aaaa:rd","info_hash":"aaaa","debrid_provider":"realdebrid"}"""),
+            JSONObject("""{"cached":true,"score":100,"id":"torz:aaaa:rd","info_hash":"aaaa","debrid_provider":"realdebrid"}"""),
             // Direct URL candidate + duplicate direct URL under a different id.
-            JSONObject("""{"id":"direct-1","direct_url":"https://cdn.example/video.mkv"}"""),
-            JSONObject("""{"id":"direct-2","direct_url":"https://cdn.example/video.mkv"}"""),
+            JSONObject("""{"cached":true,"score":100,"id":"direct-1","direct_url":"https://cdn.example/video.mkv"}"""),
+            JSONObject("""{"cached":true,"score":100,"id":"direct-2","direct_url":"https://cdn.example/video.mkv"}"""),
             // Extra unique candidate beyond maxFallbacks=3.
-            JSONObject("""{"id":"torz:cccc","info_hash":"cccc","debrid_provider":"premiumize"}"""),
+            JSONObject("""{"cached":true,"score":100,"id":"torz:cccc","info_hash":"cccc","debrid_provider":"premiumize"}"""),
         )
 
         val picked = StreamPayloads.selectAutoPlayFallbacks(primary, candidates, maxFallbacks = 3)
@@ -299,12 +314,12 @@ class ProtocolTest {
 
         // Distinct explicit file_idx entries in a multi-file torrent must NOT be dropped as duplicates.
         val packPrimary = JSONObject(
-            """{"id":"torrentio:pack:1","info_hash":"packhash","file_idx":1,"debrid_provider":"realdebrid"}""",
+            """{"cached":true,"score":100,"id":"torrentio:pack:1","info_hash":"packhash","file_idx":1,"debrid_provider":"realdebrid"}""",
         )
         val packCandidates = listOf(
             packPrimary,
-            JSONObject("""{"id":"comet:pack:1","info_hash":"PACKHASH","file_idx":1,"debrid_provider":"realdebrid"}"""),
-            JSONObject("""{"id":"torrentio:pack:2","info_hash":"packhash","file_idx":2,"debrid_provider":"realdebrid"}"""),
+            JSONObject("""{"cached":true,"score":100,"id":"comet:pack:1","info_hash":"PACKHASH","file_idx":1,"debrid_provider":"realdebrid"}"""),
+            JSONObject("""{"cached":true,"score":100,"id":"torrentio:pack:2","info_hash":"packhash","file_idx":2,"debrid_provider":"realdebrid"}"""),
         )
         val packPicked = StreamPayloads.selectAutoPlayFallbacks(packPrimary, packCandidates, maxFallbacks = 3)
         assertEquals(listOf("torrentio:pack:2"), packPicked.map { it.getString("id") })

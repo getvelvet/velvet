@@ -1504,9 +1504,8 @@ object StreamPayloads {
         val picked = ArrayList<JSONObject>(maxFallbacks)
         for (candidate in candidates) {
             if (picked.size >= maxFallbacks) break
-            // The Goose ranker reserves Int.MIN_VALUE for stereoscopic prints and `veto != 0` for
-            // hardware-unplayable streams (e.g. Hi10P on devices without HW High10 decode).
-            if (candidate.optInt("score") == Int.MIN_VALUE) continue
+            // Match Brain auto-play eligibility. Manual picks still see the full response.
+            if (!candidate.optBoolean("cached") || candidate.optInt("score", 0) <= 0) continue
             if (candidate.optInt("veto", 0) != 0) continue
             val id = candidate.str("id") ?: continue
             val url = directUrlKey(candidate)
