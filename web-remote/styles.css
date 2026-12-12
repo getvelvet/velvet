@@ -2716,68 +2716,78 @@ button {
 
 .segmented {
   position: relative;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: stretch;
   gap: 4px;
   padding: 4px;
   border-radius: 16px;
   background: var(--surface);
   border: 1px solid var(--divider);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-padding-inline: 4px;
+  scrollbar-width: none;
+  --thumb-x: 0px;
+  --thumb-y: 0px;
+  --thumb-w: 0px;
+  --thumb-h: 0px;
+  --thumb-o: 0;
 }
+.segmented::-webkit-scrollbar { display: none; }
 .segmented::before {
   content: "";
   position: absolute;
-  top: 4px;
-  bottom: 4px;
-  left: 4px;
-  width: calc((100% - 20px) / 4);
+  top: 0;
+  left: 0;
+  width: var(--thumb-w);
+  height: var(--thumb-h);
   border-radius: 12px;
-  background: var(--control);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--dye-line) 46%, transparent) inset;
+  background: color-mix(in srgb, var(--dye-with) 26%, var(--control));
+  box-shadow:
+    inset 0 1px 0 rgb(233 218 187 / 0.2),
+    inset 0 0 0 1px color-mix(in srgb, var(--dye-line) 58%, transparent);
   pointer-events: none;
-  transform: translateX(0);
-  transition: transform 240ms var(--ease-in-out);
-}
-.segmented:has(> [data-section="tv"][aria-checked="true"])::before {
-  transform: translateX(calc(100% + 4px));
-}
-.segmented:has(> [data-section="anime"][aria-checked="true"])::before {
-  transform: translateX(calc(200% + 8px));
-}
-.segmented:has(> [data-section="saved"][aria-checked="true"])::before {
-  transform: translateX(calc(300% + 12px));
-}
-/* A fifth section (opt-in Wrestling) only when it is shown; hidden, the four-up control stays Movies · Series · Anime · Saved. */
-.segmented:has(> #browse-section-wrestling:not([hidden])) { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-.segmented:has(> #browse-section-wrestling:not([hidden]))::before { width: calc((100% - 24px) / 5); }
-.segmented:has(> #browse-section-wrestling:not([hidden])) [role="radio"] { font-size: 13px; padding: 0 2px; }
-.segmented:has(> #browse-section-wrestling:not([hidden])[aria-checked="true"])::before {
-  transform: translateX(calc(300% + 12px));
-}
-.segmented:has(> #browse-section-wrestling:not([hidden])):has(> [data-section="saved"][aria-checked="true"])::before {
-  transform: translateX(calc(400% + 16px));
+  opacity: var(--thumb-o);
+  transform: translate3d(var(--thumb-x), var(--thumb-y), 0);
+  transition:
+    transform 220ms var(--ease-in-out),
+    width 220ms var(--ease-in-out),
+    height 220ms var(--ease-in-out),
+    opacity 160ms var(--ease-out);
 }
 .segmented [role="radio"] {
   position: relative;
   z-index: 1;
+  flex: 1 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-width: 0;
   min-height: 44px;
-  padding: 0 4px;
+  padding: 0 10px;
   border-radius: 12px;
   color: var(--muted);
   font: 600 14.5px/1 var(--font-display);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  transition: color var(--release) var(--ease-out);
+  touch-action: manipulation;
+  transition: color var(--release) var(--ease-out), transform var(--press) var(--ease-out);
+}
+/* When opt-in Wrestling makes five sections, tighten type/padding so all five fit on one row without truncation. */
+.segmented:has(> #browse-section-wrestling:not([hidden])) [role="radio"] {
+  font-size: 13.5px;
+  padding: 0 7px;
 }
 .segmented [role="radio"][aria-checked="true"] { color: var(--text); }
-@supports not selector(:has(*)) {
-  .segmented::before { display: none; }
-  .segmented [role="radio"][aria-checked="true"] {
-    background: var(--control);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--dye-line) 46%, transparent) inset;
-  }
+.segmented [role="radio"]:active { transform: scale(var(--press-md)); transition-duration: 0ms; }
+.segmented [role="radio"]:focus-visible { outline-offset: -2px; }
+/* Before JS measures (or if unmeasured), paint the active pill directly on the single checked button. */
+.segmented:not([data-thumb-measured="true"])::before { display: none; }
+.segmented:not([data-thumb-measured="true"]) [role="radio"][aria-checked="true"] {
+  background: color-mix(in srgb, var(--dye-with) 26%, var(--control));
+  box-shadow:
+    inset 0 1px 0 rgb(233 218 187 / 0.2),
+    inset 0 0 0 1px color-mix(in srgb, var(--dye-line) 58%, transparent);
 }
 
 .eyebrow {
@@ -4314,6 +4324,7 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
 /* ---------- Keyboard never animates (Emil invariant) ---------- */
 html[data-input="key"] .modebar::before,
 html[data-input="key"] .segmented::before,
+html[data-input="key"] .segmented [role="radio"],
 html[data-input="key"] .pad-switch [role="radio"],
 html[data-input="key"] .sleep-pill,
 html[data-input="key"] .source-seg-btn,

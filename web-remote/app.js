@@ -5596,8 +5596,16 @@
       if (bar && typeof bar.getBoundingClientRect === "function") {
         new ResizeObserver(() => syncModebarThumb()).observe(bar);
       }
+      const sections = $("browse-sections");
+      if (sections && typeof sections.getBoundingClientRect === "function") {
+        new ResizeObserver(() => syncBrowseSectionThumb()).observe(sections);
+      }
     } catch { /* ignore unsupported observer target */ }
   }
+  document.fonts?.ready?.then?.(() => {
+    syncModebarThumb();
+    syncBrowseSectionThumb();
+  });
 
   function setMode(mode) {
     const next = mode === "browse" ? "browse" : "remote";
@@ -5618,6 +5626,8 @@
     syncModebar();
     if (next === "browse") {
       // A hop to the remote to pause shouldn't lose your place in the grid.
+      syncBrowseSectionRadios(browse.section);
+      syncBrowseSectionThumb();
       window.scrollTo?.(0, browse.scrollY || 0);
       if (!browse.loaded) loadBrowse();
       else loadContinue();
@@ -5758,16 +5768,46 @@
     return li;
   }
 
+  function syncBrowseSectionRadios(section = browse.section) {
+    const seg = $("browse-sections");
+    for (const button of seg?.children || []) {
+      const checked = !button.hidden && button.dataset?.section === section;
+      button.setAttribute?.("aria-checked", String(checked));
+      button.tabIndex = checked ? 0 : -1;
+    }
+  }
+
+  function syncBrowseSectionThumb({ scroll = false } = {}) {
+    const seg = $("browse-sections");
+    if (!seg) return;
+    const radios = [...(seg.children || [])].filter((button) => !button.hidden);
+    const active = radios.find((button) => button.getAttribute?.("aria-checked") === "true") || radios[0];
+    const segBox = seg.getBoundingClientRect?.();
+    const btnBox = active?.getBoundingClientRect?.();
+    if (!segBox || !btnBox || !btnBox.width || !btnBox.height) {
+      if (seg.dataset) seg.dataset.thumbMeasured = "false";
+      return;
+    }
+    const x = btnBox.left - segBox.left - (seg.clientLeft || 0) + (seg.scrollLeft || 0);
+    const y = btnBox.top - segBox.top - (seg.clientTop || 0) + (seg.scrollTop || 0);
+    seg.style?.setProperty?.("--thumb-x", `${x.toFixed(1)}px`);
+    seg.style?.setProperty?.("--thumb-y", `${y.toFixed(1)}px`);
+    seg.style?.setProperty?.("--thumb-w", `${btnBox.width.toFixed(1)}px`);
+    seg.style?.setProperty?.("--thumb-h", `${btnBox.height.toFixed(1)}px`);
+    seg.style?.setProperty?.("--thumb-o", "1");
+    if (seg.dataset) seg.dataset.thumbMeasured = "true";
+    if (scroll && seg.scrollWidth > seg.clientWidth) {
+      active.scrollIntoView?.({ block: "nearest", inline: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
+    }
+  }
+
   function selectSection(section, { force = false } = {}) {
     if (!BROWSE_SECTIONS[section]) return;
     if (section === "wrestling" && !wrestling.enabled) return;
     if (!force && section === browse.section && browse.groupKey) return;
     browse.section = section;
-    for (const button of $("browse-sections").children) {
-      const checked = button.dataset.section === section;
-      button.setAttribute("aria-checked", String(checked));
-      button.tabIndex = checked ? 0 : -1;
-    }
+    syncBrowseSectionRadios(section);
+    syncBrowseSectionThumb({ scroll: true });
     const groups = shelfGroupsFor(section, browse.categories, { lightsOut: savedLightsOut(), includeHistory: true });
     const remembered = browse.selection.get(section);
     const group = groups.find((g) => g.key === remembered?.groupKey) || groups[0];
@@ -6028,6 +6068,7 @@
     applyWrestling,
     setWrestlingEnabled,
     selectSection,
+    syncBrowseSectionThumb,
     wrestlingView: () => ({ enabled: wrestling.enabled, rev: wrestling.rev, known: wrestling.known }),
     browseView: () => ({ section: browse.section, loaded: browse.loaded, sections: [...new Set(browse.categories.map((c) => c.section))] }),
   };
@@ -6154,6 +6195,8 @@
 
   function renderWrestling() {
     $("browse-section-wrestling").hidden = !wrestling.enabled;
+    syncBrowseSectionRadios(browse.section);
+    syncBrowseSectionThumb();
     const toggle = $("setup-wrestling");
     toggle.setAttribute("aria-checked", String(wrestling.enabled));
     toggle.disabled = wrestling.pending;
