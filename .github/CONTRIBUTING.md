@@ -32,6 +32,10 @@ Start a [GitHub Discussion](https://github.com/getvelvet/velvet/discussions) and
 
 An unsolicited large PR in one of these categories may be closed without review. That's about review capacity, not the quality of your work.
 
+### Reporting Bugs
+
+Use the [bug report form](https://github.com/getvelvet/velvet/issues/new?template=bug_report.yml). It asks for your install method, Velvet version, and sanitized `doctor` output: `velvet-brain doctor --json` on a native install, or `docker exec <container> velvet-brain doctor --json` for Docker. If you or your agent file from the CLI instead (`gh issue create`), add the `bug` label and include the same details. Never paste secrets, tokens, or addon URLs.
+
 ### PR Hygiene
 
 - **One problem per PR.** Include everything the fix needs (code, tests, docs) and nothing else. Cleanups, refactors, and a second fix go in their own PRs.
