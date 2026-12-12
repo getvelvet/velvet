@@ -1591,7 +1591,7 @@ impl VelvetDb {
             return Ok(None);
         };
         let payload: String = row.get(0)?;
-        let mut item: MediaItem = serde_json::from_str(&payload)
+        let mut item = decode_catalog_item(&payload)
             .with_context(|| format!("catalog item {id} contains invalid JSON"))?;
         self.stamp_saved_item(&mut item);
         Ok(Some(item))
@@ -1631,7 +1631,7 @@ impl VelvetDb {
             while let Some(row) = rows.next().await? {
                 let id: String = row.get(0)?;
                 if let Ok(payload) = row.get::<String>(1)
-                    && let Ok(item) = serde_json::from_str(&payload)
+                    && let Ok(item) = decode_catalog_item(&payload)
                 {
                     out.insert(id, item);
                 } else {
@@ -1674,7 +1674,7 @@ impl VelvetDb {
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
             let payload: String = row.get(0)?;
-            out.push(serde_json::from_str(&payload).context("catalog item contains invalid JSON")?);
+            out.push(decode_catalog_item(&payload).context("catalog item contains invalid JSON")?);
         }
         Ok(out)
     }
@@ -1852,10 +1852,12 @@ impl VelvetDb {
         let mut rails = Vec::new();
         while let Some(row) = rows.next().await? {
             let payload: String = row.get(0)?;
-            rails.push(
-                serde_json::from_str::<HomeRail>(&payload)
-                    .context("catalog rail contains invalid JSON")?,
-            );
+            let mut rail = serde_json::from_str::<HomeRail>(&payload)
+                .context("catalog rail contains invalid JSON")?;
+            for item in &mut rail.items {
+                clear_catalog_progress(item);
+            }
+            rails.push(rail);
         }
         let rails = Arc::new(rails);
         *write(&self.cache.rails) = Some(rails.clone());
@@ -3208,15 +3210,13 @@ impl VelvetDb {
         } else {
             payloads.get(title_key).map(|p| (title_key.to_string(), p))
         };
-        catalog_entry.and_then(
-            |(id, payload)| match serde_json::from_str::<MediaItem>(payload) {
-                Ok(item) => Some(item),
-                Err(err) => {
-                    tracing::warn!(%id, error = %err, "skipping malformed history catalog payload");
-                    None
-                }
-            },
-        )
+        catalog_entry.and_then(|(id, payload)| match decode_catalog_item(payload) {
+            Ok(item) => Some(item),
+            Err(err) => {
+                tracing::warn!(%id, error = %err, "skipping malformed history catalog payload");
+                None
+            }
+        })
     }
 
     fn materialize_history_entry(
@@ -4603,6 +4603,20 @@ async fn commit_or_rollback(conn: &Connection, context: &'static str) -> Result<
     Ok(())
 }
 
+// Older payloads can contain a whole Saved or Continue Watching card.
+// Only the history projection can supply these fields, including after undo.
+fn clear_catalog_progress(item: &mut MediaItem) {
+    item.progress = None;
+    item.watched = false;
+    item.up_next = None;
+}
+
+fn decode_catalog_item(payload: &str) -> serde_json::Result<MediaItem> {
+    let mut item = serde_json::from_str(payload)?;
+    clear_catalog_progress(&mut item);
+    Ok(item)
+}
+
 /// Upsert catalog items on an already-locked connection, merging each incoming
 /// item with any stored row (one batched `SELECT ... IN (...)` per chunk) and
 /// returning the merged items in input order.
@@ -4672,9 +4686,7 @@ async fn upsert_catalog_items_conn(
             Some(existing) => merge_catalog_item(existing, item.clone()),
             None => item.clone(),
         };
-        merged.up_next = None;
-        merged.progress = None;
-        merged.watched = false;
+        clear_catalog_progress(&mut merged);
         if item.rating_source == Some(velvet_proto::RatingSource::Tmdb)
             && let Some(tmdb) = item.ids.tmdb
         {

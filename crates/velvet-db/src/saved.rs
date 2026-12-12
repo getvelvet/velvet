@@ -843,6 +843,19 @@ mod tests {
                 .progress
                 .is_none()
         );
+        {
+            let conn = db.lock_conn().await.unwrap();
+            let mut rows = conn
+                .query(
+                    "SELECT payload FROM catalog_items WHERE id = ?1",
+                    (p.media_id.clone(),),
+                )
+                .await
+                .unwrap();
+            let payload: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+            let stored: MediaItem = serde_json::from_str(&payload).unwrap();
+            assert!(stored.progress.is_none());
+        }
         // Simulate a payload written by an older build.
         db.lock_write_conn()
             .await
@@ -866,6 +879,14 @@ mod tests {
                 .is_none()
         );
         let (cards, _) = db.saved_items("all", 1, 2).await.unwrap();
-        assert_eq!(cards[0].progress.as_ref().map(|p| p.position_secs), None);
+        assert!(cards[0].progress.is_none());
+        assert!(
+            db.get_catalog_item(&p.media_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .progress
+                .is_none()
+        );
     }
 }
