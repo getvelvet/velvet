@@ -48,6 +48,9 @@ use url::{Host, Url};
 use velvet_proto::net::{is_local_hostname, is_public_ip};
 use velvet_proto::{AddonInfo, MediaKind, ProviderStatus};
 
+mod stream_data;
+use stream_data::{LenientObject, Signal, StreamData};
+
 use crate::bindings::wit_types;
 use crate::transport::{HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, identity_encoded};
 
@@ -1127,6 +1130,7 @@ impl StremioAddon {
         )
         .await?;
         let decoded = decode_streams(&body)?;
+        drop(body);
         let mut torrents = parse_streams(&self.id, &decoded, episode);
         for stream in &mut torrents {
             stream.direct_url = None;
@@ -1155,15 +1159,20 @@ const SAMPLE_IMDB: &str = "tt0111161";
 /// resolves through its own debrid plugins; `links` are debrid-mode
 /// playback links played through the addon (tickets); anything else
 /// (notices, unreachable links) is not playable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct StreamSample {
     pub streams: usize,
     pub torrents: usize,
     pub links: usize,
+    pub nzb_only: usize,
+    pub login: usize,
+    pub base_url_mismatch: usize,
+    pub no_size: usize,
+    /// Includes malformed and overlong links. No DNS lookup is attempted.
+    pub unreachable: usize,
 }
 
-/// Scrape [`SAMPLE_IMDB`] once to tell whether the addon returns torrents
-/// (usable) or only debrid playback links (P2P/torrent mode needed).
+/// Count streams for [`SAMPLE_IMDB`] without requesting a playback URL.
 pub(crate) async fn sample_streams(
     transport: &dyn HttpTransport,
     url: &AddonUrl,
@@ -1183,11 +1192,23 @@ pub(crate) async fn sample_streams(
     )
     .await?;
     let response = decode_streams(&body)?;
-    Ok(StreamSample {
+    drop(body);
+    let mut sample = StreamSample {
         streams: response.total,
         torrents: response.streams.len(),
-        links: parse_playback_links("sample", &response, url, scope, false).len(),
-    })
+        nzb_only: response.nzb_only,
+        ..Default::default()
+    };
+    for stream in &response.links {
+        match playback_link("sample", stream, url, scope, false) {
+            Ok(_) => sample.links += 1,
+            Err(LinkDrop::Login) => sample.login += 1,
+            Err(LinkDrop::BaseUrlMismatch) => sample.base_url_mismatch += 1,
+            Err(LinkDrop::NoSize) => sample.no_size += 1,
+            Err(LinkDrop::Unreachable) => sample.unreachable += 1,
+        }
+    }
+    Ok(sample)
 }
 
 /// Outcome of a manifest probe.
@@ -1276,7 +1297,10 @@ pub(crate) struct WireStream {
     title: Option<String>,
     description: Option<String>,
     info_hash: Option<String>,
-    url: Option<String>,
+    url: Option<WireLink>,
+    has_nzb: bool,
+    has_servers: bool,
+    data: StreamData,
     file_idx: Option<f64>,
     hint_filename: Option<String>,
     hint_video_size: Option<f64>,
@@ -1288,6 +1312,7 @@ pub(crate) struct WireResponse {
     streams: Vec<WireStream>,
     /// Up to MAX_ADDON_LINKS url-only entries (debrid playback links).
     links: Vec<WireStream>,
+    nzb_only: usize,
     /// Every element of the `streams` array.
     total: usize,
 }
@@ -1467,7 +1492,17 @@ impl<'de> Deserialize<'de> for MaybeStream {
                         "title" => s.title = map.next_value::<LenientStr>()?.0,
                         "description" => s.description = map.next_value::<LenientStr>()?.0,
                         "infoHash" => s.info_hash = map.next_value::<LenientStr>()?.0,
-                        "url" => s.url = map.next_value::<LenientStr>()?.0,
+                        "url" => {
+                            s.url = map
+                                .next_value::<LenientStr>()?
+                                .0
+                                .map(|raw| WireLink(parse_link(&raw, MAX_LINK_BYTES)))
+                        }
+                        "nzbUrl" => s.has_nzb = map.next_value::<Signal>()?.is_string(),
+                        "servers" => {
+                            s.has_servers = matches!(map.next_value()?, Signal::NonemptyArray)
+                        }
+                        "streamData" => s.data = map.next_value::<LenientObject<StreamData>>()?.0,
                         "fileIdx" => s.file_idx = map.next_value::<LenientNum>()?.0,
                         "behaviorHints" => {
                             let WireHints(filename, size) = map.next_value()?;
@@ -1531,6 +1566,9 @@ impl<'de> Deserialize<'de> for WireStreamList {
                                 if out.links.len() < MAX_ADDON_LINKS {
                                     out.links.push(stream);
                                 }
+                            }
+                            Some(MaybeStream(Some(stream))) if stream.has_nzb => {
+                                out.nzb_only += 1;
                             }
                             Some(_) => {}
                         }
@@ -1864,7 +1902,11 @@ fn describe(provider: &str, s: &WireStream, episode: bool) -> (wit_types::RawStr
         filename,
         info_hash: s.info_hash.as_deref().map(str::to_ascii_lowercase),
         file_idx: non_negative(s.file_idx).map(|n| n as u32),
-        direct_url: s.url.clone(),
+        direct_url: s
+            .url
+            .as_ref()
+            .and_then(|link| link.0.as_ref().ok())
+            .map(Url::to_string),
         size_bytes,
         seeders,
         cached_hint,
@@ -1943,12 +1985,40 @@ pub(crate) fn admit_link(
     raw: &str,
     max_bytes: usize,
 ) -> Option<Url> {
-    if raw.len() > max_bytes {
-        return None;
+    let url = parse_link(raw, max_bytes).ok()?;
+    link_reachable(&url, link_scope(base, scope, &url)).then_some(url)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LinkDrop {
+    Login,
+    BaseUrlMismatch,
+    Unreachable,
+    NoSize,
+}
+
+#[derive(Clone, PartialEq)]
+struct WireLink(Result<Url, LinkDrop>);
+
+impl std::fmt::Debug for WireLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WireLink(..)")
     }
-    let url = Url::parse(raw).ok()?;
-    let scope = link_scope(base, scope, &url);
-    (url.as_str().len() <= max_bytes && link_reachable(&url, scope)).then_some(url)
+}
+
+// Discard userinfo even on hash entries, before retaining a wire stream.
+fn parse_link(raw: &str, max_bytes: usize) -> Result<Url, LinkDrop> {
+    if raw.len() > max_bytes {
+        return Err(LinkDrop::Unreachable);
+    }
+    let url = Url::parse(raw).map_err(|_| LinkDrop::Unreachable)?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(LinkDrop::Login);
+    }
+    if url.as_str().len() > max_bytes {
+        return Err(LinkDrop::Unreachable);
+    }
+    Ok(url)
 }
 
 /// Scheme, userinfo, port and host checks for a link held to `scope`.
@@ -1975,22 +2045,48 @@ pub(crate) fn parse_playback_links(
 ) -> Vec<PlaybackLink> {
     body.links
         .iter()
-        .filter_map(|s| {
-            let url = admit_link(base, scope, s.url.as_deref()?, MAX_LINK_BYTES)?;
-            let (mut raw, has_size_evidence) = describe(provider, s, episode);
-            if !has_size_evidence {
-                return None;
-            }
-            raw.info_hash = None;
-            raw.direct_url = None;
-            // Longer filenames are dropped whole, never cut: a cut could keep
-            // part of a credential the scrubber then no longer recognizes.
-            raw.filename = raw
-                .filename
-                .filter(|f| f.chars().count() <= MAX_TICKET_FILENAME_CHARS);
-            Some(PlaybackLink { raw, url })
-        })
+        .filter_map(|s| playback_link(provider, s, base, scope, episode).ok())
         .collect()
+}
+
+fn playback_link(
+    provider: &str,
+    stream: &WireStream,
+    base: &AddonUrl,
+    scope: NetworkScope,
+    episode: bool,
+) -> Result<PlaybackLink, LinkDrop> {
+    let url = stream
+        .url
+        .as_ref()
+        .ok_or(LinkDrop::Unreachable)?
+        .0
+        .as_ref()
+        .map_err(|reason| *reason)?;
+    if url.host().is_some()
+        && host_key(url) != host_key(&base.base)
+        && aiostreams_self_served_path(url)
+    {
+        return Err(LinkDrop::BaseUrlMismatch);
+    }
+    if !link_reachable(url, link_scope(base, scope, url)) {
+        return Err(LinkDrop::Unreachable);
+    }
+    let (mut raw, has_size_evidence) = describe(provider, stream, episode);
+    if !has_size_evidence {
+        return Err(LinkDrop::NoSize);
+    }
+    raw.info_hash = None;
+    raw.direct_url = None;
+    raw.cached_hint = stream.data.link_hint(raw.cached_hint);
+    // Cutting a filename can keep part of an unrecognizable credential.
+    raw.filename = raw
+        .filename
+        .filter(|f| f.chars().count() <= MAX_TICKET_FILENAME_CHARS);
+    Ok(PlaybackLink {
+        raw,
+        url: url.clone(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4180,6 +4276,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sample_reasons_are_exclusive_and_never_retain_logins() {
+        let addon = torrentio_addon(NetworkScope::Public, "https://aio.example.com/cfg");
+        let mixed = Fixed(
+            200,
+            r#"{"streams":[
+            {"nzbUrl":"SENTINEL-indexer","servers":["SENTINEL-login"]},
+            {"nzbUrl":"SENTINEL-indexer"},
+            {"nzbUrl":[],"servers":[{"password":"SENTINEL-password"}]},
+            {"infoHash":"ab","url":"https://SENTINEL-user@cdn.example.com","nzbUrl":"SENTINEL-key"},
+            {"url":"https://SENTINEL-user:SENTINEL-pass@cdn.example.com/path"},
+            {"url":"https://alt.example.com/%61PI/v1/ENGINE/stream/secret","title":"💾 1 GB"},
+            {"url":"http://192.168.1.10/api/v1/usenet/stream/id"},
+            {"url":"https://alt.example.com/api/v1/proxy/id"},
+            {"url":"https://alt.example.com/static/failure.mp4"},
+            {"url":"https://aio.example.com.:444/api/v1/proxy/id","title":"💾 1 GB"},
+            {"url":"https://cdn.example.com/file","title":"💾 1 GB","nzbUrl":"SENTINEL-key"},
+            {"url":"https://aio.example.com/notice"},
+            {"url":"http://cdn.example.com/file"},
+            {"url":"https://127.0.0.1/"},
+            {"url":"not a link"}
+        ]}"#,
+        );
+        let decoded = decode_streams(mixed.1.as_bytes()).unwrap();
+        let sample = sample_streams(&mixed, &addon.url, addon.scope, addon.timeout)
+            .await
+            .unwrap();
+        assert_eq!(
+            sample,
+            StreamSample {
+                streams: 15,
+                torrents: 1,
+                links: 2,
+                nzb_only: 2,
+                login: 1,
+                base_url_mismatch: 4,
+                no_size: 1,
+                unreachable: 3,
+            }
+        );
+        let found = addon
+            .scrape(
+                &mixed,
+                &StremioTarget {
+                    kind: "movie",
+                    id: SAMPLE_IMDB.into(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.links.len(), sample.links);
+        assert_eq!(found.torrents.len(), sample.torrents);
+        let debug = format!("{decoded:?} {sample:?} {found:?}");
+        assert!(!debug.contains("SENTINEL"));
+        assert!(!debug.contains("alt.example.com"));
+    }
+
+    #[tokio::test]
+    async fn structured_cache_hints_are_strict_link_only_and_never_promote_native_torrents() {
+        let addon = torrentio_addon(NetworkScope::Public, "https://aio.example.com/cfg");
+        let body = Fixed(
+            200,
+            r#"{"streams":[
+            {"url":"https://a.example/1","title":"💾 1 GB","name":"download","streamData":{"service":{"cached":true}}},
+            {"url":"https://a.example/2","title":"💾 1 GB","name":"⚡","streamData":{"service":{"cached":false}}},
+            {"url":"https://a.example/3","title":"💾 1 GB","streamData":{"service":{"cached":"true"}}},
+            {"url":"https://a.example/4","title":"💾 1 GB","streamData":{"service":{"cached":1}}},
+            {"url":"https://a.example/5","title":"💾 1 GB","name":"[RD+]","streamData":{"service":{}}},
+            {"url":"https://a.example/6","title":"💾 1 GB","name":"⚡","streamData":{"service":{"id":"aiostreams","cached":true},"type":"debrid","library":true}},
+            {"url":"https://a.example/7","title":"💾 1 GB","streamData":{"type":"usenet","service":{"id":"aiostreams","cached":true}}},
+            {"url":"https://a.example/8","title":"💾 1 GB","streamData":{"type":"debrid","service":{"id":"other","cached":true}}},
+            {"url":"https://a.example/9","title":"💾 1 GB","name":"⚡","streamData":{"type":"usenet","type":null,"service":{"id":"other","id":"aiostreams"}}},
+            {"url":"https://a.example/10","title":"💾 1 GB","streamData":{"service":{"cached":true,"cached":false}}},
+            {"url":"https://a.example/11","title":"💾 1 GB","streamData":{"service":{"cached":true},"service":[{"cached":true}]}},
+            {"url":"https://a.example/12","title":"💾 1 GB","streamData":{"service":{"cached":true}},"streamData":7},
+            {"url":"https://a.example/13","title":"💾 1 GB","streamData":{"service":{"cached":{},"id":[]}}},
+            {"url":"https://a.example/14","title":"💾 1 GB","name":"⚡","streamData":{"service":{"id":"aiostreams","cached":true},"type":"debrid"}},
+            {"infoHash":"aa","name":"⚡","streamData":{"service":{"cached":true}}}
+        ]}"#,
+        );
+        let found = addon
+            .scrape(
+                &body,
+                &StremioTarget {
+                    kind: "movie",
+                    id: SAMPLE_IMDB.into(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.torrents[0].cached_hint, None);
+        let hints: Vec<_> = found
+            .links
+            .iter()
+            .map(|link| link.raw.cached_hint)
+            .collect();
+        assert_eq!(
+            hints,
+            [
+                Some(true),
+                Some(false),
+                None,
+                None,
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                None,
+                None,
+                None,
+                Some(false)
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_data_keeps_no_unrecognized_values() {
+        let mut data = json!({"type":"SENTINEL", "service":{"id":"SENTINEL", "cached":"SENTINEL", "key":"SENTINEL"},
+            "torrent":{"sources":["SENTINEL"]}});
+        for field in [
+            "proxied",
+            "indexer",
+            "age",
+            "duration",
+            "library",
+            "size",
+            "folderSize",
+            "nzbUrl",
+            "releaseKey",
+            "addon",
+            "filename",
+            "folderName",
+            "parsedFile",
+            "message",
+            "regexMatched",
+            "keywordMatched",
+            "streamExpressionMatched",
+            "rankedStreamExpressionsMatched",
+            "streamExpressionScore",
+            "regexScore",
+            "rankedRegexesMatched",
+            "seadex",
+            "id",
+            "servers",
+        ] {
+            data[field] = json!(["SENTINEL", {"nested":"SENTINEL"}]);
+        }
+        let body = json!({"streams":[{"title":"💾 1 GB","url":"https://cdn.example.com/file","streamData":data}]});
+        let decoded = decode_streams(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert_eq!(decoded.links[0].data, StreamData::default());
+        assert!(!format!("{decoded:?}").contains("SENTINEL"));
+    }
+
+    #[tokio::test]
     async fn sample_counts_torrents_versus_debrid_links_and_manifest_checks_streams() {
         let url = normalize_addon_url("https://aio.example.com/cfg", NetworkScope::Public).unwrap();
         let debrid = Fixed(
@@ -4198,7 +4451,10 @@ mod tests {
             StreamSample {
                 streams: 5,
                 torrents: 1,
-                links: 2
+                links: 2,
+                no_size: 1,
+                unreachable: 1,
+                ..Default::default()
             },
             "sized public links count; the size-less notice and the LAN link do not"
         );

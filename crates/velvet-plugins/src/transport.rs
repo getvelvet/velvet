@@ -1350,6 +1350,31 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn addon_scrapes_do_not_ask_for_privileged_aiostreams_metadata() {
+        use tokio::io::AsyncWriteExt;
+        let (port, server) = serve_raw(|head, mut socket| async move {
+            let agent = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, value)| value.trim())
+                .unwrap();
+            assert!(!agent.starts_with("AIO"));
+            assert!(agent.starts_with("Velvet/"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+        })
+        .await;
+        private_transport()
+            .send(get(port, "/stream/movie/tt0111161.json"))
+            .await
+            .unwrap();
+        server.abort();
+    }
+
     fn stream_of(port: u16, path: &str) -> StreamRequest {
         StreamRequest {
             url: Url::parse(&format!("http://rebind.example.com:{port}{path}")).unwrap(),

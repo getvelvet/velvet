@@ -87,6 +87,72 @@ impl std::io::Write for LogSink {
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
+async fn sample_and_scrape_never_echo_private_stream_fields() {
+    let _serial = SERIAL.lock().await;
+    let sink = LogSink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let dir = std::env::temp_dir().join(format!("velvet-addon-sample-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock = MockTransport::new(|req| {
+        let response = if req.url.path().ends_with("/manifest.json") {
+            json!({"resources":["stream"]})
+        } else {
+            assert!(req.url.path().ends_with("/stream/movie/tt0111161.json"));
+            json!({"streams":[
+                {"nzbUrl":"SENTINEL-indexer", "servers":["SENTINEL-login"]},
+                {"url":"https://SENTINEL-user:SENTINEL-password@cdn.example.com/file"},
+                {"url":"https://secret-host.example.com/api/v1/proxy/SENTINEL"},
+                {"title":"Film.mkv", "url":"https://aio.example.com/play/SENTINEL",
+                 "behaviorHints":{"videoSize":1000000000},
+                 "streamData":{"service":{"cached":true,"extra":"SENTINEL"},
+                    "nzbUrl":"SENTINEL-key","torrent":{"sources":["SENTINEL-passkey"]}}}
+            ]})
+        };
+        (0, 200, response.to_string().into_bytes())
+    });
+    let secrets = SecretConfig {
+        addons: [("aio".to_string(), addon("https://aio.example.com/config"))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let host = PluginHost::load_from_dir_with_transport(&dir, secrets, Arc::new(mock))
+        .await
+        .unwrap();
+    let sample = host.sample_addon("aio").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            sample.nzb_only,
+            sample.login,
+            sample.base_url_mismatch,
+            sample.links
+        ),
+        (1, 1, 1, 1)
+    );
+    let ids = ExternalIds {
+        imdb: Some("tt0111161".into()),
+        ..Default::default()
+    };
+    let streams = host
+        .scrape_all(&ids, MediaKind::Movie, "Film", None, None, None)
+        .await;
+    assert_eq!(streams.len(), 1);
+    assert!(streams[0].cached);
+    drop(_guard);
+    let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    let response = serde_json::to_string(&streams).unwrap();
+    for output in [logs, response, format!("{sample:?} {streams:?}")] {
+        assert!(!output.contains("SENTINEL") && !output.contains("secret-host"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn addon_failures_and_config_problems_never_log_urls() {
     let _serial = SERIAL.lock().await;
     let sink = LogSink::default();
