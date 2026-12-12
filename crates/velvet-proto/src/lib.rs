@@ -1228,6 +1228,9 @@ pub struct AddonInfo {
     /// Fixed description of a configuration problem; never echoes the URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Non-fatal sample advice from diagnostics with probing enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

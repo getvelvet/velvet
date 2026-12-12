@@ -1991,6 +1991,57 @@ async fn custom_addons_run_concurrently_with_per_addon_timeouts_and_merge() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn diagnostics_share_one_deadline_and_keep_sample_failures_out_of_manifest_status() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/manifest.json" => Reply::json(json!({"resources":["stream"]})).after(5000),
+        "/stream/movie/tt0111161.json" => match req.url.host_str().unwrap() {
+            "empty.example.com" => Reply::json(json!({"streams":[]})),
+            "failed.example.com" => Reply::status(500, "SENTINEL"),
+            "slow.example.com" => Reply::json(json!({"streams":[{"infoHash":"ab"}]})).after(5000),
+            _ => panic!("unbudgeted sample"),
+        },
+        _ => panic!("a probe does not play"),
+    });
+    let host = load(
+        &dir,
+        with_addons(
+            SecretConfig::default(),
+            &[
+                ("empty", addon("https://empty.example.com")),
+                ("failed", addon("https://failed.example.com")),
+                ("slow", addon("https://slow.example.com")),
+                ("unused", addon("https://unused.example.com")),
+            ],
+        ),
+        &mock,
+    )
+    .await;
+    let start = tokio::time::Instant::now();
+    let result = host.diagnose_addons(3).await;
+    assert!(start.elapsed() >= Duration::from_secs(8) && start.elapsed() < Duration::from_secs(9));
+    assert_eq!(mock.requests().len(), 6);
+    assert!(
+        result[..3]
+            .iter()
+            .all(|info| info.status == ProviderStatus::Ok)
+    );
+    assert!(
+        result[0]
+            .sample_note
+            .as_deref()
+            .unwrap()
+            .contains("no streams")
+    );
+    for info in &result[1..3] {
+        assert!(info.sample_note.as_deref().unwrap().contains("failed"));
+    }
+    assert_eq!(result[3].status, ProviderStatus::Unchecked);
+    assert!(result[3].sample_note.is_none());
+    assert!(!format!("{result:?}").contains("SENTINEL"));
+}
+
 #[tokio::test]
 async fn private_network_addons_need_the_opt_in_and_probe_their_manifest() {
     let dir = empty_plugin_dir();

@@ -178,7 +178,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "doctor",
-        usage: "doctor [--brain URL] [--probe]",
+        usage: "doctor [--brain URL] [--probe]\n       --probe checks providers and samples addon streams without starting playback.",
         options: &["--brain"],
         flags: &["--probe"],
     },

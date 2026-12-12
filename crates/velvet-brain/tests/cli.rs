@@ -621,6 +621,32 @@ async fn addon_add_explains_unusable_streams_without_requesting_playback() {
         *seen.lock().unwrap(),
         ["/manifest.json", "/stream/movie/tt0111161.json"]
     );
+    seen.lock().unwrap().clear();
+    let plain = dir
+        .run(&["doctor", "--config", "velvet.toml", "--json"])
+        .await;
+    let report = parsed(&plain, 1);
+    assert_eq!(report["brain_reachable"], false);
+    assert_eq!(report["addons"][0]["status"], "unchecked");
+    assert!(seen.lock().unwrap().is_empty());
+    let probe = dir
+        .run(&["doctor", "--config", "velvet.toml", "--probe", "--json"])
+        .await;
+    let report = parsed(&probe, 1);
+    assert_eq!(report["addons"][0]["status"], "ok");
+    assert!(!report.to_string().contains("SENTINEL"));
+    let steps = report["next_steps"].to_string();
+    for fix in [
+        "AIOStreams service instead of NNTP",
+        "BASE_URL",
+        "Turn on AIOStreams' proxy",
+    ] {
+        assert!(steps.contains(fix));
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["/manifest.json", "/stream/movie/tt0111161.json"]
+    );
 }
 
 fn live_diagnostics() -> Value {
@@ -687,6 +713,38 @@ async fn doctor_merges_live_probe_and_file_permissions() {
             0o644
         );
     }
+}
+
+#[tokio::test]
+async fn doctor_live_sample_notes_do_not_fail_a_healthy_configuration() {
+    let dir = Scratch::new();
+    let server = Mock::serve(Router::new().route(
+        "/api/v1/diagnostics",
+        get(|query: RawQuery| async move {
+            assert_eq!(query.0.as_deref(), Some("probe=1"));
+            let mut report = live_diagnostics();
+            report["addons"] = json!([{
+                "id":"aio","name":"Sample","private_network":false,"from_env":false,"managed_on_host":false,
+                "timeout_ms":5000,"status":"ok","sample_note":"In AIOStreams, use the AIOStreams service instead of NNTP."
+            }]);
+            Json(report)
+        }),
+    )).await;
+    let setup = parsed(&dir.run(&["init", "--json"]).await, 0);
+    let output = dir
+        .run(&[
+            "doctor",
+            "--config",
+            setup["config_path"].as_str().unwrap(),
+            "--brain",
+            &server.url,
+            "--probe",
+            "--json",
+        ])
+        .await;
+    let report = parsed(&output, 0);
+    let steps = report["next_steps"].to_string();
+    assert!(steps.contains("aio") && steps.contains("instead of NNTP"));
 }
 
 #[tokio::test]

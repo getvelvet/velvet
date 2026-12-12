@@ -658,6 +658,7 @@ impl StremioAddon {
             timeout_ms: self.timeout.as_millis() as u64,
             status,
             problem: None,
+            sample_note: None,
         }
     }
 }
@@ -732,6 +733,7 @@ pub(crate) fn resolve_addons(
                     timeout_ms: timeout.as_millis() as u64,
                     status: ProviderStatus::Invalid,
                     problem: Some(problem),
+                    sample_note: None,
                 });
                 continue;
             }

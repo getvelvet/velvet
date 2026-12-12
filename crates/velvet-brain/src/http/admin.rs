@@ -640,7 +640,7 @@ async fn diagnostics(
             // Diagnostics probes share the addon probe budget, so they
             // cannot bypass the validation rate limit.
             let granted = state.take_addon_probes(state.plugins.active_addon_count());
-            state.plugins.probe_addons_limited(granted).await
+            state.plugins.diagnose_addons(granted).await
         } else {
             state.plugins.custom_addons()
         }
@@ -1529,6 +1529,23 @@ mod tests {
             .await
             .unwrap(),
         );
+        let diagnostic = async |probe| {
+            let Json(report) =
+                diagnostics(State(state.clone()), Ok(Query(DiagnosticsQuery { probe })))
+                    .await
+                    .map_err(|error| error.status())
+                    .unwrap();
+            let wire = serde_json::to_string(&report).unwrap();
+            assert!(!wire.contains("SENTINEL") && !wire.contains("other.example.com"));
+            report.addons.into_iter().next().unwrap()
+        };
+        let plain = diagnostic(0).await;
+        assert_eq!(plain.status, ProviderStatus::Unchecked);
+        assert!(plain.sample_note.is_none());
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let probed = diagnostic(1).await;
+        assert_eq!(probed.status, ProviderStatus::Ok);
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 2);
         let Json(response) = validate_addon(
             State(state),
             Ok(Json(SetupAddonValidateRequest {
@@ -1559,6 +1576,7 @@ mod tests {
             warning: String,
         }
         let old: OldClient = serde_json::from_str(&wire).unwrap();
+        assert_eq!(probed.sample_note.as_deref(), Some(old.warning.as_str()));
         for fix in [
             "AIOStreams service instead of NNTP",
             "BASE_URL",

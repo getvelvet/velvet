@@ -685,6 +685,9 @@ async fn inspect_macos_power() -> Option<PowerCheck> {
 fn addon_steps(diagnostics: &DiagnosticsReport, probe: bool, steps: &mut Vec<String>) -> bool {
     let mut ok = true;
     for addon in &diagnostics.addons {
+        if probe && let Some(note) = &addon.sample_note {
+            steps.push(format!("Custom addon {}. {note}", addon.id));
+        }
         match addon.status {
             ProviderStatus::Invalid => {
                 ok = false;
@@ -807,7 +810,7 @@ async fn offline(
     let addons = async {
         if probe {
             match AddonProber::new() {
-                Ok(prober) => prober.probe_all(&secrets.addons).await,
+                Ok(prober) => prober.diagnose_addons(&secrets.addons).await,
                 Err(_) => describe_addons(&secrets.addons),
             }
         } else {

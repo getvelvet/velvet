@@ -2296,35 +2296,26 @@ impl PluginHost {
     /// Probe at most `limit` addons (in id order); the rest stay
     /// `unchecked`. Callers charge `limit` against a probe budget.
     pub async fn probe_addons_limited(&self, limit: usize) -> Vec<AddonInfo> {
+        self.probe_listing(limit, false).await
+    }
+
+    /// Like manifest probes, charged once per addon. A sample only follows
+    /// a successful probe and uses the very same configured addon snapshot.
+    pub async fn diagnose_addons(&self, limit: usize) -> Vec<AddonInfo> {
+        self.probe_listing(limit, true).await
+    }
+
+    async fn probe_listing(&self, limit: usize, sample: bool) -> Vec<AddonInfo> {
         let routes = self.inner.routes();
-        let probes = routes.addons.iter().take(limit).map(|addon| {
-            let transport = self.inner.addon_transports.for_scope(addon.scope);
-            async move {
-                let status =
-                    match addon_caps::probe_configured(&self.inner.caps, addon, transport.as_ref())
-                        .await
-                    {
-                        Ok(_) => ProviderStatus::Ok,
-                        Err(err) => err.provider_status(),
-                    };
-                (addon.id.clone(), status)
-            }
-        });
-        let statuses: HashMap<String, ProviderStatus> = futures::future::join_all(probes)
+        self.inner
+            .addon_transports
+            .probe_listing(
+                routes.addon_listing.to_vec(),
+                &routes.addons[..limit.min(routes.addons.len())],
+                Some(&self.inner.caps),
+                sample,
+            )
             .await
-            .into_iter()
-            .collect();
-        routes
-            .addon_listing
-            .iter()
-            .cloned()
-            .map(|mut info| {
-                if let Some(status) = statuses.get(&info.id) {
-                    info.status = *status;
-                }
-                info
-            })
-            .collect()
     }
 
     /// Probe one configured addon; `None` when no addon has this id.
@@ -2727,28 +2718,81 @@ impl AddonProber {
 
     /// Probe every valid configured addon; invalid ones keep their problem.
     pub async fn probe_all(&self, addons: &BTreeMap<String, AddonSecret>) -> Vec<AddonInfo> {
+        self.probe_listing(addons, false).await
+    }
+
+    /// Offline doctor uses the same manifest and sample budget as the brain.
+    pub async fn diagnose_addons(&self, addons: &BTreeMap<String, AddonSecret>) -> Vec<AddonInfo> {
+        self.probe_listing(addons, true).await
+    }
+
+    async fn probe_listing(
+        &self,
+        addons: &BTreeMap<String, AddonSecret>,
+        sample: bool,
+    ) -> Vec<AddonInfo> {
         let resolved = addons::resolve_addons(addons, &HashSet::new());
-        let probes = resolved.active.iter().map(|addon| async move {
-            let status = match self.probe(&addon.url, addon.scope).await {
-                Ok(_) => ProviderStatus::Ok,
-                Err(err) => err.provider_status(),
-            };
-            (addon.id.clone(), status)
-        });
-        let statuses: HashMap<String, ProviderStatus> = futures::future::join_all(probes)
+        self.transports
+            .probe_listing(resolved.listing, &resolved.active, None, sample)
             .await
-            .into_iter()
-            .collect();
-        resolved
-            .listing
-            .into_iter()
-            .map(|mut info| {
-                if let Some(status) = statuses.get(&info.id) {
-                    info.status = *status;
+    }
+}
+
+impl AddonTransports {
+    async fn probe_listing(
+        &self,
+        mut listing: Vec<AddonInfo>,
+        active: &[Arc<StremioAddon>],
+        cache: Option<&addon_caps::CapsCache>,
+        sample: bool,
+    ) -> Vec<AddonInfo> {
+        // Doctor waits ten seconds for the entire diagnostics response.
+        // Manifests already have a six-second cap. Start each sample as
+        // soon as its own manifest finishes, sharing one absolute deadline.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let probes = active.iter().map(|addon| async move {
+            let transport = self.for_scope(addon.scope);
+            let manifest = match cache {
+                Some(cache) => addon_caps::probe_configured(cache, addon, transport.as_ref()).await,
+                None => addons::probe_manifest(transport.as_ref(), &addon.url, addon.scope).await,
+            };
+            let status = match manifest {
+                Ok(_) => ProviderStatus::Ok,
+                Err(error) => error.provider_status(),
+            };
+            let note = if sample && status == ProviderStatus::Ok {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let result = if remaining.is_zero() {
+                    None
+                } else {
+                    addons::sample_streams(
+                        transport.as_ref(),
+                        &addon.url,
+                        addon.scope,
+                        addon.timeout.min(remaining),
+                    )
+                    .await
+                    .ok()
+                };
+                match result {
+                    None => Some("The sample search failed. Try again later.".into()),
+                    Some(s) if s.streams == 0 => {
+                        Some("The sample search returned no streams for this title.".into())
+                    }
+                    Some(s) => s.unplayable_warning(),
                 }
-                info
-            })
-            .collect()
+            } else {
+                None
+            };
+            (&addon.id, status, note)
+        });
+        for (id, status, note) in futures::future::join_all(probes).await {
+            if let Some(info) = listing.iter_mut().find(|info| info.id == *id) {
+                info.status = status;
+                info.sample_note = note;
+            }
+        }
+        listing
     }
 }
 
