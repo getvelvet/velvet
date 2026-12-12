@@ -2157,6 +2157,87 @@ data class PlaybackTelemetry(
     }
 }
 
+/**
+ * What a failed `/api/v1/streams/play` does to the rest of an automatic play's fallback queue
+ * (docs/AIOSTREAMS.md, section 2). Queued candidates are grouped by their `provider` (the addon
+ * or scraper id). Codes outside the table, and failures with no code, leave the queue as it was.
+ */
+object AutoFallbackPolicy {
+    enum class Effect {
+        /** Drop every queued candidate from the failed provider; other providers continue. */
+        SKIP_PROVIDER,
+
+        /** Keep at most one more candidate from the failed provider; other providers continue. */
+        ONE_MORE_FROM_PROVIDER,
+
+        /** Drop the whole queue. */
+        STOP,
+
+        /** Today's behaviour: try the next candidate in order. */
+        UNCHANGED,
+    }
+
+    fun effectOf(code: String?): Effect = when (code) {
+        "ADDON_RATE_LIMITED", "ADDON_RETRY_PAUSED", "ADDON_ACCOUNT", "ADDON_BASE_URL_MISMATCH" ->
+            Effect.SKIP_PROVIDER
+        "ADDON_NOT_READY", "ADDON_SOURCE_GONE", "ADDON_STREAM_UNSUPPORTED", "ADDON_P2P_REFUSED",
+        "ADDON_PLAYBACK_FAILED",
+        -> Effect.ONE_MORE_FROM_PROVIDER
+        "ADDON_PLAYBACK_BUSY", "PLAYBACK_EXPIRED" -> Effect.STOP
+        else -> Effect.UNCHANGED
+    }
+
+    /**
+     * The queue to keep after a candidate from [failedProvider] failed with [code].
+     * [retriedProviders] remembers which providers already spent their one extra try in this
+     * automatic play; it is updated in place and must be cleared when the play is.
+     */
+    fun <T> prune(
+        code: String?,
+        failedProvider: String?,
+        queue: List<T>,
+        retriedProviders: MutableSet<String>,
+        providerOf: (T) -> String?,
+    ): List<T> {
+        val provider = failedProvider?.trim()?.takeIf { it.isNotEmpty() }
+        fun sameProvider(item: T) = provider != null && providerOf(item)?.trim() == provider
+        return when (effectOf(code)) {
+            Effect.UNCHANGED -> queue
+            Effect.STOP -> emptyList()
+            Effect.SKIP_PROVIDER -> queue.filterNot(::sameProvider)
+            Effect.ONE_MORE_FROM_PROVIDER -> {
+                if (provider == null) return queue
+                if (!retriedProviders.add(provider)) return queue.filterNot(::sameProvider)
+                var kept = false
+                queue.filter { item ->
+                    if (!sameProvider(item)) {
+                        true
+                    } else if (!kept) {
+                        kept = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    fun prune(
+        code: String?,
+        failed: JSONObject,
+        queue: List<JSONObject>,
+        retriedProviders: MutableSet<String>,
+    ): List<JSONObject> = prune(code, failed.str("provider"), queue, retriedProviders) { it.str("provider") }
+
+    /** The notice shown when a play fails and nothing is left to try. */
+    fun failureNotice(code: String?, serverMessage: String?, hint: String?, fallbackMessage: String?): String = when {
+        code == "TORBOX_MONTHLY_LIMIT" && serverMessage != null -> listOfNotNull(serverMessage, hint).joinToString(" ")
+        serverMessage != null -> listOfNotNull("Could not open that source: $serverMessage", hint).joinToString(" ")
+        else -> "Could not open that source: ${fallbackMessage ?: "no playable URL"}"
+    }
+}
+
 /** Short, log-safe descriptions of playback failures. */
 object PlaybackErrors {
     private const val MAX_CHARS = 200

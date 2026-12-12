@@ -325,6 +325,99 @@ class ProtocolTest {
         assertEquals(listOf("torrentio:pack:2"), packPicked.map { it.getString("id") })
     }
 
+    // ---- Fallback policy (docs/AIOSTREAMS.md, section 2) -------------------------------------
+
+    private fun cand(id: String, provider: String?) =
+        JSONObject().put("id", id).apply { if (provider != null) put("provider", provider) }
+
+    /** A queue with three more sources from `aio` interleaved with two from `torz`. */
+    private fun fallbackQueue() = listOf(
+        cand("aio:2", "aio"),
+        cand("torz:1", "torz"),
+        cand("aio:3", "aio"),
+        cand("torz:2", "torz"),
+        cand("aio:4", "aio"),
+    )
+
+    private fun pruneIds(code: String?, failed: JSONObject, queue: List<JSONObject>, retried: MutableSet<String> = HashSet()) =
+        AutoFallbackPolicy.prune(code, failed, queue, retried).map { it.getString("id") }
+
+    @Test
+    fun skipCodesDropEveryQueuedSourceFromTheFailedProviderOnly() {
+        for (code in listOf("ADDON_RATE_LIMITED", "ADDON_RETRY_PAUSED", "ADDON_ACCOUNT", "ADDON_BASE_URL_MISMATCH")) {
+            assertEquals(code, AutoFallbackPolicy.Effect.SKIP_PROVIDER, AutoFallbackPolicy.effectOf(code))
+            assertEquals(code, listOf("torz:1", "torz:2"), pruneIds(code, cand("aio:1", "aio"), fallbackQueue()))
+        }
+    }
+
+    @Test
+    fun oneMoreCodesKeepASingleSameProviderRetryAndThenSkipIt() {
+        for (code in listOf(
+            "ADDON_NOT_READY", "ADDON_SOURCE_GONE", "ADDON_STREAM_UNSUPPORTED", "ADDON_P2P_REFUSED",
+            "ADDON_PLAYBACK_FAILED",
+        )) {
+            assertEquals(code, AutoFallbackPolicy.Effect.ONE_MORE_FROM_PROVIDER, AutoFallbackPolicy.effectOf(code))
+            val retried = HashSet<String>()
+            val afterFirst = AutoFallbackPolicy.prune(code, cand("aio:1", "aio"), fallbackQueue(), retried)
+            assertEquals(code, listOf("aio:2", "torz:1", "torz:2"), afterFirst.map { it.getString("id") })
+            // The kept retry fails the same way: nothing more from that provider.
+            val afterRetry = AutoFallbackPolicy.prune(code, afterFirst[0], afterFirst.drop(1), retried)
+            assertEquals(code, listOf("torz:1", "torz:2"), afterRetry.map { it.getString("id") })
+        }
+        // Another provider's allowance is its own.
+        val retried = HashSet<String>()
+        val queue = AutoFallbackPolicy.prune("ADDON_SOURCE_GONE", cand("aio:1", "aio"), fallbackQueue(), retried)
+        assertEquals(
+            listOf("aio:2", "torz:1"),
+            AutoFallbackPolicy.prune("ADDON_NOT_READY", cand("torz:0", "torz"), queue, retried).map { it.getString("id") },
+        )
+    }
+
+    @Test
+    fun stopCodesEmptyTheQueue() {
+        for (code in listOf("ADDON_PLAYBACK_BUSY", "PLAYBACK_EXPIRED")) {
+            assertEquals(code, AutoFallbackPolicy.Effect.STOP, AutoFallbackPolicy.effectOf(code))
+            assertEquals(code, emptyList<String>(), pruneIds(code, cand("aio:1", "aio"), fallbackQueue()))
+        }
+    }
+
+    @Test
+    fun anOlderBrainsErrorsLeaveTheQueueAsItWas() {
+        // An older brain sends no code, or codes outside the table such as TORBOX_MONTHLY_LIMIT.
+        val all = listOf("aio:2", "torz:1", "aio:3", "torz:2", "aio:4")
+        for (code in listOf(null, "", "TORBOX_MONTHLY_LIMIT", "ADDON_NOT_FOUND", "SOMETHING_NEW")) {
+            assertEquals(code, AutoFallbackPolicy.Effect.UNCHANGED, AutoFallbackPolicy.effectOf(code))
+            val retried = HashSet<String>()
+            assertEquals(code, all, pruneIds(code, cand("aio:1", "aio"), fallbackQueue(), retried))
+            assertTrue(retried.isEmpty())
+        }
+        // A failed candidate with no provider cannot be grouped, so only STOP narrows the queue.
+        assertEquals(all, pruneIds("ADDON_RATE_LIMITED", cand("x", null), fallbackQueue()))
+        assertEquals(all, pruneIds("ADDON_SOURCE_GONE", cand("x", " "), fallbackQueue()))
+        assertEquals(emptyList<String>(), pruneIds("PLAYBACK_EXPIRED", cand("x", null), fallbackQueue()))
+    }
+
+    @Test
+    fun anExhaustedQueueShowsTheBrainsMessageAndHint() {
+        assertEquals(
+            "Could not open that source: The addon or its provider hit a limit. Try again later.",
+            AutoFallbackPolicy.failureNotice(
+                "ADDON_RATE_LIMITED", "The addon or its provider hit a limit.", "Try again later.", "ignored",
+            ),
+        )
+        assertEquals(
+            "Could not open that source: The addon couldn't play this.",
+            AutoFallbackPolicy.failureNotice("ADDON_PLAYBACK_FAILED", "The addon couldn't play this.", null, null),
+        )
+        // Unchanged special case and fallbacks.
+        assertEquals(
+            "TorBox monthly limit reached. Upgrade or wait.",
+            AutoFallbackPolicy.failureNotice("TORBOX_MONTHLY_LIMIT", "TorBox monthly limit reached.", "Upgrade or wait.", null),
+        )
+        assertEquals("Could not open that source: HTTP 500", AutoFallbackPolicy.failureNotice(null, null, null, "HTTP 500"))
+        assertEquals("Could not open that source: no playable URL", AutoFallbackPolicy.failureNotice(null, null, null, null))
+    }
+
     @Test
     fun matchFrameRateReadsExplicitValuesAndPreservesLegacySettingsCommands() {
         assertEquals(false, PlaybackSettings().matchFrameRate)
