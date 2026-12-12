@@ -339,12 +339,7 @@ fn matches_selection(file: &PinFile, served: &SelectedFile, exact_provider: Opti
         })
         && file.provider_file_id.as_deref().is_none_or(|id| {
             served.provider_file_id.as_deref().is_some_and(|got| {
-                // Older Premiumize components use the raw path as their ID.
-                // Only accept the slash variant of the verified full path.
-                id == got
-                    || (exact_provider == Some("premiumize")
-                        && id.trim_start_matches('/') == file.file_path
-                        && got.trim_start_matches('/') == file.file_path)
+                super::mapping::same_id(exact_provider, &file.file_path, id, got)
             })
         })
 }
@@ -491,7 +486,7 @@ impl Seasons {
                 }
                 map = Mapping::from_saved(&target, &saved);
             }
-            if !map.confirms(&target, &hit.file)
+            if !map.confirms(&target, &hit.file, &offer.pack.provider)
                 || state
                     .db
                     .lookup_print_pin(hit.pin.work_id, WatchCut::Default, hit.unit)
@@ -673,6 +668,26 @@ mod tests {
             byte_length: file.byte_length,
         };
         assert!(matches_selection(&file, &served, Some("premiumize")));
+        let mut inspected = file.clone();
+        inspected
+            .provider_file_id
+            .clone_from(&served.provider_file_id);
+        assert!(super::super::mapping::same_file(
+            &file,
+            &inspected,
+            "premiumize"
+        ));
+        assert!(!super::super::mapping::same_file(
+            &file,
+            &inspected,
+            "realdebrid"
+        ));
+        inspected.provider_file_id = Some("/Other/E01.mkv".into());
+        assert!(!super::super::mapping::same_file(
+            &file,
+            &inspected,
+            "premiumize"
+        ));
         assert!(!matches_selection(&file, &served, None));
         assert!(!matches_selection(&file, &served, Some("realdebrid")));
         served.byte_length += 1;

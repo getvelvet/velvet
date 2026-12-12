@@ -4359,20 +4359,26 @@ class MainActivity :
                 bound -> headers == null || playResponse == null || !SeasonPlayback.acknowledged(candidate, playResponse, context)
                 else -> false
             }
-            if ((confirming != null || bound) && (url == null || invalidBinding)) {
+            // Even an unbound learning offer can become stale after an account
+            // change. No other source from that list may spend a playback grab.
+            val conflict = (result.exceptionOrNull() as? BrainHttpFailure)?.code == "PIN_CONFLICT"
+            if (conflict || ((confirming != null || bound) && (url == null || invalidBinding))) {
                 // An ambiguous commit must not re-roll another file or acquire another playhead.
                 lease?.release(brain::releasePlaybackLease)
                 cancelPendingPlay()
                 forcedWatchedSession = null
                 closeResumePromptOverlay()
-                if (bound && (result.exceptionOrNull() as? BrainHttpFailure)?.code == "PIN_CONFLICT") {
+                if (conflict) {
+                    showNotice("This choice has changed. Choose a source again.")
                     refreshRejectedPrint(context, startAtSecs)
-                } else if (pickerJson.isNotEmpty()) {
-                    pickerMayBeOpen = true
-                    sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
-                    engine?.setStreamsJson(JSONObject(pickerJson).apply { remove("auto_play") }.toString())
+                } else {
+                    if (pickerJson.isNotEmpty()) {
+                        pickerMayBeOpen = true
+                        sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
+                        engine?.setStreamsJson(JSONObject(pickerJson).apply { remove("auto_play") }.toString())
+                    }
+                    showNotice("Could not confirm the pinned episode. Choose a source.")
                 }
-                showNotice("Could not confirm the pinned episode. Choose a source.")
                 return@playStream
             }
             if (url != null) {

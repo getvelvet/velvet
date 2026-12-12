@@ -210,29 +210,36 @@ struct Row {
 }
 
 // The caller passes the non-empty, veto-partitioned Goose order.
-fn preferred_source(order: &[usize], rows: &[Row], score: impl Fn(usize) -> i32) -> usize {
+fn preferred_source(
+    order: &[usize],
+    rows: &[Row],
+    owned_top: bool,
+    score: impl Fn(usize) -> i32,
+) -> usize {
     let first = order[0];
+    if owned_top {
+        return first;
+    }
     let row = |i| rows.iter().find(|r| r.source.index == i);
     let mut best = first;
-    let mut comparable = true;
+    let mut comparable = row(first).and_then(|r| r.preference).is_some();
     for &i in order.iter().skip(1).take(CANDIDATES - 1) {
         if !velvet_ranker::same_quality(score(first), score(i)) {
             break;
         }
-        let Some(a) = row(best) else {
-            break;
-        };
-        if a.source.remembered {
+        let current = row(best);
+        if current.is_some_and(|r| r.source.remembered) {
             break;
         }
-        // An opaque entry below the top blocks speculative run
-        // comparisons, but cannot hide an exact choice in this tier.
+        // An addon at any position blocks speculative run comparisons.
+        // Only the viewer's exact choice may cross it within this tier.
         let Some(b) = row(i) else {
             comparable = false;
             continue;
         };
-        comparable &= a.preference.is_some() && b.preference.is_some();
-        if b.source.remembered || (comparable && b.preference > a.preference) {
+        comparable &= b.preference.is_some();
+        if b.source.remembered || (comparable && b.preference > current.and_then(|r| r.preference))
+        {
             best = i;
         }
     }
@@ -263,7 +270,11 @@ impl Decision {
             order.sort_by_key(|&i| response.candidates[i].score <= 0);
         }
         if let Some(&first) = order.first() {
-            let best = preferred_source(&order, &self.rows, |i| response.candidates[i].score);
+            let top = &response.candidates[first];
+            let owned_top = crate::local::is_candidate(top) || crate::adapters::is_candidate(top);
+            let best = preferred_source(&order, &self.rows, owned_top, |i| {
+                response.candidates[i].score
+            });
             if best != first {
                 let at = order.iter().position(|&i| i == best).unwrap();
                 order[..=at].rotate_right(1);
@@ -438,7 +449,7 @@ impl Seasons {
                     if found.pin.revision != active.revision {
                         return None;
                     }
-                    if mapping.confirms(&target, &found.file) {
+                    if mapping.confirms(&target, &found.file, &pack.provider) {
                         hit = Some(found);
                     } else if mapping.status != InventoryStatus::Unavailable {
                         changed = true;
@@ -563,14 +574,18 @@ mod tests {
         // Row 1 is an opaque addon. Rows 0 and 2 are comparable packs.
         let mut rows = [row(0, 1, false), row(2, 5, false)];
         let choose = |order: &[usize], rows: &[Row], scores: [i32; 3]| {
-            preferred_source(order, rows, |i| scores[i])
+            preferred_source(order, rows, false, |i| scores[i])
         };
         let tied = [104, 103, 101];
+        assert_eq!(choose(&[1, 0, 2], &rows, tied), 1);
         assert_eq!(choose(&[0, 1, 2], &rows, tied), 0);
         assert_eq!(choose(&[0, 2, 1], &rows, tied), 2);
         rows[1].source.remembered = true;
         assert_eq!(choose(&[0, 1, 2], &rows, tied), 2);
-        assert_eq!(choose(&[1, 0, 2], &rows, tied), 1);
+        assert_eq!(choose(&[1, 0, 2], &rows, tied), 2);
+        assert_eq!(choose(&[1, 2], &rows, tied), 2);
+        assert_eq!(preferred_source(&[1, 0, 2], &rows, true, |i| tied[i]), 1);
+        assert_eq!(choose(&[1, 2], &rows, [104, 103, 100]), 1);
         assert_eq!(choose(&[0, 1, 2], &rows, [104, 103, 100]), 0);
         assert_eq!(choose(&[0, 1, 2], &rows, [104, 103, i32::MIN]), 0);
     }

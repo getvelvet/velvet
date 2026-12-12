@@ -1767,6 +1767,30 @@ class ShellSeamTest {
     }
 
     @Test
+    fun rejectedLearningOfferCannotSpendAnAddonGrabFromTheSameList() {
+        val pack = """{"id":"pack","provider":"fixture","debrid_provider":"premiumize",
+            "info_hash":"$pinHash","filename":"$pinPath","size_bytes":999,"score":104,"cached":true}"""
+        val addon = """{"id":"aio:play:${"1".repeat(32)}","provider":"aio","cached":true,"score":101}"""
+        resolveReply = {
+            json("""{"auto_play":$pack,"candidates":[$pack,$addon],"season_plan":{"work_id":71,
+                "sources":[{"index":0,"choice":"learn:old","remembered":false}]}}""")
+        }
+        playStreamReply = {
+            resolveReply = ::playableResolve
+            json("""{"code":"PIN_CONFLICT"}""").setResponseCode(409)
+        }
+        command("""{"cmd":"play_media","media_id":"series:1","season":1,"episode":2}""")
+        await("conflict decided") {
+            engine.streams.any { it.has("candidates") } || requests.count { it.first == playRequest } > 1
+        }
+        val only = JSONObject(requests.single { it.first == playRequest }.second)
+        assertEquals("learn:old", only.getString("season_choice"))
+        assertFalse(engine.streams.last().has("auto_play"))
+        assertEquals("one", engine.streams.last().getJSONArray("candidates").getJSONObject(0).getString("id"))
+        assertFalse(engine.playback?.playing == true)
+    }
+
+    @Test
     fun aRejectedOfferRefreshesOnlyThePickerWithoutAutoplayingItsReplacement() {
         val queue = pinQueue(pathOnly = true)
         val count = resolveBodies().size

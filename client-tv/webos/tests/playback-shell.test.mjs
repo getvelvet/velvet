@@ -436,6 +436,25 @@ test("TV manual choices use the exact current row, even with duplicate supplier 
   assert.deepEqual(calls, Array(2).fill([print.id, print.filename, "scoped-choice"]));
 });
 
+test("a stale learning choice stops before an automatic Usenet grab", async () => {
+  const { brain, state, started, handleWsEvent } = shell();
+  const backup = { id: "aio:play:" + "b".repeat(32), provider: "aio", score: 100, cached: true };
+  const attempts = [];
+  brain.resolveStreamsRaw = async () => JSON.stringify({
+    auto_play: print, candidates: [print, backup],
+    season_plan: { work_id: 71, sources: [{ index: 0, choice: "learn:old", remembered: false }] },
+  });
+  brain.playStream = async req => {
+    attempts.push([req.stream_id, req.season_choice]);
+    throw { code: "PIN_CONFLICT" };
+  };
+  handleWsEvent(episode);
+  await flush();
+  assert.deepEqual(attempts, [[print.id, "learn:old"]]);
+  assert.equal(state.fallbackQueue.length, 0);
+  assert.equal(started.length, 0);
+});
+
 test("a failed pinned episode never spends another addon play", async () => {
   const backup = { id: "aio:play:other", provider: "aio", score: 100, cached: true };
   for (const code of ["PIN_CONFLICT", "PLAYBACK_EXPIRED", undefined]) {

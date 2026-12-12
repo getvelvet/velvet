@@ -2215,7 +2215,7 @@ object AutoFallbackPolicy {
         "ADDON_NOT_READY", "ADDON_SOURCE_GONE", "ADDON_STREAM_UNSUPPORTED", "ADDON_P2P_REFUSED",
         "ADDON_PLAYBACK_FAILED",
         -> Effect.ONE_MORE_FROM_PROVIDER
-        "ADDON_PLAYBACK_BUSY" -> Effect.STOP
+        "ADDON_PLAYBACK_BUSY", "PIN_CONFLICT" -> Effect.STOP
         else -> Effect.UNCHANGED
     }
 

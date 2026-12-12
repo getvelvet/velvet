@@ -199,9 +199,9 @@ impl Mapping {
             .or(self.outside_run.as_ref())
     }
 
-    pub fn confirms(&self, target: &Target, saved: &PinFile) -> bool {
+    pub fn confirms(&self, target: &Target, saved: &PinFile, provider: &str) -> bool {
         self.requested(target)
-            .is_some_and(|file| file.span == saved.span && same_file(file, saved))
+            .is_some_and(|file| file.span == saved.span && same_file(file, saved, provider))
     }
 
     pub fn pack(&self) -> bool {
@@ -209,11 +209,20 @@ impl Mapping {
     }
 }
 
-pub(super) fn same_file(a: &PinFile, b: &PinFile) -> bool {
+// Older Premiumize components use the raw path as their ID. Only accept
+// slash variants of the same independently verified full path.
+pub(super) fn same_id(provider: Option<&str>, path: &str, a: &str, b: &str) -> bool {
+    a == b
+        || (provider == Some("premiumize")
+            && a.trim_start_matches('/') == path
+            && b.trim_start_matches('/') == path)
+}
+
+pub(super) fn same_file(a: &PinFile, b: &PinFile, provider: &str) -> bool {
     a.file_path == b.file_path
         && a.byte_length == b.byte_length
         && !matches!((a.torrent_index(), b.torrent_index()), (Some(i), Some(j)) if i != j)
-        && !matches!((&a.provider_file_id, &b.provider_file_id), (Some(i), Some(j)) if i != j)
+        && !matches!((&a.provider_file_id, &b.provider_file_id), (Some(i), Some(j)) if !same_id(Some(provider), &a.file_path, i, j))
 }
 
 /// A scraper hint may rule a candidate out but can never prove a selection.

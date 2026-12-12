@@ -508,7 +508,7 @@
     ADDON_NOT_READY: true, ADDON_SOURCE_GONE: true, ADDON_STREAM_UNSUPPORTED: true, ADDON_P2P_REFUSED: true,
     ADDON_PLAYBACK_FAILED: true
   };
-  var FALLBACK_STOP = { ADDON_PLAYBACK_BUSY: true };
+  var FALLBACK_STOP = { ADDON_PLAYBACK_BUSY: true, PIN_CONFLICT: true };
 
   function candidateProvider(cand) {
     var p = cand && typeof cand.provider === "string" ? cand.provider.trim() : "";
@@ -1679,6 +1679,15 @@
       })
       .catch(function (err) {
         if (gen !== state.playGen) return;
+        // A settings change can invalidate even a learning-only offer.
+        // Never spend a grab on a different source from that stale list.
+        if (err && err.code === "PIN_CONFLICT") {
+          state.fallbackQueue = [];
+          state.resolvedSources = null;
+          settleFailedPlay(state.player, null);
+          showToast("This choice has changed. Open Sources again.");
+          return;
+        }
         if (cand && cand.season_pin) {
           failPinnedEpisode();
           return;

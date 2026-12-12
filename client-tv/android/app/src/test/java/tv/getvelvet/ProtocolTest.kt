@@ -437,7 +437,7 @@ class ProtocolTest {
 
     @Test
     fun stopCodesEmptyTheQueue() {
-        for (code in listOf("ADDON_PLAYBACK_BUSY")) {
+        for (code in listOf("ADDON_PLAYBACK_BUSY", "PIN_CONFLICT")) {
             assertEquals(code, AutoFallbackPolicy.Effect.STOP, AutoFallbackPolicy.effectOf(code))
             assertEquals(code, emptyList<String>(), pruneIds(code, cand("aio:1", "aio"), fallbackQueue()))
         }

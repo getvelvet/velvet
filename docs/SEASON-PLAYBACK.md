@@ -15,7 +15,9 @@ when the provider knows nothing about a pack.
   or cache hit alone cannot prove playability. Do not mint links, change accounts
   or fetch one episode at a time. Keep opaque streams on their existing route.
 * Use Goose for compatibility and quality. Break ties using trustworthy
-  continuity. Preserve manual picks, vetoes, explicit clears, existing bindings
+  continuity. A confirmed choice can win a quality tie against an addon,
+  including a paid source. Keep an owned local or media-server top choice.
+  Preserve manual picks, vetoes, explicit clears, existing bindings
   and the original order when nothing distinguishes the choices.
 * Remember a print only after Brain accepts a measured, sustained, clean outcome
   for a matching server playback. Compare the supplier, hash, normalized full
@@ -91,7 +93,7 @@ Watch Here uses its own ordering and selector without TV pin claims.
   restart. Exact choices always need a current offer.
 * Android discards season offers for Play Next after four minutes. A long
   pause never triggers repeated background searches. If Brain rejects an
-  exact choice, Android refreshes the picker for that episode and waits for
+  episode choice, Android refreshes the picker for that episode and waits for
   the viewer. On webOS, reopen Sources to choose again.
 
 ## Reproduce

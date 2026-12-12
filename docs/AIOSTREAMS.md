@@ -106,6 +106,10 @@ HTTP status alone does not determine fallback. The Brain maps each
 | `ADDON_NOT_READY`, `ADDON_SOURCE_GONE`, `ADDON_STREAM_UNSUPPORTED`, `ADDON_P2P_REFUSED`, `ADDON_PLAYBACK_FAILED` | Try at most one more | Continue |
 | `ADDON_PLAYBACK_BUSY` | Stop | Stop |
 
+On TV, `PIN_CONFLICT` also stops the entire queue. An episode list can go
+stale after a restart or account change. Choosing again prevents an automatic
+Usenet grab from that list. Watch Here does not use TV season offers.
+
 When a viewer picks a source by hand, report its own error. Never silently
 spend quota on a different source.
 

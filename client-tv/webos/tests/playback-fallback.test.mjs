@@ -60,7 +60,7 @@ test("one-more codes allow a single further source from the failed provider", ()
 });
 
 test("stop codes empty the queue", () => {
-  for (const code of ["ADDON_PLAYBACK_BUSY"]) {
+  for (const code of ["ADDON_PLAYBACK_BUSY", "PIN_CONFLICT"]) {
     assert.deepEqual(pruneFallbackQueue(code, cand("aio:1", "aio"), queue(), Object.create(null)), [], code);
     assert.deepEqual(pruneFallbackQueue(code, cand("x"), queue(), Object.create(null)), [], code);
   }
