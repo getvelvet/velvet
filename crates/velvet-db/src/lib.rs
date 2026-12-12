@@ -4673,6 +4673,8 @@ async fn upsert_catalog_items_conn(
             None => item.clone(),
         };
         merged.up_next = None;
+        merged.progress = None;
+        merged.watched = false;
         if item.rating_source == Some(velvet_proto::RatingSource::Tmdb)
             && let Some(tmdb) = item.ids.tmdb
         {

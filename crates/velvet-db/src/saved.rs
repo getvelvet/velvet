@@ -46,6 +46,24 @@ pub(crate) struct SavedCache {
 }
 
 impl SavedCache {
+    // Legacy works may first become known after a title was saved. Keep the
+    // original catalog spelling (and its history) when folding a work alias.
+    pub(crate) fn link_work(&mut self, key: &str, work_id: i64) {
+        let Some(mut entry) = self.by_key.get(key).cloned() else {
+            return;
+        };
+        if entry.work_id.is_some() {
+            return;
+        }
+        if let Some(alias) = self.by_work_id.get(&work_id).cloned()
+            && let Some(other) = self.remove_key(&alias)
+        {
+            entry.saved_at = entry.saved_at.min(other.saved_at);
+        }
+        entry.work_id = Some(work_id);
+        self.insert(entry);
+    }
+
     pub(crate) fn insert(&mut self, entry: SavedEntry) {
         if let Some(old) = self
             .by_key
@@ -95,12 +113,15 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
 pub(crate) async fn load_cache(conn: &Connection) -> Result<SavedCache> {
     let mut rows = conn
         .query(
-            "SELECT canonical_key, media_id, kind, title, work_id, saved_at FROM saved_items",
+            "SELECT s.canonical_key, s.media_id, s.kind, s.title, s.work_id, s.saved_at, a.work_id
+             FROM saved_items s LEFT JOIN entity_aliases a ON a.namespace = 'legacy'
+             AND a.entity_kind = 'work' AND a.external_id = s.canonical_key",
             (),
         )
         .await
         .context("failed to load saved_items")?;
     let mut cache = SavedCache::default();
+    let mut links = Vec::new();
     while let Some(row) = rows.next().await? {
         let canonical_key: String = row.get(0)?;
         let media_id: String = row.get(1)?;
@@ -119,6 +140,9 @@ pub(crate) async fn load_cache(conn: &Connection) -> Result<SavedCache> {
                 continue;
             }
         };
+        if let Some(id) = row.get::<Option<i64>>(6)? {
+            links.push((canonical_key.clone(), id));
+        }
         cache.insert(SavedEntry {
             canonical_key,
             media_id,
@@ -127,6 +151,9 @@ pub(crate) async fn load_cache(conn: &Connection) -> Result<SavedCache> {
             work_id,
             saved_at,
         });
+    }
+    for (key, id) in links {
+        cache.link_work(&key, id);
     }
     Ok(cache)
 }
@@ -292,6 +319,11 @@ impl VelvetDb {
 
             conn.execute("BEGIN IMMEDIATE", ()).await?;
             let write_res: Result<()> = async {
+                // Retire a duplicate alias left on disk by older builds.
+                if let Some(id) = entry.work_id {
+                    conn.execute("DELETE FROM saved_items WHERE work_id = ?1 AND canonical_key != ?2",
+                        (id, entry.canonical_key.as_str())).await?;
+                }
                 conn.prepare_cached(
                     "INSERT INTO saved_items (canonical_key, media_id, kind, title, work_id, saved_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -514,8 +546,9 @@ impl VelvetDb {
                         item.kind
                     };
                     normalize_watched(p, Some(kind_hint));
-                    item.progress = Some(p.clone());
                 }
+                item.progress = prog;
+                item.watched = false;
                 item.saved = true;
 
                 let keep = match section {
@@ -593,7 +626,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "velvet-saved-test-{}-{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db = VelvetDb::open(&dir.join("velvet.db")).await.unwrap();
@@ -732,5 +765,107 @@ mod tests {
                 .is_err()
         );
         assert!(db.conn.lock().await.is_autocommit().unwrap());
+    }
+
+    fn saved_episode_progress() -> WatchProgress {
+        WatchProgress {
+            media_id: "series:782".into(),
+            kind: MediaKind::Series,
+            title: "Series".into(),
+            season: Some(1),
+            episode: Some(2),
+            position_secs: 960.0,
+            duration_secs: Some(2400.0),
+            percent: 40.0,
+            watched: false,
+            last_played: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_before_first_play_dedupes_after_work_is_known() {
+        let (db, dir) = test_db().await;
+        let p = saved_episode_progress();
+        db.set_saved(&p.media_id, p.kind, &p.title, None, true)
+            .await
+            .unwrap();
+        assert_eq!(db.effective_work_id("show:782", None), None);
+        db.upsert_watch_progress(&p).await.unwrap();
+        let wid = db
+            .effective_work_id("show:782", None)
+            .expect("work created by playback");
+        let work = format!("work:{wid}");
+        assert!(db.is_saved(&work, None));
+        // A previous build could already have saved the work alias separately.
+        db.lock_write_conn().await.unwrap().execute(
+            "INSERT INTO saved_items SELECT ?1, ?1, kind, title, ?2, saved_at FROM saved_items WHERE canonical_key = 'show:782'",
+            (work.clone(), wid),
+        ).await.unwrap();
+        drop(db);
+        let db = VelvetDb::open(dir.0.join("velvet.db")).await.unwrap();
+        assert!(db.is_saved(&work, None));
+        assert_eq!(db.saved_items("all", 1, 10).await.unwrap().0.len(), 1);
+        db.set_saved(&work, p.kind, &p.title, Some(wid), true)
+            .await
+            .unwrap();
+        let (items, _) = db.saved_items("all", 1, 10).await.unwrap();
+        drop(db);
+        let reopened = VelvetDb::open(dir.0.join("velvet.db")).await.unwrap();
+        let (again, _) = reopened.saved_items("all", 1, 10).await.unwrap();
+        assert_eq!((items.len(), again.len()), (1, 1));
+        assert_eq!(again[0].progress.as_ref().unwrap().position_secs, 960.0);
+        reopened
+            .set_saved(&work, p.kind, &p.title, None, false)
+            .await
+            .unwrap();
+        assert!(!reopened.is_saved(&p.media_id, None));
+        drop(reopened);
+        let db = VelvetDb::open(dir.0.join("velvet.db")).await.unwrap();
+        assert!(db.saved_items("all", 1, 10).await.unwrap().0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn saved_catalog_drops_deleted_progress() {
+        let (db, dir) = test_db().await;
+        let p = saved_episode_progress();
+        db.upsert_watch_progress(&p).await.unwrap();
+        db.set_saved(&p.media_id, p.kind, &p.title, None, true)
+            .await
+            .unwrap();
+        let (cards, _) = db.saved_items("all", 1, 2).await.unwrap();
+        assert!(cards[0].progress.is_some());
+        db.upsert_catalog_item(&cards[0]).await.unwrap();
+        assert!(
+            db.get_catalog_item(&p.media_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .progress
+                .is_none()
+        );
+        // Simulate a payload written by an older build.
+        db.lock_write_conn()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE catalog_items SET payload = ?1 WHERE id = ?2",
+                (
+                    serde_json::to_string(&cards[0]).unwrap(),
+                    p.media_id.clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        db.remove_history(&p.media_id).await.unwrap();
+        drop(db);
+        let db = VelvetDb::open(dir.0.join("velvet.db")).await.unwrap();
+        assert!(
+            db.latest_media_progress(&p.media_id, p.kind)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (cards, _) = db.saved_items("all", 1, 2).await.unwrap();
+        assert_eq!(cards[0].progress.as_ref().map(|p| p.position_secs), None);
     }
 }

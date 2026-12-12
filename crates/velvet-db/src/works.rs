@@ -555,11 +555,14 @@ impl PendingIndex {
         if self.is_empty() {
             return;
         }
+        // Same lock order as stamp_saved_items. Publish both indexes together.
+        let mut saved = write(&cache.saved);
         let mut index = write(&cache.works);
         for work_id in self.removed {
             index.remove_work(work_id);
         }
         for (key, work) in self.upserts {
+            saved.link_work(&key, work.work_id);
             index.insert(key, work);
         }
     }
