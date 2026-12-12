@@ -3339,24 +3339,20 @@ async fn tmdb_numbering_is_decided_per_torrent_across_spellings() {
         );
         target.tmdb_episode = Some((1, 30));
         let scraped = host.scrape_all_target_numbered(&target).await;
+        // The candidate uses the first spelling for each file, while the
+        // numbering decision below must still account for every spelling.
+        let first_tmdb = order[0].0 == "a-tmdb";
+        let expected_hashes = if first_tmdb {
+            [MIXED_A, mixed_b32.as_str(), TMDB_ONLY]
+        } else {
+            [mixed_a32.as_str(), MIXED_B, TMDB_ONLY]
+        };
         let hashes: Vec<_> = scraped
             .candidates
             .iter()
             .filter_map(|c| c.info_hash.as_deref())
             .collect();
-        for spelling in [
-            MIXED_A,
-            &mixed_a32,
-            MIXED_B,
-            &mixed_b32,
-            TMDB_ONLY,
-            &tmdb_only32,
-        ] {
-            assert!(
-                hashes.contains(&spelling),
-                "{spelling} missing from {hashes:?}"
-            );
-        }
+        assert_eq!(hashes, expected_hashes);
         let mut expected = vec![TMDB_ONLY.to_string(), tmdb_only32.clone()];
         expected.sort();
         assert_eq!(

@@ -1331,16 +1331,12 @@ impl PluginHost {
         b2::wit_types::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
             .map_err(|e| anyhow!("link types@0.2: {e:#}"))?;
 
-        let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
-            Ok(rd) => rd
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.to_string_lossy().ends_with(".component.wasm"))
-                .collect(),
+        let mut paths = match component_paths(dir) {
+            Ok(paths) => paths,
             Err(e) if startup => {
                 tracing::warn!(dir = %dir.display(), error = %e, "plugin directory unreadable; no plugins loaded");
                 Vec::new()
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => {
                 return Err(e).with_context(|| format!("read plugin directory {}", dir.display()));
             }
@@ -2444,7 +2440,9 @@ fn merge_scrape_outcomes(
             {
                 candidate.release_group = h.release_group.clone();
             }
-            if let Some(hash) = &candidate.info_hash {
+            // Collapse spellings only in the identity key. Keep the first
+            // provider's spelling and record every route for numbering below.
+            let source = if let Some(hash) = &candidate.info_hash {
                 let torrent = canonical_info_hash(hash).unwrap_or_else(|| hash.clone());
                 let seen = numbering.entry(torrent.clone()).or_default();
                 if tmdb_numbered {
@@ -2456,7 +2454,7 @@ fn merge_scrape_outcomes(
                     seen.2.push(hash.clone());
                 }
                 if let Some(h) = hints {
-                    let entry = fused_hints.entry(torrent).or_default();
+                    let entry = fused_hints.entry(torrent.clone()).or_default();
                     let is_curation_source = h.curation.is_some();
                     // Allowlisted curation (`best` beats `alt`) and SeaDex release group win.
                     let incoming_best = h.curation.as_deref() == Some("best");
@@ -2476,16 +2474,15 @@ fn merge_scrape_outcomes(
                         }
                     }
                 }
-            }
-            // Ticketed streams have neither a hash nor a URL: key them by id.
-            let key = (
+                torrent
+            } else {
+                // Ticketed streams have neither a hash nor a URL.
                 candidate
-                    .info_hash
+                    .direct_url
                     .clone()
-                    .or_else(|| candidate.direct_url.clone())
-                    .unwrap_or_else(|| candidate.id.clone()),
-                candidate.file_idx,
-            );
+                    .unwrap_or_else(|| candidate.id.clone())
+            };
+            let key = (source, candidate.file_idx);
             match index.get(&key) {
                 Some(&i) => {
                     let existing = &mut out[i];
@@ -2517,34 +2514,17 @@ fn merge_scrape_outcomes(
             }
         }
     }
-    // Synchronize file-scoped sizes across canonical-hash spellings (hex / base32) per `(canon, file_idx)`,
-    // populate `size_is_file_indices` only for surviving file-scoped bytes, and propagate fused SeaDex `release_group`.
-    let mut best_file_size: HashMap<(String, Option<u32>), u64> = HashMap::new();
-    for (candidate, &file_scoped) in out.iter().zip(out_file_scoped.iter()) {
-        if file_scoped
-            && candidate.size_bytes > 0
-            && let Some(hash) = candidate.info_hash.as_deref()
-        {
-            let canon = canonical_info_hash(hash).unwrap_or_else(|| hash.to_string());
-            best_file_size
-                .entry((canon, candidate.file_idx))
-                .or_insert(candidate.size_bytes);
-        }
-    }
-    for (candidate, file_scoped) in out.iter_mut().zip(out_file_scoped.iter_mut()) {
+    // Each file now has a single surviving candidate. Its size and
+    // provenance were merged together, even across hex/base32 spellings.
+    for (candidate, file_scoped) in out.iter_mut().zip(out_file_scoped) {
         if let Some(hash) = candidate.info_hash.as_deref() {
             let canon = canonical_info_hash(hash).unwrap_or_else(|| hash.to_string());
-            if !*file_scoped
-                && let Some(&fs_bytes) = best_file_size.get(&(canon.clone(), candidate.file_idx))
-            {
-                candidate.size_bytes = fs_bytes;
-                *file_scoped = true;
-            }
-            if *file_scoped && candidate.size_bytes > 0 {
-                let entry = fused_hints.entry(canon.clone()).or_default();
-                if !entry.size_is_file_indices.contains(&candidate.file_idx) {
-                    entry.size_is_file_indices.push(candidate.file_idx);
-                }
+            if file_scoped {
+                fused_hints
+                    .entry(canon.clone())
+                    .or_default()
+                    .size_is_file_indices
+                    .push(candidate.file_idx);
             }
             if let Some(h) = fused_hints.get(&canon)
                 && candidate.release_group.is_none()
@@ -4276,6 +4256,18 @@ fn release_freed_heap() {
     }
 }
 
+/// A missing or partially unreadable directory is not a valid empty snapshot.
+fn component_paths(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.to_string_lossy().ends_with(".component.wasm") {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
 /// Plugin directory entries above the size cap are skipped and the list is
 /// truncated to [`MAX_PLUGINS`].
 fn select_plugin_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -5212,5 +5204,112 @@ mod tests {
         assert!(!scrubbed.contains("tmdb%2Dsuper"), "{scrubbed}");
         assert!(scrubbed.contains("[redacted]"), "{scrubbed}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_hash_spellings_by_file_and_preserve_file_scoped_sizes() {
+        let make = |hash: String, file_idx, seeders| {
+            Scraped::torrent(wit_types::RawStream {
+                provider: "fixture".into(),
+                title: "Show.S01E01.1080p".into(),
+                info_hash: Some(hash),
+                file_idx: Some(file_idx),
+                seeders: Some(seeders),
+                filename: None,
+                size_bytes: Some(1500),
+                direct_url: None,
+                cached_hint: None,
+                sources: vec![],
+            })
+        };
+        let hex = "0".repeat(40);
+        let base32 = "a".repeat(32);
+        assert_eq!(canonical_info_hash(&base32), Some(hex.clone()));
+        let mut file = make(base32, 0, 9);
+        file.raw.size_bytes = Some(100);
+        file.hints = Some(ScrapeHints {
+            size_is_file: true,
+            ..Default::default()
+        });
+        let result = merge_scrape_outcomes(
+            vec![
+                (
+                    "first".into(),
+                    0,
+                    Ok(vec![make(hex.clone(), 0, 1), make(hex.clone(), 1, 3)]),
+                ),
+                ("second".into(), 0, Ok(vec![file])),
+            ],
+            &[],
+        );
+        let rows: Vec<_> = result
+            .candidates
+            .iter()
+            .map(|c| (c.provider.as_str(), c.file_idx, c.seeders, c.size_bytes))
+            .collect();
+        assert_eq!(
+            rows,
+            [("first", Some(0), 9, 100), ("first", Some(1), 3, 1500)]
+        );
+        assert_eq!(result.hints[&hex].size_is_file_indices, vec![Some(0)]);
+    }
+
+    #[tokio::test]
+    async fn missing_reload_directory_preserves_snapshot_until_an_explicit_empty_reload() {
+        let scratch = Scratch::new("missing-reload");
+        let transport = Arc::new(CountingTransport(Default::default()));
+        let live = PluginHost::load_with_options(
+            &scratch.0,
+            SecretConfig::default(),
+            transport.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let sibling = live
+            .validation_sibling(SecretConfig::default(), transport)
+            .unwrap();
+        let candidates = scratch.0.join("candidates");
+        std::fs::create_dir(&candidates).unwrap();
+        write_component(&candidates, "candidate", "v1");
+        sibling.reload_components(&candidates).await.unwrap();
+        assert_eq!(live.inner.shared.remembered_count(), 1);
+        std::fs::rename(&candidates, scratch.0.join("old")).unwrap();
+        assert!(sibling.reload_components(&candidates).await.is_err());
+        assert_eq!(live.inner.shared.remembered_count(), 1);
+        assert!(
+            sibling
+                .reload_components_checked(&candidates, &Default::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(live.inner.shared.remembered_count(), 1);
+        std::fs::create_dir(&candidates).unwrap();
+        sibling.reload_components(&candidates).await.unwrap();
+        assert_eq!(live.inner.shared.remembered_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn timeout_releases_call_permit_and_epoch_guard() {
+        let scratch = Scratch::new("call-timeout");
+        let live = PluginHost::load_with_options(
+            &scratch.0,
+            SecretConfig::default(),
+            Arc::new(CountingTransport(Default::default())),
+            None,
+        )
+        .await
+        .unwrap();
+        let before = live.inner.call_permits.available_permits();
+        let reply = with_timeout::<()>(
+            &live.inner,
+            "test",
+            Duration::from_millis(50),
+            std::future::pending(),
+        )
+        .await;
+        assert!(reply.unwrap_err().contains("timed out"));
+        assert_eq!(live.inner.call_permits.available_permits(), before);
+        assert_eq!(live.inner.ticker.state.lock().unwrap().active, 0);
     }
 }
