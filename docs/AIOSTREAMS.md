@@ -302,12 +302,13 @@ Velvet only auto-plays streams marked cached. It reads that from `⚡` or `+]` i
 
 AIOStreams' engine can stream a torrent from its own connection, on the same route as Usenet. It also marks a well-seeded torrent "cached". Pressing play in Velvet would then start a swarm download, and possibly an upload, from wherever AIOStreams runs, which is often the user's home.
 
-Velvet can usually tell:
+Velvet can sometimes tell:
 
-- At play time, the playback link carries the type (`torrent` or `usenet`) as readable base64, unless the operator turned on AIOStreams' file-info store. A `torrent` link that ends on the engine route is the engine's own torrent.
-- At scrape time, when `streamData` is present, a stream from service `aiostreams` whose type is not `usenet` is one.
+- At play time, the playback link carries a file-info blob whose `type` is `torrent` or `usenet`, as readable base64. A `torrent` link that ends on the engine route is the engine's own torrent. But AIOStreams' file-info store is on by default (`BUILTIN_DEBRID_FILEINFO_STORE`), and it replaces any blob longer than 500 base64 characters with a hash. Torrent blobs carry tracker lists, so they are probably the ones that most often cross that limit. Nobody has measured real blob sizes.
+- When AIOStreams' proxy wraps the link, the proxy route serves the bytes and the type cannot be read.
+- At scrape time, when `streamData` is present, a stream from service `aiostreams` whose type is not `usenet` is one. That needs the operator to set `PROVIDE_STREAM_DATA`.
 
-**Default: refuse** with `ADDON_P2P_REFUSED`, and never auto-play one. A host-side `--allow-p2p-engine` on the addon turns it on. When the type can't be read, the stream is relayed, and the user guide says so. This is a best effort and not a guarantee.
+**Default: refuse what Velvet can identify** with `ADDON_P2P_REFUSED`, and never auto-play one. A host-side `--allow-p2p-engine` on the addon turns it on. When the type can't be read, the stream is relayed: refusing those would refuse Usenet too. With AIOStreams' default settings that will often be the case, so this is a best effort and not a guarantee. Someone who wants no torrents from their own connection should turn off AIOStreams' torrent engine, and the user guide says so.
 
 Read only the type field from the link; the rest of that blob can hold an NZB URL with an indexer key.
 
