@@ -31,6 +31,7 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
       removeAttribute(name) { attrs.delete(name); },
       classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
       children: [],
+      get childElementCount() { return this.children.length; },
       style: { setProperty() {}, removeProperty() {} },
       dataset: {},
       querySelector() { return noopEl(); },
@@ -6500,6 +6501,33 @@ test("D5-07: Settings Preferences TV Audio Output hydrates from device_list, sur
   api.renderPreferences();
   const cardIds = remote.elementById("prefs-tv-audio-list").children.map((c) => c.children[0].children[0].textContent);
   assert.ok(cardIds.includes("Bedroom"), "newly connected TV must appear in Preferences even after Diagnostics loaded");
+});
+
+test("Diagnostics shows only the latest known addon link result and keeps playback separate from catalog setup", async () => {
+  const { remote, api, calls } = sourcesRemote({
+    "GET /api/v1/diagnostics": () => jsonReply(200, {
+      brain_name: "Living Room Brain", needs_setup: true, builtin_scrapers: false,
+      slots: [{ role: "catalog", slot: "tmdb", configured: false }],
+      addons: [
+        { id: "aio", playback_links: true, recent_plays: [
+          { code: "ADDON_RATE_LIMITED", age_secs: 123, message: "private upstream text" },
+          { code: "ADDON_ACCOUNT", age_secs: 500 },
+        ] },
+        { id: "other", recent_plays: [{ code: "RESOLVED", age_secs: 0 }] },
+        { id: "unknown", recent_plays: [{ code: "private upstream text", age_secs: 1 }] },
+        { id: "bad-age", recent_plays: [{ code: "ADDON_ACCOUNT", age_secs: "private upstream text" }] },
+        { id: "old" },
+      ],
+    }),
+  });
+  api.setActiveSetupTab("diagnostics", { load: true });
+  await settle();
+  const text = textOf(remote.elementById("diag-content"));
+  assert.match(text, /ADDON_RATE_LIMITED · 2m ago\. Wait a few minutes/);
+  assert.match(text, /Video link resolved just now/);
+  assert.match(text, /Add a TMDb key/);
+  assert.doesNotMatch(text, /ADDON_ACCOUNT|private upstream|playback provider|Debrid provider/);
+  assert.equal(calls.filter((call) => call.url.includes("probe")).length, 0);
 });
 
 test("Diagnostics renders Media servers card with Needs attention pill, Degraded status, adapter next steps, and plain-text escaping", async () => {

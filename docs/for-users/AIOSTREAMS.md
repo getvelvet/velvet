@@ -68,11 +68,14 @@ enough. Repeated retries can use more quota.
 
 ## If you get stuck
 
-Run `velvet-brain doctor` while the Brain is running. It can show recent
-link errors without contacting the addon. In `doctor --json`, `RESOLVED` means the Brain
-obtained a playback source. Only the player can tell you whether it decoded the video.
-Use `velvet-brain doctor --probe` if you also want a fresh manifest check and
-a sample search. The probe doesn't start a video.
+Open **Diagnostics → Stream sources** in the remote for the latest link
+result. On the Brain computer, `velvet-brain doctor` can show recent errors
+while the Brain is running. Neither check contacts the addon.
+
+“Video link resolved” (`RESOLVED` in `doctor --json`) means the Brain found
+a source. Only the player can tell you whether it decoded the video.
+Use `velvet-brain doctor --probe` for a fresh manifest check and a sample
+search. The probe doesn't start a video, but the search can use quota.
 
 | What you see | What to check |
 | --- | --- |

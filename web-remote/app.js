@@ -8180,6 +8180,34 @@
     }
   }
 
+  // Resolution is a link check. Only the player knows if a frame was decoded.
+  // Restrict the result to known codes and an age, never upstream text.
+  const addonPlayAdvice = new Map([
+    ["RESOLVED", "Video link resolved"],
+    ["ADDON_ACCOUNT", "Check the provider account in the addon."],
+    ["ADDON_BASE_URL_MISMATCH", "Use the address in AIOStreams’ BASE_URL when adding the addon."],
+    ["ADDON_NOT_READY", "Give the addon time to prepare this video."],
+    ["ADDON_P2P_REFUSED", "Pick a Usenet or debrid source."],
+    ["ADDON_PLAYBACK_BUSY", "Wait for the other stream to start."],
+    ["ADDON_PLAYBACK_FAILED", "Try another source."],
+    ["ADDON_RATE_LIMITED", "Wait a few minutes before retrying."],
+    ["ADDON_RETRY_PAUSED", "Wait a few minutes before retrying."],
+    ["ADDON_SOURCE_GONE", "Pick another source."],
+    ["ADDON_STREAM_UNSUPPORTED", "Choose a video that supports seeking."],
+    ["PLAYBACK_EXPIRED", "Search again for a fresh link."],
+  ]);
+
+  function latestAddonLink(plays) {
+    const latest = Array.isArray(plays) ? plays[0] : null;
+    const advice = addonPlayAdvice.get(latest?.code);
+    const age = latest?.age_secs;
+    if (!advice || !Number.isInteger(age) || age < 0 || age >= 3600) return null;
+    const when = age < 60 ? "just now" : `${Math.floor(age / 60)}m ago`;
+    return latest.code === "RESOLVED"
+      ? `${advice} ${when}`
+      : `${latest.code} · ${when}. ${advice}`;
+  }
+
   /** Keep only display-safe AddonInfo fields, so nothing else the brain sends can ever render. */
   function toAddonInfo(raw) {
     if (!raw || typeof raw !== "object") return null;
@@ -8194,6 +8222,8 @@
       private_network: privateNetwork,
       from_env: fromEnv,
       managed_on_host: raw.managed_on_host === true || privateNetwork || fromEnv,
+      playback_links: raw.playback_links === true,
+      latest_link: latestAddonLink(raw.recent_plays),
       status: (cleanText(raw.status) || "unchecked").toLowerCase(),
       problem: cleanText(raw.problem),
     };
@@ -11880,7 +11910,11 @@
       : (() => {
           const derived = [];
           if (d.needs_setup) {
-            derived.push("Add at least one catalog provider (TMDb) and one Debrid provider in Setup.");
+            const { hasCatalog, hasDebrid } = computeEssentials({ slots: providers });
+            if (!hasCatalog) derived.push("Add a TMDb key in Setup for the catalog.");
+            if (!hasDebrid && !diagAddons?.some((a) => a.playback_links && addonIsUsable(a))) {
+              derived.push("Connect a playback provider or add a Stremio addon with video links in Setup.");
+            }
           }
           for (const p of providers) {
             if (p && p.status === "invalid") {
@@ -12000,6 +12034,7 @@
         li.append(top);
         if (addon.origin) li.append(element("p", "diag-row-msg addon-origin", addon.origin));
         if (addon.problem) li.append(element("p", "diag-row-hint", addon.problem));
+        if (addon.latest_link) li.append(element("p", "diag-row-hint", addon.latest_link));
         list.append(li);
       }
       if (list.childElementCount > 0) srcCard.append(list);
