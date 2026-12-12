@@ -337,10 +337,16 @@ fn matches_selection(file: &PinFile, served: &SelectedFile, exact_provider: Opti
                 || (served.file_idx.is_none()
                     && matches!(exact_provider, Some("torbox" | "premiumize" | "realdebrid")))
         })
-        && file
-            .provider_file_id
-            .as_ref()
-            .is_none_or(|id| served.provider_file_id.as_ref() == Some(id))
+        && file.provider_file_id.as_deref().is_none_or(|id| {
+            served.provider_file_id.as_deref().is_some_and(|got| {
+                // Older Premiumize components use the raw path as their ID.
+                // Only accept the slash variant of the verified full path.
+                id == got
+                    || (exact_provider == Some("premiumize")
+                        && id.trim_start_matches('/') == file.file_path
+                        && got.trim_start_matches('/') == file.file_path)
+            })
+        })
 }
 
 struct Proof {
@@ -639,5 +645,40 @@ impl Seasons {
             .await
             .ok()?;
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premiumize_raw_path_id_only_matches_the_same_exact_file() {
+        let path = "Pack/E01.mkv";
+        let file = PinFile {
+            file_idx: 11,
+            path_only: true,
+            file_path: path.into(),
+            byte_length: 1234,
+            provider_file_id: Some(path.into()),
+            span: None,
+            confidence: 1.0,
+            state: velvet_proto::pins::PinFileState::Verified,
+        };
+        let mut served = SelectedFile {
+            file_idx: None,
+            provider_file_id: Some(format!("/{path}")),
+            file_path: Some(path.into()),
+            filename: "E01.mkv".into(),
+            byte_length: file.byte_length,
+        };
+        assert!(matches_selection(&file, &served, Some("premiumize")));
+        assert!(!matches_selection(&file, &served, None));
+        assert!(!matches_selection(&file, &served, Some("realdebrid")));
+        served.byte_length += 1;
+        assert!(!matches_selection(&file, &served, Some("premiumize")));
+        served.byte_length = file.byte_length;
+        served.provider_file_id = Some("/Other/E01.mkv".into());
+        assert!(!matches_selection(&file, &served, Some("premiumize")));
     }
 }

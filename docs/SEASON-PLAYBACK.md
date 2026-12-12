@@ -85,8 +85,14 @@ Watch Here uses its own ordering and selector without TV pin claims.
   proof lasts up to five minutes from resolution. Both must still be current
   when the report arrives. A long pause, eviction or newer play can therefore
   leave a successful play unremembered. An expired learning-only choice can
-  still start ordinary playback, even after a restart. An expired exact
-  selection always asks the viewer to choose again.
+  still start ordinary playback, even after a restart, if its provider
+  generation still matches. After changing account settings, reopen Sources.
+  A list opened after a settings change can also need refreshing after a
+  restart. Exact choices always need a current offer.
+* Android discards season offers for Play Next after four minutes. A long
+  pause never triggers repeated background searches. If Brain rejects an
+  exact choice, Android refreshes the picker for that episode and waits for
+  the viewer. On webOS, reopen Sources to choose again.
 
 ## Reproduce
 

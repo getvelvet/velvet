@@ -1753,6 +1753,61 @@ class ShellSeamTest {
     }
 
     @Test
+    fun playNextRefreshesAnExpiredSeasonOfferWithoutRepeatedBackgroundLookups() {
+        val queue = pinQueue(pathOnly = true)
+        val count = resolveBodies().size
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMinutes(6))
+        assertNull(queue.getPreResolved("work:71", 1, 2))
+        assertNull(queue.shouldPreResolve(990.0, 1000.0, "2026-12-11"))
+        resolveReply = ::playableResolve
+        commitPin()
+        await("fresh successor") { playback.session?.context?.episode == 2 }
+        assertEquals(count + 1, resolveBodies().size)
+        assertFalse(saw(playRequest))
+    }
+
+    @Test
+    fun aRejectedOfferRefreshesOnlyThePickerWithoutAutoplayingItsReplacement() {
+        val queue = pinQueue(pathOnly = true)
+        val count = resolveBodies().size
+        resolveReply = ::playableResolve
+        playStreamReply = { json("""{"code":"PIN_CONFLICT"}""").setResponseCode(409) }
+        commitPin()
+        await("source choice after restart") { engine.streams.any { it.has("candidates") } }
+        val picker = engine.streams.last()
+        assertEquals(count + 1, resolveBodies().size)
+        assertEquals("one", picker.getJSONArray("candidates").getJSONObject(0).getString("id"))
+        assertEquals(2, picker.getInt("episode"))
+        assertTrue(picker.getBoolean("unsolicited"))
+        assertFalse(picker.has("auto_play"))
+        assertNull(queue.getPreResolved("work:71", 1, 2))
+        assertEquals(1, requests.count { it.first == playRequest })
+        assertEquals(1, playback.session?.context?.episode)
+    }
+
+    @Test
+    fun backCancelsTheFreshPickerAfterARejectedOffer() {
+        val queue = pinQueue(pathOnly = true)
+        val count = resolveBodies().size
+        val gate = CountDownLatch(1)
+        resolveReply = {
+            gate.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        playStreamReply = { json("""{"code":"PIN_CONFLICT"}""").setResponseCode(409) }
+        commitPin()
+        await("picker refresh") { resolveBodies().size > count }
+        creditsTick(queue)
+        remote(DpadAction.BACK)
+        gate.countDown()
+        settle()
+        assertEquals(count + 1, resolveBodies().size)
+        assertFalse(engine.streams.any { it.has("candidates") })
+        assertEquals(1, requests.count { it.first == playRequest })
+        assertEquals(1, playback.session?.context?.episode)
+    }
+
+    @Test
     fun creditsForPathOnlyInventoryKeepTheLocalKeyInsideTheConfirmation() {
         val queue = pinQueue(pathOnly = true)
         fun staged() = pinStage().apply {

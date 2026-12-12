@@ -4120,6 +4120,45 @@ class MainActivity :
         }
     }
 
+    /** Refresh this episode's picker after a conflict, including a Brain restart.
+     * A new list must never start a replacement on its own. */
+    private fun refreshRejectedPrint(context: PlayContext, startSecs: Double) {
+        clearPreparedPlay()
+        playbackQueue?.forgetPreResolved()
+        sources = null
+        val generation = ++sourcesGeneration
+        val play = playGeneration
+        sourcesPending = true
+        fun unavailable() {
+            sourcesPending = false
+            showNotice("Could not refresh this episode. Open Sources again.")
+        }
+        resolveContext(
+            context,
+            requestId = null,
+            // Give the explicit picker its normal inventory budget. The reply
+            // is unsolicited only from the engine's point of view.
+            unsolicited = false,
+            overVideo = playback.mode == VelvetPlaybackController.Mode.MEDIA,
+            isCurrent = { resumed && play == playGeneration && generation == sourcesGeneration },
+            done = { resolveId, target, resolved ->
+                if (resolved.engineJson.isEmpty()) {
+                    unavailable()
+                } else {
+                    sourcesPending = false
+                    sources = ResolvedSourceSet(resolveId, target, resolved.json, startSecs)
+                    pickerMayBeOpen = true
+                    sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
+                    engine?.setStreamsJson(JSONObject(resolved.engineJson).apply {
+                        remove("auto_play")
+                        put("unsolicited", true)
+                    }.toString())
+                }
+            },
+            failed = { unavailable() },
+        )
+    }
+
     private fun forgetPrint(resolveId: Long) {
         val set = sources?.takeIf { it.resolveId == resolveId } ?: return
         val pin = SeasonPlayback.remembered(set.response) ?: return
@@ -4322,7 +4361,9 @@ class MainActivity :
                 cancelPendingPlay()
                 forcedWatchedSession = null
                 closeResumePromptOverlay()
-                if (pickerJson.isNotEmpty()) {
+                if (bound && (result.exceptionOrNull() as? BrainHttpFailure)?.code == "PIN_CONFLICT") {
+                    refreshRejectedPrint(context, startAtSecs)
+                } else if (pickerJson.isNotEmpty()) {
                     pickerMayBeOpen = true
                     sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
                     engine?.setStreamsJson(JSONObject(pickerJson).apply { remove("auto_play") }.toString())
@@ -4880,7 +4921,7 @@ class MainActivity :
         val queue = if (existing != null && MediaIds.normalize(existing.seriesId) == MediaIds.normalize(context.mediaId)) {
             existing.advanceTo(context, streamUrl)
         } else {
-            PlaybackSeriesQueue(context, tmdbId)
+            PlaybackSeriesQueue(context, tmdbId, SystemClock::elapsedRealtime)
         }
         queue.suppressAutoSkip = suppressAutoSkip
         playbackQueue = queue
@@ -5247,10 +5288,12 @@ class MainActivity :
         todayIso: String,
     ) {
         updatePinStage(queue, snapshot, todayIso)
+        if (playPending || sourcesPending || sourcePickerOpen) return
         val nxt = queue.shouldPreResolve(snapshot.positionSecs, snapshot.durationSecs, todayIso) ?: return
         val gen = playbackQueueGeneration
         val printGen = queue.printGeneration
         queue.markPreResolveInFlight(nxt.season, nxt.episode)
+        val requestedAtMs = SystemClock.elapsedRealtime()
         val ctx = episodeProgress.apply(queue.buildContextFor(nxt.season, nxt.episode))
         val pbPrefs = loadPlaybackSettings()
         val localeLang = java.util.Locale.getDefault().language
@@ -5274,7 +5317,7 @@ class MainActivity :
             if (gen != playbackQueueGeneration || playbackQueue !== queue || printGen != queue.printGeneration) return@resolveStreams
             result.onSuccess { resolved ->
                 val enriched = ctx.withOriginalLanguage(resolved.json.str("original_language"))
-                queue.storePreResolved(nxt.season, nxt.episode, enriched, resolved, resolveId)
+                queue.storePreResolved(nxt.season, nxt.episode, enriched, resolved, resolveId, requestedAtMs)
                 pushPlaybackQueueJson(queue, playback.snapshot().durationSecs.takeIf { it > 0.0 } ?: snapshot.durationSecs)
                 prefetchNextSegments(queue, nxt.season, nxt.episode, resolved, gen)
             }.onFailure {

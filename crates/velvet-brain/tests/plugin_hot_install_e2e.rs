@@ -22,7 +22,8 @@ use velvet_brain::plugin_install::{
 use velvet_plugins::{LoadCounters, PluginHost};
 use velvet_plugins::{SecretConfig, load_counters};
 
-use crate::plugin_components;
+#[path = "../../../testdata/plugin_components.rs"]
+mod plugin_components;
 
 const SUFFIX: &str = ".component.wasm";
 

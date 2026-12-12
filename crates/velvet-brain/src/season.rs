@@ -209,6 +209,36 @@ struct Row {
     offer: Option<play::Offer>,
 }
 
+// The caller passes the non-empty, veto-partitioned Goose order.
+fn preferred_source(order: &[usize], rows: &[Row], score: impl Fn(usize) -> i32) -> usize {
+    let first = order[0];
+    let row = |i| rows.iter().find(|r| r.source.index == i);
+    let mut best = first;
+    let mut comparable = true;
+    for &i in order.iter().skip(1).take(CANDIDATES - 1) {
+        if !velvet_ranker::same_quality(score(first), score(i)) {
+            break;
+        }
+        let Some(a) = row(best) else {
+            break;
+        };
+        if a.source.remembered {
+            break;
+        }
+        // An opaque entry below the top blocks speculative run
+        // comparisons, but cannot hide an exact choice in this tier.
+        let Some(b) = row(i) else {
+            comparable = false;
+            continue;
+        };
+        comparable &= a.preference.is_some() && b.preference.is_some();
+        if b.source.remembered || (comparable && b.preference > a.preference) {
+            best = i;
+        }
+    }
+    best
+}
+
 impl Decision {
     fn publish(mut self, seasons: &Seasons, response: &mut StreamResolveResponse) {
         for row in &self.rows {
@@ -232,31 +262,8 @@ impl Decision {
         if self.rows.iter().any(|r| r.veto != 0) {
             order.sort_by_key(|&i| response.candidates[i].score <= 0);
         }
-        if let Some(&first) = order.first()
-            && response.candidates[first].score > 0
-        {
-            let row = |i| self.rows.iter().find(|r| r.source.index == i);
-            let mut best = first;
-            let mut comparable = true;
-            for &i in order.iter().skip(1).take(CANDIDATES - 1) {
-                if !velvet_ranker::same_quality(
-                    response.candidates[first].score,
-                    response.candidates[i].score,
-                ) {
-                    break;
-                }
-                let (Some(a), Some(b)) = (row(best), row(i)) else {
-                    break;
-                };
-                if a.source.remembered {
-                    break;
-                }
-                // Missing comparisons never promote a speculative run.
-                comparable &= a.preference.is_some() && b.preference.is_some();
-                if b.source.remembered || (comparable && b.preference > a.preference) {
-                    best = i;
-                }
-            }
+        if let Some(&first) = order.first() {
+            let best = preferred_source(&order, &self.rows, |i| response.candidates[i].score);
             if best != first {
                 let at = order.iter().position(|&i| i == best).unwrap();
                 order[..=at].rotate_right(1);
@@ -534,5 +541,37 @@ impl Seasons {
             });
         }
         ctx.current(state).await.then_some(decision)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_exact_print_can_cross_an_intervening_unplanned_source() {
+        let row = |index, run, remembered| Row {
+            source: SeasonSource {
+                index,
+                remembered,
+                ..Default::default()
+            },
+            preference: Some((run, 0, false)),
+            veto: 0,
+            offer: None,
+        };
+        // Row 1 is an opaque addon. Rows 0 and 2 are comparable packs.
+        let mut rows = [row(0, 1, false), row(2, 5, false)];
+        let choose = |order: &[usize], rows: &[Row], scores: [i32; 3]| {
+            preferred_source(order, rows, |i| scores[i])
+        };
+        let tied = [104, 103, 101];
+        assert_eq!(choose(&[0, 1, 2], &rows, tied), 0);
+        assert_eq!(choose(&[0, 2, 1], &rows, tied), 2);
+        rows[1].source.remembered = true;
+        assert_eq!(choose(&[0, 1, 2], &rows, tied), 2);
+        assert_eq!(choose(&[1, 0, 2], &rows, tied), 1);
+        assert_eq!(choose(&[0, 1, 2], &rows, [104, 103, 100]), 0);
+        assert_eq!(choose(&[0, 1, 2], &rows, [104, 103, i32::MIN]), 0);
     }
 }
