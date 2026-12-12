@@ -2198,3 +2198,164 @@ async fn concurrent_crawls_index_every_item_exactly_once() {
         "every folder listed once"
     );
 }
+
+// Two titles, more than a page of episodes, two copies of S1E1, and Specials.
+// No TMDb key or metadata service is available to supply a fallback.
+async fn jellyfin_series_fixture() -> BrainFixture {
+    use velvet_db::adapters::{AdapterItemUpdate, AdapterUnit};
+    let (addr, _, _server) = spawn_mock_jellyfin().await;
+    let brain = spawn_brain(BTreeMap::from([(
+        "home-jf".into(),
+        AdapterSecret {
+            kind: AdapterKind::Jellyfin,
+            url: format!("http://{addr}"),
+            token: Some(JF_TOKEN.into()),
+            allow_private_network: true,
+            enabled: true,
+            ..Default::default()
+        },
+    )]))
+    .await;
+    brain
+        .client
+        .post(format!(
+            "{}/api/v1/setup/adapters/home-jf/sync",
+            brain.base_url
+        ))
+        .header("x-velvet-admin-token", &brain.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let db = &brain.state.db;
+    let scope = db.adapter_scope("home-jf").await.unwrap().unwrap();
+    let template = db
+        .adapter_search("Severance", None, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let rows: Vec<_> = (1..=27)
+        .map(|i| {
+            let mut item = template.clone();
+            item.item_uid = format!("ep{i:02}");
+            item.upstream_id = format!("episode{i:02}");
+            item.date_added = Some(format!("2026-01-{i:02}T12:00:00Z"));
+            item.title = if i == 1 {
+                "Tide Rising"
+            } else {
+                "Tide Turning"
+            }
+            .into();
+            item.norm_title = velvet_db::adapters::normalize_title(&item.title);
+            item.imdb_id = None;
+            item.tmdb_id = Some(if i == 1 { 1112233 } else { 95396 });
+            item.work_id = None;
+            let (season, episode) = match i {
+                2 => (0, 1),
+                1 | 3 | 4 => (1, 1),
+                _ => (2, i - 4),
+            };
+            AdapterItemUpdate {
+                item,
+                units: vec![AdapterUnit {
+                    season,
+                    episode,
+                    abs_episode: None,
+                }],
+                variants: vec![],
+            }
+        })
+        .collect();
+    let seen = rows.iter().map(|r| r.item.item_uid.clone()).collect();
+    db.publish_adapter_sync(&scope, &rows, &seen, &Default::default(), true)
+        .await
+        .unwrap();
+    brain
+}
+
+async fn catalog_get<T: serde::de::DeserializeOwned>(brain: &BrainFixture, path: &str) -> T {
+    brain
+        .client
+        .get(format!("{}/api/v1/{path}", brain.base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn adapter_series_uses_available_episodes_for_progress_and_next_up() {
+    use velvet_proto::{SeasonEpisodesResponse, SeriesDetailResponse};
+    let brain = jellyfin_series_fixture().await;
+    for (minute, season, episode, percent) in
+        [(1, 1, 1, 42), (2, 1, 1, 100), (3, 2, 9, 35), (4, 0, 1, 25)]
+    {
+        let applied: Value = brain
+            .client
+            .post(format!("{}/api/v1/progress", brain.base_url))
+            .json(&json!({
+               "media_id":"series:95396","kind":"series","title":"Tide Turning",
+               "season":season, "episode":episode, "position_secs":percent*30,
+               "duration_secs":3000.0, "percent":percent, "watched":percent==100,
+               "last_played":format!("2026-01-01T00:0{minute}:00Z")
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(applied["applied"], true);
+        let detail: SeriesDetailResponse = catalog_get(&brain, "series/95396").await;
+        let page: SeasonEpisodesResponse =
+            catalog_get(&brain, &format!("series/95396/season/{season}")).await;
+        assert_eq!(
+            page.episodes[(episode - 1) as usize]
+                .progress
+                .as_ref()
+                .unwrap()
+                .percent,
+            percent as f32
+        );
+        assert_eq!(detail.seasons[0].episode_count, 1);
+        assert_eq!(detail.seasons[0].watched_count, u16::from(minute >= 2));
+        assert_eq!(
+            detail.seasons[0].in_progress_episode,
+            (minute == 1).then_some(1)
+        );
+        assert_eq!(detail.seasons[2].season_number, 0);
+        assert_eq!(detail.active_season, if minute <= 2 { 1 } else { 2 });
+        if season > 0 {
+            assert_eq!(
+                serde_json::to_value(&detail.episodes).unwrap(),
+                serde_json::to_value(&page.episodes).unwrap()
+            );
+        }
+        let next = detail.next_up.unwrap();
+        let expected = match minute {
+            1 => (1, 1, 1260.0),
+            2 => (2, 1, 0.0),
+            _ => (2, 9, 1050.0),
+        };
+        assert_eq!((next.season, next.episode, next.resume_secs), expected);
+    }
+}
+
+#[tokio::test]
+async fn adapter_search_counts_titles_instead_of_episode_rows() {
+    let brain = jellyfin_series_fixture().await;
+    let results: Vec<MediaItem> = catalog_get(&brain, "search?q=Tide").await;
+    let titles: Vec<_> = results.iter().map(|m| m.title.as_str()).collect();
+    assert_eq!(titles, ["Tide Turning", "Tide Rising"]);
+    let exact: Vec<MediaItem> = catalog_get(&brain, "search?q=Tide%20Rising").await;
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].id, results[1].id);
+}

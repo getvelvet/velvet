@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use velvet_artwork::ArtworkVariant;
 use velvet_db::UpNextPick;
 use velvet_proto::{
-    DiscoveryCatalog, DiscoveryCategory, EpisodeItem, FeedPageResponse, MediaItem, MediaKind,
-    NextUpEpisode, SeasonEpisodesResponse, SeasonSummary, SeriesDetailResponse, WatchProgress,
+    AdaptivePalette, DiscoveryCatalog, DiscoveryCategory, EpisodeItem, FeedPageResponse, MediaItem,
+    MediaKind, NextUpEpisode, SeasonEpisodesResponse, SeasonSummary, SeriesDetailResponse,
+    WatchProgress,
 };
 
 use crate::BrainState;
@@ -635,15 +636,143 @@ async fn fill_missing_art(state: &Arc<BrainState>, items: Vec<MediaItem>) -> Vec
     .await
 }
 
+fn season_activity<'a>(
+    progress: impl Iterator<Item = &'a WatchProgress> + Clone,
+) -> (u16, Option<u16>) {
+    let watched = progress.clone().filter(|p| p.watched).count();
+    let in_progress = progress
+        .filter(|p| !p.watched && p.percent > 1.0)
+        .max_by_key(|p| p.last_played)
+        .and_then(|p| p.episode);
+    (u16::try_from(watched).unwrap_or(u16::MAX), in_progress)
+}
+
+fn adapter_season_name(season: u16) -> String {
+    if season == 0 {
+        "Specials".into()
+    } else {
+        format!("Season {season}")
+    }
+}
+
+struct AdapterSeries {
+    item: MediaItem,
+    seasons: BTreeMap<u16, Vec<EpisodeItem>>,
+    progress: Vec<WatchProgress>,
+}
+
+/// Use the same normalized progress and episode coordinates on both endpoints.
+/// A season-only request need not retrieve the rest of the inventory.
+async fn adapter_series(
+    state: &Arc<BrainState>,
+    tmdb_id: u64,
+    filter: Option<u16>,
+) -> Result<Option<AdapterSeries>> {
+    let enabled = state.adapters.enabled_adapter_ids();
+    let rows = state
+        .db
+        .adapter_series_units_by_tmdb(i64::try_from(tmdb_id)?, &enabled, filter)
+        .await?;
+    let Some((first, _)) = rows.first() else {
+        return Ok(None);
+    };
+    let item = crate::adapters::media_item_from_adapter(first, AdaptivePalette::default());
+    let progress = series_progress(state, tmdb_id, Some(item.kind)).await?;
+    let mut by_episode = build_progress_map(&progress);
+    let mut seasons: BTreeMap<u16, Vec<EpisodeItem>> = BTreeMap::new();
+    for (row, unit) in rows {
+        let (Ok(season), Ok(episode)) = (u16::try_from(unit.season), u16::try_from(unit.episode))
+        else {
+            continue;
+        };
+        // The query puts the newest copy of each coordinate first.
+        let episodes = seasons.entry(season).or_default();
+        if episodes.last().is_some_and(|last| last.episode == episode) {
+            continue;
+        }
+        episodes.push(EpisodeItem {
+            season,
+            episode,
+            title: format!("Episode {episode}"),
+            overview: row.overview,
+            air_date: None,
+            runtime_mins: row.runtime_mins.and_then(|r| u16::try_from(r).ok()),
+            rating: None,
+            still_path: row.backdrop_path,
+            progress: by_episode.remove(&(season, episode)),
+        });
+    }
+    Ok((!seasons.is_empty()).then_some(AdapterSeries {
+        item,
+        seasons,
+        progress,
+    }))
+}
+
+async fn adapter_series_detail(
+    state: &Arc<BrainState>,
+    tmdb_id: u64,
+) -> Result<SeriesDetailResponse> {
+    let Some(AdapterSeries {
+        mut item,
+        seasons: mut available,
+        progress,
+    }) = adapter_series(state, tmdb_id, None).await?
+    else {
+        bail!("TMDb API key is required for series seasons");
+    };
+    let mut seasons = Vec::with_capacity(available.len());
+    for (&season, episodes) in &available {
+        let (watched_count, in_progress_episode) =
+            season_activity(episodes.iter().filter_map(|ep| ep.progress.as_ref()));
+        seasons.push(SeasonSummary {
+            season_number: season,
+            name: adapter_season_name(season),
+            overview: String::new(),
+            air_date: None,
+            episode_count: u16::try_from(episodes.len()).unwrap_or(u16::MAX),
+            poster_path: item.poster_path.clone(),
+            watched_count,
+            in_progress_episode,
+        });
+    }
+    seasons.sort_by_key(|s| (s.season_number == 0, s.season_number));
+    // Unavailable episodes and Specials must not displace a regular season.
+    let active_season = available
+        .values()
+        .flatten()
+        .filter(|ep| ep.season > 0)
+        .filter_map(|ep| ep.progress.as_ref())
+        .max_by_key(|p| (p.last_played, p.season))
+        .and_then(|p| p.season)
+        .unwrap_or(seasons[0].season_number);
+    let episodes = available.remove(&active_season).unwrap_or_default();
+    let next = active_season
+        .checked_add(1)
+        .and_then(|s| available.get(&s))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let next_up = compute_next_up(&episodes, &progress, &seasons, next);
+    state
+        .db
+        .attach_latest_progress(std::slice::from_mut(&mut item))
+        .await?;
+    stamp_title_watched(state, std::slice::from_mut(&mut item));
+    Ok(SeriesDetailResponse {
+        item,
+        seasons,
+        active_season,
+        episodes,
+        next_up,
+    })
+}
+
 pub async fn fetch_series_detail(
     state: &Arc<BrainState>,
     tmdb_id: u64,
 ) -> Result<SeriesDetailResponse> {
     if !state.has_secret("tmdb") {
-        if let Ok(Some(resp)) = state.adapter_series_detail(tmdb_id).await {
-            return Ok(resp);
-        }
-        return Err(anyhow!("TMDb API key is required for series seasons"));
+        return adapter_series_detail(state, tmdb_id).await;
     }
 
     // Season choice depends on playback recency, not hydrated metadata. Use
@@ -788,15 +917,8 @@ pub async fn fetch_series_detail(
     let mut seasons = Vec::with_capacity(raw_seasons.len());
     for (s, poster_path) in raw_seasons.into_iter().zip(season_posters) {
         let snum = s.season_number as u16;
-        let watched_count = all_progress
-            .iter()
-            .filter(|p| p.season == Some(snum) && p.watched)
-            .count() as u16;
-        let in_progress_episode = all_progress
-            .iter()
-            .filter(|p| p.season == Some(snum) && !p.watched && p.percent > 1.0)
-            .max_by_key(|p| p.last_played)
-            .and_then(|p| p.episode);
+        let (watched_count, in_progress_episode) =
+            season_activity(all_progress.iter().filter(|p| p.season == Some(snum)));
         seasons.push(SeasonSummary {
             season_number: snum,
             name: s.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
@@ -883,10 +1005,17 @@ pub async fn fetch_season_episodes(
     season: u16,
 ) -> Result<SeasonEpisodesResponse> {
     if !state.has_secret("tmdb") {
-        if let Ok(Some(resp)) = state.adapter_season_episodes(tmdb_id, season).await {
-            return Ok(resp);
-        }
-        return Err(anyhow!("TMDb API key is required for season episodes"));
+        let episodes = adapter_series(state, tmdb_id, Some(season))
+            .await?
+            .and_then(|mut series| series.seasons.remove(&season))
+            .ok_or_else(|| anyhow!("TMDb API key is required for season episodes"))?;
+        return Ok(SeasonEpisodesResponse {
+            media_id: format!("series:{tmdb_id}"),
+            tmdb_id,
+            season,
+            name: adapter_season_name(season),
+            episodes,
+        });
     }
     let kind_hint = show_kind_hint(state, tmdb_id).await;
     let all_progress = series_progress(state, tmdb_id, kind_hint).await?;
@@ -1129,9 +1258,10 @@ fn next_season_needed(
     {
         return None;
     }
+    let next = last_s.checked_add(1)?;
     seasons
         .iter()
-        .find(|s| s.season_number == last_s + 1)
+        .find(|s| s.season_number == next)
         .map(|s| s.season_number)
 }
 

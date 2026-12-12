@@ -1363,7 +1363,9 @@ async fn search(
         crate::wrestling::retain_visible_works(&state, &mut plugin_results).await;
         let mut plugin_results =
             crate::series::dedupe_by_id(state.defer_catalog_items(plugin_results).await);
-        merge_adapter_search_results(&mut plugin_results, adapter_results);
+        for card in adapter_results {
+            crate::adapters::merge_search_card(&mut plugin_results, card);
+        }
         crate::anime_enrich::unify_anime_cards(&state, &mut plugin_results, Some(&state)).await;
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
         crate::series::stamp_title_watched(&state, &mut plugin_results);
@@ -1378,7 +1380,9 @@ async fn search(
         .search_catalog(&params.q, kind, 32)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
-    merge_adapter_search_results(&mut local, adapter_results);
+    for card in adapter_results {
+        crate::adapters::merge_search_card(&mut local, card);
+    }
     crate::wrestling::retain_visible_works(&state, &mut local).await;
     crate::anime_enrich::unify_anime_cards(&state, &mut local, Some(&state)).await;
     if let Err(err) = state.db.attach_latest_progress(&mut local).await {
@@ -1386,37 +1390,6 @@ async fn search(
     }
     crate::series::stamp_title_watched(&state, &mut local);
     Ok(Json(local))
-}
-
-/// Merge adapter-indexed search cards without duplicating canonical TMDb/work cards.
-fn merge_adapter_search_results(target: &mut Vec<MediaItem>, adapter_items: Vec<MediaItem>) {
-    for adp in adapter_items {
-        let duplicate = target.iter_mut().find(|existing| {
-            existing.id == adp.id
-                || (existing.work_id.is_some() && existing.work_id == adp.work_id)
-                || (existing.ids.tmdb.is_some()
-                    && existing.ids.tmdb == adp.ids.tmdb
-                    && existing.kind == adp.kind)
-                || (existing.ids.imdb.is_some() && existing.ids.imdb == adp.ids.imdb)
-        });
-        if let Some(existing) = duplicate {
-            // Canonical card wins; absorb adapter artwork only where missing.
-            if existing.poster_path.is_none() {
-                existing.poster_path = adp.poster_path;
-            }
-            if existing.backdrop_path.is_none() {
-                existing.backdrop_path = adp.backdrop_path;
-            }
-            if existing.landscape_path.is_none() {
-                existing.landscape_path = adp.landscape_path;
-            }
-            if existing.clearlogo_path.is_none() {
-                existing.clearlogo_path = adp.clearlogo_path;
-            }
-        } else {
-            target.push(adp);
-        }
-    }
 }
 
 async fn media_detail(
