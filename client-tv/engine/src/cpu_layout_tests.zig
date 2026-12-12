@@ -290,3 +290,53 @@ test "an external track URL stays masked while its Audio control and rail row re
     defer alloc.free(rail_snapshot);
     try expect(std.mem.find(u8, rail_snapshot, "track.invalid") == null);
 }
+
+test "Long Specials season keeps the focused episode and watched action visible" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    try app.setHomeJson(
+        \\{"rails":[{"id":"continue-tv","section":"tv","title":"Fixtures","items":[{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"Fixture"}]}]}
+    );
+    app.openSeries(&app.home.?.rails[0].items[0], .browse);
+    while (app.popCommand()) |cmd| alloc.free(cmd);
+    var detail: std.Io.Writer.Allocating = .init(alloc);
+    defer detail.deinit();
+    try detail.writer.writeAll(
+        \\{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"Fixture"},"seasons":[{"season_number":0,"name":"Specials","episode_count":129}],"active_season":0,"episodes":[
+    );
+    for (1..130) |episode| {
+        if (episode > 1) try detail.writer.writeByte(',');
+        try detail.writer.print("{{\"season\":0,\"episode\":{d},\"title\":\"Special {d}\",\"air_date\":\"2020-02-12\"}}", .{ episode, episode });
+    }
+    try detail.writer.writeAll("]}");
+    try app.setSeriesJson(detail.written());
+    try settle(cpu);
+    try expectEqual(@as(u16, 0), app.series.active_season);
+    for (1..130) |episode| {
+        if (episode > 1) {
+            app.onDpad(.down);
+            cpu.driver.stepOne();
+        }
+        if (episode == 1 or episode == 65 or episode == 129) {
+            try settle(cpu);
+            var buf: [64]u8 = undefined;
+            const expected_id = try std.fmt.bufPrint(&buf, "series.episode.0.{d}", .{episode});
+            const row = try node(cpu, expected_id);
+            try expect(row.visible and row.focused and !row.occluded);
+            try expectEqualStrings(expected_id, cpu.driver.semantics().publicFocusId() orelse return error.MissingFocus);
+            try expect(row.visible_bounds.h >= row.bounds.h - 1);
+        }
+    }
+    app.onDpad(.right);
+    try settle(cpu);
+    const chip = try node(cpu, "series.mark_episode");
+    try expect(chip.visible and chip.focused and !chip.occluded);
+    app.onDpad(.left);
+    app.onDpad(.select);
+    const cmd = app.popCommand() orelse return error.NoCommand;
+    defer alloc.free(cmd);
+    try expect(std.mem.find(u8, cmd, "\"season\":0,\"episode\":129") != null);
+}

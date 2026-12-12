@@ -3469,10 +3469,20 @@ pub const AppState = struct {
             self.up_next_episode_season == next.current_season and
             self.up_next_episode_number == next.current_episode and
             std.mem.eql(u8, self.up_next_episode_id_buf[0..self.up_next_episode_id_len], next.series_id);
-        const switched_season = self.episode_tray.loading_season != null and
-            self.episode_tray.loading_season.? == next.loaded_season;
+        const new_playback = !next.active or !prev_active or !same_ep or !same_pid;
+        const switched_season = self.episode_tray.loading_season == next.loaded_season;
+        if (self.episode_tray.open and !new_playback and !switched_season) {
+            // A late season response can still carry live playback updates. Keep the
+            // selected strip and rows together, and let the old payload free the stale ones.
+            const prev = &self.playback_queue.payload.?;
+            if (next.loaded_season != prev.loaded_season) {
+                std.mem.swap([]types.SeasonSummary, &prev.seasons, &next.seasons);
+                std.mem.swap([]types.EpisodeItem, &prev.episodes, &next.episodes);
+                next.loaded_season = prev.loaded_season;
+            }
+        }
 
-        if (!next.active or !prev_active or !same_ep or !same_pid) {
+        if (new_playback) {
             // Item change / queue end / a new playback of the same episode (source switch,
             // restart): Credit Dark never carries over (hard invariant).
             self.credit_dark.snap(false);
@@ -3535,11 +3545,11 @@ pub const AppState = struct {
         }
 
         if (next.active) {
-            if (switched_season) {
+            if (switched_season or new_playback) {
                 self.episode_tray.loading_season = null;
                 self.episode_tray.loading_secs = 0.0;
             }
-            if (!self.episode_tray.open or switched_season) {
+            if (!self.episode_tray.open or switched_season or new_playback) {
                 self.episode_tray.season_idx = findSeasonIndex(next.seasons, next.loaded_season) orelse 0;
                 if (next.loaded_season == next.current_season) {
                     self.episode_tray.episode_idx = findEpisodeIndex(next.episodes, next.current_season, next.current_episode) orelse 0;
@@ -3559,7 +3569,7 @@ pub const AppState = struct {
         self.playback_queue.deinit(self.allocator);
         self.playback_queue.payload = next;
 
-        if (next.active and (!self.episode_tray.open or switched_season)) {
+        if (next.active and (!self.episode_tray.open or switched_season or new_playback)) {
             self.syncTrayScroll(true);
             self.syncTrayCardAnims(true);
         } else if (!next.active) {
@@ -7888,6 +7898,18 @@ pub const AppState = struct {
         }
     }
 
+    fn selectTraySeason(self: *AppState, q: *const types.PlaybackQueuePayload, idx: usize) void {
+        const tray = &self.episode_tray;
+        tray.season_idx = idx;
+        const want = q.seasons[idx].season_number;
+        // Returning to the loaded rows supersedes a request without another fetch.
+        const pending: ?u16 = if (want == q.loaded_season) null else want;
+        if (tray.loading_season == pending) return;
+        tray.loading_season = pending;
+        tray.loading_secs = 0;
+        if (pending) |season| self.emitLoadPlaybackSeason(q.series_id, season);
+    }
+
     fn handleEpisodeTrayDpad(self: *AppState, action: types.DpadAction) void {
         const q = if (self.playback_queue.payload) |*p| p else {
             self.closeEpisodeTrayEx(false);
@@ -7906,38 +7928,13 @@ pub const AppState = struct {
             const sn = q.seasons.len;
             switch (action) {
                 .left => if (sn > 0 and self.episode_tray.season_idx > 0) {
-                    self.episode_tray.season_idx -= 1;
-                    const want = q.seasons[self.episode_tray.season_idx].season_number;
-                    if (want != q.loaded_season and self.episode_tray.loading_season != want) {
-                        var sid_buf: [64]u8 = undefined;
-                        const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
-                        self.episode_tray.loading_season = want;
-                        self.episode_tray.loading_secs = 0.0;
-                        self.emitLoadPlaybackSeason(sid, want);
-                    }
+                    self.selectTraySeason(q, @min(self.episode_tray.season_idx - 1, sn - 1));
                 },
-                .right => if (sn > 0 and self.episode_tray.season_idx + 1 < sn) {
-                    self.episode_tray.season_idx += 1;
-                    const want = q.seasons[self.episode_tray.season_idx].season_number;
-                    if (want != q.loaded_season and self.episode_tray.loading_season != want) {
-                        var sid_buf: [64]u8 = undefined;
-                        const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
-                        self.episode_tray.loading_season = want;
-                        self.episode_tray.loading_secs = 0.0;
-                        self.emitLoadPlaybackSeason(sid, want);
-                    }
+                .right => if (self.episode_tray.season_idx + 1 < sn) {
+                    self.selectTraySeason(q, self.episode_tray.season_idx + 1);
                 },
                 .down, .select => {
-                    if (sn > 0) {
-                        const want = q.seasons[@min(self.episode_tray.season_idx, sn - 1)].season_number;
-                        if (want != q.loaded_season and self.episode_tray.loading_season == null) {
-                            var sid_buf: [64]u8 = undefined;
-                            const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
-                            self.episode_tray.loading_season = want;
-                            self.episode_tray.loading_secs = 0.0;
-                            self.emitLoadPlaybackSeason(sid, want);
-                        }
-                    }
+                    if (sn > 0) self.selectTraySeason(q, @min(self.episode_tray.season_idx, sn - 1));
                     self.focus_zone = .playback_tray_episodes;
                     self.syncTrayCardAnims(false);
                 },

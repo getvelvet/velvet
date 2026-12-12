@@ -7266,3 +7266,65 @@ test "D3-09: FocusSnapshot fires nav sound on saved_tab_idx, trending_strip_idx,
     try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
     while (app.popCommand()) |c| alloc.free(c);
 }
+
+test "Episode Tray keeps episode focus after returning to the loaded season" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 600, 3000, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    app.playback.osd_timer = 0;
+    app.osd_alpha.snap(0);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.playback_tray_seasons, app.focus_zone);
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(?u16, 2), app.episode_tray.loading_season);
+    app.onDpad(.left);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 0), app.episode_tray.season_idx);
+    app.onDpad(.right);
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_S2_JSON);
+    try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 3), app.episode_tray.episode_idx);
+    try std.testing.expectEqual(@as(?u16, null), app.episode_tray.loading_season);
+    try std.testing.expectEqual(@as(usize, 0), app.episode_tray.season_idx);
+    try std.testing.expectEqual(@as(u16, 1), app.playback_queue.payload.?.loaded_season);
+}
+
+fn trayQueue(comptime season: u16) []const u8 {
+    const n = std.fmt.comptimePrint("{d}", .{season});
+    return
+    \\{"active":true,"series_id":"series:77001","current_season":1,"current_episode":6,
+    \\"seasons":[{"season_number":1},{"season_number":2},{"season_number":3}],
+    \\"loaded_season":
+    ++ n ++ ",\"episodes\":[{\"season\":" ++ n ++ ",\"episode\":1,\"title\":\"First\"}]}";
+}
+
+test "Episode Tray accepts only the last requested season in either reply order" {
+    for ([_]bool{ false, true }) |late| {
+        var app = state.AppState.init(std.testing.allocator);
+        defer app.deinit();
+        app.setPlaybackState(true, false, 600, 3000, "The Glass Coast", "4K");
+        try app.setPlaybackQueueJson(trayQueue(1));
+        app.playback.osd_timer = 0;
+        app.osd_alpha.snap(0);
+        for (0..3) |_| app.onDpad(.down);
+        app.onDpad(.up);
+        app.onDpad(.right);
+        app.onDpad(.right);
+        app.onDpad(.down);
+        try std.testing.expectEqual(@as(?u16, 3), app.episode_tray.loading_season);
+        if (!late) {
+            try app.setPlaybackQueueJson(trayQueue(2));
+            try std.testing.expectEqual(@as(u16, 1), app.playback_queue.payload.?.loaded_season);
+            try std.testing.expectEqual(@as(?u16, 3), app.episode_tray.loading_season);
+        }
+        try app.setPlaybackQueueJson(trayQueue(3));
+        if (late) try app.setPlaybackQueueJson(trayQueue(2));
+        try std.testing.expectEqual(@as(u16, 3), app.playback_queue.payload.?.loaded_season);
+        try std.testing.expectEqual(@as(?u16, null), app.episode_tray.loading_season);
+        try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
+    }
+}
