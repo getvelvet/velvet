@@ -930,9 +930,20 @@ impl Inner {
         deadline: tokio::time::Instant,
         tx: tokio::sync::watch::Sender<Option<addons::PlayAnswer>>,
     ) {
-        let outcome = self
-            .classify_ticket(&addon, &entry, &admitted, deadline)
-            .await;
+        // The slot is held until this attempt's answer is on the ticket and
+        // in the addon's limits, so a play queued behind it sees what it
+        // learned before asking the addon anything.
+        let slot = tokio::time::timeout_at(deadline, self.playback_permits.acquire()).await;
+        let outcome = match &slot {
+            Ok(Ok(_)) => {
+                self.classify_ticket(&addon, &entry, &admitted, deadline)
+                    .await
+            }
+            // No slot in time: the brain is busy, and nothing was asked of
+            // the addon. That says nothing about the link, so it is not
+            // remembered or held against the title.
+            _ => Err(PlaybackError::Busy.into()),
+        };
         let now = tokio::time::Instant::now();
         let (left, answer) = match outcome {
             Ok(target) => (
@@ -947,17 +958,22 @@ impl Inner {
             Err(failure) => {
                 let error = failure.error;
                 tracing::info!(addon = %addon.id, reason = %error, "addon playback link did not resolve");
-                self.playback_limits
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record(
-                        &entry.addon_base,
-                        &entry.title,
-                        error,
-                        failure.retry_after,
-                        now,
-                    );
-                let left = match error.memory() {
+                // A cool-down or a spent budget is the brain's own answer:
+                // counting it would extend the very limit that produced it.
+                if !failure.local {
+                    self.playback_limits
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record(
+                            &entry.addon_base,
+                            &entry.title,
+                            error,
+                            failure.retry_after,
+                            now,
+                        );
+                }
+                let memory = if failure.local { None } else { error.memory() };
+                let left = match memory {
                     None => addons::TicketPlay::Idle,
                     Some(addons::FailureMemory::For(wait)) => addons::TicketPlay::Failed {
                         error,
@@ -974,6 +990,7 @@ impl Inner {
         // finds the answer on the ticket.
         *entry.play.lock().unwrap_or_else(|e| e.into_inner()) = left;
         let _ = tx.send(Some(answer));
+        drop(slot);
     }
 
     async fn classify_ticket(
@@ -983,15 +1000,24 @@ impl Inner {
         admitted: &Arc<HostContext>,
         deadline: tokio::time::Instant,
     ) -> Result<url::Url, addons::ClassifyFailure> {
-        // No slot in time: the brain is busy, and nothing was asked of the
-        // addon. That says nothing about the link, so it is not remembered
-        // or held against the title.
-        let _permit = tokio::time::timeout_at(deadline, self.playback_permits.acquire())
-            .await
-            .map_err(|_| PlaybackError::Busy)?
-            .map_err(|_| PlaybackError::Busy)?;
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Err(PlaybackError::Busy.into());
+        }
+        // Asked again now that the slot is ours: a play that ran ahead of
+        // this one may have just been rate limited, or spent this title's
+        // budget.
+        if let Err(error) = self
+            .playback_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(&entry.addon_base, &entry.title, now)
+        {
+            return Err(addons::ClassifyFailure {
+                error,
+                retry_after: None,
+                local: true,
+            });
         }
         let scope = addons::link_scope(&addon.url, addon.scope, &entry.url);
         let transport = self.addon_transports.for_scope(scope);

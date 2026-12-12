@@ -68,7 +68,7 @@ Replace the automatic same-origin redirect following with a manual loop: one req
 
 This needs a new `HttpTransport` method that neither follows redirects nor reads the body. `send_headers_only` follows same-origin redirects, and `send_no_redirect` reads the body.
 
-**One deadline.** The whole resolve, including the wait for a resolve slot, shares one 40 s deadline. Today the slot wait and the request each get their own timer. When the deadline passes, the answer is `ADDON_NOT_READY`: AIOStreams is probably still working, and a second press joins its running attempt.
+**One deadline.** The whole resolve, including the wait for a resolve slot, shares one 40 s deadline. Today the slot wait and the request each get their own timer. When the deadline passes on an addon that was asked, the answer is `ADDON_NOT_READY`: AIOStreams is probably still working, and a second press joins its running attempt. A play that never got a resolve slot answers `ADDON_PLAYBACK_BUSY`: the addon was never asked, so nothing is remembered or counted.
 
 **Rules, in order, for each response:**
 
@@ -92,7 +92,7 @@ This needs a new `HttpTransport` method that neither follows redirects nor reads
 | The URL is not on the addon's configured origin | `BaseUrlMismatch` for an AIOStreams path, otherwise `Unsupported` |
 | Otherwise | Self-served. Until package 5 ships: `Unsupported` ("Velvet can't play this addon's own streams yet"). After: `Relay`. |
 
-*A `200`.* A body under 1 MiB or a non-video type is `Refused(Failed)`. Anything else is `Unsupported` (not seekable). Comet serves its error clip this way, so the size check must cover `200` as well as `206`.
+*A `200`.* A body under 1 MiB, or a type other than `video/*` or a generic download type, is `Refused(Failed)`. Anything else is `Unsupported` (not seekable). Comet serves its error clip this way, so the size check must cover `200` as well as `206`.
 
 *Any other status.* 429 is `Refused(RateLimited)`. 401 and 403 are `Refused(Account)`. The rest are `Addon(Status)`, as now.
 
@@ -124,7 +124,9 @@ One press on a dead Usenet release can cost several indexer downloads: AIOStream
 - **Cool down a rate-limited addon.** After `RateLimited`, that addon's unresolved tickets answer locally for 30 s, or for the upstream `Retry-After` clamped to 10–300 s.
 - **Budget per addon and title.** After two refused or timed-out resolves for one title from one addon within five minutes, further resolves for that pair answer `ADDON_RETRY_PAUSED` until the window passes. Tickets need to record which title they were scraped for.
 
-Network errors and expired tickets do not count against the budget. The numbers are starting points; the live check tunes them.
+Network errors and expired tickets do not count against the budget. Neither does an answer the brain gave by itself from a cool-down or a spent budget. A play that waited for a resolve slot checks both limits again when it gets one, and a failed play is recorded before its slot is freed, so a queue of plays cannot run past a limit. The numbers are starting points; the live check tunes them.
+
+A ticket belongs to one title. A link an addon lists under two titles gets two tickets, so a failure is charged to the title it was listed for. A ticket that expires and is listed again starts over.
 
 **Error codes.** Messages are fixed text, as now. No URL, clip name or upstream body appears in one.
 

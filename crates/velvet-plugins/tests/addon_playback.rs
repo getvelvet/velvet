@@ -927,8 +927,10 @@ async fn a_rate_limited_addon_cools_down_and_only_its_unresolved_links_wait() {
         // Clamped to 10-300 s.
         (Some("1"), 10),
         (Some("86400"), 300),
-        // A date is not a number of seconds: the default applies.
-        (Some("Wed, 21 Oct 2026 07:28:00 GMT"), 30),
+        // An HTTP date counts too: one already past is no wait (the
+        // minimum), one far ahead is capped.
+        (Some("Wed, 21 Oct 2026 07:28:00 GMT"), 10),
+        (Some("Wed, 21 Oct 2099 07:28:00 GMT"), 300),
     ] {
         let mock = MockAio::new(&["limited", "cdn", "earlier"], move |name| match name {
             "limited" => match retry_after {
@@ -1137,4 +1139,39 @@ async fn with_every_resolve_slot_taken_a_play_still_gets_an_answer_by_the_deadli
         refused(Refusal::NotReady)
     );
     assert_eq!(mock.asked(&titles[slots], "slow"), 1);
+}
+
+#[tokio::test]
+async fn a_play_queued_behind_a_rate_limit_is_answered_without_asking_the_addon() {
+    let mock = MockAio::new(&["limited", "cdn"], |name| match name {
+        "limited" => Scripted::status(429).after(Duration::from_secs(5)),
+        _ => Scripted::redirect(CDN),
+    });
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let slots = velvet_plugins::MAX_CONCURRENT_PLAYBACK_RESOLVES;
+    // Every slot is taken by a play the addon will rate limit. One more
+    // play, of another title, waits for a slot.
+    let mut ids = Vec::new();
+    for _ in 0..slots {
+        ids.push(ticket(&host, &fresh_title(), "limited").await);
+    }
+    let queued_title = fresh_title();
+    ids.push(ticket(&host, &queued_title, "cdn").await);
+
+    let answers = futures::future::join_all(ids.iter().map(|id| host.resolve_playback(id))).await;
+    let errors: Vec<PlaybackError> = answers.into_iter().map(|a| a.unwrap_err()).collect();
+    assert_eq!(errors, vec![refused(Refusal::RateLimited); slots + 1]);
+    // It got its slot after the cool-down began, so the addon never heard
+    // from it.
+    assert_eq!(mock.asked(&queued_title, "cdn"), 0);
+
+    // The brain's own answer is not held against the link: it plays once
+    // the cool-down ends.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_eq!(
+        host.resolve_playback(&ids[slots]).await.unwrap().direct_url,
+        CDN
+    );
+    assert_eq!(mock.asked(&queued_title, "cdn"), 1);
 }

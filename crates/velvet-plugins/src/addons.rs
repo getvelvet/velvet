@@ -2071,20 +2071,28 @@ impl PlaybackTickets {
         title: &Arc<str>,
     ) -> String {
         let base = addon.url.secret_str();
+        // The title is part of the identity: an addon that lists one link
+        // under two titles gets two tickets, so a failed play is charged to
+        // the title it was listed for.
         let mac = hmac_sha256(
             &self.key,
             &[
                 addon.id.as_bytes(),
                 base.as_bytes(),
                 link.url.as_str().as_bytes(),
+                title.as_bytes(),
             ],
         );
         let ticket: String = mac[..16].iter().map(|b| format!("{b:02x}")).collect();
         let now = std::time::Instant::now();
         match self.entries.get_mut(&ticket) {
             Some(entry) => {
+                // An expired ticket starts over: what it remembered about a
+                // failed play may no longer be true.
+                if now.duration_since(entry.created) >= TICKET_TTL {
+                    entry.play = Default::default();
+                }
                 entry.created = now;
-                entry.title = title.clone();
             }
             None => {
                 let addon_base = self
@@ -2364,7 +2372,10 @@ impl PlaybackLimits {
             let cooldown = retry_after.map_or(DEFAULT_RATE_LIMIT_COOLDOWN, |wait| {
                 wait.clamp(MIN_RATE_LIMIT_COOLDOWN, MAX_RATE_LIMIT_COOLDOWN)
             });
-            self.cooldowns.insert(base.clone(), now + cooldown);
+            // A later, shorter answer never shortens a cool-down already set.
+            let until = now + cooldown;
+            let kept = self.cooldowns.entry(base.clone()).or_insert(until);
+            *kept = (*kept).max(until);
         }
         if error.memory().is_none() {
             return;
@@ -2374,7 +2385,10 @@ impl PlaybackLimits {
                 .last()
                 .is_some_and(|at| now.duration_since(*at) < RETRY_BUDGET_WINDOW)
         });
-        if self.budget.len() >= MAX_BUDGET_ENTRIES
+        let key = (base.clone(), title.clone());
+        // Only a new pair needs room: an update never costs anyone's history.
+        if !self.budget.contains_key(&key)
+            && self.budget.len() >= MAX_BUDGET_ENTRIES
             && let Some(stalest) = self
                 .budget
                 .iter()
@@ -2383,10 +2397,7 @@ impl PlaybackLimits {
         {
             self.budget.remove(&stalest);
         }
-        let failures = self
-            .budget
-            .entry((base.clone(), title.clone()))
-            .or_default();
+        let failures = self.budget.entry(key).or_default();
         failures.retain(|at| now.duration_since(*at) < RETRY_BUDGET_WINDOW);
         failures.push(now);
     }
@@ -2486,6 +2497,9 @@ fn leaks_secret(base: &Url, link: &Url, target: &Url) -> bool {
 pub(crate) struct ClassifyFailure {
     pub(crate) error: PlaybackError,
     pub(crate) retry_after: Option<Duration>,
+    /// The brain answered by itself (a cool-down or a spent budget) and the
+    /// addon was not asked: nothing new to remember or to count.
+    pub(crate) local: bool,
 }
 
 impl From<PlaybackError> for ClassifyFailure {
@@ -2493,17 +2507,15 @@ impl From<PlaybackError> for ClassifyFailure {
         Self {
             error,
             retry_after: None,
+            local: false,
         }
     }
 }
 
-/// `Retry-After` as a number of seconds. An HTTP date is ignored: the
-/// default cool-down applies.
+/// `Retry-After`, as a number of seconds or an HTTP date. The caller
+/// clamps it.
 fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
-    let value = header_values(headers, "retry-after").next()?.trim();
-    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| value.parse().ok().map(Duration::from_secs))
-        .flatten()
+    crate::policy::retry_after_secs(headers).map(|secs| Duration::from_secs(secs.into()))
 }
 
 /// Where a playback link ends up.
@@ -2684,6 +2696,32 @@ fn media_type_plausible(headers: &[(String, String)]) -> bool {
         || essence.contains("mpegurl"))
 }
 
+/// True for a declared type a video file is actually served with: `video/*`
+/// or a generic download type. A missing type passes. Stricter than
+/// [`media_type_plausible`]: it decides whether a `200` is a video that
+/// cannot seek or just not a video.
+fn media_type_video_like(headers: &[(String, String)]) -> bool {
+    let Ok(value) = single_header(headers, "content-type") else {
+        return false;
+    };
+    let Some(value) = value else { return true };
+    let essence = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    essence.starts_with("video/")
+        || matches!(
+            essence.as_str(),
+            "application/octet-stream"
+                | "binary/octet-stream"
+                | "application/x-matroska"
+                | "application/mp4"
+                | "application/force-download"
+        )
+}
+
 /// True when the body is sent as is (no `Content-Encoding`, or `identity`).
 fn identity_encoded(headers: &[(String, String)]) -> bool {
     header_values(headers, "content-encoding").all(|v| v.trim().eq_ignore_ascii_case("identity"))
@@ -2742,7 +2780,7 @@ fn classify_partial(
 fn classify_full(headers: &[(String, String)]) -> PlaybackError {
     let small = matches!(single_header(headers, "content-length"), Ok(Some(n))
         if n.trim().parse::<u64>().is_ok_and(|n| n < MIN_MEDIA_BYTES));
-    if small || !media_type_plausible(headers) {
+    if small || !media_type_video_like(headers) {
         PlaybackError::Refused(Refusal::Failed)
     } else {
         PlaybackError::Unsupported(Unsupported::NotSeekable)
@@ -2837,6 +2875,7 @@ pub(crate) async fn classify_playback(
                 return Err(ClassifyFailure {
                     error: PlaybackError::Refused(Refusal::RateLimited),
                     retry_after: retry_after(&response.headers),
+                    local: false,
                 });
             }
             401 | 403 => return Err(PlaybackError::Refused(Refusal::Account).into()),
@@ -4751,6 +4790,125 @@ mod tests {
             .map(|e| e.addon_base.as_ptr())
             .collect();
         assert_eq!(bases.len(), 1, "one shared copy of the addon base URL");
+    }
+
+    #[test]
+    fn a_link_under_two_titles_is_two_tickets_and_an_expired_ticket_starts_over() {
+        let addon = torrentio_addon(
+            NetworkScope::Public,
+            "https://tio.example.org/cfgcfgcfgcfgcfg",
+        );
+        let link = PlaybackLink {
+            raw: describe(
+                "tio",
+                &WireStream {
+                    title: Some("t\n💾 1 GB".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .0,
+            url: Url::parse("https://tio.example.org/rd/KEY/aa").unwrap(),
+        };
+        let film: Arc<str> = Arc::from("movie/tt0133093");
+        let other: Arc<str> = Arc::from("movie/tt0234215");
+        let mut store = PlaybackTickets::new().unwrap();
+        let first = store.mint(&addon, &link, &film);
+        let second = store.mint(&addon, &link, &other);
+        // Otherwise listing the link for one title would move its ticket,
+        // and a failed play of the other would be charged to the wrong one.
+        assert_ne!(first, second);
+        assert_eq!(&*store.get(&first).unwrap().title, "movie/tt0133093");
+        assert_eq!(&*store.get(&second).unwrap().title, "movie/tt0234215");
+
+        // A ticket that expired and is then listed again forgets what its
+        // last play left behind: the addon may answer differently now.
+        *store.get(&first).unwrap().play.lock().unwrap() = TicketPlay::Failed {
+            error: PlaybackError::BaseUrlMismatch,
+            until: None,
+        };
+        // `Instant` cannot go back this far on a machine that booted less
+        // than six hours ago (Windows and macOS count from boot).
+        let Some(long_ago) =
+            std::time::Instant::now().checked_sub(TICKET_TTL + Duration::from_secs(1))
+        else {
+            return;
+        };
+        store.entries.get_mut(&first).unwrap().created = long_ago;
+        assert!(store.get(&first).is_none(), "the ticket has expired");
+        assert_eq!(store.mint(&addon, &link, &film), first);
+        assert!(matches!(
+            *store.get(&first).unwrap().play.lock().unwrap(),
+            TicketPlay::Idle
+        ));
+    }
+
+    #[test]
+    fn a_cool_down_is_never_shortened_and_an_update_at_capacity_evicts_no_one() {
+        let base: Arc<str> = Arc::from("https://aio.example.com/SECRETCONFIG");
+        let title = |n: usize| -> Arc<str> { Arc::from(format!("movie/tt{n:07}")) };
+        let limited = PlaybackError::Refused(Refusal::RateLimited);
+        let gone = PlaybackError::Refused(Refusal::SourceGone);
+        let now = tokio::time::Instant::now();
+        let secs = Duration::from_secs;
+
+        // Two plays are rate limited a second apart; the later answer names
+        // the shorter wait.
+        let mut limits = PlaybackLimits::default();
+        limits.record(&base, &title(0), limited, Some(secs(300)), now);
+        limits.record(&base, &title(1), limited, Some(secs(10)), now + secs(1));
+        assert_eq!(limits.admit(&base, &title(2), now + secs(12)), Err(limited));
+        assert_eq!(limits.admit(&base, &title(2), now + secs(301)), Ok(()));
+
+        // With the map full, a pair that is already in it fails again: its
+        // first failure still counts, and nobody else loses theirs.
+        let mut limits = PlaybackLimits::default();
+        for n in 0..MAX_BUDGET_ENTRIES {
+            let at = now + Duration::from_millis(n as u64);
+            limits.record(&base, &title(n), gone, None, at);
+        }
+        let later = now + secs(10);
+        limits.record(&base, &title(0), gone, None, later);
+        assert_eq!(limits.budget.len(), MAX_BUDGET_ENTRIES);
+        assert_eq!(
+            limits.admit(&base, &title(0), later),
+            Err(PlaybackError::RetryPaused)
+        );
+        assert!(limits.budget.contains_key(&(base.clone(), title(1))));
+        // A new pair does need room: the stalest one goes.
+        limits.record(&base, &title(MAX_BUDGET_ENTRIES), gone, None, later);
+        assert_eq!(limits.budget.len(), MAX_BUDGET_ENTRIES);
+        assert!(!limits.budget.contains_key(&(base.clone(), title(1))));
+    }
+
+    #[test]
+    fn a_200_that_is_not_a_video_is_a_failure_not_a_stream_that_cannot_seek() {
+        let headers = |content_type: Option<&str>| {
+            let mut headers = vec![("content-length".to_string(), "5000000000".to_string())];
+            if let Some(value) = content_type {
+                headers.push(("content-type".to_string(), value.to_string()));
+            }
+            headers
+        };
+        for video in [
+            None,
+            Some("video/x-matroska"),
+            Some("Video/MP4; charset=binary"),
+            Some("application/octet-stream"),
+        ] {
+            assert_eq!(
+                classify_full(&headers(video)),
+                PlaybackError::Unsupported(Unsupported::NotSeekable),
+                "{video:?}"
+            );
+        }
+        for other in ["image/jpeg", "audio/mpeg", "application/pdf", "text/html"] {
+            assert_eq!(
+                classify_full(&headers(Some(other))),
+                PlaybackError::Refused(Refusal::Failed),
+                "{other}"
+            );
+        }
     }
 
     #[tokio::test]
