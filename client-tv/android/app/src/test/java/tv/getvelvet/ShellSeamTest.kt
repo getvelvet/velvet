@@ -1610,7 +1610,7 @@ class ShellSeamTest {
         return JSONObject("""{"stage_id":"stage-a","lease_id":"temporary","resolved_at":"$now",
             "primary":{"direct_url":"https://example.invalid/provisional","provider_id":"premiumize",
                        "expires_at":"${now.plusSeconds(90)}","headers":[["X-Test","provisional"]]},
-            "pin_hit":{"pin":{"pin_id":8,"revision":3,"work_id":71,"cut":"default","scope":"work",
+            "pin_hit":{"pin":{"pin_id":8,"revision":0,"work_id":71,"cut":"default","scope":"work",
                 "numbering_scheme":"cour_relative","curation_tier":"none","pinned_at":"$now","last_used_at":"$now",
                 "provider_id":"premiumize","info_hash":"$pinHash"},
                 "unit":{"unit_kind":"episode","unit":2},
@@ -1632,8 +1632,9 @@ class ShellSeamTest {
         val candidate = JSONObject("""{"id":"test:1","provider":"test","debrid_provider":"premiumize",
             "raw_title":"Test","filename":"$pinPath","size_bytes":999,"file_idx":1,"info_hash":"$pinHash",
             "seeders":1,"cached":true,"score":100,"optical_badge":"unknown","parsed":{"resolution":1080,
-            "codec":"hevc","audio":"aac","channels":"2.0","hdr":"sdr","is_remux":false,"is_webdl":true,"is_cam":false}}""")
-        val response = JSONObject().put("auto_play", candidate).put("candidates", org.json.JSONArray().put(candidate))
+            "codec":"HEVC","audio":"AAC","channels":"2.0","hdr":"SDR","is_remux":false,"is_webdl":true,"is_cam":false}}""")
+        val response = JSONObject().put("elapsed_ms", 5).put("auto_play", candidate)
+            .put("candidates", org.json.JSONArray().put(candidate))
         requests.clear()
         resolveReply = { json(response.toString()) }
         creditsTick(queue, 1000.0 - queue.creditsWindowSecs(1000.0) - 10.0)
@@ -1691,6 +1692,7 @@ class ShellSeamTest {
         val play = JSONObject(requests.single { it.first == playRequest }.second)
         val confirm = play.getJSONObject("confirm_pre_resolved")
         assertEquals("stage-a", confirm.getString("stage_id"))
+        assertEquals(0L, confirm.getJSONObject("selection").getLong("revision"))
         assertEquals(pinPath, confirm.getJSONObject("selection").getString("file_path"))
         assertFalse(play.toString().contains("provisional"))
         assertEquals("active", playback.session?.lease?.id)
@@ -1793,6 +1795,23 @@ class ShellSeamTest {
         await("ordinary play") { playback.session?.context?.episode == 2 }
         assertFalse(JSONObject(requests.single { it.first == playRequest }.second).has("confirm_pre_resolved"))
         assertEquals(1, playback.adoptedItems)
+    }
+
+    @Test
+    fun creditsPinRequiresPositiveIdAndNonnegativeRevision() {
+        val scope = PinScope("outgoing", 1, 42, PinTarget(71, 2, "work:71", 1),
+            PinFileKey("premiumize", pinHash, 1, pinPath, 999))
+        fun read(id: Long, revision: Long?): CreditsPin? {
+            val response = pinStage()
+            response.getJSONObject("pin_hit").getJSONObject("pin").put("pin_id", id).put("revision", revision)
+            return CreditsPin.read(scope, response, android.os.SystemClock.elapsedRealtime())
+        }
+        assertNull(read(8, -1))
+        assertNull(read(8, null))
+        assertNull(read(0, 0))
+        assertNull(read(-1, 0))
+        assertNotNull(read(8, 3))
+        assertNotNull(read(8, 0))
     }
 
     @Test

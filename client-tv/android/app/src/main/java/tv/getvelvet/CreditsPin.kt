@@ -124,7 +124,7 @@ internal class CreditsPin private constructor(
             if (!scope.matches(hit)) return null
             val pin = hit.getJSONObject("pin")
             val id = pin.integer("pin_id")?.takeIf { it > 0 } ?: return null
-            val revision = pin.integer("revision")?.takeIf { it > 0 } ?: return null
+            val revision = pin.integer("revision")?.takeIf { it >= 0 } ?: return null
             val primary = response.optJSONObject("primary") ?: return null
             if (primary.opt("provider_id") != scope.file.supplier ||
                 !BrainUrls.isHttp(primary.opt("direct_url") as? String ?: return null)
