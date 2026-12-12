@@ -213,6 +213,7 @@ pub struct BrainState {
     /// Byte-truth preflight, the debrid budget, shared play resolves and
     /// playback attempts (Foundation 2, `docs/BYTE-TRUTH.md`).
     pub preflight: Arc<preflight::PreflightService>,
+    play_stages: pins::PlayStages,
     /// Cue-Clock subtitle auto-sync leases, LAN stream memory and cue indexes.
     pub subsync: Arc<subsync::SubSyncService>,
     /// Watch Here sessions, server-owned sources and the remux supervisor
@@ -587,6 +588,7 @@ impl BrainState {
             wall_payloads: Default::default(),
             addon_probes: Mutex::new(VecDeque::new()),
             preflight: Arc::new(preflight::PreflightService::new()?),
+            play_stages: Default::default(),
             subsync: Arc::new(subsync::SubSyncService::new()),
             watch,
             lan_ignition,

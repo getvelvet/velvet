@@ -189,6 +189,9 @@ pub struct ResolvedPinUrl {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PinResolveResponse {
+    /// One-use Brain handle for an opt-in credits-window play confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
     pub pin_hit: PinHit,
     pub resolved_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
