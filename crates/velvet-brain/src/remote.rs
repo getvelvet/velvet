@@ -79,6 +79,8 @@ struct ConnectionEntry {
 struct DeviceEntry {
     summary: ConnectedDeviceSummary,
     connection_id: Option<Uuid>,
+    /// Registration makes the TV reachable. Only a state report confirms playback or idle.
+    reported: bool,
     /// When Tonight's audience was chosen (it decays at the next 4 AM).
     audience_set: Option<chrono::DateTime<chrono::Local>>,
 }
@@ -241,8 +243,11 @@ impl RemoteHub {
                         return;
                     }
                     let before = entry.summary.clone();
-                    let room_moved =
-                        room_key(&before) != room_key_of(&screen, now_playing.as_ref());
+                    let first_report = !entry.reported;
+                    entry.reported = true;
+                    let room_moved = before.screen.as_deref().unwrap_or_default() != screen
+                        || before.now_playing.as_ref().map(playback_identity)
+                            != now_playing.as_ref().map(playback_identity);
                     if entry.summary.profile.is_none() {
                         entry.summary.name = device_name;
                     }
@@ -259,7 +264,7 @@ impl RemoteHub {
                     }
                     // TVs report state on every screen change and playback
                     // tick; only fan out a device list when it changed.
-                    before != entry.summary
+                    first_report || before != entry.summary
                 };
                 if changed {
                     self.broadcast_device_list();
@@ -338,6 +343,12 @@ impl RemoteHub {
                 return false;
             }
             let entry = upsert_profile(&mut inner, profile);
+            if entry.connection_id != Some(connection_id) {
+                entry.reported = false;
+                entry.summary.screen = None;
+                entry.summary.now_playing = None;
+                entry.summary.telemetry = None;
+            }
             entry.summary.online = true;
             entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
             entry.connection_id = Some(connection_id);
@@ -349,9 +360,25 @@ impl RemoteHub {
     /// One device's live summary. A read past 4 AM decays a lapsed audience first (room
     /// revision bumped, every screen told), never just hides it.
     pub fn device(&self, device_id: &str) -> Option<ConnectedDeviceSummary> {
+        self.device_summary(device_id, false)
+    }
+
+    /// An empty summary before the first report cannot confirm a Stop.
+    pub(crate) fn reported_device(&self, device_id: &str) -> Option<ConnectedDeviceSummary> {
+        self.device_summary(device_id, true)
+    }
+
+    fn device_summary(
+        &self,
+        device_id: &str,
+        require_report: bool,
+    ) -> Option<ConnectedDeviceSummary> {
         let (summary, decayed) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let device = inner.devices.get_mut(device_id)?;
+            if require_report && (device.connection_id.is_none() || !device.reported) {
+                return None;
+            }
             let decayed = device.decay(chrono::Local::now());
             (device.live_summary(), decayed)
         };
@@ -475,7 +502,7 @@ impl RemoteHub {
         }
     }
 
-    /// Wait (at most `timeout`) until `ready` holds for `device_id`'s summary, re-checking
+    /// Wait (at most `timeout`) until `ready` holds for `device_id`'s current report, re-checking
     /// on every device-list change. Returns whether it held.
     pub async fn wait_for_device(
         &self,
@@ -489,14 +516,14 @@ impl RemoteHub {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self
-                .device(device_id)
+                .reported_device(device_id)
                 .is_some_and(|summary| ready(&summary))
             {
                 return true;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return self
-                    .device(device_id)
+                    .reported_device(device_id)
                     .is_some_and(|summary| ready(&summary));
             }
         }
@@ -868,6 +895,7 @@ fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEn
                 audience: None,
             },
             connection_id: None,
+            reported: false,
             audience_set: None,
         });
     entry.summary.name.clone_from(&profile.name);
@@ -876,22 +904,16 @@ fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEn
     entry
 }
 
-/// What a room revision tracks: the playing item, its `playback_id` and the screen.
-fn room_key(summary: &ConnectedDeviceSummary) -> (Option<String>, Option<String>, Option<String>) {
-    room_key_of(
-        summary.screen.as_deref().unwrap_or_default(),
-        summary.now_playing.as_ref(),
-    )
-}
-
-fn room_key_of(
-    screen: &str,
-    now_playing: Option<&velvet_proto::NowPlayingState>,
-) -> (Option<String>, Option<String>, Option<String>) {
+/// Episode coordinates distinguish successive plays on TVs without playback IDs.
+/// Position, pause state and track changes do not invalidate a plan.
+fn playback_identity(
+    now: &velvet_proto::NowPlayingState,
+) -> (&str, Option<&str>, Option<u16>, Option<u16>) {
     (
-        now_playing.map(|n| n.media_id.clone()),
-        now_playing.and_then(|n| n.playback_id.clone()),
-        Some(screen.to_string()).filter(|s| !s.is_empty()),
+        &now.media_id,
+        now.playback_id.as_deref(),
+        now.season,
+        now.episode,
     )
 }
 
