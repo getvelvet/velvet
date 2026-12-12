@@ -16,7 +16,7 @@ One always-on headless brain (`velvet-brain`) handles catalogs, artwork, metadat
 ## What Velvet Is Not
 
 - **Not a video transcoding server.** Velvet does not re-encode video for TVs or maintain a Plex/Jellyfin-style transcoding farm.
-- **Not a media-acquisition suite.** No Radarr, Sonarr, Prowlarr, Usenet, or automated torrent client management.
+- **Not a media-acquisition suite.** Velvet leaves indexer searches, NZBs and downloads to external tools. It can play video served by [AIOStreams](for-users/AIOSTREAMS.md).
 - **Not a hosted or multi-tenant streaming service.** Velvet is built for one household over LAN or Tailscale (never port-forwarded to the public internet).
 - **Not a bundled scraper/piracy app.** Core ships only metadata/catalog plugins (`tmdb`, `trakt`, `anilist`). Users bring their own providers, addons, or local libraries.
 - **Not a Google Play Services / Firebase TV app.** Android clients stay strictly zero-GMS so Fire TV and de-Googled Android TV remain first-class targets.

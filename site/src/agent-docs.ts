@@ -101,9 +101,9 @@ function setupSection(): string {
 "$HOME/.local/bin/velvet-brain" setup --non-interactive --json   # Windows: velvet-brain setup --non-interactive --json
 \`\`\`
 
-Idempotent. Writes the config, installs and starts the background service (systemd, launchd, or Task Scheduler), and returns JSON whose \`setup.setup_url\` is a private, short-lived link. Give that link to the user, unchanged, so they can add their own keys. Check progress with \`velvet-brain doctor --json --probe\` and follow its \`next_steps\`.
+Idempotent. Writes the config, installs and starts the background service (systemd, launchd, or Task Scheduler), and returns JSON whose \`setup.setup_url\` is a private, short-lived link. Give that link to the user, unchanged, so they can add their own keys. Check progress with \`velvet-brain doctor --json\` and follow its \`next_steps\`.
 
-Velvet is ready to play when \`needs_setup\` is \`false\` and the user's chosen source is healthy: TMDb plus a debrid slot or debrid-mode Stremio addon, or local movie folders (\`library\`), or a Jellyfin/Plex/WebDAV server (\`adapter\`). Note that \`doctor --json\` exits \`1\` while setup is incomplete — parse its JSON and follow \`next_steps\`.`;
+Velvet is ready to play when \`needs_setup\` is \`false\` and the user's chosen source is healthy: TMDb plus a debrid slot or a Stremio addon that supplies video links (including AIOStreams), or local movie folders (\`library\`), or a Jellyfin/Plex/WebDAV server (\`adapter\`). Note that \`doctor --json\` exits \`1\` while setup is incomplete — parse its JSON and follow \`next_steps\`.`;
 }
 
 function providerPackSection(): string {
@@ -229,7 +229,7 @@ ${tvSection(m)}
 | Command | What it does |
 | --- | --- |
 | \`velvet-brain setup --non-interactive --json\` | Config, background service, and setup link in one step |
-| \`velvet-brain doctor --json --probe\` | Health, provider status, TVs, and \`next_steps\`, with no secrets |
+| \`velvet-brain doctor --json --probe\` | Fresh provider checks and addon sample searches. For routine status, omit \`--probe\`. |
 | \`velvet-brain setup-url --json\` | A fresh 15-minute link for adding keys |
 | \`velvet-brain auth <realdebrid\\|trakt> --no-wait --json\` | Device-code sign-in |
 | \`velvet-brain plugin list\\|install\\|remove\` | Manage plugins |
@@ -277,7 +277,7 @@ ${GOLDEN_RULE}
 1. Install the brain (below).
 2. Run \`velvet-brain setup --non-interactive --json\` and give the user \`setup.setup_url\`.
 3. Install the provider pack if they want its stream and debrid plugins.
-4. Poll \`velvet-brain doctor --json --probe\` until \`needs_setup\` is \`false\` and the user's chosen source (TMDb + debrid/addon, local folders, or Jellyfin/Plex/WebDAV adapter) is ready.
+4. Poll \`velvet-brain doctor --json\` until \`needs_setup\` is \`false\` and the user's chosen source (TMDb + debrid/addon, local folders, or Jellyfin/Plex/WebDAV adapter) is ready. Add \`--probe\` once if a fresh check is needed. It can use indexer search quota.
 5. Add a TV or open \`/remote\` on a phone.
 
 ## Install
@@ -349,7 +349,7 @@ velvet-brain mcp [--brain URL]
 \`\`\`
 
 - \`addon add\` and \`adapter add\` read secret URLs/tokens/passwords from stdin, so the user runs them in their own terminal or uses the setup page. Agents do not.
-- \`doctor\` fields to read: \`needs_setup\`, \`slots[].status\` (\`missing\`, \`unchecked\`, \`ok\`, \`invalid\`, \`unreachable\`), \`plugins[]\`, \`devices[]\`, \`lan_url\`, \`tailscale_url\`, \`next_steps[]\`. \`unreachable\` means a network or provider outage, not a bad key.
+- \`doctor\` fields to read: \`needs_setup\`, \`slots[].status\` (\`missing\`, \`unchecked\`, \`ok\`, \`invalid\`, \`unreachable\`), \`plugins[]\`, \`addons[].playback_links\`, \`addons[].recent_plays\`, \`devices[]\`, \`lan_url\`, \`tailscale_url\`, \`next_steps[]\`. \`unreachable\` means a network or provider outage, not a bad key.
 - \`uninstall --purge-data\` erases config and watch history. Use it only when the user asks for exactly that.
 
 ## MCP reference

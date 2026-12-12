@@ -20,7 +20,7 @@ For a USB drive or removable volume, use Velvet's removable-library settings so 
 
 ## What to know before switching
 
-Storage still needs to be connected and reachable when you play. Velvet doesn't download or organize new files through Radarr, Sonarr, or Usenet integrations.
+Storage still needs to be connected and reachable when you play. Velvet doesn't manage downloads or organize files through Radarr or Sonarr. To stream from an existing Usenet setup, see [AIOStreams](AIOSTREAMS.md).
 
 Video stays in its original format, so each screen needs to support it. Watch Here can adapt audio for browser playback, but it doesn't convert unsupported video. WebDAV watch progress stays in Velvet; Velvet doesn't send watched status back to the WebDAV server.
 
