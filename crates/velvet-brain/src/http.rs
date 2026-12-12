@@ -2182,6 +2182,7 @@ async fn play_stream(
         },
     )
     .await;
+    body["playback_id"] = json!(playback_id);
     // Bind only the Brain-minted LAN capability, using the same identity as
     // the playhead lease (including plays without a preflight attempt).
     if let Some(url) = body.get("lan_stream_url").and_then(|v| v.as_str())
@@ -2189,9 +2190,8 @@ async fn play_stream(
     {
         state
             .lan_ignition
-            .bind_playback(url, &state.hub, device, playback_id.clone());
+            .bind_playback(url, &state.hub, device, playback_id);
     }
-    body["playback_id"] = json!(playback_id);
     Ok(Json(body))
 }
 

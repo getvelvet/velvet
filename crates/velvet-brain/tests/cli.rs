@@ -621,6 +621,51 @@ async fn doctor_merges_live_probe_and_file_permissions() {
 }
 
 #[tokio::test]
+async fn doctor_offline_uses_config_and_never_echoes_credentials() {
+    let dir = Scratch::new();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reserved.local_addr().unwrap().port();
+    drop(reserved);
+    fs::write(
+        dir.path("velvet.toml"),
+        format!("[brain]\nname='Offline'\nbind_addr='127.0.0.1:{port}'\n"),
+    )
+    .unwrap();
+    fs::write(dir.path("secrets.toml"), "tmdb_api_key='test-key-keep'\n").unwrap();
+    let offline = dir
+        .run(&["doctor", "--config", "velvet.toml", "--json"])
+        .await;
+    let report = parsed(&offline, 1);
+    assert_eq!(report["brain_name"], "Offline");
+    assert_eq!(report["brain_reachable"], false);
+    assert_eq!(report["needs_setup"], true);
+    assert!(
+        report["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|slot| slot["slot"] == "tmdb"
+                && slot["configured"] == true
+                && slot["status"] == "unchecked")
+    );
+    assert!(
+        report["next_steps"]
+            .to_string()
+            .contains("velvet-brain serve")
+    );
+    assert!(report["next_steps"].to_string().contains("auth realdebrid"));
+    assert_eq!(report["scraper_plugin_installed"], false);
+    assert_eq!(report["debrid_plugin_installed"], false);
+    assert!(
+        report["next_steps"]
+            .to_string()
+            .contains("velvet-brain plugin install")
+    );
+    assert!(!String::from_utf8_lossy(&offline.stdout).contains("test-key-keep"));
+    assert!(!String::from_utf8_lossy(&offline.stderr).contains("test-key-keep"));
+}
+
+#[tokio::test]
 async fn doctor_reports_opt_in_read_ahead_and_environment_precedence() {
     let dir = Scratch::new();
     let server = Mock::serve(Router::new().route(
@@ -666,51 +711,6 @@ async fn doctor_reports_opt_in_read_ahead_and_environment_precedence() {
         assert_eq!(config["max_stream_mib"], 64);
         assert_eq!(config["max_total_mib"], 192);
     }
-}
-
-#[tokio::test]
-async fn doctor_offline_uses_config_and_never_echoes_credentials() {
-    let dir = Scratch::new();
-    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = reserved.local_addr().unwrap().port();
-    drop(reserved);
-    fs::write(
-        dir.path("velvet.toml"),
-        format!("[brain]\nname='Offline'\nbind_addr='127.0.0.1:{port}'\n"),
-    )
-    .unwrap();
-    fs::write(dir.path("secrets.toml"), "tmdb_api_key='test-key-keep'\n").unwrap();
-    let offline = dir
-        .run(&["doctor", "--config", "velvet.toml", "--json"])
-        .await;
-    let report = parsed(&offline, 1);
-    assert_eq!(report["brain_name"], "Offline");
-    assert_eq!(report["brain_reachable"], false);
-    assert_eq!(report["needs_setup"], true);
-    assert!(
-        report["slots"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|slot| slot["slot"] == "tmdb"
-                && slot["configured"] == true
-                && slot["status"] == "unchecked")
-    );
-    assert!(
-        report["next_steps"]
-            .to_string()
-            .contains("velvet-brain serve")
-    );
-    assert!(report["next_steps"].to_string().contains("auth realdebrid"));
-    assert_eq!(report["scraper_plugin_installed"], false);
-    assert_eq!(report["debrid_plugin_installed"], false);
-    assert!(
-        report["next_steps"]
-            .to_string()
-            .contains("velvet-brain plugin install")
-    );
-    assert!(!String::from_utf8_lossy(&offline.stdout).contains("test-key-keep"));
-    assert!(!String::from_utf8_lossy(&offline.stderr).contains("test-key-keep"));
 }
 
 #[tokio::test]
