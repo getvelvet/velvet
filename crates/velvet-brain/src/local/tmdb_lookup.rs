@@ -218,7 +218,10 @@ fn select_unique_hit<'a>(
                 .filter(|(_, hy)| hy.is_some_and(|yr| (yr - y).abs() <= 1))
                 .map(|(id, _)| *id)
                 .collect();
-            (near_year.len() == 1).then_some(near_year[0])
+            match near_year.as_slice() {
+                [id] => Some(*id),
+                _ => None,
+            }
         }
         None => {
             // Without a year, refuse multi-page result sets where remakes with
@@ -511,6 +514,42 @@ pub(crate) async fn resolve_unmatched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movie_and_tv_year_fallback_requires_one_dated_hit() {
+        for (entity, title, date) in [
+            ("movie", "title", "release_date"),
+            ("tv", "name", "first_air_date"),
+        ] {
+            for (years, expected) in [
+                (vec![Some(1990)], None),
+                (vec![None], None),
+                (vec![Some(2023)], Some(1)),
+                (vec![Some(2025), Some(2024)], Some(2)),
+                (vec![Some(2023), Some(2025)], None),
+                (vec![Some(2024), Some(2024)], None),
+            ] {
+                let results: Vec<_> = years
+                    .iter()
+                    .enumerate()
+                    .map(|(i, year)| {
+                        let mut hit = serde_json::json!({"id": i + 1, (title): "Example"});
+                        if let Some(y) = year {
+                            hit[date] = format!("{y}-01-01").into();
+                        }
+                        hit
+                    })
+                    .collect();
+                let body = serde_json::json!({"results":results}).to_string();
+                let actual = match decode_search_response(entity, "example", Some(2024), &body) {
+                    DecodeSearchResult::Matched(id) => Some(id),
+                    DecodeSearchResult::AmbiguousOrMiss => None,
+                    _ => panic!("unexpected response for {body}"),
+                };
+                assert_eq!(actual, expected, "{entity} {years:?}");
+            }
+        }
+    }
 
     fn hit<'a>(
         id: i64,
