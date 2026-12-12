@@ -1,0 +1,448 @@
+//! Media response framing and streaming shared by brain-owned relay sources.
+//! Callers open the upstream and interpret its status. Only parsed numbers and
+//! server-selected media types cross the response header boundary.
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures::{Stream, StreamExt, stream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::time::timeout;
+
+use crate::watch::proxy::{self, ByteRange, RELAY_IDLE, RelayCtx};
+
+const MAX_GLOBAL_RELAYS: usize = 32;
+const MAX_PER_SOURCE: usize = 8;
+
+/// Each source family gets its own variant. IDs are stable across generations.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum RelayKey {
+    Adapter(String),
+    #[cfg(test)]
+    Other(String),
+}
+
+pub(crate) struct RelayLimits {
+    global: Arc<Semaphore>,
+    sources: Mutex<HashMap<RelayKey, Weak<Semaphore>>>,
+}
+
+pub(crate) struct RelayPermits {
+    _global: OwnedSemaphorePermit,
+    _source: OwnedSemaphorePermit,
+}
+
+impl RelayLimits {
+    pub(crate) fn new() -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(MAX_GLOBAL_RELAYS)),
+            sources: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn try_acquire(&self, key: RelayKey) -> Option<RelayPermits> {
+        let global = self.global.clone().try_acquire_owned().ok()?;
+        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+        sources.retain(|_, s| s.strong_count() != 0);
+        let source = sources
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let source = Arc::new(Semaphore::new(MAX_PER_SOURCE));
+                sources.insert(key, Arc::downgrade(&source));
+                source
+            });
+        Some(RelayPermits {
+            _global: global,
+            _source: source.try_acquire_owned().ok()?,
+        })
+    }
+}
+
+/// Server-controlled Content-Type allowlist (never copies upstream Content-Type,
+/// preventing stored XSS on Brain's origin).
+pub fn allowlisted_video_mime(container: Option<&str>, filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase());
+    let hint = container
+        .map(|c| c.trim().to_ascii_lowercase())
+        .or(ext)
+        .unwrap_or_default();
+    match hint.as_str() {
+        "mkv" | "matroska" => "video/x-matroska",
+        "mp4" | "m4v" | "mov" | "qt" => "video/mp4",
+        "webm" => "video/webm",
+        "ts" | "m2ts" | "mpegts" => "video/mp2t",
+        "avi" => "video/x-msvideo",
+        _ => "application/octet-stream",
+    }
+}
+
+pub(crate) fn sandbox_headers(headers: &mut HeaderMap) {
+    proxy::private_headers(headers);
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+}
+
+pub(crate) fn sandbox_status(status: StatusCode) -> Response {
+    let mut resp = status.into_response();
+    sandbox_headers(resp.headers_mut());
+    resp
+}
+
+pub(crate) fn unsatisfiable(total: Option<u64>) -> Response {
+    let mut response = proxy::unsatisfiable(total);
+    sandbox_headers(response.headers_mut());
+    response
+}
+
+fn media_headers(mime: &'static str, length: Option<u64>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    sandbox_headers(&mut headers);
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    if let Some(len) = length {
+        headers.insert(header::CONTENT_LENGTH, len.into());
+    }
+    headers
+}
+
+pub(crate) fn head_response(mime: &'static str, total: Option<u64>) -> Response {
+    (StatusCode::OK, media_headers(mime, total)).into_response()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Span {
+    start: u64,
+    end: u64,
+    pub total: u64,
+}
+
+impl Span {
+    pub(crate) fn normalize(range: ByteRange, total: u64) -> Option<Self> {
+        let last = total.checked_sub(1)?;
+        let (start, end) = match range {
+            ByteRange::Full => (0, last),
+            ByteRange::From(start) => (start, last),
+            ByteRange::Span(start, end) => (start, end.min(last)),
+            ByteRange::Suffix(len) => (total.saturating_sub(len), last),
+        };
+        (start <= end).then_some(Self { start, end, total })
+    }
+
+    pub(crate) fn len(self) -> u64 {
+        self.end - self.start + 1
+    }
+}
+
+/// Adapters accept an unsolicited partial reply to Full and a shorter end
+/// for From. Pinned sources additionally require the exact normalized span.
+pub(crate) fn validate_content_range(
+    value: Option<&HeaderValue>,
+    requested: ByteRange,
+) -> Option<Span> {
+    let raw = value?.to_str().ok()?.trim().strip_prefix("bytes ")?;
+    let (span, total) = raw.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let actual = Span {
+        start: start.trim().parse().ok()?,
+        end: end.trim().parse().ok()?,
+        total: total.trim().parse().ok()?,
+    };
+    if actual.start > actual.end || actual.end >= actual.total {
+        return None;
+    }
+    let expected = Span::normalize(requested, actual.total)?;
+    match requested {
+        ByteRange::Full => Some(actual),
+        ByteRange::From(_) if actual.start == expected.start => Some(actual),
+        _ => (actual == expected).then_some(actual),
+    }
+}
+
+pub(crate) struct MediaHead {
+    pub range: ByteRange,
+    pub mime: &'static str,
+    pub span: Option<Span>,
+    pub length: Option<u64>,
+}
+
+impl MediaHead {
+    fn frame(&self, pinned_size: Option<u64>) -> Option<(StatusCode, HeaderMap, Option<u64>)> {
+        let mut length = self.length;
+        let mut partial = self.span;
+        if let Some(span) = self.span {
+            if length.is_some_and(|len| len != span.len()) {
+                return None;
+            }
+            length = Some(span.len());
+            if let Some(size) = pinned_size {
+                if span != Span::normalize(self.range, size)? {
+                    return None;
+                }
+                if self.range == ByteRange::Full {
+                    partial = None;
+                }
+            }
+        } else if self.range != ByteRange::Full || (pinned_size.is_some() && pinned_size != length)
+        {
+            return None;
+        }
+        let mut headers = media_headers(self.mime, length);
+        let status = if let Some(Span { start, end, total }) = partial {
+            headers.insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).ok()?,
+            );
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        };
+        Some((status, headers, length))
+    }
+}
+
+pub(crate) struct RelayPolicy {
+    pub pinned_size: Option<u64>,
+    pub downstream_timeout: Option<Duration>,
+}
+
+struct WatchControl {
+    shutdown: watch::Receiver<bool>,
+    session_cancel: watch::Receiver<bool>,
+    _lease: Option<Arc<crate::watch::DebridLease>>,
+}
+
+pub(crate) struct Relay {
+    _permits: RelayPermits,
+    control: Option<WatchControl>,
+    policy: RelayPolicy,
+}
+
+impl Relay {
+    pub(crate) fn new(
+        permits: RelayPermits,
+        ctx: Option<RelayCtx<'_>>,
+        policy: RelayPolicy,
+    ) -> Self {
+        Self {
+            _permits: permits,
+            control: ctx.map(|ctx| WatchControl {
+                shutdown: ctx.shutdown,
+                session_cancel: ctx.session_cancel,
+                _lease: ctx.lease_hold,
+            }),
+            policy,
+        }
+    }
+
+    pub(crate) async fn until_cancelled<F: Future>(&mut self, work: F) -> Option<F::Output> {
+        let Some(control) = &mut self.control else {
+            return Some(work.await);
+        };
+        tokio::select! {
+            biased;
+            _ = control.shutdown.wait_for(|stop| *stop) => None,
+            _ = control.session_cancel.wait_for(|stop| *stop) => None,
+            result = work => Some(result),
+        }
+    }
+
+    pub(crate) fn respond<E: Send + 'static>(
+        self,
+        head: MediaHead,
+        upstream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+        live: impl Fn() -> bool + Send + 'static,
+        on_bytes: impl Fn(u64) + Send + 'static,
+    ) -> Response {
+        let Some((status, headers, expected)) = head.frame(self.policy.pinned_size) else {
+            return sandbox_status(StatusCode::BAD_GATEWAY);
+        };
+        let downstream_timeout = self.policy.downstream_timeout;
+        let state = (self, Box::pin(upstream), 0u64, live, on_bytes);
+        let chunks = stream::try_unfold(
+            state,
+            move |(mut relay, mut upstream, streamed, live, on_bytes)| async move {
+                if !live() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "stream revoked",
+                    ));
+                }
+                let Some(next) = relay
+                    .until_cancelled(timeout(RELAY_IDLE, upstream.next()))
+                    .await
+                else {
+                    return Ok(None);
+                };
+                let Some(chunk) = next.map_err(|_| io::Error::other("upstream idle timeout"))?
+                else {
+                    if expected.is_some_and(|len| streamed < len) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "upstream truncated advertised range",
+                        ));
+                    }
+                    return Ok(None);
+                };
+                let bytes = chunk.map_err(|_| io::Error::other("upstream read failed"))?;
+                let n = bytes.len() as u64;
+                let streamed = streamed
+                    .checked_add(n)
+                    .filter(|count| expected.is_none_or(|len| *count <= len))
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "upstream exceeded advertised length",
+                        )
+                    })?;
+                on_bytes(n);
+                Ok(Some((bytes, (relay, upstream, streamed, live, on_bytes))))
+            },
+        );
+        let body = match downstream_timeout {
+            None => Body::from_stream(chunks),
+            Some(wait) => bounded_body(chunks, wait),
+        };
+        (status, headers, body).into_response()
+    }
+}
+
+/// An unpolled body cannot time itself out. Only opt-in sources use a
+/// one-chunk queue, reserving capacity before starting the upstream idle timer.
+fn bounded_body(
+    chunks: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
+    wait: Duration,
+) -> Body {
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        tokio::pin!(chunks);
+        while let Ok(Ok(slot)) = timeout(wait, tx.reserve()).await {
+            let item = tokio::select! {
+                _ = tx.closed() => break,
+                item = chunks.next() => item,
+            };
+            let done = !matches!(item, Some(Ok(_)));
+            slot.send(item);
+            if done {
+                break;
+            }
+        }
+    });
+    // A clean EOF is explicit. A disconnected sender means the reader stalled.
+    Body::from_stream(stream::try_unfold(rx, |mut rx| async move {
+        let item = rx
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "downstream stalled"))?;
+        Ok::<_, io::Error>(item.transpose()?.map(|bytes| (bytes, rx)))
+    }))
+}
+
+#[cfg(test)]
+impl RelayLimits {
+    pub(crate) fn assert_idle(&self) {
+        assert_eq!(self.global.available_permits(), MAX_GLOBAL_RELAYS);
+        assert!(
+            self.sources
+                .lock()
+                .unwrap()
+                .values()
+                .all(|s| s.strong_count() == 0)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_namespaces_have_independent_eights_and_share_thirty_two() {
+        let limits = RelayLimits::new();
+        let mut held = Vec::new();
+        for name in ["a", "b"] {
+            for key in [RelayKey::Adapter, RelayKey::Other] {
+                for _ in 0..8 {
+                    held.push(limits.try_acquire(key(name.into())).unwrap());
+                }
+                assert!(limits.try_acquire(key(name.into())).is_none());
+            }
+        }
+        assert!(limits.try_acquire(RelayKey::Adapter("c".into())).is_none());
+        held.pop();
+        assert!(limits.try_acquire(RelayKey::Adapter("c".into())).is_some());
+        drop(held);
+        limits.assert_idle();
+    }
+
+    #[test]
+    fn pin_requires_the_exact_representation_and_reframes_full_as_ok() {
+        let mut head = MediaHead {
+            range: ByteRange::Full,
+            mime: "video/mp4",
+            span: Span::normalize(ByteRange::Full, 8),
+            length: Some(8),
+        };
+        let (status, headers, _) = head.frame(Some(8)).unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_LENGTH], "8");
+        assert!(!headers.contains_key(header::CONTENT_RANGE));
+        assert!(head.frame(Some(9)).is_none());
+        head.span = Span::normalize(ByteRange::From(1), 8);
+        head.length = Some(7);
+        assert!(head.frame(Some(8)).is_none());
+        assert_eq!(head.frame(None).unwrap().0, StatusCode::PARTIAL_CONTENT);
+        head.range = ByteRange::Suffix(7);
+        assert_eq!(head.frame(Some(8)).unwrap().0, StatusCode::PARTIAL_CONTENT);
+        head.span = None;
+        head.range = ByteRange::Full;
+        assert!(head.frame(Some(8)).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opt_in_stall_timeout_releases_an_unpolled_response() {
+        let limits = RelayLimits::new();
+        let permits = limits.try_acquire(RelayKey::Other("a".into())).unwrap();
+        let wait = Duration::from_secs(120);
+        let relay = Relay::new(
+            permits,
+            None,
+            RelayPolicy {
+                pinned_size: Some(2),
+                downstream_timeout: Some(wait),
+            },
+        );
+        let response = relay.respond(
+            MediaHead {
+                range: ByteRange::Full,
+                mime: "video/mp4",
+                span: None,
+                length: Some(2),
+            },
+            stream::iter([
+                Ok::<_, ()>(Bytes::from_static(b"a")),
+                Ok(Bytes::from_static(b"b")),
+            ]),
+            || true,
+            |_| {},
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(limits.global.available_permits(), 31);
+        tokio::time::advance(wait).await;
+        tokio::task::yield_now().await;
+        limits.assert_idle();
+        assert!(
+            axum::body::to_bytes(response.into_body(), 10)
+                .await
+                .is_err()
+        );
+    }
+}

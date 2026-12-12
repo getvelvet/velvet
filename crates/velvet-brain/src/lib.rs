@@ -27,6 +27,7 @@ pub mod preflight;
 pub(crate) mod process;
 pub mod providers;
 pub mod readahead;
+mod relay;
 pub mod remote;
 #[doc(hidden)]
 pub mod resolve_bench_support;
