@@ -1557,7 +1557,7 @@ impl VelvetDb {
         };
         let mut rows = conn
             .prepare_cached(&format!(
-                "SELECT {RECEIPT_COLS} FROM watch_receipts WHERE viewer_id = ?1 AND work_id = ?2 \
+                "SELECT {RECEIPT_COLS}, timer_stopped FROM watch_receipts WHERE viewer_id = ?1 AND work_id = ?2 \
                  ORDER BY season_num, unit_start, unit_end, unit_kind, cut"
             ))
             .await?
@@ -1580,7 +1580,7 @@ impl VelvetDb {
         let cols: Vec<String> = RECEIPT_COLS.split(", ").map(|c| format!("r.{c}")).collect();
         let mut rows = conn
             .prepare_cached(&format!(
-                "SELECT {}, w.domain FROM watch_receipts r JOIN works w ON w.work_id = r.work_id \
+                "SELECT {}, r.timer_stopped, w.domain FROM watch_receipts r JOIN works w ON w.work_id = r.work_id \
                  WHERE r.viewer_id = ?1 ORDER BY r.last_played DESC LIMIT ?2",
                 cols.join(", ")
             ))
@@ -1589,7 +1589,7 @@ impl VelvetDb {
             .await?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
-            let Some(domain) = WorkDomain::parse(&col_text(&row, 13)?) else {
+            let Some(domain) = WorkDomain::parse(&col_text(&row, 14)?) else {
                 continue;
             };
             out.extend(decode_receipt(&row, domain)?);
@@ -1625,14 +1625,16 @@ impl VelvetDb {
         let mut rows = conn
             .query(
                 &format!(
-                    "SELECT percent, watched FROM watch_receipts WHERE viewer_id = ?1 AND work_id = ?2 \
+                    "SELECT percent, watched, timer_stopped FROM watch_receipts WHERE viewer_id = ?1 AND work_id = ?2 \
                      AND unit_kind IN {kinds} AND season_num = ?3 AND unit_start <= ?4 AND unit_end >= ?4"
                 ),
                 (viewer_id.to_string(), work_id, if unit_kind == UnitKind::Film { -1 } else { season_num }, unit_num),
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            if domain.is_watched(col_i64(&row, 1)? != 0, col_f64(&row, 0)? as f32) {
+            if col_i64(&row, 2)? == 0
+                && domain.is_watched(col_i64(&row, 1)? != 0, col_f64(&row, 0)? as f32)
+            {
                 return Ok(true);
             }
         }
@@ -1684,7 +1686,7 @@ impl VelvetDb {
             let mut params = vec![text(viewer_id)];
             params.extend(chunk.iter().map(|id| int(*id)));
             let sql = format!(
-                "SELECT {RECEIPT_COLS} FROM watch_receipts WHERE viewer_id = ?1 AND work_id {} AND unit_kind != 'recap'",
+                "SELECT {RECEIPT_COLS}, timer_stopped FROM watch_receipts WHERE viewer_id = ?1 AND work_id {} AND unit_kind != 'recap'",
                 padded_in(2, chunk.len(), &mut params)
             );
             let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;

@@ -929,4 +929,34 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn sleep_timer_keeps_episode_in_continue_watching() {
+        let (base, state, _root) = server(false, false).await;
+        let body = json!({"media_id":"series:1399", "kind":"series", "title":"Sleep example",
+            "season":1,"episode":1,"position_secs":7000.0,"duration_secs":7440.0,
+            "timer_bookmark_secs":4380.0,"playback_id":"test-timer","event_seq":3,
+            "percent":94.086, "watched":false, "last_played":"2026-05-22T18:15:00Z"});
+        let reply = reqwest::Client::new()
+            .post(format!("{base}/api/v1/progress"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(reply["applied"], true);
+        let raw = state.db.title_watch_progress("series:1399");
+        let series = state.db.series_watch_progress(1399).await.unwrap();
+        let mut cw = state.db.continue_watching_items().await.unwrap();
+        crate::series::stamp_title_watched(&state, &mut cw);
+        assert_eq!(
+            (raw[0].watched, series[0].watched, cw.len()),
+            (false, false, 1)
+        );
+        assert!(!cw[0].watched);
+        assert_eq!(cw[0].progress.as_ref().unwrap().position_secs, 7000.0);
+    }
 }

@@ -10,8 +10,8 @@ use turso::{Connection, params};
 use velvet_proto::{ExternalIds, MediaItem, MediaKind, WatchProgress};
 
 use crate::{
-    VelvetDb, canonical_history_key, item_is_anime, normalize_watched, parse_tmdb_media_id,
-    progress_recency_cmp, read, write,
+    VelvetDb, canonical_history_key, item_is_anime, parse_tmdb_media_id, progress_recency_cmp,
+    read, write,
 };
 
 pub(crate) const SCHEMA: &str = r#"
@@ -545,7 +545,7 @@ impl VelvetDb {
                     } else {
                         item.kind
                     };
-                    normalize_watched(p, Some(kind_hint));
+                    self.normalize_watched(p, Some(kind_hint));
                 }
                 item.progress = prog;
                 item.watched = false;

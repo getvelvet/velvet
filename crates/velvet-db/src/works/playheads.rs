@@ -657,7 +657,7 @@ impl VelvetDb {
             Ok((outcome, stored)) => {
                 self.commit_and_publish(&conn, "failed to commit fenced progress", || {
                     if let Some(progress) = &stored {
-                        self.cache.store_progress(progress);
+                        self.cache.store_progress(progress, &bridge);
                     }
                     bridge.publish(&self.cache);
                 })
@@ -777,6 +777,10 @@ impl VelvetDb {
             ));
         }
         let mut progress = write.progress.clone();
+        let timed = write.timer_bookmark_secs.is_some();
+        if timed {
+            progress.watched = false;
+        }
         if let Some(lease) = lease.as_ref() {
             // Brain receive clock orders every leased write; strictly after the stored row
             // so an accepted receipt always lands even over a skewed future device clock.
@@ -805,10 +809,10 @@ impl VelvetDb {
             .is_some_and(|&cleared| progress.last_played <= cleared);
         let mut changed = 0;
         let mut stored = None;
-        if household && !tombstoned && works::predicts_change(&self.cache, &progress) {
-            changed = super::super::upsert_watch_progress_conn(conn, &progress).await?;
+        if household && !tombstoned && (timed || works::predicts_change(&self.cache, &progress)) {
+            changed = super::super::upsert_watch_progress_conn(conn, &progress, timed).await?;
             if changed > 0 {
-                bridge.note_written(&progress);
+                bridge.note_progress(&progress, timed);
                 bridge.flush(conn, &self.cache).await?;
                 stored = Some(progress.clone());
             }
@@ -961,6 +965,96 @@ mod tests {
             .unwrap()
             .unwrap()
             .position_secs
+    }
+
+    #[tokio::test]
+    async fn timer_stop_survives_lease_transfer_restart_and_history_undo() {
+        let path = std::env::temp_dir().join(format!("velvet-timer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("velvet.db");
+        let db = VelvetDb::open(&file).await.unwrap();
+        let mut stopped = write(episode(7100.0, Utc::now()), lease("bedtime"), phone());
+        stopped.timer_bookmark_secs = Some(4000.0);
+        stopped.progress.watched = true;
+        let key = PlayheadKey::of_progress(HOUSEHOLD_VIEWER, &stopped.progress);
+        db.apply_fenced_progress(stopped).await.unwrap();
+        assert_eq!(
+            db.playhead(&key)
+                .await
+                .unwrap()
+                .unwrap()
+                .timer_bookmark_secs,
+            Some(4000.0)
+        );
+        db.acquire_playhead(&key, &tv(), "morning", None)
+            .await
+            .unwrap();
+        drop(db);
+
+        let db = VelvetDb::open(&file).await.unwrap();
+        let work = db
+            .resolve_legacy_media_id("series:1399")
+            .await
+            .unwrap()
+            .unwrap();
+        let removed = db.remove_history("series:1399").await.unwrap();
+        assert!(db.continue_watching_items().await.unwrap().is_empty());
+        let restored = db
+            .restore_history(&removed.removal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!restored.latest_progress.unwrap().watched);
+        drop(db);
+
+        let db = VelvetDb::open(&file).await.unwrap();
+        let row = db
+            .latest_media_progress("anime:1399", MediaKind::Anime)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.watched);
+        assert_eq!(row.position_secs, 7100.0);
+        assert!(row.percent > 95.0);
+        let cards = db.continue_watching_items().await.unwrap();
+        assert_eq!(cards[0].progress.as_ref().unwrap().position_secs, 7100.0);
+        assert!(
+            !db.watch_receipts_for_work(HOUSEHOLD_VIEWER, work)
+                .await
+                .unwrap()[0]
+                .watched
+        );
+        assert!(!db.recent_watch_receipts(HOUSEHOLD_VIEWER, 1).await.unwrap()[0].watched);
+        assert!(
+            !db.unit_watched(
+                HOUSEHOLD_VIEWER,
+                work,
+                velvet_proto::UnitKind::Episode,
+                Some(2),
+                5
+            )
+            .await
+            .unwrap()
+        );
+        db.apply_fenced_progress(write(episode(7110.0, Utc::now()), lease("morning"), tv()))
+            .await
+            .unwrap();
+        assert!(
+            db.watch_progress("series:1399", Some(2), Some(5))
+                .await
+                .unwrap()
+                .unwrap()
+                .watched
+        );
+        assert!(
+            db.watch_receipts_for_work(HOUSEHOLD_VIEWER, work)
+                .await
+                .unwrap()[0]
+                .watched
+        );
+        assert!(db.continue_watching_items().await.unwrap().is_empty());
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     /// The P0 bug: TV 1:12 at night → phone 1:48 in bed → TV woken in the morning reports

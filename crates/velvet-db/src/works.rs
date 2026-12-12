@@ -187,6 +187,7 @@ CREATE TABLE IF NOT EXISTS watch_receipts (
     duration_secs  REAL NOT NULL,
     percent        REAL NOT NULL,
     watched        INTEGER NOT NULL DEFAULT 0,
+    timer_stopped  INTEGER NOT NULL DEFAULT 0,
     source_print   TEXT,
     last_played    TEXT NOT NULL,
     PRIMARY KEY (viewer_id, work_id, unit_kind, season_num, unit_start, unit_end, cut)
@@ -695,16 +696,18 @@ struct Projected {
     duration_secs: f64,
     percent: f64,
     watched: bool,
+    timer_stopped: bool,
     last_played: DateTime<Utc>,
 }
 
 impl Projected {
-    fn of(row: &WatchProgress) -> Self {
+    fn of(row: &WatchProgress, timer_stopped: bool) -> Self {
         Self {
             position_secs: row.position_secs,
             duration_secs: encode_duration(row.duration_secs),
             percent: f64::from(row.percent),
             watched: row.watched,
+            timer_stopped,
             last_played: row.last_played,
         }
     }
@@ -716,6 +719,7 @@ impl Projected {
             && self.duration_secs == other.duration_secs
             && self.percent == other.percent
             && self.watched == other.watched
+            && self.timer_stopped == other.timer_stopped
             && self.last_played == other.last_played
     }
 }
@@ -747,6 +751,7 @@ struct KeyEvidence {
 pub(crate) struct LegacyBridge {
     /// Rows written in this transaction, keyed like the legacy PK.
     written: HashMap<(String, Option<u16>, Option<u16>), WatchProgress>,
+    timers: HashSet<super::TimerStop>,
     /// Write order of `written` keys (first occurrence).
     order: Vec<(String, Option<u16>, Option<u16>)>,
     /// History removals in this transaction: title key, the spellings whose
@@ -761,11 +766,23 @@ impl LegacyBridge {
     pub(crate) fn new() -> Self {
         Self {
             written: HashMap::new(),
+            timers: HashSet::new(),
             order: Vec::new(),
             cleared: Vec::new(),
             lifted: HashSet::new(),
             pending: PendingIndex::default(),
         }
+    }
+
+    pub(crate) fn timer_stopped(&self, row: &WatchProgress) -> bool {
+        !self.timers.is_empty() && self.timers.contains(&super::TimerStop::from(row))
+    }
+
+    pub(crate) fn note_progress(&mut self, row: &WatchProgress, timed: bool) {
+        if timed {
+            self.timers.insert(super::TimerStop::from(row));
+        }
+        self.note_written(row);
     }
 
     /// A legacy row the database just inserted or updated.
@@ -850,7 +867,13 @@ impl LegacyBridge {
                 }
                 winners
                     .into_iter()
-                    .map(|(coord, row)| projection_params(work.work_id, coord, &Projected::of(row)))
+                    .map(|(coord, row)| {
+                        projection_params(
+                            work.work_id,
+                            coord,
+                            &Projected::of(row, cache.timer_stopped(row)),
+                        )
+                    })
                     .collect()
             };
             upsert_projected(conn, survivors).await?;
@@ -936,7 +959,20 @@ impl LegacyBridge {
                 .ok_or_else(|| anyhow!("legacy work for {key} vanished mid-transaction"))?;
             match self.winner(cache, work.work_id, &key, season, episode) {
                 Some(row) => {
-                    upserts.push(projection_params(work.work_id, coord, &Projected::of(&row)))
+                    let timed =
+                        if self
+                            .written
+                            .contains_key(&(row.media_id.clone(), season, episode))
+                        {
+                            self.timer_stopped(&row)
+                        } else {
+                            cache.timer_stopped(&row)
+                        };
+                    upserts.push(projection_params(
+                        work.work_id,
+                        coord,
+                        &Projected::of(&row, timed),
+                    ))
                 }
                 None => delete_projected(conn, work.work_id, coord).await?,
             }
@@ -1069,17 +1105,19 @@ fn projection_params(work_id: i64, coord: UnitCoord, p: &Projected) -> Vec<Turso
         real(p.percent),
         int(i64::from(p.watched)),
         text(ts(p.last_played)),
+        int(i64::from(p.timer_stopped)),
     ]
 }
 
-const PROJECTION_COLS: usize = 10;
+const PROJECTION_COLS: usize = 11;
 const PROJECTION_UPSERT_TAIL: &str = " ON CONFLICT (viewer_id, work_id, unit_kind, season_num, unit_start, unit_end, cut) \
     DO UPDATE SET position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, \
-    percent = excluded.percent, watched = excluded.watched, source_print = NULL, last_played = excluded.last_played \
+    percent = excluded.percent, watched = excluded.watched, timer_stopped = excluded.timer_stopped, source_print = NULL, last_played = excluded.last_played \
     WHERE watch_receipts.position_secs IS NOT excluded.position_secs \
        OR watch_receipts.duration_secs IS NOT excluded.duration_secs \
        OR watch_receipts.percent IS NOT excluded.percent \
        OR watch_receipts.watched IS NOT excluded.watched \
+       OR watch_receipts.timer_stopped IS NOT excluded.timer_stopped \
        OR watch_receipts.source_print IS NOT NULL \
        OR watch_receipts.last_played IS NOT excluded.last_played";
 
@@ -1091,7 +1129,7 @@ fn projection_values(rows: usize) -> String {
         }
         let b = r * PROJECTION_COLS;
         out.push_str(&format!(
-            "('household', ?{}, ?{}, ?{}, ?{}, ?{}, 'default', ?{}, ?{}, ?{}, ?{}, NULL, ?{})",
+            "('household', ?{}, ?{}, ?{}, ?{}, ?{}, 'default', ?{}, ?{}, ?{}, ?{}, NULL, ?{}, ?{})",
             b + 1,
             b + 2,
             b + 3,
@@ -1101,7 +1139,8 @@ fn projection_values(rows: usize) -> String {
             b + 7,
             b + 8,
             b + 9,
-            b + 10
+            b + 10,
+            b + 11
         ));
     }
     out
@@ -1109,7 +1148,7 @@ fn projection_values(rows: usize) -> String {
 
 fn projection_upsert_sql(rows: usize) -> String {
     format!(
-        "INSERT INTO watch_receipts ({RECEIPT_COLS}) VALUES {}{PROJECTION_UPSERT_TAIL}",
+        "INSERT INTO watch_receipts ({RECEIPT_COLS}, timer_stopped) VALUES {}{PROJECTION_UPSERT_TAIL}",
         projection_values(rows)
     )
 }
@@ -2015,7 +2054,10 @@ pub(crate) async fn reconcile_conn(conn: &Connection, cache: &DbCache) -> Result
                     newest_kind: newest.map_or(MediaKind::Series, |r| r.kind),
                     any_anime: *anime,
                 };
-                let rows = coords.iter().map(|(c, r)| (*c, Projected::of(r))).collect();
+                let rows = coords
+                    .iter()
+                    .map(|(c, r)| (*c, Projected::of(r, cache.timer_stopped(r))))
+                    .collect();
                 to_create.push((key.clone(), ev, rows));
                 continue;
             };
@@ -2032,7 +2074,7 @@ pub(crate) async fn reconcile_conn(conn: &Connection, cache: &DbCache) -> Result
         for (work_id, coords) in by_work {
             let have = actual.remove(&work_id).unwrap_or_default();
             for (coord, row) in &coords {
-                let want = Projected::of(row);
+                let want = Projected::of(row, cache.timer_stopped(row));
                 if have.get(coord).is_none_or(|got| !got.same_as(&want)) {
                     upserts.push(projection_params(work_id, *coord, &want));
                 }
@@ -2114,7 +2156,7 @@ async fn scan_projection(
     let mut rows = conn
         .prepare_cached(
             "SELECT work_id, unit_kind, season_num, unit_start, unit_end, position_secs, duration_secs, percent, \
-             watched, last_played, source_print FROM watch_receipts WHERE viewer_id = 'household' AND cut = 'default'",
+             watched, last_played, source_print, timer_stopped FROM watch_receipts WHERE viewer_id = 'household' AND cut = 'default'",
         )
         .await?
         .query(())
@@ -2142,6 +2184,7 @@ async fn scan_projection(
             duration_secs: col_f64(&row, 6)?,
             percent: col_f64(&row, 7)?,
             watched: col_i64(&row, 8)? != 0,
+            timer_stopped: col_i64(&row, 11)? != 0,
             last_played: parse_timestamp(&col_text(&row, 9)?),
         };
         if col_opt_text(&row, 10)?.is_some() {
@@ -2550,7 +2593,7 @@ fn decode_receipt(row: &turso::Row, domain: WorkDomain) -> Result<Option<WatchRe
         position_secs: col_f64(row, 7)?,
         duration_secs: decode_duration(duration),
         percent,
-        watched: domain.is_watched(col_i64(row, 10)? != 0, percent),
+        watched: col_i64(row, 13)? == 0 && domain.is_watched(col_i64(row, 10)? != 0, percent),
         source_print: col_opt_text(row, 11)?,
         last_played: parse_timestamp(&col_text(row, 12)?),
     }))
