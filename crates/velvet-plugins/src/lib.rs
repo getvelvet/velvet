@@ -933,23 +933,8 @@ impl Inner {
         // used before. Held until the routes are live.
         let mut incarnations = self.incarnations.lock().unwrap_or_else(|e| e.into_inner());
         routes.addons = incarnations.assign(&routes.addons).into();
-        // Tickets of an incarnation that is gone can never resolve again:
-        // their links leave memory now, not when they would have expired.
-        self.tickets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|id, incarnation| {
-                routes
-                    .addons
-                    .iter()
-                    .any(|a| a.id == id && a.incarnation == incarnation)
-            });
         // Forget cached addon state when the addon is removed, re-pointed, or
         // shadowed by a newly installed plugin of the same id.
-        self.playback_limits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|base| routes.addons.iter().any(|a| a.url.secret_str() == base));
         self.caps
             .retain(routes.addons.iter().map(|a| addon_caps::CapsKey::of(a)));
         self.subtitle_tickets
@@ -963,18 +948,34 @@ impl Inner {
             });
         let routes = Arc::new(routes);
         *self.routes.write().unwrap() = routes.clone();
-        // After the routes are live, so a relay admitted meanwhile either
-        // saw the new routes or is swept here. Bodies being read and opens
-        // still waiting stop now.
+        // Everything below is swept after the routes are live, never
+        // before. Whatever adds to one of these stores for an addon checks
+        // that the addon's incarnation is still the live one, with that
+        // store locked. So work that outlived its addon either sees the new
+        // routes and adds nothing, or adds first and is swept here. Swept
+        // before the swap, a late scrape, resolve or refresh would put an
+        // addon's links or its secret base URL back after the sweep, where
+        // nothing would ever drop them.
+        let live = |id: &str, incarnation: u64| {
+            routes
+                .addons
+                .iter()
+                .any(|a| a.id == id && a.incarnation == incarnation)
+        };
+        // Tickets of an incarnation that is gone can never resolve again:
+        // their links leave memory now, not when they would have expired.
+        self.tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(live);
+        self.playback_limits()
+            .retain(|base| routes.addons.iter().any(|a| a.url.secret_str() == base));
+        // Bodies being read, opens still waiting and refreshes in flight
+        // stop now.
         self.relays
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|id, incarnation| {
-                routes
-                    .addons
-                    .iter()
-                    .any(|a| a.id == id && a.incarnation == incarnation)
-            });
+            .retain(live);
         drop(incarnations);
     }
 }
@@ -989,6 +990,35 @@ impl Inner {
             ctx.secret_matcher
                 .contains_any_case(target.as_str().as_bytes())
         })
+    }
+
+    fn playback_limits(&self) -> std::sync::MutexGuard<'_, addons::PlaybackLimits> {
+        self.playback_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Account for a resolve of `title` that the addon was asked for and
+    /// that failed with `error`, unless the addon's incarnation has ended.
+    ///
+    /// The incarnation is checked with the limits locked. Removing an addon
+    /// swaps the routes first and sweeps the limits after
+    /// ([`Self::publish_routes`]), so an answer that comes in for an addon
+    /// that is being removed is either refused here or swept there. Its
+    /// base URL is a secret, and nothing else would ever drop it.
+    fn record_failed_resolve(
+        &self,
+        addon_id: &str,
+        incarnation: u64,
+        base: &Arc<str>,
+        title: &Arc<str>,
+        error: PlaybackError,
+        retry_after: Option<Duration>,
+    ) {
+        let mut limits = self.playback_limits();
+        if self.incarnation_live(addon_id, incarnation) {
+            limits.record(base, title, error, retry_after, tokio::time::Instant::now());
+        }
     }
 
     /// A ticket's one play attempt: wait for a slot, classify the link, and
@@ -1014,7 +1044,27 @@ impl Inner {
             // No slot in time: the brain is busy, and nothing was asked of
             // the addon. That says nothing about the link, so it is not
             // remembered or held against the title.
-            _ => Err(PlaybackError::Busy.into()),
+            _ => Err(addons::ClassifyFailure {
+                error: PlaybackError::Busy,
+                retry_after: None,
+                local: true,
+                hold: None,
+            }),
+        };
+        // The addon may have been removed or changed while it was being
+        // asked. What was found then belongs to an addon that is no longer
+        // configured: it is not kept, not counted, and not handed out. (A
+        // relay admitted for it is swept with the rest of its relays.)
+        let outcome = match outcome {
+            _ if !self.incarnation_live(&addon.id, addon.incarnation) => {
+                Err(addons::ClassifyFailure {
+                    error: PlaybackError::AddonChanged,
+                    retry_after: None,
+                    local: true,
+                    hold: None,
+                })
+            }
+            outcome => outcome,
         };
         let now = tokio::time::Instant::now();
         let (left, answer) = match outcome {
@@ -1033,16 +1083,14 @@ impl Inner {
                 // A cool-down or a spent budget is the brain's own answer:
                 // counting it would extend the very limit that produced it.
                 if !failure.local {
-                    self.playback_limits
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .record(
-                            &entry.addon_base,
-                            &entry.title,
-                            error,
-                            failure.retry_after,
-                            now,
-                        );
+                    self.record_failed_resolve(
+                        &addon.id,
+                        addon.incarnation,
+                        &entry.addon_base,
+                        &entry.title,
+                        error,
+                        failure.retry_after,
+                    );
                 }
                 let memory = match failure.hold {
                     Some(wait) => Some(addons::FailureMemory::For(wait)),
@@ -1076,25 +1124,29 @@ impl Inner {
         admitted: &Arc<HostContext>,
         deadline: tokio::time::Instant,
     ) -> Result<addons::Played, addons::ClassifyFailure> {
+        let unasked = |error| addons::ClassifyFailure {
+            error,
+            retry_after: None,
+            local: true,
+            hold: None,
+        };
+        // Everything here is asked again now that the slot is ours. The
+        // wait can have taken the whole deadline. The addon can have been
+        // removed or changed. A play that ran ahead of this one may have
+        // just been rate limited, or spent this title's budget. In none of
+        // these cases is the addon asked anything.
+        if !self.incarnation_live(&addon.id, addon.incarnation) {
+            return Err(unasked(PlaybackError::AddonChanged));
+        }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            return Err(PlaybackError::Busy.into());
+            return Err(unasked(PlaybackError::Busy));
         }
-        // Asked again now that the slot is ours: a play that ran ahead of
-        // this one may have just been rate limited, or spent this title's
-        // budget.
         if let Err(error) = self
-            .playback_limits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .playback_limits()
             .admit(&entry.addon_base, &entry.title, now)
         {
-            return Err(addons::ClassifyFailure {
-                error,
-                retry_after: None,
-                local: true,
-                hold: None,
-            });
+            return Err(unasked(error));
         }
         let scope = addons::link_scope(&addon.url, addon.scope, &entry.url);
         let transport = self.addon_transports.for_scope(scope);
@@ -1138,7 +1190,9 @@ impl Inner {
                 .map_err(|error| addons::ClassifyFailure {
                     error,
                     retry_after: None,
-                    local: false,
+                    // An addon removed while it answered is not one to
+                    // count a failure against.
+                    local: error == PlaybackError::AddonChanged,
                     // No room for another relay: the addon was asked all
                     // the same, so the ticket answers for a while before a
                     // press asks it again.
@@ -2107,7 +2161,7 @@ impl PluginHost {
         for (order, addon) in addons.iter().cloned().enumerate() {
             let transport = self.inner.addon_transports.for_scope(addon.scope);
             let permits = self.inner.addon_permits.clone();
-            let tickets = self.inner.tickets.clone();
+            let inner = self.inner.clone();
             let (caps, candidates) = (self.inner.caps.clone(), candidates.clone());
             let mint_ctx = addon_ctx.clone();
             set.spawn(async move {
@@ -2152,15 +2206,22 @@ impl PluginHost {
                     for link in &mut links {
                         scrub_raw(&mut link.raw, &[&mint_ctx]);
                     }
-                    let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
-                    for link in links {
-                        let ticket = tickets.mint(&addon, &link, &title);
-                        out.push(Scraped {
-                            raw: link.raw,
-                            ticket: Some(ticket),
-                            tmdb_numbered,
-                            hints: None,
-                        });
+                    let mut tickets = inner.tickets.lock().unwrap_or_else(|e| e.into_inner());
+                    // A scrape that outlived its addon's incarnation leaves
+                    // no tickets: nothing would ever play them, and nothing
+                    // would drop their links before they expired. Checked
+                    // with the store locked, since removing an addon swaps
+                    // the routes first and sweeps the tickets after.
+                    if inner.incarnation_live(&addon.id, addon.incarnation) {
+                        for link in links {
+                            let ticket = tickets.mint(&addon, &link, &title);
+                            out.push(Scraped {
+                                raw: link.raw,
+                                ticket: Some(ticket),
+                                tmdb_numbered,
+                                hints: None,
+                            });
+                        }
                     }
                     drop(tickets);
                     out
@@ -2412,9 +2473,7 @@ impl PluginHost {
                 // up this title's budget. Those answers cost it nothing.
                 _ => {
                     self.inner
-                        .playback_limits
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .playback_limits()
                         .admit(&entry.addon_base, &entry.title, now)?;
                     let (tx, answer) = tokio::sync::watch::channel(None);
                     *play = addons::TicketPlay::Flying(answer.clone());
@@ -2453,9 +2512,17 @@ impl PluginHost {
                 }
             }
         };
+        // The addon can have been removed, re-pointed or re-scoped while
+        // this play waited: for its attempt, or for one it joined. Nothing
+        // found for an incarnation that has ended is handed out, whichever
+        // kind of answer it is.
+        if !self.inner.incarnation_live(&addon.id, addon.incarnation) {
+            return Err(PlaybackError::AddonChanged);
+        }
         let target = match played {
             addons::Played::Direct(target) => target,
-            // The addon can have been removed while its attempt was flying.
+            // A relay that ended while the attempt was flying is not handed
+            // out either.
             addons::Played::Relay(id) => {
                 tracing::debug!(addon = %addon.id, "addon playback link resolved to a relay");
                 return self

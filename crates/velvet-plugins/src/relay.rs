@@ -713,7 +713,7 @@ fn relay_body(
 }
 
 impl Inner {
-    fn incarnation_live(&self, addon_id: &str, incarnation: u64) -> bool {
+    pub(crate) fn incarnation_live(&self, addon_id: &str, incarnation: u64) -> bool {
         self.routes()
             .addons
             .iter()
@@ -992,12 +992,13 @@ impl Inner {
             // A file on another host now: not the stream that was playing.
             Ok(Classified::Direct(_)) => return Err(RefreshFailure::Changed),
             Err(failure) => {
-                limits().record(
+                self.record_failed_resolve(
+                    &entry.addon_id,
+                    entry.incarnation,
                     &entry.addon_base,
                     &entry.title,
                     failure.error,
                     failure.retry_after,
-                    Instant::now(),
                 );
                 return Err(match failure.error {
                     // The addon answered with something that is not this
@@ -2030,6 +2031,42 @@ mod tests {
         assert_eq!(aio.strayed(), 0);
         assert_eq!(read_range(&host, &relay, 0, 99).await.unwrap(), film(0, 99));
         assert_eq!(lookup.asked(), asked + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An answer that comes in for an addon whose incarnation has ended
+    /// leaves nothing in the cost limits, where its secret base URL would
+    /// stay until the brain restarts.
+    #[tokio::test]
+    async fn a_failure_of_an_addon_that_is_gone_is_not_recorded() {
+        let aio = TinyAio::start().await;
+        let dir = scratch_dir("limits");
+        let host = aio.host(Rebinding::new(), &dir).await;
+        let addon = host.inner.routes().addons[0].clone();
+        let base: Arc<str> = Arc::from(addon.url.secret_str());
+        let title: Arc<str> = Arc::from("movie/tt0133093");
+        let limited = PlaybackError::Refused(Refusal::RateLimited);
+        let record = |incarnation: u64| {
+            host.inner.record_failed_resolve(
+                &addon.id,
+                incarnation,
+                &base,
+                &title,
+                limited,
+                Some(Duration::from_secs(300)),
+            )
+        };
+
+        record(addon.incarnation);
+        assert_eq!(host.inner.playback_limits().held(), (1, 1));
+        // Removed: what it left behind is swept, and nothing new sticks.
+        host.update_secrets(crate::SecretConfig::default());
+        assert_eq!(host.inner.playback_limits().held(), (0, 0));
+        record(addon.incarnation);
+        assert_eq!(host.inner.playback_limits().held(), (0, 0));
+        // Nor does it under a number that was never handed out.
+        record(addon.incarnation + 100);
+        assert_eq!(host.inner.playback_limits().held(), (0, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
