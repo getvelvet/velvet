@@ -987,6 +987,35 @@ fn load_or_create_uid_key(data_dir: &Path) -> Result<[u8; 32]> {
     Ok(key)
 }
 
+/// Merge adapter-indexed search cards without duplicating canonical TMDb/work cards.
+pub(crate) fn merge_search_card(target: &mut Vec<MediaItem>, adp: MediaItem) {
+    let duplicate = target.iter_mut().find(|existing| {
+        existing.id == adp.id
+            || (existing.work_id.is_some() && existing.work_id == adp.work_id)
+            || (existing.ids.tmdb.is_some()
+                && existing.ids.tmdb == adp.ids.tmdb
+                && existing.kind == adp.kind)
+            || (existing.ids.imdb.is_some() && existing.ids.imdb == adp.ids.imdb)
+    });
+    if let Some(existing) = duplicate {
+        // Canonical card wins; absorb adapter artwork only where missing.
+        if existing.poster_path.is_none() {
+            existing.poster_path = adp.poster_path;
+        }
+        if existing.backdrop_path.is_none() {
+            existing.backdrop_path = adp.backdrop_path;
+        }
+        if existing.landscape_path.is_none() {
+            existing.landscape_path = adp.landscape_path;
+        }
+        if existing.clearlogo_path.is_none() {
+            existing.clearlogo_path = adp.clearlogo_path;
+        }
+    } else {
+        target.push(adp);
+    }
+}
+
 pub(crate) fn media_item_from_adapter(item: &AdapterItem, palette: AdaptivePalette) -> MediaItem {
     let kind = MediaKind::parse(&item.media_kind).unwrap_or(MediaKind::Movie);
     MediaItem {
@@ -1109,20 +1138,29 @@ impl BrainState {
         kind: Option<MediaKind>,
         limit: usize,
     ) -> Vec<MediaItem> {
-        if !self.adapters.has_enabled_adapters() {
+        let enabled: std::collections::HashSet<_> =
+            self.adapters.enabled_adapter_ids().into_iter().collect();
+        let mut cards = Vec::new();
+        if enabled.is_empty() || limit == 0 {
+            return cards;
+        }
+        let result = self
+            .db
+            .visit_adapter_search(query, kind.map(MediaKind::as_str), |item| {
+                if enabled.contains(&item.adapter_id) {
+                    merge_search_card(
+                        &mut cards,
+                        media_item_from_adapter(&item, AdaptivePalette::default()),
+                    );
+                }
+                cards.len() < limit
+            })
+            .await;
+        if let Err(err) = result {
+            tracing::debug!(error = %err, "adapter search failed");
             return Vec::new();
         }
-        let Ok(rows) = self
-            .db
-            .adapter_search(query, kind.map(MediaKind::as_str), limit)
-            .await
-        else {
-            return Vec::new();
-        };
-        rows.into_iter()
-            .filter(|item| self.adapters.active_runtime(&item.adapter_id).is_some())
-            .map(|item| media_item_from_adapter(&item, AdaptivePalette::default()))
-            .collect()
+        cards
     }
 
     /// Resolve a live media detail card from enabled adapter inventory (covers both
@@ -1167,136 +1205,6 @@ impl BrainState {
             &item,
             AdaptivePalette::default(),
         )))
-    }
-
-    /// Build a `SeriesDetailResponse` from live adapter inventory when TMDb is unavailable.
-    pub(crate) async fn adapter_series_detail(
-        &self,
-        tmdb_id: u64,
-    ) -> Result<Option<velvet_proto::SeriesDetailResponse>> {
-        if !self.adapters.has_enabled_adapters() {
-            return Ok(None);
-        }
-        let enabled = self.adapters.enabled_adapter_ids();
-        let rows = self
-            .db
-            .adapter_series_units_by_tmdb(tmdb_id as i64, &enabled)
-            .await?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let item = media_item_from_adapter(&rows[0].0, AdaptivePalette::default());
-        let mut by_season: BTreeMap<u16, Vec<(u16, &velvet_db::adapters::AdapterItem)>> =
-            BTreeMap::new();
-        for (it, u) in &rows {
-            if let (Ok(s), Ok(e)) = (u16::try_from(u.season), u16::try_from(u.episode)) {
-                let entry = by_season.entry(s).or_default();
-                if !entry.iter().any(|(ep, _)| *ep == e) {
-                    entry.push((e, it));
-                }
-            }
-        }
-        if by_season.is_empty() {
-            return Ok(None);
-        }
-        let active_season = by_season
-            .keys()
-            .copied()
-            .find(|&s| s > 0)
-            .or_else(|| by_season.keys().next().copied())
-            .unwrap_or(1);
-        let seasons: Vec<velvet_proto::SeasonSummary> = by_season
-            .iter()
-            .map(|(&snum, eps)| velvet_proto::SeasonSummary {
-                season_number: snum,
-                name: if snum == 0 {
-                    "Specials".into()
-                } else {
-                    format!("Season {snum}")
-                },
-                overview: String::new(),
-                air_date: None,
-                episode_count: eps.len() as u16,
-                poster_path: item.poster_path.clone(),
-                watched_count: 0,
-                in_progress_episode: None,
-            })
-            .collect();
-        let episodes = by_season
-            .get(&active_season)
-            .map(|eps| {
-                eps.iter()
-                    .map(|&(ep, it)| velvet_proto::EpisodeItem {
-                        season: active_season,
-                        episode: ep,
-                        title: format!("Episode {ep}"),
-                        overview: it.overview.clone(),
-                        air_date: None,
-                        runtime_mins: it.runtime_mins.and_then(|r| u16::try_from(r).ok()),
-                        rating: None,
-                        still_path: it.backdrop_path.clone(),
-                        progress: None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(Some(velvet_proto::SeriesDetailResponse {
-            item,
-            seasons,
-            active_season,
-            episodes,
-            next_up: None,
-        }))
-    }
-
-    /// Build a `SeasonEpisodesResponse` from live adapter inventory when TMDb is unavailable.
-    pub(crate) async fn adapter_season_episodes(
-        &self,
-        tmdb_id: u64,
-        season: u16,
-    ) -> Result<Option<velvet_proto::SeasonEpisodesResponse>> {
-        if !self.adapters.has_enabled_adapters() {
-            return Ok(None);
-        }
-        let enabled = self.adapters.enabled_adapter_ids();
-        let rows = self
-            .db
-            .adapter_series_units_by_tmdb(tmdb_id as i64, &enabled)
-            .await?;
-        let mut episodes = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for (it, u) in rows {
-            if u.season == i64::from(season)
-                && let Ok(ep) = u16::try_from(u.episode)
-                && seen.insert(ep)
-            {
-                episodes.push(velvet_proto::EpisodeItem {
-                    season,
-                    episode: ep,
-                    title: format!("Episode {ep}"),
-                    overview: it.overview,
-                    air_date: None,
-                    runtime_mins: it.runtime_mins.and_then(|r| u16::try_from(r).ok()),
-                    rating: None,
-                    still_path: it.backdrop_path,
-                    progress: None,
-                });
-            }
-        }
-        if episodes.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(velvet_proto::SeasonEpisodesResponse {
-            media_id: format!("series:{tmdb_id}"),
-            tmdb_id,
-            season,
-            name: if season == 0 {
-                "Specials".into()
-            } else {
-                format!("Season {season}")
-            },
-            episodes,
-        }))
     }
 }
 

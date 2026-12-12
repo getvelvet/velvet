@@ -612,9 +612,28 @@ impl VelvetDb {
         media_kind: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AdapterItem>> {
+        let mut out = Vec::new();
+        if limit != 0 {
+            self.visit_adapter_search(query, media_kind, |row| {
+                out.push(row);
+                out.len() < limit
+            })
+            .await?;
+        }
+        Ok(out)
+    }
+
+    /// Visit matches in display order. The caller can stop on a *card* budget
+    /// even when an entire season precedes the next title in the index.
+    pub async fn visit_adapter_search(
+        &self,
+        query: &str,
+        media_kind: Option<&str>,
+        mut visit: impl FnMut(AdapterItem) -> bool,
+    ) -> Result<()> {
         let norm = crate::works::normalize_title(query);
         if norm.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let pattern = format!("%{norm}%");
         let conn = self.lock_conn().await?;
@@ -626,17 +645,15 @@ impl VelvetDb {
                AND (?2 IS NULL OR i.media_kind = ?2)
              ORDER BY CASE WHEN i.norm_title = ?3 THEN 0 ELSE 1 END,
                       COALESCE(i.date_added, i.indexed_at) DESC,
-                      i.item_uid ASC
-             LIMIT ?4"
+                      i.item_uid ASC"
         );
-        let mut rows = conn
-            .query(&sql, params![pattern, media_kind, norm, limit as i64])
-            .await?;
-        let mut out = Vec::new();
+        let mut rows = conn.query(&sql, params![pattern, media_kind, norm]).await?;
         while let Some(r) = rows.next().await? {
-            out.push(parse_item_row(&r, 0)?);
+            if !visit(parse_item_row(&r, 0)?) {
+                break;
+            }
         }
-        Ok(out)
+        Ok(())
     }
 
     pub async fn adapter_feed(
@@ -771,6 +788,7 @@ impl VelvetDb {
         &self,
         tmdb_id: i64,
         enabled_adapters: &[String],
+        season: Option<u16>,
     ) -> Result<Vec<(AdapterItem, AdapterUnit)>> {
         if enabled_adapters.is_empty() {
             return Ok(Vec::new());
@@ -782,9 +800,12 @@ impl VelvetDb {
              FROM adapter_items i
              JOIN adapter_item_units u ON u.item_uid = i.item_uid
              WHERE i.tmdb_id = ?1 AND i.missing_since IS NULL
-             ORDER BY u.season ASC, u.episode ASC, i.indexed_at DESC"
+               AND (?2 IS NULL OR u.season = ?2)
+             ORDER BY u.season ASC, u.episode ASC, i.indexed_at DESC, i.item_uid ASC"
         );
-        let mut rows = conn.query(&sql, (tmdb_id,)).await?;
+        let mut rows = conn
+            .query(&sql, params![tmdb_id, season.map(i64::from)])
+            .await?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
             let item = parse_item_row(&r, 0)?;
@@ -1505,7 +1526,7 @@ mod tests {
     }
 
     async fn units(db: &VelvetDb, tmdb: i64) -> Vec<(i64, i64)> {
-        db.adapter_series_units_by_tmdb(tmdb, &["jf".into()])
+        db.adapter_series_units_by_tmdb(tmdb, &["jf".into()], None)
             .await
             .unwrap()
             .into_iter()
