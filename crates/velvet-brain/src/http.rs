@@ -2107,7 +2107,7 @@ pub(crate) fn forwarded(headers: &HeaderMap) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceFallback {
     /// Stop the queue and report this error: the brain is busy or cannot
-    /// play anything, or the selection is stale.
+    /// play anything.
     Stop,
     /// Skip every other source from the same addon; other addons go on.
     SkipAddon,
@@ -2125,7 +2125,11 @@ pub(crate) fn playback_fallback(err: velvet_plugins::PlaybackError) -> SourceFal
         // its other sources would fail the same way, and asking costs.
         PlaybackError::Refused(Refusal::RateLimited | Refusal::Account)
         | PlaybackError::RetryPaused
-        | PlaybackError::BaseUrlMismatch => SourceFallback::SkipAddon,
+        | PlaybackError::BaseUrlMismatch
+        // An expired or changed link costs nothing to skip, that addon's
+        // other links are as old, and other sources may still be good.
+        | PlaybackError::Expired
+        | PlaybackError::AddonChanged => SourceFallback::SkipAddon,
         // This one source's problem. One more from the addon is worth a
         // try; a third would spend what the retry budget protects.
         PlaybackError::Refused(
@@ -2136,9 +2140,7 @@ pub(crate) fn playback_fallback(err: velvet_plugins::PlaybackError) -> SourceFal
         | PlaybackError::UnsafeTarget
         | PlaybackError::LeaksSecret
         | PlaybackError::Addon(_) => SourceFallback::OneMoreFromAddon,
-        PlaybackError::Busy | PlaybackError::Expired | PlaybackError::AddonChanged => {
-            SourceFallback::Stop
-        }
+        PlaybackError::Busy => SourceFallback::Stop,
     }
 }
 
@@ -5980,12 +5982,13 @@ mod tests {
             "ADDON_RATE_LIMITED"
             | "ADDON_RETRY_PAUSED"
             | "ADDON_ACCOUNT"
-            | "ADDON_BASE_URL_MISMATCH" => SourceFallback::SkipAddon,
+            | "ADDON_BASE_URL_MISMATCH"
+            | "PLAYBACK_EXPIRED" => SourceFallback::SkipAddon,
             "ADDON_NOT_READY"
             | "ADDON_SOURCE_GONE"
             | "ADDON_STREAM_UNSUPPORTED"
             | "ADDON_PLAYBACK_FAILED" => SourceFallback::OneMoreFromAddon,
-            "ADDON_PLAYBACK_BUSY" | "PLAYBACK_EXPIRED" => SourceFallback::Stop,
+            "ADDON_PLAYBACK_BUSY" => SourceFallback::Stop,
             other => panic!("no row for {other}"),
         };
         let mut seen = std::collections::BTreeSet::new();
