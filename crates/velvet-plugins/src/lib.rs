@@ -76,8 +76,8 @@ pub use load_stats::{LoadCounters, load_counters};
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
 pub use target::{AnimeIds, ScrapeTarget};
 pub use transport::{
-    ADDON_POLICY_REFUSAL, HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse,
-    ReqwestTransport,
+    ADDON_POLICY_REFUSAL, ByteStream, HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest,
+    OutboundResponse, ReqwestTransport, StreamError, StreamRequest, StreamResponse,
 };
 pub use v2::{
     Abi, AccountHash, CacheAnswer, DebridCaps, DebridFailure, FileSelector, HashPage,

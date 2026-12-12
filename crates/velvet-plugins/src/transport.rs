@@ -4,11 +4,15 @@
 //! request reaches a transport, so tests can swap in a deterministic mock
 //! transport without weakening any of the checks.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::future::BoxFuture;
+use futures::stream::{BoxStream, Stream};
 use url::Url;
 use velvet_proto::net::is_public_ip;
 
@@ -86,6 +90,128 @@ impl std::fmt::Debug for OutboundResponse {
     }
 }
 
+/// One `GET` whose response body is handed back unread
+/// ([`HttpTransport::open_stream`]).
+#[derive(Clone)]
+pub struct StreamRequest {
+    pub url: Url,
+    /// Extra request headers (a `Range`). `Accept-Encoding: identity` is
+    /// always sent, whatever is listed here.
+    pub headers: Vec<(String, String)>,
+    /// How long to wait for the response head. The body has no deadline:
+    /// the caller applies its own idle timeout while reading it.
+    pub head_timeout: Duration,
+    /// Connect to this address only, whatever the name resolves to now. It
+    /// must be one the transport's network scope allows.
+    pub pin: Option<IpAddr>,
+}
+
+/// Prints the origin and header names only, like [`OutboundRequest`].
+impl std::fmt::Debug for StreamRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamRequest")
+            .field("origin", &self.url.origin().ascii_serialization())
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field("head_timeout", &self.head_timeout)
+            .field("pinned", &self.pin.is_some())
+            .finish()
+    }
+}
+
+/// The head of a streamed response and its unread body.
+pub struct StreamResponse {
+    pub status: u16,
+    /// Every header value as sent (see
+    /// [`HttpTransport::send_headers_no_redirect`]).
+    pub headers: Vec<(String, String)>,
+    /// The address that answered, when the transport knows it.
+    pub peer: Option<IpAddr>,
+    pub body: ByteStream,
+}
+
+/// Prints the status and the header names only.
+impl std::fmt::Debug for StreamResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("StreamResponse")
+            .field("status", &self.status)
+            .field("headers", &names)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A response body as it arrives. Its errors are fixed text.
+pub struct ByteStream(BoxStream<'static, Result<Bytes, StreamError>>);
+
+impl ByteStream {
+    pub fn new<S>(stream: S) -> Self
+    where
+        S: Stream<Item = Result<Bytes, StreamError>> + Send + 'static,
+    {
+        Self(Box::pin(stream))
+    }
+
+    /// A body with nothing in it.
+    pub fn empty() -> Self {
+        Self::new(futures::stream::empty())
+    }
+}
+
+impl Stream for ByteStream {
+    type Item = Result<Bytes, StreamError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.as_mut().poll_next(cx)
+    }
+}
+
+impl std::fmt::Debug for ByteStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ByteStream(..)")
+    }
+}
+
+/// Why a streamed response could not be opened, or why its body stopped.
+/// Fixed text: never a URL, a header value or a transport error string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamError {
+    /// This transport does not stream.
+    Unsupported,
+    /// The address was refused by the network policy.
+    Blocked,
+    /// No response head arrived in time.
+    Timeout,
+    /// DNS, TLS, connection or protocol failure before the head.
+    Network,
+    /// The response body is encoded (`Content-Encoding` other than
+    /// `identity`), so its bytes are not the file's.
+    Encoded,
+    /// The body broke off after the head.
+    Body,
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported => "this transport does not stream responses",
+            Self::Blocked => ADDON_POLICY_REFUSAL,
+            Self::Timeout => "no response in time",
+            Self::Network => "request failed (DNS, TLS, connection, or protocol)",
+            Self::Encoded => "response body is encoded",
+            Self::Body => "response body broke off",
+        })
+    }
+}
+
+impl std::error::Error for StreamError {}
+
 /// Pluggable HTTP transport. Production uses [`ReqwestTransport`]; tests
 /// supply a mock through [`crate::PluginHost::load_from_dir_with_transport`].
 pub trait HttpTransport: Send + Sync + 'static {
@@ -144,6 +270,41 @@ pub trait HttpTransport: Send + Sync + 'static {
         })
     }
 
+    /// [`HttpTransport::send_headers_no_redirect`], plus the address that
+    /// answered when the transport knows it. A relay of a stream served
+    /// from a private address configured by name keeps talking to that
+    /// address.
+    ///
+    /// The default goes through [`HttpTransport::send_headers_no_redirect`]
+    /// and knows no address.
+    fn send_headers_no_redirect_with_peer(
+        &self,
+        req: OutboundRequest,
+    ) -> BoxFuture<'static, Result<(OutboundResponse, Option<IpAddr>), String>> {
+        let sent = self.send_headers_no_redirect(req);
+        Box::pin(async move { Ok((sent.await?, None)) })
+    }
+
+    /// Open one response and hand back its head and its unread body: a
+    /// `GET` with `Accept-Encoding: identity`, no redirect followed, no
+    /// proxy, no cookies, no `Referer`, no retry and no content decoding,
+    /// with DNS answers filtered by the transport's network scope. A
+    /// successful response that declares any other `Content-Encoding` is
+    /// [`StreamError::Encoded`]. `head_timeout` covers the wait for the head
+    /// only; the body can run for hours. Used to relay byte ranges of a
+    /// stream an addon serves itself.
+    ///
+    /// The default refuses. A transport that cannot promise all of the
+    /// above must not stream, and nothing here falls back to a buffered or
+    /// redirect-following send.
+    fn open_stream(
+        &self,
+        req: StreamRequest,
+    ) -> BoxFuture<'static, Result<StreamResponse, StreamError>> {
+        drop(req);
+        Box::pin(async { Err(StreamError::Unsupported) })
+    }
+
     /// Like [`HttpTransport::send`] but fails with `response exceeds
     /// {max_bytes} bytes` as soon as the body grows past `max_bytes`, so a
     /// small-capped request (an addon manifest) never buffers more than its
@@ -173,10 +334,74 @@ pub struct ReqwestTransport {
     /// The same client configuration with redirects and automatic retries
     /// disabled ([`HttpTransport::send_no_redirect`]).
     no_redirect: reqwest::Client,
-    /// `no_redirect` with automatic gzip decoding off as well, so a
+    /// `no_redirect` with automatic content decoding off as well, so a
     /// response's own `Content-Encoding` and `Content-Length` survive
-    /// ([`HttpTransport::send_headers_no_redirect`]).
+    /// ([`HttpTransport::send_headers_no_redirect`]). Streamed responses
+    /// use it too: its requests carry no deadline of their own.
     head_only: reqwest::Client,
+    /// What streaming needs beyond `head_only`. Only addon transports
+    /// stream ([`HttpTransport::open_stream`]).
+    streaming: Option<Arc<Streaming>>,
+}
+
+/// Clients for streamed requests pinned to one address
+/// ([`StreamRequest::pin`]).
+struct Streaming {
+    scope: NetworkScope,
+    /// `(host, address, client)`, most recently used last. Each client has
+    /// its own connections, so none is ever reused for another address.
+    pinned: Mutex<Vec<(String, IpAddr, reqwest::Client)>>,
+}
+
+/// Pinned clients kept. A relay keeps one address for its whole life, and
+/// few relays run at once.
+const MAX_PINNED_CLIENTS: usize = 16;
+
+/// The redirect-free client with every automatic content decoding off: the
+/// workspace only enables gzip today, and a feature added later must not
+/// start rewriting media bytes.
+fn undecoded_client<R: reqwest::dns::Resolve + 'static>(
+    resolver: Arc<R>,
+) -> reqwest::Result<reqwest::Client> {
+    base_client_builder(resolver)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+        .build()
+}
+
+impl Streaming {
+    /// The client for a request to `url` pinned to `ip`.
+    fn pinned_client(&self, url: &Url, ip: IpAddr) -> Result<reqwest::Client, StreamError> {
+        if !scope_allows_ip(self.scope, ip) {
+            return Err(StreamError::Blocked);
+        }
+        let Some(url::Host::Domain(host)) = url.host() else {
+            // An address literal is its own pin; any other is a mistake.
+            return Err(StreamError::Blocked);
+        };
+        let host = host.to_ascii_lowercase();
+        let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = pinned.iter().position(|(h, i, _)| *h == host && *i == ip) {
+            let kept = pinned.remove(at);
+            let client = kept.2.clone();
+            pinned.push(kept);
+            return Ok(client);
+        }
+        let client = undecoded_client(Arc::new(PinnedResolver {
+            scope: self.scope,
+            host: host.clone(),
+            ip,
+        }))
+        .map_err(|_| StreamError::Network)?;
+        if pinned.len() >= MAX_PINNED_CLIENTS {
+            pinned.remove(0);
+        }
+        pinned.push((host, ip, client.clone()));
+        Ok(client)
+    }
 }
 
 /// Maximum initial `Vec::with_capacity` hint from an untrusted
@@ -220,14 +445,12 @@ impl ReqwestTransport {
         let no_redirect = base_client_builder(resolver.clone())
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let head_only = base_client_builder(resolver)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_gzip()
-            .build()?;
+        let head_only = undecoded_client(resolver)?;
         Ok(Self {
             client,
             no_redirect,
             head_only,
+            streaming: None,
         })
     }
 }
@@ -261,14 +484,15 @@ impl ReqwestTransport {
         let no_redirect = base_client_builder(resolver.clone())
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let head_only = base_client_builder(resolver)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_gzip()
-            .build()?;
+        let head_only = undecoded_client(resolver)?;
         Ok(Self {
             client,
             no_redirect,
             head_only,
+            streaming: Some(Arc::new(Streaming {
+                scope,
+                pinned: Mutex::default(),
+            })),
         })
     }
 }
@@ -407,20 +631,90 @@ fn response_headers_lossy(resp: &reqwest::Response) -> Vec<(String, String)> {
         .collect()
 }
 
+/// True when the body is sent as is (no `Content-Encoding`, or `identity`).
+pub(crate) fn identity_encoded(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .all(|(_, value)| value.trim().eq_ignore_ascii_case("identity"))
+}
+
+/// A response's body as a stream of its chunks. Whatever goes wrong while
+/// reading it is [`StreamError::Body`]: a reqwest error can name the URL.
+fn body_stream(resp: reqwest::Response) -> ByteStream {
+    ByteStream::new(futures::stream::unfold(Some(resp), |resp| async move {
+        let mut resp = resp?;
+        match resp.chunk().await {
+            Ok(Some(chunk)) => Some((Ok(chunk), Some(resp))),
+            Ok(None) => None,
+            Err(_) => Some((Err(StreamError::Body), None)),
+        }
+    }))
+}
+
 impl HttpTransport for ReqwestTransport {
     fn send_headers_no_redirect(
         &self,
         req: OutboundRequest,
     ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let sent = self.send_headers_no_redirect_with_peer(req);
+        Box::pin(async move { sent.await.map(|(response, _)| response) })
+    }
+
+    fn send_headers_no_redirect_with_peer(
+        &self,
+        req: OutboundRequest,
+    ) -> BoxFuture<'static, Result<(OutboundResponse, Option<IpAddr>), String>> {
         let started = Self::start_on(self.head_only.clone(), req);
         Box::pin(async move {
             // Dropping the response without reading it closes the body
             // stream: a stalled or endless body costs nothing.
             let resp = started.await?;
-            Ok(OutboundResponse {
+            let peer = resp.remote_addr().map(|addr| addr.ip());
+            Ok((
+                OutboundResponse {
+                    status: resp.status().as_u16(),
+                    headers: response_headers_lossy(&resp),
+                    body: Vec::new(),
+                },
+                peer,
+            ))
+        })
+    }
+
+    fn open_stream(
+        &self,
+        req: StreamRequest,
+    ) -> BoxFuture<'static, Result<StreamResponse, StreamError>> {
+        let client = match (&self.streaming, req.pin) {
+            (None, _) => Err(StreamError::Unsupported),
+            (Some(_), None) => Ok(self.head_only.clone()),
+            (Some(streaming), Some(ip)) => streaming.pinned_client(&req.url, ip),
+        };
+        Box::pin(async move {
+            let mut builder = client?.get(req.url);
+            for (name, value) in &req.headers {
+                if !name.eq_ignore_ascii_case("accept-encoding") {
+                    builder = builder.header(name.as_str(), value.as_str());
+                }
+            }
+            // No request timeout: reqwest's would cut the body off as well.
+            let sent = builder.header("accept-encoding", "identity").send();
+            let resp = match tokio::time::timeout(req.head_timeout, sent).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) if refused_by_policy(&err) => return Err(StreamError::Blocked),
+                Ok(Err(_)) => return Err(StreamError::Network),
+                Err(_) => return Err(StreamError::Timeout),
+            };
+            let headers = response_headers_lossy(&resp);
+            if resp.status().is_success() && !identity_encoded(&headers) {
+                return Err(StreamError::Encoded);
+            }
+            Ok(StreamResponse {
                 status: resp.status().as_u16(),
-                headers: response_headers_lossy(&resp),
-                body: Vec::new(),
+                headers,
+                peer: resp.remote_addr().map(|addr| addr.ip()),
+                body: body_stream(resp),
             })
         })
     }
@@ -538,6 +832,29 @@ impl reqwest::dns::Resolve for ScopedResolver {
                 return Err(ADDON_POLICY_REFUSAL.into());
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Resolver of a client pinned to one address: `host` is that address and
+/// nothing else resolves. The address is held to the scope like any DNS
+/// answer.
+struct PinnedResolver {
+    scope: NetworkScope,
+    host: String,
+    ip: IpAddr,
+}
+
+impl reqwest::dns::Resolve for PinnedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allowed =
+            name.as_str().eq_ignore_ascii_case(&self.host) && scope_allows_ip(self.scope, self.ip);
+        let addr = SocketAddr::new(self.ip, 0);
+        Box::pin(async move {
+            if !allowed {
+                return Err(ADDON_POLICY_REFUSAL.into());
+            }
+            Ok(Box::new(std::iter::once(addr)) as reqwest::dns::Addrs)
         })
     }
 }
@@ -905,6 +1222,424 @@ mod tests {
             .unwrap();
         assert!(header(&decoded, "content-encoding").is_empty());
         server.abort();
+    }
+
+    // -----------------------------------------------------------------
+    // Streamed responses
+    // -----------------------------------------------------------------
+
+    /// A server whose `respond(request head, socket)` writes whatever it
+    /// likes, so a test decides the framing and when the body moves.
+    async fn serve_raw<F, Fut>(respond: F) -> (u16, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let respond = Arc::new(respond);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let respond = respond.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut len = 0;
+                    while !buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf[len..]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => len += n,
+                        }
+                    }
+                    respond(String::from_utf8_lossy(&buf[..len]).to_string(), socket).await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    fn private_transport() -> ReqwestTransport {
+        ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind))
+            .unwrap()
+    }
+
+    fn stream_of(port: u16, path: &str) -> StreamRequest {
+        StreamRequest {
+            url: Url::parse(&format!("http://rebind.example.com:{port}{path}")).unwrap(),
+            headers: Vec::new(),
+            head_timeout: Duration::from_secs(5),
+            pin: None,
+        }
+    }
+
+    async fn read_all(mut body: ByteStream) -> Result<Vec<u8>, StreamError> {
+        use futures::StreamExt;
+        let mut out = Vec::new();
+        while let Some(chunk) = body.next().await {
+            out.extend_from_slice(&chunk?);
+        }
+        Ok(out)
+    }
+
+    fn request_path(head: &str) -> &str {
+        head.split_whitespace().nth(1).unwrap_or("/")
+    }
+
+    /// The head comes back with the body unread, a redirect is handed back
+    /// instead of followed, and the request carries only what it was given.
+    #[tokio::test]
+    async fn a_stream_returns_the_head_and_the_unread_body_and_follows_nothing() {
+        use tokio::io::AsyncWriteExt;
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (port, server) = serve_raw({
+            let seen = seen.clone();
+            move |head, mut socket| {
+                seen.lock().unwrap().push(head.clone());
+                async move {
+                    let reply = match request_path(&head) {
+                        "/hop" => "HTTP/1.1 302 Found\r\nlocation: /film\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                        _ => "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\ncontent-length: 4\r\nset-cookie: a=b\r\nconnection: close\r\n\r\ncdef".to_string(),
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+            }
+        })
+        .await;
+        let transport = private_transport();
+
+        let mut request = stream_of(port, "/film");
+        request.headers = vec![
+            ("range".into(), "bytes=2-5".into()),
+            // Never honoured: the bytes relayed must be the file's own.
+            ("Accept-Encoding".into(), "gzip".into()),
+        ];
+        let opened = transport.open_stream(request).await.unwrap();
+        assert_eq!(opened.status, 206);
+        assert_eq!(opened.peer, Some("127.0.0.1".parse().unwrap()));
+        assert!(
+            opened
+                .headers
+                .iter()
+                .any(|(n, v)| n == "content-range" && v == "bytes 2-5/10")
+        );
+        assert_eq!(read_all(opened.body).await.unwrap(), b"cdef");
+
+        let hop = transport
+            .open_stream(stream_of(port, "/hop"))
+            .await
+            .unwrap();
+        assert_eq!(hop.status, 302, "handed back, not followed");
+        // A second request: a cookie from the first is not replayed.
+        let again = transport
+            .open_stream(stream_of(port, "/film"))
+            .await
+            .unwrap();
+        assert_eq!(again.status, 206);
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "one request each, the redirect not followed");
+        let first = seen[0].to_ascii_lowercase();
+        assert!(first.starts_with("get /film "), "{first}");
+        assert!(first.contains("\r\nrange: bytes=2-5\r\n"), "{first}");
+        assert!(
+            first.contains("\r\naccept-encoding: identity\r\n"),
+            "{first}"
+        );
+        assert!(first.contains("\r\nuser-agent: velvet/"), "{first}");
+        for head in &seen {
+            let head = head.to_ascii_lowercase();
+            for absent in ["gzip", "\r\ncookie:", "\r\nreferer:", "\r\nauthorization:"] {
+                assert!(!head.contains(absent), "{absent} in {head}");
+            }
+        }
+        server.abort();
+    }
+
+    /// A successful body in any other encoding is refused. An encoded error
+    /// page is still an error page: its status decides, its body is never
+    /// used.
+    #[tokio::test]
+    async fn an_encoded_body_is_refused() {
+        use tokio::io::AsyncWriteExt;
+        let (port, server) = serve_raw(|head, mut socket| async move {
+            let status = match request_path(&head) {
+                "/gzip" => "206 Partial Content\r\ncontent-range: bytes 0-0/9000000",
+                "/br" => "200 OK",
+                "/identity" => "206 Partial Content\r\ncontent-range: bytes 0-0/9000000\r\ncontent-encoding: identity",
+                _ => "404 Not Found",
+            };
+            let encoding = match request_path(&head) {
+                "/br" => "\r\ncontent-encoding: br",
+                "/identity" => "",
+                _ => "\r\ncontent-encoding: gzip",
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}{encoding}\r\ncontent-length: 1\r\nconnection: close\r\n\r\nx"
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        })
+        .await;
+        let transport = private_transport();
+        for path in ["/gzip", "/br"] {
+            let err = transport
+                .open_stream(stream_of(port, path))
+                .await
+                .unwrap_err();
+            assert_eq!(err, StreamError::Encoded, "{path}");
+        }
+        let plain = transport
+            .open_stream(stream_of(port, "/identity"))
+            .await
+            .unwrap();
+        assert_eq!(read_all(plain.body).await.unwrap(), b"x");
+        let missing = transport
+            .open_stream(stream_of(port, "/missing"))
+            .await
+            .unwrap();
+        assert_eq!(missing.status, 404);
+        server.abort();
+    }
+
+    /// The deadline is for the head. A body that takes longer than it keeps
+    /// arriving, and a head that never comes is a timeout.
+    #[tokio::test]
+    async fn the_head_deadline_does_not_cover_the_body() {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (port, server) = serve_raw({
+            let release = release.clone();
+            move |head, mut socket| {
+                let release = release.clone();
+                async move {
+                    if request_path(&head) == "/silent" {
+                        release.notified().await;
+                        return;
+                    }
+                    let head = "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-5/6\r\ncontent-length: 6\r\nconnection: close\r\n\r\nabc";
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    release.notified().await;
+                    let _ = socket.write_all(b"def").await;
+                }
+            }
+        })
+        .await;
+        let transport = private_transport();
+        const HEAD_WAIT: Duration = Duration::from_millis(150);
+
+        let mut request = stream_of(port, "/film");
+        request.head_timeout = HEAD_WAIT;
+        let mut opened = transport.open_stream(request).await.unwrap();
+        assert_eq!(opened.body.next().await.unwrap().unwrap(), "abc");
+        // Well past the head's deadline, the rest still arrives.
+        tokio::time::sleep(HEAD_WAIT * 3).await;
+        release.notify_one();
+        assert_eq!(opened.body.next().await.unwrap().unwrap(), "def");
+        assert!(opened.body.next().await.is_none());
+
+        let mut request = stream_of(port, "/silent");
+        request.head_timeout = HEAD_WAIT;
+        let started = std::time::Instant::now();
+        let err = transport.open_stream(request).await.unwrap_err();
+        assert_eq!(err, StreamError::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        release.notify_one();
+        server.abort();
+    }
+
+    /// A body that breaks off is one fixed error, with nothing of the
+    /// request in it, after the bytes that did arrive.
+    #[tokio::test]
+    async fn a_broken_body_is_a_fixed_error() {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let (port, server) = serve_raw(|_, mut socket| async move {
+            let reply = "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-99/100\r\ncontent-length: 100\r\n\r\nonly-this";
+            let _ = socket.write_all(reply.as_bytes()).await;
+            // Closing here leaves 91 promised bytes unsent.
+        })
+        .await;
+        let transport = private_transport();
+        let mut opened = transport
+            .open_stream(stream_of(port, "/SENTINELpath?key=SENTINELquery"))
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        let err = loop {
+            match opened.body.next().await {
+                Some(Ok(chunk)) => got.extend_from_slice(&chunk),
+                Some(Err(err)) => break err,
+                None => panic!("a short body must not end cleanly"),
+            }
+        };
+        assert_eq!(got, b"only-this");
+        assert_eq!(err, StreamError::Body);
+        assert!(
+            opened.body.next().await.is_none(),
+            "nothing after the error"
+        );
+        let shown = format!("{err} {err:?} {opened:?}");
+        assert!(
+            !shown.contains("SENTINEL") && !shown.contains("rebind") && !shown.contains("127."),
+            "{shown}"
+        );
+        server.abort();
+    }
+
+    /// Counts lookups and answers with the IPv6 loopback, where the test
+    /// server (bound to 127.0.0.1) does not listen.
+    struct Elsewhere(std::sync::atomic::AtomicUsize);
+
+    impl Lookup for Elsewhere {
+        fn lookup(&self, _host: String) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(vec!["[::1]:0".parse().unwrap()]) })
+        }
+    }
+
+    /// A pinned request goes to its address without asking the resolver,
+    /// and a pin the scope forbids is refused before anything is sent.
+    #[tokio::test]
+    async fn a_pinned_stream_connects_to_its_address_only() {
+        use tokio::io::AsyncWriteExt;
+        let (port, server) = serve_raw(|_, mut socket| async move {
+            let reply = "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-0/9000000\r\ncontent-length: 1\r\nconnection: close\r\n\r\nx";
+            let _ = socket.write_all(reply.as_bytes()).await;
+        })
+        .await;
+        let lookup = Arc::new(Elsewhere(Default::default()));
+        let asked = || lookup.0.load(std::sync::atomic::Ordering::SeqCst);
+        let transport =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, lookup.clone())
+                .unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        for _ in 0..2 {
+            let mut pinned = stream_of(port, "/film");
+            pinned.pin = Some(loopback);
+            let opened = transport.open_stream(pinned).await.unwrap();
+            assert_eq!((opened.status, opened.peer), (206, Some(loopback)));
+        }
+        assert_eq!(asked(), 0, "a pinned request never resolves the name");
+
+        // Link-local (cloud metadata) is outside even the private scope.
+        let mut forbidden = stream_of(port, "/film");
+        forbidden.pin = Some("169.254.169.254".parse().unwrap());
+        assert_eq!(
+            transport.open_stream(forbidden).await.unwrap_err(),
+            StreamError::Blocked
+        );
+        // A public-only transport may not be pinned to a private address.
+        let public =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::Public, lookup.clone()).unwrap();
+        let mut private_pin = stream_of(port, "/film");
+        private_pin.pin = Some(loopback);
+        assert_eq!(
+            public.open_stream(private_pin).await.unwrap_err(),
+            StreamError::Blocked
+        );
+        assert_eq!(asked(), 0);
+
+        // Unpinned, the same request follows the resolver (to nowhere), and
+        // an answer the scope forbids is a refusal.
+        assert_eq!(
+            transport
+                .open_stream(stream_of(port, "/film"))
+                .await
+                .unwrap_err(),
+            StreamError::Network
+        );
+        assert_eq!(asked(), 1);
+        assert_eq!(
+            public
+                .open_stream(stream_of(port, "/film"))
+                .await
+                .unwrap_err(),
+            StreamError::Blocked
+        );
+        server.abort();
+    }
+
+    /// A transport that only buffers.
+    struct BufferOnly(std::sync::atomic::AtomicUsize);
+
+    impl HttpTransport for BufferOnly {
+        fn send(
+            &self,
+            _req: OutboundRequest,
+        ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(OutboundResponse {
+                    status: 206,
+                    headers: vec![("content-range".into(), "bytes 0-0/9000000".into())],
+                    body: b"x".to_vec(),
+                })
+            })
+        }
+    }
+
+    /// Streaming is never improvised from a buffered send: a transport that
+    /// does not implement it refuses, and so does the plugin transport.
+    #[tokio::test]
+    async fn a_transport_that_does_not_stream_refuses() {
+        let buffered = BufferOnly(Default::default());
+        let err = buffered
+            .open_stream(stream_of(1, "/film"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, StreamError::Unsupported);
+        assert_eq!(
+            buffered.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing was sent"
+        );
+        // The headers-only default still works, and knows no address.
+        let (head, peer) = buffered
+            .send_headers_no_redirect_with_peer(get(1, "/film"))
+            .await
+            .unwrap();
+        assert_eq!((head.status, head.body.len(), peer), (206, 0, None));
+
+        let plugins = ReqwestTransport::new().unwrap();
+        let err = plugins
+            .open_stream(stream_of(1, "/film"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, StreamError::Unsupported);
+    }
+
+    /// The classifier's probe reports who answered.
+    #[tokio::test]
+    async fn a_headers_only_probe_reports_the_address_that_answered() {
+        let (port, server) = serve(ok_json).await;
+        let (head, peer) = private_transport()
+            .send_headers_no_redirect_with_peer(get(port, "/huge"))
+            .await
+            .unwrap();
+        assert_eq!((head.status, head.body.len()), (200, 0));
+        assert_eq!(peer, Some("127.0.0.1".parse().unwrap()));
+        server.abort();
+    }
+
+    #[test]
+    fn a_stream_request_prints_no_path_and_no_header_value() {
+        let request = StreamRequest {
+            url: Url::parse("https://aio.example.com/api/v1/engine/stream/SENTINELtoken/f.mkv")
+                .unwrap(),
+            headers: vec![("range".into(), "bytes=SENTINELrange".into())],
+            head_timeout: Duration::from_secs(1),
+            pin: Some("192.168.77.9".parse().unwrap()),
+        };
+        let shown = format!("{request:?}");
+        assert!(
+            !shown.contains("SENTINEL") && !shown.contains("192.168.77.9"),
+            "{shown}"
+        );
+        assert!(shown.contains("https://aio.example.com") && shown.contains("range"));
     }
 
     #[test]

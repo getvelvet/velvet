@@ -11,6 +11,8 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+# The chunks of a streamed response body (what reqwest already hands back).
+bytes = "1"
 futures.workspace = true
 # Unguessable ids for custom-addon playback tickets.
 getrandom = "0.4"

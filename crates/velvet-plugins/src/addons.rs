@@ -45,7 +45,7 @@ use velvet_proto::net::{is_local_hostname, is_public_ip};
 use velvet_proto::{AddonInfo, MediaKind, ProviderStatus};
 
 use crate::bindings::wit_types;
-use crate::transport::{HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest};
+use crate::transport::{HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, identity_encoded};
 
 /// Maximum number of custom addons that are loaded.
 pub const MAX_ADDONS: usize = 16;
@@ -2754,11 +2754,6 @@ fn media_type_video_like(headers: &[(String, String)]) -> bool {
                 | "application/mp4"
                 | "application/force-download"
         )
-}
-
-/// True when the body is sent as is (no `Content-Encoding`, or `identity`).
-fn identity_encoded(headers: &[(String, String)]) -> bool {
-    header_values(headers, "content-encoding").all(|v| v.trim().eq_ignore_ascii_case("identity"))
 }
 
 /// `N` from the one `Content-Range: bytes 0-0/N` a `206` to `bytes=0-0`
