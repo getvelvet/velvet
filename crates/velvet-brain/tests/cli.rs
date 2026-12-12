@@ -554,6 +554,75 @@ async fn config_preserves_comments_and_resolves_effective_values_without_loading
     );
 }
 
+#[tokio::test]
+async fn addon_add_explains_unusable_streams_without_requesting_playback() {
+    let dir = Scratch::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    let addon = Mock::serve(Router::new().fallback(get(move |uri: axum::http::Uri| {
+        requests.lock().unwrap().push(uri.path().to_string());
+        async move {
+            Json(match uri.path() {
+                "/manifest.json" => json!({"resources":["stream"]}),
+                "/stream/movie/tt0111161.json" => json!({"streams":[
+                    {"nzbUrl":"SENTINEL-key","servers":["SENTINEL-login"]},
+                    {"url":"https://SENTINEL-login@cdn.example.com/video"},
+                    {"url":"https://other.example.com/api/v1/engine/stream/SENTINEL"}
+                ]}),
+                _ => panic!("unexpected addon request"),
+            })
+        }
+    })))
+    .await;
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    fs::write(
+        dir.path("velvet.toml"),
+        format!("[brain]\nbind_addr='{address}'\n"),
+    )
+    .unwrap();
+    let mut child = dir
+        .command(&[
+            "addon",
+            "add",
+            "aio",
+            "--allow-private-network",
+            "--config",
+            "velvet.toml",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{}/manifest.json\n", addon.url).as_bytes())
+        .await
+        .unwrap();
+    let result = child.wait_with_output().await.unwrap();
+    let report = parsed(&result, 0);
+    assert_eq!(report["validated"], true);
+    let warnings = report["warnings"].to_string();
+    for fix in [
+        "AIOStreams service instead of NNTP",
+        "BASE_URL",
+        "Turn on AIOStreams' proxy",
+    ] {
+        assert!(warnings.contains(fix));
+    }
+    assert!(!report.to_string().contains("SENTINEL"));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("SENTINEL"));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["/manifest.json", "/stream/movie/tt0111161.json"]
+    );
+}
+
 fn live_diagnostics() -> Value {
     json!({
         "version": "test", "brain_name": "Test brain", "uptime_secs": 42,

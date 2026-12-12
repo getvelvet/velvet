@@ -321,14 +321,8 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
         if let Ok(sample) = prober
             .sample(&url, scope, addon_timeout(options.timeout_ms))
             .await
-            && sample.streams > 0
-            && sample.torrents == 0
-            && sample.links == 0
         {
-            warnings.push(format!(
-                "The addon returned {} streams but none are playable in Velvet: no torrents and no debrid links with a known size. Check the addon's configuration.",
-                sample.streams
-            ));
+            warnings.extend(sample.unplayable_warning());
         }
     }
     let addon = AddonSecret {

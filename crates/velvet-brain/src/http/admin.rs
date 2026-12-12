@@ -1168,17 +1168,6 @@ fn rate_limited() -> ApiError {
     )
 }
 
-/// Advice when a sample scrape returned streams but none Velvet can play
-/// (no torrents and no sized debrid links reachable under the addon scope).
-fn unplayable_warning(sample: &StreamSample) -> Option<String> {
-    (sample.streams > 0 && sample.torrents == 0 && sample.links == 0).then(|| {
-        format!(
-            "This addon returned {} streams but none are playable in Velvet: no torrents and no debrid links with a known size. Check the addon's configuration.",
-            sample.streams
-        )
-    })
-}
-
 fn checked_addon_id(id: &str) -> Result<String, ApiError> {
     let id = id.trim();
     if !valid_addon_id(id) {
@@ -1270,7 +1259,7 @@ async fn update_addon(
                     .sample_addon_url(url, NetworkScope::Public, timeout)
                     .await
                 {
-                    warning = unplayable_warning(&sample);
+                    warning = sample.unplayable_warning();
                 }
             }
             (None, Some(id)) => match state.plugins.probe_addon(id).await.map(|info| info.status) {
@@ -1437,7 +1426,12 @@ async fn validate_addon(
         sample_streams: sample.map(|s| s.streams),
         sample_torrents: sample.map(|s| s.torrents),
         sample_links: sample.map(|s| s.links),
-        warning: sample.as_ref().and_then(unplayable_warning),
+        sample_nzb_only: sample.map(|s| s.nzb_only),
+        sample_login: sample.map(|s| s.login),
+        sample_base_url_mismatch: sample.map(|s| s.base_url_mismatch),
+        sample_no_size: sample.map(|s| s.no_size),
+        sample_unreachable: sample.map(|s| s.unreachable),
+        warning: sample.as_ref().and_then(StreamSample::unplayable_warning),
     }))
 }
 
@@ -1471,6 +1465,111 @@ fn internal(message: &str) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct SampleTransport(std::sync::atomic::AtomicUsize);
+
+    impl velvet_plugins::HttpTransport for SampleTransport {
+        fn send(
+            &self,
+            req: velvet_plugins::OutboundRequest,
+        ) -> futures::future::BoxFuture<'static, Result<velvet_plugins::OutboundResponse, String>>
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let body = match req.url.path() {
+                "/manifest.json" => serde_json::json!({"resources":["stream"]}),
+                "/stream/movie/tt0111161.json" => serde_json::json!({"streams":[
+                    {"nzbUrl":"SENTINEL-key","servers":["SENTINEL-password"]},
+                    {"url":"https://SENTINEL-login@cdn.example.com/file"},
+                    {"url":"https://other.example.com/api/v1/proxy/SENTINEL"},
+                    {"url":"https://cdn.example.com/notice"},
+                    {"url":"http://cdn.example.com/file"},
+                    {"infoHash":"ab","streamData":{"torrent":{"sources":["SENTINEL"]}}}
+                ]}),
+                _ => panic!("a sample must never request a playback link"),
+            };
+            Box::pin(async move {
+                Ok(velvet_plugins::OutboundResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: body.to_string().into_bytes(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_sample_keeps_advice_for_clients_that_only_read_warning() {
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::config::BrainConfig {
+            data_dir: root.path().join("data"),
+            plugins_dir: root.path().join("plugins"),
+            secrets_path: root.path().join("test.toml"),
+            ..Default::default()
+        };
+        std::fs::create_dir(&config.plugins_dir).unwrap();
+        let transport = Arc::new(SampleTransport::default());
+        let state = Arc::new(
+            BrainState::new_with_plugin_transport(
+                config,
+                velvet_plugins::SecretConfig {
+                    addons: [(
+                        "aio".into(),
+                        velvet_plugins::AddonSecret {
+                            url: "https://aio.example.com".into(),
+                            ..Default::default()
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                transport.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let Json(response) = validate_addon(
+            State(state),
+            Ok(Json(SetupAddonValidateRequest {
+                id: Some("aio".into()),
+                url: None,
+            })),
+        )
+        .await
+        .map_err(|error| error.status())
+        .unwrap();
+        assert!(response.valid);
+        let wire = serde_json::to_string(&response).unwrap();
+        assert!(!wire.contains("SENTINEL") && !wire.contains("other.example.com"));
+        assert!(!format!("{response:?}").contains("SENTINEL"));
+        assert_eq!(response.sample_streams, Some(6));
+        assert_eq!(response.sample_torrents, Some(1));
+        for count in [
+            response.sample_nzb_only,
+            response.sample_login,
+            response.sample_base_url_mismatch,
+            response.sample_no_size,
+            response.sample_unreachable,
+        ] {
+            assert_eq!(count, Some(1));
+        }
+        #[derive(Deserialize)]
+        struct OldClient {
+            warning: String,
+        }
+        let old: OldClient = serde_json::from_str(&wire).unwrap();
+        for fix in [
+            "AIOStreams service instead of NNTP",
+            "BASE_URL",
+            "Turn on AIOStreams' proxy",
+        ] {
+            assert!(old.warning.contains(fix));
+        }
+        let old_response: SetupAddonValidateResponse =
+            serde_json::from_str(r#"{"valid":true,"status":"ok","sample_streams":0}"#).unwrap();
+        assert_eq!(old_response.sample_login, None);
+    }
 
     #[tokio::test]
     async fn every_setup_and_admin_route_in_index_is_auth_scoped() {

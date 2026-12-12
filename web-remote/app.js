@@ -8237,7 +8237,18 @@
     const parts = [plural(res.sample_streams, "stream")];
     if (Number.isInteger(res.sample_torrents)) parts.push(plural(res.sample_torrents, "torrent"));
     if (Number.isInteger(res.sample_links) && res.sample_links > 0) parts.push(plural(res.sample_links, "debrid link"));
-    return `Sample search: ${parts.join(" · ")}`;
+    for (const [count, label] of [
+      [res.sample_nzb_only, "NZB only"],
+      [res.sample_base_url_mismatch, "on a different host"],
+      [res.sample_login, "with a login"],
+      [res.sample_no_size, "without a size"],
+      [res.sample_unreachable, "unreachable"],
+    ]) {
+      if (Number.isInteger(count) && count > 0) parts.push(`${count} ${label}`);
+    }
+    const warning = cleanText(res.warning);
+    const line = `Sample search: ${parts.join(" · ")}`;
+    return warning ? `${line}. ${warning}` : line;
   }
 
   /** The brain's `error` + `hint` when it sent them; a calm fallback per contract code otherwise. */
@@ -8367,7 +8378,7 @@
       const sample = addonSampleLine(res);
       if (valid) {
         ui.feedback = warning
-          ? { state: "warn", message: warning, hint: sample }
+          ? { state: "warn", message: `${addon.name} verified`, hint: sample || warning }
           : { state: "ok", message: `${addon.name} verified`, hint: sample };
         haptic(12);
         if (!warning) toast(`${addon.name} verified`);
@@ -8464,7 +8475,7 @@
         if (manifestName && !dom.name.value.trim()) dom.name.value = manifestName.slice(0, ADDON_NAME_MAX);
         const found = manifestName ? `Found “${manifestName}”` : "This addon link works";
         addonForm.feedback = warning
-          ? { state: "warn", message: warning, hint: [found, sample].filter(Boolean).join(". ") }
+          ? { state: "warn", message: found, hint: sample || warning }
           : { state: "ok", message: found, hint: sample };
         haptic(12);
       } else {
@@ -16309,6 +16320,7 @@
       streamResolveBody,
       printBadges,
       normalizeAddonUrl,
+      addonSampleLine,
       needsProviderPack,
       readinessSteps,
       applyLocationIntent,

@@ -1300,6 +1300,17 @@ pub struct SetupAddonValidateResponse {
     /// Debrid-mode playback links in the sample (played through the brain).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_links: Option<usize>,
+    /// Reasons sampled entries were skipped. Only counts cross the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_nzb_only: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_login: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_base_url_mismatch: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_no_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_unreachable: Option<usize>,
     /// Non-fatal advice, e.g. none of the sampled streams are playable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,

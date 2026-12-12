@@ -626,6 +626,22 @@ test("playFields sends season and episode only as a valid pair", () => {
   assert.equal(api.formatEpisodeTag(0, null), "Specials");
 });
 
+test("addon sample lines keep the brain’s advice and explain skipped streams", () => {
+  const { api } = loadRemoteHelpers();
+  assert.equal(api.addonSampleLine({}), null);
+  assert.equal(api.addonSampleLine({ sample_streams: 0, sample_torrents: 0 }), "Sample search: 0 streams · 0 torrents");
+  for (const [key, reason, warning] of [
+    ["nzb_only", "NZB only", "In AIOStreams, use the AIOStreams service instead of NNTP."],
+    ["base_url_mismatch", "on a different host", "Add the addon to Velvet under the address AIOStreams itself uses (its BASE_URL)."],
+    ["login", "with a login", "Turn on AIOStreams' proxy for that service, so AIOStreams serves it."],
+  ]) {
+    const line = api.addonSampleLine({ sample_streams: 2, sample_links: 1, [`sample_${key}`]: 1, warning });
+    assert.equal(line, `Sample search: 2 streams · 1 debrid link · 1 ${reason}. ${warning}`);
+  }
+  assert.equal(api.addonSampleLine({ sample_streams: 3, sample_no_size: 1, sample_unreachable: 2, sample_login: 0 }),
+    "Sample search: 3 streams · 1 without a size · 2 unreachable");
+});
+
 test("stremio:// manifest links normalize to https and nothing else changes", () => {
   const { api } = loadRemoteHelpers();
   assert.equal(api.normalizeAddonUrl("stremio://torrentio.strem.fun/manifest.json"), "https://torrentio.strem.fun/manifest.json");

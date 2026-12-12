@@ -1172,6 +1172,35 @@ pub struct StreamSample {
     pub unreachable: usize,
 }
 
+impl StreamSample {
+    /// Share advice across validation, the host CLI and diagnostics. A mixed
+    /// sample can point to more than one fix even if some links still work.
+    pub fn unplayable_warning(&self) -> Option<String> {
+        let mut advice = Vec::new();
+        if self.nzb_only > 0 {
+            advice.push("In AIOStreams, use the AIOStreams service instead of NNTP.");
+        }
+        if self.base_url_mismatch > 0 {
+            advice.push(
+                "Add the addon to Velvet under the address AIOStreams itself uses (its BASE_URL).",
+            );
+        }
+        if self.login > 0 {
+            advice.push("Turn on AIOStreams' proxy for that service, so AIOStreams serves it.");
+        }
+        if !advice.is_empty() {
+            return Some(advice.join(" "));
+        }
+        if self.streams == 0 || self.torrents > 0 || self.links > 0 {
+            return None;
+        }
+        Some(format!(
+            "None of the {} sampled streams are playable in Velvet. Check the addon for torrents or reachable debrid links with a known size.",
+            self.streams
+        ))
+    }
+}
+
 /// Count streams for [`SAMPLE_IMDB`] without requesting a playback URL.
 pub(crate) async fn sample_streams(
     transport: &dyn HttpTransport,
