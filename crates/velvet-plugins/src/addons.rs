@@ -1989,13 +1989,18 @@ pub(crate) fn ticket_stream_id(addon_id: &str, ticket: &str) -> String {
 
 /// The ticket inside a ticketed candidate id, if `stream_id` is one.
 pub(crate) fn ticket_from_stream_id(stream_id: &str) -> Option<&str> {
+    ticket_parts(stream_id).map(|(_, ticket)| ticket)
+}
+
+/// `(addon id, ticket)` of a ticketed candidate id, if `stream_id` is one.
+pub(crate) fn ticket_parts(stream_id: &str) -> Option<(&str, &str)> {
     let (addon_id, ticket) = stream_id.split_once(TICKET_MARKER)?;
     (valid_addon_id(addon_id)
         && ticket.len() == 32
         && ticket
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-    .then_some(ticket)
+    .then_some((addon_id, ticket))
 }
 
 /// HMAC-SHA256 (RFC 2104), with each part length-prefixed.

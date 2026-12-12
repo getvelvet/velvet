@@ -2100,6 +2100,48 @@ pub(crate) fn forwarded(headers: &HeaderMap) -> bool {
     admin::forwarded(headers) || headers.contains_key("tailscale-user-login")
 }
 
+/// What one failed source means for the sources queued after it
+/// (`docs/AIOSTREAMS.md` section 2, "What a failure does to the next
+/// source"). Watch Here's source loop decides from this, never from the
+/// HTTP status; the TV apps apply the same table to the error code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceFallback {
+    /// Stop the queue and report this error: the brain is busy or cannot
+    /// play anything, or the selection is stale.
+    Stop,
+    /// Skip every other source from the same addon; other addons go on.
+    SkipAddon,
+    /// Try at most one more source from the same addon; other addons go on.
+    OneMoreFromAddon,
+    /// Not an addon's verdict: try the next source.
+    Continue,
+}
+
+/// The queue policy for a ticketed addon stream that did not play.
+pub(crate) fn playback_fallback(err: velvet_plugins::PlaybackError) -> SourceFallback {
+    use velvet_plugins::{PlaybackError, Refusal};
+    match err {
+        // The addon as a whole cannot serve right now, or is set up wrong:
+        // its other sources would fail the same way, and asking costs.
+        PlaybackError::Refused(Refusal::RateLimited | Refusal::Account)
+        | PlaybackError::RetryPaused
+        | PlaybackError::BaseUrlMismatch => SourceFallback::SkipAddon,
+        // This one source's problem. One more from the addon is worth a
+        // try; a third would spend what the retry budget protects.
+        PlaybackError::Refused(
+            Refusal::NotReady | Refusal::SourceGone | Refusal::NotAVideo | Refusal::Failed,
+        )
+        | PlaybackError::Unsupported(_)
+        | PlaybackError::NoRedirect
+        | PlaybackError::UnsafeTarget
+        | PlaybackError::LeaksSecret
+        | PlaybackError::Addon(_) => SourceFallback::OneMoreFromAddon,
+        PlaybackError::Busy | PlaybackError::Expired | PlaybackError::AddonChanged => {
+            SourceFallback::Stop
+        }
+    }
+}
+
 /// The wire answer for a ticketed addon stream that did not play: the codes,
 /// statuses and messages of `docs/AIOSTREAMS.md` section 2, which TV apps
 /// and the web remote key on. Every message is fixed text: never the addon
@@ -2903,6 +2945,27 @@ pub(crate) struct WatchResolvedSource {
     pub(crate) reservation: Option<crate::debrid_play::Reservation>,
 }
 
+/// Why a source did not resolve for Watch Here: the answer to give if it is
+/// the last word, and what it means for the sources queued after it.
+pub(crate) struct WatchResolveError {
+    pub(crate) error: ApiError,
+    pub(crate) fallback: SourceFallback,
+}
+
+/// Sources that are not addon tickets (local files, media servers, Velvet's
+/// own debrid) keep the rule they always had: a 503 or 410 from the brain
+/// means it cannot play anything now (no debrid key) or the selection is
+/// stale, so the queue stops; anything else is that one source's problem.
+impl From<ApiError> for WatchResolveError {
+    fn from(error: ApiError) -> Self {
+        let fallback = match error.status() {
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE => SourceFallback::Stop,
+            _ => SourceFallback::Continue,
+        };
+        Self { error, fallback }
+    }
+}
+
 /// Resolve a server-owned `StreamCandidate` (or ticketed addon stream id) into a
 /// playable upstream source for `POST /api/v1/watch` WITHOUT side effects on the
 /// household playhead lease. Brain always fetches Watch Here bytes from its own egress,
@@ -2914,7 +2977,7 @@ pub(crate) async fn resolve_candidate_for_watch(
     media_id: &str,
     season: Option<u16>,
     episode: Option<u16>,
-) -> Result<WatchResolvedSource, ApiError> {
+) -> Result<WatchResolvedSource, WatchResolveError> {
     if let Some(local) = resolve_local_play(state, stream_id, candidate, None).await? {
         return Ok(WatchResolvedSource {
             source: local_resolved_source(local),
@@ -2935,11 +2998,16 @@ pub(crate) async fn resolve_candidate_for_watch(
     if let Some(stream_id) = ticketed
         && candidate.is_none_or(|c| c.info_hash.is_none() && c.direct_url.is_none())
     {
+        // The addon's own verdict decides what happens to the queue, not
+        // the status its error happens to map to.
         let playback = state
             .plugins
             .resolve_playback(stream_id)
             .await
-            .map_err(|err| playback_error(err.for_remote()))?;
+            .map_err(|err| WatchResolveError {
+                fallback: playback_fallback(err),
+                error: playback_error(err.for_remote()),
+            })?;
         return Ok(WatchResolvedSource {
             source: crate::playhead::ResolvedSource {
                 origin: crate::watch::SourceOrigin::Http {
@@ -2961,7 +3029,8 @@ pub(crate) async fn resolve_candidate_for_watch(
             "PLAYBACK_EXPIRED",
             "stream selection expired",
             Some("Refresh Choose Source and pick a stream again."),
-        ));
+        )
+        .into());
     };
 
     let info_hash = candidate
@@ -2997,7 +3066,8 @@ pub(crate) async fn resolve_candidate_for_watch(
             "NO_SOURCE",
             "selected stream has no playable source",
             None,
-        ));
+        )
+        .into());
     };
 
     let missing_key = !state.has_debrid_key()
@@ -3011,7 +3081,8 @@ pub(crate) async fn resolve_candidate_for_watch(
             "MISSING_DEBRID_KEY",
             "no debrid credential configured",
             Some("Configure a debrid provider at /remote#setup."),
-        ));
+        )
+        .into());
     }
 
     let is_native_media =
@@ -5898,6 +5969,71 @@ mod tests {
                 None => assert_eq!(body.error, err.to_string(), "{err:?}"),
             }
         }
+    }
+
+    /// "What a failure does to the next source", row for row. Each wire
+    /// code lands in exactly one row, whatever HTTP status it carries.
+    #[test]
+    fn each_addon_playback_error_code_has_one_fallback_policy() {
+        use velvet_plugins::{AddonError, PlaybackError as E, Refusal, Unsupported};
+        let policy = |code: &str| match code {
+            "ADDON_RATE_LIMITED"
+            | "ADDON_RETRY_PAUSED"
+            | "ADDON_ACCOUNT"
+            | "ADDON_BASE_URL_MISMATCH" => SourceFallback::SkipAddon,
+            "ADDON_NOT_READY"
+            | "ADDON_SOURCE_GONE"
+            | "ADDON_STREAM_UNSUPPORTED"
+            | "ADDON_PLAYBACK_FAILED" => SourceFallback::OneMoreFromAddon,
+            "ADDON_PLAYBACK_BUSY" | "PLAYBACK_EXPIRED" => SourceFallback::Stop,
+            other => panic!("no row for {other}"),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for err in [
+            E::Expired,
+            E::AddonChanged,
+            E::Busy,
+            E::RetryPaused,
+            E::BaseUrlMismatch,
+            E::NoRedirect,
+            E::UnsafeTarget,
+            E::LeaksSecret,
+            E::Refused(Refusal::NotReady),
+            E::Refused(Refusal::RateLimited),
+            E::Refused(Refusal::Account),
+            E::Refused(Refusal::SourceGone),
+            E::Refused(Refusal::NotAVideo),
+            E::Refused(Refusal::Failed),
+            E::Unsupported(Unsupported::SelfServed),
+            E::Unsupported(Unsupported::NotSeekable),
+            E::Addon(AddonError::Status(500)),
+            E::Addon(AddonError::Network),
+        ] {
+            let ApiError(_, body) = playback_error(err);
+            assert_eq!(playback_fallback(err), policy(&body.code), "{err:?}");
+            seen.insert(body.code);
+        }
+        assert_eq!(
+            seen.len(),
+            10,
+            "every code of the table is covered: {seen:?}"
+        );
+        // The policy is the error's meaning, not its status: 429 skips the
+        // addon and 409 does not stop the queue, which a status rule got
+        // backwards.
+        assert_eq!(
+            playback_error(E::Refused(Refusal::NotReady)).status(),
+            StatusCode::CONFLICT
+        );
+        // Sources that are not addon tickets keep their old rule.
+        let stop = |status| WatchResolveError::from(api_error(status, "x")).fallback;
+        assert_eq!(stop(StatusCode::SERVICE_UNAVAILABLE), SourceFallback::Stop);
+        assert_eq!(stop(StatusCode::GONE), SourceFallback::Stop);
+        assert_eq!(stop(StatusCode::BAD_GATEWAY), SourceFallback::Continue);
+        assert_eq!(
+            stop(StatusCode::TOO_MANY_REQUESTS),
+            SourceFallback::Continue
+        );
     }
 
     #[tokio::test]

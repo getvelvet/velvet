@@ -609,6 +609,52 @@ fn is_likely_direct_mp4(candidate: &StreamCandidate) -> bool {
 /// When both unvetoed candidates and a predicted-playable over-cap fallback exist, reserves
 /// the 3rd probe slot for the lightest playable over-cap fallback so unplayable or decoy
 /// in-budget candidates can never crowd out a sole playable heavy print.
+/// Which sources of an automatic Watch Here queue are still worth resolving
+/// after earlier ones failed (`docs/AIOSTREAMS.md` section 2). An addon's
+/// rate limit, paused retries, rejected account or wrong address rules out
+/// its other sources; any other addon failure leaves it one more try.
+/// Sources that are not addon tickets, and other addons, are unaffected.
+#[derive(Default)]
+struct SourceQueue {
+    /// Tries left for an addon's ticketed sources once one has failed.
+    tries_left: std::collections::HashMap<String, u8>,
+}
+
+impl SourceQueue {
+    /// Whether to resolve the next source, from `addon` if it is an addon
+    /// ticket. Counts the try.
+    fn admit(&mut self, addon: Option<&str>) -> bool {
+        match addon.and_then(|addon| self.tries_left.get_mut(addon)) {
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Record that the source just tried failed. True when the whole queue
+    /// stops and that failure is the answer.
+    fn failed(&mut self, addon: Option<&str>, fallback: crate::http::SourceFallback) -> bool {
+        use crate::http::SourceFallback;
+        match (fallback, addon) {
+            (SourceFallback::Stop, _) => return true,
+            (SourceFallback::SkipAddon, Some(addon)) => {
+                self.tries_left.insert(addon.to_string(), 0);
+            }
+            // The first failure grants one more try; that try's own failure
+            // finds the count already spent.
+            (SourceFallback::OneMoreFromAddon, Some(addon)) => {
+                self.tries_left.entry(addon.to_string()).or_insert(1);
+            }
+            (SourceFallback::Continue, _)
+            | (SourceFallback::SkipAddon | SourceFallback::OneMoreFromAddon, None) => {}
+        }
+        false
+    }
+}
+
 pub(super) fn browser_shortlist(
     candidates: &[StreamCandidate],
     screen: &ScreenCaps,
@@ -1132,8 +1178,17 @@ async fn start_watch(
     let mut winner: Option<PlannedCandidate> = None;
     let mut fallback_handoff: Option<PlannedCandidate> = None;
     let mut last_error: Option<crate::http::ApiError> = None;
+    let mut queue = SourceQueue::default();
 
     for choice in &choices {
+        // The addon behind a ticketed source: failures are judged per addon.
+        let addon = match choice {
+            CandidateChoice::Ticketed(id) => velvet_plugins::PluginHost::playback_stream_addon(id),
+            CandidateChoice::Resolved { .. } => None,
+        };
+        if explicit_stream_id.is_none() && !queue.admit(addon) {
+            continue;
+        }
         // Always resolve through `resolve_candidate_for_watch` so file selection (`file_key`)
         // and Brain's LAN egress route reservation (`debrid_routes`) are enforced consistently.
         let (resolved, over_cap) = match choice {
@@ -1180,15 +1235,14 @@ async fn start_watch(
                 (record, out.reservation)
             }
             Err(err) => {
-                // Missing debrid credentials or expired explicit pick fail immediately.
-                if matches!(
-                    err.status(),
-                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE
-                ) || explicit_stream_id.is_some()
-                {
-                    return err.into_response();
+                // A source picked by hand never falls through to another: it
+                // reports its own error. In an automatic queue the failure's
+                // own meaning decides (never its HTTP status): stop, skip the
+                // addon's other sources, or allow it one more.
+                if explicit_stream_id.is_some() || queue.failed(addon, err.fallback) {
+                    return err.error.into_response();
                 }
-                last_error = Some(err);
+                last_error = Some(err.error);
                 continue;
             }
         };
@@ -2288,6 +2342,57 @@ mod tests {
             print: None,
             release_group: None,
         }
+    }
+
+    #[test]
+    fn a_failed_source_rules_out_only_what_its_meaning_says() {
+        use crate::http::SourceFallback::{Continue, OneMoreFromAddon, SkipAddon, Stop};
+        let (aio, other) = (Some("aio"), Some("other"));
+
+        // A rate limit, paused retries, a rejected account or a wrong
+        // address: none of the addon's other sources is tried.
+        let mut queue = SourceQueue::default();
+        assert!(queue.admit(aio));
+        assert!(!queue.failed(aio, SkipAddon), "the queue itself goes on");
+        assert!(!queue.admit(aio) && !queue.admit(aio));
+        // Other addons, and sources that are not addon tickets, go on.
+        assert!(queue.admit(other) && queue.admit(None));
+
+        // Any other addon failure: one more source from it, then no more,
+        // however that one ends.
+        let mut queue = SourceQueue::default();
+        assert!(queue.admit(aio));
+        assert!(!queue.failed(aio, OneMoreFromAddon));
+        assert!(queue.admit(aio), "one more");
+        assert!(!queue.failed(aio, OneMoreFromAddon));
+        assert!(!queue.admit(aio), "never a third");
+        assert!(queue.admit(other));
+        let mut queue = SourceQueue::default();
+        assert!(queue.admit(aio));
+        assert!(!queue.failed(aio, OneMoreFromAddon));
+        assert!(queue.admit(aio));
+        assert!(
+            !queue.admit(aio),
+            "the one more try was used, even if it worked"
+        );
+        // One more is never a way back in after the addon was ruled out.
+        let mut queue = SourceQueue::default();
+        assert!(queue.admit(aio));
+        assert!(!queue.failed(aio, OneMoreFromAddon));
+        assert!(queue.admit(aio));
+        assert!(!queue.failed(aio, SkipAddon));
+        assert!(!queue.admit(aio));
+
+        // A busy brain or a stale selection ends the queue, for any source.
+        let mut queue = SourceQueue::default();
+        assert!(queue.failed(aio, Stop) && queue.failed(None, Stop));
+        // Failures that are not an addon's verdict rule nothing out.
+        let mut queue = SourceQueue::default();
+        for _ in 0..5 {
+            assert!(queue.admit(None));
+            assert!(!queue.failed(None, Continue));
+        }
+        assert!(queue.admit(aio));
     }
 
     #[test]

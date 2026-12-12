@@ -2182,6 +2182,13 @@ impl PluginHost {
         addons::ticket_from_stream_id(stream_id).is_some()
     }
 
+    /// The id of the addon a ticketed stream id says it belongs to (`None`
+    /// unless `stream_id` is one). A queue of sources uses it to tell which
+    /// ones share an addon; [`Self::resolve_playback`] is what checks it.
+    pub fn playback_stream_addon(stream_id: &str) -> Option<&str> {
+        addons::ticket_parts(stream_id).map(|(addon_id, _)| addon_id)
+    }
+
     /// Play a debrid-mode addon stream: classify the ticket's addon link
     /// (see [`addons::classify_playback`]) and return only the URL of a
     /// file on another host. A stream the addon serves itself is refused,

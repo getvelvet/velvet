@@ -24,6 +24,10 @@ use crate::watch::{NewSession, SessionMeta, SourceRecord};
 const MOVIE: &str = "movie:603";
 
 async fn server() -> (String, Arc<BrainState>, PathBuf) {
+    server_with(SecretConfig::default()).await
+}
+
+async fn server_with(secrets: SecretConfig) -> (String, Arc<BrainState>, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "velvet-handoff-test-{}-{}",
         std::process::id(),
@@ -37,7 +41,7 @@ async fn server() -> (String, Arc<BrainState>, PathBuf) {
         ..Default::default()
     };
     let state = Arc::new(
-        BrainState::new(config, SecretConfig::default())
+        BrainState::new(config, secrets)
             .await
             .unwrap()
             .with_local_preflight(),
@@ -3077,6 +3081,232 @@ async fn stage1_candidate_binding_idempotency_and_close_races_hold() {
         "closed session wrote no playhead"
     );
 
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What every playback link of the fake addons answers in one scenario.
+#[derive(Clone, Copy, PartialEq)]
+enum AddonMood {
+    /// 403: the addon's account was rejected.
+    Account,
+    /// A redirect to the "download failed" clip: this source is gone.
+    Gone,
+    /// A redirect to the "downloading" clip: not ready yet.
+    Downloading,
+    /// Addon `aio` rejects the account; addon `two` answers 404.
+    Mixed,
+}
+
+/// Two fake Stremio addons on one server (`/aio-…` and `/two-…` configs),
+/// listing link-only streams for The Matrix. Returns the secrets that
+/// configure them and the names of the playback links requested, in order.
+async fn fake_addons(mood: AddonMood) -> (SecretConfig, Arc<std::sync::Mutex<Vec<String>>>) {
+    use axum::extract::Path;
+    const AIO: &str = "aio-SENTINELconfig0123456789abcdef";
+    const TWO: &str = "two-SENTINELconfig9876543210fedcba";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let listing_origin = origin.clone();
+    let app = Router::new()
+        .route(
+            "/{config}/stream/movie/{id}",
+            get(move |Path((config, _id)): Path<(String, String)>| {
+                let origin = listing_origin.clone();
+                async move {
+                    let names: &[&str] = match (config.starts_with("aio"), mood) {
+                        (true, AddonMood::Mixed) => &["a", "b"],
+                        (true, _) => &["a", "b", "c"],
+                        (false, AddonMood::Mixed) => &["x"],
+                        (false, _) => &[],
+                    };
+                    let streams: Vec<Value> = names
+                        .iter()
+                        .map(|name| {
+                            json!({
+                                "name": "[RD+] Fake\n1080p",
+                                "description": format!(
+                                    "📄 The.Matrix.1999.1080p.WEB-DL.x264-GRP{name}.mp4\n💾 4 GB"
+                                ),
+                                "url": format!("{origin}/{config}/playback/{name}"),
+                            })
+                        })
+                        .collect();
+                    axum::Json(json!({ "streams": streams }))
+                }
+            }),
+        )
+        .route(
+            "/{config}/playback/{name}",
+            get({
+                let asked = asked.clone();
+                move |Path((config, name)): Path<(String, String)>| {
+                    let asked = asked.clone();
+                    async move {
+                        asked.lock().unwrap().push(name);
+                        let clip = |clip: &str| {
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, format!("/static/{clip}.mp4"))],
+                            )
+                                .into_response()
+                        };
+                        match (mood, config.starts_with("aio")) {
+                            (AddonMood::Account, _) | (AddonMood::Mixed, true) => {
+                                StatusCode::FORBIDDEN.into_response()
+                            }
+                            (AddonMood::Mixed, false) => StatusCode::NOT_FOUND.into_response(),
+                            (AddonMood::Gone, _) => clip("download_failed"),
+                            (AddonMood::Downloading, _) => clip("downloading"),
+                        }
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let addon = |config: &str| velvet_plugins::AddonSecret {
+        url: format!("{origin}/{config}/manifest.json"),
+        allow_private_network: true,
+        ..Default::default()
+    };
+    let secrets = SecretConfig {
+        addons: [
+            ("aio".to_string(), addon(AIO)),
+            ("two".to_string(), addon(TWO)),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    (secrets, asked)
+}
+
+/// Watch Here's source loop decides from what a failure means, not from
+/// its HTTP status (`docs/AIOSTREAMS.md` section 2): an addon-wide failure
+/// rules out the addon's other sources, any other addon failure allows one
+/// more, other addons go on, and a source picked by hand reports its own
+/// error without falling through.
+#[tokio::test]
+async fn watch_here_follows_the_addon_failure_policy_for_automatic_and_picked_sources() {
+    let matrix = json!({
+        "media_id": MOVIE, "kind": "movie", "title": "The Matrix", "year": 1999,
+        "ids": { "tmdb": 603, "imdb": "tt0133093" }
+    });
+    let screen = json!({
+        "mse": true,
+        "hevc": true,
+        "hdr_display": false,
+        "audio_decode": ["aac"],
+        "containers": ["mp4", "hls_fmp4"],
+        "max_height": 1080
+    });
+    let client = reqwest::Client::new();
+    let asked_of = |asked: &Arc<std::sync::Mutex<Vec<String>>>| asked.lock().unwrap().clone();
+
+    // Automatic source selection: no stream id.
+    for (mood, status, code, expected_requests) in [
+        // The account is rejected: the addon's two other sources are not
+        // even asked. (A status rule tried them all on a 502.)
+        (AddonMood::Account, 502, "ADDON_ACCOUNT", 1),
+        // A dead release: one more from the addon, never a third, and the
+        // answer is the source's own error.
+        (AddonMood::Gone, 502, "ADDON_SOURCE_GONE", 2),
+        // Not ready is 409, which is not "the brain is busy": one more.
+        (AddonMood::Downloading, 409, "ADDON_NOT_READY", 2),
+    ] {
+        let (secrets, asked) = fake_addons(mood).await;
+        let (base, state, dir) = server_with(secrets).await;
+        state.plugins.set_builtin_scrapers(false);
+        let (got, body) = post(
+            &client,
+            format!("{base}/api/v1/watch"),
+            json!({ "media": matrix, "screen": screen }),
+        )
+        .await;
+        assert_eq!(
+            (got.as_u16(), body["code"].as_str()),
+            (status, Some(code)),
+            "{body}"
+        );
+        assert_eq!(
+            asked_of(&asked).len(),
+            expected_requests,
+            "{code}: {:?}",
+            asked_of(&asked)
+        );
+        let text = body.to_string();
+        assert!(
+            !text.contains("SENTINEL") && !text.contains("/static/"),
+            "{text}"
+        );
+        state.watch.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // An addon that is ruled out does not take other addons with it.
+    let (secrets, asked) = fake_addons(AddonMood::Mixed).await;
+    let (base, state, dir) = server_with(secrets).await;
+    state.plugins.set_builtin_scrapers(false);
+    let (got, body) = post(
+        &client,
+        format!("{base}/api/v1/watch"),
+        json!({ "media": matrix, "screen": screen }),
+    )
+    .await;
+    assert!(got.is_client_error() || got.is_server_error(), "{body}");
+    let asked = asked_of(&asked);
+    assert_eq!(
+        asked.iter().filter(|name| *name != "x").count(),
+        1,
+        "one of addon aio's two sources, then none: {asked:?}"
+    );
+    assert_eq!(
+        asked.iter().filter(|name| *name == "x").count(),
+        1,
+        "addon two's source is still tried: {asked:?}"
+    );
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+
+    // A source picked by hand: its own error, and no other source is asked.
+    let (secrets, asked) = fake_addons(AddonMood::Gone).await;
+    let (base, state, dir) = server_with(secrets).await;
+    state.plugins.set_builtin_scrapers(false);
+    let (got, resolved) = post(
+        &client,
+        format!("{base}/api/v1/streams/resolve"),
+        json!({
+            "media_id": MOVIE, "ids": { "tmdb": 603, "imdb": "tt0133093" }, "kind": "movie",
+            "title": "The Matrix", "year": 1999, "season": null, "episode": null, "device_id": null
+        }),
+    )
+    .await;
+    assert_eq!(got, StatusCode::OK, "{resolved}");
+    let picked = resolved["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["raw_title"].as_str().unwrap_or_default().contains("GRPb"))
+        .unwrap_or_else(|| panic!("no candidate b: {resolved}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(picked.starts_with("aio:play:"), "{picked}");
+    let mut media = matrix.clone();
+    media["stream_id"] = json!(picked);
+    let (got, body) = post(
+        &client,
+        format!("{base}/api/v1/watch"),
+        json!({ "media": media, "screen": screen }),
+    )
+    .await;
+    assert_eq!(
+        (got.as_u16(), body["code"].as_str()),
+        (502, Some("ADDON_SOURCE_GONE")),
+        "{body}"
+    );
+    assert_eq!(asked_of(&asked), ["b"], "the pick, and nothing after it");
     state.watch.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
