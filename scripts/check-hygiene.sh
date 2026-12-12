@@ -12,7 +12,7 @@ if git ls-files | grep -iE '(^|/)(secrets\.toml|admin\.token|tv-pairing-code|fir
 fi
 
 status=0
-matches="$(git grep -n -E '(/home/[^/[:space:]]+/|/Users/[^/[:space:]]+/)' -- ':!scripts/check-hygiene.sh')" || status=$?
+matches="$(git grep -I -n -E '(/home/[^/[:space:]]+/|/Users/[^/[:space:]]+/)' -- ':!scripts/check-hygiene.sh')" || status=$?
 if [[ "$status" -eq 0 ]]; then
   filtered="$(printf '%s\n' "$matches" | sed -E 's#(/home/(me|user)/|/Users/user/)##g' | grep -E '(/home/[^/[:space:]]+/|/Users/[^/[:space:]]+/)' || true)"
   if [[ -n "$filtered" ]]; then

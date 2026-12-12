@@ -35,7 +35,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -43,7 +42,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
-import java.io.IOException
 import java.io.File
 
 /**
@@ -160,105 +158,38 @@ class CompanionExoPlayerPlaybackTest {
         return Harness(player, selector, merger, snapshots, mergedHistory, errors)
     }
 
-    private fun runFfmpeg(vararg args: String) {
-        val cmd = listOf("ffmpeg", "-hide_banner", "-loglevel", "error", "-y") + args
-        val proc = try {
-            ProcessBuilder(cmd).redirectErrorStream(true).start()
-        } catch (e: IOException) {
-            assumeTrue("ffmpeg unavailable: ${e.message}", false)
-            return
+    /**
+     * Loads a pre-muxed test MKV from `src/test/resources/fixtures/` into [tempFolder].
+     *
+     * Static fixtures avoid shelling out to `ffmpeg` during unit tests (and avoid installing
+     * ffmpeg in CI). Regeneration commands:
+     *   dune_4track.mkv:
+     *     ffmpeg -y -f lavfi -i color=c=black:s=160x90:r=10:d=6 -f lavfi -i anullsrc=r=48000:cl=stereo:d=6 \
+     *       -i it_forced.srt -i en_forced.srt -i it_full.srt -i en_full.srt \
+     *       -map 0:v -map 1:a -map 2:s -map 3:s -map 4:s -map 5:s -c:v mpeg4 -c:a aac -c:s srt \
+     *       -metadata:s:a:0 language=ita \
+     *       -metadata:s:s:0 language=ita -metadata:s:s:0 "title=Italian Forced" -disposition:s:0 forced \
+     *       -metadata:s:s:1 language=eng -metadata:s:s:1 "title=English Forced" -disposition:s:1 forced \
+     *       -metadata:s:s:2 language=ita -metadata:s:s:2 "title=Italian" -disposition:s:2 0 \
+     *       -metadata:s:s:3 language=eng -metadata:s:s:3 "title=English" -disposition:s:3 0 dune_4track.mkv
+     *   no_subs.mkv:
+     *     ffmpeg -y -f lavfi -i color=c=black:s=160x90:r=10:d=3 -f lavfi -i anullsrc=r=48000:cl=stereo:d=3 \
+     *       -c:v mpeg4 -c:a aac no_subs.mkv
+     */
+    private fun extractFixture(name: String): File {
+        val out = File(tempFolder.root, name)
+        val stream = checkNotNull(javaClass.getResourceAsStream("/fixtures/$name")) {
+            "Missing test fixture /fixtures/$name"
         }
-        val out = proc.inputStream.bufferedReader().readText()
-        val code = proc.waitFor()
-        assumeTrue("ffmpeg unavailable or failed: $out", code == 0)
-    }
-
-    /** Generates a 6 s real MKV with Dune's exact 4-track order: it:forced, en:forced, it:full, en:full. */
-    private fun createDuneLayoutMkv(): File {
-        val itForced = tempFolder.newFile("it_forced.srt").apply {
-            writeText(
-                """
-                1
-                00:00:01,500 --> 00:00:02,800
-                Deserto libero
-                """.trimIndent() + "\n",
-            )
-        }
-        val enForced = tempFolder.newFile("en_forced.srt").apply {
-            writeText(
-                """
-                1
-                00:00:01,500 --> 00:00:02,800
-                Lisan al Gaib!
-
-                2
-                00:00:03,200 --> 00:00:04,400
-                Bring me the Baron.
-
-                3
-                00:00:04,800 --> 00:00:05,700
-                Silence!
-                """.trimIndent() + "\n",
-            )
-        }
-        val itFull = tempFolder.newFile("it_full.srt").apply {
-            writeText(
-                """
-                1
-                00:00:00,200 --> 00:00:01,200
-                Guarda il deserto.
-                """.trimIndent() + "\n",
-            )
-        }
-        val enFull = tempFolder.newFile("en_full.srt").apply {
-            writeText(
-                """
-                1
-                00:00:00,200 --> 00:00:01,200
-                Look at the desert.
-
-                2
-                00:00:03,200 --> 00:00:04,400
-                - [speaks Harkonnen]
-
-                3
-                00:00:04,700 --> 00:00:05,500
-                Silence!
-                """.trimIndent() + "\n",
-            )
-        }
-        val out = File(tempFolder.root, "dune_4track.mkv")
-        runFfmpeg(
-            "-f", "lavfi", "-i", "color=c=black:s=160x90:r=10:d=6",
-            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=6",
-            "-i", itForced.absolutePath,
-            "-i", enForced.absolutePath,
-            "-i", itFull.absolutePath,
-            "-i", enFull.absolutePath,
-            "-map", "0:v", "-map", "1:a",
-            "-map", "2:s", "-map", "3:s", "-map", "4:s", "-map", "5:s",
-            "-c:v", "mpeg4", "-c:a", "aac", "-c:s", "srt",
-            "-metadata:s:a:0", "language=ita",
-            "-metadata:s:s:0", "language=ita", "-metadata:s:s:0", "title=Italian Forced", "-disposition:s:0", "forced",
-            "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English Forced", "-disposition:s:1", "forced",
-            "-metadata:s:s:2", "language=ita", "-metadata:s:s:2", "title=Italian", "-disposition:s:2", "0",
-            "-metadata:s:s:3", "language=eng", "-metadata:s:s:3", "title=English", "-disposition:s:3", "0",
-            out.absolutePath,
-        )
+        stream.use { input -> out.outputStream().use { output -> input.copyTo(output) } }
         return out
     }
 
-    /** Generates a 3 s real MKV with ZERO subtitle tracks (the exact case that crashed Attempt 2). */
-    private fun createNoSubsMkv(): File {
-        val out = File(tempFolder.root, "no_subs.mkv")
-        runFfmpeg(
-            "-f", "lavfi", "-i", "color=c=black:s=160x90:r=10:d=3",
-            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=3",
-            "-c:v", "mpeg4", "-c:a", "aac",
-            out.absolutePath,
-        )
-        return out
-    }
+    /** 6 s real MKV with Dune's exact 4-track order: it:forced, en:forced, it:full, en:full. */
+    private fun createDuneLayoutMkv(): File = extractFixture("dune_4track.mkv")
+
+    /** 3 s real MKV with ZERO subtitle tracks (the exact case that crashed Attempt 2). */
+    private fun createNoSubsMkv(): File = extractFixture("no_subs.mkv")
 
     @Test
     fun `real ExoPlayer plays no-subtitles MKV without MediaPeriodHolder crash`() {

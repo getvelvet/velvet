@@ -18,9 +18,7 @@ use velvet_plugins::{
 use velvet_proto::lenses::{CreditRole, EvidenceIds, RelationKind};
 use velvet_proto::{EntityKind, ExternalIds, MediaKind, WorkDomain, WorkStatus};
 
-#[path = "../../../testdata/plugin_components.rs"]
-mod plugin_components;
-use plugin_components::component;
+use crate::plugin_components::component;
 
 struct Staged(PathBuf);
 

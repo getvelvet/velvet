@@ -47,7 +47,7 @@ if [ -x "$ROOT/plugins/build.sh" ]; then
 fi
 
 echo "==> [2/4] Building release velvet-brain (Goose ranker + Turso DB + Wasmtime)..."
-(cd "$ROOT" && cargo build --release -p velvet-brain)
+(cd "$ROOT" && cargo build --release --locked -p velvet-brain)
 
 echo "==> [3/4] Cross-compiling Zig + Clay + GLES 3.2 TV engine (armv7 + arm64)..."
 (
@@ -70,6 +70,9 @@ cp "$ROOT/client-tv/engine/zig-out/android-armv7/libvelvet_engine.so" \
    "$ROOT/client-tv/android/app/src/main/jniLibs/armeabi-v7a/libvelvet_engine.so"
 cp "$ROOT/client-tv/engine/zig-out/android-arm64/libvelvet_engine.so" \
    "$ROOT/client-tv/android/app/src/main/jniLibs/arm64-v8a/libvelvet_engine.so"
+python3 "$ROOT/scripts/check-contracts.py" --so-only \
+  --so "$ROOT/client-tv/android/app/src/main/jniLibs/armeabi-v7a/libvelvet_engine.so" \
+  --so "$ROOT/client-tv/android/app/src/main/jniLibs/arm64-v8a/libvelvet_engine.so"
 
 echo "==> [4/4] Building multi-ABI zero-GMS Android TV / Fire TV release APK (R8 + resource shrink)..."
 (cd "$ROOT/client-tv/android" && ./gradlew assembleRelease)

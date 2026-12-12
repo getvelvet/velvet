@@ -14,8 +14,7 @@ use velvet_brain::{BrainState, config::BrainConfig};
 use velvet_plugins::{HttpTransport, OutboundRequest, OutboundResponse, SecretConfig};
 use velvet_proto::{EntityKind, WorkDomain, WorkRecord};
 
-#[path = "../../../testdata/plugin_components.rs"]
-mod plugin_components;
+use crate::plugin_components;
 
 const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEY: &str = "torbox-test-api-key";

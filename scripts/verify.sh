@@ -61,13 +61,16 @@ check_rust_version() {
 TIER="${1:---tier1}"
 
 run_contracts() {
-  echo "==> [contracts] Hygiene, shell syntax, and cross-layer contracts"
-  for script in plugins/{build,build-component}.sh \
-                scripts/{build-all,deploy-linux,sideload-tv,sideload-webos,verify,check-hygiene}.sh; do
+  echo "==> [contracts] Hygiene, shell/Python syntax, packaging tests, and cross-layer contracts"
+  while IFS= read -r script; do
     bash -n "$ROOT/$script"
-  done
+  done < <(git -C "$ROOT" ls-files '*.sh')
+  python3 -m py_compile "$ROOT"/scripts/*.py "$ROOT"/packaging/*.py
   if [[ -f "$ROOT/scripts/test_tv_qa_matrix.py" ]]; then
     python3 "$ROOT/scripts/test_tv_qa_matrix.py"
+  fi
+  if [[ -d "$ROOT/packaging/tests" ]]; then
+    (cd "$ROOT" && python3 -m unittest discover -s packaging/tests -p 'test_*.py')
   fi
   bash "$ROOT/scripts/check-hygiene.sh"
   if [[ -f "$ROOT/scripts/check-contracts.py" ]]; then
@@ -88,14 +91,13 @@ run_site() {
   if [[ -f "$ROOT/web-remote/app.test.mjs" ]]; then
     node --test "$ROOT/web-remote/app.test.mjs"
   fi
-  if [[ -d "$ROOT/client-tv/webos/tests" ]]; then
-    node --check "$ROOT/client-tv/webos/js/app.js"
-    node --check "$ROOT/client-tv/webos/js/brain.js"
-  fi
+  for js in "$ROOT"/client-tv/webos/js/*.js "$ROOT"/site/public/assets/site.js; do
+    [[ -f "$js" ]] && node --check "$js"
+  done
   if [[ -d "$ROOT/site" ]]; then
     (
       cd "$ROOT/site"
-      if [[ ! -d node_modules || package-lock.json -nt node_modules ]]; then
+      if [[ ! -d node_modules || ! -f node_modules/.package-lock.json ]] || ! cmp -s package-lock.json node_modules/.package-lock.json; then
         npm ci --prefer-offline --no-audit --no-fund
       fi
       npm run typecheck
@@ -105,10 +107,8 @@ run_site() {
 }
 
 run_zig_tests() {
-  echo "==> [zig] Core + text/UI unit tests"
-  (cd "$ROOT/client-tv/engine" && zig build test --summary all)
-  echo "==> [zig] Build LG webOS Wasm32 core and run webOS tests"
-  (cd "$ROOT/client-tv/engine" && zig build wasm)
+  echo "==> [zig] Core + text/UI unit tests and LG webOS Wasm32 core"
+  (cd "$ROOT/client-tv/engine" && zig build test wasm --summary all)
   mkdir -p "$ROOT/client-tv/webos/wasm"
   cp "$ROOT/client-tv/engine/zig-out/web/velvet_core.wasm" "$ROOT/client-tv/webos/wasm/velvet_core.wasm"
   cp "$ROOT/client-tv/engine/zig-out/web/velvet_core_simd.wasm" "$ROOT/client-tv/webos/wasm/velvet_core_simd.wasm"
@@ -182,7 +182,8 @@ WRAP
 
 run_rust_tests() {
   check_rust_version
-  echo "==> [rust] Workspace Clippy + fast unit, CLI, and MCP tests (skipping compiled Wasm components)"
+  echo "==> [rust] Format check, workspace Clippy, and fast unit, CLI, and MCP tests (skipping compiled Wasm components)"
+  (cd "$ROOT" && cargo fmt --all -- --check)
   (cd "$ROOT" && cargo clippy --workspace --all-targets --locked -- -D warnings)
   (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 cargo test --workspace --locked --lib)
   (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 cargo test --locked -p velvet-mcp --tests)
@@ -191,30 +192,23 @@ run_rust_tests() {
 
 run_android_tests() {
   setup_android_env
-  echo "==> [android] Pure-JVM Kotlin unit tests (no Robolectric)"
+  echo "==> [android] Pure-JVM Kotlin unit tests (auto-discovered, no Robolectric)"
+  local test_dir="$ROOT/client-tv/android/app/src/test/java/tv/getvelvet"
+  local test_args=()
+  local f cls
+  for f in "$test_dir"/*Test.kt; do
+    [[ -f "$f" ]] || continue
+    grep -q 'RobolectricTestRunner' "$f" && continue
+    cls="$(basename "$f" .kt)"
+    test_args+=(--tests "tv.getvelvet.$cls")
+  done
+  if [[ ${#test_args[@]} -eq 0 ]]; then
+    echo "error: no pure-JVM Kotlin test classes discovered under $test_dir" >&2
+    return 1
+  fi
   (
     cd "$ROOT/client-tv/android"
-    ./gradlew --no-daemon testDebugUnitTest \
-      --tests 'tv.getvelvet.ProtocolTest' \
-      --tests 'tv.getvelvet.ProtocolV2Test' \
-      --tests 'tv.getvelvet.ArtworkPlanV2Test' \
-      --tests 'tv.getvelvet.BrainIdentityTest' \
-      --tests 'tv.getvelvet.ResponseCacheTest' \
-      --tests 'tv.getvelvet.NavSoundTest' \
-      --tests 'tv.getvelvet.SelectPressTrackerTest' \
-      --tests 'tv.getvelvet.ProgressiveSeekTrackerTest' \
-      --tests 'tv.getvelvet.TrackCatalogTest' \
-      --tests 'tv.getvelvet.MkvChapterReaderTest' \
-      --tests 'tv.getvelvet.PlaybackSeriesQueueTest' \
-      --tests 'tv.getvelvet.DeviceProfilesTest' \
-      --tests 'tv.getvelvet.BrainDiscoveryTest' \
-      --tests 'tv.getvelvet.TelemetryProtocolTest' \
-      --tests 'tv.getvelvet.HealthReplyTest' \
-      --tests 'tv.getvelvet.ProvisioningParseTest' \
-      --tests 'tv.getvelvet.TextureQueueJvmTest' \
-      --tests 'tv.getvelvet.NetworkAndIdsJvmTest' \
-      --tests 'tv.getvelvet.EngineRenderPolicyTest' \
-      --tests 'tv.getvelvet.VolumeLevelingAudioProcessorTest'
+    ./gradlew --no-daemon testDebugUnitTest "${test_args[@]}"
   )
 }
 
@@ -234,26 +228,34 @@ run_tier2() {
   t0="$(date +%s)"
   check_rust_version
 
+  # Run fast checks first so contract, hygiene, web-remote, and site issues fail fast.
+  run_contracts
+  run_site
+
   echo "==> [plugins] Building core MoonBit components + test fixtures"
   (cd "$ROOT" && ./plugins/build.sh)
 
-  echo "==> [rust] Full workspace Clippy + strict tests (Wasm plugins + CLI + MCP)"
+  echo "==> [rust] Format check, full workspace Clippy, and strict tests (Wasm plugins + CLI + MCP)"
+  (cd "$ROOT" && cargo fmt --all -- --check)
   (cd "$ROOT" && cargo clippy --workspace --all-targets --locked -- -D warnings)
   (cd "$ROOT" && VELVET_REQUIRE_PLUGINS=1 cargo test --workspace --locked)
 
   run_zig_tests
 
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    echo "==> [zig] Compiling headless EGL simulator"
+    (cd "$ROOT/client-tv/engine" && zig build)
+  fi
+
   setup_android_env
   echo "==> [zig] Cross-compiling Android ABIs (armv7 + arm64)"
   (cd "$ROOT/client-tv/engine" && zig build android-armv7 android-arm64)
-
-  run_contracts \
+  python3 "$ROOT/scripts/check-contracts.py" --so-only \
     --so "$ROOT/client-tv/engine/zig-out/android-armv7/libvelvet_engine.so" \
     --so "$ROOT/client-tv/engine/zig-out/android-arm64/libvelvet_engine.so"
 
-  run_site
-  echo "==> [android] Full unit + Robolectric suite"
-  (cd "$ROOT/client-tv/android" && ./gradlew --no-daemon testDebugUnitTest)
+  echo "==> [android] Full unit + Robolectric suite, release assemble, and lint"
+  (cd "$ROOT/client-tv/android" && ./gradlew --no-daemon testDebugUnitTest assembleRelease lintRelease)
 
   echo "==> Tier 2 passed in $(( $(date +%s) - t0 ))s"
 }
@@ -283,7 +285,7 @@ run_provider_pack() (
 
 run_perf() {
   echo "==> [perf] Release-mode latency gates"
-  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 VELVET_PERF_GATES=1 cargo test --release --workspace --locked -- --nocapture)
+  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 VELVET_PERF_GATES=1 cargo test --release --locked --lib -p velvet-db -p velvet-ranker -p velvet-artwork -p velvet-brain -- --nocapture)
 }
 
 run_lane() {

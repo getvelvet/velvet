@@ -88,7 +88,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}-${{ inputs.tag || 'push' }}
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -255,7 +255,17 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.ref }}
 
+      - id: moon-cache
+        if: needs.meta.outputs.publish != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.moon
+            ~/.local/bin
+          key: moonbit-release-${{ runner.os }}-${{ env.MOONBIT_SHA256 }}-${{ env.MOONBIT_CORE_SHA256 }}-${{ env.WASM_TOOLS_SHA256 }}-${{ env.WIT_BINDGEN_SHA256 }}
+
       - name: Install MoonBit, wasm-tools, wit-bindgen (SHA-256 verified)
+        if: needs.meta.outputs.publish == 'true' || steps.moon-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -299,12 +309,12 @@ jobs:
           ln -sfn moon "$moon_home/bin/moonx"
           find "$moon_home/bin" -maxdepth 1 -type f -exec chmod +x {} +
           chmod +x "$moon_home/bin/internal/tcc"
-          PATH="$moon_home/bin:$PATH" moon -C "$moon_home/lib/core" bundle --warn-list -a --all
-          PATH="$moon_home/bin:$PATH" moon -C "$moon_home/lib/core" bundle --warn-list -a --target wasm-gc --quiet
+          PATH="$moon_home/bin:$PATH" moon -C "$moon_home/lib/core" bundle --warn-list -a --target wasm --quiet
           rm -rf "$dl"
 
-          echo "$bin" >> "$GITHUB_PATH"
-          echo "$moon_home/bin" >> "$GITHUB_PATH"
+      - name: Expose MoonBit and Wasm tools on PATH
+        shell: bash
+        run: printf '%s\n' "$HOME/.local/bin" "$HOME/.moon/bin" >> "$GITHUB_PATH"
 
       - name: Build plugins
         shell: bash
@@ -337,21 +347,33 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_NET_RETRY: "10"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.meta.outputs.ref }}
 
-      - name: Check hygiene, contracts, shell syntax, and web-remote
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Check hygiene, contracts, shell/Python/JS syntax, and web-remote
         run: |
           set -euo pipefail
           bash scripts/check-hygiene.sh
           python3 scripts/check-contracts.py
-          for script in plugins/{build,build-component}.sh \
-                        scripts/{build-all,deploy-linux,sideload-tv,sideload-webos,verify,check-hygiene}.sh; do
+          while IFS= read -r script; do
             bash -n "$script"
-          done
+          done < <(git ls-files '*.sh')
+          python3 -m py_compile scripts/*.py packaging/*.py
+          python3 scripts/test_tv_qa_matrix.py
+          python3 -m unittest discover -s packaging/tests -p 'test_*.py'
           node --check web-remote/app.js
+          for js in client-tv/webos/js/*.js site/public/assets/site.js; do
+            [[ -f "$js" ]] && node --check "$js"
+          done
           node --test web-remote/app.test.mjs
 
       - name: Site typecheck and tests
@@ -362,19 +384,29 @@ jobs:
           npm run typecheck
           npm test
 
+      - name: Ensure lld linker is installed
+        run: |
+          set -euo pipefail
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+          fi
+
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-verify-${{ env.RUST_VERSION }}
+          shared-key: ci-rust-debug
+          cache-on-failure: true
 
-      - name: Workspace Clippy and Rust tests
+      - name: Workspace fmt, Clippy, and Rust tests
         env:
           VELVET_SKIP_PLUGINS: "1"
         run: |
           set -euo pipefail
+          cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
 
@@ -409,7 +441,7 @@ jobs:
             container: ""
             docker_arch: ""
           - target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: macos-15
             container: ""
             docker_arch: ""
           - target: x86_64-pc-windows-msvc
@@ -642,7 +674,7 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-15
           - target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: macos-15
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.meta.outputs.version }}
@@ -1405,9 +1437,26 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - id: ndk-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /usr/local/lib/android/sdk/ndk/${{ env.ANDROID_NDK_VERSION }}
+          key: android-ndk-${{ runner.os }}-${{ env.ANDROID_NDK_VERSION }}
+
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
         with:
           packages: "platform-tools platforms;android-35 build-tools;${{ env.ANDROID_BUILD_TOOLS }} ndk;${{ env.ANDROID_NDK_VERSION }}"
+
+      - name: Ensure Android SDK platform 35 and build-tools on cached NDK runs
+        if: steps.ndk-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -d "$ANDROID_HOME/platforms/android-35" || ! -d "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS" || ! -d "$ANDROID_HOME/platform-tools" ]]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "platform-tools" "platforms;android-35" "build-tools;$ANDROID_BUILD_TOOLS" >/dev/null
+          fi
 
       - name: Pin NDK
         shell: bash
@@ -1418,7 +1467,15 @@ jobs:
           test -d "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
           echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
 
+      - id: zig-bin-cache
+        if: needs.meta.outputs.publish != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/zig-toolchain/${{ env.ZIG_VERSION }}
+          key: zig-bin-${{ runner.os }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+
       - name: Install Zig ${{ env.ZIG_VERSION }} (SHA-256 verified)
+        if: needs.meta.outputs.publish == 'true' || steps.zig-bin-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -1430,46 +1487,61 @@ jobs:
             echo "::error::SHA-256 mismatch for $url (expected $ZIG_SHA256, got $(sha256sum "$archive" | cut -d' ' -f1))"
             exit 1
           fi
-          zig_home="$RUNNER_TEMP/zig-$ZIG_VERSION"
+          zig_home="$HOME/zig-toolchain/$ZIG_VERSION"
+          rm -rf "$zig_home"
           mkdir -p "$zig_home"
           tar -xJf "$archive" --no-same-owner --strip-components=1 -C "$zig_home"
           rm -f "$archive"
           "$zig_home/zig" version
-          echo "$zig_home" >> "$GITHUB_PATH"
+
+      - name: Expose Zig on PATH
+        shell: bash
+        run: echo "$HOME/zig-toolchain/$ZIG_VERSION" >> "$GITHUB_PATH"
 
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ~/.cache/zig
+          path: ~/.cache/zig/p
           key: zig-pkg-${{ runner.os }}-${{ env.ZIG_VERSION }}-${{ hashFiles('client-tv/engine/build.zig.zon') }}
           restore-keys: |
             zig-pkg-${{ runner.os }}-${{ env.ZIG_VERSION }}-
 
-      - name: Run Zig unit tests and build Android engine (armeabi-v7a + arm64-v8a)
+      - if: needs.meta.outputs.publish != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cache/zig
+            !~/.cache/zig/p
+            client-tv/engine/.zig-cache
+          key: zig-build-${{ runner.os }}-${{ env.ZIG_VERSION }}-release-${{ hashFiles('client-tv/engine/build.zig', 'client-tv/engine/build.zig.zon', 'client-tv/engine/src/**', 'client-tv/engine/c/**') }}
+          restore-keys: |
+            zig-build-${{ runner.os }}-${{ env.ZIG_VERSION }}-release-
+            zig-build-${{ runner.os }}-${{ env.ZIG_VERSION }}-tier2-
+            zig-build-${{ runner.os }}-${{ env.ZIG_VERSION }}-tier1-
+
+      - name: Run Zig unit tests and build Android engine + webOS Wasm32
         shell: bash
         working-directory: client-tv/engine
         run: |
           set -euo pipefail
-          zig build test --summary all
-          zig build android-armv7 android-arm64
+          zig build test android-armv7 android-arm64 wasm --summary all
           jni=../android/app/src/main/jniLibs
           mkdir -p "$jni/armeabi-v7a" "$jni/arm64-v8a"
           cp zig-out/android-armv7/libvelvet_engine.so "$jni/armeabi-v7a/"
           cp zig-out/android-arm64/libvelvet_engine.so "$jni/arm64-v8a/"
           # Gate the exact bytes Gradle packages: JNI export parity, Kiln's API 28 TLS gate
           # (PT_TLS / .tdata / .tbss / TLS relocations / __tls_get_addr), and arm64 16 KiB LOADs.
-          python3 ../../scripts/check-contracts.py \
+          python3 ../../scripts/check-contracts.py --so-only \
             --so "$jni/armeabi-v7a/libvelvet_engine.so" \
             --so "$jni/arm64-v8a/libvelvet_engine.so"
-          readelf -lW "$jni/arm64-v8a/libvelvet_engine.so" | awk '/LOAD/{if ($NF != "0x4000") { print "bad arm64 LOAD align:", $0; exit 1 }}'
 
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
 
-      - name: Install ffmpeg for CompanionExoPlayerPlaybackTest fixtures
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ hashFiles('client-tv/android/app/build.gradle.kts') }}
+          restore-keys: |
+            robolectric-${{ runner.os }}-
 
       - name: Gradle testDebugUnitTest and assembleRelease
         shell: bash
@@ -1479,8 +1551,9 @@ jobs:
           VERSION_CODE: ${{ needs.meta.outputs.version_code }}
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon testDebugUnitTest
-          ./gradlew --no-daemon assembleRelease -PvelvetVersionName="$VERSION" -PvelvetVersionCode="$VERSION_CODE"
+          ./gradlew --no-daemon testDebugUnitTest assembleRelease \
+            -PvelvetVersionName="$VERSION" \
+            -PvelvetVersionCode="$VERSION_CODE"
 
       - name: Package LG webOS .ipk (Path A2 Wasm32)
         shell: bash
@@ -1488,8 +1561,12 @@ jobs:
           WEBOS_VERSION: ${{ needs.meta.outputs.webos_version }}
         run: |
           set -euo pipefail
-          bash scripts/sideload-webos.sh --build --pack-only --version "$WEBOS_VERSION"
+          mkdir -p client-tv/webos/wasm
+          cp client-tv/engine/zig-out/web/velvet_core.wasm client-tv/webos/wasm/velvet_core.wasm
+          cp client-tv/engine/zig-out/web/velvet_core_simd.wasm client-tv/webos/wasm/velvet_core_simd.wasm
+          cp client-tv/engine/zig-out/web/abi_layout.js client-tv/webos/js/abi_layout.js
           node --test client-tv/webos/tests/*.test.mjs
+          bash scripts/sideload-webos.sh --pack-only --version "$WEBOS_VERSION"
           mkdir -p dist/release
           ipk="client-tv/webos/dist/tv.getvelvet_${WEBOS_VERSION}_all.ipk"
           test -s "$ipk" || { echo "::error::missing packed LG webOS .ipk: $ipk"; exit 1; }
@@ -1775,6 +1852,7 @@ jobs:
             VELVET_PLUGINS=prebuilt
             VERSION=${{ env.VERSION }}
           cache-from: type=gha,scope=velvet-brain
+          cache-to: type=gha,scope=velvet-brain,mode=max
 
       - name: Run smoke container
         shell: bash
@@ -1852,7 +1930,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.meta.outputs.ref }}
-          fetch-depth: 0
+          fetch-depth: 1
+          fetch-tags: true
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:

@@ -18,6 +18,7 @@ Checks:
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import pathlib
@@ -296,7 +297,7 @@ def extract_unique(text: str, pattern: str, label: str) -> str:
 
 def check_toolchain_pins() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-    release_yml = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    release_yml = _read_release_text()
     ci_yml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     rust_toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
     cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
@@ -394,9 +395,21 @@ def check_toolchain_pins() -> None:
         ".github/CONTRIBUTING.md": extract_unique(contributing, r"platforms;android-(\d+)", ".github/CONTRIBUTING.md compileSdk"),
         "client-tv/android/README.md": extract_unique(android_readme, r"platforms;android-(\d+)", "android README compileSdk"),
     })
-    for wf_rel, wf_text in [(".github/workflows/ci.yml", ci_yml), (".github/workflows/release.yml", release_yml)]:
+    wf_files: list[tuple[str, str]] = [
+        (".github/workflows/ci.yml", ci_yml),
+        (".github/workflows/release.yml", release_yml),
+    ]
+    actions_dir = ROOT / ".github/actions"
+    if actions_dir.is_dir():
+        for action_yml in sorted(actions_dir.rglob("action.yml")):
+            wf_files.append((str(action_yml.relative_to(ROOT)), action_yml.read_text(encoding="utf-8")))
+    for wf_rel, wf_text in wf_files:
         for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", wf_text, re.M):
             ref = m.group(1)
+            if ref.startswith("./.github/actions/"):
+                if not (ROOT / ref.removeprefix("./") / "action.yml").is_file():
+                    raise AssertionError(f"{wf_rel} references missing local composite action: {ref!r}")
+                continue
             if not re.search(r"@[0-9a-f]{40}$", ref):
                 raise AssertionError(f"{wf_rel} has non-40-char SHA pin in uses: {ref!r}")
     print("  [ok] Toolchain pins and 40-char workflow action SHAs agree across Dockerfile, release.yml, ci.yml, build.zig, and build.gradle.kts")
@@ -487,7 +500,7 @@ def check_plugin_distribution() -> None:
     core = {"tmdb", "trakt", "anilist"}
     build = (ROOT / "plugins/build.sh").read_text()
     docker = (ROOT / "Dockerfile").read_text()
-    release = (ROOT / ".github/workflows/release.yml").read_text()
+    release = _read_release_text()
     assert set(re.findall(r'^  "([\w-]+):[^"]*:prod:v[12]"$', build, re.M)) == core
     assert set(extract_one(docker, r"SHIPPED_PLUGINS=\(([^)]+)\)", "Docker plugins").split()) == core
     assert set(extract_one(release, r'SHIPPED_PLUGINS: "([^"]+)"', "release plugins").split()) == core
@@ -546,7 +559,7 @@ def check_art_container_parity() -> None:
 
 
 def check_android_signing_contract() -> None:
-    release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    release = _read_release_text()
     required = [
         "secrets.ANDROID_KEYSTORE_BASE64",
         "secrets.ANDROID_KEYSTORE_PASSWORD",
@@ -566,6 +579,12 @@ def check_android_signing_contract() -> None:
     print("  [ok] Android release signing contract: secrets, env-based passwords, fail-closed publish pin, and 16KB zipalign intact")
 
 
+@functools.lru_cache(maxsize=1)
+def _read_release_text() -> str:
+    return (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+
+
+@functools.lru_cache(maxsize=1)
 def _load_release_yaml() -> dict:
     try:
         import yaml  # type: ignore[import-not-found]
@@ -578,7 +597,7 @@ def _load_release_yaml() -> dict:
             "    sudo pacman -S python-yaml        # Arch\n"
             "    brew install pyyaml               # macOS"
         ) from exc
-    return yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    return yaml.safe_load(_read_release_text())
 
 
 def _step_by_name(job: dict, name: str) -> dict:
@@ -589,7 +608,7 @@ def _step_by_name(job: dict, name: str) -> dict:
 
 
 def check_macos_signing_contract() -> None:
-    release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    release = _read_release_text()
     wf = _load_release_yaml()
     jobs = wf["jobs"]
 
@@ -662,7 +681,6 @@ def check_macos_signing_contract() -> None:
 
 def check_windows_signing_contract() -> None:
     wf = _load_release_yaml()
-    assert wf is not None, "PyYAML is required to structurally verify .github/workflows/release.yml"
     win_job = wf["jobs"]["sign-windows"]
     if win_job.get("environment") != "release-signing":
         raise AssertionError(f"sign-windows must use environment 'release-signing', got {win_job.get('environment')!r}")
@@ -716,9 +734,8 @@ def check_windows_signing_contract() -> None:
 
 
 def check_linux_abi_and_packaging_contract() -> None:
-    release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    release = _read_release_text()
     wf = _load_release_yaml()
-    assert wf is not None, "PyYAML is required to structurally verify .github/workflows/release.yml"
     jobs = wf["jobs"]
     install_sh = (ROOT / "site/src/install-sh.ts").read_text(encoding="utf-8")
     install_ps1 = (ROOT / "site/src/install-ps1.ts").read_text(encoding="utf-8")
@@ -874,7 +891,13 @@ def check_linux_abi_and_packaging_contract() -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify (JNI exports, API 28 TLS gate, arm64 16 KiB LOAD alignment)")
+    ap.add_argument("--so-only", action="store_true", help="Only run JNI/ELF checks against the supplied --so files (skip static repo/workflow contract checks)")
     args = ap.parse_args()
+    if args.so_only:
+        if not args.so:
+            ap.error("--so-only requires at least one --so path")
+        check_jni_parity([pathlib.Path(p) for p in args.so])
+        return 0
     check_jni_parity([pathlib.Path(p) for p in args.so])
     check_enum_parity()
     check_caption_enum_parity()

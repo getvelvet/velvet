@@ -7,6 +7,10 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
+const APP_SCRIPT = new vm.Script(
+  fs.readFileSync(path.join(HERE, "app.js"), "utf8"),
+  { filename: "web-remote/app.js" },
+);
 
 /**
  * `dom: true` gives elements a tiny live tree: children, `contains`, focus
@@ -15,7 +19,6 @@ const ROOT = path.resolve(HERE, "..");
  * and close (firing `close` on a later task).
  */
 function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", dom = false, navigator: nav = {}, globals = {}, preset = {} } = {}) {
-  const source = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
   let documentObj = null;
   const noopEl = () => {
     const attrs = new Map();
@@ -129,7 +132,18 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
     URLSearchParams,
     WebSocket,
     AbortController,
-    AbortSignal,
+    AbortSignal: {
+      abort: (...args) => AbortSignal.abort(...args),
+      any: (...args) => AbortSignal.any(...args),
+      timeout(ms) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+          controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+        }, ms);
+        timer.unref?.();
+        return controller.signal;
+      },
+    },
     performance,
     Intl,
     Map,
@@ -144,7 +158,12 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
     String,
     Array,
     Object,
-    setTimeout,
+    // Unref sandbox timers so background toast/poll/backoff timers never hold the test runner open.
+    setTimeout: (...args) => {
+      const timer = setTimeout(...args);
+      timer.unref?.();
+      return timer;
+    },
     clearTimeout,
     // Periodic work (progress reports) must never keep a failed test file alive.
     setInterval: (...args) => {
@@ -193,7 +212,7 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
     ...globals,
   };
   sandbox.globalThis = sandbox;
-  vm.runInNewContext(source, sandbox, { filename: "web-remote/app.js" });
+  APP_SCRIPT.runInNewContext(sandbox);
   assert.ok(exported, "app.js did not invoke __VELVET_TEST_HOOK__");
   const documentDispatch = (type, event = {}) => {
     for (const handler of docListeners.get(type) || []) handler(event);
@@ -831,11 +850,6 @@ function watchRemote(routes = {}, options = {}) {
     fetchImpl,
     ...options,
     globals: {
-      setTimeout(callback, ms) {
-        const timer = setTimeout(callback, ms);
-        if (ms === 15000) timer.unref();
-        return timer;
-      },
       ...options.globals,
     },
   });
@@ -3270,7 +3284,7 @@ test("full screen: a tap shows or hides the controls instead of pausing, they fa
         return hud.length;
       }
       const timer = setTimeout(callback, ms);
-      if (ms === 15000) timer.unref();
+      timer.unref?.();
       return timer;
     },
     clearTimeout(id) {

@@ -52,9 +52,7 @@ fn fixture(name: &str) -> Vec<u8> {
     .unwrap()
 }
 
-#[path = "../../../testdata/plugin_components.rs"]
-mod plugin_components;
-use plugin_components::component;
+use crate::plugin_components::component;
 
 /// Copy the named components into a private temp dir so each test only
 /// compiles what it needs.

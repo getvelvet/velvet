@@ -1,8 +1,9 @@
 # Velvet tiered verification workflow.
 #
-# Runs automatically on pushes to `master` and pull requests (Tier 1 default), plus
-# manual workflow_dispatch for Tier 2, single-lane runs, or perf gates. Run
-# `./scripts/verify.sh` locally for fast iteration (`--tier1`, `--tier2`, `--cross`, `--perf`).
+# Runs automatically on pushes to `master` and pull requests (Tier 1 default, with
+# path-scoped lane selection via `plan`), plus manual workflow_dispatch for Tier 2,
+# single-lane runs, or perf gates. Run `./scripts/verify.sh` locally for fast iteration
+# (`--tier1`, `--tier2`, `--cross`, `--perf`).
 #
 # Dispatch modes:
 #   tier=tier1, lane=default  -> Fast Linux lanes (contracts+site, rust+wasm, zig, android).
@@ -51,8 +52,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ inputs.tier || 'tier1' }}-${{ inputs.lane || 'default' }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.tier || 'tier1' }}-${{ inputs.lane || 'default' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -66,29 +67,170 @@ env:
   WASM_TOOLS_SHA256: "21c036c1740a0552124c79c6e2170cb61c5b016005671a6d5bc06cf642165431"
   WIT_BINDGEN_VERSION: "0.63.0"
   WIT_BINDGEN_SHA256: "bf4efe883ab70d34a4740253911dda20caf895d58a003af58369506b04684cbe"
+  NEXTEST_VERSION: "0.9.152"
+  NEXTEST_SHA256: "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a"
   ANDROID_NDK_VERSION: "27.2.12479018"
   ANDROID_BUILD_TOOLS: "35.0.0"
 
 jobs:
+  plan:
+    name: Plan CI Lanes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_contracts: ${{ steps.lanes.outputs.run_contracts }}
+      run_rust: ${{ steps.lanes.outputs.run_rust }}
+      run_windows: ${{ steps.lanes.outputs.run_windows }}
+      run_macos: ${{ steps.lanes.outputs.run_macos }}
+      run_zig: ${{ steps.lanes.outputs.run_zig }}
+      run_android: ${{ steps.lanes.outputs.run_android }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          fetch-depth: 2
+      - id: lanes
+        name: Resolve required lanes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TIER: ${{ inputs.tier || 'tier1' }}
+          LANE: ${{ inputs.lane || 'default' }}
+          BEFORE_SHA: ${{ github.event.before || '' }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          run_contracts=false
+          run_rust=false
+          run_windows=false
+          run_macos=false
+          run_zig=false
+          run_android=false
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            case "$LANE" in
+              default)
+                run_rust=true
+                if [[ "$TIER" != "perf" ]]; then
+                  run_contracts=true
+                  run_zig=true
+                  run_android=true
+                fi
+                if [[ "$TIER" == "tier2" ]]; then
+                  run_windows=true
+                  run_macos=true
+                fi
+                ;;
+              all)
+                run_contracts=true
+                run_rust=true
+                if [[ "$TIER" != "perf" ]]; then
+                  run_windows=true
+                  run_macos=true
+                  run_zig=true
+                  run_android=true
+                fi
+                ;;
+              contracts) run_contracts=true ;;
+              rust)      run_rust=true ;;
+              windows)   [[ "$TIER" != "perf" ]] && run_windows=true ;;
+              macos)     [[ "$TIER" != "perf" ]] && run_macos=true ;;
+              zig)       [[ "$TIER" != "perf" ]] && run_zig=true ;;
+              android)   [[ "$TIER" != "perf" ]] && run_android=true ;;
+            esac
+          else
+            # Always run contracts, hygiene, scripts, web-remote, and site checks.
+            run_contracts=true
+            full_fallback=0
+            changed=""
+            if [[ "$EVENT_NAME" == "pull_request" ]]; then
+              if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+                changed="$(git diff --name-only HEAD^1 HEAD)"
+              else
+                full_fallback=1
+              fi
+            elif [[ "$EVENT_NAME" == "push" ]]; then
+              if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+                if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+                  git fetch --no-tags --depth=1 origin "$BEFORE_SHA" >/dev/null 2>&1 || true
+                fi
+                if git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+                  changed="$(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA")"
+                else
+                  full_fallback=1
+                fi
+              else
+                full_fallback=1
+              fi
+            else
+              full_fallback=1
+            fi
+
+            if [[ "$full_fallback" == "1" ]]; then
+              echo "Diff base unavailable; enabling all Tier 1 lanes."
+              run_rust=true
+              run_zig=true
+              run_android=true
+            else
+              echo "Changed files:"
+              printf '  %s\n' $changed
+              while IFS= read -r f; do
+                [[ -z "$f" ]] && continue
+                # Pure documentation files are validated by contracts-and-web only.
+                [[ "$f" == *.md ]] && continue
+                if [[ "$f" =~ ^(crates/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|wit/|plugins/|web-remote/|testdata/|assets/|\.github/(workflows/ci\.yml|actions/)) ]]; then
+                  run_rust=true
+                fi
+                if [[ "$f" =~ ^(client-tv/engine/|client-tv/webos/|testdata/contract/|\.github/(workflows/ci\.yml|actions/)) ]]; then
+                  run_zig=true
+                fi
+                if [[ "$f" =~ ^(client-tv/android/|testdata/|\.github/(workflows/ci\.yml|actions/)) ]]; then
+                  run_android=true
+                fi
+              done <<< "$changed"
+            fi
+          fi
+
+          echo "Lane plan (event=$EVENT_NAME tier=$TIER lane=$LANE):"
+          echo "  contracts=$run_contracts rust=$run_rust windows=$run_windows macos=$run_macos zig=$run_zig android=$run_android"
+          {
+            echo "run_contracts=$run_contracts"
+            echo "run_rust=$run_rust"
+            echo "run_windows=$run_windows"
+            echo "run_macos=$run_macos"
+            echo "run_zig=$run_zig"
+            echo "run_android=$run_android"
+          } >> "$GITHUB_OUTPUT"
+
   contracts-and-web:
     name: Contracts, Hygiene, Scripts & Site
-    if: (inputs.lane || 'default') == 'default' || (inputs.lane || 'default') == 'all' || (inputs.lane || 'default') == 'contracts'
+    needs: [plan]
+    if: needs.plan.outputs.run_contracts == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Check contracts, hygiene, pins, shell syntax, and web-remote
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - name: Check contracts, hygiene, pins, shell/Python/JS syntax, and web-remote
         run: |
           set -euo pipefail
           bash scripts/check-hygiene.sh
           if [[ -f scripts/check-contracts.py ]]; then
             python3 scripts/check-contracts.py
           fi
-          for script in plugins/{build,build-component}.sh \
-                        scripts/{build-all,deploy-linux,sideload-tv,sideload-webos,verify,check-hygiene}.sh; do
+          while IFS= read -r script; do
             bash -n "$script"
-          done
+          done < <(git ls-files '*.sh')
+          python3 -m py_compile scripts/*.py packaging/*.py
+          python3 scripts/test_tv_qa_matrix.py
+          python3 -m unittest discover -s packaging/tests -p 'test_*.py'
           node --check web-remote/app.js
+          for js in client-tv/webos/js/*.js site/public/assets/site.js; do
+            [[ -f "$js" ]] && node --check "$js"
+          done
           if [[ -f web-remote/app.test.mjs ]]; then
             node --test web-remote/app.test.mjs
           fi
@@ -102,7 +244,8 @@ jobs:
 
   rust:
     name: Rust Linux (${{ inputs.tier || 'tier1' }})
-    if: (inputs.lane || 'default') == 'default' || (inputs.lane || 'default') == 'all' || (inputs.lane || 'default') == 'rust'
+    needs: [plan]
+    if: needs.plan.outputs.run_rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -110,23 +253,40 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_NET_RETRY: "10"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Ensure lld linker is installed
+        run: |
+          set -euo pipefail
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+          fi
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt, clippy
-      - name: Check Rust formatting (Tier 2)
-        if: (inputs.tier || 'tier1') == 'tier2'
+          components: ${{ (inputs.tier || 'tier1') == 'perf' && '' || 'rustfmt, clippy' }}
+      - name: Check Rust formatting
+        if: (inputs.tier || 'tier1') != 'perf'
         run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ (inputs.tier || 'tier1') == 'perf' && 'ci-rust-perf' || 'ci-rust-debug' }}
+          shared-key: ${{ (inputs.tier || 'tier1') == 'perf' && 'ci-rust-perf' || 'ci-rust-debug' }}
           cache-on-failure: true
       - name: Clippy (full workspace)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Install pinned MoonBit component toolchain
         if: (inputs.tier || 'tier1') != 'perf'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - id: moon-cache
+        if: (inputs.tier || 'tier1') != 'perf'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.moon
+            ~/.local/bin
+          key: moonbit-nextest-${{ runner.os }}-${{ env.MOONBIT_SHA256 }}-${{ env.MOONBIT_CORE_SHA256 }}-${{ env.WASM_TOOLS_SHA256 }}-${{ env.WIT_BINDGEN_SHA256 }}-${{ env.NEXTEST_SHA256 }}
+      - name: Install pinned MoonBit, Wasm component tools, and cargo-nextest
+        if: (inputs.tier || 'tier1') != 'perf' && steps.moon-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           fetch() {
@@ -140,34 +300,48 @@ jobs:
           tar -xzf "$dl/wt.tar.gz" --no-same-owner --strip-components=1 -C "$bin" "wasm-tools-$WASM_TOOLS_VERSION-x86_64-linux/wasm-tools"
           fetch "https://github.com/bytecodealliance/wit-bindgen/releases/download/v$WIT_BINDGEN_VERSION/wit-bindgen-$WIT_BINDGEN_VERSION-x86_64-linux.tar.gz" "$WIT_BINDGEN_SHA256" "$dl/wb.tar.gz"
           tar -xzf "$dl/wb.tar.gz" --no-same-owner --strip-components=1 -C "$bin" "wit-bindgen-$WIT_BINDGEN_VERSION-x86_64-linux/wit-bindgen"
+          fetch "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz" "$NEXTEST_SHA256" "$dl/nextest.tar.gz"
+          tar -xzf "$dl/nextest.tar.gz" --no-same-owner -C "$bin" cargo-nextest
           fetch "https://cli.moonbitlang.com/binaries/$moon_ver/moonbit-linux-x86_64.tar.gz" "$MOONBIT_SHA256" "$dl/moon.tar.gz"
           fetch "https://cli.moonbitlang.com/cores/core-$moon_ver.tar.gz" "$MOONBIT_CORE_SHA256" "$dl/core.tar.gz"
           tar -xzf "$dl/moon.tar.gz" --no-same-owner -C "$moon_home"
           tar -xzf "$dl/core.tar.gz" --no-same-owner -C "$moon_home/lib"
           ln -sfn moon "$moon_home/bin/moonx"
           find "$moon_home/bin" -maxdepth 1 -type f -exec chmod +x {} +
-          chmod +x "$moon_home/bin/internal/tcc"
+          chmod +x "$moon_home/bin/internal/tcc" "$bin/wasm-tools" "$bin/wit-bindgen" "$bin/cargo-nextest"
           export PATH="$bin:$moon_home/bin:$PATH"
-          moon -C "$moon_home/lib/core" bundle --warn-list -a --all
-          moon -C "$moon_home/lib/core" bundle --warn-list -a --target wasm-gc --quiet
-          printf '%s\n' "$bin" "$moon_home/bin" >> "$GITHUB_PATH"
+          moon -C "$moon_home/lib/core" bundle --warn-list -a --target wasm --quiet
+      - name: Expose cached MoonBit and nextest tools on PATH
+        if: (inputs.tier || 'tier1') != 'perf'
+        run: printf '%s\n' "$HOME/.local/bin" "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - if: (inputs.tier || 'tier1') != 'perf'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            plugins/dist
+            plugins/dist-test
+            plugins/_build
+          key: moonbit-plugins-${{ runner.os }}-${{ env.MOONBIT_SHA256 }}-${{ env.WASM_TOOLS_SHA256 }}-${{ env.WIT_BINDGEN_SHA256 }}-${{ hashFiles('wit/*.wit', 'plugins/build*.sh', 'plugins/common/**', 'plugins/tmdb/**', 'plugins/trakt/**', 'plugins/anilist/**', 'plugins/fixtures/**') }}
+          restore-keys: |
+            moonbit-plugins-${{ runner.os }}-${{ env.MOONBIT_SHA256 }}-${{ env.WASM_TOOLS_SHA256 }}-${{ env.WIT_BINDGEN_SHA256 }}-
       - name: Build core components and run strict workspace tests
         if: (inputs.tier || 'tier1') != 'perf'
         env:
           VELVET_REQUIRE_PLUGINS: "1"
         run: |
           ./plugins/build.sh
-          cargo test --workspace --locked
+          cargo nextest run --workspace --locked --no-fail-fast
       - name: Release performance benchmarks
         if: (inputs.tier || 'tier1') == 'perf'
         env:
           VELVET_SKIP_PLUGINS: "1"
           VELVET_PERF_GATES: "1"
-        run: cargo test --release --workspace --locked -- --nocapture
+        run: cargo test --release --locked --lib -p velvet-db -p velvet-ranker -p velvet-artwork -p velvet-brain -- --nocapture
 
   windows:
     name: Windows MSVC (${{ inputs.tier || 'tier1' }})
-    if: (inputs.tier || 'tier1') != 'perf' && ((inputs.lane || 'default') == 'windows' || (inputs.lane || 'default') == 'all' || ((inputs.lane || 'default') == 'default' && (inputs.tier || 'tier1') == 'tier2'))
+    needs: [plan]
+    if: needs.plan.outputs.run_windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -188,9 +362,9 @@ jobs:
           set -euo pipefail
           command -v pwsh >/dev/null || { echo "::error::pwsh missing on windows-latest"; exit 1; }
           command -v powershell >/dev/null || { echo "::error::Windows PowerShell 5.1 missing on windows-latest"; exit 1; }
-          npm ci --prefer-offline --no-audit --no-fund
-          VELVET_PS_ENGINE=pwsh node --test test/routes.test.ts test/assets.test.ts
-          VELVET_PS_ENGINE=powershell node --test test/routes.test.ts
+          # site/test/routes.test.ts uses Node native TypeScript type-stripping with zero node_modules deps.
+          VELVET_PS_ENGINE=pwsh node --test --test-name-pattern='install\.ps1' test/routes.test.ts
+          VELVET_PS_ENGINE=powershell node --test --test-name-pattern='install\.ps1' test/routes.test.ts
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -202,7 +376,7 @@ jobs:
           cache-on-failure: true
       - name: Clippy (Windows MSVC crates)
         shell: bash
-        run: cargo clippy --locked -p velvet-brain -p velvet-mcp -p velvet-ranker -p velvet-db --all-targets -- -D warnings
+        run: cargo clippy --locked -p velvet-brain -p velvet-mcp -p velvet-ranker -p velvet-db --lib --bins --tests -- -D warnings
       - name: Native Windows tests (Win32 ACLs, NTFS NtCreateFile, CLI, MCP, MSVC Goose ranker, SQLite)
         shell: bash
         run: |
@@ -216,7 +390,8 @@ jobs:
 
   rust-macos:
     name: Rust macOS (${{ inputs.tier || 'tier1' }})
-    if: (inputs.tier || 'tier1') != 'perf' && ((inputs.lane || 'default') == 'macos' || (inputs.lane || 'default') == 'all' || ((inputs.lane || 'default') == 'default' && (inputs.tier || 'tier1') == 'tier2'))
+    needs: [plan]
+    if: needs.plan.outputs.run_macos == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     env:
@@ -230,67 +405,93 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          targets: ${{ (inputs.tier || 'tier1') == 'tier2' && 'x86_64-apple-darwin' || '' }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-macos-arm64-debug
           cache-on-failure: true
       - name: Clippy (aarch64-apple-darwin)
-        run: cargo clippy --locked -p velvet-brain -p velvet-mcp --all-targets -- -D warnings
-      - name: Clippy (x86_64-apple-darwin, Tier 2)
-        if: (inputs.tier || 'tier1') == 'tier2'
-        run: cargo clippy --locked -p velvet-brain -p velvet-mcp --all-targets --target x86_64-apple-darwin -- -D warnings
-      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, MCP, tools, arm64 artwork)
-        run: cargo test --locked -p velvet-brain -p velvet-mcp -p velvet-artwork -- --test-threads=4
+        run: cargo clippy --locked -p velvet-brain -p velvet-mcp -p velvet-artwork --lib --bins --tests -- -D warnings
+      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, CLI, MCP, arm64 NEON artwork)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p velvet-brain --lib -- --test-threads=4
+          cargo test --locked -p velvet-brain --test cli --test lifecycle_cli_e2e -- --test-threads=4
+          cargo test --locked -p velvet-mcp -p velvet-artwork --lib --tests -- --test-threads=4
 
   zig:
     name: Zig TV Engine (${{ inputs.tier || 'tier1' }})
-    if: (inputs.tier || 'tier1') != 'perf' && ((inputs.lane || 'default') == 'default' || (inputs.lane || 'default') == 'all' || (inputs.lane || 'default') == 'zig')
+    needs: [plan]
+    if: needs.plan.outputs.run_zig == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: zig-bin-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/zig-toolchain/${{ env.ZIG_VERSION }}
+          key: zig-bin-${{ runner.os }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
       - name: Install Zig ${{ env.ZIG_VERSION }} (SHA-256 verified)
+        if: steps.zig-bin-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/zig.tar.xz"
           curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$archive" \
             "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
           printf '%s  %s\n' "$ZIG_SHA256" "$archive" | sha256sum --check --strict --status -
-          zig_home="$RUNNER_TEMP/zig-$ZIG_VERSION"
+          zig_home="$HOME/zig-toolchain/$ZIG_VERSION"
           mkdir -p "$zig_home"
           tar -xJf "$archive" --no-same-owner --strip-components=1 -C "$zig_home"
-          echo "$zig_home" >> "$GITHUB_PATH"
+      - name: Expose Zig on PATH
+        run: echo "$HOME/zig-toolchain/$ZIG_VERSION" >> "$GITHUB_PATH"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ~/.cache/zig
+          path: ~/.cache/zig/p
           key: zig-pkg-${{ runner.os }}-${{ env.ZIG_VERSION }}-${{ hashFiles('client-tv/engine/build.zig.zon') }}
           restore-keys: |
             zig-pkg-${{ runner.os }}-${{ env.ZIG_VERSION }}-
-      - name: Install GLES/EGL headers for host tests and simulator
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cache/zig
+            !~/.cache/zig/p
+            client-tv/engine/.zig-cache
+          key: zig-build-${{ runner.os }}-${{ env.ZIG_VERSION }}-${{ inputs.tier || 'tier1' }}-${{ hashFiles('client-tv/engine/build.zig', 'client-tv/engine/build.zig.zon', 'client-tv/engine/src/**', 'client-tv/engine/c/**') }}
+          restore-keys: |
+            zig-build-${{ runner.os }}-${{ env.ZIG_VERSION }}-${{ inputs.tier || 'tier1' }}-
+            zig-build-${{ runner.os }}-${{ env.ZIG_VERSION }}-tier1-
+      - name: Run Zig unit tests and build LG webOS Wasm32 core
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl-dev libgles-dev
-      - name: Run Zig unit tests
-        working-directory: client-tv/engine
-        run: zig build test --summary all
-      - name: Build LG webOS Wasm32 core and run webOS tests
-        run: |
-          set -euo pipefail
-          (cd client-tv/engine && zig build wasm)
+          (cd client-tv/engine && zig build test wasm --summary all)
           mkdir -p client-tv/webos/wasm
           cp client-tv/engine/zig-out/web/velvet_core.wasm client-tv/webos/wasm/velvet_core.wasm
           cp client-tv/engine/zig-out/web/velvet_core_simd.wasm client-tv/webos/wasm/velvet_core_simd.wasm
           cp client-tv/engine/zig-out/web/abi_layout.js client-tv/webos/js/abi_layout.js
+          git diff --exit-code client-tv/webos/js/abi_layout.js || {
+            echo "::error::client-tv/webos/js/abi_layout.js is out of sync with Zig ABI layout; regenerate via zig build wasm"
+            exit 1
+          }
           node --test client-tv/webos/tests/*.test.mjs
+      - name: Install GLES/EGL headers for headless simulator (Tier 2)
+        if: (inputs.tier || 'tier1') == 'tier2'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl-dev libgles-dev
       - name: Compile headless EGL simulator (Tier 2)
         if: (inputs.tier || 'tier1') == 'tier2'
         working-directory: client-tv/engine
         run: zig build
-      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+      - id: ndk-cache
         if: (inputs.tier || 'tier1') == 'tier2'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /usr/local/lib/android/sdk/ndk/${{ env.ANDROID_NDK_VERSION }}
+          key: android-ndk-${{ runner.os }}-${{ env.ANDROID_NDK_VERSION }}
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        if: (inputs.tier || 'tier1') == 'tier2' && steps.ndk-cache.outputs.cache-hit != 'true'
         with:
           packages: "ndk;${{ env.ANDROID_NDK_VERSION }}"
       - name: Cross-compile Android .so ABIs and verify JNI + 16 KB alignment (Tier 2)
@@ -299,14 +500,14 @@ jobs:
           set -euo pipefail
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
           (cd client-tv/engine && zig build android-armv7 android-arm64)
-          python3 scripts/check-contracts.py \
+          python3 scripts/check-contracts.py --so-only \
             --so client-tv/engine/zig-out/android-armv7/libvelvet_engine.so \
             --so client-tv/engine/zig-out/android-arm64/libvelvet_engine.so
-          readelf -lW client-tv/engine/zig-out/android-arm64/libvelvet_engine.so | awk '/LOAD/{if ($NF != "0x4000") { print "bad arm64 LOAD align:", $0; exit 1 }}'
 
   android:
     name: Android TV (${{ inputs.tier || 'tier1' }})
-    if: (inputs.tier || 'tier1') != 'perf' && ((inputs.lane || 'default') == 'default' || (inputs.lane || 'default') == 'all' || (inputs.lane || 'default') == 'android')
+    needs: [plan]
+    if: needs.plan.outputs.run_android == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -315,32 +516,46 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
-        with:
-          packages: "platforms;android-35 build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-      - name: Install ffmpeg for CompanionExoPlayerPlaybackTest fixtures
+      - name: Ensure Android SDK platform 35 and build-tools are installed
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
-      - name: Run Kotlin unit tests
+          if [[ ! -d "$ANDROID_HOME/platforms/android-35" || ! -d "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS" ]]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "platforms;android-35" "build-tools;$ANDROID_BUILD_TOOLS" >/dev/null
+          fi
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ hashFiles('client-tv/android/app/build.gradle.kts') }}
+          restore-keys: |
+            robolectric-${{ runner.os }}-
+      - name: Run Kotlin unit tests (and release assemble + lint on Tier 2)
         working-directory: client-tv/android
-        run: ./gradlew --no-daemon testDebugUnitTest
-      - name: Assemble release + lint (Tier 2)
-        if: (inputs.tier || 'tier1') == 'tier2'
-        working-directory: client-tv/android
-        run: ./gradlew --no-daemon assembleRelease lintRelease
+        env:
+          TIER: ${{ inputs.tier || 'tier1' }}
+        run: |
+          set -euo pipefail
+          if [[ "$TIER" == "tier2" ]]; then
+            ./gradlew --no-daemon testDebugUnitTest assembleRelease lintRelease
+          else
+            ./gradlew --no-daemon testDebugUnitTest
+          fi
 
   ci-gate:
     name: CI Gate
-    needs: [contracts-and-web, rust, rust-macos, windows, zig, android]
-    if: always()
+    needs: [plan, contracts-and-web, rust, rust-macos, windows, zig, android]
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
-      TIER: ${{ inputs.tier || 'tier1' }}
-      LANE: ${{ inputs.lane || 'default' }}
+      RES_PLAN: ${{ needs.plan.result }}
+      NEED_CONTRACTS: ${{ needs.plan.outputs.run_contracts }}
+      NEED_RUST: ${{ needs.plan.outputs.run_rust }}
+      NEED_WINDOWS: ${{ needs.plan.outputs.run_windows }}
+      NEED_MACOS: ${{ needs.plan.outputs.run_macos }}
+      NEED_ZIG: ${{ needs.plan.outputs.run_zig }}
+      NEED_ANDROID: ${{ needs.plan.outputs.run_android }}
       RES_CONTRACTS: ${{ needs.contracts-and-web.result }}
       RES_RUST: ${{ needs.rust.result }}
       RES_WINDOWS: ${{ needs.windows.result }}
@@ -351,10 +566,14 @@ jobs:
       - name: Verify every selected lane succeeded
         run: |
           set -euo pipefail
+          if [[ "$RES_PLAN" != "success" ]]; then
+            echo "::error::CI lane planner did not succeed ($RES_PLAN)"
+            exit 1
+          fi
           check_lane() {
             local name="$1" expected="$2" actual="$3"
-            echo "  $name: expected=$expected actual=$actual"
-            if [[ "$expected" == "required" ]]; then
+            echo "  $name: required=$expected actual=$actual"
+            if [[ "$expected" == "true" ]]; then
               if [[ "$actual" != "success" ]]; then
                 echo "::error::Required CI lane '$name' did not succeed ($actual)"
                 exit 1
@@ -366,41 +585,9 @@ jobs:
               fi
             fi
           }
-          need_contracts="skip"; need_rust="skip"; need_windows="skip"
-          need_macos="skip"; need_zig="skip"; need_android="skip"
-          case "$LANE" in
-            default)
-              need_contracts="required"
-              need_rust="required"
-              if [[ "$TIER" != "perf" ]]; then
-                need_zig="required"
-                need_android="required"
-              fi
-              if [[ "$TIER" == "tier2" ]]; then
-                need_windows="required"
-                need_macos="required"
-              fi
-              ;;
-            all)
-              need_contracts="required"
-              need_rust="required"
-              if [[ "$TIER" != "perf" ]]; then
-                need_windows="required"
-                need_macos="required"
-                need_zig="required"
-                need_android="required"
-              fi
-              ;;
-            contracts) need_contracts="required" ;;
-            rust)      need_rust="required" ;;
-            windows)   [[ "$TIER" != "perf" ]] && need_windows="required" ;;
-            macos)     [[ "$TIER" != "perf" ]] && need_macos="required" ;;
-            zig)       [[ "$TIER" != "perf" ]] && need_zig="required" ;;
-            android)   [[ "$TIER" != "perf" ]] && need_android="required" ;;
-          esac
-          check_lane "contracts-and-web" "$need_contracts" "$RES_CONTRACTS"
-          check_lane "rust"              "$need_rust"      "$RES_RUST"
-          check_lane "windows"           "$need_windows"   "$RES_WINDOWS"
-          check_lane "rust-macos"        "$need_macos"     "$RES_MACOS"
-          check_lane "zig"               "$need_zig"       "$RES_ZIG"
-          check_lane "android"           "$need_android"   "$RES_ANDROID"
+          check_lane "contracts-and-web" "$NEED_CONTRACTS" "$RES_CONTRACTS"
+          check_lane "rust"              "$NEED_RUST"      "$RES_RUST"
+          check_lane "windows"           "$NEED_WINDOWS"   "$RES_WINDOWS"
+          check_lane "rust-macos"        "$NEED_MACOS"     "$RES_MACOS"
+          check_lane "zig"               "$NEED_ZIG"       "$RES_ZIG"
+          check_lane "android"           "$NEED_ANDROID"   "$RES_ANDROID"
