@@ -26,6 +26,7 @@ pub mod egress;
 mod evidence;
 mod load_stats;
 mod policy;
+mod relay;
 mod target;
 mod transport;
 mod v2;
@@ -74,6 +75,7 @@ pub use evidence::{
 };
 pub use load_stats::{LoadCounters, load_counters};
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
+pub use relay::SelfServedKind;
 pub use target::{AnimeIds, ScrapeTarget};
 pub use transport::{
     ADDON_POLICY_REFUSAL, ByteStream, HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest,
@@ -1058,8 +1060,16 @@ impl Inner {
             }
             addons::Classified::Direct(target) => Ok(target),
             // Nothing can play this until the brain relays it.
-            addons::Classified::SelfServed { total } => {
-                tracing::info!(addon = %addon.id, total_bytes = total.get(), "addon serves this stream itself; refused");
+            addons::Classified::SelfServed(served) => {
+                tracing::info!(
+                    addon = %addon.id,
+                    total_bytes = served.identity.total.get(),
+                    kind = ?relay::self_served_kind(&entry.url, &served.target),
+                    via = ?served.via,
+                    strong_etag = served.identity.etag.is_some(),
+                    peer_known = served.peer.is_some(),
+                    "addon serves this stream itself; refused"
+                );
                 Err(PlaybackError::Unsupported(Unsupported::SelfServed).into())
             }
         }

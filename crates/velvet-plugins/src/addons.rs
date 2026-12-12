@@ -35,6 +35,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -701,7 +702,7 @@ fn decoded_config_values(segment: &str) -> Vec<String> {
     out
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -726,7 +727,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Standard or URL-safe base64 without padding; `None` on any other byte.
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0u32);
     for b in s.bytes() {
@@ -2534,10 +2535,51 @@ pub(crate) enum Classified {
     /// A file on another public https host (a debrid CDN): the URL is
     /// handed to the client and never fetched by the brain.
     Direct(Url),
-    /// Seekable video of `total` bytes served from the addon's own
-    /// configured origin. Nothing plays this until the brain can relay it;
-    /// the plugin host refuses it as [`Unsupported::SelfServed`].
-    SelfServed { total: std::num::NonZeroU64 },
+    /// Seekable video served from the addon's own configured origin, which
+    /// only the brain can play, by relaying it.
+    SelfServed(SelfServed),
+}
+
+/// What a relay of a self-served stream needs. Secret: `target` is a key to
+/// whatever account the addon streams from, and never leaves this crate.
+pub(crate) struct SelfServed {
+    /// Where the video is. Every byte range is asked of this URL, never of
+    /// the playback link, which can cost a download each time it is asked.
+    pub(crate) target: Url,
+    pub(crate) identity: FileIdentity,
+    pub(crate) via: ServedVia,
+    /// The address that answered, when the transport knows it.
+    pub(crate) peer: Option<IpAddr>,
+}
+
+/// What must stay the same for two answers to be the same file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    /// The file's exact size, from `Content-Range`.
+    pub(crate) total: NonZeroU64,
+    /// SHA-256 of the strong `ETag` the file was served with, when it had
+    /// one. Only the digest is kept: a tag can embed a token.
+    pub(crate) etag: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for FileIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileIdentity")
+            .field("total", &self.total)
+            .field("etag", &self.etag.is_some())
+            .finish()
+    }
+}
+
+/// How a playback link came to serve video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServedVia {
+    /// The link answered with the video itself, so every seek goes to the
+    /// link.
+    Link,
+    /// The link redirected, inside the addon's origin, to where the video
+    /// is.
+    Redirect,
 }
 
 /// Prints no part of a URL: any of it can carry a key.
@@ -2546,8 +2588,17 @@ impl std::fmt::Debug for Classified {
         match self {
             // Not even the host: nothing has checked it for a key yet.
             Self::Direct(_) => f.write_str("Direct(..)"),
-            Self::SelfServed { total } => write!(f, "SelfServed({total} bytes)"),
+            Self::SelfServed(served) => write!(f, "{served:?}"),
         }
+    }
+}
+
+impl std::fmt::Debug for SelfServed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelfServed")
+            .field("identity", &self.identity)
+            .field("via", &self.via)
+            .finish_non_exhaustive()
     }
 }
 
@@ -2579,17 +2630,45 @@ fn static_clip(url: &Url) -> Option<&str> {
     clip_name(url.path())
 }
 
-/// A path AIOStreams serves media or clips from itself: its Usenet and
-/// torrent engine, its built-in proxy, and its error clips. Read the way
-/// its router reads it: without regard to case, percent-decoded.
-fn aiostreams_self_served_path(url: &Url) -> bool {
-    const PREFIXES: [&str; 3] = [
-        "/api/v1/engine/stream/",
-        "/api/v1/usenet/stream/",
-        "/api/v1/proxy/",
-    ];
+/// The AIOStreams routes a playback can touch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AioRoute {
+    /// Its Usenet and torrent engine (`/api/v1/usenet/stream/` is the
+    /// engine's older address). One route serves both kinds.
+    Engine,
+    /// Its built-in proxy.
+    Proxy,
+    /// Its playback route: resolving it can cost an indexer download or a
+    /// debrid addition every time.
+    Playback,
+    /// One of its error clips.
+    Clip,
+}
+
+pub(crate) const AIO_PLAYBACK_PREFIX: &str = "/api/v1/debrid/playback/";
+
+/// Which AIOStreams route `url`'s path is on, read the way its router
+/// reads it: without regard to case, percent-decoded.
+pub(crate) fn aiostreams_route(url: &Url) -> Option<AioRoute> {
     let path = percent_decode(url.path()).to_ascii_lowercase();
-    PREFIXES.iter().any(|prefix| path.starts_with(prefix)) || clip_name(&path).is_some()
+    if path.starts_with("/api/v1/engine/stream/") || path.starts_with("/api/v1/usenet/stream/") {
+        Some(AioRoute::Engine)
+    } else if path.starts_with("/api/v1/proxy/") {
+        Some(AioRoute::Proxy)
+    } else if path.starts_with(AIO_PLAYBACK_PREFIX) {
+        Some(AioRoute::Playback)
+    } else {
+        clip_name(&path).map(|_| AioRoute::Clip)
+    }
+}
+
+/// A path AIOStreams serves media or clips from itself: its Usenet and
+/// torrent engine, its built-in proxy, and its error clips.
+fn aiostreams_self_served_path(url: &Url) -> bool {
+    matches!(
+        aiostreams_route(url),
+        Some(AioRoute::Engine | AioRoute::Proxy | AioRoute::Clip)
+    )
 }
 
 fn header_values<'a>(
@@ -2756,27 +2835,63 @@ fn media_type_video_like(headers: &[(String, String)]) -> bool {
         )
 }
 
-/// `N` from the one `Content-Range: bytes 0-0/N` a `206` to `bytes=0-0`
-/// must carry, when it is above zero.
-fn partial_total(headers: &[(String, String)]) -> Option<std::num::NonZeroU64> {
+/// `(first, last, total)` from the one `Content-Range: bytes
+/// first-last/total` a `206` must carry: plain digits, with `first <= last <
+/// total`.
+pub(crate) fn content_range(headers: &[(String, String)]) -> Option<(u64, u64, NonZeroU64)> {
     let value = single_header(headers, "content-range").ok()??.trim();
     let (unit, range) = value.split_once(char::is_whitespace)?;
     if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
-    let total = range.trim().strip_prefix("0-0/")?;
-    if total.is_empty() || !total.bytes().all(|b| b.is_ascii_digit()) {
+    let (span, total) = range.trim().split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let number = |text: &str| -> Option<u64> {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    };
+    let (first, last, total) = (number(first)?, number(last)?, number(total)?);
+    if first > last || last >= total {
         return None;
     }
-    std::num::NonZeroU64::new(total.parse().ok()?)
+    Some((first, last, NonZeroU64::new(total)?))
 }
 
-/// A `206` to the one-byte range request.
+/// `N` from the `Content-Range: bytes 0-0/N` a `206` to `bytes=0-0` must
+/// carry.
+fn partial_total(headers: &[(String, String)]) -> Option<NonZeroU64> {
+    match content_range(headers)? {
+        (0, 0, total) => Some(total),
+        _ => None,
+    }
+}
+
+/// SHA-256 of the response's strong `ETag`: one header, a quoted tag, not
+/// marked weak. A weak tag promises nothing about the bytes, so it is no
+/// identity at all.
+pub(crate) fn strong_etag_digest(headers: &[(String, String)]) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let value = single_header(headers, "etag").ok()??.trim();
+    let tag = value.strip_prefix('"')?.strip_suffix('"')?;
+    // A byte that was not text arrives as a replacement character, which
+    // would make two different tags look alike.
+    if tag.contains(['"', '\u{FFFD}']) {
+        return None;
+    }
+    Some(Sha256::digest(value.as_bytes()).into())
+}
+
+/// A `206` to the one-byte range request, answered by `current` (reached
+/// `via` the link itself or a redirect) from the address `peer`.
 fn classify_partial(
     addon: &StremioAddon,
     current: &Url,
     headers: &[(String, String)],
     advertised_size: Option<u64>,
+    via: ServedVia,
+    peer: Option<IpAddr>,
 ) -> Result<Classified, PlaybackError> {
     let failed = PlaybackError::Refused(Refusal::Failed);
     let total = partial_total(headers).ok_or(failed)?;
@@ -2800,7 +2915,21 @@ fn classify_partial(
             PlaybackError::Unsupported(Unsupported::SelfServed)
         });
     }
-    Ok(Classified::SelfServed { total })
+    // AIOStreams' playback route answering with the video itself: every
+    // seek would have to go back through the route that may charge for a
+    // download each time it is asked.
+    if aiostreams_route(current) == Some(AioRoute::Playback) {
+        return Err(PlaybackError::Unsupported(Unsupported::SelfServed));
+    }
+    Ok(Classified::SelfServed(SelfServed {
+        target: current.clone(),
+        identity: FileIdentity {
+            total,
+            etag: strong_etag_digest(headers),
+        },
+        via,
+        peer,
+    }))
 }
 
 /// A `200`: the range request was ignored, so the stream cannot seek. A
@@ -2823,7 +2952,7 @@ async fn probe_link(
     transport: &dyn HttpTransport,
     url: &Url,
     deadline: tokio::time::Instant,
-) -> Result<crate::OutboundResponse, PlaybackError> {
+) -> Result<(crate::OutboundResponse, Option<IpAddr>), PlaybackError> {
     let not_ready = PlaybackError::Refused(Refusal::NotReady);
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
@@ -2841,8 +2970,9 @@ async fn probe_link(
         // reads as "still working", never as a transport failure.
         timeout: remaining + crate::transport::TRANSPORT_GRACE,
     };
-    match tokio::time::timeout_at(deadline, transport.send_headers_no_redirect(request)).await {
-        Ok(Ok(response)) => Ok(response),
+    let sent = transport.send_headers_no_redirect_with_peer(request);
+    match tokio::time::timeout_at(deadline, sent).await {
+        Ok(Ok(probed)) => Ok(probed),
         Ok(Err(err)) if err == crate::transport::ADDON_POLICY_REFUSAL => {
             Err(PlaybackError::Addon(AddonError::Blocked))
         }
@@ -2876,7 +3006,7 @@ pub(crate) async fn classify_playback(
     let mut requested: Vec<Url> = Vec::with_capacity(MAX_PLAYBACK_FOLLOWS + 1);
     loop {
         requested.push(current.clone());
-        let response = probe_link(transport, &current, deadline).await?;
+        let (response, peer) = probe_link(transport, &current, deadline).await?;
         match response.status {
             301 | 302 | 303 | 307 | 308 => {
                 let target = redirect_target(&current, &response.headers)?;
@@ -2892,11 +3022,19 @@ pub(crate) async fn classify_playback(
                 }
             }
             206 => {
+                // Nothing was followed when the link is the only request.
+                let via = if requested.len() == 1 {
+                    ServedVia::Link
+                } else {
+                    ServedVia::Redirect
+                };
                 return Ok(classify_partial(
                     addon,
                     &current,
                     &response.headers,
                     advertised_size,
+                    via,
+                    peer,
                 )?);
             }
             200 => return Err(classify_full(&response.headers).into()),
@@ -3822,6 +3960,8 @@ mod tests {
         fallback: Head,
         error: Option<&'static str>,
         delay: Duration,
+        /// The address every answer claims to come from.
+        peer: Option<IpAddr>,
         seen: std::sync::Arc<std::sync::Mutex<Vec<OutboundRequest>>>,
     }
 
@@ -3895,6 +4035,16 @@ mod tests {
                     }),
                 }
             })
+        }
+        fn send_headers_no_redirect_with_peer(
+            &self,
+            req: OutboundRequest,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<(crate::OutboundResponse, Option<IpAddr>), String>,
+        > {
+            let (sent, peer) = (self.send_headers_no_redirect(req), self.peer);
+            Box::pin(async move { Ok((sent.await?, peer)) })
         }
     }
 
@@ -4288,9 +4438,15 @@ mod tests {
         }
     }
 
+    /// A link on AIOStreams' built-in proxy, which serves the video itself.
+    fn aio_proxy_link() -> Url {
+        Url::parse(&format!("{AIO}/api/v1/proxy/{AIO_SENTINEL}/Film.mkv")).unwrap()
+    }
+
     #[tokio::test]
     async fn a_partial_answer_is_judged_by_its_range_type_size_and_origin() {
-        let (addon, link) = aio_addon();
+        let (addon, _) = aio_addon();
+        let link = aio_proxy_link();
         let failed = PlaybackError::Refused(Refusal::Failed);
         let partial = |total: &str, extra: &[(&str, &str)]| {
             let range = format!("bytes 0-0/{total}");
@@ -4304,7 +4460,7 @@ mod tests {
         let script = partial("21474836480", &mkv);
         let found = classify(&script, &addon, &link, Some(20 * GIB)).await;
         assert!(
-            matches!(&found, Ok(Classified::SelfServed { total }) if total.get() == 20 * GIB),
+            matches!(&found, Ok(Classified::SelfServed(s)) if s.identity.total.get() == 20 * GIB),
             "{found:?}"
         );
         assert_eq!(script.urls(), [link.as_str()]);
@@ -4312,10 +4468,7 @@ mod tests {
         // A generic or missing type passes; the size decides.
         for extra in [&[][..], &[("content-type", "application/octet-stream")][..]] {
             let found = classify(&partial("5000000", extra), &addon, &link, None).await;
-            assert!(
-                matches!(found, Ok(Classified::SelfServed { .. })),
-                "{found:?}"
-            );
+            assert!(matches!(found, Ok(Classified::SelfServed(_))), "{found:?}");
         }
 
         for (script, advertised, why) in [
@@ -4421,10 +4574,7 @@ mod tests {
             None,
         )
         .await;
-        assert!(
-            matches!(found, Ok(Classified::SelfServed { .. })),
-            "{found:?}"
-        );
+        assert!(matches!(found, Ok(Classified::SelfServed(_))), "{found:?}");
         // Just under the advertised-size trigger, the 8 MiB rule is off.
         let found = classify(
             &partial("2000000", &mkv),
@@ -4433,10 +4583,7 @@ mod tests {
             Some(99 * 1024 * 1024),
         )
         .await;
-        assert!(
-            matches!(found, Ok(Classified::SelfServed { .. })),
-            "{found:?}"
-        );
+        assert!(matches!(found, Ok(Classified::SelfServed(_))), "{found:?}");
 
         // Video served from anywhere but the addon's configured origin is
         // never self-served: not the same host on another port or scheme,
@@ -4476,6 +4623,166 @@ mod tests {
             assert_eq!(err, expected, "{}", link.path());
             assert_fixed_text(err, &["aio.example.net", "files.example.net"]);
         }
+    }
+
+    /// A self-served answer carries what a relay of it needs: where the
+    /// video is, its exact size, a digest of its strong `ETag`, whether the
+    /// link served it or redirected to it, and who answered.
+    #[tokio::test]
+    async fn a_self_served_answer_carries_what_a_relay_needs() {
+        const TARGET_SENTINEL: &str = "SENTINELengineTOKEN";
+        const TAG_SENTINEL: &str = "SENTINELetag";
+        let (addon, link) = aio_addon();
+        let engine = format!("{AIO}/api/v1/engine/stream/{TARGET_SENTINEL}/Film.mkv");
+        let peer: IpAddr = "192.168.1.20".parse().unwrap();
+        let tag = format!("\"{TAG_SENTINEL}\"");
+        let film = [
+            ("Content-Range", "bytes 0-0/21474836480"),
+            ("Content-Type", "video/x-matroska"),
+            ("ETag", tag.as_str()),
+        ];
+
+        // The playback link redirects to the engine, which has the video.
+        let script = Script {
+            peer: Some(peer),
+            ..Script::redirect(&format!("{engine}#fragment")).on(&engine, 206, &film)
+        };
+        let found = classify(&script, &addon, &link, Some(20 * GIB))
+            .await
+            .unwrap();
+        let Classified::SelfServed(served) = &found else {
+            panic!("{found:?}");
+        };
+        assert_eq!(served.target.as_str(), engine, "without its fragment");
+        assert_eq!(served.identity.total.get(), 20 * GIB);
+        assert_eq!(served.via, ServedVia::Redirect);
+        assert_eq!(served.peer, Some(peer));
+        let digest = served.identity.etag.expect("a strong tag");
+        assert_eq!(script.urls(), [link.as_str(), engine.as_str()]);
+        // Nothing printed names the target or the tag.
+        let shown = format!("{found:?} {served:?} {:?}", served.identity);
+        for planted in [
+            TARGET_SENTINEL,
+            TAG_SENTINEL,
+            AIO_SENTINEL,
+            "192.168",
+            "://",
+        ] {
+            assert!(!shown.contains(planted), "{planted} in {shown}");
+        }
+
+        // A link that serves the video itself is its own target.
+        let proxy = aio_proxy_link();
+        let found = classify(&Script::always(206, &film), &addon, &proxy, None)
+            .await
+            .unwrap();
+        let Classified::SelfServed(inline) = &found else {
+            panic!("{found:?}");
+        };
+        assert_eq!(inline.target, proxy);
+        assert_eq!(inline.via, ServedVia::Link);
+        assert_eq!(inline.peer, None, "a transport that knows no address");
+        assert_eq!(inline.identity.etag, Some(digest), "the same tag");
+
+        // Only one quoted, strong tag is an identity.
+        let digest_of = |etags: &[&str]| {
+            let headers: Vec<(String, String)> = etags
+                .iter()
+                .map(|tag| ("etag".to_string(), tag.to_string()))
+                .collect();
+            strong_etag_digest(&headers)
+        };
+        assert_eq!(digest_of(&[tag.as_str()]), Some(digest));
+        assert_eq!(digest_of(&[&format!("  {tag} ")]), Some(digest), "trimmed");
+        assert_ne!(digest_of(&["\"another\""]), Some(digest));
+        for none in [
+            &[][..],
+            &["W/\"SENTINELetag\""][..],
+            &["w/\"SENTINELetag\""][..],
+            &["SENTINELetag"][..],
+            &["\"unterminated"][..],
+            &["\"a\"b\""][..],
+            &["\"bad\u{FFFD}byte\""][..],
+            &["\"one\"", "\"two\""][..],
+            &[""][..],
+        ] {
+            assert_eq!(digest_of(none), None, "{none:?}");
+        }
+    }
+
+    /// AIOStreams' playback route can charge for a download every time it
+    /// is asked. A stream it serves from that route itself would send every
+    /// seek back through it, so it is refused.
+    #[tokio::test]
+    async fn video_served_by_the_paid_playback_route_itself_is_refused() {
+        let (addon, link) = aio_addon();
+        let film = [
+            ("Content-Range", "bytes 0-0/21474836480"),
+            ("Content-Type", "video/x-matroska"),
+        ];
+        let refused = PlaybackError::Unsupported(Unsupported::SelfServed);
+
+        let script = Script::always(206, &film);
+        let err = classify(&script, &addon, &link, None).await.unwrap_err();
+        assert_eq!(err, refused);
+        assert_eq!(script.urls(), [link.as_str()]);
+
+        // Spelled the way AIOStreams' router would still accept, and
+        // reached through a redirect: the same route, the same answer.
+        for spelling in [
+            format!("{AIO}/API/V1/Debrid/Playback/{AIO_SENTINEL}/2"),
+            format!("{AIO}/api/v1/debrid/%70layback/{AIO_SENTINEL}/2"),
+        ] {
+            let script = Script::redirect(&spelling).on(&spelling, 206, &film);
+            let err = classify(&script, &addon, &link, None).await.unwrap_err();
+            assert_eq!(err, refused, "{spelling}");
+        }
+
+        // Redirecting off the route to where the video is stays fine.
+        let engine = format!("{AIO}/api/v1/engine/stream/token/Film.mkv");
+        let script = Script::redirect(&engine).on(&engine, 206, &film);
+        let found = classify(&script, &addon, &link, None).await;
+        assert!(matches!(found, Ok(Classified::SelfServed(_))), "{found:?}");
+    }
+
+    #[test]
+    fn a_content_range_is_plain_digits_in_order_inside_the_total() {
+        let range = |value: &str| {
+            content_range(&[("Content-Range".to_string(), value.to_string())])
+                .map(|(first, last, total)| (first, last, total.get()))
+        };
+        assert_eq!(range("bytes 0-0/1"), Some((0, 0, 1)));
+        assert_eq!(range("bytes 100-199/5000"), Some((100, 199, 5000)));
+        assert_eq!(range("BYTES  7-7/8 "), Some((7, 7, 8)));
+        assert_eq!(
+            range("bytes 0-18446744073709551614/18446744073709551615"),
+            Some((0, u64::MAX - 1, u64::MAX))
+        );
+        for bad in [
+            "bytes 5-4/10",
+            "bytes 0-10/10",
+            "bytes 0-9/0",
+            "bytes 0-9/*",
+            "bytes */10",
+            "bytes -9/10",
+            "bytes 0-/10",
+            "bytes 0-9",
+            "bytes +0-9/10",
+            "bytes 0-9/1e3",
+            "bytes 0 - 9/10",
+            "bytes 0-9/18446744073709551616",
+            "items 0-9/10",
+            "bytes=0-9/10",
+            "0-9/10",
+            "",
+        ] {
+            assert_eq!(range(bad), None, "{bad}");
+        }
+        let twice = [
+            ("content-range".to_string(), "bytes 0-9/10".to_string()),
+            ("Content-Range".to_string(), "bytes 0-9/10".to_string()),
+        ];
+        assert_eq!(content_range(&twice), None, "one header only");
     }
 
     #[tokio::test]
