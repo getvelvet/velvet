@@ -929,21 +929,27 @@ impl RelayRegistry {
     }
 
     /// A press of play at `pressed` on the relay `id`: take a hold on it,
-    /// and start its six hours again. `None` when it can no longer be
-    /// played. Done with the registry locked, like [`Self::release`], which
+    /// and start its six hours again. Preserve the reason an already
+    /// resolved relay ended, including for a late joiner on the same play.
+    /// Done with the registry locked, like [`Self::release`], which
     /// is what makes the two one step each (rule 10 of [`RelayEntry`]).
-    fn press(&mut self, id: &RelayId, pressed: Instant, now: Instant) -> Option<Arc<RelayEntry>> {
-        let entry = self.get(id, now)?;
+    fn press(
+        &mut self,
+        id: &RelayId,
+        pressed: Instant,
+        now: Instant,
+    ) -> Result<Arc<RelayEntry>, PlaybackError> {
+        let entry = self.get(id, now).ok_or(PlaybackError::Expired)?;
         {
             let mut state = entry.state();
-            if state.dead.is_some() {
-                return None;
+            if let Some(error) = state.dead {
+                return Err(error);
             }
             state.holds += 1;
             state.played = state.played.max(pressed);
             state.last_active = state.last_active.max(now);
         }
-        Some(entry)
+        Ok(entry)
     }
 
     /// Give back a hold on the relay `id`, when `held` is still the relay
@@ -1260,20 +1266,20 @@ impl Inner {
         self: &Arc<Self>,
         id: &RelayId,
         pressed: Instant,
-    ) -> Option<(AddonRelay, RelayHold)> {
+    ) -> Result<(AddonRelay, RelayHold), PlaybackError> {
         let entry = {
             // With the registry held, like a new relay: a press for an
             // addon that is being removed either sees it gone here, or
             // holds a relay that the removal then sweeps.
             let mut relays = self.relays();
-            let known = relays.entries.get(id)?;
+            let known = relays.entries.get(id).ok_or(PlaybackError::Expired)?;
             if !self.incarnation_live(&known.addon_id, known.incarnation) {
-                return None;
+                return Err(PlaybackError::AddonChanged);
             }
             relays.press(id, pressed, Instant::now())?
         };
         let hold = self.hold_on(&entry);
-        Some((entry.handle(&self.context()), hold))
+        Ok((entry.handle(&self.context()), hold))
     }
 
     /// The hold of a press that `entry` has just counted.
@@ -1304,7 +1310,7 @@ impl Inner {
                 return None;
             }
             let now = Instant::now();
-            relays.press(&relay.id, now, now)?
+            relays.press(&relay.id, now, now).ok()?
         };
         Some(self.hold_on(&entry))
     }
@@ -2132,7 +2138,7 @@ mod tests {
             assert!(registry.get(&entry.id, now).is_some(), "inside the window");
             assert!(!entry.retired());
         }
-        assert!(registry.press(&again.id, now, now).is_some());
+        assert!(registry.press(&again.id, now, now).is_ok());
 
         tokio::time::advance(window / 2).await;
         let now = Instant::now();
@@ -2142,7 +2148,10 @@ mod tests {
             assert!(registry.get(&entry.id, now).is_some(), "held");
         }
         assert!(
-            registry.press(&left.id, now, now).is_none(),
+            matches!(
+                registry.press(&left.id, now, now),
+                Err(PlaybackError::Expired)
+            ),
             "nothing presses a relay that is gone"
         );
 
@@ -2637,6 +2646,11 @@ mod tests {
             Commit::Ended
         ));
         assert_eq!(entry.state().dead, Some(PlaybackError::SourceChanged));
+        let now = Instant::now();
+        assert!(matches!(
+            registry.press(&entry.id, now, now),
+            Err(PlaybackError::SourceChanged)
+        ));
         assert_eq!(entry.state().etag, Some(tagged("\"a\"")), "never replaced");
 
         // Two first sightings at once: whichever is held against the relay

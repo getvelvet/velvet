@@ -1178,13 +1178,19 @@ class VelvetBrainClient(
             request,
             parse = { raw ->
                 val json = JSONObject(raw)
+                SeasonPlayback.attach(json)
                 val empty = (json.optJSONArray("candidates")?.length() ?: 0) == 0
                 val engineJson = if (empty) "" else StreamPayloads.prepareForEngine(json, engineMeta)
                 ResolvedStreams(raw, json, engineJson)
             },
             prefetch = prefetch,
+            picker = engineMeta?.unsolicited == false,
             done = done,
         )
+    }
+
+    internal fun forgetPrint(pin: SeasonPlayback.Remembered, done: (Result<Unit>) -> Unit) {
+        post(api, "/api/v1/pins/${pin.work}/clear", pin.clearBody(), parse = { Unit }, done = done)
     }
 
     internal fun stagePin(target: PinTarget, done: (Result<JSONObject>) -> Unit) {
@@ -1353,6 +1359,7 @@ class VelvetBrainClient(
         body: JSONObject,
         parse: (String) -> T,
         prefetch: Boolean = false,
+        picker: Boolean = false,
         done: (Result<T>) -> Unit,
     ): Call? {
         val url = BrainUrls.resolve(baseUrl, path)
@@ -1360,7 +1367,9 @@ class VelvetBrainClient(
             done(Result.failure(IOException("Bad brain URL")))
             return null
         }
-        val request = Request.Builder().url(url).post(body.toString().toRequestBody(JSON)).build()
+        val request = Request.Builder().url(url).post(body.toString().toRequestBody(JSON))
+            .apply { if (picker) header("X-Velvet-Picker", "1") }
+            .build()
         return execute(client, request, parse, prefetch = prefetch, done = done)
     }
 

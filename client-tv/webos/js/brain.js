@@ -1338,7 +1338,7 @@
     );
   };
 
-  BrainClient.prototype.resolveStreamsRaw = function (req) {
+  BrainClient.prototype.resolveStreamsRaw = function (req, picker) {
     var self = this;
     var deviceId = this.deviceProfile ? this.deviceProfile.device_id : undefined;
     var mediaId = req && req.media_id ? String(req.media_id) : "";
@@ -1350,11 +1350,19 @@
 
     return metaPromise.then(function (meta) {
       var payload = buildStreamResolvePayload(req || {}, meta, deviceId);
+      var headers = { "Content-Type": "application/json" };
+      if (picker) headers["X-Velvet-Picker"] = "1";
       return self.requestRaw("/api/v1/streams/resolve", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: headers,
         body: JSON.stringify(payload)
       });
+    });
+  };
+
+  BrainClient.prototype.forgetPrint = function (pin) {
+    return this.postJson("/api/v1/pins/" + pin.work + "/clear", {
+      cut: "default", expected: { pin_id: pin.id, revision: pin.revision }
     });
   };
 

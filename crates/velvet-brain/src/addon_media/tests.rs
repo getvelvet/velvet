@@ -1011,6 +1011,22 @@ async fn only_the_caller_that_started_a_play_releases_it() {
     assert_eq!(fixture.plays(), 0);
 }
 
+#[tokio::test]
+async fn cancellation_before_the_playhead_accepts_a_grant_releases_only_that_play() {
+    let fixture = Fixture::new(&["film"]).await;
+    let ticket = fixture.ticket(&fresh_title(), "film").await;
+    let first = fixture.press(&ticket, tv("living-room")).await.unwrap();
+    let second = fixture.press(&ticket, tv("bedroom")).await.unwrap();
+    let pending = fixture.media.pending_playback(&first);
+    fixture.media.pending_playback(&second).commit("watching");
+    drop(pending);
+    assert!(!fixture.opens(&first).await);
+    assert!(fixture.opens(&second).await);
+    assert_eq!(fixture.aio.asked("film"), 1);
+    fixture.media.release_playback("watching", None);
+    assert_eq!(fixture.plays(), 0);
+}
+
 /// A press that is given up while its play is starting leaves nothing
 /// behind: no place in the set, and no hold on the relay.
 #[tokio::test]

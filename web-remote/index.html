@@ -557,7 +557,7 @@
         </div>
         <div class="title-pin-row" id="title-pin-row" hidden>
           <span class="title-pin-label" id="title-pin-label">Pinned source pack</span>
-          <button type="button" class="text-button compact-link" id="title-pin-clear">Clear pin</button>
+          <button type="button" class="text-button compact-link" id="title-pin-clear">Forget print</button>
         </div>
       </div>
       <p class="title-hint no-tv-hint" id="title-play-hint" hidden></p>
@@ -586,12 +586,13 @@
       <button type="button" class="icon-button" data-close aria-label="Close sources"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
     <div class="sheet-body">
-      <div class="prints-dest" id="prints-dest" role="radiogroup" aria-label="Rank and play on" hidden>
+      <div class="prints-dest pref-segment" id="prints-dest" role="radiogroup" aria-label="Rank and play on" hidden>
         <button type="button" role="radio" aria-checked="true" data-dest="tv" id="prints-dest-tv">TV</button>
         <button type="button" role="radio" aria-checked="false" data-dest="here" id="prints-dest-here">This phone</button>
       </div>
       <p class="pair-hint" id="prints-hint">Every print your brain found, ranked for your TV. Pick one to play exactly that.</p>
       <p class="search-status" id="prints-status" role="status"></p>
+      <div class="prints-season" id="prints-season" hidden></div>
       <button type="button" class="text-button" id="prints-retry" hidden>Try again</button>
       <ul class="print-list" id="print-list"></ul>
     </div>

@@ -1263,6 +1263,7 @@ async fn dispatch(
                     media_id: play_media_id,
                     season: play_season,
                     episode: play_episode,
+                    season_pick: None,
                     stream_id: record
                         .request
                         .media

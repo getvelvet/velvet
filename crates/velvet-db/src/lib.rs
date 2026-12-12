@@ -35,6 +35,7 @@ pub use works::{
     ConnectionMembers, EpisodeHint, FranchiseSpine, IdentityMatch, IdentityQuery, LEGACY_NAMESPACE,
     MAX_RECALL_HOPS, MAX_SPINE_WORKS, MatchTier, NextUnit, NextUnitPolicy, RecallHits, RecallVia,
     RecallWork, ReconcileReport, Resolution, ResolvedWork, ResumePoint, SpineEntry, WorkSearchHit,
+    choose_alias,
 };
 
 const CONTINUE_RAIL_LIMIT: usize = 24;
@@ -113,7 +114,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// positive signed 32-bit SQLite `user_version`.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x5605;
+const SCHEMA_EPOCH: i64 = 0x5606;
 const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
 
 /// Number of pre-migration database snapshots (`<db>.pre-<epoch>`) retained

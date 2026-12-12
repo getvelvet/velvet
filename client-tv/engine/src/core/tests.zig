@@ -7442,3 +7442,32 @@ test "Feed keeps old IDs and page order across repeated buffer growth" {
     try std.testing.expectEqual(@as(usize, 1901), app.gridCount());
     try std.testing.expectEqualStrings("movie:1900", app.gridItem(1900).?.id);
 }
+
+test "source picker keeps season evidence on its row and forgets only the displayed revision" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setStreamsJson(
+        \\{"unsolicited":true,"media_id":"series:1","resolve_id":99,"can_forget_print":true,
+        \\ "candidates":[{"id":"a","season_line":"Remembered · E2–E5 · 5/5 aired files"},{"id":"b","season_line":"E3 missing"}]}
+    );
+    try std.testing.expect(app.source_picker.hasSeasonLine());
+    try std.testing.expect(app.source_picker.canForgetPrint());
+    app.onDpad(.down);
+    const idx = app.source_picker.selected_idx;
+    try std.testing.expectEqualStrings("E3 missing", app.source_picker.response.?.candidates[idx].season_line.?);
+    drainCmds(&app);
+    app.onDpad(.long_select);
+    const cmd = app.popCommand() orelse return error.ExpectedForget;
+    defer alloc.free(cmd);
+    try std.testing.expectEqualStrings("{\"cmd\":\"forget_print\",\"resolve_id\":99}", cmd);
+    try std.testing.expect(!app.source_picker.open);
+    try app.setStreamsJson(
+        \\{"unsolicited":true,"resolve_id":100,"candidates":[{"id":"film"}]}
+    );
+    drainCmds(&app);
+    app.onDpad(.long_select);
+    try std.testing.expect(!app.source_picker.hasSeasonLine());
+    try std.testing.expect(app.source_picker.open);
+    try std.testing.expect(app.popCommand() == null);
+}

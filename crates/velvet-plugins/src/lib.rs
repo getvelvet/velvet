@@ -2536,6 +2536,7 @@ impl PluginHost {
                         addons::Played::Relay(id) => self
                             .inner
                             .press_relay(id, pressed)
+                            .ok()
                             .map(|(relay, hold)| Found::Relay(relay, hold)),
                     }
                 }
@@ -2603,10 +2604,7 @@ impl PluginHost {
                     // again, and holds it. A relay that ended while the
                     // attempt was flying is not handed out.
                     addons::Played::Relay(id) => {
-                        let (relay, hold) = self
-                            .inner
-                            .press_relay(&id, pressed)
-                            .ok_or(PlaybackError::AddonChanged)?;
+                        let (relay, hold) = self.inner.press_relay(&id, pressed)?;
                         Found::Relay(relay, hold)
                     }
                 }
@@ -3736,9 +3734,7 @@ impl PluginHost {
                         "resolved download link is already expired".into(),
                     ))
                 } else if !selector.verify(&selected) {
-                    Err(DebridFailure::Host(
-                        "served file does not match the exact selection".into(),
-                    ))
+                    Err(DebridFailure::SelectionMismatch)
                 } else {
                     Ok(ResolvedPlayback {
                         direct_url: file.direct_url,

@@ -234,6 +234,7 @@ async fn quarantine(
         .quarantine_print_file(work, report, req.reason)
         .await
         .map_err(pin_error)?;
+    state.seasons.forget_report(work);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -249,6 +250,7 @@ async fn forgive(
         .forgive_print_file(work, &identity)
         .await
         .map_err(pin_error)?;
+    state.seasons.forget_report(work);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -273,6 +275,7 @@ pub(crate) fn conflict() -> ApiError {
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct StageCaller {
+    generation: u64,
     owner: Option<String>,
     viewer: Option<String>,
     peer: IpAddr,
@@ -293,6 +296,7 @@ impl StageCaller {
             claimed
         };
         Some(Self {
+            generation: state.plugins.credential_generation(),
             owner: principal.enrolled().then(|| principal.id.clone()),
             viewer: crate::playhead::tv_viewer(state, tv),
             peer: peer?,
@@ -411,6 +415,10 @@ impl Stage {
         Instant::now() < self.deadline && self.primary.expires_at.is_none_or(|at| at > Utc::now())
     }
 
+    fn current(&self, state: &BrainState) -> bool {
+        self.fresh() && self.caller.generation == state.plugins.credential_generation()
+    }
+
     pub async fn commit(
         self,
         state: &BrainState,
@@ -427,7 +435,7 @@ impl Stage {
     > {
         let hit = &self.hit;
         let spec = &hit.pin.spec;
-        if !self.fresh()
+        if !self.current(state)
             || hit.pin.work_id != confirm.work_id
             || hit.unit != confirm.target
             || hit.selection() != confirm.selection
@@ -436,7 +444,7 @@ impl Stage {
             || candidate.veto != 0
             || candidate.direct_url.is_some()
             || candidate.debrid_provider.as_ref() != Some(&spec.provider_id)
-            || candidate.file_idx != Some(hit.file.file_idx)
+            || candidate.file_idx != hit.file.torrent_index()
             || candidate.size_bytes != hit.file.byte_length
             || candidate
                 .filename
@@ -463,7 +471,7 @@ impl Stage {
         // A fresh, server-chosen binding forces the DB to check the active revision
         // instead of resuming a previous selection after a replacement.
         let binding = Uuid::new_v4().to_string();
-        if !self.fresh() {
+        if !self.current(state) {
             return Err(conflict());
         }
         let bound = state
@@ -478,7 +486,7 @@ impl Stage {
             )
             .await
             .map_err(|_| conflict())?;
-        if !self.fresh() || bound.pin.spec.provider_id != spec.provider_id {
+        if !self.current(state) || bound.pin.spec.provider_id != spec.provider_id {
             return Err(conflict());
         }
         state
@@ -486,7 +494,7 @@ impl Stage {
             .finish_print_pin_play(confirm.work_id, &binding)
             .await
             .map_err(|_| conflict())?;
-        if !self.fresh() {
+        if !self.current(state) {
             return Err(conflict());
         }
         let playback = velvet_plugins::ResolvedPlayback {
@@ -527,7 +535,9 @@ async fn resolve(
         .flatten();
     let response = match resolve_pin(&state, work, req, lan, peer, owner, &base).await {
         Ok(mut response) => {
-            if let Some(caller) = caller {
+            if let Some(caller) = caller
+                && caller.generation == state.plugins.credential_generation()
+            {
                 PlayStages::insert(&state, caller, &mut response);
             }
             // A staging client cannot consume a link without a handle.
@@ -799,7 +809,7 @@ pub(crate) fn normalize_hash(hash: &str) -> Option<String> {
     Some(hex::encode(out))
 }
 
-fn normalize_path(raw: &str) -> Option<String> {
+pub(crate) fn normalize_path(raw: &str) -> Option<String> {
     if raw.len() > MAX_PATH_BYTES || raw.chars().any(char::is_control) {
         return None;
     }
@@ -931,6 +941,7 @@ fn classify(
         }
     }
     Ok(PinFile {
+        path_only: false,
         file_idx: file.file_idx,
         file_path: path,
         byte_length: file.byte_length,
@@ -1021,7 +1032,7 @@ fn is_disc_internal(path: &str) -> bool {
     })
 }
 
-fn is_noise(path: &str) -> bool {
+pub(crate) fn is_noise(path: &str) -> bool {
     if !is_video(path) || is_disc_internal(path) {
         return true;
     }
@@ -1279,6 +1290,53 @@ fn only_one<T: Copy + PartialEq>(
         .ok_or(())
 }
 
+/// Preserve explicit season labels for the planner. It applies the
+/// canonical crosswalk before admitting any episode to a learned pin.
+pub(crate) fn episode_span(path: &str) -> Option<(UnitSpan, f64)> {
+    let Placement::Direct(span, confidence) =
+        infer_placement(path, NumberingScheme::CourRelative, None)?
+    else {
+        return None;
+    };
+    if confidence < 0.9 {
+        return None;
+    }
+    // Let the caller exclude every unit covered by a combined file,
+    // including ranges whose second E-number starts at a token boundary.
+    if span.unit_start != span.unit_end {
+        return Some((span, confidence));
+    }
+    // Explicit season labels normally win over secondary title fields in
+    // the manual curator. For automatic learning an independent E-number
+    // or absolute field must not point at different bytes.
+    let name = path
+        .rsplit('/')
+        .next()?
+        .rsplit_once('.')?
+        .0
+        .to_ascii_lowercase();
+    let stem = untagged_stem(&name)?;
+    let range = (span.unit_start, span.unit_end);
+    let disagrees = token_offsets(&name, 'e')
+        .filter(|s| s.starts_with(|ch: char| ch.is_ascii_digit()))
+        .any(|s| range_with_tail(s).is_none_or(|(other, _)| other != range))
+        || anchored_tokens(&stem).any(|s| anchored_range(s) != Some(range));
+    if disagrees {
+        return None;
+    }
+    for suffix in token_offsets(&name, 's') {
+        let Some((season, suffix)) = number(suffix) else {
+            continue;
+        };
+        if let Some(ep) = suffix.strip_prefix('e')
+            && (u16::try_from(season).ok() != span.season_num || range_with_tail(ep)?.0 != range)
+        {
+            return None;
+        }
+    }
+    Some((span, confidence))
+}
+
 fn infer_placement(
     path: &str,
     scheme: NumberingScheme,
@@ -1519,7 +1577,7 @@ async fn hedged_exact(
     }
 }
 
-fn upstream_error(message: &'static str) -> ApiError {
+pub(crate) fn upstream_error(message: &'static str) -> ApiError {
     coded_error(StatusCode::BAD_GATEWAY, "PIN_PROVIDER_ERROR", message, None)
 }
 
@@ -1546,209 +1604,12 @@ impl ExactResolver for PluginExact<'_> {
         Box::pin(async move {
             let identity = hit.identity();
             let provider = hit.pin.spec.provider_id.as_str();
-            let budget = &self.state.preflight.budget;
-            let plugins = &self.state.plugins;
-            let priority = if self.credits_window {
-                Priority::Background
+            let mode = if self.credits_window {
+                ExactMode::Credits
             } else {
-                Priority::Interactive
+                ExactMode::Resume
             };
-            let acquire_permit = |cost: f64| async move {
-                budget
-                    .acquire(
-                        &[provider],
-                        priority,
-                        cost,
-                        Instant::now() + Duration::from_millis(500),
-                    )
-                    .await
-                    .map_err(|_| {
-                        coded_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "PIN_PROVIDER_BUSY",
-                            "provider resolution budget unavailable",
-                            None,
-                        )
-                    })
-            };
-            let mut permit = acquire_permit(
-                f64::from(plugins.resolve_allowance(provider)) + f64::from(provider == "torbox"),
-            )
-            .await?;
-            let mut spent = 0.0;
-            if provider == "torbox" {
-                let (inventory, meter) =
-                    plugins.inspect_debrid(provider, &identity.info_hash).await;
-                spent += f64::from(meter.requests);
-                if meter.rate_limited {
-                    budget.penalize(
-                        provider,
-                        meter.retry_after.unwrap_or(Duration::from_secs(30)),
-                    );
-                }
-                if meter.monthly_limit {
-                    permit.settle(spent);
-                    return Err(crate::http::torbox_monthly_limit());
-                }
-                let verified = inventory.ok().is_some_and(|inventory| {
-                    let mut files = inventory
-                        .files
-                        .iter()
-                        .filter(|file| file.file_path == identity.file_path);
-                    inventory.complete
-                        && files
-                            .next()
-                            .is_some_and(|file| file.byte_length == identity.byte_length)
-                        && files.next().is_none()
-                });
-                if !verified {
-                    permit.settle(spent);
-                    return Err(upstream_error(
-                        "TorBox inventory did not verify the selected file",
-                    ));
-                }
-            }
-            let file_path = normalize_path(&identity.file_path)
-                .ok_or_else(|| upstream_error("stored pin has an invalid file path"))?;
-            let pm_id = hit
-                .file
-                .provider_file_id
-                .clone()
-                .or_else(|| Some(identity.file_path.clone()));
-            let selector = velvet_plugins::FileSelector::Exact {
-                file_idx: (provider == "realdebrid").then_some(hit.file.file_idx),
-                provider_file_id: match provider {
-                    "premiumize" => pm_id.clone(),
-                    "realdebrid" => hit.file.provider_file_id.clone(),
-                    _ => None,
-                },
-                file_path: Some(file_path.clone()),
-                byte_length: Some(identity.byte_length),
-            };
-            let hash = identity.info_hash.as_str();
-            let resolve_exact = async |selector: &velvet_plugins::FileSelector| {
-                if self.credits_window {
-                    plugins
-                        .resolve_existing_debrid_on(provider, hash, selector)
-                        .await
-                } else {
-                    plugins.resolve_debrid_on(provider, hash, selector).await
-                }
-            };
-            let record_attempt = |outcome: &velvet_plugins::DebridResolveOutcome,
-                                  spent: &mut f64,
-                                  monthly_limit: &mut bool,
-                                  rate_limited: &mut bool| {
-                *spent += f64::from(outcome.meter.requests);
-                if outcome.meter.rate_limited
-                    || matches!(
-                        outcome.result,
-                        Err(velvet_plugins::DebridFailure::RateLimited { .. })
-                    )
-                {
-                    *rate_limited = true;
-                    budget.penalize(
-                        provider,
-                        outcome.meter.retry_after.unwrap_or(Duration::from_secs(30)),
-                    );
-                }
-                if outcome.meter.monthly_limit {
-                    *monthly_limit = true;
-                }
-            };
-            let mut monthly_limit = false;
-            let mut rate_limited = false;
-            let mut outcome = resolve_exact(&selector).await;
-            record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
-            if !monthly_limit
-                && !rate_limited
-                && provider == "premiumize"
-                && matches!(
-                    outcome.result,
-                    Err(velvet_plugins::DebridFailure::NoMatchingFile)
-                )
-                && pm_id.as_deref().is_some_and(|id| !id.starts_with('/'))
-            {
-                // Older Premiumize v2 components (6218e93) compare provider_file_id
-                // against the raw path, which may include a leading slash.
-                // Settle the spent permit and acquire a fresh one so retries never
-                // exceed their prepaid budget or bypass a provider cooldown.
-                permit.settle(spent);
-                spent = 0.0;
-                permit = acquire_permit(f64::from(plugins.resolve_allowance(provider))).await?;
-                let with_slash = velvet_plugins::FileSelector::Exact {
-                    file_idx: None,
-                    provider_file_id: Some(format!("/{file_path}")),
-                    file_path: Some(file_path.clone()),
-                    byte_length: Some(identity.byte_length),
-                };
-                outcome = resolve_exact(&with_slash).await;
-                record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
-            }
-            if !monthly_limit
-                && !rate_limited
-                && provider == "realdebrid"
-                && matches!(
-                    outcome.result,
-                    Err(velvet_plugins::DebridFailure::Unsupported)
-                )
-                && outcome.meter.requests == 0
-            {
-                // RD v2 components without stable torrent ordering refuse the
-                // index before making any request. The other fields still
-                // identify the exact file on those components.
-                let velvet_plugins::FileSelector::Exact {
-                    provider_file_id,
-                    file_path,
-                    byte_length,
-                    ..
-                } = selector
-                else {
-                    unreachable!();
-                };
-                let by_path = velvet_plugins::FileSelector::Exact {
-                    file_idx: None,
-                    provider_file_id: provider_file_id.clone(),
-                    file_path: file_path.clone(),
-                    byte_length,
-                };
-                outcome = resolve_exact(&by_path).await;
-                record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
-                let rd_legacy_miss = matches!(
-                    outcome.result,
-                    Err(velvet_plugins::DebridFailure::NoMatchingFile)
-                ) || (self.credits_window && outcome.meter.mutation_blocked);
-                if !monthly_limit
-                    && !rate_limited
-                    && rd_legacy_miss
-                    && provider_file_id.is_none()
-                    && let Some(one_based) = hit.file.file_idx.checked_add(1)
-                {
-                    // Older RD v2 components (6218e93) require provider_file_id even when
-                    // file_path + byte_length are supplied (and in credits_window mode the
-                    // blocked addMagnet fallback sets `mutation_blocked`); settle and
-                    // re-acquire so the retry stays within budget and respects cooldowns.
-                    permit.settle(spent);
-                    spent = 0.0;
-                    permit = acquire_permit(f64::from(plugins.resolve_allowance(provider))).await?;
-                    let with_rd_id = velvet_plugins::FileSelector::Exact {
-                        file_idx: None,
-                        provider_file_id: Some(one_based.to_string()),
-                        file_path,
-                        byte_length,
-                    };
-                    outcome = resolve_exact(&with_rd_id).await;
-                    record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
-                }
-            }
-            permit.settle(spent);
-            if monthly_limit {
-                return Err(crate::http::torbox_monthly_limit());
-            }
-            let cleanup = outcome.take_cleanup();
-            let file = outcome
-                .result
-                .map_err(|_| upstream_error("provider could not resolve the selected file"))?;
+            let (file, cleanup) = exact_playback(self.state, hit, mode).await?;
             let expires_at = file
                 .expires_at_epoch
                 .and_then(|epoch| i64::try_from(epoch).ok())
@@ -1765,6 +1626,267 @@ impl ExactResolver for PluginExact<'_> {
             })
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExactMode {
+    Credits,
+    Resume,
+    Season,
+}
+
+/// All pin entry points use the same provider-specific exact selectors,
+/// metering and compatibility retries. None may guess an episode or file.
+pub(crate) async fn exact_playback(
+    state: &BrainState,
+    hit: &PinHit,
+    mode: ExactMode,
+) -> Result<
+    (
+        velvet_plugins::ResolvedPlayback,
+        Option<velvet_plugins::CreatedTorrentGuard>,
+    ),
+    ApiError,
+> {
+    let identity = hit.identity();
+    let provider = hit.pin.spec.provider_id.as_str();
+    let budget = &state.preflight.budget;
+    let plugins = &state.plugins;
+    let started = Utc::now();
+    let credits_window = mode == ExactMode::Credits;
+    // A season play rechecks its own inventory before reaching here.
+    // The provider must still return an exact path and byte count,
+    // including when the inventory came from the saved pin.
+    let inspect = provider == "torbox" && mode != ExactMode::Season;
+    let priority = if credits_window {
+        Priority::Background
+    } else {
+        Priority::Interactive
+    };
+    let acquire_permit = |cost: f64| async move {
+        budget
+            .acquire(
+                &[provider],
+                priority,
+                cost,
+                Instant::now() + Duration::from_millis(500),
+            )
+            .await
+            .map_err(|_| {
+                coded_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PIN_PROVIDER_BUSY",
+                    "provider resolution budget unavailable",
+                    None,
+                )
+            })
+    };
+    let mut permit =
+        acquire_permit(f64::from(plugins.resolve_allowance(provider)) + f64::from(inspect)).await?;
+    let mut spent = 0.0;
+    if inspect {
+        let (inventory, meter) = plugins.inspect_debrid(provider, &identity.info_hash).await;
+        spent += f64::from(meter.requests);
+        if meter.rate_limited {
+            budget.penalize(
+                provider,
+                meter.retry_after.unwrap_or(Duration::from_secs(30)),
+            );
+        }
+        if meter.monthly_limit {
+            permit.settle(spent);
+            return Err(crate::http::torbox_monthly_limit());
+        }
+        let verified = inventory.ok().is_some_and(|inventory| {
+            let mut files = inventory
+                .files
+                .iter()
+                .filter(|file| file.file_path == identity.file_path);
+            inventory.complete
+                && files
+                    .next()
+                    .is_some_and(|file| file.byte_length == identity.byte_length)
+                && files.next().is_none()
+        });
+        if !verified {
+            permit.settle(spent);
+            return Err(upstream_error(
+                "TorBox inventory did not verify the selected file",
+            ));
+        }
+    }
+    let file_path = normalize_path(&identity.file_path)
+        .ok_or_else(|| upstream_error("stored pin has an invalid file path"))?;
+    let pm_id = hit
+        .file
+        .provider_file_id
+        .clone()
+        .or_else(|| Some(identity.file_path.clone()));
+    let selector = velvet_plugins::FileSelector::Exact {
+        file_idx: hit.file.torrent_index().filter(|_| {
+            provider == "realdebrid"
+                || (mode == ExactMode::Season && !matches!(provider, "torbox" | "premiumize"))
+        }),
+        provider_file_id: match provider {
+            "premiumize" => pm_id.clone(),
+            "realdebrid" => hit.file.provider_file_id.clone(),
+            _ if mode == ExactMode::Season => hit.file.provider_file_id.clone(),
+            _ => None,
+        },
+        file_path: Some(file_path.clone()),
+        byte_length: Some(identity.byte_length),
+    };
+    let hash = identity.info_hash.as_str();
+    let resolve_exact = async |selector: &velvet_plugins::FileSelector| {
+        if credits_window {
+            plugins
+                .resolve_existing_debrid_on(provider, hash, selector)
+                .await
+        } else {
+            plugins.resolve_debrid_on(provider, hash, selector).await
+        }
+    };
+    let record_attempt = |outcome: &velvet_plugins::DebridResolveOutcome,
+                          spent: &mut f64,
+                          monthly_limit: &mut bool,
+                          rate_limited: &mut bool| {
+        *spent += f64::from(outcome.meter.requests);
+        if outcome.meter.rate_limited
+            || matches!(
+                outcome.result,
+                Err(velvet_plugins::DebridFailure::RateLimited { .. })
+            )
+        {
+            *rate_limited = true;
+            budget.penalize(
+                provider,
+                outcome.meter.retry_after.unwrap_or(Duration::from_secs(30)),
+            );
+        }
+        if outcome.meter.monthly_limit {
+            *monthly_limit = true;
+        }
+    };
+    let mut monthly_limit = false;
+    let mut rate_limited = false;
+    let mut outcome = resolve_exact(&selector).await;
+    record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
+    if !monthly_limit
+        && !rate_limited
+        && provider == "premiumize"
+        && matches!(
+            outcome.result,
+            Err(velvet_plugins::DebridFailure::NoMatchingFile)
+        )
+        && pm_id.as_deref().is_some_and(|id| !id.starts_with('/'))
+    {
+        // Older Premiumize v2 components (6218e93) compare provider_file_id
+        // against the raw path, which may include a leading slash.
+        // Settle the spent permit and acquire a fresh one so retries never
+        // exceed their prepaid budget or bypass a provider cooldown.
+        permit.settle(spent);
+        spent = 0.0;
+        permit = acquire_permit(f64::from(plugins.resolve_allowance(provider))).await?;
+        let with_slash = velvet_plugins::FileSelector::Exact {
+            file_idx: None,
+            provider_file_id: Some(format!("/{file_path}")),
+            file_path: Some(file_path.clone()),
+            byte_length: Some(identity.byte_length),
+        };
+        outcome = resolve_exact(&with_slash).await;
+        record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
+    }
+    if !monthly_limit
+        && !rate_limited
+        && !hit.file.path_only
+        && provider == "realdebrid"
+        && matches!(
+            outcome.result,
+            Err(velvet_plugins::DebridFailure::Unsupported)
+        )
+        && outcome.meter.requests == 0
+    {
+        // RD v2 components without stable torrent ordering refuse the
+        // index before making any request. The other fields still
+        // identify the exact file on those components.
+        let velvet_plugins::FileSelector::Exact {
+            provider_file_id,
+            file_path,
+            byte_length,
+            ..
+        } = selector
+        else {
+            unreachable!();
+        };
+        let by_path = velvet_plugins::FileSelector::Exact {
+            file_idx: None,
+            provider_file_id: provider_file_id.clone(),
+            file_path: file_path.clone(),
+            byte_length,
+        };
+        outcome = resolve_exact(&by_path).await;
+        record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
+        let rd_legacy_miss = matches!(
+            outcome.result,
+            Err(velvet_plugins::DebridFailure::NoMatchingFile)
+        ) || (credits_window && outcome.meter.mutation_blocked);
+        if !monthly_limit
+            && !rate_limited
+            && rd_legacy_miss
+            && provider_file_id.is_none()
+            && let Some(one_based) = hit.file.file_idx.checked_add(1)
+        {
+            // Older RD v2 components (6218e93) require provider_file_id even when
+            // file_path + byte_length are supplied (and in credits_window mode the
+            // blocked addMagnet fallback sets `mutation_blocked`); settle and
+            // re-acquire so the retry stays within budget and respects cooldowns.
+            permit.settle(spent);
+            spent = 0.0;
+            permit = acquire_permit(f64::from(plugins.resolve_allowance(provider))).await?;
+            let with_rd_id = velvet_plugins::FileSelector::Exact {
+                file_idx: None,
+                provider_file_id: Some(one_based.to_string()),
+                file_path,
+                byte_length,
+            };
+            outcome = resolve_exact(&with_rd_id).await;
+            record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
+        }
+    }
+    permit.settle(spent);
+    if monthly_limit {
+        return Err(crate::http::torbox_monthly_limit());
+    }
+    let cleanup = outcome.take_cleanup();
+    if mode == ExactMode::Season {
+        crate::http::note_debrid_availability(state, provider, hash, started, &outcome);
+    }
+    let file = outcome.result.map_err(|err| {
+        use velvet_plugins::DebridFailure;
+        if mode == ExactMode::Season
+            && matches!(
+                err,
+                DebridFailure::NoMatchingFile | DebridFailure::SelectionMismatch
+            )
+        {
+            coded_error(
+                StatusCode::CONFLICT,
+                "PIN_CONFLICT",
+                "This print has changed. Choose a source again.",
+                None,
+            )
+        } else if rate_limited {
+            coded_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PIN_PROVIDER_BUSY",
+                "The provider is busy. Try again shortly.",
+                None,
+            )
+        } else {
+            upstream_error("provider could not resolve the selected file")
+        }
+    })?;
+    Ok((file, cleanup))
 }
 
 fn allowed_link(raw: &str) -> bool {
@@ -2631,6 +2753,15 @@ mod tests {
             .unwrap();
         assert_eq!(reply.headers()[header::CACHE_CONTROL], "private, no-store");
         let provisional: PinResolveResponse = reply.json().await.unwrap();
+        // Season playback must also handle an indexed pin on Premiumize,
+        // which verifies paths and lengths but has no torrent positions.
+        let (season, _) = exact_playback(&state, &provisional.pin_hit, ExactMode::Season)
+            .await
+            .unwrap_or_else(|_| panic!("indexed Premiumize pin must resolve by path"));
+        let served = season.selected.unwrap();
+        assert_eq!(served.file_path.as_deref(), Some("Pack/E01.mkv"));
+        assert_eq!(served.byte_length, 500);
+        assert_eq!(served.file_idx, None);
         assert_eq!(
             provisional.primary.as_ref().unwrap().direct_url,
             format!("https://cdn.example/{HASH}")
@@ -2765,6 +2896,7 @@ mod tests {
         let (state, _) = test_brain(dir.path()).await;
         tokio::time::pause();
         let caller = || StageCaller {
+            generation: state.plugins.credential_generation(),
             owner: Some("tv:fixture".into()),
             viewer: Some("viewer".into()),
             peer: "192.168.1.2".parse().unwrap(),
@@ -2944,6 +3076,7 @@ mod tests {
         let (abandoned, _) = stage().await;
         let peer = "127.0.0.1".parse().unwrap();
         let caller = StageCaller {
+            generation: state.plugins.credential_generation(),
             owner: None,
             viewer: crate::playhead::tv_viewer(&state, None),
             peer,

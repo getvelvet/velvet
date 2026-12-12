@@ -309,8 +309,6 @@ class MainActivity :
     private var pendingInitialArtPlan: List<ArtRequest>? = null
     private var playbackOutcomeReported = false
     private var playbackFirstFrameTtffMs: Long? = null
-    private var playbackActiveWatchMs = 0L
-    private var playbackLastActiveTickMs = 0L
 
     /**
      * A Play Next press or countdown expiry captured at commit time (Sol B1/B4), scoped to the
@@ -2062,6 +2060,7 @@ class MainActivity :
             is EngineCommand.PrefetchFocus -> prefetchFocus(command)
             is EngineCommand.FetchStreams -> fetchStreams(command)
             is EngineCommand.PlayStream -> playStream(command)
+            is EngineCommand.ForgetPrint -> forgetPrint(command.resolveId)
             is EngineCommand.PlayTrailer -> playTrailer(command)
             EngineCommand.StopTrailer -> {
                 trailerRequested = false
@@ -4016,6 +4015,7 @@ class MainActivity :
                 generation,
                 startSecs,
                 pin = confirmingPin,
+                manualChoice = streamId != null,
                 pickerJson = resolved.engineJson,
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 suppressAutoSkip = startSecs > 0.0,
@@ -4120,6 +4120,66 @@ class MainActivity :
         }
     }
 
+    /** Refresh this episode's picker after a conflict, including a Brain restart.
+     * A new list must never start a replacement on its own. */
+    private fun refreshRejectedPrint(context: PlayContext, startSecs: Double) {
+        clearPreparedPlay()
+        playbackQueue?.forgetPreResolved()
+        sources = null
+        val generation = ++sourcesGeneration
+        val play = playGeneration
+        sourcesPending = true
+        fun unavailable() {
+            showNotice("Could not refresh this episode. Open Sources again.")
+        }
+        resolveContext(
+            context,
+            requestId = null,
+            // Give the explicit picker its normal inventory budget. The reply
+            // is unsolicited only from the engine's point of view.
+            unsolicited = false,
+            overVideo = playback.mode == VelvetPlaybackController.Mode.MEDIA,
+            isCurrent = {
+                // A voice overlay can pause without stopping. Settle only our
+                // own request, even when its reply cannot open a picker.
+                val current = generation == sourcesGeneration
+                if (current) sourcesPending = false
+                current && resumed && play == playGeneration
+            },
+            done = { resolveId, target, resolved ->
+                if (resolved.engineJson.isEmpty()) {
+                    unavailable()
+                } else {
+                    sources = ResolvedSourceSet(resolveId, target, resolved.json, startSecs)
+                    pickerMayBeOpen = true
+                    sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
+                    engine?.setStreamsJson(JSONObject(resolved.engineJson).apply {
+                        remove("auto_play")
+                        put("unsolicited", true)
+                    }.toString())
+                }
+            },
+            failed = { unavailable() },
+        )
+    }
+
+    private fun forgetPrint(resolveId: Long) {
+        val set = sources?.takeIf { it.resolveId == resolveId } ?: return
+        val pin = SeasonPlayback.remembered(set.response) ?: return
+        closeEnginePicker()
+        sources = null
+        brain.forgetPrint(pin) { result ->
+            if (result.isSuccess) {
+                clearPreparedPlay()
+                discardStage()
+                playbackQueue?.forgetPreResolved()
+                showNotice("Print forgotten")
+            } else {
+                showNotice("Couldn’t forget this print. Open Sources again.")
+            }
+        }
+    }
+
     private fun playStream(command: EngineCommand.PlayStream) {
         if (!resumed) {
             cancelPending()
@@ -4176,6 +4236,7 @@ class MainActivity :
                 generation,
                 startAt,
                 badge = command.badge,
+                manualChoice = true,
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 protectedSkipOffsetSecs = protectedSkipOffsetSecs,
             )
@@ -4205,6 +4266,7 @@ class MainActivity :
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
         pin: CreditsPin? = null,
         pickerJson: String = "",
+        manualChoice: Boolean = false,
     ) {
         fun start(
             url: String,
@@ -4268,7 +4330,13 @@ class MainActivity :
                 startSecs = startAtSecs,
                 skipHeadBytes = ignitionHints.skipHeadBytes,
                 resumeByteOffset = ignitionHints.resumeByteOffset,
-            ).apply { if (confirming != null) put("confirm_pre_resolved", confirming.confirmation()) },
+                manualChoice = manualChoice,
+            ).apply {
+                if (confirming != null) {
+                    if (!SeasonPlayback.bound(candidate)) remove("season_choice")
+                    put("confirm_pre_resolved", confirming.confirmation())
+                }
+            },
         ) { result ->
             val cancelled = pin != null && confirmingPin !== pin
             pin?.release(brain::releasePlaybackLease)
@@ -4281,22 +4349,36 @@ class MainActivity :
                 return@playStream
             }
             val url = playResponse?.let { StreamPayloads.playableUrl(it) }
-            val acknowledged = confirming != null && playResponse?.has("pin_hit") == true
-            val headers = if (acknowledged && url != null) confirming?.headers(playResponse, url) else null
-            val invalidBinding = acknowledged && (headers == null || !confirming.acknowledged(playResponse) ||
-                playbackQueue?.let { pinScope(it, todayProvider()) } != confirming.scope)
-            if (confirming != null && (url == null || invalidBinding)) {
+            val bound = SeasonPlayback.bound(candidate)
+            val acknowledged = (confirming != null || bound) && playResponse?.has("pin_hit") == true
+            val headers = if (acknowledged && url != null) CreditsPin.headers(playResponse, url) else null
+            val invalidBinding = when {
+                confirming != null -> (bound && !acknowledged) || (acknowledged &&
+                    (headers == null || !confirming.acknowledged(playResponse) ||
+                        playbackQueue?.let { pinScope(it, todayProvider()) } != confirming.scope))
+                bound -> headers == null || playResponse == null || !SeasonPlayback.acknowledged(candidate, playResponse, context)
+                else -> false
+            }
+            // Even an unbound learning offer can become stale after an account
+            // change. No other source from that list may spend a playback grab.
+            val conflict = (result.exceptionOrNull() as? BrainHttpFailure)?.code == "PIN_CONFLICT"
+            if (conflict || ((confirming != null || bound) && (url == null || invalidBinding))) {
                 // An ambiguous commit must not re-roll another file or acquire another playhead.
                 lease?.release(brain::releasePlaybackLease)
                 cancelPendingPlay()
                 forcedWatchedSession = null
                 closeResumePromptOverlay()
-                if (pickerJson.isNotEmpty()) {
-                    pickerMayBeOpen = true
-                    sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
-                    engine?.setStreamsJson(JSONObject(pickerJson).apply { remove("auto_play") }.toString())
+                if (conflict) {
+                    showNotice("This choice has changed. Choose a source again.")
+                    refreshRejectedPrint(context, startAtSecs)
+                } else {
+                    if (pickerJson.isNotEmpty()) {
+                        pickerMayBeOpen = true
+                        sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
+                        engine?.setStreamsJson(JSONObject(pickerJson).apply { remove("auto_play") }.toString())
+                    }
+                    showNotice("Could not confirm the pinned episode. Choose a source.")
                 }
-                showNotice("Could not confirm the pinned episode. Choose a source.")
                 return@playStream
             }
             if (url != null) {
@@ -4386,8 +4468,6 @@ class MainActivity :
         playbackStartElapsedMs = SystemClock.elapsedRealtime()
         playbackOutcomeReported = false
         playbackFirstFrameTtffMs = null
-        playbackActiveWatchMs = 0L
-        playbackLastActiveTickMs = 0L
         lastSegmentPhase = -1
         lastSegmentVersion = -1
         playbackOverlaySkipVisible = false
@@ -4851,7 +4931,7 @@ class MainActivity :
         val queue = if (existing != null && MediaIds.normalize(existing.seriesId) == MediaIds.normalize(context.mediaId)) {
             existing.advanceTo(context, streamUrl)
         } else {
-            PlaybackSeriesQueue(context, tmdbId)
+            PlaybackSeriesQueue(context, tmdbId, SystemClock::elapsedRealtime)
         }
         queue.suppressAutoSkip = suppressAutoSkip
         playbackQueue = queue
@@ -5179,8 +5259,9 @@ class MainActivity :
         val target = PinTarget.from(pre.context) ?: return null
         if (target != PinTarget.from(queue.buildContextFor(next.season, next.episode))) return null
         val primary = pre.resolved.json.optJSONObject("auto_play") ?: return null
+        val expected = if (SeasonPlayback.bound(primary)) SeasonPlayback.remembered(pre.resolved.json) ?: return null else null
         return PinScope(playbackSessionId, playbackQueueGeneration, pre.resolveId, target,
-            PinFileKey.automatic(primary) ?: return null)
+            PinFileKey.automatic(primary) ?: return null, expected)
     }
 
     private fun updatePinStage(queue: PlaybackSeriesQueue, snapshot: VelvetPlaybackController.Snapshot, today: String) {
@@ -5217,9 +5298,12 @@ class MainActivity :
         todayIso: String,
     ) {
         updatePinStage(queue, snapshot, todayIso)
+        if (playPending || sourcesPending || sourcePickerOpen) return
         val nxt = queue.shouldPreResolve(snapshot.positionSecs, snapshot.durationSecs, todayIso) ?: return
         val gen = playbackQueueGeneration
+        val printGen = queue.printGeneration
         queue.markPreResolveInFlight(nxt.season, nxt.episode)
+        val requestedAtMs = SystemClock.elapsedRealtime()
         val ctx = episodeProgress.apply(queue.buildContextFor(nxt.season, nxt.episode))
         val pbPrefs = loadPlaybackSettings()
         val localeLang = java.util.Locale.getDefault().language
@@ -5240,10 +5324,10 @@ class MainActivity :
             unsolicited = true,
         )
         brain.resolveStreams(ctx.resolveRequest(profile.deviceId, prefAudio, prefSub), engineMeta) { result ->
-            if (gen != playbackQueueGeneration || playbackQueue !== queue) return@resolveStreams
+            if (gen != playbackQueueGeneration || playbackQueue !== queue || printGen != queue.printGeneration) return@resolveStreams
             result.onSuccess { resolved ->
                 val enriched = ctx.withOriginalLanguage(resolved.json.str("original_language"))
-                queue.storePreResolved(nxt.season, nxt.episode, enriched, resolved, resolveId)
+                queue.storePreResolved(nxt.season, nxt.episode, enriched, resolved, resolveId, requestedAtMs)
                 pushPlaybackQueueJson(queue, playback.snapshot().durationSecs.takeIf { it > 0.0 } ?: snapshot.durationSecs)
                 prefetchNextSegments(queue, nxt.season, nxt.episode, resolved, gen)
             }.onFailure {
@@ -5869,16 +5953,8 @@ class MainActivity :
             if (playbackFirstFrameTtffMs == null && playbackStartElapsedMs > 0L) {
                 playbackFirstFrameTtffMs = (now - playbackStartElapsedMs).coerceAtLeast(0L)
             }
-            if (!snapshot.paused) {
-                if (playbackLastActiveTickMs > 0L) {
-                    playbackActiveWatchMs += PlaybackOutcomePolicy.clampTickDeltaMs(now - playbackLastActiveTickMs)
-                }
-                playbackLastActiveTickMs = now
-            } else {
-                playbackLastActiveTickMs = 0L
-            }
-            val watchedSecs = playbackActiveWatchMs / 1000.0
-            if (PlaybackOutcomePolicy.isSustainedOkPlay(watchedSecs, snapshot.durationSecs)) {
+            val watchedSecs = playback.watchedForOutcome(now, snapshot.session)
+            if (watchedSecs != null && PlaybackOutcomePolicy.isSustainedOkPlay(watchedSecs, snapshot.durationSecs)) {
                 reportPlaybackOutcome(
                     snapshot.session,
                     result = "ok",
@@ -5887,8 +5963,6 @@ class MainActivity :
                     durationSecs = snapshot.durationSecs.takeIf { it > 0.0 },
                 )
             }
-        } else if (!media) {
-            playbackLastActiveTickMs = 0L
         }
         val overlayNeedsArt = playbackOverlayTrayOpen || playbackOverlayUpNext || playbackOverlayPostEpisode
         artwork.setPaused(media && !overlayNeedsArt)

@@ -529,6 +529,29 @@ pub(crate) struct StartedPlay {
     pub(crate) media: MediaType,
 }
 
+/// Keep cancellation protection until the playhead has accepted the play.
+/// The HTTP request can still go away after the grant has been minted.
+pub(crate) struct PendingPlayback {
+    media: Arc<AddonMedia>,
+    lease: Option<uuid::Uuid>,
+}
+
+impl PendingPlayback {
+    pub(crate) fn commit(mut self, playback_id: &str) {
+        if let Some(lease) = self.lease.take() {
+            self.media.name_playback(lease, playback_id);
+        }
+    }
+}
+
+impl Drop for PendingPlayback {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease {
+            self.media.end(lease);
+        }
+    }
+}
+
 /// A request under a grant that opens its play's relay right now.
 struct OpenPlay {
     relay: AddonRelay,
@@ -574,6 +597,13 @@ pub(crate) struct AddonMedia {
 }
 
 impl AddonMedia {
+    pub(crate) fn pending_playback(self: &Arc<Self>, play: &StartedPlay) -> PendingPlayback {
+        PendingPlayback {
+            media: self.clone(),
+            lease: Some(play.lease_id),
+        }
+    }
+
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
             tickets: AddonMediaTickets::new()?,

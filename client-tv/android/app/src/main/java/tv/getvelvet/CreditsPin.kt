@@ -20,7 +20,7 @@ internal data class PinTarget(val work: Long, val episode: Int, val media: Strin
     }
 }
 
-private fun JSONObject.integer(key: String): Long? = when (val value = opt(key)) {
+internal fun JSONObject.pinInteger(key: String): Long? = when (val value = opt(key)) {
     is Int -> value.toLong()
     is Long -> value
     else -> null
@@ -34,19 +34,26 @@ private fun normalizedPath(raw: String): String? {
 }
 
 /** Scraper names, basenames of nested files and pack sizes cannot identify a pinned file. */
-internal data class PinFileKey(val supplier: String, val hash: String, val index: Long, val path: String, val bytes: Long) {
+internal data class PinFileKey(val supplier: String, val hash: String, val index: Long?, val path: String, val bytes: Long) {
+    fun matches(file: JSONObject): Boolean {
+        val slot = file.pinInteger("file_idx")?.takeIf { it in 0..0xffff_ffffL } ?: return false
+        return (if (index == null) file.opt("path_only") == true else file.opt("path_only") != true && slot == index) &&
+            file.opt("state") == "verified" && file.opt("file_path") == path && file.pinInteger("byte_length") == bytes
+    }
+
     companion object {
         private val hashPattern = Regex("[a-f0-9]{40}")
 
         fun automatic(candidate: JSONObject): PinFileKey? {
             if (!candidate.isNull("direct_url") || candidate.opt("cached") != true ||
-                (candidate.integer("score") ?: 0) <= 0 || (candidate.has("veto") && candidate.integer("veto") != 0L)
+                (candidate.pinInteger("score") ?: 0) <= 0 || (candidate.has("veto") && candidate.pinInteger("veto") != 0L)
             ) return null
             val supplier = (candidate.opt("debrid_provider") as? String)?.takeIf { it.isNotBlank() } ?: return null
             val hash = (candidate.opt("info_hash") as? String)?.lowercase()?.takeIf(hashPattern::matches) ?: return null
-            val index = candidate.integer("file_idx")?.takeIf { it in 0..Int.MAX_VALUE.toLong() } ?: return null
+            val index = if (candidate.isNull("file_idx") && SeasonPlayback.bound(candidate)) null
+                else candidate.pinInteger("file_idx")?.takeIf { it in 0..Int.MAX_VALUE.toLong() } ?: return null
             val path = normalizedPath(candidate.opt("filename") as? String ?: return null) ?: return null
-            val bytes = candidate.integer("size_bytes")?.takeIf { it > 0 } ?: return null
+            val bytes = candidate.pinInteger("size_bytes")?.takeIf { it > 0 } ?: return null
             return PinFileKey(supplier, hash, index, path, bytes)
         }
     }
@@ -58,16 +65,18 @@ internal data class PinScope(
     val resolveId: Long,
     val target: PinTarget,
     val file: PinFileKey,
+    val expected: SeasonPlayback.Remembered? = null,
 ) {
     fun matches(hit: JSONObject?): Boolean {
         val pin = hit?.optJSONObject("pin") ?: return false
         val unit = hit.optJSONObject("unit") ?: return false
         val selected = hit.optJSONObject("file") ?: return false
-        return pin.integer("work_id") == target.work && pin.opt("cut") == "default" &&
+        if (expected != null && (expected.work != target.work || pin.pinInteger("pin_id") != expected.id ||
+                pin.pinInteger("revision") != expected.revision)) return false
+        return pin.pinInteger("work_id") == target.work && pin.opt("cut") == "default" &&
             pin.opt("provider_id") == file.supplier && pin.opt("info_hash") == file.hash &&
-            unit.opt("unit_kind") == "episode" && unit.isNull("season_num") && unit.integer("unit") == target.episode.toLong() &&
-            selected.opt("state") == "verified" && selected.integer("file_idx") == file.index &&
-            selected.opt("file_path") == file.path && selected.integer("byte_length") == file.bytes
+            unit.opt("unit_kind") == "episode" && unit.isNull("season_num") && unit.pinInteger("unit") == target.episode.toLong() &&
+            file.matches(selected)
     }
 }
 
@@ -77,6 +86,9 @@ internal class CreditsPin private constructor(
     private val handle: String,
     private val pinId: Long,
     private val revision: Long,
+    // A path-only inventory has a pin-local key. It belongs in the
+    // confirmation alone, never in a torrent selector or a probe request.
+    private val selectionIndex: Long,
     private val deadline: Instant,
     private val startedMs: Long,
     private val lease: PlaybackLease?,
@@ -88,43 +100,44 @@ internal class CreditsPin private constructor(
 
     fun confirmation(): JSONObject = with(scope.file) {
         val selection = JSONObject().put("pin_id", pinId).put("revision", revision).put("info_hash", hash)
-            .put("file_idx", index).put("file_path", path).put("byte_length", bytes)
+            .put("file_idx", selectionIndex).put("file_path", path).put("byte_length", bytes)
         JSONObject().put("stage_id", handle).put("work_id", scope.target.work)
             .put("target", scope.target.unit()).put("selection", selection)
     }
 
-    /** LAN ignition is a different URL. Only the committed direct link owns these headers. */
-    fun headers(response: JSONObject, url: String): okhttp3.Headers? = runCatching {
-        val result = okhttp3.Headers.Builder()
-        if (url == response.opt("direct_url") && !response.isNull("headers")) {
-            val pairs = response.getJSONArray("headers")
-            for (i in 0 until pairs.length()) {
-                val pair = pairs.getJSONArray(i)
-                require(pair.length() == 2)
-                val name = pair.get(0) as String
-                require(name.lowercase() !in setOf("host", "content-length", "transfer-encoding", "range", "connection"))
-                result.add(name, pair.get(1) as String)
-            }
-        }
-        result.build()
-    }.getOrNull()
-
     fun acknowledged(response: JSONObject): Boolean {
         val hit = response.optJSONObject("pin_hit") ?: return false
         val pin = hit.optJSONObject("pin") ?: return false
-        return scope.matches(hit) && pin.integer("pin_id") == pinId && pin.integer("revision") == revision &&
+        return scope.matches(hit) && hit.optJSONObject("file")?.pinInteger("file_idx") == selectionIndex &&
+            pin.pinInteger("pin_id") == pinId && pin.pinInteger("revision") == revision &&
             (response.opt("playback_id") as? String)?.isNotBlank() == true &&
             (lease == null || PlaybackLease.fromResponse(response)?.id?.let { it != lease.id } == true)
     }
 
     companion object {
+        /** LAN ignition is a different URL. Only the committed direct link owns these headers. */
+        fun headers(response: JSONObject, url: String): okhttp3.Headers? = runCatching {
+            val result = okhttp3.Headers.Builder()
+            if (url == response.opt("direct_url") && !response.isNull("headers")) {
+                val pairs = response.getJSONArray("headers")
+                for (i in 0 until pairs.length()) {
+                    val pair = pairs.getJSONArray(i)
+                    require(pair.length() == 2)
+                    val name = pair.get(0) as String
+                    require(name.lowercase() !in setOf("host", "content-length", "transfer-encoding", "range", "connection"))
+                    result.add(name, pair.get(1) as String)
+                }
+            }
+            result.build()
+        }.getOrNull()
+
         fun read(scope: PinScope, response: JSONObject, startedMs: Long, now: Instant = Instant.now()): CreditsPin? {
             val handle = (response.opt("stage_id") as? String)?.takeIf { it.isNotBlank() } ?: return null
             val hit = response.optJSONObject("pin_hit") ?: return null
             if (!scope.matches(hit)) return null
             val pin = hit.getJSONObject("pin")
-            val id = pin.integer("pin_id")?.takeIf { it > 0 } ?: return null
-            val revision = pin.integer("revision")?.takeIf { it >= 0 } ?: return null
+            val id = pin.pinInteger("pin_id")?.takeIf { it > 0 } ?: return null
+            val revision = pin.pinInteger("revision")?.takeIf { it >= 0 } ?: return null
             val primary = response.optJSONObject("primary") ?: return null
             if (primary.opt("provider_id") != scope.file.supplier ||
                 !BrainUrls.isHttp(primary.opt("direct_url") as? String ?: return null)
@@ -137,7 +150,8 @@ internal class CreditsPin private constructor(
                 deadline = minOf(deadline, expiry)
             }
             if (deadline <= now) return null
-            return CreditsPin(scope, handle, id, revision, deadline, startedMs, PlaybackLease.fromResponse(response))
+            val slot = hit.getJSONObject("file").pinInteger("file_idx") ?: return null
+            return CreditsPin(scope, handle, id, revision, slot, deadline, startedMs, PlaybackLease.fromResponse(response))
                 .takeIf { it.remainingMs(now) > 0 }
         }
     }

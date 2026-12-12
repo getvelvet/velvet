@@ -28,7 +28,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// 90 s of 24 fps H.264 (a keyframe every 2 s), with commentary before the main 5.1 AC-3.
-/// Longer than `ffmpeg`'s 24 s read burst, so generations really run at real time.
+/// Longer than `ffmpeg`'s 36 s read burst, so generations really run at real time.
 async fn fixture(dir: &Path) -> Option<PathBuf> {
     let info = supervisor::probe_ffmpeg().await?;
     let out = dir.join("fixture.mkv");
@@ -334,11 +334,23 @@ async fn cues_grid_remux_seeks_far_on_keyframes_with_absolute_timestamps_then_te
         init_bytes, init2,
         "every generation shares one init segment"
     );
-    assert_eq!(
-        rig.service.running_children().await,
-        1,
+    // Only ten seconds remain after this seek. FFmpeg can finish them in
+    // its initial burst before we read the init segment. The session must
+    // use at most one slot and serve the whole tail from generation 2.
+    assert!(
+        rig.service.permits.available_permits() >= supervisor::MAX_FFMPEG - 1,
         "one child per session"
     );
+    for n in 41..segments.len() {
+        let file = rig.service.vod_file(&session, Some(n)).await.unwrap();
+        let bytes = std::fs::read(file).unwrap();
+        let start = decode_tfdt(find_boxes(&bytes, b"tfdt")[0]) as f64 / f64::from(timescale);
+        assert!(
+            (start - 2.0 * n as f64).abs() < 0.15,
+            "segment {n} starts at {start}"
+        );
+    }
+    assert_eq!(session.generation_for_tests().await.0, gen2);
     assert!(
         session.bytes_served() == 0,
         "the service itself never counts as a viewer"

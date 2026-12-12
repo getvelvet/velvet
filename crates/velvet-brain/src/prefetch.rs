@@ -34,7 +34,7 @@ const MAX_RANK_RETRIES: usize = 2;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolveKey {
     media_id: String,
-    kind: u8,
+    kind: MediaKind,
     season: Option<u16>,
     episode: Option<u16>,
     work_id: Option<i64>,
@@ -45,6 +45,9 @@ pub struct ResolveKey {
     audio_mode: Option<String>,
     screen_bitrate_mbps: Option<u16>,
     screen_caps_json: Option<String>,
+    tmdb: Option<u64>,
+    imdb: Option<String>,
+    original_language: Option<String>,
 }
 
 impl ResolveKey {
@@ -55,11 +58,7 @@ impl ResolveKey {
             .and_then(|s| serde_json::to_string(s).ok());
         Self {
             media_id: req.media_id.trim().to_ascii_lowercase(),
-            kind: match req.kind {
-                MediaKind::Movie => 0,
-                MediaKind::Series => 1,
-                MediaKind::Anime => 2,
-            },
+            kind: req.kind,
             season: req.season,
             episode: req.episode,
             work_id: req.work_id,
@@ -79,16 +78,23 @@ impl ResolveKey {
                 .map(|s| s.trim().to_ascii_lowercase()),
             screen_bitrate_mbps,
             screen_caps_json,
+            tmdb: req.ids.tmdb,
+            imdb: req.ids.imdb.clone(),
+            original_language: req.original_language.clone(),
         }
     }
 }
+
+/// Keep the exact device and track policy that produced the order. Volatile
+/// inventory, playback choices and pin revisions are applied *after* a cache hit.
+pub(crate) type Ranked = (StreamResolveResponse, Option<Arc<crate::season::Context>>);
 
 #[derive(Debug, Clone)]
 struct CachedResolve {
     stored_at: Instant,
     used: u64,
     protected: bool,
-    response: Arc<StreamResolveResponse>,
+    response: Arc<Ranked>,
 }
 
 #[derive(Debug, Default)]
@@ -214,7 +220,7 @@ impl PrefetchCoordinator {
     /// Existing hits containing this hash are evicted when the write starts.
     pub(crate) fn begin_info_hash_write(&self, hash: &str) -> ResolveWrite {
         self.begin_write(None, |_, entry| {
-            entry.response.candidates.iter().any(|candidate| {
+            entry.response.0.candidates.iter().any(|candidate| {
                 candidate
                     .info_hash
                     .as_deref()
@@ -256,10 +262,26 @@ impl PrefetchCoordinator {
     }
 
     pub fn clear_resolve_cache(&self) {
+        self.clear_where(|_| true);
+    }
+
+    // These inputs are inherited during gather, outside the request key.
+    // Expire the previous ranking and any in-flight gather that read it.
+    pub(crate) fn clear_screen(&self, device: &str) {
+        self.clear_where(|key| key.device_id.as_deref() == Some(device));
+    }
+
+    pub(crate) fn clear_inherited_audio(&self) {
+        self.clear_where(|key| key.audio_mode.is_none() && key.kind == MediaKind::Anime);
+    }
+
+    fn clear_where(&self, affected: impl Fn(&ResolveKey) -> bool) {
         let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
-        state.cache.clear();
-        for flight in state.flights.values_mut() {
-            flight.regather = true;
+        state.cache.retain(|key, _| !affected(key));
+        for (key, flight) in &mut state.flights {
+            if affected(key) {
+                flight.regather = true;
+            }
         }
     }
 
@@ -271,11 +293,11 @@ impl PrefetchCoordinator {
         mut gather: G,
         rank: R,
         mut after_rank: H,
-    ) -> Result<StreamResolveResponse>
+    ) -> Result<Ranked>
     where
         G: FnMut() -> Gather,
         Gather: Future<Output = Result<P>>,
-        R: for<'a> Fn(&'a P) -> BoxFuture<'a, Result<StreamResolveResponse>>,
+        R: for<'a> Fn(&'a P) -> BoxFuture<'a, Result<Ranked>>,
         H: FnMut() -> Hook,
         Hook: Future<Output = ()>,
     {
@@ -301,7 +323,7 @@ impl PrefetchCoordinator {
             match access {
                 CacheAccess::Hit(entry) => {
                     let mut response = (*entry).clone();
-                    response.elapsed_ms = 0;
+                    response.0.elapsed_ms = 0;
                     // Recheck after cloning in case an invalidator ran on another worker.
                     let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
                     if state
@@ -367,7 +389,7 @@ impl PrefetchCoordinator {
                     drop(guard);
                     return Ok(response);
                 };
-                let cached = cacheable(&response).then(|| Arc::new(response.clone()));
+                let cached = cacheable(&response.0).then(|| Arc::new(response.clone()));
                 let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
                 if state.flights[&key].regather {
                     continue 'gather;
@@ -390,7 +412,7 @@ impl PrefetchCoordinator {
         }
     }
 
-    fn store(&self, state: &mut Resolves, key: ResolveKey, response: Arc<StreamResolveResponse>) {
+    fn store(&self, state: &mut Resolves, key: ResolveKey, response: Arc<Ranked>) {
         let now = Instant::now();
         state
             .cache
@@ -463,7 +485,7 @@ struct Flight {
 }
 
 enum CacheAccess {
-    Hit(Arc<StreamResolveResponse>),
+    Hit(Arc<Ranked>),
     Wait(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
     Lead,
 }
@@ -541,10 +563,11 @@ mod tests {
             self.resolve_gathered(
                 key,
                 work,
-                |response| Box::pin(async { Ok(response.clone()) }),
+                |response| Box::pin(async { Ok((response.clone(), None)) }),
                 || std::future::ready(()),
             )
             .await
+            .map(|v| v.0)
         }
     }
 
@@ -598,6 +621,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         StreamResolveResponse {
+            season_plan: None,
             auto_play: candidates.first().cloned(),
             candidates,
             elapsed_ms: 420,
@@ -632,7 +656,7 @@ mod tests {
                             let count = commits.load(Ordering::Relaxed);
                             let mut response = prepared.clone();
                             response.candidates[0].score = count as i32;
-                            Box::pin(std::future::ready(Ok(response)))
+                            Box::pin(std::future::ready(Ok((response, None))))
                         },
                         || async {
                             if commits.load(Ordering::Relaxed) == 0 {
@@ -643,6 +667,7 @@ mod tests {
                     )
                     .await
                     .unwrap()
+                    .0
             })
         };
         notify.notified().await;
@@ -1019,7 +1044,7 @@ mod tests {
             .unwrap();
         {
             let mut state = coordinator.resolves.lock().unwrap();
-            coordinator.store(&mut state, k1.clone(), Arc::new(sample_response(2)));
+            coordinator.store(&mut state, k1.clone(), Arc::new((sample_response(2), None)));
             assert_eq!(state.cache.len(), 2);
             assert!(state.cache.contains_key(&k1));
             assert!(state.cache.contains_key(&k2));

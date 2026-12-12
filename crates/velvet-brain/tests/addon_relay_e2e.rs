@@ -2275,6 +2275,10 @@ async fn a_stream_with_no_usable_name_gets_its_type_from_its_bytes() {
 /// a media route allows an origin, whoever asks.
 #[tokio::test]
 async fn every_answer_under_a_media_path_is_sandboxed_and_allows_no_origin() {
+    // Both tests exercise the same Host warning. Its first use on a
+    // different thread can cache a disabled callsite while the scoped log
+    // capture is active. Keep this request out of that capture window.
+    let _capture = LOG_CAPTURE.lock().await;
     let (_aio, brain) = aio_and_brain().await;
     let played = brain.play(&fresh_title(), "film").await;
     let (id, grant) = played.capabilities();

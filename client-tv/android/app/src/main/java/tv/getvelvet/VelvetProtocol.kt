@@ -133,6 +133,8 @@ sealed interface EngineCommand {
         val seasonIsSpine: Boolean = false,
     ) : EngineCommand
 
+    data class ForgetPrint(val resolveId: Long) : EngineCommand
+
     data class PlayStream(
         val url: String,
         val title: String,
@@ -434,6 +436,7 @@ sealed interface EngineCommand {
                 "fetch_streams" -> o.str("media_id")?.let {
                     FetchStreams(it, season, episode, o.intOrNull("request_id"), o.optBoolean("season_is_spine", false))
                 }
+                "forget_print" -> o.pinInteger("resolve_id")?.let { ForgetPrint(it) }
                 "play_stream" -> {
                     val url = o.str("url")
                     val streamId = o.str("stream_id")
@@ -770,7 +773,7 @@ sealed interface RemoteCommand {
                         it,
                         o.intOrNull("season"),
                         o.intOrNull("episode"),
-                        o.str("stream_id"),
+                        o.str("season_pick") ?: o.str("stream_id"),
                         o.doubleOrNull("start_secs")?.takeIf { s -> s.isFinite() && s >= 0 },
                     )
                 }
@@ -1332,17 +1335,20 @@ object StreamPayloads {
             val keys = candidate.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                copy.put(k, candidate.get(k))
+                if (k != "season_choice") copy.put(k, candidate.get(k))
             }
-            copy.put("direct_url", PLACEHOLDER + id)
+            val pick = candidate.str("season_pick") ?: id
+            copy.put("id", pick)
+            copy.put("direct_url", PLACEHOLDER + pick)
             return copy
         }
         val out = JSONObject()
         val keys = root.keys()
         while (keys.hasNext()) {
             val k = keys.next()
-            out.put(k, root.get(k))
+            if (k != "season_plan") out.put(k, root.get(k))
         }
+        if (SeasonPlayback.remembered(root) != null) out.put("can_forget_print", true)
         if (meta != null) {
             out.put("media_id", meta.mediaId)
             if (meta.title != null) out.put("title", meta.title) else out.remove("title")
@@ -1373,10 +1379,15 @@ object StreamPayloads {
     fun findCandidate(response: JSONObject?, url: String?, streamId: String?): JSONObject? {
         response ?: return null
         val wanted = streamId ?: url?.takeIf { it.startsWith(PLACEHOLDER) }?.removePrefix(PLACEHOLDER)
-        val all = response.optJSONArray("candidates")?.objects().orEmpty() +
-            listOfNotNull(response.optJSONObject("auto_play"))
-        if (wanted != null) return all.firstOrNull { it.str("id") == wanted }
-        return url?.let { u -> all.firstOrNull { it.str("direct_url") == u } }
+        val all = response.optJSONArray("candidates")?.objects().orEmpty()
+        val primary = response.optJSONObject("auto_play")
+        if (wanted != null) {
+            fun matches(c: JSONObject): Boolean =
+                if (wanted.startsWith("season:")) c.str("season_pick") == wanted else c.str("id") == wanted
+            val candidates = all.filter(::matches)
+            return if (candidates.isEmpty()) primary?.takeIf(::matches) else candidates.singleOrNull()
+        }
+        return url?.let { u -> (all + listOfNotNull(primary)).firstOrNull { it.str("direct_url") == u } }
     }
 
     /** e.g. "4K · DV · HEVC · AC3 5.1 · Optical native". */
@@ -1415,6 +1426,7 @@ object StreamPayloads {
         startSecs: Double? = null,
         skipHeadBytes: Long? = null,
         resumeByteOffset: Long? = null,
+        manualChoice: Boolean = false,
     ): JSONObject {
         val wireMediaId = context.effectiveWireMediaId
         val wireKind = context.effectiveWireKind
@@ -1445,6 +1457,10 @@ object StreamPayloads {
         }
         for (key in listOf("info_hash", "file_idx", "provider")) {
             if (!candidate.isNull(key)) body.put(key, candidate.get(key))
+        }
+        candidate.str("season_choice")?.let {
+            body.put("season_choice", it)
+            if (manualChoice) body.put("manual_choice", true)
         }
         return body.put("candidate", candidate)
     }
@@ -2199,7 +2215,7 @@ object AutoFallbackPolicy {
         "ADDON_NOT_READY", "ADDON_SOURCE_GONE", "ADDON_STREAM_UNSUPPORTED", "ADDON_P2P_REFUSED",
         "ADDON_PLAYBACK_FAILED",
         -> Effect.ONE_MORE_FROM_PROVIDER
-        "ADDON_PLAYBACK_BUSY" -> Effect.STOP
+        "ADDON_PLAYBACK_BUSY", "PIN_CONFLICT" -> Effect.STOP
         else -> Effect.UNCHANGED
     }
 

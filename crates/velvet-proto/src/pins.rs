@@ -117,7 +117,11 @@ pub struct InventoryFile {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PinFile {
+    /// Inventory key. With path_only it is local to this pin and must never
+    /// be passed as a torrent index, e.g. to a provider or the facts ledger.
     pub file_idx: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub path_only: bool,
     pub file_path: String,
     pub byte_length: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +130,12 @@ pub struct PinFile {
     pub span: Option<UnitSpan>,
     pub confidence: f64,
     pub state: PinFileState,
+}
+
+impl PinFile {
+    pub fn torrent_index(&self) -> Option<u32> {
+        (!self.path_only).then_some(self.file_idx)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -35,6 +35,7 @@ pub mod remote;
 pub mod resolve_bench_support;
 pub(crate) mod saved;
 mod scrape_target;
+mod season;
 mod segments;
 pub mod series;
 pub mod setup;
@@ -118,6 +119,7 @@ struct GatheredResolve {
     scrape_coords: (Option<u16>, Option<u16>),
     scrape_hints: HashMap<String, velvet_plugins::ScrapeHints>,
     active_pin: Option<(String, Option<String>)>,
+    inherited_audio_root: Option<i64>,
     anime_titles: Vec<String>,
 }
 
@@ -223,6 +225,7 @@ pub struct BrainState {
     /// Byte-truth preflight, the debrid budget, shared play resolves and
     /// playback attempts (Foundation 2, `docs/BYTE-TRUTH.md`).
     pub preflight: Arc<preflight::PreflightService>,
+    pub(crate) seasons: season::Seasons,
     play_stages: pins::PlayStages,
     /// Cue-Clock subtitle auto-sync leases, LAN stream memory and cue indexes.
     pub subsync: Arc<subsync::SubSyncService>,
@@ -608,6 +611,7 @@ impl BrainState {
             wall_payloads: Default::default(),
             addon_probes: Mutex::new(VecDeque::new()),
             preflight: Arc::new(preflight::PreflightService::new()?),
+            seasons: Default::default(),
             play_stages: Default::default(),
             subsync: Arc::new(subsync::SubSyncService::new()),
             watch,
@@ -1285,6 +1289,8 @@ impl BrainState {
         self.subtitles.forget_dead_addon_subtitles();
         // Memoized play resolves were made with the old credentials.
         self.preflight.memo.clear();
+        self.prefetch.clear_resolve_cache();
+        self.seasons.invalidate();
         if current.tmdb_api_key != secrets.tmdb_api_key {
             self.local.clear_tmdb_cache();
         }
@@ -1363,7 +1369,11 @@ impl BrainState {
             // Legacy overrides may predate the field limits.
             profile.clone()
         };
+        let changed = self.db.get_device(id).await?.as_ref() != Some(&profile);
         self.db.register_device(&profile).await?;
+        if changed {
+            self.prefetch.clear_screen(id);
+        }
         let registered = if let Some(connection) = connection {
             // A (re)registering TV syncs Lights out immediately: queued just
             // before the device list that announces it online, so the TV
@@ -1427,6 +1437,7 @@ impl BrainState {
         self.db
             .kv_set(&key, &serde_json::to_string(&overrides)?)
             .await?;
+        self.prefetch.clear_screen(device_id);
         self.hub.register_disconnected_device(profile.clone());
         Ok(Some(profile))
     }
@@ -1437,6 +1448,7 @@ impl BrainState {
             return Ok(RemoveDeviceOutcome::Online);
         }
         let existed_in_db = self.db.delete_device(device_id).await?;
+        self.prefetch.clear_screen(device_id);
         let existed_in_hub = self.hub.remove_offline_device(device_id);
         let _ = self.db.kv_delete(&device_override_key(device_id)).await;
         if existed_in_db || existed_in_hub {
@@ -2480,6 +2492,7 @@ impl BrainState {
             request,
             screen_bitrate_mbps,
             preflight::budget::Priority::Interactive,
+            season::Mode::Interactive,
         )
         .await
     }
@@ -2489,6 +2502,7 @@ impl BrainState {
         request: StreamResolveRequest,
         screen_bitrate_mbps: Option<u16>,
         priority: preflight::budget::Priority,
+        planning: season::Mode,
     ) -> Result<StreamResolveResponse> {
         let started = Instant::now();
         let device_id: Option<String> = request
@@ -2508,11 +2522,15 @@ impl BrainState {
         // "4K ready" speaks for one (TV, film): only the film this resolve actually scrapes.
         let print_claim = connections::PrintClaim::for_request(&request);
         let result = self
-            .resolve_ranked(request, screen_bitrate_mbps, priority, || {
+            .resolve_ranked(request, screen_bitrate_mbps, priority, planning, || {
                 std::future::ready(())
             })
             .await;
-        if let Ok(response) = result.as_ref() {
+        // Browser picks come from their own resolve. A TV's scoped file
+        // description must never overwrite a Watch Here cache entry.
+        if let Ok(response) = result.as_ref()
+            && (device_id.is_none() || response.season_plan.is_none())
+        {
             self.watch.remember_candidates(
                 &media_id,
                 req_season,
@@ -2566,6 +2584,7 @@ impl BrainState {
         request: StreamResolveRequest,
         screen_bitrate_mbps: Option<u16>,
         priority: preflight::budget::Priority,
+        planning: season::Mode,
         after_rank: H,
     ) -> Result<StreamResolveResponse>
     where
@@ -2575,7 +2594,8 @@ impl BrainState {
         let key = prefetch::ResolveKey::from_request(&request, screen_bitrate_mbps);
         let started = Instant::now();
         let gather_key = key.clone();
-        self.prefetch
+        let (mut response, context) = self
+            .prefetch
             .resolve_gathered(
                 key,
                 || {
@@ -2589,11 +2609,30 @@ impl BrainState {
                 },
                 |gathered| {
                     let brain = self.clone();
-                    Box::pin(async move { Ok(brain.rank_gathered(gathered).await) })
+                    Box::pin(async move {
+                        let response = brain.rank_gathered(gathered).await;
+                        let context = season::Context::for_rank(gathered);
+                        Ok((response, context))
+                    })
                 },
                 after_rank,
             )
-            .await
+            .await?;
+        if planning != season::Mode::Off
+            && let Some(context) = context
+        {
+            self.seasons
+                .apply(
+                    self,
+                    &request,
+                    context,
+                    planning == season::Mode::Picker
+                        || priority == preflight::budget::Priority::Background,
+                    &mut response,
+                )
+                .await;
+        }
+        Ok(response)
     }
 
     async fn gather_streams(
@@ -2857,6 +2896,7 @@ impl BrainState {
         }
         // If the client didn't pass an explicit audio_mode, inherit any per-work/franchise
         // preference stored in Turso (`POST /api/v1/works/{work_id}/prefs`).
+        let mut inherited_audio_root = None;
         if request.audio_mode.is_none()
             && let Some(wid) = anime.work_id
         {
@@ -2867,24 +2907,28 @@ impl BrainState {
                 .ok()
                 .and_then(|sp| sp.entries.first().map(|e| e.work.work_id))
                 .unwrap_or(wid);
+            inherited_audio_root = Some(root_id);
             if let Some(stored_mode) = crate::anime::get_work_audio_mode_opt(self, root_id).await {
                 request.audio_mode = Some(stored_mode);
             }
         }
-        let active_pin = if let Some(wid) = anime.work_id {
-            self.db
-                .print_pin(wid, velvet_proto::works::WatchCut::Default)
-                .await
-                .ok()
-                .map(|inv| {
-                    let spec = inv.pin.spec;
-                    let canon = velvet_plugins::canonical_info_hash(&spec.info_hash)
-                        .unwrap_or(spec.info_hash);
-                    (canon, spec.release_group)
-                })
-        } else {
-            None
-        };
+        // Episodic continuity needs the actual unit, inventory and current
+        // revision. A hash alone must not grant a pin boost here.
+        let active_pin =
+            if let Some(wid) = anime.work_id.filter(|_| request.kind == MediaKind::Movie) {
+                self.db
+                    .print_pin(wid, velvet_proto::works::WatchCut::Default)
+                    .await
+                    .ok()
+                    .map(|inv| {
+                        let spec = inv.pin.spec;
+                        let canon = velvet_plugins::canonical_info_hash(&spec.info_hash)
+                            .unwrap_or(spec.info_hash);
+                        (canon, spec.release_group)
+                    })
+            } else {
+                None
+            };
         // The TMDb id the anime coordinates came from scrapes too, even when
         // only the media id carried it.
         let mut scrape_ids = velvet_proto::ExternalIds {
@@ -3109,6 +3153,7 @@ impl BrainState {
             scrape_coords: (scrape_season, scrape_episode),
             scrape_hints,
             active_pin,
+            inherited_audio_root,
             anime_titles: anime.titles,
         })
     }
@@ -3137,6 +3182,7 @@ impl BrainState {
             .filter(|c| c.cached && c.score > 0)
             .cloned();
         StreamResolveResponse {
+            season_plan: None,
             elapsed_ms: gathered.started.elapsed().as_millis() as u64,
             auto_play,
             candidates,
@@ -3146,8 +3192,8 @@ impl BrainState {
 
     /// Goose v2 ranking with every pre-rank signal in place: work and episode
     /// identity, language and track fit, legacy containers, stored container
-    /// facts and this device model's playback outcomes. Nothing re-sorts the
-    /// list afterwards, so the kernel's order is final.
+    /// facts and this device model's playback outcomes. Season continuity
+    /// can only break a tie inside a feasible quality tier.
     #[allow(dead_code)]
     async fn rank_with_goose_v2(
         &self,
@@ -3173,6 +3219,55 @@ impl BrainState {
         .await
     }
 
+    fn room_preferences(
+        request: &StreamResolveRequest,
+        original_language: Option<&str>,
+        (duration_secs, duration_trusted): (u32, bool),
+    ) -> (velvet_ranker::RoomPrefs, preflight::TrackLanguages) {
+        use velvet_ranker::{AudioMode, Domain, RoomPrefs};
+        let kind = request.kind;
+        let normalize = |raw: Option<&str>| raw.and_then(subtitles::normalize_lang_code);
+        let subtitle_lang = normalize(request.preferred_subtitle_lang.as_deref())
+            .unwrap_or_else(|| "en".to_string());
+        let audio_lang = normalize(request.preferred_audio_lang.as_deref());
+        let native_lang = normalize(original_language);
+        let audio_mode = match request
+            .audio_mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("sub") => AudioMode::Sub,
+            Some("dub") => AudioMode::Dub,
+            Some("dual" | "dual_preferred") => AudioMode::DualPreferred,
+            Some("original") => AudioMode::Original,
+            _ => match kind {
+                MediaKind::Anime if audio_lang.is_some() && audio_lang != native_lang => {
+                    AudioMode::Dub
+                }
+                MediaKind::Anime => AudioMode::Sub,
+                _ => AudioMode::Original,
+            },
+        };
+        let room = RoomPrefs {
+            domain: match kind {
+                MediaKind::Movie => Domain::Movie,
+                MediaKind::Series => Domain::Tv,
+                MediaKind::Anime => Domain::Anime,
+            },
+            audio_mode,
+            duration_secs,
+            duration_trusted,
+        };
+        let langs = preflight::TrackLanguages {
+            subtitle: subtitle_lang,
+            audio: audio_lang,
+            original: native_lang,
+        };
+
+        (room, langs)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn rank_with_goose_v2_signals(
         &self,
@@ -3187,8 +3282,7 @@ impl BrainState {
         anime_titles: &[String],
     ) -> Vec<StreamCandidate> {
         use velvet_ranker::{
-            AudioMode, CandidateSignals, CurationTier, DeviceCaps, Domain, IdentityTier,
-            OutcomeSignal, RoomPrefs,
+            CandidateSignals, CurationTier, DeviceCaps, IdentityTier, OutcomeSignal,
         };
         let kind = request.kind;
         // A wrestling show or event is matched date-first (see
@@ -3239,11 +3333,15 @@ impl BrainState {
             merge_single_file_movie_duplicates(&mut candidates);
         }
 
+        let (room, langs) = Self::room_preferences(
+            request,
+            original_language,
+            (duration_secs, duration_trusted),
+        );
+        let subtitle_lang = langs.subtitle.clone();
+        let audio_lang = langs.audio.clone();
+        let native_lang = langs.original.clone();
         let normalize = |raw: Option<&str>| raw.and_then(subtitles::normalize_lang_code);
-        let subtitle_lang = normalize(request.preferred_subtitle_lang.as_deref())
-            .unwrap_or_else(|| "en".to_string());
-        let audio_lang = normalize(request.preferred_audio_lang.as_deref());
-        let native_lang = normalize(original_language);
         // The foreign-only test keeps the legacy refinement's language choice.
         let wanted_lang = normalize(
             request
@@ -3252,40 +3350,6 @@ impl BrainState {
                 .or(request.preferred_audio_lang.as_deref()),
         )
         .unwrap_or_else(|| "en".to_string());
-        let audio_mode = match request
-            .audio_mode
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("sub") => AudioMode::Sub,
-            Some("dub") => AudioMode::Dub,
-            Some("dual" | "dual_preferred") => AudioMode::DualPreferred,
-            Some("original") => AudioMode::Original,
-            _ => match kind {
-                MediaKind::Anime if audio_lang.is_some() && audio_lang != native_lang => {
-                    AudioMode::Dub
-                }
-                MediaKind::Anime => AudioMode::Sub,
-                _ => AudioMode::Original,
-            },
-        };
-        let room = RoomPrefs {
-            domain: match kind {
-                MediaKind::Movie => Domain::Movie,
-                MediaKind::Series => Domain::Tv,
-                MediaKind::Anime => Domain::Anime,
-            },
-            audio_mode,
-            duration_secs,
-            duration_trusted,
-        };
-        let langs = preflight::TrackLanguages {
-            subtitle: subtitle_lang.clone(),
-            audio: audio_lang.clone(),
-            original: native_lang.clone(),
-        };
-
         // A series file index keys facts only when a play confirmed it served
         // that file; otherwise the play stored them under the episode key, so
         // read both (the index first).
@@ -5880,6 +5944,7 @@ mod tests {
                     )
                     .await;
                 velvet_proto::StreamResolveResponse {
+                    season_plan: None,
                     elapsed_ms: 0,
                     auto_play: ranked.first().cloned(),
                     candidates: ranked,

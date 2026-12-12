@@ -6721,6 +6721,140 @@ test("Watch Here explains HDR output and preserves the suggested player", () => 
     "This video needs HDR output. Your browser reports an SDR display. Open this print below.");
 });
 
+const activeRevision = { pin_id: 7, revision: 0 };
+const seasonReport = {
+  work_id: 51, season: 1, episode: 2, aired: 5, remaining: 4, future: 1, remembered: activeRevision,
+  sources: [
+    { index: 0, inventory: "inspected", files: 4, run: 1, likely: 1, played: 0, gaps: [3], unknown: [],
+      line: "E2 · 4/5 aired files · E3 missing", choice: "private-offer" },
+    { index: 1, inventory: "inspected", files: 5, run: 4, likely: 2, played: 1, remembered: true, pick_id: "season:bound",
+      line: "Remembered · E2–E5 · 5/5 aired files · Tracks unverified" },
+  ],
+};
+
+test("a unique phone pick works with both the original TV id and a new TV's exact choice", async () => {
+  const { remote, api } = sourcesRemote({
+    "GET /api/v1/series/1399": () => jsonReply(200, GOT_DETAIL),
+    "POST /api/v1/streams/resolve": () => jsonReply(200, {
+      candidates: printsCandidates, auto_play: { id: "c2" }, season_plan: seasonReport,
+    }),
+  });
+  await api.connect();
+  remote.socket.receive({ type: "device_list", devices: [TV] });
+  api.openTitle(api.titleFromItem(GOT));
+  await settle();
+  remote.elementById("episode-list").children[1].children[1].dispatch("click");
+  await settle();
+  remote.elementById("print-list").children[0].children[0].dispatch("click");
+  remote.elementById("resume-continue").dispatch("click");
+  const sent = plays(remote).at(-1);
+  assert.equal(printsCandidates.find(c => c.id === sent.stream_id)?.id, "c2");
+  assert.equal(sent.season_pick, "season:bound");
+  assert.equal(sent.start_secs, 960);
+  assert.doesNotMatch(JSON.stringify(sent), /scoped-choice|private-offer/);
+});
+
+test("episode Sources keeps evidence on the exact row and forgets only the shown revision", async () => {
+  let cleared = false;
+  const { remote, api, calls } = sourcesRemote({
+    "GET /api/v1/series/1399": () => jsonReply(200, GOT_DETAIL),
+    "POST /api/v1/streams/resolve": () => jsonReply(200, {
+      candidates: printsCandidates, auto_play: { id: "c2" },
+      season_plan: cleared ? { ...seasonReport, remembered: null, forgotten: true, sources: [] } : seasonReport,
+    }),
+    "POST /api/v1/pins/51/clear": () => { cleared = true; return jsonReply(204); },
+  });
+  await api.connect();
+  remote.socket.receive({ type: "device_list", devices: [TV] });
+  api.openTitle(api.titleFromItem(GOT));
+  await settle();
+  remote.elementById("episode-list").children[1].children[1].dispatch("click");
+  await settle();
+  const sheet = remote.elementById("prints-sheet"), header = remote.elementById("prints-season");
+  const list = remote.elementById("print-list");
+  assert.match(textOf(header), /5 aired · 4 from here · 1 unaired/);
+  assert.match(textOf(list.children[0]), /Remembered · E2–E5/);
+  assert.match(textOf(list.children[1]), /E3 missing/);
+  assert.doesNotMatch(domStrings(sheet), /private-offer/);
+  assert.equal(calls.find(c => c.url.endsWith("/streams/resolve")).headers["X-Velvet-Picker"], "1");
+  const button = byClass(header, "text-button")[0];
+  button.dispatch("click");
+  button.dispatch("click");
+  await settle();
+  assert.deepEqual(calls.filter(c => c.url.endsWith("/clear")).map(c => c.body), [{ cut: "default", expected: activeRevision }]);
+  assert.match(textOf(header), /Automatic pinning off/);
+  assert.equal(byClass(list, "print-season").length, 0);
+  assert.equal(plays(remote).length, 0);
+  list.children[1].children[0].dispatch("click");
+  remote.elementById("resume-continue").dispatch("click");
+  assert.equal(plays(remote).at(-1).stream_id, "c1");
+});
+
+test("season diagnostics are passive, omit private fields and never retry a stale clear", async () => {
+  const row = { ...seasonReport.sources[0], line: "private-offer", path: "private-folder",
+    missing_tracks: [4], unknown: [5], blocked: [4] };
+  const { remote, api, calls } = sourcesRemote({
+    "GET /api/v1/diagnostics": () => jsonReply(200, { slots: [], devices: [] }),
+    "GET /api/v1/season-plans": () => jsonReply(200, {
+      plans: [{ ...seasonReport, sources: [row, seasonReport.sources[1], { index: 2, inventory: "private-folder" }] }],
+      remembered: [{ work_id: 51, expected: activeRevision }],
+    }),
+    "POST /api/v1/pins/51/clear": () => jsonReply(409, {}),
+  });
+  api.setActiveSetupTab("diagnostics", { load: true });
+  await settle();
+  const panel = remote.elementById("diag-content");
+  const card = byClass(panel, "diag-card").find(c => textOf(c).includes("Season playback"));
+  assert.match(textOf(card), /1 in a row.*1 likely to play.*Missing E3.*Unknown E5.*Missing tracks E4.*Inventory unknown/);
+  assert.match(textOf(card), /1 reported OK/);
+  assert.doesNotMatch(textOf(card), /0 (played|reported OK)/);
+  assert.doesNotMatch(domStrings(panel), /private-offer|private-folder/);
+  assert.equal(calls.some(c => c.method !== "GET" || c.url.endsWith("/streams/resolve")), false);
+  byClass(card, "text-button")[0].dispatch("click");
+  await settle();
+  assert.deepEqual(calls.filter(c => c.method !== "GET").map(c => c.body), [{ cut: "default", expected: activeRevision }]);
+  assert.match(textOf(panel), /Work 51 · Remembered/);
+  assert.match(textOf(panel), /This print changed/);
+});
+
+test("Watch Here never adopts a TV binding or plays the wrong row for a duplicate supplier ID", async () => {
+  const { remote, api, calls } = sourcesRemote({
+    "GET /api/v1/series/1399": () => jsonReply(200, GOT_DETAIL),
+    // A mixed-version server may include its TV-only plan for a browser request.
+    "POST /api/v1/streams/resolve": () => jsonReply(200, {
+      candidates: printsCandidates.map(c => ({ ...c, id: "duplicate" })),
+      auto_play: { id: "duplicate" }, season_plan: seasonReport,
+    }),
+  });
+  await api.connect();
+  remote.socket.receive({ type: "device_list", devices: [TV] });
+  api.openTitle(api.titleFromItem(GOT));
+  await settle();
+  remote.elementById("episode-list").children[1].children[1].dispatch("click");
+  await settle();
+  const list = remote.elementById("print-list");
+  const dest = remote.elementById("prints-dest");
+  const choose = async mode => {
+    dest.dispatch("click", { target: { closest: () => ({ dataset: { dest: mode } }) } });
+    await settle();
+  };
+  assert.equal(list.children[0].children[0].disabled, true);
+  assert.match(textOf(list.children[1]), /Remembered/);
+  await choose("here");
+  assert.equal(remote.elementById("prints-season").hidden, true);
+  assert.doesNotMatch(textOf(list), /Remembered|E3 missing|Best match/);
+  for (const row of list.children) {
+    assert.equal(row.children[0].disabled, true);
+    row.children[0].dispatch("click");
+  }
+  assert.equal(calls.some(c => c.url === "/api/v1/watch"), false);
+  assert.equal(plays(remote).length, 0);
+  await choose("tv");
+  list.children[1].children[0].dispatch("click");
+  remote.elementById("resume-continue").dispatch("click");
+  assert.equal(plays(remote).at(-1).stream_id, "season:bound");
+});
+
 test("Watch Here and Diagnostics distinguish missing FFmpeg from incompatible media", async () => {
   const mkvPlan = {
     plan_id: "plan-ffmpeg",

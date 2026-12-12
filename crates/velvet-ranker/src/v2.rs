@@ -355,6 +355,12 @@ pub struct ScoreResult {
     pub why: u32,
 }
 
+/// Compare feasible wire scores without the seeder tie-breaker. The wire
+/// drops five bits and adds one; the kernel gives seeders seven bits.
+pub fn same_quality(left: i32, right: i32) -> bool {
+    left > 0 && right > 0 && (left - 1) >> 2 == (right - 1) >> 2
+}
+
 impl ScoreResult {
     pub const fn feasible(&self) -> bool {
         self.veto == 0

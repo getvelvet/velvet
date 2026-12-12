@@ -95,6 +95,7 @@ struct Waiter {
     id: u64,
     providers: Vec<String>,
     cost: f64,
+    token_floor: f64,
 }
 
 struct Inner {
@@ -219,11 +220,44 @@ impl DebridBudgetPool {
         cost: f64,
         deadline: Instant,
     ) -> Result<BudgetPermit, BudgetError> {
-        let config = self.inner.config;
-        let ceiling = match priority {
-            Priority::Interactive => config.burst,
-            Priority::Background => config.burst - config.reserve_tokens,
+        let token_floor = match priority {
+            Priority::Interactive => 0.,
+            Priority::Background => self.inner.config.reserve_tokens,
         };
+        self.acquire_with_floor(providers, priority, cost, token_floor, deadline)
+            .await
+    }
+
+    /// Read-only inspections run alongside first play. A typed provider may
+    /// prepay more requests per resolve than the general background reserve.
+    pub(crate) async fn inspect(
+        &self,
+        provider: &str,
+        resolve_allowance: u32,
+        deadline: Instant,
+    ) -> Result<BudgetPermit, BudgetError> {
+        self.acquire_with_floor(
+            &[provider],
+            Priority::Background,
+            f64::from(velvet_plugins::INSPECT_ALLOWANCE),
+            self.inner
+                .config
+                .reserve_tokens
+                .max(f64::from(resolve_allowance)),
+            deadline,
+        )
+        .await
+    }
+
+    async fn acquire_with_floor(
+        &self,
+        providers: &[&str],
+        priority: Priority,
+        cost: f64,
+        token_floor: f64,
+        deadline: Instant,
+    ) -> Result<BudgetPermit, BudgetError> {
+        let ceiling = self.inner.config.burst - token_floor;
         if cost > ceiling {
             return Err(BudgetError::TooExpensive);
         }
@@ -235,6 +269,7 @@ impl DebridBudgetPool {
                 id,
                 providers: providers.iter().map(|p| (*p).to_string()).collect(),
                 cost,
+                token_floor,
             };
             match priority {
                 Priority::Interactive => state.interactive.push_back(waiter),
@@ -346,9 +381,9 @@ impl DebridBudgetPool {
         let config = &self.inner.config;
         let now = Instant::now();
         let mut state = self.lock();
-        let (permit_floor, token_floor) = match priority {
-            Priority::Interactive => (0, 0.0),
-            Priority::Background => (config.reserve_permits, config.reserve_tokens),
+        let permit_floor = match priority {
+            Priority::Interactive => 0,
+            Priority::Background => config.reserve_permits,
         };
         // Everyone ahead of this waiter: earlier waiters in its class, and for
         // background work every interactive waiter. One of them holds this
@@ -356,9 +391,9 @@ impl DebridBudgetPool {
         // cooldown and shares no provider with this waiter, so a rate-limited
         // provider never stalls the others.
         let mine: Vec<String> = providers.iter().map(|p| (*p).to_string()).collect();
-        let mut ahead: Vec<(Waiter, f64)> = Vec::new();
+        let mut ahead = Vec::new();
         if priority == Priority::Background {
-            ahead.extend(state.interactive.iter().cloned().map(|w| (w, 0.0)));
+            ahead.extend(state.interactive.iter().cloned());
         }
         let own = match priority {
             Priority::Interactive => &state.interactive,
@@ -367,11 +402,12 @@ impl DebridBudgetPool {
         let Some(position) = own.iter().position(|w| w.id == id) else {
             return Grant::WaitUntil(None);
         };
-        ahead.extend(own.iter().take(position).cloned().map(|w| (w, token_floor)));
+        let token_floor = own[position].token_floor;
+        ahead.extend(own.iter().take(position).cloned());
         // A waiter stuck behind a stuck waiter on a shared provider is stuck
         // too, so blocked providers accumulate as the queue is walked.
         let mut blocked: Vec<String> = Vec::new();
-        for (waiter, floor) in &ahead {
+        for waiter in &ahead {
             let shares = waiter.providers.iter().any(|p| mine.contains(p));
             let stuck = waiter.providers.iter().any(|p| blocked.contains(p))
                 || Self::blocked_until(
@@ -379,7 +415,7 @@ impl DebridBudgetPool {
                     config,
                     &waiter.providers,
                     waiter.cost,
-                    *floor,
+                    waiter.token_floor,
                     now,
                 )
                 .is_some();
@@ -430,6 +466,24 @@ mod tests {
 
     fn soon(secs: u64) -> Instant {
         Instant::now() + Duration::from_secs(secs)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inventory_leaves_enough_for_a_full_typed_play() {
+        let pool = DebridBudgetPool::new(BudgetConfig::default());
+        let _checking = pool.inspect("rd", 7, soon(1)).await.unwrap();
+        // 8 tokens remain, enough for another ordinary background read but
+        // doing so would make the viewer wait for a refill.
+        assert!(matches!(
+            pool.inspect("rd", 7, Instant::now()).await,
+            Err(BudgetError::TimedOut)
+        ));
+        let now = Instant::now();
+        let _play = pool
+            .acquire(&["rd"], Priority::Interactive, 7., now)
+            .await
+            .unwrap();
+        assert_eq!(now.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]

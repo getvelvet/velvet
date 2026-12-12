@@ -490,6 +490,47 @@ class VolumeLevelingControllerTest {
         assertNull(sample().seekRecoveryMs)
     }
 
+    @Test
+    fun bufferAndOutcomeObserveTheSameItemButOnlyAdvancingPlaybackEarnsTime() {
+        val playback = PlaybackFixture()
+        playback.load()
+        val controller = playback.controller
+        val original = checkNotNull(controller.snapshot().session)
+        fun tick(ms: Long = 0): Double? {
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(ms))
+            return controller.watchedForOutcome(SystemClock.elapsedRealtime(), controller.snapshot().session)
+        }
+        playback.analytics.onRenderedFirstFrame(frameOf(playback.item!!.mediaId), Any(), SystemClock.elapsedRealtime())
+        playback.events(Player.STATE_READY)
+        assertEquals(0.0, tick())
+        playback.callbacks.onIsPlayingChanged(false)
+        playback.events(Player.STATE_BUFFERING)
+        assertFalse(controller.snapshot().paused)
+        assertNull(tick(120_000))
+        assertTrue(checkNotNull(controller.currentBuffer()).rebuffering)
+        playback.suppressed = true
+        playback.events(Player.STATE_READY)
+        assertNull(tick(100_000))
+        assertFalse(controller.snapshot().paused)
+        playback.suppressed = false
+        assertEquals(0.0, tick(1_000))
+        val pos = Player.PositionInfo(null, 0, playback.item, null, 0, 0, 0, C.INDEX_UNSET, C.INDEX_UNSET)
+        playback.callbacks.onPositionDiscontinuity(pos, pos, Player.DISCONTINUITY_REASON_SEEK)
+        playback.positionMs = 180_000L
+        assertEquals(0.0, tick(1_000))
+        repeat(89) {
+            playback.positionMs += 1_000
+            assertFalse(PlaybackOutcomePolicy.isSustainedOkPlay(checkNotNull(tick(1_000)), 1440.0))
+        }
+        playback.positionMs += 1_000
+        assertEquals(90.0, tick(1_000))
+        playback.load("next")
+        playback.events(Player.STATE_READY)
+        playback.analytics.onRenderedFirstFrame(frameOf(playback.item!!.mediaId), Any(), SystemClock.elapsedRealtime())
+        assertNull(controller.watchedForOutcome(SystemClock.elapsedRealtime(), original))
+        assertEquals(0.0, tick(1_000))
+    }
+
     private fun frameOf(mediaId: String?): AnalyticsListener.EventTime {
         val timeline = mediaId?.let {
             SinglePeriodTimeline(C.TIME_UNSET, false, false, false, null, MediaItem.Builder().setMediaId(it).build())
@@ -627,6 +668,7 @@ class VolumeLevelingControllerTest {
         var bufferedPositionMs = 0L
         private var state = Player.STATE_BUFFERING
         var playWhenReady = false
+        var suppressed = false
         var parameters = TrackSelectionParameters.DEFAULT
         var prepares = 0
         val errors = mutableListOf<String>()
@@ -640,9 +682,10 @@ class VolumeLevelingControllerTest {
                 "getDuration" -> C.TIME_UNSET
                 "getPlaybackState" -> state
                 "getBufferedPosition" -> bufferedPositionMs
-                "isPlaying" -> state == Player.STATE_READY && playWhenReady
+                "isPlaying" -> state == Player.STATE_READY && playWhenReady && !suppressed
                 "isLoading" -> state == Player.STATE_BUFFERING
-                "getPlaybackSuppressionReason" -> Player.PLAYBACK_SUPPRESSION_REASON_NONE
+                "getPlaybackSuppressionReason" -> if (suppressed) Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
+                    else Player.PLAYBACK_SUPPRESSION_REASON_NONE
                 "getPlayWhenReady" -> playWhenReady
                 "getTrackSelectionParameters" -> parameters
                 "getRendererCount" -> 2

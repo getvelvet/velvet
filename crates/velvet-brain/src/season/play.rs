@@ -1,0 +1,699 @@
+//! Resolve offers are short-lived, opaque and server-owned. They do not
+//! grant authority to use another viewer's screen, pin or playback. Starting
+//! any later play of the work supersedes an in-flight automatic choice.
+use super::{ChoiceEpoch, Context, Mapping, Pack, Seasons, Target, evidence};
+use crate::{BrainState, pins};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::Instant;
+use uuid::Uuid;
+use velvet_db::pins::PinBindMode;
+use velvet_plugins::{ResolvedPlayback, SelectedFile, canonical_info_hash};
+use velvet_proto::{
+    StreamCandidate, StreamResolveRequest, WatchCut,
+    pins::{NumberingScheme, PinFile, PinHit, PinSpec},
+};
+
+const MAX_OFFERS: usize = 256;
+const MAX_PLAYING: usize = 64;
+const TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Debug)]
+pub(super) struct Offer {
+    ctx: Arc<Context>,
+    target: Arc<Target>,
+    epoch: ChoiceEpoch,
+    pack: Pack,
+    // A saved mapping can be bound by an exact provider resolve when
+    // inspection isn't available. It cannot create a new learned choice.
+    flight: Option<Uuid>,
+    device: String,
+    id: String,
+    scraper: String,
+    index: Option<u32>,
+    name: Option<String>,
+    group: Option<String>,
+    hit: Option<PinHit>,
+}
+
+impl Offer {
+    pub(super) fn new(
+        request: &StreamResolveRequest,
+        ctx: Arc<Context>,
+        target: Arc<Target>,
+        epoch: ChoiceEpoch,
+        evaluation: &super::Evaluation,
+        c: &StreamCandidate,
+        flight: Option<Uuid>,
+    ) -> Self {
+        Self {
+            ctx,
+            target,
+            epoch,
+            pack: evaluation.pack.clone(),
+            flight,
+            device: request.device_id.clone().unwrap_or_default(),
+            id: c.id.clone(),
+            scraper: c.provider.clone(),
+            index: c.file_idx,
+            name: c.filename.clone(),
+            group: c.release_group.clone().filter(|s| {
+                !s.trim().is_empty() && s.len() <= 80 && !s.chars().any(char::is_control)
+            }),
+            hit: evaluation.hit.clone(),
+        }
+    }
+
+    // A verified active unit can supply the exact fields used by the
+    // existing credits handoff, even if the scraper reported only a pack.
+    // Do not expose this identity in the season report or diagnostics.
+    pub(super) fn describe_hit(&mut self, candidate: &mut StreamCandidate) {
+        if let Some(hit) = &self.hit {
+            candidate.info_hash = Some(self.pack.hash.clone());
+            candidate.filename = Some(hit.file.file_path.clone());
+            candidate.size_bytes = hit.file.byte_length;
+            candidate.file_idx = hit.file.torrent_index();
+            self.name.clone_from(&candidate.filename);
+            self.index = candidate.file_idx;
+        }
+    }
+
+    // Phone and TV resolve independently. Their choice tokens must stay
+    // distinct. A stable digest allows the TV to locate the same row after
+    // a re-rank, including an exact saved file, or ask for a fresh choice.
+    pub(super) fn pick_id(&self, c: &StreamCandidate) -> String {
+        let identity = serde_json::json!([
+            self.device,
+            self.target.media,
+            self.target.work,
+            self.target.season,
+            self.target.episode,
+            self.epoch.generation,
+            self.epoch.active,
+            self.pack.generation,
+            self.pack.provider,
+            self.pack.hash,
+            self.scraper,
+            self.id,
+            self.index,
+            self.name,
+            c.size_bytes,
+            self.hit.as_ref().map(|h| h.selection()),
+        ]);
+        format!(
+            "season:{}",
+            crate::sha256_hex(identity.to_string().as_bytes())
+        )
+    }
+
+    fn matches(&self, req: &Selection<'_>, c: &StreamCandidate) -> bool {
+        req.media == Some(self.target.media.as_str())
+            && req.device == Some(self.device.as_str())
+            && req.season == Some(self.target.season.unwrap_or(1))
+            && req.episode == Some(self.target.episode)
+            && req.unit.is_none_or(|u| u == u32::from(self.target.episode))
+            && req.stream.is_none_or(|s| s == self.id)
+            && self.id == c.id
+            && self.scraper == c.provider
+            && !req.direct
+            && c.direct_url.is_none()
+            && c.debrid_provider.as_deref() == Some(&self.pack.provider)
+            && req
+                .providers
+                .iter()
+                .flatten()
+                .all(|p| *p == self.pack.provider)
+            && c.info_hash
+                .as_deref()
+                .and_then(canonical_info_hash)
+                .as_ref()
+                == Some(&self.pack.hash)
+            && req
+                .hash
+                .is_none_or(|h| canonical_info_hash(h).as_ref() == Some(&self.pack.hash))
+            && c.file_idx == self.index
+            && c.filename == self.name
+            && self
+                .hit
+                .as_ref()
+                .is_none_or(|h| c.size_bytes == h.file.byte_length)
+            && req.index.is_none_or(|i| Some(i) == self.index)
+    }
+
+    async fn current_target(&self, state: &BrainState) -> Option<Target> {
+        if !self.current_flight(state)
+            || self.pack.generation != state.plugins.credential_generation()
+            || !self.ctx.aligned(state, &self.target, &self.pack.hash)
+        {
+            return None;
+        }
+        if !self.ctx.current(state).await {
+            return None;
+        }
+        self.target.reload(state, self.ctx.kind).await
+    }
+
+    fn current_flight(&self, state: &BrainState) -> bool {
+        match self.flight {
+            Some(id) => state.seasons.cache.flight(&self.pack) == Some(id),
+            None => self.hit.is_some(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Selection<'a> {
+    pub token: Option<&'a str>,
+    pub manual: bool,
+    pub media: Option<&'a str>,
+    pub device: Option<&'a str>,
+    pub stream: Option<&'a str>,
+    pub season: Option<u16>,
+    pub episode: Option<u16>,
+    pub unit: Option<u32>,
+    pub hash: Option<&'a str>,
+    pub index: Option<u32>,
+    pub providers: [Option<&'a str>; 2],
+    pub direct: bool,
+    pub candidate: Option<&'a StreamCandidate>,
+}
+
+// Learning is optional. A matching advisory ticket which has aged out,
+// been evicted or outlived the process can only fall back to the ordinary
+// play path. The digest detects mix-ups, never authorizes a pin or a write.
+// Exact tokens have no such representation and always require a live offer.
+fn learning_hint(
+    nonce: &str,
+    generation: u64,
+    device: &str,
+    media: &str,
+    season: u16,
+    episode: u16,
+    candidate: &StreamCandidate,
+) -> String {
+    let scope = serde_json::json!([
+        nonce,
+        generation,
+        device,
+        media,
+        season,
+        episode,
+        candidate.id,
+        candidate.provider,
+        candidate.debrid_provider,
+        candidate.info_hash.as_deref().and_then(canonical_info_hash),
+        candidate.file_idx,
+        candidate.filename,
+        candidate.size_bytes,
+    ]);
+    format!(
+        "learn:{nonce}:{}",
+        crate::sha256_hex(scope.to_string().as_bytes())
+    )
+}
+
+impl Selection<'_> {
+    fn stale_hint(&self, token: &str, generation: u64) -> Option<()> {
+        let (nonce, _) = token.strip_prefix("learn:")?.split_once(':')?;
+        let c = self.candidate?;
+        let hash = canonical_info_hash(c.info_hash.as_deref()?)?;
+        let provider = c.debrid_provider.as_deref()?;
+        let episode = self.episode?;
+        if nonce.len() != 32
+            || Uuid::parse_str(nonce).is_err()
+            || self.direct
+            || c.direct_url.is_some()
+            || self.stream.is_some_and(|id| id != c.id)
+            || self.unit.is_some_and(|unit| unit != u32::from(episode))
+            || self.index.is_some_and(|i| Some(i) != c.file_idx)
+            || self
+                .hash
+                .is_some_and(|h| canonical_info_hash(h).as_ref() != Some(&hash))
+            || self.providers.iter().flatten().any(|p| *p != provider)
+        {
+            return None;
+        }
+        (token
+            == learning_hint(
+                nonce,
+                generation,
+                self.device?,
+                self.media?,
+                self.season?,
+                episode,
+                c,
+            ))
+        .then_some(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Measurement {
+    pub clean: bool,
+    pub hash: Option<String>,
+    pub index: Option<u32>,
+    pub media: Option<String>,
+    pub season: Option<u16>,
+    pub episode: Option<u16>,
+    pub device: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Intent {
+    offer: Arc<Offer>,
+    serial: Uuid,
+    manual: bool,
+}
+
+impl Intent {
+    pub(crate) fn hit(&self) -> Option<&PinHit> {
+        self.offer.hit.as_ref()
+    }
+
+    pub(crate) async fn bind(
+        &self,
+        state: &BrainState,
+        playback: &ResolvedPlayback,
+        playback_id: &str,
+    ) -> Option<PinHit> {
+        let hit = self.hit()?;
+        let offer = &self.offer;
+        if !matches_selection(
+            &hit.file,
+            playback.selected.as_ref()?,
+            Some(&offer.pack.provider),
+        ) || !state
+            .seasons
+            .plays
+            .latest
+            .lock()
+            .await
+            .iter()
+            .any(|p| p.1 == self.serial)
+            || offer.pack.generation != state.plugins.credential_generation()
+            || !offer.current_flight(state)
+        {
+            return None;
+        }
+        let bound = state
+            .db
+            .bind_print_pin(
+                hit.pin.work_id,
+                WatchCut::Default,
+                hit.unit,
+                hit.pin.revision,
+                playback_id,
+                PinBindMode::Selection(&hit.selection()),
+            )
+            .await
+            .ok()?;
+        state
+            .db
+            .finish_print_pin_play(hit.pin.work_id, playback_id)
+            .await
+            .ok()?;
+        Some(bound)
+    }
+}
+
+fn matches_selection(file: &PinFile, served: &SelectedFile, exact_provider: Option<&str>) -> bool {
+    // A basename, provider id, guessed torrent position or hash alone is
+    // insufficient. Additional established ids must agree too.
+    served
+        .file_path
+        .as_deref()
+        .and_then(pins::normalize_path)
+        .as_ref()
+        == Some(&file.file_path)
+        && served.byte_length == file.byte_length
+        // Only a verified, path-based exact resolve can confirm an old
+        // indexed pin on a component that has no stable torrent ordering.
+        // New learning and any two reported indices must agree.
+        && file.torrent_index().is_none_or(|i| {
+            served.file_idx == Some(i)
+                || (served.file_idx.is_none()
+                    && matches!(exact_provider, Some("torbox" | "premiumize" | "realdebrid")))
+        })
+        && file.provider_file_id.as_deref().is_none_or(|id| {
+            served.provider_file_id.as_deref().is_some_and(|got| {
+                super::mapping::same_id(exact_provider, &file.file_path, id, got)
+            })
+        })
+}
+
+struct Proof {
+    id: String,
+    intent: Intent,
+    served: SelectedFile,
+    until: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct Plays {
+    offers: Mutex<VecDeque<(String, Instant, Arc<Offer>)>>,
+    proofs: Mutex<VecDeque<Proof>>,
+    // Hold this gate across only the final local compare-and-set, never a
+    // provider call. An evicted marker fails closed just like a later play.
+    latest: tokio::sync::Mutex<VecDeque<(String, Uuid)>>,
+}
+
+impl Plays {
+    pub(super) fn offer(&self, offer: Offer, candidate: &StreamCandidate) -> String {
+        let nonce = Uuid::new_v4().simple().to_string();
+        let key = if offer.hit.is_some() {
+            nonce
+        } else {
+            learning_hint(
+                &nonce,
+                offer.pack.generation,
+                &offer.device,
+                &offer.target.media,
+                offer.target.season.unwrap_or(1),
+                offer.target.episode,
+                candidate,
+            )
+        };
+        let mut offers = self.offers.lock().unwrap();
+        offers.push_front((key.clone(), Instant::now() + TTL, Arc::new(offer)));
+        offers.truncate(MAX_OFFERS);
+        key
+    }
+
+    pub(super) fn invalidate(&self) {
+        self.offers.lock().unwrap().clear();
+        self.proofs.lock().unwrap().clear();
+    }
+
+    async fn start(&self, key: String) -> Uuid {
+        let serial = Uuid::new_v4();
+        let mut current = self.latest.lock().await;
+        current.retain(|p| p.0 != key);
+        current.push_front((key, serial));
+        current.truncate(MAX_PLAYING);
+        serial
+    }
+}
+
+impl Seasons {
+    pub(crate) fn lost(&self, provider: &str, hash: &str, generation: u64) {
+        self.cache.forget(provider, hash, generation);
+        self.plays.offers.lock().unwrap().retain(|(_, _, o)| {
+            o.pack.provider != provider || o.pack.hash != hash || o.pack.generation != generation
+        });
+        self.recent.lock().unwrap().clear();
+    }
+
+    /// Called once, before a resolver can finish out of order. Even legacy,
+    /// local and opaque plays supersede an older attempt without contributing
+    /// torrent evidence themselves.
+    pub(crate) async fn begin(
+        &self,
+        state: &BrainState,
+        req: Selection<'_>,
+    ) -> Result<Option<Intent>, ()> {
+        let offer = if let Some(token) = req.token {
+            let offers = self.plays.offers.lock().unwrap();
+            let generation = state.plugins.credential_generation();
+            if let Some((_, _, offer)) = offers
+                .iter()
+                .find(|(k, until, _)| k == token && *until > Instant::now())
+            {
+                if !offer.matches(&req, req.candidate.ok_or(())?)
+                    || offer.pack.generation != generation
+                {
+                    return Err(());
+                }
+                Some(offer.clone())
+            } else {
+                req.stale_hint(token, generation).ok_or(())?;
+                None
+            }
+        } else {
+            None
+        };
+        let Some(media) = req
+            .media
+            .filter(|s| s.len() <= 80 && !s.starts_with("movie:"))
+        else {
+            return Ok(None);
+        };
+        if req.episode.is_none() && req.unit.is_none() {
+            return Ok(None);
+        }
+        let key = if let Some(id) = crate::parse_anilist_id(media) {
+            let work = if let Some(offer) = &offer {
+                offer.target.work
+            } else if let Ok(Some(velvet_db::Resolution::Resolved(r))) = state
+                .db
+                .scrape_resolve_work("anilist", "anime", &id.to_string(), None)
+                .await
+            {
+                Some(r.work_id)
+            } else {
+                None
+            };
+            work.map_or_else(|| media.to_string(), |w| format!("work:{w}"))
+        } else if let Some(id) = crate::parse_tmdb_id(media) {
+            format!("tv:{id}")
+        } else {
+            media.to_string()
+        };
+        let serial = self.plays.start(key).await;
+        let Some(offer) = offer else {
+            return Ok(None);
+        };
+        if let Some(hit) = &offer.hit {
+            let target = offer.current_target(state).await.ok_or(())?;
+            let mut map = self
+                .cache
+                .current(&offer.pack)
+                .map_or_else(Mapping::default, |inv| Mapping::from_inspect(&target, &inv));
+            if map.status == velvet_proto::season::InventoryStatus::Unknown
+                && offer.flight.is_none()
+            {
+                let saved = state
+                    .db
+                    .print_pin(hit.pin.work_id, WatchCut::Default)
+                    .await
+                    .map_err(|_| ())?;
+                if saved.pin.revision != hit.pin.revision
+                    || saved.files.len() > super::inventory::MAX_FILES
+                {
+                    return Err(());
+                }
+                map = Mapping::from_saved(&target, &saved);
+            }
+            if !map.confirms(&target, &hit.file, &offer.pack.provider)
+                || state
+                    .db
+                    .lookup_print_pin(hit.pin.work_id, WatchCut::Default, hit.unit)
+                    .await
+                    .map_err(|_| ())?
+                    .selection()
+                    != hit.selection()
+                || evidence::assess(state, &target, &offer.ctx, &offer.pack, &map, true)
+                    .await
+                    .map_err(|_| ())?
+                    .veto
+                    != 0
+            {
+                return Err(());
+            }
+        } else if !offer.ctx.current(state).await {
+            return Err(());
+        }
+        Ok(Some(Intent {
+            offer,
+            serial,
+            manual: req.manual,
+        }))
+    }
+
+    pub(crate) fn resolved(
+        &self,
+        intent: Intent,
+        id: &str,
+        provider: &str,
+        playback: &ResolvedPlayback,
+    ) {
+        let offer = &intent.offer;
+        if offer.hit.is_some()
+            || offer.epoch.disabled
+            || (offer.epoch.active.is_some() && !intent.manual)
+            || offer.pack.provider != provider
+            || offer.device.is_empty()
+        {
+            return;
+        }
+        let Some(served) = playback.selected.clone() else {
+            return;
+        };
+        if served.file_path.is_none()
+            || served.byte_length == 0
+            || matches!((offer.index, served.file_idx), (Some(i), Some(j)) if i != j)
+        {
+            return;
+        }
+        let mut proofs = self.plays.proofs.lock().unwrap();
+        proofs.push_front(Proof {
+            id: id.to_string(),
+            intent,
+            served,
+            until: Instant::now() + TTL,
+        });
+        proofs.truncate(MAX_PLAYING);
+    }
+
+    /// Only after the existing outcome handler has claimed this playback
+    /// for the caller and durably accepted its outcome.
+    pub(crate) async fn recorded(
+        &self,
+        state: &BrainState,
+        id: &str,
+        report: &velvet_db::OutcomeReport,
+        m: Measurement,
+    ) -> Option<()> {
+        let proof = {
+            let mut proofs = self.plays.proofs.lock().unwrap();
+            let pos = proofs.iter().position(|p| p.id == id)?;
+            proofs.remove(pos)?
+        };
+        let offer = &proof.intent.offer;
+        let episode_key = crate::preflight::file_key(
+            offer.ctx.kind,
+            None,
+            Some(offer.target.season.unwrap_or(1)),
+            Some(offer.target.episode),
+        );
+        if !m.clean
+            || report.kind != velvet_db::PlaybackOutcomeKind::Ok
+            || proof.until <= Instant::now()
+            || offer.ctx.model != report.device_model
+            || canonical_info_hash(&report.info_hash)? != offer.pack.hash
+            || (report.file_idx != episode_key
+                && Some(report.file_idx) != offer.index.map(i64::from))
+            || m.hash
+                .is_some_and(|h| canonical_info_hash(&h).as_ref() != Some(&offer.pack.hash))
+            || m.media.as_ref().is_some_and(|s| s != &offer.target.media)
+            || m.device.as_ref().is_some_and(|d| d != &offer.device)
+            || m.season
+                .is_some_and(|s| s != offer.target.season.unwrap_or(1))
+            || m.episode.is_some_and(|n| n != offer.target.episode)
+            || m.index
+                .is_some_and(|i| Some(i) != offer.index && Some(i) != proof.served.file_idx)
+        {
+            return None;
+        }
+        let target = offer.current_target(state).await?;
+        let work = target.work?;
+        let inv = self.cache.current(&offer.pack)?;
+        let mapping = Mapping::from_inspect(&target, &inv);
+        let selected = mapping.files.get(&target.episode)?;
+        if !mapping.pack()
+            || !super::mapping::candidate_agrees(
+                offer.name.as_deref(),
+                offer.index,
+                selected,
+                false,
+            )
+            || !matches_selection(selected, &proof.served, None)
+        {
+            return None;
+        }
+        let fit = evidence::assess(state, &target, &offer.ctx, &offer.pack, &mapping, false)
+            .await
+            .ok()?;
+        if fit.veto != 0 {
+            return None;
+        }
+        let spec = PinSpec {
+            cut: WatchCut::Default,
+            scope: Default::default(),
+            info_hash: offer.pack.hash.clone(),
+            provider_id: offer.pack.provider.clone(),
+            release_group: offer.group.clone(),
+            curation_tier: Default::default(),
+            numbering_scheme: if target.season.is_some() {
+                NumberingScheme::SeasonEp
+            } else {
+                NumberingScheme::CourRelative
+            },
+        };
+        let current = self.plays.latest.lock().await;
+        if !current.iter().any(|p| p.1 == proof.intent.serial)
+            || offer.pack.generation != state.plugins.credential_generation()
+            || !Arc::ptr_eq(&inv, &self.cache.current(&offer.pack)?)
+        {
+            return None;
+        }
+        state
+            .db
+            .learn_print_pin(
+                work,
+                offer.epoch,
+                spec,
+                mapping.files.into_values().collect(),
+            )
+            .await
+            .ok()?;
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premiumize_raw_path_id_only_matches_the_same_exact_file() {
+        let path = "Pack/E01.mkv";
+        let file = PinFile {
+            file_idx: 11,
+            path_only: true,
+            file_path: path.into(),
+            byte_length: 1234,
+            provider_file_id: Some(path.into()),
+            span: None,
+            confidence: 1.0,
+            state: velvet_proto::pins::PinFileState::Verified,
+        };
+        let mut served = SelectedFile {
+            file_idx: None,
+            provider_file_id: Some(format!("/{path}")),
+            file_path: Some(path.into()),
+            filename: "E01.mkv".into(),
+            byte_length: file.byte_length,
+        };
+        assert!(matches_selection(&file, &served, Some("premiumize")));
+        let mut inspected = file.clone();
+        inspected
+            .provider_file_id
+            .clone_from(&served.provider_file_id);
+        assert!(super::super::mapping::same_file(
+            &file,
+            &inspected,
+            "premiumize"
+        ));
+        assert!(!super::super::mapping::same_file(
+            &file,
+            &inspected,
+            "realdebrid"
+        ));
+        inspected.provider_file_id = Some("/Other/E01.mkv".into());
+        assert!(!super::super::mapping::same_file(
+            &file,
+            &inspected,
+            "premiumize"
+        ));
+        assert!(!matches_selection(&file, &served, None));
+        assert!(!matches_selection(&file, &served, Some("realdebrid")));
+        served.byte_length += 1;
+        assert!(!matches_selection(&file, &served, Some("premiumize")));
+        served.byte_length = file.byte_length;
+        served.provider_file_id = Some("/Other/E01.mkv".into());
+        assert!(!matches_selection(&file, &served, Some("premiumize")));
+    }
+}

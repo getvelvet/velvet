@@ -59,8 +59,25 @@ pub fn check_cache(hashes : Array[String]) -> Result[Array[CacheState], DebridEr
 ///|
 pub fn inspect(hash : String) -> Result[TorrentInventory, DebridError] {
   match send(GET, "/checkcached?format=object&list_files=true&hash=" + hash, INVENTORY) {
-    Ok(data) if @common.get(data, hash) is Some(_) =>
-      Ok({ cache: READY, files: [account_file], complete: true })
+    Ok(data) if @common.get(data, hash) is Some(pack) => {
+      // Synthetic season inventories intentionally omit torrent indices,
+      // like a cache endpoint that exposes only paths and lengths.
+      // Existing single-file callers use the fixture's account identity.
+      // The season test supplies a full or partial provider observation.
+      guard @common.get_bool(pack, "complete") is Some(complete) else {
+        return Ok({ cache: READY, files: [account_file], complete: true })
+      }
+      let files : Array[InventoryFile] = []
+      for entry in @common.get_arr(pack, "files") {
+        files.push({
+          file_idx: None,
+          file_path: @common.get_str(entry, "name").unwrap_or(""),
+          byte_length: @common.get_u64(entry, "size").unwrap_or(0UL),
+          provider_file_id: @common.get_str(entry, "provider_file_id"),
+        })
+      }
+      Ok({ cache: READY, files, complete })
+    }
     Ok(_) => Ok({ cache: UNAVAILABLE, files: [], complete: true })
     Err(error) => Err(error)
   }
@@ -68,7 +85,7 @@ pub fn inspect(hash : String) -> Result[TorrentInventory, DebridError] {
 
 ///|
 pub fn account_hashes(_cursor : String?) -> Result[HashPage, DebridError] {
-  let data = match send(GET, "/mylist", ACCOUNT) {
+  let data = match send(GET, "/mylist?offset=0&limit=100", ACCOUNT) {
     Ok(value) => value
     Err(error) => return Err(error)
   }
@@ -84,7 +101,7 @@ pub fn account_hashes(_cursor : String?) -> Result[HashPage, DebridError] {
 }
 
 ///|
-fn download() -> Result[ResolvedFile, DebridError] {
+fn download(selected~ : InventoryFile = account_file) -> Result[ResolvedFile, DebridError] {
   let data = match send(GET, "/requestdl?torrent_id=42&file_id=29&zip_link=false&redirect=false", RESOLVE) {
     Ok(value) => value
     Err(error) => return Err(error)
@@ -94,10 +111,10 @@ fn download() -> Result[ResolvedFile, DebridError] {
       direct_url: url,
       file: {
         file_idx: None,
-        provider_file_id: account_file.provider_file_id,
-        file_path: Some(account_file.file_path),
-        filename: "E01.mkv",
-        byte_length: account_file.byte_length,
+        provider_file_id: selected.provider_file_id,
+        file_path: Some(selected.file_path),
+        filename: @common.basename(selected.file_path),
+        byte_length: selected.byte_length,
       },
       expires_at_epoch: None,
       headers: [],
@@ -107,11 +124,25 @@ fn download() -> Result[ResolvedFile, DebridError] {
 }
 
 ///|
-pub fn resolve(hash : String, _selector : FileSelector, account_ref : String?) -> Result[ResolvedFile, DebridError] {
+pub fn resolve(hash : String, selector : FileSelector, account_ref : String?) -> Result[ResolvedFile, DebridError] {
   let query = match account_ref { Some(id) => "?id=" + id + "&bypass_cache=true"; None => "" }
   let data = match send(GET, "/mylist" + query, RESOLVE) {
     Ok(value) => value
     Err(error) => return Err(error)
+  }
+  if @common.get_str(data, "selected_path") is Some(path) {
+    if @common.get_bool(data, "only_exact") == Some(true) {
+      match selector {
+        Exact(e) if e.file_idx is None && e.file_path == Some(path) &&
+          e.byte_length == @common.get_u64(data, "size") => ()
+        _ => return Err(NoMatchingFile)
+      }
+    }
+    return download(selected={
+      file_idx: None, file_path: path,
+      byte_length: @common.get_u64(data, "size").unwrap_or(0UL),
+      provider_file_id: @common.get_str(data, "provider_file_id"),
+    })
   }
   if data is Array(rows) && !rows.is_empty() || @common.get_u64(data, "id") is Some(_) {
     return download()

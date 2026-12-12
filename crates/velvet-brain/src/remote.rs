@@ -1167,6 +1167,27 @@ mod tests {
     }
 
     #[test]
+    fn play_media_preserves_the_exact_pick_and_the_legacy_id_only_for_its_tv() {
+        let hub = RemoteHub::default();
+        let (phone, _rx) = hub.connect().unwrap();
+        let (tv, mut target) = hub.connect().unwrap();
+        let (other, mut bystander) = hub.connect().unwrap();
+        hub.register_device(tv, DeviceProfile::fire_tv_aftdct31("tv-1"));
+        hub.register_device(other, DeviceProfile::fire_tv_aftdct31("tv-2"));
+        while target.try_recv().is_ok() {}
+        while bystander.try_recv().is_ok() {}
+        let message = serde_json::json!({
+            "type": "play_media", "target_device_id": "tv-1", "media_id": "series:1399",
+            "season": 1, "episode": 2, "stream_id": "c2", "season_pick": "season:bound",
+            "start_secs": 960.0
+        });
+        hub.handle_event(phone, serde_json::from_value(message.clone()).unwrap());
+        let routed: serde_json::Value = serde_json::from_str(&target.try_recv().unwrap()).unwrap();
+        assert_eq!(routed, message);
+        assert!(bystander.try_recv().is_err());
+    }
+
+    #[test]
     fn dpad_repeat_defaults_false_and_round_trips() {
         let legacy = r#"{"type":"dpad","target_device_id":"tv-1","action":"right"}"#;
         let parsed: RemoteEvent = serde_json::from_str(legacy).unwrap();

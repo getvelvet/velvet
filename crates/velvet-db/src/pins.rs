@@ -15,6 +15,9 @@ use velvet_proto::{UnitKind, WatchCut};
 
 use crate::{VelvetDb, commit_or_rollback};
 
+mod choices;
+pub use choices::{ChoiceEpoch, PrintChoice};
+
 pub const MAX_PIN_FILES: usize = 4096;
 pub const MAX_FILE_BYTES: u64 = (1 << 53) - 1;
 
@@ -117,11 +120,11 @@ const UNIT_RUN: &str =
     WHERE pin_id = ?1 AND unit_kind = ?2 AND season_key = ?3 AND unit_start <= ?4
     ORDER BY unit_start DESC LIMIT 1";
 const EXACT_FILE: &str = "SELECT file_idx, file_path, byte_length, provider_file_id,
-    unit_kind, season_num, unit_start, unit_end, confidence, state
+    unit_kind, season_num, unit_start, unit_end, confidence, state, path_only
     FROM print_pin_files INDEXED BY print_pin_files_key
     WHERE pin_id = ?1 AND file_idx = ?2";
 const FILES: &str = "SELECT file_idx, file_path, byte_length, provider_file_id,
-    unit_kind, season_num, unit_start, unit_end, confidence, state
+    unit_kind, season_num, unit_start, unit_end, confidence, state, path_only
     FROM print_pin_files INDEXED BY print_pin_files_key
     WHERE pin_id = ?1 ORDER BY file_idx";
 const FAILURE: &str = "SELECT 1 FROM print_pin_failures
@@ -131,7 +134,7 @@ const FAILURES: &str = "SELECT file_path, byte_length FROM print_pin_failures
 const BINDING: &str = "SELECT pin_id, revision, work_id, cut, scope, info_hash, provider_id,
     release_group, curation_tier, numbering_scheme, pinned_at, last_used_at,
     file_idx, file_path, byte_length, provider_file_id,
-    unit_kind, season_num, unit_start, unit_end, confidence, 'verified', requested_unit
+    unit_kind, season_num, unit_start, unit_end, confidence, 'verified', path_only, requested_unit
     FROM print_pin_bindings WHERE playback_id = ?1";
 const PRUNE_BINDINGS: &str = "DELETE FROM print_pin_bindings INDEXED BY print_pin_bindings_work
     WHERE work_id = ?1 AND last_used_at < ?2";
@@ -156,6 +159,7 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)
         .await
         .context("create print pin schema")?;
+    choices::migrate(conn).await?;
     // The bounded timeline cache deliberately no longer reads these v1 rows.
     // Delete only this key range using the existing brain_kv primary index.
     conn.execute(
@@ -265,6 +269,7 @@ fn read_file(row: &Row, offset: usize) -> Result<PinFile> {
     let unit_start = u32::try_from(row.get::<i64>(offset + 6)?)?;
     Ok(PinFile {
         file_idx: u32::try_from(row.get::<i64>(offset)?)?,
+        path_only: row.get::<i64>(offset + 10)? != 0,
         file_path: row.get(offset + 1)?,
         byte_length: u64::try_from(row.get::<i64>(offset + 2)?)?,
         provider_file_id: row.get(offset + 3)?,
@@ -384,7 +389,7 @@ async fn binding(conn: &Connection, playback_id: &str) -> Result<Option<PinHit>>
     let unit = PinUnit {
         unit_kind: span.unit_kind,
         season_num: span.season_num,
-        unit: u32::try_from(row.get::<i64>(22)?)?,
+        unit: u32::try_from(row.get::<i64>(23)?)?,
     };
     let cutoff = Utc::now() - chrono::Duration::days(BINDING_RETENTION_DAYS);
     ensure!(pin.last_used_at >= cutoff, PinFault::Missing);
@@ -405,11 +410,11 @@ async fn save_binding(conn: &Connection, playback_id: &str, hit: &PinHit) -> Res
         playback_id, work_id, pin_id, revision, cut, scope, info_hash, provider_id,
         release_group, curation_tier, numbering_scheme, pinned_at, last_used_at,
         file_idx, file_path, byte_length, provider_file_id, unit_kind, season_num,
-        unit_start, unit_end, confidence, requested_unit)
+        unit_start, unit_end, confidence, path_only, requested_unit)
         SELECT ?1, p.work_id, p.pin_id, p.revision, p.cut, p.scope, p.info_hash, p.provider_id,
             p.release_group, p.curation_tier, p.numbering_scheme, p.pinned_at, ?2,
             f.file_idx, f.file_path, f.byte_length, f.provider_file_id, f.unit_kind, f.season_num,
-            f.unit_start, f.unit_end, f.confidence, ?3
+            f.unit_start, f.unit_end, f.confidence, f.path_only, ?3
         FROM print_pins AS p CROSS JOIN print_pin_files AS f INDEXED BY print_pin_files_key
         WHERE p.pin_id = ?4 AND f.pin_id = ?4 AND f.file_idx = ?5",
     )
@@ -530,6 +535,7 @@ fn file_params(pin_id: i64, file: &PinFile) -> Vec<SqlValue> {
         }
         .to_owned()
         .into(),
+        i64::from(file.path_only).into(),
     ]
 }
 
@@ -542,13 +548,13 @@ async fn write_inventory(
     // Keep the write transaction short for large season or franchise packs.
     const BATCH: usize = 32;
     for chunk in files.chunks(BATCH) {
-        let values = std::iter::repeat_n("(?,?,?,?,?,?,?,?,?,?,?)", chunk.len())
+        let values = std::iter::repeat_n("(?,?,?,?,?,?,?,?,?,?,?,?)", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
             "INSERT INTO print_pin_files
             (pin_id, unit_kind, season_num, unit_start, unit_end, file_idx, file_path,
-             byte_length, provider_file_id, confidence, state) VALUES {values}"
+             byte_length, provider_file_id, confidence, state, path_only) VALUES {values}"
         );
         let params: Vec<_> = chunk
             .iter()
@@ -588,7 +594,32 @@ impl VelvetDb {
         work_id: i64,
         expected: Option<PinRevision>,
         spec: PinSpec,
+        files: Vec<PinFile>,
+    ) -> Result<PinInventory> {
+        self.install_pin(work_id, expected, spec, files, None).await
+    }
+
+    /// Learning can only fill the exact slot the user started playing from.
+    /// A clear leaves an epoch even when the slot is empty again.
+    pub async fn learn_print_pin(
+        &self,
+        work_id: i64,
+        observed: ChoiceEpoch,
+        spec: PinSpec,
+        files: Vec<PinFile>,
+    ) -> Result<PinInventory> {
+        ensure!(!observed.disabled && files.len() >= 2, PinFault::Conflict);
+        self.install_pin(work_id, observed.active, spec, files, Some(observed))
+            .await
+    }
+
+    async fn install_pin(
+        &self,
+        work_id: i64,
+        expected: Option<PinRevision>,
+        spec: PinSpec,
         mut files: Vec<PinFile>,
+        learned: Option<ChoiceEpoch>,
     ) -> Result<PinInventory> {
         ensure!(
             (1..=MAX_PIN_FILES).contains(&files.len()),
@@ -621,6 +652,10 @@ impl VelvetDb {
                 expected == current.as_ref().map(|p| p.revision),
                 PinFault::Conflict
             );
+            if let Some(observed) = learned {
+                let epoch = choices::epoch(&conn, work_id, spec.cut, expected).await?;
+                ensure!(epoch == observed && !epoch.disabled, PinFault::Conflict);
+            }
             let mut work = conn
                 .prepare_cached("SELECT 1 FROM works WHERE work_id = ?1")
                 .await?
@@ -680,7 +715,17 @@ impl VelvetDb {
                     file.state = PinFileState::Quarantined;
                 }
             }
+            if learned.is_some() {
+                ensure!(
+                    files.iter().all(|file| file.state == PinFileState::Verified
+                        && file
+                            .span
+                            .is_some_and(|span| span.unit_start == span.unit_end)),
+                    PinFault::Quarantined
+                );
+            }
             write_inventory(&conn, pin_id, &files, &runs).await?;
+            choices::advance(&conn, work_id, spec.cut, false, learned.is_some()).await?;
             let pin = active(&conn, work_id, spec.cut)
                 .await?
                 .context("new print pin missing")?;
@@ -722,7 +767,7 @@ impl VelvetDb {
                 .await?
                 .execute(params![expected.pin_id])
                 .await?;
-            Ok(())
+            choices::advance(&conn, work_id, cut, true, false).await
         })
         .await
     }
@@ -1063,6 +1108,7 @@ mod tests {
     fn file(idx: u32, start: u32, end: u32) -> PinFile {
         PinFile {
             file_idx: idx,
+            path_only: false,
             file_path: format!("Pack/Video {idx}.mkv"),
             byte_length: 1234,
             provider_file_id: Some(format!("{}", idx + 1)),
@@ -1079,6 +1125,175 @@ mod tests {
 
     fn assert_fault<T: std::fmt::Debug>(result: Result<T>, fault: PinFault) {
         assert_eq!(result.unwrap_err().downcast_ref::<PinFault>(), Some(&fault));
+    }
+
+    #[tokio::test]
+    async fn stamped_pre_season_database_upgrades_indexed_pin_and_binding() {
+        use crate::{migration_rows_present, read_integer_pragma, schema_stamp};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("velvet-5605-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("velvet.db");
+        let db = VelvetDb::open(&path).await.unwrap();
+        let id = work(&db).await;
+        let cut = WatchCut::Default;
+        let pin = db
+            .install_print_pin(id, None, spec(HASH_A), vec![file(7, 1, 1)])
+            .await
+            .unwrap()
+            .pin;
+        let bound = db
+            .bind_print_pin(
+                id,
+                cut,
+                unit(1),
+                pin.revision,
+                "before",
+                PinBindMode::Provider("premiumize"),
+            )
+            .await
+            .unwrap();
+        // Reconstruct 0x5605 with data. Stamp *after* the DDL so neither an
+        // invalid cookie nor missing sentinel rows can force a repair pass.
+        {
+            let conn = db.lock_conn().await.unwrap();
+            conn.execute_batch(
+                "DROP TABLE print_choices;
+                 ALTER TABLE print_pin_files DROP COLUMN path_only;
+                 ALTER TABLE print_pin_bindings DROP COLUMN path_only;",
+            )
+            .await
+            .unwrap();
+            let cookie = read_integer_pragma(&conn, "PRAGMA schema_version")
+                .await
+                .unwrap();
+            let stamp = (0x5605_i64 << 16) | i64::from(u16::try_from(cookie).unwrap());
+            conn.execute(format!("PRAGMA user_version = {stamp}"), ())
+                .await
+                .unwrap();
+            assert_eq!(
+                read_integer_pragma(&conn, "PRAGMA user_version")
+                    .await
+                    .unwrap(),
+                stamp
+            );
+            assert!(migration_rows_present(&conn).await.unwrap());
+        }
+        drop(db);
+        let original = fs::read(&path).unwrap();
+        let wal = fs::read(dir.join("velvet.db-wal")).ok();
+        let snapshot = dir.join("velvet.db.pre-5605");
+        assert!(!snapshot.exists());
+        let db = VelvetDb::open(&path).await.unwrap();
+        let choice = db.print_choice(id, cut).await.unwrap();
+        assert_eq!(
+            choice.epoch,
+            ChoiceEpoch {
+                active: Some(pin.revision),
+                ..Default::default()
+            }
+        );
+        assert_eq!(choice.pin, Some(pin.clone()));
+        let hit = db.lookup_print_pin(id, cut, unit(1)).await.unwrap();
+        assert_eq!(hit.file, bound.file);
+        assert_eq!(hit.file.torrent_index(), Some(7));
+        assert_eq!(db.print_pin_binding(id, "before").await.unwrap(), bound);
+        assert_eq!(fs::read(&snapshot).unwrap(), original);
+        assert_eq!(fs::read(dir.join("velvet.db.pre-5605-wal")).ok(), wal);
+        {
+            let conn = db.lock_conn().await.unwrap();
+            let stamp = read_integer_pragma(&conn, "PRAGMA user_version")
+                .await
+                .unwrap();
+            assert_eq!(stamp >> 16, crate::SCHEMA_EPOCH);
+            assert_eq!(schema_stamp(&conn).await.unwrap(), Some(stamp));
+        }
+        db.clear_print_pin(id, cut, pin.revision).await.unwrap();
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        let cleared = db.print_choice(id, cut).await.unwrap();
+        assert!(cleared.pin.is_none() && cleared.epoch.disabled);
+        assert_eq!(db.print_pin_binding(id, "before").await.unwrap(), bound);
+        assert_eq!(fs::read(snapshot).unwrap(), original);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn learned_choice_compares_empty_slots_and_preserves_path_only_bindings() {
+        let path = std::env::temp_dir().join(format!("velvet-choice-{}.db", uuid::Uuid::new_v4()));
+        let db = VelvetDb::open(&path).await.unwrap();
+        let id = work(&db).await;
+        let cut = WatchCut::Default;
+        let pack = || {
+            vec![
+                PinFile {
+                    path_only: true,
+                    ..file(0, 1, 1)
+                },
+                file(9, 2, 2),
+            ]
+        };
+        let empty = db.print_choice(id, cut).await.unwrap().epoch;
+        let (a, b) = tokio::join!(
+            db.learn_print_pin(id, empty, spec(HASH_A), pack()),
+            db.learn_print_pin(id, empty, spec(HASH_B), pack()),
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let winner = a.or(b).unwrap().pin;
+        let choice = db.print_choice(id, cut).await.unwrap();
+        assert!(choice.epoch.learned);
+        assert_eq!(choice.pin.as_ref(), Some(&winner));
+        let hit = db
+            .bind_print_pin(
+                id,
+                cut,
+                unit(1),
+                winner.revision,
+                "archive",
+                PinBindMode::Provider("premiumize"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit.file.torrent_index(), None);
+        assert_eq!(
+            db.lookup_print_pin(id, cut, unit(2))
+                .await
+                .unwrap()
+                .file
+                .torrent_index(),
+            Some(9)
+        );
+        db.clear_print_pin(id, cut, winner.revision).await.unwrap();
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        let cleared = db.print_choice(id, cut).await.unwrap().epoch;
+        assert!(cleared.active.is_none() && cleared.disabled);
+        assert!(cleared.generation > empty.generation);
+        assert_eq!(
+            db.print_pin_binding(id, "archive").await.unwrap().file,
+            hit.file
+        );
+        for stale in [empty, choice.epoch, cleared] {
+            assert_fault(
+                db.learn_print_pin(id, stale, spec(HASH_A), pack()).await,
+                PinFault::Conflict,
+            );
+        }
+        assert!(db.recent_print_choices(cut).await.unwrap().is_empty());
+        let manual = db
+            .install_print_pin(id, None, spec(HASH_B), pack())
+            .await
+            .unwrap();
+        let slot = db.print_choice(id, cut).await.unwrap();
+        assert!(!slot.epoch.disabled && !slot.epoch.learned);
+        assert_eq!(
+            db.recent_print_choices(cut).await.unwrap(),
+            [(id, manual.pin.revision)]
+        );
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

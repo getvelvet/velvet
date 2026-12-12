@@ -4505,6 +4505,9 @@ pub const VelvetUi = struct {
     fn buildSourcePickerModal(self: *VelvetUi, app: *const core.AppState) void {
         const a = app.source_picker.overlay_alpha.value;
         const has_cue = app.source_picker.hasInlineCue();
+        const has_season = app.source_picker.hasSeasonLine();
+        const season_h: f32 = if (has_season) 38.0 else 0.0;
+        const modal_h: f32 = if (has_cue) 814 else 748;
         const list_h: f32 = 492.0;
         open(.{
             .id = if (self.observing()) self.semanticId(.{
@@ -4522,7 +4525,7 @@ pub const VelvetUi = struct {
         });
         open(.{
             .layout = .{
-                .sizing = fixed(1340, if (has_cue) 814 else 748),
+                .sizing = fixed(1340, modal_h + season_h),
                 .padding = .{ .left = 36, .right = 36, .top = 30, .bottom = 26 },
                 .childGap = if (has_cue) 14 else 18,
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
@@ -4552,7 +4555,7 @@ pub const VelvetUi = struct {
         }
 
         // Ranked rows — strictly bounded & clipped — then the reserved 30px Print slot (no layout jump).
-        open(.{ .layout = .{ .sizing = fixed(1268, list_h + 8.0 + 30.0), .childGap = 8, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
+        open(.{ .layout = .{ .sizing = fixed(1268, list_h + 8.0 + 30.0 + season_h), .childGap = 8, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
         open(.{
             .layout = .{
                 .sizing = fixed(1268, list_h),
@@ -4580,6 +4583,25 @@ pub const VelvetUi = struct {
             text("Finding the best sources for your setup…", theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.fade(theme.COLOR_STONE, a), 34);
         }
         close();
+        // Reserve one line across all rows so focus travel never reflows
+        // the list. Keep the existing delayed Print provenance below it.
+        if (has_season) {
+            open(.{ .layout = .{
+                .sizing = fixed(1268, 30),
+                .padding = .{ .left = 154 },
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            } });
+            const idx = app.source_picker.selected_idx;
+            if (app.source_picker.response) |resp| {
+                if (idx < resp.candidates.len) {
+                    if (resp.candidates[idx].season_line) |line| {
+                        const fit = self.fitText(line, theme.FONT_REGULAR, 23, 20, 1090.0);
+                        self.sourceText("picker.season", idx, line, fit.s, theme.FONT_REGULAR, fit.size, theme.fade(theme.COLOR_BODY, a), 30);
+                    }
+                }
+            }
+            close();
+        }
         self.buildSourcePickerPrintSlot(app, a);
         close();
 
@@ -4599,6 +4621,11 @@ pub const VelvetUi = struct {
         dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT);
         text("OK", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
         text(if (selected_vetoed) "Play anyway" else "Play", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+        if (app.source_picker.canForgetPrint()) {
+            dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT);
+            text("Hold OK", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+            text("Forget print", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+        }
         dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT);
         text("Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
         text("Close", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);

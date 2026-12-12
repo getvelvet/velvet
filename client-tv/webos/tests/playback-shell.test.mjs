@@ -332,3 +332,201 @@ test("direct chip click marks the pointed episode like Right + OK, while the row
     assert.equal(snapshot().ep_focus, input === "row" ? "row" : "mark_episode");
   }
 });
+
+const episode = { type: "play_media", media_id: series, season: 1, episode: 2 };
+const print = {
+  ...top, info_hash: "a".repeat(40), filename: "Pack/S01E02.mkv", size_bytes: 999, debrid_provider: "fixture",
+};
+const remembered = { pin_id: 8, revision: 0 };
+const seasonPlan = {
+  work_id: 71, remembered, sources: [
+    { index: 0, choice: "scoped-choice", line: "Remembered · Files E2–5 · Tracks unverified", remembered: true },
+    { index: 1, line: "Coverage unknown" },
+  ],
+};
+const pinHit = {
+  pin: { ...remembered, work_id: 71, cut: "default", provider_id: "fixture", info_hash: print.info_hash },
+  file: { file_path: print.filename, file_idx: 7, path_only: true, byte_length: 999, state: "verified" },
+  unit: { unit_kind: "episode", season_num: 1, unit: 2 },
+};
+
+test("season picker shows focused evidence, forgets only the displayed revision via Hold OK", async () => {
+  const { brain, state, executeCommand, handleWsEvent } = shell();
+  const host = state.core = await loadCore();
+  const calls = [];
+  brain.requestRaw = async (path, req) => { calls.push([path, JSON.parse(req.body)]); return ""; };
+  brain.resolveStreamsRaw = async () => JSON.stringify({ candidates: [print, manual], season_plan: seasonPlan });
+  handleWsEvent(episode);
+  await flush();
+  const snapshot = () => host.readSnapshot(1 << ABI.Region.picker).picker;
+  const picker = snapshot();
+  assert.equal(picker.can_forget_print, true);
+  assert.deepEqual(picker.candidates.map(c => c.season_line), seasonPlan.sources.map(c => c.line));
+  assert.equal(JSON.stringify(picker).includes("scoped-choice"), false);
+  host.dpad(ABI.DpadAction.down, false);
+  assert.equal(snapshot().selected_idx, 1);
+  host.dpad(ABI.DpadAction.long_select, false);
+  const clear = host.drainCommands().find(c => c.cmd === "forget_print");
+  assert.ok(clear?.resolve_id);
+  executeCommand({ ...clear, resolve_id: clear.resolve_id + 1 });
+  assert.equal(calls.length, 0);
+  executeCommand(clear);
+  executeCommand(clear);
+  await flush();
+  assert.deepEqual(calls, [["/api/v1/pins/71/clear", { cut: "default", expected: remembered }]]);
+  assert.equal(snapshot(), null);
+});
+
+test("automatic and manual playback carry the same season offer and reject a changed binding", async () => {
+  for (const manualChoice of [false, true]) {
+    for (const valid of [false, true]) {
+      const { brain, started, handleWsEvent } = shell();
+      const plays = [], releases = [];
+      brain.resolveStreamsRaw = async () => JSON.stringify({
+        auto_play: print, candidates: [print, { ...top, id: "backup" }], season_plan: seasonPlan,
+      });
+      brain.playStream = async req => {
+        plays.push(req);
+        return { url: "fixture.mp4", lease_id: "provisional", playback_id: "0102", pin_playback_id: "01-02",
+          pin_hit: valid ? pinHit : { ...pinHit, file: { ...pinHit.file, file_path: "Other/S01E02.mkv" } } };
+      };
+      brain.releaseStream = id => releases.push(id);
+      handleWsEvent({ ...episode, stream_id: manualChoice ? print.id : null });
+      await flush();
+      assert.equal(plays.length, 1);
+      assert.equal(plays[0].season_choice, "scoped-choice");
+      assert.equal(plays[0].manual_choice, manualChoice);
+      assert.equal(plays[0].file_idx, undefined);
+      assert.equal(started.length, valid ? 1 : 0);
+      assert.deepEqual(releases, valid ? [] : ["provisional"]);
+    }
+  }
+});
+
+test("TV manual choices use the exact current row, even with duplicate supplier IDs", async () => {
+  const { brain, state, started, handleWsEvent, executeCommand } = shell();
+  const host = state.core = await loadCore();
+  const calls = [];
+  const second = { ...print, filename: "Other/S01E02.mkv", info_hash: "b".repeat(40) };
+  brain.resolveStreamsRaw = async () => JSON.stringify({
+    candidates: [second, print], auto_play: second, season_plan: { ...seasonPlan, sources: [
+      { ...seasonPlan.sources[0], index: 1, pick_id: "season:bound" },
+      { index: 0, choice: "other-choice", pick_id: "season:other" },
+    ] },
+  });
+  brain.playStream = async req => {
+    calls.push([req.stream_id, req.candidate.filename, req.season_choice]);
+    return { url: "stream.mp4", playback_id: "0102", pin_playback_id: "01-02", pin_hit: pinHit };
+  };
+  for (const stream_id of ["season:expired", print.id]) {
+    handleWsEvent({ ...episode, stream_id });
+    await flush();
+    assert.equal(started.length, 0);
+    assert.equal(calls.length, 0);
+  }
+  host.dpad(ABI.DpadAction.down, false);
+  host.dpad(ABI.DpadAction.select, false);
+  const pick = host.drainCommands().find(c => c.cmd === "play_stream");
+  assert.equal(pick?.stream_id, "season:bound");
+  executeCommand(pick);
+  await flush();
+  handleWsEvent({ ...episode, stream_id: print.id, season_pick: "season:bound" });
+  await flush();
+  assert.equal(started.length, 2);
+  assert.deepEqual(calls, Array(2).fill([print.id, print.filename, "scoped-choice"]));
+});
+
+test("a stale learning choice stops before an automatic Usenet grab", async () => {
+  const { brain, state, started, handleWsEvent } = shell();
+  const backup = { id: "aio:play:" + "b".repeat(32), provider: "aio", score: 100, cached: true };
+  const attempts = [];
+  brain.resolveStreamsRaw = async () => JSON.stringify({
+    auto_play: print, candidates: [print, backup],
+    season_plan: { work_id: 71, sources: [{ index: 0, choice: "learn:old", remembered: false }] },
+  });
+  brain.playStream = async req => {
+    attempts.push([req.stream_id, req.season_choice]);
+    throw { code: "PIN_CONFLICT" };
+  };
+  handleWsEvent(episode);
+  await flush();
+  assert.deepEqual(attempts, [[print.id, "learn:old"]]);
+  assert.equal(state.fallbackQueue.length, 0);
+  assert.equal(started.length, 0);
+});
+
+test("a failed pinned episode never spends another addon play", async () => {
+  const backup = { id: "aio:play:other", provider: "aio", score: 100, cached: true };
+  for (const code of ["PIN_CONFLICT", "PLAYBACK_EXPIRED", undefined]) {
+    const { brain, state, started, handleWsEvent } = shell();
+    const attempts = [];
+    let stops = 0;
+    state.player.stop = () => stops++;
+    brain.resolveStreamsRaw = async () => JSON.stringify({
+      auto_play: print, candidates: [print, backup], season_plan: seasonPlan,
+    });
+    brain.playStream = async req => {
+      attempts.push([req.stream_id, req.season_choice]);
+      throw { code };
+    };
+    handleWsEvent(episode);
+    await flush();
+    assert.deepEqual(attempts, [[print.id, "scoped-choice"]]);
+    assert.equal(started.length, 0);
+    assert.equal(stops, 0, "a healthy player survives a failed switch");
+  }
+});
+
+test("a rate limit skips that addon and keeps the exact fallback, playhead and lease rules", async () => {
+  const first = { id: "aio:play:first", provider: "aio", score: 200, cached: true };
+  const next = { ...first, id: "aio:play:second" };
+  const last = { ...first, id: "another:play:last", provider: "another" };
+  const plan = { ...seasonPlan, sources: [{ ...seasonPlan.sources[0], index: 2 }] };
+  for (const reply of ["expired", "wrong-file", "confirmed"]) {
+    const { brain, state, started, handleWsEvent } = shell();
+    const attempts = [], releases = [];
+    let stops = 0;
+    state.player.video = { error: { code: 2 } };
+    state.player.stop = () => stops++;
+    brain.resolveStreamsRaw = async () => JSON.stringify({
+      auto_play: first, candidates: [first, next, print, last], season_plan: plan,
+    });
+    brain.releaseStream = id => releases.push(id);
+    brain.playStream = async req => {
+      attempts.push([req.stream_id, req.season_choice, req.start_secs]);
+      if (req.stream_id === first.id) throw { code: "ADDON_RATE_LIMITED" };
+      if (reply === "expired") throw { code: "PIN_CONFLICT" };
+      return { url: "episode.mkv", lease_id: "provisional", playback_id: "0102", pin_playback_id: "01-02",
+        pin_hit: reply === "confirmed" ? pinHit : { ...pinHit, file: { ...pinHit.file, byte_length: 1 } } };
+    };
+    handleWsEvent({ ...episode, start_secs: 56 });
+    await flush();
+    assert.deepEqual(attempts, [[first.id, undefined, 56], [print.id, "scoped-choice", 56]]);
+    assert.deepEqual(releases, reply === "wrong-file" ? ["provisional"] : []);
+    assert.equal(started.length, reply === "confirmed" ? 1 : 0);
+    if (reply === "confirmed") {
+      assert.equal(started[0].startSecs, 56);
+      assert.equal(started[0].isFallback, true);
+    } else {
+      assert.equal(stops, 1, "clear the failed video when there is no playable backup");
+    }
+  }
+});
+
+test("a pinned stream rejected before the player takes its lease is released", async () => {
+  const { brain, state, handleWsEvent } = shell();
+  const attempts = [], releases = [];
+  brain.resolveStreamsRaw = async () => JSON.stringify({
+    auto_play: print, candidates: [print, { ...top, id: "aio:play:backup" }], season_plan: seasonPlan,
+  });
+  brain.playStream = async req => {
+    attempts.push(req.stream_id);
+    return { url: "invalid", lease_id: "unused", playback_id: "0102", pin_playback_id: "01-02", pin_hit: pinHit };
+  };
+  brain.releaseStream = id => releases.push(id);
+  state.player.start = async () => { throw new Error("Invalid stream URL"); };
+  handleWsEvent(episode);
+  await flush();
+  assert.deepEqual(attempts, [print.id]);
+  assert.deepEqual(releases, ["unused"]);
+});

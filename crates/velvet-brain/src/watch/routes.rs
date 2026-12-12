@@ -621,6 +621,15 @@ struct SourceQueue {
 }
 
 impl SourceQueue {
+    /// A successful ticket may have cost a grab, even if it redirected
+    /// to a CDN and the browser then needs a handoff. Don't spend another
+    /// one on the same addon while looking for a browser-compatible file.
+    fn resolved(&mut self, addon: Option<&str>) {
+        if let Some(addon) = addon {
+            self.tries_left.insert(addon.to_owned(), 0);
+        }
+    }
+
     /// Whether to resolve the next source, from `addon` if it is an addon
     /// ticket. Counts the try.
     fn admit(&mut self, addon: Option<&str>) -> bool {
@@ -1230,6 +1239,7 @@ async fn start_watch(
         };
         let (source, reservation, addon_hold) = match resolved {
             Ok(out) => {
+                queue.resolved(addon);
                 let source_id = uuid::Uuid::new_v4().simple().to_string();
                 let record = SourceRecord::from_origin(
                     source_id,
@@ -2393,6 +2403,15 @@ mod tests {
     fn a_failed_source_rules_out_only_what_its_meaning_says() {
         use crate::http::SourceFallback::{Continue, OneMoreFromAddon, SkipAddon, Stop};
         let (aio, other) = (Some("aio"), Some("other"));
+
+        let mut queue = SourceQueue::default();
+        assert!(queue.admit(aio));
+        queue.resolved(aio);
+        assert!(
+            !queue.admit(aio),
+            "a direct CDN handoff must not spend a second grab"
+        );
+        assert!(queue.admit(other) && queue.admit(None));
 
         // A rate limit, paused retries, a rejected account or a wrong
         // address: none of the addon's other sources is tried.

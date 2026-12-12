@@ -1071,9 +1071,13 @@ impl CacheAnswer {
 /// answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DebridFailure {
+    /// Host verification rejected the file returned by an exact resolve.
+    SelectionMismatch,
     NotCached,
     NoMatchingFile,
-    RateLimited { retry_after: Option<Duration> },
+    RateLimited {
+        retry_after: Option<Duration>,
+    },
     AuthFailed,
     Unsupported,
     Upstream(String),
@@ -1112,6 +1116,7 @@ impl DebridFailure {
     /// `RateLimited` `is_rate_limited`'s "rate limit".
     pub fn legacy_text(&self, episode: bool) -> String {
         match self {
+            Self::SelectionMismatch => "served file does not match the exact selection".into(),
             Self::NotCached => "torrent is not cached".into(),
             Self::NoMatchingFile if episode => "no file matches the requested episode".into(),
             Self::NoMatchingFile => "no playable video file in torrent".into(),

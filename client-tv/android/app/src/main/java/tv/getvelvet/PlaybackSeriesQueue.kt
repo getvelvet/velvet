@@ -15,6 +15,7 @@ import kotlin.math.roundToLong
 class PlaybackSeriesQueue(
     initialContext: PlayContext,
     val tmdbId: Long,
+    private val elapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     data class NextEpisode(
         val season: Int,
@@ -140,6 +141,7 @@ class PlaybackSeriesQueue(
 
     private var preResolveInFlightKey: String? = null
     private var preResolved: PreResolvedTarget? = null
+    private var preResolvedAtMs = 0L
 
     fun seasonsCount(): Int = seasons.size
 
@@ -614,6 +616,15 @@ class PlaybackSeriesQueue(
         return nxt
     }
 
+    var printGeneration: Long = 0
+        private set
+
+    fun forgetPreResolved() {
+        printGeneration++
+        preResolveInFlightKey = null
+        preResolved = null
+    }
+
     fun markPreResolveInFlight(season: Int, episode: Int) {
         preResolveInFlightKey = targetKey(seriesId, season, episode)
     }
@@ -630,13 +641,20 @@ class PlaybackSeriesQueue(
         context: PlayContext,
         resolved: VelvetBrainClient.ResolvedStreams,
         resolveId: Long = 0L,
+        requestedAtMs: Long = elapsedMs(),
     ) {
         clearPreResolveInFlight(season, episode)
+        preResolvedAtMs = requestedAtMs
         preResolved = PreResolvedTarget(seriesId, season, episode, context, resolved, resolveId)
     }
 
     fun getPreResolved(mediaId: String, season: Int, episode: Int): PreResolvedTarget? {
         val target = preResolved ?: return null
+        // Keep the key in shouldPreResolve so a long pause never polls the
+        // providers. Play Next alone can fetch a new offer after expiry.
+        if (target.resolved.json.has("season_plan") &&
+            elapsedMs() - preResolvedAtMs !in 0L until SEASON_OFFER_TTL_MS
+        ) return null
         return target.takeIf {
             MediaIds.normalize(it.mediaId) == MediaIds.normalize(mediaId) &&
                 it.season == season &&
@@ -781,7 +799,7 @@ class PlaybackSeriesQueue(
         preResolved?.let { targetKey(it.mediaId, it.season, it.episode) }
 
     private fun isPreResolved(mediaId: String, season: Int, episode: Int): Boolean =
-        targetKey(mediaId, season, episode) == preResolvedKey()
+        getPreResolved(mediaId, season, episode) != null
 
     companion object {
         const val INACTIVE_JSON = """{"active":false}"""
@@ -789,6 +807,8 @@ class PlaybackSeriesQueue(
         private const val TV_CREDITS_CAP_SECS = 75.0
         private const val ANIME_CREDITS_CAP_SECS = 115.0
         private const val PRE_RESOLVE_WINDOW_SECS = 90.0
+        // Beyond the longest lead window (210 s), inside Brain's five-minute offer lifetime.
+        private const val SEASON_OFFER_TTL_MS = 240_000L
         private const val MAX_OVERLAY_ART_KEYS = 16
         private const val MAX_SEGMENTS = 4
         private const val MAX_CHAPTER_TICKS = 16
