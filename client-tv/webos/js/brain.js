@@ -590,6 +590,7 @@
       kind: item.kind || (existing && existing.kind) || inferKindFromMediaId(item.id),
       title: item.title || (existing && existing.title) || "",
       year: item.year != null ? item.year : (existing ? existing.year : undefined),
+      episodes: existing && existing.episodes,
       progress: item.progress !== undefined ? item.progress : (existing ? existing.progress : null),
       runtime_mins: item.runtime_mins != null ? item.runtime_mins : (existing ? existing.runtime_mins : null)
     };
@@ -598,6 +599,29 @@
   BrainClient.prototype.getIndexedMedia = function (mediaId) {
     if (!mediaId) return null;
     return this._mediaIndex[String(mediaId)] || null;
+  };
+
+  BrainClient.prototype.indexEpisode = function (mediaId, season, episode, progress) {
+    if (!mediaId || season == null || episode == null) return;
+    if (!this.getIndexedMedia(mediaId)) this._indexMediaItem({ id: mediaId });
+    var meta = this.getIndexedMedia(mediaId);
+    var episodes = meta.episodes || (meta.episodes = Object.create(null));
+    if (!episodes[season]) episodes[season] = Object.create(null);
+    // Native progress uses work-local coordinates. The row carries the display season.
+    episodes[season][episode] = progress || null;
+  };
+
+  BrainClient.prototype.clearProgress = function (mediaId, season, episode) {
+    var meta = this.getIndexedMedia(mediaId);
+    if (!meta) return;
+    var p = meta.progress;
+    if (p && (season == null || season === p.season) && (episode == null || episode === p.episode)) {
+      meta.progress = null;
+    }
+    if (season == null) meta.episodes = null;
+    else if (episode == null) {
+      if (meta.episodes) delete meta.episodes[season];
+    } else this.indexEpisode(mediaId, season, episode, null);
   };
 
   BrainClient.prototype._indexMediaFromRaw = function (rawJson) {
@@ -628,6 +652,13 @@
       if (data.item && data.item.id) this._indexMediaItem(data.item);
       if (data.media && data.media.id) this._indexMediaItem(data.media);
       if (data.id && data.ids) this._indexMediaItem(data);
+      var mediaId = data.media_id || (data.item && data.item.id);
+      if (mediaId && Array.isArray(data.episodes)) {
+        for (var e = 0; e < data.episodes.length; e++) {
+          var ep = data.episodes[e];
+          if (ep) this.indexEpisode(mediaId, ep.season, ep.episode, ep.progress);
+        }
+      }
     } catch (_) {}
   };
 
@@ -969,13 +1000,14 @@
     var self = this;
     var q = page > 0 ? ("?page=" + encodeURIComponent(String(page))) : "";
     var cacheKey = "feed:" + feedKey + ":" + String(page || 0);
-    if (feedKey !== "history" && feedKey !== "saved") {
+    var cacheable = !/^(history|saved)(_|$)/.test(feedKey);
+    if (cacheable) {
       var hit = this._cacheGet(cacheKey);
       if (hit) return Promise.resolve(hit);
     }
     return this.requestRaw("/api/v1/feed/" + encodeURIComponent(feedKey) + q).then(function (txt) {
       self._indexMediaFromRaw(txt);
-      if (feedKey !== "history" && feedKey !== "saved") self._cacheSet(cacheKey, txt);
+      if (cacheable) self._cacheSet(cacheKey, txt);
       return txt;
     });
   };
@@ -1019,10 +1051,9 @@
     return this.postJson("/api/v1/wrestling/settings", { enabled: !!enabled });
   };
 
-  BrainClient.prototype.getSeriesRaw = function (tmdbId, season) {
+  BrainClient.prototype.getSeriesRaw = function (tmdbId) {
     var self = this;
-    var q = season ? ("?season=" + encodeURIComponent(String(season))) : "";
-    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId)) + q).then(function (txt) {
+    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId))).then(function (txt) {
       self._indexMediaFromRaw(txt);
       return txt;
     });
@@ -1176,11 +1207,19 @@
     if (r.season != null) body.season = r.season;
     if (r.episode != null) body.episode = r.episode;
     if (r.work_id != null && r.work_id > 0) body.work_id = r.work_id;
-    return this.postJson("/api/v1/watched", body);
+    var self = this;
+    return this.postJson("/api/v1/watched", body).then(function (result) {
+      self.clearProgress(body.media_id, body.season, body.episode);
+      return result;
+    });
   };
 
   BrainClient.prototype.removeHistory = function (mediaId) {
-    return this.postJson("/api/v1/history/remove", { media_id: mediaId });
+    var self = this;
+    return this.postJson("/api/v1/history/remove", { media_id: mediaId }).then(function (result) {
+      self.clearProgress(mediaId);
+      return result;
+    });
   };
 
   BrainClient.prototype.restoreHistory = function (removalId) {
@@ -1281,6 +1320,9 @@
   BrainClient.prototype.postProgress = function (payload, keepalive) {
     var body = extend(payload, {
       device_id: this.deviceProfile ? this.deviceProfile.device_id : undefined
+    });
+    this.indexEpisode(body.media_id, body.season, body.episode, {
+      position_secs: body.position_secs, percent: body.percent, watched: body.watched
     });
     return this.requestJson("/api/v1/progress", {
       method: "POST",

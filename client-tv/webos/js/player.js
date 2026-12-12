@@ -312,7 +312,7 @@
     var v = this.video;
     v.src = url;
     v.load();
-    if (opts.startSecs && opts.startSecs > 1) {
+    if (opts.startSecs > 0) {
       var seekOnce = function () {
         v.removeEventListener("loadedmetadata", seekOnce);
         if (gen !== self.sessionGen) return;
