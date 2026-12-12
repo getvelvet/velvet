@@ -2161,7 +2161,11 @@ data class PlaybackTelemetry(
 object PlaybackErrors {
     private const val MAX_CHARS = 200
     private val URL = Regex("""(?i)\b(?:https?|wss?|rtmp|ftp)://\S+""")
-    private val SECRET = Regex("""(?i)\b(token|access_token|apikey|api_key|key|auth|password|secret|sig|signature)=[^\s&;,]+""")
+
+    // `t`, `c` and `sync` carry brain media capabilities on relative URIs that escape [URL].
+    private val SECRET = Regex(
+        """(?i)\b(token|access_token|apikey|api_key|key|auth|password|secret|sig|signature|t|c|sync)=[^\s&;,]+""",
+    )
     private val WHITESPACE = Regex("""\s+""")
 
     /**
@@ -2178,6 +2182,12 @@ object PlaybackErrors {
         val text = if (detail.isEmpty()) codeName else "$codeName: $detail"
         return if (text.length <= MAX_CHARS) text else text.take(MAX_CHARS - 1).trimEnd() + "…"
     }
+
+    /**
+     * The one log line for a player error: the code name and the sanitized description. The raw
+     * exception is never logged, since its cause chain carries the stream URL.
+     */
+    fun logLine(codeName: String, vararg details: String?): String = "Playback error ${describe(codeName, *details)}"
 
     fun sanitize(text: String): String =
         SECRET.replace(URL.replace(text, "<url>")) { "${it.groupValues[1]}=<redacted>" }
