@@ -116,6 +116,9 @@ class VelvetPlaybackController(
          * overwrite a saved bookmark before the viewer has watched 2 minutes of content.
          */
         @Volatile var protectedSkipOffsetSecs: Double = 0.0
+
+        // Outside the data-class constructor so credentials never enter diagnostics.
+        internal var supplierHeaders: okhttp3.Headers? = null
     }
 
     data class Snapshot(
@@ -186,7 +189,7 @@ class VelvetPlaybackController(
 
     var mode = Mode.IDLE
         private set
-    var session: Session? = null
+    @Volatile var session: Session? = null
         private set
 
     /** True while [Mode.MEDIA] is held across an automatic fallback lookup after a player error. */
@@ -301,7 +304,24 @@ class VelvetPlaybackController(
     // resolves to. Only the brain's exact origin may be local. Lazy so onCreate() never triggers
     // OkHttp/Conscrypt or PackageManager IPC on the cold-boot critical path.
     private val streamingHttp: OkHttpDataSource.Factory by lazy {
-        OkHttpDataSource.Factory(PlaybackHttp.callFactory(brainUrl, manualBrain = manualBrain, manualResolver = manualResolver))
+        // PlaybackHttp installs its redirect loop before this interceptor. Restore the original
+        // request on the response so even a same-origin redirect starts without supplier headers.
+        val base = PlaybackHttp.sharedBaseClient.newBuilder().addInterceptor { chain ->
+            val original = chain.request()
+            val item = session
+            val headers = item?.supplierHeaders
+            if (headers == null || original.url.toString() != item.url) {
+                chain.proceed(original)
+            } else {
+                val request = original.newBuilder()
+                for (name in headers.names()) {
+                    request.removeHeader(name)
+                    for (value in headers.values(name)) request.addHeader(name, value)
+                }
+                chain.proceed(request.build()).newBuilder().request(original).build()
+            }
+        }.build()
+        OkHttpDataSource.Factory(PlaybackHttp.callFactory(brainUrl, base, manualBrain = manualBrain, manualResolver = manualResolver))
             .setUserAgent(Util.getUserAgent(context, "Velvet"))
     }
     private val mkvIgnitionDelegate = lazy { MkvIgnitionController(context.cacheDir) }

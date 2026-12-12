@@ -99,6 +99,7 @@ class PlaybackSeriesQueue(
     var chaptersSettled: Boolean = false
         private set
     private var externalSegments: VelvetBrainClient.EpisodeSegments = VelvetBrainClient.EpisodeSegments.EMPTY
+    val suppressUpNext: Boolean get() = externalSegments.suppressUpNext
 
     /** The Brain's segment lookup for the current episode has answered (or given up). */
     var externalSettled: Boolean = false

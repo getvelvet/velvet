@@ -160,6 +160,8 @@ class ShellSeamTest {
     @Volatile private var staleMediaReply: () -> MockResponse = { json("{}") }
     @Volatile private var serverSocket: WebSocket? = null
     @Volatile private var resolveReply: () -> MockResponse = { json("""{"candidates":[]}""") }
+    private val supplierRequests = CopyOnWriteArrayList<Pair<String, String?>>()
+    @Volatile private var stageReply: () -> MockResponse = { json(pinStage().toString()) }
     @Volatile private var playStreamReply: (String) -> MockResponse = { json("""{"url":"${server.url("/movie.mp4")}"}""") }
     @Volatile private var segmentsReply: () -> MockResponse = { MockResponse().setResponseCode(404) }
     @Volatile private var pairingReply: () -> MockResponse = {
@@ -205,6 +207,7 @@ class ShellSeamTest {
                 if (path == "/api/v1/identity/challenge") {
                     return identity.challenge(request.body.readUtf8(), requireAuth = false)
                 }
+                if (path.startsWith("/supplier")) supplierRequests += path to request.getHeader("X-Test")
                 val bodyText = request.body.readUtf8()
                 requests += "${request.method} $path" to bodyText
                 prefetchHeaders += "${request.method} $path" to request.getHeader(VelvetBrainClient.PREFETCH_HEADER)
@@ -224,6 +227,7 @@ class ShellSeamTest {
                         "items":[{"id":"movie:693134","kind":"movie","title":"Dune: Part Two","poster_path":"/art/d2.jpg"}]}""",
                     )
                     path == "/api/v1/streams/resolve" -> resolveReply()
+                    path == "/api/v1/pins/71/resolve?stage_for_play=true" -> stageReply()
                     path == "/api/v1/streams/play" -> playStreamReply(bodyText)
                     path == "/api/v1/media/movie:444" -> staleMediaReply()
                     path == "/api/v1/progress" -> progressReply()
@@ -252,6 +256,9 @@ class ShellSeamTest {
                     path == "/api/v1/series/7/season/2" -> seasonTwoReply()
                     path.startsWith("/api/v1/series/") && path.endsWith("/segments") -> segmentsReply()
                     // A movie that stays buffering for as long as the test runs.
+                    path == "/supplier.mp4" -> MockResponse().setResponseCode(302)
+                        .setHeader("Location", server.url("/supplier-hop.mp4"))
+                    path == "/supplier-hop.mp4" -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                     path == "/movie.mp4" -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                     path.startsWith("/api/v1/feed/") -> feedReply?.invoke(path) ?: MockResponse().setResponseCode(500)
                     path == "/api/v1/series/500" ||
@@ -1591,6 +1598,280 @@ class ShellSeamTest {
 
     private fun watchedReports() = requests.count {
         it.first == "POST /api/v1/progress" && JSONObject(it.second).optBoolean("watched")
+    }
+
+    private val pinHash = "a".repeat(40)
+    private val pinPath = "Pack/E02.mkv"
+    private val stageRequest = "POST /api/v1/pins/71/resolve?stage_for_play=true"
+    private val playRequest = "POST /api/v1/streams/play"
+
+    private fun pinStage(): JSONObject {
+        val now = java.time.Instant.now()
+        return JSONObject("""{"stage_id":"stage-a","lease_id":"temporary","resolved_at":"$now",
+            "primary":{"direct_url":"https://example.invalid/provisional","provider_id":"premiumize",
+                       "expires_at":"${now.plusSeconds(90)}","headers":[["X-Test","provisional"]]},
+            "pin_hit":{"pin":{"pin_id":8,"revision":3,"work_id":71,"cut":"default","scope":"work",
+                "numbering_scheme":"cour_relative","curation_tier":"none","pinned_at":"$now","last_used_at":"$now",
+                "provider_id":"premiumize","info_hash":"$pinHash"},
+                "unit":{"unit_kind":"episode","unit":2},
+                "file":{"file_idx":1,"file_path":"$pinPath","byte_length":999,"state":"verified",
+                    "confidence":1.0,"span":{"unit_kind":"episode","unit_start":2,"unit_end":2}}}}""")
+    }
+
+    private fun pinQueue(): PlaybackSeriesQueue {
+        val home = """{"rails":[{"id":"popular","items":[
+            {"id":"work:71","work_id":71,"kind":"anime","title":"Show"}]}]}"""
+        activity.onHome(home, JSONObject(home), false)
+        resolveReply = ::playableResolve
+        command("""{"cmd":"play_media","media_id":"work:71","season":1,"episode":1}""")
+        await("native queue") { engine.playbackQueues.lastOrNull()?.optJSONObject("next_episode")?.optInt("episode") == 2 }
+        val queue = MainActivity::class.java.getDeclaredField("playbackQueue").run {
+            isAccessible = true
+            get(activity) as PlaybackSeriesQueue
+        }
+        val candidate = JSONObject("""{"id":"test:1","provider":"test","debrid_provider":"premiumize",
+            "raw_title":"Test","filename":"$pinPath","size_bytes":999,"file_idx":1,"info_hash":"$pinHash",
+            "seeders":1,"cached":true,"score":100,"optical_badge":"unknown","parsed":{"resolution":1080,
+            "codec":"hevc","audio":"aac","channels":"2.0","hdr":"sdr","is_remux":false,"is_webdl":true,"is_cam":false}}""")
+        val response = JSONObject().put("auto_play", candidate).put("candidates", org.json.JSONArray().put(candidate))
+        requests.clear()
+        resolveReply = { json(response.toString()) }
+        creditsTick(queue, 1000.0 - queue.creditsWindowSecs(1000.0) - 10.0)
+        await("ordinary pre-resolve") { queue.getPreResolved("work:71", 1, 2) != null }
+        assertFalse(saw(stageRequest))
+        return queue
+    }
+
+    private fun creditsTick(queue: PlaybackSeriesQueue, position: Double = 990.0) {
+        val snapshot = playback.snapshot().copy(positionSecs = position, durationSecs = 1000.0)
+        MainActivity::class.java.getDeclaredMethod("maybePreResolveNext", PlaybackSeriesQueue::class.java,
+            VelvetPlaybackController.Snapshot::class.java, String::class.java).apply {
+            isAccessible = true
+        }.invoke(activity, queue, snapshot, "2026-12-11")
+    }
+
+    private fun commitPin() = command("""{"cmd":"play_next_episode","media_id":"work:71","season":1,
+        "episode":2,"mark_current_watched":true,"binge":true,"playback_id":"$playingId"}""")
+
+    private fun released(id: String) = requests.count {
+        it.first == "POST /api/v1/streams/release" && JSONObject(it.second).optString("lease_id") == id
+    }
+
+    private fun awaitStage() = await("stage ready") {
+        MainActivity::class.java.getDeclaredField("stagedPin").run {
+            isAccessible = true
+            get(activity) != null
+        }
+    }
+
+    @Test
+    fun creditsPinConfirmsOnlyOnBingeAndAdoptsOrdinaryPlay() {
+        val queue = pinQueue()
+        creditsTick(queue, 500.0)
+        assertFalse(saw(stageRequest))
+        creditsTick(queue)
+        creditsTick(queue)
+        await("credits pin stage") { saw(stageRequest) }
+        awaitStage()
+        val body = JSONObject(requests.single { it.first == stageRequest }.second)
+        assertEquals("credits_window", body.getString("intent"))
+        assertEquals("default", body.getString("cut"))
+        assertTrue(body.getJSONObject("target").isNull("season_num"))
+        assertTrue(prefetchHeaders.contains(stageRequest to "1"))
+        assertEquals(2, body.getJSONObject("target").getInt("unit"))
+        assertFalse(saw(playRequest))
+        assertEquals(1, exoPlayer.mediaItemCount)
+        playStreamReply = {
+            json(JSONObject().put("direct_url", server.url("/supplier.mp4").toString()).put("lease_id", "active")
+                .put("headers", org.json.JSONArray("""[["X-Test","committed"]]"""))
+                .put("playback_id", "new-play").put("pin_hit", pinStage().getJSONObject("pin_hit")).toString())
+        }
+        commitPin()
+        await("confirmed successor") { playback.session?.brainPlaybackId == "new-play" && released("temporary") == 1 }
+        val play = JSONObject(requests.single { it.first == playRequest }.second)
+        val confirm = play.getJSONObject("confirm_pre_resolved")
+        assertEquals("stage-a", confirm.getString("stage_id"))
+        assertEquals(pinPath, confirm.getJSONObject("selection").getString("file_path"))
+        assertFalse(play.toString().contains("provisional"))
+        assertEquals("active", playback.session?.lease?.id)
+        assertEquals(1, playback.adoptedItems)
+        await("provider redirect") { supplierRequests.any { it.first == "/supplier-hop.mp4" } }
+        assertTrue(supplierRequests.contains("/supplier.mp4" to "committed"))
+        assertTrue(supplierRequests.filter { it.first == "/supplier-hop.mp4" }.all { it.second == null })
+        assertEquals(0, released("active"))
+        command("""{"cmd":"stop"}""")
+        await("active release") { released("active") == 1 }
+    }
+
+    @Test
+    fun creditsPinLateAfterStopOnlyReleasesItsLease() {
+        val gate = CountDownLatch(1)
+        stageReply = {
+            gate.await(5, TimeUnit.SECONDS)
+            json(pinStage().toString())
+        }
+        creditsTick(pinQueue())
+        await("stage requested") { saw(stageRequest) }
+        command("""{"cmd":"stop"}""")
+        gate.countDown()
+        await("late stage released") { released("temporary") == 1 }
+        assertFalse(saw(playRequest))
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+    }
+
+    @Test
+    fun creditsPinReentryIgnoresReorderedResponseAndConflictRequiresChoice() {
+        val gate = CountDownLatch(1)
+        stageReply = {
+            gate.await(5, TimeUnit.SECONDS)
+            json(pinStage().toString())
+        }
+        val queue = pinQueue()
+        creditsTick(queue)
+        await("first stage") { saw(stageRequest) }
+        creditsTick(queue, 400.0)
+        stageReply = { json(pinStage().put("stage_id", "new").put("lease_id", "second").toString()) }
+        creditsTick(queue)
+        await("second stage") { requests.count { it.first == stageRequest } == 2 }
+        awaitStage()
+        gate.countDown()
+        await("old stage released") { released("temporary") == 1 }
+        playStreamReply = { MockResponse().setResponseCode(409) }
+        commitPin()
+        await("choice after conflict") { released("second") == 1 && engine.streams.any { it.has("candidates") } }
+        val play = JSONObject(requests.single { it.first == playRequest }.second)
+        assertEquals("new", play.getJSONObject("confirm_pre_resolved").getString("stage_id"))
+        assertFalse(engine.streams.last().has("auto_play"))
+        assertEquals(1, playback.session?.context?.episode)
+    }
+
+    @Test
+    fun creditsPinChangedRevisionCannotBeAdopted() {
+        creditsTick(pinQueue())
+        await("stage") { saw(stageRequest) }
+        awaitStage()
+        playStreamReply = {
+            val hit = pinStage().getJSONObject("pin_hit")
+            hit.getJSONObject("pin").put("revision", 4)
+            json(JSONObject().put("direct_url", server.url("/movie.mp4").toString()).put("lease_id", "rejected")
+                .put("playback_id", "another-play").put("pin_hit", hit).toString())
+        }
+        commitPin()
+        await("mismatched lease released") { released("rejected") == 1 && released("temporary") == 1 }
+        assertEquals(1, requests.count { it.first == playRequest })
+        assertEquals(0, playback.adoptedItems)
+    }
+
+    @Test
+    fun creditsPinTraySelectionReleasesWithoutConfirming() {
+        creditsTick(pinQueue())
+        awaitStage()
+        command("""{"cmd":"play_next_episode","media_id":"work:71","season":1,"episode":2}""")
+        await("tray play") { playback.session?.context?.episode == 2 && released("temporary") == 1 }
+        assertFalse(JSONObject(requests.single { it.first == playRequest }.second).has("confirm_pre_resolved"))
+        assertEquals(0, playback.adoptedItems)
+    }
+
+    @Test
+    fun creditsPinExpiredAtCommitFallsBackToOriginalCandidate() {
+        creditsTick(pinQueue())
+        awaitStage()
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(30))
+        commitPin()
+        await("normal play") { playback.session?.context?.episode == 2 && released("temporary") == 1 }
+        val request = JSONObject(requests.single { it.first == playRequest }.second)
+        assertFalse(request.has("confirm_pre_resolved"))
+        assertEquals("test:1", request.getString("stream_id"))
+    }
+
+    @Test
+    fun creditsPinLegacyReplyReleasesAndUsesNormalPlay() {
+        stageReply = { json(pinStage().apply { remove("stage_id") }.toString()) }
+        creditsTick(pinQueue())
+        await("unusable stage released") { released("temporary") == 1 }
+        commitPin()
+        await("ordinary play") { playback.session?.context?.episode == 2 }
+        assertFalse(JSONObject(requests.single { it.first == playRequest }.second).has("confirm_pre_resolved"))
+        assertEquals(1, playback.adoptedItems)
+    }
+
+    @Test
+    fun creditsPinRejectsStaleTimeExpiredLinkAndIncompleteFileEvidence() {
+        val now = java.time.Instant.parse("2026-12-10T12:00:00Z")
+        val started = android.os.SystemClock.elapsedRealtime()
+        val key = PinFileKey("premiumize", pinHash, 1, pinPath, 999)
+        val scope = PinScope("outgoing", 1, 42, PinTarget(71, 2, "work:71", 1), key)
+        fun read(age: Long, expiry: String = now.plusSeconds(60).toString()) = CreditsPin.read(
+            scope, pinStage().put("resolved_at", now.minusMillis(age).toString()).apply {
+                getJSONObject("primary").put("expires_at", expiry)
+            }, started, now,
+        )
+        assertNull(read(30_000))
+        assertNull(read(-1))
+        assertNull(read(0, now.toString()))
+        assertNull(read(0, "bad"))
+        val valid = read(29_999)!!
+        assertEquals(1L, valid.remainingMs(now, started))
+        assertEquals(0L, valid.remainingMs(now.plusMillis(1), started))
+        assertEquals(0L, read(0)!!.remainingMs(now, started + 30_000))
+        val hit = pinStage().getJSONObject("pin_hit")
+        assertTrue(scope.matches(hit))
+        assertFalse(scope.copy(target = scope.target.copy(work = 72)).matches(hit))
+        assertFalse(scope.copy(target = scope.target.copy(episode = 3)).matches(hit))
+        assertFalse(scope.copy(file = key.copy(path = "E02.mkv")).matches(hit))
+        assertFalse(scope.copy(file = key.copy(bytes = 998)).matches(hit))
+        assertFalse(scope.copy(file = key.copy(index = 2)).matches(hit))
+        assertFalse(scope.copy(file = key.copy(hash = "b".repeat(40))).matches(hit))
+        assertFalse(scope.copy(file = key.copy(supplier = "other")).matches(hit))
+        hit.getJSONObject("file").put("state", "quarantined")
+        assertFalse(scope.matches(hit))
+    }
+
+    @Test
+    fun creditsPinQueueTransitionDuringPlayRejectsLateBinding() {
+        val queue = pinQueue()
+        creditsTick(queue)
+        awaitStage()
+        val gate = CountDownLatch(1)
+        playStreamReply = {
+            gate.await(5, TimeUnit.SECONDS)
+            json(JSONObject().put("direct_url", server.url("/movie.mp4").toString()).put("lease_id", "late")
+                .put("playback_id", "late-play").put("pin_hit", pinStage().getJSONObject("pin_hit")).toString())
+        }
+        commitPin()
+        await("play started") { saw(playRequest) }
+        queue.advanceTo(queue.buildContextFor(1, 2))
+        gate.countDown()
+        await("stale play released") { released("late") == 1 && released("temporary") == 1 }
+        assertEquals(0, playback.adoptedItems)
+        assertEquals(1, requests.count { it.first == playRequest })
+    }
+
+    @Test
+    fun creditsPinAutoPlayEvidenceAndSuppressionGateStage() {
+        val queue = pinQueue()
+        val candidate = queue.getPreResolved("work:71", 1, 2)!!.resolved.json.getJSONObject("auto_play")
+        assertNotNull(PinFileKey.automatic(candidate))
+        for ((field, value) in listOf("cached" to false, "score" to 0, "veto" to 1,
+            "filename" to "../E02.mkv", "direct_url" to "https://example.invalid/movie",
+            "file_idx" to -1, "size_bytes" to 0, "debrid_provider" to "", "info_hash" to "short")) {
+            assertNull(field, PinFileKey.automatic(JSONObject(candidate.toString()).put(field, value)))
+        }
+        queue.setExternalSegments(VelvetBrainClient.EpisodeSegments(emptyList(), null, suppressUpNext = true))
+        creditsTick(queue)
+        settle()
+        assertFalse(saw(stageRequest))
+    }
+
+    @Test
+    fun creditsPinNoAcknowledgementUsesOnlyOrdinaryResponse() {
+        creditsTick(pinQueue())
+        awaitStage()
+        commitPin()
+        await("legacy play") { playback.session?.context?.episode == 2 && released("temporary") == 1 }
+        assertEquals(server.url("/movie.mp4").toString(), playback.session?.url)
+        assertNull(playback.session?.supplierHeaders)
+        assertEquals(1, requests.count { it.first == playRequest })
     }
 
     @Test
