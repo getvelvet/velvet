@@ -139,6 +139,10 @@ pub struct AddonSecret {
     /// 9). Never settable through the HTTP setup API.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_p2p_engine: bool,
+    /// A sample returned a playback link, or the host declared that this
+    /// configuration provides them. Only a setup hint, never a network grant.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub playback_links: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// Came from `VELVET_ADDON_*` environment variables; never persisted.
@@ -702,6 +706,7 @@ impl StremioAddon {
             status,
             problem: None,
             sample_note: None,
+            playback_links: false,
             recent_plays: Vec::new(),
         }
     }
@@ -778,13 +783,16 @@ pub(crate) fn resolve_addons(
                     status: ProviderStatus::Invalid,
                     problem: Some(problem),
                     sample_note: None,
+                    playback_links: false,
                     recent_plays: Vec::new(),
                 });
                 continue;
             }
         }
         if let Some(addon) = out.active.last() {
-            out.listing.push(addon.info(ProviderStatus::Unchecked));
+            let mut info = addon.info(ProviderStatus::Unchecked);
+            info.playback_links = secret.playback_links;
+            out.listing.push(info);
         }
     }
     out
@@ -1242,7 +1250,7 @@ impl StreamSample {
             return None;
         }
         Some(format!(
-            "None of the {} sampled streams are playable in Velvet. Check the addon for torrents or reachable debrid links with a known size.",
+            "None of the {} sampled streams are playable in Velvet. Check the addon for torrents or reachable video links with a known size.",
             self.streams
         ))
     }
@@ -1290,8 +1298,10 @@ pub(crate) async fn sample_streams(
 /// Outcome of a manifest probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestProbe {
-    /// Sanitized manifest `name`, when present.
+    /// Sanitized manifest name, when present.
     pub name: Option<String>,
+    /// Subtitle-only manifests are valid, but never supply playback.
+    pub has_streams: bool,
 }
 
 /// A fetched manifest: what probes report and what scrapes route by.
@@ -1336,11 +1346,13 @@ pub(crate) async fn fetch_manifest(
     if !manifest.is_object {
         return Err(AddonError::NotStremioAddon);
     }
+    let caps = manifest.caps();
     Ok(FetchedManifest {
         probe: ManifestProbe {
             name: manifest.name.as_deref().and_then(sanitize_label),
+            has_streams: caps.as_ref().is_some_and(|caps| caps.stream.is_some()),
         },
-        caps: manifest.caps(),
+        caps,
     })
 }
 

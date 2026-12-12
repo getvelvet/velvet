@@ -2285,6 +2285,22 @@ impl PluginHost {
         self.inner.routes().addons.len()
     }
 
+    /// A playback source for setup must match an active addon. The caller
+    /// may be checking the saved configuration while an in-memory change
+    /// is active. Never let an unsaved URL complete durable setup.
+    pub fn has_playback_addon(&self, configured: &BTreeMap<String, AddonSecret>) -> bool {
+        self.inner.routes().addons.iter().any(|active| {
+            configured.get(&active.id).is_some_and(|saved| {
+                saved.playback_links
+                    && saved.problem.is_none()
+                    && saved.scope() == active.scope
+                    && saved.allow_p2p_engine == active.allow_p2p_engine
+                    && addons::normalize_addon_url(&saved.url, saved.scope())
+                        .is_ok_and(|url| url == active.url)
+            })
+        })
+    }
+
     /// Display-safe listing of every configured custom addon (never URLs).
     pub fn custom_addons(&self) -> Vec<AddonInfo> {
         self.inner.routes().addon_listing.to_vec()
@@ -2331,6 +2347,17 @@ impl PluginHost {
 
     /// Probe one configured addon; `None` when no addon has this id.
     pub async fn probe_addon(&self, id: &str) -> Option<AddonInfo> {
+        self.probe_one(id, false).await.map(|(info, _)| info)
+    }
+
+    /// Validate the manifest and, if it offers streams, search that same
+    /// configuration. A concurrent edit cannot move the sample to a new URL.
+    pub async fn validate_addon(&self, id: &str) -> Option<(AddonInfo, Option<StreamSample>)> {
+        self.probe_one(id, true).await
+    }
+
+    async fn probe_one(&self, id: &str, sample: bool) -> Option<(AddonInfo, Option<StreamSample>)> {
+        let mut result = None;
         let routes = self.inner.routes();
         let mut info = routes.addon_listing.iter().find(|a| a.id == id)?.clone();
         if let Some(addon) = routes.addons.iter().find(|a| a.id == id) {
@@ -2339,11 +2366,23 @@ impl PluginHost {
                 match addon_caps::probe_configured(&self.inner.caps, addon, transport.as_ref())
                     .await
                 {
-                    Ok(_) => ProviderStatus::Ok,
+                    Ok(probe) => {
+                        if sample && probe.has_streams {
+                            result = addons::sample_streams(
+                                transport.as_ref(),
+                                &addon.url,
+                                addon.scope,
+                                addon.timeout,
+                            )
+                            .await
+                            .ok();
+                        }
+                        ProviderStatus::Ok
+                    }
                     Err(err) => err.provider_status(),
                 };
         }
-        Some(info)
+        Some((info, result))
     }
 
     /// Validate a candidate addon URL (not yet configured) by fetching its
@@ -2869,11 +2908,11 @@ impl AddonTransports {
                 Some(cache) => addon_caps::probe_configured(cache, addon, transport.as_ref()).await,
                 None => addons::probe_manifest(transport.as_ref(), &addon.url, addon.scope).await,
             };
-            let status = match manifest {
-                Ok(_) => ProviderStatus::Ok,
-                Err(error) => error.provider_status(),
+            let (status, has_streams) = match manifest {
+                Ok(probe) => (ProviderStatus::Ok, probe.has_streams),
+                Err(error) => (error.provider_status(), false),
             };
-            let note = if sample && status == ProviderStatus::Ok {
+            let note = if sample && has_streams {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let result = if remaining.is_zero() {
                     None

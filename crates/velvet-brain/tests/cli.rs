@@ -716,6 +716,44 @@ async fn doctor_merges_live_probe_and_file_permissions() {
 }
 
 #[tokio::test]
+async fn doctor_accepts_a_catalog_and_playback_addon_without_a_provider_pack() {
+    let dir = Scratch::new();
+    let server = Mock::serve(Router::new().route(
+        "/api/v1/diagnostics",
+        get(|| async {
+            let mut report = live_diagnostics();
+            report["slots"].as_array_mut().unwrap().truncate(1);
+            report["plugins"].as_array_mut().unwrap().truncate(1);
+            report["addons"] = json!([{
+                "id":"aio", "name":"Home", "private_network":true, "managed_on_host":true,
+                "from_env":false, "timeout_ms":5000, "status":"ok", "playback_links":true
+            }]);
+            Json(report)
+        }),
+    ))
+    .await;
+    let setup = parsed(&dir.run(&["init", "--json"]).await, 0);
+    for probe in [false, true] {
+        let mut args = vec![
+            "doctor",
+            "--config",
+            setup["config_path"].as_str().unwrap(),
+            "--brain",
+            &server.url,
+            "--json",
+        ];
+        if probe {
+            args.push("--probe");
+        }
+        let report = parsed(&dir.run(&args).await, 0);
+        assert_eq!(report["debrid_plugin_installed"], false);
+        assert_eq!(report["custom_addon_configured"], true);
+        let steps = report["next_steps"].to_string();
+        assert!(!steps.contains("plugin install") && !steps.contains("auth realdebrid"));
+    }
+}
+
+#[tokio::test]
 async fn doctor_live_sample_notes_do_not_fail_a_healthy_configuration() {
     let dir = Scratch::new();
     let server = Mock::serve(Router::new().route(

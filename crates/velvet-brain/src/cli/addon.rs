@@ -308,6 +308,7 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
     let mut warnings = Vec::new();
     let mut manifest_name = None;
     let mut validated = None;
+    let mut playback_links = false;
     if options.validate {
         let prober = AddonProber::new()?;
         let probe = prober.probe(&url, scope).await.map_err(|err| match err {
@@ -318,10 +319,12 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
         })?;
         manifest_name = probe.name;
         validated = Some(true);
-        if let Ok(sample) = prober
-            .sample(&url, scope, addon_timeout(options.timeout_ms))
-            .await
+        if probe.has_streams
+            && let Ok(sample) = prober
+                .sample(&url, scope, addon_timeout(options.timeout_ms))
+                .await
         {
+            playback_links = sample.links > 0;
             warnings.extend(sample.unplayable_warning());
         }
     }
@@ -334,6 +337,7 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
             .or(manifest_name),
         allow_private_network: options.allow_private_network,
         allow_p2p_engine: options.allow_p2p_engine,
+        playback_links,
         timeout_ms: options.timeout_ms,
         ..Default::default()
     };

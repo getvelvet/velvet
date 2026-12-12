@@ -90,6 +90,7 @@ impl BrainState {
             require_auth: self.config.require_auth,
             scraper_plugin_installed: installed("scraper"),
             debrid_plugin_installed: installed("debrid"),
+            playback_addon_configured: self.plugins.has_playback_addon(&secrets.addons),
             setup_token_required: self.setup_ever_completed()
                 || self.config.require_auth
                 || !needs_setup,

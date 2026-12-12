@@ -277,6 +277,13 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         .addons
         .iter()
         .any(|a| !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing));
+    let playback_addon = diagnostics.addons.iter().any(|addon| {
+        addon.playback_links
+            && !matches!(
+                addon.status,
+                ProviderStatus::Invalid | ProviderStatus::Missing
+            )
+    });
     let adapter_configured = diagnostics
         .adapters
         .iter()
@@ -293,13 +300,16 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         {
             steps.push("Enable installed scrapers with velvet-brain config set scrapers.builtin true, or add a custom Stremio addon.".into());
         }
-        if !debrid_plugin_installed {
+        if !debrid_plugin_installed && !playback_addon {
             steps.push("For torrent playback, run velvet-brain plugin install <pack.tar.gz>, then connect your provider.".into());
         }
     }
 
     if diagnostics.needs_setup {
         for (slot, role) in [("tmdb", "catalog"), ("realdebrid", "debrid")] {
+            if role == "debrid" && playback_addon {
+                continue;
+            }
             if !diagnostics.slots.iter().any(|s| {
                 s.configured
                     && if slot == "tmdb" {
@@ -333,10 +343,15 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         }
         if !local_only {
             probe_ok = ["catalog", "debrid"].iter().all(|role| {
-                diagnostics
-                    .slots
-                    .iter()
-                    .any(|slot| &slot.role == role && slot.status == ProviderStatus::Ok)
+                (*role == "debrid"
+                    && diagnostics
+                        .addons
+                        .iter()
+                        .any(|addon| addon.playback_links && addon.status == ProviderStatus::Ok))
+                    || diagnostics
+                        .slots
+                        .iter()
+                        .any(|slot| &slot.role == role && slot.status == ProviderStatus::Ok)
             });
         }
     }
@@ -357,7 +372,7 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         && secrets_ok
         && plugins_ok
         && streams_available
-        && (local_only || debrid_plugin_installed)
+        && (local_only || playback_addon || debrid_plugin_installed)
         && !diagnostics.needs_setup
         && probe_ok
         && addons_ok
@@ -879,7 +894,10 @@ async fn offline(
             require_auth: config.require_auth,
             needs_setup: !config.has_local_libraries()
                 && !has_enabled_adapter
-                && BrainState::secrets_need_setup(&secrets),
+                && BrainState::secrets_need_setup(
+                    &secrets,
+                    addons.iter().any(|a| a.playback_links),
+                ),
             ranker: velvet_ranker::kernel_engine_name().into(),
             plugins,
             slots,

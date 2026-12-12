@@ -286,6 +286,7 @@ pub enum AddonChange {
     /// derived from a name must never replace another addon's URL).
     Upsert {
         url: Option<String>,
+        playback_links: bool,
         name: Option<String>,
         timeout_ms: Option<u64>,
         create_only: bool,
@@ -1045,13 +1046,14 @@ impl BrainState {
         })
     }
 
-    pub(crate) fn secrets_need_setup(secrets: &SecretConfig) -> bool {
+    pub(crate) fn secrets_need_setup(secrets: &SecretConfig, playback_addon: bool) -> bool {
         secret_for_slot("tmdb", secrets).is_none()
-            || !KNOWN_SLOTS.iter().any(|spec| {
-                spec.role == "debrid"
-                    && matches!(spec.name, "realdebrid" | "premiumize" | "torbox")
-                    && secret_for_slot(spec.name, secrets).is_some()
-            })
+            || !playback_addon
+                && !KNOWN_SLOTS.iter().any(|spec| {
+                    spec.role == "debrid"
+                        && matches!(spec.name, "realdebrid" | "premiumize" | "torbox")
+                        && secret_for_slot(spec.name, secrets).is_some()
+                })
     }
 
     pub(crate) fn secrets_need_setup_for_plugins(
@@ -1059,7 +1061,8 @@ impl BrainState {
         plugins: &PluginHost,
     ) -> bool {
         secret_for_slot("tmdb", secrets).is_none()
-            || !Self::secrets_have_debrid_for_plugins(secrets, plugins)
+            || (!Self::secrets_have_debrid_for_plugins(secrets, plugins)
+                && !plugins.has_playback_addon(&secrets.addons))
     }
 
     pub fn needs_setup(&self) -> bool {
@@ -4407,6 +4410,7 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
         }
         AddonChange::Upsert {
             url,
+            playback_links,
             name,
             timeout_ms,
             create_only,
@@ -4419,7 +4423,10 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
             }
             let mut addon = existing.cloned().unwrap_or_default();
             match url {
-                Some(url) => addon.url = url.clone(),
+                Some(url) => {
+                    addon.url = url.clone();
+                    addon.playback_links = *playback_links;
+                }
                 None if addon.url.trim().is_empty() => {
                     return Err(AddonChangeError::MissingUrl.into());
                 }

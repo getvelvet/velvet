@@ -6949,12 +6949,10 @@
 
     banner.hidden = !needsSetup || setupBannerDismissed;
     if (needsSetup) {
-      const { hasCatalog, hasDebrid } = computeEssentials(setupStatus);
-      const usableAddons = (addonsData?.addons || []).filter(addonIsUsable).length;
-      const steps = readinessSteps(setupStatus, [...devices.values()], usableAddons);
-      let detail = "Connect a catalog key and a debrid provider to stream.";
-      if (hasCatalog && !hasDebrid) detail = "Catalog is ready. Connect Real-Debrid or another debrid provider to stream.";
-      else if (!hasCatalog && hasDebrid) detail = "Debrid is ready. Add a TMDb API key to load movies and shows.";
+      const steps = readinessSteps(setupStatus, [...devices.values()], usableAddonCount());
+      let detail = "Add a TMDb key and connect a playback provider or an addon with video links.";
+      if (steps[0].done && !steps[1].done) detail = "Catalog is ready. Connect a playback provider or an addon with video links.";
+      else if (!steps[0].done && steps[1].done) detail = "Playback is ready. Add a TMDb key to load movies and shows.";
       setText($("setup-banner-detail"), detail);
       tabBadge.hidden = false;
       tabBadge.dataset.tone = "accent";
@@ -7900,9 +7898,12 @@
    */
   function readinessSteps(status, deviceList = [], usableAddons = 0) {
     const { hasCatalog, hasDebrid } = computeEssentials(status);
+    // Older Brains only report the addon list. New ones distinguish playable
+    // links from subtitle-only and hash-only sources, even with setup locked.
+    const addonPlayback = status?.playback_addon_configured ?? (usableAddons > 0);
     return [
       { step: "catalog", label: "Catalog", done: hasCatalog },
-      { step: "playback", label: "Playback", done: hasDebrid || usableAddons > 0 },
+      { step: "playback", label: "Playback", done: hasDebrid || addonPlayback },
       { step: "tv", label: "TV", done: deviceList.some((d) => d && d.online === true) },
     ];
   }
@@ -7910,8 +7911,7 @@
   function renderReadiness() {
     const strip = $("setup-readiness");
     if (!strip || !setupStatus) return;
-    const usable = (addonsData?.addons || []).filter(addonIsUsable).length;
-    const steps = readinessSteps(setupStatus, [...devices.values()], usable);
+    const steps = readinessSteps(setupStatus, [...devices.values()], usableAddonCount());
     const next = steps.find((s) => !s.done);
     for (const step of steps) {
       const node = strip.querySelector(`[data-step="${step.step}"]`);
@@ -7934,8 +7934,7 @@
       return;
     }
     panel.hidden = false;
-    const usable = (addonsData?.addons || []).filter(addonIsUsable).length;
-    const steps = readinessSteps(setupStatus, [...devices.values()], usable);
+    const steps = readinessSteps(setupStatus, [...devices.values()], usableAddonCount());
     const next = steps.find((step) => !step.done);
     const streamReady = steps[0].done && steps[1].done && setupStatus.needs_setup !== true;
     const allReady = streamReady && !next;
@@ -7973,7 +7972,8 @@
   }
 
   function needsProviderPack(status) {
-    return status?.scraper_plugin_installed === false || status?.debrid_plugin_installed === false;
+    return !status?.playback_addon_configured &&
+      (status?.scraper_plugin_installed === false || status?.debrid_plugin_installed === false);
   }
 
   function renderSetupTab() {
@@ -8208,6 +8208,10 @@
     return addon.status !== "invalid" && addon.status !== "missing";
   }
 
+  function usableAddonCount() {
+    return (addonsData?.addons || []).filter(addonIsUsable).length;
+  }
+
   function addonAtLimit() {
     return Boolean(addonsData && addonsData.addons.length >= addonsData.max_addons);
   }
@@ -8421,6 +8425,7 @@
         body: { id: addon.id, clear: true },
         timeoutMs: 15000,
       });
+      loadSetupStatus({ silent: true });
       if (addonsData) addonsData.addons = addonsData.addons.filter((a) => a.id !== addon.id);
       addonUiState.delete(addon.id);
       haptic(10);
@@ -8533,6 +8538,7 @@
       const res = await apiJson("/api/v1/setup/addons", { method: "POST", body, timeoutMs: 30000 });
       // The brain has the link now; scrub it from the page right away.
       clearAddonFormInputs();
+      loadSetupStatus({ silent: true });
       if (gen !== addonForm.gen) {
         loadAddons();
         return;
@@ -8666,9 +8672,9 @@
       element(
         "p",
         "slot-desc",
-        "P2P/torrent mode and debrid mode both work. Debrid links play through your brain, so the addon’s key never reaches your TV.",
+        "For Usenet, choose the AIOStreams service in your addon. Velvet plays video links and uses your debrid provider for torrent results.",
       ),
-      buildHostCommandLine("LAN addons (http://192.168…) are added on the brain host with ", "velvet-brain addon add", "."),
+      buildHostCommandLine("For a private AIOStreams server, run this on your Brain computer and paste the link at the prompt. ", "velvet-brain addon add aiostreams --allow-private-network", ""),
     );
 
     const actions = element("div", "action-row");

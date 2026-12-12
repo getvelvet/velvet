@@ -6,12 +6,12 @@ use velvet_plugins::{
     is_reserved_addon_id, normalize_addon_url, sanitize_label, secret_for_slot, valid_addon_id,
 };
 use velvet_proto::{
-    AddonInfo, ConnectedDeviceSummary, DeviceAuthPollRequest, DeviceAuthPollResponse,
-    DeviceAuthStartRequest, DeviceAuthStartResponse, DeviceProfilePatchRequest, DiagnosticPlugin,
-    DiagnosticsReport, ProviderSlotStatus, ProviderStatus, SetupAddonUpdateRequest,
-    SetupAddonUpdateResponse, SetupAddonValidateRequest, SetupAddonValidateResponse,
-    SetupAddonsResponse, SetupSecretUpdateRequest, SetupSecretUpdateResponse, SetupStatusResponse,
-    SetupTokenResponse, SetupValidateRequest, SetupValidateResponse,
+    ConnectedDeviceSummary, DeviceAuthPollRequest, DeviceAuthPollResponse, DeviceAuthStartRequest,
+    DeviceAuthStartResponse, DeviceProfilePatchRequest, DiagnosticPlugin, DiagnosticsReport,
+    ProviderSlotStatus, ProviderStatus, SetupAddonUpdateRequest, SetupAddonUpdateResponse,
+    SetupAddonValidateRequest, SetupAddonValidateResponse, SetupAddonsResponse,
+    SetupSecretUpdateRequest, SetupSecretUpdateResponse, SetupStatusResponse, SetupTokenResponse,
+    SetupValidateRequest, SetupValidateResponse,
 };
 
 use crate::{AddonChange, AddonChangeError, providers, setup::DeviceAuthError};
@@ -1237,6 +1237,7 @@ async fn update_addon(
     }
     let mut manifest_name = None;
     let mut warning = None;
+    let mut playback_links = false;
     let validated = if request.validate {
         if !state.allow_addon_probe() {
             return Err(rate_limited());
@@ -1254,11 +1255,13 @@ async fn update_addon(
                     .await
                     .map_err(|err| addon_validation_error(err.for_remote()))?;
                 manifest_name = probe.name;
-                if let Ok(sample) = state
-                    .plugins
-                    .sample_addon_url(url, NetworkScope::Public, timeout)
-                    .await
+                if probe.has_streams
+                    && let Ok(sample) = state
+                        .plugins
+                        .sample_addon_url(url, NetworkScope::Public, timeout)
+                        .await
                 {
+                    playback_links = sample.links > 0;
                     warning = sample.unplayable_warning();
                 }
             }
@@ -1295,6 +1298,7 @@ async fn update_addon(
     });
     let change = AddonChange::Upsert {
         url: url.map(|url| url.expose_secret().to_string()),
+        playback_links,
         name,
         timeout_ms: request.timeout_ms,
         create_only,
@@ -1342,6 +1346,9 @@ async fn run_addon_change(
         .await
         .map_err(|_| internal("could not update addons"))?
         .map_err(addon_change_error)?;
+        if persist && !removed {
+            state.persist_setup_completed_if_ready().await;
+        }
         let addon = if removed {
             None
         } else {
@@ -1384,12 +1391,11 @@ async fn validate_addon(
     }
     let (id, status, problem, manifest_name, sample) = match target {
         Ok(id) => {
-            let info: Option<AddonInfo> = state.plugins.probe_addon(&id).await;
-            let info = info.ok_or_else(|| addon_change_error(AddonChangeError::NotFound.into()))?;
-            let sample = match info.status {
-                ProviderStatus::Ok => state.plugins.sample_addon(&id).await.and_then(Result::ok),
-                _ => None,
-            };
+            let (info, sample) = state
+                .plugins
+                .validate_addon(&id)
+                .await
+                .ok_or_else(|| addon_change_error(AddonChangeError::NotFound.into()))?;
             (Some(id), info.status, info.problem, None, sample)
         }
         Err(url) => match state
@@ -1398,11 +1404,15 @@ async fn validate_addon(
             .await
         {
             Ok(probe) => {
-                let sample = state
-                    .plugins
-                    .sample_addon_url(&url, NetworkScope::Public, addon_timeout(None))
-                    .await
-                    .ok();
+                let sample = if probe.has_streams {
+                    state
+                        .plugins
+                        .sample_addon_url(&url, NetworkScope::Public, addon_timeout(None))
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
                 (None, ProviderStatus::Ok, None, probe.name, sample)
             }
             Err(err) => {
@@ -1478,6 +1488,12 @@ mod tests {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let body = match req.url.path() {
                 "/manifest.json" => serde_json::json!({"resources":["stream"]}),
+                "/texts/manifest.json" => serde_json::json!({"resources":["subtitles"]}),
+                "/links/manifest.json" => serde_json::json!({"resources":["stream"]}),
+                "/links/stream/movie/tt0111161.json" => serde_json::json!({"streams":[{
+                    "url":"https://aio.example.com/playback/private",
+                    "behaviorHints":{"videoSize":42_000_000}
+                }]}),
                 "/stream/movie/tt0111161.json" => serde_json::json!({"streams":[
                     {"nzbUrl":"SENTINEL-key","servers":["SENTINEL-password"]},
                     {"url":"https://SENTINEL-login@cdn.example.com/file"},
@@ -1496,6 +1512,88 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn addon_playback_completes_setup_only_for_a_saved_source_with_links_and_a_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::config::BrainConfig {
+            data_dir: root.path().join("data"),
+            plugins_dir: root.path().join("plugins"),
+            secrets_path: root.path().join("test.toml"),
+            ..Default::default()
+        };
+        std::fs::create_dir(&config.plugins_dir).unwrap();
+        let transport = Arc::new(SampleTransport::default());
+        let state = Arc::new(
+            BrainState::new_with_plugin_transport(config, Default::default(), transport.clone())
+                .await
+                .unwrap(),
+        );
+        let save = async |body| {
+            let request = serde_json::from_value(body).unwrap();
+            let Json(reply) = update_addon(State(state.clone()), Ok(Json(request)))
+                .await
+                .map_err(|error| error.status())
+                .unwrap();
+            reply.addon.unwrap()
+        };
+        let texts =
+            save(serde_json::json!({"id":"texts", "url":"https://aio.example.com/texts"})).await;
+        assert!(!texts.playback_links);
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let links = serde_json::json!({"id":"aio", "url":"https://aio.example.com/links"});
+        assert!(save(links.clone()).await.playback_links);
+        assert!(state.setup_status().playback_addon_configured);
+        assert!(state.needs_setup(), "a stream addon still needs a catalog");
+        let torrents = serde_json::json!({"id":"aio", "url":"https://aio.example.com"});
+        assert!(!save(torrents.clone()).await.playback_links);
+        state
+            .update_secret_slot("tmdb", Some("test-catalog-key".into()), true)
+            .unwrap();
+        assert!(state.needs_setup(), "info hashes alone need a provider");
+
+        let mut temporary = links.clone();
+        temporary["persist"] = false.into();
+        assert!(save(temporary).await.playback_links);
+        assert!(!state.needs_setup());
+        state.persist_setup_completed_if_ready().await;
+        assert!(!state.setup_ever_completed());
+        state.reload_secrets_from_disk().unwrap();
+        assert!(state.needs_setup());
+
+        assert!(save(links).await.playback_links);
+        assert!(state.setup_ever_completed());
+        assert!(!state.has_debrid_key());
+        assert!(
+            save(serde_json::json!({"id":"aio", "name":"Home"}))
+                .await
+                .playback_links
+        );
+        state.reload_secrets_from_disk().unwrap();
+        assert!(!state.setup_status().needs_setup);
+        let Json(report) = diagnostics(
+            State(state.clone()),
+            Ok(Query(DiagnosticsQuery { probe: 0 })),
+        )
+        .await
+        .map_err(|error| error.status())
+        .unwrap();
+        assert!(!report.needs_setup);
+        assert!(
+            report
+                .addons
+                .iter()
+                .any(|a| a.id == "aio" && a.playback_links)
+        );
+        let mut replacement = torrents;
+        replacement["validate"] = false.into();
+        assert!(!save(replacement).await.playback_links);
+        assert!(state.needs_setup());
+        assert!(
+            state.setup_ever_completed(),
+            "removal cannot reopen first-run setup"
+        );
     }
 
     #[tokio::test]

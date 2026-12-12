@@ -1241,6 +1241,9 @@ pub struct AddonInfo {
     /// Non-fatal sample advice from diagnostics with probing enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_note: Option<String>,
+    /// The saved configuration supplies playback links without a Velvet debrid account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub playback_links: bool,
     /// Live diagnostics only. Newest first, with no title or device data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_plays: Vec<AddonPlayResult>,
@@ -1560,6 +1563,9 @@ pub struct SetupStatusResponse {
     pub scraper_plugin_installed: bool,
     #[serde(default)]
     pub debrid_plugin_installed: bool,
+    /// Available even when the addon list requires an unlocked setup session.
+    #[serde(default)]
+    pub playback_addon_configured: bool,
     #[serde(default)]
     pub setup_token_required: bool,
     #[serde(default)]

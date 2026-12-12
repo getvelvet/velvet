@@ -1164,6 +1164,7 @@ const ADDON_KEYS: &[&str] = &[
     "name",
     "allow_private_network",
     "allow_p2p_engine",
+    "playback_links",
     "timeout_ms",
 ];
 
@@ -1188,7 +1189,7 @@ fn parse_addon_entry(value: toml::Value) -> AddonSecret {
         return preserve(
             &value,
             format!(
-                "{shown}; expected url, name, allow_private_network, allow_p2p_engine, timeout_ms"
+                "{shown}; expected url, name, allow_private_network, allow_p2p_engine, playback_links, timeout_ms"
             ),
         );
     }
@@ -1197,7 +1198,7 @@ fn parse_addon_entry(value: toml::Value) -> AddonSecret {
         Ok(addon) => addon,
         Err(_) => preserve(
             &value,
-            "expected url and name as strings, allow_private_network and allow_p2p_engine as true/false, timeout_ms as an integer"
+            "expected url and name as strings, allow_private_network, allow_p2p_engine and playback_links as true/false, timeout_ms as an integer"
                 .into(),
         ),
     }
@@ -1443,13 +1444,14 @@ pub(crate) fn apply_adapter_env(
 }
 
 /// Apply
-/// `VELVET_ADDON_<ID>_URL|_NAME|_ALLOW_PRIVATE_NETWORK|_ALLOW_P2P_ENGINE|_TIMEOUT_MS`.
+/// `VELVET_ADDON_<ID>_URL|_NAME|_ALLOW_PRIVATE_NETWORK|_ALLOW_P2P_ENGINE|_PLAYBACK_LINKS|_TIMEOUT_MS`.
 /// `<ID>` is the addon id upper-cased with `_` for `-`. Touched addons are
 /// marked `from_env`: they are read-only over HTTP and never persisted.
 fn apply_addon_env(secrets: &mut SecretConfig, vars: impl IntoIterator<Item = (String, String)>) {
     const SUFFIXES: &[&str] = &[
         "_ALLOW_PRIVATE_NETWORK",
         "_ALLOW_P2P_ENGINE",
+        "_PLAYBACK_LINKS",
         "_TIMEOUT_MS",
         "_NAME",
         "_URL",
@@ -1479,9 +1481,22 @@ fn apply_addon_env(secrets: &mut SecretConfig, vars: impl IntoIterator<Item = (S
         addon.from_env = true;
         addon.problem = None;
         addon.preserved_toml = None;
+        // A different install link must not inherit a saved sample. Apply
+        // the explicit environment setting below regardless of env order.
+        if values
+            .iter()
+            .any(|(suffix, value)| *suffix == "_URL" && value != &addon.url)
+        {
+            addon.playback_links = false;
+        }
         for (suffix, value) in values {
             match suffix {
                 "_URL" => addon.url = value,
+                "_PLAYBACK_LINKS" => match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => addon.playback_links = true,
+                    "0" | "false" | "no" | "off" => addon.playback_links = false,
+                    _ => addon.problem = Some("PLAYBACK_LINKS must be true or false".into()),
+                },
                 "_NAME" => addon.name = Some(value),
                 "_ALLOW_PRIVATE_NETWORK" => match value.to_ascii_lowercase().as_str() {
                     "1" | "true" | "yes" | "on" => addon.allow_private_network = true,
@@ -1839,6 +1854,34 @@ url = "https://n.example.com/x"
                 .contains_key("typo")
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn addon_playback_hint_is_specific_to_the_saved_url() {
+        let mut secrets = SecretConfig::default();
+        let addon = parse_addon_entry(
+            toml::from_str("url = 'https://aio.example.com/first'\nplayback_links = true\n")
+                .unwrap(),
+        );
+        assert!(addon.playback_links && addon.problem.is_none());
+        secrets.addons.insert("aio".into(), addon);
+        let variable =
+            |key: &str, value: &str| (format!("VELVET_ADDON_AIO_{key}"), value.to_string());
+        apply_addon_env(&mut secrets, [variable("NAME", "New name")]);
+        assert!(secrets.addons["aio"].playback_links);
+        apply_addon_env(
+            &mut secrets,
+            [variable("URL", "https://aio.example.com/another")],
+        );
+        assert!(!secrets.addons["aio"].playback_links);
+        apply_addon_env(
+            &mut secrets,
+            [
+                variable("PLAYBACK_LINKS", "true"),
+                variable("URL", "https://aio.example.com/third"),
+            ],
+        );
+        assert!(secrets.addons["aio"].playback_links);
     }
 
     #[test]

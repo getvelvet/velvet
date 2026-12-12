@@ -748,6 +748,11 @@ test("printBadges and readinessSteps summarize prints and setup", () => {
   const status = { slots: [{ role: "catalog", slot: "tmdb", configured: true }] };
   assert.deepEqual(plain(api.readinessSteps(status, [{ online: false }], 1)).map((s) => s.done), [true, true, false]);
   assert.deepEqual(plain(api.readinessSteps(status, [{ online: true }], 0)).map((s) => s.done), [true, false, true]);
+  const playback = { ...status, playback_addon_configured: true, scraper_plugin_installed: false, debrid_plugin_installed: false };
+  assert.equal(api.readinessSteps(playback, [], 0)[1].done, true, "locked list still shows playback");
+  assert.equal(api.needsProviderPack(playback), false);
+  assert.equal(api.readinessSteps({ ...status, playback_addon_configured: false }, [], 1)[1].done, false,
+    "a subtitle or info-hash addon cannot supply playback by itself");
 });
 
 test("shared prose without a link waits for an explicit Search", async () => {
