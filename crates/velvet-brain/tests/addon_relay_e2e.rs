@@ -1763,8 +1763,8 @@ async fn an_engine_torrent_is_refused_unless_the_host_allows_it() {
     assert_eq!(aio.asked("torrent"), 1, "the refusal is remembered");
     assert_eq!(
         aio.engine_heads("torrent").len(),
-        1,
-        "the classifier's one byte, and no more of the torrent"
+        0,
+        "the engine is never asked: one request could start the download"
     );
     // The addon's Usenet streams play all the same.
     brain.play(&title, "film").await;

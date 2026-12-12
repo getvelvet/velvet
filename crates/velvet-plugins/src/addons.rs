@@ -3357,6 +3357,12 @@ async fn probe_link(
 /// addon's own origin is [`Classified::SelfServed`]. Everything else is a
 /// failure of this one link.
 ///
+/// **Engine torrents.** A redirect that would take a link made for a
+/// torrent to the addon's own engine is refused with
+/// [`PlaybackError::P2pRefused`] before it is followed, unless the host
+/// allowed that for the addon: the engine gets no request at all, on a
+/// first resolve and on a relay's refresh alike.
+///
 /// A failure is `local` when the link was never asked: it could not be, or
 /// the deadline had passed before the first request was sent. That costs
 /// the addon nothing, so it is not remembered and not counted.
@@ -3418,6 +3424,17 @@ pub(crate) async fn classify_playback(
                 let target = redirect_target(&current, &response.headers)?;
                 match judge_redirect(addon, link, &current, target, scope)? {
                     Hop::Direct(target) => return Ok(Classified::Direct(target)),
+                    // The link says torrent and the redirect leads to the
+                    // addon's own engine: following it is what would start
+                    // the download. Both facts are in hand here, so the
+                    // answer is given here, and the engine is never asked
+                    // (`docs/AIOSTREAMS.md`, section 9). The playback link
+                    // was asked, so this counts like any refused resolve.
+                    Hop::Follow(next)
+                        if crate::relay::refused_engine_torrent(addon, link, &next) =>
+                    {
+                        return Err(PlaybackError::P2pRefused.into());
+                    }
                     // Out of follows, or a loop: the addon never handed off.
                     Hop::Follow(next)
                         if requested.len() > MAX_PLAYBACK_FOLLOWS || requested.contains(&next) =>
@@ -5025,6 +5042,110 @@ mod tests {
             );
             assert_eq!(script.urls().len(), 2, "{not_a_clip}");
         }
+    }
+
+    /// An AIOStreams playback link whose file-info says what its engine
+    /// would stream it as: `{"type":"torrent"}` or `{"type":"usenet"}`, in
+    /// url-safe base64.
+    fn aio_typed_link(kind: &str) -> Url {
+        let file_info = match kind {
+            "torrent" => "eyJ0eXBlIjoidG9ycmVudCJ9",
+            "usenet" => "eyJ0eXBlIjoidXNlbmV0In0",
+            other => panic!("no file-info for {other}"),
+        };
+        Url::parse(&format!(
+            "{AIO}/api/v1/debrid/playback/{AIO_SENTINEL}/-/{file_info}/meta/Film.mkv"
+        ))
+        .unwrap()
+    }
+
+    /// A link made for a torrent that redirects to the addon's own engine
+    /// is refused where the redirect is read. The engine is never asked,
+    /// however the redirect spells its route and however many hops lead to
+    /// it. A Usenet link is followed there, and so is a torrent once the
+    /// host has allowed it.
+    #[tokio::test]
+    async fn a_torrent_link_is_refused_before_its_redirect_to_the_engine_is_followed() {
+        let (addon, _) = aio_addon();
+        let torrent = aio_typed_link("torrent");
+        let video: &[(&str, &str)] = &[
+            ("Content-Range", "bytes 0-0/5000000"),
+            ("Content-Type", "video/x-matroska"),
+        ];
+        for engine in [
+            "/api/v1/engine/stream/TOKEN/Film.mkv",
+            // The engine's older address.
+            "/api/v1/usenet/stream/TOKEN/Film.mkv",
+            // As AIOStreams' router reads it: any case, percent-decoded.
+            "/API/V1/Engine/Stream/TOKEN/Film.mkv",
+            "/api/v1/%65ngine/stream/TOKEN/Film.mkv",
+        ] {
+            let script =
+                Script::always(206, video).on(torrent.as_str(), 302, &[("Location", engine)]);
+            let err = classify(&script, &addon, &torrent, None).await.unwrap_err();
+            assert_eq!(err, PlaybackError::P2pRefused, "{engine}");
+            assert_eq!(
+                script.urls(),
+                [torrent.as_str()],
+                "{engine}: the engine was asked"
+            );
+            assert_fixed_text(err, &["TOKEN"]);
+        }
+
+        // Two hops on the way there change nothing.
+        let script = Script::always(206, video)
+            .on(torrent.as_str(), 302, &[("Location", "/hop")])
+            .on(
+                &format!("{AIO}/hop"),
+                307,
+                &[("Location", "/api/v1/engine/stream/TOKEN/Film.mkv")],
+            );
+        assert_eq!(
+            classify(&script, &addon, &torrent, None).await.unwrap_err(),
+            PlaybackError::P2pRefused
+        );
+        assert_eq!(script.urls(), [torrent.to_string(), format!("{AIO}/hop")]);
+
+        // The addon was asked, so the refusal is not the brain's own: it
+        // is remembered and counted like any other refused resolve.
+        let script = Script::always(206, video).on(
+            torrent.as_str(),
+            302,
+            &[("Location", "/api/v1/engine/stream/TOKEN/Film.mkv")],
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let failure = classify_playback(&script, &addon, &torrent, None, None, deadline)
+            .await
+            .unwrap_err();
+        assert!(!failure.local && failure.error.memory() == Some(FailureMemory::TicketLife));
+
+        // What the link does not make a torrent is followed: a Usenet
+        // link to the engine, and a torrent link to the proxy, which hides
+        // what is behind it.
+        let engine = format!("{AIO}/api/v1/engine/stream/TOKEN/Film.mkv");
+        let usenet = aio_typed_link("usenet");
+        let script =
+            Script::always(206, video).on(usenet.as_str(), 302, &[("Location", engine.as_str())]);
+        let found = classify(&script, &addon, &usenet, None).await;
+        assert!(matches!(found, Ok(Classified::SelfServed(_))), "{found:?}");
+        assert_eq!(script.urls(), [usenet.to_string(), engine.clone()]);
+        let proxied = format!("{AIO}/api/v1/proxy/TOKEN/Film.mkv");
+        let script =
+            Script::always(206, video).on(torrent.as_str(), 302, &[("Location", proxied.as_str())]);
+        let found = classify(&script, &addon, &torrent, None).await;
+        assert!(matches!(found, Ok(Classified::SelfServed(_))), "{found:?}");
+        assert_eq!(script.urls(), [torrent.to_string(), proxied]);
+
+        // `addon add --allow-p2p-engine`: the torrent is followed too.
+        let allowed = StremioAddon {
+            allow_p2p_engine: true,
+            ..addon.clone()
+        };
+        let script =
+            Script::always(206, video).on(torrent.as_str(), 302, &[("Location", engine.as_str())]);
+        let found = classify(&script, &allowed, &torrent, None).await;
+        assert!(matches!(found, Ok(Classified::SelfServed(_))), "{found:?}");
+        assert_eq!(script.urls(), [torrent.to_string(), engine]);
     }
 
     /// A link on AIOStreams' built-in proxy, which serves the video itself.

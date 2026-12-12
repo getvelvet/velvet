@@ -188,6 +188,9 @@ enum Link {
     OtherOrigin,
     /// A redirect to a debrid CDN file.
     Cdn,
+    /// A redirect to AIOStreams' own proxy, which serves the file itself
+    /// and hides what is behind it.
+    Proxy,
 }
 
 struct Shared {
@@ -205,6 +208,8 @@ struct Shared {
     gate: tokio::sync::Semaphore,
     /// Gated answers whose client went away before the gate opened.
     cancelled: tokio::sync::watch::Sender<usize>,
+    /// The proxy's targets have expired: it answers 403.
+    stale_proxy: std::sync::atomic::AtomicBool,
 }
 
 struct FakeAio {
@@ -262,6 +267,7 @@ impl FakeAio {
             version: Mutex::default(),
             gate: tokio::sync::Semaphore::new(0),
             cancelled: tokio::sync::watch::Sender::new(0),
+            stale_proxy: std::sync::atomic::AtomicBool::new(false),
         });
         let task = tokio::spawn({
             let shared = shared.clone();
@@ -383,6 +389,12 @@ impl FakeAio {
     fn open_gate(&self, answers: usize) {
         self.shared.gate.add_permits(answers);
     }
+
+    /// Whether the proxy's targets have expired: it answers 403 while they
+    /// have, and the engine is not affected.
+    fn stale_proxy(&self, stale: bool) {
+        self.shared.stale_proxy.store(stale, Ordering::Relaxed);
+    }
 }
 
 impl Shared {
@@ -447,6 +459,7 @@ impl Shared {
                 Link::OtherTag => flagged("retagged"),
                 Link::OtherOrigin => format!("https://aio-internal.example.net{engine}"),
                 Link::Cdn => format!("https://cdn.example-debrid.com/{LOCATION_SENTINEL}/Film.mkv"),
+                Link::Proxy => format!("/api/v1/proxy/{TARGET_SENTINEL}.{imdb}/{name}"),
             };
             return reply(&mut socket, "302 Found", &[("Location", location)], b"").await;
         }
@@ -461,8 +474,13 @@ impl Shared {
                 .serve_film(name, token.get(4).copied(), range, socket)
                 .await;
         }
-        if path.starts_with("/api/v1/proxy/") {
-            return self.serve_film("proxy", None, range, socket).await;
+        if let Some(rest) = path.strip_prefix("/api/v1/proxy/") {
+            if self.stale_proxy.load(Ordering::Relaxed) {
+                return reply(&mut socket, "403 Forbidden", &[], b"expired").await;
+            }
+            // <token>/<name>
+            let name = rest.rsplit('/').next().unwrap_or("proxy");
+            return self.serve_film(name, None, range, socket).await;
         }
         // Includes `/static/<clip>.mp4` and anything a redirect points at:
         // none of it is ever supposed to be asked for.
@@ -919,10 +937,11 @@ async fn an_engine_torrent_is_refused_unless_the_host_allows_it() {
     let refused = host.resolve_playback(&torrent).await.unwrap_err();
     assert_eq!(refused, PlaybackError::P2pRefused);
     assert_names_nothing(aio.origin(), &shown(refused));
+    assert_eq!(aio.asked("torrent"), 1, "the playback link was asked");
     assert_eq!(
         aio.hits("/api/v1/engine/stream/"),
-        1,
-        "the one byte the classifier asked for, and nothing after it"
+        0,
+        "the engine was not: one request could be what starts the download"
     );
     // The ticket answers by itself from now on.
     assert_eq!(
@@ -930,6 +949,7 @@ async fn an_engine_torrent_is_refused_unless_the_host_allows_it() {
         PlaybackError::P2pRefused
     );
     assert_eq!(aio.asked("torrent"), 1);
+    assert_eq!(aio.hits("/api/v1/engine/stream/"), 0);
 
     // A Usenet stream of the same title plays, and so does one whose
     // file-info AIOStreams' store took: it cannot be told from Usenet.
@@ -989,6 +1009,71 @@ async fn an_engine_torrent_is_refused_unless_the_host_allows_it() {
     assert_eq!(relay.kind(), SelfServedKind::Torrent);
     assert!(relay.incarnation() > usenet.incarnation());
     assert_eq!(bytes(&host, &relay, 100, 4195).await, film(100, 4195));
+}
+
+/// A link made for a torrent can lead to AIOStreams' proxy, which hides what
+/// is behind it: that is relayed. When the proxy's target goes stale and the
+/// link then leads to the engine, the refresh is refused before the redirect
+/// is followed, as a first resolve would be. The engine is never asked, and
+/// the relay is over: it does not go on as an engine torrent the host never
+/// allowed.
+#[tokio::test]
+async fn a_refresh_that_would_land_on_the_engine_with_a_torrent_asks_the_engine_nothing() {
+    let (aio, host, _dir) = fake_aio_host().await;
+    let title = fresh_title();
+    aio.link("torrent", Link::Proxy);
+    let id = ticket(&host, &title, "torrent").await;
+    let relay = relay_of(host.resolve_playback(&id).await.unwrap());
+    assert_eq!(relay.kind(), SelfServedKind::Proxy);
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+
+    // The proxy's target expires, and the link now leads to the engine.
+    aio.stale_proxy(true);
+    aio.link("torrent", Link::Engine);
+    let err = open(&host, &relay, 100, 199).await.unwrap_err();
+    assert_eq!(err, PlaybackError::SourceChanged);
+    assert_names_nothing(aio.origin(), &shown(err));
+    assert_eq!(aio.asked("torrent"), 2, "the refresh asked the link");
+    assert_eq!(
+        aio.hits("/api/v1/engine/stream/"),
+        0,
+        "and stopped at its redirect to the engine"
+    );
+    assert!(!host.relay_is_live(&relay), "the relay is over");
+    let before = aio.arrivals();
+    assert_eq!(
+        open(&host, &relay, 100, 199).await.unwrap_err(),
+        PlaybackError::SourceChanged
+    );
+    assert_eq!(aio.arrivals(), before, "an ended relay asks for nothing");
+
+    // The next press is refused the way a first one is, engine unasked.
+    assert_eq!(
+        host.resolve_playback(&id).await.unwrap_err(),
+        PlaybackError::P2pRefused
+    );
+    assert_eq!(aio.hits("/api/v1/engine/stream/"), 0);
+
+    // With the host's leave, the same refresh installs the engine target.
+    let allowed = AddonSecret {
+        allow_p2p_engine: true,
+        ..aio.secret()
+    };
+    host.update_secrets(with_addon("aio", allowed));
+    let title = fresh_title();
+    aio.stale_proxy(false);
+    aio.link("torrent", Link::Proxy);
+    let id = ticket(&host, &title, "torrent").await;
+    let relay = relay_of(host.resolve_playback(&id).await.unwrap());
+    assert_eq!(relay.kind(), SelfServedKind::Proxy);
+    aio.stale_proxy(true);
+    aio.link("torrent", Link::Engine);
+    assert_eq!(bytes(&host, &relay, 100, 199).await, film(100, 199));
+    assert_eq!(
+        aio.hits("/api/v1/engine/stream/"),
+        2,
+        "the refresh's one byte, and the range"
+    );
 }
 
 /// A redirect in the middle of a stream is an error clip or an attack. A

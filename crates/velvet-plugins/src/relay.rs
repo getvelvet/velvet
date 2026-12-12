@@ -1286,6 +1286,14 @@ impl Inner {
         )
         .await;
         let ended = match classified {
+            // The classifier refuses an engine torrent before it follows
+            // the redirect there. Asked again here, so that no target the
+            // host has not allowed is ever installed.
+            Ok(Classified::SelfServed(served))
+                if refused_engine_torrent(&addon, &entry.link, &served.target) =>
+            {
+                entry.end()
+            }
             Ok(Classified::SelfServed(served)) => match entry.commit_refresh(served) {
                 RefreshCommit::Installed => return Ok(()),
                 RefreshCommit::Over(error) => return Err(error),
@@ -1297,12 +1305,16 @@ impl Inner {
                 (state.refreshes, state.refreshed) = before;
                 return Err(failure.error);
             }
-            // A file on another host now, or something on the addon's
-            // origin that is not this file and never will be: not the
-            // stream that was playing.
+            // A file on another host now, something on the addon's origin
+            // that is not this file and never will be, or the addon's own
+            // engine about to stream what was playing as a torrent: not
+            // the stream that was playing.
             Ok(Classified::Direct(_))
             | Err(ClassifyFailure {
-                error: PlaybackError::BaseUrlMismatch | PlaybackError::Unsupported(_),
+                error:
+                    PlaybackError::BaseUrlMismatch
+                    | PlaybackError::Unsupported(_)
+                    | PlaybackError::P2pRefused,
                 ..
             }) => entry.end(),
             Err(failure) => {
@@ -1517,6 +1529,17 @@ pub(crate) fn self_served_kind(link: &Url, target: &Url) -> SelfServedKind {
         },
         _ => SelfServedKind::Unknown,
     }
+}
+
+/// Whether following `link` to `target` would have the addon's own engine
+/// stream a torrent that the host has not allowed for `addon`.
+///
+/// This is the one place that decides it. The classifier asks before it
+/// follows a redirect, so a refused torrent costs the engine no request;
+/// admitting a relay and installing a refreshed target ask again, so that
+/// nothing reaches a relay by another way.
+pub(crate) fn refused_engine_torrent(addon: &StremioAddon, link: &Url, target: &Url) -> bool {
+    !addon.allow_p2p_engine && self_served_kind(link, target) == SelfServedKind::Torrent
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
