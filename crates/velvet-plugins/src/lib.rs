@@ -3927,6 +3927,7 @@ fn media_item_from_wit(item: wit_types::CatalogItem, provider: &str) -> MediaIte
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     }
 }
 

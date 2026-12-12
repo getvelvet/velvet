@@ -1088,6 +1088,9 @@ pub const AppState = struct {
     reduced_motion: bool = false,
     default_felt_dye: dye.DyeId = .oxblood,
     adaptive_color: bool = false,
+    /// Settings › Hide watched: browse feeds drop titles the Brain stamps `watched`
+    /// (History, Saved and Continue Watching always keep them).
+    hide_watched: bool = false,
     elapsed_secs: f32 = 0.0,
     card_anims: [MAX_CARD_ANIM]CardAnim = @splat(.{}),
     palette: motion.AnimatedPalette = motion.AnimatedPalette.init(types.AdaptivePalette.default),
@@ -1317,6 +1320,7 @@ pub const AppState = struct {
         if (patch.reduced_motion) |v| self.setReducedMotion(v);
         if (patch.default_felt) |v| self.setDefaultFeltDye(v, true);
         if (patch.adaptive_color) |v| self.setAdaptiveColor(v, true);
+        if (patch.hide_watched) |v| self.setHideWatched(v);
         if (patch.lights_out) |v| self.setLightsOut(v, false);
         if (patch.wrestling_enabled) |v| self.setWrestlingEnabled(v, false);
 
@@ -1369,7 +1373,7 @@ pub const AppState = struct {
         var buf: [512]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"trailer_sound\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s},\"chapters_enabled\":{s},\"default_felt\":\"{s}\",\"adaptive_color\":{s}}}",
+            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"trailer_sound\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s},\"chapters_enabled\":{s},\"default_felt\":\"{s}\",\"adaptive_color\":{s},\"hide_watched\":{s}}}",
             .{
                 self.audio_output.wire(),
                 if (self.volume_leveling_enabled) "true" else "false",
@@ -1384,6 +1388,7 @@ pub const AppState = struct {
                 if (self.chapters_enabled) "true" else "false",
                 self.default_felt_dye.name(),
                 if (self.adaptive_color) "true" else "false",
+                if (self.hide_watched) "true" else "false",
             },
         ) catch return;
         self.pushCommand(msg);
@@ -2007,6 +2012,8 @@ pub const AppState = struct {
         const want = self.desiredFeedKey(&want_buf);
         if (want.len == 0 or !std.mem.eql(u8, page.feed, want)) return; // stale page for another tab/section
         self.feed_failed = false;
+        const hid = self.dropWatchedFromPage(&page);
+        defer if (hid > 0) self.topUpThinFeed();
 
         if (append) {
             const feed: *types.HomeRail = if (self.feed) |*f| f else return;
@@ -2070,6 +2077,55 @@ pub const AppState = struct {
         self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
         self.snapGridScroll(); // dataset replaced: never animate from a deep scroll into a short grid
+    }
+
+    /// Whether Settings › Hide watched applies to `feed_id`: browse feeds only, never the
+    /// History or Saved lists (Continue Watching is a Home rail, not a feed).
+    pub fn hidesWatchedIn(self: *const AppState, feed_id: []const u8) bool {
+        return self.hide_watched and
+            !std.mem.startsWith(u8, feed_id, "history_") and
+            !std.mem.startsWith(u8, feed_id, "saved_");
+    }
+
+    /// Drops Brain-stamped `watched` titles from an incoming browse page; returns how many.
+    /// Out of memory leaves the page whole (showing a watched title beats losing the page).
+    fn dropWatchedFromPage(self: *AppState, page: *types.FeedPage) usize {
+        if (!self.hidesWatchedIn(page.feed)) return 0;
+        var hid: usize = 0;
+        for (page.items) |*it| hid += @intFromBool(it.watched);
+        if (hid == 0) return 0;
+        const kept = self.allocator.alloc(types.MediaItem, page.items.len - hid) catch return 0;
+        var w: usize = 0;
+        for (page.items) |*it| {
+            if (it.watched) {
+                it.deinit(self.allocator);
+            } else {
+                kept[w] = it.*;
+                w += 1;
+            }
+        }
+        self.allocator.free(page.items);
+        page.items = kept;
+        return hid;
+    }
+
+    /// Hiding watched titles can leave a page too short to scroll into the next one: keep
+    /// paging until the grid holds a few rows (or the feed runs out).
+    fn topUpThinFeed(self: *AppState) void {
+        if (!self.isFeedActive() or !self.feed_has_more or self.feedPendingForCurrent()) return;
+        if (self.gridCount() >= self.gridColumns() * 3) return;
+        self.requestFeed(self.feed_page + 1, true);
+    }
+
+    pub fn setHideWatched(self: *AppState, enabled: bool) void {
+        if (self.hide_watched == enabled) return;
+        self.hide_watched = enabled;
+        // Refetch the open browse feed so the grid matches the setting right away.
+        if (self.feed) |*f| {
+            if (!std.mem.startsWith(u8, f.id, "history_") and !std.mem.startsWith(u8, f.id, "saved_")) {
+                if (self.screen_mode == .browse and self.isFeedActive()) self.requestFeed(1, false) else self.browse_feed_stale = true;
+            }
+        }
     }
 
     pub fn setDiscoveryJson(self: *AppState, json_bytes: []const u8) !void {
@@ -5051,6 +5107,8 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .adaptive_color;
                 n += 1;
+                buf[n] = .hide_watched;
+                n += 1;
                 buf[n] = .wrestling_section;
                 n += 1;
                 buf[n] = .device_codecs;
@@ -5429,6 +5487,10 @@ pub const AppState = struct {
                 self.setAdaptiveColor(!self.adaptive_color, false);
                 self.emitPlaybackSettings();
             },
+            .hide_watched => {
+                self.setHideWatched(!self.hide_watched);
+                self.emitPlaybackSettings();
+            },
             .wrestling_section => self.setWrestlingEnabled(!self.wrestling_enabled, true),
             .auto_play_next => {
                 self.auto_play_next_enabled = !self.auto_play_next_enabled;
@@ -5527,6 +5589,7 @@ pub const AppState = struct {
         self.setReducedMotion(false);
         self.setDefaultFeltDye(.oxblood, false);
         self.setAdaptiveColor(false, false);
+        self.setHideWatched(false);
         self.setLightsOut(.default, false);
         self.subtitle_default = .on;
         self.subtitle_lang = .device_default;

@@ -1231,6 +1231,7 @@ pub const VelvetUi = struct {
     /// scrim, titled posters stay pure artwork.
     fn posterCardElem(app: *const core.AppState, item: *const core.MediaItem, idx: usize, cols: usize, art_key: []const u8, fallback_px: u16, progress: f32) custom.CustomElement {
         var card = mediaCardElem(app, item, idx, cols, art_key, false, fallback_px, 0.0, progress);
+        card.payload.media_card.watched = item.watched;
         if (item.needsPosterCaption()) {
             card.payload.media_card.title_caption = true;
             card.payload.media_card.bottom_scrim = POSTER_CAPTION_SCRIM;
@@ -1811,6 +1812,7 @@ pub const VelvetUi = struct {
             .adaptive_color => "Adaptive color",
             .device_codecs => "Device & codecs",
             .about_velvet => "About Velvet",
+            .hide_watched => "Hide watched",
             .wrestling_section => "Wrestling",
         };
     }
@@ -1826,6 +1828,7 @@ pub const VelvetUi = struct {
             .reduced_motion => app.reduced_motion,
             .sub_speaker_sfx => app.speaker_sfx_styling,
             .adaptive_color => app.adaptive_color,
+            .hide_watched => app.hide_watched,
             .wrestling_section => app.wrestling_enabled,
             else => null,
         };
@@ -1864,7 +1867,7 @@ pub const VelvetUi = struct {
             .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Restore",
             .device_codecs => app.runtime.deviceModel(),
             .about_velvet => if (app.brain_update.notice() != null) "Update available" else self.fmt("v{s}", .{app.runtime.appVersion()}),
-            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .wrestling_section => "",
+            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .wrestling_section => "",
         };
     }
 
@@ -3238,6 +3241,20 @@ pub const VelvetUi = struct {
                 else
                     "Turn on to shift title pages, poster halos, and playback bars toward each film's palette.",
             );
+            close();
+            return;
+        }
+        if (focused_row == .hide_watched) {
+            self.settingsInspectorHeader(
+                "LIBRARY",
+                "Hide Watched",
+                "Takes films you've finished and shows you're caught up on off the browse walls. A quiet check marks them everywhere else.",
+                false,
+            );
+            self.settingsSpecRow("Browse walls", if (app.hide_watched) "Unwatched only" else "Everything", app.hide_watched, null);
+            self.settingsSpecRow("Watched titles", "Marked with a check", false, null);
+            self.settingsSpecRow("History & Saved", "Always complete", false, null);
+            settingsInspectorFooter("A show comes back the moment a new episode airs.");
             close();
             return;
         }

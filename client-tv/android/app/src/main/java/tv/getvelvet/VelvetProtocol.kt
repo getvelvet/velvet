@@ -229,6 +229,7 @@ sealed interface EngineCommand {
         val chaptersEnabled: Boolean? = null,
         val defaultFelt: FeltDye? = null,
         val adaptiveColor: Boolean? = null,
+        val hideWatched: Boolean? = null,
     ) : EngineCommand
     data class LoadPlaybackSeason(val mediaId: String, val season: Int) : EngineCommand
     data class PlayNextEpisode(
@@ -538,6 +539,7 @@ sealed interface EngineCommand {
                     chaptersEnabled = if (o.has("chapters_enabled")) o.optBoolean("chapters_enabled") else null,
                     defaultFelt = o.str("default_felt")?.let { FeltDye.fromWire(it) },
                     adaptiveColor = if (o.has("adaptive_color")) o.optBoolean("adaptive_color") else null,
+                    hideWatched = if (o.has("hide_watched")) o.optBoolean("hide_watched") else null,
                 )
                 "load_playback_season" -> {
                     val id = o.str("media_id")?.takeIf { it.isNotEmpty() }

@@ -4162,6 +4162,7 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     }
 }
 
@@ -4208,6 +4209,7 @@ fn native_fallback_item(media_id: &str, work: &velvet_proto::works::WorkRecord) 
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     }
 }
 
@@ -4783,6 +4785,7 @@ mod tests {
             run: None,
             print_ready: None,
             saved: false,
+            watched: false,
         };
         db.upsert_catalog_item(&item).await.unwrap();
         assert_eq!(
@@ -5805,6 +5808,7 @@ mod tests {
             run: None,
             print_ready: None,
             saved: false,
+            watched: false,
         };
         let mut items = vec![
             make("movie:693134", MediaKind::Movie),
@@ -5869,6 +5873,7 @@ mod tests {
             run: None,
             print_ready: None,
             saved: false,
+            watched: false,
         };
         db.upsert_catalog_item(&hydrated).await.unwrap();
 
@@ -5910,6 +5915,7 @@ mod tests {
             run: None,
             print_ready: None,
             saved: false,
+            watched: false,
         };
 
         // 1. Batch feed upsert preserves hydrated fields while applying non-empty updates.
@@ -6043,6 +6049,7 @@ mod tests {
             run: None,
             print_ready: None,
             saved: false,
+            watched: false,
         }
     }
 

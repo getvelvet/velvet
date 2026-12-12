@@ -169,6 +169,7 @@ fn fallback_item_for_saved(entry: &SavedEntry, progress: Option<WatchProgress>) 
         run: None,
         print_ready: None,
         saved: true,
+        watched: false,
     }
 }
 

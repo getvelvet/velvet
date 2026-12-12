@@ -305,6 +305,7 @@ const CARD_VARYINGS =
     \\flat VARYING mediump vec3 vAccent;
     \\flat VARYING highp vec4 vDecor;
     \\flat VARYING mediump int vTexture;
+    \\flat VARYING mediump float vWatched;
     \\
 ;
 
@@ -314,7 +315,7 @@ pub const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#defin
     \\layout(location=2) in vec4 aLight;    // luminance, halo, breathing enabled, scrim
     \\layout(location=3) in vec3 aAccent;
     \\layout(location=4) in vec4 aDecor;    // progress, hairline, inset, alpha
-    \\layout(location=5) in float aTexture;
+    \\layout(location=5) in vec2 aTexture;   // texture slot, watched badge
     \\uniform vec2 uVirtualRes;
     \\uniform float uHaloBreath;
     \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
@@ -326,7 +327,8 @@ pub const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#defin
     \\    vLight = vec4(aLight.xy, aLight.z != 0.0 ? uHaloBreath : 1.0, aLight.w);
     \\    vAccent = aAccent;
     \\    vDecor = aDecor;
-    \\    vTexture = int(aTexture);
+    \\    vTexture = int(aTexture.x);
+    \\    vWatched = aTexture.y;
     \\}
 ;
 
@@ -366,6 +368,12 @@ pub const MEDIA_CARD_FRAG_SRC = withDither("#define VARYING in\n" ++ CARD_VARYIN
     \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     \\}
     \\
+    \\highp float sdSeg(highp vec2 p, highp vec2 a, highp vec2 b) {
+    \\    highp vec2 pa = p - a, ba = b - a;
+    \\    highp float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    \\    return length(pa - ba * h);
+    \\}
+    \\
     \\void main() {
     \\    highp vec2 halfSize = uBoxSize * 0.5;
     \\    highp vec2 center = vec2(uGlowMargin) + halfSize;
@@ -401,6 +409,21 @@ pub const MEDIA_CARD_FRAG_SRC = withDither("#define VARYING in\n" ++ CARD_VARYIN
     \\        vec3 track = mix(rgb * 0.35, INK, 0.16);
     \\        vec3 barCol = mix(track, INK, filled);
     \\        rgb = mix(rgb, barCol, barMask * mix(0.82, 1.0, filled));
+    \\    }
+    \\
+    \\    // Quiet "seen it" mark, top-right: obsidian disc, faint ivory rim, ivory check
+    \\    // (the same vocabulary as the Seasons & Episodes watched check).
+    \\    if (vWatched > 0.5) {
+    \\        float br = 13.0;
+    \\        highp vec2 q = local - vec2(uBoxSize.x - 12.0 - br, 12.0 + br);
+    \\        float dd = length(q) - br;
+    \\        float disc = 1.0 - smoothstep(-0.7, 0.7, dd);
+    \\        rgb = mix(rgb, CANVAS, disc * 0.78);
+    \\        float rim = 1.0 - smoothstep(0.35, 1.05, abs(dd + 0.6));
+    \\        rgb = mix(rgb, INK, rim * 0.22);
+    \\        float dc = min(sdSeg(q, vec2(-5.2, 0.4), vec2(-1.6, 4.0)), sdSeg(q, vec2(-1.6, 4.0), vec2(5.4, -3.6)));
+    \\        float tick = 1.0 - smoothstep(0.55, 1.45, dc);
+    \\        rgb = mix(rgb, INK, tick * disc * 0.92);
     \\    }
     \\
     \\    vec4 col = vec4(rgb, cardMask);

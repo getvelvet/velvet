@@ -117,6 +117,8 @@ pub const MediaCard = struct {
     slate: bool = false, // editorial typographic numeral slate when episode still_path is null
     /// Textless poster art: set `fallback_title` over the bottom scrim once the art has arrived.
     title_caption: bool = false,
+    /// Quiet top-right check: the title is watched (movie finished / show caught up).
+    watched: bool = false,
 };
 
 pub const ScaleAnchor = enum(u8) { left, center, right };

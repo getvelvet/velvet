@@ -464,6 +464,51 @@ test "paged feeds replace on tab switch and infinite scroll appends within 2 row
     try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand()); // has_more == false
 }
 
+test "Hide watched drops Brain-stamped watched titles from browse feeds and keeps paging" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    app.onDpad(.up);
+    app.onDpad(.right); // trending
+    app.onDpad(.right); // popular
+    drainCmds(&app);
+
+    // Setting off: watched titles stay and carry the badge flag.
+    const mixed =
+        \\{"feed":"popular_movies","title":"Feed","section":"movies","page":1,"has_more":true,"items":[
+        \\{"id":"movie:1","ids":{"tmdb":1},"kind":"movie","title":"A","overview":"","watched":true},
+        \\{"id":"movie:2","ids":{"tmdb":2},"kind":"movie","title":"B","overview":""},
+        \\{"id":"movie:3","ids":{"tmdb":3},"kind":"movie","title":"C","overview":"","watched":true},
+        \\{"id":"movie:4","ids":{"tmdb":4},"kind":"movie","title":"D","overview":""}]}
+    ;
+    try app.setFeedJson(mixed, false);
+    try std.testing.expectEqual(@as(usize, 4), app.gridCount());
+    try std.testing.expect(app.gridItem(0).?.watched);
+    try std.testing.expect(!app.gridItem(1).?.watched);
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
+
+    // Turning it on refetches the open feed; the thin filtered page pages on by itself.
+    try app.setSettingsJson("{\"hide_watched\":true}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":1,\"append\":false}");
+    try app.setFeedJson(mixed, false);
+    try std.testing.expectEqual(@as(usize, 2), app.gridCount());
+    try std.testing.expectEqualStrings("movie:2", app.gridItem(0).?.id);
+    try std.testing.expectEqualStrings("movie:4", app.gridItem(1).?.id);
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":2,\"append\":true}");
+
+    const page2 = try feedJson(alloc, "popular_movies", 2, true, 10, 18, "movie");
+    defer alloc.free(page2);
+    try app.setFeedJson(page2, true);
+    try std.testing.expectEqual(@as(usize, 20), app.gridCount());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand()); // enough rows now
+
+    // History and Saved feeds always keep every title.
+    try std.testing.expect(app.hidesWatchedIn("popular_movies"));
+    try std.testing.expect(!app.hidesWatchedIn("history_movies"));
+    try std.testing.expect(!app.hidesWatchedIn("saved_all"));
+}
+
 test "Genres and Lists use discovery categories with built-in defaults" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
@@ -1511,6 +1556,15 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(app.adaptive_color);
     drainCmds(&app);
 
+    // LIBRARY: Hide watched is a per-TV playback setting (left on to verify reset clears it).
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.hide_watched, app.focusedSettingsRow());
+    try std.testing.expect(!app.hide_watched);
+    app.onDpad(.select);
+    try std.testing.expect(app.hide_watched);
+    try expectCmd(&app, "\"hide_watched\":true");
+    drainCmds(&app);
+
     // LIBRARY: the household Wrestling opt-in toggles and asks the shell to store it.
     app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.wrestling_section, app.focusedSettingsRow());
@@ -1548,6 +1602,7 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(!app.reduced_motion);
     try std.testing.expectEqual(dye.DyeId.oxblood, app.default_felt_dye);
     try std.testing.expect(!app.adaptive_color);
+    try std.testing.expect(!app.hide_watched);
     try std.testing.expect(!app.instant_trailer_enabled);
     try std.testing.expect(app.trailer_sound_enabled);
     try std.testing.expect(app.auto_play_next_enabled);

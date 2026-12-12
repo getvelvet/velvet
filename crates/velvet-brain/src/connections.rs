@@ -1445,6 +1445,7 @@ pub(crate) fn bare_item(id: String, kind: MediaKind, title: String) -> MediaItem
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     }
 }
 

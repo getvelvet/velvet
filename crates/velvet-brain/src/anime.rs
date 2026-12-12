@@ -1081,6 +1081,7 @@ pub(crate) async fn work_to_media_item(
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     }
 }
 
@@ -1196,6 +1197,7 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaI
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     };
     let mut warm = LensWarm::default();
     match ext.tmdb_link {
@@ -2323,6 +2325,7 @@ async fn fetch_work_detail_inner(
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     };
     if let Some(art) = art {
         crate::anime_enrich::apply_tmdb_art(&mut raw_item, &art);

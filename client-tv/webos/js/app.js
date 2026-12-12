@@ -1163,6 +1163,7 @@
       default_felt: cmd.default_felt || "oxblood",
       adaptive_color: cmd.adaptive_color === true,
       adaptive_color_v2: true,
+      hide_watched: cmd.hide_watched === true,
       reduced_motion: !!cmd.reduced_motion
     };
     saveLocalTvPrefs(patch);
@@ -2109,6 +2110,7 @@
       pill.appendChild(fill);
       card.appendChild(pill);
     }
+    if (!landscape && it.watched) card.appendChild(makeEl("div", "card-watched"));
     card.dataset.z = String(FZ.content_grid);
     card.dataset.i = String(idx);
     state.gridArt[idx] = rec;
