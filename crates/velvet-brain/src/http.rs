@@ -4706,6 +4706,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identical_cold_artwork_sources_share_the_download() {
+        let (origin, hits, handle) = mock_artwork_upstream().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = BrainConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            data_dir: dir.path().to_owned(),
+            plugins_dir: dir.path().join("plugins"),
+            secrets_path: dir.path().join("unused"),
+            prewarm_artwork: true,
+            ..Default::default()
+        };
+        let state = BrainState::new(config, SecretConfig::default())
+            .await
+            .unwrap();
+        *state.artwork_test_origin.lock().unwrap() = Some(origin);
+        let source = "https://image.tmdb.org/t/p/w500/fixture.jpg";
+        let mut items = Vec::new();
+        for n in 1..=4 {
+            state
+                .db
+                .set_saved(&format!("movie:{n}"), MediaKind::Movie, "Film", None, true)
+                .await
+                .unwrap();
+        }
+        for mut card in state.db.saved_items("all", 1, 4).await.unwrap().0 {
+            card.backdrop_path = Some(source.into());
+            card.landscape_path = Some(source.into());
+            items.push(card);
+        }
+        assert_eq!(items.len(), 4);
+        for _ in 0..2 {
+            let materialized = state.materialize_catalog_items(items.clone()).await;
+            assert_eq!(materialized.len(), 4);
+            for card in materialized {
+                assert!(
+                    card.backdrop_path
+                        .unwrap()
+                        .starts_with("/api/v1/artwork/backdrop/")
+                );
+                assert!(
+                    card.landscape_path
+                        .unwrap()
+                        .starts_with("/api/v1/artwork/landscape/")
+                );
+            }
+        }
+        handle.abort();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn evicted_artwork_reconstructs_after_eviction_and_restart() {
         let (mock_origin, hits, mock_handle) = mock_artwork_upstream().await;
         let nanos = SystemTime::now()
