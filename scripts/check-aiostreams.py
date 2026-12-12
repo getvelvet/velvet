@@ -35,6 +35,7 @@ TITLE = "Fixture Movie"
 IMDB = "tt9876543"
 PART = 700_000
 CASES = ("mp4", "mkv", "uhd", "missing")
+RAR_VOLUMES = {"mkv": 3, "uhd": 1}
 
 
 def main():
@@ -47,7 +48,7 @@ def main():
         "--case",
         choices=CASES,
         default="mp4",
-        help="mp4, mkv without streamData, uhd (both MKVs in a stored RAR), or missing NNTP articles",
+        help="mp4, mkv in a split RAR without streamData, uhd in a single RAR, or missing articles",
     )
     args = parser.parse_args()
     required = ("node", "ffmpeg", "bwrap")
@@ -135,10 +136,12 @@ def main():
 def media(case):
     """Return the expected video bytes and a plausible filename for the release."""
     subs = Path("cues.srt")
+    middle = "00:00:55,000 --> 00:00:59,000" if case == "mkv" else "00:00:12,000 --> 00:00:17,000"
+    closing = "00:01:55,000 --> 00:01:57,800" if case == "mkv" else "00:00:25,000 --> 00:00:27,800"
     subs.write_text(
         "1\n00:00:00,200 --> 00:00:03,000\nOpening cue\n\n"
-        "2\n00:00:12,000 --> 00:00:17,000\nMiddle cue\n\n"
-        "3\n00:00:25,000 --> 00:00:27,800\nClosing cue\n"
+        f"2\n{middle}\nMiddle cue\n\n"
+        f"3\n{closing}\nClosing cue\n"
     )
     uhd = case == "uhd"
     suffix = "mp4" if case == "mp4" else "mkv"
@@ -163,7 +166,7 @@ def media(case):
         "-i",
         str(subs),
         "-t",
-        "28",
+        "120" if case == "mkv" else "28",
         "-map",
         "0:v",
         "-map",
@@ -202,7 +205,7 @@ def media(case):
     return name, Path(name).read_bytes()
 
 
-def stored_rar(name, data):
+def stored_rar(name, data, volumes):
     """A single stored file in RAR5 format (https://www.rarlab.com/technote.htm)."""
 
     def vint(n):
@@ -215,27 +218,52 @@ def stored_rar(name, data):
         blob = vint(len(data)) + data
         return crc(blob) + blob
 
-    nb = name.encode()
-    size = vint(len(data))
-    file = b"\x02\x02" + size + b"\x04" + size + vint(0o100644) + crc(data)
-    file += b"\x00\x01" + vint(len(nb)) + nb
-    return b"Rar!\x1a\x07\x01\x00" + header(b"\x01\x00\x00") + header(file) + data + header(b"\x05\x00\x00")
+    # The NZB lists each volume separately. The RAR split points and
+    # the NNTP article boundaries are independent.
+    filename = name.encode()
+    width = math.ceil(len(data) / volumes)
+    result = []
+    for i in range(volumes):
+        piece = data[i * width : (i + 1) * width]
+        more = i + 1 < volumes
+        # Only volumes after the first carry a volume number.
+        volume = b"\x00"
+        if volumes > 1:
+            volume = b"\x03" + vint(i) if i else b"\x01"
+        archive = b"Rar!\x1a\x07\x01\x00" + header(b"\x01\x00" + volume)
+        flags = 0x02 | (0x08 if i else 0) | (0x10 if more else 0)
+        file = b"\x02" + vint(flags) + vint(len(piece)) + b"\x04" + vint(len(data))
+        # The last part records the entire file's CRC. Earlier parts use their own.
+        file += vint(0o100644) + crc(piece if more else data)
+        file += b"\x00\x01" + vint(len(filename)) + filename
+        suffix = ".rar" if volumes == 1 else f".part{i + 1:02d}.rar"
+        end = header(b"\x05\x00" + vint(int(more)))
+        result.append((Path(name).stem + suffix, archive + header(file) + piece + end))
+    return result
 
 
-def fixture_servers(name, data, *, missing=False):
-    """One search result, one NZB and one multipart yEnc post."""
-    parts = math.ceil(len(data) / PART)
-    title = name.rsplit(".", 1)[0]
+def fixture_servers(title, files, *, missing=False):
+    """One search result and one NZB listing all the multipart yEnc posts."""
     published = email.utils.formatdate(time.time() - 6 * 3600, usegmt=True)
     url = f"http://{LOCAL}:{INDEXER}/fixture.nzb"
-    segments = "".join(
-        f'<segment bytes="{min(PART, len(data) - (n - 1) * PART)}" number="{n}">test-{n}@local.invalid</segment>'
-        for n in range(1, parts + 1)
-    )
+    size = sum(len(data) for _, data in files)
+    posts = {}
+    entries = []
+    for volume, (name, data) in enumerate(files, 1):
+        parts = math.ceil(len(data) / PART)
+        segments = []
+        for n in range(1, parts + 1):
+            ident = len(posts) + 1
+            posts[ident] = (name, data, n, parts)
+            length = min(PART, len(data) - (n - 1) * PART)
+            segments.append(f'<segment bytes="{length}" number="{n}">test-{ident}@local.invalid</segment>')
+        entries.append(
+            f'<file poster="Fixture" date="1760000000" subject="[{volume}/{len(files)}] &quot;{name}&quot; yEnc (1/{parts})">'
+            f"<groups><group>alt.binaries.test</group></groups><segments>{''.join(segments)}</segments></file>"
+        )
     nzb = f"""<?xml version="1.0" encoding="UTF-8"?>
     <nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><head><meta type="name">{title}</meta></head>
-    <file poster="Fixture" date="1760000000" subject="[1/1] &quot;{name}&quot; yEnc (1/{parts})">
-    <groups><group>alt.binaries.test</group></groups><segments>{segments}</segments></file></nzb>""".encode()
+    {"".join(entries)}</nzb>""".encode()
     caps = b"""<?xml version="1.0" encoding="UTF-8"?>
     <caps><server version="1.0" title="Fixture" strapline="Fixture" email="test@example.invalid"
     url="http://127.0.0.1:4444" image=""/><limits max="100" default="100"/>
@@ -248,9 +276,9 @@ def fixture_servers(name, data, *, missing=False):
     <rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
     <channel><title>Fixture</title><link>{url}</link><newznab:response offset="0" total="1"/>
     <item><title>{title}</title><guid isPermaLink="false">fixture-1</guid><pubDate>{published}</pubDate>
-    <link>{url}</link><category>Movies</category><size>{len(data)}</size>
-    <enclosure url="{url}" length="{len(data)}" type="application/x-nzb"/>
-    <newznab:attr name="category" value="2040"/><newznab:attr name="size" value="{len(data)}"/>
+    <link>{url}</link><category>Movies</category><size>{size}</size>
+    <enclosure url="{url}" length="{size}" type="application/x-nzb"/>
+    <newznab:attr name="category" value="2040"/><newznab:attr name="size" value="{size}"/>
     <newznab:attr name="imdb" value="{IMDB[2:]}"/></item></channel></rss>""".encode()
     grabs = []
 
@@ -293,7 +321,8 @@ def fixture_servers(name, data, *, missing=False):
             self.wfile.write(body)
 
     @functools.lru_cache(maxsize=96)
-    def article(n):
+    def article(ident):
+        name, data, n, parts = posts[ident]
         start = (n - 1) * PART
         raw = data[start : start + PART]
         shifted = raw.translate(bytes((i + 42) % 256 for i in range(256)))
@@ -331,17 +360,18 @@ def fixture_servers(name, data, *, missing=False):
                         return
                     elif cmd in codes:
                         match = re.fullmatch(rb"<test-(\d+)@local\.invalid>", fields[-1])
-                        if missing or not match or not 1 <= (n := int(match[1])) <= parts:
+                        if missing or not match or (ident := int(match[1])) not in posts:
                             send(b"430 no article\r\n")
                             continue
-                        send(f"{codes[cmd]} 0 <test-{n}@local.invalid> fixture\r\n".encode())
+                        name, _, n, parts = posts[ident]
+                        send(f"{codes[cmd]} 0 <test-{ident}@local.invalid> fixture\r\n".encode())
                         if cmd in (b"ARTICLE", b"HEAD"):
                             send(
-                                f'Message-ID: <test-{n}@local.invalid>\r\nSubject: "{name}" yEnc ({n}/{parts})\r\n'.encode()
+                                f'Message-ID: <test-{ident}@local.invalid>\r\nSubject: "{name}" yEnc ({n}/{parts})\r\n'.encode()
                             )
                             send(b"\r\n" if cmd == b"ARTICLE" else b".\r\n")
                         if cmd in (b"ARTICLE", b"BODY"):
-                            send(article(n))
+                            send(article(ident))
                     else:
                         send(b"500 unsupported\r\n")
 
@@ -450,10 +480,8 @@ def install(auth, case):
 def exercise(case):
     name, film = media("mp4" if case == "missing" else case)
     print(f"{case}: generated {len(film):,} bytes")
-    if case in ("mp4", "missing"):
-        grabs = fixture_servers(name, film, missing=case == "missing")
-    else:
-        grabs = fixture_servers(name[:-3] + "rar", stored_rar(name, film))
+    files = stored_rar(name, film, RAR_VOLUMES[case]) if case in RAR_VOLUMES else [(name, film)]
+    grabs = fixture_servers(Path(name).stem, files, missing=case == "missing")
     auth = "fixture:" + secrets.token_hex(18)
     env = dict(
         os.environ,
@@ -487,6 +515,9 @@ def exercise(case):
     with running(AIO, ["node", "packages/server/dist/server.js"], cwd="/app", env=env):
         # Satisfy catalog setup in this isolated instance. All lookups have an explicit id.
         os.environ["VELVET_TMDB_API_KEY"] = secrets.token_hex(16)
+        if case == "mp4":
+            # Even a peer eligible for LAN buffering should get only the addon relay.
+            os.environ.update(VELVET_LAN_IGNITION="loopback", VELVET_LAN_READAHEAD="buffer")
         install(auth, case)
         assert not grabs, "setup fetched an NZB"
         with running(BRAIN, ["velvet-brain", "serve", "--config", "velvet.toml"]):
@@ -564,12 +595,13 @@ def check_captions(tracks, root):
     sub = next((item for item in tracks.get("subtitles", []) if item["origin"] == "embedded"), None)
     assert sub and sub["lang"] == "en", "expected embedded English subtitles"
     url = sub["vtt_url"]
-    if sub.get("progressive"):
-        url += ("&" if "?" in url else "?") + "from=0"
-    vtt = watch_resource(root, url)
-    assert vtt.startswith(b"WEBVTT")
-    for cue in (b"Opening cue", b"Middle cue", b"Closing cue"):
-        assert cue in vtt, f"missing {cue.decode()}"
+    assert sub.get("progressive"), "expected windowed WebVTT"
+    sep = "&" if "?" in url else "?"
+    for start, cues in ((0, (b"Opening cue", b"Middle cue")), (60, (b"Closing cue",))):
+        vtt = watch_resource(root, f"{url}{sep}from={start}")
+        assert vtt.startswith(b"WEBVTT")
+        for cue in cues:
+            assert cue in vtt, f"missing {cue.decode()} in window at {start}s"
 
 
 def check_watch(title, candidate, play, film, case):
@@ -619,6 +651,8 @@ def check_doctor(code, attempts):
     )
     report = json.loads(doctor.stdout)
     assert report["brain_reachable"] and not report["needs_setup"]
+    if os.getenv("VELVET_LAN_READAHEAD") == "buffer":
+        assert report["readahead"]["mode"] == "buffer"
     outcomes = report["addons"][0]["recent_plays"]
     assert len(outcomes) == attempts
     assert all(set(item) == {"code", "age_secs"} and item["code"] == code for item in outcomes)
@@ -661,11 +695,15 @@ def check_playback(film, case, grabs):
     code, head, _ = request(BRAIN, path, method="HEAD")
     assert code == 200 and int(head["content-length"]) == len(film)
     assert head["content-type"] == ("video/mp4" if case == "mp4" else "video/x-matroska")
-    for pct in (0, 50, 90, 12, 99, 88, 5, 75, 77, 18):
-        first = len(film) * pct // 100
+    offsets = [len(film) * pct // 100 for pct in (0, 50, 90, 12, 99, 88, 5, 75, 77, 18)]
+    # Center a 64 KiB read on each split to catch omissions or duplicated bytes.
+    volumes = RAR_VOLUMES.get(case, 1)
+    width = math.ceil(len(film) / volumes)
+    offsets.extend(i * width - 32768 for i in range(1, volumes))
+    for first in offsets:
         last = first + 65535
         code, head, data = request(BRAIN, path, headers={"Range": f"bytes={first}-{last}"})
-        assert code == 206 and data == film[first : last + 1], f"bad seek to {pct}%"
+        assert code == 206 and data == film[first : last + 1], f"bad seek to byte {first}"
         assert head["content-range"] == f"bytes {first}-{last}/{len(film)}"
     code, _, data = request(BRAIN, path, limit=len(film) + 1)
     assert code == 200 and data == film
@@ -676,7 +714,7 @@ def check_playback(film, case, grabs):
     check_doctor("RESOLVED", 2)
     check_watch(title, candidate, replay, film, case)
     assert len(grabs) == 1, f"expected one NZB grab, saw {len(grabs)}"
-    print("Setup, ten seeks, full file, replay, Watch Here and handoff passed with one NZB grab.")
+    print(f"Setup, {len(offsets)} seeks, full file, replay, Watch Here and handoff passed with one NZB grab.")
 
 
 if __name__ == "__main__":

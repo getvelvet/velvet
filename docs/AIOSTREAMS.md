@@ -290,37 +290,44 @@ served the generated file in 700,000-byte yEnc parts. Separate fixture
 responses supplied title metadata. No request could reach an external
 indexer or provider.
 
-For each 28-second sample, the test added the addon through the CLI, resolved
+For each sample, the test added the addon through the CLI, resolved
 a title, selected one result, checked the media type and length, verified
 ten nonsequential byte ranges against the original file, then compared the
-full response byte for byte. Stop invalidated the old media URL. The test
-then started a fresh TV play and a Watch Here session for that source. After
-the TV released its lease, the phone could still issue a ticket for an
-external player. The ticket served the expected bytes and stopped working
-when revoked. The whole run used one NZB grab per sample, including replay.
+full response byte for byte. For the 1080p MKV it also compared two 64 KiB
+ranges that each crossed a different RAR volume boundary.
 
-| Input | Extra metadata | Video bytes verified |
-| --- | --- | ---: |
-| 1080p H.264 / AAC MP4 | Enabled | 45,923,076 |
-| 1080p H.264 / AAC MKV with SubRip, stored RAR | Disabled | 45,923,649 |
-| 2160p 10-bit HEVC MKV with HDR metadata, stored RAR | Enabled | 17,821,019 |
+Stopping playback invalidated the old media URL. The test then started a
+fresh TV play and a Watch Here session for the same source. After the TV
+released its lease, the phone could still issue a ticket for an external
+player. The ticket served the expected bytes and stopped working when
+revoked. Each sample used one NZB grab, including replay.
+
+| Input | Duration | Extra metadata | Video bytes verified |
+| --- | ---: | --- | ---: |
+| 1080p H.264 / AAC MP4 | 28 s | Enabled | 45,923,076 |
+| 1080p H.264 / AAC MKV with SubRip, three RAR volumes | 120 s | Disabled | 197,193,180 |
+| 2160p 10-bit HEVC MKV with HDR metadata, one RAR volume | 28 s | Enabled | 17,821,019 |
+
+The MP4 run enabled LAN buffering for loopback clients. The TV received
+only the addon relay URL, so a seek still used a single media path.
 
 For a simulated phone with 1080p H.264 and AAC support, Watch Here served
 the MP4 directly, remuxed the 1080p MKV to HLS and offered handoff for the
 4K file. The Brain ranked both 1080p samples for automatic play, one from
 structured metadata and one from the addon's formatted ready marker.
-FFmpeg decoded audio and video from the MP4 and from the first,
-middle and last HLS fragments. Both the TV and phone subtitle endpoints
-returned the opening, middle and closing cues from the MKV.
+FFmpeg decoded audio and video from the MP4 and from the first, middle
+and last HLS fragments. The TV and phone subtitle endpoints returned
+all three cues from the MKV across two one-minute WebVTT windows.
 
 A fourth run made the news server return 430 for every article. Velvet
 reported `ADDON_SOURCE_GONE` for three immediate play requests. The indexer
 saw one grab. The live doctor reported the outcome codes and their ages
 without a title or URL.
 
-Each RAR contained one uncompressed file. These short checks cannot establish
-sustained throughput, provider retention, repair, multivolume archive
-behavior, device codec support or HDR output.
+Both [RAR5](https://www.rarlab.com/technote.htm) archives held a single
+uncompressed file. These short checks cannot establish sustained throughput,
+provider retention, recovery from missing parts, support for compressed or
+password-protected archives, device codec support or HDR output.
 
 ### Live provider and device checks
 
