@@ -1174,6 +1174,7 @@ pub async fn fetch_feed(
         hydrate_cards(state, cards).await
     };
     let _ = state.db.attach_latest_progress(&mut items).await;
+    crate::series::stamp_title_watched(state, &mut items);
     Ok(FeedPageResponse {
         feed: feed.into(),
         title,

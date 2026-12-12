@@ -147,4 +147,6 @@ data class PlaybackSettings(
     val defaultFelt: FeltDye = FeltDye.DEFAULT,
     /** Settings › System › Adaptive color: shift title/playback accents toward focused artwork (default Off). */
     val adaptiveColor: Boolean = false,
+    /** Settings › System › Hide watched: browse walls drop watched titles (default Off). */
+    val hideWatched: Boolean = false,
 )

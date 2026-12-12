@@ -1445,6 +1445,7 @@ pub(crate) fn bare_item(id: String, kind: MediaKind, title: String) -> MediaItem
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     }
 }
 
@@ -1620,6 +1621,7 @@ pub async fn recall(state: &Arc<BrainState>, query: &str, device: Option<&str>) 
         entities.retain(|hop| !crate::wrestling::is_promotion_entity(hop));
     }
     let _ = state.db.attach_latest_progress(&mut items).await;
+    crate::series::stamp_title_watched(state, &mut items);
     state.prints.apply(device, &mut items);
     RecallResponse {
         query: query.to_string(),
@@ -1821,6 +1823,7 @@ pub async fn connection_wall(
     items.retain(|i| seen.insert(i.id.clone()));
     items.truncate(WALL_LIMIT);
     let _ = state.db.attach_latest_progress(&mut items).await;
+    crate::series::stamp_title_watched(state, &mut items);
     state.prints.apply(device, &mut items);
     let watched = items
         .iter()
@@ -2355,6 +2358,7 @@ async fn similar_wall(
     items.truncate(WALL_LIMIT);
     crate::anime_enrich::refresh_crosswalk_ratings(state, &mut items, Some(state)).await;
     let _ = state.db.attach_latest_progress(&mut items).await;
+    crate::series::stamp_title_watched(state, &mut items);
     state.prints.apply(device, &mut items);
     let watched = items
         .iter()

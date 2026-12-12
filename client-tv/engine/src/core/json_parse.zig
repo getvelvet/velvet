@@ -625,6 +625,7 @@ pub const SettingsPatch = struct {
     reduced_motion: ?bool = null,
     default_felt: ?dye.DyeId = null,
     adaptive_color: ?bool = null,
+    hide_watched: ?bool = null,
     lights_out: ?types.LightsOut = null,
     wrestling_enabled: ?bool = null,
 
@@ -666,6 +667,7 @@ pub fn parseSettingsPatch(a: Allocator, bytes: []const u8) !SettingsPatch {
         reduced_motion,
         default_felt,
         adaptive_color,
+        hide_watched,
         lights_out_mins,
         wrestling_enabled,
         sub_default,
@@ -712,6 +714,7 @@ pub fn parseSettingsPatch(a: Allocator, bytes: []const u8) !SettingsPatch {
         .reduced_motion => patch.reduced_motion = try r.boolean(),
         .default_felt => patch.default_felt = try optTag(&r, dye.DyeId, dye.DyeId.fromWire),
         .adaptive_color => patch.adaptive_color = try r.boolean(),
+        .hide_watched => patch.hide_watched = try r.boolean(),
         .lights_out_mins => if (r.rest.len != 0 and r.rest[0] == 'n') {
             try r.skip();
             patch.lights_out = types.LightsOut.off;

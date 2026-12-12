@@ -900,6 +900,7 @@ async fn feed_page(
     let mut page = crate::series::fetch_feed_page(&state, &feed, params.page.unwrap_or(1))
         .await
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+    crate::series::stamp_title_watched(&state, &mut page.items);
     // "4K ready" is per TV and never cached with the page.
     if crate::tonight::is_tonight_feed(&feed) {
         let device = requesting_device(access.as_deref(), params.device.as_deref());
@@ -1365,6 +1366,7 @@ async fn search(
         merge_adapter_search_results(&mut plugin_results, adapter_results);
         crate::anime_enrich::unify_anime_cards(&state, &mut plugin_results, Some(&state)).await;
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
+        crate::series::stamp_title_watched(&state, &mut plugin_results);
         return Ok(Json(plugin_results));
     }
     state
@@ -1382,6 +1384,7 @@ async fn search(
     if let Err(err) = state.db.attach_latest_progress(&mut local).await {
         tracing::debug!(error = %err, "batched progress lookup failed");
     }
+    crate::series::stamp_title_watched(&state, &mut local);
     Ok(Json(local))
 }
 
@@ -1497,6 +1500,7 @@ async fn media_detail(
     if let Ok(Some(progress)) = state.db.latest_media_progress(&item.id, item.kind).await {
         item.progress = Some(progress);
     }
+    crate::series::stamp_title_watched(&state, std::slice::from_mut(&mut item));
     state.db.stamp_saved_item(&mut item);
     crate::connections::attach_known_connections(&state, &mut item).await;
     Ok(Json(item).into_response())
@@ -4692,6 +4696,7 @@ mod tests {
                 run: None,
                 print_ready: None,
                 saved: false,
+                watched: false,
             };
             let materialized = state1.materialize_catalog_items(vec![item.clone()]).await;
             item = materialized.into_iter().next().unwrap();
@@ -7623,6 +7628,7 @@ mod tests {
             run: None,
             print_ready: None,
             saved: false,
+            watched: false,
         };
         state.db.upsert_catalog_item(&arrival).await.unwrap();
         // Another TV's verified print, which a forged `device_id` must never touch.

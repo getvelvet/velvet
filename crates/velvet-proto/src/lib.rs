@@ -244,6 +244,11 @@ pub struct MediaItem {
     /// Omitted from JSON when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub saved: bool,
+    /// Title-level "seen it" for browse cards: a finished movie, or a show with
+    /// no aired episode left to watch. Stamped per request (never cached with a
+    /// catalog row). Omitted from JSON when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watched: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

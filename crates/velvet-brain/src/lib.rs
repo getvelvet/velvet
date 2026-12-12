@@ -1653,6 +1653,9 @@ impl BrainState {
             .build_home_snapshot_with(&self.config.name, |s| self.resolve_up_next(s, today))
             .await?;
         partition_wrestling_rails(&mut snapshot.rails, self.wrestling_enabled());
+        for rail in &mut snapshot.rails {
+            series::stamp_title_watched(self, &mut rail.items);
+        }
         // Stored anime rails may carry a work_id cached before a legacy
         // bookmark no span covers existed: that card keeps the legacy view.
         for rail in snapshot
@@ -5671,6 +5674,7 @@ mod tests {
             run: None,
             print_ready: None,
             saved: false,
+            watched: false,
         }
     }
 

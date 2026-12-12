@@ -1081,6 +1081,7 @@ pub(crate) async fn work_to_media_item(
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     }
 }
 
@@ -1196,6 +1197,7 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaI
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     };
     let mut warm = LensWarm::default();
     match ext.tmdb_link {
@@ -1317,6 +1319,7 @@ pub async fn fetch_lens_feed(
         item.progress = None;
     }
     let _ = state.db.attach_latest_progress(&mut items).await;
+    crate::series::stamp_title_watched(state, &mut items);
     let title = match feed.strip_prefix("lens:studio:") {
         Some(entity) if flagship_studio_name(entity).is_none() => state
             .db
@@ -2323,6 +2326,7 @@ async fn fetch_work_detail_inner(
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     };
     if let Some(art) = art {
         crate::anime_enrich::apply_tmdb_art(&mut raw_item, &art);

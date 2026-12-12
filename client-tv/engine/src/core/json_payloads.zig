@@ -253,6 +253,7 @@ fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
         run,
         print_ready,
         saved,
+        watched,
         airing,
         ids,
         premiered,
@@ -284,6 +285,7 @@ fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
             out.print_ready = s.len == buf.len and std.mem.eql(u8, try s.view(&buf), "4K ready");
         },
         .saved => out.saved = (try r.boolean()) orelse false,
+        .watched => out.watched = (try r.boolean()) orelse false,
         .airing => out.airing = try airing(r),
         .ids => try externalIds(r, &out.ids),
         .genres => try genres.read(r),

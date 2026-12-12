@@ -259,6 +259,9 @@ pub const MediaItem = struct {
     print_ready: bool = false,
     /// Whether this title is in the household Saved ("save for later") list.
     saved: bool = false,
+    /// Brain-stamped title-level "seen it": a finished movie, or a show with no aired
+    /// episode left. Drives the poster check badge and Settings › Hide watched.
+    watched: bool = false,
     /// Wire-parsed items own their text and genre table together. `ids` keeps
     /// independent ownership; manually constructed items and clones use loose text.
     wire_text: ?[]align(@alignOf([]u8)) u8 = null,
@@ -305,6 +308,7 @@ pub const MediaItem = struct {
             .run = self.run,
             .print_ready = self.print_ready,
             .saved = self.saved,
+            .watched = self.watched,
             .ids = .{ .tmdb = self.ids.tmdb, .trakt = self.ids.trakt },
         };
         errdefer out.deinit(allocator);
@@ -731,6 +735,7 @@ pub const SettingsRowId = enum {
     adaptive_color,
     device_codecs,
     about_velvet,
+    hide_watched,
     wrestling_section,
     clear_cache,
     reset_settings,
@@ -756,7 +761,7 @@ pub const SettingsRowId = enum {
             .phone_pairing => "COMPANION",
             .brain_address => "VELVET BRAIN",
             .default_felt => "APPEARANCE",
-            .wrestling_section => "LIBRARY",
+            .hide_watched => "LIBRARY",
             .device_codecs => "THIS TV",
             .clear_cache => "MAINTENANCE",
             else => null,
@@ -765,7 +770,7 @@ pub const SettingsRowId = enum {
 
     pub fn isToggle(self: SettingsRowId) bool {
         return switch (self) {
-            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .wrestling_section => true,
+            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .wrestling_section => true,
             else => false,
         };
     }

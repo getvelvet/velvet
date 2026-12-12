@@ -1025,6 +1025,7 @@ pub(crate) fn media_item_from_adapter(item: &AdapterItem, palette: AdaptivePalet
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     }
 }
 

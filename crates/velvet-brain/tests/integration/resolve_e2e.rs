@@ -399,6 +399,7 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     };
     state
         .db

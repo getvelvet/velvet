@@ -294,7 +294,7 @@
         {"key": "down", "is_repeat": true, "expect": "movies/browse/drawer/drawer.settings"},
         {"key": "select", "expect": "settings/browse/content_grid/settings.row.audio_output"},
         {"key": "right", "expect": "settings/browse/settings_options/settings.option.audio_output.0"},
-        {"key": "down", "expect": "settings/browse/settings_options/settings.option.audio_output.1", "commands": [{"cmd": "set_playback_settings", "audio_output": "optical_spdif", "volume_leveling": false, "audio_lang": "original", "seek_step_secs": 15, "instant_trailer": false, "trailer_sound": true, "auto_play_next": true, "skip_segments": "ask", "reduced_motion": true, "match_frame_rate": false, "chapters_enabled": false, "default_felt": "oxblood", "adaptive_color": false}]},
+        {"key": "down", "expect": "settings/browse/settings_options/settings.option.audio_output.1", "commands": [{"cmd": "set_playback_settings", "audio_output": "optical_spdif", "volume_leveling": false, "audio_lang": "original", "seek_step_secs": 15, "instant_trailer": false, "trailer_sound": true, "auto_play_next": true, "skip_segments": "ask", "reduced_motion": true, "match_frame_rate": false, "chapters_enabled": false, "default_felt": "oxblood", "adaptive_color": false, "hide_watched": false}]},
         {"key": "back", "expect": "settings/browse/content_grid/settings.row.audio_output"},
         {"key": "left", "expect": "settings/browse/settings_tabs/settings.tab.audio"},
         {"key": "down", "expect": "settings/browse/settings_tabs/settings.tab.playback"},

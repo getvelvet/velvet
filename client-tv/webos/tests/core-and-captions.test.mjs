@@ -337,7 +337,7 @@ for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
     const grid = host.readSnapshot(bit(ABI.Region.grid)).grid;
     assert.equal(grid.landscape, false);
     assert.equal(grid.items.length, 120);
-    assert.deepEqual(Object.keys(grid.items[0]).sort(), ["backdrop", "id", "landscape", "poster", "poster_has_title", "progress", "title"]);
+    assert.deepEqual(Object.keys(grid.items[0]).sort(), ["backdrop", "id", "landscape", "poster", "poster_has_title", "progress", "title", "watched"]);
     assert.equal(grid.items[0].id, "movie:100");
     const browse = host.readSnapshot(bit(ABI.Region.browse)).browse;
     assert.equal(browse.tabs.length, 6);

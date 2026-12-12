@@ -754,6 +754,7 @@ class MainActivity :
             chaptersEnabled = prefs.getBoolean(PREF_CHAPTERS_ENABLED, false),
             defaultFelt = FeltDye.fromWire(prefs.getString(PREF_DEFAULT_FELT, null)),
             adaptiveColor = adaptiveColor,
+            hideWatched = prefs.getBoolean(PREF_HIDE_WATCHED, false),
         )
     }
 
@@ -773,6 +774,7 @@ class MainActivity :
             .putString(PREF_DEFAULT_FELT, settings.defaultFelt.wire)
             .putBoolean(PREF_ADAPTIVE_COLOR, settings.adaptiveColor)
             .putBoolean(PREF_ADAPTIVE_COLOR_DEFAULT_V2, true)
+            .putBoolean(PREF_HIDE_WATCHED, settings.hideWatched)
         val audioOverride = settings.audioOutput.toOverrideWire()
         if (audioOverride == null) {
             editor.remove(PREF_AUDIO_OUTPUT)
@@ -902,6 +904,7 @@ class MainActivity :
             .put("chapters_enabled", pb.chaptersEnabled)
             .put("default_felt", pb.defaultFelt.wire)
             .put("adaptive_color", pb.adaptiveColor)
+            .put("hide_watched", pb.hideWatched)
             .put("reduced_motion", pb.reducedMotion)
             .put("tray_hint_uses", loadTrayHintUses())
             .put("wrestling_enabled", wrestlingEnabled)
@@ -2136,6 +2139,7 @@ class MainActivity :
                         chaptersEnabled = command.chaptersEnabled ?: existing.chaptersEnabled,
                         defaultFelt = command.defaultFelt ?: existing.defaultFelt,
                         adaptiveColor = command.adaptiveColor ?: existing.adaptiveColor,
+                        hideWatched = command.hideWatched ?: existing.hideWatched,
                     ),
                 )
             }
@@ -6051,6 +6055,7 @@ class MainActivity :
         private const val PREF_CHAPTERS_ENABLED = "chapters_enabled"
         private const val PREF_DEFAULT_FELT = "default_felt"
         private const val PREF_ADAPTIVE_COLOR = "adaptive_color"
+        private const val PREF_HIDE_WATCHED = "hide_watched"
         internal const val PREF_ADAPTIVE_COLOR_DEFAULT_V2 = "adaptive_color_default_v2"
         private const val PREF_NAV_SOUND = "nav_sound"
         private const val PREF_LIGHTS_OUT = "lights_out_mins"

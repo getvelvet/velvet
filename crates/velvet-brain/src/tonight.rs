@@ -200,6 +200,7 @@ fn blank(id: String, kind: MediaKind, title: String) -> MediaItem {
         run: None,
         print_ready: None,
         saved: false,
+        watched: false,
     }
 }
 

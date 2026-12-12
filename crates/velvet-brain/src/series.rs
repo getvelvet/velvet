@@ -1514,6 +1514,68 @@ pub fn pick_up_next(
     })
 }
 
+/// Stamps the title-level `watched` flag (the TV's poster check badge and its
+/// "Hide watched" filter) on items that already carry their latest progress.
+pub(crate) fn stamp_title_watched(state: &BrainState, items: &mut [MediaItem]) {
+    let today = Utc::now().date_naive();
+    for item in items {
+        item.watched = title_watched(state, item, today);
+    }
+}
+
+/// A finished movie, or a TMDb show with no aired episode left past its latest
+/// watched one (the same rule that drops a show from Continue Watching). A show
+/// stays unmarked until its air ledger covers that season, so a cold or
+/// partial ledger never claims "caught up".
+fn title_watched(state: &BrainState, item: &MediaItem, today: NaiveDate) -> bool {
+    // The latest-played row must be finished (a newer partial episode means the
+    // show is still in progress), exactly as Continue Watching requires.
+    if !item.progress.as_ref().is_some_and(|p| p.watched) {
+        return false;
+    }
+    if item.kind == MediaKind::Movie {
+        return true;
+    }
+    let Some(tmdb_id) = velvet_db::parse_tmdb_media_id(&item.id) else {
+        return false;
+    };
+    let mut rows: Vec<WatchProgress> = state
+        .db
+        .title_watch_progress(&item.id)
+        .into_iter()
+        .filter(|r| r.season.is_some_and(|s| s > 0) && r.episode.is_some())
+        .collect();
+    // Same normalization as `latest_progress`: each row's own kind first (anime
+    // rows finish at 88%), then the card's.
+    for row in &mut rows {
+        normalize_watched(row, None);
+        normalize_watched(row, Some(item.kind));
+    }
+    let Some(anchor) = rows
+        .iter()
+        .filter(|r| r.watched)
+        .max_by_key(|r| (r.last_played, r.season, r.episode))
+    else {
+        return false;
+    };
+    let (Some(season), Some(episode)) = (anchor.season, anchor.episode) else {
+        return false;
+    };
+    let ledgers = state.air_ledgers.read().unwrap();
+    let Some(ledger) = ledgers.get(&tmdb_id) else {
+        return false;
+    };
+    if !ledger_covers(ledger, season) {
+        return false;
+    }
+    let watched: HashSet<(u16, u16)> = rows
+        .iter()
+        .filter(|r| r.watched)
+        .filter_map(|r| r.season.zip(r.episode))
+        .collect();
+    pick_up_next(ledger, season, episode, &watched, today).is_none()
+}
+
 pub(crate) fn ledger_covers(ledger: &AirLedger, anchor_season: u16) -> bool {
     ledger_covers_at(ledger, anchor_season, Utc::now())
 }
@@ -2630,6 +2692,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn title_watched_marks_finished_movies_and_caught_up_shows_only() {
+        let (state, dir) = test_state("title-watched", None).await;
+        let card = |id: &str, kind: MediaKind| {
+            let mut item: MediaItem = serde_json::from_value(serde_json::json!({
+                "id": id, "ids": {}, "kind": kind, "title": id, "year": null,
+                "premiered": null, "overview": "", "rating": null, "mdblist_score": null,
+                "runtime_mins": null, "certification": null, "director": null, "genres": [],
+                "poster_path": null, "landscape_path": null, "backdrop_path": null,
+                "clearlogo_path": null, "trailer_youtube_key": null,
+                "palette": velvet_proto::AdaptivePalette::default(),
+                "progress": null,
+            }))
+            .unwrap();
+            item.kind = kind;
+            item
+        };
+        let movie = |id: &str, percent: f32| WatchProgress {
+            media_id: id.into(),
+            kind: MediaKind::Movie,
+            title: id.into(),
+            season: None,
+            episode: None,
+            position_secs: 60.0,
+            duration_secs: Some(6000.0),
+            percent,
+            watched: false,
+            last_played: Utc::now(),
+        };
+        for row in [
+            movie("movie:1", 99.0),
+            movie("movie:2", 40.0),
+            progress_at(1, 1, true, 100.0),
+            // An anime finale stopped at 89% is finished (anime threshold 88%),
+            // even when the card is a `series:` spelling.
+            progress_at(1, 2, false, 89.0),
+        ] {
+            state.db.upsert_watch_progress(&row).await.unwrap();
+        }
+        let stamp = |state: &BrainState| {
+            let mut items = vec![
+                card("movie:1", MediaKind::Movie),
+                card("movie:2", MediaKind::Movie),
+                card("anime:9", MediaKind::Anime),
+                card("movie:3", MediaKind::Movie),
+                card("series:9", MediaKind::Series),
+            ];
+            futures::executor::block_on(state.db.attach_latest_progress(&mut items)).unwrap();
+            stamp_title_watched(state, &mut items);
+            items.iter().map(|i| i.watched).collect::<Vec<_>>()
+        };
+        let ledger = |episodes: AirEpisodes| {
+            Arc::new(AirLedger {
+                seasons: vec![1],
+                loaded: vec![(1, episodes)],
+                live: false,
+                built_at: Utc::now(),
+            })
+        };
+        let aired = |e: u16| (e, Some("2020-01-01".to_string()));
+
+        // No air ledger yet: a watched episode never claims the whole show.
+        assert_eq!(stamp(&state), [true, false, false, false, false]);
+
+        state.update_air_ledgers(|l| {
+            l.insert(
+                9,
+                ledger(vec![aired(1), aired(2), (3, Some("2999-01-01".into()))]),
+            );
+        });
+        assert_eq!(stamp(&state), [true, false, true, false, true], "caught up");
+
+        // A newer watched special never un-marks a caught-up show.
+        state
+            .db
+            .upsert_watch_progress(&progress_at(0, 1, true, 100.0))
+            .await
+            .unwrap();
+        assert_eq!(stamp(&state), [true, false, true, false, true], "special");
+
+        state.update_air_ledgers(|l| {
+            l.insert(9, ledger(vec![aired(1), aired(2), aired(3)]));
+        });
+        assert_eq!(
+            stamp(&state),
+            [true, false, false, false, false],
+            "E3 aired"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn warm_feed_page_is_served_from_cache_with_fresh_batched_progress() {
         let (state, dir) = test_state("feed-cache", None).await;
         let make = |id: &str, kind: MediaKind| MediaItem {
@@ -2664,6 +2817,7 @@ mod tests {
             run: None,
             print_ready: None,
             saved: false,
+            watched: false,
         };
         let page = CachedFeedPage {
             has_more: true,
@@ -2795,6 +2949,7 @@ mod tests {
             run: None,
             print_ready: None,
             saved: false,
+            watched: false,
         };
         let out = dedupe_by_id(vec![make("movie:1"), make("movie:2"), make("movie:1")]);
         let ids: Vec<&str> = out.iter().map(|i| i.id.as_str()).collect();
@@ -2853,6 +3008,7 @@ mod tests {
                 run: None,
                 print_ready: None,
                 saved: false,
+                watched: false,
             }],
         };
         state

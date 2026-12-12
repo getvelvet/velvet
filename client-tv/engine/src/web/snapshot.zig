@@ -184,6 +184,8 @@ fn writeMediaItem(w: anytype, it: *const types.MediaItem) !void {
     try jbool(w, it.print_ready);
     try w.writeAll(",\"saved\":");
     try jbool(w, it.saved);
+    try w.writeAll(",\"watched\":");
+    try jbool(w, it.watched);
     try w.writeAll(",\"genres\":[");
     for (it.genres, 0..) |g, i| {
         if (i > 0) try w.writeByte(',');
@@ -216,6 +218,7 @@ fn emitCard(sink: anytype, it: *const types.MediaItem) !void {
     try sink.optText("landscape", it.landscape_path);
     try sink.optText("backdrop", it.backdrop_path);
     try sink.flag("poster_has_title", it.poster_has_title);
+    try sink.flag("watched", it.watched);
     try sink.progress(it.progress);
 }
 
@@ -1125,6 +1128,7 @@ fn settingsRowToggleState(s: *const AppState, row: types.SettingsRowId) ?bool {
         .reduced_motion => s.reduced_motion,
         .sub_speaker_sfx => s.speaker_sfx_styling,
         .adaptive_color => s.adaptive_color,
+        .hide_watched => s.hide_watched,
         .wrestling_section => s.wrestling_enabled,
         else => null,
     };
@@ -1362,6 +1366,12 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             desc = "Subtly shifts room accents and detail dye toward the focused title's poster palette.";
             footer = "Leave off to keep your chosen Default felt across every screen.";
         },
+        .hide_watched => {
+            eyebrow = "LIBRARY";
+            title = "Hide Watched";
+            desc = "Takes films you've finished and shows you're caught up on off the browse walls. A quiet check marks them everywhere else.";
+            footer = "A show comes back the moment a new episode airs.";
+        },
         .wrestling_section => {
             eyebrow = "LIBRARY";
             title = "Wrestling";
@@ -1588,6 +1598,11 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             try writeSettingSpec(w, &spec_first, "Resting chrome", s.default_felt_dye.label(), false);
             try writeSettingSpec(w, &spec_first, "Title accents", if (s.adaptive_color) "Follows artwork" else "Locked to default felt", s.adaptive_color);
         },
+        .hide_watched => {
+            try writeSettingSpec(w, &spec_first, "Browse walls", if (s.hide_watched) "Unwatched only" else "Everything", s.hide_watched);
+            try writeSettingSpec(w, &spec_first, "Watched titles", "Marked with a check", false);
+            try writeSettingSpec(w, &spec_first, "History & Saved", "Always complete", false);
+        },
         .reduced_motion => {
             try writeSettingSpec(w, &spec_first, "Focus & drawer", if (s.reduced_motion) "Instant snap" else "Spring physics", s.reduced_motion);
             try writeSettingSpec(w, &spec_first, "Subtitle lift", if (s.reduced_motion) "Instant" else "Smooth safe-area lift", s.reduced_motion);
@@ -1723,6 +1738,7 @@ fn settingsRowLabel(row: types.SettingsRowId) []const u8 {
         .refresh_library => "Refresh library",
         .default_felt => "Default felt",
         .adaptive_color => "Adaptive color",
+        .hide_watched => "Hide watched",
         .wrestling_section => "Wrestling",
         .device_codecs => "Device & codecs",
         .about_velvet => "About Velvet",
@@ -1765,6 +1781,7 @@ fn settingsRowValue(s: *const AppState, row: types.SettingsRowId, buf: *[48]u8) 
         .refresh_library => "Refresh",
         .default_felt => s.default_felt_dye.label(),
         .adaptive_color => if (s.adaptive_color) "On" else "Off",
+        .hide_watched => if (s.hide_watched) "On" else "Off",
         .wrestling_section => if (s.wrestling_enabled) "On" else "Off",
         .device_codecs => s.runtime.deviceModel(),
         .about_velvet => if (s.brain_update.notice() != null)
