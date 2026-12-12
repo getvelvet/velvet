@@ -17,9 +17,8 @@ import androidx.media3.common.Player
  * queue's own known next episode; no queue means no adoption) and again before adoption
  * ([Blocker.TARGET_CHANGED]).
  *
- * Deferred (Sol B2): staging a pinned file from a credits-window `pins/resolve` and confirming
- * it at start (`confirm_pre_resolved`, < 30 s old, per-URL headers). Adoption today always
- * resolves at commit through the ordinary path.
+ * [CreditsPin] is a provisional reference only. Only a matching commit may send it through
+ * ordinary playback, and the player always consumes the play response.
  */
 internal object SeamlessBinge {
     enum class Blocker {

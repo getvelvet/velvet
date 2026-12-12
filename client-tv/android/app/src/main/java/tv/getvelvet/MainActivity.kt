@@ -322,6 +322,21 @@ class MainActivity :
         val targets: (PlayContext) -> Boolean,
     )
     private var bingeCommit: BingeCommit? = null
+    private var pinAttempt: PinScope? = null
+    private var stagedPin: CreditsPin? = null
+    private var confirmingPin: CreditsPin? = null
+
+    private fun discardStage() {
+        pinAttempt = null
+        stagedPin?.release(brain::releasePlaybackLease)
+        stagedPin = null
+    }
+
+    private fun releasePins() {
+        discardStage()
+        confirmingPin?.release(brain::releasePlaybackLease)
+        confirmingPin = null
+    }
 
     /** Playback info (contract §1): chapters of the playing item, for movies and episodes. */
     private var playbackInfoChapters: List<PlaybackInfoPayloads.Chapter> = emptyList()
@@ -608,6 +623,7 @@ class MainActivity :
     }
 
     override fun onPause() {
+        releasePins()
         resumed = false
         select.reset()
         fallbackSeek.reset()
@@ -1284,6 +1300,7 @@ class MainActivity :
     }
 
     private fun connect() {
+        releasePins()
         // brain.start() bumps the client epoch and drops prior callbacks (including postProgress
         // onFinally), so clear any gated history actions before reconnecting.
         resetHistoryInFlight()
@@ -1941,6 +1958,7 @@ class MainActivity :
     }
 
     private fun cancelPendingPlay() {
+        releasePins()
         playGeneration++
         bingeCommit = null
         autoPlayFallbacks.clear()
@@ -3845,6 +3863,10 @@ class MainActivity :
         val inFlightMatches = !needsResumePrompt && inFlightKeyMatch
         val preservePrepared = readyPrepared != null || inFlightMatches ||
             (needsResumePrompt && (preparedMatch != null || inFlightKeyMatch))
+        // Transfer only a completed stage. A delayed reply can never upgrade a pending play.
+        val staged = if (bingeOrigin && streamId == null && isQueueSuccessor(mediaId, season, episode)) {
+            stagedPin.also { stagedPin = null }
+        } else null
         cancelPending(closeEnginePicker = !fromEngine, preservePrepared = preservePrepared)
         val generation = playGeneration
         val isCurrent = { generation == playGeneration }
@@ -3886,6 +3908,13 @@ class MainActivity :
             playbackQueue?.getPreResolved(mediaId, season, episode)
                 ?.takeIf { it.resolved.json.optJSONObject("auto_play") != null }
         } else null
+        if (staged != null) {
+            if (pre != null && bingeCommit?.targets?.invoke(pre.context) == true &&
+                staged.scope == playbackQueue?.let { pinScope(it, todayProvider()) } && staged.remainingMs() > 0
+            ) {
+                confirmingPin = staged
+            } else staged.release(brain::releasePlaybackLease)
+        }
         if (pre != null) {
             clearPreparedPlay()
             finishResolved(pre.resolveId, pre.context, pre.resolved)
@@ -3981,6 +4010,8 @@ class MainActivity :
                 context,
                 generation,
                 startSecs,
+                pin = confirmingPin,
+                pickerJson = resolved.engineJson,
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 suppressAutoSkip = startSecs > 0.0,
             )
@@ -4167,8 +4198,15 @@ class MainActivity :
         protectedBookmarkSecs: Double = 0.0,
         protectedSkipOffsetSecs: Double = 0.0,
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
+        pin: CreditsPin? = null,
+        pickerJson: String = "",
     ) {
-        fun start(url: String, playResponse: JSONObject? = null, lease: PlaybackLease? = null) {
+        fun start(
+            url: String,
+            playResponse: JSONObject? = null,
+            lease: PlaybackLease? = null,
+            headers: okhttp3.Headers? = null,
+        ) {
             if (!resumed) {
                 lease?.release(brain::releasePlaybackLease)
                 cancelPending()
@@ -4188,7 +4226,10 @@ class MainActivity :
                 print = PlaybackInfoPayloads.cleanPrint(candidate.str("print")),
                 printVerified = PlaybackInfoPayloads.printVerified(candidate.longOrNull("why")),
                 lease = lease,
-            ).apply { this.protectedSkipOffsetSecs = protectedSkipOffsetSecs }
+            ).apply {
+                this.protectedSkipOffsetSecs = protectedSkipOffsetSecs
+                supplierHeaders = headers
+            }
             if (!startPlayback(session, startAtSecs, suppressAutoSkip = suppressAutoSkip) && !tryNextAutoFallback(generation)) {
                 finishPendingPlay()
                 closeResumePromptOverlay()
@@ -4210,6 +4251,10 @@ class MainActivity :
         playback.preShowVideoSurface()
         playback.prefetchCapsuleAsync(candInfoHash, candFileIdx)
         val ignitionHints = playback.peekPlayHints(candInfoHash, candFileIdx, startAtSecs)
+        val confirming = pin?.takeIf {
+            it.remainingMs() > 0 && it.scope.file == PinFileKey.automatic(candidate) &&
+                it.scope.target == PinTarget.from(context)
+        }
         brain.playStream(
             StreamPayloads.playRequest(
                 candidate = candidate,
@@ -4218,19 +4263,41 @@ class MainActivity :
                 startSecs = startAtSecs,
                 skipHeadBytes = ignitionHints.skipHeadBytes,
                 resumeByteOffset = ignitionHints.resumeByteOffset,
-            ),
+            ).apply { if (confirming != null) put("confirm_pre_resolved", confirming.confirmation()) },
         ) { result ->
+            val cancelled = pin != null && confirmingPin !== pin
+            pin?.release(brain::releasePlaybackLease)
+            if (confirmingPin === pin) confirmingPin = null
             val playResponse = result.getOrNull()
             val lease = PlaybackLease.fromResponse(playResponse)
-            if (generation != playGeneration || !resumed) {
+            if (cancelled || generation != playGeneration || !resumed) {
                 lease?.release(brain::releasePlaybackLease)
                 if (generation == playGeneration) cancelPending()
                 return@playStream
             }
             val url = playResponse?.let { StreamPayloads.playableUrl(it) }
+            val acknowledged = confirming != null && playResponse?.has("pin_hit") == true
+            val headers = if (acknowledged && url != null) confirming?.headers(playResponse, url) else null
+            val invalidBinding = acknowledged && (headers == null || !confirming.acknowledged(playResponse) ||
+                playbackQueue?.let { pinScope(it, todayProvider()) } != confirming.scope)
+            if (confirming != null && (url == null || invalidBinding)) {
+                // An ambiguous commit must not re-roll another file or acquire another playhead.
+                lease?.release(brain::releasePlaybackLease)
+                cancelPendingPlay()
+                forcedWatchedSession = null
+                closeResumePromptOverlay()
+                if (pickerJson.isNotEmpty()) {
+                    pickerMayBeOpen = true
+                    sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
+                    engine?.setStreamsJson(JSONObject(pickerJson).apply { remove("auto_play") }.toString())
+                }
+                showNotice("Could not confirm the pinned episode. Choose a source.")
+                return@playStream
+            }
             if (url != null) {
                 brainPlayReplyAtMs = SystemClock.elapsedRealtime()
-                start(url, playResponse, lease)
+                if (acknowledged) autoPlayFallbacks.clear()
+                start(url, playResponse, lease, headers)
             } else {
                 lease?.release(brain::releasePlaybackLease)
                 if (!tryNextAutoFallback(generation)) {
@@ -5087,11 +5154,51 @@ class MainActivity :
         }
     }
 
+    private fun pinScope(queue: PlaybackSeriesQueue, today: String): PinScope? {
+        if (queue.ended || queue.suppressUpNext || playbackSessionId.isEmpty() || playback.isHoldingMediaForFallback) return null
+        val next = queue.nextEpisode(today) ?: return null
+        val pre = queue.getPreResolved(queue.seriesId, next.season, next.episode) ?: return null
+        val target = PinTarget.from(pre.context) ?: return null
+        if (target != PinTarget.from(queue.buildContextFor(next.season, next.episode))) return null
+        val primary = pre.resolved.json.optJSONObject("auto_play") ?: return null
+        return PinScope(playbackSessionId, playbackQueueGeneration, pre.resolveId, target,
+            PinFileKey.automatic(primary) ?: return null)
+    }
+
+    private fun updatePinStage(queue: PlaybackSeriesQueue, snapshot: VelvetPlaybackController.Snapshot, today: String) {
+        val scope = if (resumed && !playPending && !sourcePickerOpen && snapshot.session === playback.session &&
+            queue.inCreditsWindow(snapshot.positionSecs, snapshot.durationSecs, today)
+        ) pinScope(queue, today) else null
+        if (scope == pinAttempt) return
+        discardStage()
+        if (scope == null) return
+        pinAttempt = scope
+        val started = SystemClock.elapsedRealtime()
+        brain.stagePin(scope.target) { result ->
+            val response = result.getOrNull() ?: return@stagePin
+            // Reference identity distinguishes leaving and re-entering the very same window.
+            val pin = if (pinAttempt === scope && playbackQueue === queue && pinScope(queue, todayProvider()) == scope)
+                CreditsPin.read(scope, response, started) else null
+            if (pin == null) {
+                PlaybackLease.fromResponse(response)?.release(brain::releasePlaybackLease)
+                return@stagePin
+            }
+            stagedPin = pin
+            main.postDelayed({
+                if (stagedPin === pin) {
+                    pin.release(brain::releasePlaybackLease)
+                    stagedPin = null
+                }
+            }, pin.remainingMs())
+        }
+    }
+
     private fun maybePreResolveNext(
         queue: PlaybackSeriesQueue,
         snapshot: VelvetPlaybackController.Snapshot,
         todayIso: String,
     ) {
+        updatePinStage(queue, snapshot, todayIso)
         val nxt = queue.shouldPreResolve(snapshot.positionSecs, snapshot.durationSecs, todayIso) ?: return
         val gen = playbackQueueGeneration
         queue.markPreResolveInFlight(nxt.season, nxt.episode)
@@ -5467,6 +5574,7 @@ class MainActivity :
         ended: Boolean,
         firstFrameRendered: Boolean,
     ) {
+        discardStage()
         session.lease?.release(brain::releasePlaybackLease)
         // The engine drops its geometry when playback stops; keep the sticky copy in step.
         engine?.setVideoGeometryJson(VideoFitMemory.geometryJson(aspect = 0f, fill = false))

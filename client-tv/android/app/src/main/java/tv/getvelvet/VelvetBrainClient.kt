@@ -1187,17 +1187,26 @@ class VelvetBrainClient(
         )
     }
 
-    fun playStream(request: JSONObject, done: (Result<JSONObject>) -> Unit) {
+    internal fun stagePin(target: PinTarget, done: (Result<JSONObject>) -> Unit) {
+        val body = JSONObject().put("intent", "credits_window").put("cut", "default").put("target", target.unit())
+        leasedRequest("/api/v1/pins/${target.work}/resolve?stage_for_play=true", body, true, done)
+    }
+
+    fun playStream(request: JSONObject, done: (Result<JSONObject>) -> Unit) =
+        leasedRequest("/api/v1/streams/play", request, false, done)
+
+    private fun leasedRequest(path: String, request: JSONObject, prefetch: Boolean, done: (Result<JSONObject>) -> Unit) {
         if (!verified) return done(Result.failure(IOException("Waiting for Brain verification")))
-        val url = BrainUrls.resolve(baseUrl, "/api/v1/streams/play")
+        val url = BrainUrls.resolve(baseUrl, path)
             ?: return done(Result.failure(IOException("Bad brain URL")))
         val releaseUrl = BrainUrls.resolve(baseUrl, "/api/v1/streams/release") ?: return
         val token = bearer
         val play = Request.Builder().url(url).post(request.toString().toRequestBody(JSON))
+            .apply { if (prefetch) header(PREFETCH_HEADER, "1") }
             .apply { if (token != null) header("Authorization", "Bearer $token") }
             .build()
         executeRequest(
-            slow, play, toBrain = true, parse = ::JSONObject,
+            slow, play, toBrain = !prefetch, prefetch = prefetch, parse = ::JSONObject,
             onDiscarded = { response ->
                 // A play can finish after stop() or a Brain change. Release on
                 // the original connection, without sending its token to the new Brain.
