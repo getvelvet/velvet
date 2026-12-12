@@ -97,8 +97,19 @@ android {
             val scratch = layout.buildDirectory.dir("tmp/unit-test-io").get().asFile
             it.doFirst { scratch.mkdirs() }
             it.systemProperty("java.io.tmpdir", scratch.absolutePath)
-            // Fan Robolectric/JVM suites across half the available cores (2 forks on 4-vCPU CI).
-            it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
+            // Fan Robolectric/JVM suites across half the available cores (2 forks on 4-vCPU CI),
+            // but only when Robolectric's ~/.m2 jar cache is already warm: MavenArtifactFetcher
+            // is not multi-process safe when multiple forks download the same SDK jar concurrently.
+            val robolectricCache = File(
+                System.getProperty("user.home"),
+                ".m2/repository/org/robolectric/android-all-instrumented",
+            )
+            val cachedRobolectricSdks = robolectricCache.listFiles()
+                ?.count { dir -> dir.isDirectory && dir.list()?.any { name -> name.endsWith(".jar") } == true }
+                ?: 0
+            if (cachedRobolectricSdks >= 3) {
+                it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
+            }
         }
     }
 }
