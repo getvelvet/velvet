@@ -628,6 +628,7 @@ async fn finish_items(state: &Arc<BrainState>, items: Vec<MediaItem>) -> Vec<Med
     store_for_play(state, &mut items).await;
     crate::anime_enrich::unify_anime_cards(state, &mut items, Some(state)).await;
     let _ = state.db.attach_latest_progress(&mut items).await;
+    crate::series::stamp_title_watched(state, &mut items);
     items
 }
 

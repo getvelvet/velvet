@@ -2120,11 +2120,17 @@ pub const AppState = struct {
     pub fn setHideWatched(self: *AppState, enabled: bool) void {
         if (self.hide_watched == enabled) return;
         self.hide_watched = enabled;
-        // Refetch the open browse feed so the grid matches the setting right away.
-        if (self.feed) |*f| {
-            if (!std.mem.startsWith(u8, f.id, "history_") and !std.mem.startsWith(u8, f.id, "saved_")) {
-                if (self.screen_mode == .browse and self.isFeedActive()) self.requestFeed(1, false) else self.browse_feed_stale = true;
-            }
+        const f = &(self.feed orelse return);
+        if (std.mem.startsWith(u8, f.id, "history_") or std.mem.startsWith(u8, f.id, "saved_")) return;
+        // On screen: refetch now. Otherwise drop the cached wall, since every way back
+        // (tab switch, section change, leaving Details) reuses a feed whose id still matches.
+        if (self.screen_mode == .browse and self.isFeedActive()) {
+            self.requestFeed(1, false);
+        } else {
+            f.deinit(self.allocator);
+            self.feed = null;
+            self.feed_has_more = false;
+            self.browse_feed_stale = true;
         }
     }
 

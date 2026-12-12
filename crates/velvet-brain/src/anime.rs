@@ -1319,6 +1319,7 @@ pub async fn fetch_lens_feed(
         item.progress = None;
     }
     let _ = state.db.attach_latest_progress(&mut items).await;
+    crate::series::stamp_title_watched(state, &mut items);
     let title = match feed.strip_prefix("lens:studio:") {
         Some(entity) if flagship_studio_name(entity).is_none() => state
             .db

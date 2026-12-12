@@ -1368,9 +1368,9 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
         },
         .hide_watched => {
             eyebrow = "LIBRARY";
-            title = "Hide watched";
+            title = "Hide Watched";
             desc = "Takes films you've finished and shows you're caught up on off the browse walls. A quiet check marks them everywhere else.";
-            footer = "History, Saved and Continue Watching always keep every title.";
+            footer = "A show comes back the moment a new episode airs.";
         },
         .wrestling_section => {
             eyebrow = "LIBRARY";
@@ -1601,6 +1601,7 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
         .hide_watched => {
             try writeSettingSpec(w, &spec_first, "Browse walls", if (s.hide_watched) "Unwatched only" else "Everything", s.hide_watched);
             try writeSettingSpec(w, &spec_first, "Watched titles", "Marked with a check", false);
+            try writeSettingSpec(w, &spec_first, "History & Saved", "Always complete", false);
         },
         .reduced_motion => {
             try writeSettingSpec(w, &spec_first, "Focus & drawer", if (s.reduced_motion) "Instant snap" else "Spring physics", s.reduced_motion);

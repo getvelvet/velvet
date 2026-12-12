@@ -1528,9 +1528,11 @@ pub(crate) fn stamp_title_watched(state: &BrainState, items: &mut [MediaItem]) {
 /// stays unmarked until its air ledger covers that season, so a cold or
 /// partial ledger never claims "caught up".
 fn title_watched(state: &BrainState, item: &MediaItem, today: NaiveDate) -> bool {
-    let Some(progress) = item.progress.as_ref().filter(|p| p.watched) else {
+    // The latest-played row must be finished (a newer partial episode means the
+    // show is still in progress), exactly as Continue Watching requires.
+    if !item.progress.as_ref().is_some_and(|p| p.watched) {
         return false;
-    };
+    }
     if item.kind == MediaKind::Movie {
         return true;
     }
@@ -1543,7 +1545,10 @@ fn title_watched(state: &BrainState, item: &MediaItem, today: NaiveDate) -> bool
         .into_iter()
         .filter(|r| r.season.is_some_and(|s| s > 0) && r.episode.is_some())
         .collect();
+    // Same normalization as `latest_progress`: each row's own kind first (anime
+    // rows finish at 88%), then the card's.
     for row in &mut rows {
+        normalize_watched(row, None);
         normalize_watched(row, Some(item.kind));
     }
     let Some(anchor) = rows
@@ -1556,11 +1561,6 @@ fn title_watched(state: &BrainState, item: &MediaItem, today: NaiveDate) -> bool
     let (Some(season), Some(episode)) = (anchor.season, anchor.episode) else {
         return false;
     };
-    // The latest-played row must itself be the finished anchor: a newer
-    // partially watched episode means the show is still in progress.
-    if progress.last_played > anchor.last_played {
-        return false;
-    }
     let ledgers = state.air_ledgers.read().unwrap();
     let Some(ledger) = ledgers.get(&tmdb_id) else {
         return false;
@@ -2724,7 +2724,9 @@ mod tests {
             movie("movie:1", 99.0),
             movie("movie:2", 40.0),
             progress_at(1, 1, true, 100.0),
-            progress_at(1, 2, true, 100.0),
+            // An anime finale stopped at 89% is finished (anime threshold 88%),
+            // even when the card is a `series:` spelling.
+            progress_at(1, 2, false, 89.0),
         ] {
             state.db.upsert_watch_progress(&row).await.unwrap();
         }
@@ -2734,6 +2736,7 @@ mod tests {
                 card("movie:2", MediaKind::Movie),
                 card("anime:9", MediaKind::Anime),
                 card("movie:3", MediaKind::Movie),
+                card("series:9", MediaKind::Series),
             ];
             futures::executor::block_on(state.db.attach_latest_progress(&mut items)).unwrap();
             stamp_title_watched(state, &mut items);
@@ -2750,7 +2753,7 @@ mod tests {
         let aired = |e: u16| (e, Some("2020-01-01".to_string()));
 
         // No air ledger yet: a watched episode never claims the whole show.
-        assert_eq!(stamp(&state), [true, false, false, false]);
+        assert_eq!(stamp(&state), [true, false, false, false, false]);
 
         state.update_air_ledgers(|l| {
             l.insert(
@@ -2758,12 +2761,24 @@ mod tests {
                 ledger(vec![aired(1), aired(2), (3, Some("2999-01-01".into()))]),
             );
         });
-        assert_eq!(stamp(&state), [true, false, true, false], "caught up");
+        assert_eq!(stamp(&state), [true, false, true, false, true], "caught up");
+
+        // A newer watched special never un-marks a caught-up show.
+        state
+            .db
+            .upsert_watch_progress(&progress_at(0, 1, true, 100.0))
+            .await
+            .unwrap();
+        assert_eq!(stamp(&state), [true, false, true, false, true], "special");
 
         state.update_air_ledgers(|l| {
             l.insert(9, ledger(vec![aired(1), aired(2), aired(3)]));
         });
-        assert_eq!(stamp(&state), [true, false, false, false], "E3 aired");
+        assert_eq!(
+            stamp(&state),
+            [true, false, false, false, false],
+            "E3 aired"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

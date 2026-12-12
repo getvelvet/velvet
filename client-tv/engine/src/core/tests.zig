@@ -507,6 +507,20 @@ test "Hide watched drops Brain-stamped watched titles from browse feeds and keep
     try std.testing.expect(app.hidesWatchedIn("popular_movies"));
     try std.testing.expect(!app.hidesWatchedIn("history_movies"));
     try std.testing.expect(!app.hidesWatchedIn("saved_all"));
+
+    // Toggled while the wall is off screen: coming back must refetch, never reuse the
+    // cached page whose feed id still matches.
+    app.onDpad(.up); // grid -> top tabs
+    app.onDpad(.left); // trending
+    app.onDpad(.left); // continue watching
+    try std.testing.expectEqual(types.FilterTab.continue_watching, app.tab);
+    drainCmds(&app);
+    try app.setSettingsJson("{\"hide_watched\":false}");
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
+    app.onDpad(.right); // trending
+    drainCmds(&app);
+    app.onDpad(.right); // popular
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":1,\"append\":false}");
 }
 
 test "Genres and Lists use discovery categories with built-in defaults" {
