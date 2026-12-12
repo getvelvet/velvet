@@ -445,7 +445,9 @@ impl AddonMedia {
             let _slot = self.sniffs.acquire().await.ok()?;
             let last = (relay.size().get() - 1).min(SNIFF_BYTES - 1);
             let span = relay.span(0, last)?;
-            let mut opened = plugins.open_relay(relay, span, deadline).await.ok()?;
+            // A look at the file, not a viewer's range: it never asks the
+            // playback link again, and its failure is nobody's failed start.
+            let mut opened = plugins.probe_relay(relay, span, deadline).await.ok()?;
             let mut head = Vec::with_capacity(span.byte_count() as usize);
             // The body is exactly the span, or an error.
             while let Some(chunk) = opened.body.next().await {

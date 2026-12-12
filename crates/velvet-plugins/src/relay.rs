@@ -317,6 +317,22 @@ impl std::error::Error for RelayBodyError {}
 ///    relay with activity to make room or because its six hours are up, so
 ///    removing the addon or dropping the host always finds it. A relay
 ///    that leaves the registry is always retired first.
+/// 8. **A probe is not a viewer.** An open made to look at the file
+///    ([`Purpose::Probe`]) reads the current target and nothing else: it
+///    never starts a refresh, which can cost what a press of play costs,
+///    and a stale target is simply its answer. Its end is not the relay's
+///    last use, its bytes are not a viewer's, and its failure is nobody's
+///    failed start.
+/// 9. **A start that fails is charged once.** A relay that resolved and
+///    then would not open is as expensive to retry as one that did not
+///    resolve. The first time the addon's server refuses a viewer's range,
+///    or does not answer it in time, on a relay no viewer has had a byte
+///    of, that is counted against the title like a failed resolve, before
+///    the open returns. `start_charged` makes it once: ranges asked at the
+///    same moment, later retries, a refresh whose failure was counted and
+///    a relay whose end was counted do not count again. What the brain
+///    decided by itself (no room, no time left, a cancelled open, an addon
+///    that is gone) and a plain network error are never counted.
 ///
 /// Locks are taken in the order registry, then state. The state lock is
 /// never held across an `await`, nor while the limits are locked.
@@ -381,6 +397,12 @@ struct RelayState {
     /// Refreshes that asked the addon, and when the last of them was sent.
     refreshes: u8,
     refreshed: Option<Instant>,
+    /// A viewer has had a byte of this file.
+    delivered: bool,
+    /// A failure of this relay has been counted against its title: a
+    /// viewer's first range that would not open, a refresh that failed, or
+    /// the file turning out to be another one.
+    start_charged: bool,
 }
 
 impl RelayState {
@@ -428,15 +450,36 @@ struct Asked {
 /// What a range answer comes to, once it is held against the relay.
 enum Commit {
     /// It stands: its body is the span's bytes.
-    Bytes {
-        framed: bool,
-    },
+    Bytes { framed: bool },
     /// It is about a target that has been replaced since: ask the new one.
     Obsolete,
     /// The current target no longer answers for the file.
     Stale(u16),
     /// It ended the relay, just now.
     Ended,
+    /// The addon's server refused the range.
+    Failed(PlaybackError),
+    /// The relay was over already: the answer changes nothing.
+    Over(PlaybackError),
+}
+
+/// What an open is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// Someone is playing the file.
+    Viewer,
+    /// The brain is looking at the file (rule 8 of [`RelayEntry`]).
+    Probe,
+}
+
+/// How a stale target was dealt with ([`Inner::renew_target`]).
+enum Renewed {
+    /// The relay has a newer target to ask.
+    Target,
+    /// Nothing may renew it now, so the addon's stale answer stands.
+    Refused(PlaybackError),
+    /// A refresh answered for it, or the relay is over: nothing this open
+    /// can be charged for.
     Failed(PlaybackError),
 }
 
@@ -481,7 +524,7 @@ impl RelayEntry {
     fn commit_range(&self, asked: &Asked, head: RangeHead) -> Commit {
         let mut state = self.state();
         if let Some(error) = state.dead {
-            return Commit::Failed(error);
+            return Commit::Over(error);
         }
         if state.version != asked.version {
             return Commit::Obsolete;
@@ -559,16 +602,20 @@ impl RelayEntry {
 /// it and stop it (rule 7 of [`RelayEntry`]).
 ///
 /// An open's guard is taken with the registry locked ([`Activity::admit`]).
-/// More are cloned from one that is held. The end of the last one is the
-/// relay's last activity.
-struct Activity(Arc<RelayEntry>);
+/// More are cloned from one that is held. The end of the last one that is a
+/// viewer's is the relay's last use: a probe keeps the relay findable while
+/// it runs, and leaves no trace of having been there (rule 8).
+struct Activity {
+    entry: Arc<RelayEntry>,
+    purpose: Purpose,
+}
 
 impl Activity {
     /// Only with the registry locked: that is what makes "no activity" a
     /// fact the registry can act on.
-    fn admit(entry: Arc<RelayEntry>) -> Self {
+    fn admit(entry: Arc<RelayEntry>, purpose: Purpose) -> Self {
         entry.activity.fetch_add(1, Ordering::SeqCst);
-        Self(entry)
+        Self { entry, purpose }
     }
 }
 
@@ -576,8 +623,11 @@ impl Clone for Activity {
     fn clone(&self) -> Self {
         // The count is at least one already, so the registry is not about
         // to let the relay go.
-        self.0.activity.fetch_add(1, Ordering::SeqCst);
-        Self(self.0.clone())
+        self.entry.activity.fetch_add(1, Ordering::SeqCst);
+        Self {
+            entry: self.entry.clone(),
+            purpose: self.purpose,
+        }
     }
 }
 
@@ -585,8 +635,10 @@ impl Drop for Activity {
     fn drop(&mut self) {
         // The time first: whoever then sees no activity also sees when it
         // ended.
-        self.0.state().last_active = Instant::now();
-        self.0.activity.fetch_sub(1, Ordering::SeqCst);
+        if self.purpose == Purpose::Viewer {
+            self.entry.state().last_active = Instant::now();
+        }
+        self.entry.activity.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -594,7 +646,7 @@ impl std::ops::Deref for Activity {
     type Target = RelayEntry;
 
     fn deref(&self) -> &RelayEntry {
-        &self.0
+        &self.entry
     }
 }
 
@@ -729,6 +781,8 @@ impl RelayRegistry {
                 last_failure: None,
                 refreshes: 0,
                 refreshed: None,
+                delivered: false,
+                start_charged: false,
             }),
             activity: AtomicUsize::new(0),
         });
@@ -904,14 +958,17 @@ fn relay_body(
         remaining: u64,
         framed: bool,
         stop: watch::Receiver<bool>,
-        _active: Activity,
+        /// No byte has been handed on yet.
+        untouched: bool,
+        active: Activity,
     }
     let reading = Reading {
         upstream,
         remaining: span.byte_count(),
         framed,
         stop,
-        _active: active,
+        untouched: true,
+        active,
     };
     RelayBody(Box::pin(futures::stream::unfold(
         Some(reading),
@@ -932,6 +989,13 @@ fn relay_body(
                     }
                     Some(Ok(chunk)) => {
                         reading.remaining -= chunk.len() as u64;
+                        // The file has started for a viewer: from here on a
+                        // range that fails is a seek that failed (rule 9).
+                        if std::mem::take(&mut reading.untouched)
+                            && reading.active.purpose == Purpose::Viewer
+                        {
+                            reading.active.state().delivered = true;
+                        }
                         let done = reading.remaining == 0 && reading.framed;
                         return Some((Ok(chunk), (!done).then_some(reading)));
                     }
@@ -1073,7 +1137,7 @@ impl Inner {
 
     /// Admit an open of the relay a handle stands for, or say why it no
     /// longer opens. The open counts as activity from here on.
-    fn admit_open(&self, relay: &AddonRelay) -> Result<Activity, PlaybackError> {
+    fn admit_open(&self, relay: &AddonRelay, purpose: Purpose) -> Result<Activity, PlaybackError> {
         // With the registry held, like a new relay: an open for an addon
         // that is being removed either sees it gone here, or is stopped
         // when the removal is published and the registry is swept.
@@ -1086,28 +1150,85 @@ impl Inner {
             .filter(|entry| {
                 entry.addon_id == relay.addon_id && entry.incarnation == relay.incarnation
             })
-            .map(Activity::admit)
+            .map(|entry| Activity::admit(entry, purpose))
             .ok_or(PlaybackError::Expired)
+    }
+
+    /// Why `relay` can no longer be played, if it cannot. See
+    /// [`crate::PluginHost::relay_ended`].
+    pub(crate) fn relay_ended(&self, relay: &AddonRelay) -> Option<PlaybackError> {
+        if !self.incarnation_live(&relay.addon_id, relay.incarnation) {
+            return Some(PlaybackError::AddonChanged);
+        }
+        let Some(entry) = self.relays().get(&relay.id, Instant::now()) else {
+            return Some(PlaybackError::Expired);
+        };
+        if entry.addon_id != relay.addon_id || entry.incarnation != relay.incarnation {
+            return Some(PlaybackError::Expired);
+        }
+        entry.state().dead
     }
 
     /// Count a failed resolve against a relay's title, unless its addon's
     /// incarnation has ended ([`Self::record_failed_resolve`] says why).
+    /// Whatever failed about the relay has been counted from here on (rule
+    /// 9 of [`RelayEntry`]).
     fn charge_relay(&self, entry: &RelayEntry) {
+        entry.state().start_charged = true;
         let mut limits = self.playback_limits();
         if self.incarnation_live(&entry.addon_id, entry.incarnation) {
             limits.charge(&entry.addon_base, &entry.title, Instant::now());
         }
     }
 
-    /// Open `span` of a relayed file, answered by `deadline` or not at all.
-    /// See [`crate::PluginHost::open_relay`].
+    /// A viewer's range was refused by the addon's server, or not answered
+    /// in time. On a relay nobody has had a byte of, that is a stream that
+    /// resolved and then would not start: counted against its title once
+    /// (rule 9 of [`RelayEntry`]). A rate limit also starts the addon's
+    /// cool-down, for as long as its server asked for.
+    fn charge_failed_start(
+        &self,
+        active: &Activity,
+        error: PlaybackError,
+        retry_after: Option<Duration>,
+    ) {
+        if active.purpose != Purpose::Viewer {
+            return;
+        }
+        {
+            let mut state = active.state();
+            if state.delivered || state.start_charged || state.dead.is_some() {
+                return;
+            }
+            state.start_charged = true;
+        }
+        {
+            let mut limits = self.playback_limits();
+            if !self.incarnation_live(&active.addon_id, active.incarnation) {
+                return;
+            }
+            limits.record_failed_start(
+                &active.addon_base,
+                &active.title,
+                error,
+                retry_after,
+                Instant::now(),
+            );
+        }
+        tracing::info!(addon = %active.addon_id, reason = %error, "addon relay would not start; counted against its title");
+    }
+
+    /// Open `span` of a relayed file for `purpose`, answered by `deadline`
+    /// or not at all. See [`crate::PluginHost::open_relay`] and
+    /// [`crate::PluginHost::probe_relay`].
     pub(crate) async fn open_relay(
         self: &Arc<Self>,
         relay: &AddonRelay,
         span: RelaySpan,
         deadline: Instant,
+        purpose: Purpose,
     ) -> Result<OpenedRelay, PlaybackError> {
-        let active = self.admit_open(relay)?;
+        let active = self.admit_open(relay, purpose)?;
         let total = active.total;
         if span.last >= total.get() {
             return Err(PlaybackError::Refused(Refusal::Failed));
@@ -1121,8 +1242,24 @@ impl Inner {
         // when a range is asked again.
         for _ in 0..=MAX_RELAY_REFRESHES {
             let asked = current_target(&active, deadline, &mut stop).await?;
-            let (status, response) =
-                request_range(self, &active, &asked.target, span, deadline, &mut stop).await?;
+            let (status, response) = match request_range(
+                self,
+                &active,
+                &asked.target,
+                span,
+                deadline,
+                &mut stop,
+            )
+            .await
+            {
+                Ok(answered) => answered,
+                Err(unanswered) => {
+                    if unanswered.upstream {
+                        self.charge_failed_start(&active, unanswered.error, None);
+                    }
+                    return Err(unanswered.error);
+                }
+            };
             let head = judge_range(&asked.target, total, span, status, &response.headers);
             match active.commit_range(&asked, head) {
                 Commit::Bytes { framed } => {
@@ -1138,10 +1275,24 @@ impl Inner {
                     });
                 }
                 Commit::Obsolete => drop(response),
+                // A probe takes the stale answer as it is: asking the
+                // playback link again is a viewer's to pay for (rule 8).
+                Commit::Stale(status) if purpose == Purpose::Probe => {
+                    return Err(stale_error(status));
+                }
                 Commit::Stale(status) => {
                     drop(response);
-                    self.renew_target(&active, &asked, status, deadline, &mut stop)
-                        .await?;
+                    match self
+                        .renew_target(&active, &asked, status, deadline, &mut stop)
+                        .await
+                    {
+                        Renewed::Target => {}
+                        Renewed::Refused(error) => {
+                            self.charge_failed_start(&active, error, None);
+                            return Err(error);
+                        }
+                        Renewed::Failed(error) => return Err(error),
+                    }
                 }
                 Commit::Ended => {
                     // For good: whatever answers at this address now is not
@@ -1153,15 +1304,21 @@ impl Inner {
                     tracing::warn!(addon = %active.addon_id, "the file behind an addon relay changed; relay ended");
                     return Err(PlaybackError::SourceChanged);
                 }
-                Commit::Failed(error) => return Err(error),
+                Commit::Failed(error) => {
+                    let wait = (status == 429)
+                        .then(|| crate::addons::retry_after(&response.headers))
+                        .flatten();
+                    self.charge_failed_start(&active, error, wait);
+                    return Err(error);
+                }
+                Commit::Over(error) => return Err(error),
             }
         }
         Err(PlaybackError::Refused(Refusal::Failed))
     }
 
     /// The target that answered `asked` with `status` (401, 403, 404 or
-    /// 410) has gone stale: the link behind it may have a new one. `Ok`
-    /// when the relay has a newer target to ask.
+    /// 410) has gone stale: the link behind it may have a new one.
     ///
     /// One refresh serves everyone waiting on the relay, and every range
     /// that was asked before it gets its answer, a failure included (rule
@@ -1174,14 +1331,14 @@ impl Inner {
         status: u16,
         deadline: Instant,
         stop: &mut watch::Receiver<bool>,
-    ) -> Result<(), PlaybackError> {
+    ) -> Renewed {
         let answer = {
             let mut state = active.state();
             if let Some(error) = state.dead {
-                return Err(error);
+                return Renewed::Failed(error);
             }
             if state.version != asked.version {
-                return Ok(());
+                return Renewed::Target;
             }
             if let Some(flying) = state.flying() {
                 flying
@@ -1190,16 +1347,18 @@ impl Inner {
                 // without a new target. It was made for this very stale
                 // target, so its answer is this range's too: not a second
                 // refresh, and not the cool-down's answer either.
-                return Err(state
-                    .last_failure
-                    .unwrap_or(PlaybackError::Refused(Refusal::Failed)));
+                return Renewed::Failed(
+                    state
+                        .last_failure
+                        .unwrap_or(PlaybackError::Refused(Refusal::Failed)),
+                );
             } else {
                 let now = Instant::now();
                 let recent = state
                     .refreshed
                     .is_some_and(|at| now.saturating_duration_since(at) < REFRESH_INTERVAL);
                 if recent || state.refreshes >= MAX_RELAY_REFRESHES {
-                    return Err(stale_error(status));
+                    return Renewed::Refused(stale_error(status));
                 }
                 state.attempts += 1;
                 let (tx, answer) = watch::channel(None);
@@ -1218,7 +1377,10 @@ impl Inner {
                 answer
             }
         };
-        await_refresh(answer, deadline, stop).await
+        match await_refresh(answer, deadline, stop).await {
+            Ok(()) => Renewed::Target,
+            Err(error) => Renewed::Failed(error),
+        }
     }
 
     /// One refresh: ask the playback link where the file is now, and hold
@@ -1318,6 +1480,12 @@ impl Inner {
                 ..
             }) => entry.end(),
             Err(failure) => {
+                // Counted here, when it is the kind of failure that
+                // counts: not again when the range that waited for it
+                // fails (rule 9).
+                if failure.error.memory().is_some() {
+                    entry.state().start_charged = true;
+                }
                 self.record_failed_resolve(
                     &entry.addon_id,
                     entry.incarnation,
@@ -1442,6 +1610,16 @@ async fn current_target(
     }
 }
 
+/// A range request that brought back no answer to judge.
+struct Unanswered {
+    error: PlaybackError,
+    /// The addon's server was asked, and this is its doing: it did not
+    /// answer in time, or answered in a way no byte can be taken from. Not
+    /// so when the brain never sent the request, when the open was
+    /// stopped, or when the network failed.
+    upstream: bool,
+}
+
 /// One range request to `target`, answered by `deadline`. The status comes
 /// back beside the response so a caller can judge it and drop the body.
 async fn request_range(
@@ -1451,17 +1629,25 @@ async fn request_range(
     span: RelaySpan,
     deadline: Instant,
     stop: &mut watch::Receiver<bool>,
-) -> Result<(u16, crate::transport::StreamResponse), PlaybackError> {
+) -> Result<(u16, crate::transport::StreamResponse), Unanswered> {
+    let local = |error| Unanswered {
+        error,
+        upstream: false,
+    };
+    let upstream = |error| Unanswered {
+        error,
+        upstream: true,
+    };
     let started = Instant::now();
     let budget = deadline.saturating_duration_since(started);
     let timed_out = PlaybackError::Addon(AddonError::Timeout(budget.as_millis() as u64));
     if budget.is_zero() {
-        return Err(timed_out);
+        return Err(local(timed_out));
     }
     // The transport checks this too. A transport that is not ours might
     // not, and an address literal never reaches a resolver that filters.
     if !link_reachable(target, entry.scope) {
-        return Err(PlaybackError::Addon(AddonError::Blocked));
+        return Err(local(PlaybackError::Addon(AddonError::Blocked)));
     }
     let request = StreamRequest {
         url: target.clone(),
@@ -1478,17 +1664,17 @@ async fn request_range(
         .open_stream(request);
     let opened = tokio::select! {
         biased;
-        _ = stopped(stop) => return Err(PlaybackError::AddonChanged),
+        _ = stopped(stop) => return Err(local(PlaybackError::AddonChanged)),
         opened = tokio::time::timeout_at(deadline, opening) => opened,
     };
     match opened {
         Ok(Ok(response)) => Ok((response.status, response)),
-        Ok(Err(StreamError::Timeout)) | Err(_) => Err(timed_out),
-        Ok(Err(StreamError::Blocked)) => Err(PlaybackError::Addon(AddonError::Blocked)),
+        Ok(Err(StreamError::Timeout)) | Err(_) => Err(upstream(timed_out)),
+        Ok(Err(StreamError::Blocked)) => Err(local(PlaybackError::Addon(AddonError::Blocked))),
         // The bytes would not be the file's.
-        Ok(Err(StreamError::Encoded)) => Err(PlaybackError::Refused(Refusal::Failed)),
+        Ok(Err(StreamError::Encoded)) => Err(upstream(PlaybackError::Refused(Refusal::Failed))),
         Ok(Err(StreamError::Unsupported | StreamError::Network | StreamError::Body)) => {
-            Err(PlaybackError::Addon(AddonError::Network))
+            Err(local(PlaybackError::Addon(AddonError::Network)))
         }
     }
 }
@@ -1720,7 +1906,7 @@ mod tests {
     /// An open of `entry` that is waiting for its answer, as far as the
     /// registry can tell.
     fn open_of(entry: &Arc<RelayEntry>) -> Activity {
-        Activity::admit(entry.clone())
+        Activity::admit(entry.clone(), Purpose::Viewer)
     }
 
     /// A body being read from `entry`, as far as the registry can tell.
@@ -1828,6 +2014,33 @@ mod tests {
         let now = Instant::now();
         assert!(registry.get(&fourth.id, now).is_none());
         assert!(registry.get(&fifth.id, now).is_some() && registry.get(&seventh.id, now).is_some());
+    }
+
+    /// A probe is in use like any open, so its relay stays where it can be
+    /// stopped. But its end is not the relay's last use: a relay that was
+    /// only looked at is as idle as one nobody touched. A viewer's open is
+    /// what counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_keeps_its_relay_findable_and_is_not_its_last_use() {
+        for (purpose, last_use) in [(Purpose::Probe, false), (Purpose::Viewer, true)] {
+            let mut registry = RelayRegistry::new(1);
+            let entry = admit(&mut registry, "aio", 1);
+            tokio::time::advance(IDLE_GRACE - SECOND).await;
+            let open = Activity::admit(entry.clone(), purpose);
+            tokio::time::advance(SECOND).await;
+            // Ten minutes idle, but in use right now: it stays.
+            assert_eq!(
+                registry
+                    .admit(new_relay("aio", 1), Instant::now())
+                    .unwrap_err(),
+                PlaybackError::Busy,
+                "{purpose:?}"
+            );
+            drop(open);
+            let made_room = registry.admit(new_relay("aio", 1), Instant::now()).is_ok();
+            assert_eq!(made_room, !last_use, "{purpose:?}");
+            assert_eq!(entry.retired(), !last_use, "{purpose:?}");
+        }
     }
 
     /// Six hours after its play was pressed a relay opens nothing more. One
@@ -2238,10 +2451,10 @@ mod tests {
         // refresh installs nothing, and it is not "ended" a second time.
         let over = PlaybackError::SourceChanged;
         assert!(
-            matches!(entry.commit_range(&now, bytes(Some("\"a\""))), Commit::Failed(error) if error == over)
+            matches!(entry.commit_range(&now, bytes(Some("\"a\""))), Commit::Over(error) if error == over)
         );
         assert!(
-            matches!(entry.commit_range(&now, RangeHead::Changed), Commit::Failed(error) if error == over)
+            matches!(entry.commit_range(&now, RangeHead::Changed), Commit::Over(error) if error == over)
         );
         assert!(
             matches!(entry.commit_refresh(served(5_000_000, Some("\"a\""))), RefreshCommit::Over(error) if error == over)

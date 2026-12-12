@@ -1808,6 +1808,10 @@ enum Range {
     Tagged(&'static str),
     Redirect(&'static str),
     Status(u16),
+    /// A 429 that asks to be left alone for this long.
+    RateLimited(&'static str),
+    /// No answer at all: the connection failed.
+    Unreachable,
 }
 
 /// A public AIOStreams answered from memory. For every title it lists the
@@ -2181,6 +2185,15 @@ impl HttpTransport for MemoryAio {
                         body: ByteStream::empty(),
                     });
                 }
+                Range::RateLimited(wait) => {
+                    return Ok(StreamResponse {
+                        status: 429,
+                        headers: headers(vec![("retry-after", wait.to_string())]),
+                        peer: None,
+                        body: ByteStream::empty(),
+                    });
+                }
+                Range::Unreachable => return Err(StreamError::Network),
                 Range::Film => (FILM_BYTES, *this.tag.lock().unwrap()),
                 Range::OtherTotal => (FILM_BYTES + 4096, *this.tag.lock().unwrap()),
                 Range::Tagged(tag) => (FILM_BYTES, Some(tag)),
@@ -2257,6 +2270,7 @@ fn spawn_open(
     })
 }
 
+const SECOND: Duration = Duration::from_secs(1);
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
@@ -3208,6 +3222,318 @@ async fn a_relay_that_ends_on_a_range_is_charged_to_the_title_once() {
         assert_eq!(bytes(&host, &healed, 0, 99).await, film(0, 99));
         tokio::time::resume();
     }
+}
+
+// ---------------------------------------------------------------------------
+// A stream that resolves and then will not start
+// ---------------------------------------------------------------------------
+
+/// A mock whose streams all resolve, for plays that fail later.
+fn start_mock() -> MemoryAio {
+    MemoryAio::new(&names(&["film", "second", "third", "fourth"]))
+}
+
+/// How many more plays of `title` the addon is asked about before the
+/// title's retry budget answers for it: plays of streams that resolve and
+/// then refuse their first range.
+async fn failed_starts_until_paused(mock: &MemoryAio, host: &PluginHost, title: &str) -> usize {
+    let mut sent = 0;
+    for name in ["second", "third", "fourth"] {
+        let id = ticket(host, title, name).await;
+        let asked = mock.asked(name);
+        match host.resolve_playback(&id).await {
+            Err(PlaybackError::RetryPaused) => {
+                assert_eq!(mock.asked(name), asked, "{name} was answered here");
+                return sent;
+            }
+            Ok(played) => {
+                let relay = relay_of(played);
+                assert!(open(host, &relay, 0, 99).await.is_err(), "{name}");
+                sent += 1;
+            }
+            Err(other) => panic!("{name}: {other:?}"),
+        }
+    }
+    sent
+}
+
+/// A stream passes the classifier and then its first real range is refused.
+/// The TV's player fails and moves to the next source, which does the same:
+/// every resolve "succeeded", so nothing used to count, and each could cost
+/// an indexer download. Two such starts for one title, and the third press
+/// is answered here without the addon being asked.
+#[tokio::test]
+async fn a_third_press_is_paused_after_two_streams_that_would_not_start() {
+    let mock = start_mock();
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+    mock.engine(Range::Status(503));
+    for name in ["film", "second"] {
+        let id = ticket(&host, &title, name).await;
+        let relay = relay_of(host.resolve_playback(&id).await.unwrap());
+        assert_eq!(
+            open(&host, &relay, 0, 99).await.unwrap_err(),
+            PlaybackError::Addon(AddonError::Status(503)),
+            "{name}"
+        );
+    }
+    let third = ticket(&host, &title, "third").await;
+    let links = mock.arrivals(LINKS);
+    assert_eq!(
+        host.resolve_playback(&third).await.unwrap_err(),
+        PlaybackError::RetryPaused
+    );
+    assert_eq!(mock.arrivals(LINKS), links, "the addon was not asked");
+    assert_eq!(mock.asked("third"), 0);
+
+    // Another title is not held back, and this one is asked about again
+    // once the window has passed.
+    mock.engine(Range::Film);
+    let other = play(&host, "film").await;
+    assert_eq!(bytes(&host, &other, 0, 99).await, film(0, 99));
+    tokio::time::advance(5 * MINUTE).await;
+    let healed = relay_of(host.resolve_playback(&third).await.unwrap());
+    assert_eq!(bytes(&host, &healed, 0, 99).await, film(0, 99));
+}
+
+/// Whatever the addon's server refuses a first range with, or if it does
+/// not answer in time, the start is counted once per relay: not for each of
+/// several ranges asked together, and not again when they are tried again.
+#[tokio::test]
+async fn a_start_that_fails_is_charged_once_however_many_ranges_failed() {
+    let timeout = PlaybackError::Addon(AddonError::Timeout(10_000));
+    for (answer, error) in [
+        (
+            Some(Range::Status(500)),
+            PlaybackError::Addon(AddonError::Status(500)),
+        ),
+        (
+            Some(Range::Status(200)),
+            PlaybackError::Unsupported(Unsupported::NotSeekable),
+        ),
+        (
+            Some(Range::Redirect("/static/download_failed.mp4")),
+            PlaybackError::Refused(Refusal::SourceGone),
+        ),
+        (
+            Some(Range::Redirect("https://elsewhere.example.net/Film.mkv")),
+            PlaybackError::Refused(Refusal::Failed),
+        ),
+        // No answer by the deadline.
+        (None, timeout),
+    ] {
+        let mock = start_mock();
+        let (host, _dir) = mock.host().await;
+        tokio::time::pause();
+        let title = fresh_title();
+        let id = ticket(&host, &title, "film").await;
+        let relay = relay_of(host.resolve_playback(&id).await.unwrap());
+        match &answer {
+            Some(answer) => mock.engine(answer.clone()),
+            None => mock.park(8),
+        }
+
+        // A player opens a few ranges at once when it starts.
+        let together: Vec<Reading> = (0..3)
+            .map(|n| spawn_open(&host, &relay, n * 1000, n * 1000 + 99, 10 * SECOND))
+            .collect();
+        for reading in together {
+            assert_eq!(reading.await.unwrap().unwrap_err(), error, "{answer:?}");
+        }
+        // And tries again.
+        for _ in 0..2 {
+            let again = spawn_open(&host, &relay, 0, 99, 10 * SECOND);
+            assert_eq!(again.await.unwrap().unwrap_err(), error, "{answer:?}");
+        }
+        assert!(host.relay_is_live(&relay), "the relay itself goes on");
+        assert_eq!(mock.asked("film"), 1, "the playback link is not asked");
+
+        // One of the title's two: one more failed start, and it is paused.
+        *mock.park.lock().unwrap() = 0;
+        mock.engine(Range::Status(500));
+        assert_eq!(
+            failed_starts_until_paused(&mock, &host, &title).await,
+            1,
+            "{answer:?}"
+        );
+        tokio::time::resume();
+    }
+}
+
+/// What the brain decides by itself, and what says nothing about the
+/// stream, is not a failed start: a range outside the file, an open that
+/// was given up, an addon that could not be reached, a probe that failed,
+/// and anything at all once a viewer has had a byte of the file.
+#[tokio::test]
+async fn only_the_addons_own_refusal_of_a_first_range_counts_as_a_failed_start() {
+    let mock = start_mock();
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+    let id = ticket(&host, &title, "film").await;
+    let relay = relay_of(host.resolve_playback(&id).await.unwrap());
+
+    // A span the file does not have.
+    assert_eq!(
+        open(&host, &relay, FILM_BYTES, FILM_BYTES + 9)
+            .await
+            .unwrap_err(),
+        PlaybackError::Refused(Refusal::Failed)
+    );
+    // The player goes away while its range is still unanswered.
+    mock.park(1);
+    let before = mock.arrivals(RANGES);
+    let given_up = spawn_open(&host, &relay, 0, 99, 10 * SECOND);
+    mock.arrived(RANGES, before + 1).await;
+    given_up.abort();
+    assert!(given_up.await.unwrap_err().is_cancelled());
+    mock.unpark(1);
+    // The addon's server cannot be reached.
+    mock.engine(Range::Unreachable);
+    assert_eq!(
+        open(&host, &relay, 0, 99).await.unwrap_err(),
+        PlaybackError::Addon(AddonError::Network)
+    );
+    // The brain looks at the file and is refused.
+    mock.engine(Range::Status(500));
+    let probed = host.probe_relay(&relay, span(0, 99), soon()).await;
+    assert_eq!(
+        probed.unwrap_err(),
+        PlaybackError::Addon(AddonError::Status(500))
+    );
+    assert_eq!(
+        failed_starts_until_paused(&mock, &host, &title).await,
+        2,
+        "nothing so far was counted"
+    );
+    tokio::time::advance(5 * MINUTE).await;
+
+    // A probe that reads the file is not a viewer having had a byte of it:
+    // the viewer's first range can still fail to start.
+    let title = fresh_title();
+    let id = ticket(&host, &title, "film").await;
+    let relay = relay_of(host.resolve_playback(&id).await.unwrap());
+    mock.engine(Range::Film);
+    let probed = host.probe_relay(&relay, span(0, 99), soon()).await.unwrap();
+    assert_eq!(read(probed).await, (film(0, 99), None));
+    mock.engine(Range::Status(500));
+    assert!(open(&host, &relay, 0, 99).await.is_err());
+    assert_eq!(failed_starts_until_paused(&mock, &host, &title).await, 1);
+    tokio::time::advance(5 * MINUTE).await;
+
+    // Once a viewer has had a byte, a range that fails is a seek that
+    // failed: the playback is established, and nothing is counted.
+    let title = fresh_title();
+    let id = ticket(&host, &title, "film").await;
+    let relay = relay_of(host.resolve_playback(&id).await.unwrap());
+    mock.engine(Range::Film);
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+    mock.engine(Range::Status(500));
+    for _ in 0..3 {
+        assert!(open(&host, &relay, 5000, 5099).await.is_err());
+    }
+    assert_eq!(failed_starts_until_paused(&mock, &host, &title).await, 2);
+}
+
+/// A first range answered with a rate limit is a failed start, and it also
+/// starts the addon's cool-down, for as long as its server asked: plays of
+/// its other streams are answered here until then.
+#[tokio::test]
+async fn a_rate_limited_start_cools_the_addon_down_for_as_long_as_it_asked() {
+    let mock = start_mock();
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+    let id = ticket(&host, &title, "film").await;
+    let relay = relay_of(host.resolve_playback(&id).await.unwrap());
+    mock.engine(Range::RateLimited("90"));
+    assert_eq!(
+        open(&host, &relay, 0, 99).await.unwrap_err(),
+        PlaybackError::Refused(Refusal::RateLimited)
+    );
+
+    // Another title of the same addon, for a minute and a half.
+    let other = ticket(&host, &fresh_title(), "film").await;
+    let links = mock.arrivals(LINKS);
+    tokio::time::advance(89 * SECOND).await;
+    assert_eq!(
+        host.resolve_playback(&other).await.unwrap_err(),
+        PlaybackError::Refused(Refusal::RateLimited)
+    );
+    assert_eq!(mock.arrivals(LINKS), links, "answered here");
+    tokio::time::advance(SECOND).await;
+    mock.engine(Range::Film);
+    let played = relay_of(host.resolve_playback(&other).await.unwrap());
+    assert_eq!(bytes(&host, &played, 0, 99).await, film(0, 99));
+    // It counted against its own title as well: one more, and it is paused.
+    mock.engine(Range::Status(500));
+    assert_eq!(failed_starts_until_paused(&mock, &host, &title).await, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Looking at a file without playing it
+// ---------------------------------------------------------------------------
+
+/// A probe reads the target the relay has, and never asks the playback link
+/// for another: that can cost what a press of play costs, and looking at a
+/// file is optional. A stale target is the probe's answer. A viewer's range
+/// renews it as before.
+#[tokio::test]
+async fn a_probe_never_asks_the_playback_link_for_a_new_target() {
+    let mock = start_mock();
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+    let id = ticket(&host, &title, "film").await;
+    let relay = relay_of(host.resolve_playback(&id).await.unwrap());
+    let probed = host
+        .probe_relay(&relay, span(0, 4095), soon())
+        .await
+        .unwrap();
+    assert_eq!(read(probed).await, (film(0, 4095), None));
+
+    for (status, refusal) in [
+        (401, Refusal::Account),
+        (403, Refusal::Account),
+        (404, Refusal::SourceGone),
+        (410, Refusal::SourceGone),
+    ] {
+        mock.expire();
+        mock.stale_with(status);
+        let err = host
+            .probe_relay(&relay, span(0, 4095), soon())
+            .await
+            .unwrap_err();
+        assert_eq!(err, PlaybackError::Refused(refusal), "{status}");
+        assert_eq!(mock.asked("film"), 1, "{status}: the link was asked again");
+        assert!(host.relay_is_live(&relay));
+    }
+    // Nothing was counted against the title, and no ten minutes started:
+    // the viewer's range renews the target at once.
+    assert_eq!(bytes(&host, &relay, 0, 99).await, film(0, 99));
+    assert_eq!(mock.asked("film"), 2);
+    mock.engine(Range::Status(500));
+    assert_eq!(failed_starts_until_paused(&mock, &host, &title).await, 2);
+
+    // A file that turns out to be another one ends the relay whoever was
+    // looking, and that is said plainly.
+    let title = fresh_title();
+    let id = ticket(&host, &title, "film").await;
+    let relay = relay_of(host.resolve_playback(&id).await.unwrap());
+    assert_eq!(host.relay_ended(&relay), None);
+    mock.engine(Range::OtherTotal);
+    assert_eq!(
+        host.probe_relay(&relay, span(0, 4095), soon())
+            .await
+            .unwrap_err(),
+        PlaybackError::SourceChanged
+    );
+    assert_eq!(host.relay_ended(&relay), Some(PlaybackError::SourceChanged));
+    assert!(!host.relay_is_live(&relay));
+    // An addon that is gone, and a relay nobody knows.
+    host.update_secrets(SecretConfig::default());
+    assert_eq!(host.relay_ended(&relay), Some(PlaybackError::AddonChanged));
 }
 
 /// A refresh waits for a resolve slot inside its own deadline. When the

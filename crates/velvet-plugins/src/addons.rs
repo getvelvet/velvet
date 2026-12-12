@@ -2680,6 +2680,28 @@ impl PlaybackLimits {
         failures.push(now);
     }
 
+    /// Account for a relayed stream of `title` that resolved and then would
+    /// not start: its first range was refused with `error`, or not answered
+    /// in time. Whatever it failed with, pressing play on the title again
+    /// costs what the first press cost, so it counts like a failed resolve.
+    /// A rate limit also starts the addon's cool-down, as it would have on
+    /// the playback link.
+    pub(crate) fn record_failed_start(
+        &mut self,
+        base: &Arc<str>,
+        title: &Arc<str>,
+        error: PlaybackError,
+        retry_after: Option<Duration>,
+        now: tokio::time::Instant,
+    ) {
+        if error == PlaybackError::Refused(Refusal::RateLimited) {
+            // Counts as well: a rate limit is a failure that is remembered.
+            self.record(base, title, error, retry_after, now);
+        } else {
+            self.charge(base, title, now);
+        }
+    }
+
     /// Forget addons that are no longer configured with a base URL `live`
     /// accepts.
     pub(crate) fn retain(&mut self, live: impl Fn(&str) -> bool) {
@@ -2814,7 +2836,7 @@ impl From<PlaybackError> for ClassifyFailure {
 
 /// `Retry-After`, as a number of seconds or an HTTP date. The caller
 /// clamps it.
-fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
+pub(crate) fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
     crate::policy::retry_after_secs(headers).map(|secs| Duration::from_secs(secs.into()))
 }
 

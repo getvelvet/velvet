@@ -2621,13 +2621,61 @@ impl PluginHost {
     /// From the moment it is admitted until its body is dropped, an open
     /// keeps its relay where removing the addon or dropping the host stops
     /// it, even past the relay's six hours.
+    ///
+    /// This is a viewer's open: someone is playing the file. A stream that
+    /// resolved and then will not start is as expensive to retry as one
+    /// that did not resolve, so the first time the addon's server refuses
+    /// such an open, or does not answer it by `deadline`, on a relay no
+    /// viewer has had a byte of, that is counted against the title's retry
+    /// budget before the error comes back: once per relay, however many
+    /// ranges failed together or were tried again, and not again for a
+    /// failure a refresh or the relay's end already counted. A rate limit
+    /// starts the addon's cool-down for as long as its server asked. What
+    /// the brain decides by itself, an open that is dropped, and a network
+    /// error are not counted, and neither is anything once a viewer has had
+    /// a byte: after that a failed range is a failed seek. To look at the
+    /// file without playing it, use [`Self::probe_relay`].
     pub async fn open_relay(
         &self,
         relay: &AddonRelay,
         span: RelaySpan,
         deadline: tokio::time::Instant,
     ) -> Result<OpenedRelay, PlaybackError> {
-        self.inner.open_relay(relay, span, deadline).await
+        self.inner
+            .open_relay(relay, span, deadline, relay::Purpose::Viewer)
+            .await
+    }
+
+    /// Open the bytes `span` of a relayed stream to look at them: to tell
+    /// what kind of file it is, say. Everything [`Self::open_relay`] checks
+    /// about the answer is checked here too, and a file that turns out to
+    /// be another one still ends the relay. But a probe is not a viewer:
+    ///
+    /// - it never asks the playback link for a new target. A stale target
+    ///   (401, 403, 404 or 410) is its answer, as a refused range. It does
+    ///   wait, inside `deadline`, for a refresh a viewer already started;
+    /// - its failure is never counted against the title;
+    /// - reading through it does not make the relay one that has started
+    ///   for a viewer, and its end does not count as the relay's last use
+    ///   when the registry looks for an idle relay to make room.
+    pub async fn probe_relay(
+        &self,
+        relay: &AddonRelay,
+        span: RelaySpan,
+        deadline: tokio::time::Instant,
+    ) -> Result<OpenedRelay, PlaybackError> {
+        self.inner
+            .open_relay(relay, span, deadline, relay::Purpose::Probe)
+            .await
+    }
+
+    /// Why `relay` can no longer be played, if it cannot: its addon was
+    /// removed or changed ([`PlaybackError::AddonChanged`]), its file
+    /// turned out to be another one ([`PlaybackError::SourceChanged`]), or
+    /// its time is up ([`PlaybackError::Expired`]). `None` while
+    /// [`Self::relay_is_live`]. Costs no request.
+    pub fn relay_ended(&self, relay: &AddonRelay) -> Option<PlaybackError> {
+        self.inner.relay_ended(relay)
     }
 
     /// Subtitles from every configured addon whose `subtitles` resource

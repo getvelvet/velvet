@@ -35,6 +35,8 @@ const TARGET_SENTINEL: &str = "SENTINELengineTOKEN0123456789";
 /// In the headers a hostile upstream sends, and the ones a client sends.
 const UPSTREAM_SENTINEL: &str = "SENTINELupstreamHEADER";
 const CLIENT_SENTINEL: &str = "SENTINELclientHEADER";
+/// In the file name the addon lists for the stream `sentinel`.
+const NAME_SENTINEL: &str = "PLANTEDfileNAME";
 
 const MIB: u64 = 1024 * 1024;
 const FILM_BYTES: u64 = 3 * MIB;
@@ -48,8 +50,9 @@ const MEDIA_PATH: &str = "/api/v1/addons/media/";
 // ---------------------------------------------------------------------------
 
 /// The streams every fake lists for every title, by name.
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 10] = [
     "film", "second", "third", "big", "torrent", "baremkv", "baremp4", "hostile", "plain",
+    "sentinel",
 ];
 
 fn total_of(name: &str) -> u64 {
@@ -103,6 +106,7 @@ fn listed(name: &str) -> String {
     match name {
         "baremkv" => format!("Film baremkv 2160p\n💾 {megabytes} MB"),
         "baremp4" => format!("📄 Film.baremp4.2160p · {megabytes} MB\n💾 {megabytes} MB"),
+        "sentinel" => format!("📄 {NAME_SENTINEL}.sentinel.2160p.mkv\n💾 {megabytes} MB"),
         _ => format!("📄 Film.{name}.2160p.mkv\n💾 {megabytes} MB"),
     }
 }
@@ -140,6 +144,9 @@ struct Shared {
     gate: tokio::sync::Semaphore,
     /// Engine answers whose client went away before they were complete.
     cancelled: tokio::sync::watch::Sender<usize>,
+    /// Streams whose engine answers the classifier's one byte and refuses
+    /// every range after it.
+    refused: Mutex<HashSet<String>>,
 }
 
 struct FakeAio {
@@ -186,6 +193,7 @@ impl FakeAio {
             gated: Mutex::default(),
             gate: tokio::sync::Semaphore::new(0),
             cancelled: tokio::sync::watch::Sender::new(0),
+            refused: Mutex::default(),
         });
         let task = tokio::spawn({
             let shared = shared.clone();
@@ -265,6 +273,11 @@ impl FakeAio {
         self.shared.gate.add_permits(64);
     }
 
+    /// The engine resolves `name` and then refuses every range of it.
+    fn refuse(&self, name: &str) {
+        self.shared.refused.lock().unwrap().insert(name.to_string());
+    }
+
     /// Wait until `count` engine answers have lost their client.
     async fn cancelled(&self, count: usize) {
         let mut cancelled = self.shared.cancelled.subscribe();
@@ -321,6 +334,12 @@ impl Shared {
                 .await;
             return;
         };
+        if (first, last) != (0, 0) && self.refused.lock().unwrap().contains(name) {
+            let _ = socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
         let total = total_of(name);
         let span = last - first + 1;
         let mut out = format!(
@@ -1734,6 +1753,62 @@ async fn a_stream_with_no_usable_name_gets_its_type_from_its_bytes() {
         1,
         "only the classifier's probe"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A stream that resolves and then will not start
+// ---------------------------------------------------------------------------
+
+/// A stream passes the classifier, and then the addon's server refuses its
+/// first range. The player fails and moves to the next source, which does
+/// the same. Each press cost the addon a resolve, so each counts: the third
+/// press for the title is answered with `ADDON_RETRY_PAUSED`, and the addon
+/// is not asked. The file name the addon listed appears in no log line.
+#[tokio::test]
+async fn a_third_press_is_paused_after_two_streams_that_would_not_start() {
+    let sink = LogSink::default();
+    let _guard = sink.install();
+
+    let (aio, brain) = aio_and_brain().await;
+    let title = fresh_title();
+    for name in ["sentinel", "second"] {
+        aio.refuse(name);
+        let played = brain.play(&title, name).await;
+        // A player opens a few ranges when it starts. Each fails, and the
+        // start is counted once.
+        for range in ["bytes=0-", "bytes=0-65535", "bytes=1000000-"] {
+            let response = brain.get(&played.url, Some(range)).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{name} {range}");
+            assert_eq!(
+                header_text(response.headers(), "content-security-policy").as_deref(),
+                Some("sandbox; default-src 'none'")
+            );
+            assert_eq!(response.text().await.unwrap(), "");
+        }
+    }
+    let third = brain.candidate(&title, "third").await;
+    let before = aio.arrivals();
+    let paused = brain.press(&title, &third).await;
+    assert_eq!(paused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let text = paused.text().await.unwrap();
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["code"], "ADDON_RETRY_PAUSED", "{text}");
+    assert_eq!(
+        body["error"],
+        "This addon just failed twice for this title. Velvet paused retries for a few minutes."
+    );
+    assert_eq!(aio.arrivals(), before, "the addon was not asked");
+    assert_eq!(aio.asked("third"), 0);
+    // Another title is not held back.
+    brain.play(&fresh_title(), "film").await;
+
+    let log = sink.text();
+    assert!(
+        log.contains("addon relay range did not open"),
+        "the failures were logged"
+    );
+    assert_names_nothing("the log", &log);
+    assert!(!log.contains(NAME_SENTINEL) && !log.contains("sentinel.2160p"));
 }
 
 // ---------------------------------------------------------------------------
