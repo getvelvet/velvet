@@ -13152,6 +13152,9 @@
     if (session?.handoff_reason === "ffmpeg_missing") {
       return "Browser playback needs FFmpeg on your Velvet Brain. Install FFmpeg and restart it, or open this print below.";
     }
+    if (session?.handoff_reason === "hdr_on_sdr") {
+      return session.truth || "This video needs HDR output. Your browser reports an SDR display. Open this print below.";
+    }
     return session?.truth || "This print plays best in another app";
   }
 

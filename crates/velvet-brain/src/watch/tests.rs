@@ -1673,6 +1673,7 @@ fn browser_shortlist_reserves_lightest_over_cap_fallback_and_excludes_hard_vetoe
             resolution: 1080,
             codec: "AVC".into(),
             hdr: "SDR".into(),
+            bit_depth: None,
             dv_profile: None,
             audio: "AAC".into(),
             channels: "2.0".into(),

@@ -245,6 +245,8 @@ pub enum HandoffReason {
     FfmpegMissing,
     /// This print's codec, HDR/Dolby Vision format, or container needs an external player here.
     IncompatibleMedia,
+    /// The browser can decode this video but reports an SDR display.
+    HdrOnSdr,
     /// This browser lacks the playback APIs required to play this print in-browser.
     BrowserUnsupported,
     #[serde(other)]
@@ -642,6 +644,18 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<PlanPreview>(wire).unwrap(),
             ffmpeg_missing
+        );
+
+        let hdr_preview = PlanPreview {
+            lane: Some(WatchLane::Handoff),
+            handoff_reason: Some(HandoffReason::HdrOnSdr),
+            ..Default::default()
+        };
+        let wire = to_value(&hdr_preview).unwrap();
+        assert_eq!(wire["handoff_reason"], "hdr_on_sdr");
+        assert_eq!(
+            serde_json::from_value::<PlanPreview>(wire).unwrap(),
+            hdr_preview
         );
 
         let future_session: WatchSession = serde_json::from_value(json!({

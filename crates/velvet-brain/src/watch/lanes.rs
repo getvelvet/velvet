@@ -467,6 +467,11 @@ pub fn handoff_truth(screen: &ScreenCaps) -> String {
     format!("This print plays best in {player}")
 }
 
+pub fn hdr_on_sdr_truth(screen: &ScreenCaps) -> String {
+    let player = handoff_player(screen);
+    format!("This video needs HDR output. Your browser reports an SDR display. Open in {player}")
+}
+
 /// Truth line when a browser-compatible print only needs FFmpeg on Velvet Brain.
 pub fn ffmpeg_missing_truth(screen: &ScreenCaps) -> String {
     let player = handoff_player(screen);
@@ -524,17 +529,9 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
             None,
         );
     }
-    if src.is_hdr() && !screen.hdr_display {
-        return plan(
-            Lane::Sibling {
-                reason: SiblingReason::HdrOnSdr,
-            },
-            Some(HandoffReason::IncompatibleMedia),
-            handoff_truth(screen),
-            None,
-        );
-    }
-    if !video_decodes(src, screen) {
+    let hdr_on_sdr = src.is_hdr() && !screen.hdr_display;
+    let decodable = video_decodes(src, screen);
+    if !decodable && !hdr_on_sdr {
         return plan(
             Lane::Sibling {
                 reason: SiblingReason::Codec,
@@ -576,7 +573,26 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
             || main_audio.is_none_or(|codec| codec == AudioCodec::Aac))
         && (!wants_non_default_audio || !(env.ffmpeg && screen_plays_hls(screen)));
     let direct_night_ok = !night || !(env.ffmpeg && screen_plays_hls(screen));
-    if mp4_ok && direct_audio && direct_night_ok {
+    let direct = mp4_ok && direct_audio && direct_night_ok;
+    let remuxable_container = matches!(src.container, Container::Mkv | Container::Mp4);
+    let remux = env.ffmpeg && screen_plays_hls(screen) && remuxable_container;
+    // Only blame the display if enabling HDR would make this print playable.
+    if hdr_on_sdr {
+        let (reason, truth) = if decodable && (direct || remux) {
+            (HandoffReason::HdrOnSdr, hdr_on_sdr_truth(screen))
+        } else {
+            (HandoffReason::IncompatibleMedia, handoff_truth(screen))
+        };
+        return plan(
+            Lane::Sibling {
+                reason: SiblingReason::HdrOnSdr,
+            },
+            Some(reason),
+            truth,
+            None,
+        );
+    }
+    if direct {
         let via = if env.locality == Locality::Lan {
             DirectVia::Cdn
         } else {
@@ -585,8 +601,7 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
         return plan(Lane::Direct { via }, None, "Same print".into(), None);
     }
 
-    let remuxable_container = matches!(src.container, Container::Mkv | Container::Mp4);
-    if env.ffmpeg && screen_plays_hls(screen) && remuxable_container {
+    if remux {
         let video = VideoCopy {
             tag_hvc1: src.vcodec == Some(VideoCodec::Hevc),
             strip_dv: src.dv_profile == Some(7),
@@ -1047,6 +1062,43 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn hdr_output_is_the_only_missing_capability() {
+        let screen = ScreenCaps {
+            hevc: true,
+            hevc_10: Some(true),
+            ..chrome_sdr()
+        };
+        let src = mkv_hevc();
+        let env = env(Locality::Lan);
+        let blocked = plan_lane(&src, &screen, &env, false);
+        assert_eq!(blocked.handoff_reason, Some(HandoffReason::HdrOnSdr));
+        let no_decoder = plan_lane(&src, &chrome_sdr(), &env, false);
+        assert_eq!(
+            no_decoder.handoff_reason,
+            Some(HandoffReason::IncompatibleMedia)
+        );
+        let no_ffmpeg = Env {
+            ffmpeg: false,
+            ..env
+        };
+        assert_eq!(
+            plan_lane(&src, &screen, &no_ffmpeg, false).handoff_reason,
+            Some(HandoffReason::IncompatibleMedia)
+        );
+        assert_eq!(
+            blocked.truth,
+            "This video needs HDR output. Your browser reports an SDR display. Open in VLC"
+        );
+        let hdr = ScreenCaps {
+            hdr_display: true,
+            ..screen
+        };
+        let playable = plan_lane(&src, &hdr, &env, false);
+        assert!(matches!(playable.lane, Lane::Remux { .. }));
+        assert_eq!(playable.handoff_reason, None);
     }
 
     #[test]

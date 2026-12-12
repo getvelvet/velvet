@@ -615,6 +615,29 @@ fn container_truth_overrides_and_never_erases_stronger_name_evidence() {
 }
 
 #[test]
+fn verified_video_fields_override_name_independently_and_keep_hi10p_veto() {
+    let caps = DeviceCaps {
+        has_hi10p_hw: false,
+        ..fire_tv()
+    };
+    for (name, vcodec, bit_depth) in [
+        ("Film.1080p.10bit.HEVC", Some(TruthCodec::Avc), 0),
+        ("Film.1080p.x264", None, 10),
+    ] {
+        let signal = with_truth(ContainerTruth {
+            vcodec,
+            bit_depth,
+            ..Default::default()
+        });
+        let mut rows = [candidate(0, name, GB)];
+        rank_candidates_v2(&mut rows, &caps, &movie(), &[signal]);
+        assert_eq!(rows[0].parsed.codec, "AVC");
+        assert_eq!(rows[0].parsed.bit_depth, Some(10));
+        assert_ne!(rows[0].veto & VETO_HI10P_NO_HW_DECODE, 0);
+    }
+}
+
+#[test]
 fn dynamic_range_fit_follows_the_display() {
     let fire = fire_tv();
     let room = movie();

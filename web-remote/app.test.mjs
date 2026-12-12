@@ -6604,6 +6604,15 @@ test("Media Server test feedback shows safety/format limit hint for size cap fai
   assert.match(byClass(add.testSlot, "slot-feedback-hint")[0]?.textContent || "", /online and reachable/i);
 });
 
+test("Watch Here explains HDR output and preserves the suggested player", () => {
+  const { remote } = watchRemote({});
+  const handoff = { lane: "handoff", handoff_reason: "hdr_on_sdr" };
+  const truth = "This video needs HDR output. Your browser reports an SDR display. Open in Infuse";
+  assert.equal(remote.api.handoffHoldText({ ...handoff, truth }), truth);
+  assert.equal(remote.api.handoffHoldText(handoff),
+    "This video needs HDR output. Your browser reports an SDR display. Open this print below.");
+});
+
 test("Watch Here and Diagnostics distinguish missing FFmpeg from incompatible media", async () => {
   const mkvPlan = {
     plan_id: "plan-ffmpeg",
