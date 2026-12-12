@@ -385,16 +385,21 @@ async fn scrape(host: &PluginHost, imdb: &str) -> Vec<StreamCandidate> {
         .await
 }
 
-/// The ticketed stream id of play `name` for title `imdb`.
+/// The ticketed stream id of addon `aio`'s play `name` for title `imdb`.
 async fn ticket(host: &PluginHost, imdb: &str, name: &str) -> String {
+    ticket_of(host, "aio", imdb, name).await
+}
+
+async fn ticket_of(host: &PluginHost, addon: &str, imdb: &str, name: &str) -> String {
     let streams = scrape(host, imdb).await;
     streams
         .iter()
         .find(|s| {
             PluginHost::is_playback_stream(&s.id)
+                && s.id.starts_with(&format!("{addon}:"))
                 && s.raw_title.contains(&format!("Fake.Film.{name}.mkv"))
         })
-        .unwrap_or_else(|| panic!("no ticket for {name}: {streams:#?}"))
+        .unwrap_or_else(|| panic!("no {addon} ticket for {name}: {streams:#?}"))
         .id
         .clone()
 }
@@ -526,7 +531,7 @@ async fn answers_that_are_not_a_hand_off_fail_only_their_own_link() {
 }
 
 // ---------------------------------------------------------------------------
-// A scripted public addon (no sockets)
+// Scripted public addons (no sockets)
 // ---------------------------------------------------------------------------
 
 /// Where a scripted playback link goes.
@@ -535,6 +540,8 @@ struct Scripted {
     status: u16,
     headers: Vec<(String, String)>,
     delay: Duration,
+    /// Fail in the transport instead of answering.
+    unreachable: bool,
 }
 
 impl Scripted {
@@ -543,22 +550,37 @@ impl Scripted {
             status,
             headers: Vec::new(),
             delay: Duration::ZERO,
+            unreachable: false,
         }
     }
     fn redirect(location: &str) -> Self {
         Self::status(302).header("location", location)
     }
+    fn clip(name: &str) -> Self {
+        Self::redirect(&format!("/static/{name}.mp4"))
+    }
+    fn unreachable() -> Self {
+        Self {
+            unreachable: true,
+            ..Self::status(0)
+        }
+    }
     fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+    fn after(mut self, delay: Duration) -> Self {
+        self.delay = delay;
         self
     }
 }
 
 type Script = dyn Fn(&str) -> Scripted + Send + Sync;
 
-/// A public addon at `https://aio.example.com/<ADDON_SENTINEL>`, answered
-/// from memory. For every title it lists the streams named in `names`, with
-/// links `…/play/<imdb>/<name>`; `script(name)` answers a playback link.
+/// Public addons at `https://aio.example.com/<config>`, answered from
+/// memory. For every title each lists the streams named in `names`, with
+/// links `…/<config>/play/<imdb>/<name>`; `script(name)` answers a playback
+/// link.
 #[derive(Clone)]
 struct MockAio {
     names: Arc<Vec<&'static str>>,
@@ -567,6 +589,8 @@ struct MockAio {
 }
 
 const MOCK_BASE: &str = "https://aio.example.com";
+/// The config segment of a second addon on the same host.
+const SECOND_CONFIG: &str = "SENTINELsecondCONFIG9876543210fedcba";
 
 impl MockAio {
     fn new(
@@ -580,34 +604,45 @@ impl MockAio {
         }
     }
 
-    fn secret() -> AddonSecret {
+    fn secret(config: &str) -> AddonSecret {
         AddonSecret {
-            url: format!("{MOCK_BASE}/{ADDON_SENTINEL}/manifest.json"),
+            url: format!("{MOCK_BASE}/{config}/manifest.json"),
             ..Default::default()
         }
     }
 
+    /// A host with addon `aio`, and addon `two` under another config.
     async fn host(&self) -> (PluginHost, TempDir) {
         let dir = empty_plugin_dir();
-        let host = PluginHost::load_from_dir_with_transport(
-            &dir.0,
-            with_addon("aio", Self::secret()),
-            Arc::new(self.clone()),
-        )
-        .await
-        .unwrap();
+        let secrets = SecretConfig {
+            addons: [
+                ("aio".to_string(), Self::secret(ADDON_SENTINEL)),
+                ("two".to_string(), Self::secret(SECOND_CONFIG)),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let host =
+            PluginHost::load_from_dir_with_transport(&dir.0, secrets, Arc::new(self.clone()))
+                .await
+                .unwrap();
         (host, dir)
     }
 
-    /// Requests made to playback links (not scrapes or manifests).
-    fn plays(&self) -> Vec<String> {
+    /// Requests made to addon `aio`'s playback link `name` for `title`.
+    fn asked(&self, title: &str, name: &str) -> usize {
+        self.asked_of(ADDON_SENTINEL, title, name)
+    }
+
+    fn asked_of(&self, config: &str, title: &str, name: &str) -> usize {
+        let path = format!("/{config}/play/{title}/{name}");
         self.log
             .lock()
             .unwrap()
             .iter()
-            .filter(|r| r.url.path().contains("/play/"))
-            .map(|r| r.url.path().rsplit('/').next().unwrap().to_string())
-            .collect()
+            .filter(|r| r.url.path() == path)
+            .count()
     }
 
     fn hosts(&self) -> Vec<String> {
@@ -623,10 +658,10 @@ impl MockAio {
 impl HttpTransport for MockAio {
     fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
         self.log.lock().unwrap().push(req.clone());
-        let path = req.url.path().to_string();
         let own = req.url.host_str() == Some("aio.example.com");
-        let prefix = format!("/{ADDON_SENTINEL}");
-        let rest = path.strip_prefix(&prefix).unwrap_or("").to_string();
+        let mut segments = req.url.path().trim_start_matches('/').splitn(2, '/');
+        let config = segments.next().unwrap_or_default().to_string();
+        let rest = format!("/{}", segments.next().unwrap_or_default());
         let (names, script) = (self.names.clone(), self.script.clone());
         Box::pin(async move {
             if !own {
@@ -642,7 +677,7 @@ impl HttpTransport for MockAio {
                         json!({
                             "name": "[RD+] Fake AIO\n2160p",
                             "description": format!("📄 Fake.Film.{name}.mkv\n💾 20 GB"),
-                            "url": format!("{MOCK_BASE}/{ADDON_SENTINEL}/play/{imdb}/{name}"),
+                            "url": format!("{MOCK_BASE}/{config}/play/{imdb}/{name}"),
                         })
                     })
                     .collect();
@@ -658,6 +693,9 @@ impl HttpTransport for MockAio {
             {
                 let scripted = script(name);
                 tokio::time::sleep(scripted.delay).await;
+                if scripted.unreachable {
+                    return Err("connection reset".to_string());
+                }
                 return Ok(OutboundResponse {
                     status: scripted.status,
                     headers: scripted.headers,
@@ -721,17 +759,382 @@ async fn a_cached_target_is_checked_against_the_current_secrets_before_reuse() {
         move |_| Scripted::redirect(&target)
     });
     let (host, _dir) = mock.host().await;
-    let id = ticket(&host, &fresh_title(), "cdn").await;
+    let title = fresh_title();
+    let id = ticket(&host, &title, "cdn").await;
     assert_eq!(host.resolve_playback(&id).await.unwrap().direct_url, target);
     assert_eq!(host.resolve_playback(&id).await.unwrap().direct_url, target);
-    assert_eq!(mock.plays(), ["cdn"], "the second play reuses the first");
+    assert_eq!(
+        mock.asked(&title, "cdn"),
+        1,
+        "the second play reuses the first"
+    );
 
     // The same string becomes a configured credential.
     host.update_secrets(SecretConfig {
         realdebrid_api_key: Some(LATER_KEY.into()),
-        ..with_addon("aio", MockAio::secret())
+        ..with_addon("aio", MockAio::secret(ADDON_SENTINEL))
     });
     let err = host.resolve_playback(&id).await.unwrap_err();
     assert_eq!(err, PlaybackError::LeaksSecret);
     assert!(!format!("{err} {err:?}").contains(LATER_KEY));
+    assert_eq!(mock.asked(&title, "cdn"), 1, "refused without asking again");
+}
+
+// ---------------------------------------------------------------------------
+// What a failed play may cost (section 2), on a paused clock
+// ---------------------------------------------------------------------------
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// The paused clock fires timers on whole milliseconds, so a deadline is
+/// met within one of them.
+fn assert_took_the_whole_deadline(started: tokio::time::Instant, what: &str) {
+    let took = started.elapsed();
+    let deadline = velvet_plugins::PLAYBACK_TIMEOUT;
+    assert!(
+        took >= deadline && took <= deadline + Duration::from_millis(5),
+        "{what}: {took:?}"
+    );
+}
+
+fn refused(reason: Refusal) -> PlaybackError {
+    PlaybackError::Refused(reason)
+}
+
+#[tokio::test]
+async fn plays_of_one_ticket_share_a_single_attempt_and_its_answer() {
+    let mock = MockAio::new(&["gone", "cdn", "slow"], |name| match name {
+        "gone" => Scripted::clip("download_failed").after(Duration::from_millis(300)),
+        _ => Scripted::redirect(CDN).after(Duration::from_millis(300)),
+    });
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let title = fresh_title();
+
+    // Six presses while the addon is still answering: one request, and
+    // everyone gets its failure.
+    let gone = ticket(&host, &title, "gone").await;
+    let answers = futures::future::join_all((0..6).map(|_| host.resolve_playback(&gone))).await;
+    for answer in answers {
+        assert_eq!(answer.unwrap_err(), refused(Refusal::SourceGone));
+    }
+    assert_eq!(mock.asked(&title, "gone"), 1);
+
+    // The same for a play that works.
+    let cdn = ticket(&host, &title, "cdn").await;
+    let answers = futures::future::join_all((0..6).map(|_| host.resolve_playback(&cdn))).await;
+    for answer in answers {
+        assert_eq!(answer.unwrap().direct_url, CDN);
+    }
+    assert_eq!(mock.asked(&title, "cdn"), 1);
+
+    // A caller that gives up does not cancel the attempt: the next press
+    // joins it instead of paying for another.
+    let slow = ticket(&host, &title, "slow").await;
+    let gave_up =
+        tokio::time::timeout(Duration::from_millis(50), host.resolve_playback(&slow)).await;
+    assert!(gave_up.is_err(), "still in flight");
+    assert_eq!(host.resolve_playback(&slow).await.unwrap().direct_url, CDN);
+    assert_eq!(mock.asked(&title, "slow"), 1);
+}
+
+#[tokio::test]
+async fn a_failure_is_repeated_from_memory_for_as_long_as_its_reason_says() {
+    for (name, expected, seconds) in [
+        ("clip-downloading", refused(Refusal::NotReady), 30),
+        ("clip-download_failed", refused(Refusal::SourceGone), 60),
+        ("clip-500", refused(Refusal::Failed), 60),
+        ("s404", PlaybackError::Addon(AddonError::Status(404)), 60),
+        ("lan", PlaybackError::UnsafeTarget, 60),
+        ("loop", PlaybackError::NoRedirect, 60),
+        ("clip-401", refused(Refusal::Account), 120),
+        ("clip-429", refused(Refusal::RateLimited), 120),
+    ] {
+        let mock = MockAio::new(&[name], |name| match name {
+            "s404" => Scripted::status(404),
+            "lan" => Scripted::redirect("http://192.168.77.1/f.mkv"),
+            "loop" => Scripted::redirect("#again"),
+            clip => Scripted::clip(clip.trim_start_matches("clip-")),
+        });
+        let (host, _dir) = mock.host().await;
+        tokio::time::pause();
+        let title = fresh_title();
+        let id = ticket(&host, &title, name).await;
+
+        assert_eq!(host.resolve_playback(&id).await.unwrap_err(), expected);
+        assert_eq!(mock.asked(&title, name), 1, "{name}");
+        tokio::time::advance(Duration::from_secs(seconds) - SECOND).await;
+        assert_eq!(host.resolve_playback(&id).await.unwrap_err(), expected);
+        assert_eq!(mock.asked(&title, name), 1, "{name}: answered from memory");
+        tokio::time::advance(2 * SECOND).await;
+        assert_eq!(host.resolve_playback(&id).await.unwrap_err(), expected);
+        assert_eq!(
+            mock.asked(&title, name),
+            2,
+            "{name}: asked again after {seconds} s"
+        );
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_change_lasts_as_long_as_the_ticket() {
+    let mock = MockAio::new(
+        &["usenet", "noseek", "mismatch", "action"],
+        |name| match name {
+            "usenet" => Scripted::status(206)
+                .header("content-type", "video/x-matroska")
+                .header("content-range", "bytes 0-0/21474836480"),
+            "noseek" => Scripted::status(200)
+                .header("content-type", "video/x-matroska")
+                .header("content-length", "21474836480"),
+            "mismatch" => {
+                Scripted::redirect("https://aio-internal.example.net/api/v1/usenet/stream/x/f.mkv")
+            }
+            _ => Scripted::clip("200"),
+        },
+    );
+    for (name, expected) in [
+        (
+            "usenet",
+            PlaybackError::Unsupported(Unsupported::SelfServed),
+        ),
+        (
+            "noseek",
+            PlaybackError::Unsupported(Unsupported::NotSeekable),
+        ),
+        ("mismatch", PlaybackError::BaseUrlMismatch),
+        ("action", refused(Refusal::NotAVideo)),
+    ] {
+        let (host, _dir) = mock.host().await;
+        tokio::time::pause();
+        let title = fresh_title();
+        let id = ticket(&host, &title, name).await;
+        assert_eq!(host.resolve_playback(&id).await.unwrap_err(), expected);
+        // Five hours on (tickets live six), the addon is still not asked.
+        tokio::time::advance(Duration::from_secs(5 * 60 * 60)).await;
+        assert_eq!(host.resolve_playback(&id).await.unwrap_err(), expected);
+        assert_eq!(mock.asked(&title, name), 1, "{name}");
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limited_addon_cools_down_and_only_its_unresolved_links_wait() {
+    for (retry_after, cool_down) in [
+        (None, 30),
+        (Some("120"), 120),
+        // Clamped to 10-300 s.
+        (Some("1"), 10),
+        (Some("86400"), 300),
+        // A date is not a number of seconds: the default applies.
+        (Some("Wed, 21 Oct 2026 07:28:00 GMT"), 30),
+    ] {
+        let mock = MockAio::new(&["limited", "cdn", "earlier"], move |name| match name {
+            "limited" => match retry_after {
+                Some(value) => Scripted::status(429).header("retry-after", value),
+                None => Scripted::status(429),
+            },
+            _ => Scripted::redirect(CDN),
+        });
+        let (host, _dir) = mock.host().await;
+        tokio::time::pause();
+        let (title, other_title) = (fresh_title(), fresh_title());
+        let earlier = ticket(&host, &title, "earlier").await;
+        let limited = ticket(&host, &title, "limited").await;
+        // Another title, so only the cool-down can hold it back.
+        let waiting = ticket(&host, &other_title, "cdn").await;
+        let neighbour = ticket_of(&host, "two", &other_title, "cdn").await;
+
+        host.resolve_playback(&earlier).await.unwrap();
+        assert_eq!(
+            host.resolve_playback(&limited).await.unwrap_err(),
+            refused(Refusal::RateLimited)
+        );
+
+        // The addon's unresolved links answer here, without asking it.
+        assert_eq!(
+            host.resolve_playback(&waiting).await.unwrap_err(),
+            refused(Refusal::RateLimited),
+            "{retry_after:?}"
+        );
+        assert_eq!(mock.asked(&other_title, "cdn"), 0);
+        // A link resolved before the limit still plays, and another addon
+        // is not involved.
+        assert_eq!(
+            host.resolve_playback(&earlier).await.unwrap().direct_url,
+            CDN
+        );
+        assert_eq!(
+            host.resolve_playback(&neighbour).await.unwrap().direct_url,
+            CDN
+        );
+
+        tokio::time::advance(Duration::from_secs(cool_down) - SECOND).await;
+        assert_eq!(
+            host.resolve_playback(&waiting).await.unwrap_err(),
+            refused(Refusal::RateLimited),
+            "{retry_after:?}: still cooling down"
+        );
+        assert_eq!(mock.asked(&other_title, "cdn"), 0);
+        tokio::time::advance(2 * SECOND).await;
+        assert_eq!(
+            host.resolve_playback(&waiting).await.unwrap().direct_url,
+            CDN,
+            "{retry_after:?}: asked again after {cool_down} s"
+        );
+        assert_eq!(mock.asked(&other_title, "cdn"), 1);
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn a_third_failing_play_of_one_title_is_answered_without_asking_the_addon() {
+    let mock = MockAio::new(
+        &["gone1", "gone2", "gone3", "cdn", "earlier"],
+        |name| match name {
+            "cdn" | "earlier" => Scripted::redirect(CDN),
+            _ => Scripted::clip("download_failed"),
+        },
+    );
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let (title, other_title) = (fresh_title(), fresh_title());
+    let earlier = ticket(&host, &title, "earlier").await;
+    let gone: Vec<String> = futures::future::join_all(
+        ["gone1", "gone2", "gone3"].map(|name| ticket(&host, &title, name)),
+    )
+    .await;
+    let cdn = ticket(&host, &title, "cdn").await;
+    let gone = |n: usize| host.resolve_playback(&gone[n - 1]);
+    host.resolve_playback(&earlier).await.unwrap();
+
+    // Two dead releases, a minute apart.
+    assert_eq!(gone(1).await.unwrap_err(), refused(Refusal::SourceGone));
+    tokio::time::advance(60 * SECOND).await;
+    assert_eq!(gone(2).await.unwrap_err(), refused(Refusal::SourceGone));
+
+    // The third source of this title, and any other, is answered locally.
+    let paused = gone(3).await.unwrap_err();
+    assert_eq!(paused, PlaybackError::RetryPaused);
+    assert!(!format!("{paused} {paused:?}").contains(ADDON_SENTINEL));
+    assert_eq!(
+        host.resolve_playback(&cdn).await.unwrap_err(),
+        PlaybackError::RetryPaused
+    );
+    assert_eq!(mock.asked(&title, "gone3") + mock.asked(&title, "cdn"), 0);
+    // What is already known is still said or played: the pause only stops
+    // new requests to the addon.
+    tokio::time::advance(30 * SECOND).await;
+    assert_eq!(gone(2).await.unwrap_err(), refused(Refusal::SourceGone));
+    assert_eq!(
+        host.resolve_playback(&earlier).await.unwrap().direct_url,
+        CDN
+    );
+    // Another title from this addon, and this title from another addon,
+    // are not paused.
+    let elsewhere = ticket(&host, &other_title, "cdn").await;
+    assert_eq!(
+        host.resolve_playback(&elsewhere).await.unwrap().direct_url,
+        CDN
+    );
+    let neighbour = ticket_of(&host, "two", &title, "cdn").await;
+    assert_eq!(
+        host.resolve_playback(&neighbour).await.unwrap().direct_url,
+        CDN
+    );
+
+    // Just inside five minutes of the first failure: still paused.
+    tokio::time::advance(208 * SECOND).await; // 4 min 58 s after the first
+    assert_eq!(gone(3).await.unwrap_err(), PlaybackError::RetryPaused);
+    assert_eq!(mock.asked(&title, "gone3"), 0);
+    // The first failure leaves the window: one more resolve is allowed. It
+    // fails too, which makes two inside the window again.
+    tokio::time::advance(4 * SECOND).await; // 5 min 2 s after the first
+    assert_eq!(gone(3).await.unwrap_err(), refused(Refusal::SourceGone));
+    assert_eq!(mock.asked(&title, "gone3"), 1);
+    assert_eq!(
+        host.resolve_playback(&cdn).await.unwrap_err(),
+        PlaybackError::RetryPaused
+    );
+    // And once the second has left it too, the working source plays.
+    tokio::time::advance(60 * SECOND).await;
+    assert_eq!(host.resolve_playback(&cdn).await.unwrap().direct_url, CDN);
+}
+
+#[tokio::test]
+async fn a_timed_out_resolve_spends_the_budget_and_a_network_error_does_not() {
+    let mock = MockAio::new(
+        &["slow1", "slow2", "cdn", "down1", "down2", "down3"],
+        |name| match name {
+            "cdn" => Scripted::redirect(CDN),
+            down if down.starts_with("down") => Scripted::unreachable(),
+            _ => Scripted::redirect(CDN).after(Duration::from_secs(3600)),
+        },
+    );
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+
+    // An addon that does not answer by the deadline is "not ready", at the
+    // deadline. Two of those for one title pause it.
+    let title = fresh_title();
+    for name in ["slow1", "slow2"] {
+        let id = ticket(&host, &title, name).await;
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            host.resolve_playback(&id).await.unwrap_err(),
+            refused(Refusal::NotReady)
+        );
+        assert_took_the_whole_deadline(started, name);
+    }
+    let cdn = ticket(&host, &title, "cdn").await;
+    assert_eq!(
+        host.resolve_playback(&cdn).await.unwrap_err(),
+        PlaybackError::RetryPaused
+    );
+    assert_eq!(mock.asked(&title, "cdn"), 0);
+
+    // Requests that never reached the addon say nothing about the title:
+    // they are not remembered and do not count.
+    let title = fresh_title();
+    for name in ["down1", "down2", "down3", "down1"] {
+        let id = ticket(&host, &title, name).await;
+        assert_eq!(
+            host.resolve_playback(&id).await.unwrap_err(),
+            PlaybackError::Addon(AddonError::Network)
+        );
+    }
+    assert_eq!(mock.asked(&title, "down1"), 2, "asked again each time");
+    let cdn = ticket(&host, &title, "cdn").await;
+    assert_eq!(host.resolve_playback(&cdn).await.unwrap().direct_url, CDN);
+}
+
+#[tokio::test]
+async fn with_every_resolve_slot_taken_a_play_still_gets_an_answer_by_the_deadline() {
+    let mock = MockAio::new(&["slow"], |_| {
+        Scripted::redirect(CDN).after(Duration::from_secs(3600))
+    });
+    let (host, _dir) = mock.host().await;
+    tokio::time::pause();
+    let slots = velvet_plugins::MAX_CONCURRENT_PLAYBACK_RESOLVES;
+    let titles: Vec<String> = (0..slots + 1).map(|_| fresh_title()).collect();
+    let mut ids = Vec::new();
+    for title in &titles {
+        ids.push(ticket(&host, title, "slow").await);
+    }
+
+    let started = tokio::time::Instant::now();
+    let answers = futures::future::join_all(ids.iter().map(|id| host.resolve_playback(id))).await;
+    assert_took_the_whole_deadline(started, "the wait for a slot shares the one deadline");
+    let errors: Vec<PlaybackError> = answers.into_iter().map(|a| a.unwrap_err()).collect();
+    assert_eq!(errors[..slots], vec![refused(Refusal::NotReady); slots]);
+    // The play that never got a slot never reached the addon: the brain
+    // was busy, which is not held against the link or the title.
+    assert_eq!(errors[slots], PlaybackError::Busy);
+    assert_eq!(mock.asked(&titles[slots], "slow"), 0);
+    assert_eq!(
+        host.resolve_playback(&ids[slots]).await.unwrap_err(),
+        refused(Refusal::NotReady)
+    );
+    assert_eq!(mock.asked(&titles[slots], "slow"), 1);
 }

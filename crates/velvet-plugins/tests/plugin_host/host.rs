@@ -2473,7 +2473,8 @@ async fn a_redirect_carrying_a_decoded_config_credential_is_refused() {
         host.resolve_playback(&ticket.id).await.unwrap_err(),
         velvet_plugins::PlaybackError::LeaksSecret
     );
-    // Refused before caching: asking again checks again.
+    // A refusal is never kept as something to play: asking again refuses
+    // again.
     assert_eq!(
         host.resolve_playback(&ticket.id).await.unwrap_err(),
         velvet_plugins::PlaybackError::LeaksSecret

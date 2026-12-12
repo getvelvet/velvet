@@ -1917,10 +1917,39 @@ pub(crate) struct TicketEntry {
     pub(crate) url: Url,
     pub(crate) filename: Option<String>,
     pub(crate) size_bytes: Option<u64>,
-    /// Single-flight + short cache of the resolved redirect target, so TV
-    /// retries and repeated presses don't re-hit the addon.
-    pub(crate) resolved: Arc<tokio::sync::Mutex<Option<(Url, std::time::Instant)>>>,
+    /// The title this link was last scraped for (the addon's own
+    /// `<type>/<id>` for it). Failed plays are budgeted per addon and title.
+    pub(crate) title: Arc<str>,
+    /// What this ticket's last play left behind: the one attempt in
+    /// flight, the file to reuse, or the failure to repeat. Shared by every
+    /// copy of the entry, so TV retries and repeated presses never ask the
+    /// addon twice.
+    pub(crate) play: Arc<std::sync::Mutex<TicketPlay>>,
     created: std::time::Instant,
+}
+
+/// The answer one play attempt shares with every play that joined it.
+pub(crate) type PlayAnswer = Result<Url, PlaybackError>;
+
+/// What a ticket's last play left behind. Secret (may hold a URL).
+#[derive(Default)]
+pub(crate) enum TicketPlay {
+    #[default]
+    Idle,
+    /// An attempt is running. Plays that arrive now wait for its answer,
+    /// its failure included, instead of starting another.
+    Flying(tokio::sync::watch::Receiver<Option<PlayAnswer>>),
+    /// The file to hand out, reused for a few minutes.
+    Resolved {
+        target: Url,
+        at: tokio::time::Instant,
+    },
+    /// The failure to repeat without asking the addon again, until `until`
+    /// (`None`: as long as the ticket lives).
+    Failed {
+        error: PlaybackError,
+        until: Option<tokio::time::Instant>,
+    },
 }
 
 impl std::fmt::Debug for TicketEntry {
@@ -2028,8 +2057,14 @@ impl PlaybackTickets {
         }
     }
 
-    /// The ticket id for `link` (minting or refreshing its entry).
-    pub(crate) fn mint(&mut self, addon: &StremioAddon, link: &PlaybackLink) -> String {
+    /// The ticket id for `link` (minting or refreshing its entry), scraped
+    /// for `title`.
+    pub(crate) fn mint(
+        &mut self,
+        addon: &StremioAddon,
+        link: &PlaybackLink,
+        title: &Arc<str>,
+    ) -> String {
         let base = addon.url.secret_str();
         let mac = hmac_sha256(
             &self.key,
@@ -2042,7 +2077,10 @@ impl PlaybackTickets {
         let ticket: String = mac[..16].iter().map(|b| format!("{b:02x}")).collect();
         let now = std::time::Instant::now();
         match self.entries.get_mut(&ticket) {
-            Some(entry) => entry.created = now,
+            Some(entry) => {
+                entry.created = now;
+                entry.title = title.clone();
+            }
             None => {
                 let addon_base = self
                     .entries
@@ -2058,7 +2096,8 @@ impl PlaybackTickets {
                         url: link.url.clone(),
                         filename: link.raw.filename.clone(),
                         size_bytes: link.raw.size_bytes,
-                        resolved: Default::default(),
+                        title: title.clone(),
+                        play: Default::default(),
                         created: now,
                     },
                 );
@@ -2133,6 +2172,9 @@ pub enum PlaybackError {
     LeaksSecret,
     /// Too many playback resolutions are already in flight.
     Busy,
+    /// This addon just failed twice for this title: further resolves for
+    /// the pair are answered here, without asking the addon, for a while.
+    RetryPaused,
     Addon(AddonError),
 }
 
@@ -2170,6 +2212,9 @@ impl std::fmt::Display for PlaybackError {
                 "the addon's playback link would expose its key; Velvet will not hand it out",
             ),
             Self::Busy => f.write_str("too many addon streams are starting at once; try again"),
+            Self::RetryPaused => f.write_str(
+                "this addon just failed twice for this title; retries are paused for a few minutes",
+            ),
             Self::Addon(err) => write!(f, "addon playback failed: {err}"),
         }
     }
@@ -2184,6 +2229,168 @@ impl PlaybackError {
             Self::Addon(err) => Self::Addon(err.for_remote()),
             other => other,
         }
+    }
+
+    /// How long a ticket repeats this failure without asking the addon
+    /// again. `None` for failures that say nothing about the link: the
+    /// request never reached the addon, or never got an answer back.
+    ///
+    /// A failure that is remembered is also one the addon was asked for,
+    /// which may have cost a download: it counts against the title's
+    /// budget ([`PlaybackLimits`]). Network errors and expired tickets do
+    /// not.
+    pub(crate) fn memory(self) -> Option<FailureMemory> {
+        use FailureMemory::{For, TicketLife};
+        match self {
+            // The addon may be done fetching soon.
+            Self::Refused(Refusal::NotReady) => Some(For(Duration::from_secs(30))),
+            // The addon's answer for this link, as far as it can be told.
+            Self::Refused(Refusal::SourceGone | Refusal::Failed)
+            | Self::NoRedirect
+            | Self::UnsafeTarget
+            | Self::LeaksSecret
+            | Self::Addon(AddonError::Status(_)) => Some(For(Duration::from_secs(60))),
+            Self::Refused(Refusal::Account | Refusal::RateLimited) => {
+                Some(For(Duration::from_secs(120)))
+            }
+            // Nothing about these can change while the ticket lives.
+            Self::Refused(Refusal::NotAVideo) | Self::Unsupported(_) | Self::BaseUrlMismatch => {
+                Some(TicketLife)
+            }
+            Self::Expired
+            | Self::AddonChanged
+            | Self::Busy
+            | Self::RetryPaused
+            | Self::Addon(_) => None,
+        }
+    }
+}
+
+/// How long a failed play is remembered on its ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureMemory {
+    For(Duration),
+    TicketLife,
+}
+
+/// A rate-limited addon's unresolved tickets answer locally for this long
+/// when the addon named no `Retry-After`.
+const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(30);
+/// Bounds on an upstream `Retry-After`.
+const MIN_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(10);
+const MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(300);
+/// Refused or timed-out resolves allowed for one title from one addon
+/// inside [`RETRY_BUDGET_WINDOW`].
+const RETRY_BUDGET: usize = 2;
+const RETRY_BUDGET_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// Upper bound on budgeted `(addon, title)` pairs (stalest dropped first).
+const MAX_BUDGET_ENTRIES: usize = 4096;
+
+/// What failed plays may cost, kept per addon (by its base URL, so a
+/// re-pointed addon starts clean). One press on a dead release can cost
+/// several indexer downloads or debrid additions, and older TV apps retry
+/// blindly: the brain is the only place that can hold them back.
+///
+/// - **Cool-down.** After a rate limit, the addon's unresolved tickets
+///   answer locally until the cool-down ends.
+/// - **Budget.** After [`RETRY_BUDGET`] refused or timed-out resolves for
+///   one title inside [`RETRY_BUDGET_WINDOW`], further resolves for that
+///   title answer locally until the window passes.
+///
+/// Secret (keyed by addon base URLs).
+#[derive(Default)]
+pub(crate) struct PlaybackLimits {
+    cooldowns: std::collections::HashMap<Arc<str>, tokio::time::Instant>,
+    /// `(addon base, title)` -> when its recent resolves failed, oldest first.
+    budget: std::collections::HashMap<(Arc<str>, Arc<str>), Vec<tokio::time::Instant>>,
+}
+
+impl std::fmt::Debug for PlaybackLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaybackLimits")
+            .field("cooldowns", &self.cooldowns.len())
+            .field("budget", &self.budget.len())
+            .finish()
+    }
+}
+
+impl PlaybackLimits {
+    /// Whether a new resolve for `title` may be sent to the addon at
+    /// `base` now.
+    pub(crate) fn admit(
+        &mut self,
+        base: &Arc<str>,
+        title: &Arc<str>,
+        now: tokio::time::Instant,
+    ) -> Result<(), PlaybackError> {
+        match self.cooldowns.get(base) {
+            Some(until) if now < *until => {
+                return Err(PlaybackError::Refused(Refusal::RateLimited));
+            }
+            Some(_) => {
+                self.cooldowns.remove(base);
+            }
+            None => {}
+        }
+        let key = (base.clone(), title.clone());
+        if let Some(failures) = self.budget.get_mut(&key) {
+            failures.retain(|at| now.duration_since(*at) < RETRY_BUDGET_WINDOW);
+            if failures.len() >= RETRY_BUDGET {
+                return Err(PlaybackError::RetryPaused);
+            }
+            if failures.is_empty() {
+                self.budget.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Account for a resolve that was sent to the addon and failed with
+    /// `error`. `retry_after` is the addon's own `Retry-After`, if any.
+    pub(crate) fn record(
+        &mut self,
+        base: &Arc<str>,
+        title: &Arc<str>,
+        error: PlaybackError,
+        retry_after: Option<Duration>,
+        now: tokio::time::Instant,
+    ) {
+        if error == PlaybackError::Refused(Refusal::RateLimited) {
+            let cooldown = retry_after.map_or(DEFAULT_RATE_LIMIT_COOLDOWN, |wait| {
+                wait.clamp(MIN_RATE_LIMIT_COOLDOWN, MAX_RATE_LIMIT_COOLDOWN)
+            });
+            self.cooldowns.insert(base.clone(), now + cooldown);
+        }
+        if error.memory().is_none() {
+            return;
+        }
+        self.budget.retain(|_, failures| {
+            failures
+                .last()
+                .is_some_and(|at| now.duration_since(*at) < RETRY_BUDGET_WINDOW)
+        });
+        if self.budget.len() >= MAX_BUDGET_ENTRIES
+            && let Some(stalest) = self
+                .budget
+                .iter()
+                .min_by_key(|(_, failures)| failures.last().copied())
+                .map(|(key, _)| key.clone())
+        {
+            self.budget.remove(&stalest);
+        }
+        let failures = self
+            .budget
+            .entry((base.clone(), title.clone()))
+            .or_default();
+        failures.retain(|at| now.duration_since(*at) < RETRY_BUDGET_WINDOW);
+        failures.push(now);
+    }
+
+    /// Forget addons that are no longer configured with a base URL `live`
+    /// accepts.
+    pub(crate) fn retain(&mut self, live: impl Fn(&str) -> bool) {
+        self.cooldowns.retain(|base, _| live(base));
+        self.budget.retain(|(base, _), _| live(base));
     }
 }
 
@@ -2267,6 +2474,32 @@ fn leaks_secret(base: &Url, link: &Url, target: &Url) -> bool {
 // ---------------------------------------------------------------------------
 // Playback link classification
 // ---------------------------------------------------------------------------
+
+/// Why a playback link did not classify, plus the addon's own
+/// `Retry-After` when it answered with a rate limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClassifyFailure {
+    pub(crate) error: PlaybackError,
+    pub(crate) retry_after: Option<Duration>,
+}
+
+impl From<PlaybackError> for ClassifyFailure {
+    fn from(error: PlaybackError) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
+/// `Retry-After` as a number of seconds. An HTTP date is ignored: the
+/// default cool-down applies.
+fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
+    let value = header_values(headers, "retry-after").next()?.trim();
+    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| value.parse().ok().map(Duration::from_secs))
+        .flatten()
+}
 
 /// Where a playback link ends up.
 pub(crate) enum Classified {
@@ -2561,10 +2794,10 @@ pub(crate) async fn classify_playback(
     link: &Url,
     advertised_size: Option<u64>,
     deadline: tokio::time::Instant,
-) -> Result<Classified, PlaybackError> {
+) -> Result<Classified, ClassifyFailure> {
     let scope = link_scope(&addon.url, addon.scope, link);
     if !link_reachable(link, scope) {
-        return Err(PlaybackError::Addon(AddonError::Blocked));
+        return Err(PlaybackError::Addon(AddonError::Blocked).into());
     }
     let mut current = link.clone();
     current.set_fragment(None);
@@ -2581,16 +2814,28 @@ pub(crate) async fn classify_playback(
                     Hop::Follow(next)
                         if requested.len() > MAX_PLAYBACK_FOLLOWS || requested.contains(&next) =>
                     {
-                        return Err(PlaybackError::NoRedirect);
+                        return Err(PlaybackError::NoRedirect.into());
                     }
                     Hop::Follow(next) => current = next,
                 }
             }
-            206 => return classify_partial(addon, &current, &response.headers, advertised_size),
-            200 => return Err(classify_full(&response.headers)),
-            429 => return Err(PlaybackError::Refused(Refusal::RateLimited)),
-            401 | 403 => return Err(PlaybackError::Refused(Refusal::Account)),
-            status => return Err(PlaybackError::Addon(AddonError::Status(status))),
+            206 => {
+                return Ok(classify_partial(
+                    addon,
+                    &current,
+                    &response.headers,
+                    advertised_size,
+                )?);
+            }
+            200 => return Err(classify_full(&response.headers).into()),
+            429 => {
+                return Err(ClassifyFailure {
+                    error: PlaybackError::Refused(Refusal::RateLimited),
+                    retry_after: retry_after(&response.headers),
+                });
+            }
+            401 | 403 => return Err(PlaybackError::Refused(Refusal::Account).into()),
+            status => return Err(PlaybackError::Addon(AddonError::Status(status)).into()),
         }
     }
 }
@@ -3625,7 +3870,9 @@ mod tests {
         advertised: Option<u64>,
     ) -> Result<Classified, PlaybackError> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        classify_playback(script, addon, link, advertised, deadline).await
+        classify_playback(script, addon, link, advertised, deadline)
+            .await
+            .map_err(|failure| failure.error)
     }
 
     /// Error text and `Debug` output never carry a URL, a key or a clip name.
@@ -4273,7 +4520,7 @@ mod tests {
             classify_playback(&script, &addon, &link, None, deadline)
                 .await
                 .unwrap_err(),
-            PlaybackError::Refused(Refusal::NotReady)
+            PlaybackError::Refused(Refusal::NotReady).into()
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         // The deadline is shared by every hop: none is started after it.
@@ -4283,7 +4530,7 @@ mod tests {
             classify_playback(&script, &addon, &link, None, past)
                 .await
                 .unwrap_err(),
-            PlaybackError::Refused(Refusal::NotReady)
+            PlaybackError::Refused(Refusal::NotReady).into()
         );
         assert!(script.urls().is_empty());
     }
@@ -4441,25 +4688,36 @@ mod tests {
             .0,
             url: Url::parse("https://tio.example.org/rd/KEY/aa").unwrap(),
         };
+        let title: Arc<str> = Arc::from("movie/tt0133093");
         let mut store = PlaybackTickets::new().unwrap();
-        let first = store.mint(&addon, &link);
+        let first = store.mint(&addon, &link, &title);
         assert_eq!(first.len(), 32);
         let entry = store.get(&first).unwrap();
         assert_eq!(
-            (entry.addon_id.as_str(), entry.size_bytes),
-            ("tio", Some(1024 * 1024 * 1024))
+            (entry.addon_id.as_str(), entry.size_bytes, &*entry.title),
+            ("tio", Some(1024 * 1024 * 1024), "movie/tt0133093")
         );
         assert!(!format!("{entry:?} {store:?}").contains("KEY"));
         assert_eq!(
-            store.mint(&addon, &link),
+            store.mint(&addon, &link, &title),
             first,
             "the same link keeps its id (stable across resolves)"
         );
         assert_eq!(store.len(), 1);
+        // What a play left behind survives a re-scrape of the same link.
+        *entry.play.lock().unwrap() = TicketPlay::Failed {
+            error: PlaybackError::BaseUrlMismatch,
+            until: None,
+        };
+        store.mint(&addon, &link, &title);
+        assert!(matches!(
+            *store.get(&first).unwrap().play.lock().unwrap(),
+            TicketPlay::Failed { .. }
+        ));
         let other_store = PlaybackTickets::new().unwrap();
         let mut other_store = other_store;
         assert_ne!(
-            other_store.mint(&addon, &link),
+            other_store.mint(&addon, &link, &title),
             first,
             "ids depend on the per-boot key"
         );
@@ -4468,7 +4726,7 @@ mod tests {
             url: Url::parse(&format!("https://tio.example.org/rd/KEY/{n}")).unwrap(),
         };
         for n in 0..MAX_TICKETS + 10 {
-            store.mint(&addon, &relink(n));
+            store.mint(&addon, &relink(n), &title);
         }
         assert_eq!(store.len(), MAX_TICKETS);
         assert!(
@@ -4477,9 +4735,9 @@ mod tests {
         );
         assert!(store.get("ffffffffffffffffffffffffffffffff").is_none());
         // Refreshing a ticket keeps it alive past older ones; the base URL is shared.
-        let kept = store.mint(&addon, &relink(20));
+        let kept = store.mint(&addon, &relink(20), &title);
         for n in 0..100 {
-            store.mint(&addon, &relink(MAX_TICKETS + 100 + n));
+            store.mint(&addon, &relink(MAX_TICKETS + 100 + n), &title);
         }
         assert!(store.get(&kept).is_some());
         let bases: HashSet<*const u8> = store
@@ -4488,6 +4746,73 @@ mod tests {
             .map(|e| e.addon_base.as_ptr())
             .collect();
         assert_eq!(bases.len(), 1, "one shared copy of the addon base URL");
+    }
+
+    #[tokio::test]
+    async fn playback_limits_are_bounded_and_forget_addons_that_are_gone() {
+        let now = tokio::time::Instant::now();
+        let gone = PlaybackError::Refused(Refusal::SourceGone);
+        let base: Arc<str> = Arc::from("https://aio.example.com/SECRETCONFIG");
+        let other: Arc<str> = Arc::from("https://other.example.com/SECRETCONFIG");
+        let title = |n: usize| -> Arc<str> { Arc::from(format!("movie/tt{n:07}")) };
+        let mut limits = PlaybackLimits::default();
+
+        // Far more failing titles than the store keeps: the stalest go.
+        for n in 0..MAX_BUDGET_ENTRIES + 50 {
+            limits.record(
+                &base,
+                &title(n),
+                gone,
+                None,
+                now + Duration::from_millis(n as u64),
+            );
+        }
+        assert_eq!(limits.budget.len(), MAX_BUDGET_ENTRIES);
+        assert!(!format!("{limits:?}").contains("SECRETCONFIG"));
+
+        // Two failures pause a title; a network error never does.
+        let late = now + Duration::from_secs(10);
+        let paused = title(MAX_BUDGET_ENTRIES + 49);
+        assert_eq!(limits.admit(&base, &paused, late), Ok(()));
+        limits.record(&base, &paused, gone, None, late);
+        assert_eq!(
+            limits.admit(&base, &paused, late),
+            Err(PlaybackError::RetryPaused)
+        );
+        let flaky = title(usize::MAX / 2);
+        for _ in 0..5 {
+            limits.record(
+                &other,
+                &flaky,
+                PlaybackError::Addon(AddonError::Network),
+                None,
+                late,
+            );
+        }
+        assert_eq!(limits.admit(&other, &flaky, late), Ok(()));
+
+        // A rate limit cools the whole addon down, within 10-300 s.
+        let limited = PlaybackError::Refused(Refusal::RateLimited);
+        limits.record(
+            &other,
+            &flaky,
+            limited,
+            Some(Duration::from_secs(3600)),
+            late,
+        );
+        assert_eq!(
+            limits.admit(&other, &title(1), late + Duration::from_secs(299)),
+            Err(limited)
+        );
+        assert_eq!(
+            limits.admit(&other, &title(1), late + Duration::from_secs(300)),
+            Ok(())
+        );
+
+        // An addon that was removed or re-pointed starts clean.
+        limits.retain(|live| live == &*other);
+        assert_eq!(limits.admit(&base, &paused, late), Ok(()));
+        assert!(limits.budget.keys().all(|(b, _)| *b == other));
     }
 
     #[test]

@@ -35,5 +35,8 @@ libc = "0.2"
 
 [dev-dependencies]
 serde_json.workspace = true
+# A paused clock for the playback cost limits (failure memory, cool-down,
+# retry budget), whose windows run to five minutes.
+tokio = { workspace = true, features = ["test-util"] }
 # Captures logs in tests to prove addon URLs never reach them.
 tracing-subscriber.workspace = true

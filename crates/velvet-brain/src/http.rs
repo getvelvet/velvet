@@ -2134,6 +2134,11 @@ fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
             "ADDON_RATE_LIMITED",
             "The addon or its provider hit a limit.",
         ),
+        PlaybackError::RetryPaused => coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ADDON_RETRY_PAUSED",
+            "This addon just failed twice for this title. Velvet paused retries for a few minutes.",
+        ),
         PlaybackError::Refused(Refusal::Account) => coded(
             StatusCode::BAD_GATEWAY,
             "ADDON_ACCOUNT",
@@ -5808,6 +5813,14 @@ mod tests {
                 429,
                 "ADDON_RATE_LIMITED",
                 Some("The addon or its provider hit a limit."),
+            ),
+            (
+                E::RetryPaused,
+                429,
+                "ADDON_RETRY_PAUSED",
+                Some(
+                    "This addon just failed twice for this title. Velvet paused retries for a few minutes.",
+                ),
             ),
             (
                 E::Refused(Refusal::Account),
