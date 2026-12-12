@@ -83,6 +83,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 - **Rust workspace (`crates/`):**
   - [`rust-toolchain.toml`](../rust-toolchain.toml) pins Rust `1.99` with Clippy and rustfmt, matching CI. The workspace MSRV is Rust `>= 1.97` (edition 2024, Wasmtime 51).
   - A host C compiler (`cc`) for compiling `crates/velvet-ranker`.
+  - For `./scripts/verify.sh --cross`, install the Rust targets you want to check with `rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin`. Windows GNU builds use `windres` for Turso’s version resource. The verifier also accepts `x86_64-w64-mingw32-windres`, `llvm-windres` or the LLVM tools from an installed Android NDK.
   - **Goose is NOT required** unless you are editing [`crates/velvet-ranker/goose/ranker.goose`](../crates/velvet-ranker/goose/ranker.goose). The emitted C kernel ([`crates/velvet-ranker/generated/ranker_goose.c`](../crates/velvet-ranker/generated/ranker_goose.c)) is checked in and compiled directly by `cc`. See [`crates/velvet-ranker/goose/BUILD.md`](../crates/velvet-ranker/goose/BUILD.md) for regeneration steps.
 - **TV UI engine (`client-tv/engine`):**
   - Zig `0.17.1`.
@@ -100,6 +101,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 - **LG webOS (`client-tv/webos`):** Zig 0.17.1 builds the Wasm cores, and Node.js runs the shell and Wasm tests. No TV or LG SDK is required for these tests.
 - **Cross-layer contract checks (`scripts/check-contracts.py`):**
   - Python 3 with `PyYAML` (`python3 -m pip install pyyaml` or your distro's `python3-yaml` / `python-yaml` package).
+  - To inspect Android libraries, the verifier can use the NDK’s `llvm-nm` and `llvm-readelf`. Set `ANDROID_NDK_HOME` for a custom NDK location. The usual Android SDK directories are detected automatically.
 
 ---
 
