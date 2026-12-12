@@ -113,6 +113,8 @@ struct ProgressiveSpan {
     max_len: u64,
     buf: Mutex<SpanBuffer>,
     progress_tx: watch::Sender<SpanProgress>,
+    // The sender lives exactly as long as this span, even before the worker subscribes.
+    cancel_tx: watch::Sender<bool>,
 }
 
 impl ProgressiveSpan {
@@ -137,6 +139,7 @@ impl ProgressiveSpan {
                 failed: false,
             }),
             progress_tx,
+            cancel_tx: watch::channel(false).0,
         })
     }
 
@@ -205,7 +208,16 @@ impl ProgressiveSpan {
         self.progress_tx.send_replace(snap);
     }
 
+    fn cancel(&self) {
+        self.cancel_tx.send_replace(true);
+        let progress = self.progress();
+        if !progress.done {
+            self.finish(progress.bytes_ready == 0);
+        }
+    }
+
     fn clear(&self) {
+        self.cancel_tx.send_replace(true);
         let snap = {
             let mut g = self.buf.lock().expect("span lock");
             g.chunks.clear();
@@ -276,8 +288,6 @@ struct IgnitionSession {
     total_size: AtomicU64,
     primary: Mutex<Option<Arc<ProgressiveSpan>>>,
     cues: Mutex<Option<Arc<ProgressiveSpan>>>,
-    /// Aborts unused primary prefetch the instant a non-overlapping resume/seek arrives.
-    primary_cancel: watch::Sender<bool>,
     /// Parallel-range sliding-window read-ahead lane (opt-in via `[playback.readahead]`).
     lane: Arc<PlaybackLane>,
 }
@@ -298,9 +308,17 @@ impl IgnitionSession {
         self.primary.lock().expect("ignition primary lock").clone()
     }
 
-    fn set_cues(&self, span: Option<Arc<ProgressiveSpan>>) {
-        let mut g = self.cues.lock().expect("ignition cues lock");
-        *g = span;
+    fn replace_cues(&self, span: Arc<ProgressiveSpan>) -> bool {
+        let mut slot = self.cues.lock().expect("ignition cues lock");
+        // Eviction removes the primary before clearing this slot. A late SeekHead
+        // must not restart a fetch after the session has been evicted.
+        if self.get_primary().is_none() {
+            return false;
+        }
+        if let Some(previous) = slot.replace(span) {
+            previous.cancel();
+        }
+        true
     }
 
     fn get_cues(&self) -> Option<Arc<ProgressiveSpan>> {
@@ -308,17 +326,12 @@ impl IgnitionSession {
     }
 
     fn cancel_primary_prefetch(&self) {
-        let _ = self.primary_cancel.send(true);
         if let Some(span) = self.get_primary() {
-            let p = span.progress();
-            if !p.done {
-                span.finish(p.bytes_ready == 0);
-            }
+            span.cancel();
         }
     }
 
     fn clear_prefetch_buffers(&self) {
-        let _ = self.primary_cancel.send(true);
         if let Some(span) = self.primary.lock().expect("ignition primary lock").take() {
             span.clear();
         }
@@ -506,7 +519,6 @@ impl LanIgnitionService {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let safe_name = sanitize_filename(filename, &upstream_url);
         let content_type = content_type_for_name(&safe_name);
-        let (primary_cancel, _) = watch::channel(false);
 
         let initial_total = size_bytes.filter(|&s| s > 0);
         let is_resume = hint.start_secs.is_some_and(|s| s > 0.5);
@@ -568,7 +580,6 @@ impl LanIgnitionService {
             total_size: AtomicU64::new(initial_total.unwrap_or(0)),
             primary: Mutex::new(Some(primary_span.clone())),
             cues: Mutex::new(initial_cues_span.clone()),
-            primary_cancel,
             lane,
         });
 
@@ -630,49 +641,21 @@ impl LanIgnitionService {
             session.clear_prefetch_buffers();
             return;
         };
-        let client = self.upstream.client(session.allow_private).clone();
-        let headers = session.upstream_headers.clone();
-        let cancel_rx = session.primary_cancel.subscribe();
-        let shutdown_rx = self.shutdown_tx.subscribe();
-
-        // Spawn speculative EOF Cues task immediately ONLY for cold mid-movie resumes (where Cues
-        // is on the critical path before seeking). For 0:00 opens, deferring Cues until 512 KiB of
-        // the primary span have landed gives 100% of t=0 WAN bandwidth to Frame 0!
-        let spec_cues_task = initial_cues_span.as_ref().map(|cues_span| {
-            let c_client = client.clone();
-            let c_url = url.clone();
-            let c_headers = headers.clone();
-            let c_sess = session.clone();
-            let c_span = cues_span.clone();
-            let c_cancel = watch::channel(false).1;
-            let c_shut = shutdown_rx.clone();
+        let spawn_fetch = |span: Arc<ProgressiveSpan>| {
+            let client = self.upstream.client(session.allow_private).clone();
+            let url = url.clone();
+            let session = session.clone();
+            let shutdown = self.shutdown_tx.subscribe();
             tokio::spawn(async move {
-                stream_into_span(
-                    &c_client, &c_url, &c_headers, &c_sess, &c_span, c_cancel, c_shut,
-                )
-                .await;
+                stream_into_span(&client, &url, &session, &span, shutdown).await;
             })
-        });
+        };
 
-        // Launch the primary cut-through span (0..4.5 MiB, skip_head_bytes..+4.5 MiB,
-        // resume_byte_offset..+4.5 MiB, or 0..512 KiB for cold resume).
-        let p_client = client.clone();
-        let p_url = url.clone();
-        let p_headers = headers.clone();
-        let p_sess = session.clone();
-        let p_span = primary_span.clone();
-        let p_shut = shutdown_rx.clone();
-        let primary_task = tokio::spawn(async move {
-            stream_into_span(
-                &p_client, &p_url, &p_headers, &p_sess, &p_span, cancel_rx, p_shut,
-            )
-            .await;
-        });
+        // A cold resume needs Cues immediately. Fresh starts give the first
+        // 512 KiB to the primary, then fetch the exact offset from SeekHead.
+        let mut cues_task = initial_cues_span.clone().map(spawn_fetch);
+        let primary_task = spawn_fetch(primary_span.clone());
 
-        // For cold starts that begin at offset 0 (no capsule), wait until the first 512 KiB
-        // (or EOF) arrive in `primary_span`, then inspect SeekHead for the exact EOF `Cues` offset
-        // and prefetch `Cues` in the background so post-first-frame Cues or legacy clients hit RAM.
-        let mut exact_cues_task = None;
         if primary_span.start_offset == 0 && hint.resume_byte_offset.is_none() {
             let mut rx = primary_span.progress_tx.subscribe();
             let head_probe_target = HEAD_STRIPE0_LEN.min(primary_span.max_len);
@@ -698,55 +681,31 @@ impl LanIgnitionService {
                         cues_at >= s.start_offset && cues_at < s.start_offset + s.max_len
                     });
                     if !covered_by_spec {
-                        if let Some(h) = &spec_cues_task {
-                            h.abort();
-                        }
                         let cues_len = CUES_PREFETCH_MAX.min(total - cues_at);
-                        let cues_span = ProgressiveSpan::new(cues_at, cues_len, Some(total));
-                        session.set_cues(Some(cues_span.clone()));
-                        let c_client = client.clone();
-                        let c_url = url.clone();
-                        let c_headers = headers.clone();
-                        let c_sess = session.clone();
-                        let c_cancel = watch::channel(false).1;
-                        let c_shut = shutdown_rx.clone();
-                        exact_cues_task = Some(tokio::spawn(async move {
-                            stream_into_span(
-                                &c_client,
-                                &c_url,
-                                &c_headers,
-                                &c_sess,
-                                &c_span_wrap(cues_span),
-                                c_cancel,
-                                c_shut,
-                            )
-                            .await;
-                        }));
+                        let cues = ProgressiveSpan::new(cues_at, cues_len, Some(total));
+                        if session.replace_cues(cues.clone()) {
+                            cues_task = Some(spawn_fetch(cues));
+                        }
                     }
                 }
             }
         }
 
         let _ = primary_task.await;
-        if let Some(task) = exact_cues_task {
-            let _ = task.await;
-        } else if let Some(task) = spec_cues_task {
+        if let Some(task) = cues_task {
             let _ = task.await;
         }
 
         // Release ignition RAM buffers once playback has started and stabilized; the token itself
         // stays alive for 6 hours of scrubbing/seeking.
-        let evict_session = session.clone();
+        let evict_session = Arc::downgrade(&session);
         tokio::spawn(async move {
             tokio::time::sleep(PREFETCH_BUFFER_TTL).await;
-            evict_session.clear_prefetch_buffers();
+            if let Some(session) = evict_session.upgrade() {
+                session.clear_prefetch_buffers();
+            }
         });
     }
-}
-
-#[inline]
-fn c_span_wrap(span: Arc<ProgressiveSpan>) -> Arc<ProgressiveSpan> {
-    span
 }
 
 pub fn media_routes() -> Router<Arc<BrainState>> {
@@ -1215,12 +1174,11 @@ async fn try_serve_from_span_inner(
 async fn stream_into_span(
     client: &reqwest::Client,
     url: &reqwest::Url,
-    headers: &[(String, String)],
     session: &IgnitionSession,
     span: &ProgressiveSpan,
-    mut cancel_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut cancel_rx = span.cancel_tx.subscribe();
     if *cancel_rx.borrow() || *shutdown_rx.borrow() || span.max_len == 0 {
         span.finish(true);
         return;
@@ -1228,14 +1186,14 @@ async fn stream_into_span(
     let start = span.start_offset;
     let end = start + span.max_len - 1;
     let mut req = client.get(url.clone());
-    for (k, v) in headers {
+    for (k, v) in &session.upstream_headers {
         req = req.header(k.as_str(), v.as_str());
     }
     req = req.header(header::RANGE, format!("bytes={start}-{end}"));
 
     let mut resp = tokio::select! {
         biased;
-        _ = cancel_rx.wait_for(|c| *c) => {
+        Ok(_) = cancel_rx.wait_for(|c| *c) => {
             span.finish(true);
             return;
         }
@@ -1282,7 +1240,7 @@ async fn stream_into_span(
     loop {
         let next_chunk = tokio::select! {
             biased;
-            _ = cancel_rx.wait_for(|c| *c) => {
+            Ok(_) = cancel_rx.wait_for(|c| *c) => {
                 let had_bytes = span.progress().bytes_ready > 0;
                 span.finish(!had_bytes);
                 return;
@@ -2108,5 +2066,133 @@ mod tests {
             1,
             "single upstream fetch at resume cluster with zero wasted head0"
         );
+    }
+
+    async fn assert_cues_prefetched(resume: bool) {
+        let total = 6 * 1024 * 1024;
+        let mut data = vec![0u8; total];
+        let cue_at = total - 4096;
+        if !resume {
+            // EBML, Segment with unknown size, SeekHead with a segment-relative Cues entry.
+            let mut head = b"\x1A\x45\xDF\xA3\x8B\x42\x82\x88matroska\x18\x53\x80\x67\xFF".to_vec();
+            let relative = (cue_at - head.len()) as u32;
+            head.extend_from_slice(
+                b"\x11\x4D\x9B\x74\x91\x4D\xBB\x8E\x53\xAB\x84\x1C\x53\xBB\x6B\x53\xAC\x84",
+            );
+            head.extend_from_slice(&relative.to_be_bytes());
+            head.extend_from_slice(b"\x15\x49\xA9\x66\x80\x16\x54\xAE\x6B\x80\x1F\x43\xB6\x75\xFF");
+            data[..head.len()].copy_from_slice(&head);
+            data[cue_at..cue_at + 5].copy_from_slice(b"\x1C\x53\xBB\x6B\x80");
+            assert_eq!(
+                locate_mkv_cues_offset(&data[..HEAD_STRIPE0_LEN as usize], total as u64),
+                Some(cue_at as u64)
+            );
+        }
+        let (url, hits) = start_range_fixture(Arc::new(data), None).await;
+        let svc = Arc::new(LanIgnitionService::with_enabled(true).unwrap());
+        let path = svc
+            .register_with_hint(
+                url,
+                vec![],
+                Some("movie.mkv"),
+                Some(total as u64),
+                true,
+                IgnitionHint {
+                    start_secs: resume.then_some(1800.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let session = svc.get_session(path.split('/').nth(5).unwrap()).unwrap();
+        let primary = session.get_primary().unwrap();
+        let mut rx = primary.progress_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|p| p.done))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!primary.progress().failed);
+        assert!(primary.progress().bytes_ready >= HEAD_STRIPE0_LEN);
+        let cues = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(s) = session.get_cues() {
+                    break s;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut rx = cues.progress_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|p| p.done))
+            .await
+            .unwrap()
+            .unwrap();
+        let snap = cues.progress();
+        assert_eq!(
+            snap.bytes_ready,
+            cues.max_len,
+            "failed={}, origin requests={}",
+            snap.failed,
+            hits.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_head_keeps_resume_cues_alive_until_eviction() {
+        let total = 6 * 1024 * 1024;
+        let (url, hits) = start_range_fixture(
+            Arc::new(vec![0u8; total]),
+            Some((512, Duration::from_secs(60))),
+        )
+        .await;
+        let svc = Arc::new(LanIgnitionService::with_enabled(true).unwrap());
+        let path = svc
+            .register_with_hint(
+                url,
+                vec![],
+                Some("resume.mkv"),
+                Some(total as u64),
+                true,
+                IgnitionHint {
+                    start_secs: Some(1800.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let session = svc.get_session(path.split('/').nth(5).unwrap()).unwrap();
+        let cues = session.get_cues().unwrap();
+        // No await since registration. The primary worker has not subscribed yet.
+        session.cancel_primary_prefetch();
+        let mut progress = cues.progress_tx.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            progress.wait_for(|p| p.bytes_ready >= 512),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!cues.progress().done);
+        assert_eq!(cues.cancel_tx.receiver_count(), 1);
+
+        // Drop a pending body read immediately, without waiting for its timeout.
+        session.cancel_all();
+        tokio::time::timeout(Duration::from_secs(1), cues.cancel_tx.closed())
+            .await
+            .unwrap();
+        assert!(cues.progress().failed);
+        assert_eq!(cues.progress().bytes_ready, 0);
+        assert!(!session.replace_cues(ProgressiveSpan::new(100, 10, None)));
+        assert!(session.get_cues().is_none());
+    }
+
+    #[tokio::test]
+    async fn cold_resume_fetches_speculative_tail() {
+        assert_cues_prefetched(true).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_start_fetches_known_cues() {
+        assert_cues_prefetched(false).await;
     }
 }

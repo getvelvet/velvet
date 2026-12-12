@@ -1458,7 +1458,10 @@ async fn plan_status(
     // Reconcile a dispatch nobody confirmed in time.
     if plan.commit_state.as_deref() == Some(CommitState::SentUnconfirmed.as_str())
         && let Some(record) = &record
-        && let Some(live) = record.device.as_deref().and_then(|d| state.hub.device(d))
+        && let Some(live) = record
+            .device
+            .as_deref()
+            .and_then(|d| state.hub.reported_device(d))
     {
         let landed = match record.request.intent {
             PlanIntent::Stop => live.now_playing.is_none(),
@@ -1789,5 +1792,92 @@ mod tests {
             preferred_audio_lang_for(Some("dub"), "fr", Some("ja"), true).as_deref(),
             Some("fr")
         );
+    }
+
+    fn legacy_episode(season: u16, episode: u16, position: f64) -> RemoteEvent {
+        RemoteEvent::DeviceState {
+            device_id: "lr".into(),
+            device_name: "Living Room".into(),
+            screen: "player".into(),
+            now_playing: Some(velvet_proto::NowPlayingState {
+                season: Some(season),
+                episode: Some(episode),
+                media_id: "series:77001".into(),
+                title: "The Glass Coast".into(),
+                subtitle: None,
+                position_secs: position,
+                duration_secs: 2880.0,
+                paused: false,
+                stream_badge: "HD".into(),
+                playback_id: None,
+                next_episode: None,
+                skip_offer: None,
+                audio_track: None,
+                subtitle_track: None,
+            }),
+            telemetry: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_plan_expires_when_legacy_tv_changes_episode() {
+        let hub = crate::remote::RemoteHub::default();
+        let (conn, _receiver) = hub.connect().unwrap();
+        assert!(hub.register_device(conn, velvet_proto::DeviceProfile::fire_tv_aftdct31("lr")));
+        hub.handle_event(conn, legacy_episode(1, 3, 2870.0));
+        let request = PlanRequest {
+            intent: PlanIntent::Stop,
+            to: Some("lr".into()),
+            ..Default::default()
+        };
+        let mut plan: PlanRecord =
+            serde_json::from_str(&stored(&request, false, 60).plan_json).unwrap();
+        plan.response.preconditions.room_rev = hub.device("lr").unwrap().room_rev;
+        hub.handle_event(conn, legacy_episode(1, 3, 2875.0));
+        assert!(precondition_diff(&plan, hub.device("lr").as_ref(), None).is_empty());
+        hub.handle_event(conn, legacy_episode(1, 4, 0.0));
+        let live = hub.device("lr").unwrap();
+        assert_eq!(live.now_playing.as_ref().unwrap().episode, Some(4));
+        assert!(
+            !precondition_diff(&plan, Some(&live), None).is_empty(),
+            "E3 -> E4 left room_rev at {}, E3 stop plan still valid",
+            live.room_rev
+        );
+        hub.handle_event(conn, legacy_episode(2, 4, 0.0));
+        assert_ne!(live.room_rev, hub.device("lr").unwrap().room_rev);
+    }
+
+    #[tokio::test]
+    async fn reconnect_needs_a_fresh_report_to_confirm_idle() {
+        let hub = crate::remote::RemoteHub::default();
+        let (conn, _receiver) = hub.connect().unwrap();
+        let profile = velvet_proto::DeviceProfile::fire_tv_aftdct31("lr");
+        assert!(hub.register_device(conn, profile.clone()));
+        hub.handle_event(conn, legacy_episode(1, 3, 2870.0));
+        // A capability refresh on the same connection must preserve live playback.
+        assert!(hub.register_device(conn, profile.clone()));
+        assert!(hub.reported_device("lr").unwrap().now_playing.is_some());
+        hub.disconnect(conn);
+        assert!(hub.reported_device("lr").is_none());
+        assert!(!hub.device("lr").unwrap().online);
+        let (next, _receiver2) = hub.connect().unwrap();
+        assert!(hub.register_device(next, profile));
+        let live = hub.device("lr").unwrap();
+        assert!(live.online);
+        assert!(live.now_playing.is_none() && live.screen.is_none() && live.telemetry.is_none());
+        let idle =
+            || hub.wait_for_device("lr", std::time::Duration::ZERO, |d| d.now_playing.is_none());
+        assert!(!idle().await, "registration alone cannot acknowledge Stop");
+        hub.handle_event(
+            next,
+            RemoteEvent::DeviceState {
+                device_id: "lr".into(),
+                device_name: "Living Room".into(),
+                screen: String::new(),
+                now_playing: None,
+                telemetry: None,
+            },
+        );
+        assert!(idle().await);
     }
 }
