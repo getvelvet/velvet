@@ -11,7 +11,10 @@ use velvet_db::local::{
     FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalSidecar, LocalUnit,
 };
 
-use super::{LocalLibraryConfig, RootIssue, fs_safe, matcher, probe};
+use super::{
+    LocalLibraryConfig, MATCH_STATE_MANUAL, RootIssue, fs_safe, matcher, nfo, probe, tmdb_lookup,
+};
+use crate::BrainState;
 use crate::preflight::{ProbeReport, facts_row};
 
 type DirectoryRevision = (i64, i64, i64, i64);
@@ -20,6 +23,7 @@ type DirectoryCache = HashMap<PathBuf, (DirectoryRevision, Vec<OsString>)>;
 pub struct LibraryCache {
     directories: DirectoryCache,
     rejected: HashMap<PathBuf, FileRevision>,
+    nfos: HashMap<PathBuf, (FileRevision, Option<nfo::NfoIds>)>,
 }
 
 pub type ScanCache = HashMap<String, LibraryCache>;
@@ -30,6 +34,7 @@ struct Seen {
     os_hash: Option<String>,
     report: Option<ProbeReport>,
     sidecars: Vec<LocalSidecar>,
+    nfo: nfo::FileNfoCandidates,
 }
 
 struct Walk<'a> {
@@ -49,6 +54,12 @@ struct Walk<'a> {
 #[derive(Default)]
 struct Siblings {
     sidecars: Vec<(PathBuf, FileRevision, String)>,
+    /// Exact-stem `.nfo` entries (`None` marks a conflicting case/NFC collision).
+    stem_nfos: HashMap<String, Option<nfo::NfoIds>>,
+    /// Folder-level `movie.nfo` (`Some(None)` if multiple conflicting `movie.nfo` exist).
+    movie_nfo: Option<Option<nfo::NfoIds>>,
+    /// Number of unignored video candidates seen in this directory (before probing).
+    video_candidates: usize,
     videos: Vec<Seen>,
 }
 
@@ -128,7 +139,13 @@ fn make_sidecar(path: &Path, rev: FileRevision, format: String, flags: &str) -> 
 }
 
 impl Walk<'_> {
-    fn visit(&mut self, dir: &File, relative: &Path, depth: usize) -> io::Result<()> {
+    fn visit(
+        &mut self,
+        dir: &File,
+        relative: &Path,
+        depth: usize,
+        inherited_tvshow_nfo: Option<&nfo::NfoIds>,
+    ) -> io::Result<()> {
         let before = directory_revision(dir)?;
         if depth > 128 || !self.directories.insert((before.0, before.1)) {
             return Err(io::Error::other(
@@ -153,17 +170,51 @@ impl Walk<'_> {
                 names
             }
         };
-        let mut siblings = Siblings::default();
         let mut complete = !self.incomplete.contains(relative);
+        // Inspect any `tvshow.nfo` in this directory BEFORE descending into
+        // `Season N` subdirectories so directory enumeration order never matters.
+        let mut dir_tvshow_nfo: Option<Option<nfo::NfoIds>> = None;
+        for name in &names {
+            if let Some(name_str) = name.to_str()
+                && !fs_safe::skip_entry(name_str)
+                && name_str.eq_ignore_ascii_case("tvshow.nfo")
+            {
+                let path = relative.join(name);
+                match self.inspect_nfo(dir, name, &path) {
+                    Ok(Some(ids)) if ids.valid_for_series() => match &mut dir_tvshow_nfo {
+                        None => dir_tvshow_nfo = Some(Some(ids)),
+                        Some(Some(existing)) if *existing == ids => {}
+                        Some(slot) => *slot = None,
+                    },
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.skip(&path, &error);
+                        complete = false;
+                    }
+                }
+            }
+        }
+        let dir_tvshow_nfo = dir_tvshow_nfo.flatten();
+        let mut siblings = Siblings::default();
         for name in &names {
             let path = relative.join(name);
-            if let Err(error) = self.visit_entry(dir, name, &path, depth, &mut siblings) {
+            if let Err(error) = self.visit_entry(
+                dir,
+                name,
+                &path,
+                depth,
+                dir_tvshow_nfo.as_ref(),
+                &mut siblings,
+            ) {
                 self.skip(&path, &error);
                 complete = false;
             }
         }
         let Siblings {
             sidecars,
+            stem_nfos,
+            movie_nfo,
+            video_candidates,
             mut videos,
         } = siblings;
         // Longest stem wins ("Movie.Commentary.srt" belongs to
@@ -208,6 +259,20 @@ impl Walk<'_> {
                 }
             }
         }
+        // Only apply folder-level `movie.nfo` when the directory completed cleanly
+        // and contains a single video candidate so flat multi-movie directories
+        // (even with an unreadable or rejected sibling) can never cross-contaminate.
+        let single_video_movie_nfo = (complete && video_candidates == 1 && videos.len() == 1)
+            .then(|| movie_nfo.flatten())
+            .flatten();
+        let effective_tvshow_nfo = dir_tvshow_nfo.as_ref().or(inherited_tvshow_nfo);
+        for (video, vstem) in videos.iter_mut().zip(&stems) {
+            video.nfo = nfo::FileNfoCandidates {
+                stem: stem_nfos.get(vstem).cloned().flatten(),
+                movie_folder: single_video_movie_nfo.clone(),
+                tvshow: effective_tvshow_nfo.cloned(),
+            };
+        }
         for video in &mut videos {
             video
                 .sidecars
@@ -227,18 +292,67 @@ impl Walk<'_> {
         Ok(())
     }
 
+    fn inspect_nfo(
+        &mut self,
+        dir: &File,
+        name: &OsStr,
+        path: &Path,
+    ) -> io::Result<Option<nfo::NfoIds>> {
+        let pin = match fs_safe::inspect(dir, name) {
+            Ok(pin) => pin,
+            Err(error) if error.kind() == ErrorKind::Unsupported => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let st = fs_safe::stat(&pin)?;
+        if st.kind != fs_safe::EntryKind::File {
+            return Ok(None);
+        }
+        let rev = st.revision();
+        self.read_nfo_cached(&pin, path, rev)
+    }
+
+    fn read_nfo_cached(
+        &mut self,
+        pin: &File,
+        path: &Path,
+        rev: FileRevision,
+    ) -> io::Result<Option<nfo::NfoIds>> {
+        if !(1..=nfo::MAX_NFO_BYTES).contains(&rev.size_bytes) {
+            return Ok(None);
+        }
+        if let Some((cached_rev, cached_ids)) = self.fast.nfos.get(path)
+            && *cached_rev == rev
+        {
+            let cloned = cached_ids.clone();
+            self.scanned
+                .nfos
+                .insert(path.to_path_buf(), (rev, cloned.clone()));
+            return Ok(cloned);
+        }
+        let parsed = nfo::read_nfo_pin(pin, rev)?;
+        self.scanned
+            .nfos
+            .insert(path.to_path_buf(), (rev, parsed.clone()));
+        Ok(parsed)
+    }
+
     fn visit_entry(
         &mut self,
         dir: &File,
         name: &OsStr,
         path: &Path,
         depth: usize,
+        dir_tvshow_nfo: Option<&nfo::NfoIds>,
         siblings: &mut Siblings,
     ) -> io::Result<()> {
         let Some(name_str) = name.to_str() else {
             return Ok(());
         };
         if fs_safe::skip_entry(name_str) {
+            return Ok(());
+        }
+        // `tvshow.nfo` was already inspected before descending into subdirectories.
+        if name_str.eq_ignore_ascii_case("tvshow.nfo") {
             return Ok(());
         }
         let pin = match fs_safe::inspect(dir, name) {
@@ -252,13 +366,38 @@ impl Walk<'_> {
             if fs_safe::stat(&child)?.identity() != st.identity() {
                 return Err(io::Error::other("directory changed during library scan"));
             }
-            self.visit(&child, path, depth + 1)?;
+            let inherited = matcher::is_season_folder(name_str)
+                .then_some(dir_tvshow_nfo)
+                .flatten();
+            self.visit(&child, path, depth + 1, inherited)?;
         } else if st.kind == fs_safe::EntryKind::File {
             let rev = st.revision();
             let ext = suffix(path);
             if subtitle_format(&ext) {
                 if (1..=fs_safe::MAX_SIDECAR).contains(&rev.size_bytes) {
                     siblings.sidecars.push((path.to_path_buf(), rev, ext));
+                }
+            } else if ext == "nfo" {
+                if let Some(ids) = self.read_nfo_cached(&pin, path, rev)? {
+                    if name_str.eq_ignore_ascii_case("movie.nfo") && ids.valid_for_movie() {
+                        match &mut siblings.movie_nfo {
+                            None => siblings.movie_nfo = Some(Some(ids.clone())),
+                            Some(Some(existing)) if *existing == ids => {}
+                            Some(slot) => *slot = None,
+                        }
+                    }
+                    let raw_stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default();
+                    let stem_key = fs_safe::stem_match_key(raw_stem, self.case_sensitive);
+                    match siblings.stem_nfos.get_mut(&stem_key) {
+                        None => {
+                            siblings.stem_nfos.insert(stem_key, Some(ids));
+                        }
+                        Some(Some(existing)) if *existing == ids => {}
+                        Some(slot) => *slot = None,
+                    }
                 }
             } else if matches!(
                 ext.as_str(),
@@ -276,6 +415,7 @@ impl Walk<'_> {
             ) && !ignored_video(path, rev)
             {
                 self.video_entries = true;
+                siblings.video_candidates += 1;
                 if let Some(video) = self.probe_video(&pin, path, rev)? {
                     siblings.videos.push(video);
                 }
@@ -321,6 +461,7 @@ impl Walk<'_> {
             os_hash,
             report,
             sidecars: Vec::new(),
+            nfo: nfo::FileNfoCandidates::default(),
         }))
     }
 
@@ -449,7 +590,7 @@ fn inspect_root(
     }
     walk.cache_directories = !walk.network_fs && fs_safe::dir_cache_reliable(&root);
 
-    walk.visit(&root, Path::new(""), 0)?;
+    walk.visit(&root, Path::new(""), 0, None)?;
     if !walk.video_entries && walk.incomplete.is_empty() && (populated || cfg.removable) {
         return Err(io::Error::new(
             ErrorKind::NotFound,
@@ -563,12 +704,13 @@ pub struct PreparedScopedScan {
 /// `selected_caches` only needs entries for the libraries being scanned; any
 /// unselected library's cache stays untouched in the caller.
 pub async fn prepare_scoped_scan(
-    db: &VelvetDb,
+    state: &BrainState,
     configs: Vec<LocalLibraryConfig>,
     target_ids: Option<HashSet<String>>,
     selected_caches: ScanCache,
     force: bool,
 ) -> Result<PreparedScopedScan> {
+    let db = &state.db;
     if configs.is_empty() {
         return Ok(PreparedScopedScan {
             libraries: Vec::new(),
@@ -636,6 +778,7 @@ pub async fn prepare_scoped_scan(
                 let mut fast = selected_caches.remove(&cfg.id).unwrap_or_default();
                 if force {
                     fast.directories.clear();
+                    fast.nfos.clear();
                 }
                 let root = scan_root(
                     &cfg,
@@ -774,7 +917,8 @@ pub async fn prepare_scoped_scan(
                     )
                 }
             };
-            let parsed = matcher::parse(Path::new(&seen.path), cfg.kind);
+            let mut parsed = matcher::parse(Path::new(&seen.path), cfg.kind);
+            matcher::apply_nfo(&mut parsed, &seen.nfo);
             let mut file = LocalFile {
                 file_id,
                 uid,
@@ -792,16 +936,25 @@ pub async fn prepare_scoped_scan(
                 match_state: 0,
                 missing_since: None,
             };
-            if let Some(old) = exact.filter(|old| {
+            let preserve_manual = old.is_some_and(|prev| {
+                prev.match_state == MATCH_STATE_MANUAL && prev.media_kind == parsed.kind.as_str()
+            });
+            let preserve_remount = exact.filter(|old| {
                 scan.remounted
                     && same_hash(old, seen)
                     && old.match_state != 0
                     && old.media_kind == parsed.kind.as_str()
-            }) {
-                file.tmdb_id = old.tmdb_id;
-                file.imdb_id.clone_from(&old.imdb_id);
-                file.work_id = old.work_id;
-                file.match_state = old.match_state;
+            });
+            if preserve_manual {
+                // Leave match fields cleared in `LocalFileUpdate` and skip `to_match`:
+                // `UPSERT_FILE` atomically preserves the live DB manual match (`match_state=2`)
+                // if still set (including a mid-scan re-match) and will never resurrect a
+                // manual match that was cleared mid-scan.
+            } else if let Some(preserved) = preserve_remount {
+                file.tmdb_id = preserved.tmdb_id;
+                file.imdb_id.clone_from(&preserved.imdb_id);
+                file.work_id = preserved.work_id;
+                file.match_state = preserved.match_state;
             } else {
                 to_match.push((updates.len(), matcher::identity_query(&parsed)));
             }
@@ -844,6 +997,46 @@ pub async fn prepare_scoped_scan(
     let found = db.resolve_identities(&queries).await?;
     for ((index, _), found) in to_match.iter().zip(&found) {
         matcher::apply_identity_fields(&mut updates[*index].file, found);
+    }
+    // For still-unmatched files with no explicit filename/NFO IDs, fall back to
+    // bounded, cached TMDb title/year search when TMDb is configured.
+    let mut tmdb_candidates: Vec<(usize, velvet_db::IdentityQuery, tmdb_lookup::TmdbLookupKey)> =
+        Vec::new();
+    for ((index, query), resolved) in to_match.iter().zip(&found) {
+        if updates[*index].file.match_state != 0
+            || resolved.conflict
+            || query.tmdb.is_some()
+            || query.imdb.is_some()
+        {
+            continue;
+        }
+        if let Some(key) = tmdb_lookup::TmdbLookupKey::new(query.entity, &query.title, query.year) {
+            tmdb_candidates.push((*index, query.clone(), key));
+        }
+    }
+    if !tmdb_candidates.is_empty() && state.has_secret("tmdb") {
+        let lookup_reqs: Vec<_> = tmdb_candidates
+            .iter()
+            .map(|(_, q, key)| (key.clone(), q.title.clone()))
+            .collect();
+        let tmdb_hits = tmdb_lookup::resolve_unmatched(state, &lookup_reqs, force).await;
+        if !tmdb_hits.is_empty() {
+            let mut followup_indices = Vec::new();
+            let mut followup_queries = Vec::new();
+            for (index, mut query, key) in tmdb_candidates {
+                if let Some(&tmdb_id) = tmdb_hits.get(&key) {
+                    query.tmdb = Some(tmdb_id);
+                    followup_indices.push(index);
+                    followup_queries.push(query);
+                }
+            }
+            if !followup_queries.is_empty() {
+                let followup_found = db.resolve_identities(&followup_queries).await?;
+                for (index, resolved) in followup_indices.into_iter().zip(&followup_found) {
+                    matcher::apply_identity_fields(&mut updates[index].file, resolved);
+                }
+            }
+        }
     }
     // Drop re-matched rows whose stored identity and persisted units did not change.
     let rematch_unit_ids: Vec<&str> = rematch_old

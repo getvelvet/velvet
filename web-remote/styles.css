@@ -2228,6 +2228,103 @@ button {
   list-style: none;
 }
 .source-advanced-summary::-webkit-details-marker { display: none; }
+
+/* Unmatched local files drawer inside a library card */
+.local-unmatched-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+.local-unmatched-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.local-unmatched-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.local-unmatched-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+}
+.local-unmatched-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.local-unmatched-copy {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.local-unmatched-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.local-unmatched-title {
+  font: 600 14px/1.3 var(--font-body);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.local-unmatched-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.local-unmatched-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.local-match-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+.local-match-picks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.local-match-pick {
+  width: 100%;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+}
+.local-match-pick-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.local-match-pick-id {
+  flex: none;
+  color: var(--muted);
+  font-size: 11.5px;
+}
 .source-advanced-summary::after {
   content: "";
   width: 7px;

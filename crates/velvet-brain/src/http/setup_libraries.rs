@@ -12,6 +12,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
 use serde::{Deserialize, Deserializer, Serialize};
 use velvet_db::local::{LocalLibrary, LocalLibraryCounts};
+use velvet_db::{EpisodeHint, IdentityQuery};
 
 use crate::BrainState;
 use crate::http::{ApiError, api_error, coded_error, no_store_async};
@@ -24,7 +25,8 @@ use crate::local::preflight::{
     diagnostic_from_runtime,
 };
 use crate::local::{
-    LibraryRescanError, LibraryScanView, LocalLibraryConfig, LocalLibraryKind, RescanAccepted,
+    LibraryRescanError, LibraryScanView, LocalLibraryConfig, LocalLibraryKind, MATCH_STATE_MANUAL,
+    MATCH_STATE_UNMATCHED, RescanAccepted, valid_id,
 };
 
 const MAX_SETUP_LIBRARY_BODY: usize = 16 * 1024;
@@ -43,6 +45,10 @@ pub(crate) fn routes() -> Router<Arc<BrainState>> {
         .route(
             "/api/v1/setup/local-libraries/{id}/rescan",
             post(rescan_library),
+        )
+        .route(
+            "/api/v1/setup/local-libraries/files/{file_id}/match",
+            post(set_file_match),
         )
         .layer(DefaultBodyLimit::max(MAX_SETUP_LIBRARY_BODY))
         .layer(middleware::map_response(no_store_async))
@@ -138,6 +144,31 @@ pub struct SetupLocalLibraryDeleteResponse {
     pub id: String,
     pub removed: bool,
     pub needs_setup: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetFileMatchRequest {
+    #[serde(default)]
+    pub tmdb_id: Option<i64>,
+    #[serde(default)]
+    pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetFileMatchResponse {
+    pub file_id: String,
+    pub library_id: String,
+    pub media_kind: String,
+    pub title: String,
+    pub year: Option<i64>,
+    pub tmdb_id: Option<i64>,
+    pub imdb_id: Option<String>,
+    pub work_id: Option<i64>,
+    pub match_state: i64,
+    pub counts: LocalLibraryCounts,
 }
 
 fn payload_body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
@@ -436,6 +467,211 @@ async fn rescan_library(
             Some("Enable the library before triggering a rescan."),
         )),
     }
+}
+
+fn normalize_imdb_input(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let valid = trimmed.len() <= 20
+        && trimmed
+            .strip_prefix("tt")
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    if !valid {
+        return Err(coded_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_MATCH",
+            "IMDb ID must look like tt1234567",
+            Some("Enter a valid IMDb ID (tt...) or a positive numeric TMDb ID."),
+        ));
+    }
+    Ok(trimmed)
+}
+
+async fn set_file_match(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(file_id): AxumPath<String>,
+    payload: Result<Json<SetFileMatchRequest>, JsonRejection>,
+) -> Result<Json<SetFileMatchResponse>, ApiError> {
+    if !valid_id(&file_id) {
+        return Err(coded_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_FILE_ID",
+            "invalid local file id",
+            Some("List unmatched files with GET /api/v1/local/unmatched."),
+        ));
+    }
+    let request = payload_body(payload)?;
+    let tmdb_id = request.tmdb_id;
+    if let Some(id) = tmdb_id
+        && id <= 0
+    {
+        return Err(coded_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_MATCH",
+            "TMDb ID must be a positive integer",
+            Some("Enter a positive numeric TMDb ID or an IMDb ID like tt1234567."),
+        ));
+    }
+    let imdb_id = request
+        .imdb_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_imdb_input)
+        .transpose()?;
+
+    if request.clear {
+        if tmdb_id.is_some() || imdb_id.is_some() {
+            return Err(coded_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_MATCH",
+                "clear cannot be combined with tmdb_id or imdb_id",
+                None,
+            ));
+        }
+    } else if tmdb_id.is_none() && imdb_id.is_none() {
+        return Err(coded_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_MATCH",
+            "provide a tmdb_id, an imdb_id, or clear: true",
+            Some("Enter a numeric TMDb ID or an IMDb ID like tt1234567."),
+        ));
+    }
+
+    let _gate = state.local.publish_gate.lock().await;
+    let file = state
+        .db
+        .local_file(&file_id)
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "local inventory unavailable",
+            )
+        })?
+        .filter(|f| state.local_config(&f.library_id).is_some())
+        .ok_or_else(|| {
+            coded_error(
+                StatusCode::NOT_FOUND,
+                "FILE_NOT_FOUND",
+                "local file not found in an active online library",
+                Some("Rescan the library or check GET /api/v1/local/unmatched."),
+            )
+        })?;
+
+    let updated = if request.clear {
+        state
+            .db
+            .local_set_match(&file_id, None, None, None, MATCH_STATE_UNMATCHED)
+            .await
+    } else {
+        let (domain, entity) = match file.media_kind.as_str() {
+            "movie" => ("movie", "movie"),
+            "anime" => ("anime", "tv"),
+            _ => ("tv", "tv"),
+        };
+        let units = state.db.local_units(&file_id).await.map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "local inventory unavailable",
+            )
+        })?;
+        let hint = units.first().and_then(|u| {
+            Some(EpisodeHint {
+                season: Some(u16::try_from(u.season).ok()?),
+                episode: Some(u32::try_from(u.episode).ok()?),
+            })
+        });
+        let query = IdentityQuery {
+            entity,
+            domain,
+            tmdb: tmdb_id,
+            imdb: imdb_id.clone(),
+            tvdb: None,
+            title: file.title.clone(),
+            year: file.year,
+            hint,
+        };
+        let resolved = state
+            .db
+            .resolve_identities(&[query])
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "local inventory unavailable",
+                )
+            })?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if resolved.conflict {
+            return Err(coded_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "MATCH_CONFLICT",
+                "TMDb ID and IMDb ID refer to different titles in the catalog",
+                Some("Provide either the TMDb ID or the IMDb ID, or verify both match the same title."),
+            ));
+        }
+        state
+            .db
+            .local_set_match(
+                &file_id,
+                resolved.tmdb.or(tmdb_id),
+                resolved.imdb.as_deref().or(imdb_id.as_deref()),
+                resolved.work_id,
+                MATCH_STATE_MANUAL,
+            )
+            .await
+    }
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not persist local file match",
+        )
+    })?
+    .ok_or_else(|| {
+        coded_error(
+            StatusCode::NOT_FOUND,
+            "FILE_NOT_FOUND",
+            "local file is no longer present",
+            None,
+        )
+    })?;
+
+    let counts = state
+        .db
+        .local_library_counts()
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "local inventory unavailable",
+            )
+        })?
+        .get(&updated.library_id)
+        .copied()
+        .unwrap_or_default();
+
+    tracing::info!(
+        file_id = %updated.file_id,
+        library_id = %updated.library_id,
+        match_state = updated.match_state,
+        tmdb_id = ?updated.tmdb_id,
+        "local file match updated via setup API"
+    );
+
+    Ok(Json(SetFileMatchResponse {
+        file_id: updated.file_id,
+        library_id: updated.library_id,
+        media_kind: updated.media_kind,
+        title: updated.title,
+        year: updated.year,
+        tmdb_id: updated.tmdb_id,
+        imdb_id: updated.imdb_id,
+        work_id: updated.work_id,
+        match_state: updated.match_state,
+        counts,
+    }))
 }
 
 fn map_edit_error(err: LibraryEditError) -> ApiError {

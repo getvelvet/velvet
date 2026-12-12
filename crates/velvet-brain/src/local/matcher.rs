@@ -6,7 +6,7 @@ use velvet_db::local::{LocalFile, LocalUnit};
 use velvet_db::{EpisodeHint, IdentityMatch, IdentityQuery};
 use velvet_proto::MediaKind;
 
-use super::{LocalLibraryKind, fs_safe};
+use super::{LocalLibraryKind, fs_safe, nfo};
 
 static TMDB: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:\{tmdb-(\d+)\}|\[tmdbid-(\d+)\])").unwrap());
@@ -173,6 +173,45 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
         tmdb: parse_id(&TMDB).as_deref().and_then(positive),
         imdb: parse_id(&IMDB),
         units,
+    }
+}
+
+pub(crate) fn is_season_folder(name: &str) -> bool {
+    let normalized = fs_safe::normalize_display_text(name);
+    SEASON.is_match(&normalized)
+}
+
+/// Apply NFO sidecar provider IDs only when the filename/folder itself did not
+/// supply explicit TMDb/IMDb tags. Explicit filename/folder tags always win.
+pub(crate) fn apply_nfo(parsed: &mut Parsed, candidates: &nfo::FileNfoCandidates) {
+    if parsed.tmdb.is_some() || parsed.imdb.is_some() {
+        return;
+    }
+    let chosen = match parsed.kind {
+        MediaKind::Movie => candidates
+            .stem
+            .as_ref()
+            .filter(|n| n.valid_for_movie())
+            .or_else(|| {
+                candidates
+                    .movie_folder
+                    .as_ref()
+                    .filter(|n| n.valid_for_movie())
+            }),
+        MediaKind::Series | MediaKind::Anime => candidates
+            .tvshow
+            .as_ref()
+            .filter(|n| n.valid_for_series())
+            .or_else(|| {
+                candidates
+                    .stem
+                    .as_ref()
+                    .filter(|n| n.kind == nfo::NfoKind::TvShow && n.valid_for_series())
+            }),
+    };
+    if let Some(ids) = chosen {
+        parsed.tmdb = ids.tmdb;
+        parsed.imdb.clone_from(&ids.imdb);
     }
 }
 

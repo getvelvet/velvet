@@ -1060,7 +1060,7 @@ impl BrainState {
         &self,
         req: &StreamResolveRequest,
     ) -> Result<Vec<StreamCandidate>> {
-        if !self.adapters.has_enabled_adapters() {
+        if !self.adapters.has_enabled_adapters() || crate::local::file_id(&req.media_id).is_some() {
             return Ok(Vec::new());
         }
         let rows = if let Some(item_uid) = parse_adapter_media_id(&req.media_id) {

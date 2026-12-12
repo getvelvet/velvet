@@ -80,6 +80,23 @@ use velvet_proto::{
     SubtitleSearchRequest, SubtitleSearchResponse, WatchProgress,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TmdbFetchError {
+    RateLimited,
+    AuthFailed,
+    Transient(String),
+}
+
+impl std::fmt::Display for TmdbFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited => f.write_str("TMDb returned HTTP 429 Too Many Requests"),
+            Self::AuthFailed => f.write_str("TMDb API key is required or rejected"),
+            Self::Transient(msg) => f.write_str(msg),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoveDeviceOutcome {
     Removed,
@@ -1202,6 +1219,9 @@ impl BrainState {
         self.subtitles.forget_dead_addon_subtitles();
         // Memoized play resolves were made with the old credentials.
         self.preflight.memo.clear();
+        if current.tmdb_api_key != secrets.tmdb_api_key {
+            self.local.clear_tmdb_cache();
+        }
         *current = secrets;
     }
 
@@ -2327,6 +2347,16 @@ impl BrainState {
     /// `Authorization: Bearer <token>` for v4 Read Access JWTs and `?api_key=`
     /// for v3 API keys (matching the plugin host policy).
     pub(crate) async fn tmdb_get_text(&self, path: &str, query: &[(&str, &str)]) -> Result<String> {
+        self.tmdb_get_text_checked(path, query)
+            .await
+            .map_err(|err| anyhow!("{err}"))
+    }
+
+    pub(crate) async fn tmdb_get_text_checked(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> std::result::Result<String, TmdbFetchError> {
         let base = self
             .config
             .tmdb_api_base
@@ -2340,13 +2370,13 @@ impl BrainState {
         base_url: &str,
         path: &str,
         query: &[(&str, &str)],
-    ) -> Result<String> {
+    ) -> std::result::Result<String, TmdbFetchError> {
         let api_key = secret_for_slot(
             "tmdb",
             &self.secrets.read().unwrap_or_else(|e| e.into_inner()),
         )
         .map(str::to_owned)
-        .ok_or_else(|| anyhow!("TMDb API key is required"))?;
+        .ok_or(TmdbFetchError::AuthFailed)?;
         let api_key = api_key.as_str();
         let mut req = self.http.get(format!("{base_url}{path}"));
         if velvet_plugins::looks_like_jwt(api_key) {
@@ -2360,17 +2390,25 @@ impl BrainState {
             params.extend_from_slice(query);
             req = req.query(&params);
         }
-        let response = req
-            .send()
-            .await
-            .map_err(|err| anyhow!("failed to query TMDb: {}", err.without_url()))?;
-        if !response.status().is_success() {
-            return Err(anyhow!("TMDb returned HTTP {}", response.status()));
+        let response = req.send().await.map_err(|err| {
+            TmdbFetchError::Transient(format!("failed to query TMDb: {}", err.without_url()))
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(match status {
+                reqwest::StatusCode::TOO_MANY_REQUESTS => TmdbFetchError::RateLimited,
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                    TmdbFetchError::AuthFailed
+                }
+                _ => TmdbFetchError::Transient(format!("TMDb returned HTTP {status}")),
+            });
         }
-        response
-            .text()
-            .await
-            .map_err(|err| anyhow!("failed to read TMDb response: {}", err.without_url()))
+        response.text().await.map_err(|err| {
+            TmdbFetchError::Transient(format!(
+                "failed to read TMDb response: {}",
+                err.without_url()
+            ))
+        })
     }
 
     pub async fn resolve_streams(
