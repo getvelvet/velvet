@@ -525,6 +525,20 @@ impl RelayRegistry {
         });
     }
 
+    /// Take the relay `id` out, when it is the one `addon_id` made under
+    /// `incarnation`: its bodies and pending opens stop, and its links
+    /// leave memory. False when there is no such relay.
+    fn retire(&mut self, id: &RelayId, addon_id: &str, incarnation: u64) -> bool {
+        let known = self
+            .entries
+            .get(id)
+            .is_some_and(|entry| entry.addon_id == addon_id && entry.incarnation == incarnation);
+        if known && let Some(entry) = self.entries.remove(id) {
+            entry.retire();
+        }
+        known
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
@@ -801,6 +815,13 @@ impl Inner {
         self.playable_relay(&relay.id).is_some_and(|entry| {
             entry.addon_id == relay.addon_id && entry.incarnation == relay.incarnation
         })
+    }
+
+    /// End the relay `relay` stands for. See
+    /// [`crate::PluginHost::retire_relay`].
+    pub(crate) fn retire_relay(&self, relay: &AddonRelay) -> bool {
+        self.relays()
+            .retire(&relay.id, &relay.addon_id, relay.incarnation)
     }
 
     /// The entry a handle stands for, or why it no longer opens.

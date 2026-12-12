@@ -1141,6 +1141,69 @@ async fn removing_and_re_adding_the_addon_stops_an_open_body_and_revives_nothing
     assert!(!host.relay_is_live(&relay));
 }
 
+/// A relay whose viewer has stopped is retired: what is open stops at once,
+/// nothing opens it again, and the addon itself is untouched. The next
+/// press of play on the same stream asks the addon again, for a new relay.
+#[tokio::test]
+async fn a_retired_relay_stops_what_is_open_and_the_next_play_starts_another() {
+    let (aio, host, _dir) = fake_aio_host().await;
+    let title = fresh_title();
+    let film_ticket = ticket(&host, &title, "film").await;
+    let relay = relay_of(host.resolve_playback(&film_ticket).await.unwrap());
+    let other = relay_of(
+        host.resolve_playback(&ticket(&host, &title, "second").await)
+            .await
+            .unwrap(),
+    );
+
+    // A body with half its bytes read, and an open waiting for its head.
+    aio.engine("film", Engine::Gated);
+    let mut reading = open(&host, &relay, 0, 1999).await.unwrap();
+    assert!(reading.body.next().await.unwrap().is_ok());
+    aio.engine("film", Engine::GatedHead);
+    let before = aio.arrivals();
+    let waiting = tokio::spawn({
+        let (host, relay) = (host.clone(), relay.clone());
+        async move { open(&host, &relay, 5000, 5999).await.map(|_| ()) }
+    });
+    aio.arrived(before + 1).await;
+
+    assert!(host.retire_relay(&relay));
+    let stopped = loop {
+        match reading.body.next().await {
+            Some(Ok(_)) => {}
+            Some(Err(err)) => break err,
+            None => panic!("a stopped body must not end as if complete"),
+        }
+    };
+    assert_eq!(stopped, RelayBodyError::Stopped);
+    assert!(waiting.await.unwrap().is_err());
+    aio.cancelled(2).await;
+    assert!(!host.relay_is_live(&relay));
+    assert!(host.lookup_relay(&relay.id()).is_none());
+    assert!(
+        !host.retire_relay(&relay),
+        "there is nothing left to retire"
+    );
+    let before = aio.arrivals();
+    assert_eq!(
+        open(&host, &relay, 0, 99).await.unwrap_err(),
+        PlaybackError::Expired
+    );
+    assert_eq!(aio.arrivals(), before, "a retired relay asks for nothing");
+
+    // The addon's other relay plays on.
+    assert!(host.relay_is_live(&other));
+    assert_eq!(bytes(&host, &other, 0, 99).await, film(0, 99));
+
+    // The same stream again: the addon is asked, and a new relay starts.
+    aio.engine("film", Engine::Film);
+    let again = relay_of(host.resolve_playback(&film_ticket).await.unwrap());
+    assert_ne!(again.id(), relay.id());
+    assert_eq!(aio.asked("film"), 2);
+    assert_eq!(bytes(&host, &again, 0, 99).await, film(0, 99));
+}
+
 /// The planted values appear in no error and in no `Debug` output, of the
 /// handle, the id, an open range, its body, or anything else a caller of
 /// the plugin host can hold.

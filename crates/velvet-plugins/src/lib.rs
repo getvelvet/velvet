@@ -2489,6 +2489,18 @@ impl PluginHost {
         self.inner.relay_handle(id)
     }
 
+    /// End `relay` now, because whoever was playing it has stopped: its
+    /// open ranges and pending opens stop, nothing opens it again, and its
+    /// links leave memory. False when it was already gone.
+    ///
+    /// A later press of play on the stream it was made for asks the addon
+    /// again and starts a new relay, which costs what a first press costs.
+    /// A caller with several viewers on one relay retires it when the last
+    /// of them has stopped.
+    pub fn retire_relay(&self, relay: &AddonRelay) -> bool {
+        self.inner.retire_relay(relay)
+    }
+
     /// Open the bytes `span` of a relayed stream.
     ///
     /// One `GET` with that `Range` goes to where the stream was resolved
