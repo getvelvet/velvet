@@ -1747,13 +1747,31 @@ async fn adversarial_stuck_cursor_terminates_incomplete_without_infinite_loop() 
     struct StuckMock {
         stuck_mode: Arc<AtomicBool>,
         stuck_total: Arc<AtomicUsize>,
+        next_start: Arc<AtomicUsize>,
+        next_total: Arc<AtomicUsize>,
         send_start_header: Arc<AtomicBool>,
         hits: Arc<AtomicUsize>,
+    }
+
+    impl StuckMock {
+        fn page(&self, start: &str) -> (usize, usize) {
+            let total = self.stuck_total.load(Ordering::SeqCst);
+            if start == "0" {
+                return (0, total);
+            }
+            let next_total = self.next_total.load(Ordering::SeqCst);
+            (
+                self.next_start.load(Ordering::SeqCst),
+                if next_total == 0 { total } else { next_total },
+            )
+        }
     }
 
     let jf_st = StuckMock {
         stuck_mode: Arc::new(AtomicBool::new(false)),
         stuck_total: Arc::new(AtomicUsize::new(300)),
+        next_start: Arc::new(AtomicUsize::new(0)),
+        next_total: Arc::new(AtomicUsize::new(0)),
         send_start_header: Arc::new(AtomicBool::new(false)),
         hits: Arc::new(AtomicUsize::new(0)),
     };
@@ -1787,14 +1805,13 @@ async fn adversarial_stuck_cursor_terminates_incomplete_without_infinite_loop() 
                         body.push_str(r#"],"TotalRecordCount":1}"#);
                         return json_response(body);
                     }
-                    // Always return items 0..50 regardless of StartIndex.
-                    let total = st.stuck_total.load(Ordering::SeqCst);
+                    let (first, total) = st.page(&q["StartIndex"]);
                     let mut body = String::from(r#"{"Items":["#);
                     for idx in 0..50 {
                         if idx > 0 {
                             body.push(',');
                         }
-                        write_jf_movie(&mut body, idx, "", false);
+                        write_jf_movie(&mut body, first + idx, "", false);
                     }
                     let _ = write!(body, r#"],"TotalRecordCount":{total}}}"#);
                     json_response(body)
@@ -1807,6 +1824,8 @@ async fn adversarial_stuck_cursor_terminates_incomplete_without_infinite_loop() 
     let px_st = StuckMock {
         stuck_mode: Arc::new(AtomicBool::new(false)),
         stuck_total: Arc::new(AtomicUsize::new(300)),
+        next_start: Arc::new(AtomicUsize::new(0)),
+        next_total: Arc::new(AtomicUsize::new(0)),
         send_start_header: Arc::new(AtomicBool::new(false)),
         hits: Arc::new(AtomicUsize::new(0)),
     };
@@ -1836,7 +1855,7 @@ async fn adversarial_stuck_cursor_terminates_incomplete_without_infinite_loop() 
         )
         .route(
             "/library/sections/1/all",
-            get(|State(st): State<StuckMock>| async move {
+            get(|State(st): State<StuckMock>, Query(q): Query<BTreeMap<String, String>>| async move {
                 st.hits.fetch_add(1, Ordering::SeqCst);
                 if !st.stuck_mode.load(Ordering::SeqCst) {
                     let mut body = String::from(r#"{"MediaContainer":{"totalSize":1,"Metadata":["#);
@@ -1844,12 +1863,13 @@ async fn adversarial_stuck_cursor_terminates_incomplete_without_infinite_loop() 
                     body.push_str("]}}");
                     return json_response(body);
                 }
-                let mut body = String::from(r#"{"MediaContainer":{"totalSize":300,"Metadata":["#);
+                let (first, total) = st.page(&q["X-Plex-Container-Start"]);
+                let mut body = format!(r#"{{"MediaContainer":{{"totalSize":{total},"Metadata":["#);
                 for idx in 0..50 {
                     if idx > 0 {
                         body.push(',');
                     }
-                    write_plex_movie(&mut body, idx, "");
+                    write_plex_movie(&mut body, first + idx, "");
                 }
                 body.push_str("]}}");
                 let mut resp = json_response(body);
@@ -1898,7 +1918,7 @@ async fn adversarial_stuck_cursor_terminates_incomplete_without_infinite_loop() 
     );
     assert!(jf_st.hits.load(Ordering::SeqCst) <= 10);
 
-    // Plex stuck cursor detected via newly_added == 0 (without header).
+    // Plex stuck cursor detected via repeated IDs (without header).
     assert_eq!(
         post_sync(&brain, "px-stuck").await.status(),
         StatusCode::UNPROCESSABLE_ENTITY
@@ -1913,6 +1933,30 @@ async fn adversarial_stuck_cursor_terminates_incomplete_without_infinite_loop() 
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(px_st.hits.load(Ordering::SeqCst), 2);
+
+    // A moving boundary can also return 100 rows but only 99 distinct titles.
+    px_st.send_start_header.store(false, Ordering::SeqCst);
+    for (id, mock) in [("jf-stuck", &jf_st), ("px-stuck", &px_st)] {
+        mock.next_start.store(49, Ordering::SeqCst);
+        mock.stuck_total.store(100, Ordering::SeqCst);
+        mock.hits.store(0, Ordering::SeqCst);
+        assert_eq!(
+            post_sync(&brain, id).await.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{id} must reject a partial overlap"
+        );
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 2);
+
+        // The last page is distinct, but the server lost a row during paging.
+        mock.stuck_total.store(101, Ordering::SeqCst);
+        mock.next_start.store(50, Ordering::SeqCst);
+        mock.next_total.store(100, Ordering::SeqCst);
+        assert_eq!(
+            post_sync(&brain, id).await.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{id} must reject a changed total"
+        );
+    }
 
     // Prior 2-item snapshots must remain untouched!
     assert_eq!(all_indexed_upstream_ids(&brain, 10).await.len(), 2);

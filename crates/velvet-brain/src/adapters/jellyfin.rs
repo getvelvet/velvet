@@ -108,6 +108,16 @@ struct ItemsResponse {
     total_record_count: usize,
 }
 
+impl ItemsResponse {
+    // An offset is meaningful only within one stable view of the library.
+    fn matches_window(&self, start: usize, expected_total: &mut Option<usize>) -> bool {
+        let total = *expected_total.get_or_insert(self.total_record_count);
+        self.total_record_count == total
+            && start + self.items.len() <= total
+            && (!self.items.is_empty() || start == total)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct JfItem {
@@ -551,6 +561,7 @@ pub async fn sync_inventory(
         let mut start = 0usize;
         let mut requests_sent = 0usize;
         let mut scope_seen_series = HashSet::new();
+        let mut expected_total = None;
         loop {
             let (page, body_bytes) = loop {
                 if requests_sent >= MAX_PAGE_REQUESTS {
@@ -619,33 +630,26 @@ pub async fn sync_inventory(
                 break;
             }
             let got = page.items.len();
-            if got == 0 {
-                if start < page.total_record_count {
-                    complete = false;
-                }
+            if !page.matches_window(start, &mut expected_total) {
+                complete = false;
                 break;
             }
-            let mut added_in_scope = 0usize;
+            if got == 0 {
+                break;
+            }
             for s in page.items {
                 if !series_providers.contains_key(&s.id) && series_providers.len() >= MAX_ITEMS {
                     complete = false;
                     break;
                 }
-                if scope_seen_series.insert(s.id.clone()) {
-                    added_in_scope += 1;
+                if !scope_seen_series.insert(s.id.clone()) {
+                    complete = false;
+                    break;
                 }
                 let (tmdb, imdb, tvdb) = extract_provider_ids(&s.provider_ids);
                 series_providers.insert(s.id, (tmdb, imdb, tvdb, s.genres));
             }
-            if !complete {
-                break;
-            }
-            if added_in_scope == 0 {
-                // Non-empty page with zero new IDs in this scope means stuck pagination.
-                complete = false;
-                break;
-            }
-            if start + got >= page.total_record_count {
+            if !complete || start + got == page.total_record_count {
                 break;
             }
             start += got;
@@ -688,6 +692,7 @@ pub async fn sync_inventory(
         let mut start = 0usize;
         let mut requests_sent = 0usize;
         let mut scope_seen = HashSet::new();
+        let mut expected_total = None;
 
         'crawl: loop {
             let (page, body_bytes) = loop {
@@ -727,20 +732,20 @@ pub async fn sync_inventory(
             };
 
             let got = page.items.len();
+            if !page.matches_window(start, &mut expected_total) {
+                complete = false;
+                break;
+            }
             if got == 0 {
-                if start < page.total_record_count {
-                    complete = false;
-                }
                 break;
             }
 
-            let mut added_in_scope = 0usize;
             for item in page.items {
-                if !valid_jellyfin_id(&item.id) {
-                    continue;
-                }
-                if scope_seen.insert(item.id.clone()) {
-                    added_in_scope += 1;
+                // A duplicate within this view can hide a row at the next offset.
+                // The same item in two different views is still valid.
+                if !valid_jellyfin_id(&item.id) || !scope_seen.insert(item.id.clone()) {
+                    complete = false;
+                    break;
                 }
                 if !seen_ids.insert(item.id.clone()) {
                     continue;
@@ -755,15 +760,7 @@ pub async fn sync_inventory(
                     raw_items.push(converted);
                 }
             }
-            if !complete {
-                break;
-            }
-            if added_in_scope == 0 {
-                // Non-empty page with zero new valid IDs in this scope means stuck pagination.
-                complete = false;
-                break;
-            }
-            if start + got >= page.total_record_count {
+            if !complete || start + got == page.total_record_count {
                 break;
             }
             start += got;

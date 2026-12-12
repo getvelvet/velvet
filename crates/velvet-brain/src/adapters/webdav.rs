@@ -246,7 +246,6 @@ fn parse_multistatus(
         let mut size_bytes = 0u64;
         let mut etag = None;
         let mut last_modified = None;
-        let mut has_ok_propstat = false;
 
         for propstat in resp.children_named(Some(DAV_NS), "propstat") {
             let status_ok = propstat
@@ -258,7 +257,6 @@ fn parse_multistatus(
             let Some(prop) = propstat.child(Some(DAV_NS), "prop") else {
                 continue;
             };
-            has_ok_propstat = true;
             if let Some(rt) = prop.child(Some(DAV_NS), "resourcetype") {
                 saw_resourcetype = true;
                 if rt.child(Some(DAV_NS), "collection").is_some() {
@@ -283,14 +281,16 @@ fn parse_multistatus(
                 }
             }
         }
-        if !has_ok_propstat {
+        // A successful optional property (such as ETag) does not tell us
+        // whether to recurse. Never publish a crawl that might have skipped a folder.
+        if !saw_resourcetype {
             if rel_segments == requested_rel {
                 return Err(AdapterError::InvalidResponse);
             }
             listing_complete = false;
             continue;
         }
-        if rel_segments == requested_rel && saw_resourcetype && is_collection {
+        if rel_segments == requested_rel && is_collection {
             saw_requested_collection = true;
         }
         entries.push(DavEntry {
@@ -486,7 +486,7 @@ pub async fn sync_inventory(
             }
         }
 
-        // Pair sidecar subtitles in the same directory with matching video stems.
+        let sidecars_by_stem = index_sidecars(&video_files, sub_files);
         for video in video_files {
             if raw_items.len() >= MAX_ITEMS {
                 complete = false;
@@ -494,39 +494,14 @@ pub async fn sync_inventory(
             }
             let rel_path = video.rel_segments.join("/");
             let filename = video.rel_segments.last().cloned().unwrap_or_default();
-            let stem = Path::new(&filename)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-
-            let mut sidecars = Vec::new();
-            for sub in &sub_files {
-                let sub_name = sub.rel_segments.last().map(String::as_str).unwrap_or("");
-                let sub_lower = sub_name.to_ascii_lowercase();
-                if let Some(rest) = sub_lower.strip_prefix(&stem)
-                    && rest.starts_with('.')
-                    && let Some((_, format)) = sub_lower.rsplit_once('.')
-                {
-                    let (lang, forced, sdh, is_default) = parse_sidecar_tags(rest);
-                    let rev = format!(
-                        "davsub:{}:{}:{}",
-                        sub.etag.as_deref().unwrap_or(""),
-                        sub.last_modified.as_deref().unwrap_or(""),
-                        sub.size_bytes
-                    );
-                    sidecars.push(AdapterSidecar {
-                        idx: sidecars.len() as i64,
-                        locator_value: sub.rel_segments.join("/"),
-                        format: format.to_owned(),
-                        lang,
-                        forced,
-                        sdh,
-                        is_default,
-                        revision: rev,
-                    });
-                }
-            }
+            let sidecars = if sidecars_by_stem.is_empty() {
+                Vec::new()
+            } else {
+                sidecars_by_stem
+                    .get(&video.stem())
+                    .cloned()
+                    .unwrap_or_default()
+            };
 
             let kind_hint = infer_library_kind(&video.rel_segments);
             let parsed = crate::local::matcher::parse(Path::new(&rel_path), kind_hint);
@@ -607,6 +582,64 @@ fn infer_library_kind(segments: &[String]) -> LocalLibraryKind {
     LocalLibraryKind::Mixed
 }
 
+impl DavEntry {
+    fn stem(&self) -> String {
+        self.rel_segments
+            .last()
+            .and_then(|name| Path::new(name).file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
+}
+
+/// Each subtitle belongs to the longest video stem at a dot boundary. Two
+/// containers with the same stem still share their subtitles.
+fn index_sidecars(
+    videos: &[DavEntry],
+    subtitles: Vec<DavEntry>,
+) -> HashMap<String, Vec<AdapterSidecar>> {
+    if subtitles.is_empty() || videos.is_empty() {
+        return HashMap::new();
+    }
+    let mut by_stem: HashMap<_, Vec<AdapterSidecar>> = videos
+        .iter()
+        .map(|video| (video.stem(), Vec::new()))
+        .collect();
+    for sub in subtitles {
+        let Some(name) = sub.rel_segments.last() else {
+            continue;
+        };
+        let name = name.to_ascii_lowercase();
+        let Some((_, format)) = name.rsplit_once('.') else {
+            continue;
+        };
+        for (dot, _) in name.rmatch_indices('.') {
+            let Some(matches) = by_stem.get_mut(&name[..dot]) else {
+                continue;
+            };
+            let (lang, forced, sdh, is_default) = parse_sidecar_tags(&name[dot..]);
+            matches.push(AdapterSidecar {
+                idx: matches.len() as i64,
+                locator_value: sub.rel_segments.join("/"),
+                format: format.to_owned(),
+                lang,
+                forced,
+                sdh,
+                is_default,
+                revision: format!(
+                    "davsub:{}:{}:{}",
+                    sub.etag.as_deref().unwrap_or(""),
+                    sub.last_modified.as_deref().unwrap_or(""),
+                    sub.size_bytes
+                ),
+            });
+            break;
+        }
+    }
+    by_stem
+}
+
 fn parse_sidecar_tags(suffix: &str) -> (Option<String>, bool, bool, bool) {
     let mut lang = None;
     let mut forced = false;
@@ -674,4 +707,40 @@ fn build_path_request(
         allow_public_media_redirect,
         webdav_root_prefix: Some(base.root_prefix().to_owned()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidecars_follow_the_longest_stem_at_a_dot_boundary() {
+        fn entry(name: &str) -> DavEntry {
+            DavEntry {
+                rel_segments: vec![name.into()],
+                is_collection: false,
+                size_bytes: 1,
+                etag: None,
+                last_modified: None,
+            }
+        }
+
+        let videos = ["Film.mkv", "Film.Extended.mp4", "Film.Extended.mkv"].map(entry);
+        let subs = vec![
+            entry("Film.srt"),
+            entry("Film.EXTENDED.en.forced.SRT"),
+            entry("Filmography.srt"),
+        ];
+        let index = index_sidecars(&videos, subs);
+        let standard = &index["film"];
+        assert_eq!(standard.len(), 1);
+        assert_eq!(standard[0].locator_value, "Film.srt");
+        let extended = &index["film.extended"];
+        assert_eq!(extended.len(), 1);
+        assert_eq!(extended[0].idx, 0);
+        assert_eq!(extended[0].locator_value, "Film.EXTENDED.en.forced.SRT");
+        assert_eq!(extended[0].format, "srt");
+        assert_eq!(extended[0].lang.as_deref(), Some("en"));
+        assert!(extended[0].forced);
+    }
 }

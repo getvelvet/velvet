@@ -430,6 +430,9 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
             name: Some("Home Jellyfin".into()),
             token: Some(JF_TOKEN.into()),
             allow_private_network: true,
+            // Both mock views include the same IDs. The inventory must still
+            // publish each item once across views.
+            libraries: vec!["lib1".into(), "lib2".into()],
             sync_watch_state: true,
             enabled: true,
             ..Default::default()
@@ -1247,7 +1250,9 @@ async fn plex_full_e2e_json_xml_fallback_range_scrobble_and_tofu_pin() {
 //    sidecar subtitle ticket delivery, Range streaming)
 // ===========================================================================
 
-async fn spawn_mock_webdav() -> (SocketAddr, Arc<Vec<u8>>, tokio::task::JoinHandle<()>) {
+async fn spawn_mock_webdav(
+    missing_type: Arc<AtomicBool>,
+) -> (SocketAddr, Arc<Vec<u8>>, tokio::task::JoinHandle<()>) {
     let media = Arc::new(sample_media_bytes());
     let media_for_route = media.clone();
     let expected_auth = {
@@ -1278,6 +1283,7 @@ async fn spawn_mock_webdav() -> (SocketAddr, Arc<Vec<u8>>, tokio::task::JoinHand
     let app = Router::new().fallback(any(move |method: Method, uri: axum::http::Uri, headers: HeaderMap| {
         let media = media_for_route.clone();
         let expected_auth = expected_auth.clone();
+        let missing_type = missing_type.load(Ordering::SeqCst);
         async move {
             let authed = headers
                 .get(header::AUTHORIZATION)
@@ -1289,6 +1295,17 @@ async fn spawn_mock_webdav() -> (SocketAddr, Arc<Vec<u8>>, tokio::task::JoinHand
             let path = uri.path();
             if method.as_str() == "PROPFIND" {
                 let xml = match path {
+                    // A 207 alone does not guarantee a complete listing. A failed
+                    // resource type can hide the entire subtree under Movies.
+                    "/dav/" | "/dav" if missing_type => r#"<multistatus xmlns="DAV:">
+  <response><href>/dav/</href>
+    <propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat>
+  </response>
+  <response><href>/dav/Movies/</href>
+    <propstat><prop><getetag>revision</getetag></prop><status>HTTP/1.1 200 OK</status></propstat>
+    <propstat><prop><resourcetype/></prop><status>HTTP/1.1 503 Unavailable</status></propstat>
+  </response>
+</multistatus>"#,
                     "/dav/" | "/dav" => r#"<?xml version="1.0" encoding="utf-8"?>
 <ns0:multistatus xmlns:ns0="DAV:">
   <ns0:response>
@@ -1394,7 +1411,8 @@ async fn spawn_mock_webdav() -> (SocketAddr, Arc<Vec<u8>>, tokio::task::JoinHand
 
 #[tokio::test]
 async fn webdav_full_e2e_propfind_matching_sidecar_subs_and_range_play() {
-    let (dav_addr, dav_media, _dav_srv) = spawn_mock_webdav().await;
+    let missing_type = Arc::new(AtomicBool::new(false));
+    let (dav_addr, dav_media, _dav_srv) = spawn_mock_webdav(missing_type.clone()).await;
     let mut adapters = BTreeMap::new();
     adapters.insert(
         "seedbox-dav".into(),
@@ -1411,22 +1429,41 @@ async fn webdav_full_e2e_propfind_matching_sidecar_subs_and_range_play() {
     );
     let brain = spawn_brain(adapters).await;
 
-    let sync_resp = brain
-        .client
-        .post(format!(
-            "{}/api/v1/setup/adapters/seedbox-dav/sync",
-            brain.base_url
-        ))
-        .header("x-velvet-admin-token", &brain.admin_token)
-        .send()
-        .await
-        .unwrap();
+    let sync = || {
+        brain
+            .client
+            .post(format!(
+                "{}/api/v1/setup/adapters/seedbox-dav/sync",
+                brain.base_url
+            ))
+            .header("x-velvet-admin-token", &brain.admin_token)
+            .send()
+    };
+    let sync_resp = sync().await.unwrap();
     assert_eq!(sync_resp.status(), StatusCode::OK);
     let receipt: AdapterSyncReceipt = sync_resp.json().await.unwrap();
     // Only the 2 legitimate videos indexed (traversal & cross-origin hrefs dropped, cycle terminated!).
     assert_eq!(receipt.scanned, 2);
     assert_eq!(receipt.matched, 1);
     assert_eq!(receipt.unmatched, 1);
+
+    missing_type.store(true, Ordering::SeqCst);
+    assert_eq!(
+        sync().await.unwrap().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        brain
+            .state
+            .db
+            .adapter_feed(None, 10, 0)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    missing_type.store(false, Ordering::SeqCst);
+    assert_eq!(sync().await.unwrap().status(), StatusCode::OK);
 
     // Resolve Blade Runner 2049 via {tmdb-335984} filename tag.
     let resolved: StreamResolveResponse = brain
