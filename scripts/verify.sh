@@ -97,8 +97,27 @@ run_site() {
   if [[ -d "$ROOT/site" ]]; then
     (
       cd "$ROOT/site"
-      if [[ ! -d node_modules || ! -f node_modules/.package-lock.json ]] || ! cmp -s package-lock.json node_modules/.package-lock.json; then
-        npm ci --prefer-offline --no-audit --no-fund
+      # npm's hidden lock describes only the installed platform subset.
+      # Record the inputs to a successful ci separately, inside its output tree.
+      local stamp=node_modules/.velvet-ci inputs npm_version
+      npm_version="$(npm --version)"
+      inputs="$(node -e '
+        const fs = require("node:fs");
+        const hash = require("node:crypto").createHash("sha256");
+        hash.update(JSON.stringify([process.version, process.platform, process.arch, process.argv[1]]));
+        for (const file of ["package.json", "package-lock.json", ".npmrc"]) {
+          if (file === ".npmrc" && !fs.existsSync(file)) continue;
+          hash.update(file).update(fs.readFileSync(file));
+        }
+        console.log(hash.digest("hex"));
+      ' "$npm_version")"
+      if [[ ! -f "$stamp" || "$(< "$stamp")" != "$inputs" ||
+            ! -f node_modules/.package-lock.json || ! -x node_modules/.bin/tsc ||
+            ! -x node_modules/.bin/wrangler || ! -f node_modules/@types/node/index.d.ts ]] ||
+         ! npm ls --all --include=dev >/dev/null 2>&1; then
+        rm -f "$stamp"
+        npm ci --include=dev --prefer-offline --no-audit --no-fund
+        printf '%s\n' "$inputs" > "$stamp"
       fi
       npm run typecheck
       npm test
