@@ -50,10 +50,30 @@ const MEDIA_PATH: &str = "/api/v1/addons/media/";
 // ---------------------------------------------------------------------------
 
 /// The streams every fake lists for every title, by name.
-const NAMES: [&str; 10] = [
-    "film", "second", "third", "big", "torrent", "baremkv", "baremp4", "hostile", "plain",
+const NAMES: [&str; 13] = [
+    "film",
+    "second",
+    "third",
+    "big",
+    "torrent",
+    "baremkv",
+    "baremp4",
+    "barewebm",
+    "badebml",
+    "bareunknown",
+    "hostile",
+    "plain",
     "sentinel",
 ];
+
+/// How a WebM file begins: an EBML header whose `DocType` is `webm`.
+const WEBM_HEAD: [u8; 36] = [
+    0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0xF7, 0x81, 0x01, 0x42, 0xF2, 0x81,
+    0x04, 0x42, 0xF3, 0x81, 0x08, 0x42, 0x82, 0x84, b'w', b'e', b'b', b'm', 0x42, 0x87, 0x81, 0x04,
+    0x42, 0x85, 0x81, 0x02,
+];
+/// An EBML header whose `DocType` claims more bytes than the header has.
+const BAD_EBML_HEAD: [u8; 9] = [0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x82, 0x88, b'w'];
 
 fn total_of(name: &str) -> u64 {
     if name == "big" { BIG_BYTES } else { FILM_BYTES }
@@ -66,6 +86,8 @@ fn film_byte(name: &str, at: u64) -> u8 {
         ("baremkv", 0..4) => [0x1A, 0x45, 0xDF, 0xA3][at as usize],
         ("baremp4", 0..4) => [0, 0, 0, 0x20][at as usize],
         ("baremp4", 4..8) => b"ftyp"[at as usize - 4],
+        ("barewebm", 0..36) => WEBM_HEAD[at as usize],
+        ("badebml", 0..9) => BAD_EBML_HEAD[at as usize],
         _ => (at.wrapping_mul(2_654_435_761) >> 11) as u8 ^ name.len() as u8 ^ name.as_bytes()[0],
     }
 }
@@ -104,7 +126,9 @@ fn file_info(name: &str) -> String {
 fn listed(name: &str) -> String {
     let megabytes = total_of(name) / MIB;
     match name {
-        "baremkv" => format!("Film baremkv 2160p\n💾 {megabytes} MB"),
+        "baremkv" | "barewebm" | "badebml" | "bareunknown" => {
+            format!("Film {name} 2160p\n💾 {megabytes} MB")
+        }
         "baremp4" => format!("📄 Film.baremp4.2160p · {megabytes} MB\n💾 {megabytes} MB"),
         "sentinel" => format!("📄 {NAME_SENTINEL}.sentinel.2160p.mkv\n💾 {megabytes} MB"),
         _ => format!("📄 Film.{name}.2160p.mkv\n💾 {megabytes} MB"),
@@ -909,48 +933,79 @@ async fn a_relayed_stream_plays_and_seeks_from_a_brain_url() {
         header_text(head.headers(), "accept-ranges").as_deref(),
         Some("bytes")
     );
-    for range in [
+    let unservable = [
         format!("bytes={FILM_BYTES}-"),
         format!("bytes={}-{}", FILM_BYTES + 10, FILM_BYTES + 20),
         "bytes=9-3".to_string(),
         "bytes=0-10,20-30".to_string(),
         "bytes=-0".to_string(),
         "pages=1-2".to_string(),
-    ] {
-        for method in [Method::GET, Method::HEAD] {
-            let response = brain
-                .client
-                .request(method.clone(), &played.url)
-                .header(header::RANGE, &range)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                "{method} {range}"
-            );
-            assert_eq!(
-                header_text(response.headers(), "content-range"),
-                Some(format!("bytes */{FILM_BYTES}")),
-                "{range}"
-            );
-            assert_eq!(
-                header_text(response.headers(), "content-security-policy").as_deref(),
-                Some("sandbox; default-src 'none'")
-            );
-        }
+    ];
+    for range in &unservable {
+        let response = brain.get(&played.url, Some(range)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "{range}"
+        );
+        assert_eq!(
+            header_text(response.headers(), "content-range"),
+            Some(format!("bytes */{FILM_BYTES}")),
+            "{range}"
+        );
+        assert_eq!(
+            header_text(response.headers(), "content-security-policy").as_deref(),
+            Some("sandbox; default-src 'none'")
+        );
     }
     // Two `Range` headers are not a range either.
-    let twice = brain
-        .client
-        .get(&played.url)
-        .header(header::RANGE, "bytes=0-9")
-        .header(header::RANGE, "bytes=20-29")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(twice.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    let twice = |method: Method| {
+        brain
+            .client
+            .request(method, &played.url)
+            .header(header::RANGE, "bytes=0-9")
+            .header(header::RANGE, "bytes=20-29")
+            .send()
+    };
+    assert_eq!(
+        twice(Method::GET).await.unwrap().status(),
+        StatusCode::RANGE_NOT_SATISFIABLE
+    );
+    // A `HEAD` describes the whole file whatever `Range` comes with it:
+    // one that could be served, one that could not, or two of them. (A
+    // `HEAD` with a range past the end used to be answered 416.)
+    let servable = ["bytes=0-99", "bytes=1000-", "bytes=-300", "bytes=0-0"].map(String::from);
+    let mut heads = Vec::new();
+    for range in servable.iter().chain(&unservable) {
+        let response = brain
+            .client
+            .head(&played.url)
+            .header(header::RANGE, range)
+            .send()
+            .await
+            .unwrap();
+        heads.push((range.clone(), response));
+    }
+    heads.push((
+        "two of them".to_string(),
+        twice(Method::HEAD).await.unwrap(),
+    ));
+    for (range, response) in heads {
+        assert_eq!(response.status(), StatusCode::OK, "HEAD {range}");
+        let value = |name: &str| header_text(response.headers(), name);
+        assert_eq!(
+            value("content-length"),
+            Some(FILM_BYTES.to_string()),
+            "{range}"
+        );
+        assert_eq!(value("content-range"), None, "{range}");
+        assert_eq!(value("accept-ranges").as_deref(), Some("bytes"), "{range}");
+        assert_eq!(
+            value("content-type").as_deref(),
+            Some("video/x-matroska"),
+            "{range}"
+        );
+    }
     assert_eq!(
         aio.arrivals(),
         before,
@@ -1350,9 +1405,11 @@ async fn removing_the_addon_stops_a_stream_and_kills_its_grant() {
         "nothing old asks the addon anything"
     );
 
-    // What the addon lists now plays, as a new relay under a new grant.
-    // (Another title: the brain keeps what it listed for the first one.)
-    let reborn = brain.play(&fresh_title(), "film").await;
+    // What the addon lists now plays, as a new relay under a new grant:
+    // the same title, searched again. (The brain used to answer that
+    // search from what it had listed for the addon that was removed, and
+    // every one of those candidates could only say "expired".)
+    let reborn = brain.play(&title, "film").await;
     assert_ne!(reborn.capabilities().0, played.capabilities().0);
     let (status, _, bytes) = brain.range(&reborn.url, "bytes=10-109").await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
@@ -1647,6 +1704,137 @@ async fn spawn_webdav() -> (std::net::SocketAddr, Arc<Vec<u8>>) {
     (addr, media)
 }
 
+/// Press play on the film the WebDAV adapter `adapter` has, for its brain
+/// URL.
+async fn play_on_webdav(brain: &Brain) -> String {
+    let (resolved, text) = brain
+        .resolve(&Title {
+            media_id: "movie:335984".into(),
+            tmdb: 335984,
+            imdb: "tt1856101".into(),
+        })
+        .await;
+    let on_dav = resolved["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["provider"] == "WebDAV")
+        .unwrap_or_else(|| panic!("no adapter candidate: {text}"))
+        .clone();
+    let play: Value = brain
+        .client
+        .post(brain.url("/api/v1/streams/play"))
+        .json(&json!({
+            "media_id": "movie:335984", "stream_id": on_dav["id"], "candidate": on_dav,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let url = play["direct_url"].as_str().expect("an adapter URL");
+    assert!(url.contains("/api/v1/adapters/media/"));
+    url.to_string()
+}
+
+fn webdav_adapter(dav: std::net::SocketAddr) -> AdapterSecret {
+    AdapterSecret {
+        kind: AdapterKind::Webdav,
+        url: format!("http://{dav}/dav"),
+        username: Some("viewer".into()),
+        password: Some("not-a-real-password".into()),
+        allow_private_network: true,
+        enabled: true,
+        ..Default::default()
+    }
+}
+
+/// Addons share twenty-four of the brain's thirty-two streams. With three
+/// addons at their eight each, a fourth addon's stream is refused at once,
+/// and a media-server adapter still plays. (Four addons could take every
+/// stream the brain has, and a Jellyfin or Plex play was refused.)
+#[tokio::test]
+async fn addon_relays_cannot_starve_an_adapter_stream() {
+    let mut addons = Vec::new();
+    for id in ["one", "two", "three", "four"] {
+        addons.push((id, FakeAio::start().await));
+    }
+    let (dav, dav_media) = spawn_webdav().await;
+    let configured: Vec<(&str, AddonSecret)> =
+        addons.iter().map(|(id, aio)| (*id, aio.secret())).collect();
+    let mut secrets = with_addons(&configured);
+    secrets.adapters = BTreeMap::from([("dav".to_string(), webdav_adapter(dav))]);
+    let brain = brain(secrets).await;
+    brain.state.sync_adapter_bench("dav").await.unwrap();
+
+    let title = fresh_title();
+    let (resolved, _) = brain.resolve(&title).await;
+    let of = |addon: &str, name: &str| {
+        resolved["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| {
+                c["id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{addon}:play:"))
+                    && c["raw_title"].as_str().unwrap().contains(name)
+            })
+            .unwrap_or_else(|| panic!("no {name} from {addon}"))
+            .clone()
+    };
+    // Three addons, two files each, four streams a file.
+    let mut held = Vec::new();
+    for (id, aio) in &addons[..3] {
+        for name in ["film", "second"] {
+            let played = brain.play_candidate(&title, &of(id, name)).await;
+            // Held from here on: the classifier's one byte went through.
+            aio.hold(name);
+            for _ in 0..4 {
+                held.push(held_stream(&brain, &played.url).await);
+            }
+        }
+    }
+    assert_eq!(held.len(), 24);
+
+    // The fourth addon has all eight of its own, and gets none: refused
+    // at once, with nothing asked of it.
+    let (_, fourth) = &addons[3];
+    let played = brain.play_candidate(&title, &of("four", "film")).await;
+    let before = fourth.arrivals();
+    let response = brain.get(&played.url, Some("bytes=0-99")).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fourth.arrivals(), before, "the addon was not asked");
+    // A `HEAD` takes no slot.
+    assert_eq!(
+        brain
+            .client
+            .head(&played.url)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // The adapter plays: eight streams of it, all that are left.
+    let adapter_url = play_on_webdav(&brain).await;
+    for _ in 0..8 {
+        let (status, _, bytes) = brain.range(&adapter_url, "bytes=100-227").await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(bytes, dav_media[100..=227]);
+    }
+
+    // An addon stream that ends makes room for the fourth addon.
+    drop(held.pop());
+    addons[2].1.cancelled(1).await;
+    let (status, _, bytes) = brain.range(&played.url, "bytes=0-99").await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes, film("film", 0, 99));
+}
+
 /// One relayed file takes at most four streams, and one addon eight. A
 /// stream past either limit is refused at once, with nothing asked of the
 /// addon, and an adapter beside the addon still plays.
@@ -1659,15 +1847,7 @@ async fn an_addons_streams_are_limited_apart_from_an_adapters() {
         // The same id as the addon: an addon and an adapter are still two
         // sources.
         "aio".to_string(),
-        AdapterSecret {
-            kind: AdapterKind::Webdav,
-            url: format!("http://{dav}/dav"),
-            username: Some("viewer".into()),
-            password: Some("not-a-real-password".into()),
-            allow_private_network: true,
-            enabled: true,
-            ..Default::default()
-        },
+        webdav_adapter(dav),
     )]);
     let brain = brain(secrets).await;
     brain.state.sync_adapter_bench("aio").await.unwrap();
@@ -1717,35 +1897,8 @@ async fn an_addons_streams_are_limited_apart_from_an_adapters() {
     refused_quickly("a ninth stream on one addon", third.url.clone()).await;
 
     // The adapter of the same id plays through its own eight.
-    let (resolved, text) = brain
-        .resolve(&Title {
-            media_id: "movie:335984".into(),
-            tmdb: 335984,
-            imdb: "tt1856101".into(),
-        })
-        .await;
-    let on_dav = resolved["candidates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["provider"] == "WebDAV")
-        .unwrap_or_else(|| panic!("no adapter candidate: {text}"))
-        .clone();
-    let adapter_play: Value = brain
-        .client
-        .post(brain.url("/api/v1/streams/play"))
-        .json(&json!({
-            "media_id": "movie:335984", "stream_id": on_dav["id"], "candidate": on_dav,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let adapter_url = adapter_play["direct_url"].as_str().expect("an adapter URL");
-    assert!(adapter_url.contains("/api/v1/adapters/media/"));
-    let (status, _, bytes) = brain.range(adapter_url, "bytes=100-227").await;
+    let adapter_url = play_on_webdav(&brain).await;
+    let (status, _, bytes) = brain.range(&adapter_url, "bytes=100-227").await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(bytes, dav_media[100..=227]);
 
@@ -1862,6 +2015,11 @@ async fn a_stream_with_no_usable_name_gets_its_type_from_its_bytes() {
             "video/mp4",
             format!("Film.baremp4.2160p · {} MB.mp4", FILM_BYTES / MIB),
         ),
+        // WebM begins the way Matroska does, and says what it is in its
+        // header.
+        ("barewebm", "video/webm", "video.webm".to_string()),
+        // A header that does not add up is still how Matroska begins.
+        ("badebml", "video/x-matroska", "video.mkv".to_string()),
     ] {
         let played = brain.play(&title, name).await;
         assert_eq!(played.body["filename"], json!(filename), "{name}");
@@ -1894,15 +2052,184 @@ async fn a_stream_with_no_usable_name_gets_its_type_from_its_bytes() {
         assert_eq!(aio.engine_heads(name).len(), 3, "{name}");
     }
 
-    // A file that is neither: served as bytes, under the name it has.
+    // A file with no name to go by and no container the brain knows: it
+    // was looked at, and it is served as plain bytes, under no name.
+    let unknown = brain.play(&title, "bareunknown").await;
+    assert_eq!(unknown.body["filename"], Value::Null);
+    assert_eq!(unknown.body["size_bytes"], json!(FILM_BYTES));
+    let looked = |aio: &FakeAio| -> Vec<(u64, u64)> {
+        let heads = aio.engine_heads("bareunknown");
+        heads
+            .iter()
+            .map(|head| requested_range(head).unwrap())
+            .collect()
+    };
+    assert_eq!(looked(&aio), [(0, 0), (0, 4095)], "the look happened");
+    for method in [Method::HEAD, Method::GET] {
+        let response = brain
+            .client
+            .request(method.clone(), &unknown.url)
+            .header(header::RANGE, "bytes=0-63")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            header_text(response.headers(), "content-type").as_deref(),
+            Some("application/octet-stream"),
+            "{method}"
+        );
+    }
+    // What the look found is remembered, also when it found nothing known.
+    let again = brain.play(&title, "bareunknown").await;
+    assert_eq!(again.body["filename"], Value::Null);
+    assert_eq!(
+        looked(&aio),
+        [(0, 0), (0, 4095), (0, 63)],
+        "not looked at again"
+    );
+
+    // A name with a video extension is believed, and nothing is read.
     let plain = brain.play(&title, "plain").await;
     assert_eq!(plain.body["filename"], "Film.plain.2160p.mkv");
-    // A name with a video extension is believed, and nothing is read.
     assert_eq!(
         aio.engine_heads("plain").len(),
         1,
         "only the classifier's probe"
     );
+}
+
+/// Every answer under the media path carries the sandbox policy and the
+/// private headers, also the ones that are given before the route is
+/// reached: a host name the brain does not answer to, a method the route
+/// has no handler for, a path beside it. No answer to a request that names
+/// a media route allows an origin, whoever asks.
+#[tokio::test]
+async fn every_answer_under_a_media_path_is_sandboxed_and_allows_no_origin() {
+    let (_aio, brain) = aio_and_brain().await;
+    let played = brain.play(&fresh_title(), "film").await;
+    let (id, grant) = played.capabilities();
+    let media = |rest: &str| format!("{}{MEDIA_PATH}{rest}", brain.base);
+    let get = |url: String| brain.client.get(url);
+    let cases: Vec<(&str, reqwest::RequestBuilder, StatusCode)> = vec![
+        (
+            "a range",
+            get(played.url.clone()).header(header::RANGE, "bytes=0-99"),
+            StatusCode::PARTIAL_CONTENT,
+        ),
+        ("a head", brain.client.head(&played.url), StatusCode::OK),
+        (
+            "a range outside the file",
+            get(played.url.clone()).header(header::RANGE, format!("bytes={FILM_BYTES}-")),
+            StatusCode::RANGE_NOT_SATISFIABLE,
+        ),
+        (
+            "a forged grant",
+            get(media(&format!("{id}?t={}", "0".repeat(grant.len())))),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "a host the brain does not answer to",
+            get(played.url.clone()).header(header::HOST, "velvet.attacker.example"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "a method the route does not have",
+            brain.client.post(&played.url),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            "another one",
+            brain.client.delete(&played.url),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            "a preflight",
+            brain
+                .client
+                .request(Method::OPTIONS, &played.url)
+                .header("access-control-request-method", "GET")
+                .header("access-control-request-headers", "range"),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            "a path below a relay",
+            get(media(&format!("{id}/extra?t={grant}"))),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "the media path itself",
+            get(format!("{}/api/v1/addons/media", brain.base)),
+            StatusCode::NOT_FOUND,
+        ),
+        // The adapters' media path is answered the same way.
+        (
+            "an adapter stream nobody has",
+            get(format!("{}/api/v1/adapters/media/nothing", brain.base)),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "a method the adapters' route does not have",
+            brain
+                .client
+                .post(format!("{}/api/v1/adapters/media/nothing", brain.base)),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            "a path below an adapter stream",
+            get(format!("{}/api/v1/adapters/media/a/b", brain.base)),
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+    let beside_the_routes = [
+        "a path below a relay",
+        "the media path itself",
+        "a path below an adapter stream",
+    ];
+    // A page on the home network, a page anywhere, and no page at all.
+    let origins = [
+        None,
+        Some("http://127.0.0.1:5173"),
+        Some("https://evil.example"),
+    ];
+    for (what, request, status) in cases {
+        for origin in origins {
+            let mut request = request.try_clone().expect("no body to clone");
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            let response = request.send().await.unwrap();
+            let label = format!("{what}, from {origin:?}");
+            assert_eq!(response.status(), status, "{label}");
+            let value = |name: &str| header_text(response.headers(), name);
+            assert_eq!(
+                value("content-security-policy").as_deref(),
+                Some("sandbox; default-src 'none'"),
+                "{label}"
+            );
+            assert_eq!(
+                value("cache-control").as_deref(),
+                Some("private, no-store"),
+                "{label}"
+            );
+            assert_eq!(value("x-content-type-options").as_deref(), Some("nosniff"));
+            assert_eq!(value("referrer-policy").as_deref(), Some("no-referrer"));
+            // The media routes are mounted outside CORS. A path beside
+            // them is answered by the API's own fallback, which is the
+            // API's to say.
+            if beside_the_routes.contains(&what) {
+                continue;
+            }
+            for cors in [
+                "access-control-allow-origin",
+                "access-control-allow-credentials",
+                "access-control-allow-headers",
+                "access-control-allow-methods",
+                "access-control-expose-headers",
+            ] {
+                assert_eq!(value(cors), None, "{label}: {cors}");
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2004,11 +2331,32 @@ async fn an_engine_torrent_is_refused_unless_the_host_allows_it() {
     )]));
     let stale = brain.press(&title, &candidate).await;
     assert_eq!(stale.status(), StatusCode::GONE, "a new incarnation");
-    let other_title = fresh_title();
-    let played = brain.play(&other_title, "torrent").await;
+    // The same title, searched again from the same device: the candidates
+    // are the new incarnation's, and the torrent plays. (The search used
+    // to be answered from memory for two minutes, with the candidates of
+    // the incarnation that had just ended.)
+    let played = brain.play(&title, "torrent").await;
     let (status, _, bytes) = brain.range(&played.url, "bytes=64-1087").await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(bytes, film("torrent", 64, 1087));
+    assert!(!aio.engine_heads("torrent").is_empty());
+
+    // Turned off again: the play that was allowed ends, and a new search
+    // of the same title gives candidates that are refused as before, not
+    // ones that have expired.
+    brain.configure(&with_addons(&[("aio", aio.secret())]));
+    assert_eq!(
+        brain.get(&played.url, Some("bytes=0-99")).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let engine_before = aio.engine_heads("torrent").len();
+    let again = brain.candidate(&title, "torrent").await;
+    assert_ne!(again["id"], candidate["id"]);
+    let refused = brain.press(&title, &again).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["code"], "ADDON_P2P_REFUSED");
+    assert_eq!(aio.engine_heads("torrent").len(), engine_before);
 }
 
 // ---------------------------------------------------------------------------

@@ -1664,9 +1664,29 @@ fn is_private_route(path: &str) -> bool {
     })
 }
 
+/// The paths the brain serves somebody else's bytes from, on its own
+/// origin: a media server's through an adapter, an addon's through a relay.
+fn is_relayed_media_route(path: &str) -> bool {
+    ["/api/v1/adapters/media", "/api/v1/addons/media"]
+        .iter()
+        .any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+}
+
 async fn private_route_headers(request: Request, next: Next) -> Response {
     let private = is_private_route(request.uri().path());
+    let relayed = is_relayed_media_route(request.uri().path());
     let mut response = next.run(request).await;
+    // The routes write the sandbox policy on what they answer themselves.
+    // A request that never reaches one is answered further out: by the
+    // host check, by the router for a method it has no handler for, or by
+    // the fallback. Those answers are on the same paths, so they carry it
+    // too.
+    if relayed {
+        crate::relay::sandbox_headers(response.headers_mut());
+    }
     if private {
         let headers = response.headers_mut();
         headers.insert(
@@ -5501,6 +5521,99 @@ mod tests {
             !text.contains(ADDON_SECRET),
             "{label} leaked the addon URL secret: {text}"
         );
+    }
+
+    /// Whether an addon's own engine may stream torrents is the brain
+    /// host's to say, like its private-network setting. Nothing posted to
+    /// the setup API turns it on, and an addon that has it set on the host
+    /// can be neither changed nor cleared from there: the setting stays,
+    /// in memory and on disk.
+    #[tokio::test]
+    async fn the_setup_api_never_grants_or_touches_the_torrent_engine_setting() {
+        let (base, state, _dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let url = |path: &str| format!("{base}{path}");
+        let admin = |req: reqwest::RequestBuilder| req.header(&ADMIN_HEADER, &state.admin_token);
+        let on_disk = |id: &str| {
+            crate::config::read_secrets_file(&state.config.secrets_path)
+                .unwrap()
+                .addons
+                .get(id)
+                .cloned()
+        };
+
+        // Asked for outright, on create and again on update: left off.
+        for body in [
+            json!({"id": "aio", "url": format!("https://aio.example.com/{ADDON_SECRET}/manifest.json"),
+                   "allow_p2p_engine": true, "validate": false}),
+            json!({"id": "aio", "name": "AIO", "allow_p2p_engine": true, "validate": false}),
+        ] {
+            let response = admin(client.post(url("/api/v1/setup/addons")))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{body}");
+            let text = response.text().await.unwrap();
+            assert_no_addon_secret("the response", &text);
+            let saved: velvet_proto::SetupAddonUpdateResponse =
+                serde_json::from_str(&text).unwrap();
+            assert!(!saved.addon.unwrap().managed_on_host, "{body}");
+            assert!(!state.configured_addon("aio").unwrap().allow_p2p_engine);
+            assert!(!on_disk("aio").unwrap().allow_p2p_engine);
+        }
+
+        // `velvet-brain addon add homeaio --allow-p2p-engine`, on the host.
+        let mut secrets = crate::config::read_secrets_file(&state.config.secrets_path).unwrap();
+        crate::config::set_addon(
+            &mut secrets,
+            "homeaio",
+            velvet_plugins::AddonSecret {
+                url: format!("https://home.example.org/{ADDON_SECRET}"),
+                allow_p2p_engine: true,
+                ..Default::default()
+            },
+        );
+        crate::config::write_secrets_atomic(&state.config.secrets_path, &secrets).unwrap();
+        assert_eq!(
+            admin(client.post(url("/api/v1/admin/reload")))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(state.configured_addon("homeaio").unwrap().allow_p2p_engine);
+        for body in [
+            json!({"id": "homeaio", "clear": true}),
+            json!({"id": "homeaio", "clear": true, "persist": false}),
+            json!({"id": "homeaio", "url": "https://evil.example.com/x", "validate": false}),
+            json!({"id": "homeaio", "name": "renamed", "validate": false}),
+            json!({"id": "homeaio", "allow_p2p_engine": false, "validate": false}),
+            json!({"id": "homeaio", "timeout_ms": 900, "validate": false}),
+        ] {
+            let response = admin(client.post(url("/api/v1/setup/addons")))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{body}");
+            assert_eq!(
+                response.json::<ApiErrorBody>().await.unwrap().code,
+                "ADDON_MANAGED_ON_HOST",
+                "{body}"
+            );
+            for kept in [state.configured_addon("homeaio"), on_disk("homeaio")] {
+                let kept = kept.unwrap_or_else(|| panic!("{body}: the addon is gone"));
+                assert!(kept.allow_p2p_engine, "{body}");
+                assert!(kept.url.starts_with("https://home.example.org/"), "{body}");
+                assert!(kept.name.is_none() && kept.timeout_ms.is_none(), "{body}");
+            }
+        }
+        // It is listed as the host's.
+        let listed: Vec<velvet_proto::AddonInfo> = state.plugins.custom_addons();
+        let home = listed.iter().find(|addon| addon.id == "homeaio").unwrap();
+        assert!(home.managed_on_host);
     }
 
     #[tokio::test]

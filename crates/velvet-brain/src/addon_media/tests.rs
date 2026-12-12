@@ -590,6 +590,154 @@ fn a_span_inside_the_file_is_the_only_one_served() {
     assert_eq!(bounds(ByteRange::Span(100, 200)), None);
 }
 
+/// An EBML header with these elements in it.
+fn ebml(elements: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let body: Vec<u8> = elements
+        .iter()
+        .flat_map(|(id, value)| {
+            let mut element = id.to_vec();
+            element.push(0x80 | value.len() as u8);
+            element.extend_from_slice(value);
+            element
+        })
+        .collect();
+    let mut head = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80 | body.len() as u8];
+    head.extend(body);
+    // What follows the header: a segment of unknown size.
+    head.extend([
+        0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ]);
+    head
+}
+
+const EBML_VERSION: &[u8] = &[0x42, 0x86];
+const DOC_TYPE: &[u8] = &[0x42, 0x82];
+const DOC_TYPE_VERSION: &[u8] = &[0x42, 0x87];
+
+/// WebM and Matroska begin with the same four bytes. The `DocType` in the
+/// header says which it is, wherever in the header it comes. (Every EBML
+/// file used to be called Matroska, and a WebM was served to a TV under a
+/// type and a name it does not play it from.)
+#[test]
+fn a_webm_file_is_told_from_matroska_by_its_doctype() {
+    let webm = ebml(&[
+        (EBML_VERSION, &[1]),
+        (DOC_TYPE, b"webm"),
+        (DOC_TYPE_VERSION, &[4]),
+    ]);
+    assert_eq!(ebml_doc_type(&webm), Some(&b"webm"[..]));
+    assert_eq!(MediaType::of_head(&webm), MediaType::Webm);
+    assert_eq!(MediaType::Webm.mime(), "video/webm");
+    assert_eq!(
+        MediaType::Webm.file_name(None).as_deref(),
+        Some("video.webm")
+    );
+
+    let matroska = ebml(&[(DOC_TYPE, b"matroska"), (EBML_VERSION, &[1])]);
+    assert_eq!(ebml_doc_type(&matroska), Some(&b"matroska"[..]));
+    assert_eq!(MediaType::of_head(&matroska), MediaType::Matroska);
+    // Padded with a NUL, as a writer may leave it.
+    let padded = ebml(&[(DOC_TYPE, b"webm\0")]);
+    assert_eq!(MediaType::of_head(&padded), MediaType::Webm);
+    // No `DocType` at all means Matroska, and so does one that is neither.
+    assert_eq!(
+        MediaType::of_head(&ebml(&[(EBML_VERSION, &[1])])),
+        MediaType::Matroska
+    );
+    assert_eq!(
+        MediaType::of_head(&ebml(&[(DOC_TYPE, b"WEBM")])),
+        MediaType::Matroska
+    );
+    assert_eq!(
+        MediaType::of_head(&ebml(&[(DOC_TYPE, b"webmx")])),
+        MediaType::Matroska
+    );
+
+    // The header's size and an element's may be written in more bytes
+    // than they need.
+    let mut wide = vec![0x1A, 0x45, 0xDF, 0xA3, 0x40, 0x0A];
+    wide.extend([0x42, 0x82, 0x10, 0x00, 0x00, 0x04]);
+    wide.extend(b"webm");
+    assert_eq!(MediaType::of_head(&wide), MediaType::Webm);
+
+    // Other containers are told as before.
+    assert_eq!(MediaType::of_head(b"\0\0\0\x20ftypisom"), MediaType::Mp4);
+    assert_eq!(MediaType::of_head(b"RIFF\0\0\0\0AVI LIST"), MediaType::Avi);
+    assert_eq!(
+        MediaType::of_head(b"not a video at all"),
+        MediaType::Unknown
+    );
+    assert_eq!(MediaType::of_head(b""), MediaType::Unknown);
+}
+
+/// A header that does not add up is read no further than it adds up, and
+/// never past the bytes in hand. What began like EBML is still served as
+/// Matroska: only a `DocType` that can be read makes it anything else.
+#[test]
+fn a_malformed_ebml_header_is_matroska_and_is_never_read_past_its_end() {
+    const MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
+    let with = |rest: &[u8]| [&MAGIC[..], rest].concat();
+    let webm_inside = [0x42, 0x82, 0x84, b'w', b'e', b'b', b'm'];
+    for (what, head) in [
+        ("nothing after the magic", with(&[])),
+        ("a size that is no number", with(&[0x00])),
+        ("a size cut short", with(&[0x40])),
+        ("an empty header", with(&[0x80])),
+        // The header is two bytes long: the `DocType` after it is not
+        // the header's.
+        (
+            "a DocType past the header's end",
+            with(&[&[0x82, 0xEC, 0x80][..], &webm_inside].concat()),
+        ),
+        (
+            "a DocType longer than the header",
+            with(&[0x84, 0x42, 0x82, 0x88, b'w']),
+        ),
+        (
+            "a DocType longer than the bytes in hand",
+            with(&[0xA0, 0x42, 0x82, 0x9F, b'w', b'e']),
+        ),
+        ("an element size cut short", with(&[0x83, 0x42, 0x82, 0x40])),
+        ("an element id cut short", with(&[0x81, 0x42])),
+        (
+            "an element id of five bytes",
+            with(&[0x88, 0x08, 0x42, 0x82, 0x84, b'w', b'e', b'b', b'm']),
+        ),
+        (
+            "an element of unknown size",
+            with(&[0x89, 0x42, 0x86, 0xFF, 0x42, 0x82, 0x84, b'w', b'e']),
+        ),
+        (
+            "a size of eight bytes of ones",
+            with(&[
+                0x8A, 0x42, 0x82, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ]),
+        ),
+        ("a DocType of forty bytes", {
+            let mut head = with(&[0xAB, 0x42, 0x82, 0xA8]);
+            head.extend([b'w'; 40]);
+            head
+        }),
+    ] {
+        assert_eq!(ebml_doc_type(&head), None, "{what}");
+        assert_eq!(MediaType::of_head(&head), MediaType::Matroska, "{what}");
+    }
+    // Every prefix of a good header is safe to read too.
+    let webm = ebml(&[(EBML_VERSION, &[1]), (DOC_TYPE, b"webm")]);
+    for cut in 0..webm.len() {
+        let _ = MediaType::of_head(&webm[..cut]);
+    }
+    // And every one-byte corruption of it.
+    for at in 4..webm.len() {
+        for byte in [0x00, 0x01, 0x7F, 0x80, 0xFF] {
+            let mut bent = webm.clone();
+            bent[at] = byte;
+            let media = MediaType::of_head(&bent);
+            assert!(matches!(media, MediaType::Webm | MediaType::Matroska));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Grants
 // ---------------------------------------------------------------------------

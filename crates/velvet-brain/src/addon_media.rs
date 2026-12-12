@@ -151,8 +151,13 @@ impl MediaType {
             .unwrap_or(Self::Unknown)
     }
 
-    fn of_container(container: Container) -> Self {
-        match container {
+    /// What a file's first bytes say it is. WebM and Matroska start the
+    /// same way: the `DocType` in the header tells them apart.
+    fn of_head(head: &[u8]) -> Self {
+        match crate::preflight::sniff(head) {
+            Container::Mkv if ebml_doc_type(head) == Some(b"webm") => Self::Webm,
+            // `matroska` is what a header with no `DocType` means, and a
+            // header that cannot be read still began the way EBML does.
             Container::Mkv => Self::Matroska,
             Container::Mp4 => Self::Mp4,
             Container::Ts => Self::MpegTs,
@@ -174,6 +179,67 @@ impl MediaType {
             (name, None) => name.map(str::to_owned),
         }
     }
+}
+
+/// The longest `DocType` worth reading. The two that matter are `webm`
+/// and `matroska`.
+const MAX_DOC_TYPE: u64 = 32;
+
+/// An EBML variable-length number at the start of `bytes`: its value, and
+/// how many bytes it took. `marker` says whether the length marker is part
+/// of the value, as it is in an element id.
+fn ebml_vint(bytes: &[u8], marker: bool) -> Option<(u64, usize)> {
+    let first = *bytes.first()?;
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || bytes.len() < len {
+        return None;
+    }
+    let lead = if marker {
+        first
+    } else {
+        // (`len` of eight leaves nothing of the first byte.)
+        first & (0xFFu16 >> len) as u8
+    };
+    let value = bytes[1..len]
+        .iter()
+        .fold(u64::from(lead), |value, byte| value << 8 | u64::from(*byte));
+    Some((value, len))
+}
+
+/// The `DocType` of a file that begins with an EBML header, when the header
+/// has one that can be read from `head`.
+///
+/// Bounded on every side: only the header's own elements are walked, never
+/// past the header's declared length or the bytes in hand, and a `DocType`
+/// longer than [`MAX_DOC_TYPE`] is not one. Anything that does not add up
+/// is `None`, which reads as Matroska.
+fn ebml_doc_type(head: &[u8]) -> Option<&[u8]> {
+    const EBML: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
+    const DOC_TYPE: u64 = 0x4282;
+    let rest = head.strip_prefix(&EBML)?;
+    let (header_len, used) = ebml_vint(rest, false)?;
+    let rest = &rest[used..];
+    let mut header = &rest[..rest.len().min(usize::try_from(header_len).ok()?)];
+    while !header.is_empty() {
+        let (id, used) = ebml_vint(header, true)?;
+        // An element id is at most four bytes.
+        if used > 4 {
+            return None;
+        }
+        header = &header[used..];
+        let (len, used) = ebml_vint(header, false)?;
+        header = &header[used..];
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|len| *len <= header.len())?;
+        let (value, after) = header.split_at(len);
+        if id == DOC_TYPE {
+            let value = value.strip_suffix(&[0]).unwrap_or(value);
+            return (value.len() as u64 <= MAX_DOC_TYPE).then_some(value);
+        }
+        header = after;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -767,7 +833,7 @@ impl AddonMedia {
     ) {
         let deadline = Instant::now() + SNIFF_WAIT;
         let sniffed = match self.read_head(&plugins, &relay, deadline).await {
-            Some(head) => Sniffed::Known(MediaType::of_container(crate::preflight::sniff(&head))),
+            Some(head) => Sniffed::Known(MediaType::of_head(&head)),
             // Whatever went wrong with the read, a relay that is over is
             // the answer: a file that turned out to be another one, an
             // addon that was removed meanwhile.
@@ -862,16 +928,19 @@ impl AddonMedia {
         // the addon yet, and nothing is for a `HEAD` or a range outside the
         // file: the size was pinned when the stream was resolved.
         let total = relay.size().get();
+        let mime = play.media.mime();
+        // A `HEAD` describes the whole file, whatever `Range` came with
+        // it: a range is for a `GET`, and one that could not be served is
+        // no reason to refuse to say how long the file is.
+        if request.method == Method::HEAD {
+            return head_response(mime, Some(total));
+        }
         let asked = request_range(request.headers)
             .ok()
             .and_then(|range| Some((range, Span::normalize(range, total)?)));
         let Some((range, span)) = asked else {
             return unsatisfiable(Some(total));
         };
-        let mime = play.media.mime();
-        if request.method == Method::HEAD {
-            return head_response(mime, Some(total));
-        }
         let (first, last) = span.bounds();
         let Some(want) = relay.span(first, last) else {
             return unsatisfiable(Some(total));

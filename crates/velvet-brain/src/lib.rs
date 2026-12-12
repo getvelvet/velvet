@@ -1237,7 +1237,16 @@ impl BrainState {
 
     fn publish_secrets(&self, secrets: SecretConfig) {
         let mut current = self.secrets.write().unwrap_or_else(|e| e.into_inner());
+        let addons_before = self.plugins.addon_incarnations();
         self.plugins.update_secrets(secrets.clone());
+        // An addon that was removed, re-pointed or re-scoped took its
+        // tickets with it. The ranked results the brain remembers for a
+        // title still list them, for two minutes: a search would hand out
+        // candidates that can only answer "expired". They are dropped, and
+        // a search that is gathering right now gathers again.
+        if self.plugins.addon_incarnations() != addons_before {
+            self.prefetch.clear_resolve_cache();
+        }
         let invalidated = self.adapters.replace_configs(&secrets.adapters);
         if !invalidated.is_empty()
             && let Ok(handle) = tokio::runtime::Handle::try_current()

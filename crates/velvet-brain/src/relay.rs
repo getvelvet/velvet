@@ -17,6 +17,10 @@ use crate::watch::proxy::{self, ByteRange, RELAY_IDLE, RelayCtx};
 
 const MAX_GLOBAL_RELAYS: usize = 32;
 const MAX_PER_SOURCE: usize = 8;
+/// Streams relayed for addons, all of them together. Four addons at their
+/// eight would otherwise take every slot the brain has, and a Jellyfin or
+/// Plex play would be refused: this leaves media-server adapters eight.
+const MAX_ADDON_RELAYS: usize = 24;
 /// One relayed addon file: a player holds a few ranges of it open at once
 /// (the stream, a seek, a chapter or cue read), and one leaked grant must
 /// not be able to fill its addon's eight.
@@ -46,11 +50,14 @@ impl RelayKey {
 
 pub(crate) struct RelayLimits {
     global: Arc<Semaphore>,
+    /// The part of `global` that addons may use between them.
+    addons: Arc<Semaphore>,
     sources: Mutex<HashMap<RelayKey, Weak<Semaphore>>>,
 }
 
 pub(crate) struct RelayPermits {
     _global: OwnedSemaphorePermit,
+    _addons: Option<OwnedSemaphorePermit>,
     _source: OwnedSemaphorePermit,
     _file: Option<OwnedSemaphorePermit>,
 }
@@ -59,6 +66,7 @@ impl RelayLimits {
     pub(crate) fn new() -> Self {
         Self {
             global: Arc::new(Semaphore::new(MAX_GLOBAL_RELAYS)),
+            addons: Arc::new(Semaphore::new(MAX_ADDON_RELAYS)),
             sources: Mutex::new(HashMap::new()),
         }
     }
@@ -82,22 +90,26 @@ impl RelayLimits {
         let global = self.global.clone().try_acquire_owned().ok()?;
         Some(RelayPermits {
             _global: global,
+            _addons: None,
             _source: self.slot(key)?,
             _file: None,
         })
     }
 
     /// A slot for one stream of the file `relay` of addon `addon_id`: one
-    /// of the brain's, one of the addon's and one of the file's, or none.
+    /// of the brain's, one of those addons share, one of the addon's and
+    /// one of the file's, or none.
     pub(crate) fn try_acquire_addon(
         &self,
         addon_id: &str,
         relay: velvet_plugins::RelayId,
     ) -> Option<RelayPermits> {
         let global = self.global.clone().try_acquire_owned().ok()?;
+        let addons = self.addons.clone().try_acquire_owned().ok()?;
         let source = self.slot(RelayKey::Addon(addon_id.to_owned()))?;
         Some(RelayPermits {
             _global: global,
+            _addons: Some(addons),
             _source: source,
             _file: Some(self.slot(RelayKey::AddonFile(relay))?),
         })
@@ -510,6 +522,7 @@ fn bounded_body(
 impl RelayLimits {
     pub(crate) fn assert_idle(&self) {
         assert_eq!(self.global.available_permits(), MAX_GLOBAL_RELAYS);
+        assert_eq!(self.addons.available_permits(), MAX_ADDON_RELAYS);
         assert!(
             self.sources
                 .lock()
@@ -581,6 +594,57 @@ mod tests {
             fives.push(limits.try_acquire_addon("third", file(5)).unwrap());
         }
         drop((held, fives));
+        limits.assert_idle();
+    }
+
+    /// Addons share twenty-four of the brain's thirty-two streams, so
+    /// however many of them are at their own eight, a media-server adapter
+    /// still plays. A stream refused at the shared limit keeps nothing.
+    #[test]
+    fn addon_relays_leave_room_for_an_adapter() {
+        use velvet_plugins::RelayId;
+        let file = |n: u8| RelayId::from_hex(&format!("{n:02x}").repeat(16)).unwrap();
+        let limits = RelayLimits::new();
+        let mut held = Vec::new();
+        // Three addons, two files each, four streams a file.
+        for addon in 0..3u8 {
+            for part in 0..2u8 {
+                for _ in 0..4 {
+                    let relay = file(addon * 2 + part);
+                    held.push(
+                        limits
+                            .try_acquire_addon(&format!("addon-{addon}"), relay)
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+        // A fourth addon has all of its own eight left, and gets none.
+        assert!(limits.try_acquire_addon("addon-3", file(9)).is_none());
+        assert_eq!(limits.global.available_permits(), 8);
+        // Adapters get what is left: all eight of them.
+        let mut adapters = Vec::new();
+        for _ in 0..8 {
+            adapters.push(
+                limits
+                    .try_acquire(RelayKey::Adapter("jellyfin".into()))
+                    .unwrap(),
+            );
+        }
+        assert!(
+            limits
+                .try_acquire(RelayKey::Adapter("plex".into()))
+                .is_none()
+        );
+        // An addon stream that ends makes room for an addon stream.
+        held.pop();
+        assert!(
+            limits
+                .try_acquire(RelayKey::Adapter("plex".into()))
+                .is_some()
+        );
+        held.push(limits.try_acquire_addon("addon-3", file(9)).unwrap());
+        drop((held, adapters));
         limits.assert_idle();
     }
 

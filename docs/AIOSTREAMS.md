@@ -125,6 +125,7 @@ One press on a dead Usenet release can cost several indexer downloads: AIOStream
 - **Remember a failure briefly, per ticket.** 30 s for `NotReady`, 60 s for `SourceGone` and `Failed`, 120 s for `Account` and `RateLimited`. `Unsupported` and `BaseUrlMismatch` last as long as the ticket, since the answer cannot change.
 - **Cool down a rate-limited addon.** After `RateLimited`, that addon's unresolved tickets answer locally for 30 s, or for the upstream `Retry-After` clamped to 10–300 s.
 - **Budget per addon and title.** After two refused or timed-out resolves for one title from one addon within five minutes, further resolves for that pair answer `ADDON_RETRY_PAUSED` until the window passes. Tickets need to record which title they were scraped for.
+- **A stream that resolves and then won't start counts too.** A source can pass the classifier and then have its first real range refused or left unanswered. The player fails, moves to the next source, and the same happens again: every resolve "succeeded", and each cost what a resolve costs. So the first time the addon's server refuses a viewer's range, or doesn't answer it in time, on a relay no viewer has had a byte of, that counts against the title like a failed resolve. Once per relay: not for each of several ranges asked together, not on a retry, and not again for a failure that a refresh or the relay's end already counted. A 429 on that range also starts the addon's cool-down. What the brain decides by itself (no slot, a cancelled request, an expired grant), a client that went away and a plain network error don't count. Neither does anything after a viewer has had a byte: that is a seek that failed.
 
 Network errors and expired tickets do not count against the budget. Neither does an answer the brain gave by itself from a cool-down or a spent budget. A play that waited for a resolve slot checks both limits again when it gets one, and a failed play is recorded before its slot is freed, so a queue of plays cannot run past a limit. The numbers are starting points; the live check tunes them.
 
@@ -186,19 +187,29 @@ pub struct AddonRelay {
 pub struct RelaySpan { first: u64, last: u64 }      // inclusive, checked
 pub struct OpenedRelay { pub span: RelaySpan, pub total: u64, pub body: RelayBody }
 pub struct RelayBody { /* a stream of Bytes with fixed-text errors */ }
+pub struct RelayHold { /* a play's hold on a relay; dropping it gives it back */ }
 
 impl PluginHost {
     pub async fn resolve_playback(&self, stream_id: &str) -> Result<AddonPlayback, PlaybackError>;
     pub fn relay_is_live(&self, relay: &AddonRelay) -> bool;
+    pub fn relay_ended(&self, relay: &AddonRelay) -> Option<PlaybackError>;
     pub fn lookup_relay(&self, id: &RelayId) -> Option<AddonRelay>;
     pub async fn open_relay(&self, relay: &AddonRelay, span: RelaySpan, deadline: Instant)
-        -> Result<OpenedRelay, PlaybackError>;
+        -> Result<OpenedRelay, PlaybackError>;      // a viewer's range
+    pub async fn probe_relay(&self, relay: &AddonRelay, span: RelaySpan, deadline: Instant)
+        -> Result<OpenedRelay, PlaybackError>;      // a look at the file
 }
 ```
+
+As built, `AddonPlayback::Relay` carries the `AddonRelay` and the `RelayHold` of the press that was answered with it.
 
 `ResolvedPlayback` derives `Debug` with its URL today. Give it a hand-written one that prints the host only.
 
 **Two lifetimes, kept apart.** A candidate ticket is "a link you could pick". It lives six hours from the last search and a busy search can evict it. An active relay is "a file someone is playing". It lives in its own bounded registry, keyed by its own random id, for six hours from the press of play. A new play of the same candidate ten minutes later creates a new relay and leaves the first viewer's file alone.
+
+**A relay lasts while somebody plays it, and ten minutes.** A press of play that is answered with a relay takes a hold on it, in the step that hands it out. While a play holds it, a relay lives six hours from its last press. When the last hold is given back, the relay isn't retired at once: it stays for the rest of the ten minutes in which its ticket is answered from memory, so stopping and pressing play again asks the addon nothing. A relay nobody holds once those ten minutes are over is retired. Taking a hold and giving one back are each one step under the registry's lock, so a press is never answered with a relay that a viewer who just stopped is taking away.
+
+**A look is not a play.** The brain sometimes reads a few kilobytes to tell what a file is. That goes through `probe_relay`: it never asks the playback link for a new target, its failure counts against nobody, and it doesn't make the relay look watched.
 
 **Addon incarnation.** Each configured addon gets a number that changes when it is removed, re-added, given a new URL, or has its private-network setting changed. Tickets and relays carry it. Removing an addon and re-adding the same URL must not bring an old stream back to life, which the current URL comparison allows. Streams in progress stop when it changes.
 
@@ -214,18 +225,24 @@ impl PluginHost {
 
 `GET` and `HEAD /api/v1/addons/media/{relay_id}?t=<grant>`, mounted beside the adapter media routes: outside bearer auth, CORS and compression; inside the trusted-host check and the private-response headers.
 
-- **Grant.** A new `AddonMediaTickets` type with its own per-boot key and domain string. It signs the relay id, addon id, incarnation, expiry and a nonce. No URL and no hash of one goes in. Exactly one `t` parameter is accepted and nothing else. Any miss, forgery, expiry or dead addon gets the same 404.
+- **Grant.** A new `AddonMediaTickets` type with its own per-boot key and domain string. It signs the relay id, incarnation, expiry and a nonce. (Not the addon id: the relay id is random and never reused, and signing only what the request itself carries lets the signature be checked before anything is looked up.) No URL and no hash of one goes in. Exactly one `t` parameter is accepted and nothing else. Any miss, forgery, expiry or dead addon gets the same 404.
+- **Plays.** The set of plays going on is what says whether a grant opens anything: a grant is good only while the play it was minted for is in the set, as well as being signed, unexpired and for a live relay. There is no list of released grants. A play enters the set, with its hold on the relay, before the file is looked at, and leaves it with the hold on any error, cancellation, release or expiry. The set holds 1,024 plays and one device may have 64 of them; past either, a new play is refused with `ADDON_PLAYBACK_BUSY` and nothing that is playing is evicted.
 - **Logs and headers.** Add `/api/v1/addons` to `is_private_route`, and mask the id in the request span the way `/api/v1/streams/lan/` is masked.
-- **`HEAD`** is answered from the pinned size with no upstream request.
+- **`HEAD`** is answered from the pinned size with no upstream request. It describes the whole file whatever `Range` comes with it.
 - **Ranges.** An unsatisfiable range gets 416 with `bytes */N` locally. A `GET` with no `Range` opens the full span upstream and answers 200 with an exact `Content-Length`.
 - **Headers.** The brain writes every response header itself: type from an allowlist, length, range, `Accept-Ranges`, `no-store`, `nosniff`, `no-referrer` and the sandbox policy. Nothing from upstream is copied. Upstream gets only the method, a brain-written `Range`, `Accept-Encoding: identity` and Velvet's own User-Agent.
-- **Type.** When the stream has no usable file name, read the first few kilobytes at resolve time and identify the container from them. webOS needs a real video type.
-- **Limits.** One limiter for the whole brain, shared with adapters: 32 streams in total, 8 per source, with addons and adapters keyed apart. Add 4 per relay, and a small separate pool for probes so a subtitle or container probe can't starve playback.
+- **Type.** When the stream has no usable file name, read the first few kilobytes at resolve time and identify the container from them. webOS needs a real video type. One look per relay runs at a time and everyone who presses play meanwhile shares its answer; what it read is remembered, and that it read nothing is remembered for a minute. A look that finds the relay over (another file, an addon that was removed) fails the play with that reason. One that just couldn't read the bytes leaves the type generic. WebM is told from Matroska by the `DocType` in its header.
+- **One deadline for a play.** The resolve and the look together are answered within 42 s, inside Android's 45 s. A resolve that used most of that leaves the look what is left, and with under a second left no look is started.
+- **Limits.** One limiter for the whole brain, shared with adapters: 32 streams in total, 8 per source, with addons and adapters keyed apart. Addons share 24 of the 32 between them, so adapters always have eight. Add 4 per relay, and a small separate pool for probes so a subtitle or container probe can't starve playback.
 - **Stalls.** The 30 s idle timer only watches the upstream. A client that stops reading holds its slot for hours today. Add a 120 s downstream stall timeout; a paused player reconnects with a `Range` request.
 - **Header wait.** One 20 s deadline for the response head, including any refresh. Android's player gives up at 30 s.
-- **Endings.** Streams stop when the addon's incarnation changes, when the brain shuts down, and when `/streams/release` retires the play.
+- **Endings.** Streams stop when the addon's incarnation changes, when the brain shuts down, when the play's grant expires, and when the play is released: by `/streams/release`, by a progress report with `playback_stopped`, or by a failed playback outcome. Each of these reaches a stream wherever it is waiting, including a sender blocked on a client that isn't reading. Releasing a play gives back its hold on the relay; the relay itself follows the rule in section 3.
 
 `/streams/play` returns this URL as `direct_url`, with `headers: []` and the exact size, the same shape as a Jellyfin or WebDAV play. There is no `lan_stream_url`: the brain is already in the path.
+
+Every answer under the media path carries the sandbox policy, including the ones given before the route is reached: an untrusted `Host`, a method with no handler, a path beside the route.
+
+When an addon's incarnation changes, the brain also drops the ranked results it remembers for titles: they list tickets that can only answer "expired".
 
 The relay loop itself is shared with adapters. Extract it from `relay_adapter_media` first, with adapters as the only caller and no change in their behaviour, then add the addon source.
 
@@ -308,7 +325,7 @@ Velvet can sometimes tell:
 - When AIOStreams' proxy wraps the link, the proxy route serves the bytes and the type cannot be read.
 - At scrape time, when `streamData` is present, a stream from service `aiostreams` whose type is not `usenet` is one. That needs the operator to set `PROVIDE_STREAM_DATA`.
 
-**Default: refuse what Velvet can identify** with `ADDON_P2P_REFUSED`, and never auto-play one. A host-side `--allow-p2p-engine` on the addon turns it on. When the type can't be read, the stream is relayed: refusing those would refuse Usenet too. With AIOStreams' default settings that will often be the case, so this is a best effort and not a guarantee. Someone who wants no torrents from their own connection should turn off AIOStreams' torrent engine, and the user guide says so.
+**Default: refuse what Velvet can identify** with `ADDON_P2P_REFUSED`, and never auto-play one. The refusal is decided where the redirect to the engine route is read, before it is followed: the engine gets no request, on a first resolve or on a relay's refresh, because one request may be what starts the download. A relay that was playing through the proxy and whose refresh would land on the engine as a torrent ends there. A host-side `--allow-p2p-engine` on the addon turns it on. When the type can't be read, the stream is relayed: refusing those would refuse Usenet too. With AIOStreams' default settings that will often be the case, so this is a best effort and not a guarantee. Someone who wants no torrents from their own connection should turn off AIOStreams' torrent engine, and the user guide says so.
 
 Read only the type field from the link; the rest of that blob can hold an NZB URL with an indexer key.
 

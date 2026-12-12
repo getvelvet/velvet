@@ -2592,6 +2592,24 @@ impl PluginHost {
         }))
     }
 
+    /// The configured addons, each with the number of its current
+    /// incarnation, sorted by id. The numbers say nothing about an addon
+    /// and are not secret. Two answers differ exactly when an addon was
+    /// added, removed, re-pointed or had a host-side setting changed in
+    /// between: everything that was made for the old incarnation (tickets,
+    /// relays, and whatever a caller remembered about them) is dead then.
+    pub fn addon_incarnations(&self) -> Vec<(String, u64)> {
+        let mut addons: Vec<(String, u64)> = self
+            .inner
+            .routes()
+            .addons
+            .iter()
+            .map(|addon| (addon.id.clone(), addon.incarnation))
+            .collect();
+        addons.sort();
+        addons
+    }
+
     /// Whether `relay` can still be opened: it is known, its time is not
     /// up (six hours from its last press while a play holds it, the end of
     /// its reuse window once nobody does), it is still the file it was made
