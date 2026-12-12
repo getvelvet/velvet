@@ -7,9 +7,11 @@ an NZB description that Velvet can't play. You don't need a second debrid
 account in Velvet for this path.
 
 **Check your quota first.** Adding the addon or running a probe can count as
-an indexer search. Pressing play can spend a grab and provider bandwidth,
-even if the video never starts. If the setup already works in another player,
-skip the extra test there.
+an indexer search. Starting a video, including through automatic play, can
+spend a grab and provider bandwidth even if the file is incomplete. A ready
+marker comes from the addon. It can't guarantee that your provider still
+has every part. If this setup already works in another player, skip the
+extra test there.
 
 ## Connect the addon
 
@@ -84,6 +86,7 @@ search. The probe doesn't start a video, but the search can use quota.
 | A login warning | Enable AIOStreams' proxy for that service so it serves the video itself. |
 | `ADDON_BASE_URL_MISMATCH` | Make the scheme, hostname and port of the install link match AIOStreams' `BASE_URL`. The Brain needs to reach that address too. |
 | `ADDON_NOT_READY` | Give the engine time to prepare the file or pick another source. |
+| `ADDON_SOURCE_GONE` | The file may be missing or incomplete. Pick another result. |
 | `ADDON_RATE_LIMITED` or `ADDON_RETRY_PAUSED` | Wait a few minutes before trying again. |
 | `ADDON_STREAM_UNSUPPORTED` | Choose a seekable video. A proxy between the Brain and AIOStreams must preserve byte ranges. |
 | `ADDON_P2P_REFUSED` | Choose a Usenet result. This link would use the addon's torrent engine. |

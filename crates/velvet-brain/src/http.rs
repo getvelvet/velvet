@@ -2232,12 +2232,11 @@ async fn addon_relay_play(
     })
 }
 
-/// The wire answer for a ticketed addon stream that did not play: the codes,
-/// statuses and messages of `docs/AIOSTREAMS.md` section 2, which TV apps
-/// and the web remote key on. Every message is fixed text: never the addon
-/// link, its redirect target, a clip name or an upstream body.
+/// The TV apps and web remote use the playback codes and statuses in
+/// `docs/AGENT-SETUP.md`. Section 2 of `docs/AIOSTREAMS.md` covers fallback.
+/// Fixed messages keep addon URLs, clip names and upstream bodies private.
 ///
-/// `ADDON_NOT_READY` is 409, not 503: 503 means the brain itself is busy.
+/// `ADDON_NOT_READY` uses 409. A 503 means the Brain itself is busy.
 pub(crate) fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
     use velvet_plugins::{PlaybackError, Refusal, Unsupported};
     const PICK_ANOTHER: &str = "Pick another stream, or check the addon's settings.";
@@ -6124,8 +6123,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The error table of `docs/AIOSTREAMS.md` section 2, row for row. TV
-    /// apps and the web remote are built against these codes and statuses.
+    /// Keep the codes, statuses and viewer messages stable across clients.
     #[test]
     fn addon_playback_errors_use_the_planned_codes_statuses_and_messages() {
         use velvet_plugins::{AddonError, PlaybackError as E, Refusal, Unsupported};
