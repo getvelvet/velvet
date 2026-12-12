@@ -1,12 +1,13 @@
 name: Bug report
-description: Report a bug or regression in Velvet Brain, TV clients, Web Remote, or plugins.
+description: Report a bug or regression in Velvet Brain, the Docker image, TV clients, Web Remote, media server sync, or plugins.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: >
-        **Never paste secrets** (`secrets.toml`, `admin.token`, API keys, or custom Stremio addon URLs).
+        **Never paste secrets:** API keys, tokens, passwords, custom Stremio addon URLs, `secrets.toml`, `admin.token`, or personal paths.
         For feature ideas or setup questions, use [GitHub Discussions](https://github.com/getvelvet/velvet/discussions) instead.
+        Playback, HDR, subtitle, or audio trouble on a specific TV? Use the **Hardware, codec, or audio compatibility** template.
 
   - type: dropdown
     id: component
@@ -14,6 +15,8 @@ body:
       label: Affected component
       options:
         - Headless Brain (`velvet-brain` / `velvet-db`)
+        - Docker / Container image
+        - Media servers (Jellyfin / Plex / WebDAV) & Local Libraries
         - Android TV / Fire TV client (`client-tv/android` + `client-tv/engine`)
         - LG webOS client (`client-tv/webos`)
         - Web Remote & Watch Here (`web-remote/`)
@@ -24,11 +27,55 @@ body:
     validations:
       required: true
 
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Install method
+      description: How the Brain is running.
+      options:
+        - Docker / Unraid / NAS
+        - Linux binary
+        - macOS
+        - Windows
+        - Built from source
+        - Other / TV client only
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Velvet version
+      description: Release tag or commit SHA. `velvet-brain --version` prints it; for Docker, include the image tag.
+      placeholder: e.g. v0.1.1 or 1e297d77
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Client / TV / Browser & OS details
+      description: Brain host OS and architecture, plus the client involved (TV model, browser, phone) if it matters.
+      placeholder: |
+        - Brain host: e.g. Unraid 7.0 (x86_64) / Ubuntu 24.04 / macOS 15 (arm64) / Windows 11
+        - Client: e.g. Firefox 140 on Windows 11 / Fire TV Stick 4K (Fire OS 8) / LG C3 (webOS 23)
+        - Media server, if any: e.g. Jellyfin 10.10 over LAN
+    validations:
+      required: true
+
   - type: textarea
     id: summary
     attributes:
       label: What happened?
-      description: Clear description of the bug and what you expected instead.
+      description: What you saw, including exact error text or UI messages.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should have happened instead. If you're asking for something Velvet doesn't do yet, open a Discussion instead.
     validations:
       required: true
 
@@ -44,20 +91,21 @@ body:
       required: true
 
   - type: textarea
-    id: environment
-    attributes:
-      label: Environment
-      description: Brain OS/install method (Docker, Linux, macOS, Windows), Velvet version or commit, and client device/browser if applicable.
-      placeholder: |
-        - Brain host: e.g. Ubuntu 24.04 (Docker) / macOS 15 (arm64) / Windows 11
-        - Velvet version:
-        - Client / TV / Browser:
-    validations:
-      required: true
-
-  - type: textarea
     id: diagnostics
     attributes:
       label: Diagnostics & logs (sanitized)
-      description: Paste output from `velvet-brain doctor --json` or relevant log lines. Remove any LAN hostnames, tokens, or addon URLs.
+      description: |
+        Paste `doctor` output and any relevant log lines. `doctor` never prints secret values, but remove LAN hostnames, tokens, or addon URLs from logs.
+        - Native install: `velvet-brain doctor --json`
+        - Docker: `docker exec <container> velvet-brain doctor --json` (the default container name is `velvet-brain`)
+
+        For host, NAS, network, or TV hardware context, you can also paste a redacted `velvet-profile-v1` block from the read-only `velvet-profile` skill (`https://getvelvet.tv/PROFILE.md`, or `npx skills add getvelvet/velvet --skill velvet-profile -y`).
       render: text
+
+  - type: checkboxes
+    id: redaction_confirm
+    attributes:
+      label: Privacy check
+      options:
+        - label: I confirmed this report contains no API keys, tokens, addon URLs, passwords, `secrets.toml` or `admin.token` contents, or personal paths.
+          required: true
