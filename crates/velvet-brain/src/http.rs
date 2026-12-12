@@ -2100,23 +2100,82 @@ pub(crate) fn forwarded(headers: &HeaderMap) -> bool {
     admin::forwarded(headers) || headers.contains_key("tailscale-user-login")
 }
 
+/// The wire answer for a ticketed addon stream that did not play: the codes,
+/// statuses and messages of `docs/AIOSTREAMS.md` section 2, which TV apps
+/// and the web remote key on. Every message is fixed text: never the addon
+/// link, its redirect target, a clip name or an upstream body.
+///
+/// `ADDON_NOT_READY` is 409, not 503: 503 means the brain itself is busy.
 fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
-    use velvet_plugins::PlaybackError;
-    let (status, code) = match err {
-        PlaybackError::Expired | PlaybackError::AddonChanged => {
-            (StatusCode::GONE, "PLAYBACK_EXPIRED")
-        }
-        PlaybackError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "ADDON_PLAYBACK_BUSY"),
-        _ => (StatusCode::BAD_GATEWAY, "ADDON_PLAYBACK_FAILED"),
-    };
-    let hint = match err {
-        PlaybackError::Expired | PlaybackError::AddonChanged => {
-            "Resolve streams again and pick a fresh result."
-        }
-        _ => "Pick another stream, or check the addon's debrid settings.",
-    };
-    // Fixed text only: never the addon link or its redirect target.
-    coded_error(status, code, err, Some(hint))
+    use velvet_plugins::{PlaybackError, Refusal, Unsupported};
+    const PICK_ANOTHER: &str = "Pick another stream, or check the addon's debrid settings.";
+    let coded = |status, code, message: &str| coded_error(status, code, message, None);
+    match err {
+        // Unchanged since before the classifier.
+        PlaybackError::Expired | PlaybackError::AddonChanged => coded_error(
+            StatusCode::GONE,
+            "PLAYBACK_EXPIRED",
+            err,
+            Some("Resolve streams again and pick a fresh result."),
+        ),
+        PlaybackError::Busy => coded_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ADDON_PLAYBACK_BUSY",
+            err,
+            Some(PICK_ANOTHER),
+        ),
+        PlaybackError::Refused(Refusal::NotReady) => coded(
+            StatusCode::CONFLICT,
+            "ADDON_NOT_READY",
+            "The addon is still fetching this. Try again in a minute, or pick another source.",
+        ),
+        PlaybackError::Refused(Refusal::RateLimited) => coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ADDON_RATE_LIMITED",
+            "The addon or its provider hit a limit.",
+        ),
+        PlaybackError::Refused(Refusal::Account) => coded(
+            StatusCode::BAD_GATEWAY,
+            "ADDON_ACCOUNT",
+            "The addon's account was rejected. Check the addon's settings.",
+        ),
+        PlaybackError::Refused(Refusal::SourceGone) => coded(
+            StatusCode::BAD_GATEWAY,
+            "ADDON_SOURCE_GONE",
+            "This source is missing or incomplete. Pick another.",
+        ),
+        PlaybackError::Unsupported(Unsupported::SelfServed) => coded(
+            StatusCode::BAD_GATEWAY,
+            "ADDON_STREAM_UNSUPPORTED",
+            "Velvet can't play this addon's own streams yet.",
+        ),
+        PlaybackError::Unsupported(Unsupported::NotSeekable) => coded(
+            StatusCode::BAD_GATEWAY,
+            "ADDON_STREAM_UNSUPPORTED",
+            "This stream can't seek.",
+        ),
+        PlaybackError::Refused(Refusal::NotAVideo) => coded(
+            StatusCode::BAD_GATEWAY,
+            "ADDON_STREAM_UNSUPPORTED",
+            "That entry isn't a video.",
+        ),
+        PlaybackError::BaseUrlMismatch => coded(
+            StatusCode::BAD_GATEWAY,
+            "ADDON_BASE_URL_MISMATCH",
+            "This addon serves video from a different address than the one Velvet was given. \
+             Add it to Velvet under the address AIOStreams itself uses.",
+        ),
+        PlaybackError::Refused(Refusal::Failed)
+        | PlaybackError::NoRedirect
+        | PlaybackError::UnsafeTarget
+        | PlaybackError::LeaksSecret
+        | PlaybackError::Addon(_) => coded_error(
+            StatusCode::BAD_GATEWAY,
+            "ADDON_PLAYBACK_FAILED",
+            "The addon couldn't play this.",
+            Some(PICK_ANOTHER),
+        ),
+    }
 }
 
 /// A resolved play, plus the server-owned source a later catch may read from.
@@ -5729,6 +5788,105 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The error table of `docs/AIOSTREAMS.md` section 2, row for row. TV
+    /// apps and the web remote are built against these codes and statuses.
+    #[test]
+    fn addon_playback_errors_use_the_planned_codes_statuses_and_messages() {
+        use velvet_plugins::{AddonError, PlaybackError as E, Refusal, Unsupported};
+        const FAILED: &str = "The addon couldn't play this.";
+        let rows: &[(E, u16, &str, Option<&str>)] = &[
+            (
+                E::Refused(Refusal::NotReady),
+                409,
+                "ADDON_NOT_READY",
+                Some(
+                    "The addon is still fetching this. Try again in a minute, or pick another source.",
+                ),
+            ),
+            (
+                E::Refused(Refusal::RateLimited),
+                429,
+                "ADDON_RATE_LIMITED",
+                Some("The addon or its provider hit a limit."),
+            ),
+            (
+                E::Refused(Refusal::Account),
+                502,
+                "ADDON_ACCOUNT",
+                Some("The addon's account was rejected. Check the addon's settings."),
+            ),
+            (
+                E::Refused(Refusal::SourceGone),
+                502,
+                "ADDON_SOURCE_GONE",
+                Some("This source is missing or incomplete. Pick another."),
+            ),
+            (
+                E::Unsupported(Unsupported::SelfServed),
+                502,
+                "ADDON_STREAM_UNSUPPORTED",
+                Some("Velvet can't play this addon's own streams yet."),
+            ),
+            (
+                E::Unsupported(Unsupported::NotSeekable),
+                502,
+                "ADDON_STREAM_UNSUPPORTED",
+                Some("This stream can't seek."),
+            ),
+            (
+                E::Refused(Refusal::NotAVideo),
+                502,
+                "ADDON_STREAM_UNSUPPORTED",
+                Some("That entry isn't a video."),
+            ),
+            (
+                E::BaseUrlMismatch,
+                502,
+                "ADDON_BASE_URL_MISMATCH",
+                Some(
+                    "This addon serves video from a different address than the one Velvet was given. Add it to Velvet under the address AIOStreams itself uses.",
+                ),
+            ),
+            (
+                E::Refused(Refusal::Failed),
+                502,
+                "ADDON_PLAYBACK_FAILED",
+                Some(FAILED),
+            ),
+            (E::NoRedirect, 502, "ADDON_PLAYBACK_FAILED", Some(FAILED)),
+            (E::UnsafeTarget, 502, "ADDON_PLAYBACK_FAILED", Some(FAILED)),
+            (E::LeaksSecret, 502, "ADDON_PLAYBACK_FAILED", Some(FAILED)),
+            (
+                E::Addon(AddonError::Status(404)),
+                502,
+                "ADDON_PLAYBACK_FAILED",
+                Some(FAILED),
+            ),
+            (
+                E::Addon(AddonError::Network),
+                502,
+                "ADDON_PLAYBACK_FAILED",
+                Some(FAILED),
+            ),
+            // Unchanged codes keep their own text.
+            (E::Expired, 410, "PLAYBACK_EXPIRED", None),
+            (E::AddonChanged, 410, "PLAYBACK_EXPIRED", None),
+            (E::Busy, 503, "ADDON_PLAYBACK_BUSY", None),
+        ];
+        for (err, status, code, message) in rows {
+            let ApiError(got_status, body) = playback_error(*err);
+            assert_eq!(
+                (got_status.as_u16(), body.code.as_str()),
+                (*status, *code),
+                "{err:?}"
+            );
+            match message {
+                Some(message) => assert_eq!(body.error, *message, "{err:?}"),
+                None => assert_eq!(body.error, err.to_string(), "{err:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn debrid_mode_addon_streams_play_through_brain_tickets_end_to_end() {
         use axum::{
@@ -5756,7 +5914,21 @@ mod tests {
                 "/{blob}/playback/redirect",
                 axum_get(|| async { (StatusCode::FOUND, [(header::LOCATION, CDN)]).into_response() }),
             )
-            .route("/{blob}/playback/proxy", axum_get(|| async { "video bytes" }));
+            // The addon serving the film itself: a seekable range answer.
+            .route(
+                "/{blob}/playback/proxy",
+                axum_get(|| async {
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            (header::CONTENT_TYPE, "video/x-matroska"),
+                            (header::CONTENT_RANGE, "bytes 0-0/8589934592"),
+                        ],
+                        "v",
+                    )
+                        .into_response()
+                }),
+            );
         let server = tokio::spawn(async move { axum::serve(listener, addon).await.unwrap() });
 
         let (base, state, dir) = test_server().await;
@@ -5837,8 +6009,8 @@ mod tests {
         let text = proxy.text().await.unwrap();
         assert_no_addon_secret("proxy refusal", &text);
         let err: ApiErrorBody = serde_json::from_str(&text).unwrap();
-        assert_eq!(err.code, "ADDON_PLAYBACK_FAILED");
-        assert!(err.error.contains("own streams"), "{}", err.error);
+        assert_eq!(err.code, "ADDON_STREAM_UNSUPPORTED");
+        assert_eq!(err.error, "Velvet can't play this addon's own streams yet.");
 
         // That refusal belongs to the one link: the addon's streams are
         // still listed and its other link still plays, with no restart.

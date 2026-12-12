@@ -325,3 +325,137 @@ async fn manifest_and_subtitle_paths_never_log_addon_urls() {
     assert!(kitsu_paths >= 1, "the kitsu pair was used");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A scripted addon whose playback links answer with headers (the shared
+/// mock above only has bodies).
+#[derive(Clone)]
+struct PlaybackMock;
+
+const PLAY_TARGET: &str = "SENTINELtargetPATH9876543210";
+
+impl HttpTransport for PlaybackMock {
+    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let path = req.url.path().to_string();
+        Box::pin(async move {
+            let head = |status: u16, headers: &[(&str, &str)]| {
+                Ok(OutboundResponse {
+                    status,
+                    headers: headers
+                        .iter()
+                        .map(|(n, v)| (n.to_string(), v.to_string()))
+                        .collect(),
+                    body: Vec::new(),
+                })
+            };
+            let elsewhere = format!(
+                "https://aio-internal.example.net/api/v1/usenet/stream/{PLAY_TARGET}/f.mkv"
+            );
+            let leak = format!("https://cdn.example-debrid.com/{ADDON_SECRET}/f.mkv");
+            let lan = format!("http://192.168.77.1/{PLAY_TARGET}/f.mkv");
+            match path.rsplit('/').next().unwrap_or_default() {
+                "tt0133093.json" => {
+                    let streams: Vec<_> = ["clip", "usenet", "mismatch", "leak", "lan", "gone"]
+                        .iter()
+                        .map(|name| {
+                            json!({
+                                "name": "[RD+] AIO\n2160p",
+                                "description": format!("📄 Film.{name}.mkv\n💾 20 GB"),
+                                "url": format!("https://aio.example.com/{ADDON_SECRET}/play/{name}"),
+                            })
+                        })
+                        .collect();
+                    Ok(OutboundResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: json!({ "streams": streams }).to_string().into_bytes(),
+                    })
+                }
+                "clip" => head(302, &[("location", "/static/download_failed.mp4")]),
+                "usenet" => head(
+                    206,
+                    &[
+                        ("content-type", "video/x-matroska"),
+                        ("content-range", "bytes 0-0/21474836480"),
+                    ],
+                ),
+                "mismatch" => head(302, &[("location", &elsewhere)]),
+                "leak" => head(302, &[("location", &leak)]),
+                "lan" => head(302, &[("location", &lan)]),
+                "gone" => head(410, &[]),
+                _ => head(404, &[]),
+            }
+        })
+    }
+}
+
+/// A play that fails logs the addon's id and a fixed reason: never the
+/// link, the redirect target, the host it named, or a clip name.
+#[tokio::test]
+async fn failed_plays_log_the_addon_and_a_fixed_reason_only() {
+    let _serial = SERIAL.lock().await;
+    let sink = LogSink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let dir = std::env::temp_dir().join(format!("velvet-addon-logs-play-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secrets = SecretConfig {
+        addons: [(
+            "aio".to_string(),
+            addon(&format!("https://aio.example.com/{ADDON_SECRET}")),
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let host = PluginHost::load_from_dir_with_transport(&dir, secrets, Arc::new(PlaybackMock))
+        .await
+        .unwrap();
+    let ids = ExternalIds {
+        imdb: Some("tt0133093".into()),
+        ..Default::default()
+    };
+    let streams = host
+        .scrape_all(&ids, MediaKind::Movie, "x", None, None, None)
+        .await;
+    let mut errors = String::new();
+    for name in ["clip", "usenet", "mismatch", "leak", "lan", "gone"] {
+        let id = &streams
+            .iter()
+            .find(|s| s.raw_title.contains(&format!("Film.{name}.mkv")))
+            .unwrap_or_else(|| panic!("no stream {name}: {streams:#?}"))
+            .id;
+        let err = host.resolve_playback(id).await.unwrap_err();
+        errors.push_str(&format!("{err} {err:?}\n"));
+    }
+    drop(_guard);
+
+    let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    for expected in [
+        "addon playback link did not resolve",
+        "addon serves this stream itself",
+        "this source is missing or incomplete",
+        "addon=aio",
+    ] {
+        assert!(logs.contains(expected), "missing {expected:?}: {logs}");
+    }
+    for (label, text) in [("logs", &logs), ("errors", &errors)] {
+        assert_no_addon_secret(label, text);
+        for planted in [
+            PLAY_TARGET,
+            "aio-internal",
+            "example-debrid",
+            "192.168.77.1",
+            "download_failed",
+            "/play/",
+        ] {
+            assert!(!text.contains(planted), "{label} leaked {planted}: {text}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -25,8 +25,9 @@
 //!   in debrid mode (url-only streams) are played through *playback
 //!   tickets*: the link stays in a brain-side [`PlaybackTickets`] store, the
 //!   candidate carries only an opaque ticket id, and at play time the brain
-//!   follows the link to its first cross-origin redirect (the debrid CDN
-//!   file) and hands out only that URL;
+//!   classifies the link one request at a time ([`classify_playback`]) and
+//!   hands out only a redirect to another public host (the debrid CDN
+//!   file). Anything else is a failure of that one link, never of the addon;
 //! - subtitle URLs stay behind host-side subtitle tickets the same way
 //!   ([`crate::addon_subtitles`]);
 //! - the only display surface is [`velvet_proto::AddonInfo`]
@@ -62,9 +63,21 @@ const MAX_ADDON_NAME_CHARS: usize = 64;
 const MAX_ADDON_STREAMS: usize = crate::MAX_GUEST_LIST_ITEMS;
 /// Debrid-mode (url-only) streams kept per addon response.
 const MAX_ADDON_LINKS: usize = 200;
-/// Budget for following an addon playback link to its redirect (debrid
-/// addons may add and cache the torrent before answering).
-pub const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(20);
+/// One deadline for a whole playback resolve: the wait for a resolve slot
+/// and every request the classifier makes share it (debrid addons may add
+/// and cache the torrent before answering; a Usenet engine may fetch a
+/// release). It stays under the TV's 45 s API read timeout.
+pub const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(40);
+/// Redirects followed after the first request to a playback link, so one
+/// resolve makes at most four requests. Each may cost the user a download.
+const MAX_PLAYBACK_FOLLOWS: usize = 3;
+/// A file smaller than this is an error clip or a stub, never a film
+/// (AIOStreams' clips are 15-31 KB).
+const MIN_MEDIA_BYTES: u64 = 1024 * 1024;
+/// A stream that advertised [`LARGE_ADVERTISED_BYTES`] or more and turns out
+/// smaller than this is not the file it claimed to be.
+const MIN_LARGE_MEDIA_BYTES: u64 = 8 * 1024 * 1024;
+const LARGE_ADVERTISED_BYTES: u64 = 100 * 1024 * 1024;
 /// Playback tickets live this long after the resolve that minted them.
 const TICKET_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 /// Upper bound on stored tickets (oldest evicted first).
@@ -2069,23 +2082,49 @@ impl PlaybackTickets {
     }
 }
 
-/// Why Velvet does not play a stream the addon did answer for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unsupported {
-    /// The link answered with content instead of a redirect: the addon
-    /// serves this stream itself, so the only playable URL is the link,
-    /// which carries the addon's secret and is never handed out.
-    SelfServed,
+/// What an addon said when it refused to play a link: by redirecting to
+/// one of its error clips, by serving a stub, or with an HTTP status. The
+/// reason picks a fixed message; the clip's name is never shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    /// The addon is still fetching or unpacking this.
+    NotReady,
+    /// The addon or its provider hit a limit.
+    RateLimited,
+    /// The addon's account was rejected.
+    Account,
+    /// The source is missing or incomplete.
+    SourceGone,
+    /// The entry is an action the addon lists as a stream, not a video.
+    NotAVideo,
+    Failed,
 }
 
-/// Why a ticketed stream could not be played. Fixed messages: never a URL.
+/// Why Velvet does not play a stream the addon did answer for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unsupported {
+    /// The link answered with seekable content instead of a redirect: the
+    /// addon serves this stream itself, so the only playable URL is the
+    /// link, which carries the addon's secret and is never handed out.
+    SelfServed,
+    /// The link answered with a whole body and ignored the range request.
+    NotSeekable,
+}
+
+/// Why a ticketed stream could not be played. Fixed messages: never a URL,
+/// a clip name or an upstream body. Every variant is about one link; none
+/// of them disables an addon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackError {
     Expired,
     AddonChanged,
-    /// Velvet does not play this stream as the addon serves it. The failure
-    /// belongs to this one link: the addon's other streams keep working.
+    /// The addon answered that it cannot play this link.
+    Refused(Refusal),
+    /// Velvet does not play this stream as the addon serves it.
     Unsupported(Unsupported),
+    /// The addon serves this stream from its own server, at a different
+    /// address than the one Velvet was given for the addon.
+    BaseUrlMismatch,
     /// The addon redirected to its own host (or ran out of redirect hops).
     NoRedirect,
     /// The redirect target is not an allowed destination.
@@ -2104,9 +2143,25 @@ impl std::fmt::Display for PlaybackError {
             Self::AddonChanged => f.write_str(
                 "the addon behind this stream was changed or removed; resolve streams again",
             ),
+            Self::Refused(Refusal::NotReady) => {
+                f.write_str("the addon is still fetching this stream")
+            }
+            Self::Refused(Refusal::RateLimited) => {
+                f.write_str("the addon or its provider hit a limit")
+            }
+            Self::Refused(Refusal::Account) => f.write_str("the addon's account was rejected"),
+            Self::Refused(Refusal::SourceGone) => {
+                f.write_str("this source is missing or incomplete")
+            }
+            Self::Refused(Refusal::NotAVideo) => f.write_str("that entry isn't a video"),
+            Self::Refused(Refusal::Failed) => f.write_str("the addon couldn't play this"),
             Self::Unsupported(Unsupported::SelfServed) => {
                 f.write_str("Velvet can't play this addon's own streams yet")
             }
+            Self::Unsupported(Unsupported::NotSeekable) => f.write_str("this stream can't seek"),
+            Self::BaseUrlMismatch => f.write_str(
+                "this addon serves video from a different address than the one Velvet was given",
+            ),
             Self::NoRedirect => f.write_str("the addon did not redirect to a playable file"),
             Self::UnsafeTarget => {
                 f.write_str("the addon redirected to a destination Velvet does not play")
@@ -2209,72 +2264,335 @@ fn leaks_secret(base: &Url, link: &Url, target: &Url) -> bool {
         .any(|secret| target_text.contains(secret.as_str()))
 }
 
-/// Follow an addon playback link to the URL that may be handed to a
-/// client: the first redirect to another host. Same-origin hops are
-/// followed by the scoped transport; nothing on the target is fetched.
-/// Targets are held to the public scope (the TV only plays public https
-/// URLs besides the brain itself).
-pub(crate) async fn resolve_playback(
-    transport: &dyn HttpTransport,
-    addon: &StremioAddon,
-    link: &Url,
-) -> Result<Url, PlaybackError> {
-    let scope = link_scope(&addon.url, addon.scope, link);
-    check_host(link, scope).map_err(|_| PlaybackError::Addon(AddonError::Blocked))?;
-    let request = OutboundRequest {
-        method: "GET".into(),
-        url: link.clone(),
-        headers: Vec::new(),
-        body: None,
-        timeout: PLAYBACK_TIMEOUT,
-    };
-    let response =
-        match tokio::time::timeout(PLAYBACK_TIMEOUT, transport.send_headers_only(request)).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(err)) if err == crate::transport::ADDON_POLICY_REFUSAL => {
-                return Err(PlaybackError::Addon(AddonError::Blocked));
-            }
-            Ok(Err(_)) => return Err(PlaybackError::Addon(AddonError::Network)),
-            Err(_) => {
-                return Err(PlaybackError::Addon(AddonError::Timeout(
-                    PLAYBACK_TIMEOUT.as_millis() as u64,
-                )));
-            }
-        };
-    match response.status {
-        200..=299 => return Err(PlaybackError::Unsupported(Unsupported::SelfServed)),
-        301 | 302 | 303 | 307 | 308 => {}
-        status => return Err(PlaybackError::Addon(AddonError::Status(status))),
+// ---------------------------------------------------------------------------
+// Playback link classification
+// ---------------------------------------------------------------------------
+
+/// Where a playback link ends up.
+pub(crate) enum Classified {
+    /// A file on another public https host (a debrid CDN): the URL is
+    /// handed to the client and never fetched by the brain.
+    Direct(Url),
+    /// Seekable video of `total` bytes served from the addon's own
+    /// configured origin. Nothing plays this until the brain can relay it;
+    /// the plugin host refuses it as [`Unsupported::SelfServed`].
+    SelfServed { total: std::num::NonZeroU64 },
+}
+
+/// Prints the handed-out host at most: the rest of a URL can carry a key.
+impl std::fmt::Debug for Classified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct(url) => write!(f, "Direct({})", url.host_str().unwrap_or("")),
+            Self::SelfServed { total } => write!(f, "SelfServed({total} bytes)"),
+        }
     }
-    let location = response
-        .headers
+}
+
+/// The reason behind an AIOStreams error clip. The name only picks the
+/// message; it never decides whether something is a video.
+fn clip_refusal(name: &str) -> Refusal {
+    match name {
+        "downloading" => Refusal::NotReady,
+        "429" | "store_limit_exceeded" | "content_proxy_limit_reached" => Refusal::RateLimited,
+        "401" | "403" | "payment_required" => Refusal::Account,
+        "download_failed" | "no_matching_file" | "unavailable_for_legal_reasons" => {
+            Refusal::SourceGone
+        }
+        // AIOStreams lists actions such as "refresh library" as streams.
+        "200" => Refusal::NotAVideo,
+        _ => Refusal::Failed,
+    }
+}
+
+/// `<name>` when the path is exactly `/static/<name>.mp4`: where AIOStreams
+/// keeps the clips it redirects a failed play to.
+fn static_clip(url: &Url) -> Option<&str> {
+    let name = url.path().strip_prefix("/static/")?.strip_suffix(".mp4")?;
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
+/// A path AIOStreams serves media or clips from itself: its Usenet and
+/// torrent engine, its built-in proxy, and its error clips.
+fn aiostreams_self_served_path(url: &Url) -> bool {
+    const PREFIXES: [&str; 3] = [
+        "/api/v1/engine/stream/",
+        "/api/v1/usenet/stream/",
+        "/api/v1/proxy/",
+    ];
+    PREFIXES.iter().any(|prefix| url.path().starts_with(prefix)) || static_clip(url).is_some()
+}
+
+fn header_values<'a>(
+    headers: &'a [(String, String)],
+    name: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("location"))
-        .map(|(_, value)| value.as_str())
-        .ok_or(PlaybackError::NoRedirect)?;
-    if location.len() > MAX_LINK_BYTES {
+        .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// The value of a header that must appear at most once.
+fn single_header<'a>(
+    headers: &'a [(String, String)],
+    name: &'a str,
+) -> Result<Option<&'a str>, ()> {
+    let mut values = header_values(headers, name);
+    match (values.next(), values.next()) {
+        (value, None) => Ok(value),
+        _ => Err(()),
+    }
+}
+
+/// The target of a redirect response, joined against the URL that returned
+/// it. Exactly one `Location`, at most [`MAX_LINK_BYTES`] raw and parsed, an
+/// http(s) URL with no login and a real port.
+fn redirect_target(current: &Url, headers: &[(String, String)]) -> Result<Url, PlaybackError> {
+    let raw = match single_header(headers, "location") {
+        Ok(Some(raw)) => raw.trim(),
+        Ok(None) => return Err(PlaybackError::NoRedirect),
+        Err(()) => return Err(PlaybackError::UnsafeTarget),
+    };
+    if raw.is_empty() {
+        return Err(PlaybackError::NoRedirect);
+    }
+    // A control character or a byte that was not text has no place in a
+    // URL; the parser would quietly drop some of them.
+    if raw.len() > MAX_LINK_BYTES || raw.chars().any(|c| c.is_control() || c == '\u{FFFD}') {
         return Err(PlaybackError::UnsafeTarget);
     }
-    let target = link
-        .join(location)
-        .map_err(|_| PlaybackError::UnsafeTarget)?;
+    let target = current.join(raw).map_err(|_| PlaybackError::UnsafeTarget)?;
     if target.as_str().len() > MAX_LINK_BYTES
-        || target.scheme() != "https"
+        || !matches!(target.scheme(), "http" | "https")
         || !target.username().is_empty()
         || target.password().is_some()
-        || check_host(&target, NetworkScope::Public).is_err()
+        || target.port() == Some(0)
     {
         return Err(PlaybackError::UnsafeTarget);
     }
-    // Back to the addon's (or the link's) own host on any port is the addon
-    // proxying itself, not a hand-off to the debrid CDN.
-    if host_key(&target) == host_key(link) || host_key(&target) == host_key(&addon.url.base) {
+    Ok(target)
+}
+
+enum Hop {
+    /// Same origin: request it next (fragment already removed).
+    Follow(Url),
+    /// Another host that may be handed to a client.
+    Direct(Url),
+}
+
+/// What a redirect from `current` to `target` means. Rules in order; the
+/// first that matches decides.
+fn judge_redirect(
+    addon: &StremioAddon,
+    link: &Url,
+    current: &Url,
+    target: Url,
+    scope: NetworkScope,
+) -> Result<Hop, PlaybackError> {
+    if same_origin(&target, current) {
+        // An error clip is recognized by where it lives and is not fetched.
+        if let Some(name) = static_clip(&target) {
+            return Err(PlaybackError::Refused(clip_refusal(name)));
+        }
+        check_host(&target, scope).map_err(|_| PlaybackError::Addon(AddonError::Blocked))?;
+        let mut next = target;
+        next.set_fragment(None);
+        return Ok(Hop::Follow(next));
+    }
+    // The link's or the addon's own host on another scheme or port is the
+    // addon pointing back at itself: not followed (the scope and any private
+    // opt-in belong to one origin) and never handed out.
+    let host = host_key(&target);
+    if host == host_key(link) || host == host_key(&addon.url.base) {
         return Err(PlaybackError::NoRedirect);
+    }
+    // AIOStreams serving the stream itself, from an address other than the
+    // one it was added under. Handing that URL out would hand out its key.
+    if aiostreams_self_served_path(&target) {
+        return Err(PlaybackError::BaseUrlMismatch);
+    }
+    // Anything else is a hand-off, held to the public scope: the TV only
+    // plays public https URLs besides the brain itself.
+    if target.scheme() != "https" || check_host(&target, NetworkScope::Public).is_err() {
+        return Err(PlaybackError::UnsafeTarget);
     }
     if leaks_secret(&addon.url.base, link, &target) {
         return Err(PlaybackError::LeaksSecret);
     }
-    Ok(target)
+    Ok(Hop::Direct(target))
+}
+
+/// False for a declared type that cannot be a video file: a playlist, HTML,
+/// JSON, XML, text or a multipart body. A missing or generic type passes;
+/// the size rules judge those.
+fn media_type_plausible(headers: &[(String, String)]) -> bool {
+    let Ok(value) = single_header(headers, "content-type") else {
+        return false;
+    };
+    let Some(value) = value else { return true };
+    let essence = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    !(essence.starts_with("text/")
+        || essence.starts_with("multipart/")
+        || essence == "application/json"
+        || essence == "application/xml"
+        || essence.ends_with("+json")
+        || essence.ends_with("+xml")
+        || essence.contains("mpegurl"))
+}
+
+/// True when the body is sent as is (no `Content-Encoding`, or `identity`).
+fn identity_encoded(headers: &[(String, String)]) -> bool {
+    header_values(headers, "content-encoding").all(|v| v.trim().eq_ignore_ascii_case("identity"))
+}
+
+/// `N` from the one `Content-Range: bytes 0-0/N` a `206` to `bytes=0-0`
+/// must carry, when it is above zero.
+fn partial_total(headers: &[(String, String)]) -> Option<std::num::NonZeroU64> {
+    let value = single_header(headers, "content-range").ok()??.trim();
+    let (unit, range) = value.split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let total = range.trim().strip_prefix("0-0/")?;
+    if total.is_empty() || !total.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    std::num::NonZeroU64::new(total.parse().ok()?)
+}
+
+/// A `206` to the one-byte range request.
+fn classify_partial(
+    addon: &StremioAddon,
+    current: &Url,
+    headers: &[(String, String)],
+    advertised_size: Option<u64>,
+) -> Result<Classified, PlaybackError> {
+    let failed = PlaybackError::Refused(Refusal::Failed);
+    let total = partial_total(headers).ok_or(failed)?;
+    if !identity_encoded(headers) || !media_type_plausible(headers) {
+        return Err(failed);
+    }
+    // The size that matters is the file's, never the one byte returned.
+    if total.get() < MIN_MEDIA_BYTES
+        || (total.get() < MIN_LARGE_MEDIA_BYTES
+            && advertised_size.is_some_and(|n| n >= LARGE_ADVERTISED_BYTES))
+    {
+        return Err(failed);
+    }
+    // Only the exact origin the addon was configured with may be relayed
+    // later: otherwise a hostile addon could make the brain fetch any file
+    // it names.
+    if !same_origin(current, &addon.url.base) {
+        return Err(if aiostreams_self_served_path(current) {
+            PlaybackError::BaseUrlMismatch
+        } else {
+            PlaybackError::Unsupported(Unsupported::SelfServed)
+        });
+    }
+    Ok(Classified::SelfServed { total })
+}
+
+/// A `200`: the range request was ignored, so the stream cannot seek. A
+/// small body or a type that is not a video is an error clip or an error
+/// page (Comet serves its clip this way).
+fn classify_full(headers: &[(String, String)]) -> PlaybackError {
+    let small = matches!(single_header(headers, "content-length"), Ok(Some(n))
+        if n.trim().parse::<u64>().is_ok_and(|n| n < MIN_MEDIA_BYTES));
+    if small || !media_type_plausible(headers) {
+        PlaybackError::Refused(Refusal::Failed)
+    } else {
+        PlaybackError::Unsupported(Unsupported::NotSeekable)
+    }
+}
+
+/// One classifier request: `GET` with `Range: bytes=0-0` and
+/// `Accept-Encoding: identity`, nothing followed, no body read. AIOStreams
+/// answers `HEAD` with 405 on its playback route.
+async fn probe_link(
+    transport: &dyn HttpTransport,
+    url: &Url,
+    deadline: tokio::time::Instant,
+) -> Result<crate::OutboundResponse, PlaybackError> {
+    let not_ready = PlaybackError::Refused(Refusal::NotReady);
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(not_ready);
+    }
+    let request = OutboundRequest {
+        method: "GET".into(),
+        url: url.clone(),
+        headers: vec![
+            ("range".into(), "bytes=0-0".into()),
+            ("accept-encoding".into(), "identity".into()),
+        ],
+        body: None,
+        // The shared deadline below always fires first, so a slow addon
+        // reads as "still working", never as a transport failure.
+        timeout: remaining + crate::transport::TRANSPORT_GRACE,
+    };
+    match tokio::time::timeout_at(deadline, transport.send_headers_no_redirect(request)).await {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(err)) if err == crate::transport::ADDON_POLICY_REFUSAL => {
+            Err(PlaybackError::Addon(AddonError::Blocked))
+        }
+        Ok(Err(_)) => Err(PlaybackError::Addon(AddonError::Network)),
+        // The addon is probably still fetching the release.
+        Err(_) => Err(not_ready),
+    }
+}
+
+/// Classify an addon playback link: one request, then at most
+/// [`MAX_PLAYBACK_FOLLOWS`] same-origin follows, all inside `deadline`.
+/// Nothing is followed by the HTTP client and no body is read.
+///
+/// A redirect to another public https host is the file to hand out
+/// ([`Classified::Direct`]; it is not fetched). Seekable video on the
+/// addon's own origin is [`Classified::SelfServed`]. Everything else is a
+/// failure of this one link.
+pub(crate) async fn classify_playback(
+    transport: &dyn HttpTransport,
+    addon: &StremioAddon,
+    link: &Url,
+    advertised_size: Option<u64>,
+    deadline: tokio::time::Instant,
+) -> Result<Classified, PlaybackError> {
+    let scope = link_scope(&addon.url, addon.scope, link);
+    if !link_reachable(link, scope) {
+        return Err(PlaybackError::Addon(AddonError::Blocked));
+    }
+    let mut current = link.clone();
+    current.set_fragment(None);
+    let mut requested: Vec<Url> = Vec::with_capacity(MAX_PLAYBACK_FOLLOWS + 1);
+    loop {
+        requested.push(current.clone());
+        let response = probe_link(transport, &current, deadline).await?;
+        match response.status {
+            301 | 302 | 303 | 307 | 308 => {
+                let target = redirect_target(&current, &response.headers)?;
+                match judge_redirect(addon, link, &current, target, scope)? {
+                    Hop::Direct(target) => return Ok(Classified::Direct(target)),
+                    // Out of follows, or a loop: the addon never handed off.
+                    Hop::Follow(next)
+                        if requested.len() > MAX_PLAYBACK_FOLLOWS || requested.contains(&next) =>
+                    {
+                        return Err(PlaybackError::NoRedirect);
+                    }
+                    Hop::Follow(next) => current = next,
+                }
+            }
+            206 => return classify_partial(addon, &current, &response.headers, advertised_size),
+            200 => return Err(classify_full(&response.headers)),
+            429 => return Err(PlaybackError::Refused(Refusal::RateLimited)),
+            401 | 403 => return Err(PlaybackError::Refused(Refusal::Account)),
+            status => return Err(PlaybackError::Addon(AddonError::Status(status))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3175,43 +3493,81 @@ mod tests {
         );
     }
 
-    /// Answers every request with a fixed status and headers; records
-    /// whether the body-less path was used.
-    struct Redirecting {
-        status: u16,
-        headers: Vec<(String, String)>,
+    type Head = (u16, Vec<(String, String)>);
+
+    /// A scripted addon: each URL answers with a fixed status and headers
+    /// (`fallback` for the rest). Records every request. Only the head-only,
+    /// no-redirect path may be used: anything else panics.
+    #[derive(Default)]
+    struct Script {
+        replies: std::collections::HashMap<String, Head>,
+        fallback: Head,
         error: Option<&'static str>,
-        headers_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        delay: Duration,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<OutboundRequest>>>,
     }
 
-    impl Redirecting {
-        fn to(status: u16, location: Option<&str>) -> Self {
+    fn head(status: u16, headers: &[(&str, &str)]) -> Head {
+        (
+            status,
+            headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
+    impl Script {
+        /// Every URL answers the same.
+        fn always(status: u16, headers: &[(&str, &str)]) -> Self {
             Self {
-                status,
-                headers: location
-                    .map(|l| vec![("Location".to_string(), l.to_string())])
-                    .unwrap_or_default(),
-                error: None,
-                headers_only: Default::default(),
+                fallback: head(status, headers),
+                ..Default::default()
             }
+        }
+        fn redirect(location: &str) -> Self {
+            Self::always(302, &[("Location", location)])
+        }
+        fn on(mut self, url: &str, status: u16, headers: &[(&str, &str)]) -> Self {
+            self.replies.insert(url.to_string(), head(status, headers));
+            self
+        }
+        fn urls(&self) -> Vec<String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.url.to_string())
+                .collect()
         }
     }
 
-    impl HttpTransport for Redirecting {
+    impl HttpTransport for Script {
         fn send(
             &self,
             _req: OutboundRequest,
         ) -> futures::future::BoxFuture<'static, Result<crate::OutboundResponse, String>> {
-            panic!("playback resolution must not download bodies");
+            panic!("playback classification must not read bodies");
         }
         fn send_headers_only(
             &self,
             _req: OutboundRequest,
         ) -> futures::future::BoxFuture<'static, Result<crate::OutboundResponse, String>> {
-            self.headers_only
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            let (status, headers, error) = (self.status, self.headers.clone(), self.error);
+            panic!("playback classification must not let the client follow redirects");
+        }
+        fn send_headers_no_redirect(
+            &self,
+            req: OutboundRequest,
+        ) -> futures::future::BoxFuture<'static, Result<crate::OutboundResponse, String>> {
+            let (status, headers) = self
+                .replies
+                .get(req.url.as_str())
+                .unwrap_or(&self.fallback)
+                .clone();
+            self.seen.lock().unwrap().push(req);
+            let (error, delay) = (self.error, self.delay);
             Box::pin(async move {
+                tokio::time::sleep(delay).await;
                 match error {
                     Some(err) => Err(err.to_string()),
                     None => Ok(crate::OutboundResponse {
@@ -3236,137 +3592,221 @@ mod tests {
     }
 
     const RD_KEY: &str = "RDKEYabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ";
+    const CDN: &str = "https://abc.download.example-debrid.com/d/XYZ/The.Matrix.mkv";
+    const GIB: u64 = 1024 * 1024 * 1024;
 
-    #[tokio::test]
-    async fn playback_follows_the_first_cross_origin_redirect_and_refuses_unsafe_targets() {
+    /// A public Torrentio-style addon whose URL and links carry `RD_KEY`.
+    fn keyed_addon() -> (StremioAddon, Url) {
         let base = format!("https://torrentio.example.org/sort=qualitysize|realdebrid={RD_KEY}");
-        let addon = torrentio_addon(NetworkScope::Public, &base);
         let link = Url::parse(&format!(
             "https://torrentio.example.org/realdebrid/{RD_KEY}/aaaa/null/0/The.Matrix.mkv"
         ))
         .unwrap();
-        let cdn = "https://abc.download.example-debrid.com/d/XYZ/The.Matrix.mkv";
-        let ok = Redirecting::to(302, Some(cdn));
-        let flag = ok.headers_only.clone();
-        assert_eq!(
-            resolve_playback(&ok, &addon, &link).await.unwrap().as_str(),
-            cdn
-        );
-        assert!(
-            flag.load(std::sync::atomic::Ordering::Relaxed),
-            "only status and headers are read"
-        );
+        (torrentio_addon(NetworkScope::Public, &base), link)
+    }
 
-        for (transport, expected) in [
+    /// An AIOStreams-style addon on a private address, and a playback link
+    /// on its own origin. Both carry `AIO_SENTINEL`.
+    const AIO_SENTINEL: &str = "SENTINELaioCONFIG0123456789";
+    const AIO: &str = "http://192.168.1.20:3000";
+    fn aio_addon() -> (StremioAddon, Url) {
+        let addon = torrentio_addon(
+            NetworkScope::PrivateOptIn,
+            &format!("{AIO}/stremio/{AIO_SENTINEL}"),
+        );
+        let link = Url::parse(&format!("{AIO}/api/v1/debrid/playback/{AIO_SENTINEL}/1")).unwrap();
+        (addon, link)
+    }
+
+    async fn classify(
+        script: &Script,
+        addon: &StremioAddon,
+        link: &Url,
+        advertised: Option<u64>,
+    ) -> Result<Classified, PlaybackError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        classify_playback(script, addon, link, advertised, deadline).await
+    }
+
+    /// Error text and `Debug` output never carry a URL, a key or a clip name.
+    fn assert_fixed_text(err: PlaybackError, planted: &[&str]) {
+        let shown = format!("{err} {err:?} {}", err.for_remote());
+        for secret in planted.iter().chain(&[RD_KEY, AIO_SENTINEL]) {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert!(!shown.contains("://") && !shown.contains(".mp4"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_host_is_handed_out_and_never_fetched() {
+        let (addon, link) = keyed_addon();
+        for status in [301, 302, 303, 307, 308] {
+            let script = Script::always(status, &[("Location", CDN)]);
+            let found = classify(&script, &addon, &link, Some(20 * GIB))
+                .await
+                .unwrap();
+            let Classified::Direct(target) = &found else {
+                panic!("{status}: {found:?}");
+            };
+            assert_eq!(target.as_str(), CDN);
+            assert!(!format!("{found:?}").contains("/d/XYZ"), "{found:?}");
+            // One request, to the link, for one byte, undecoded.
+            let seen = script.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "the CDN file is never requested");
+            assert_eq!(seen[0].url, link);
+            assert_eq!(seen[0].method, "GET");
+            let mut headers = seen[0].headers.clone();
+            headers.sort();
+            assert_eq!(
+                headers,
+                [
+                    ("accept-encoding".to_string(), "identity".to_string()),
+                    ("range".to_string(), "bytes=0-0".to_string()),
+                ]
+            );
+        }
+
+        // A LAN opt-in addon's own link may be http/LAN, but the target the
+        // TV gets must be public https (the TV refuses LAN targets anyway).
+        let (lan, lan_link) = aio_addon();
+        let found = classify(&Script::redirect(CDN), &lan, &lan_link, None).await;
+        assert!(matches!(&found, Ok(Classified::Direct(t)) if t.as_str() == CDN));
+    }
+
+    #[tokio::test]
+    async fn one_answer_that_is_not_a_hand_off_fails_only_that_link() {
+        let (addon, link) = keyed_addon();
+        let leaky_path = format!("https://resolver.example.net/rd/{RD_KEY}/aaaa");
+        let leaky_query = format!("https://proxy.example.net/?d={RD_KEY}");
+        let oversized = format!(
+            "https://cdn.example-debrid.com/{}",
+            "a".repeat(MAX_LINK_BYTES)
+        );
+        let refused = |reason| PlaybackError::Refused(reason);
+        let status = |code| PlaybackError::Addon(AddonError::Status(code));
+        for (script, expected) in [
+            // Statuses.
+            (Script::always(404, &[]), status(404)),
+            (Script::always(500, &[]), status(500)),
+            (Script::always(204, &[]), status(204)),
+            (Script::always(300, &[("Location", CDN)]), status(300)),
+            (Script::always(304, &[("Location", CDN)]), status(304)),
+            (Script::always(429, &[]), refused(Refusal::RateLimited)),
+            (Script::always(401, &[]), refused(Refusal::Account)),
+            (Script::always(403, &[]), refused(Refusal::Account)),
+            // `Location` itself.
+            (Script::always(302, &[]), PlaybackError::NoRedirect),
+            (Script::redirect(""), PlaybackError::NoRedirect),
+            (Script::redirect("   "), PlaybackError::NoRedirect),
             (
-                Redirecting::to(200, None),
-                PlaybackError::Unsupported(Unsupported::SelfServed),
+                Script::always(302, &[("Location", CDN), ("location", CDN)]),
+                PlaybackError::UnsafeTarget,
+            ),
+            (Script::redirect(&oversized), PlaybackError::UnsafeTarget),
+            (
+                Script::redirect("https://cdn.example-debrid.com/f\u{0}.mkv"),
+                PlaybackError::UnsafeTarget,
             ),
             (
-                Redirecting::to(206, None),
-                PlaybackError::Unsupported(Unsupported::SelfServed),
+                Script::redirect("https://cdn.example-debrid.com/\u{FFFD}.mkv"),
+                PlaybackError::UnsafeTarget,
             ),
             (
-                Redirecting::to(404, None),
-                PlaybackError::Addon(AddonError::Status(404)),
+                Script::redirect("https://[not-a-host/f.mkv"),
+                PlaybackError::UnsafeTarget,
             ),
-            (Redirecting::to(302, None), PlaybackError::NoRedirect),
+            // Targets that are not a public https file.
             (
-                Redirecting::to(302, Some("/realdebrid/other")),
+                Script::redirect("http://cdn.example-debrid.com/f.mkv"),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Script::redirect("https://192.168.1.10/f.mkv"),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Script::redirect("https://169.254.169.254/latest"),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Script::redirect("https://localhost/f.mkv"),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Script::redirect("https://u:p@cdn.example-debrid.com/f.mkv"),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Script::redirect("https://u@torrentio.example.org/static/401.mp4"),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Script::redirect("ftp://cdn.example-debrid.com/f.mkv"),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Script::redirect("https://cdn.example-debrid.com:0/f.mkv"),
+                PlaybackError::UnsafeTarget,
+            ),
+            (
+                Script::redirect("https://cdn.example-debrid.com../f.mkv"),
+                PlaybackError::UnsafeTarget,
+            ),
+            // The addon's own host on another port or scheme is the addon
+            // pointing at itself: not followed, not handed out, and not
+            // mistaken for an error clip either.
+            (
+                Script::redirect("https://torrentio.example.org:8443/f.mkv"),
                 PlaybackError::NoRedirect,
             ),
             (
-                Redirecting::to(302, Some("http://cdn.example-debrid.com/f.mkv")),
-                PlaybackError::UnsafeTarget,
+                Script::redirect("http://torrentio.example.org/f.mkv"),
+                PlaybackError::NoRedirect,
             ),
             (
-                Redirecting::to(302, Some("https://192.168.1.10/f.mkv")),
-                PlaybackError::UnsafeTarget,
+                Script::redirect("https://torrentio.example.org:9999/static/401.mp4"),
+                PlaybackError::NoRedirect,
             ),
             (
-                Redirecting::to(302, Some("https://169.254.169.254/latest")),
-                PlaybackError::UnsafeTarget,
+                Script::redirect("http://TORRENTIO.example.org./static/downloading.mp4"),
+                PlaybackError::NoRedirect,
             ),
+            // A target that still carries the addon's key.
+            (Script::redirect(&leaky_path), PlaybackError::LeaksSecret),
+            (Script::redirect(&leaky_query), PlaybackError::LeaksSecret),
+            // Transport failures.
             (
-                Redirecting::to(302, Some("https://localhost/f.mkv")),
-                PlaybackError::UnsafeTarget,
-            ),
-            (
-                Redirecting::to(302, Some("https://u:p@cdn.example-debrid.com/f.mkv")),
-                PlaybackError::UnsafeTarget,
-            ),
-            (
-                Redirecting::to(302, Some("ftp://cdn.example-debrid.com/f.mkv")),
-                PlaybackError::UnsafeTarget,
-            ),
-            (
-                Redirecting::to(
-                    302,
-                    Some(&format!("https://resolver.example.net/rd/{RD_KEY}/aaaa")),
-                ),
-                PlaybackError::LeaksSecret,
-            ),
-            (
-                Redirecting::to(302, Some(&format!("https://proxy.example.net/?d={RD_KEY}"))),
-                PlaybackError::LeaksSecret,
-            ),
-            (
-                Redirecting {
+                Script {
                     error: Some(crate::transport::ADDON_POLICY_REFUSAL),
-                    ..Redirecting::to(302, None)
+                    ..Script::redirect(CDN)
                 },
                 PlaybackError::Addon(AddonError::Blocked),
             ),
             (
-                Redirecting {
+                Script {
                     error: Some("connection reset"),
-                    ..Redirecting::to(302, None)
+                    ..Script::redirect(CDN)
                 },
                 PlaybackError::Addon(AddonError::Network),
             ),
         ] {
-            let err = resolve_playback(&transport, &addon, &link)
+            let err = classify(&script, &addon, &link, Some(20 * GIB))
                 .await
                 .unwrap_err();
-            assert_eq!(err, expected, "{:?}", transport.headers);
-            assert!(!err.to_string().contains(RD_KEY));
+            assert_eq!(err, expected, "{:?}", script.fallback);
+            assert_eq!(script.urls(), [link.as_str()], "{:?}", script.fallback);
+            assert_fixed_text(
+                err,
+                &["XYZ", "cdn.example-debrid.com", "resolver.example.net"],
+            );
         }
         assert_eq!(
             PlaybackError::Addon(AddonError::Blocked).for_remote(),
             PlaybackError::Addon(AddonError::Network)
         );
 
-        // Back to the addon's own host on another port or spelling is the
-        // addon proxying itself.
-        for own in [
-            "https://torrentio.example.org:8443/f.mkv",
-            "https://TORRENTIO.example.org./f.mkv",
-            "/\\torrentio.example.org./x",
-        ] {
-            let err = resolve_playback(&Redirecting::to(302, Some(own)), &addon, &link)
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err, PlaybackError::NoRedirect | PlaybackError::UnsafeTarget),
-                "{own}: {err:?}"
-            );
-        }
-
-        // A LAN opt-in addon's own link may be http/LAN, but the target the
-        // TV gets must be public https (the TV refuses LAN targets anyway).
-        let lan = torrentio_addon(
-            NetworkScope::PrivateOptIn,
-            "http://192.168.1.20:8000/cometcfg0cometcfg1",
-        );
-        let lan_link =
-            Url::parse("http://192.168.1.20:8000/playback/cometcfg0cometcfg1/aaaa").unwrap();
-        assert_eq!(
-            resolve_playback(&Redirecting::to(302, Some(cdn)), &lan, &lan_link)
-                .await
-                .unwrap()
-                .as_str(),
-            cdn
-        );
+        // A private addon's link never hands out a private target.
+        let (lan, lan_link) = aio_addon();
         for (target, expected) in [
             (
                 "http://192.168.1.30:9000/f.mkv",
@@ -3374,26 +3814,478 @@ mod tests {
             ),
             ("http://169.254.169.254/latest", PlaybackError::UnsafeTarget),
             (
-                "https://cdn.example-debrid.com/cometcfg0cometcfg1/f.mkv",
+                "https://cdn.example-debrid.com/SENTINELaioCONFIG0123456789/f.mkv",
                 PlaybackError::LeaksSecret,
             ),
         ] {
-            assert_eq!(
-                resolve_playback(&Redirecting::to(302, Some(target)), &lan, &lan_link)
-                    .await
-                    .unwrap_err(),
-                expected,
-                "{target}"
-            );
+            let err = classify(&Script::redirect(target), &lan, &lan_link, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err, expected, "{target}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_link_the_scope_does_not_cover_is_never_requested() {
+        let (lan, _) = aio_addon();
         // A LAN addon's link on another host is held to the public scope.
         let pivot = Url::parse("http://127.0.0.1:7070/api/v1/admin/x").unwrap();
+        // An https addon on a private address cannot use plain http on its
+        // own host and port.
+        let tls = torrentio_addon(NetworkScope::PrivateOptIn, "https://192.168.1.20:8443/cfg");
+        let downgrade = Url::parse("http://192.168.1.20:8443/play/1").unwrap();
+        let zero = Url::parse("https://cdn.example-debrid.com:0/f.mkv").unwrap();
+        for (addon, link) in [(&lan, &pivot), (&tls, &downgrade), (&lan, &zero)] {
+            let script = Script::redirect(CDN);
+            assert_eq!(
+                classify(&script, addon, link, None).await.unwrap_err(),
+                PlaybackError::Addon(AddonError::Blocked),
+                "{}",
+                link.origin().ascii_serialization()
+            );
+            assert!(script.urls().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn same_origin_redirects_are_followed_three_times_and_no_further() {
+        let (addon, link) = aio_addon();
+        let play = link.as_str();
+        let base = format!("{AIO}/api/v1/debrid");
+        // Relative targets join against the URL that returned them.
+        let hops = |last: (u16, &[(&str, &str)])| {
+            Script::always(599, &[])
+                .on(play, 302, &[("Location", "../hop/one?x=1#frag")])
+                .on(
+                    &format!("{base}/playback/hop/one?x=1"),
+                    307,
+                    &[("Location", "two")],
+                )
+                .on(
+                    &format!("{base}/playback/hop/two"),
+                    308,
+                    &[("Location", &format!("{AIO}/three"))],
+                )
+                .on(&format!("{AIO}/three"), last.0, last.1)
+        };
+        let expected_requests = [
+            play.to_string(),
+            format!("{base}/playback/hop/one?x=1"),
+            format!("{base}/playback/hop/two"),
+            format!("{AIO}/three"),
+        ];
+
+        // The third follow may still hand off.
+        let script = hops((301, &[("Location", CDN)]));
+        let found = classify(&script, &addon, &link, None).await;
+        assert!(matches!(&found, Ok(Classified::Direct(t)) if t.as_str() == CDN));
+        assert_eq!(script.urls(), expected_requests);
+
+        // A fourth follow is one too many: nothing more is requested.
+        let script = hops((302, &[("Location", "/four")]));
         assert_eq!(
-            resolve_playback(&Redirecting::to(302, Some(cdn)), &lan, &pivot)
+            classify(&script, &addon, &link, None).await.unwrap_err(),
+            PlaybackError::NoRedirect
+        );
+        assert_eq!(script.urls(), expected_requests);
+
+        // An error clip on the last response is still read as the clip.
+        let script = hops((302, &[("Location", "/static/downloading.mp4")]));
+        assert_eq!(
+            classify(&script, &addon, &link, None).await.unwrap_err(),
+            PlaybackError::Refused(Refusal::NotReady)
+        );
+        assert_eq!(script.urls(), expected_requests);
+
+        // A loop stops at once instead of spending the remaining follows,
+        // even when only the fragment differs.
+        let script = Script::always(599, &[])
+            .on(play, 302, &[("Location", "/loop")])
+            .on(&format!("{AIO}/loop"), 302, &[("Location", "/loop#again")]);
+        assert_eq!(
+            classify(&script, &addon, &link, None).await.unwrap_err(),
+            PlaybackError::NoRedirect
+        );
+        assert_eq!(script.urls(), [play.to_string(), format!("{AIO}/loop")]);
+        let script = Script::redirect(play);
+        assert_eq!(
+            classify(&script, &addon, &link, None).await.unwrap_err(),
+            PlaybackError::NoRedirect
+        );
+        assert_eq!(script.urls(), [play]);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_an_error_clip_names_the_reason_and_is_never_fetched() {
+        let (addon, link) = aio_addon();
+        for (clip, reason) in [
+            ("downloading", Refusal::NotReady),
+            ("429", Refusal::RateLimited),
+            ("store_limit_exceeded", Refusal::RateLimited),
+            ("content_proxy_limit_reached", Refusal::RateLimited),
+            ("401", Refusal::Account),
+            ("403", Refusal::Account),
+            ("payment_required", Refusal::Account),
+            ("download_failed", Refusal::SourceGone),
+            ("no_matching_file", Refusal::SourceGone),
+            ("unavailable_for_legal_reasons", Refusal::SourceGone),
+            ("200", Refusal::NotAVideo),
+            ("500", Refusal::Failed),
+            ("something_new", Refusal::Failed),
+            ("DOWNLOADING", Refusal::Failed),
+        ] {
+            for location in [
+                format!("/static/{clip}.mp4"),
+                format!("{AIO}/static/{clip}.mp4?t=1#x"),
+            ] {
+                let script = Script::redirect(&location);
+                let err = classify(&script, &addon, &link, Some(20 * GIB))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err, PlaybackError::Refused(reason), "{location}");
+                assert_eq!(script.urls(), [link.as_str()], "the clip is not fetched");
+                assert_fixed_text(err, &[clip]);
+            }
+        }
+
+        // Only `/static/<name>.mp4` exactly is a clip. Anything else on the
+        // addon's origin is followed like any other hop.
+        for not_a_clip in [
+            "/static/a/b.mp4",
+            "/static/.mp4",
+            "/static/downloading.mkv",
+            "/STATIC/downloading.mp4",
+            "/x/static/downloading.mp4",
+        ] {
+            let script =
+                Script::always(404, &[]).on(link.as_str(), 302, &[("Location", not_a_clip)]);
+            assert_eq!(
+                classify(&script, &addon, &link, None).await.unwrap_err(),
+                PlaybackError::Addon(AddonError::Status(404)),
+                "{not_a_clip}"
+            );
+            assert_eq!(script.urls().len(), 2, "{not_a_clip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_answer_is_judged_by_its_range_type_size_and_origin() {
+        let (addon, link) = aio_addon();
+        let failed = PlaybackError::Refused(Refusal::Failed);
+        let partial = |total: &str, extra: &[(&str, &str)]| {
+            let range = format!("bytes 0-0/{total}");
+            let mut headers = vec![("Content-Range", range.as_str()), ("Content-Length", "1")];
+            headers.extend_from_slice(extra);
+            Script::always(206, &headers)
+        };
+        let mkv = [("Content-Type", "video/x-matroska")];
+
+        // Seekable video on the addon's own origin: self-served, exact total.
+        let script = partial("21474836480", &mkv);
+        let found = classify(&script, &addon, &link, Some(20 * GIB)).await;
+        assert!(
+            matches!(&found, Ok(Classified::SelfServed { total }) if total.get() == 20 * GIB),
+            "{found:?}"
+        );
+        assert_eq!(script.urls(), [link.as_str()]);
+        assert!(!format!("{found:?}").contains(AIO_SENTINEL));
+        // A generic or missing type passes; the size decides.
+        for extra in [&[][..], &[("content-type", "application/octet-stream")][..]] {
+            let found = classify(&partial("5000000", extra), &addon, &link, None).await;
+            assert!(
+                matches!(found, Ok(Classified::SelfServed { .. })),
+                "{found:?}"
+            );
+        }
+
+        for (script, advertised, why) in [
+            // An error clip or a stub (AIOStreams' clips are 15-31 KB).
+            (partial("31000", &mkv), Some(20 * GIB), "clip"),
+            (partial("1048575", &mkv), None, "just under 1 MiB"),
+            // Far smaller than the stream claimed to be.
+            (
+                partial("8388607", &mkv),
+                Some(100 * 1024 * 1024),
+                "under 8 MiB of 100 MiB",
+            ),
+            // Not a range answer for the byte asked.
+            (Script::always(206, &mkv), None, "no Content-Range"),
+            (partial("*", &mkv), None, "unknown total"),
+            (partial("0", &mkv), None, "empty"),
+            (partial("-5", &mkv), None, "negative"),
+            (partial("99999999999999999999999", &mkv), None, "overflow"),
+            (
+                Script::always(206, &[("Content-Range", "bytes 0-99/5000000")]),
+                None,
+                "another span",
+            ),
+            (
+                Script::always(206, &[("Content-Range", "items 0-0/5000000")]),
+                None,
+                "another unit",
+            ),
+            (
+                Script::always(
+                    206,
+                    &[
+                        ("Content-Range", "bytes 0-0/5000000"),
+                        ("content-range", "bytes 0-0/9000000"),
+                    ],
+                ),
+                None,
+                "two totals",
+            ),
+            // Encoded, or not a video file at all.
+            (
+                partial("5000000", &[("Content-Encoding", "gzip")]),
+                None,
+                "gzip",
+            ),
+            (
+                partial(
+                    "5000000",
+                    &[("Content-Type", "application/vnd.apple.mpegurl")],
+                ),
+                None,
+                "playlist",
+            ),
+            (
+                partial("5000000", &[("Content-Type", "audio/x-mpegurl")]),
+                None,
+                "playlist",
+            ),
+            (
+                partial("5000000", &[("Content-Type", "application/dash+xml")]),
+                None,
+                "playlist",
+            ),
+            (
+                partial("5000000", &[("Content-Type", "text/html; charset=utf-8")]),
+                None,
+                "html",
+            ),
+            (
+                partial("5000000", &[("Content-Type", "Application/JSON")]),
+                None,
+                "json",
+            ),
+            (
+                partial("5000000", &[("Content-Type", "text/plain")]),
+                None,
+                "text",
+            ),
+            (
+                partial(
+                    "5000000",
+                    &[("Content-Type", "multipart/byteranges; boundary=x")],
+                ),
+                None,
+                "multipart",
+            ),
+        ] {
+            assert_eq!(
+                classify(&script, &addon, &link, advertised)
+                    .await
+                    .unwrap_err(),
+                failed,
+                "{why}"
+            );
+        }
+
+        // A season-pack episode advertises no file size: only the 1 MiB
+        // floor applies, and identity encoding may be spelled out.
+        let found = classify(
+            &partial("2000000", &[("Content-Encoding", "identity")]),
+            &addon,
+            &link,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(found, Ok(Classified::SelfServed { .. })),
+            "{found:?}"
+        );
+        // Just under the advertised-size trigger, the 8 MiB rule is off.
+        let found = classify(
+            &partial("2000000", &mkv),
+            &addon,
+            &link,
+            Some(99 * 1024 * 1024),
+        )
+        .await;
+        assert!(
+            matches!(found, Ok(Classified::SelfServed { .. })),
+            "{found:?}"
+        );
+
+        // Video served from anywhere but the addon's configured origin is
+        // never self-served: not the same host on another port or scheme,
+        // and not another host.
+        let other_port = Url::parse("https://192.168.1.20:3000/play/1").unwrap();
+        assert_eq!(
+            link_scope(&addon.url, addon.scope, &other_port),
+            NetworkScope::Public
+        );
+        let (public, _) = keyed_addon();
+        for (link, expected) in [
+            (
+                "https://aio.example.net/api/v1/usenet/stream/SENTINELaioCONFIG0123456789/f.mkv",
+                PlaybackError::BaseUrlMismatch,
+            ),
+            (
+                "https://aio.example.net/api/v1/engine/stream/abc",
+                PlaybackError::BaseUrlMismatch,
+            ),
+            (
+                "https://aio.example.net/api/v1/proxy/abc",
+                PlaybackError::BaseUrlMismatch,
+            ),
+            (
+                "https://files.example.net/dl/SENTINELaioCONFIG0123456789/f.mkv",
+                PlaybackError::Unsupported(Unsupported::SelfServed),
+            ),
+            (
+                "https://torrentio.example.org:8443/dl/f.mkv",
+                PlaybackError::Unsupported(Unsupported::SelfServed),
+            ),
+        ] {
+            let link = Url::parse(link).unwrap();
+            let err = classify(&partial("5000000000", &mkv), &public, &link, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err, expected, "{}", link.path());
+            assert_fixed_text(err, &["aio.example.net", "files.example.net"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_whole_body_answer_cannot_seek_and_a_small_one_is_an_error_clip() {
+        let (addon, link) = aio_addon();
+        for (headers, expected) in [
+            // Comet serves its error clip as a plain 200.
+            (
+                &[("Content-Type", "video/mp4"), ("Content-Length", "24000")][..],
+                PlaybackError::Refused(Refusal::Failed),
+            ),
+            (
+                &[("Content-Length", "1048575")][..],
+                PlaybackError::Refused(Refusal::Failed),
+            ),
+            (
+                &[
+                    ("Content-Type", "text/html"),
+                    ("Content-Length", "90000000"),
+                ][..],
+                PlaybackError::Refused(Refusal::Failed),
+            ),
+            (
+                &[("Content-Type", "application/json")][..],
+                PlaybackError::Refused(Refusal::Failed),
+            ),
+            (
+                &[("Content-Type", "application/x-mpegURL")][..],
+                PlaybackError::Refused(Refusal::Failed),
+            ),
+            // A real file that ignored the range request.
+            (
+                &[
+                    ("Content-Type", "video/x-matroska"),
+                    ("Content-Length", "21474836480"),
+                ][..],
+                PlaybackError::Unsupported(Unsupported::NotSeekable),
+            ),
+            (
+                &[("Content-Length", "1048576")][..],
+                PlaybackError::Unsupported(Unsupported::NotSeekable),
+            ),
+            // No declared length (chunked).
+            (
+                &[("Content-Type", "video/mp4")][..],
+                PlaybackError::Unsupported(Unsupported::NotSeekable),
+            ),
+        ] {
+            let script = Script::always(200, headers);
+            let err = classify(&script, &addon, &link, Some(20 * GIB))
+                .await
+                .unwrap_err();
+            assert_eq!(err, expected, "{headers:?}");
+            assert_eq!(script.urls(), [link.as_str()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_served_from_another_address_than_the_addon_is_a_base_url_mismatch() {
+        // AIOStreams whose own BASE_URL differs from the address Velvet has.
+        let (addon, link) = keyed_addon();
+        const ELSEWHERE: &str = "aio-internal.example.net";
+        for path in [
+            "/api/v1/usenet/stream/SENTINELaioCONFIG0123456789/The.Matrix.mkv",
+            "/api/v1/engine/stream/abc",
+            "/api/v1/proxy/abc?d=1",
+            "/static/downloading.mp4",
+        ] {
+            for origin in [
+                format!("https://{ELSEWHERE}"),
+                format!("http://{ELSEWHERE}:3000"),
+                "http://192.168.1.50:3000".to_string(),
+            ] {
+                let script = Script::redirect(&format!("{origin}{path}"));
+                let err = classify(&script, &addon, &link, Some(20 * GIB))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err, PlaybackError::BaseUrlMismatch, "{origin}{path}");
+                assert_eq!(
+                    script.urls(),
+                    [link.as_str()],
+                    "that host is never contacted"
+                );
+                assert_fixed_text(err, &[ELSEWHERE, "192.168.1.50", "usenet"]);
+            }
+        }
+
+        // A link on another host that redirects back to the addon is the
+        // addon pointing at itself, whatever the path.
+        let outside = Url::parse("https://resolver.example.net/r/1").unwrap();
+        for back in [
+            "https://torrentio.example.org/api/v1/usenet/stream/abc",
+            "https://torrentio.example.org/realdebrid/x",
+        ] {
+            let script = Script::redirect(back);
+            assert_eq!(
+                classify(&script, &addon, &outside, None).await.unwrap_err(),
+                PlaybackError::NoRedirect,
+                "{back}"
+            );
+            assert_eq!(script.urls(), [outside.as_str()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_addon_that_does_not_answer_by_the_deadline_is_not_ready() {
+        let (addon, link) = aio_addon();
+        let script = Script {
+            delay: Duration::from_secs(30),
+            ..Script::redirect(CDN)
+        };
+        let started = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+        assert_eq!(
+            classify_playback(&script, &addon, &link, None, deadline)
                 .await
                 .unwrap_err(),
-            PlaybackError::Addon(AddonError::Blocked)
+            PlaybackError::Refused(Refusal::NotReady)
         );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // The deadline is shared by every hop: none is started after it.
+        let script = Script::redirect("/next");
+        let past = tokio::time::Instant::now();
+        assert_eq!(
+            classify_playback(&script, &addon, &link, None, past)
+                .await
+                .unwrap_err(),
+            PlaybackError::Refused(Refusal::NotReady)
+        );
+        assert!(script.urls().is_empty());
     }
 
     #[test]

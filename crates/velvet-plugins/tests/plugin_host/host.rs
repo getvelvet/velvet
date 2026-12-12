@@ -177,7 +177,14 @@ impl HttpTransport for MockTransport {
             if !reply.delay.is_zero() {
                 tokio::time::sleep(reply.delay).await;
             }
-            let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+            let mut headers = Vec::new();
+            if !reply
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            {
+                headers.push(("content-type".to_string(), "application/json".to_string()));
+            }
             headers.extend(reply.location.map(|l| ("location".to_string(), l)));
             headers.extend(reply.headers);
             Ok(OutboundResponse {
@@ -2409,9 +2416,10 @@ fn debrid_mock() -> MockTransport {
             {"name": "[⛔️] AIO", "description": "Debrid key expired", "url": format!("https://aio.example.com/{ADDON_SECRET}/notice")},
         ]})),
         p if p.ends_with("/1") && p.starts_with("/playback/") => Reply::redirect(CDN_URL),
-        p if p.ends_with("/2") && p.starts_with("/playback/") => {
-            Reply::raw(b"video bytes".to_vec())
-        }
+        // The addon serving the film itself: a seekable range answer.
+        p if p.ends_with("/2") && p.starts_with("/playback/") => Reply::status(206, "v")
+            .header("content-type", "video/x-matroska")
+            .header("content-range", "bytes 0-0/21474836480"),
         _ => Reply::status(404, "{}"),
     })
 }

@@ -107,6 +107,30 @@ pub trait HttpTransport: Send + Sync + 'static {
         self.send(req)
     }
 
+    /// One request, no redirect followed, no body read: only the status and
+    /// headers come back, with automatic content decoding off so
+    /// `Content-Encoding` and `Content-Length` are seen as the server sent
+    /// them. Every header value is kept (a repeated `Location` comes back
+    /// twice; a value that is not text comes back with replacement
+    /// characters instead of vanishing). Used to classify an addon playback
+    /// link one hop at a time, where a body can be a whole film.
+    ///
+    /// The default sends through [`HttpTransport::send_no_redirect`] and
+    /// discards the body, which suits transports that answer from memory
+    /// (test mocks). It never falls back to a redirect-following send.
+    fn send_headers_no_redirect(
+        &self,
+        req: OutboundRequest,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let sent = self.send_no_redirect(req);
+        Box::pin(async move {
+            sent.await.map(|mut response| {
+                response.body = Vec::new();
+                response
+            })
+        })
+    }
+
     /// Like [`HttpTransport::send`] but fails with `response exceeds
     /// {max_bytes} bytes` as soon as the body grows past `max_bytes`, so a
     /// small-capped request (an addon manifest) never buffers more than its
@@ -136,6 +160,10 @@ pub struct ReqwestTransport {
     /// The same client configuration with redirects and automatic retries
     /// disabled ([`HttpTransport::send_no_redirect`]).
     no_redirect: reqwest::Client,
+    /// `no_redirect` with automatic gzip decoding off as well, so a
+    /// response's own `Content-Encoding` and `Content-Length` survive
+    /// ([`HttpTransport::send_headers_no_redirect`]).
+    head_only: reqwest::Client,
 }
 
 /// Maximum initial `Vec::with_capacity` hint from an untrusted
@@ -176,12 +204,17 @@ impl ReqwestTransport {
         // One admitted dispatch is exactly one network attempt: no redirect
         // hops and no automatic protocol-NACK retries, so a prepaid request
         // allowance (and credentialed route policy) is a transport invariant.
-        let no_redirect = base_client_builder(resolver)
+        let no_redirect = base_client_builder(resolver.clone())
             .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let head_only = base_client_builder(resolver)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_gzip()
             .build()?;
         Ok(Self {
             client,
             no_redirect,
+            head_only,
         })
     }
 }
@@ -212,12 +245,17 @@ impl ReqwestTransport {
                 }
             }))
             .build()?;
-        let no_redirect = base_client_builder(resolver)
+        let no_redirect = base_client_builder(resolver.clone())
             .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let head_only = base_client_builder(resolver)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_gzip()
             .build()?;
         Ok(Self {
             client,
             no_redirect,
+            head_only,
         })
     }
 }
@@ -340,7 +378,40 @@ fn response_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Every header value, in order. Values that are not text are kept with
+/// replacement characters, so a caller that counts or validates a header
+/// (one `Location`, one `Content-Range`) cannot be fooled by a value that
+/// would otherwise silently disappear.
+fn response_headers_lossy(resp: &reqwest::Response) -> Vec<(String, String)> {
+    resp.headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_string(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+}
+
 impl HttpTransport for ReqwestTransport {
+    fn send_headers_no_redirect(
+        &self,
+        req: OutboundRequest,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let started = Self::start_on(self.head_only.clone(), req);
+        Box::pin(async move {
+            // Dropping the response without reading it closes the body
+            // stream: a stalled or endless body costs nothing.
+            let resp = started.await?;
+            Ok(OutboundResponse {
+                status: resp.status().as_u16(),
+                headers: response_headers_lossy(&resp),
+                body: Vec::new(),
+            })
+        })
+    }
+
     fn send_headers_only(
         &self,
         req: OutboundRequest,
@@ -736,6 +807,70 @@ mod tests {
             private.send(get(port, "/huge")).await.is_err(),
             "a full read of the truncated body fails"
         );
+        server.abort();
+    }
+
+    /// The classifier's request: one hop, the head only. A same-origin
+    /// redirect comes back unfollowed, a body that never arrives does not
+    /// hold the call, and the response's own encoding and repeated headers
+    /// are visible.
+    #[tokio::test]
+    async fn headers_no_redirect_follows_nothing_reads_no_body_and_keeps_headers_as_sent() {
+        fn respond(path: &str, port: u16) -> String {
+            match path {
+                "/hop" => format!("HTTP/1.1 302 Found\r\nlocation: http://rebind.example.com:{port}/next\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+                "/twice" => "HTTP/1.1 302 Found\r\nlocation: /a\r\nlocation: /b\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
+                // A film-sized body that stalls after its first bytes.
+                "/stall" => "HTTP/1.1 206 Partial Content\r\ncontent-type: video/x-matroska\r\ncontent-range: bytes 0-99999999/100000000\r\ncontent-length: 100000000\r\n\r\npartial".into(),
+                "/gzip" => "HTTP/1.1 206 Partial Content\r\ncontent-encoding: gzip\r\ncontent-range: bytes 0-0/5000000\r\ncontent-length: 1\r\nconnection: close\r\n\r\nx".into(),
+                _ => "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into(),
+            }
+        }
+        let (port, server) = serve(respond).await;
+        let transport =
+            ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind))
+                .unwrap();
+        let header = |resp: &OutboundResponse, name: &str| -> Vec<String> {
+            resp.headers
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+
+        let hop = transport
+            .send_headers_no_redirect(get(port, "/hop"))
+            .await
+            .unwrap();
+        assert_eq!(hop.status, 302, "a same-origin redirect is not followed");
+        assert_eq!(header(&hop, "location").len(), 1);
+
+        let twice = transport
+            .send_headers_no_redirect(get(port, "/twice"))
+            .await
+            .unwrap();
+        assert_eq!(header(&twice, "location"), ["/a", "/b"]);
+
+        let started = std::time::Instant::now();
+        let stalled = transport
+            .send_headers_no_redirect(get(port, "/stall"))
+            .await
+            .unwrap();
+        assert_eq!((stalled.status, stalled.body.len()), (206, 0));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let gzip = transport
+            .send_headers_no_redirect(get(port, "/gzip"))
+            .await
+            .unwrap();
+        assert_eq!(header(&gzip, "content-encoding"), ["gzip"]);
+        assert_eq!(header(&gzip, "content-length"), ["1"]);
+        // The ordinary clients decode gzip and drop both headers.
+        let decoded = transport
+            .send_headers_only(get(port, "/gzip"))
+            .await
+            .unwrap();
+        assert!(header(&decoded, "content-encoding").is_empty());
         server.abort();
     }
 

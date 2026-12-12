@@ -61,7 +61,7 @@ pub use addon_subtitles::{
 pub use addons::{
     AddonError, AddonSecret, AddonUrl, AddonUrlError, DEFAULT_ADDON_TIMEOUT, MAX_ADDON_TIMEOUT_MS,
     MAX_ADDONS, MIN_ADDON_TIMEOUT_MS, ManifestProbe, NetworkScope, PLAYBACK_TIMEOUT, PlaybackError,
-    StreamSample, Unsupported, addon_id_from_name, addon_timeout, is_reserved_addon_id,
+    Refusal, StreamSample, Unsupported, addon_id_from_name, addon_timeout, is_reserved_addon_id,
     normalize_addon_url, sanitize_label, valid_addon_id,
 };
 use addons::{PlaybackTickets, StremioAddon};
@@ -2056,15 +2056,19 @@ impl PluginHost {
         addons::ticket_from_stream_id(stream_id).is_some()
     }
 
-    /// Play a debrid-mode addon stream: follow the ticket's addon link to
-    /// its first redirect to another host and return only that URL. Tickets
-    /// only resolve while their addon is configured with the same URL; a
-    /// resolved target is reused for a few minutes (single-flight per
-    /// ticket), and at most [`MAX_CONCURRENT_PLAYBACK_RESOLVES`] run at once.
+    /// Play a debrid-mode addon stream: classify the ticket's addon link
+    /// (see [`addons::classify_playback`]) and return only the URL of a
+    /// file on another host. A stream the addon serves itself is refused,
+    /// as that one link's failure. Tickets only resolve while their addon is
+    /// configured with the same URL; a resolved target is reused for a few
+    /// minutes (single-flight per ticket), and at most
+    /// [`MAX_CONCURRENT_PLAYBACK_RESOLVES`] run at once. The whole resolve,
+    /// waits included, shares one [`PLAYBACK_TIMEOUT`] deadline.
     pub async fn resolve_playback(
         &self,
         stream_id: &str,
     ) -> Result<ResolvedPlayback, PlaybackError> {
+        let deadline = tokio::time::Instant::now() + PLAYBACK_TIMEOUT;
         let ticket = addons::ticket_from_stream_id(stream_id).ok_or(PlaybackError::Expired)?;
         let entry = self
             .inner
@@ -2097,7 +2101,9 @@ impl PluginHost {
                 .iter()
                 .any(|ctx| ctx.secret_matcher.contains(target.as_str().as_bytes()))
         };
-        let mut cached = entry.resolved.lock().await;
+        let mut cached = tokio::time::timeout_at(deadline, entry.resolved.lock())
+            .await
+            .map_err(|_| PlaybackError::Busy)?;
         let target = match cached.as_ref() {
             Some((target, at)) if at.elapsed() < PLAYBACK_REUSE => {
                 if leaks(target) {
@@ -2109,25 +2115,41 @@ impl PluginHost {
             }
             _ => {
                 let _permit =
-                    tokio::time::timeout(PLAYBACK_TIMEOUT, self.inner.playback_permits.acquire())
+                    tokio::time::timeout_at(deadline, self.inner.playback_permits.acquire())
                         .await
                         .map_err(|_| PlaybackError::Busy)?
                         .map_err(|_| PlaybackError::Busy)?;
                 let scope = addons::link_scope(&addon.url, addon.scope, &entry.url);
                 let transport = self.inner.addon_transports.for_scope(scope);
-                match addons::resolve_playback(transport.as_ref(), &addon, &entry.url).await {
+                let classified = addons::classify_playback(
+                    transport.as_ref(),
+                    &addon,
+                    &entry.url,
+                    entry.size_bytes,
+                    deadline,
+                )
+                .await;
+                match classified {
                     // Checked before it is cached or returned.
-                    Ok(target) if leaks(&target) => {
+                    Ok(addons::Classified::Direct(target)) if leaks(&target) => {
                         tracing::warn!(addon = %addon.id, "addon playback target carries a configured credential; refused");
                         return Err(PlaybackError::LeaksSecret);
                     }
-                    Ok(target) => {
+                    Ok(addons::Classified::Direct(target)) => {
                         *cached = Some((target.clone(), std::time::Instant::now()));
                         target
                     }
+                    // Nothing can play this until the brain relays it.
+                    Ok(addons::Classified::SelfServed { total }) => {
+                        tracing::info!(addon = %addon.id, total_bytes = total.get(), "addon serves this stream itself; refused");
+                        return Err(PlaybackError::Unsupported(Unsupported::SelfServed));
+                    }
                     // A failed play belongs to this one link: the addon's
                     // other streams are still offered and still play.
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        tracing::info!(addon = %addon.id, reason = %err, "addon playback link did not resolve");
+                        return Err(err);
+                    }
                 }
             }
         };
