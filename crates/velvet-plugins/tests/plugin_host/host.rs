@@ -2570,17 +2570,17 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
     };
     assert_eq!(ids(&again), ids(&streams));
 
-    // A link that serves bytes itself (proxy mode) can't be handed out, and
-    // that addon's debrid links are skipped from then on.
+    // A link that serves bytes itself can't be handed out. That is this one
+    // link's failure: the addon's other links are still offered.
     let second = tickets
         .iter()
         .find(|t| t.raw_title.contains("GRP2"))
         .unwrap();
     assert_eq!(
         host.resolve_playback(&second.id).await.unwrap_err(),
-        velvet_plugins::PlaybackError::ProxyOnly
+        velvet_plugins::PlaybackError::Unsupported(velvet_plugins::Unsupported::SelfServed)
     );
-    let after_proxy = host
+    let after_refusal = host
         .scrape_all(
             &matrix_ids(),
             MediaKind::Movie,
@@ -2590,16 +2590,10 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
             None,
         )
         .await;
-    assert!(
-        after_proxy
-            .iter()
-            .all(|s| !PluginHost::is_playback_stream(&s.id)),
-        "{after_proxy:#?}"
-    );
     assert_eq!(
-        after_proxy.len(),
-        1,
-        "torrents from the same addon still work"
+        ids(&after_refusal),
+        ids(&streams),
+        "a refused link does not remove the addon's streams: {after_refusal:#?}"
     );
 
     // Forged or re-labelled ids never resolve.
@@ -2616,8 +2610,7 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
         );
     }
 
-    // Re-pointing the addon (new key/config) invalidates its old tickets and
-    // forgets the proxy verdict for the old URL.
+    // Re-pointing the addon (new key/config) invalidates its old tickets.
     host.update_secrets(with_addons(
         secrets(),
         &[(
@@ -2642,9 +2635,55 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
     );
     for err in [
         velvet_plugins::PlaybackError::Expired,
-        velvet_plugins::PlaybackError::ProxyOnly,
+        velvet_plugins::PlaybackError::Unsupported(velvet_plugins::Unsupported::SelfServed),
     ] {
         assert_no_addon_secret("playback error", &err.to_string());
+    }
+}
+
+/// One failed play used to disable every link of its addon until restart.
+/// It now belongs to the link that failed: a link that was never played
+/// before still plays straight afterwards, on the same host.
+#[tokio::test]
+async fn a_failed_play_is_followed_by_a_working_play_from_the_same_addon() {
+    let dir = empty_plugin_dir();
+    let mock = debrid_mock();
+    let addon_url = format!("https://aio.example.com/stremio/0d3c/{ADDON_SECRET}/manifest.json");
+    let host = load(
+        &dir,
+        with_addons(secrets(), &[("aio", addon(&addon_url))]),
+        &mock,
+    )
+    .await;
+    let ids = matrix_ids();
+    let scrape = || host.scrape_all(&ids, MediaKind::Movie, "The Matrix", Some(1999), None, None);
+    let streams = scrape().await;
+    let ticket = |release: &str| {
+        streams
+            .iter()
+            .find(|s| PluginHost::is_playback_stream(&s.id) && s.raw_title.contains(release))
+            .unwrap_or_else(|| panic!("no ticket for {release}: {streams:#?}"))
+            .id
+            .clone()
+    };
+    let (working, failing) = (ticket("GRP1"), ticket("GRP2"));
+
+    // The failing link first, twice: nothing about it is addon-wide.
+    for _ in 0..2 {
+        let err = host.resolve_playback(&failing).await.unwrap_err();
+        assert_eq!(
+            err,
+            velvet_plugins::PlaybackError::Unsupported(velvet_plugins::Unsupported::SelfServed)
+        );
+        assert_no_addon_secret("playback error", &format!("{err} {err:?}"));
+    }
+    let played = host.resolve_playback(&working).await.unwrap();
+    assert_eq!(played.direct_url, CDN_URL);
+
+    // The addon's links, the failed one included, are still offered.
+    let again = scrape().await;
+    for id in [&working, &failing] {
+        assert!(again.iter().any(|s| &s.id == id), "{again:#?}");
     }
 }
 

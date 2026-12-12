@@ -61,8 +61,8 @@ pub use addon_subtitles::{
 pub use addons::{
     AddonError, AddonSecret, AddonUrl, AddonUrlError, DEFAULT_ADDON_TIMEOUT, MAX_ADDON_TIMEOUT_MS,
     MAX_ADDONS, MIN_ADDON_TIMEOUT_MS, ManifestProbe, NetworkScope, PLAYBACK_TIMEOUT, PlaybackError,
-    StreamSample, addon_id_from_name, addon_timeout, is_reserved_addon_id, normalize_addon_url,
-    sanitize_label, valid_addon_id,
+    StreamSample, Unsupported, addon_id_from_name, addon_timeout, is_reserved_addon_id,
+    normalize_addon_url, sanitize_label, valid_addon_id,
 };
 use addons::{PlaybackTickets, StremioAddon};
 use artifact_cache::hex;
@@ -487,9 +487,6 @@ struct Inner {
     /// Concurrent ticket resolutions (each may make an addon add a torrent
     /// to the user's debrid account).
     playback_permits: Arc<Semaphore>,
-    /// Base URLs of addons whose links turned out to stream through their
-    /// own proxy: their links are skipped instead of offered.
-    proxy_addons: Arc<Mutex<HashSet<String>>>,
     /// Credential generation (see [`HostContext::generation`]).
     generation: std::sync::atomic::AtomicU64,
     /// `(provider, info hash) -> (account ref, generation)` from v2
@@ -886,10 +883,6 @@ impl Inner {
     fn publish_routes(&self, routes: PluginRoutes) {
         // Forget cached addon state when the addon is removed, re-pointed, or
         // shadowed by a newly installed plugin of the same id.
-        self.proxy_addons
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|base| routes.addons.iter().any(|a| a.url.secret_str() == base));
         self.caps
             .retain(routes.addons.iter().map(|a| addon_caps::CapsKey::of(a)));
         self.subtitle_tickets
@@ -1267,7 +1260,6 @@ impl PluginHost {
                     .context("system randomness unavailable for playback tickets")?,
             )),
             playback_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PLAYBACK_RESOLVES)),
-            proxy_addons: Arc::default(),
             generation: std::sync::atomic::AtomicU64::new(0),
             account_refs: Mutex::default(),
             evidence_handles: Mutex::default(),
@@ -1863,7 +1855,6 @@ impl PluginHost {
             let transport = self.inner.addon_transports.for_scope(addon.scope);
             let permits = self.inner.addon_permits.clone();
             let tickets = self.inner.tickets.clone();
-            let proxy_addons = self.inner.proxy_addons.clone();
             let (caps, candidates) = (self.inner.caps.clone(), candidates.clone());
             let mint_ctx = addon_ctx.clone();
             set.spawn(async move {
@@ -1898,28 +1889,23 @@ impl PluginHost {
                             ..Scraped::torrent(raw)
                         })
                         .collect();
-                    let proxied = proxy_addons
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains(addon.url.secret_str());
-                    if !proxied {
-                        // What a ticket keeps (and `/streams/play` hands out)
-                        // is scrubbed before it is minted, outside the lock.
-                        let mut links = found.links;
-                        for link in &mut links {
-                            scrub_raw(&mut link.raw, &[&mint_ctx]);
-                        }
-                        let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
-                        for link in links {
-                            let ticket = tickets.mint(&addon, &link);
-                            out.push(Scraped {
-                                raw: link.raw,
-                                ticket: Some(ticket),
-                                tmdb_numbered,
-                                hints: None,
-                            });
-                        }
+                    // What a ticket keeps (and `/streams/play` hands out) is
+                    // scrubbed before it is minted, outside the lock.
+                    let mut links = found.links;
+                    for link in &mut links {
+                        scrub_raw(&mut link.raw, &[&mint_ctx]);
                     }
+                    let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
+                    for link in links {
+                        let ticket = tickets.mint(&addon, &link);
+                        out.push(Scraped {
+                            raw: link.raw,
+                            ticket: Some(ticket),
+                            tmdb_numbered,
+                            hints: None,
+                        });
+                    }
+                    drop(tickets);
                     out
                 })
                 .map_err(|e| format!("{}: {e}", addon.id));
@@ -2111,15 +2097,6 @@ impl PluginHost {
                 .iter()
                 .any(|ctx| ctx.secret_matcher.contains(target.as_str().as_bytes()))
         };
-        if self
-            .inner
-            .proxy_addons
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&*entry.addon_base)
-        {
-            return Err(PlaybackError::ProxyOnly);
-        }
         let mut cached = entry.resolved.lock().await;
         let target = match cached.as_ref() {
             Some((target, at)) if at.elapsed() < PLAYBACK_REUSE => {
@@ -2148,15 +2125,8 @@ impl PluginHost {
                         *cached = Some((target.clone(), std::time::Instant::now()));
                         target
                     }
-                    Err(PlaybackError::ProxyOnly) => {
-                        tracing::warn!(addon = %addon.id, "custom addon streams through its own proxy; skipping its debrid links");
-                        self.inner
-                            .proxy_addons
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(entry.addon_base.to_string());
-                        return Err(PlaybackError::ProxyOnly);
-                    }
+                    // A failed play belongs to this one link: the addon's
+                    // other streams are still offered and still play.
                     Err(err) => return Err(err),
                 }
             }

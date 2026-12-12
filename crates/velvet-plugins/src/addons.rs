@@ -2043,15 +2043,23 @@ impl PlaybackTickets {
     }
 }
 
+/// Why Velvet does not play a stream the addon did answer for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsupported {
+    /// The link answered with content instead of a redirect: the addon
+    /// serves this stream itself, so the only playable URL is the link,
+    /// which carries the addon's secret and is never handed out.
+    SelfServed,
+}
+
 /// Why a ticketed stream could not be played. Fixed messages: never a URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackError {
     Expired,
     AddonChanged,
-    /// The link answered with content instead of a redirect: the addon
-    /// streams through its own proxy, so the only playable URL is the link
-    /// itself, which carries the addon's secret.
-    ProxyOnly,
+    /// Velvet does not play this stream as the addon serves it. The failure
+    /// belongs to this one link: the addon's other streams keep working.
+    Unsupported(Unsupported),
     /// The addon redirected to its own host (or ran out of redirect hops).
     NoRedirect,
     /// The redirect target is not an allowed destination.
@@ -2067,13 +2075,19 @@ impl std::fmt::Display for PlaybackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Expired => f.write_str("this stream link has expired; resolve streams again"),
-            Self::AddonChanged => f.write_str("the addon behind this stream was changed or removed; resolve streams again"),
-            Self::ProxyOnly => f.write_str(
-                "this addon streams through its own proxy, which would expose its key; turn off the addon's proxy or use P2P/torrent mode",
+            Self::AddonChanged => f.write_str(
+                "the addon behind this stream was changed or removed; resolve streams again",
             ),
+            Self::Unsupported(Unsupported::SelfServed) => {
+                f.write_str("Velvet can't play this addon's own streams yet")
+            }
             Self::NoRedirect => f.write_str("the addon did not redirect to a playable file"),
-            Self::UnsafeTarget => f.write_str("the addon redirected to a destination Velvet does not play"),
-            Self::LeaksSecret => f.write_str("the addon's playback link would expose its key; Velvet will not hand it out"),
+            Self::UnsafeTarget => {
+                f.write_str("the addon redirected to a destination Velvet does not play")
+            }
+            Self::LeaksSecret => f.write_str(
+                "the addon's playback link would expose its key; Velvet will not hand it out",
+            ),
             Self::Busy => f.write_str("too many addon streams are starting at once; try again"),
             Self::Addon(err) => write!(f, "addon playback failed: {err}"),
         }
@@ -2202,7 +2216,7 @@ pub(crate) async fn resolve_playback(
             }
         };
     match response.status {
-        200..=299 => return Err(PlaybackError::ProxyOnly),
+        200..=299 => return Err(PlaybackError::Unsupported(Unsupported::SelfServed)),
         301 | 302 | 303 | 307 | 308 => {}
         status => return Err(PlaybackError::Addon(AddonError::Status(status))),
     }
@@ -3126,8 +3140,14 @@ mod tests {
         );
 
         for (transport, expected) in [
-            (Redirecting::to(200, None), PlaybackError::ProxyOnly),
-            (Redirecting::to(206, None), PlaybackError::ProxyOnly),
+            (
+                Redirecting::to(200, None),
+                PlaybackError::Unsupported(Unsupported::SelfServed),
+            ),
+            (
+                Redirecting::to(206, None),
+                PlaybackError::Unsupported(Unsupported::SelfServed),
+            ),
             (
                 Redirecting::to(404, None),
                 PlaybackError::Addon(AddonError::Status(404)),

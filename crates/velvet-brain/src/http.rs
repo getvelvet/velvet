@@ -5838,7 +5838,30 @@ mod tests {
         assert_no_addon_secret("proxy refusal", &text);
         let err: ApiErrorBody = serde_json::from_str(&text).unwrap();
         assert_eq!(err.code, "ADDON_PLAYBACK_FAILED");
-        assert!(err.error.contains("own proxy"), "{}", err.error);
+        assert!(err.error.contains("own streams"), "{}", err.error);
+
+        // That refusal belongs to the one link: the addon's streams are
+        // still listed and its other link still plays, with no restart.
+        let text = client
+            .post(format!("{base}/api/v1/streams/resolve"))
+            .json(&json!({
+                "media_id": "movie:603", "ids": {"tmdb": 603, "imdb": "tt0133093"}, "kind": "movie",
+                "title": "The Matrix", "year": 1999, "season": null, "episode": null, "device_id": null
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let again: velvet_proto::StreamResolveResponse = serde_json::from_str(&text).unwrap();
+        assert_eq!(again.candidates.len(), 2, "{text}");
+        let replay = play(&uhd).await.unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        assert_eq!(
+            replay.json::<serde_json::Value>().await.unwrap()["direct_url"],
+            CDN
+        );
 
         // Reconfiguring the addon invalidates tickets minted for the old URL.
         crate::config::set_addon(
