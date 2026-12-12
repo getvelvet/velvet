@@ -1071,6 +1071,24 @@ pub struct DeviceTelemetry {
     pub dropped_frames: u64,
     pub last_error: Option<String>,
     pub updated_at: Option<DateTime<Utc>>,
+    /// A sample for the same event's `now_playing` item. Absent on older TVs and after stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer: Option<PlaybackBuffer>,
+}
+
+/// Current-item player observations, sampled on the existing playback heartbeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackBuffer {
+    /// Contiguous media time ahead of the playhead, or null when unknown.
+    pub buffered_ms: Option<u64>,
+    pub loading: bool,
+    /// Playback has actually run after startup.
+    pub started: bool,
+    pub seek_recovery: bool,
+    pub rebuffering: bool,
+    /// Mid-play waits only, cumulative for this item including any current wait.
+    pub rebuffer_count: u64,
+    pub rebuffer_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

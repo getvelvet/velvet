@@ -2125,7 +2125,7 @@ data class PlaybackTelemetry(
         "$videoCodec|$audioCodec|$audioOutput|${width}x$height|${droppedFrameBucket(droppedFrames)}|$lastError"
 
     /** Nulls are written out, as in the canonical example; `dropped_frames` never is. */
-    fun toJson(): JSONObject = JSONObject()
+    fun toJson(buffer: PlaybackBuffer? = null): JSONObject = JSONObject()
         .put("video_codec", videoCodec ?: JSONObject.NULL)
         .put("audio_codec", audioCodec ?: JSONObject.NULL)
         .put("audio_output", audioOutput ?: JSONObject.NULL)
@@ -2134,6 +2134,7 @@ data class PlaybackTelemetry(
         .put("dropped_frames", droppedFrames.coerceAtLeast(0))
         .put("last_error", lastError ?: JSONObject.NULL)
         .put("updated_at", if (updatedAtMs > 0) isoInstant(updatedAtMs) else JSONObject.NULL)
+        .apply { if (buffer != null) put("buffer", buffer.toJson()) }
 
     companion object {
         /** 0 for none, then one bucket per order of magnitude: 1-9, 10-99, 100-999... */
@@ -2211,6 +2212,7 @@ object DeviceStates {
         screen: String,
         nowPlaying: JSONObject?,
         telemetry: PlaybackTelemetry?,
+        buffer: PlaybackBuffer? = null,
     ): JSONObject = JSONObject()
         .put("type", "device_state")
         .put("device_id", deviceId)
@@ -2218,7 +2220,7 @@ object DeviceStates {
         .put("screen", screen)
         .put("now_playing", nowPlaying ?: JSONObject.NULL)
         // `#[serde(default, skip_serializing_if = "Option::is_none")]` on the brain: omitted, not null.
-        .apply { if (telemetry != null) put("telemetry", telemetry.toJson()) }
+        .apply { if (telemetry != null) put("telemetry", telemetry.toJson(buffer.takeIf { nowPlaying != null })) }
 
     /** `velvet_proto::NowPlayingState`. */
     /**

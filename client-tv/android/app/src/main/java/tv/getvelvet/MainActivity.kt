@@ -6071,7 +6071,10 @@ class MainActivity :
         } else {
             null
         }
-        brain.sendEvent(DeviceStates.build(profile.deviceId, profile.name, screen, nowPlaying, telemetry))
+        // Sample only after the normal send gate. Loading and buffer fluctuations
+        // must never turn the render ticker into a stream of WebSocket messages.
+        val buffer = if (activePlaybackId != null) playback.currentBuffer() else null
+        brain.sendEvent(DeviceStates.build(profile.deviceId, profile.name, screen, nowPlaying, telemetry, buffer))
     }
 
     companion object {

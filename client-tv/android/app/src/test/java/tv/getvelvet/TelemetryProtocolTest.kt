@@ -415,6 +415,12 @@ class DeviceStateTelemetryTest {
         assertEquals(0, telemetry.getLong("dropped_frames"))
         assertTrue("no format has arrived from a stalled stream", telemetry.isNull("video_codec"))
         assertTrue(telemetry.isNull("last_error"))
+        val buffer = telemetry.getJSONObject("buffer")
+        assertFalse(buffer.getBoolean("started"))
+        assertFalse(buffer.getBoolean("rebuffering"))
+        assertEquals(0L, buffer.getLong("rebuffer_count"))
+        assertEquals(0L, buffer.getLong("rebuffer_ms"))
+        assertTrue(playing.getJSONObject("now_playing").getString("playback_id").isNotBlank())
         // A new item is news: its timestamp is set even before a format arrives.
         Instant.parse(telemetry.getString("updated_at"))
         assertEquals("Film", playing.getJSONObject("now_playing").getString("title"))
@@ -434,6 +440,7 @@ class DeviceStateTelemetryTest {
         val failed = states.first { it.optJSONObject("telemetry")?.isNull("last_error") == false }
         assertEquals("browse", failed.getString("screen"))
         assertTrue(failed.isNull("now_playing"))
+        assertFalse(failed.getJSONObject("telemetry").has("buffer"))
         val error = failed.getJSONObject("telemetry").getString("last_error")
         assertTrue(error, error.startsWith("ERROR_CODE_IO_BAD_HTTP_STATUS"))
         assertFalse("the stream URL never leaves the TV: $error", error.contains("gone.mp4"))

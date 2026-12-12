@@ -278,6 +278,7 @@ class VelvetPlaybackController(
 
     /** Codecs, size, drops and the last failure of the feature, for `device_state`. */
     private val telemetry = PlaybackTelemetryTracker(audioOutput.wire)
+    private var bufferTracker = PlaybackBufferTracker()
 
     /** The current feature has reached READY once, so it counts as playing cleanly. */
     private var mediaReady = false
@@ -350,6 +351,12 @@ class VelvetPlaybackController(
         mkvIgnition.peekPlayHints(MkvIgnitionController.buildCapsuleKey(infoHash, fileIdx), startPositionSecs)
 
     private val playerListener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            // Media3 batches related changes (including a seek and BUFFERING).
+            // Observe their final state, independent of individual callback order.
+            observePlayback(player)
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (isHoldingMediaForFallback) return
             if (mode == Mode.MEDIA && mediaReady) {
@@ -461,6 +468,11 @@ class VelvetPlaybackController(
             newPosition: Player.PositionInfo,
             reason: Int,
         ) {
+            if (mode == Mode.MEDIA && isExpectedItem() && videoVisible &&
+                (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)
+            ) {
+                bufferTracker.seek(SystemClock.elapsedRealtime())
+            }
             if (reason == Player.DISCONTINUITY_REASON_SEEK ||
                 reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT ||
                 reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
@@ -1006,6 +1018,25 @@ class VelvetPlaybackController(
      */
     fun currentTelemetry(): PlaybackTelemetry = telemetry.current()
 
+    private fun observePlayback(p: Player) {
+        if (mode != Mode.MEDIA || session == null || !isExpectedItem()) return
+        bufferTracker.observe(
+            SystemClock.elapsedRealtime(),
+            ready = p.playbackState == Player.STATE_READY,
+            playingVideo = videoVisible && p.isPlaying,
+            waitingToPlay = p.playbackState == Player.STATE_BUFFERING && p.playWhenReady &&
+                p.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE,
+        )
+    }
+
+    fun currentBuffer(): PlaybackBuffer? {
+        val p = player ?: return null
+        if (mode != Mode.MEDIA || session == null || !isExpectedItem()) return null
+        return bufferTracker.sample(
+            SystemClock.elapsedRealtime(), p.currentPosition, p.bufferedPosition, p.duration, p.isLoading,
+        )
+    }
+
     val isBuffering: Boolean
         get() = player?.playbackState == Player.STATE_BUFFERING
 
@@ -1220,6 +1251,7 @@ class VelvetPlaybackController(
         val wanted = expectedMediaId
         if (wanted != null && frameMediaId != wanted) return
         videoVisible = true
+        player?.let(::observePlayback)
         // An adopted successor can go READY -> READY with no state callback (Sol B5).
         if (player?.playbackState == Player.STATE_READY) markMediaReadyIfCurrent()
         if (mode == Mode.MEDIA && !firstFrameNotifiedForItem) {
@@ -1249,6 +1281,7 @@ class VelvetPlaybackController(
 
     /** Per-item track, subtitle and frame state, shared by [prepare] and [adoptNext]. */
     private fun resetItemTracking(url: String, mimeType: String?, isTrailer: Boolean) {
+        bufferTracker = PlaybackBufferTracker()
         itemStartedAtMs = SystemClock.elapsedRealtime()
         mediaReadyAtMs = 0L
         firstFrameNotifiedForItem = false
