@@ -9,7 +9,7 @@ use velvet_db::adapters::AdapterFileIdentity;
 
 /// One fingerprint per media ID, independent of crawl order. Avoid keeping
 /// a second copy of the server's metadata, paths or watch state in memory.
-#[derive(Default)]
+#[derive(Default, Eq, PartialEq)]
 pub(crate) struct Snapshot(HashMap<String, u64>);
 
 impl Snapshot {
@@ -21,16 +21,6 @@ impl Snapshot {
             let total = self.0.entry(key).or_default();
             *total = total.wrapping_add(fingerprint);
         }
-    }
-
-    fn from_updates(updates: &[AdapterItemUpdate]) -> Self {
-        let mut snapshot = Self::default();
-        for update in updates {
-            for entry in &update.variants {
-                snapshot.add(AdapterFileIdentity::from_update(update, entry));
-            }
-        }
-        snapshot
     }
 
     fn changes(&self, next: &Self) -> InventoryChanges {
@@ -118,18 +108,21 @@ impl<'a> Publication<'a> {
             .is_generation_live(self.id, self.generation)
     }
 
-    async fn committed(self, next: Snapshot, changes: InventoryChanges) {
+    async fn committed(self, next: Arc<Snapshot>) {
         *self
             .runtime
             .inventory
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(next));
-        changes.refresh(self.state).await;
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&next));
+        if self.previous != next {
+            // A reassignment can also affect a cached result that never
+            // mentioned this server. Make overlapping resolves gather again.
+            self.state.prefetch.clear_resolve_cache();
+            self.previous.changes(&next).refresh(self.state).await;
+        }
     }
 
     pub(super) async fn failure(self, status: &str, message: &str) {
-        let next = Snapshot::default();
-        let changes = self.previous.changes(&next);
         let lock = self.state.adapters.publish_lock(self.id);
         let _guard = lock.lock().await;
         if self.live()
@@ -145,7 +138,7 @@ impl<'a> Publication<'a> {
                 .await
                 .is_ok()
         {
-            self.committed(next, changes).await;
+            self.committed(Arc::default()).await;
         }
     }
 
@@ -157,17 +150,27 @@ impl<'a> Publication<'a> {
         items: &HashSet<String>,
         variants: &HashSet<String>,
     ) -> Result<(), AdapterError> {
-        let next = Snapshot::from_updates(updates);
-        let changes = self.previous.changes(&next);
         if !self.live() {
             return Err(AdapterError::ServerMismatch);
         }
-        self.state
+        let mut next = Snapshot::default();
+        // Recovery starts from an empty effective inventory even if the
+        // server returns exactly the rows retained through an outage.
+        let can_reuse = !self.previous.0.is_empty();
+        let rebuilt = self
+            .state
             .db
-            .publish_adapter_sync(scope, updates, items, variants, true)
+            .publish_adapter_inventory(scope, updates, items, variants, can_reuse, |file| {
+                next.add(file)
+            })
             .await
             .map_err(|_| AdapterError::InvalidResponse)?;
-        self.committed(next, changes).await;
+        let next = if rebuilt {
+            Arc::new(next)
+        } else {
+            Arc::clone(&self.previous)
+        };
+        self.committed(next).await;
         Ok(())
     }
 }

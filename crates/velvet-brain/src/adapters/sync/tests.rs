@@ -14,8 +14,12 @@ use velvet_proto::{
 const ADAPTER: &str = "den";
 
 fn configure(state: &BrainState) -> (AdapterSecret, AdapterScope) {
+    configure_as(state, AdapterKind::Jellyfin)
+}
+
+fn configure_as(state: &BrainState, kind: AdapterKind) -> (AdapterSecret, AdapterScope) {
     let secret = AdapterSecret {
-        kind: AdapterKind::Jellyfin,
+        kind,
         url: "https://fixture.invalid".into(),
         enabled: true,
         ..Default::default()
@@ -25,7 +29,7 @@ fn configure(state: &BrainState) -> (AdapterSecret, AdapterScope) {
         .replace_configs(&[(ADAPTER.into(), secret.clone())].into());
     let scope = AdapterScope {
         adapter_id: ADAPTER.into(),
-        kind: "jellyfin".into(),
+        kind: kind.as_str().into(),
         server_id: None,
         server_name: None,
         server_version: None,
@@ -104,6 +108,20 @@ fn item(state: &BrainState, key: &str, unit: u16) -> AdapterItemUpdate {
             facts: None,
         }],
     }
+}
+
+const FRENCH: &str = r#"[{"track_idx":2,"codec":"srt","lang":"fr"}]"#;
+const ENGLISH: &str = r#"[{"track_idx":2,"codec":"srt","lang":"en"}]"#;
+
+fn movie_with_tracks(state: &BrainState, key: &str) -> AdapterItemUpdate {
+    let mut row = item(state, key, 0);
+    let mut facts = disk(0).facts.unwrap();
+    facts
+        .info_hash
+        .clone_from(&row.variants[0].variant.facts_hash);
+    facts.sub_tracks_json = FRENCH.into();
+    row.variants[0].facts = Some(facts);
+    row
 }
 
 async fn index(
@@ -223,6 +241,134 @@ async fn first_scan_after_restart_detects_reassigned_files_and_sidecars_without_
     rows[2].item.poster_path = Some("new-poster.webp".into());
     index(&state, &scope, &rows).await.unwrap();
     assert_eq!(generations(&state, ids).await, [2, 1, 2, 1]);
+}
+
+#[tokio::test]
+async fn plex_track_corrections_at_fixed_revision_wake_only_the_changed_title() {
+    let (_dir, state) = brain().await;
+    let (_, scope) = configure_as(&state, AdapterKind::Plex);
+    let ids = ["movie:4321", "movie:7777"];
+    for id in ids {
+        monitor(&state, id, None).await;
+    }
+    let mut rows = [
+        movie_with_tracks(&state, "first"),
+        item(&state, "second", 0),
+    ];
+    rows[1].item.tmdb_id = Some(7777);
+    rows[1].item.imdb_id = None;
+    let scan = async |rows: &[AdapterItemUpdate], restart: bool, expected: i64| {
+        if restart {
+            state.adapters.replace_configs(&Default::default());
+            configure_as(&state, AdapterKind::Plex);
+        }
+        index(&state, &scope, rows).await.unwrap();
+        assert_eq!(generations(&state, ids).await, [expected, 1]);
+    };
+    scan(&rows, false, 1).await;
+    // Plex's part ID, key, size and duration can all stay fixed while
+    // subtitles disappear or their language is corrected.
+    for (restart, subtitles, expected) in [
+        (false, FRENCH, 1),
+        (false, "[]", 2),
+        (false, "[]", 2),
+        (false, FRENCH, 3),
+        (true, FRENCH, 3),
+        (true, ENGLISH, 4),
+        (true, ENGLISH, 4),
+    ] {
+        let facts = rows[0].variants[0].facts.as_mut().unwrap();
+        facts.probed_at += chrono::Duration::seconds(1);
+        facts.sub_tracks_json = subtitles.into();
+        scan(&rows, restart, expected).await;
+    }
+    rows[0].item.poster_path = Some("new.webp".into());
+    rows[0].variants[0].facts.as_mut().unwrap().probed_at += chrono::Duration::seconds(1);
+    scan(&rows, true, 4).await;
+    rows[0].variants[0]
+        .facts
+        .as_mut()
+        .unwrap()
+        .audio_tracks_json = r#"[{"track_idx":1,"codec":"aac","lang":"ja","channels":2}]"#.into();
+    scan(&rows, false, 5).await;
+    rows[0].variants[0].facts.as_mut().unwrap().evidence = 0;
+    scan(&rows, true, 6).await;
+    rows[0].variants[0].facts.as_mut().unwrap().height = Some(720);
+    scan(&rows, false, 7).await;
+    rows[0].item.parent_upstream_id = Some("other-edition".into());
+    scan(&rows, true, 8).await;
+    scan(&rows, false, 8).await;
+}
+
+#[tokio::test]
+async fn inventory_reflects_the_winning_probe_and_final_variant_once() {
+    let (_dir, state) = brain().await;
+    let (_, scope) = configure(&state);
+    let ids = ["movie:4321"];
+    monitor(&state, ids[0], None).await;
+    let mut rows = [movie_with_tracks(&state, "first")];
+    index(&state, &scope, &rows).await.unwrap();
+    let facts = rows[0].variants[0].facts.as_mut().unwrap();
+    facts.probed_at -= chrono::Duration::seconds(1);
+    facts.sub_tracks_json = "[]".into();
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [1]);
+
+    // Retry the identical correction with a timestamp that can win.
+    rows[0].variants[0].facts.as_mut().unwrap().probed_at += chrono::Duration::seconds(2);
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [2]);
+    let mut earlier = rows[0].clone();
+    earlier.variants[0].facts.as_mut().unwrap().sub_tracks_json = FRENCH.into();
+    index(&state, &scope, &[earlier, rows[0].clone()])
+        .await
+        .unwrap();
+    assert_eq!(generations(&state, ids).await, [2]);
+
+    // Omitting a probe leaves the last measured row in place.
+    rows[0].variants[0].facts = None;
+    index(&state, &scope, &rows).await.unwrap();
+    state.adapters.replace_configs(&Default::default());
+    configure(&state);
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [2]);
+}
+
+#[tokio::test]
+async fn reassignment_retires_a_warm_resolve_only_after_commit() {
+    let (_dir, state) = brain().await;
+    state.plugins.set_builtin_scrapers(false);
+    let (_, scope) = configure(&state);
+    let mut rows = [item(&state, "first", 0), item(&state, "second", 0)];
+    rows[1].item.tmdb_id = Some(7777);
+    rows[1].item.imdb_id = None;
+    index(&state, &scope, &rows).await.unwrap();
+    let resolve = async || {
+        let response = state.resolve_streams(request(0)).await.unwrap();
+        assert_eq!(response.candidates.len(), 1);
+        response.candidates[0].id.clone()
+    };
+    let first = resolve().await;
+    rows[0].item.poster_path = Some("new.webp".into());
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(resolve().await, first);
+    assert_eq!(state.prefetch.stats().cache_hits, 1);
+
+    rows[0].item.tmdb_id = Some(7777);
+    rows[0].item.imdb_id = None;
+    rows[1].item.tmdb_id = Some(4321);
+    rows[1].item.imdb_id = Some("tt1004321".into());
+    state.db.set_adapter_sync_failpoint(Some(1));
+    assert!(index(&state, &scope, &rows).await.is_err());
+    state.db.set_adapter_sync_failpoint(None);
+    assert_eq!(resolve().await, first);
+    assert_eq!(state.prefetch.stats().cache_hits, 2);
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(
+        resolve().await,
+        format!("adapter:{}", rows[1].variants[0].variant.variant_uid)
+    );
+    assert_eq!(state.prefetch.stats().cache_hits, 2);
 }
 
 #[tokio::test]

@@ -258,11 +258,12 @@ pub struct AdapterLookup<'a> {
 }
 
 /// The fields used to match a file and decide whether it can be played.
-/// Both a fresh crawl and the first comparison after restart use this shape.
-/// Borrow the larger strings and leave locators, artwork and watch state out.
+/// Both a fresh publish and the first comparison after restart use the same
+/// projection. Leave locators, artwork, timestamps and watch state out.
 #[derive(Hash)]
 pub struct AdapterFileIdentity<'a> {
     pub item_uid: &'a str,
+    parent_upstream_id: Option<&'a str>,
     pub media_kind: &'a str,
     pub work_id: Option<i64>,
     pub tmdb_id: Option<i64>,
@@ -274,42 +275,63 @@ pub struct AdapterFileIdentity<'a> {
     size_bytes: i64,
     units: Vec<(i64, i64, Option<i64>)>,
     subtitles: Vec<(Option<String>, i64, String)>,
+    facts: Option<PlaybackFacts>,
 }
 
-impl<'a> AdapterFileIdentity<'a> {
-    pub fn from_update(update: &'a AdapterItemUpdate, entry: &'a AdapterVariantUpdate) -> Self {
-        let item = &update.item;
-        let v = &entry.variant;
-        Self {
-            item_uid: &item.item_uid,
-            media_kind: &item.media_kind,
-            work_id: item.work_id,
-            tmdb_id: item.tmdb_id,
-            imdb_id: item.imdb_id.as_deref(),
-            match_state: item.match_state,
-            variant_uid: &v.variant_uid,
-            revision: &v.revision,
-            filename: &v.filename,
-            size_bytes: v.size_bytes,
-            units: update
-                .units
-                .iter()
-                .map(|u| (u.season, u.episode, u.abs_episode))
-                .collect(),
-            subtitles: entry
-                .sidecars
-                .iter()
-                .map(|s| (s.lang.clone(), i64::from(s.forced), s.revision.clone()))
-                .collect(),
-        }
-        .ordered()
-    }
-
+impl AdapterFileIdentity<'_> {
     fn ordered(mut self) -> Self {
         self.units.sort_unstable();
         self.subtitles.sort_unstable();
         self
     }
+}
+
+/// Evidence consumed by the ranker and Radar. A server can correct these
+/// independently of the file revision. Track JSON lives for one row only.
+#[derive(Hash)]
+struct PlaybackFacts {
+    container: String,
+    duration_ms: Option<i64>,
+    size_bytes: Option<i64>,
+    vcodec: Option<String>,
+    width: Option<i64>,
+    height: Option<i64>,
+    bit_depth: Option<i64>,
+    hdr: Option<String>,
+    dv_profile: Option<i64>,
+    dv_bl_compat: Option<i64>,
+    dv_has_el: i64,
+    has_cues: i64,
+    has_ordered_chapters: i64,
+    audio_tracks_json: String,
+    sub_tracks_json: String,
+    evidence: i64,
+}
+
+fn parse_playback_facts(r: &Row, offset: usize) -> Result<Option<PlaybackFacts>> {
+    // The non-null container distinguishes a missing left join from a probe
+    // with an empty track list.
+    let Some(container) = r.get::<Option<String>>(offset)? else {
+        return Ok(None);
+    };
+    Ok(Some(PlaybackFacts {
+        container,
+        duration_ms: r.get(offset + 1)?,
+        size_bytes: r.get(offset + 2)?,
+        vcodec: r.get(offset + 3)?,
+        width: r.get(offset + 4)?,
+        height: r.get(offset + 5)?,
+        bit_depth: r.get(offset + 6)?,
+        hdr: r.get(offset + 7)?,
+        dv_profile: r.get(offset + 8)?,
+        dv_bl_compat: r.get(offset + 9)?,
+        dv_has_el: r.get(offset + 10)?,
+        has_cues: r.get(offset + 11)?,
+        has_ordered_chapters: r.get(offset + 12)?,
+        audio_tracks_json: r.get(offset + 13)?,
+        sub_tracks_json: r.get(offset + 14)?,
+        evidence: r.get(offset + 15)?,
+    }))
 }
 
 const ITEM_COLS: &str = "i.item_uid, i.adapter_id, i.upstream_id, i.parent_upstream_id,
@@ -414,14 +436,24 @@ impl VelvetDb {
             .find(|s| s.adapter_id == adapter_id))
     }
 
-    /// Stream the last committed scan. Separate indexed subqueries avoid both
-    /// a units-by-sidecars join and a separate round trip per media file.
+    /// Stream the last committed scan when there is no in-memory snapshot.
     pub async fn visit_adapter_inventory(
         &self,
         adapter_id: &str,
-        mut visit: impl FnMut(AdapterFileIdentity<'_>),
+        visit: impl FnMut(AdapterFileIdentity<'_>),
     ) -> Result<()> {
         let conn = self.lock_conn().await?;
+        Self::read_adapter_inventory(&conn, adapter_id, visit).await
+    }
+
+    /// Adapter releases always use file zero. The indexed left join preserves
+    /// variants without probes, and the two aggregates avoid multiplying
+    /// sidecars by episode count or making a round trip for each file.
+    async fn read_adapter_inventory(
+        conn: &Connection,
+        adapter_id: &str,
+        mut visit: impl FnMut(AdapterFileIdentity<'_>),
+    ) -> Result<()> {
         let mut rows = conn
             .query(
                 "SELECT i.item_uid, i.media_kind, i.work_id, i.tmdb_id, i.imdb_id, i.match_state,
@@ -429,8 +461,13 @@ impl VelvetDb {
                     (SELECT json_group_array(json_array(u.season, u.episode, u.abs_episode))
                        FROM adapter_item_units u WHERE u.item_uid=i.item_uid),
                     (SELECT json_group_array(json_array(s.lang, s.forced, s.revision))
-                       FROM adapter_sidecars s WHERE s.variant_uid=v.variant_uid)
+                       FROM adapter_sidecars s WHERE s.variant_uid=v.variant_uid),
+                    i.parent_upstream_id, f.container, f.duration_ms, f.size_bytes,
+                    f.vcodec, f.width, f.height, f.bit_depth, f.hdr, f.dv_profile,
+                    f.dv_bl_compat, f.dv_has_el, f.has_cues, f.has_ordered_chapters,
+                    f.audio_tracks_json, f.sub_tracks_json, f.evidence
              FROM adapter_variants v JOIN adapter_items i ON i.item_uid=v.item_uid
+             LEFT JOIN release_facts f ON f.info_hash=v.facts_hash AND f.file_idx=0
              WHERE v.adapter_id=?1 AND i.missing_since IS NULL AND v.missing_since IS NULL",
                 (adapter_id,),
             )
@@ -450,6 +487,8 @@ impl VelvetDb {
                     size_bytes: r.get(9)?,
                     units: serde_json::from_str(&r.get::<String>(10)?)?,
                     subtitles: serde_json::from_str(&r.get::<String>(11)?)?,
+                    parent_upstream_id: r.get::<Option<String>>(12)?.as_deref(),
+                    facts: parse_playback_facts(&r, 13)?,
                 }
                 .ordered(),
             );
@@ -504,7 +543,47 @@ impl VelvetDb {
                     seen_variant_uids,
                     complete,
                 )
-                .await
+                .await?;
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    /// Publish a complete crawl and stream its effective inventory before
+    /// committing. A duplicate UID, an omitted probe, or a stale probe rejected
+    /// by the database can make the final rows differ from the crawl.
+    ///
+    /// Returns false when the caller can reuse its previous live snapshot.
+    /// Discard any visited rows on error, including a failed commit.
+    pub async fn publish_adapter_inventory(
+        &self,
+        scope: &AdapterScope,
+        updates: &[AdapterItemUpdate],
+        seen_item_uids: &HashSet<String>,
+        seen_variant_uids: &HashSet<String>,
+        can_reuse: bool,
+        visit: impl FnMut(AdapterFileIdentity<'_>),
+    ) -> Result<bool> {
+        let fail_after = self.adapter_sync_fail_limit();
+        self.bulk_write_tx(
+            "failed to commit adapter sync",
+            async |conn: &Connection| {
+                let changed = write_adapter_sync(
+                    conn,
+                    fail_after,
+                    scope,
+                    updates,
+                    seen_item_uids,
+                    seen_variant_uids,
+                    true,
+                )
+                .await?;
+                if can_reuse && !changed {
+                    return Ok(false);
+                }
+                Self::read_adapter_inventory(conn, &scope.adapter_id, visit).await?;
+                Ok(true)
             },
         )
         .await
@@ -1206,6 +1285,7 @@ async fn mark_missing(
     Ok(())
 }
 
+/// Returns whether any item or variant was rewritten or marked missing.
 async fn write_adapter_sync(
     conn: &Connection,
     fail_after: usize,
@@ -1214,7 +1294,7 @@ async fn write_adapter_sync(
     seen_item_uids: &HashSet<String>,
     seen_variant_uids: &HashSet<String>,
     complete: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let now = chrono::Utc::now().to_rfc3339();
     let libs_json = serde_json::to_string(&scope.libraries).unwrap_or_else(|_| "[]".into());
     conn.prepare_cached(UPSERT_SCOPE)
@@ -1442,6 +1522,7 @@ async fn write_adapter_sync(
         }
     }
 
+    let mut changed = !written_items.is_empty();
     if complete {
         let unseen_items: Vec<&str> = live_items
             .keys()
@@ -1454,6 +1535,7 @@ async fn write_adapter_sync(
             .filter(|uid| !seen_variant_uids.contains(*uid))
             .map(String::as_str)
             .collect();
+        changed |= !unseen_items.is_empty() || !unseen_variants.is_empty();
         mark_missing(
             conn,
             "adapter_variants",
@@ -1482,7 +1564,7 @@ async fn write_adapter_sync(
         }
     }
 
-    Ok(())
+    Ok(changed)
 }
 
 #[cfg(test)]
