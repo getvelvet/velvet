@@ -6101,7 +6101,7 @@ class MainActivity :
         }
         val report = ProgressReports.build(context, positionSecs, durationSecs, ended, forceWatched = forceWatched, guest = guest)
             ?: return
-        if (!guest) echoProgressLocally(context, report)
+        if (!guest) echoProgressLocally(context, report, localWrite = true)
         if (playbackStopped) report.put("playback_stopped", true)
         session.viewer?.profileId?.let { report.put("viewer_id", it) }
         session.lease?.let { report.put("lease_id", it.id) }
@@ -6154,7 +6154,7 @@ class MainActivity :
      * Keeps this TV's own copies of [report] (the shelf, the work's episode list, per-episode
      * progress), so replaying right away resumes from it even before the home refresh lands.
      */
-    private fun echoProgressLocally(context: PlayContext, report: JSONObject) {
+    private fun echoProgressLocally(context: PlayContext, report: JSONObject, localWrite: Boolean = false) {
         // Keep the on-screen spine season on local UI echoes while sending wire season = 1 to Brain.
         val spineSeason = if (context.isNativeWork) {
             if (context.wireWorkId != null || context.wireMediaId != null) {
@@ -6183,7 +6183,7 @@ class MainActivity :
                 ?.put("progress", localEcho)
         }
         val tmdbId = EpisodeProgress.tmdbIdOf(context)
-        episodeProgress.remember(context, report)
+        episodeProgress.remember(context, report, localWrite)
         responses.invalidate(ResponseCache.titleTag(context.effectiveWireKind, tmdbId, context.effectiveWireMediaId))
     }
 

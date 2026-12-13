@@ -2435,6 +2435,40 @@ class ShellSeamTest {
     }
 
     @Test
+    fun newlyReadyUsesLocalStopEvenWhenTheTvClockIsBehindBrain() {
+        val generated = java.time.Instant.now().plusSeconds(60)
+        val home = """{"generated_at":"$generated","rails":[{"id":"newly_ready_tv","items":[
+            {"id":"series:7","kind":"series","up_next":{"season":2,"episode":2},"progress":null}]}]}"""
+        activity.onHome(home, JSONObject(home), false)
+        val release = CountDownLatch(1)
+        progressReply = {
+            release.await(15, TimeUnit.SECONDS)
+            json("""{"applied":true}""")
+        }
+        resolveReply = ::playableResolve
+        series7Reply = { json("{}") }
+        try {
+            activity.onMediaClosing(
+                VelvetPlaybackController.Session(
+                    "https://cdn.example/episode.mkv", "The Show", "",
+                    PlayContext("series:7", "series", "The Show", 2, 2, null),
+                ),
+                40.0, 1200.0, ended = false,
+            )
+            await("Stop posting") { saw("POST /api/v1/progress") }
+            val body = JSONObject(requests.first { it.first == "POST /api/v1/progress" }.second)
+            assertTrue(java.time.Instant.parse(body.getString("last_played")).isBefore(generated))
+            // A refresh that started before the write must not turn the local position back into zero.
+            activity.onHome(home, JSONObject(home), false)
+            command("""{"cmd":"play_media","media_id":"series:7","season":2,"episode":2,"resume_confirmed":true}""")
+            await("immediate replay") { playback.session != null }
+            assertEquals(40.0, playback.snapshot().positionSecs, 0.5)
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
     fun newlyReadyHonorsUndoBeforeTheNextHomeArrives() {
         val cleared = """{"generated_at":"2026-11-01T11:01:00Z","rails":[{"id":"newly_ready_tv","items":[
             {"id":"series:7","kind":"series","up_next":{"season":2,"episode":2},"progress":null}]}]}"""

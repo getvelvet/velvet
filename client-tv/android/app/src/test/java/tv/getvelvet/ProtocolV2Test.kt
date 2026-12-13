@@ -207,6 +207,33 @@ class ProtocolV2Test {
     }
 
     @Test
+    fun localStopSupersedesFutureArrivalBeforeReceiptAndStillAllowsALaterClear() {
+        val cache = EpisodeProgress()
+        val writes = ProgressRemovalGate()
+        val arrival = JSONObject("""{"season":2,"episode":2,"position_secs":315,"last_played":"2026-11-02T14:00:00Z"}""")
+        val item = JSONObject("""{"id":"series:7","kind":"series","up_next":{"season":2,"episode":2}}""")
+            .put("progress", arrival)
+        val rail = JSONObject().put("id", "newly_ready_tv").put("items", JSONArray().put(item))
+        fun home(at: String) = cache.rememberArrivals(listOf(rail), at, writes)
+
+        home("2026-11-01T14:00:00Z")
+        val prepared = PlayContext.of("series:7", JSONObject(item.toString()), 2, 2)
+        val stop = JSONObject("""{"season":2,"episode":2,"position_secs":355,"last_played":"2026-11-01T13:59:40Z"}""")
+        cache.remember(prepared, stop, localWrite = true)
+        assertEquals(355.0, cache.apply(prepared).resumeSecs(), 0.0)
+
+        // A season response and the same Home can both carry the imported timestamp.
+        cache.remember(7L, 2, 2, arrival)
+        home("2026-11-01T14:00:00Z")
+        assertEquals(355.0, cache.apply(prepared).resumeSecs(), 0.0)
+        assertEquals("2026-11-01T13:59:40Z", stop.getString("last_played"))
+
+        item.put("progress", JSONObject.NULL)
+        home("2026-11-01T14:01:00Z")
+        assertEquals(0.0, cache.apply(prepared).resumeSecs(), 0.0)
+    }
+
+    @Test
     fun arrivalClearRetiresFutureDatedBookmarkWhileAllowingTodayRewatch() {
         val cache = EpisodeProgress()
         val writes = ProgressRemovalGate()

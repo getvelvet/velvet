@@ -2033,7 +2033,7 @@ class EpisodeProgress {
         known: Bookmark?,
     ) {
         if (known != null && !known.fromArrival && known.progress != null &&
-            snapshot != null && snapshot.isBefore(known.playedAt)
+            snapshot != null && (snapshot == known.snapshotAt || snapshot.isBefore(known.playedAt))
         ) {
             return
         }
@@ -2071,31 +2071,41 @@ class EpisodeProgress {
         remember(listOf(Key(ResponseCache.showTag(tmdbId), season, episode)), progress)
     }
 
-    fun remember(context: PlayContext, progress: JSONObject) {
+    fun remember(context: PlayContext, progress: JSONObject, localWrite: Boolean = false) {
         val keys = keys(context, recordAlias = true)
-        if (keys.isNotEmpty()) remember(keys, progress)
+        if (keys.isNotEmpty()) remember(keys, progress, localWrite)
     }
 
     fun rememberWork(mediaId: String, workId: Long?, episode: Int, progress: JSONObject) {
         remember(workTitles(mediaId, workId, recordAlias = true).map { Key(it, 1, episode) }, progress)
     }
 
-    private fun remember(keys: List<Key>, progress: JSONObject) {
-        val at = playedAt(progress)
+    private fun remember(keys: List<Key>, progress: JSONObject, localWrite: Boolean = false) {
         val known = resolve(keys)
+        // This TV produced the report after displaying Home. Its clock can run behind
+        // Brain's. Order the local echo accordingly without changing the wire timestamp
+        // or promoting delayed season reads and progress from another screen.
+        val reportedAt = playedAt(progress)
+        val at = if (localWrite && known?.snapshotAt != null) maxOf(reportedAt, known.snapshotAt) else reportedAt
+        var retired = known?.retired.orEmpty()
         if (known != null) {
-            if (at in known.retired) return
+            if (!localWrite && at in retired) return
             if (known.clearedAt != null && at.isBefore(known.clearedAt)) return
-            if (known.progress != null && at.isBefore(known.playedAt)) return
+            if (known.progress != null && at.isBefore(known.playedAt)) {
+                // The episode we just played can have an imported timestamp ahead of
+                // both clocks. Don't let a prepared play or repeated Home restore it.
+                if (!localWrite || !known.fromArrival) return
+                retired = retired + known.playedAt
+            }
         }
-        val keepArrival = known != null && known.fromArrival && known.progress != null && at == known.playedAt
+        val keepArrival = !localWrite && known != null && known.fromArrival && known.progress != null && at == known.playedAt
         val entry = Bookmark(
             progress = progress,
             playedAt = at,
             snapshotAt = known?.snapshotAt,
             fromArrival = keepArrival,
             clearedAt = known?.clearedAt,
-            retired = known?.retired.orEmpty(),
+            retired = retired,
         )
         for (key in keys) byEpisode[key] = entry
     }
