@@ -632,6 +632,85 @@ async fn legacy_direct_start_cannot_borrow_another_viewers_idle_lease() {
 }
 
 #[tokio::test]
+async fn legacy_direct_start_while_another_room_owns_the_unit_stays_rejected() {
+    for previous in [false, true] {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let fire = tv(&state, "fire", "Fire");
+        let _cast = tv(&state, "cast", "Cast");
+        let lee = named_profile(&state, "Lee").await;
+        let sam = named_profile(&state, "Sam").await;
+        assert!(state.hub.set_audience("cast", lee.audience()));
+        let original = lan_play(&state, "cast", "movie:35").await;
+        if previous {
+            assert!(state.hub.set_audience("fire", sam.audience()));
+            lan_play(&state, "fire", "movie:35").await;
+        }
+        assert!(state.hub.set_audience("fire", lee.audience()));
+        let id = Uuid::new_v4().to_string();
+        legacy_direct_start(&state, &fire, &id).await;
+        assert!(state.db.playback_retired(&id).await.unwrap());
+        let late = json!({"media_id":"movie:35","device_id":"fire","playback_stopped":true});
+        report(&state, &fire, "fire", None, "home");
+        assert_eq!(lan_progress(&state, late.clone()).await["applied"], false);
+        let state = restart(state).await;
+        let fire = tv(&state, "fire", "Fire");
+        legacy_direct_start(&state, &fire, &id).await;
+        assert_eq!(lan_progress(&state, late).await["applied"], false);
+        assert!(state.db.playhead_by_playback(&id).await.unwrap().is_none());
+        assert_eq!(
+            state
+                .db
+                .playhead_by_playback(&original)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner_device
+                .as_deref(),
+            Some("cast")
+        );
+        assert!(state.db.title_watch_progress("movie:35").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn deleting_an_unregistered_direct_play_still_blocks_cached_peer_only_stops() {
+    let (_dir, state) = crate::season::radar::tests::brain().await;
+    let fire = tv(&state, "fire", "Fire");
+    let lee = named_profile(&state, "Lee").await;
+    let sam = named_profile(&state, "Sam").await;
+    assert!(state.hub.set_audience("fire", lee.audience()));
+    let lee_play = lan_play(&state, "fire", "movie:35").await;
+    lan_play(&state, "fire", "movie:36").await;
+    assert!(state.hub.set_audience("fire", sam.audience()));
+    legacy_direct_start(&state, &fire, &Uuid::new_v4().to_string()).await;
+    report(&state, &fire, "fire", None, "home");
+    state
+        .db
+        .delete_viewer_data(&sam.id, &state.identity_fingerprint())
+        .await
+        .unwrap();
+    assert!(state.hub.set_audience("fire", lee.audience()));
+    let late = json!({"media_id":"movie:35","playback_stopped":true});
+    let reply = lan_progress(&state, late).await;
+    assert_eq!(reply["applied"], false, "{reply}");
+    assert!(
+        state
+            .db
+            .playhead_by_playback(&lee_play)
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt_at
+            .is_none()
+    );
+    let other = lan_progress(&state, json!({"media_id":"movie:36"})).await;
+    assert_eq!(other["applied"], true, "{other}");
+    let fresh =
+        json!({"media_id":"movie:35","device_id":"fire","playback_id":lee_play,"event_seq":1});
+    assert_eq!(lan_progress(&state, fresh).await["applied"], true);
+}
+
+#[tokio::test]
 async fn legacy_guest_direct_progress_or_outcome_alone_guards_both_report_paths() {
     // A pre-profile Android TV plays a direct URL. No /streams/play, no
     // now-playing state and no second report before Brain restarts.

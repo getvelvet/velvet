@@ -481,6 +481,25 @@ async fn guard_markers(conn: &Connection, markers: &[GuestMarker]) -> Result<()>
 }
 
 async fn retire(conn: &Connection, old: &Playhead, now: DateTime<Utc>) -> Result<()> {
+    retire_claim(
+        conn,
+        &old.key,
+        &old.owner(),
+        &old.playback_id,
+        old.last_event_seq,
+        now,
+    )
+    .await
+}
+
+async fn retire_claim(
+    conn: &Connection,
+    key: &PlayheadKey,
+    owner: &LeaseOwner,
+    id: &str,
+    seq: Option<i64>,
+    now: DateTime<Utc>,
+) -> Result<()> {
     conn.prepare_cached(
         "INSERT OR REPLACE INTO playhead_retired (playback_id, viewer_id, title_key, season_num, unit_num, \
          owner_device, owner_peer, owner_name, retired_at, last_event_seq) \
@@ -488,16 +507,16 @@ async fn retire(conn: &Connection, old: &Playhead, now: DateTime<Utc>) -> Result
     )
     .await?
     .execute(vec![
-        TursoValue::Text(old.playback_id.clone()),
-        TursoValue::Text(old.key.viewer_id.clone()),
-        TursoValue::Text(old.key.title_key.clone()),
-        TursoValue::Integer(old.key.season_num),
-        TursoValue::Integer(old.key.unit_num),
-        opt_text(old.owner_device.as_deref()),
-        opt_text(old.owner_peer.as_deref()),
-        TursoValue::Text(old.owner_name.clone()),
+        TursoValue::Text(id.to_owned()),
+        TursoValue::Text(key.viewer_id.clone()),
+        TursoValue::Text(key.title_key.clone()),
+        TursoValue::Integer(key.season_num),
+        TursoValue::Integer(key.unit_num),
+        opt_text(owner.device.as_deref()),
+        opt_text(owner.peer.as_deref()),
+        TursoValue::Text(owner.name.clone()),
         TursoValue::Text(now.to_rfc3339()),
-        opt_int(old.last_event_seq),
+        opt_int(seq),
     ])
     .await
     .context("failed to retire playhead")?;
@@ -798,9 +817,15 @@ impl VelvetDb {
             if guest_since(conn, marker).await?.is_some()
                 || select_by_playback(conn, id).await?.is_some()
                 || retired_viewer(conn, id).await?.is_some()
-                || select_by_key(conn, key).await?.is_some()
             {
                 return Ok(());
+            }
+            if select_by_key(conn, key).await?.is_some() {
+                // Another screen can still own this unit. Keep the rejected
+                // claim so an idle update or restart cannot turn this UUID
+                // or its anonymous final report into another viewer's play.
+                viewer::writable(conn, &key.viewer_id).await?;
+                return retire_claim(conn, key, owner, id, None, Utc::now()).await;
             }
             acquire_conn(conn, key, owner, id, None, Utc::now()).await?;
             Ok(())
@@ -818,9 +843,18 @@ impl VelvetDb {
     ) -> Result<()> {
         let mut rows = conn
             .query(
-                "SELECT owner_device, owner_peer FROM playheads WHERE viewer_id = ?1
-                 UNION
-                 SELECT owner_device, owner_peer FROM playhead_retired WHERE viewer_id = ?1",
+                "WITH leaving AS (
+                     SELECT owner_device, owner_peer, title_key, season_num, unit_num
+                       FROM playheads WHERE viewer_id = ?1
+                     UNION ALL
+                     SELECT owner_device, owner_peer, title_key, season_num, unit_num
+                       FROM playhead_retired WHERE viewer_id = ?1
+                 )
+                 SELECT DISTINCT l.owner_device, l.owner_peer, p.playback_id
+                   FROM leaving l LEFT JOIN playheads p
+                     ON p.owner_peer = l.owner_peer AND p.viewer_id <> ?1
+                    AND p.title_key = l.title_key AND p.season_num = l.season_num
+                    AND p.unit_num = l.unit_num",
                 [viewer],
             )
             .await?;
@@ -841,6 +875,13 @@ impl VelvetDb {
             }
             if let Some(ip) = nullable_text(row.get_value(1)?).and_then(|p| p.parse().ok()) {
                 markers.push(GuestMarker::peer(brain, ip));
+                // A live peer-only lookup can recover a *different* viewer's
+                // lease for the same unit after this one's ownership is scrubbed.
+                // Mute just that fallback. Identified writes and unrelated
+                // units on the same network retain their original leases.
+                if let Some(other) = nullable_text(row.get_value(2)?) {
+                    markers.push(GuestMarker::muted_play(brain, &other));
+                }
             }
         }
         drop(rows);
