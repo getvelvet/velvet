@@ -101,6 +101,14 @@ pub(crate) struct PlaybackSample {
     pub buffer: Option<PlaybackBuffer>,
 }
 
+/// First state of an accepted playback, with the viewer captured while
+/// holding the same lock that checked the reporting connection.
+pub(crate) struct TvStart {
+    pub device: String,
+    pub viewer: Option<String>,
+    pub playing: velvet_proto::NowPlayingState,
+}
+
 impl DeviceEntry {
     /// A temporary Everyone override is stored as a timestamp with no
     /// audience object. Sleeping still changes rooms with a named default.
@@ -280,6 +288,15 @@ impl RemoteHub {
     }
 
     pub fn handle_event(&self, source: Uuid, event: RemoteEvent) {
+        self.handle_event_with_start(source, event);
+    }
+
+    pub(crate) fn handle_event_with_start(
+        &self,
+        source: Uuid,
+        event: RemoteEvent,
+    ) -> Option<TvStart> {
+        let mut start = None;
         match event {
             RemoteEvent::RegisterDevice { profile } => {
                 self.register_device(source, profile);
@@ -294,22 +311,33 @@ impl RemoteHub {
                 let changed = {
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if !valid_device_field(&device_name) {
-                        return;
+                        return None;
                     }
                     // State is accepted only from the connection that registered
                     // this device ID; it never creates or claims a route.
-                    let Some(entry) = inner.devices.get_mut(&device_id) else {
-                        return;
-                    };
+                    let entry = inner.devices.get_mut(&device_id)?;
                     if entry.connection_id != Some(source) {
-                        return;
+                        return None;
                     }
                     let before = entry.summary.clone();
                     let first_report = entry.reported_at.is_none();
                     entry.reported_at = Some(tokio::time::Instant::now().into_std());
-                    let room_moved = before.screen.as_deref().unwrap_or_default() != screen
-                        || before.now_playing.as_ref().map(playback_identity)
-                            != now_playing.as_ref().map(playback_identity);
+                    let play_changed = before.now_playing.as_ref().map(playback_identity)
+                        != now_playing.as_ref().map(playback_identity);
+                    let room_moved =
+                        before.screen.as_deref().unwrap_or_default() != screen || play_changed;
+                    if play_changed && let Some(playing) = &now_playing {
+                        let audience = if entry.audience_set.is_some() {
+                            before.audience.as_ref()
+                        } else {
+                            entry.default_audience.as_ref()
+                        };
+                        start = Some(TvStart {
+                            device: device_id,
+                            viewer: audience.cloned().unwrap_or_default().viewer_id(),
+                            playing: playing.clone(),
+                        });
+                    }
                     if entry.summary.profile.is_none() {
                         entry.summary.name = device_name;
                     }
@@ -366,6 +394,7 @@ impl RemoteHub {
                 }
             }
         }
+        start
     }
 
     pub fn can_claim_device(&self, connection_id: Uuid, device_id: &str) -> bool {

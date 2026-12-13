@@ -357,7 +357,7 @@ async fn replacement_source_only_retires_the_same_tvs_reserve_on_main_play() {
     state_event["now_playing"]["playback_id"] = playback_id.into();
     let ten_seconds = TOTAL / 8;
     state
-        .handle_remote_event(tv, serde_json::from_value(state_event).unwrap())
+        .handle_remote_event(tv, serde_json::from_value(state_event).unwrap(), None)
         .await;
     let _held = get(&state, a.path(), &format!("bytes={}-", 7 * MIB)).await;
     until(|| svc.telemetry_snapshot().buffered_bytes_ahead == ten_seconds).await;

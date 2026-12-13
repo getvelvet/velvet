@@ -4374,6 +4374,7 @@ struct WsQuery {
 
 async fn remote_ws(
     State(state): State<Arc<BrainState>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Query(query): Query<WsQuery>,
     ws: WsUpgrade,
@@ -4427,11 +4428,17 @@ async fn remote_ws(
         )
         .into_response();
     };
+    let lan_peer = peer_ip(connect.as_ref()).filter(|_| matches!(access, ClientAccess::OpenLan));
     ws.max_message_size(64 * 1024)
-        .on_upgrade(move |socket| remote_socket(socket, state, access))
+        .on_upgrade(move |socket| remote_socket(socket, state, access, lan_peer))
 }
 
-async fn remote_socket(socket: WebSocket, state: Arc<BrainState>, access: ClientAccess) {
+async fn remote_socket(
+    socket: WebSocket,
+    state: Arc<BrainState>,
+    access: ClientAccess,
+    lan_peer: Option<IpAddr>,
+) {
     let Some((connection_id, mut outgoing)) = state.hub.connect() else {
         return;
     };
@@ -4493,11 +4500,11 @@ async fn remote_socket(socket: WebSocket, state: Arc<BrainState>, access: Client
                             }
                             // The hub accepts state only from the connection that registered the ID.
                             Ok(event @ (RemoteEvent::DeviceState { .. } | RemoteEvent::DeviceList { .. } | RemoteEvent::PlaybackFailed { .. })) => {
-                                state.handle_remote_event(connection_id, event).await;
+                                state.handle_remote_event(connection_id, event, lan_peer).await;
                             }
                             // Device-bound TV bearers may not drive other devices.
                             Ok(event) if !matches!(access, ClientAccess::Enrolled(EnrolledRole::Tv(_))) => {
-                                state.handle_remote_event(connection_id, event).await;
+                                state.handle_remote_event(connection_id, event, lan_peer).await;
                             }
                             _ => {}
                         }

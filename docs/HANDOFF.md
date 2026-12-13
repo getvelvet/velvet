@@ -46,8 +46,12 @@ which `playback_id`.
     yields over this. Neither reply is a 4xx, so old clients don't retry storms.
   - A `playback_id` the brain has retired, or one already leased to another viewer or screen, never
     acquires a lease.
-  - A report without a `playback_id` (older TVs, direct streams) is a legacy write. It lands only
-    when nobody holds the unit's lease, or when it comes from the screen that does.
+  - Older TVs sometimes omit `playback_id` from progress. Brain checks the reporting device
+    or LAN peer against current and retired leases across viewers. A conflicting viewer,
+    a different active playback ID or a superseded owner prevents the write.
+    An older Android TV can announce a direct stream's local UUID in its first player
+    state. Brain reserves a free unit for that viewer without recording a position.
+    Reconnecting cannot replace an existing lease or reset its sequence floor.
   - History import (`/api/v1/progress/batch`) skips any unit whose household lease has a newer
     receipt. The check runs inside the import's own write transaction and matches legacy
     `media_id` aliases (`tv:`, `series:`) to their canonical title.

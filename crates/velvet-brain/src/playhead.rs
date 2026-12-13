@@ -322,6 +322,63 @@ pub(crate) async fn guard_guest_switch(
     state.db.guard_guest_playback(None, &markers).await
 }
 
+/// The pre-profile Android direct player sent a local UUID over the
+/// socket, up to 15 seconds before its first device-only progress report.
+/// Handle the transition once, never on a playback position tick.
+pub(crate) async fn observe_tv_start(
+    state: &BrainState,
+    start: crate::remote::TvStart,
+    peer: Option<IpAddr>,
+) -> anyhow::Result<()> {
+    let now = start.playing;
+    let tv = &start.device;
+    let unit = PlayheadKey::for_media(
+        start.viewer.as_deref().unwrap_or(HOUSEHOLD_VIEWER),
+        &now.media_id,
+        now.season,
+        now.episode,
+    );
+    if start.viewer.is_none() {
+        // The key is for finding older leases only. Guest never creates a
+        // title row. A registration already recorded by Brain has its guard.
+        if !now
+            .playback_id
+            .as_deref()
+            .is_some_and(|id| state.watch.guest_play(id))
+        {
+            state
+                .db
+                .guard_guest_unit(&state.identity_fingerprint(), tv, &unit, peer)
+                .await?;
+        }
+        return Ok(());
+    }
+    // Android UUID.randomUUID().toString() is hyphenated. Brain-issued
+    // playback IDs are compact and have already gone through after_play.
+    let Some(id) = now.playback_id.as_deref().filter(|s| {
+        s.len() == 36 && uuid::Uuid::parse_str(s).is_ok_and(|v| v.get_version_num() == 4)
+    }) else {
+        return Ok(());
+    };
+    if now.media_id.trim().is_empty() {
+        return Ok(());
+    }
+    let owner = LeaseOwner {
+        device: Some(tv.clone()),
+        peer: peer.map(|ip| ip.to_string()),
+        name: state.hub.device(tv).map(|d| d.name).unwrap_or_default(),
+    };
+    state
+        .db
+        .observe_direct_tv_play(
+            &unit,
+            &owner,
+            id,
+            &GuestMarker::device(&state.identity_fingerprint(), tv),
+        )
+        .await
+}
+
 /// Older Android clients can open a URL without ever calling /streams/play.
 /// The first report may be the only evidence of Guest before a restart. Only
 /// the reporting TV (never the remote that selected it) can supply its peer.
@@ -793,6 +850,24 @@ async fn legacy_fence(
             device,
         } => {
             let tv = device.filter(|id| !id.starts_with(SCREEN_PREFIX));
+            // A device-only packet cannot resolve a conflict with an
+            // active, differently identified play on this exact unit.
+            if let Some(playing) = tv
+                .as_deref()
+                .and_then(|id| state.hub.device(id)?.now_playing)
+                && playing
+                    .playback_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty() && id != playback_id)
+                && PlayheadKey::for_media(
+                    HOUSEHOLD_VIEWER,
+                    &playing.media_id,
+                    playing.season,
+                    playing.episode,
+                ) == *unit
+            {
+                return Err(ignored("profile_changed"));
+            }
             if writer.device.is_none()
                 && let Some(tv) = &tv
                 && state.db.tv_enrolled(tv).await.map_err(unavailable)?

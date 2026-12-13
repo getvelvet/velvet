@@ -783,6 +783,31 @@ impl VelvetDb {
         Ok(retired_viewer(&conn, playback_id).await?.is_some())
     }
 
+    /// Some older TVs announce a direct URL using a local UUID, then omit
+    /// that UUID from their progress reports. Reserve only a free unit.
+    /// A reconnect cannot take over an existing play, revive a retired ID,
+    /// erase a sequence floor or override an earlier Guest report.
+    pub async fn observe_direct_tv_play(
+        &self,
+        key: &PlayheadKey,
+        owner: &LeaseOwner,
+        id: &str,
+        marker: &GuestMarker,
+    ) -> Result<()> {
+        self.write_tx("recording a legacy TV play", async |conn| {
+            if guest_since(conn, marker).await?.is_some()
+                || select_by_playback(conn, id).await?.is_some()
+                || retired_viewer(conn, id).await?.is_some()
+                || select_by_key(conn, key).await?.is_some()
+            {
+                return Ok(());
+            }
+            acquire_conn(conn, key, owner, id, None, Utc::now()).await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Reject delayed Guest reports even across restarts. Retain the same
     /// opaque marker and expiry as a deleted viewer, without a playhead.
     pub async fn retire_guest_playback(&self, playback_id: &str) -> Result<()> {

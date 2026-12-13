@@ -526,6 +526,111 @@ async fn direct_outcome(state: &Arc<BrainState>, watched_secs: u64) -> Value {
     .0
 }
 
+// Android v0.2.0 created a local UUID for direct URLs. It sent the UUID
+// on the first player state but omitted it on the later HTTP report.
+async fn legacy_direct_start(state: &BrainState, tv: &Tv, uuid: &str) {
+    let mut playing = now_playing(0.0, Some(uuid), false);
+    playing.media_id = "movie:35".into();
+    state
+        .handle_remote_event(
+            tv.conn,
+            RemoteEvent::DeviceState {
+                device_id: "fire".into(),
+                device_name: "Fire".into(),
+                screen: "player".into(),
+                now_playing: Some(playing),
+                telemetry: None,
+            },
+            Some("127.0.0.1".parse().unwrap()),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn legacy_direct_start_as_guest_before_the_first_http_report_survives_restart() {
+    let (_dir, state) = crate::season::radar::tests::brain().await;
+    let fire = tv(&state, "fire", "Fire");
+    let lee = named_profile(&state, "Lee").await;
+    state.db.set_profile_default("fire", &lee.id).await.unwrap();
+    assert!(state.hub.set_audience("fire", Profile::guest().audience()));
+    let id = Uuid::new_v4().to_string();
+    legacy_direct_start(&state, &fire, &id).await;
+    let state = restart(state).await;
+    let fire = tv(&state, "fire", "Fire");
+    // Reconnection repeats the same state under the restored room default.
+    legacy_direct_start(&state, &fire, &id).await;
+    for report in [
+        json!({"media_id":"movie:35","device_id":"fire"}),
+        json!({"media_id":"movie:35"}),
+    ] {
+        let reply = lan_progress(&state, report).await;
+        assert_eq!(reply["applied"], false, "{reply}");
+    }
+    assert!(state.db.playhead_by_playback(&id).await.unwrap().is_none());
+    assert!(state.db.title_watch_progress("movie:35").is_empty());
+    velvet_db::viewer::scope(lee.id, async {
+        assert!(state.db.title_watch_progress("movie:35").is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_direct_start_recovers_the_announcing_tv_and_original_person_only() {
+    let (_dir, state) = crate::season::radar::tests::brain().await;
+    let fire = tv(&state, "fire", "Fire");
+    let other = tv(&state, "cast", "Cast");
+    let sam = named_profile(&state, "Sam").await;
+    assert!(state.hub.set_audience("fire", sam.audience()));
+    let id = Uuid::new_v4().to_string();
+    legacy_direct_start(&state, &other, &id).await;
+    assert!(state.db.playhead_by_playback(&id).await.unwrap().is_none());
+    legacy_direct_start(&state, &fire, &id).await;
+    let lease = state.db.playhead_by_playback(&id).await.unwrap().unwrap();
+    assert_eq!(lease.key.viewer_id, sam.id);
+    assert!(lease.receipt_at.is_none());
+    let state = restart(state).await;
+    let fire = tv(&state, "fire", "Fire");
+    legacy_direct_start(&state, &fire, &id).await;
+    let reply = lan_progress(&state, json!({"media_id":"movie:35","device_id":"fire"})).await;
+    assert_eq!(reply["applied"], true, "{reply}");
+    assert!(state.db.title_watch_progress("movie:35").is_empty());
+    velvet_db::viewer::scope(sam.id, async {
+        assert_eq!(
+            state.db.title_watch_progress("movie:35")[0].position_secs,
+            1200.0
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_direct_start_cannot_borrow_another_viewers_idle_lease() {
+    let (_dir, state) = crate::season::radar::tests::brain().await;
+    let fire = tv(&state, "fire", "Fire");
+    let sam = named_profile(&state, "Sam").await;
+    let lee = named_profile(&state, "Lee").await;
+    assert!(state.hub.set_audience("fire", sam.audience()));
+    let old = lan_play(&state, "fire", "movie:35").await;
+    assert!(state.hub.set_audience("fire", lee.audience()));
+    legacy_direct_start(&state, &fire, &Uuid::new_v4().to_string()).await;
+    let packet = json!({"media_id":"movie:35","device_id":"fire"});
+    // There is no way to distinguish Lee's progress from a late Sam stop.
+    let reply = lan_progress(&state, packet.clone()).await;
+    assert_eq!(reply["applied"], false, "{reply}");
+    let state = restart(state).await;
+    assert_eq!(lan_progress(&state, packet).await["applied"], false);
+    assert!(
+        state
+            .db
+            .playhead_by_playback(&old)
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt_at
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn legacy_guest_direct_progress_or_outcome_alone_guards_both_report_paths() {
     // A pre-profile Android TV plays a direct URL. No /streams/play, no

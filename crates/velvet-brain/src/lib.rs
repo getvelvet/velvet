@@ -1418,7 +1418,12 @@ impl BrainState {
         Ok(Ok(registered.then_some(effective)))
     }
 
-    pub(crate) async fn handle_remote_event(&self, connection: uuid::Uuid, event: RemoteEvent) {
+    pub(crate) async fn handle_remote_event(
+        &self,
+        connection: uuid::Uuid,
+        event: RemoteEvent,
+        lan_peer: Option<std::net::IpAddr>,
+    ) {
         // Serialize device state with registration so a route cannot change
         // while its profile is being saved.
         let _update = if matches!(event, RemoteEvent::DeviceState { .. }) {
@@ -1426,7 +1431,13 @@ impl BrainState {
         } else {
             None
         };
-        self.hub.handle_event(connection, event);
+        let start = self.hub.handle_event_with_start(connection, event);
+        drop(_update);
+        if let Some(start) = start
+            && let Err(error) = playhead::observe_tv_start(self, start, lan_peer).await
+        {
+            tracing::warn!(%error, "could not retain legacy TV playback ownership");
+        }
     }
 
     pub async fn update_device_profile(
