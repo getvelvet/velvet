@@ -2646,7 +2646,7 @@ impl BrainState {
             // Empty rankings have no season context and are never cached. Keep
             // the final gather's hydrated IDs and normalized episode for the
             // picker without repeating hydration or caching a manual choice.
-            let retry_request = Mutex::new(None);
+            let mut retry_request = None;
             let (mut response, context) = self
                 .prefetch
                 .resolve_gathered(
@@ -2664,12 +2664,10 @@ impl BrainState {
                         )
                     },
                     |gathered| {
-                        if gathered.candidates.is_empty()
+                        retry_request = (gathered.candidates.is_empty()
                             && planning != season::Mode::Off
-                            && priority == preflight::budget::Priority::Interactive
-                        {
-                            *retry_request.lock().unwrap() = Some(gathered.request.clone());
-                        }
+                            && priority == preflight::budget::Priority::Interactive)
+                            .then(|| gathered.request.clone());
                         let brain = self.clone();
                         Box::pin(async move { Ok(brain.rank_gathered(gathered, required).await) })
                     },
@@ -2721,7 +2719,7 @@ impl BrainState {
                 );
             }
             if response.candidates.is_empty()
-                && let Some(lookup) = retry_request.into_inner().unwrap()
+                && let Some(lookup) = retry_request
             {
                 let retained = self.retained_adapter_candidates(&lookup).await?;
                 if !retained.is_empty() {

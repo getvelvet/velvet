@@ -339,13 +339,13 @@ impl PrefetchCoordinator {
         &self,
         key: ResolveKey,
         mut gather: G,
-        rank: R,
+        mut rank: R,
         mut after_rank: H,
     ) -> Result<Ranked>
     where
         G: FnMut() -> Gather,
         Gather: Future<Output = Result<P>>,
-        R: for<'a> Fn(&'a P) -> BoxFuture<'a, Result<Ranked>>,
+        R: for<'a> FnMut(&'a P) -> BoxFuture<'a, Result<Ranked>>,
         H: FnMut() -> Hook,
         Hook: Future<Output = ()>,
     {
