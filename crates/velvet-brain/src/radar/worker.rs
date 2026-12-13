@@ -88,7 +88,7 @@ struct Play {
     key: PlayheadKey,
     kind: MediaKind,
     started: Instant,
-    initial: f64,
+    observed_secs: f64,
     last_position: f64,
     last_elapsed: Duration,
     arrival: Option<Arrival>,
@@ -98,19 +98,20 @@ impl Play {
     /// Never infer a sustained start from a single seek or resume offset.
     fn sustained(&mut self, progress: &WatchProgress) -> bool {
         let elapsed = self.started.elapsed();
-        // Check each advance, including a final Stop. Pauses since the
-        // baseline must not buy credit for a later seek.
         let step = progress.position_secs - self.last_position;
         let interval = elapsed.saturating_sub(self.last_elapsed);
         self.last_position = progress.position_secs;
-        if step < 0. || step > interval.as_secs_f64() * 3. + 10. {
-            self.started = Instant::now();
-            self.initial = progress.position_secs;
-            self.last_elapsed = Duration::ZERO;
-            return false;
-        }
         self.last_elapsed = elapsed;
-        elapsed >= MIN_PLAY && progress.position_secs - self.initial >= MIN_PLAY.as_secs_f64()
+        // The TV clients report every 15 seconds, the phone every 10.
+        // They fall silent on pause. Never credit an unobserved gap,
+        // including a paused seek followed by a single terminal report.
+        const REPORT_GRACE: Duration = Duration::from_secs(22);
+        if interval <= REPORT_GRACE && step > 0. && step <= interval.as_secs_f64() * 2. + 1. {
+            // A stall on one tick and a seek on the next must not offset
+            // each other. Credit only time with corresponding movement.
+            self.observed_secs += step.min(interval.as_secs_f64());
+        }
+        self.observed_secs >= MIN_PLAY.as_secs_f64()
     }
 }
 
@@ -234,7 +235,7 @@ impl Worker {
             key: PlayheadKey::of_progress(viewer, progress),
             kind: progress.kind,
             started: Instant::now(),
-            initial: progress.position_secs,
+            observed_secs: 0.,
             last_position: progress.position_secs,
             last_elapsed: Duration::ZERO,
             arrival,
@@ -1103,7 +1104,7 @@ mod tests {
                     .unwrap()
             );
         };
-        let advance = |pid: &str| {
+        let advance = |pid: &str, secs| {
             state
                 .radar
                 .plays
@@ -1111,7 +1112,7 @@ mod tests {
                 .unwrap()
                 .get_mut(pid)
                 .unwrap()
-                .started -= Duration::from_secs(31);
+                .started -= Duration::from_secs(secs);
         };
         let eligible = |pid: &str| {
             state
@@ -1158,8 +1159,14 @@ mod tests {
         state.db.stop_monitor(&key).await.unwrap();
         assert!(state.db.monitor_title(&key, &request).await.unwrap());
         publish().await;
-        advance("old");
-        play.position_secs += 31.;
+        advance("old", 15);
+        play.position_secs += 15.;
+        state
+            .radar_progress("old", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        advance("old", 16);
+        play.position_secs += 16.;
         state
             .radar_progress("old", EVERYONE, &play, false)
             .await
@@ -1183,8 +1190,14 @@ mod tests {
         state.refresh_radar_inventory(&["tv:42".into()]).await;
         state.reassess_radar(Some(EVERYONE)).await;
         assert!(!state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
-        advance("ok");
-        play.position_secs += 31.;
+        advance("ok", 15);
+        play.position_secs += 15.;
+        state
+            .radar_progress("ok", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        advance("ok", 16);
+        play.position_secs += 16.;
         state
             .radar_progress("ok", "profile:other", &play, false)
             .await
@@ -1216,7 +1229,7 @@ mod tests {
             .radar_progress("seek", EVERYONE, &play, false)
             .await
             .unwrap();
-        advance("seek");
+        advance("seek", 31);
         play.position_secs = 25.;
         state
             .radar_progress("seek", EVERYONE, &play, false)
@@ -1239,6 +1252,39 @@ mod tests {
             state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready,
             "a terminal seek after a pause cannot acknowledge a release"
         );
+
+        // webOS reports on pause, then falls silent. The user seeks in
+        // the paused player and exits without resuming.
+        play.position_secs = 15.;
+        state
+            .radar_progress("paused", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        advance("paused", 5);
+        play.position_secs = 20.;
+        state
+            .radar_progress("paused", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        advance("paused", 31);
+        play.position_secs = 65.;
+        state
+            .radar_progress("paused", EVERYONE, &play, true)
+            .await
+            .unwrap();
+        assert!(state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
+
+        for (secs, position) in [(0, 15.), (16, 18.), (16, 47.)] {
+            play.position_secs = position;
+            if secs > 0 {
+                advance("stalled", secs);
+            }
+            state
+                .radar_progress("stalled", EVERYONE, &play, position == 47.)
+                .await
+                .unwrap();
+        }
+        assert!(state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
 
         for position in [15., 30., 40.] {
             play.position_secs = position;
