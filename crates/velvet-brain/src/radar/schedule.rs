@@ -306,10 +306,20 @@ async fn resolve_target(
             // The background hydrator checks the AniList freshness stamp and
             // may return the old work after a failed refresh. Read its status
             // *after* that attempt, and never follow a reassigned alias.
-            if let Some(al) = anilist
-                && crate::anime::hydrate_anilist_work_for(state, al, true).await != Some(id)
-            {
-                return Err(WAIT_DATE);
+            if let Some(al) = anilist {
+                let resolved = if local_only {
+                    state
+                        .db
+                        .resolve_legacy_media_id(&format!("al:{al}"))
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    crate::anime::hydrate_anilist_work_for(state, al, true).await
+                };
+                if resolved != Some(id) {
+                    return Err(WAIT_DATE);
+                }
             }
             let work = state
                 .db
@@ -617,11 +627,13 @@ mod tests {
         );
         let mut request = upcoming_film(&state).await;
         request.media_id = format!("work:{}", request.work_id.unwrap());
+        assert_eq!(cached_target(&state, &request).await.err(), Some(WAIT_DATE));
         let released = target(&state, &request).await.unwrap();
         assert_eq!(released.units, [0]);
         assert_eq!(released.stream.year, Some(2020));
         request.media_id = "al:70001".into();
         assert_eq!(target(&state, &request).await.unwrap().units, [0]);
+        assert_eq!(cached_target(&state, &request).await.unwrap().units, [0]);
     }
 
     #[tokio::test]

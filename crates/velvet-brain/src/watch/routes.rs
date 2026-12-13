@@ -779,7 +779,8 @@ struct AutomaticTracks {
 }
 
 impl AutomaticTracks {
-    fn for_resolve(
+    async fn for_resolve(
+        state: &BrainState,
         mut request: StreamResolveRequest,
         resolved: &velvet_proto::StreamResolveResponse,
     ) -> Option<Self> {
@@ -787,6 +788,9 @@ impl AutomaticTracks {
             request.preferred_audio_lang.is_some(),
             request.preferred_subtitle_lang.is_some(),
         );
+        // An inferred Sub and an explicitly saved Sub have the same wire
+        // value. Preserve the latter as a requirement when a browser probe
+        // is the first source of complete track evidence.
         let enforce_mode = request.kind == MediaKind::Anime
             && (request.audio_mode.is_some()
                 || required.0
@@ -794,7 +798,17 @@ impl AutomaticTracks {
                 || matches!(
                     resolved.audio_mode.as_deref(),
                     Some("dub" | "dual" | "original")
-                ));
+                )
+                || (resolved.audio_mode.as_deref() == Some("sub")
+                    && crate::anime::inherited_audio_mode(
+                        state,
+                        request.kind,
+                        &request.media_id,
+                        request.work_id,
+                    )
+                    .await
+                    .1
+                    .is_some()));
         if !enforce_mode && !required.0 && !required.1 {
             return None;
         }
@@ -1481,7 +1495,7 @@ async fn start_for_viewer(
                 return crate::http::api_error(StatusCode::BAD_GATEWAY, err).into_response();
             }
         };
-        automatic_tracks = AutomaticTracks::for_resolve(resolve_req, &resolved);
+        automatic_tracks = AutomaticTracks::for_resolve(&state, resolve_req, &resolved).await;
         resolved_audio = resolved.preferred_audio_lang.clone();
         skipped_heavy_for_form = matches!(
             request.screen.form,
@@ -3042,6 +3056,38 @@ mod tests {
             assert!(!queue.failed(None, Continue));
         }
         assert!(queue.admit(aio));
+    }
+
+    #[tokio::test]
+    async fn browser_probe_distinguishes_saved_sub_mode_from_an_inferred_default() {
+        use crate::season::radar::tests::{brain, request};
+        let (_dir, state) = brain().await;
+        let mut request = request(1);
+        request.audio_mode = None;
+        request.kind = MediaKind::Anime;
+        request.original_language = Some("ja".into());
+        let resolved = serde_json::from_value(serde_json::json!({
+            "audio_mode":"sub", "original_language":"ja", "elapsed_ms":1, "candidates":[]
+        }))
+        .unwrap();
+        assert!(
+            AutomaticTracks::for_resolve(&state, request.clone(), &resolved)
+                .await
+                .is_none()
+        );
+        state
+            .db
+            .store_profile(&velvet_db::profiles::StoredProfile {
+                profile: velvet_proto::profiles::Profile::everyone(),
+                playback: Default::default(),
+            })
+            .await
+            .unwrap();
+        let saved = AutomaticTracks::for_resolve(&state, request, &resolved)
+            .await
+            .unwrap();
+        assert!(saved.enforce_mode);
+        assert!(matches!(saved.mode, velvet_ranker::AudioMode::Sub));
     }
 
     #[test]

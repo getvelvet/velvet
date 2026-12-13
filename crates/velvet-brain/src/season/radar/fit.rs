@@ -41,6 +41,7 @@ impl Hint {
             checked_at: 0,
             files: Vec::new(),
             unknown: false,
+            deferred: false,
         };
         super::library::gather(state, &mut obs, None).await?;
         Ok(obs.files.into_iter().map(|f| f.hint).collect())
