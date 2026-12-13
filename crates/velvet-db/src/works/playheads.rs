@@ -1203,16 +1203,20 @@ impl VelvetDb {
             progress.watched = false;
         }
         if let Some(lease) = lease.as_ref() {
-            // Brain receive clock orders every leased write; strictly after the stored row
-            // so an accepted receipt always lands even over a skewed future device clock.
-            let stored = read(&self.cache.progress)
-                .get(&progress.media_id)
-                .and_then(|rows| {
-                    rows.iter()
-                        .find(|r| r.season == progress.season && r.episode == progress.episode)
-                        .map(|r| r.last_played)
-                })
-                .max(lease.receipt_at);
+            // The lease and the clients coalesce series, anime and tv spellings.
+            // Order a rewatch after this viewer's newest receipt for this unit,
+            // even when an import under another spelling had a future clock.
+            let stored = {
+                let map = read(&self.cache.progress);
+                crate::title_spellings(&progress.media_id)
+                    .iter()
+                    .filter_map(|id| map.get(id))
+                    .flatten()
+                    .filter(|r| r.season == progress.season && r.episode == progress.episode)
+                    .map(|r| r.last_played)
+                    .max()
+                    .max(lease.receipt_at)
+            };
             let mut at = write.received_at;
             if let Some(stored) = stored
                 && stored >= at
@@ -2115,6 +2119,56 @@ mod tests {
                 .viewer_id,
             "viewer:sam"
         );
+    }
+
+    #[tokio::test]
+    async fn a_leased_rewatch_follows_the_latest_clock_for_that_viewer_and_aliased_episode() {
+        for (previous, current) in [
+            ("anime:1399", "series:1399"),
+            ("series:1399", "tv:1399"),
+            ("tv:1399", "anime:1399"),
+            ("anime:1399", "show:1399"),
+            ("show:1399", "tv:1399"),
+        ] {
+            let db = db("alias-rewatch").await;
+            let tomorrow = Utc::now() + Duration::days(1);
+            let mut watched = episode(6408.0, tomorrow);
+            watched.media_id = previous.into();
+            watched.watched = true;
+            db.upsert_watch_progress(&watched).await.unwrap();
+            let mut later = watched.clone();
+            later.last_played += Duration::days(1);
+            viewer::scope("profile:other".into(), async {
+                db.upsert_watch_progress(&later).await.unwrap();
+            })
+            .await;
+            later.episode = Some(6);
+            db.upsert_watch_progress(&later).await.unwrap();
+            let mut rewatch = episode(315., Utc::now());
+            rewatch.media_id = current.into();
+            let FenceOutcome::Applied {
+                playhead: Some(head),
+                changed,
+                progress,
+            } = db
+                .apply_fenced_progress(write(rewatch, lease("rewatch"), tv()))
+                .await
+                .unwrap()
+            else {
+                panic!("expected the first report on the new lease")
+            };
+            assert_eq!(changed, 1);
+            assert_eq!(progress.last_played, tomorrow + Duration::milliseconds(1));
+            assert_eq!(head.receipt_at, Some(progress.last_played));
+            let latest = db
+                .title_watch_progress(previous)
+                .into_iter()
+                .filter(|row| row.episode == Some(5))
+                .max_by_key(|row| row.last_played)
+                .unwrap();
+            assert_eq!(latest.position_secs, 315.);
+            assert!(!latest.watched);
+        }
     }
 
     /// A history import under a legacy spelling (`tv:`, `anime:`) meets the receipt fenced

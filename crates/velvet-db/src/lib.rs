@@ -348,11 +348,7 @@ impl DbCache {
             return Some(progress);
         }
         let aliases: Vec<String> = match show_alias_raw(id) {
-            Some(raw) => vec![
-                format!("series:{raw}"),
-                format!("anime:{raw}"),
-                format!("tv:{raw}"),
-            ],
+            Some(raw) => show_progress_ids(raw),
             None => Vec::new(),
         };
         let mut best: Option<&WatchProgress> = None;
@@ -3997,24 +3993,29 @@ pub fn progress_alias_ids(media_id: &str) -> Vec<String> {
         .or_else(|| media_id.strip_prefix("anime:"))
         .or_else(|| media_id.strip_prefix("tv:"))
     {
-        vec![
-            format!("series:{raw}"),
-            format!("anime:{raw}"),
-            format!("tv:{raw}"),
-        ]
+        show_progress_ids(raw)
     } else {
         vec![media_id.to_string()]
     }
+}
+
+fn show_progress_ids(raw: &str) -> Vec<String> {
+    vec![
+        format!("series:{raw}"),
+        format!("anime:{raw}"),
+        format!("tv:{raw}"),
+    ]
 }
 
 /// Every `watch_progress.media_id` spelling of a title, including the
 /// canonical `show:<id>` key the receipt projection also knows.
 fn title_spellings(media_id: &str) -> Vec<String> {
     let title_key = canonical_history_key(media_id);
-    let mut spellings = progress_alias_ids(media_id);
-    if title_key.starts_with("show:") && !spellings.contains(&title_key) {
-        spellings.push(title_key);
-    }
+    let mut spellings = title_key
+        .strip_prefix("show:")
+        .map(show_progress_ids)
+        .unwrap_or_default();
+    spellings.push(title_key);
     spellings
 }
 
