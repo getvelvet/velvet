@@ -2653,9 +2653,13 @@ async fn play_stream_inner(
                 .map(|d| d.model),
             None => None,
         };
-        if !request.manual_choice {
-            Admission::local(&state, &local.file, request.media_id.as_deref(), None).await?;
-        }
+        Admission::owned(
+            &state,
+            &season_play::selection(&request, device_id.as_deref()),
+            admission::OwnedFile::Local(local.clone()),
+            None,
+        )
+        .await?;
         let name = crate::local::filename(&local.file);
         let size = local.file.revision.size_bytes;
         let base = local_media_origin(&state, &headers);
@@ -2682,8 +2686,6 @@ async fn play_stream_inner(
     {
         let name = adapter_src.filename.clone();
         let size = adapter_src.size_bytes;
-        let base = local_media_origin(&state, &headers);
-        let url = format!("{base}{}", adapter_src.media_path(&state.adapters.tickets));
         let model = match device_id.as_deref() {
             Some(id) => state
                 .db
@@ -2694,6 +2696,15 @@ async fn play_stream_inner(
                 .map(|d| d.model),
             None => None,
         };
+        Admission::owned(
+            &state,
+            &season_play::selection(&request, device_id.as_deref()),
+            admission::OwnedFile::Adapter(adapter_src.clone()),
+            None,
+        )
+        .await?;
+        let base = local_media_origin(&state, &headers);
+        let url = format!("{base}{}", adapter_src.media_path(&state.adapters.tickets));
         let attempt = model.map(|model| {
             let id = state.preflight.register_attempt_for(
                 &adapter_src.facts_hash,
@@ -3316,13 +3327,27 @@ pub(crate) async fn resolve_candidate_for_watch(
     episode: Option<u16>,
     choice: WatchChoice,
 ) -> Result<WatchResolvedSource, WatchResolveError> {
+    let request = crate::season::Selection {
+        manual: matches!(choice, WatchChoice::Manual),
+        candidate,
+        stream: stream_id,
+        media: Some(media_id),
+        season,
+        episode,
+        ..Default::default()
+    };
+    let work = match choice {
+        WatchChoice::Manual => None,
+        WatchChoice::Automatic(work) => work,
+    };
     if let Some(local) = resolve_local_play(state, stream_id, candidate, None).await? {
-        let admission = match choice {
-            WatchChoice::Manual => Admission::default(),
-            WatchChoice::Automatic(work) => {
-                Admission::local(state, &local.file, Some(media_id), work).await?
-            }
-        };
+        let admission = Admission::owned(
+            state,
+            &request,
+            admission::OwnedFile::Local(local.clone()),
+            work,
+        )
+        .await?;
         return Ok(WatchResolvedSource {
             admission,
             source: local_resolved_source(local),
@@ -3330,16 +3355,18 @@ pub(crate) async fn resolve_candidate_for_watch(
             addon_hold: None,
         });
     }
-    if let Some(adapter_src) = resolve_adapter_play(
-        state,
-        stream_id,
-        candidate,
-        matches!(choice, WatchChoice::Manual),
-    )
-    .await?
+    if let Some(adapter_src) =
+        resolve_adapter_play(state, stream_id, candidate, request.manual).await?
     {
+        let admission = Admission::owned(
+            state,
+            &request,
+            admission::OwnedFile::Adapter(adapter_src.clone()),
+            work,
+        )
+        .await?;
         return Ok(WatchResolvedSource {
-            admission: Admission::default(),
+            admission,
             source: adapter_resolved_source(state, adapter_src),
             reservation: None,
             addon_hold: None,
@@ -3479,18 +3506,6 @@ pub(crate) async fn resolve_candidate_for_watch(
     }
 
     // Watch Here always fetches upstream bytes from Brain's own egress.
-    let request = crate::season::Selection {
-        manual: matches!(choice, WatchChoice::Manual),
-        candidate: Some(candidate),
-        media: Some(media_id),
-        season,
-        episode,
-        ..Default::default()
-    };
-    let work = match choice {
-        WatchChoice::Manual => None,
-        WatchChoice::Automatic(work) => work,
-    };
     let ((playback, _, reservation, pending_created), admission) = Box::pin(resolve_debrid_choice(
         state,
         request,

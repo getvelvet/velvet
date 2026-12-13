@@ -85,6 +85,26 @@ impl ResolveKey {
             original_language: req.original_language.clone(),
         }
     }
+
+    pub(crate) fn affected_by(
+        &self,
+        changes: &velvet_db::radar::InventoryChanges,
+        resolved_work: Option<i64>,
+    ) -> bool {
+        changes.contains(&self.media_id, resolved_work.or(self.work_id))
+            || self
+                .imdb
+                .as_deref()
+                .is_some_and(|id| changes.contains(id, None))
+            || self.tmdb.is_some_and(|id| {
+                let kind = if self.kind == MediaKind::Movie {
+                    "movie"
+                } else {
+                    "show"
+                };
+                changes.contains(&format!("{kind}:{id}"), None)
+            })
+    }
 }
 
 /// Keep the exact device and track policy that produced the order. Volatile
@@ -270,21 +290,7 @@ impl PrefetchCoordinator {
     /// Owned files participate in gathering, including on a miss that
     /// returned only other sources. Re-gather those flights on recovery too.
     pub(crate) fn clear_inventory(&self, changes: &velvet_db::radar::InventoryChanges) {
-        self.clear_where(|key| {
-            changes.contains(&key.media_id, key.work_id)
-                || key
-                    .imdb
-                    .as_deref()
-                    .is_some_and(|id| changes.contains(id, None))
-                || key.tmdb.is_some_and(|id| {
-                    let kind = if key.kind == MediaKind::Movie {
-                        "movie"
-                    } else {
-                        "show"
-                    };
-                    changes.contains(&format!("{kind}:{id}"), None)
-                })
-        });
+        self.clear_where(|key| key.affected_by(changes, None));
     }
 
     /// Invalidate rankings that actually rely on the lost supplier. A gather

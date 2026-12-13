@@ -4,6 +4,7 @@ use std::os::unix::fs::symlink;
 use axum::http::{StatusCode, header};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use velvet_db::local::LocalLookup;
 use velvet_plugins::SecretConfig;
 use velvet_proto::watch::{PlanMedia, ScreenCaps, WatchSession, WatchStartRequest};
 use velvet_proto::{MediaKind, StreamResolveResponse};

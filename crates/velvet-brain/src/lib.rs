@@ -2552,17 +2552,8 @@ impl BrainState {
             .map(|id| id.chars().take(256).collect());
         let media_id: String = request.media_id.chars().take(256).collect();
         let title: String = request.title.chars().take(512).collect();
-        let req_kind = request.kind;
-        let req_season = request.season;
-        let req_episode = request.episode.or_else(|| {
-            request
-                .unit
-                .filter(|&u| u > 0)
-                .and_then(|u| u16::try_from(u).ok())
-        });
         // "4K ready" speaks for one (TV, film): only the film this resolve actually scrapes.
         let print_claim = connections::PrintClaim::for_request(&request);
-        let watch_write = self.watch.begin_candidates(&media_id);
         // Resolution can run inside a Watch Here task and the DB parser has
         // its own deep call tree. Bound the stack used by enclosing futures.
         let result =
@@ -2572,20 +2563,6 @@ impl BrainState {
                 }),
             )
             .await;
-        // Browser picks come from their own resolve. A TV's scoped file
-        // description must never overwrite a Watch Here cache entry.
-        if let Ok(response) = result.as_ref()
-            && (device_id.is_none() || response.season_plan.is_none())
-        {
-            self.watch.publish_candidates(
-                watch_write,
-                req_season,
-                req_episode,
-                &title,
-                req_kind,
-                &response.candidates,
-            );
-        }
         if let (Some(claim), Some(device), Ok(response)) =
             (print_claim.as_ref(), device_id.as_deref(), result.as_ref())
             && let Some(film) = claim.verify(self).await
@@ -2631,7 +2608,7 @@ impl BrainState {
         screen_bitrate_mbps: Option<u16>,
         priority: preflight::budget::Priority,
         planning: season::Mode,
-        after_rank: H,
+        mut after_rank: H,
     ) -> Result<StreamResolveResponse>
     where
         H: FnMut() -> Hook,
@@ -2654,83 +2631,111 @@ impl BrainState {
             .unwrap_or_default();
         let key = prefetch::ResolveKey::from_request(&request, screen_bitrate_mbps);
         let started = Instant::now();
-        let gather_key = key.clone();
-        let (mut response, context) = self
-            .prefetch
-            .resolve_gathered(
-                key,
-                || {
-                    self.gather_streams(
-                        request.clone(),
-                        started,
-                        screen_bitrate_mbps,
-                        priority,
-                        &gather_key,
-                    )
-                },
-                |gathered| {
-                    let brain = self.clone();
-                    Box::pin(async move { Ok(brain.rank_gathered(gathered, required).await) })
-                },
-                after_rank,
-            )
-            .await?;
-        let profile = profile.as_ref().filter(|_| planning != season::Mode::Off);
-        let exact = profile
-            .filter(|p| p.source_matching == velvet_proto::profiles::SourceMatching::Exact)
-            .map(|_| self.seasons.begin_exact(&request, &response, generation));
-        let inspected = if planning != season::Mode::Off
-            && let Some(context) = &context
-        {
-            self.seasons
-                .apply(
-                    self,
-                    &request,
-                    context.clone(),
-                    planning == season::Mode::Picker
-                        || priority == preflight::budget::Priority::Background,
-                    &mut response,
+        let media_id: String = request.media_id.chars().take(256).collect();
+        let title: String = request.title.chars().take(512).collect();
+        let req_episode = request.episode.or_else(|| {
+            request
+                .unit
+                .filter(|&u| u > 0)
+                .and_then(|u| u16::try_from(u).ok())
+        });
+        // A follower or cache hit may never gather. Start its marker before
+        // reading, then retry once if numbering changes during planning.
+        for _ in 0..2 {
+            let mut write = self.watch.begin_candidates(&media_id);
+            let (mut response, context) = self
+                .prefetch
+                .resolve_gathered(
+                    key.clone(),
+                    || {
+                        // A leader can be sent back to gather after a mapping
+                        // change. Its new rows belong to the new marker.
+                        write = self.watch.begin_candidates(&media_id);
+                        self.gather_streams(
+                            request.clone(),
+                            started,
+                            screen_bitrate_mbps,
+                            priority,
+                            &key,
+                        )
+                    },
+                    |gathered| {
+                        let brain = self.clone();
+                        Box::pin(async move { Ok(brain.rank_gathered(gathered, required).await) })
+                    },
+                    &mut after_rank,
                 )
-                .await
-        } else {
-            Vec::new()
-        };
-        // Defects belong to the bytes, including for guests, non-default
-        // cuts and browser resolves where the TV planner isn't available.
-        let selected_hint = radar::play::apply(
-            self,
-            profile,
-            &request,
-            &mut response,
-            context.as_deref(),
-            &inspected,
-            required,
-        )
-        .await;
-        if let Some(check) = exact
-            && generation == self.plugins.provider_generation()
-        {
-            self.seasons.remember_exact(
+                .await?;
+            let profile = profile.as_ref().filter(|_| planning != season::Mode::Off);
+            let exact = profile
+                .filter(|p| p.source_matching == velvet_proto::profiles::SourceMatching::Exact)
+                .map(|_| self.seasons.begin_exact(&request, &response, generation));
+            let inspected = if planning != season::Mode::Off
+                && let Some(context) = &context
+            {
+                self.seasons
+                    .apply(
+                        self,
+                        &request,
+                        context.clone(),
+                        planning == season::Mode::Picker
+                            || priority == preflight::budget::Priority::Background,
+                        &mut response,
+                    )
+                    .await
+            } else {
+                Vec::new()
+            };
+            // Defects belong to the bytes, including for guests, non-default
+            // cuts and browser resolves where the TV planner isn't available.
+            let selected_hint = radar::play::apply(
+                self,
+                profile,
                 &request,
-                &response,
+                &mut response,
+                context.as_deref(),
                 &inspected,
-                selected_hint.as_ref(),
-                generation,
-                &check,
-            );
-        }
-        if response.candidates.is_empty()
-            && planning != season::Mode::Off
-            && priority == preflight::budget::Priority::Interactive
-        {
-            let retained = self.retained_adapter_candidates(&request).await?;
-            if !retained.is_empty() {
-                response.candidates = retained;
-                response.auto_play = None;
-                response.auto_fallback_indices = Some(Vec::new());
+                required,
+            )
+            .await;
+            if let Some(check) = exact
+                && generation == self.plugins.provider_generation()
+            {
+                self.seasons.remember_exact(
+                    &request,
+                    &response,
+                    &inspected,
+                    selected_hint.as_ref(),
+                    generation,
+                    &check,
+                );
+            }
+            if response.candidates.is_empty()
+                && planning != season::Mode::Off
+                && priority == preflight::budget::Priority::Interactive
+            {
+                let retained = self.retained_adapter_candidates(&request).await?;
+                if !retained.is_empty() {
+                    response.candidates = retained;
+                    response.auto_play = None;
+                    response.auto_fallback_indices = Some(Vec::new());
+                }
+            }
+            // A TV's scoped file description must never replace a browser pick.
+            if (request.device_id.is_some() && response.season_plan.is_some())
+                || self.watch.publish_candidates(
+                    write,
+                    request.season,
+                    req_episode,
+                    &title,
+                    request.kind,
+                    &response.candidates,
+                )
+            {
+                return Ok(response);
             }
         }
-        Ok(response)
+        anyhow::bail!("episode numbering changed during resolution")
     }
 
     async fn gather_streams(

@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use velvet_db::VelvetDb;
 use velvet_db::adapters::{
-    AdapterCandidateRow, AdapterItem, AdapterLookup, AdapterScope, AdapterSidecar, AdapterUnit,
+    AdapterCandidateRow, AdapterItem, AdapterScope, AdapterSidecar, AdapterUnit,
 };
 use velvet_plugins::{
     AdapterSecret, MAX_ADAPTER_TIMEOUT_MS, MAX_ADAPTERS, MIN_ADAPTER_TIMEOUT_MS, NetworkScope,
@@ -1193,28 +1193,7 @@ impl BrainState {
             let Some(lookup) = crate::local::OwnedLookup::load(self, req).await? else {
                 return Ok(Vec::new());
             };
-            let mut rows = self
-                .db
-                .adapter_lookup(AdapterLookup {
-                    media_kind: req.kind.as_str(),
-                    tmdb_id: lookup.tmdb_id,
-                    imdb_id: lookup.imdb_id.as_deref(),
-                    work_id: lookup.work_id,
-                    season: lookup.season,
-                    episode: lookup.episode,
-                    abs_episode: lookup.abs_episode,
-                })
-                .await?;
-            rows.retain(|row| {
-                let item = &row.item;
-                lookup.accepts(
-                    item.work_id,
-                    item.tmdb_id,
-                    item.imdb_id.as_deref(),
-                    &row.variant.filename,
-                )
-            });
-            rows
+            lookup.adapter_rows(self, req.kind).await?
         };
         let active = if retained {
             self.db

@@ -1,14 +1,19 @@
 //! Index coordinates shared by local disk and media servers. These are
 //! independent of which scrapers ran (or whether any were configured).
 
-use anyhow::Result;
-use velvet_db::Resolution;
+use anyhow::{Context, Result, ensure};
+use velvet_db::{
+    Resolution,
+    adapters::{AdapterCandidateRow, AdapterLookup},
+    local::{LocalFile, LocalLookup},
+};
 use velvet_proto::{
     AliasState, EntityKind, MediaKind, StreamResolveRequest, WorkDomain, WorkStatus,
 };
 
 use crate::{BrainState, anime_crosswalk, pins};
 
+#[derive(Default)]
 pub(crate) struct OwnedLookup {
     pub work_id: Option<i64>,
     pub tmdb_id: Option<i64>,
@@ -25,32 +30,26 @@ fn agrees<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
 }
 
 impl OwnedLookup {
+    async fn native_work(state: &BrainState, media: &str) -> Result<Option<i64>> {
+        let Some(id) = crate::parse_anilist_id(media) else {
+            return Ok(crate::parse_work_id(media));
+        };
+        let Some(Resolution::Resolved(r)) = state
+            .db
+            .scrape_resolve_work("anilist", "anime", &id.to_string(), None)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok((r.alias.state == AliasState::Confirmed).then_some(r.work_id))
+    }
+
     pub async fn load(state: &BrainState, req: &StreamResolveRequest) -> Result<Option<Self>> {
         let media = &req.media_id;
-        let work = crate::parse_work_id(media);
-        let anilist = crate::parse_anilist_id(media);
-        let native = work.is_some() || anilist.is_some();
-        if !native
-            && (media.starts_with("work:")
-                || media.starts_with("al:")
-                || media.starts_with("anilist:"))
-        {
-            return Ok(None);
-        }
-        let work_id = if let Some(id) = anilist {
-            let Some(Resolution::Resolved(r)) = state
-                .db
-                .scrape_resolve_work("anilist", "anime", &id.to_string(), None)
-                .await?
-            else {
-                return Ok(None);
-            };
-            if r.alias.state != AliasState::Confirmed {
-                return Ok(None);
-            }
-            Some(r.work_id)
-        } else if work.is_some() {
-            work
+        let native =
+            media.starts_with("work:") || media.starts_with("al:") || media.starts_with("anilist:");
+        let work_id = if native {
+            Self::native_work(state, media).await?
         } else {
             state.db.resolve_legacy_media_id(media).await?
         };
@@ -73,9 +72,7 @@ impl OwnedLookup {
             imdb_id: req.ids.imdb.clone().or_else(|| imdb.map(str::to_owned)),
             season: req.season.map(i64::from),
             episode: req.episode.map(i64::from),
-            abs_episode: None,
-            native_unit: None,
-            work_only_hints: None,
+            ..Self::default()
         };
         if native {
             let Some(id) = work_id else {
@@ -87,7 +84,7 @@ impl OwnedLookup {
             let valid = match req.kind {
                 MediaKind::Anime => {
                     record.domain == WorkDomain::Anime
-                        && lookup.map_anime(state, req, &record).await?
+                        && lookup.map_anime(state, req.unit, &record).await?
                 }
                 // A cour requested with the wrong kind must never bypass
                 // its mapping and match an unrelated episode by show ID.
@@ -103,20 +100,62 @@ impl OwnedLookup {
         Ok(Some(lookup))
     }
 
+    /// Play carries no catalog IDs or kind. Derive them from the current
+    /// work, keeping films and ordinary TV on their existing play paths.
+    /// A missing or ambiguous native episode must never become a bypass.
+    pub(crate) async fn for_play(
+        state: &BrainState,
+        media: &str,
+        expected_work: Option<i64>,
+        season: Option<u16>,
+        episode: Option<u16>,
+        unit: Option<u32>,
+    ) -> Result<Option<Self>> {
+        let id = Self::native_work(state, media)
+            .await?
+            .context("missing native work")?;
+        ensure!(agrees(expected_work, Some(id)), "native work changed");
+        let record = state
+            .db
+            .get_work(id)
+            .await?
+            .context("missing native work")?;
+        if record.domain != WorkDomain::Anime
+            || record.entity_kind == EntityKind::Movie
+            || (record.entity_kind.is_single_unit_by_default()
+                && record.episode_count.is_none_or(|n| n <= 1)
+                && episode.is_none()
+                && unit.is_none())
+        {
+            return Ok(None);
+        }
+        let mut lookup = Self {
+            work_id: Some(id),
+            season: season.map(i64::from),
+            episode: episode.map(i64::from),
+            ..Self::default()
+        };
+        ensure!(
+            lookup.map_anime(state, unit, &record).await?,
+            "invalid native episode"
+        );
+        Ok(Some(lookup))
+    }
+
     async fn map_anime(
         &mut self,
         state: &BrainState,
-        req: &StreamResolveRequest,
+        unit: Option<u32>,
         work: &velvet_proto::WorkRecord,
     ) -> Result<bool> {
-        let Some(unit) = req.unit.or(req.episode.map(u32::from)) else {
+        let Some(unit) = unit.or_else(|| u32::try_from(self.episode?).ok()) else {
             return Ok(false);
         };
         let id = work.work_id;
         if unit == 0
             || unit > u32::from(u16::MAX)
-            || req.episode.is_some_and(|e| u32::from(e) != unit)
-            || req.season.is_some_and(|s| s != 1)
+            || self.episode.is_some_and(|e| e != i64::from(unit))
+            || self.season.is_some_and(|s| s != 1)
             || (work.status == Some(WorkStatus::Finished)
                 && work.episode_count.is_some_and(|n| unit > n))
         {
@@ -174,7 +213,7 @@ impl OwnedLookup {
                 }
             }
         }
-        if req.ids.tmdb.is_some() && self.tmdb_id != show {
+        if self.tmdb_id.is_some() && self.tmdb_id != show {
             return Ok(false);
         }
         let (season, episode) = if has_spans {
@@ -213,6 +252,73 @@ impl OwnedLookup {
         self.episode = Some(i64::from(episode));
         self.native_unit = Some(unit);
         Ok(true)
+    }
+
+    // Keep admission on the very same indexed rows as gathering, before
+    // conversion to a StreamCandidate loses the opened revision.
+    pub(crate) async fn local_files(
+        &self,
+        state: &BrainState,
+        kind: MediaKind,
+    ) -> Result<Vec<LocalFile>> {
+        let mut files = state
+            .db
+            .local_lookup(LocalLookup {
+                media_kind: kind.as_str(),
+                tmdb_id: self.tmdb_id,
+                imdb_id: self.imdb_id.as_deref(),
+                work_id: self.work_id,
+                season: self.season,
+                episode: self.episode,
+                abs_episode: self.abs_episode,
+            })
+            .await?;
+        if self.native_episode() {
+            // An unnumbered combined file can satisfy the SQL EXISTS for
+            // several different episodes. Radar only accepts a single unit.
+            let ids: Vec<_> = files.iter().map(|f| f.file_id.as_str()).collect();
+            let units = state.db.local_units_for_files(&ids).await?;
+            files.retain(|f| units.get(&f.file_id).is_some_and(|rows| rows.len() == 1));
+        }
+        files.retain(|f| {
+            state.local_config(&f.library_id).is_some()
+                && self.accepts(
+                    f.work_id,
+                    f.tmdb_id,
+                    f.imdb_id.as_deref(),
+                    super::filename(f),
+                )
+        });
+        Ok(files)
+    }
+
+    pub(crate) async fn adapter_rows(
+        &self,
+        state: &BrainState,
+        kind: MediaKind,
+    ) -> Result<Vec<AdapterCandidateRow>> {
+        let mut rows = state
+            .db
+            .adapter_lookup(AdapterLookup {
+                media_kind: kind.as_str(),
+                tmdb_id: self.tmdb_id,
+                imdb_id: self.imdb_id.as_deref(),
+                work_id: self.work_id,
+                season: self.season,
+                episode: self.episode,
+                abs_episode: self.abs_episode,
+            })
+            .await?;
+        rows.retain(|row| {
+            let item = &row.item;
+            self.accepts(
+                item.work_id,
+                item.tmdb_id,
+                item.imdb_id.as_deref(),
+                &row.variant.filename,
+            )
+        });
+        Ok(rows)
     }
 
     pub fn native_episode(&self) -> bool {

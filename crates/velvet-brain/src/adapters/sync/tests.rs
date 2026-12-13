@@ -476,6 +476,73 @@ async fn native_cour_resolves_the_same_owned_episode_as_radar_without_scrapers()
 }
 
 #[tokio::test]
+async fn queued_adapter_and_probed_winner_require_the_current_variant_and_cour_unit() {
+    use crate::anime_crosswalk::test_cour;
+    use crate::http::{WatchChoice, resolve_candidate_for_watch};
+    use axum::http::StatusCode;
+
+    let (_dir, state) = brain().await;
+    let (_, scope) = configure(&state);
+    let (work, mut req) = test_cour::setup(&state).await;
+    let mut rows = [item(&state, "first", 14), item(&state, "second", 15)];
+    index(&state, &scope, &rows).await.unwrap();
+    req.media_id = format!("work:{work}");
+    let current = async || state.adapter_candidates(&req).await.unwrap().pop().unwrap();
+    let watch = async |candidate: &velvet_proto::StreamCandidate, choice| {
+        resolve_candidate_for_watch(
+            &state,
+            Some(candidate),
+            None,
+            &req.media_id,
+            req.season,
+            req.episode,
+            choice,
+        )
+        .await
+        .map_err(|e| e.error.status())
+    };
+    let auto = WatchChoice::Automatic(Some(work));
+    let queued = current().await;
+    let probing = watch(&queued, auto).await.unwrap();
+    assert!(probing.admission.check(&state).await.is_ok());
+    test_cour::remap(&state, work, 14).await;
+    assert!(
+        probing
+            .admission
+            .check(&state)
+            .await
+            .is_err_and(|e| e.status() == StatusCode::CONFLICT)
+    );
+    assert!(
+        watch(&queued, auto)
+            .await
+            .is_err_and(|s| s == StatusCode::CONFLICT)
+    );
+    assert!(watch(&queued, WatchChoice::Manual).await.is_ok());
+    let next = current().await;
+    assert_ne!(next.id, queued.id);
+    let probing = watch(&next, auto).await.unwrap();
+    // Same item and episode, new revision under the same variant UID.
+    let variant = &mut rows[1].variants[0].variant;
+    variant.revision = "replaced".into();
+    variant.facts_hash = super::super::variant_facts_hash(&variant.variant_uid, &variant.revision);
+    index(&state, &scope, &rows).await.unwrap();
+    assert!(
+        probing
+            .admission
+            .check(&state)
+            .await
+            .is_err_and(|e| e.status() == StatusCode::CONFLICT)
+    );
+    assert!(
+        watch(&next, auto)
+            .await
+            .is_err_and(|s| s == StatusCode::CONFLICT)
+    );
+    assert!(watch(&current().await, auto).await.is_ok());
+}
+
+#[tokio::test]
 async fn side_stories_resolve_only_directly_indexed_work_units_on_disk_and_server() {
     let (_dir, state) = brain().await;
     state.plugins.set_builtin_scrapers(false);
@@ -525,7 +592,23 @@ async fn side_stories_resolve_only_directly_indexed_work_units_on_disk_and_serve
             let playable = state.resolve_streams(req.clone()).await.unwrap().candidates;
             assert_eq!(playable.len(), 2);
             assert!(playable.iter().any(crate::local::is_candidate));
-            assert!(playable.iter().any(crate::adapters::is_candidate));
+            let side = playable
+                .iter()
+                .find(|c| crate::adapters::is_candidate(c))
+                .unwrap();
+            assert!(
+                crate::http::resolve_candidate_for_watch(
+                    &state,
+                    Some(side),
+                    None,
+                    &req.media_id,
+                    req.season,
+                    req.episode,
+                    crate::http::WatchChoice::Automatic(Some(work)),
+                )
+                .await
+                .is_ok()
+            );
             assert!(
                 evidence::observe_local(&state, &req, &[1, 2], Mode::Season)
                     .await

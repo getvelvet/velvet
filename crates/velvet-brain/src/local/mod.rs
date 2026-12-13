@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, watch};
-use velvet_db::local::{LocalFile, LocalLibraryReconcileOp, LocalLookup};
+use velvet_db::local::{LocalFile, LocalLibraryReconcileOp};
 use velvet_proto::{OpticalAudioBadge, StreamCandidate, StreamResolveRequest};
 
 use crate::BrainState;
@@ -1263,33 +1263,8 @@ impl BrainState {
         let Some(lookup) = OwnedLookup::load(self, req).await? else {
             return Ok(Vec::new());
         };
-        let mut files = self
-            .db
-            .local_lookup(LocalLookup {
-                media_kind: req.kind.as_str(),
-                tmdb_id: lookup.tmdb_id,
-                imdb_id: lookup.imdb_id.as_deref(),
-                work_id: lookup.work_id,
-                season: lookup.season,
-                episode: lookup.episode,
-                abs_episode: lookup.abs_episode,
-            })
-            .await?;
-        if lookup.native_episode() {
-            // An unnumbered combined file can satisfy the SQL EXISTS for
-            // several different episodes. Radar only accepts a single unit.
-            let ids: Vec<_> = files.iter().map(|f| f.file_id.as_str()).collect();
-            let units = self.db.local_units_for_files(&ids).await?;
-            files.retain(|f| units.get(&f.file_id).is_some_and(|rows| rows.len() == 1));
-        }
-        Ok(files
-            .iter()
-            .filter(|f| {
-                self.local_config(&f.library_id).is_some()
-                    && lookup.accepts(f.work_id, f.tmdb_id, f.imdb_id.as_deref(), filename(f))
-            })
-            .map(candidate)
-            .collect())
+        let files = lookup.local_files(self, req.kind).await?;
+        Ok(files.iter().map(candidate).collect())
     }
 
     pub(crate) async fn local_subtitle_tracks(

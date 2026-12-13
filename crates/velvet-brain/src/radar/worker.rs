@@ -24,7 +24,7 @@ use tokio::{
 };
 use velvet_db::{
     PlayheadKey,
-    radar::{Arrival, Monitor, Sources},
+    radar::{Arrival, InventoryChanges, Monitor, Sources},
     viewer,
 };
 use velvet_proto::{
@@ -41,6 +41,7 @@ const MAX_PLANS: usize = 128;
 const MAX_OBSERVATIONS: usize = 12;
 const MAX_FILES: usize = 3072;
 const MAX_PENDING_PLAYS: usize = 128;
+const MAX_DEFERRED_INVENTORIES: usize = 16;
 const BATCH: u32 = 64;
 const JOB_BUDGET: Duration = Duration::from_secs(35);
 const MIN_PLAY: Duration = Duration::from_secs(30);
@@ -51,6 +52,8 @@ pub(crate) struct Worker {
     /// A changed catalog must hide old judgments even during the scan.
     epoch: AtomicU64,
     config_changed: AtomicBool,
+    // Only interrupted crosswalk writes need the worker to finish publication.
+    deferred_inventory: Mutex<VecDeque<Arc<InventoryChanges>>>,
     // Coalesce all screens published for a viewer at the same time. These
     // deadlines are independent of the small playback-hint cache and survive
     // playback deferring the next discovery pass.
@@ -174,6 +177,42 @@ impl Worker {
     pub(crate) fn configuration_changed(&self) {
         self.config_changed.store(true, Ordering::Release);
         self.notify();
+    }
+
+    fn forget_inventory(
+        &self,
+        changes: &InventoryChanges,
+        affected: &HashMap<String, std::collections::HashSet<String>>,
+    ) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut cache = self.observations.lock().unwrap();
+            cache.catalog_revision = cache.catalog_revision.wrapping_add(1);
+            cache.entries.retain(|obs| {
+                !affected.contains_key(&obs.key) && !changes.contains(&obs.key, obs.work_id)
+            });
+        }
+        self.plans.lock().unwrap().retain(|p| {
+            !changes.contains(&p.key, None)
+                && !affected
+                    .get(&p.key)
+                    .is_some_and(|viewers| viewers.contains(&p.viewer))
+        });
+    }
+
+    /// A timed-out writer cannot await the publication lock in Drop. Fence
+    /// memory now and leave the scoped durable wake to the existing worker.
+    pub(crate) fn defer_inventory(&self, changes: InventoryChanges) {
+        self.forget_inventory(&changes, &HashMap::new());
+        let mut pending = self.deferred_inventory.lock().unwrap();
+        if pending.len() == MAX_DEFERRED_INVENTORIES {
+            // The full wake also covers this correction. Never grow a queue
+            // or start more tasks while the database is unavailable.
+            self.configuration_changed();
+        } else {
+            pending.push_back(Arc::new(changes));
+            self.notify();
+        }
     }
 
     pub(crate) fn notify(&self) {
@@ -583,30 +622,19 @@ impl BrainState {
             }
         };
         self.prefetch.clear_inventory(&changes);
-        let _guard = self.radar.publication.lock().await;
-        let affected = match self.db.wake_radar_inventory(&changes).await {
-            Ok(affected) => affected,
-            Err(error) => {
-                tracing::warn!(%error, "could not invalidate changed Radar inventory");
-                return;
-            }
-        };
-        self.radar.epoch.fetch_add(1, Ordering::AcqRel);
-        {
-            let mut cache = self.radar.observations.lock().unwrap();
-            cache.catalog_revision = cache.catalog_revision.wrapping_add(1);
-            cache.entries.retain(|obs| {
-                !affected.contains_key(&obs.key) && !changes.contains(&obs.key, obs.work_id)
-            });
+        if let Err(error) = self.publish_radar_inventory(&changes).await {
+            tracing::warn!(%error, "could not invalidate changed Radar inventory");
         }
+    }
+
+    pub(crate) async fn publish_radar_inventory(&self, changes: &InventoryChanges) -> Result<()> {
+        let _guard = self.radar.publication.lock().await;
+        let affected = self.db.wake_radar_inventory(changes).await?;
+        self.radar.forget_inventory(changes, &affected);
         if !affected.is_empty() {
-            self.radar.plans.lock().unwrap().retain(|p| {
-                !affected
-                    .get(&p.key)
-                    .is_some_and(|viewers| viewers.contains(&p.viewer))
-            });
             self.radar_invalidated(affected.into_values().flatten().collect());
         }
+        Ok(())
     }
 
     pub(crate) async fn reassess_radar_screen(&self, screen: &str) {
@@ -716,6 +744,16 @@ pub(super) async fn tick(state: &Arc<BrainState>) -> Result<bool> {
     {
         state.radar.config_changed.store(true, Ordering::Release);
         return Err(error);
+    }
+    // Keep the front entry until the durable write succeeds, even if this
+    // pass itself is cancelled. A busy database must not block playback.
+    for _ in 0..MAX_DEFERRED_INVENTORIES {
+        let pending = &state.radar.deferred_inventory;
+        let Some(changes) = pending.lock().unwrap().front().cloned() else {
+            break;
+        };
+        state.publish_radar_inventory(&changes).await?;
+        pending.lock().unwrap().pop_front();
     }
     let devices = state.hub.list_devices();
     if devices.is_empty()
@@ -903,6 +941,91 @@ async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_crosswalk_retires_playback_and_finishes_only_its_radar_wake() {
+        use crate::anime_crosswalk::{reconcile_links, test_cour};
+        use crate::local::inventory_tests::{generations, monitor};
+        use crate::season::radar::tests::{brain, disk, publish};
+
+        let (_dir, state) = brain().await;
+        state.plugins.set_builtin_scrapers(false);
+        let (work, req) = test_cour::setup(&state).await;
+        publish(&state, &[disk(2), disk(14)]).await;
+        let ids = ["al:70001", "movie:4321"];
+        for id in ids {
+            monitor(&state, id, None).await;
+        }
+        let resolve = async || {
+            state
+                .resolve_streams(req.clone())
+                .await
+                .unwrap()
+                .candidates
+                .remove(0)
+        };
+        let old = resolve().await;
+        assert!(old.filename.as_deref().unwrap().contains("S01E14"));
+        let remembered = || {
+            state
+                .watch
+                .lookup_candidate(&old.id, &[(ids[0], Some(1), Some(2))])
+                .is_some()
+        };
+        assert!(remembered());
+        let delayed = state.watch.begin_candidates(ids[0]);
+        let show =
+            serde_json::from_str(r#"{"seasons":[{"season_number":1,"episode_count":3}]}"#).unwrap();
+        // Hold the actual publication lock to force a cancellation after
+        // the swap, with no timing assumption about when COMMIT completes.
+        let publication = state.radar.publication.lock().await;
+        let mut writer = Box::pin(async {
+            let _write = state.crosswalk_write.lock().await;
+            reconcile_links(&state, 4321, Some(&show), work).await;
+        });
+        let committed = async {
+            loop {
+                if state
+                    .db
+                    .get_aliases_for_work(work)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.span.is_some_and(|s| s.ep_start == Some(1)))
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            () = &mut writer => panic!("Radar publication is still locked"),
+            result = timeout(Duration::from_secs(10), committed) => result.unwrap(),
+        }
+        drop(writer);
+        assert!(!remembered());
+        assert!(!state.watch.publish_candidates(
+            delayed,
+            Some(1),
+            Some(2),
+            "Story",
+            MediaKind::Anime,
+            std::slice::from_ref(&old),
+        ));
+        assert_eq!(generations(&state, ids).await, [0, 0]);
+        drop(publication);
+        let fresh = resolve().await;
+        assert!(fresh.filename.as_deref().unwrap().contains("S01E02"));
+        tick(&state).await.unwrap();
+        assert_eq!(generations(&state, ids).await, [1, 0]);
+        assert!(
+            state
+                .watch
+                .lookup_candidate(&fresh.id, &[(ids[0], Some(1), Some(2))])
+                .is_some()
+        );
+        assert!(state.radar.deferred_inventory.lock().unwrap().is_empty());
+    }
 
     async fn watch_movie(state: &BrainState, movie: &StreamResolveRequest) -> Monitor {
         let (key, _) = state

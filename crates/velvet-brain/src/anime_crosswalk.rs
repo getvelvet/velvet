@@ -714,6 +714,40 @@ fn crosswalk_alias(tmdb_id: u64, work_id: i64, span: Option<AliasSpan>) -> Entit
     alias
 }
 
+/// Reverse linking runs inside a timeout. Arm before the database write
+/// (even cancellation during COMMIT can leave a new mapping on disk).
+/// A known no-op disarms the guard without touching warm answers.
+struct NumberingWrite<'a> {
+    state: &'a BrainState,
+    pending: Option<velvet_db::radar::InventoryChanges>,
+    retired: bool,
+}
+
+impl NumberingWrite<'_> {
+    fn retire(&mut self) {
+        if !self.retired
+            && let Some(changes) = &self.pending
+        {
+            self.state.prefetch.clear_inventory(changes);
+            self.state.preflight.forget_native_numbering(Some(changes));
+            self.state.seasons.forget_numbering(Some(changes));
+            // Retire the browser writers last. A fresh writer must not be
+            // able to inherit a stale prefetch hit.
+            self.state.watch.forget_candidates(Some(changes));
+            self.retired = true;
+        }
+    }
+}
+
+impl Drop for NumberingWrite<'_> {
+    fn drop(&mut self) {
+        self.retire();
+        if let Some(changes) = self.pending.take() {
+            self.state.radar.defer_inventory(changes);
+        }
+    }
+}
+
 /// Write (or refresh) the crosswalk aliases of one TMDb show onto the spine
 /// that starts at `root_work`: the laid spans when TMDb's seasons are known,
 /// else a whole-show alias on the root cour. The database swaps the mappings
@@ -739,27 +773,42 @@ pub(crate) async fn reconcile_links(
             .map(|(w, s)| crosswalk_alias(tmdb_id, w, Some(s)))
             .collect()
     };
-    let result = state.db.reconcile_anime_crosswalk(tmdb_id, &desired).await;
-    match &result {
-        Ok(changed) if !changed.is_empty() => {
-            // A removed owner can no longer be discovered from the show.
-            // Include it explicitly so its work and AniList cards both expire.
-            let mut ids = vec![format!("anime:{tmdb_id}")];
-            for &work in changed {
-                state.seasons.forget_report(work);
-                ids.push(format!("work:{work}"));
-            }
-            state.refresh_radar_inventory(&ids).await;
-            let changes = state.db.radar_inventory_changes(&ids).await;
-            state
-                .preflight
-                .forget_native_numbering(changes.as_ref().ok());
-            state.watch.forget_candidates(changes.as_ref().ok());
-            state.seasons.forget_numbering(changes.as_ref().ok());
+    // Expand the old owners while the show still points to them, plus the
+    // proposed new owners. No alias lookup can then interrupt invalidation.
+    let mut ids = vec![format!("anime:{tmdb_id}")];
+    ids.extend(desired.iter().map(|a| format!("work:{}", a.work_id)));
+    let changes = match state.db.radar_inventory_changes(&ids).await {
+        Ok(changes) => changes,
+        Err(error) => {
+            tracing::debug!(tmdb_id, %error, "could not scope crosswalk update");
+            return;
         }
-        Ok(_) => {}
-        Err(err) => tracing::debug!(tmdb_id, error = %err, "crosswalk alias write failed"),
+    };
+    let mut write = NumberingWrite {
+        state,
+        pending: Some(changes),
+        retired: false,
+    };
+    let result = state.db.reconcile_anime_crosswalk(tmdb_id, &desired).await;
+    if let Ok(changed) = &result
+        && !changed.is_empty()
+    {
+        write.retire();
+        if let Err(error) = state
+            .publish_radar_inventory(write.pending.as_ref().unwrap())
+            .await
+        {
+            tracing::warn!(tmdb_id, %error, "deferring crosswalk Radar refresh");
+        } else {
+            write.pending = None;
+        }
+    } else {
+        write.pending = None;
+        if let Err(err) = &result {
+            tracing::debug!(tmdb_id, error = %err, "crosswalk alias write failed");
+        }
     }
+    drop(write);
     let stamp = if whole_only || result.is_err() {
         format!("{root_work}{SPANS_WHOLE_SUFFIX}")
     } else {
@@ -1774,6 +1823,48 @@ pub(crate) async fn legacy_overlay(
 }
 
 #[cfg(test)]
+pub(crate) mod test_cour {
+    use super::*;
+    use velvet_proto::{StreamResolveRequest, WorkDomain, WorkRecord};
+
+    pub(crate) async fn setup(state: &BrainState) -> (i64, StreamResolveRequest) {
+        let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+        cour.episode_count = Some(3);
+        cour.status = Some(WorkStatus::Finished);
+        let work = state.db.create_work(&cour).await.unwrap();
+        state
+            .db
+            .upsert_alias(&EntityAlias::new("anilist", "anime", "70001", work))
+            .await
+            .unwrap();
+        remap(state, work, 13).await;
+        let mut req = crate::season::radar::tests::request(2);
+        req.media_id = "al:70001".into();
+        req.kind = MediaKind::Anime;
+        req.ids = Default::default();
+        req.unit = Some(2);
+        req.device_id = None;
+        (work, req)
+    }
+
+    /// Change just the database mapping. A TV queue or in-progress browser
+    /// probe can still hold any of the old stream IDs.
+    pub(crate) async fn remap(state: &BrainState, work: i64, start: u32) {
+        let span = AliasSpan {
+            season: Some(1),
+            ep_start: Some(start),
+            ep_end: Some(start + 2),
+            work_ep_start: Some(1),
+        };
+        state
+            .db
+            .reconcile_anime_crosswalk(4321, &[crosswalk_alias(4321, work, Some(span))])
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use velvet_proto::WorkDomain;
@@ -1979,6 +2070,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retired_browser_writer_retries_a_warm_result_once_without_gathering_again() {
+        use crate::season::radar::tests::{brain, disk, publish};
+
+        let (_dir, state) = brain().await;
+        state.plugins.set_builtin_scrapers(false);
+        let (_, req) = test_cour::setup(&state).await;
+        publish(&state, &[disk(14)]).await;
+        let changes = state
+            .db
+            .radar_inventory_changes(std::slice::from_ref(&req.media_id))
+            .await
+            .unwrap();
+        let mut ranks = 0;
+        let response = Box::pin(state.resolve_ranked(
+            req.clone(),
+            None,
+            crate::preflight::budget::Priority::Interactive,
+            crate::season::Mode::Interactive,
+            || {
+                // The gather has already refreshed, but the associated
+                // browser marker is retired before its owner publishes.
+                state.watch.forget_candidates(Some(&changes));
+                ranks += 1;
+                std::future::ready(())
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(ranks, 1);
+        assert_eq!(state.prefetch.stats().cache_hits, 1);
+        assert!(
+            state
+                .watch
+                .lookup_candidate(
+                    &response.candidates[0].id,
+                    &[(&req.media_id, req.season, req.episode)]
+                )
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn a_corrected_split_retires_warm_and_pending_resolves_and_wakes_both_cours() {
         use crate::local::inventory_tests::{generations, monitor};
         use crate::season::radar::tests::{brain, disk, publish, request};
@@ -2095,7 +2228,37 @@ mod tests {
         let mut first = state.db.get_work(root).await.unwrap().unwrap();
         first.episode_count = Some(13);
         assert!(state.db.update_work(&first).await.unwrap());
-        reconcile_links(&state, 4321, Some(&show(16)), root).await;
+        // A fresh bitrate key forces a gather while the old answer is
+        // still warm. Remap between ranking E14 and publishing the result.
+        let mut correction = Some(async {
+            reconcile_links(&state, 4321, Some(&show(16)), root).await;
+        });
+        let mut ranks = 0;
+        let regenerated = Box::pin(state.resolve_ranked(
+            req.clone(),
+            Some(24),
+            crate::preflight::budget::Priority::Interactive,
+            crate::season::Mode::Interactive,
+            || {
+                ranks += 1;
+                let once = correction.take();
+                async move {
+                    if let Some(correction) = once {
+                        correction.await;
+                    }
+                }
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(ranks, 2);
+        assert_eq!(regenerated.candidates.len(), 1);
+        let fresh = &regenerated.candidates[0];
+        assert!(fresh.filename.as_deref().unwrap().contains("S01E15"));
+        assert!(
+            remembered(&fresh.id),
+            "the new result must be immediately selectable"
+        );
         assert_eq!(generations(&state, ids).await, [1, 1, 1, 1, 0]);
         assert_eq!(state.preflight.native_numbering(ids[3], 2, hash), None);
         assert_eq!(

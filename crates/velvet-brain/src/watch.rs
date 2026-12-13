@@ -1982,6 +1982,8 @@ impl WatchService {
         );
     }
 
+    /// False means a mapping correction retired this writer. A caller
+    /// returning picks must resolve again, never re-stamp those same rows.
     pub(crate) fn publish_candidates(
         &self,
         write: CandidateWrite<'_>,
@@ -1990,10 +1992,7 @@ impl WatchService {
         title: &str,
         kind: velvet_proto::MediaKind,
         candidates: &[velvet_proto::StreamCandidate],
-    ) {
-        if candidates.is_empty() {
-            return;
-        }
+    ) -> bool {
         let now = Instant::now();
         let CandidateWrite {
             media_id,
@@ -2006,7 +2005,7 @@ impl WatchService {
             .get(&title_key)
             .is_some_and(|entry| entry.ptr_eq(&Arc::downgrade(&generation)))
         {
-            return;
+            return false;
         }
         let cache = &mut cache.entries;
         cache.retain(|_, entry| now.duration_since(entry.recorded) < CANDIDATE_TTL);
@@ -2043,6 +2042,7 @@ impl WatchService {
                 },
             );
         }
+        true
     }
 
     /// Look up a previously resolved server-owned candidate, requiring an exact match against

@@ -1,18 +1,89 @@
-//! Automatic plays are checked against the current shared defect ledger.
+//! Automatic plays are checked against the current mapping and shared defect ledger.
 //! The provider flight may be shared, but its admission never is.
 use super::{ApiError, BrainState, ResolvedPlayback, season_play::changed};
 use crate::{
-    pins,
+    adapters, local, pins,
     season::{ExactOffer, Intent, Selection},
 };
 use std::sync::Arc;
-use velvet_proto::profiles::{GUEST, SourceMatching};
+use velvet_proto::{
+    MediaKind,
+    profiles::{GUEST, SourceMatching},
+};
+
+pub(super) enum OwnedFile {
+    Local(Arc<local::stream::LocalSource>),
+    Adapter(Arc<adapters::AdapterSource>),
+}
+
+struct NativePlay {
+    source: OwnedFile,
+    media: String,
+    work: Option<i64>,
+    season: Option<u16>,
+    episode: Option<u16>,
+    unit: Option<u32>,
+}
+
+impl NativePlay {
+    async fn current(&self, state: &BrainState) -> anyhow::Result<bool> {
+        let Some(lookup) = local::OwnedLookup::for_play(
+            state,
+            &self.media,
+            self.work,
+            self.season,
+            self.episode,
+            self.unit,
+        )
+        .await?
+        else {
+            return Ok(true);
+        };
+        Ok(match &self.source {
+            OwnedFile::Local(source) => {
+                let opened = &source.file;
+                let files = lookup.local_files(state, MediaKind::Anime).await?;
+                !source.lease.is_revoked()
+                    && files.iter().any(|file| {
+                        file.file_id == opened.file_id
+                            && file.uid == opened.uid
+                            && file.library_id == opened.library_id
+                            && file.rel_path == opened.rel_path
+                            && file.revision == opened.revision
+                    })
+            }
+            OwnedFile::Adapter(source) => {
+                let rows = lookup.adapter_rows(state, MediaKind::Anime).await?;
+                let active = state.adapters.available_inventory(&state.db).await?;
+                active.contains_key(&source.adapter_id)
+                    && state
+                        .adapters
+                        .is_generation_live(&source.adapter_id, source.generation)
+                    && rows.iter().any(|row| {
+                        let variant = &row.variant;
+                        row.item.adapter_id == source.adapter_id
+                            && row.item.item_uid == source.item_uid
+                            && row.item.upstream_id == source.upstream_id
+                            && variant.adapter_id == source.adapter_id
+                            && variant.variant_uid == source.variant_uid
+                            && variant.locator_kind == source.locator_kind
+                            && variant.locator_value == source.locator_value
+                            && variant.revision == source.revision
+                            && variant.facts_hash == source.facts_hash
+                            && variant.filename == source.filename
+                            && variant.size_bytes.max(0) as u64 == source.size_bytes
+                    })
+            }
+        })
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Admission {
     pub(super) exact: Option<Arc<ExactOffer>>,
     ledger: Option<(i64, String)>,
     file: Option<(String, u64)>,
+    native: Option<Box<NativePlay>>,
 }
 
 impl Admission {
@@ -38,21 +109,63 @@ impl Admission {
 
     /// The library can keep a UID across a rename or an in-place rewrite.
     /// Use the file we opened, even when the queued row only carried an ID.
-    pub(super) async fn local(
+    pub(super) async fn owned(
         state: &BrainState,
-        file: &velvet_db::local::LocalFile,
-        media: Option<&str>,
+        request: &Selection<'_>,
+        source: OwnedFile,
         work: Option<i64>,
     ) -> Result<Self, ApiError> {
-        if matches!((file.work_id, work), (Some(a), Some(b)) if a != b) {
-            return Err(changed());
+        if request.manual {
+            return Ok(Self::default());
         }
-        let admission = Self {
-            exact: None,
-            ledger: Self::ledger(state, media, file.work_id.or(work), &file.uid).await?,
-            file: pins::normalize_path(crate::local::filename(file))
-                .map(|name| (name, file.revision.size_bytes as u64)),
+        let mut admission = Self::default();
+        let (id, hash, name, bytes) = match &source {
+            OwnedFile::Local(local) => {
+                let file = &local.file;
+                if matches!((file.work_id, work), (Some(a), Some(b)) if a != b) {
+                    return Err(changed());
+                }
+                admission.ledger =
+                    Self::ledger(state, request.media, file.work_id.or(work), &file.uid).await?;
+                admission.file = pins::normalize_path(local::filename(file))
+                    .map(|name| (name, file.revision.size_bytes as u64));
+                (
+                    format!("local:{}", file.file_id),
+                    &file.uid,
+                    local::filename(file),
+                    file.revision.size_bytes as u64,
+                )
+            }
+            OwnedFile::Adapter(adapter) => (
+                format!("adapter:{}", adapter.variant_uid),
+                &adapter.facts_hash,
+                adapter.filename.as_str(),
+                adapter.size_bytes,
+            ),
         };
+        if let Some(media) = request.media.filter(|id| velvet_db::is_native_media_id(id)) {
+            if request.stream.is_some_and(|stream| stream != id)
+                || request.hash.is_some_and(|h| h != hash)
+                || request.index.is_some_and(|i| i != 0)
+                || request.candidate.is_some_and(|c| {
+                    c.id != id
+                        || c.info_hash.as_ref().is_some_and(|h| h != hash)
+                        || c.file_idx.is_some_and(|i| i != 0)
+                        || c.filename.as_deref().is_some_and(|label| label != name)
+                        || (c.size_bytes != 0 && c.size_bytes != bytes)
+                })
+            {
+                return Err(changed());
+            }
+            admission.native = Some(Box::new(NativePlay {
+                source,
+                media: media.to_owned(),
+                work: admission.ledger.as_ref().map(|l| l.0).or(work),
+                season: request.season,
+                episode: request.episode,
+                unit: request.unit,
+            }));
+        }
         admission.check(state).await?;
         Ok(admission)
     }
@@ -119,6 +232,7 @@ impl Admission {
             exact,
             ledger,
             file,
+            native: None,
         };
         // A queued Play Next may already be known bad. Do not mint a
         // provider link just to reject that same file.
@@ -172,6 +286,20 @@ impl Admission {
     /// Recheck the opened file or provider result and, on Watch Here,
     /// the winner after the browser probe. No lock spans upstream work.
     pub(crate) async fn check(&self, state: &BrainState) -> Result<(), ApiError> {
+        // Keep the index match and final defect check on one side of a
+        // span swap. Never hold this lock while opening or probing a file.
+        let _mapping = if let Some(native) = &self.native {
+            let guard = state.crosswalk_write.lock().await;
+            if !Box::pin(native.current(state))
+                .await
+                .map_err(|_| changed())?
+            {
+                return Err(changed());
+            }
+            Some(guard)
+        } else {
+            None
+        };
         self.check_file(state, false).await
     }
 
@@ -221,6 +349,100 @@ mod tests {
     use velvet_proto::{StreamResolveRequest, profiles::Profile};
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn queued_local_play_and_watch_probe_recheck_the_current_cour_unit() {
+        use crate::anime_crosswalk::test_cour;
+        use crate::http::{WatchChoice, play_stream, resolve_candidate_for_watch};
+        use axum::{Json, extract::State, http::StatusCode};
+        use serde_json::json;
+        use std::fs;
+
+        let (_dir, state) = brain().await;
+        state.plugins.set_builtin_scrapers(false);
+        let root = state.config.local_libraries[0]
+            .path
+            .join("Story (2024) {tmdb-4321}/Season 01");
+        fs::create_dir_all(&root).unwrap();
+        for n in [14, 15] {
+            fs::write(
+                root.join(format!("Story S01E{n}.mp4")),
+                crate::preflight::mp4::local_fixture(),
+            )
+            .unwrap();
+        }
+        state.scan_local_libraries().await.unwrap();
+        let (work, req) = test_cour::setup(&state).await;
+        let current = async || state.local_candidates(&req).await.unwrap().pop().unwrap();
+        let queued = current().await;
+        assert_eq!(queued.filename.as_deref(), Some("Story S01E14.mp4"));
+        let tv = |body| {
+            Box::pin(play_stream(
+                State(state.clone()),
+                None,
+                None,
+                Default::default(),
+                Json(serde_json::from_value(body).unwrap()),
+            ))
+        };
+        let watch = |choice| {
+            resolve_candidate_for_watch(
+                &state,
+                Some(&queued),
+                None,
+                &req.media_id,
+                Some(1),
+                Some(2),
+                choice,
+            )
+        };
+        let auto = WatchChoice::Automatic(Some(work));
+        let probing = watch(auto).await.map_err(|e| e.error.status()).unwrap();
+        assert!(probing.admission.check(&state).await.is_ok());
+        let mut play = json!({
+            "media_id": format!("work:{work}"), "season": 1, "episode": 2, "unit": 2,
+            "stream_id": queued.id, "info_hash": queued.info_hash, "candidate": queued,
+        });
+        assert!(tv(play.clone()).await.is_ok());
+        test_cour::remap(&state, work, 14).await;
+        assert!(
+            tv(play.clone())
+                .await
+                .is_err_and(|e| e.status() == StatusCode::CONFLICT)
+        );
+        assert!(
+            tv(json!({"media_id": "anilist:70001", "unit": 2, "stream_id": queued.id}))
+                .await
+                .is_err_and(|e| e.status() == StatusCode::CONFLICT)
+        );
+        assert!(
+            probing
+                .admission
+                .check(&state)
+                .await
+                .is_err_and(|e| e.status() == StatusCode::CONFLICT)
+        );
+        assert!(
+            watch(auto)
+                .await
+                .is_err_and(|e| e.error.status() == StatusCode::CONFLICT)
+        );
+        play["manual_choice"] = json!(true);
+        assert!(tv(play).await.is_ok());
+        assert!(watch(WatchChoice::Manual).await.is_ok());
+        let next = current().await;
+        assert_eq!(next.filename.as_deref(), Some("Story S01E15.mp4"));
+        assert!(
+            tv(json!({"media_id": "al:70001", "unit": 2, "stream_id": next.id}))
+                .await
+                .is_ok()
+        );
+        let legacy = json!({
+            "media_id": "series:4321", "season": 1, "episode": 14, "stream_id": queued.id,
+        });
+        assert!(tv(legacy).await.is_ok());
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[tokio::test]

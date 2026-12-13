@@ -528,6 +528,9 @@ impl Seasons {
     /// A reassigned cour can change the meaning of the same episode
     /// coordinates. A queued selection must be resolved against the new map.
     pub(crate) fn forget_numbering(&self, changes: Option<&velvet_db::radar::InventoryChanges>) {
+        self.recent.lock().unwrap().retain(|report| {
+            changes.is_some_and(|c| !report.query.affected_by(c, report.plan.work_id))
+        });
         let unaffected = |media: &str, work| changes.is_some_and(|c| !c.contains(media, work));
         self.plays.prune_checks(|c, _| unaffected(&c.media, c.work));
         self.plays
