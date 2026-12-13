@@ -5,6 +5,7 @@ use std::sync::{Arc, atomic::Ordering};
 
 use super::*;
 use crate::{adapters::AdapterRuntime, local::InventoryChanges};
+use velvet_db::adapters::AdapterFileIdentity;
 
 /// One fingerprint per media ID, independent of crawl order. Avoid keeping
 /// a second copy of the server's metadata, paths or watch state in memory.
@@ -12,38 +13,21 @@ use crate::{adapters::AdapterRuntime, local::InventoryChanges};
 pub(crate) struct Snapshot(HashMap<String, u64>);
 
 impl Snapshot {
+    fn add(&mut self, file: AdapterFileIdentity<'_>) {
+        let mut hasher = DefaultHasher::new();
+        file.hash(&mut hasher);
+        let fingerprint = hasher.finish();
+        for key in InventoryChanges::adapter_keys(&file) {
+            let total = self.0.entry(key).or_default();
+            *total = total.wrapping_add(fingerprint);
+        }
+    }
+
     fn from_updates(updates: &[AdapterItemUpdate]) -> Self {
         let mut snapshot = Self::default();
         for update in updates {
-            let item = &update.item;
-            let mut identity = DefaultHasher::new();
-            (
-                &item.item_uid,
-                &item.media_kind,
-                item.work_id,
-                item.tmdb_id,
-                &item.imdb_id,
-                item.match_state,
-            )
-                .hash(&mut identity);
-            for u in &update.units {
-                (u.season, u.episode, u.abs_episode).hash(&mut identity);
-            }
-            let mut fingerprint = 0_u64;
             for entry in &update.variants {
-                let mut h = identity.clone();
-                let v = &entry.variant;
-                (&v.variant_uid, &v.revision, &v.filename, v.size_bytes).hash(&mut h);
-                for s in &entry.sidecars {
-                    (&s.lang, s.forced, &s.revision).hash(&mut h);
-                }
-                fingerprint = fingerprint.wrapping_add(h.finish());
-            }
-            if !update.variants.is_empty() {
-                for key in InventoryChanges::adapter_keys(item) {
-                    let total = snapshot.0.entry(key).or_default();
-                    *total = total.wrapping_add(fingerprint);
-                }
+                snapshot.add(AdapterFileIdentity::from_update(update, entry));
             }
         }
         snapshot
@@ -67,7 +51,7 @@ pub(super) struct Publication<'a> {
     id: &'a str,
     pub(super) runtime: Arc<AdapterRuntime>,
     generation: u64,
-    previous: Option<Arc<Snapshot>>,
+    previous: Arc<Snapshot>,
     pub(super) revisions: HashMap<(String, String), String>,
 }
 
@@ -95,7 +79,21 @@ impl<'a> Publication<'a> {
         } else {
             Some(Arc::default())
         };
-        let revisions = if previous.is_none() || runtime.secret.kind == AdapterKind::Webdav {
+        let previous = match previous {
+            Some(snapshot) => snapshot,
+            None => {
+                // A catalog correction can reassign the same bytes to another
+                // episode or title while the Brain is offline.
+                let mut snapshot = Snapshot::default();
+                state
+                    .db
+                    .visit_adapter_inventory(id, |file| snapshot.add(file))
+                    .await
+                    .map_err(|_| AdapterError::InvalidResponse)?;
+                Arc::new(snapshot)
+            }
+        };
+        let revisions = if runtime.secret.kind == AdapterKind::Webdav {
             state
                 .db
                 .adapter_variant_revisions(id)
@@ -120,37 +118,6 @@ impl<'a> Publication<'a> {
             .is_generation_live(self.id, self.generation)
     }
 
-    async fn changes(
-        &mut self,
-        updates: &[AdapterItemUpdate],
-        next: &Snapshot,
-    ) -> Result<InventoryChanges> {
-        if let Some(previous) = &self.previous {
-            return Ok(previous.changes(next));
-        }
-        // First crawl after restart. Reuse the scoped revision index and
-        // read old owners only for the changed or disappeared variants.
-        let mut changes = InventoryChanges::default();
-        for update in updates {
-            for entry in &update.variants {
-                let v = &entry.variant;
-                let key = (v.locator_kind.clone(), v.locator_value.clone());
-                if self.revisions.get(&key) == Some(&v.revision) {
-                    self.revisions.remove(&key);
-                } else {
-                    changes.extend(InventoryChanges::adapter_keys(&update.item));
-                }
-            }
-        }
-        for (kind, value) in self.revisions.keys() {
-            let uid = self.state.adapters.mint_variant_uid(self.id, kind, value);
-            if let Some(row) = self.state.db.adapter_variant(&uid).await? {
-                changes.extend(InventoryChanges::adapter_keys(&row.item));
-            }
-        }
-        Ok(changes)
-    }
-
     async fn committed(self, next: Snapshot, changes: InventoryChanges) {
         *self
             .runtime
@@ -160,9 +127,9 @@ impl<'a> Publication<'a> {
         changes.refresh(self.state).await;
     }
 
-    pub(super) async fn failure(mut self, status: &str, message: &str) {
+    pub(super) async fn failure(self, status: &str, message: &str) {
         let next = Snapshot::default();
-        let changes = self.changes(&[], &next).await;
+        let changes = self.previous.changes(&next);
         let lock = self.state.adapters.publish_lock(self.id);
         let _guard = lock.lock().await;
         if self.live()
@@ -177,7 +144,6 @@ impl<'a> Publication<'a> {
                 )
                 .await
                 .is_ok()
-            && let Ok(changes) = changes
         {
             self.committed(next, changes).await;
         }
@@ -185,17 +151,14 @@ impl<'a> Publication<'a> {
 
     /// Caller holds the server's publish lock through the watch imports.
     pub(super) async fn success(
-        mut self,
+        self,
         scope: &AdapterScope,
         updates: &[AdapterItemUpdate],
         items: &HashSet<String>,
         variants: &HashSet<String>,
     ) -> Result<(), AdapterError> {
         let next = Snapshot::from_updates(updates);
-        let changes = self
-            .changes(updates, &next)
-            .await
-            .map_err(|_| AdapterError::InvalidResponse)?;
+        let changes = self.previous.changes(&next);
         if !self.live() {
             return Err(AdapterError::ServerMismatch);
         }

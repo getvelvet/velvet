@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use velvet_db::{adapters::AdapterItem, local::LocalFile};
+use velvet_db::{adapters::AdapterFileIdentity, local::LocalFile};
 
 use crate::BrainState;
 
@@ -42,15 +42,10 @@ impl InventoryChanges {
         }
     }
 
-    pub(crate) fn adapter_keys(item: &AdapterItem) -> impl Iterator<Item = String> {
+    pub(crate) fn adapter_keys(item: &AdapterFileIdentity<'_>) -> impl Iterator<Item = String> {
         std::iter::once(format!("adapter:{}", item.item_uid)).chain(
-            Self::matched(
-                &item.media_kind,
-                item.work_id,
-                item.tmdb_id,
-                item.imdb_id.as_deref(),
-            )
-            .filter(move |_| item.match_state != 0),
+            Self::matched(item.media_kind, item.work_id, item.tmdb_id, item.imdb_id)
+                .filter(move |_| item.match_state != 0),
         )
     }
 

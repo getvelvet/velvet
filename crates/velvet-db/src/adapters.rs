@@ -257,6 +257,61 @@ pub struct AdapterLookup<'a> {
     pub abs_episode: Option<i64>,
 }
 
+/// The fields used to match a file and decide whether it can be played.
+/// Both a fresh crawl and the first comparison after restart use this shape.
+/// Borrow the larger strings and leave locators, artwork and watch state out.
+#[derive(Hash)]
+pub struct AdapterFileIdentity<'a> {
+    pub item_uid: &'a str,
+    pub media_kind: &'a str,
+    pub work_id: Option<i64>,
+    pub tmdb_id: Option<i64>,
+    pub imdb_id: Option<&'a str>,
+    pub match_state: i64,
+    variant_uid: &'a str,
+    revision: &'a str,
+    filename: &'a str,
+    size_bytes: i64,
+    units: Vec<(i64, i64, Option<i64>)>,
+    subtitles: Vec<(Option<String>, i64, String)>,
+}
+
+impl<'a> AdapterFileIdentity<'a> {
+    pub fn from_update(update: &'a AdapterItemUpdate, entry: &'a AdapterVariantUpdate) -> Self {
+        let item = &update.item;
+        let v = &entry.variant;
+        Self {
+            item_uid: &item.item_uid,
+            media_kind: &item.media_kind,
+            work_id: item.work_id,
+            tmdb_id: item.tmdb_id,
+            imdb_id: item.imdb_id.as_deref(),
+            match_state: item.match_state,
+            variant_uid: &v.variant_uid,
+            revision: &v.revision,
+            filename: &v.filename,
+            size_bytes: v.size_bytes,
+            units: update
+                .units
+                .iter()
+                .map(|u| (u.season, u.episode, u.abs_episode))
+                .collect(),
+            subtitles: entry
+                .sidecars
+                .iter()
+                .map(|s| (s.lang.clone(), i64::from(s.forced), s.revision.clone()))
+                .collect(),
+        }
+        .ordered()
+    }
+
+    fn ordered(mut self) -> Self {
+        self.units.sort_unstable();
+        self.subtitles.sort_unstable();
+        self
+    }
+}
+
 const ITEM_COLS: &str = "i.item_uid, i.adapter_id, i.upstream_id, i.parent_upstream_id,
     i.media_kind, i.title, i.norm_title, i.year, i.overview, i.genres_json, i.runtime_mins,
     i.tmdb_id, i.imdb_id, i.tvdb_id, i.work_id, i.match_state, i.poster_path, i.backdrop_path,
@@ -357,6 +412,49 @@ impl VelvetDb {
             .await?
             .into_iter()
             .find(|s| s.adapter_id == adapter_id))
+    }
+
+    /// Stream the last committed scan. Separate indexed subqueries avoid both
+    /// a units-by-sidecars join and a separate round trip per media file.
+    pub async fn visit_adapter_inventory(
+        &self,
+        adapter_id: &str,
+        mut visit: impl FnMut(AdapterFileIdentity<'_>),
+    ) -> Result<()> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT i.item_uid, i.media_kind, i.work_id, i.tmdb_id, i.imdb_id, i.match_state,
+                    v.variant_uid, v.revision, v.filename, v.size_bytes,
+                    (SELECT json_group_array(json_array(u.season, u.episode, u.abs_episode))
+                       FROM adapter_item_units u WHERE u.item_uid=i.item_uid),
+                    (SELECT json_group_array(json_array(s.lang, s.forced, s.revision))
+                       FROM adapter_sidecars s WHERE s.variant_uid=v.variant_uid)
+             FROM adapter_variants v JOIN adapter_items i ON i.item_uid=v.item_uid
+             WHERE v.adapter_id=?1 AND i.missing_since IS NULL AND v.missing_since IS NULL",
+                (adapter_id,),
+            )
+            .await?;
+        while let Some(r) = rows.next().await? {
+            visit(
+                AdapterFileIdentity {
+                    item_uid: &r.get::<String>(0)?,
+                    media_kind: &r.get::<String>(1)?,
+                    work_id: r.get(2)?,
+                    tmdb_id: r.get(3)?,
+                    imdb_id: r.get::<Option<String>>(4)?.as_deref(),
+                    match_state: r.get(5)?,
+                    variant_uid: &r.get::<String>(6)?,
+                    revision: &r.get::<String>(7)?,
+                    filename: &r.get::<String>(8)?,
+                    size_bytes: r.get(9)?,
+                    units: serde_json::from_str(&r.get::<String>(10)?)?,
+                    subtitles: serde_json::from_str(&r.get::<String>(11)?)?,
+                }
+                .ordered(),
+            );
+        }
+        Ok(())
     }
 
     /// Map existing `(locator_kind, locator_value) -> revision` for delta skipping.

@@ -179,6 +179,53 @@ async fn server_inventory_invalidates_only_changed_titles_after_commit() {
 }
 
 #[tokio::test]
+async fn first_scan_after_restart_detects_reassigned_files_and_sidecars_without_revision_changes() {
+    let (_dir, state) = brain().await;
+    let (_, scope) = configure(&state);
+    let ids = ["movie:4321", "movie:7777", "movie:8888", "movie:9999"];
+    for id in ids {
+        monitor(&state, id, None).await;
+    }
+    let mut rows = [
+        item(&state, "first", 0),
+        item(&state, "second", 0),
+        item(&state, "third", 0),
+    ];
+    rows[1].item.tmdb_id = Some(8888);
+    rows[1].item.imdb_id = None;
+    rows[1].variants[0]
+        .sidecars
+        .push(velvet_db::adapters::AdapterSidecar {
+            idx: 1,
+            locator_value: "fr.srt".into(),
+            format: "srt".into(),
+            lang: Some("fr".into()),
+            forced: false,
+            sdh: false,
+            is_default: false,
+            revision: "v1".into(),
+        });
+    rows[2].item.tmdb_id = Some(9999);
+    rows[2].item.imdb_id = None;
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [1, 0, 1, 1]);
+    let restart = || {
+        state.adapters.replace_configs(&Default::default());
+        configure(&state);
+    };
+    restart();
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [1, 0, 1, 1]);
+    restart();
+    rows[0].item.tmdb_id = Some(7777);
+    rows[0].item.imdb_id = None;
+    rows[1].variants[0].sidecars[0].forced = true;
+    rows[2].item.poster_path = Some("new-poster.webp".into());
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [2, 1, 2, 1]);
+}
+
+#[tokio::test]
 async fn native_cour_resolves_the_same_owned_episode_as_radar_without_scrapers() {
     let (_dir, state) = brain().await;
     state.plugins.set_builtin_scrapers(false);
