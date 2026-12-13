@@ -244,14 +244,15 @@ class ShellSeamTest {
     }
 
     private fun awaitViewer(id: String) {
-        await("profile $id with scoped Home, playback preferences and Radar") {
+        val radarExpected = id == "household" || id.startsWith("profile:")
+        await("profile $id with scoped Home, playback preferences and eligible Radar") {
             val actions = engine.historyActions
             val expectedAudio = if (id == "profile:a") "ja" else "fr"
             actions.lastOrNull { it.optString("action") == "profiles" }?.optString("active_id") == id &&
                 engine.homes.lastOrNull()?.optString("owner") == id &&
                 engine.settingsJsons.lastOrNull()?.optString("audio_lang") == expectedAudio &&
-                actions.lastOrNull { it.optString("action") == "radar" }
-                    ?.optJSONArray("items")?.optJSONObject(0)?.optString("summary") == id
+                (!radarExpected || actions.lastOrNull { it.optString("action") == "radar" }
+                    ?.optJSONArray("items")?.optJSONObject(0)?.optString("summary") == id)
         }
     }
 
@@ -508,6 +509,7 @@ class ShellSeamTest {
         room.active = "guest"
         remoteWire("""{"type":"device_list","devices":[{"device_id":"fixture-tv","audience":{"kind":"guest"}}]}""")
         awaitViewer("guest")
+        assertTrue(room.log.none { it.viewer == "guest" && it.route.endsWith("/radar") })
         room.log.clear()
         engine.historyActions.clear()
         command("""{"cmd":"set_saved","media_id":"movie:1","saved":true}""")
@@ -529,6 +531,20 @@ class ShellSeamTest {
         selectProfile("guest", "profile:a")
         awaitViewer("profile:a")
         assertNull(playback.session)
+    }
+
+    @Test
+    fun householdTemporaryViewerKeepsHomeAndCannotUseRadarUntilImport() {
+        val id = "viewer:pat smith"
+        val room = withProfiles(id)
+        val roster = engine.historyActions.last { it.optString("action") == "profiles" }.getJSONArray("profiles")
+        assertEquals(id, roster.getJSONObject(roster.length() - 1).getString("id"))
+        command("""{"cmd":"set_radar","media_id":"movie:1","mode":"copy","kind":"movie","title":"Movie"}""")
+        assertFalse(engine.historyActions.last { it.optString("action") == "radar" }.getBoolean("ok"))
+        assertTrue(room.log.none { it.route.endsWith("/radar") })
+        selectProfile(id, "profile:a")
+        awaitViewer("profile:a")
+        assertEquals("profile:a", room.log.single { it.route.endsWith("/radar") }.viewer)
     }
 
     @Test

@@ -145,6 +145,55 @@ test("resolve this TV's viewer before loading personal data, and project only th
   assert.equal(JSON.parse(state.lastHomeRaw).owner, sam);
 });
 
+test("a temporary viewer keeps the full household list and can use Radar after import", async () => {
+  const active_id = "viewer:pat smith";
+  const saved = Array.from({ length: 16 }, (_, i) => ({ id: "profile:" + (i + 1), name: "P" + (i + 1) }));
+  const full = [profiles[0], ...saved, profiles.at(-1)];
+  const { start, server, requests, brain, actions, executeCommand } = shell(active_id);
+  server.route = req => req.path === "profiles" && response({ active_id, default_id: "profile:16", profiles: full });
+  await start();
+  assert.equal(brain.viewer.id, active_id);
+  assert.equal(requests("home")[0].headers["X-Velvet-Profile"], active_id);
+  assert.deepEqual(actions(), [{
+    action: "profiles", ok: true, active_id, default_id: "profile:16", reset: true,
+    profiles: [...full, { id: active_id, name: "pat smith" }],
+  }]);
+  await executeCommand({ cmd: "set_radar", media_id: "movie:7", mode: "copy" });
+  assert.equal(requests("radar").length, 0);
+  await executeCommand(select(sam, active_id));
+  assert.equal(requests("profiles/select")[0].body.expected_profile_id, active_id);
+  assert.equal(requests("radar")[0].headers["X-Velvet-Profile"], sam);
+});
+
+test("already listed temporary and unknown viewers stay scoped without gaining Radar", async () => {
+  for (const active_id of ["viewer:alex", "other:alex"]) {
+    const { start, server, requests, actions } = shell(active_id);
+    const rows = profiles.map(p => p.id === "viewer:alex" ? { ...p, id: active_id } : p);
+    server.route = req => req.path === "profiles" && response({ active_id, default_id: "household", profiles: rows });
+    await start();
+    assert.deepEqual(actions()[0].profiles, rows);
+    assert.equal(requests("home")[0].headers["X-Velvet-Profile"], active_id);
+    assert.equal(requests("radar").length, 0);
+  }
+});
+
+test("invalid roster data keeps the shell and renderer unbound", async () => {
+  const valid = roster(sam);
+  for (const invalid of [
+    { active_id: "profile:missing" }, { active_id: "viewer:" }, { active_id: "viewer:bad\nID" },
+    { profiles: [...profiles, profiles[0]] }, { profiles: [...profiles, { id: "x", name: "🎥".repeat(41) }] },
+    { profiles: Array.from({ length: 19 }, (_, i) => ({ id: i ? "profile:" + i : sam, name: "X" })) },
+  ]) {
+    const { start, server, requests, brain, actions } = shell(sam);
+    server.route = req => req.path === "profiles" && response({ ...valid, ...invalid });
+    await start();
+    assert.equal(brain.viewer.id, null);
+    assert.equal(requests("home").length, 0);
+    assert.equal(requests("radar").length, 0);
+    assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, reset: true });
+  }
+});
+
 test("a failed initial lookup never grants anonymous household access, and a retry can recover", async () => {
   const { start, calls, server, brain, requests, actions, executeCommand, handleWsEvent } = shell(sam);
   server.route = req => req.path === "profiles" && response({ error: "offline" }, 503);
@@ -313,7 +362,7 @@ test("Guest never stores Home, fit, preferences, outcomes, progress, Saved or Ra
   await executeCommand(select("guest"));
   assert.equal(brain.getCachedHome(), null);
   assert.equal(requests("home").at(-1).headers["X-Velvet-Profile"], "guest");
-  assert.equal(requests("radar").at(-1).headers["X-Velvet-Profile"], "guest");
+  assert.deepEqual(requests("radar").map(req => req.headers["X-Velvet-Profile"]), ["household"]);
   const after = calls.length;
   await player.start({ url: "https://video.test/guest", mediaId: "series:42", season: 1, episode: 1, leaseId: "guest-lease" });
   player.setVideoFit("fill", true);

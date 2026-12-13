@@ -103,8 +103,52 @@ test "profile switch is opt-in, preserves the target by ID, and confirms stoppin
         \\{"action":"profiles","ok":true,"active_id":"person:1","profiles":[{"id":"person:1","name":"Alex"}]}
     );
     try t.expectEqualStrings("Alex", app.household.activeName());
+    try t.expect(!app.household.canMonitor()); // Unrecognized viewer namespace.
     try t.expect(!app.household.open() and !app.drawer.open and app.home == null);
     try t.expectEqual(.top_tabs, app.focus_zone);
+}
+
+test "a temporary viewer is row nineteen, can reach every saved profile and gets no Radar before import" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    var roster: std.Io.Writer.Allocating = .init(t.allocator);
+    defer roster.deinit();
+    const w = &roster.writer;
+    try w.writeAll(
+        \\{"action":"profiles","ok":true,"active_id":"viewer:pat smith","profiles":[{"id":"household","name":"Everyone"},
+    );
+    for (1..17) |i| try w.print("{{\"id\":\"profile:{d}\",\"name\":\"P{d}\"}},", .{ i, i });
+    try w.writeAll(
+        \\{"id":"guest","name":"Guest"},{"id":"viewer:pat smith","name":"Pat Smith"}]}
+    );
+    try app.setHistoryActionJson(roster.written());
+    try app.setHistoryActionJson(ARRIVAL);
+    try t.expect(!app.household.canMonitor() and !app.household.guest());
+    try t.expect(app.household.radarFor("movie:7") == null);
+    try app.setHomeJson(
+        \\{"rails":[{"id":"newly_ready_movies","section":"movies","title":"Newly Ready","card_style":"poster",
+        \\"items":[{"id":"movie:7","kind":"movie","title":"Night","overview":""}]}]}
+    );
+    try t.expectEqual(6, app.topTabCount());
+    app.openDrawer();
+    try t.expect(pointer.handle(&app, .click, .drawer, app.drawerSections().len));
+    try t.expectEqual(19, app.household.count());
+    try t.expectEqual(18, app.household.index);
+    try t.expect(app.household.row(18).selected);
+    try t.expectEqualStrings("Pat Smith", app.household.row(18).label);
+    try t.expectEqualStrings("Guest", app.household.row(17).label);
+    try t.expectEqual(13, app.household.windowStart());
+    for (0..18) |_| app.onDpad(.up);
+    try t.expectEqual(0, app.household.index);
+    for (0..16) |_| app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCommand(&app,
+        \\{"cmd":"select_profile","profile_id":"profile:16","expected_profile_id":"viewer:pat smith","stop_playback":false}
+    );
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"profile:16","profiles":[{"id":"profile:16","name":"Pat Smith"}]}
+    );
+    try t.expect(app.household.canMonitor());
 }
 
 test "malformed audiences never silently fall through to Everyone or a truncated ID" {
@@ -292,6 +336,7 @@ test "series header targets the displayed season, reopens on the active choice a
 test "Newly Ready is a section-local Home tab and disappears after the last arrival" {
     var app = App.init(t.allocator);
     defer app.deinit();
+    try app.setHistoryActionJson(EVERYONE);
     try app.setHomeJson(
         \\{"rails":[{"id":"newly_ready_movies","title":"Newly Ready","section":"movies","card_style":"poster",
         \\"items":[{"id":"movie:1","kind":"movie","title":"Arrival","overview":""}]}]}

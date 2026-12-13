@@ -709,7 +709,7 @@ class VelvetBrainClient(
 
     internal fun refreshRadar() {
         val scope = viewer ?: return
-        if (!verified || scope.profileId == null) return
+        if (!verified || !scope.canMonitor) return
         if (radarChanges.isNotEmpty()) {
             refreshAfterRadar = true
             return
@@ -727,7 +727,7 @@ class VelvetBrainClient(
 
     internal fun setRadar(command: EngineCommand.SetRadar) {
         val current = viewer
-        if (!verified || current?.profileId == null || current.guest) {
+        if (!verified || current?.canMonitor != true) {
             listener.onRadar(ReleaseRadar.result(command))
             return
         }

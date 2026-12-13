@@ -33,6 +33,8 @@ class ViewerProfilesTest {
     @Test
     fun rosterIsSmallAndAuthoritativeEvenForATemporaryTonightViewer() {
         val raw = JSONObject("""{"profiles":[{"id":"household","name":"Everyone","avatar":"private","source_matching":"exact"},{"id":"guest","name":"Guest"}],"active_id":"viewer:pat","default_id":"household"}""")
+        raw.getJSONArray("profiles").getJSONObject(0).put("color", "bottle")
+        raw.getJSONArray("profiles").getJSONObject(1).put("color", "unknown")
         val profiles = ViewerProfiles.parse(raw.toString())
         val json = JSONObject(profiles.engineJson(reset = true))
         assertTrue(json.getBoolean("reset"))
@@ -41,7 +43,9 @@ class ViewerProfilesTest {
         assertEquals("household", json.getString("default_id"))
         assertEquals("viewer:pat", json.getString("active_id"))
         val rows = json.getJSONArray("profiles")
-        assertEquals(2, rows.getJSONObject(0).length())
+        assertEquals(3, rows.getJSONObject(0).length())
+        assertEquals("bottle", rows.getJSONObject(0).getString("color"))
+        assertFalse(rows.getJSONObject(1).has("color"))
         assertEquals("viewer:pat", rows.getJSONObject(2).getString("id"))
         assertEquals("pat", rows.getJSONObject(2).getString("name"))
         assertFalse(JSONObject(profiles.engineJson(reset = false)).has("reset"))
@@ -53,7 +57,7 @@ class ViewerProfilesTest {
     }
 
     @Test
-    fun fullRosterWithTemporaryViewerRetainsBothBuiltInsAndTheRoomDefault() {
+    fun temporaryViewerKeepsBothBuiltInsAndAllSixteenProfiles() {
         val ids = listOf("household") + (1..16).map { "profile:$it" } + "guest"
         val rows = JSONArray()
         for (id in ids) rows.put(JSONObject().put("id", id).put("name", id))
@@ -62,10 +66,22 @@ class ViewerProfilesTest {
             val snapshot = ViewerProfiles.parse(body.put("active_id", active).toString())
             return JSONObject(snapshot.engineJson(false)).getJSONArray("profiles").objects().map { it.getString("id") }
         }
-        val temporary = roster("viewer:pat")
-        assertEquals(18, temporary.size)
-        assertTrue(temporary.containsAll(listOf("household", "guest", "viewer:pat", "profile:16")))
+        assertEquals(ids + "viewer:pat", roster("viewer:pat"))
         assertEquals(ids, roster("household"))
+        rows.put(JSONObject().put("id", "viewer:pat").put("name", "Pat"))
+        assertEquals(ids + "viewer:pat", roster("viewer:pat"))
+        assertTrue(runCatching { roster("viewer:another") }.isFailure)
+        assertTrue(runCatching { roster("household") }.isFailure)
+    }
+
+    @Test
+    fun onlyPersistentProfilesCanUseRadar() {
+        fun canMonitor(id: String?) = ViewerScope("base", "fp", "tv", id).canMonitor
+        assertTrue(canMonitor("household"))
+        assertTrue(canMonitor("profile:alice"))
+        for (id in listOf(null, "viewer:pat", "guest", "unknown", "profile:")) {
+            assertFalse(canMonitor(id))
+        }
     }
 
     @Test

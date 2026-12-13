@@ -17,6 +17,8 @@ internal class ViewerScope(
     val profileId: String?,
 ) {
     val guest get() = profileId == "guest"
+    val canMonitor get() = profileId == HOUSEHOLD ||
+        (profileId != null && profileId.startsWith("profile:") && profileId.length > "profile:".length)
     val viewerId get() = profileId ?: HOUSEHOLD
 
     // Neither a 32-bit URL hash nor a profile name is a safe namespace for personal data.
@@ -81,31 +83,27 @@ internal class ViewerProfiles private constructor(
             val profiles = body.getJSONArray("profiles")
             // Validate the engine's wire limits before admitting a new scope. The shell and
             // renderer must agree on the same active row, even on a malformed response.
-            require(profiles.length() in 1..MAX_ROWS)
+            val temporary = active.startsWith("viewer:")
+            if (temporary) require(active.length > "viewer:".length)
+            val limit = if (temporary) MAX_ROWS + 1 else MAX_ROWS
+            require(profiles.length() in 1..limit)
             val ids = mutableSetOf<String>()
             val rows = JSONArray()
             for (i in 0 until profiles.length()) {
                 val row = profiles.getJSONObject(i)
                 val id = requireNotNull(ViewerScope.id(row.opt("id")))
                 val name = requireNotNull(row.opt("name") as? String)
-                require(ids.add(id) && name.toByteArray().size in 1..160)
-                rows.put(JSONObject().put("id", id).put("name", name))
+                require(ids.add(id) && name.isNotBlank() && name.toByteArray().size <= 160)
+                val projected = JSONObject().put("id", id).put("name", name)
+                val color = row.opt("color") as? String
+                if (FeltDye.entries.any { it.wire == color }) projected.put("color", color)
+                rows.put(projected)
             }
             // A temporary Tonight viewer has no stored profile. Keep its exact id pickable as
             // the current row so the engine never mistakes it for the household.
             if (active !in ids) {
-                val name = active.removePrefix("viewer:")
-                require(active.startsWith("viewer:") && name.isNotEmpty())
-                if (rows.length() == MAX_ROWS) {
-                    // Reserve a slot for the active temporary viewer. Keep both built-ins
-                    // and the room default. The full list returns on the next selection.
-                    val lastNamed = (rows.length() - 1 downTo 0).first {
-                        val id = rows.getJSONObject(it).getString("id")
-                        id.startsWith("profile:") && id != default
-                    }
-                    rows.remove(lastNamed)
-                }
-                rows.put(JSONObject().put("id", active).put("name", name))
+                require(temporary && rows.length() < limit)
+                rows.put(JSONObject().put("id", active).put("name", active.removePrefix("viewer:")))
             }
             return ViewerProfiles(active, default, rows)
         }

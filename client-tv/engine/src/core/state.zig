@@ -2639,6 +2639,8 @@ pub const AppState = struct {
             return;
         }
         const profiles = data.profiles orelse return error.InvalidHouseholdValue;
+        if (profiles.len > personal.ROSTER_LIMIT and !personal.temporary(data.active_id.get()))
+            return error.InvalidHouseholdValue;
         var selected: ?usize = null;
         var keep: ?usize = null;
         for (profiles, 0..) |*p, i| {
@@ -4092,7 +4094,7 @@ pub const AppState = struct {
 
     /// Same shape as Continue Watching, except the Brain omits an empty rail.
     fn readyRail(self: *const AppState) ?*const types.HomeRail {
-        if (self.section == .saved or !self.section.isBrowsable()) return null;
+        if (self.section == .saved or !self.section.isBrowsable() or !self.household.canMonitor()) return null;
         const home = &(self.home orelse return null);
         for (home.rails) |*rail| {
             if (rail.items.len > 0 and std.mem.startsWith(u8, rail.id, "newly_ready_") and

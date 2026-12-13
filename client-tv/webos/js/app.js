@@ -769,7 +769,8 @@
   // arriving during a mutation, but always send its acknowledgement first.
   function syncRadar(cmd) {
     var brain = state.brain;
-    if (!brain.viewer.id || (cmd && brain.viewer.id === "guest") || !brain.connected) {
+    var id = brain.viewer.id;
+    if (!brain.connected || (id !== "household" && !/^profile:.+/.test(id))) {
       if (cmd) historyAction({ action: "radar", ok: false, media_id: cmd.media_id, mode: cmd.mode });
       return;
     }
@@ -929,7 +930,7 @@
 
       case "load_series":
         if (!brain.connected || !cmd.tmdb_id) return;
-        if (brain.viewer.id !== "guest") syncRadar();
+        syncRadar();
         state.activeSeriesTmdb = cmd.tmdb_id;
         state.activeWorkId = 0;
         state.seriesGen += 1;
@@ -970,7 +971,7 @@
 
       case "load_work":
         if (!brain.connected || (!cmd.work_id && !cmd.media_id)) return;
-        if (brain.viewer.id !== "guest") syncRadar();
+        syncRadar();
         state.activeWorkId = cmd.work_id || 0;
         state.activeSeriesTmdb = 0;
         state.seriesGen += 1;
@@ -1066,7 +1067,7 @@
 
       case "load_connections":
         if (!brain.connected || !cmd.media_id) return;
-        if (brain.viewer.id !== "guest") syncRadar();
+        syncRadar();
         (function (mid) {
           brain.getConnectionsRaw(mid)
             .then(brain.forViewer(function (raw) {
@@ -4320,6 +4321,36 @@
     }));
   }
 
+  // Check the compact payload before changing the shell viewer. Otherwise the
+  // engine could reject the new roster while HTTP requests use its active ID.
+  function projectProfiles(data) {
+    function validId(id) {
+      return typeof id === "string" && id.length > 0 && id.length <= 128 &&
+        id.trim() === id && !/[^ -~]/.test(id);
+    }
+    if (!data || data.ok === false || !Array.isArray(data.profiles) || !validId(data.active_id) ||
+        !validId(data.default_id) || data.active_id === "viewer:") throw new Error("Invalid profiles");
+    var active = data.active_id;
+    var temporary = active.indexOf("viewer:") === 0;
+    var limit = temporary ? 19 : 18; // Everyone, 16 saved, Guest, and the active Tonight viewer.
+    if (!data.profiles.length || data.profiles.length > limit) throw new Error("Invalid roster size");
+    var seen = Object.create(null);
+    var profiles = data.profiles.map(function (p) {
+      if (!p || !validId(p.id) || seen[p.id] || typeof p.name !== "string" || !p.name.trim() ||
+          p.name.length > 160 || encodeURIComponent(p.name).replace(/%../g, "x").length > 160)
+        throw new Error("Invalid profile");
+      seen[p.id] = true;
+      var profile = { id: p.id, name: p.name };
+      if (DYE_NAMES.indexOf(p.color) >= 0) profile.color = p.color;
+      return profile;
+    });
+    if (!seen[active]) {
+      if (!temporary || profiles.length >= limit) throw new Error("Missing active profile");
+      profiles.push({ id: active, name: active.slice("viewer:".length) });
+    }
+    return { action: "profiles", ok: true, profiles: profiles, active_id: active, default_id: data.default_id };
+  }
+
   // The server owns the active audience. A device-list change during a switch
   // queues one authoritative read rather than racing the selection response.
   function syncProfiles(cmd, reset, initial) {
@@ -4355,18 +4386,7 @@
       if (changed || (initial && resolved)) return loadViewer();
     }
     var request = cmd ? brain.selectProfile(cmd) : brain.getProfiles();
-    return request.then(function (data) {
-      if (!data || !Array.isArray(data.profiles) || !data.active_id) throw new Error("Invalid profiles");
-      return {
-        action: "profiles", ok: true,
-        profiles: data.profiles.map(function (p) {
-          var profile = { id: p.id, name: p.name };
-          if (DYE_NAMES.indexOf(p.color) >= 0) profile.color = p.color;
-          return profile;
-        }),
-        active_id: data.active_id, default_id: data.default_id
-      };
-    }).then(finish, function (err) {
+    return request.then(projectProfiles).then(finish, function (err) {
       if (seq !== state.profileSeq) return;
       if (!cmd && err.status === 404) {
         // Legacy Brain: keep all existing routes usable, with no profile headers.

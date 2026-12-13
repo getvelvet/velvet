@@ -34,6 +34,14 @@ fn Text(comptime capacity: usize) type {
 
 pub const ProfileId = Text(128);
 pub const MediaId = Text(256);
+// Everyone, sixteen saved profiles and Guest. A temporary Tonight viewer
+// can occupy one additional row while selected, without displacing a profile.
+pub const ROSTER_LIMIT = 18;
+
+pub fn temporary(id: []const u8) bool {
+    return std.mem.startsWith(u8, id, "viewer:") and id.len > "viewer:".len;
+}
+
 const Profile = struct {
     id: ProfileId = .{},
     name: Text(160) = .{},
@@ -125,7 +133,7 @@ pub const Payload = struct {
 
     pub fn readProfiles(self: *Payload, r: *wire.Cursor) !void {
         if (self.profiles != null) return error.InvalidHouseholdValue;
-        self.profiles = try readList(Profile, 18, r);
+        self.profiles = try readList(Profile, ROSTER_LIMIT + 1, r);
     }
 
     pub fn readItems(self: *Payload, r: *wire.Cursor) !void {
@@ -190,7 +198,10 @@ pub const Household = struct {
     }
 
     pub fn canMonitor(self: *const Household) bool {
-        return self.available() and !self.guest();
+        if (!self.available()) return false;
+        const id = self.activeId();
+        return std.mem.eql(u8, id, "household") or
+            (std.mem.startsWith(u8, id, "profile:") and id.len > "profile:".len);
     }
 
     pub fn open(self: *const Household) bool {
@@ -277,6 +288,8 @@ pub const Household = struct {
             .closed => "",
             .profiles => if (std.mem.eql(u8, self.profiles[self.index].id.get(), "guest"))
                 "Guest viewing leaves history unchanged. Saved and Radar are off."
+            else if (temporary(self.profiles[self.index].id.get()))
+                "Import this viewer on your phone remote to use Radar."
             else
                 "Manage profiles on your phone remote.",
             .confirm => "This ends playback on this TV.",
