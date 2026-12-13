@@ -25,6 +25,19 @@ Profiles have no PIN, parental controls or access restrictions. Anyone with
 access to the remote can switch viewers. Libraries and provider accounts are
 shared. Optional watch-state sync with Jellyfin or Plex applies to Everyone only.
 
+<details>
+<summary>Upgrading from Tonight’s audience</summary>
+
+In this example, Alex and Morgan have already moved to Brain. Robin is
+still saved on the phone. Tap **Import Robin** to keep Robin’s progress
+when you switch between screens.
+
+| Earlier remote | Who’s watching? |
+| --- | --- |
+| ![Temporary names saved on the phone](images/viewer-legacy.png) | ![Two profiles and the option to import Robin](images/viewer-import.png) |
+
+</details>
+
 ## Follow a release
 
 Open **Release Radar** on a title (**Radar** on TV). Both options save the
@@ -54,6 +67,18 @@ Only confirmed matches for this viewer and TV appear in **Newly Ready** on
 Home. Dismiss an arrival or let Velvet record at least 30 seconds of playback
 to clear it. Stopping monitoring keeps the title in Saved. Removing it from
 Saved stops monitoring.
+
+<details>
+<summary>Following a season on the phone</summary>
+
+Choose a season under **Episodes**. Open **Release Radar** to check
+which season you’re following and see when Velvet last checked it.
+
+| Earlier remote | Choose what to follow | Season ready |
+| --- | --- | --- |
+| ![Series page with Save and the episode list](images/radar-before.png) | ![Radar offers the next unwatched episode or all of season two](images/radar-choice.png) | ![All 12 episodes confirmed with English audio](images/radar-ready.png) |
+
+</details>
 
 ## What Velvet checks
 
