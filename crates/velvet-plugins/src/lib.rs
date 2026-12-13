@@ -571,7 +571,7 @@ struct Inner {
     /// Streams the addons serve themselves that are being played through
     /// the brain. Their links never leave this crate.
     relays: Mutex<relay::RelayRegistry>,
-    /// Credential generation (see [`HostContext::generation`]).
+    /// Provider generation (see [`HostContext::generation`]).
     generation: std::sync::atomic::AtomicU64,
     /// `(provider, info hash) -> (account ref, generation)` from v2
     /// `account-hashes`, handed back to `resolve`.
@@ -1418,9 +1418,15 @@ impl PluginHost {
             .retire_before(generation);
     }
 
+    /// Identifies the last account configuration. Replacing a component
+    /// leaves credentials and pending cleanup for that same account intact.
+    pub fn credential_generation(&self) -> u64 {
+        self.inner.context().account_generation
+    }
+
     /// Bumped on every credential or supplier route change. Provider
     /// observations are only valid for the generation they were made under.
-    pub fn credential_generation(&self) -> u64 {
+    pub fn provider_generation(&self) -> u64 {
         self.inner.context().generation
     }
 
@@ -3512,7 +3518,7 @@ impl PluginHost {
         episode: Option<u16>,
     ) -> MeteredResolve {
         let mut meter = MeterSnapshot::default();
-        let mut generation = self.credential_generation();
+        let mut generation = self.provider_generation();
         let result = self
             .resolve_debrid_counted(
                 debrid_id,
@@ -3643,7 +3649,7 @@ impl PluginHost {
         info_hash: &str,
         selector: &FileSelector,
     ) -> DebridResolveOutcome {
-        let generation = self.credential_generation();
+        let generation = self.provider_generation();
         let failed = |failure| DebridResolveOutcome {
             result: Err(failure),
             meter: MeterSnapshot::default(),
@@ -3722,7 +3728,7 @@ impl PluginHost {
         DebridResolveOutcome {
             result: Err(DebridFailure::Unsupported),
             meter: MeterSnapshot::default(),
-            generation: self.credential_generation(),
+            generation: self.provider_generation(),
             cleanup: None,
         }
     }
@@ -3963,7 +3969,7 @@ impl PluginHost {
     /// One page of the hashes already in the user's cloud on a v2 provider
     /// that advertises `account-hashes` (read-only, one upstream request).
     /// Account refs on the page are kept for the resolve fast path, bound to
-    /// the credential generation the page was read under.
+    /// the provider generation the page was read under.
     pub async fn debrid_account_hashes(
         &self,
         provider: &str,
@@ -3973,7 +3979,7 @@ impl PluginHost {
         let failed = |failure| AccountHashesOutcome {
             result: Err(failure),
             meter: MeterSnapshot::default(),
-            generation: self.credential_generation(),
+            generation: self.provider_generation(),
         };
         if cursor.is_some_and(|c| !v2::printable(c, v2::MAX_GUEST_CURSOR_BYTES)) {
             return failed(DebridFailure::Host("invalid cursor".into()));
@@ -4246,7 +4252,7 @@ impl std::fmt::Debug for CreatedTorrentGuard {
 pub struct DebridResolveOutcome {
     pub result: Result<ResolvedPlayback, DebridFailure>,
     pub meter: MeterSnapshot,
-    /// The credential generation the resolve ran under.
+    /// The provider generation the resolve ran under.
     pub generation: u64,
     cleanup: Option<CreatedTorrentGuard>,
 }
@@ -4264,7 +4270,7 @@ impl DebridResolveOutcome {
 }
 
 /// [`PluginHost::resolve_debrid_metered`]: the outcome, what it cost
-/// upstream, and the credential generation it ran under (so its failure
+/// upstream, and the provider generation it ran under (so its failure
 /// only evicts state of that generation).
 #[derive(Debug)]
 pub struct MeteredResolve {
@@ -4273,7 +4279,7 @@ pub struct MeteredResolve {
     pub generation: u64,
 }
 
-/// One `account-hashes` page, what it cost, and the credential generation
+/// One `account-hashes` page, what it cost, and the provider generation
 /// the page was read under: a snapshot built from it is only valid for that
 /// generation.
 #[derive(Debug)]

@@ -869,7 +869,7 @@ async fn home(
         .map(|revision| HomeCacheKey {
             radar_epoch: state.radar.epoch(),
             minute: chrono::Utc::now().timestamp() / 60,
-            provider_generation: state.plugins.credential_generation(),
+            provider_generation: state.plugins.provider_generation(),
             viewer: velvet_db::viewer::current(),
             device: crate::profiles::current_device(),
             revision,
@@ -1983,7 +1983,7 @@ impl DebridPlay<'_> {
                 season,
                 episode,
                 origin.is_lan(),
-                state.plugins.credential_generation(),
+                state.plugins.provider_generation(),
             );
             let selector = velvet_plugins::FileSelector::heuristic(self.file_idx, season, episode);
             // Remote single-IP resolves bypass the shared memo so distinct remote IPs
@@ -2109,7 +2109,7 @@ pub(crate) async fn note_debrid_availability(
     started: chrono::DateTime<chrono::Utc>,
     outcome: &velvet_plugins::DebridResolveOutcome,
 ) {
-    if outcome.generation != state.plugins.credential_generation() {
+    if outcome.generation != state.plugins.provider_generation() {
         return;
     }
     let db = state.db.clone();
@@ -2153,7 +2153,7 @@ async fn forget_failed_play(state: &BrainState, provider: &str, info_hash: &str,
             .forget_account_ref(provider, &hash, generation);
         // A late failure from a replaced supplier must not withdraw a
         // current plan. Invalidate before another playback can use it.
-        if generation == state.plugins.credential_generation() {
+        if generation == state.plugins.provider_generation() {
             state.radar_source_lost(provider, &hash).await;
         }
     }
@@ -6306,7 +6306,7 @@ mod tests {
         use velvet_plugins::{AccountHash, CacheAnswer, HashPage};
         let (_base, state, dir) = test_server().await;
         let hash = "e".repeat(40);
-        let generation = state.plugins.credential_generation();
+        let generation = state.plugins.provider_generation();
         let accounts = &state.preflight.accounts;
         // Sweeps in the past: one completed 20 minutes ago, one started 9.
         let t0 = chrono::Utc::now() - chrono::Duration::minutes(20);

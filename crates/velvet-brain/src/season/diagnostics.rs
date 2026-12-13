@@ -27,7 +27,7 @@ impl BrainState {
 
     async fn current_plan(&self, s: Recent) -> Option<SeasonPlan> {
         if s.until <= Instant::now()
-            || s.generation != self.plugins.credential_generation()
+            || s.generation != self.plugins.provider_generation()
             || !s.ctx.current(self).await
         {
             return None;

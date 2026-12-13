@@ -100,11 +100,11 @@ impl Cache {
             return None;
         }
         let mut entries = self.entries.lock().unwrap();
-        entries.retain(|e| e.valid() && e.pack.generation == state.plugins.credential_generation());
+        entries.retain(|e| e.valid() && e.pack.generation == state.plugins.provider_generation());
         if let Some(entry) = entries.iter().find(|e| &e.pack == pack) {
             return Some(entry.read.clone());
         }
-        if pack.generation != state.plugins.credential_generation() {
+        if pack.generation != state.plugins.provider_generation() {
             return None;
         }
         let slot = self.workers.clone().try_acquire_owned().ok()?;
@@ -166,7 +166,7 @@ async fn inspect(
         )
         .await
         .ok()?;
-    if host.credential_generation() != pack.generation {
+    if host.provider_generation() != pack.generation {
         permit.settle(0.);
         return None;
     }
@@ -187,8 +187,7 @@ async fn inspect(
         );
         return None;
     }
-    if meter.monthly_limit || meter.refused != 0 || host.credential_generation() != pack.generation
-    {
+    if meter.monthly_limit || meter.refused != 0 || host.provider_generation() != pack.generation {
         return None;
     }
     let inv = result.ok()?;

@@ -37,7 +37,7 @@ impl Hint {
             mode: velvet_proto::radar::Mode::Copy,
             units: vec![0],
             work,
-            generation: state.plugins.credential_generation(),
+            generation: state.plugins.provider_generation(),
             checked_at: 0,
             files: Vec::new(),
             unknown: false,

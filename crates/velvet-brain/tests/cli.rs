@@ -1676,6 +1676,7 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
         .unwrap(),
     );
     let generation = state.plugins.credential_generation();
+    let sources = state.plugins.provider_generation();
     let app = velvet_brain::http::create_router(state.clone())
         .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1714,6 +1715,8 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
     );
     assert_eq!(install["reloaded"], true);
     assert_eq!(state.plugins.credential_generation(), generation);
+    assert!(state.plugins.provider_generation() > sources);
+    let installed = state.plugins.provider_generation();
     assert_eq!(state.plugins.builtin_scraper_count(), 1);
     assert!(!plugin_dir.join("README.txt").exists());
 
@@ -1749,6 +1752,9 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
         true
     );
 
+    // Neither a rejected component nor a catalog-only update changed the
+    // suppliers that answer discovery and playback requests.
+    assert_eq!(state.plugins.provider_generation(), installed);
     let listed = parsed(
         &dir.run(&["plugin", "list", "--config", "velvet.toml", "--json"])
             .await,
@@ -1779,6 +1785,8 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
         true
     );
     assert_eq!(state.plugins.builtin_scraper_count(), 0);
+    assert!(state.plugins.provider_generation() > installed);
+    assert_eq!(state.plugins.credential_generation(), generation);
 
     server.abort();
     let offline = dir

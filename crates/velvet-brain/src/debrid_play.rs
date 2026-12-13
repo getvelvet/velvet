@@ -333,7 +333,7 @@ pub(crate) async fn provider_order(
         .await
         .unwrap_or_default();
     let canonical = canonical_info_hash(hash);
-    let generation = state.plugins.credential_generation();
+    let generation = state.plugins.provider_generation();
     let truth = |provider: &str| {
         let row = fresh.iter().find(|row| row.provider_id == provider);
         if canonical.as_ref().is_some_and(|hash| {

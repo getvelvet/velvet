@@ -336,7 +336,7 @@ impl StageCaller {
             claimed
         };
         Some(Self {
-            generation: state.plugins.credential_generation(),
+            generation: state.plugins.provider_generation(),
             owner: principal.enrolled().then(|| principal.id.clone()),
             viewer: crate::playhead::tv_viewer(state, tv),
             peer: peer?,
@@ -456,7 +456,7 @@ impl Stage {
     }
 
     fn current(&self, state: &BrainState) -> bool {
-        self.fresh() && self.caller.generation == state.plugins.credential_generation()
+        self.fresh() && self.caller.generation == state.plugins.provider_generation()
     }
 
     pub async fn commit(
@@ -576,7 +576,7 @@ async fn resolve(
     let response = match resolve_pin(&state, work, req, lan, peer, owner, &base).await {
         Ok(mut response) => {
             if let Some(caller) = caller
-                && caller.generation == state.plugins.credential_generation()
+                && caller.generation == state.plugins.provider_generation()
             {
                 PlayStages::insert(&state, caller, &mut response);
             }
@@ -2969,7 +2969,7 @@ mod tests {
         let (state, _) = test_brain(dir.path()).await;
         tokio::time::pause();
         let caller = || StageCaller {
-            generation: state.plugins.credential_generation(),
+            generation: state.plugins.provider_generation(),
             owner: Some("tv:fixture".into()),
             viewer: Some("viewer".into()),
             peer: "192.168.1.2".parse().unwrap(),
@@ -3149,7 +3149,7 @@ mod tests {
         let (abandoned, _) = stage().await;
         let peer = "127.0.0.1".parse().unwrap();
         let caller = StageCaller {
-            generation: state.plugins.credential_generation(),
+            generation: state.plugins.provider_generation(),
             owner: None,
             viewer: crate::playhead::tv_viewer(&state, None),
             peer,

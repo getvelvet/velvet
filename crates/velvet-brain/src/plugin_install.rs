@@ -847,7 +847,7 @@ pub(crate) async fn reload_live(
 ) -> Result<Vec<LoadedPluginInfo>> {
     let host = &state.plugins;
     let dir = &state.config.plugins_dir;
-    let generation = host.credential_generation();
+    let generation = host.provider_generation();
     let loaded = match required {
         Some(names) => host.reload_components_checked(dir, names).await?,
         None => {
@@ -855,7 +855,7 @@ pub(crate) async fn reload_live(
             host.loaded_plugins()
         }
     };
-    if host.credential_generation() != generation {
+    if host.provider_generation() != generation {
         state.prefetch.clear_resolve_cache();
         state.seasons.invalidate();
         state.radar.configuration_changed();

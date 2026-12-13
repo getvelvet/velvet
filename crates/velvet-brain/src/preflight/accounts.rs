@@ -249,7 +249,7 @@ pub async fn refresh(
     let mut failed = false;
     for _ in 0..PAGES_PER_TICK {
         // Rotated credentials: stop before spending budget on another account.
-        if plugins.credential_generation() != generation {
+        if plugins.provider_generation() != generation {
             break;
         }
         let deadline = tokio::time::Instant::now() + PAGE_BUDGET_WAIT;

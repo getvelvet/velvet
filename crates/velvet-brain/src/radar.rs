@@ -237,7 +237,7 @@ fn policy(state: &BrainState, p: &Profile, device: &str) -> String {
             p.audio_language,
             p.subtitle_language,
             caps,
-            state.plugins.credential_generation()
+            state.plugins.provider_generation()
         ])
         .to_string()
         .as_bytes(),

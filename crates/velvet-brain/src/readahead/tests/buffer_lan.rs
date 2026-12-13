@@ -305,7 +305,7 @@ async fn replacement_source_only_retires_the_same_tvs_reserve_on_main_play() {
             None,
             None,
             true,
-            state.plugins.credential_generation(),
+            state.plugins.provider_generation(),
         ),
         velvet_plugins::ResolvedPlayback {
             direct_url: url.clone(),

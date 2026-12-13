@@ -317,7 +317,7 @@ fn candidate_pack(state: &BrainState, c: &StreamCandidate) -> Option<Pack> {
     Some(Pack {
         provider: provider.into(),
         hash: canonical_info_hash(c.info_hash.as_deref()?)?,
-        generation: state.plugins.credential_generation(),
+        generation: state.plugins.provider_generation(),
     })
 }
 
@@ -518,7 +518,7 @@ impl Seasons {
         .await;
         // On contention the original ranked response is left intact.
         if let Ok(Some(plan)) = result
-            && plan.generation == state.plugins.credential_generation()
+            && plan.generation == state.plugins.provider_generation()
         {
             return plan.publish(self, response);
         }
@@ -533,7 +533,7 @@ impl Seasons {
         wait: Duration,
         candidates: &[StreamCandidate],
     ) -> Option<Decision> {
-        let generation = state.plugins.credential_generation();
+        let generation = state.plugins.provider_generation();
         let plausible: Vec<_> = candidates
             .iter()
             .take(CANDIDATES)
@@ -751,7 +751,7 @@ mod tests {
         let pack = Pack {
             hash: hash.into(),
             provider: "torbox".into(),
-            generation: state.plugins.credential_generation(),
+            generation: state.plugins.provider_generation(),
         };
         for unit in [1, 2] {
             let mut facts = disk(unit).facts.unwrap();

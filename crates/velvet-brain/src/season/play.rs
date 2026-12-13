@@ -147,7 +147,7 @@ impl Offer {
 
     async fn current_target(&self, state: &BrainState) -> Option<Target> {
         if !self.current_flight(state)
-            || self.pack.generation != state.plugins.credential_generation()
+            || self.pack.generation != state.plugins.provider_generation()
             || !self.ctx.aligned(state, &self.target, &self.pack.hash)
         {
             return None;
@@ -295,7 +295,7 @@ impl Intent {
             .await
             .iter()
             .any(|p| p.1 == self.serial)
-            || offer.pack.generation != state.plugins.credential_generation()
+            || offer.pack.generation != state.plugins.provider_generation()
             || !offer.current_flight(state)
         {
             return None;
@@ -418,7 +418,7 @@ impl Seasons {
     ) -> Result<Option<Intent>, ()> {
         let offer = if let Some(token) = req.token {
             let offers = self.plays.offers.lock().unwrap();
-            let generation = state.plugins.credential_generation();
+            let generation = state.plugins.provider_generation();
             if let Some((_, _, offer)) = offers
                 .iter()
                 .find(|(k, until, _)| k == token && *until > Instant::now())
@@ -644,7 +644,7 @@ impl Seasons {
         };
         let current = self.plays.latest.lock().await;
         if !current.iter().any(|p| p.1 == proof.intent.serial)
-            || offer.pack.generation != state.plugins.credential_generation()
+            || offer.pack.generation != state.plugins.provider_generation()
             || !Arc::ptr_eq(&inv, &self.cache.current(&offer.pack)?)
         {
             return None;

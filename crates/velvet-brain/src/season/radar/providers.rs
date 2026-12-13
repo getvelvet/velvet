@@ -114,7 +114,7 @@ async fn cache(
         )
         .await
         .ok()?;
-    if state.plugins.credential_generation() != generation
+    if state.plugins.provider_generation() != generation
         || !state
             .plugins
             .debrid_capabilities(provider)
@@ -157,7 +157,7 @@ async fn cache(
         || meter.mutation_blocked
         || meter.refused > 0
         || check.hashes != hashes
-        || state.plugins.credential_generation() != generation
+        || state.plugins.provider_generation() != generation
     {
         return None;
     }
@@ -468,7 +468,7 @@ pub(super) async fn gather(
     }
     let result = state.plugins.scrape_radar_target(&q).await;
     ensure!(
-        state.plugins.credential_generation() == obs.generation,
+        state.plugins.provider_generation() == obs.generation,
         "source configuration changed"
     );
     obs.deferred |= result.incomplete;

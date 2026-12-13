@@ -278,7 +278,7 @@ pub(crate) async fn check_cached_for(
     let mut plan = plan(&normalized, &providers, &fresh);
     // Hashes already in the user's own clouds (fresh, generation-fenced,
     // positive-only snapshots) are cached on that provider for this check.
-    let generation = state.plugins.credential_generation();
+    let generation = state.plugins.provider_generation();
     let accounts = &state.preflight.accounts;
     let tombstones = tombstones(&fresh);
     plan.ask.retain(|hash| {
@@ -505,7 +505,7 @@ pub async fn invalidate_ready(
 // Shared play resolves
 // ---------------------------------------------------------------------------
 
-/// Provider and exact file request, fenced by route class and credential generation.
+/// Provider and exact file request, fenced by route class and provider generation.
 pub type ResolveKey = (
     Option<String>,
     String,

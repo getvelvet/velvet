@@ -93,7 +93,7 @@ impl Observation {
         mode: Mode,
     ) -> bool {
         !self.deferred()
-            && self.generation == state.plugins.credential_generation()
+            && self.generation == state.plugins.provider_generation()
             && self.mode == mode
             && self.units == units
             && self.request == RequestKey::from(stream)
@@ -324,7 +324,7 @@ async fn collect(
             && request.media_id.len() <= 128,
         "invalid Radar target"
     );
-    let generation = state.plugins.credential_generation();
+    let generation = state.plugins.provider_generation();
     let (target, work) = if request.kind == MediaKind::Movie {
         ensure!(
             mode == Mode::Copy
@@ -400,7 +400,7 @@ async fn collect(
         providers::gather(state, &mut observation, target.as_ref()).await?;
     }
     ensure!(
-        generation == state.plugins.credential_generation(),
+        generation == state.plugins.provider_generation(),
         "source configuration changed"
     );
     observation.checked_at = Utc::now().timestamp();
@@ -423,7 +423,7 @@ pub(crate) async fn compare(
     );
     let result = fit::assess(state, observation, request, matching).await?;
     ensure!(
-        observation.generation == state.plugins.credential_generation(),
+        observation.generation == state.plugins.provider_generation(),
         "source configuration changed"
     );
     Ok(result)
