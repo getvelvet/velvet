@@ -2865,9 +2865,19 @@ body.playing .app {
   color: var(--ink);
   font-size: 22px;
   font-weight: 600;
-  display: inline-flex;
-  align-items: center;
+  flex: 0 0 auto;
+  line-height: 50px;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+/* Long track descriptions share the remaining space with Chapters and Watching. */
+.osd-pill[data-i="2"],
+.osd-pill[data-i="3"] {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .osd-pill.focused {
