@@ -7549,10 +7549,15 @@ test "Marking a movie watched, unwatched, or removed updates poster check immedi
     try std.testing.expect(app.detail_item.?.watched);
     try std.testing.expect(app.feed.?.items[0].watched);
 
-    // Cross-screen external_watched updates cached movie cards immediately, including rewatch progress.
+    // Cross-screen external_watched updates cached movie cards immediately, preserves an existing
+    // watched progress timestamp on a follow-up bare watched_changed, and handles rewatch progress.
     app.onDpad(.back);
-    try app.setHistoryActionJson("{\"action\":\"external_watched\",\"ok\":true,\"media_id\":\"movie:2\",\"scope\":\"title\",\"watched\":true}");
+    try app.setHistoryActionJson("{\"action\":\"external_watched\",\"ok\":true,\"media_id\":\"movie:2\",\"scope\":\"title\",\"watched\":true,\"latest_progress\":{\"percent\":100.0,\"position_secs\":9300.0,\"duration_secs\":9300.0,\"watched\":true,\"last_played\":\"2026-12-13T18:00:00Z\"}}");
     try std.testing.expect(app.gridItem(1).?.watched);
+    const saved_epoch = app.gridItem(1).?.progress.?.last_played_epoch;
+    try std.testing.expect(saved_epoch != null);
+    try app.setHistoryActionJson("{\"action\":\"external_watched\",\"ok\":true,\"media_id\":\"movie:2\",\"scope\":\"title\",\"watched\":true}");
+    try std.testing.expectEqual(saved_epoch, app.gridItem(1).?.progress.?.last_played_epoch);
     try app.setHistoryActionJson("{\"action\":\"external_watched\",\"ok\":true,\"media_id\":\"movie:2\",\"scope\":\"title\",\"watched\":false,\"latest_progress\":{\"percent\":25.0,\"position_secs\":1500.0,\"duration_secs\":6000.0,\"watched\":false}}");
     try std.testing.expect(!app.gridItem(1).?.watched);
     try std.testing.expect(app.gridItem(1).?.hasResume());

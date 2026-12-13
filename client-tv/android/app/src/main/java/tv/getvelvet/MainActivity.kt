@@ -6179,21 +6179,18 @@ class MainActivity :
         if (context.effectiveWireMediaId != context.mediaId) {
             mediaIndex[context.effectiveWireMediaId]?.put("progress", report)
         }
-        if (context.effectiveWireKind == "movie") {
+        val watchedTargetId = EnginePayloads.movieWatchedEchoTarget(context)
+        if (watchedTargetId != null) {
             val watched = report.optBoolean("watched", false)
-            val prevWatched = (mediaIndex[context.mediaId] ?: browsedItems[context.mediaId])?.let {
+            val prevWatched = (mediaIndex[watchedTargetId] ?: browsedItems[watchedTargetId])?.let {
                 if (it.opt("watched") is Boolean) it.getBoolean("watched") else null
             }
-            mediaIndex[context.mediaId]?.put("watched", watched)
-            browsedItems[context.mediaId]?.put("watched", watched)
-            if (context.effectiveWireMediaId != context.mediaId) {
-                mediaIndex[context.effectiveWireMediaId]?.put("watched", watched)
-                browsedItems[context.effectiveWireMediaId]?.put("watched", watched)
-            }
+            mediaIndex[watchedTargetId]?.put("watched", watched)
+            browsedItems[watchedTargetId]?.put("watched", watched)
             if (prevWatched != watched && (watched || prevWatched == true)) {
                 engine?.setHistoryActionJson(
                     EnginePayloads.externalWatchedChanged(
-                        context.mediaId,
+                        watchedTargetId,
                         watched,
                         latestProgress = report,
                     ),

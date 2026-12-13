@@ -3061,6 +3061,7 @@ pub const AppState = struct {
             .external_watched => {
                 if (payload.ok and payload.scope == .title) {
                     if (self.mark_undo.active and mediaIdsMatch(self.mark_undo.media_id.get(), payload.media_id)) return;
+                    const preserve_existing = payload.latest_progress == null and payload.watched;
                     const next_prog: ?types.WatchProgress = if (payload.latest_progress) |lp|
                         lp
                     else if (payload.watched)
@@ -3073,7 +3074,9 @@ pub const AppState = struct {
                     else
                         null;
                     if (detail_matches and !self.detail_item.?.isEpisodic()) {
-                        self.detail_item.?.progress = next_prog;
+                        if (!preserve_existing or !self.detail_item.?.isWatched()) {
+                            self.detail_item.?.progress = next_prog;
+                        }
                         self.detail_item.?.watched = payload.watched;
                         var abuf: types.DetailActions = undefined;
                         const actions = self.detailActions(&abuf);
@@ -3083,7 +3086,11 @@ pub const AppState = struct {
                             self.detail_action_idx = actions.len - 1;
                         }
                     }
-                    self.mirrorTitleProgress(payload.media_id, next_prog, payload.watched);
+                    if (preserve_existing) {
+                        self.mirrorTitleWatchedKeepProgress(payload.media_id, next_prog);
+                    } else {
+                        self.mirrorTitleProgress(payload.media_id, next_prog, payload.watched);
+                    }
                 }
             },
             .external_remove => {
@@ -7615,6 +7622,45 @@ pub const AppState = struct {
             if (frame.* == .detail and mediaIdsMatch(frame.detail.item.id, media_id)) {
                 frame.detail.item.setProgress(prog);
                 frame.detail.item.watched = watched;
+            }
+        }
+    }
+
+    /// Mirrors an external `watched = true` broadcast onto cached cards, filling fallback progress
+    /// only when a card is not already watched so a prior `watch_progress` timestamp is preserved.
+    fn mirrorTitleWatchedKeepProgress(self: *AppState, media_id: []const u8, fallback_prog: ?types.WatchProgress) void {
+        if (self.feed) |*f| {
+            for (f.items) |*it| {
+                if (!mediaIdsMatch(it.id, media_id)) continue;
+                if (!it.isWatched()) it.progress = fallback_prog;
+                it.watched = true;
+            }
+        }
+        if (self.home) |*h| {
+            for (h.rails) |*r| {
+                for (r.items) |*it| {
+                    if (!mediaIdsMatch(it.id, media_id)) continue;
+                    if (!it.isWatched()) it.setProgress(fallback_prog);
+                    it.watched = true;
+                }
+            }
+        }
+        const walls = [_]*?types.ConnectionWallData{ &self.wall.data, &self.wall.pending };
+        for (walls) |slot| {
+            const d = if (slot.*) |*d| d else continue;
+            for (d.items) |*it| {
+                if (!mediaIdsMatch(it.id, media_id)) continue;
+                const was = it.isWatched();
+                if (!was) it.progress = fallback_prog;
+                it.watched = true;
+                const now = it.isWatched();
+                if (now and !was) d.watched +|= 1;
+            }
+        }
+        for (self.trail[0..self.trail_len]) |*frame| {
+            if (frame.* == .detail and mediaIdsMatch(frame.detail.item.id, media_id)) {
+                if (!frame.detail.item.isWatched()) frame.detail.item.setProgress(fallback_prog);
+                frame.detail.item.watched = true;
             }
         }
     }

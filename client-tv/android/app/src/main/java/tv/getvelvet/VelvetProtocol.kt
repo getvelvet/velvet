@@ -1372,6 +1372,10 @@ object EnginePayloads {
             if (latestProgress != null) put("latest_progress", latestProgress)
         }
         .toString()
+
+    /** Target media ID for a movie playback watched echo: the played film itself, never a parent franchise. */
+    fun movieWatchedEchoTarget(context: PlayContext): String? =
+        if (context.effectiveWireKind == "movie") context.effectiveWireMediaId else null
 }
 
 /** `POST /api/v1/saved` answer. */
