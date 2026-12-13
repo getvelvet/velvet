@@ -266,6 +266,7 @@
     this.viewer = { id: null };
     this._homeSeq = 0;
     this._progressRevision = 0;
+    this._wsOpenRevision = 0;
     this._pendingProgress = Object.create(null);
     this._liveProgress = Object.create(null);
     this._nativeParts = Object.create(null);
@@ -623,6 +624,7 @@
     this._liveProgress = Object.create(null);
     this._nativeParts = Object.create(null);
     this._progressRevision = 0;
+    this._wsOpenRevision = 0;
     this.clearResponseCache();
   };
 
@@ -671,9 +673,19 @@
 
   function progressReceipt(live, season, episode) {
     var receipt = live && live[progressUnit(season, episode)];
-    if (receipt) return receipt;
+    if (receipt && receipt.row) return receipt;
     var row = indexedPosition(live, season, episode);
     return row && { row: row };
+  }
+
+  // A null row records a confirmed clear. An absent row keeps just the
+  // revision while a provisional position waits for a full receipt.
+  // Keep the last clear across Undo, which can restore an earlier clock.
+  function recordProgress(client, live, key, receipt) {
+    var previous = live[key];
+    receipt.revision = ++client._progressRevision;
+    receipt.cleared = receipt.row === null ? receipt.revision : previous && previous.cleared;
+    live[key] = receipt;
   }
 
   function receiptTime(receipt) {
@@ -703,8 +715,8 @@
     return (next.row.watched ? 1 : 0) - (current.row.watched ? 1 : 0);
   }
 
-  BrainClient.prototype._progressRead = function (detail, workId) {
-    var read = { revision: this._progressRevision, detail: !!detail, workId: workId };
+  BrainClient.prototype._progressRead = function (source, workId) {
+    var read = { revision: this._progressRevision, source: source, workId: workId };
     var self = this;
     return this.forViewer(function (raw) { return self._indexMediaFromRaw(raw, read); });
   };
@@ -718,24 +730,38 @@
     var key = progressUnit(season, episode);
     var current = live[key];
     var edit = progressEdit(live, season, episode);
+    var authoritative = read && (read.source === "home" || read.source === "detail");
+    var boundary = current && (incoming === null ? current.revision : current.cleared);
+    if ((boundary && (!read || read.revision < boundary)) || (edit && read && read.revision < edit.revision)) {
+      return current && current.row !== undefined ? current.row : indexedPosition(live, season, episode);
+    }
     if (edit && read) {
-      if (read.revision < edit.revision) {
-        // This read began before a mark, removal or Undo. Keep the current
-        // row, including one already restored by a newer season response.
-        return current ? current.row : indexedPosition(live, season, episode);
-      }
       // An aggregate rail can still be stale after a removal. A fresh
       // detail read or the next live receipt reconciles the affected scope.
-      if (read.detail || !incoming || compareReceiptTimes(incoming.last_played, edit.clearedAt) > 0) edit.pending = false;
-      if (edit.pending && !current) return null;
+      if (read.source === "detail" || !incoming || compareReceiptTimes(incoming.last_played, edit.clearedAt) > 0) edit.pending = false;
+      if (edit.pending && !(current && current.row)) return null;
     }
     var next = incoming && { row: incoming };
-    if (!current) {
+    if (!current || !current.row) {
+      if (current && current.row === null && !authoritative) return null;
       var stored = progressReceipt(live, season, episode);
-      return next && stored && compareProgress(stored, next) > 0 ? stored.row : incoming;
+      if (next && stored && compareProgress(stored, next) > 0) return stored.row;
+      if (current && next && authoritative) {
+        recordProgress(this, live, key, isFinite(Date.parse(receiptTime(next))) ? next : {});
+      }
+      return incoming;
+    }
+    // A removal missed on the socket has no receipt time. Only live Home
+    // (keyed by Brain's committed revision) and detail reads begun after
+    // this receipt and the last connection can establish an explicit null.
+    // Record the observation separately from edits so pending writes survive.
+    if (incoming === null && authoritative && read.revision >= this._wsOpenRevision) {
+      recordProgress(this, live, key, { row: null });
+      this.clearCachedHome();
+      return null;
     }
     if (next && compareProgress(next, current) > 0) {
-      live[key] = next;
+      recordProgress(this, live, key, next);
       return incoming;
     }
     return current.row;
@@ -814,19 +840,20 @@
       // that changed while the write was in flight.
       if (source === "local" && !isFinite(order) && (!previous || current.row !== previous.row)) return;
     }
+    recordProgress(this, live, key, next);
     var edit = progressEdit(live, progress.season, progress.episode);
     if (edit && edit.awaitingProgress) {
       // Undo on another screen broadcasts just the latest restored row.
       // Reads started during removal cannot erase the other episodes.
       edit.pending = false;
       edit.awaitingProgress = false;
-      edit.revision = ++this._progressRevision;
+      edit.revision = next.revision;
     }
-    live[key] = next;
     this._indexMediaItem({ id: progress.media_id, progress: progress });
     // Position-only Catch, a representative mark and an acknowledgement
     // with no clock or lower bound can be filled in by a fresh snapshot.
-    if (source === "catch" || source === "mark" || (source === "local" && !receiptTime(next))) delete live[key];
+    // Keep the revision so a null already in flight can't erase them.
+    if (source === "catch" || source === "mark" || (source === "local" && !receiptTime(next))) delete next.row;
   };
 
   BrainClient.prototype.watchedChanged = function (event) {
@@ -1417,7 +1444,7 @@
   BrainClient.prototype.getHomeRaw = function () {
     var self = this;
     var seq = ++this._homeSeq;
-    var index = this._progressRead();
+    var index = this._progressRead("home");
     return this.requestRaw("/api/v1/home").then(this.forViewer(function (txt) {
       if (seq !== self._homeSeq) return null;
       txt = index(txt);
@@ -1488,12 +1515,12 @@
   };
 
   BrainClient.prototype.getSeriesRaw = function (tmdbId) {
-    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId))).then(this._progressRead(true));
+    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId))).then(this._progressRead("detail"));
   };
 
   BrainClient.prototype.getSeasonRaw = function (tmdbId, season) {
     return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId)) + "/season/" +
-      encodeURIComponent(String(season))).then(this._progressRead(true));
+      encodeURIComponent(String(season))).then(this._progressRead("detail"));
   };
 
   BrainClient.prototype._fetchAllWorkUnits = function (workId, expectedTotal) {
@@ -1526,7 +1553,7 @@
 
   BrainClient.prototype.getWorkRaw = function (workIdOrOpts, fallbackMediaId) {
     var self = this;
-    var index = this._progressRead(true);
+    var index = this._progressRead("detail");
     var workId = 0;
     var mediaId = "";
     if (workIdOrOpts && typeof workIdOrOpts === "object") {
@@ -1564,7 +1591,7 @@
   };
 
   BrainClient.prototype.getWorkSeasonRaw = function (workId, seasonNumber, rootMediaId, partName) {
-    var index = this._progressRead(true, workId);
+    var index = this._progressRead("detail", workId);
     var wid = Number(workId || 0);
     if (wid <= 0) return Promise.reject(new Error("Invalid work_id"));
     var sn = Number(seasonNumber) > 0 ? Number(seasonNumber) : 1;
@@ -1585,7 +1612,7 @@
 
   BrainClient.prototype.getMedia = function (mediaId) {
     var self = this;
-    var read = { revision: this._progressRevision, detail: true };
+    var read = { revision: this._progressRevision, source: "detail" };
     return this.requestJson("/api/v1/media/" + encodeURIComponent(mediaId)).then(this.forViewer(function (data) {
       var item = (data && (data.item || data.media)) || data;
       self._indexMediaItem(item, read);
@@ -1934,6 +1961,7 @@
       ws.onopen = function () {
         if (gen !== self._wsGen) { ws.close(); return; }
         self.wsConnected = true;
+        self._wsOpenRevision = ++self._progressRevision;
         self._wsAttempt = 0;
         if (self.deviceProfile) {
           self.sendWsEvent({ type: "register_device", profile: self.deviceProfile });
