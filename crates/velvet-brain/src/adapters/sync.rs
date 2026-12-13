@@ -3,7 +3,7 @@
 //! outbound scrobble dispatch for media-server adapters.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -64,13 +64,15 @@ impl CatalogIdentity {
 /// alone cannot establish that it was indexed with the current credentials.
 #[derive(Default)]
 pub(super) struct ManualRetry {
-    published: Option<CatalogIdentity>,
+    // Each successful sync creates a distinct publication, even when a
+    // later server happens to report the same identity.
+    pub(super) published: Option<Arc<CatalogIdentity>>,
     pub(super) available: bool,
 }
 
 impl ManualRetry {
     pub(super) fn observe(&mut self, server: Option<&str>, resolved_user: Option<&str>) {
-        if let Some(CatalogIdentity::Server { id, user }) = &self.published
+        if let Some(CatalogIdentity::Server { id, user }) = self.published.as_deref()
             && (server != Some(id.as_str())
                 || (resolved_user.is_some() && resolved_user != user.as_deref()))
         {
@@ -81,7 +83,7 @@ impl ManualRetry {
     /// A probe can revoke an earlier publication. Only a successful sync
     /// can establish a new one, even if a later probe succeeds.
     pub(super) fn verify(&mut self, identity: Option<&CatalogIdentity>) {
-        if identity.is_none() || identity != self.published.as_ref() {
+        if identity.is_none() || identity != self.published.as_deref() {
             *self = Self::default();
         }
     }

@@ -345,19 +345,33 @@ impl AdapterRuntime {
         device_id: &str,
         generation: u64,
     ) -> Result<AdapterProbeResult, AdapterError> {
+        // A diagnostic can overlap a successful sync without changing the
+        // configuration generation. Its reply belongs to the old snapshot.
+        let snapshot = self.retry().published.clone();
+        let current = || {
+            let retry = self.retry();
+            (self.generation.load(Ordering::Acquire) == generation
+                && Arc::ptr_eq(snapshot.as_ref()?, retry.published.as_ref()?))
+            .then_some(retry)
+        };
         let observe = |server: Option<&str>, user: Option<&str>| {
-            let mut retry = self.retry();
-            if self.generation.load(Ordering::Acquire) == generation {
+            if let Some(mut retry) = current() {
                 retry.observe(server, user);
             }
         };
-        match self.secret.kind {
+        let result = match self.secret.kind {
             AdapterKind::Jellyfin => {
                 jellyfin::probe_observed(http, &self.secret, device_id, observe).await
             }
             AdapterKind::Plex => plex::probe_observed(http, &self.secret, device_id, observe).await,
             AdapterKind::Webdav => webdav::probe(http, &self.secret).await,
+        };
+        if result.is_err()
+            && let Some(mut retry) = current()
+        {
+            retry.verify(None);
         }
+        result
     }
 
     fn verify_retry(&self, generation: u64, identity: Option<&sync::CatalogIdentity>) {
@@ -591,12 +605,12 @@ impl AdaptersService {
             })
     }
 
+    fn configured_runtime(&self, id: &str) -> Option<Arc<AdapterRuntime>> {
+        self.runtimes.read().unwrap().get(id).cloned()
+    }
+
     pub fn configured(&self, id: &str) -> Option<AdapterSecret> {
-        self.runtimes
-            .read()
-            .unwrap()
-            .get(id)
-            .map(|rt| rt.secret.clone())
+        self.configured_runtime(id).map(|rt| rt.secret.clone())
     }
 
     fn enabled_runtime(&self, id: &str) -> Option<Arc<AdapterRuntime>> {
@@ -806,11 +820,6 @@ impl AdaptersService {
                 let probe = runtime
                     .probe_current(&self.http, &device_id, generation)
                     .await;
-                let identity = probe
-                    .as_ref()
-                    .ok()
-                    .and_then(|res| sync::CatalogIdentity::from_probe(secret.kind, res));
-                runtime.verify_retry(generation, identity.as_ref());
                 match probe {
                     Ok(res) => {
                         if res.server_version.is_some() {
@@ -1859,10 +1868,10 @@ async fn validate_adapter(
         ));
     }
 
-    let (id, secret) = match (req.id.as_deref(), req.url.as_deref()) {
+    let (id, probe) = match (req.id.as_deref(), req.url.as_deref()) {
         (Some(raw_id), None) => {
             let id = checked_adapter_id(raw_id)?;
-            let existing = state.adapters.configured(&id).ok_or_else(|| {
+            let existing = state.adapters.configured_runtime(&id).ok_or_else(|| {
                 coded_error(
                     StatusCode::NOT_FOUND,
                     "ADAPTER_NOT_FOUND",
@@ -1870,7 +1879,12 @@ async fn validate_adapter(
                     None,
                 )
             })?;
-            (Some(id), existing)
+            let device_id = state.adapters.device_id_for(&id);
+            let generation = existing.generation.load(Ordering::Acquire);
+            let probe = existing
+                .probe_current(&state.adapters.http, &device_id, generation)
+                .await;
+            (Some(id), probe)
         }
         (None, Some(raw_url)) => {
             let kind = req
@@ -1878,29 +1892,27 @@ async fn validate_adapter(
                 .ok_or_else(|| invalid_adapter("adapter kind is required"))?;
             let _ = AdapterUrl::parse(raw_url, NetworkScope::Public)
                 .map_err(|e| invalid_adapter(e.for_remote()))?;
+            let secret = AdapterSecret {
+                kind,
+                url: raw_url.trim().to_owned(),
+                token: req.token,
+                username: req.username,
+                password: req.password,
+                user_id: req.user_id,
+                ..Default::default()
+            };
+            let device_id = state.adapters.device_id_for("probe");
             (
                 None,
-                AdapterSecret {
-                    kind,
-                    url: raw_url.trim().to_owned(),
-                    token: req.token,
-                    username: req.username,
-                    password: req.password,
-                    user_id: req.user_id,
-                    ..Default::default()
-                },
+                adapter_impl(kind)
+                    .probe(&state.adapters.http, &secret, &device_id)
+                    .await,
             )
         }
         _ => return Err(invalid_adapter("send either id or kind + url")),
     };
 
-    let device_id = state
-        .adapters
-        .device_id_for(id.as_deref().unwrap_or("probe"));
-    match adapter_impl(secret.kind)
-        .probe(&state.adapters.http, &secret, &device_id)
-        .await
-    {
+    match probe {
         Ok(res) => Ok(Json(SetupAdapterValidateResponse {
             id,
             valid: true,

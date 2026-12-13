@@ -200,7 +200,11 @@ impl<'a> Publication<'a> {
             Arc::clone(&self.previous)
         };
         *self.runtime.retry() = ManualRetry {
-            published: self.catalog.take().filter(|_| !next.0.is_empty()),
+            published: self
+                .catalog
+                .take()
+                .filter(|_| !next.0.is_empty())
+                .map(Arc::new),
             available: false,
         };
         self.committed(next).await;

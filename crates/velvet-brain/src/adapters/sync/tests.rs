@@ -399,6 +399,94 @@ async fn changed_identity_retires_manual_retry_before_a_stalled_catalog_or_cance
 }
 
 #[tokio::test]
+async fn a_late_user_probe_cannot_revoke_the_next_publication() {
+    use axum::{Json, extract::State};
+    use serde_json::json;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let waiting = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let (signal, release) = (waiting.clone(), resume.clone());
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let (signal, release) = (signal.clone(), release.clone());
+        async move {
+            match uri.path() {
+                "/System/Info" => Json(json!({"Id":"fixture"})),
+                "/Users/Me" => {
+                    signal.notify_one();
+                    release.notified().await;
+                    Json(json!({"Id":"other-viewer"}))
+                }
+                path if path.ends_with("/Views") => Json(json!({"Items":[]})),
+                path => panic!("unexpected diagnostic path {path}"),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_dir, state) = brain().await;
+    let (mut config, mut scope) = configure(&state);
+    config.url = format!("http://{addr}/");
+    config.allow_private_network = true;
+    config.token = Some("fixture".into());
+    scope.scope_key = crate::adapters::compute_scope_key(&config);
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), config)].into());
+    let rows = [item(&state, "film", 0)];
+    let uid = &rows[0].variants[0].variant.variant_uid;
+    index(&state, &scope, &rows).await.unwrap();
+    let probe = state.adapters.describe_all(&state.db, true);
+    tokio::pin!(probe);
+    tokio::select! {
+        _ = &mut probe => panic!("probe should be waiting for the old user"),
+        _ = waiting.notified() => {},
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no user lookup"),
+    }
+    // A new successful sync using this same configured runtime wins over
+    // both the old probe's intermediate observation and its final reply.
+    index(&state, &scope, &rows).await.unwrap();
+    resume.notify_one();
+    probe.await;
+    fail_catalog(&state).await;
+    assert!(
+        state
+            .adapters
+            .load_selection(&state.db, uid, true)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // A new explicit Check of the saved connection observes the changed
+    // user again. This time it is authoritative for the latest publication.
+    resume.notify_one();
+    let Ok(Json(result)) = crate::adapters::validate_adapter(
+        State(state.clone()),
+        Ok(Json(velvet_proto::SetupAdapterValidateRequest {
+            id: Some(ADAPTER.to_owned()),
+            ..Default::default()
+        })),
+    )
+    .await
+    else {
+        panic!("saved adapter check failed")
+    };
+    assert!(result.valid);
+    assert!(
+        state
+            .adapters
+            .load_selection(&state.db, uid, true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn changed_credentials_or_server_require_a_fresh_publication_before_retry() {
     let (_dir, state) = brain().await;
     let (mut config, scope) = configure(&state);
