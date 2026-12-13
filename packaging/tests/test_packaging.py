@@ -262,6 +262,16 @@ class TestGenerateManifests(unittest.TestCase):
             ])
             self.assertEqual(rc, gen.EXIT_DOWNGRADE)
 
+            rc_distinct = gen.main([
+                "--tag", "v0.1.9",
+                "--checksums", str(sums),
+                "--out", str(root / "out_distinct"),
+                "--targets", "homebrew",
+                "--verify-no-downgrade", str(existing),
+                "--downgrade-exit-code", str(gen.EXIT_DOWNGRADE_DISTINCT),
+            ])
+            self.assertEqual(rc_distinct, gen.EXIT_DOWNGRADE_DISTINCT)
+
             existing_scoop = root / "velvet.json"
             existing_scoop.write_text(json.dumps({"version": "0.3.0"}) + "\n", encoding="utf-8")
             gen.verify_no_downgrade(existing_scoop, gen.parse_tag("v0.3.0"))
@@ -279,6 +289,39 @@ class TestGenerateManifests(unittest.TestCase):
                 "--verify-no-downgrade", str(existing_scoop),
             ])
             self.assertEqual(rc_scoop, gen.EXIT_DOWNGRADE)
+
+            rc_scoop_distinct = gen.main([
+                "--tag", "v0.2.9",
+                "--checksums", str(sums),
+                "--out", str(root / "out_scoop_distinct"),
+                "--targets", "scoop",
+                "--verify-no-downgrade", str(existing_scoop),
+                "--downgrade-exit-code", str(gen.EXIT_DOWNGRADE_DISTINCT),
+            ])
+            self.assertEqual(rc_scoop_distinct, gen.EXIT_DOWNGRADE_DISTINCT)
+
+            # Manual re-publication of v0.3.0 against an existing v0.3.0 Scoop manifest succeeds.
+            rc_repub = gen.main([
+                "--tag", "v0.3.0",
+                "--checksums", str(sums),
+                "--out", str(root / "out_scoop_repub"),
+                "--targets", "scoop",
+                "--verify-no-downgrade", str(existing_scoop),
+                "--downgrade-exit-code", str(gen.EXIT_DOWNGRADE_DISTINCT),
+            ])
+            self.assertEqual(rc_repub, 0)
+
+            # Argparse usage errors still exit 2 and never collide with --downgrade-exit-code 10.
+            for bad_argv in (
+                ["--tag", "v0.3.0", "--unknown-flag"],
+                ["--tag", "v0.3.0", "--checksums", str(sums), "--out", str(root / "out_bad"), "--downgrade-exit-code", "2"],
+                ["--tag", "v0.3.0", "--checksums", str(sums), "--out", str(root / "out_bad"), "--downgrade-exit-code", "0"],
+                ["--tag", "v0.3.0", "--checksums", str(sums), "--out", str(root / "out_bad"), "--downgrade-exit-code", "126"],
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    gen.main(bad_argv)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertNotEqual(ctx.exception.code, gen.EXIT_DOWNGRADE_DISTINCT)
 
             bad_scoop = root / "bad.json"
             bad_scoop.write_text('{"name": "velvet"}\n', encoding="utf-8")

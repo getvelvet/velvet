@@ -12,7 +12,8 @@ Design invariants:
   - Strict SHA256SUMS.txt validation (rejects malformed lines, duplicates,
     case collisions, path separators, NULs, and missing required assets).
   - Proper SemVer 2.0.0 parsing and optional downgrade protection for tap bumps
-    (exits with code 2 when --verify-no-downgrade detects a downgrade/prerelease).
+    (exits with code 2 by default, or --downgrade-exit-code 3..125 such as 10 to
+    separate downgrade skips from argparse usage exit code 2).
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ LICENSE_SPDX = "AGPL-3.0-only"
 WINGET_MANIFEST_VERSION = "1.28.0"
 
 EXIT_DOWNGRADE = 2
+EXIT_DOWNGRADE_DISTINCT = 10
 
 MAX_CHECKSUMS_BYTES = 64 * 1024
 MAX_CHECKSUMS_LINES = 256
@@ -536,6 +538,18 @@ def generate(
     return written
 
 
+def _parse_downgrade_exit_code(raw: str) -> int:
+    try:
+        code = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer exit code: {raw!r}") from exc
+    if not (3 <= code <= 125):
+        raise argparse.ArgumentTypeError(
+            "downgrade exit code must be between 3 and 125 (avoiding 0, 1, and argparse exit 2)"
+        )
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Generate deterministic Homebrew, Scoop, and WinGet manifests from SHA256SUMS.txt."
@@ -559,7 +573,19 @@ def main(argv: list[str] | None = None) -> int:
         "--verify-no-downgrade",
         type=pathlib.Path,
         default=None,
-        help="Existing Homebrew Formula/velvet.rb or Scoop bucket/velvet.json path; exit 2 if --tag would downgrade it",
+        help=(
+            "Existing Homebrew Formula/velvet.rb or Scoop bucket/velvet.json path; "
+            "exit with --downgrade-exit-code (default: 2) if --tag would downgrade it"
+        ),
+    )
+    ap.add_argument(
+        "--downgrade-exit-code",
+        type=_parse_downgrade_exit_code,
+        default=EXIT_DOWNGRADE,
+        help=(
+            "Exit code for --verify-no-downgrade skips "
+            "(default: 2 for legacy callers; pass 3..125 such as 10 to separate from argparse exit 2)"
+        ),
     )
     args = ap.parse_args(argv)
     if args.validate_tag:
@@ -587,7 +613,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     except DowngradeError as exc:
         print(f"downgrade: {exc}", file=sys.stderr)
-        return EXIT_DOWNGRADE
+        return args.downgrade_exit_code
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

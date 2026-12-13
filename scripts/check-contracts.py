@@ -780,29 +780,44 @@ def check_linux_abi_and_packaging_contract() -> None:
     # `always()` is required because `release` depends on optional skipped jobs (`docker-source`),
     # which causes GitHub Actions' implicit `success()` to skip downstream jobs unless `always()`
     # plus explicit `needs.meta.result == 'success' && needs.release.result == 'success'` is used.
-    tap_job = jobs["homebrew-tap"]
     expected_tap_if = (
         "always() && needs.meta.result == 'success' && needs.release.result == 'success' "
         "&& needs.meta.outputs.publish == 'true' && needs.meta.outputs.prerelease == 'false'"
     )
-    if (tap_job.get("if") or "").strip() != expected_tap_if:
-        raise AssertionError(f"unexpected homebrew-tap job condition: {tap_job.get('if')!r}")
-    tap_blob = json.dumps(tap_job)
-    for tok in ("secrets.HOMEBREW_TAP_TOKEN", "--verify-no-downgrade", "sha256sum --check --strict HOMEBREW_SUMS.txt"):
-        if tok not in tap_blob:
-            raise AssertionError(f"homebrew-tap job missing safety token: {tok!r}")
-    if "--ignore-missing" in tap_blob:
-        raise AssertionError("homebrew-tap must not use sha256sum --ignore-missing")
-
-    scoop_job = jobs["scoop-bucket"]
-    if (scoop_job.get("if") or "").strip() != expected_tap_if:
-        raise AssertionError(f"unexpected scoop-bucket job condition: {scoop_job.get('if')!r}")
-    scoop_blob = json.dumps(scoop_job)
-    for tok in ("secrets.SCOOP_BUCKET_TOKEN", "--verify-no-downgrade", "sha256sum --check --strict SCOOP_SUMS.txt"):
-        if tok not in scoop_blob:
-            raise AssertionError(f"scoop-bucket job missing safety token: {tok!r}")
-    if "--ignore-missing" in scoop_blob:
-        raise AssertionError("scoop-bucket must not use sha256sum --ignore-missing")
+    for job_name, token_name, sums_name in (
+        ("homebrew-tap", "secrets.HOMEBREW_TAP_TOKEN", "HOMEBREW_SUMS.txt"),
+        ("scoop-bucket", "secrets.SCOOP_BUCKET_TOKEN", "SCOOP_SUMS.txt"),
+    ):
+        pkg_job = jobs[job_name]
+        if (pkg_job.get("if") or "").strip() != expected_tap_if:
+            raise AssertionError(f"unexpected {job_name} job condition: {pkg_job.get('if')!r}")
+        pkg_blob = json.dumps(pkg_job)
+        pkg_runs = "\n".join(
+            s.get("run", "") for s in pkg_job.get("steps", []) if isinstance(s, dict)
+        )
+        if token_name not in pkg_blob:
+            raise AssertionError(f"{job_name} job missing safety token: {token_name!r}")
+        for tok in (
+            "--verify-no-downgrade",
+            "--downgrade-exit-code 10",
+            '[[ "$gen_rc" -eq 10 ]]',
+            f"sha256sum --check --strict {sums_name}",
+        ):
+            if tok not in pkg_runs:
+                raise AssertionError(f"{job_name} job missing safety token: {tok!r}")
+        if '[[ "$gen_rc" -eq 2 ]]' in pkg_runs:
+            raise AssertionError(f"{job_name} must not treat exit code 2 (argparse usage error) as a downgrade skip")
+        if "--ignore-missing" in pkg_runs:
+            raise AssertionError(f"{job_name} must not use sha256sum --ignore-missing")
+        src_steps = [
+            s for s in pkg_job.get("steps", [])
+            if isinstance(s, dict) and s.get("name") == "Checkout velvet source"
+        ]
+        if len(src_steps) != 1 or (src_steps[0].get("with") or {}).get("ref") != "${{ github.sha }}":
+            raise AssertionError(
+                f"{job_name} 'Checkout velvet source' must use ref: '${{{{ github.sha }}}}' "
+                "so manual re-publication of older tags runs the active workflow's helper script"
+            )
 
     if re.search(r"git\s+push\b[^\n]*(?:\s-f\b|--force|\s\+\S)", release):
         raise AssertionError("release.yml must never force-push to package manager repos")

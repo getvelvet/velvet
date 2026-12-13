@@ -2263,11 +2263,13 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Checkout the running workflow SHA so manual re-publication of older tags always
+      # runs the helper script matching this workflow's CLI flags and downgrade semantics.
       - name: Checkout velvet source
         if: steps.gate.outputs.enabled == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.meta.outputs.ref }}
+          ref: ${{ github.sha }}
           path: src
           persist-credentials: false
 
@@ -2328,10 +2330,11 @@ jobs:
             --out out \
             --repo "$GITHUB_REPOSITORY" \
             --targets homebrew \
-            --verify-no-downgrade tap/Formula/velvet.rb
+            --verify-no-downgrade tap/Formula/velvet.rb \
+            --downgrade-exit-code 10
           gen_rc=$?
           set -e
-          if [[ "$gen_rc" -eq 2 ]]; then
+          if [[ "$gen_rc" -eq 10 ]]; then
             echo "::notice::Skipping Homebrew tap bump: $TAG is older than existing tap/Formula/velvet.rb."
             exit 0
           elif [[ "$gen_rc" -ne 0 ]]; then
@@ -2389,11 +2392,13 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Checkout the running workflow SHA so manual re-publication of older tags always
+      # runs the helper script matching this workflow's CLI flags and downgrade semantics.
       - name: Checkout velvet source
         if: steps.gate.outputs.enabled == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.meta.outputs.ref }}
+          ref: ${{ github.sha }}
           path: src
           persist-credentials: false
 
@@ -2441,10 +2446,11 @@ jobs:
             --out out \
             --repo "$GITHUB_REPOSITORY" \
             --targets scoop \
-            --verify-no-downgrade bucket/bucket/velvet.json
+            --verify-no-downgrade bucket/bucket/velvet.json \
+            --downgrade-exit-code 10
           gen_rc=$?
           set -e
-          if [[ "$gen_rc" -eq 2 ]]; then
+          if [[ "$gen_rc" -eq 10 ]]; then
             echo "::notice::Skipping Scoop bucket bump: $TAG is older than existing bucket/bucket/velvet.json."
             exit 0
           elif [[ "$gen_rc" -ne 0 ]]; then
