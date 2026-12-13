@@ -377,32 +377,38 @@ impl VelvetDb {
         &self,
         keys: &[(String, i64)],
     ) -> Result<HashMap<(String, i64), ReleaseFactsRow>> {
-        let (wanted, hashes) = normalize_keys(keys);
-        if hashes.is_empty() {
+        let lookup = EvidenceKeys::new(keys);
+        if lookup.hashes.is_empty() {
             return Ok(HashMap::new());
         }
         let rows = {
             let conn = self.lock_conn().await?;
-            query_in_chunks(&conn, &SELECT_FACTS_SQL, &[], &hashes, &[])
+            query_in_chunks(&conn, &SELECT_FACTS_SQL, &[], &lookup.hashes, &[])
                 .await
                 .context("failed to read release facts")?
         };
-        let mut out = HashMap::with_capacity(wanted.len());
+        let mut out: HashMap<FileKey, ReleaseFactsRow> =
+            HashMap::with_capacity(lookup.wanted.len());
         for row in rows {
-            let Some(key) = wanted_key(&row, &wanted, "release_facts") else {
-                continue;
-            };
-            match row_to_facts(&row) {
-                Ok(facts) => {
-                    out.insert(key, facts);
+            for key in lookup.requested(&row) {
+                match row_to_facts(&row) {
+                    Ok(facts) => {
+                        // Prefer hex on equal timestamps regardless of query order.
+                        if out.get(&key).is_none_or(|old| {
+                            (facts.probed_at, facts.info_hash.len())
+                                > (old.probed_at, old.info_hash.len())
+                        }) {
+                            out.insert(key, facts);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "skipping malformed release_facts row")
+                    }
                 }
-                Err(err) => tracing::warn!(
-                    info_hash = %key.0,
-                    file_idx = key.1,
-                    error = %err,
-                    "skipping malformed release_facts row"
-                ),
             }
+        }
+        for ((hash, _), row) in &mut out {
+            row.info_hash.clone_from(hash);
         }
         Ok(out)
     }
@@ -467,33 +473,46 @@ impl VelvetDb {
         device_model: &str,
         keys: &[(String, i64)],
     ) -> Result<HashMap<(String, i64), ReleaseOutcomeRow>> {
-        let (wanted, hashes) = normalize_keys(keys);
-        if hashes.is_empty() {
+        let lookup = EvidenceKeys::new(keys);
+        if lookup.hashes.is_empty() {
             return Ok(HashMap::new());
         }
         let model = [Value::Text(normalize_device_model(device_model))];
         let rows = {
             let conn = self.lock_conn().await?;
-            query_in_chunks(&conn, &SELECT_OUTCOMES_SQL, &model, &hashes, &[])
+            query_in_chunks(&conn, &SELECT_OUTCOMES_SQL, &model, &lookup.hashes, &[])
                 .await
                 .context("failed to read release outcomes")?
         };
-        let mut out = HashMap::with_capacity(wanted.len());
+        let mut out: HashMap<FileKey, ReleaseOutcomeRow> =
+            HashMap::with_capacity(lookup.wanted.len());
         for row in rows {
-            let Some(key) = wanted_key(&row, &wanted, "release_outcome") else {
-                continue;
-            };
-            match row_to_outcome(&row) {
-                Ok(outcome) => {
-                    out.insert(key, outcome);
+            for key in lookup.requested(&row) {
+                let mut next = match row_to_outcome(&row) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "skipping malformed release_outcome row");
+                        continue;
+                    }
+                };
+                if let Some(old) = out.get_mut(&key) {
+                    // Counts are disjoint. The most recent row owns gauges and
+                    // last-error metadata, which cannot be replayed from totals.
+                    if (next.updated_at, next.info_hash.len())
+                        > (old.updated_at, old.info_hash.len())
+                    {
+                        std::mem::swap(&mut next, old);
+                    }
+                    old.plays_ok = old.plays_ok.saturating_add(next.plays_ok);
+                    old.decoder_fails = old.decoder_fails.saturating_add(next.decoder_fails);
+                    old.network_fails = old.network_fails.saturating_add(next.network_fails);
+                } else {
+                    out.insert(key, next);
                 }
-                Err(err) => tracing::warn!(
-                    info_hash = %key.0,
-                    file_idx = key.1,
-                    error = %err,
-                    "skipping malformed release_outcome row"
-                ),
             }
+        }
+        for ((hash, _), row) in &mut out {
+            row.info_hash.clone_from(hash);
         }
         Ok(out)
     }
@@ -733,41 +752,81 @@ async fn query_in_chunks(
     Ok(out)
 }
 
-/// Normalize and deduplicate lookup keys: the exact `(hash, idx)` set wanted plus the
-/// distinct hashes (first-seen order) to bind. Blank hashes are dropped.
-fn normalize_keys(keys: &[(String, i64)]) -> (HashSet<(String, i64)>, Vec<String>) {
-    let mut wanted = HashSet::with_capacity(keys.len());
-    let mut hashes = Vec::with_capacity(keys.len());
-    let mut seen = HashSet::with_capacity(keys.len());
-    for (hash, idx) in keys {
-        let hash = normalize_info_hash(hash);
-        if hash.is_empty() {
-            continue;
-        }
-        if seen.insert(hash.clone()) {
-            hashes.push(hash.clone());
-        }
-        wanted.insert((hash, *idx));
-    }
-    (wanted, hashes)
+type FileKey = (String, i64);
+
+/// Facts and playback outcomes describe the same file even when an addon
+/// spells its BTIH differently. Query both forms in the same batch and
+/// project only the requested keys. Cache rows keep their provider spelling.
+struct EvidenceKeys {
+    hashes: Vec<String>,
+    wanted: HashSet<FileKey>,
+    aliases: HashMap<String, String>,
 }
 
-/// The row's `(info_hash, file_idx)` when it was asked for. Lookups bind whole hashes, so a
-/// release with several probed files can return rows for indexes nobody requested.
-fn wanted_key(
-    row: &Row,
-    wanted: &HashSet<(String, i64)>,
-    table: &'static str,
-) -> Option<(String, i64)> {
-    match (row.get::<String>(0), row.get::<i64>(1)) {
-        (Ok(hash), Ok(idx)) => Some((hash, idx)).filter(|key| wanted.contains(key)),
-        _ => {
-            tracing::warn!(
-                table,
-                "skipping row with a malformed info_hash/file_idx key"
-            );
-            None
+impl EvidenceKeys {
+    fn new(keys: &[FileKey]) -> Self {
+        let mut wanted = HashSet::with_capacity(keys.len());
+        let mut hashes = Vec::with_capacity(keys.len());
+        let mut seen = HashSet::with_capacity(keys.len());
+        let mut aliases = HashMap::new();
+        for (hash, idx) in keys {
+            let hash = normalize_info_hash(hash);
+            if hash.is_empty() {
+                continue;
+            }
+            if seen.insert(hash.clone()) {
+                hashes.push(hash.clone());
+                if let Some(other) = alternate_btih(&hash) {
+                    hashes.push(other.clone());
+                    seen.insert(other.clone());
+                    aliases.insert(hash.clone(), other.clone());
+                    aliases.insert(other, hash.clone());
+                }
+            }
+            wanted.insert((hash, *idx));
         }
+        Self {
+            hashes,
+            wanted,
+            aliases,
+        }
+    }
+
+    /// Each stored row contributes at most once per requested spelling. The
+    /// SQL query binds whole hashes, so other files from a pack are skipped.
+    fn requested(&self, row: &Row) -> impl Iterator<Item = FileKey> {
+        let keys = match (row.get::<String>(0), row.get::<i64>(1)) {
+            (Ok(hash), Ok(idx)) => {
+                let other = self.aliases.get(&hash).map(|alias| (alias.clone(), idx));
+                [Some((hash, idx)), other]
+            }
+            _ => {
+                tracing::warn!("skipping release row with a malformed info_hash/file_idx key");
+                [None, None]
+            }
+        };
+        keys.into_iter()
+            .flatten()
+            .filter(|key| self.wanted.contains(key))
+    }
+}
+
+fn alternate_btih(hash: &str) -> Option<String> {
+    use data_encoding::{BASE32_NOPAD, HEXLOWER};
+    match hash.len() {
+        40 => Some(
+            BASE32_NOPAD
+                .encode(&HEXLOWER.decode(hash.as_bytes()).ok()?)
+                .to_ascii_lowercase(),
+        ),
+        32 => Some(
+            HEXLOWER.encode(
+                &BASE32_NOPAD
+                    .decode(hash.to_ascii_uppercase().as_bytes())
+                    .ok()?,
+            ),
+        ),
+        _ => None,
     }
 }
 
@@ -1546,6 +1605,48 @@ mod tests {
                 .await
                 .is_err()
         );
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn evidence_joins_btih_spellings_once_per_file_and_model() {
+        let (db, path) = test_db("btih-evidence").await;
+        let hex = "abcdef0123456789abcdef0123456789abcdef01";
+        let base32 = "vpg66ajdivtytk6n54asgrlhrgv433yb";
+        let mut old = full_facts(hex, 0);
+        old.probed_at = t0();
+        let mut newer = full_facts(base32, 0);
+        newer.probed_at = t0() + Duration::seconds(9);
+        db.upsert_release_facts(&old).await.unwrap();
+        db.upsert_release_facts(&newer).await.unwrap();
+        for (hash, model, index) in [
+            (hex, "Fire", 0),
+            (base32, "Fire", 0),
+            (hex, "Cast", 0),
+            (hex, "Fire", 1),
+        ] {
+            let mut failure = report(hash, model, PlaybackOutcomeKind::DecoderError, t0());
+            failure.file_idx = index;
+            db.record_release_outcome(&failure).await.unwrap();
+        }
+        let keys = [
+            (hex.to_owned(), 0),
+            (base32.to_owned(), 0),
+            (hex.to_owned(), 0),
+        ];
+        for requested in [&keys[..1], &keys[1..2], &keys[..]] {
+            let facts = db.release_facts(requested).await.unwrap();
+            let outcomes = db.release_outcomes("Fire", requested).await.unwrap();
+            assert_eq!(facts.len(), requested.len().min(2));
+            assert_eq!(outcomes.len(), facts.len());
+            for key in requested {
+                assert_eq!(facts[key].probed_at, newer.probed_at);
+                assert_eq!(outcomes[key].decoder_fails, 2);
+                assert_eq!(outcomes[key].info_hash, key.0);
+                assert_eq!(facts[key].info_hash, key.0);
+            }
+        }
         drop(db);
         cleanup(&path);
     }

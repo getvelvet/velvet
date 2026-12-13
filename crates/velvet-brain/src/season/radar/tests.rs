@@ -752,6 +752,38 @@ async fn unknown_tracks_do_not_hide_other_language_conflicts_in_radar_or_playbac
 }
 
 #[tokio::test]
+async fn base32_probes_cannot_hide_the_screens_decoder_veto() {
+    let (_dir, b) = brain().await;
+    let mut r = request(0);
+    let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[0])).await;
+    let base32 = "vpg66ajdivtytk6n54asgrlhrgv433yb";
+    b.db.upsert_release_facts(&facts(base32, 0, 0))
+        .await
+        .unwrap();
+    check(&b, &o, &r, Exact, State::Ready).await;
+    for _ in 0..2 {
+        b.db.record_release_outcome(&OutcomeReport {
+            info_hash: base32.into(),
+            file_idx: 0,
+            device_model: "AFTDCT31".into(),
+            kind: PlaybackOutcomeKind::DecoderError,
+            ttff_ms: None,
+            drops_per_min: None,
+            error_code: None,
+            at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    }
+    for policy in [Exact, Balanced, Flexible] {
+        check(&b, &o, &r, policy, State::Waiting).await;
+    }
+    r.device_id = Some("cast".into());
+    check(&b, &o, &r, Exact, State::Ready).await;
+}
+
+#[tokio::test]
 async fn verified_audio_subtitle_and_playback_vetoes_always_win_over_quality() {
     let (_dir, b) = brain().await;
     let mut r = request(0);

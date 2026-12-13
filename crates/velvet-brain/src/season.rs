@@ -155,7 +155,7 @@ impl Context {
             .flatten()
             .map(|idx| (hash.to_owned(), idx))
             .collect();
-        let facts = evidence::file_facts(state, &keys).await.ok()?;
+        let facts = state.db.release_facts(&keys).await.ok()?;
         let fact = keys
             .iter()
             .filter_map(|key| facts.get(key))

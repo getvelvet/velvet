@@ -382,7 +382,7 @@ pub(super) async fn assess(
         title_tokens: crate::release_tokens(&request.title).collect(),
     };
     let keys: Vec<_> = obs.files.iter().flat_map(|f| f.keys(request)).collect();
-    let facts = crate::season::evidence::file_facts(state, &keys).await?;
+    let facts = state.db.release_facts(&keys).await?;
     let outcomes = if device.model.trim().is_empty() {
         HashMap::new()
     } else {
