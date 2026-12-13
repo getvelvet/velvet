@@ -774,7 +774,7 @@
     // Catch supplies only a position. It cannot reopen a completed
     // episode already confirmed by a timestamped season receipt. A later
     // dated playback report can still establish a genuine rewatch.
-    if (provisional && current && current.watched && isFinite(Date.parse(current.last_played))) return;
+    if (provisional === "catch" && current && current.watched && isFinite(Date.parse(current.last_played))) return;
     if (current && supersedesProgress(current, progress)) return;
     var edit = progressEdit(live, progress.season, progress.episode);
     if (edit && edit.awaitingProgress) {
@@ -799,7 +799,7 @@
     var live = this._liveProgress[this._progressTitle(event.media_id)];
     var marked = live && live[progressUnit(event.season, event.episode)];
     this.clearProgress(event.media_id, season, episode, event.watched, marked && marked.last_played);
-    if (event.watched && marked && marked.watched) this.indexProgress(marked, true);
+    if (event.watched && marked && marked.watched) this.indexProgress(marked, "mark");
   };
 
   BrainClient.prototype.clearProgress = function (mediaId, season, episode, watched, lastPlayed) {
@@ -1763,7 +1763,7 @@
       delete self._pendingProgress[key];
       if (ack && ack.applied === true) {
         self.indexProgress({ media_id: body.media_id, season: body.season, episode: body.episode,
-          position_secs: body.position_secs, percent: body.percent, watched: body.watched }, true);
+          position_secs: body.position_secs, percent: body.percent, watched: body.watched }, "local");
       }
       return ack;
     });

@@ -4918,7 +4918,7 @@
         player.setYielded(true);
         if (typeof ev.position_secs === "number" && isFinite(ev.position_secs) && ev.position_secs >= 0) {
           brain.indexProgress({ media_id: player.mediaId, season: player.season, episode: player.episode,
-            position_secs: ev.position_secs }, true);
+            position_secs: ev.position_secs }, "catch");
         }
         requestFrame();
       }

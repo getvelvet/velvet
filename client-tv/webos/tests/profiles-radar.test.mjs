@@ -731,6 +731,21 @@ test("a normalized anime completion wins in either event order and across aliase
   }
 });
 
+test("a confirmed local rewatch can resume before the socket echoes its new receipt", async () => {
+  for (const id of ["series:42", "tv:42", "anime:42", "movie:42"]) {
+    const { start, brain, server, handleWsEvent, executeCommand, requests } = shell(sam);
+    const unit = id.startsWith("movie") ? { media_id: id } : { media_id: id, season: 1, episode: 1 };
+    await start();
+    server.route = req => req.path === "progress" && response({ applied: true });
+    handleWsEvent({ type: "watch_progress", viewer_id: sam, progress: { ...unit, position_secs: 1068,
+      duration_secs: 1200, watched: true, last_played: "2026-12-01T12:00:00Z" } });
+    await brain.postProgress({ ...unit, playback_id: "rewatch", position_secs: 315, percent: 26, watched: false });
+    executeCommand({ cmd: "play_media", ...unit });
+    await flush();
+    assert.equal(requests("streams/play")[0].body.start_secs, 315, id);
+  }
+});
+
 test("Undo succeeds when its original removal echo follows the HTTP response", async () => {
   for (const receiptFirst of [true, false]) {
     const { start, brain, server, handleWsEvent, executeCommand, actions } = shell(sam);
