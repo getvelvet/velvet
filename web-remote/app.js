@@ -32,7 +32,7 @@
   const nextEpisodeLabel = $("next-episode-label");
   const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
-  /** device_id -> { id, name, model, online, screen, nowPlaying, receivedAt } */
+  /** device_id -> { id, name, model, online, roomRev, screen, nowPlaying, receivedAt } */
   const devices = new Map();
   let preferredDeviceId = readPreference("velvet.device");
   let selectedId = preferredDeviceId;
@@ -736,6 +736,7 @@
   let lastMessageAt = 0;
   let socketStartedAt = 0;
   let socketProbeTimer = 0;
+  let rejoiningRoom = false;
 
   const isLive = () => socket !== null && socket.readyState === WebSocket.OPEN;
   const networkUsable = () => document.visibilityState === "visible" && navigator.onLine !== false;
@@ -834,6 +835,7 @@
       if (connecting === attempt) connecting = null;
     }
     socket = next;
+    rejoiningRoom = initialRoom !== "devices";
 
     next.addEventListener("open", () => {
       if (socket !== next) return;
@@ -1057,11 +1059,19 @@
       return;
     }
     if (event.type !== "device_list" || !Array.isArray(event.devices)) return;
+    const reconnected = rejoiningRoom;
+    rejoiningRoom = false;
+    const epoch = profiles.epoch;
     const listed = new Set();
     for (const entry of event.devices) {
       if (!entry || !entry.device_id) continue;
       listed.add(entry.device_id);
+      // Room revisions restart with the Brain. Within one connection, equal
+      // revisions still carry playback ticks, but older snapshots are stale.
+      const roomRev = positiveInt(entry.room_rev) || 0;
+      if (!reconnected && roomRev < (devices.get(entry.device_id)?.roomRev || 0)) continue;
       upsert(entry.device_id, {
+        roomRev,
         name: entry.name || "TV",
         model: entry.model || "",
         online: entry.online === true,
@@ -1097,6 +1107,9 @@
       diagnosticsData.devices = diagnosticsData.devices.filter((d) => !d?.device_id || listed.has(d.device_id));
     }
     render();
+    // A different viewer already cleared the rails and reloaded Browse.
+    // In the same room we may have missed a Radar change while disconnected.
+    if (reconnected && epoch === profiles.epoch && (radar.supported || radar.pending || radar.error)) onRadarChanged();
     if (!profiles.device && !profiles.list && profiles.supported !== false && !profiles.failed) refreshProfiles();
     if (initialRoom === "devices") {
       initialRoom = "profiles";
@@ -3027,9 +3040,9 @@
     haptic(14);
     const fields = playFields(target);
     if (!fields.media_id) return false;
-    // Guard the room this action came from, even when Watch Here is playing
-    // for somebody else. JSON carries the raw id, including temporary names.
-    if (profiles.supported) fields.viewer_id = profiles.id;
+    // The device list already identifies the viewer, even before the first
+    // roster succeeds. Only a known pre-profile Brain needs the legacy shape.
+    if (profiles.supported !== false) fields.viewer_id = profiles.id;
     refreshTvLabels();
     // The active TV just changed under the viewer's thumb: the label they read
     // may have named the old one. Ask for a second, informed tap.
@@ -3103,7 +3116,7 @@
 
   // Text shared from another app is only read for a link. Plain prose waits
   // for an explicit Search, so it is never forwarded as `?q=` on its own.
-  let sharedPending = false;
+  let sharedInput = null; // "prefilled" until explicit Search, "submitted" if waiting for the first room
   let initialRoom = "devices";
 
   // The URL is scrubbed and the sheet shown immediately, but the first
@@ -3111,14 +3124,17 @@
   function bindInitialShare() {
     if (initialRoom !== "profiles" || profiles.pending) return;
     initialRoom = "ready";
-    if (sharedPending && $("search-sheet").open && looksLikeThrowInput(searchInput.value)) runSearch();
+    if (!sharedInput || !$("search-sheet").open) return;
+    if (sharedInput === "submitted") sharedInput = null;
+    else if (!looksLikeThrowInput(searchInput.value)) return;
+    runSearch();
   }
 
   function openSearch(prefill = null) {
     openSheet($("search-sheet"));
     if (typeof prefill === "string") {
       searchInput.value = prefill;
-      sharedPending = true;
+      sharedInput = "prefilled";
       searchInput.blur();
       if (looksLikeThrowInput(prefill)) {
         if (initialRoom === "ready") scheduleSearch(0);
@@ -3129,7 +3145,7 @@
       }
       return;
     }
-    sharedPending = false;
+    sharedInput = null;
     searchInput.focus();
     searchInput.select();
   }
@@ -3142,6 +3158,7 @@
 
   function scheduleSearch(delay = SEARCH_DEBOUNCE_MS) {
     clearTimeout(searchTimer);
+    if (sharedInput && initialRoom !== "ready") return;
     searchTimer = setTimeout(runSearch, delay);
   }
 
@@ -3411,7 +3428,7 @@
         // Not a link after all (the brain decides): search the words instead,
         // unless they were shared in, which waits for an explicit Search.
         hideThrow();
-        if (sharedPending) clearResults("No link in that. Tap Search to look it up by name.");
+        if (sharedInput) clearResults("No link in that. Tap Search to look it up by name.");
         else runTextSearch(input);
         return;
       }
@@ -3509,7 +3526,7 @@
   });
 
   searchInput.addEventListener("input", () => {
-    sharedPending = false;
+    sharedInput = null;
     // Older requests are for text that is gone; retire them before the debounce.
     searchAbort?.abort();
     searchAbort = null;
@@ -3519,8 +3536,13 @@
   });
   $("search-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    sharedPending = false;
-    scheduleSearch(0);
+    if (sharedInput && initialRoom !== "ready") {
+      sharedInput = "submitted";
+      clearResults("Searching…");
+    } else {
+      sharedInput = null;
+      scheduleSearch(0);
+    }
     searchInput.blur(); // drop the keyboard so the results are visible
   });
   $("search-retry").addEventListener("click", () => {
@@ -4054,6 +4076,13 @@
     return chip;
   }
 
+  function workDetailPath() {
+    // A shared alias can resolve to the last cour watched. A Radar arrival
+    // already names the work whose heading, Saved state and Up Next we need.
+    return detail.hint.workId ? `/api/v1/works/${detail.hint.workId}`
+      : `/api/v1/works/by-media/${encodeURIComponent(detail.title.mediaId)}`;
+  }
+
   async function loadTitleDetail(gen, signal) {
     const title = detail.title;
     if (title.kind === "movie") {
@@ -4073,7 +4102,7 @@
       && tmdbIdOf(detail.hint.mediaId || title.mediaId) !== null;
     if ((title.kind === "anime" || title.workId || detail.hint.workId) && !pinnedTmdb) {
       try {
-        const work = await getJson(`/api/v1/works/by-media/${encodeURIComponent(title.mediaId)}`, signal);
+        const work = await getJson(workDetailPath(), signal);
         if (gen !== detail.gen) return;
         applyWorkDetail(work);
         return;
@@ -4741,8 +4770,9 @@
     radar.dirty = false;
     radar.reading++;
     radar.pending = null;
-    loadRadar();
+    const read = loadRadar();
     if (app.dataset.mode === "browse") loadContinue({ refreshRadar: false });
+    return read;
   }
 
   function loadRadar() {
@@ -4882,33 +4912,39 @@
     setAttr(button, "aria-label", saved ? `Saved. Remove ${title.title} from Saved` : `Save ${title.title} for later`);
   }
 
+  let savedWrite = null;
+
+  function removeFromSavedFeed(matches) {
+    if (!browse.feed?.startsWith("saved_")) return;
+    // The page being fetched may still contain this work, including under
+    // another alias. Keep unrelated tiles and the current pagination intact.
+    browse.savedRemovals?.push(matches);
+    const grid = $("browse-grid");
+    let removed = false;
+    for (const li of [...grid.children]) {
+      if (matches(li.dataset.id, Number(li.dataset.workId))) {
+        li.remove();
+        removed = true;
+      }
+    }
+    if (removed && !grid.children.length) {
+      setText($("browse-status"), "Nothing saved here yet. Tap Save on any title to keep it here.");
+    }
+  }
+
   function applySavedChanged(event) {
     const mediaId = cleanString(event?.media_id);
     if (!mediaId || typeof event?.saved !== "boolean") return;
     const matches = savedMatcher(event);
     const saved = event.saved;
+    if (savedWrite && matches(savedWrite.title.mediaId, savedWrite.title.workId)) savedWrite.observed = saved;
     if (detail.title && matches(detail.title.mediaId, detail.title.workId)) {
       detail.savedOverride = saved;
       detail.title.saved = saved;
       renderTitleSaved();
     }
-    if (browse.feed?.startsWith("saved_")) {
-      if (!saved) {
-        const grid = $("browse-grid");
-        let removed = false;
-        for (const li of [...grid.children]) {
-          if (matches(li.dataset.id, Number(li.dataset.workId))) {
-            li.remove();
-            removed = true;
-          }
-        }
-        if (removed && !grid.children.length) {
-          setText($("browse-status"), "Nothing saved here yet. Tap Save on any title to keep it here.");
-        }
-      } else {
-        loadFeed(browse.feed);
-      }
-    }
+    if (!saved) removeFromSavedFeed(matches);
+    else if (browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
     return matches;
   }
 
@@ -4920,13 +4956,14 @@
     const prev = title.saved === true;
     const gen = detail.gen;
     const saved = !prev;
+    const radarRead = radar.reading;
+    const write = { title, observed: null };
+    savedWrite = write;
     haptic();
     detail.savedOverride = saved;
     title.saved = saved;
     renderTitleSaved();
-    if (!saved && browse.feed?.startsWith("saved_")) {
-      applySavedChanged({ media_id: title.mediaId, work_id: title.workId, saved: false });
-    }
+    if (!saved) removeFromSavedFeed(savedMatcher({ media_id: title.mediaId, work_id: title.workId }));
     try {
       const result = await postSaved({
         media_id: title.mediaId,
@@ -4935,13 +4972,30 @@
         saved,
         ...(title.workId ? { work_id: title.workId } : {}),
       });
-      if (!saved) removeRadarItem(savedMatcher({
-        media_id: title.mediaId, canonical_key: result?.canonical_key, work_id: title.workId,
-      }));
+      // The socket can deliver our removal and a subsequent enrollment from
+      // another phone before this response. Never replay the older removal.
+      if (savedWrite !== write || (write.observed !== null && write.observed !== saved)) return;
+      if (!saved && write.observed === null) {
+        const key = { media_id: title.mediaId, canonical_key: result?.canonical_key, work_id: title.workId };
+        const matches = savedMatcher(key);
+        // A reconnect can miss both Saved events. If a Radar read overlapped
+        // our POST, only a read after its reply can confirm a new enrollment.
+        const enrolled = () => radar.items.some((row) => matches(row.media_id, row.work_id));
+        if (radarRead !== radar.reading && (radar.pending || enrolled())) {
+          await onRadarChanged();
+          if (savedWrite !== write || write.observed !== null) return;
+          if (radar.supported && !radar.pending && !radar.error && enrolled()) {
+            applySavedChanged({ ...key, saved: true });
+            return;
+          }
+        }
+        removeFromSavedFeed(matches);
+        removeRadarItem(matches);
+      }
       toast(saved ? "Saved for later" : "Removed from Saved");
-      if (saved && browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
+      if (saved && write.observed === null && browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
     } catch {
-      if (epoch !== profiles.epoch) return;
+      if (epoch !== profiles.epoch || write.observed !== null) return;
       if (gen === detail.gen && detail.title?.saved === saved) {
         detail.savedOverride = prev;
         detail.title.saved = prev;
@@ -4950,6 +5004,7 @@
       if (browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
       toast("Couldn’t update Saved");
     } finally {
+      if (savedWrite === write) savedWrite = null;
       if (epoch === profiles.epoch) $("title-saved").disabled = false;
     }
   }
@@ -5086,7 +5141,7 @@
         if (gen !== detail.gen || !titleSheet.open) return;
         showSeriesNextUp(res?.next_up);
       } else if (detail.mode === "work") {
-        const work = await getJson(`/api/v1/works/by-media/${encodeURIComponent(detail.title.mediaId)}`);
+        const work = await getJson(workDetailPath());
         if (gen !== detail.gen || !titleSheet.open) return;
         showWorkNextUp(work?.next_up);
       }
@@ -5903,6 +5958,7 @@
     hasMore: false,
     gen: 0,
     abort: null,
+    savedRemovals: null,
     selection: new Map(), // section -> { groupKey, chipId }
     scrollY: 0,
   };
@@ -6330,6 +6386,7 @@
     // Off, or too late for any film: say so, and offer the short list instead.
     browse.abort?.abort();
     browse.gen++;
+    browse.savedRemovals = null;
     browse.feed = null;
     browse.hasMore = false;
     $("browse-more").hidden = true;
@@ -6471,6 +6528,8 @@
     const abort = new AbortController();
     browse.abort = abort;
     const gen = ++browse.gen;
+    const removed = feed.startsWith("saved_") ? [] : null;
+    browse.savedRemovals = removed;
     const page = append ? browse.page + 1 : 1;
     browse.feed = feed;
     const grid = $("browse-grid");
@@ -6503,7 +6562,8 @@
       const nowMins = minutesOfDay(new Date());
       const tiles = (Array.isArray(res?.items) ? res.items : [])
         .map((item) => ({ item, title: titleFromItem(item) }))
-        .filter(({ title }) => title && !seen.has(title.mediaId) && seen.add(title.mediaId));
+        .filter(({ title }) => title && !removed?.some((matches) => matches(title.mediaId, title.workId))
+          && !seen.has(title.mediaId) && seen.add(title.mediaId));
       const nodes = tiles.map(({ item, title }) => gridTile(title, tonightReason(feed, item, nowMins), null, feed.startsWith("saved_")));
       if (append) grid.append(...nodes);
       else grid.replaceChildren(...nodes);
@@ -6528,6 +6588,7 @@
       };
     } finally {
       if (gen === browse.gen) {
+        browse.savedRemovals = null;
         grid.removeAttribute("aria-busy");
         delete grid.dataset.loading;
         if (grid.style) grid.style.minHeight = "";
@@ -15617,6 +15678,7 @@
       watch.startGen += 1;
       watch.busy = false;
     }
+    const startGen = watch.startGen;
     const session = watch.session;
     if (!session) {
       endWatch({ keepGen });
@@ -15625,6 +15687,9 @@
     const position = titleTime();
     pauseVideo({ report: false });
     await reportProgress();
+    // A replacement start stops this same session before opening its own.
+    // Let that newer stop finish the release without cancelling its start.
+    if (watch.startGen !== startGen) return;
     apiJson(watchPath(session, "/release"), {
       method: "POST",
       body: { position_secs: position },
@@ -16568,7 +16633,7 @@
     hideThrow();
     Object.assign(searchView, { query: "", items: [], hops: [], painted: false });
     if (!keepShare) {
-      sharedPending = false;
+      sharedInput = null;
       searchInput.value = "";
       clearResults(SEARCH_HINT);
       if ($("search-sheet").open) $("search-sheet").close();
@@ -16610,6 +16675,7 @@
     radar.items = [];
     radar.home = [];
     radar.pending = null;
+    savedWrite = null;
     $("title-saved").disabled = false;
     radar.error = false;
     radar.reading++;
@@ -16617,6 +16683,7 @@
     radar.dirty = false;
     browse.abort?.abort();
     browse.gen++;
+    browse.savedRemovals = null;
     browse.loaded = false;
     browse.categories = [];
     browse.feed = null;
@@ -16653,7 +16720,7 @@
     if (profiles.device !== room) profiles.list = null;
     profiles.device = room;
     profiles.id = id;
-    const keepShare = sharedPending && $("search-sheet").open
+    const keepShare = sharedInput && $("search-sheet").open
       && (initialRoom === "devices" || (initialRoom === "profiles" && Boolean(roster)));
     clearPersonalViews(keepShare);
     if (!roster && profiles.supported !== false) refreshProfiles();
@@ -16794,6 +16861,9 @@
     for (const id of ["profile-save", "profile-default", "profile-delete", "profile-proceed"]) $(id).disabled = true;
     try {
       const data = await apiJson(`/api/v1/profiles${path}`, { method: "POST", body, includeSetupToken: false, timeoutMs: 10000 });
+      // A completed import retires a phone-local name even if its editor's
+      // room has since changed. Keep the UI callback scoped to that room.
+      if (body.import_legacy && data?.id) removeViewer(body.legacy_name || body.name);
       // The selection or legacy import can produce a device_list before
       // the HTTP ack. Never accept an older ack after switching away and back.
       const selected = path === "/select" && profiles.device === body.device_id
@@ -16809,7 +16879,7 @@
     }
   }
 
-  function selectProfile(profile, { stopTv = false, stopPhone = null } = {}) {
+  function selectProfile(profile, { stopTv = false, stopPhoneGen = null } = {}) {
     const device = activeDevice();
     if (!device?.online || profiles.busy || profiles.failed) return;
     const id = profile.id;
@@ -16820,13 +16890,15 @@
     // A catch can outlive the TV's audience. Switching back to that viewer
     // must keep the phone's lease so Send Back can finish the handoff.
     const phone = watch.session || watch.opening;
-    const interrupt = phone && viewerIdFor(phone.audience) !== id ? phone : null;
+    // The start generation survives opening, first frame and session updates.
+    // Consent follows that one play, never a replacement started while waiting.
+    const interruptGen = phone && viewerIdFor(phone.audience) !== id ? watch.startGen : null;
     const ask = (tv) => confirmProfileChange(
       `Switch to ${profile.name}?`,
-      `Playback will stop on ${[interrupt && "this phone", tv && device.name].filter(Boolean).join(" and ")}. Progress stays with the current viewer.`,
-      "Stop and switch", () => selectProfile(profile, { stopTv: tv, stopPhone: interrupt }),
+      `Playback will stop on ${[interruptGen !== null && "this phone", tv && device.name].filter(Boolean).join(" and ")}. Progress stays with the current viewer.`,
+      "Stop and switch", () => selectProfile(profile, { stopTv: tv, stopPhoneGen: interruptGen }),
     );
-    if ((device.nowPlaying && !stopTv) || (interrupt && interrupt !== stopPhone)) return ask(stopTv || Boolean(device.nowPlaying));
+    if ((device.nowPlaying && !stopTv) || (interruptGen !== null && interruptGen !== stopPhoneGen)) return ask(stopTv || Boolean(device.nowPlaying));
     haptic();
     return profileWrite("/select", {
       device_id: device.id,
@@ -16836,7 +16908,8 @@
     }, async (data) => {
       if (!acceptProfiles(data)) throw new Error("Invalid profile selection");
       $("audience-sheet").close();
-      if (interrupt && watch.session === interrupt) await stopWatching();
+      if (interruptGen !== null && watch.startGen === interruptGen && watch.session
+          && viewerIdFor(watch.session.audience) !== id) await stopWatching();
     }, (err) => {
       if (err.status === 409 && err.body?.error === "playback_active" && !stopTv) return ask(true);
       if (err.body?.error === "stop_unconfirmed") return toast(`${device.name} hasn’t confirmed the stop. Try again.`);
@@ -16944,7 +17017,6 @@
       ...choices,
     }, async (profile) => {
       if (!profile?.id) throw new Error("No profile");
-      if (edit.legacy) removeViewer(edit.legacy);
       if (profiles.editing === edit) $("profile-editor").close();
       // Creating or importing a viewer never switches the TV implicitly.
       await refreshProfiles();
