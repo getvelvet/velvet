@@ -69,7 +69,9 @@ play the file.
 Check the title or **Saved** for progress. **Likely** means Velvet inferred
 some details, for example from other episodes in the same release.
 **Confirmed** requires measured picture and track evidence for every file.
-Only confirmed matches for this viewer and TV appear in **Newly Ready** on
+When two plans meet your matching setting, Velvet favors a confirmed plan
+over one with inferred details. Among equally reliable plans it favors a
+single release. Only confirmed matches for this viewer and TV appear in **Newly Ready** on
 Home. Dismiss an arrival or let Velvet record at least 30 seconds of playback
 to clear it. Stopping monitoring keeps the title in Saved. Removing it from
 Saved stops monitoring.

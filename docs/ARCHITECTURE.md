@@ -110,7 +110,11 @@ The Brain omits query strings from request spans. Configure reverse proxies to o
 
 ### Viewer context and automatic playback
 
-Read `GET /api/v1/profiles?device_id=…` to learn the room’s `active_id`.
+Read `GET /api/v1/profiles?device_id=…` for the room’s `active_id` and
+`room_rev`. The two values describe the same room snapshot. On a live
+connection, ignore older room revisions. A playback tick at the same
+revision can update position without changing the viewer. Start from a
+fresh room list after reconnecting because revisions reset on restart.
 On personal requests send `X-Velvet-Device` with the room ID and
 `X-Velvet-Profile` with the expected viewer ID. Brain uses the room to
 choose the viewer. If the viewer changes, handle `409 profile_changed` by
