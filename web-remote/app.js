@@ -14428,6 +14428,7 @@
   function queueWatchSeek(target) {
     if (!watchMedia) return;
     watchMedia.seekVersion++;
+    watchMedia.sample = null;
     watch.pendingSeek = target;
     watch.feeder?.seeking(target);
     if (watchMedia.metadata) pointVideoAt(target);
@@ -14562,8 +14563,29 @@
     armStallTimer(media);
   }
 
+  // A progress position can jump on Catch, a timeline correction or a
+  // seek. Count elapsed playback only between adjacent moving frames.
+  function sampleWatchTime(media) {
+    const previous = media.sample;
+    const position = watchVideo.currentTime;
+    if (!media.wantPlay || watchVideo.paused || watchVideo.seeking ||
+        watch.pendingSeek !== null || !Number.isFinite(position)) {
+      media.sample = null;
+      return;
+    }
+    const now = performance.now();
+    media.sample = { now, position };
+    if (!previous || !watch.claimed) return;
+    const elapsed = (now - previous.now) / 1000;
+    const step = position - previous.position;
+    if (elapsed > 0 && elapsed <= 5 && step > 0 && step <= 5) {
+      watch.watchedSecs += Math.min(step, elapsed);
+    }
+  }
+
   function watchProgress() {
     const media = watchMedia;
+    if (media) sampleWatchTime(media);
     if (!media?.wantPlay || watch.pendingSeek !== null || watchVideo.seeking) return;
     const at = watchVideo.currentTime;
     if (Math.abs(at - media.lastTime) < 0.05) return;
@@ -15523,6 +15545,7 @@
     watch.claimed = false;
     watch.movedWhileClaiming = null;
     watch.seq = 0;
+    watch.watchedSecs = 0;
     watch.mutQueue = [];
     watch.mutRunning = false;
     watch.mutPlayIntent = null;
@@ -15657,6 +15680,7 @@
       audience: session.audience,
       bookmark,
     });
+    if (body.viewer_id !== "guest") body.watched_secs = watch.watchedSecs;
     const run = () =>
       apiJson("/api/v1/progress", { method: "POST", body, includeSetupToken: false, timeoutMs: 8000 })
         .then((reply) => {
@@ -17420,6 +17444,7 @@
   });
   watchVideo.textTracks?.addEventListener?.("addtrack", () => applySubs());
   watchVideo.addEventListener("seeking", () => {
+    if (watchMedia) watchMedia.sample = null;
     if (!watchMedia?.metadata || watchMedia.resuming || watchMedia.failed) return;
     const time = watchVideo.currentTime;
     if (watchMedia.internalSeek !== null && Math.abs(time - watchMedia.internalSeek) < 0.05) return;
@@ -17428,7 +17453,9 @@
   watchVideo.addEventListener("seeked", () => {
     if (!watchMedia) return;
     watchMedia.internalSeek = null;
+    watchMedia.sample = null;
     applyPendingSeek();
+    sampleWatchTime(watchMedia);
     pokeSubtitles({ sought: true });
     awaitWatchFrame();
   });
@@ -17449,6 +17476,7 @@
     if (!watchMedia?.resuming && !watchVideo.paused) setPlayIntent(true);
   });
   watchVideo.addEventListener("waiting", () => {
+    if (watchMedia) watchMedia.sample = null;
     clearTimeout(watch.holdTimer);
     watch.holdTimer = setTimeout(() => {
       if (watch.session && !watch.hold) setHold("Loading…");
@@ -17461,6 +17489,7 @@
     setPlayIntent(true);
     watch.pausedAt = 0;
     applyPendingSeek();
+    sampleWatchTime(watchMedia);
     clearTimeout(watch.holdTimer);
     if (watch.hold === "Loading…" || watch.hold === "Getting it ready…" || watch.hold === "Tap play to start" || watch.hold.startsWith("Playing on ")) setHold("");
     if (watch.session) setMediaSession(watch.session);
@@ -17472,6 +17501,7 @@
     scheduleHudHide();
   });
   watchVideo.addEventListener("pause", () => {
+    if (watchMedia) watchMedia.sample = null;
     if (watchVideo.paused) setPlayIntent(false);
     watch.pausedAt = Date.now();
     setMediaSessionPlaybackState("paused");

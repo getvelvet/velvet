@@ -921,6 +921,35 @@ async function caught(routes, options) {
   return harness;
 }
 
+test("Watch Here measures active time for Radar across Catch, pause, seek and resume", async () => {
+  let now = 0;
+  const { video, sent } = await caught(catchRoutes(), { globals: { performance: { now: () => now } } });
+  const play = seconds => {
+    video.paused = false;
+    video.dispatch("playing");
+    for (let i = 0; i < seconds; i++) {
+      now += 1000;
+      video.currentTime += 1;
+      video.dispatch("timeupdate");
+    }
+    video.paused = true;
+    video.dispatch("pause");
+  };
+  play(27);
+  await settle();
+  const report = () => sent("/api/v1/progress").at(-1).body;
+  assert.equal(report().watched_secs, 27);
+  assert.ok(report().position_secs > 4000);
+  now += 20_000;
+  video.currentTime += 30;
+  video.dispatch("seeking");
+  video.dispatch("seeked");
+  video.dispatch("timeupdate");
+  play(4);
+  await settle();
+  assert.equal(report().watched_secs, 31);
+});
+
 test("Watch here: the row tells the truth, buffers at pos−5s and pauses the TV only after the phone's first frame", async () => {
   const { remote, calls, video, sent } = watchRemote(catchRoutes());
   await remote.api.connect();

@@ -197,7 +197,7 @@
       if (!self.active) return;
       var t = isFinite(v.currentTime) ? v.currentTime : 0;
       var dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
-      if (!v.paused && !self.buffering) {
+      if (!v.paused && !v.seeking && !self.buffering) {
         var delta = t - self._lastTickPos;
         if (delta > 0 && delta <= 5.0) {
           self._sustainedSecs += delta;
@@ -790,6 +790,7 @@
       event_seq: this._eventSeq,
       playback_id: this.playbackId || undefined,
       playback_stopped: !!stopped,
+      watched_secs: guest ? undefined : this._sustainedSecs,
       lease_id: this.leaseId || undefined
     }, !!keepalive, this.viewer);
     if (receipt && typeof receipt.then === "function") receipt.then(function (ack) {

@@ -117,6 +117,7 @@ struct Play {
     key: PlayheadKey,
     kind: MediaKind,
     started: Instant,
+    watched_secs: Option<f64>,
     observed_secs: f64,
     last_position: f64,
     last_elapsed: Duration,
@@ -125,7 +126,19 @@ struct Play {
 
 impl Play {
     /// Never infer a sustained start from a single seek or resume offset.
-    fn sustained(&mut self, progress: &WatchProgress) -> bool {
+    fn sustained(&mut self, progress: &WatchProgress, watched_secs: Option<f64>) -> bool {
+        // Current players measure continuous playback on their own clocks.
+        // Once present, never let a missing sample or an Undo substitute
+        // changes in the scrubber position for active viewing time.
+        if let Some(secs) = watched_secs {
+            let previous = self.watched_secs.replace(secs);
+            return secs.is_finite()
+                && secs >= MIN_PLAY.as_secs_f64()
+                && previous.is_some_and(|old| old >= 0. && old <= secs);
+        }
+        if self.watched_secs.is_some() {
+            return false;
+        }
         let elapsed = self.started.elapsed();
         let step = progress.position_secs - self.last_position;
         let interval = elapsed.saturating_sub(self.last_elapsed);
@@ -135,7 +148,9 @@ impl Play {
         // They fall silent on pause. Never credit an unobserved gap,
         // including a paused seek followed by a single terminal report.
         const REPORT_GRACE: Duration = Duration::from_secs(22);
-        if interval <= REPORT_GRACE && step > 0. && step <= interval.as_secs_f64() * 2. + 1. {
+        if step < 0. || step > interval.as_secs_f64() * 1.1 + 1. {
+            self.observed_secs = 0.;
+        } else if interval <= REPORT_GRACE && step > 0. {
             // A stall on one tick and a seek on the next must not offset
             // each other. Credit only time with corresponding movement.
             self.observed_secs += step.min(interval.as_secs_f64());
@@ -258,6 +273,7 @@ impl Worker {
         viewer: &str,
         progress: &WatchProgress,
         arrival: Option<Arrival>,
+        watched_secs: Option<f64>,
     ) {
         let mut plays = self.plays.lock().unwrap();
         if plays.len() >= MAX_PENDING_PLAYS
@@ -273,6 +289,7 @@ impl Worker {
             key: PlayheadKey::of_progress(viewer, progress),
             kind: progress.kind,
             started: Instant::now(),
+            watched_secs,
             observed_secs: 0.,
             last_position: progress.position_secs,
             last_elapsed: Duration::ZERO,
@@ -376,6 +393,7 @@ impl BrainState {
         viewer: &str,
         progress: &WatchProgress,
         stopped: bool,
+        watched_secs: Option<f64>,
     ) -> Result<()> {
         if pid.is_empty()
             || pid.len() > 64
@@ -394,7 +412,7 @@ impl BrainState {
                 }
                 // A stop can be the first report to cross both thresholds.
                 // A lone terminal report, or a seek followed by a stop, cannot.
-                let pending = if play.sustained(progress) {
+                let pending = if play.sustained(progress, watched_secs) {
                     play.arrival.clone()
                 } else {
                     None
@@ -417,7 +435,8 @@ impl BrainState {
                 .db
                 .radar_play_arrival(progress, Utc::now().timestamp() - FRESH)
                 .await?;
-            self.radar.start_play(pid, viewer, progress, arrival);
+            self.radar
+                .start_play(pid, viewer, progress, arrival, watched_secs);
             return Ok(());
         };
         // A failed write leaves the play eligible for the next progress packet.
@@ -1295,22 +1314,22 @@ mod tests {
                 ..play.clone()
             };
             state
-                .radar_progress(pid, EVERYONE, &wrong, false)
+                .radar_progress(pid, EVERYONE, &wrong, false, None)
                 .await
                 .unwrap();
             assert!(!eligible(pid));
         }
         state
-            .radar_progress("bail", EVERYONE, &play, false)
+            .radar_progress("bail", EVERYONE, &play, false, None)
             .await
             .unwrap();
         state
-            .radar_progress("bail", EVERYONE, &play, true)
+            .radar_progress("bail", EVERYONE, &play, true, None)
             .await
             .unwrap();
         assert!(!eligible("bail"));
         state
-            .radar_progress("old", EVERYONE, &play, false)
+            .radar_progress("old", EVERYONE, &play, false, None)
             .await
             .unwrap();
         assert!(eligible("old"));
@@ -1320,13 +1339,13 @@ mod tests {
         advance("old", 15);
         play.position_secs += 15.;
         state
-            .radar_progress("old", EVERYONE, &play, false)
+            .radar_progress("old", EVERYONE, &play, false, None)
             .await
             .unwrap();
         advance("old", 16);
         play.position_secs += 16.;
         state
-            .radar_progress("old", EVERYONE, &play, false)
+            .radar_progress("old", EVERYONE, &play, false, None)
             .await
             .unwrap();
         assert!(
@@ -1336,12 +1355,12 @@ mod tests {
         assert!(state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
 
         state
-            .radar_progress("ok", EVERYONE, &play, false)
+            .radar_progress("ok", EVERYONE, &play, false, None)
             .await
             .unwrap();
         play.position_secs = 990.;
         state
-            .radar_progress("ok", EVERYONE, &play, false)
+            .radar_progress("ok", EVERYONE, &play, false, None)
             .await
             .unwrap();
         assert!(eligible("ok"), "a seek is not sustained playback");
@@ -1351,13 +1370,13 @@ mod tests {
         advance("ok", 15);
         play.position_secs += 15.;
         state
-            .radar_progress("ok", EVERYONE, &play, false)
+            .radar_progress("ok", EVERYONE, &play, false, None)
             .await
             .unwrap();
         advance("ok", 16);
         play.position_secs += 16.;
         state
-            .radar_progress("ok", "profile:other", &play, false)
+            .radar_progress("ok", "profile:other", &play, false, None)
             .await
             .unwrap();
         let other = WatchProgress {
@@ -1365,12 +1384,12 @@ mod tests {
             ..play.clone()
         };
         state
-            .radar_progress("ok", EVERYONE, &other, false)
+            .radar_progress("ok", EVERYONE, &other, false, None)
             .await
             .unwrap();
         assert!(eligible("ok"));
         state
-            .radar_progress("ok", EVERYONE, &play, false)
+            .radar_progress("ok", EVERYONE, &play, false, None)
             .await
             .unwrap();
         assert!(!eligible("ok"));
@@ -1384,13 +1403,13 @@ mod tests {
         publish().await;
         play.position_secs = 15.;
         state
-            .radar_progress("seek", EVERYONE, &play, false)
+            .radar_progress("seek", EVERYONE, &play, false, None)
             .await
             .unwrap();
         advance("seek", 31);
         play.position_secs = 25.;
         state
-            .radar_progress("seek", EVERYONE, &play, false)
+            .radar_progress("seek", EVERYONE, &play, false, None)
             .await
             .unwrap();
         state
@@ -1403,7 +1422,7 @@ mod tests {
             .started -= Duration::from_secs(1);
         play.position_secs = 55.;
         state
-            .radar_progress("seek", EVERYONE, &play, true)
+            .radar_progress("seek", EVERYONE, &play, true, None)
             .await
             .unwrap();
         assert!(
@@ -1415,19 +1434,19 @@ mod tests {
         // the paused player and exits without resuming.
         play.position_secs = 15.;
         state
-            .radar_progress("paused", EVERYONE, &play, false)
+            .radar_progress("paused", EVERYONE, &play, false, None)
             .await
             .unwrap();
         advance("paused", 5);
         play.position_secs = 20.;
         state
-            .radar_progress("paused", EVERYONE, &play, false)
+            .radar_progress("paused", EVERYONE, &play, false, None)
             .await
             .unwrap();
         advance("paused", 31);
         play.position_secs = 65.;
         state
-            .radar_progress("paused", EVERYONE, &play, true)
+            .radar_progress("paused", EVERYONE, &play, true, None)
             .await
             .unwrap();
         assert!(state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
@@ -1438,7 +1457,47 @@ mod tests {
                 advance("stalled", secs);
             }
             state
-                .radar_progress("stalled", EVERYONE, &play, position == 47.)
+                .radar_progress("stalled", EVERYONE, &play, position == 47., None)
+                .await
+                .unwrap();
+        }
+        assert!(state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
+
+        // The same scrubber position can mean a fresh play, a long pause
+        // followed by a seek, or a rewatch. Prefer the player clock.
+        for counter in [false, true] {
+            let pid = if counter { "reported" } else { "legacy" };
+            for (secs, position, active) in [
+                (0, 15., 15.),
+                (11, 26., 26.),
+                (4, 12., 27.),
+                (1, 13., 28.),
+                (20, 43., 28.),
+            ] {
+                if secs > 0 {
+                    advance(pid, secs);
+                }
+                play.position_secs = position;
+                state
+                    .radar_progress(
+                        pid,
+                        EVERYONE,
+                        &play,
+                        position == 43.,
+                        counter.then_some(active),
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert!(state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
+        }
+        for (secs, position) in [(0, 15.), (12, 27.), (20, 57.)] {
+            if secs > 0 {
+                advance("short-pause", secs);
+            }
+            play.position_secs = position;
+            state
+                .radar_progress("short-pause", EVERYONE, &play, position == 57., None)
                 .await
                 .unwrap();
         }
@@ -1450,7 +1509,7 @@ mod tests {
                 p.started = Instant::now() - Duration::from_secs_f64(position - 15.);
             }
             state
-                .radar_progress("terminal", EVERYONE, &play, false)
+                .radar_progress("terminal", EVERYONE, &play, false, None)
                 .await
                 .unwrap();
         }
@@ -1464,16 +1523,43 @@ mod tests {
             .started = Instant::now() - Duration::from_secs(35);
         play.position_secs = 50.;
         state
-            .radar_progress("terminal", "another", &play, true)
+            .radar_progress("terminal", "another", &play, true, None)
             .await
             .unwrap();
         assert!(eligible("terminal"));
         assert!(state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
         state
-            .radar_progress("terminal", EVERYONE, &play, true)
+            .radar_progress("terminal", EVERYONE, &play, true, None)
             .await
             .unwrap();
         assert!(!eligible("terminal"));
+        assert!(!state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
+
+        state.db.stop_monitor(&key).await.unwrap();
+        assert!(state.db.monitor_title(&key, &request).await.unwrap());
+        publish().await;
+        play.position_secs = 700.;
+        state
+            .radar_progress("clock", EVERYONE, &play, false, Some(15.))
+            .await
+            .unwrap();
+        advance("clock", 15);
+        play.position_secs += 15.;
+        state
+            .radar_progress("clock", EVERYONE, &play, false, Some(15.))
+            .await
+            .unwrap();
+        advance("clock", 16);
+        play.position_secs += 16.;
+        state
+            .radar_progress("clock", EVERYONE, &play, false, None)
+            .await
+            .unwrap();
+        assert!(state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
+        state
+            .radar_progress("clock", EVERYONE, &play, true, Some(31.))
+            .await
+            .unwrap();
         assert!(!state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
     }
 }

@@ -152,6 +152,33 @@ test("D4-02: StarfishPlayer._reportProgress sends RFC 3339 last_played string (n
   assert.ok(!Number.isNaN(Date.parse(posted[0].last_played)));
 });
 
+test("Radar sees actual LG playback time rather than the resumed position or a paused seek", () => {
+  const reports = [];
+  const handlers = {};
+  const video = { currentTime: 700, duration: 1800, paused: false, style: {},
+    addEventListener(name, cb) { handlers[name] = cb; } };
+  const player = new StarfishPlayer({ video,
+    brain: { postProgress: body => reports.push(body) } });
+  Object.assign(player, { mediaId: "movie:42", active: true, buffering: false, _lastTickPos: 700 });
+  const advance = seconds => {
+    for (let i = 0; i < seconds; i++) { video.currentTime++; handlers.timeupdate(); }
+  };
+  advance(15);
+  player._reportProgress(false, false);
+  advance(12);
+  video.paused = true;
+  handlers.pause();
+  player.seekTo(757);
+  handlers.timeupdate();
+  player._reportProgress(true, false);
+  assert.deepEqual(reports.map(r => r.watched_secs), [15, 27, 27]);
+  assert.equal(reports.at(-1).position_secs, 757);
+  video.paused = false;
+  advance(4);
+  player._reportProgress(true, false);
+  assert.equal(reports.at(-1).watched_secs, 31);
+});
+
 // ---------------- D4-04 (WS wire contracts) ----------------
 
 test("D4-04: buildDeviceStatePayload matches velvet_proto::RemoteEvent::DeviceState when idle and playing", () => {

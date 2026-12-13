@@ -558,6 +558,9 @@ pub(crate) struct ProgressReport {
     pub device_id: Option<String>,
     #[serde(default)]
     pub playback_stopped: bool,
+    /// Cumulative active viewing for this playback, excluding seeks and pauses.
+    #[serde(default)]
+    pub watched_secs: Option<f64>,
     #[serde(default)]
     pub lease_id: Option<uuid::Uuid>,
 }
@@ -1123,7 +1126,13 @@ pub(crate) async fn progress(
                 && let Some(pid) = probe_playback.as_deref().map(str::trim)
                 && let Err(error) = velvet_db::viewer::scope(
                     viewer_id.clone(),
-                    state.radar_progress(pid, &viewer_id, &progress, report.playback_stopped),
+                    state.radar_progress(
+                        pid,
+                        &viewer_id,
+                        &progress,
+                        report.playback_stopped,
+                        report.watched_secs,
+                    ),
                 )
                 .await
             {
