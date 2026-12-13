@@ -767,14 +767,20 @@
     return current.row;
   };
 
-  BrainClient.prototype._indexMediaItem = function (item, read) {
+  BrainClient.prototype._indexMediaItem = function (item, read, target) {
     if (!item || typeof item !== "object" || !item.id) return;
     var incoming = item.progress;
     if (incoming !== undefined) {
       var owner = incoming && /^(?:al|work):/.test(incoming.media_id) ? incoming.media_id : item.id;
       var id = this._progressTitle(owner);
-      item.progress = this._snapshotProgress(owner, incoming && incoming.season, incoming && incoming.episode, incoming, read);
-      if (item.progress || this._liveProgress[id]) {
+      var season = target ? target.season : incoming && incoming.season;
+      var episode = target ? target.episode : incoming && incoming.episode;
+      item.progress = this._snapshotProgress(owner, season, episode, incoming, read);
+      if (target) {
+        // An arrival describes this episode alone. A null bookmark clears
+        // that episode without replacing a different Continue Watching row.
+        this.indexEpisode(owner, season, episode, item.progress);
+      } else if (item.progress || this._liveProgress[id]) {
         var live = this._liveProgress[id] || (this._liveProgress[id] = Object.create(null));
         live.progress = item.progress;
         var p = item.progress;
@@ -909,8 +915,8 @@
     if (!rawJson) return rawJson;
     var self = this;
     var changed = false;
-    function index(item) {
-      if (self._indexMediaItem(item, read)) changed = true;
+    function index(item, target) {
+      if (self._indexMediaItem(item, read, target)) changed = true;
     }
     try {
       var data = JSON.parse(rawJson);
@@ -932,7 +938,11 @@
         for (var r = 0; r < data.rails.length; r++) {
           var railItems = data.rails[r] && data.rails[r].items;
           if (Array.isArray(railItems)) {
-            for (var i = 0; i < railItems.length; i++) index(railItems[i]);
+            var arrival = /^newly_ready_/.test(data.rails[r].id);
+            for (var i = 0; i < railItems.length; i++) {
+              var card = railItems[i];
+              index(card, arrival && card && card.up_next);
+            }
           }
         }
       }

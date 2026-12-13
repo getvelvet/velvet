@@ -519,6 +519,32 @@ test("a stale Home and episode detail cannot rewind the phone's Catch position u
   }
 });
 
+test("Newly Ready indexes its own bookmark alongside another season in Continue Watching", async () => {
+  for (const [season, episode, expected] of [[1, 5, 800], [2, 2, 315], [2, 3, 0], [2, 2, 0]]) {
+    const { start, server, requests, executeCommand, brain } = shell(sam);
+    const id = "series:42";
+    const item = { id, kind: "series", title: "Story" };
+    const latest = { media_id: id, season: 1, episode: 5, position_secs: 800, percent: 50, last_played: "2026-03-01T14:00:00Z" };
+    let followed = { ...latest, season: 2, episode: 2, position_secs: 315, percent: 20, last_played: "2026-03-01T13:00:00Z" };
+    server.route = req => req.path === "home" ? response({ rails: [
+      { id: "continue-tv", items: [{ ...item, progress: latest }] },
+      { id: "newly_ready_tv", items: [{ ...item, up_next: { season: 2, episode: 2 }, progress: followed }] },
+    ] }) : req.path === "streams/play" && response({ url: "https://video.test/play" });
+    await start();
+    assert.equal(brain.getIndexedMedia(id).episodes[2][2].position_secs, 315);
+    if (episode === 2 && expected === 0) {
+      // A fresh Home after this bookmark was cleared elsewhere.
+      followed = null;
+      await brain.getHomeRaw();
+    }
+    assert.equal(brain.getIndexedMedia(id).progress.position_secs, 800);
+    executeCommand({ cmd: "play_media", media_id: id, season, episode });
+    await flush();
+    const play = requests("streams/play")[0].body;
+    assert.deepEqual([play.season, play.episode, play.start_secs], [season, episode, expected]);
+  }
+});
+
 test("a terminal update survives delayed Home before Back and a new Play", async () => {
   for (const terminal of ["watched", "reset", "watched_changed", "history_removed"]) {
     const { start, server, player, requests, executeCommand, handleWsEvent } = shell(sam);
