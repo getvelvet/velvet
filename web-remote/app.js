@@ -124,10 +124,10 @@
   let audienceRendered = ""; // the audience sheet's last render key
   const profiles = {
     device: "", id: "household", epoch: 0,
-    list: null, load: 0, pending: null, unavailable: false, failed: false,
-    editing: null, confirm: null, busy: false,
+    list: null, load: 0, pending: null, supported: null, failed: false,
+    editing: null, confirm: null, busy: false, dirty: false,
   };
-  const radar = { items: [], home: [], supported: null, error: false, reading: 0, pending: null, writing: false, dirty: false };
+  const radar = { items: [], home: [], supported: null, error: false, reading: 0, pending: null, writing: null, dirty: false };
 
   /* ---------- Small helpers ---------- */
 
@@ -1004,6 +1004,13 @@
 
   function handleEvent(event) {
     if (!event || typeof event !== "object") return;
+    if (event.type === "profiles_changed") {
+      // A roster read from before this edit can no longer confirm the room.
+      // Let an in-flight selection settle before reading its new active id.
+      if (profiles.busy) profiles.dirty = true;
+      else refreshProfiles({ force: true });
+      return;
+    }
     // Pre-profile events describe Everyone. A late household event cannot
     // update the open detail sheet or playback settings of a named viewer.
     if (["watch_progress", "progress_updated", "watched_changed", "saved_changed", "radar_changed", "playback_prefs", "playback_prefs_changed"].includes(event.type)
@@ -1025,9 +1032,9 @@
       return;
     }
     if (event.type === "saved_changed") {
-      applySavedChanged(event);
-      if (event.saved === false) removeRadarItem(event.media_id);
-      else if (titleSheet.open) loadRadar();
+      const matches = applySavedChanged(event);
+      if (matches && !event.saved) removeRadarItem(matches);
+      else if (matches && titleSheet.open) loadRadar();
       return;
     }
     if (event.type === "wrestling_prefs") {
@@ -1090,7 +1097,11 @@
       diagnosticsData.devices = diagnosticsData.devices.filter((d) => !d?.device_id || listed.has(d.device_id));
     }
     render();
-    if (!profiles.device && !profiles.list && !profiles.unavailable && !profiles.failed) refreshProfiles();
+    if (!profiles.device && !profiles.list && profiles.supported !== false && !profiles.failed) refreshProfiles();
+    if (initialRoom === "devices") {
+      initialRoom = "profiles";
+      bindInitialShare();
+    }
     if (setupSheet?.open) {
       if (activeSetupTab === "prefs") renderPreferences();
       else if (activeSetupTab === "diagnostics" && diagnosticsData) renderDiagnostics();
@@ -3016,6 +3027,9 @@
     haptic(14);
     const fields = playFields(target);
     if (!fields.media_id) return false;
+    // Guard the room this action came from, even when Watch Here is playing
+    // for somebody else. JSON carries the raw id, including temporary names.
+    if (profiles.supported) fields.viewer_id = profiles.id;
     refreshTvLabels();
     // The active TV just changed under the viewer's thumb: the label they read
     // may have named the old one. Ask for a second, informed tap.
@@ -3090,6 +3104,15 @@
   // Text shared from another app is only read for a link. Plain prose waits
   // for an explicit Search, so it is never forwarded as `?q=` on its own.
   let sharedPending = false;
+  let initialRoom = "devices";
+
+  // The URL is scrubbed and the sheet shown immediately, but the first
+  // device list and its roster determine whose results we may request.
+  function bindInitialShare() {
+    if (initialRoom !== "profiles" || profiles.pending) return;
+    initialRoom = "ready";
+    if (sharedPending && $("search-sheet").open && looksLikeThrowInput(searchInput.value)) runSearch();
+  }
 
   function openSearch(prefill = null) {
     openSheet($("search-sheet"));
@@ -3097,8 +3120,10 @@
       searchInput.value = prefill;
       sharedPending = true;
       searchInput.blur();
-      if (looksLikeThrowInput(prefill)) scheduleSearch(0);
-      else {
+      if (looksLikeThrowInput(prefill)) {
+        if (initialRoom === "ready") scheduleSearch(0);
+        else clearResults("Reading that link…");
+      } else {
         invalidateSearch();
         clearResults("Tap Search to look this up.");
       }
@@ -3532,7 +3557,7 @@
     seasonKey: null,
     episodes: [],
     selectedKey: null,
-    hint: { season: null, episode: null },
+    hint: { mediaId: null, workId: null, season: null, episode: null },
     primaryTarget: null,
     unitsNext: null,
     printsGen: 0,
@@ -3604,6 +3629,13 @@
     };
   }
 
+  // Native works play by their own media id and work-relative unit.
+  function workTarget(part, unit) {
+    return part.kind === "movie"
+      ? { mediaId: part.mediaId, season: null, episode: null, kind: "movie", workId: part.workId, title: part.title, year: part.year }
+      : { mediaId: part.mediaId, season: 1, episode: unit, kind: "anime", workId: part.workId, unit };
+  }
+
   function episodeFromUnit(unit, part) {
     if (!positiveInt(unit?.unit)) return null;
     const movie = part.kind === "movie";
@@ -3620,11 +3652,7 @@
       rating: episodeRating(unit.rating),
       hasProgress: Boolean(unit.progress && typeof unit.progress === "object"),
       ...progressFrom(unit.progress, unit.runtime_mins),
-      // Native works play by their own media id with the work-relative unit,
-      // exactly as the TV's own detail does (season 1, or none for a film).
-      target: movie
-        ? { mediaId: part.mediaId, season: null, episode: null, kind: "movie", workId: part.workId, title: part.title, year: part.year }
-        : { mediaId: part.mediaId, season: 1, episode: unit.unit, kind: "anime", workId: part.workId, unit: unit.unit },
+      target: workTarget(part, unit.unit),
     };
   }
 
@@ -3740,12 +3768,24 @@
       radarEpisode: null,
       savedOverride: null,
       printsKey: null,
-      hint: { season: Number.isInteger(hint.season) ? hint.season : null, episode: Number.isInteger(hint.episode) ? hint.episode : null },
+      hint: {
+        mediaId: cleanString(hint.media_id), workId: positiveInt(hint.work_id),
+        season: Number.isInteger(hint.season) ? hint.season : null,
+        episode: positiveInt(hint.unit) || positiveInt(hint.episode),
+      },
     });
     renderTitleHeader(title);
-    const hinted = playFields({ mediaId: title.mediaId, ...detail.hint });
+    // A Saved card can use a different alias from the monitored work. Keep
+    // Play and Sources on the arrival even before the detail request returns.
+    const mediaId = detail.hint.mediaId || title.mediaId;
+    const native = detail.hint.workId && !tmdbIdOf(mediaId);
+    const hinted = playFields({
+      mediaId, season: detail.hint.season ?? (native && title.kind !== "movie" ? 1 : null),
+      episode: detail.hint.episode ?? (hint.mode === "season" ? 1 : null),
+    });
     setPlayCta(
-      { mediaId: title.mediaId, season: hinted.season, episode: hinted.episode, kind: title.kind },
+      { mediaId, season: hinted.season, episode: hinted.episode, kind: title.kind,
+        ...(native ? { workId: detail.hint.workId, unit: hinted.episode } : {}) },
       { suffix: hinted.episode !== null ? ` · ${formatEpisodeTag(hinted.season, hinted.episode)}` : "" },
     );
     syncNoTv();
@@ -4029,8 +4069,9 @@
     // A TMDb/IMDb episode link names TMDb coordinates. Velvet's anime spine
     // numbers by cour, so S02 · E05 would land on the wrong unit there: keep
     // the TMDb seasons view whenever the link pinned an episode.
-    const pinnedTmdbEpisode = detail.hint.season !== null && detail.hint.episode !== null && tmdbIdOf(title.mediaId) !== null;
-    if ((title.kind === "anime" || title.workId) && !pinnedTmdbEpisode) {
+    const pinnedTmdb = detail.hint.season !== null && (detail.hint.episode !== null || detail.hint.mediaId)
+      && tmdbIdOf(detail.hint.mediaId || title.mediaId) !== null;
+    if ((title.kind === "anime" || title.workId || detail.hint.workId) && !pinnedTmdb) {
       try {
         const work = await getJson(`/api/v1/works/by-media/${encodeURIComponent(title.mediaId)}`, signal);
         if (gen !== detail.gen) return;
@@ -4039,13 +4080,13 @@
       } catch (error) {
         if (gen !== detail.gen || signal.aborted) return;
         // No AniList spine for this show: legacy TMDb seasons still work.
-        if (!tmdbIdOf(title.mediaId)) {
+        if (!tmdbIdOf(title.mediaId) || detail.hint.workId) {
           showEpisodesError("Couldn’t load episodes.", () => loadTitleDetail(gen, signal));
           return;
         }
       }
     }
-    const tmdbId = tmdbIdOf(title.mediaId);
+    const tmdbId = tmdbIdOf(detail.hint.mediaId || title.mediaId);
     if (!tmdbId) {
       setText($("episodes-status"), "");
       $("title-episodes").hidden = true;
@@ -4074,6 +4115,16 @@
     };
   }
 
+  function showSeriesNextUp(next) {
+    const { mediaId, season, episode } = detail.hint;
+    if (episode !== null || (mediaId && season !== null && next?.season !== season)) return;
+    if (!Number.isInteger(next?.season) || !Number.isInteger(next?.episode)) return;
+    setPlayCta(
+      { mediaId: mediaId || detail.title.mediaId, season: next.season, episode: next.episode, kind: "series", progress: nextUpProgress(next) },
+      { prefix: next.is_resume ? "Resume" : "Play", suffix: ` · ${formatEpisodeTag(next.season, next.episode)}` },
+    );
+  }
+
   function applySeriesDetail(res, tmdbId) {
     detail.item = res?.item || null;
     detail.title = mergeTitle(detail.title, res?.item);
@@ -4081,17 +4132,11 @@
     detail.seasons = seasonPillsFromSeries(res);
     const hintSeason = detail.hint.season;
     const nextUp = res?.next_up;
-    const active = detail.seasons.find((s) => s.season === hintSeason)
-      || detail.seasons.find((s) => s.season === nextUp?.season)
-      || detail.seasons.find((s) => s.season === res?.active_season)
-      || detail.seasons[0];
-    if (detail.hint.episode === null && Number.isInteger(nextUp?.season) && Number.isInteger(nextUp?.episode)) {
-      const tag = formatEpisodeTag(nextUp.season, nextUp.episode);
-      setPlayCta(
-        { mediaId: detail.title.mediaId, season: nextUp.season, episode: nextUp.episode, kind: "series", progress: nextUpProgress(nextUp) },
-        { prefix: nextUp.is_resume ? "Resume" : "Play", suffix: ` · ${tag}` },
-      );
-    }
+    const requested = detail.seasons.find((s) => s.season === hintSeason);
+    const active = detail.hint.mediaId && hintSeason !== null ? requested
+      : requested || detail.seasons.find((s) => s.season === nextUp?.season)
+        || detail.seasons.find((s) => s.season === res?.active_season) || detail.seasons[0];
+    showSeriesNextUp(nextUp);
     renderSeasonPills();
     const seriesWorkId = detail.title?.workId || res?.item?.work_id || null;
     if (seriesWorkId) loadWorkControls(seriesWorkId, detail.gen, detail.abort?.signal, { isAnime: false });
@@ -4103,26 +4148,39 @@
     selectSeason(active.key, { preloaded, tmdbId });
   }
 
+  function matchesHintedWork(part) {
+    return detail.hint.workId ? part.workId === detail.hint.workId : part.mediaId === detail.hint.mediaId;
+  }
+
+  function showWorkNextUp(next) {
+    const { workId, mediaId, episode } = detail.hint;
+    const pinned = workId || mediaId;
+    const part = pinned ? detail.seasons.find(matchesHintedWork) : detail.seasons.find((s) => s.workId === next?.work_id);
+    if (!part) return;
+    const samePart = part.workId === next?.work_id;
+    const unit = episode || (samePart && positiveInt(next.unit)) || (pinned ? 1 : null);
+    if (!unit) return;
+    const bookmark = samePart && next.unit === unit ? next : null;
+    setPlayCta(
+      { ...workTarget(part, unit), progress: nextUpProgress(bookmark) },
+      { prefix: bookmark?.is_resume ? "Resume" : "Play", suffix: part.kind === "movie" ? "" : ` · ${partEpisodeTag(part, unit)}` },
+    );
+  }
+
   function applyWorkDetail(work) {
     detail.mode = "work";
     detail.item = work?.item || null;
     detail.title = mergeTitle(detail.title, work?.item);
+    detail.title.workId ||= positiveInt(work?.work_id);
     renderTitleHeader(detail.title);
     detail.seasons = seasonPillsFromWork(work);
-    const active = detail.seasons.find((s) => s.workId === work?.active_work_id) || detail.seasons[0];
-    const next = work?.next_up;
-    const nextPart = detail.seasons.find((s) => s.workId === next?.work_id);
-    if (nextPart && positiveInt(next?.unit)) {
-      const film = nextPart.kind === "movie";
-      setPlayCta(
-        film
-          ? { mediaId: nextPart.mediaId, season: null, episode: null, kind: "movie", workId: nextPart.workId, title: nextPart.title, year: nextPart.year, progress: nextUpProgress(next) }
-          : { mediaId: nextPart.mediaId, season: 1, episode: next.unit, kind: "anime", workId: nextPart.workId, unit: next.unit, progress: nextUpProgress(next) },
-        { prefix: next.is_resume ? "Resume" : "Play", suffix: film ? "" : ` · ${partEpisodeTag(nextPart, next.unit)}` },
-      );
-    }
+    const active = detail.hint.workId || detail.hint.mediaId
+      ? detail.seasons.find(matchesHintedWork)
+      : detail.seasons.find((s) => s.workId === work?.active_work_id) || detail.seasons[0];
+    showWorkNextUp(work?.next_up);
     renderSeasonPills();
-    if (work?.work_id) loadWorkControls(work.work_id, detail.gen, detail.abort?.signal, { isAnime: detail.title?.kind === "anime" });
+    const workId = detail.hint.workId || work?.work_id;
+    if (workId) loadWorkControls(workId, detail.gen, detail.abort?.signal, { isAnime: detail.title?.kind === "anime" });
     if (!active) {
       setText($("episodes-status"), "No episodes yet.");
       return;
@@ -4199,12 +4257,12 @@
       if (detail.mode === "series") {
         let episodes = preloaded;
         if (!episodes) {
-          const tmdbId = tmdbIdOf(detail.title.mediaId);
+          const tmdbId = tmdbIdOf(detail.hint.mediaId || detail.title.mediaId);
           const res = await getJson(`/api/v1/series/${tmdbId}/season/${season.season}`, signal);
           episodes = Array.isArray(res?.episodes) ? res.episodes : [];
         }
         if (!stillCurrent()) return;
-        appendEpisodes(episodes.map((ep) => episodeFromSeries(ep, detail.title.mediaId)).filter(Boolean));
+        appendEpisodes(episodes.map((ep) => episodeFromSeries(ep, detail.hint.mediaId || detail.title.mediaId)).filter(Boolean));
       } else {
         await loadUnits(season, 1, preloadedUnits, stillCurrent, signal);
         if (season.kind === "movie" && stillCurrent() && detail.episodes.length === 0) {
@@ -4261,9 +4319,12 @@
     if (list.style) list.style.minHeight = "";
     setText($("episodes-status"), detail.episodes.length ? "" : "No episodes yet.");
     renderSeasonWatched();
-    // A thrown episode link lands selected, ready for Play or a print.
+    // Episode numbers repeat across parts. A thrown link or Radar arrival
+    // selects only the unit belonging to its original season or work.
     const hinted = detail.hint.episode !== null && detail.episodes.find((ep) =>
-      ep.target.episode === detail.hint.episode && (detail.mode !== "series" || ep.target.season === detail.hint.season));
+      ep.target.episode === detail.hint.episode && (detail.mode === "series"
+        ? ep.target.season === detail.hint.season
+        : !(detail.hint.workId || detail.hint.mediaId) || matchesHintedWork(ep.target)));
     if (hinted && !detail.selectedKey) {
       selectEpisode(hinted);
       const row = [...list.children].find((node) => node.dataset.key === hinted.key);
@@ -4545,8 +4606,10 @@
   }
 
   function radarEntry(mediaId, workId = null) {
-    return radar.items.find((row) => row.media_id === mediaId || (workId && row.work_id === workId))
-      || radar.items.find((row) => canonicalTitleKey(row.media_id) === canonicalTitleKey(mediaId));
+    const key = canonicalTitleKey(mediaId);
+    const work = workId || workIdFromKey(key);
+    return (work && radar.items.find((row) => row.work_id === work))
+      || radar.items.find((row) => (!work || !row.work_id) && canonicalTitleKey(row.media_id) === key);
   }
 
   function radarLabel(row) {
@@ -4566,9 +4629,9 @@
     const work = detail.mode === "work" ? part : null;
     const kind = work?.kind || title.kind;
     const season = kind === "movie" ? null : work ? 1 : part?.season ?? detail.hint.season;
-    const workId = work?.workId || title.workId;
+    const workId = work?.workId || detail.hint.workId || title.workId;
     return {
-      media_id: work?.mediaId || title.mediaId,
+      media_id: work?.mediaId || detail.hint.mediaId || title.mediaId,
       kind, title: work?.title || title.title,
       ...(workId ? { work_id: workId } : {}),
       ...(positiveInt(season) ? { season } : {}),
@@ -4621,7 +4684,7 @@
     $("radar-stop").hidden = !row || radar.error;
     $("radar-dismiss").hidden = !row?.newly_ready || row.confidence !== "confirmed" || radar.error;
     $("radar-retry").hidden = !radar.error;
-    for (const id of ["radar-copy", "radar-season", "radar-stop", "radar-dismiss", "radar-episode"]) $(id).disabled = radar.writing;
+    for (const id of ["radar-copy", "radar-season", "radar-stop", "radar-dismiss", "radar-episode"]) $(id).disabled = Boolean(radar.writing);
   }
 
   function renderReadyRail() {
@@ -4631,7 +4694,8 @@
       const title = titleFromItem(item);
       if (!title || seen.has(title.mediaId)) continue;
       const row = radarEntry(title.mediaId, title.workId);
-      if (row ? !row.newly_ready || row.confidence !== "confirmed" : radar.supported && !radar.error) continue;
+      // Home has artwork, but only Radar has the exact work and unit to open.
+      if (!row?.newly_ready || row.confidence !== "confirmed") continue;
       seen.add(title.mediaId);
       const node = gridTile(title, radarLabel(row) || null, row);
       node.className = "rail-item";
@@ -4648,7 +4712,7 @@
       for (const node of $("browse-grid").children) {
         const tag = node.querySelector?.(".saved-radar");
         if (tag) {
-          const label = radarLabel(radarEntry(node.dataset.id));
+          const label = radarLabel(radarEntry(node.dataset.id, Number(node.dataset.workId)));
           tag.hidden = !label;
           setText(tag, label);
         }
@@ -4656,9 +4720,10 @@
     }
   }
 
-  function applyRadar(data) {
+  function applyRadar(data, removed = []) {
     if (!Array.isArray(data?.items)) return false;
-    radar.items = data.items.filter((row) => cleanString(row?.media_id));
+    radar.items = data.items.filter((row) => cleanString(row?.media_id)
+      && !removed.some((matches) => matches(row.media_id, row.work_id)));
     radar.supported = true;
     radar.error = false;
     renderRadar();
@@ -4698,15 +4763,16 @@
     return radar.pending;
   }
 
-  function removeRadarItem(mediaId) {
-    if (!mediaId) return;
-    const key = canonicalTitleKey(mediaId);
+  function removeRadarItem(matches) {
     // An older GET must not put an unsaved title back on the arrival rail.
     const reading = Boolean(radar.pending);
     radar.reading++;
     radar.pending = null;
-    radar.items = radar.items.filter((row) => canonicalTitleKey(row.media_id) !== key);
-    radar.home = radar.home.filter((item) => canonicalTitleKey(item.id || item.media_id) !== key);
+    // The POST also returns a complete snapshot. Remember only removals
+    // observed during this write, so unrelated enrollments can still finish.
+    if (radar.writing) radar.writing.removed.push(matches);
+    radar.items = radar.items.filter((row) => !matches(row.media_id, row.work_id));
+    radar.home = radar.home.filter((item) => !matches(item.id || item.media_id, item.work_id));
     renderRadar();
     if (reading) loadRadar();
   }
@@ -4717,31 +4783,46 @@
     if (!target || $(`radar-${mode}`).hidden) return;
     const existing = radarEntry(target.media_id, target.work_id);
     const start = mode === "copy" || mode === "season";
+    if (!start && !existing) return;
     const chosen = detail.episodes.find((ep) => ep.key === detail.radarEpisode);
     const body = start ? { ...target, mode } : { media_id: existing.media_id, kind: existing.kind, title: existing.title, mode };
     if (mode === "copy" && chosen?.target.episode) body.episode = chosen.target.episode;
     if (!start && existing.work_id) body.work_id = existing.work_id;
+    if (mode === "dismiss" && typeof existing.revision === "string") body.revision = existing.revision;
     const epoch = profiles.epoch;
+    const title = detail.title;
+    const removed = [];
     radar.reading++;
     radar.pending = null;
-    radar.writing = true;
+    radar.writing = { removed };
     $("title-saved").disabled = true;
     renderTitleRadar();
     haptic();
     try {
       const data = await apiJson("/api/v1/radar", { method: "POST", body, includeSetupToken: false });
-      if (!applyRadar(data)) throw new Error("Missing Radar list");
-      if (start) applySavedChanged({ media_id: body.media_id, saved: true });
+      if (removed.some((matches) => matches(body.media_id, body.work_id)
+        || (body.work_id && body.work_id === title.workId && matches(title.mediaId, title.workId)))) {
+        radar.dirty = true;
+        return;
+      }
+      if (!applyRadar(data, removed)) throw new Error("Missing Radar list");
+      const enrolled = start && radarEntry(body.media_id, body.work_id);
+      if (enrolled) applySavedChanged({ ...enrolled, saved: true });
       if (mode === "stop" || mode === "dismiss") {
-        radar.home = radar.home.filter((item) => canonicalTitleKey(item.id || item.media_id) !== canonicalTitleKey(body.media_id));
+        const matches = savedMatcher(body);
+        radar.home = radar.home.filter((item) => !matches(item.id || item.media_id, item.work_id));
         toast(mode === "stop" ? "Radar stopped. Still in Saved." : "Dismissed. Still in Saved.");
       }
       if (app.dataset.mode === "browse") loadContinue({ refreshRadar: false });
     } catch (err) {
-      if (epoch === profiles.epoch) toast(err.status === 400 ? "Choose a regular episode or season." : "Couldn’t update Release Radar.");
+      if (epoch !== profiles.epoch) return;
+      if (mode === "dismiss" && err.status === 409) {
+        radar.dirty = true;
+        toast("This release changed. Check Release Radar again.");
+      } else toast(err.status === 400 ? "Choose a regular episode or season." : "Couldn’t update Release Radar.");
     } finally {
       if (epoch === profiles.epoch) {
-        radar.writing = false;
+        radar.writing = null;
         $("title-saved").disabled = false;
         renderRadar();
         if (radar.dirty) onRadarChanged();
@@ -4765,6 +4846,25 @@
     return match ? `show:${match[1]}` : mediaId.trim();
   }
 
+  function workIdFromKey(key) {
+    const match = /^work:(\d+)$/.exec(key);
+    return match ? positiveInt(Number(match[1])) : null;
+  }
+
+  // Brain keeps the first Saved key even when another screen uses an alias.
+  // Resolve that pair once, before removing any rows that link it to a work.
+  function savedMatcher({ media_id, canonical_key, work_id }) {
+    const keys = new Set([media_id, canonical_key].map(canonicalTitleKey).filter(Boolean));
+    const byKey = (id) => keys.has(canonicalTitleKey(id));
+    const workId = positiveInt(work_id) || workIdFromKey(media_id) || workIdFromKey(canonical_key)
+      || (byKey(detail.title?.mediaId) && detail.title?.workId)
+      || detail.seasons.find((part) => byKey(part.mediaId))?.workId
+      || radar.items.find((row) => byKey(row.media_id))?.work_id
+      || radar.home.find((item) => byKey(item.id || item.media_id))?.work_id;
+    if (workId) keys.add(`work:${workId}`);
+    return (id, candidateWork) => workId && candidateWork ? workId === candidateWork : byKey(id);
+  }
+
   function postSaved(body) {
     return apiJson("/api/v1/saved", { method: "POST", body, includeSetupToken: false, timeoutMs: 8000 });
   }
@@ -4785,9 +4885,9 @@
   function applySavedChanged(event) {
     const mediaId = cleanString(event?.media_id);
     if (!mediaId || typeof event?.saved !== "boolean") return;
-    const key = cleanString(event.canonical_key) || canonicalTitleKey(mediaId);
+    const matches = savedMatcher(event);
     const saved = event.saved;
-    if (detail.title && (detail.title.mediaId === mediaId || canonicalTitleKey(detail.title.mediaId) === key)) {
+    if (detail.title && matches(detail.title.mediaId, detail.title.workId)) {
       detail.savedOverride = saved;
       detail.title.saved = saved;
       renderTitleSaved();
@@ -4797,7 +4897,7 @@
         const grid = $("browse-grid");
         let removed = false;
         for (const li of [...grid.children]) {
-          if (li.dataset.id === mediaId || canonicalTitleKey(li.dataset.id) === key) {
+          if (matches(li.dataset.id, Number(li.dataset.workId))) {
             li.remove();
             removed = true;
           }
@@ -4809,6 +4909,7 @@
         loadFeed(browse.feed);
       }
     }
+    return matches;
   }
 
   async function toggleTitleSaved() {
@@ -4824,17 +4925,19 @@
     title.saved = saved;
     renderTitleSaved();
     if (!saved && browse.feed?.startsWith("saved_")) {
-      applySavedChanged({ media_id: title.mediaId, canonical_key: canonicalTitleKey(title.mediaId), saved: false });
+      applySavedChanged({ media_id: title.mediaId, work_id: title.workId, saved: false });
     }
     try {
-      await postSaved({
+      const result = await postSaved({
         media_id: title.mediaId,
         kind: title.kind || "movie",
         title: title.title || "",
         saved,
         ...(title.workId ? { work_id: title.workId } : {}),
       });
-      if (!saved) removeRadarItem(title.mediaId);
+      if (!saved) removeRadarItem(savedMatcher({
+        media_id: title.mediaId, canonical_key: result?.canonical_key, work_id: title.workId,
+      }));
       toast(saved ? "Saved for later" : "Removed from Saved");
       if (saved && browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
     } catch {
@@ -4977,32 +5080,15 @@
     if (!titleSheet.open || gen !== detail.gen || !detail.title || detail.mode === "movie") return;
     try {
       if (detail.mode === "series") {
-        const tmdbId = tmdbIdOf(detail.title.mediaId);
+        const tmdbId = tmdbIdOf(detail.hint.mediaId || detail.title.mediaId);
         if (!tmdbId) return;
         const res = await getJson(`/api/v1/series/${tmdbId}`);
         if (gen !== detail.gen || !titleSheet.open) return;
-        const nextUp = res?.next_up;
-        if (detail.hint.episode === null && Number.isInteger(nextUp?.season) && Number.isInteger(nextUp?.episode)) {
-          const tag = formatEpisodeTag(nextUp.season, nextUp.episode);
-          setPlayCta(
-            { mediaId: detail.title.mediaId, season: nextUp.season, episode: nextUp.episode, kind: "series", progress: nextUpProgress(nextUp) },
-            { prefix: nextUp.is_resume ? "Resume" : "Play", suffix: ` · ${tag}` },
-          );
-        }
+        showSeriesNextUp(res?.next_up);
       } else if (detail.mode === "work") {
         const work = await getJson(`/api/v1/works/by-media/${encodeURIComponent(detail.title.mediaId)}`);
         if (gen !== detail.gen || !titleSheet.open) return;
-        const next = work?.next_up;
-        const nextPart = detail.seasons.find((s) => s.workId === next?.work_id);
-        if (nextPart && positiveInt(next?.unit)) {
-          const film = nextPart.kind === "movie";
-          setPlayCta(
-            film
-              ? { mediaId: nextPart.mediaId, season: null, episode: null, kind: "movie", workId: nextPart.workId, title: nextPart.title, year: nextPart.year, progress: nextUpProgress(next) }
-              : { mediaId: nextPart.mediaId, season: 1, episode: next.unit, kind: "anime", workId: nextPart.workId, unit: next.unit, progress: nextUpProgress(next) },
-            { prefix: next.is_resume ? "Resume" : "Play", suffix: film ? "" : ` · ${partEpisodeTag(nextPart, next.unit)}` },
-          );
-        }
+        showWorkNextUp(work?.next_up);
       }
     } catch {
       // Best-effort refresh; keep the current button if the brain is busy.
@@ -6454,6 +6540,7 @@
   function gridTile(title, reason = null, hint = null, saved = false) {
     const li = element("li", "grid-item");
     li.dataset.id = title.mediaId;
+    if (title.workId) li.dataset.workId = String(title.workId);
     const open = element("button", "tile");
     open.type = "button";
     const art = posterNode(title, "tile-art", { fallback: "title", width: 112, height: 168 });
@@ -16473,15 +16560,19 @@
     return profiles.list?.profiles.find((p) => p.id === id);
   }
 
-  function clearPersonalViews() {
+  function clearPersonalViews(keepShare) {
     cancelReturnToRemote();
     hideToast();
     resumeAsk = null;
     invalidateSearch();
     hideThrow();
-    searchInput.value = "";
     Object.assign(searchView, { query: "", items: [], hops: [], painted: false });
-    clearResults(SEARCH_HINT);
+    if (!keepShare) {
+      sharedPending = false;
+      searchInput.value = "";
+      clearResults(SEARCH_HINT);
+      if ($("search-sheet").open) $("search-sheet").close();
+    }
     wall.abort?.abort();
     wall.gen++;
     wall.items = [];
@@ -16497,7 +16588,7 @@
     invalidatePrints();
     profiles.editing = null;
     profiles.confirm = null;
-    for (const id of ["profile-confirm", "profile-editor", "prints-sheet", "resume-sheet", "title-sheet", "connection-sheet", "search-sheet"]) {
+    for (const id of ["profile-confirm", "profile-editor", "prints-sheet", "resume-sheet", "title-sheet", "connection-sheet"]) {
       if ($(id).open) $(id).close();
     }
     watch.catchPlan = null;
@@ -16522,7 +16613,7 @@
     $("title-saved").disabled = false;
     radar.error = false;
     radar.reading++;
-    radar.writing = false;
+    radar.writing = null;
     radar.dirty = false;
     browse.abort?.abort();
     browse.gen++;
@@ -16562,8 +16653,10 @@
     if (profiles.device !== room) profiles.list = null;
     profiles.device = room;
     profiles.id = id;
-    clearPersonalViews();
-    if (!roster && !profiles.unavailable) refreshProfiles();
+    const keepShare = sharedPending && $("search-sheet").open
+      && (initialRoom === "devices" || (initialRoom === "profiles" && Boolean(roster)));
+    clearPersonalViews(keepShare);
+    if (!roster && profiles.supported !== false) refreshProfiles();
   }
 
   // The HTTP response may arrive before or after the WS room update.
@@ -16572,7 +16665,7 @@
     if (!Array.isArray(data?.profiles) || !data.profiles.some((p) => p?.id === "household")) return false;
     profiles.list = data;
     profiles.failed = false;
-    profiles.unavailable = false;
+    profiles.supported = true;
     const device = activeDevice();
     const selected = profileById(data.active_id);
     if (device && selected) device.audience = profileAudience(selected);
@@ -16582,8 +16675,9 @@
     return true;
   }
 
-  function refreshProfiles() {
-    if (profiles.pending) return profiles.pending;
+  function refreshProfiles({ force = false } = {}) {
+    if (profiles.pending && !force) return profiles.pending;
+    profiles.dirty = false;
     const serial = ++profiles.load;
     const query = profiles.device ? `?device_id=${encodeURIComponent(profiles.device)}` : "";
     profiles.failed = false;
@@ -16594,14 +16688,18 @@
       })
       .catch((err) => {
         if (serial !== profiles.load) return;
-        if (!profiles.list && isUnsupportedError(err)) profiles.unavailable = true;
+        if (!profiles.list && isUnsupportedError(err)) profiles.supported = false;
         else profiles.failed = true;
       })
       .finally(() => {
-        if (serial !== profiles.load) return;
-        profiles.pending = null;
-        renderRoomBar();
-        renderProfilePreferences();
+        if (serial === profiles.load) {
+          profiles.pending = null;
+          renderRoomBar();
+          renderProfilePreferences();
+        }
+        // A confirming roster can itself change the viewer and retire this
+        // read. Finish only once the latest room read has settled.
+        bindInitialShare();
       });
     return profiles.pending;
   }
@@ -16632,9 +16730,9 @@
     const defaultId = profiles.list.default_id || "household";
     const fallback = profileById(defaultId)?.name || "Everyone";
     const local = profiles.id.startsWith("viewer:") ? device?.audience?.name : null;
-    const names = readViewers();
-    if (local && !names.some((name) => name.toLowerCase() === local.toLowerCase())) names.unshift(local);
-    const imports = names.filter((name) => !profiles.list.profiles.some((p) => p.name.toLowerCase() === name.toLowerCase()));
+    // Even an exact name match can have a separate temporary history.
+    const imports = readViewers();
+    if (local && !imports.some((name) => name.toLowerCase() === local.toLowerCase())) imports.unshift(local);
     setText($("audience-note"), profiles.failed ? "Couldn’t refresh profiles. Try again before switching."
       : device ? `${device.name} returns to ${fallback} when it sleeps or at 4 AM.` : "Select a TV to switch profiles.");
     const key = JSON.stringify([profiles.device, profiles.id, defaultId, device?.online, profiles.list.profiles, imports]);
@@ -16707,10 +16805,11 @@
     } finally {
       profiles.busy = false;
       for (const id of ["profile-save", "profile-default", "profile-delete", "profile-proceed"]) $(id).disabled = false;
+      if (profiles.dirty) refreshProfiles({ force: true });
     }
   }
 
-  function selectProfile(profile, confirmed = false) {
+  function selectProfile(profile, { stopTv = false, stopPhone = null } = {}) {
     const device = activeDevice();
     if (!device?.online || profiles.busy || profiles.failed) return;
     const id = profile.id;
@@ -16718,25 +16817,28 @@
       $("audience-sheet").close();
       return;
     }
-    const ask = () => confirmProfileChange(
+    // A catch can outlive the TV's audience. Switching back to that viewer
+    // must keep the phone's lease so Send Back can finish the handoff.
+    const phone = watch.session || watch.opening;
+    const interrupt = phone && viewerIdFor(phone.audience) !== id ? phone : null;
+    const ask = (tv) => confirmProfileChange(
       `Switch to ${profile.name}?`,
-      `Playback will stop on ${watchActive() ? "this phone" + (device.nowPlaying ? ` and ${device.name}` : "") : device.name}. Progress stays with the current viewer.`,
-      "Stop and switch", () => selectProfile(profile, true),
+      `Playback will stop on ${[interrupt && "this phone", tv && device.name].filter(Boolean).join(" and ")}. Progress stays with the current viewer.`,
+      "Stop and switch", () => selectProfile(profile, { stopTv: tv, stopPhone: interrupt }),
     );
-    if (!confirmed && (device.nowPlaying || watchActive())) return ask();
-    const session = watch.session;
+    if ((device.nowPlaying && !stopTv) || (interrupt && interrupt !== stopPhone)) return ask(stopTv || Boolean(device.nowPlaying));
     haptic();
     return profileWrite("/select", {
       device_id: device.id,
       profile_id: id,
       expected_profile_id: profiles.id,
-      stop_playback: confirmed,
+      stop_playback: stopTv,
     }, async (data) => {
       if (!acceptProfiles(data)) throw new Error("Invalid profile selection");
       $("audience-sheet").close();
-      if (confirmed && session && watch.session === session) await stopWatching();
+      if (interrupt && watch.session === interrupt) await stopWatching();
     }, (err) => {
-      if (err.status === 409 && err.body?.error === "playback_active" && !confirmed) return ask();
+      if (err.status === 409 && err.body?.error === "playback_active" && !stopTv) return ask(true);
       if (err.body?.error === "stop_unconfirmed") return toast(`${device.name} hasn’t confirmed the stop. Try again.`);
       toast(err.body?.error === "profile_changed" ? "The viewer changed. Choose again." : `Couldn’t switch on ${device.name}`);
     });
@@ -16773,21 +16875,32 @@
     if (message) $("profile-error").scrollIntoView?.({ block: "nearest" });
   }
 
+  function profileChoices() {
+    return {
+      avatar: $("profile-avatar").value,
+      color: $("profile-color").value,
+      source_matching: $("profile-matching").dataset.value,
+      audio_mode: $("profile-audio-mode").value,
+      audio_language: $("profile-audio-language").value || null,
+      subtitle_language: $("profile-subtitle-language").value || null,
+    };
+  }
+
   function openProfileEditor(profile, legacy = "") {
     if (profiles.busy || profile?.id === "guest") return;
-    profiles.editing = { id: profile?.id, legacy };
     const shared = profile?.id === "household";
     setText($("profile-heading"), shared ? "Everyone" : profile ? "Edit profile" : legacy ? "Import viewer" : "Add profile");
     $("profile-identity").hidden = shared;
     $("profile-appearance").hidden = shared;
     $("profile-name").value = profile?.name || legacy;
-    $("profile-name").readOnly = shared || Boolean(legacy);
+    $("profile-name").readOnly = shared;
     $("profile-avatar").value = profile?.avatar || "initials";
     $("profile-color").value = normalizeDye(profile?.color);
     $("profile-audio-mode").value = profile?.audio_mode || "sub";
     $("profile-audio-language").value = profile?.audio_language || "";
     $("profile-subtitle-language").value = profile?.subtitle_language || "";
     setMatching(profile?.source_matching);
+    profiles.editing = { id: profile?.id, legacy, name: profile?.name, choices: profileChoices() };
     previewProfile();
     const device = activeDevice();
     $("profile-default").hidden = !device || !profile || profiles.list.default_id === profile.id;
@@ -16804,7 +16917,7 @@
     const edit = profiles.editing;
     if (!edit || profiles.busy) return;
     const name = $("profile-name").value.trim().replace(/\s+/g, " ");
-    if (edit.legacy && watch.session && viewerIdFor(watch.session.audience) === `viewer:${name.toLowerCase()}`) {
+    if (edit.legacy && watch.session && viewerIdFor(watch.session.audience) === `viewer:${edit.legacy.toLowerCase()}`) {
       return profileError("Stop playback before importing this viewer.");
     }
     if (!name || name.length > 32) {
@@ -16813,16 +16926,22 @@
       return;
     }
     profileError();
+    // Only submit changes made in this editor. An explicit null resets a
+    // language, and another phone may have changed the policy mid-edit.
+    const choices = profileChoices();
+    const current = profileById(edit.id);
+    if (edit.id) {
+      if (!current) return profileError("This profile is no longer available.");
+      for (const key of Object.keys(choices)) {
+        if (choices[key] === edit.choices[key]) delete choices[key];
+      }
+    }
     return profileWrite("", {
       ...(edit.id ? { id: edit.id } : {}),
       ...(edit.legacy ? { import_legacy: true } : {}),
-      name,
-      avatar: $("profile-avatar").value,
-      color: $("profile-color").value,
-      source_matching: $("profile-matching").dataset.value,
-      audio_mode: $("profile-audio-mode").value,
-      audio_language: $("profile-audio-language").value || null,
-      subtitle_language: $("profile-subtitle-language").value || null,
+      ...(edit.legacy && edit.legacy !== name ? { legacy_name: edit.legacy } : {}),
+      name: edit.id && name === edit.name ? current.name : name,
+      ...choices,
     }, async (profile) => {
       if (!profile?.id) throw new Error("No profile");
       if (edit.legacy) removeViewer(edit.legacy);
@@ -16965,7 +17084,7 @@
 
   function openAudienceSheet() {
     if (!activeDevice() && !profiles.list) return;
-    if (!profiles.unavailable) refreshProfiles();
+    if (profiles.supported !== false) refreshProfiles();
     renderAudienceSheet();
     openSheet($("audience-sheet"));
   }

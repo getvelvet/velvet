@@ -556,17 +556,21 @@ test("a shared link opens the Throw sheet prefilled and scrubs the address bar",
     calls.push({ url, init });
     return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ recognized: false, note: "That link points to a page Velvet can't read." }) };
   };
-  const remote = loadRemoteHelpers({ fetchImpl, href: "http://127.0.0.1:7420/remote?url=https%3A%2F%2Fboxd.it%2Fabc1" });
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl, href: "http://127.0.0.1:7420/remote?url=https%3A%2F%2Fboxd.it%2Fabc1" });
   const intent = await remote.api.applyLocationIntent();
   assert.equal(intent.throwInput, "https://boxd.it/abc1");
   assert.deepEqual(remote.replacedUrls, ["/remote"]);
   assert.equal(remote.api.searchValue, "https://boxd.it/abc1");
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [] });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const resolve = calls.find((c) => c.url === "/api/v1/throw/resolve");
   assert.ok(resolve, "throw resolve was not called");
   assert.equal(resolve.init.method, "POST");
   assert.deepEqual(JSON.parse(resolve.init.body), { input: "https://boxd.it/abc1" });
   assert.equal(resolve.init.headers["Content-Type"], "application/json");
+  assert.equal(resolve.init.headers["X-Velvet-Profile"], "household");
+  assert.equal(resolve.init.headers["X-Velvet-Device"], undefined);
   assert.ok(!Object.keys(resolve.init.headers).some((h) => /setup/i.test(h)), "setup token must not ride on throw");
   assert.equal(remote.elementById("throw-card").dataset.state, "note");
 });
@@ -3035,7 +3039,7 @@ function profileFixture(extra = {}, options = {}) {
   const harness = watchRemote({
     "GET /api/v1/profiles": () => [200, structuredClone(list)],
     "POST /api/v1/profiles": (body) => {
-      const updated = { ...body, id: body.id || "profile:new" };
+      const updated = { ...list.profiles.find((p) => p.id === body.id), ...body, id: body.id || "profile:new" };
       list.profiles = [...list.profiles.filter((p) => p.id !== updated.id), updated];
       return [200, updated];
     },
@@ -3071,6 +3075,113 @@ function profileFixture(extra = {}, options = {}) {
   };
   return { ...harness, roster: list, setRoom, connect, node: remote.elementById };
 }
+
+test("Profiles bind the startup Throw once to the first room and discard late results on the next switch", async () => {
+  const requests = [];
+  let finish;
+  const { connect, setRoom, remote, node } = profileFixture({
+    "POST /api/v1/throw/resolve": (body, _calls, init) => new Promise((resolve) => {
+      requests.push([body.input, init.headers["X-Velvet-Device"], init.headers["X-Velvet-Profile"]]);
+      finish = () => resolve([200, { recognized: true, primary: MATRIX }]);
+    }),
+  }, { href: "http://127.0.0.1:7420/?throw=tt0111161" });
+  await remote.api.applyLocationIntent();
+  await w3aSettle(10);
+  assert.deepEqual(requests, [], "no unbound request for Everyone");
+  await connect(ALEX_AUDIENCE);
+  setRoom(ALEX_AUDIENCE);
+  await settle();
+  assert.equal(node("search-sheet").open, true);
+  assert.equal(remote.api.searchValue, "tt0111161");
+  assert.deepEqual(requests, [["tt0111161", TV.device_id, ALEX.id]]);
+  setRoom(null);
+  finish();
+  await settle();
+  assert.equal(node("search-sheet").open, false);
+  assert.equal(remote.api.searchValue, "");
+  assert.equal(node("throw-card").hidden, true);
+  assert.equal(requests.length, 1);
+});
+
+test("Profiles resolve the startup share with the latest confirmed roster even if the first read is still pending", async () => {
+  const viewers = [];
+  let first;
+  const { remote, connect, node, roster } = profileFixture({
+    "GET /api/v1/profiles": () => first
+      ? [200, { ...roster, active_id: ALEX.id }]
+      : new Promise((resolve) => { first = () => resolve([200, structuredClone(roster)]); }),
+    "POST /api/v1/throw/resolve": (_body, _calls, init) => {
+      viewers.push(init.headers["X-Velvet-Profile"]);
+      return [200, { recognized: true, primary: MATRIX }];
+    },
+  }, { href: "http://127.0.0.1:7420/?throw=tt0111161" });
+  await remote.api.applyLocationIntent();
+  await connect();
+  remote.socket.receive({ type: "profiles_changed" });
+  await settle();
+  assert.deepEqual(viewers, [ALEX.id]);
+  assert.equal(node("throw-card").dataset.state, "found");
+  first();
+  await settle();
+  assert.deepEqual(viewers, [ALEX.id]);
+  assert.equal(node("room-bar-audience").textContent, "Alex");
+});
+
+test("Profiles preserve unsubmitted startup prose through room binding without sending or reopening it", async () => {
+  for (const dismissed of [false, true]) {
+    const { connect, setRoom, remote, node, sent } = profileFixture({}, { href: "http://127.0.0.1:7420/?text=private%20note" });
+    await remote.api.applyLocationIntent();
+    if (dismissed) node("search-sheet").close();
+    await connect(ALEX_AUDIENCE);
+    assert.equal(node("search-sheet").open, !dismissed);
+    if (!dismissed) {
+      assert.equal(remote.api.searchValue, "private note");
+      assert.equal(node("search-status").textContent, "Tap Search to look this up.");
+    }
+    assert.equal(sent("/throw/resolve").length + sent("/recall").length + sent("/search").length, 0);
+    setRoom({ kind: "guest" });
+    assert.equal(node("search-sheet").open, false);
+    assert.equal(remote.api.searchValue, "");
+  }
+});
+
+test("Profiles refresh the active room roster on profiles_changed without replacing a draft or accepting an older read", async () => {
+  let older;
+  const { connect, remote, node, roster, sent } = profileFixture({
+    "GET /api/v1/profiles": () => {
+      const data = structuredClone(roster);
+      if (data.profiles[1].name === "Old") return new Promise((resolve) => { older = () => resolve([200, data]); });
+      return [200, data];
+    },
+  });
+  await connect(ALEX_AUDIENCE);
+  node("room-bar").dispatch("click");
+  await settle();
+  node("audience-list").children[1].children[1].dispatch("click");
+  node("profile-name").value = "Draft";
+  node("profile-name").dispatch("input");
+  roster.profiles[1] = { ...ALEX, name: "Old" };
+  remote.socket.receive({ type: "profiles_changed" });
+  roster.profiles[1] = { ...ALEX, name: "New", source_matching: "exact" };
+  remote.socket.receive({ type: "profiles_changed" });
+  await settle();
+  assert.equal(node("room-bar-audience").textContent, "New");
+  assert.equal(sent("/profiles").at(-1).path, "/api/v1/profiles?device_id=tv-1");
+  older();
+  await settle();
+  assert.equal(node("room-bar-audience").textContent, "New");
+  assert.equal(node("profile-editor").open, true);
+  assert.equal(node("profile-name").value, "Draft");
+  assert.equal(node("profile-matching").dataset.value, "balanced");
+  assert.equal(sent("/profiles").filter((c) => c.method === "POST").length, 0);
+  node("profile-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(roster.profiles.at(-1).name, "Draft");
+  assert.equal(roster.profiles.at(-1).source_matching, "exact", "a rename cannot overwrite a newer policy on another phone");
+  node("audience-list").children.at(-1).children[1].dispatch("click");
+  assert.equal(node("profile-name").value, "Draft");
+  assert.equal(node("profile-matching").dataset.value, "exact");
+});
 
 test("Profiles preserve stable identity through rename and handoff, with per-TV defaults and explicit deletion", async () => {
   const { remote, node, sent, connect, roster } = profileFixture();
@@ -3131,6 +3242,7 @@ test("Profiles import phone names explicitly, never auto-select a newly created 
   const imported = sent("/profiles").find((c) => c.method === "POST").body;
   assert.equal(imported.name, "Kim");
   assert.equal(imported.import_legacy, true);
+  assert.equal(Object.hasOwn(imported, "legacy_name"), false);
   assert.equal(imported.source_matching, "balanced");
   assert.equal(storage.get("velvet.viewers"), "[]");
   assert.equal(sent("/profiles/select").length, 0);
@@ -3139,6 +3251,99 @@ test("Profiles import phone names explicitly, never auto-select a newly created 
   node("profile-form").dispatch("submit", { preventDefault() {} });
   await settle();
   assert.equal(sent("/profiles").filter((c) => c.method === "POST").at(-1).body.import_legacy, undefined);
+});
+
+test("Profiles let colliding phone names import under another name and forget only the confirmed source", async () => {
+  const names = ["Everyone", "Guest", "Guest night", "Alex", "Kim"];
+  const { connect, node, sent, storage } = profileFixture({
+    "POST /api/v1/profiles": (body) => body.name === "Alex"
+      ? [409, { error: "name_in_use" }]
+      : [200, { ...EVERYONE, id: "profile:new", name: body.name }],
+  }, { preset: { "velvet.viewers": JSON.stringify(names) } });
+  await connect();
+  node("room-bar").dispatch("click");
+  await settle();
+  const imports = () => node("profile-import-list").children;
+  assert.deepEqual(imports().map((button) => button.textContent), names.map((name) => `Import ${name}`));
+  imports()[2].dispatch("click");
+  assert.equal(node("profile-name").readOnly, false);
+  node("profile-name").value = "Alex";
+  node("profile-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(node("profile-editor").open, true);
+  assert.deepEqual(JSON.parse(storage.get("velvet.viewers")), names);
+  node("profile-name").value = "Taylor";
+  node("profile-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  const body = sent("/profiles").filter((c) => c.method === "POST").at(-1).body;
+  assert.equal(body.name, "Taylor");
+  assert.equal(body.import_legacy, true);
+  assert.equal(body.legacy_name, "Guest night");
+  assert.deepEqual(JSON.parse(storage.get("velvet.viewers")), ["Everyone", "Guest", "Alex", "Kim"]);
+  assert.equal(sent("/profiles/select").length, 0);
+});
+
+test("Profiles keep unchanged language choices out of edits and send explicit clears only for changed fields", async () => {
+  for (const [audio, subtitle] of [[null, null], ["ja", "fr"]]) {
+    const { connect, node, roster, sent } = profileFixture();
+    roster.profiles[1] = { ...ALEX, audio_language: audio, subtitle_language: subtitle };
+    await connect();
+    node("room-bar").dispatch("click");
+    await settle();
+    node("audience-list").children[1].children[1].dispatch("click");
+    node("profile-name").value = "Alexa";
+    node("profile-form").dispatch("submit", { preventDefault() {} });
+    await settle();
+    const posts = () => sent("/profiles").filter((c) => c.method === "POST");
+    assert.equal(Object.hasOwn(posts()[0].body, "audio_language"), false);
+    assert.equal(Object.hasOwn(posts()[0].body, "subtitle_language"), false);
+    node("audience-list").children.at(-1).children[1].dispatch("click");
+    node("profile-audio-language").value = audio ? "" : "ja";
+    node("profile-form").dispatch("submit", { preventDefault() {} });
+    await settle();
+    assert.equal(posts()[1].body.audio_language, audio ? null : "ja");
+    assert.equal(Object.hasOwn(posts()[1].body, "subtitle_language"), false);
+  }
+});
+
+test("Profiles bind TV plays to the raw viewer, including Guest and legacy Unicode, only on supported Brains", async () => {
+  for (const [audience, id] of [
+    [ALEX_AUDIENCE, ALEX.id], [null, "household"], [{ kind: "guest" }, "guest"],
+    [{ kind: "viewer", name: "Zoë" }, "viewer:zoë"],
+  ]) {
+    const { connect, node, remote } = profileFixture();
+    await connect(audience);
+    remote.api.openTitle(remote.api.titleFromItem(GOT));
+    await settle();
+    node("episode-list").children[0].children[0].dispatch("click");
+    node("title-play").dispatch("click");
+    node("resume-continue").dispatch("click");
+    assert.deepEqual(plays(remote).map((p) => [p.viewer_id, p.episode, p.start_secs]), [[id, 1, undefined], [id, 2, 960]]);
+  }
+  const older = profileFixture({ "GET /api/v1/profiles": () => [404, {}] });
+  await older.connect({ kind: "guest" });
+  older.remote.api.openTitle(older.remote.api.titleFromItem(MATRIX));
+  older.node("title-play").dispatch("click");
+  assert.equal(Object.hasOwn(plays(older.remote)[0], "viewer_id"), false);
+});
+
+test("Profiles keep the TV play guard while the new room's roster is still loading", async () => {
+  let confirmRoom;
+  const { connect, node, remote, roster } = profileFixture({
+    "GET /api/v1/profiles": (_body, calls) => calls.at(-1).path.endsWith("device_id=tv-2")
+      ? new Promise((resolve) => { confirmRoom = () => resolve([200, { ...roster, active_id: "guest" }]); })
+      : [200, structuredClone(roster)],
+  });
+  await connect(ALEX_AUDIENCE);
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, device_id: "tv-2", audience: { kind: "guest" } }] });
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  node("title-play").dispatch("click"); // acknowledge the change of TV
+  assert.equal(plays(remote).length, 0);
+  node("title-play").dispatch("click");
+  assert.equal(plays(remote)[0].target_device_id, "tv-2");
+  assert.equal(plays(remote)[0].viewer_id, "guest");
+  confirmRoom();
+  await settle();
 });
 
 test("Profiles stop and switch requires consent and a matching room, including a device_list before the HTTP ack", async () => {
@@ -3335,6 +3540,76 @@ test("Watch Here keeps its lease after an external profile switch and ignores un
   assert.match(node("toast-text").textContent, /Choose Alex on Living Room/);
 });
 
+test("Watch Here can send back after reselecting its own viewer and confirms only a TV stop", async () => {
+  for (const playing of [null, PLAYING]) {
+    const session = { ...SESSION, audience: ALEX_AUDIENCE };
+    const { connect, node, setRoom, video, remote, sent, roster } = profileFixture(catchRoutes({
+      "POST /api/v1/plans/p-catch/commit": () => [200, { state: "confirmed", watch: session }],
+      "GET /api/v1/watch/s1": () => [200, session],
+      "POST /api/v1/plans/p-throw/commit": () => roster.active_id === ALEX.id
+        ? [200, { state: "confirmed" }] : [409, { error: "profile_changed" }],
+    }));
+    await connect(ALEX_AUDIENCE, PLAYING);
+    node("catch-here").dispatch("click");
+    await settle();
+    video.dispatch("loadedmetadata");
+    video.dispatch("playing");
+    await settle();
+    setRoom(null, playing);
+    node("watch-send").dispatch("click");
+    await settle();
+    assert.match(node("toast-text").textContent, /Choose Alex/);
+    node("room-bar").dispatch("click");
+    await settle();
+    node("audience-list").children[1].children[0].dispatch("click");
+    assert.equal(node("profile-confirm").open, Boolean(playing));
+    if (playing) {
+      assert.match(node("profile-confirm-message").textContent, /Living Room/);
+      assert.doesNotMatch(node("profile-confirm-message").textContent, /phone/);
+      assert.equal(sent("/profiles/select").length, 0);
+      node("profile-proceed").dispatch("click");
+    }
+    await settle();
+    assert.equal(sent("/profiles/select")[0].body.stop_playback, Boolean(playing));
+    assert.equal(sent("/release").length, 0);
+    assert.equal(remote.api.watchState.session.sid, session.sid);
+    assert.equal(remote.api.watchState.claimed, true);
+    node("watch-send").dispatch("click");
+    await settle();
+    assert.equal(sent("/plans/p-throw/commit").length, 2);
+    assert.equal(sent("/release").length, 1);
+    assert.equal(remote.api.watchState.session, null);
+  }
+});
+
+test("Profiles consent to stop the phone does not authorize a TV that started playing later", async () => {
+  const { connect, node, remote, sent, roster } = profileFixture(catchRoutes({
+    "POST /api/v1/watch": () => [200, SESSION],
+    "POST /api/v1/profiles/select": (body) => {
+      if (!body.stop_playback) return [409, { error: "playback_active" }];
+      roster.active_id = body.profile_id;
+      return [200, structuredClone(roster)];
+    },
+  }));
+  await connect();
+  await remote.api.watchHereTitle({ mediaId: MATRIX.id, kind: "movie" });
+  node("room-bar").dispatch("click");
+  await settle();
+  node("audience-list").children[1].children[0].dispatch("click");
+  assert.match(node("profile-confirm-message").textContent, /this phone/);
+  assert.doesNotMatch(node("profile-confirm-message").textContent, /Living Room/);
+  node("profile-proceed").dispatch("click");
+  await settle();
+  assert.equal(sent("/profiles/select")[0].body.stop_playback, false);
+  assert.equal(sent("/release").length, 0);
+  assert.equal(node("profile-confirm").open, true);
+  assert.match(node("profile-confirm-message").textContent, /this phone and Living Room/);
+  node("profile-proceed").dispatch("click");
+  await settle();
+  assert.equal(sent("/profiles/select")[1].body.stop_playback, true);
+  assert.equal(sent("/release").length, 1);
+});
+
 test("Watch Here starts under the named room or Everyone without a TV, never the last cached audience", async () => {
   for (const audience of [ALEX_AUDIENCE, null]) {
     let request;
@@ -3439,6 +3714,7 @@ test("Release Radar stays opt-in, qualifies likely arrivals, and separates dismi
   assert.equal(node("radar-summary").textContent, "Off");
   assert.equal(node("title-saved").dataset.saved, "true");
   assert.deepEqual(posted.map(({ body }) => body.mode), ["copy", "dismiss", "stop"]);
+  assert.equal(Object.hasOwn(posted[1].body, "revision"), false, "older Radar entries have no revision");
   node("radar-copy").dispatch("click");
   await settle();
   remote.socket.receive({ type: "saved_changed", viewer_id: ALEX.id, media_id: MATRIX.id, saved: false });
@@ -3541,6 +3817,227 @@ test("Release Radar preserves the selected anime cour and never labels a sibling
   await settle();
   assert.deepEqual(sent("/radar").at(-1).body, { media_id: "al:11", work_id: 11, kind: "anime", mode: "season", title: "River II", season: 1 });
   assert.equal(node("radar-summary").textContent, "Confirmed");
+});
+
+const RIVER = { id: "anime:123", kind: "anime", title: "River II", work_id: 11 };
+const RIVER_WORK = {
+  item: { ...RIVER, id: "al:987" }, work_id: 11, active_work_id: 10,
+  spine: [
+    { work_id: 10, media_id: "al:986", label: "Part 1", title: "River", entity_kind: "cour", episode_count: 3 },
+    { work_id: 11, media_id: "al:987", label: "Part 2", title: "River II", entity_kind: "cour", episode_count: 4 },
+  ],
+  next_up: { work_id: 10, unit: 2, is_resume: true, resume_secs: 210 },
+  units: [{ unit: 2, title: "Last time" }, { unit: 3, title: "Wrong part" }],
+};
+const RIVER_READY = {
+  media_id: "al:987", work_id: 11, kind: "anime", title: "River II", mode: "copy", season: 1, episode: 3,
+  newly_ready: true, state: "ready", confidence: "confirmed",
+};
+
+test("Release Radar opens Newly Ready on the exact work and unit through watched refresh, prints and Play", async () => {
+  for (const id of ["al:987", "anime:123"]) {
+    const { remote, node, connect, sent } = profileFixture({
+      "GET /api/v1/home": () => [200, { rails: [{ id: "newly_ready_anime", items: [{ ...RIVER, id, saved: true }] }] }],
+      "GET /api/v1/radar": () => [200, { items: [RIVER_READY] }],
+      [`GET /api/v1/works/by-media/${encodeURIComponent(id)}`]: () => [200, RIVER_WORK],
+      "GET /api/v1/works/11/units": () => [200, { units: [{ unit: 3, title: "Right part" }], total: 3 }],
+      "GET /api/v1/works/10/units": () => [200, { units: RIVER_WORK.units, total: 3 }],
+    });
+    await connect(ALEX_AUDIENCE);
+    remote.api.setMode("browse");
+    await settle();
+    node("ready-track").children[0].children[0].dispatch("click");
+    await settle();
+    const checkTarget = () => {
+      assert.equal(node("season-pills").children[1].getAttribute("aria-checked"), "true");
+      assert.equal(remote.api.detailView().selectedKey, "w11u3");
+      assert.equal(node("radar-summary").textContent, "Confirmed");
+      assert.equal(node("title-play-label").textContent, "Play on Living Room · Part 2 · E03");
+    };
+    checkTarget();
+    remote.socket.receive({ type: "watched_changed", viewer_id: ALEX.id, work_id: 11, scope: "season" });
+    await settle();
+    checkTarget();
+    node("title-sources").dispatch("click");
+    await settle();
+    const print = sent("/streams/resolve").at(-1).body;
+    assert.deepEqual([print.media_id, print.work_id, print.unit, print.season, print.episode], ["al:987", 11, 3, 1, 3]);
+    node("prints-sheet").close();
+    node("title-play").dispatch("click");
+    assert.deepEqual(plays(remote).at(-1), {
+      type: "play_media", viewer_id: ALEX.id, target_device_id: TV.device_id,
+      media_id: "al:987", season: 1, episode: 3, stream_id: null,
+    });
+    node("season-pills").children[0].dispatch("click");
+    await settle();
+    assert.equal(remote.api.detailView().selectedKey, null, "Part 1 E03 is a different episode");
+    assert.equal(node("radar-summary").textContent, "Off");
+  }
+});
+
+test("Release Radar keeps a Newly Ready full season on that season when Up Next is elsewhere", async () => {
+  const { remote, node, connect } = profileFixture({
+    "GET /api/v1/home": () => [200, { rails: [{ id: "newly_ready_tv", items: [GOT] }] }],
+    "GET /api/v1/radar": () => [200, { items: [{
+      ...RIVER_READY, media_id: GOT.id, kind: GOT.kind, title: GOT.title, work_id: null, mode: "season", season: 2, episode: null,
+    }] }],
+    "GET /api/v1/series/1399": () => [200, { ...GOT_DETAIL, seasons: [...GOT_DETAIL.seasons, { season_number: 2, episode_count: 3 }] }],
+    "GET /api/v1/series/1399/season/2": () => [200, { episodes: [{ season: 2, episode: 1, title: "New season" }] }],
+  });
+  await connect();
+  remote.api.setMode("browse");
+  await settle();
+  node("ready-track").children[0].children[0].dispatch("click");
+  await settle();
+  remote.socket.receive({ type: "watched_changed", media_id: GOT.id, scope: "season" });
+  await settle();
+  assert.equal(node("season-pills").children[1].getAttribute("aria-checked"), "true");
+  assert.equal(node("title-play-label").textContent, "Play on Living Room · S02 · E01");
+  node("title-play").dispatch("click");
+  assert.equal(plays(remote)[0].season, 2);
+  assert.equal(plays(remote)[0].episode, 1);
+});
+
+test("Release Radar reconciles Saved under the same work across TMDb and AniList aliases without touching sibling parts", async () => {
+  const sibling = { ...RIVER_READY, media_id: "al:986", work_id: 10, episode: 2 };
+  const { remote, node, connect, sent } = profileFixture({
+    "GET /api/v1/works/by-media/anime%3A123": () => [200, { ...RIVER_WORK, active_work_id: 11 }],
+    "GET /api/v1/works/10/units": () => [200, { units: RIVER_WORK.units }],
+    "GET /api/v1/works/11/units": () => [200, { units: [] }],
+    "GET /api/v1/radar": () => [200, { items: [sibling] }],
+    "POST /api/v1/radar": (body) => [200, { items: [sibling, { ...body, state: "waiting" }] }],
+    "POST /api/v1/saved": (body) => [200, { ...body, canonical_key: "al:987" }],
+  });
+  await connect();
+  remote.api.openTitle(remote.api.titleFromItem(RIVER));
+  await settle();
+  node("radar-copy").dispatch("click");
+  await settle();
+  assert.equal(sent("/radar").at(-1).body.media_id, "al:987");
+  assert.equal(node("title-saved-label").textContent, "Saved");
+  assert.equal(node("radar-summary").textContent, "Waiting");
+  node("title-saved").dispatch("click");
+  await settle();
+  assert.equal(sent("/saved")[0].body.media_id, RIVER.id);
+  assert.equal(sent("/saved")[0].body.work_id, RIVER.work_id);
+  assert.equal(sent("/saved")[0].body.saved, false);
+  assert.equal(node("radar-summary").textContent, "Off");
+  node("season-pills").children[0].dispatch("click");
+  await settle();
+  assert.equal(node("radar-summary").textContent, "Confirmed");
+  assert.equal(node("title-saved-label").textContent, "Save");
+  node("season-pills").children[1].dispatch("click");
+  await settle();
+  remote.socket.receive({ type: "saved_changed", media_id: "al:987", canonical_key: "al:987", saved: true });
+  assert.equal(node("title-saved-label").textContent, "Saved");
+});
+
+test("Release Radar uses Brain's canonical Saved key when another phone removes a title by an unknown alias", async () => {
+  const { remote, connect, node } = profileFixture({
+    "GET /api/v1/home": () => [200, { rails: [{ id: "newly_ready_anime", items: [{ ...RIVER, saved: true }] }] }],
+    "GET /api/v1/radar": () => [200, { items: [RIVER_READY] }],
+    "GET /api/v1/works/by-media/anime%3A123": () => [200, {
+      ...RIVER_WORK, active_work_id: 11, item: { ...RIVER_WORK.item, saved: true },
+    }],
+  });
+  await connect();
+  remote.api.setMode("browse");
+  await settle();
+  node("ready-track").children[0].children[0].dispatch("click");
+  await settle();
+  assert.equal(node("title-saved-label").textContent, "Saved");
+  remote.socket.receive({ type: "saved_changed", media_id: "work:11", canonical_key: "al:987", saved: false });
+  assert.equal(node("title-saved-label").textContent, "Save");
+  assert.equal(node("ready-rail").hidden, true);
+  assert.equal(node("radar-summary").textContent, "Off");
+});
+
+test("Release Radar ignores superseded enrollment acknowledgements for the removed work only", async () => {
+  for (const removed of ["same", "alias", "work", "sibling"]) {
+    let finish;
+    const { remote, connect, node, sent } = profileFixture({
+      "GET /api/v1/works/by-media/anime%3A123": () => [200, { ...RIVER_WORK, active_work_id: 11 }],
+      "POST /api/v1/radar": (body) => new Promise((resolve) => {
+        finish = () => resolve([200, { items: [{ ...body, state: "waiting" }] }]);
+      }),
+    });
+    await connect(ALEX_AUDIENCE);
+    remote.api.openTitle(remote.api.titleFromItem(RIVER));
+    await settle();
+    node("radar-copy").dispatch("click");
+    const change = { type: "saved_changed", viewer_id: ALEX.id, saved: false };
+    if (removed === "same") {
+      remote.socket.receive({ ...change, saved: true, media_id: "al:987", canonical_key: "show:123" });
+      remote.socket.receive({ ...change, media_id: "al:987", canonical_key: "show:123" });
+    } else if (removed === "alias") {
+      remote.socket.receive({ ...change, media_id: "tv:123", canonical_key: "show:123" });
+    } else if (removed === "work") {
+      remote.socket.receive({ ...change, media_id: "work:11", canonical_key: "work:11" });
+    } else {
+      remote.socket.receive({ ...change, media_id: "al:986", work_id: 10 });
+    }
+    if (removed !== "sibling") remote.socket.receive({ type: "radar_changed", viewer_id: ALEX.id });
+    finish();
+    await settle();
+    assert.equal(node("title-saved").dataset.saved, String(removed === "sibling"), removed);
+    assert.equal(node("radar-summary").textContent, removed === "sibling" ? "Waiting" : "Off", removed);
+    if (removed !== "sibling") assert.equal(sent("/radar").at(-1).method, "GET");
+    assert.equal(node("title-saved").disabled, false);
+  }
+});
+
+test("Release Radar never re-saves a removed movie on a late POST, with or without a Radar event", async () => {
+  for (const notify of [false, true]) {
+    let finish;
+    const { connect, node, remote, sent } = profileFixture({
+      "POST /api/v1/radar": (body) => new Promise((resolve) => {
+        finish = () => resolve([200, { items: [{ ...body, state: "waiting" }] }]);
+      }),
+    });
+    await connect();
+    remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+    await settle();
+    node("radar-copy").dispatch("click");
+    const change = { type: "saved_changed", media_id: MATRIX.id, canonical_key: MATRIX.id };
+    remote.socket.receive({ ...change, saved: true });
+    if (notify) remote.socket.receive({ type: "radar_changed" });
+    remote.socket.receive({ ...change, saved: false });
+    assert.equal(node("title-saved-label").textContent, "Save");
+    finish();
+    await settle();
+    assert.equal(node("title-saved-label").textContent, "Save");
+    assert.equal(node("radar-summary").textContent, "Off");
+    assert.deepEqual(sent("/radar").map((c) => c.method), ["GET", "POST", "GET"]);
+  }
+});
+
+test("Release Radar sends the observed dismissal revision verbatim and reloads a conflict without dismissing its replacement", async () => {
+  let row = { media_id: MATRIX.id, kind: MATRIX.kind, title: MATRIX.title, state: "ready", confidence: "confirmed", newly_ready: true, revision: " old/α+1= " };
+  const { remote, connect, node, sent } = profileFixture({
+    "GET /api/v1/radar": () => [200, { items: [structuredClone(row)] }],
+    "POST /api/v1/radar": (body) => {
+      if (body.revision !== row.revision) return [409, { error: "radar_changed" }];
+      row.newly_ready = false;
+      return [200, { items: [structuredClone(row)] }];
+    },
+  });
+  await connect();
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle();
+  row = { ...row, revision: "next", summary: "Newer release" };
+  node("radar-dismiss").dispatch("click");
+  await settle();
+  const posts = () => sent("/radar").filter((c) => c.method === "POST");
+  assert.equal(posts().length, 1);
+  assert.equal(posts()[0].body.revision, " old/α+1= ");
+  assert.equal(sent("/radar").at(-1).method, "GET");
+  assert.match(node("radar-status").textContent, /Newer release/);
+  assert.equal(node("radar-dismiss").hidden, false);
+  assert.equal(node("radar-dismiss").disabled, false);
+  node("radar-dismiss").dispatch("click");
+  await settle();
+  assert.equal(posts()[1].body.revision, "next");
+  assert.equal(node("radar-dismiss").hidden, true);
 });
 
 test("Release Radar keeps failed writes retryable and old Brains free of inactive controls", async () => {
