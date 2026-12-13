@@ -2,6 +2,7 @@
 //! active checks run on one background worker, never a Home or Saved read.
 mod measurements;
 pub(crate) mod play;
+mod progress;
 mod schedule;
 #[cfg(test)]
 mod tests;
@@ -289,13 +290,18 @@ pub(crate) async fn add_rails(state: &BrainState, rails: &mut Vec<HomeRail>) -> 
         return Ok(());
     }
     let entries = read(state).await?;
-    let wanted: std::collections::HashSet<_> = entries
+    let mut wanted: std::collections::HashMap<_, _> = entries
         .items
         .iter()
         .filter(|e| {
             e.newly_ready && e.assessment.confidence == velvet_proto::radar::Confidence::Confirmed
         })
-        .filter_map(|e| state.db.saved_key(&e.request.media_id, e.request.work_id))
+        .filter_map(|e| {
+            state
+                .db
+                .saved_key(&e.request.media_id, e.request.work_id)
+                .map(|key| (key, e))
+        })
         .collect();
     if wanted.is_empty() {
         return Ok(());
@@ -306,20 +312,30 @@ pub(crate) async fn add_rails(state: &BrainState, rails: &mut Vec<HomeRail>) -> 
             state
                 .db
                 .saved_key(&i.id, i.work_id)
-                .is_some_and(|key| wanted.contains(&key))
+                .is_some_and(|key| wanted.contains_key(&key))
         })
         .await?;
-    for (section, kind) in [
-        ("movies", MediaKind::Movie),
-        ("tv", MediaKind::Series),
-        ("anime", MediaKind::Anime),
-    ] {
-        let cards: Vec<_> = items
-            .iter()
-            .filter(|item| item.kind == kind)
-            .take(24)
-            .cloned()
-            .collect();
+    let (mut movies, mut shows, mut anime) = (Vec::new(), Vec::new(), Vec::new());
+    for item in items {
+        let Some(entry) = state
+            .db
+            .saved_key(&item.id, item.work_id)
+            .and_then(|key| wanted.remove(&key))
+        else {
+            continue;
+        };
+        let cards = match entry.request.kind {
+            MediaKind::Movie => &mut movies,
+            MediaKind::Series => &mut shows,
+            MediaKind::Anime => &mut anime,
+        };
+        if cards.len() < 24
+            && let Some(card) = progress::arrival_card(state, entry, item).await
+        {
+            cards.push(card);
+        }
+    }
+    for (section, cards) in [("movies", movies), ("tv", shows), ("anime", anime)] {
         if cards.is_empty() {
             continue;
         }

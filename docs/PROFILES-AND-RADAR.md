@@ -87,10 +87,15 @@ over one with inferred details. Among equally reliable plans it favors a
 single release.
 
 Only confirmed matches for this viewer and TV appear in **Newly Ready** on
-Home. To clear an arrival, dismiss it or watch for at least 30 seconds
-across progress updates. Pausing or seeking ahead doesn’t count toward
-that time. Older TV apps can take longer to clear an arrival. Stopping
-monitoring keeps the title in Saved. Removing it from Saved stops monitoring.
+Home. Open an episode to pick up where you left off in that episode. A
+whole season opens at its first unwatched episode, or episode one if
+you’ve finished the season. Your latest bookmark in another season stays
+in **Continue Watching**.
+
+To clear an arrival, dismiss it or watch for at least 30 seconds across
+progress updates. Pausing or seeking ahead doesn’t count toward that time.
+Older TV apps can take longer to clear an arrival. Stopping monitoring
+keeps the title in Saved. Removing it from Saved stops monitoring.
 
 <details>
 <summary>Following a season on the phone</summary>

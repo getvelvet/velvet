@@ -1,19 +1,15 @@
 //! Establish the actual target before allowing a source check. A run ending
 //! at the most recently aired episode does not establish a season finale.
 use crate::{BrainState, series};
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, Utc};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 use velvet_proto::{
-    AliasState, EntityKind, MediaKind, StreamResolveRequest, UnitKind, WorkDomain, WorkStatus,
+    AliasState, EntityKind, MediaKind, StreamResolveRequest, WorkDomain, WorkStatus,
     radar::{Mode, Request},
 };
 
 const MAX_UNITS: u16 = 200;
-type Progress = BTreeMap<(u16, u16), (DateTime<Utc>, bool)>;
 pub(super) struct Target {
     pub stream: StreamResolveRequest,
     pub units: Vec<u16>,
@@ -42,29 +38,11 @@ pub(super) async fn select_unit(state: &BrainState, request: &mut Request) {
     if request.mode != Mode::Copy || request.episode.is_some() {
         return;
     }
-    // The same unit may have history under more than one spelling. A newer
-    // partial play must not be skipped because of an older completed row.
-    let mut watched = Progress::new();
-    for mut row in progress {
-        if let Some(ep) = row.episode {
-            state.db.normalize_watched(&mut row, Some(request.kind));
-            record(
-                &mut watched,
-                row.season.unwrap_or(1),
-                ep,
-                row.last_played,
-                row.watched,
-            );
-        }
-    }
-    if velvet_db::is_native_media_id(&request.media_id) {
-        add_native_progress(state, request, &mut watched).await;
-    }
+    let watched = super::progress::bookmarks(state, request, progress).await;
     let show_id = velvet_db::parse_tmdb_media_id(&request.media_id);
     loop {
         request.season = Some(season);
-        request.episode =
-            (1..=u16::MAX).find(|n| !matches!(watched.get(&(season, *n)), Some((_, true))));
+        request.episode = watched.first_unwatched(season, u16::MAX);
         let (Some(id), Some(ep)) = (show_id, request.episode) else {
             break;
         };
@@ -92,60 +70,6 @@ pub(super) async fn select_unit(state: &BrainState, request: &mut Request) {
             break;
         }
         season = next;
-    }
-}
-
-fn record(rows: &mut Progress, season: u16, ep: u16, at: DateTime<Utc>, watched: bool) {
-    if rows.get(&(season, ep)).is_none_or(|row| row.0 <= at) {
-        rows.insert((season, ep), (at, watched));
-    }
-}
-
-/// Match work detail's receipt and crosswalk overlay, without looking up
-/// other cours or fetching metadata on the enrollment path.
-async fn add_native_progress(state: &BrainState, request: &Request, progress: &mut Progress) {
-    let work = if let Some(id) = crate::parse_work_id(&request.media_id) {
-        id
-    } else if let Some(al) = crate::parse_anilist_id(&request.media_id)
-        && let Ok(velvet_db::Resolution::Resolved(r)) = state
-            .db
-            .resolve_work("anilist", "anime", &al.to_string(), None)
-            .await
-        && r.alias.state == AliasState::Confirmed
-    {
-        r.work_id
-    } else {
-        return;
-    };
-    if request.work_id.is_some_and(|id| id != work) {
-        return;
-    }
-    if let Ok(mut overlay) = state.db.legacy_overlay(&[work]).await
-        && let Some(rows) = overlay.remove(&work)
-    {
-        for row in rows.into_values() {
-            if let Some(ep) = row.episode {
-                record(progress, 1, ep, row.last_played, row.watched);
-            }
-        }
-    }
-    let Ok(receipts) = state
-        .db
-        .watch_receipts_for_work(&velvet_db::viewer::current(), work)
-        .await
-    else {
-        return;
-    };
-    for row in receipts {
-        if row.unit_kind != UnitKind::Episode || row.season.is_some_and(|sn| sn != 1) {
-            continue;
-        }
-        let (Some(first), Some(last)) = (row.unit_start, row.unit_end) else {
-            continue;
-        };
-        for unit in first..=last.min(u32::from(u16::MAX)) {
-            record(progress, 1, unit as u16, row.last_played, row.watched);
-        }
     }
 }
 

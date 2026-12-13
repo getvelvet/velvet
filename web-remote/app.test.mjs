@@ -4179,6 +4179,35 @@ test("Release Radar keeps a Newly Ready full season on that season when Up Next 
   assert.equal(plays(remote)[0].episode, 1);
 });
 
+test("Newly Ready starts the followed season on the same first unwatched episode as the TV", async () => {
+  for (const [homeSeason, expected] of [[2, 2], [1, 1]]) {
+    const card = { ...GOT, up_next: { season: homeSeason, episode: 2 } };
+    const { remote, node, connect, sent } = profileFixture({
+      "GET /api/v1/home": () => [200, { rails: [{ id: "newly_ready_tv", items: [card] }] }],
+      "GET /api/v1/radar": () => [200, { items: [{
+        ...RIVER_READY, media_id: GOT.id, kind: GOT.kind, title: GOT.title, work_id: null, mode: "season", season: 2, episode: null,
+      }] }],
+      "GET /api/v1/series/1399": () => [200, { ...GOT_DETAIL, seasons: [...GOT_DETAIL.seasons, { season_number: 2, episode_count: 3 }] }],
+      "GET /api/v1/series/1399/season/2": () => [200, { episodes: [
+        { season: 2, episode: 1, title: "Premiere" }, { season: 2, episode: 2, title: "Next episode" },
+      ] }],
+    });
+    await connect();
+    remote.api.setMode("browse");
+    await settle();
+    node("ready-track").children[0].children[0].dispatch("click");
+    await settle();
+    assert.equal(node("title-play-label").textContent, `Play on Living Room · S02 · E0${expected}`);
+    node("title-sources").dispatch("click");
+    await settle();
+    const target = sent("/streams/resolve").at(-1).body;
+    assert.deepEqual([target.season, target.episode], [2, expected]);
+    node("prints-sheet").close();
+    node("title-play").dispatch("click");
+    assert.deepEqual([plays(remote)[0].season, plays(remote)[0].episode], [2, expected]);
+  }
+});
+
 test("Release Radar reconciles Saved under the same work across TMDb and AniList aliases without touching sibling parts", async () => {
   const sibling = { ...RIVER_READY, media_id: "al:986", work_id: 10, episode: 2 };
   const { remote, node, connect, sent } = profileFixture({

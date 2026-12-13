@@ -165,7 +165,8 @@ impl Default for AdaptivePalette {
     }
 }
 
-/// Next aired, unwatched episode for an in-progress series in Continue Watching.
+/// Next aired episode in Continue Watching, or the specific episode to
+/// open on an episodic Newly Ready card. Native work coordinates are local.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpNextRef {
     pub season: u16,

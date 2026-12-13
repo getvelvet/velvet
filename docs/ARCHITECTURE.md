@@ -130,6 +130,14 @@ sending `dismiss`. On a conflict, reload the entry. A delayed dismissal
 cannot hide a newer season. The `radar_changed` event also fires when a
 match loses its evidence, even if playback is deferring the next check.
 
+For an episodic card on a `newly_ready_*` Home rail, use the card’s own
+`id`, `work_id` and `up_next` for Play, Select and source selection. The
+episode is fixed for a single copy. A whole season points to its first
+unwatched episode or its premiere on replay. A native part uses season 1
+and its own episode numbers on the wire. The card’s `progress` applies
+only to that episode. A null bookmark here leaves other episodes intact,
+including the title’s entry in Continue Watching.
+
 Use the opaque ID as returned. For a legacy `viewer:` ID containing
 non-ASCII characters, send `utf8:` followed by the percent-encoded UTF-8
 ID in the HTTP header only. For example, `viewer:zoë` becomes

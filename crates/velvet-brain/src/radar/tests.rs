@@ -906,6 +906,36 @@ async fn two_rooms_follow_the_same_show_for_different_episodes_and_languages() -
         single.newly_ready && season.newly_ready,
         "{single:?} {season:?}"
     );
+    // The two TV shells consume Home before the independent Radar request
+    // may have finished. Play and detail must already know the exact unit.
+    let arrival = async |device: &str, profile: &str| -> anyhow::Result<velvet_proto::MediaItem> {
+        let home = client
+            .get(format!("{base}/home"))
+            .header("x-velvet-device", device)
+            .header("x-velvet-profile", profile)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<velvet_proto::HomeSnapshot>()
+            .await?;
+        let mut cards = home
+            .rails
+            .into_iter()
+            .find(|r| r.id == "newly_ready_tv")
+            .expect("TV arrival")
+            .items;
+        assert_eq!(cards.len(), 1);
+        Ok(cards.remove(0))
+    };
+    let card = arrival("fire", &sam).await?;
+    assert_eq!(card.up_next.map(|n| (n.season, n.episode)), Some((1, 2)));
+    assert!(
+        card.progress.is_none(),
+        "Sam's E1 progress is not the E2 bookmark"
+    );
+    let card = arrival("cast", &lee).await?;
+    assert_eq!(card.up_next.map(|n| (n.season, n.episode)), Some((1, 1)));
+    assert!(card.progress.is_none());
     // The finale is gone. Only Lee's full-season promise should change.
     state
         .db
@@ -924,6 +954,147 @@ async fn two_rooms_follow_the_same_show_for_different_episodes_and_languages() -
     assert_eq!(moved.revision, single.revision);
     assert!(moved.newly_ready, "{moved:?}");
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn arrival_chooses_the_followed_season_and_only_its_own_resume_point() -> anyhow::Result<()> {
+    let (_dir, state) = brain().await;
+    let db = &state.db;
+    db.set_saved("series:4321", MediaKind::Series, "Story", None, true)
+        .await?;
+    let first = Utc::now() - chrono::Duration::minutes(6);
+    for (i, (id, season, episode, seconds)) in [
+        ("tv:4321", 2, 1, 1500.),
+        ("anime:4321", 2, 2, 1500.),
+        ("series:4321", 2, 2, 315.),
+        ("tv:4321", 1, 5, 800.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.upsert_watch_progress(&velvet_proto::WatchProgress {
+            media_id: id.into(),
+            kind: MediaKind::Series,
+            title: "Story".into(),
+            season: Some(season),
+            episode: Some(episode),
+            position_secs: seconds,
+            duration_secs: Some(1500.),
+            percent: (seconds / 15.) as f32,
+            watched: seconds == 1500.,
+            last_played: first + chrono::Duration::minutes(i as i64),
+        })
+        .await?;
+    }
+    let item = db.saved_items("all", 1, 1).await?.0.remove(0);
+    assert_eq!(item.progress.as_ref().unwrap().position_secs, 800.);
+    let mut arrival = velvet_proto::radar::Entry {
+        request: Request {
+            media_id: "series:4321".into(),
+            title: "Story".into(),
+            kind: MediaKind::Series,
+            mode: Mode::Season,
+            season: Some(2),
+            episode: None,
+            work_id: None,
+        },
+        assessment: Assessment {
+            total: 3,
+            ..Default::default()
+        },
+        revision: "first".into(),
+        newly_ready: true,
+    };
+    let card = progress::arrival_card(&state, &arrival, item.clone())
+        .await
+        .unwrap();
+    assert_eq!(card.up_next.map(|n| (n.season, n.episode)), Some((2, 2)));
+    assert_eq!(card.progress.unwrap().position_secs, 315.);
+    // An explicit follow stays on its chosen episode, even when another
+    // episode in this very season has an unfinished bookmark.
+    arrival.request.mode = Mode::Copy;
+    arrival.request.episode = Some(3);
+    let card = progress::arrival_card(&state, &arrival, item)
+        .await
+        .unwrap();
+    assert_eq!(card.up_next.map(|n| (n.season, n.episode)), Some((2, 3)));
+    assert!(card.progress.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_arrival_uses_the_monitored_cour_over_the_saved_parent() -> anyhow::Result<()> {
+    use velvet_proto::{AliasSpan, EntityAlias, EntityKind, WorkDomain, WorkRecord};
+    let (_dir, state) = brain().await;
+    let db = &state.db;
+    let wid = db
+        .create_work(&WorkRecord::new(
+            EntityKind::Cour,
+            WorkDomain::Anime,
+            "Story 2",
+        ))
+        .await?;
+    db.upsert_alias(&EntityAlias::new("anilist", "anime", "70001", wid))
+        .await?;
+    let mut alias = EntityAlias::new("tmdb", "tv", "4321", wid);
+    alias.provenance = "crosswalk".into();
+    alias.span = Some(AliasSpan {
+        season: Some(1),
+        ep_start: Some(13),
+        ep_end: Some(15),
+        work_ep_start: Some(1),
+    });
+    db.upsert_alias(&alias).await?;
+    db.set_saved("anime:4321", MediaKind::Anime, "Story", Some(wid), true)
+        .await?;
+    for (ep, pos) in [(13, 1500.), (14, 423.), (2, 555.)] {
+        db.upsert_watch_progress(&velvet_proto::WatchProgress {
+            media_id: "anime:4321".into(),
+            kind: MediaKind::Anime,
+            title: "Story".into(),
+            season: Some(1),
+            episode: Some(ep),
+            position_secs: pos,
+            duration_secs: Some(1500.),
+            percent: (pos / 15.) as f32,
+            watched: pos == 1500.,
+            last_played: Utc::now(),
+        })
+        .await?;
+    }
+    let item = db.saved_items("all", 1, 1).await?.0.remove(0);
+    assert_eq!(item.id, "anime:4321");
+    for id in ["al:70001".to_string(), format!("work:{wid}")] {
+        let arrival = velvet_proto::radar::Entry {
+            request: Request {
+                media_id: id.clone(),
+                title: "Story 2".into(),
+                kind: MediaKind::Anime,
+                mode: Mode::Season,
+                season: Some(1),
+                episode: None,
+                work_id: Some(wid),
+            },
+            assessment: Assessment {
+                total: 3,
+                ..Default::default()
+            },
+            revision: "cour-2".into(),
+            newly_ready: true,
+        };
+        let card = progress::arrival_card(&state, &arrival, item.clone())
+            .await
+            .unwrap();
+        assert_eq!(card.id, id);
+        assert_eq!(card.work_id, Some(wid));
+        assert_eq!(card.title, "Story 2");
+        assert_eq!(card.ids, velvet_proto::ExternalIds::default());
+        assert_eq!(card.up_next.map(|n| (n.season, n.episode)), Some((1, 2)));
+        let progress = card.progress.unwrap();
+        assert_eq!(progress.media_id, id);
+        assert_eq!(progress.position_secs, 423.);
+    }
     Ok(())
 }
 

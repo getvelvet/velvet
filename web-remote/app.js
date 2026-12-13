@@ -4731,10 +4731,15 @@
       const title = titleFromItem(item);
       if (!title || seen.has(title.mediaId)) continue;
       const row = radarEntry(title.mediaId, title.workId);
-      // Home has artwork, but only Radar has the exact work and unit to open.
       if (!row?.newly_ready || row.confidence !== "confirmed") continue;
+      // Use Home's first unwatched episode only for the same run. The
+      // independent Radar refresh may already point to a different season.
+      const next = item.up_next;
+      const target = row.mode === "season" && next && next.season === row.season
+        && item.id === row.media_id && (!row.work_id || item.work_id === row.work_id)
+        ? { ...row, episode: positiveInt(next.episode) } : row;
       seen.add(title.mediaId);
-      const node = gridTile(title, radarLabel(row) || null, row);
+      const node = gridTile(title, radarLabel(row) || null, target);
       node.className = "rail-item";
       nodes.push(node);
     }
