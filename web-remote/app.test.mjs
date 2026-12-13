@@ -5083,6 +5083,148 @@ test("Marking watched draws the check in: only on the user's own mark, cancelled
   await w3aSettle(10);
 });
 
+/** Stubs WAAPI on each episode row's check icon, recording draws and cancels. */
+function recordCheckDraws(rows) {
+  const runs = [];
+  const icons = [...rows].map((row, i) => {
+    const icon = row.children[2].querySelector(".icon");
+    icon.cancels = 0;
+    icon.animate = (_frames, opts) => runs.push({ row: i, delay: opts.delay });
+    icon.getAnimations = () => [{ cancel: () => { icon.cancels += 1; } }];
+    return icon;
+  });
+  return { runs, icons };
+}
+
+test("watched rollbacks settle without drawing: a refused unmark, a refused season mark, and an authoritative unmark mid-draw", async () => {
+  let refuse = false;
+  const { remote } = await watchedRemote({ "/api/v1/series/1399": GOT_DETAIL }, { fail: () => refuse });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  const rows = remote.elementById("episode-list").children;
+  const check = (i) => rows[i].children[2];
+  const state = () => [0, 1, 2].map((i) => check(i).dataset.watched);
+  const { runs, icons } = recordCheckDraws(rows);
+
+  // A refused unmark puts the check back quietly, never as a fresh confirmation.
+  refuse = true;
+  check(0).dispatch("click");
+  assert.equal(check(0).dataset.watched, "false");
+  await w3aSettle(10);
+  assert.equal(check(0).dataset.watched, "true");
+  assert.equal(remote.elementById("toast-text").textContent, "Couldn’t update watched");
+  assert.equal(runs.length, 0, "a rollback never draws");
+  assert.ok(icons[0].cancels > 0, "the restored check is settled");
+
+  // A refused season mark draws the two rows it flipped, then settles them back and replays nothing.
+  remote.elementById("season-watched").dispatch("click");
+  assert.deepEqual(runs.map((r) => r.row), [1, 2]);
+  const cancels = icons.map((icon) => icon.cancels);
+  await w3aSettle(10);
+  assert.deepEqual(state(), ["true", "false", "false"]);
+  assert.equal(runs.length, 2, "E01 was never unwatched, so nothing replays for it or the others");
+  assert.ok(icons[1].cancels > cancels[1] && icons[2].cancels > cancels[2], "the in-flight draws stop");
+  refuse = false;
+
+  // The TV unmarking an episode mid-draw cancels it.
+  check(2).dispatch("click");
+  assert.equal(runs.length, 3);
+  await w3aSettle(10);
+  const before = icons[2].cancels;
+  remote.socket.receive({ type: "watch_progress", progress: { media_id: "series:1399", kind: "series", season: 1, episode: 3, position_secs: 0, duration_secs: 3480, percent: 0, watched: false } });
+  assert.equal(check(2).dataset.watched, "false");
+  assert.ok(icons[2].cancels > before);
+  assert.equal(runs.length, 3);
+});
+
+test("the film's check draws on mark, survives its own echo, and settles on a refused unmark or another title", async () => {
+  let refuse = false;
+  const { remote } = await watchedRemote({ "/api/v1/media/movie%3A603": { ...MATRIX }, "/api/v1/series/1399": GOT_DETAIL }, { fail: () => refuse });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(MATRIX));
+  await w3aSettle(20);
+  const button = remote.elementById("title-watched");
+  const icon = button.querySelector(".icon");
+  let runs = 0;
+  icon.cancels = 0;
+  icon.animate = () => { runs += 1; };
+  icon.getAnimations = () => [{ cancel: () => { icon.cancels += 1; } }];
+
+  button.dispatch("click");
+  assert.equal(runs, 1);
+  const drawn = icon.cancels;
+  remote.socket.receive({ type: "progress_updated", progress: { media_id: "movie:603", kind: "movie", position_secs: 8100, duration_secs: 8160, percent: 99, watched: true } });
+  assert.equal(icon.cancels, drawn, "the film's own watched echo leaves the draw alone");
+  await w3aSettle(10);
+
+  refuse = true;
+  button.dispatch("click");
+  await w3aSettle(10);
+  assert.equal(button.dataset.watched, "true");
+  assert.equal(remote.elementById("toast-text").textContent, "Couldn’t update watched");
+  assert.equal(runs, 1, "the refused unmark restores the check without drawing it");
+  refuse = false;
+
+  button.dispatch("click");
+  await w3aSettle(10);
+  button.dispatch("click");
+  assert.equal(runs, 2);
+  const marked = icon.cancels;
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(20);
+  assert.ok(icon.cancels > marked, "a different title cancels the draw");
+});
+
+test("a long season mark indexes rows once and draws only a few checks on screen", async () => {
+  const episodes = Array.from({ length: 200 }, (_, i) => ({ season: 1, episode: i + 1, title: `Episode ${i + 1}`, overview: "", runtime_mins: 50 }));
+  const { remote } = await watchedRemote({ "/api/v1/series/1399": { ...GOT_DETAIL, seasons: [{ season_number: 1, episode_count: 200 }], next_up: null, episodes } });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  const list = remote.elementById("episode-list");
+  assert.equal(list.children.length, 200);
+  const { runs } = recordCheckDraws(list.children);
+  // Rows 0-4 scrolled above, 5-20 on screen, the rest below the fold.
+  remote.sandbox.window.innerHeight = 800;
+  list.children.forEach((row, i) => {
+    const top = i < 5 ? -200 : i <= 20 ? 40 * (i - 5) : 900;
+    row.children[2].getBoundingClientRect = () => ({ top, bottom: top + 44 });
+  });
+  let kids = list.children;
+  let reads = 0;
+  Object.defineProperty(list, "children", { configurable: true, get() { reads += 1; return kids; }, set(value) { kids = value; } });
+
+  remote.elementById("season-watched").dispatch("click");
+  assert.ok(reads <= 3, `the list is indexed once, not scanned per episode (read ${reads} times)`);
+  assert.deepEqual(runs.map((r) => [r.row, r.delay]), [5, 6, 7, 8, 9, 10, 11, 12].map((row, i) => [row, i * 30]));
+  assert.ok(kids.every((row) => row.children[2].dataset.watched === "true"), "every row still marks");
+  await w3aSettle(10);
+});
+
+test("the phone's own season echo reloads the rows only after its cascade lands", async () => {
+  const { remote } = await watchedRemote({ "/api/v1/series/1399": GOT_DETAIL, "/api/v1/series/1399/season/1": { episodes: GOT_DETAIL.episodes } });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  const list = remote.elementById("episode-list");
+  recordCheckDraws(list.children);
+  const row = list.children[1];
+
+  remote.elementById("season-watched").dispatch("click");
+  remote.socket.receive({ type: "watched_changed", media_id: "series:1399", scope: "season" });
+  await w3aSettle(20);
+  assert.equal(list.children[1], row, "the cascade keeps its rows while it draws");
+  await w3aSettle(400);
+  assert.notEqual(list.children[1], row, "the authoritative reload still lands");
+
+  // With nothing drawing, a season change from elsewhere reloads at once.
+  const reloaded = list.children[1];
+  remote.socket.receive({ type: "watched_changed", media_id: "series:1399", scope: "season" });
+  await w3aSettle(20);
+  assert.notEqual(list.children[1], reloaded);
+});
+
 test("Mark watched on an anime part posts the part's media id and work id, by episode and by season", async () => {
   const FRIEREN = { id: "al:154587", kind: "anime", title: "Frieren" };
   const work = {
