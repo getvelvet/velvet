@@ -120,10 +120,13 @@ pub(super) fn choose(
             };
             let confidence = run.values().map(|r| r.confidence).min().unwrap_or_default();
             let score: u128 = run.values().map(|r| u128::from(r.score)).sum();
-            ((kind, confidence, score), run)
+            // An inferred file must not displace a fully measured match or
+            // turn an existing Newly Ready arrival back into Likely. Prefer a
+            // single edition among equally well-supported complete plans.
+            ((confidence, kind, score), run)
         })
         .max_by_key(|(rank, _)| *rank);
-    let Some(((kind, confidence, _), run)) = best else {
+    let Some(((confidence, kind, _), run)) = best else {
         let reason = if found < total && blocked.tracks {
             "Waiting for the requested audio or subtitles."
         } else if found < total && blocked.playback {

@@ -480,6 +480,40 @@ async fn exact_needs_one_edition_balanced_can_fill_a_gap_flexible_can_change_qua
 }
 
 #[tokio::test]
+async fn a_confirmed_gap_fill_stays_ready_when_an_unmeasured_sibling_appears() {
+    let (_dir, b) = brain().await;
+    let r = request(1);
+    let mut o = observe(&b, &r, &[1, 2, 3], Mode::Season).await.unwrap();
+    for (pack, episodes) in [(HASH, &[1, 2][..]), (OTHER, &[3][..])] {
+        add(&b, &mut o, &r, pack, &inventory(episodes)).await;
+        for &n in episodes {
+            b.db.upsert_release_facts(&facts(pack, i64::from(n), n))
+                .await
+                .unwrap();
+        }
+    }
+    let (before, _) = check(&b, &o, &r, Balanced, State::Ready).await;
+    assert_eq!(before.confidence, Confidence::Confirmed);
+
+    // The first pack acquires E3. We know its size but haven't measured its
+    // tracks yet. A viewer should keep their confirmed E3 until then.
+    let mut fresh = observe(&b, &r, &[1, 2, 3], Mode::Season).await.unwrap();
+    add(&b, &mut fresh, &r, HASH, &inventory(&[1, 2, 3])).await;
+    add(&b, &mut fresh, &r, OTHER, &inventory(&[3])).await;
+    for policy in [Balanced, Flexible] {
+        let (a, h) = check(&b, &fresh, &r, policy, State::Ready).await;
+        assert_eq!(a.confidence, Confidence::Confirmed, "{policy:?}");
+        assert_eq!(h[2].hash, OTHER);
+    }
+    check(&b, &fresh, &r, Exact, State::Found).await;
+    b.db.upsert_release_facts(&facts(HASH, 3, 3)).await.unwrap();
+    for policy in [Exact, Balanced, Flexible] {
+        let (_, h) = check(&b, &fresh, &r, policy, State::Ready).await;
+        assert!(h.iter().all(|hint| hint.hash == HASH));
+    }
+}
+
+#[tokio::test]
 async fn a_coherent_complete_pack_wins_and_inference_is_never_transitive() {
     let (_dir, b) = brain().await;
     let r = request(1);
