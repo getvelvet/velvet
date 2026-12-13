@@ -51,6 +51,8 @@ which `playback_id`.
     a different active playback ID or a superseded owner prevents the write.
     An older Android TV can announce a direct stream's local UUID in its first player
     state. Brain reserves a free unit for that viewer without recording a position.
+    If another screen owns that unit, Brain remembers the rejected UUID so a
+    reconnect or delayed stop cannot claim it for the TV’s default viewer.
     Reconnecting cannot replace an existing lease or reset its sequence floor.
   - History import (`/api/v1/progress/batch`) skips any unit whose household lease has a newer
     receipt. The check runs inside the import's own write transaction and matches legacy
@@ -85,7 +87,8 @@ The room can use **Everyone**, a named profile with a stable `profile_id`, or **
   select the session's viewer there before sending playback back.
 - Guest progress can renew or end a stream reservation. It never creates a bookmark or
   history entry. Brain retains a temporary playback ID and title-free markers derived
-  from the TV and, on open LAN, its network address. For 12 hours, Brain rejects
+  from the TV and, on open LAN, its network address. Deleting a profile also
+  leaves title-free markers for its previous TV sessions. For 12 hours, Brain rejects
   ambiguous legacy reports even across restarts. This can include anonymous updates
   from another client at the same address. A new, identified personal play can still
   establish a lease.

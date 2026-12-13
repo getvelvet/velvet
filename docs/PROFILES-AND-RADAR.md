@@ -20,8 +20,10 @@ one TV may still be waiting for a match on another.
 selected TV. Each named profile keeps its own progress, Saved titles, Radar,
 preferences and remembered prints across renames and restarts. Deleting it
 removes that data and leaves media intact. **Guest night** leaves history
-unchanged and turns off Saved and Radar. Brain keeps temporary markers
-without the title or viewer so late Guest updates stay out of personal
+unchanged and turns off Saved and Radar.
+
+After Guest playback or profile deletion, Brain keeps temporary markers
+without the title or viewer. They keep late updates out of someone else’s
 history after a restart. If older TVs share an address and send progress
 without any IDs, Brain may skip those updates for up to 12 hours. Updating
 the TV apps lets Brain tell the sessions apart.
@@ -72,9 +74,10 @@ some details, for example from other episodes in the same release.
 When two plans meet your matching setting, Velvet favors a confirmed plan
 over one with inferred details. Among equally reliable plans it favors a
 single release. Only confirmed matches for this viewer and TV appear in **Newly Ready** on
-Home. Dismiss an arrival or let Velvet record at least 30 seconds of playback
-to clear it. Stopping monitoring keeps the title in Saved. Removing it from
-Saved stops monitoring.
+Home. To clear an arrival, dismiss it or let Velvet observe at least 30 seconds
+of playback across progress updates. Seeking ahead or leaving the player
+paused can delay that check. Stopping monitoring keeps the title in Saved.
+Removing it from Saved stops monitoring.
 
 <details>
 <summary>Following a season on the phone</summary>
