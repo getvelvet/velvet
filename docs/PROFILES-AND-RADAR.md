@@ -99,6 +99,9 @@ can supply that extra evidence.
 
 Brain waits during playback and normally retries after six hours, then daily
 after four misses. A ready result older than seven hours needs a fresh check.
+A library change or a new TV can trigger an earlier check against the local
+index and cached schedule. It leaves the next provider check in place. If
+a provider reports that a copy is gone, Velvet withdraws matches that used it.
 On restart, Brain rechecks previous matches and keeps your dismissals.
 Without a TV, compatibility stays unconfirmed. Playback checks the current
 offer again. [Remembered prints](SEASON-PLAYBACK.md) require a clean play.
@@ -107,8 +110,9 @@ For a local comparison, `GET /api/v1/radar/measurements` counts the current
 viewer’s fresh checks on the selected TV. It reports confirmed, likely and
 unavailable matches for each setting, split into movies, single episodes and
 whole seasons. All three settings use the same evidence. The comparison
-makes no extra provider requests and sends no analytics. It measures
-availability. It can’t tell you how many plays succeeded.
+makes no extra provider requests and sends no analytics. The counts exclude
+local refreshes and incomplete provider checks, including rate limits.
+They measure availability. They can’t tell you how many plays succeeded.
 
 ## Verify a change
 

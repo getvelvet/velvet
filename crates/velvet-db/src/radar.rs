@@ -202,14 +202,18 @@ impl VelvetDb {
     /// can race with stop, un-save, retargeting or a capability change.
     pub async fn radar_plan_current(
         &self,
+        screen: &str,
         key: &str,
         revision: &str,
         generation: i64,
     ) -> Result<bool> {
         let conn = self.lock_conn().await?;
         let mut rows = conn.query(
-            "SELECT 1 FROM radar_requests WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND generation=?4",
-            (viewer::current(), key, revision, generation),
+            "SELECT 1 FROM radar_requests r JOIN radar_results s
+             ON r.viewer_id=s.viewer_id AND r.title_key=s.title_key
+                AND r.revision=s.revision AND r.generation=s.generation
+             WHERE r.viewer_id=?1 AND r.title_key=?2 AND r.revision=?3 AND r.generation=?4 AND s.device_id=?5",
+            (viewer::current(), key, revision, generation, screen),
         ).await?;
         Ok(rows.next().await?.is_some())
     }
@@ -344,7 +348,8 @@ impl VelvetDb {
         result: &Assessment,
         matching: Option<[Confidence; 3]>,
     ) -> Result<bool> {
-        self.radar_publish_with_sources(watch, screen, policy, result, matching, Vec::new()).await
+        self.radar_publish_with_sources(watch, screen, policy, result, matching, Vec::new())
+            .await
     }
 
     pub async fn radar_publish_with_sources(
@@ -381,12 +386,18 @@ impl VelvetDb {
     /// Withdraw only the matching screen decisions. Missing decisions go
     /// through the local queue without advancing a provider's retry deadline.
     pub async fn radar_withdraw_source(&self, tag: &str) -> Result<BTreeSet<String>> {
-        anyhow::ensure!(tag.len() == 64 && tag.bytes().all(|c| c.is_ascii_hexdigit()), "invalid Radar source tag");
+        anyhow::ensure!(
+            tag.len() == 64 && tag.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid Radar source tag"
+        );
         let conn = self.lock_write_conn().await?;
-        let mut rows = conn.query(
-            "DELETE FROM radar_results WHERE instr(json_extract(result,'$.source_tags'),?1)>0
-             RETURNING viewer_id", (tag,),
-        ).await?;
+        let mut rows = conn
+            .query(
+                "DELETE FROM radar_results WHERE instr(json_extract(result,'$.source_tags'),?1)>0
+             RETURNING viewer_id",
+                (tag,),
+            )
+            .await?;
         let mut viewers = BTreeSet::new();
         while let Some(row) = rows.next().await? {
             viewers.insert(row.get::<String>(0)?);
@@ -625,36 +636,93 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("velvet-loss-{}", uuid::Uuid::new_v4()));
         let db = VelvetDb::open(&dir.join("test.db")).await.unwrap();
         let result = Assessment {
-            state: State::Ready, confidence: Confidence::Confirmed,
-            summary: "Available".into(), checked_at: 500, ..Default::default()
+            state: State::Ready,
+            confidence: Confidence::Confirmed,
+            summary: "Available".into(),
+            checked_at: 500,
+            ..Default::default()
         };
         let lost = "a".repeat(64);
-        for (n, tag) in [(1, Some(lost.clone())), (2, Some("b".repeat(64))), (3, None)] {
-            let request = Request {media_id:format!("movie:{n}"), title:format!("Film {n}"), kind: MediaKind::Movie,
-                season: None, episode:None, mode: Mode::Copy, work_id:None};
-            let (key, _) = db.set_saved(&request.media_id, request.kind, &request.title, None, true).await.unwrap();
-            assert!(db.monitor_title(&key,&request).await.unwrap());
-            let job = db.radar_due(500,10).await.unwrap().pop().unwrap();
+        for (n, tag) in [
+            (1, Some(lost.clone())),
+            (2, Some("b".repeat(64))),
+            (3, None),
+        ] {
+            let request = Request {
+                media_id: format!("movie:{n}"),
+                title: format!("Film {n}"),
+                kind: MediaKind::Movie,
+                season: None,
+                episode: None,
+                mode: Mode::Copy,
+                work_id: None,
+            };
+            let (key, _) = db
+                .set_saved(&request.media_id, request.kind, &request.title, None, true)
+                .await
+                .unwrap();
+            assert!(db.monitor_title(&key, &request).await.unwrap());
+            let job = db.radar_due(500, 10).await.unwrap().pop().unwrap();
             assert_eq!(job.key, key);
-            assert!(db.radar_publish_with_sources(&job, "tv", "en", &result, None, tag.into_iter().collect()).await.unwrap());
-            assert!(db.radar_publish(&job, "other", "en", &result, None).await.unwrap());
+            assert!(
+                db.radar_publish_with_sources(
+                    &job,
+                    "tv",
+                    "en",
+                    &result,
+                    None,
+                    tag.into_iter().collect()
+                )
+                .await
+                .unwrap()
+            );
+            assert!(
+                db.radar_publish(&job, "other", "en", &result, None)
+                    .await
+                    .unwrap()
+            );
             db.radar_schedule(&job, 3600, 0).await.unwrap();
         }
-        assert!(db.radar_withdraw_source(&"c".repeat(64)).await.unwrap().is_empty());
+        assert!(
+            db.radar_withdraw_source(&"c".repeat(64))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(db.radar_due(500, 10).await.unwrap().is_empty());
-        let entries = db.radar_entries("tv","en").await.unwrap();
+        let entries = db.radar_entries("tv", "en").await.unwrap();
         assert!(entries.iter().all(|e| e.newly_ready));
         assert!(!serde_json::to_string(&entries).unwrap().contains(&lost));
-        assert_eq!(db.radar_withdraw_source(&lost).await.unwrap(), BTreeSet::from([viewer::current()]));
+        assert_eq!(
+            db.radar_withdraw_source(&lost).await.unwrap(),
+            BTreeSet::from([viewer::current()])
+        );
         assert!(db.radar_withdraw_source(&lost).await.unwrap().is_empty());
-        assert!(db.radar_due(500,10).await.unwrap().is_empty());
-        assert!(db.radar_entries("other","en").await.unwrap().iter().all(|e|e.newly_ready));
-        let jobs = db.radar_missing(&["tv".into()],500,0,10).await.unwrap();
-        assert_eq!(jobs.len(),1);
-        assert_eq!(jobs[0].request.media_id,"movie:1");
-        let entries = db.radar_entries("tv","en").await.unwrap();
+        assert!(db.radar_due(500, 10).await.unwrap().is_empty());
+        assert!(
+            db.radar_entries("other", "en")
+                .await
+                .unwrap()
+                .iter()
+                .all(|e| e.newly_ready)
+        );
+        let jobs = db.radar_missing(&["tv".into()], 500, 0, 10).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].request.media_id, "movie:1");
+        let job = &jobs[0];
+        assert!(
+            !db.radar_plan_current("tv", &job.key, &job.revision, job.generation)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.radar_plan_current("other", &job.key, &job.revision, job.generation)
+                .await
+                .unwrap()
+        );
+        let entries = db.radar_entries("tv", "en").await.unwrap();
         for e in entries {
-            assert_eq!(e.newly_ready,e.request.media_id!="movie:1");
+            assert_eq!(e.newly_ready, e.request.media_id != "movie:1");
         }
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
@@ -694,7 +762,7 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            db.radar_plan_current(&key, &job.revision, job.generation)
+            db.radar_plan_current("living", &key, &job.revision, job.generation)
                 .await
                 .unwrap()
         );
@@ -748,7 +816,7 @@ mod tests {
         assert!(!db.radar_entries("bedroom", "en").await.unwrap()[0].newly_ready);
         db.wake_radar(None).await.unwrap();
         assert!(
-            !db.radar_plan_current(&key, &job.revision, job.generation)
+            !db.radar_plan_current("living", &key, &job.revision, job.generation)
                 .await
                 .unwrap()
         );

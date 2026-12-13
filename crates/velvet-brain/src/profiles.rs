@@ -713,10 +713,27 @@ mod tests {
                 .unwrap();
             assert!(state.db.monitor_title(&key, &request).await.unwrap());
             let job = state.db.radar_due(0, 1).await.unwrap().remove(0);
+            assert!(
+                state
+                    .db
+                    .radar_publish(
+                        &job,
+                        "fire",
+                        "en",
+                        &velvet_proto::radar::Assessment {
+                            state: velvet_proto::radar::State::Ready,
+                            confidence: velvet_proto::radar::Confidence::Confirmed,
+                            ..Default::default()
+                        },
+                        None
+                    )
+                    .await
+                    .unwrap()
+            );
             let current = || {
                 state
                     .db
-                    .radar_plan_current(&key, &job.revision, job.generation)
+                    .radar_plan_current("fire", &key, &job.revision, job.generation)
             };
             let _ = edit(json!({"id":profile.id, "name":"Kai", "avatar":"sun","color":"teal"}))
                 .await

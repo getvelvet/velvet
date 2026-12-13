@@ -196,7 +196,7 @@ pub(crate) async fn apply(
         )
         && state
             .db
-            .radar_plan_current(key, &revision, generation)
+            .radar_plan_current(screen, key, &revision, generation)
             .await
             .unwrap_or(false)
     {

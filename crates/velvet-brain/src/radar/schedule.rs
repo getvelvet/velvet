@@ -242,6 +242,23 @@ const WAIT_SCHEDULE: &str = "Waiting for a complete episode schedule";
 const WAIT_COUR: &str = "Waiting for the cour to finish";
 
 pub(super) async fn target(state: &Arc<BrainState>, req: &Request) -> Result<Target, &'static str> {
+    resolve_target(state, req, false).await
+}
+
+/// An inventory change or room registration may need a fresh verdict
+/// while a provider retry is still hours away. Never fetch metadata here.
+pub(super) async fn cached_target(
+    state: &Arc<BrainState>,
+    req: &Request,
+) -> Result<Target, &'static str> {
+    resolve_target(state, req, true).await
+}
+
+async fn resolve_target(
+    state: &Arc<BrainState>,
+    req: &Request,
+    local_only: bool,
+) -> Result<Target, &'static str> {
     let today = Utc::now().date_naive();
     let item = state
         .db
@@ -314,7 +331,14 @@ pub(super) async fn target(state: &Arc<BrainState>, req: &Request) -> Result<Tar
     stream.episode = Some(ep);
     if native {
         let anilist = crate::parse_anilist_id(&req.media_id);
-        let id = if let Some(anilist) = anilist {
+        let id = if local_only && anilist.is_some() {
+            state
+                .db
+                .resolve_legacy_media_id(&req.media_id)
+                .await
+                .ok()
+                .flatten()
+        } else if let Some(anilist) = anilist {
             crate::anime::hydrate_anilist_work_for(state, anilist, true).await
         } else {
             crate::parse_work_id(&req.media_id)
@@ -398,17 +422,25 @@ pub(super) async fn target(state: &Arc<BrainState>, req: &Request) -> Result<Tar
         return Ok(Target { stream, units });
     }
     let show_id = stream.ids.tmdb.ok_or(WAIT_SCHEDULE)?;
-    let show = series::tmdb_show_raw(state, show_id)
-        .await
-        .map_err(|_| WAIT_SCHEDULE)?;
-    let show: Value = serde_json::from_str(&show).map_err(|_| WAIT_SCHEDULE)?;
+    let show = if local_only {
+        cached_json(state, &format!("tmdb:tv:{show_id}"))
+            .await
+            .ok_or(WAIT_SCHEDULE)?
+    } else {
+        let raw = series::tmdb_show_raw(state, show_id)
+            .await
+            .map_err(|_| WAIT_SCHEDULE)?;
+        serde_json::from_str(&raw).map_err(|_| WAIT_SCHEDULE)?
+    };
     if stream.original_language.is_none() {
         stream.original_language = show["original_language"].as_str().map(str::to_owned)
     }
     // At most one season page. Never fetch individual episodes.
-    let _ = series::load_season_detail(state, show_id, season)
-        .await
-        .map_err(|_| WAIT_SCHEDULE)?;
+    if !local_only {
+        series::load_season_detail(state, show_id, season)
+            .await
+            .map_err(|_| WAIT_SCHEDULE)?;
+    }
     let (count, dates) = series::cached_season_dates(state, show_id, season)
         .await
         .ok_or(WAIT_SCHEDULE)?;
@@ -526,6 +558,10 @@ mod tests {
         page["episodes"][1]["episode_type"] = json!("finale");
         state.db.kv_set(page_key, &page.to_string()).await.unwrap();
         assert_eq!(target(&state, &whole).await.unwrap().units, vec![1, 2]);
+        assert_eq!(
+            cached_target(&state, &whole).await.unwrap().units,
+            vec![1, 2]
+        );
         let mut unannounced = copy();
         select_unit(&state, &mut unannounced).await;
         assert_eq!(unannounced.season, Some(1));

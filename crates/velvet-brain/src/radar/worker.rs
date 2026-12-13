@@ -50,6 +50,9 @@ pub(crate) struct Worker {
     signal: Arc<Notify>,
     /// A changed catalog must hide old judgments even during the scan.
     epoch: AtomicU64,
+    // A definitive loss can race the initial discovery of a title which
+    // has no persisted result to invalidate yet.
+    loss_revision: AtomicU64,
     config_changed: AtomicBool,
     local_cursor: AtomicI64,
     /// Serialize only the short publish/invalidate step, never discovery.
@@ -325,6 +328,37 @@ impl BrainState {
         self.radar.notify();
     }
 
+    /// A provider has positively rejected a file. Drop matching in-memory
+    /// evidence before yielding, then serialize withdrawal with publication.
+    pub(crate) async fn radar_source_lost(&self, provider: &str, hash: &str) {
+        {
+            let mut entries = self.radar.observations.lock().unwrap();
+            self.radar.epoch.fetch_add(1, Ordering::AcqRel);
+            entries.retain(|obs| !obs.evidence.uses_source(provider, hash));
+            self.radar.loss_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        let drop_plans = || {
+            self.radar
+                .plans
+                .lock()
+                .unwrap()
+                .retain(|p| !p.hints.iter().any(|h| h.uses_source(provider, hash)))
+        };
+        drop_plans();
+        let _guard = self.radar.publication.lock().await;
+        // A publish already holding the lock might have recorded a plan.
+        drop_plans();
+        let tag = evidence::source_tag(provider, hash);
+        match self.db.radar_withdraw_source(&tag).await {
+            Ok(viewers) if !viewers.is_empty() => self.radar_invalidated(viewers),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "could not withdraw unavailable Radar source");
+                self.radar.configuration_changed();
+            }
+        }
+    }
+
     /// Inventory changes only invalidate matching titles. A removed edition
     /// loses its place on Home even while playback defers new observations.
     pub(crate) async fn refresh_radar_inventory(&self, media_ids: &[String]) {
@@ -497,40 +531,6 @@ pub(super) async fn tick(state: &Arc<BrainState>) -> Result<bool> {
     Ok(full || before > jobs.len())
 }
 
-/// Inventory wakes never initiate schedule hydration. Require the cached
-/// season page and summary, or resolve a native alias from the local index.
-async fn local_target(
-    state: &Arc<BrainState>,
-    request: &Request,
-) -> Result<schedule::Target, &'static str> {
-    const WAIT: &str = "Waiting for a complete episode schedule";
-    if request.kind != MediaKind::Movie {
-        if crate::parse_anilist_id(&request.media_id).is_some() {
-            let work = state
-                .db
-                .resolve_legacy_media_id(&request.media_id)
-                .await
-                .ok()
-                .flatten()
-                .ok_or(WAIT)?;
-            let mut native = request.clone();
-            native.media_id = format!("work:{work}");
-            let mut target = schedule::target(state, &native).await?;
-            target.stream.media_id.clone_from(&request.media_id);
-            return Ok(target);
-        }
-        if crate::parse_work_id(&request.media_id).is_none() {
-            let id = velvet_db::parse_tmdb_media_id(&request.media_id).ok_or(WAIT)?;
-            let season = request.season.ok_or(WAIT)?;
-            crate::series::cached_season_dates(state, id, season)
-                .await
-                .filter(|(count, _)| *count > 0)
-                .ok_or(WAIT)?;
-        }
-    }
-    schedule::target(state, request).await
-}
-
 async fn check(
     state: &Arc<BrainState>,
     jobs: &[Monitor],
@@ -538,8 +538,9 @@ async fn check(
     local_only: bool,
 ) -> Result<()> {
     let first = &jobs[0];
+    let loss_revision = state.radar.loss_revision.load(Ordering::Acquire);
     let target = if local_only {
-        local_target(state, &first.request).await
+        schedule::cached_target(state, &first.request).await
     } else {
         schedule::target(state, &first.request).await
     };
@@ -568,7 +569,7 @@ async fn check(
             if let Some(stream) = &mut stream {
                 stream.preferred_audio_lang = prefs.audio_language.clone();
                 stream.preferred_subtitle_lang = prefs.subtitle_language.clone();
-                stream.audio_mode = super::audio_mode(state, &prefs, stream).await;
+                stream.audio_mode = super::audio_mode(state, stream).await;
             }
             for screen in screens {
                 if checked.contains(screen) {
@@ -603,12 +604,27 @@ async fn check(
                     result.checked_at = now;
                 }
                 let _guard = state.radar.publication.lock().await;
-                if fingerprint != policy(state, &prefs, screen) {
+                if fingerprint != policy(state, &prefs, screen)
+                    || state.radar.loss_revision.load(Ordering::Acquire) != loss_revision
+                {
                     continue;
                 }
+                let tags = hints
+                    .iter()
+                    .filter_map(Hint::source_tag)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
                 if state
                     .db
-                    .radar_publish(job, screen, &fingerprint, &result, comparison)
+                    .radar_publish_with_sources(
+                        job,
+                        screen,
+                        &fingerprint,
+                        &result,
+                        comparison,
+                        tags,
+                    )
                     .await?
                 {
                     published = true;
@@ -633,6 +649,83 @@ async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn definitive_loss_fences_overlapping_discovery_and_withdraws_only_that_supplier() {
+        use crate::season::radar::{
+            test_hint,
+            tests::{brain, request, torrent},
+        };
+        use velvet_proto::radar::{Confidence, Mode};
+        let (_dir, state) = brain().await;
+        let movie = request(0);
+        let (key, _) = state
+            .db
+            .set_saved(&movie.media_id, movie.kind, &movie.title, None, true)
+            .await
+            .unwrap();
+        let watch = Request {
+            media_id: movie.media_id.clone(),
+            title: movie.title.clone(),
+            kind: movie.kind,
+            mode: Mode::Copy,
+            season: None,
+            episode: None,
+            work_id: None,
+        };
+        assert!(state.db.monitor_title(&key, &watch).await.unwrap());
+        let job = state.db.radar_due(0, 1).await.unwrap().remove(0);
+        let hash = "b".repeat(40);
+        let hint = test_hint(0, &torrent(0, &hash));
+        let result = Assessment {
+            state: State::Ready,
+            confidence: Confidence::Confirmed,
+            checked_at: Utc::now().timestamp(),
+            ..Default::default()
+        };
+        assert!(
+            state
+                .db
+                .radar_publish_with_sources(
+                    &job,
+                    "tv",
+                    "en",
+                    &result,
+                    None,
+                    vec![hint.source_tag().unwrap()]
+                )
+                .await
+                .unwrap()
+        );
+        state
+            .radar
+            .record(&job, "tv", "en".into(), &result, vec![hint]);
+        let selected = || {
+            state
+                .radar
+                .hint(&job.viewer, &key, "tv", "en", &movie)
+                .is_some()
+        };
+        assert!(selected());
+        state.radar_source_lost("other", &hash).await;
+        assert!(selected());
+        let publication = state.radar.publication.lock().await;
+        let before = state.radar.loss_revision.load(Ordering::Acquire);
+        let mut loss = std::pin::pin!(state.radar_source_lost("torbox", &hash));
+        tokio::select! {
+            biased;
+            _ = &mut loss => panic!("loss must wait for publication"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_ne!(state.radar.loss_revision.load(Ordering::Acquire), before);
+        assert!(
+            !selected(),
+            "never reuse a known failed file while the DB is busy"
+        );
+        drop(publication);
+        loss.await;
+        assert!(!state.db.radar_entries("tv", "en").await.unwrap()[0].newly_ready);
+    }
+
     #[tokio::test]
     async fn a_later_room_or_profile_reuses_observation_until_inventory_changes() {
         use crate::season::radar::tests::{brain, disk, publish, request};

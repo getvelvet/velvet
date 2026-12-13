@@ -116,6 +116,15 @@ On personal requests send `X-Velvet-Device` with the room ID and
 choose the viewer. If the viewer changes, handle `409 profile_changed` by
 refreshing the room before showing or submitting more personal data.
 A phone without a selected room uses `household` (Everyone).
+On `profiles_changed`, refresh the roster and discard prepared automatic
+choices if the effective viewer or playback preferences changed. Include
+the original `viewer_id` on `play_media` so a delayed Resume cannot play
+under a different viewer.
+
+Each Radar entry has an opaque `revision`. Echo it with the title when
+sending `dismiss`. On a conflict, reload the entry. A delayed dismissal
+cannot hide a newer season. The `radar_changed` event also fires when a
+match loses its evidence, even if playback is deferring the next check.
 
 Use the opaque ID as returned. For a legacy `viewer:` ID containing
 non-ASCII characters, send `utf8:` followed by the percent-encoded UTF-8

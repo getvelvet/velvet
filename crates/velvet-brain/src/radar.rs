@@ -219,7 +219,6 @@ pub(super) async fn preferences(state: &BrainState, id: &str) -> anyhow::Result<
 /// explicit franchise preference, then the viewer’s preferred mode.
 async fn audio_mode(
     state: &BrainState,
-    _p: &Profile,
     req: &velvet_proto::StreamResolveRequest,
 ) -> Option<String> {
     crate::anime::inherited_audio_mode(state, req.kind, &req.media_id, req.work_id)
