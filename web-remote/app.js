@@ -16734,7 +16734,7 @@
     const imports = readViewers();
     if (local && !imports.some((name) => name.toLowerCase() === local.toLowerCase())) imports.unshift(local);
     setText($("audience-note"), profiles.failed ? "Couldn’t refresh profiles. Try again before switching."
-      : device ? `${device.name} returns to ${fallback} when it sleeps or at 4 AM.` : "Select a TV to switch profiles.");
+      : device ? `${device.name} returns to ${fallback} after sleep or at 4 AM. If a title is playing or paused at 4 AM, the switch waits until playback ends.` : "Select a TV to switch profiles.");
     const key = JSON.stringify([profiles.device, profiles.id, defaultId, device?.online, profiles.list.profiles, imports]);
     if (key === audienceRendered) return;
     audienceRendered = key;
