@@ -368,8 +368,9 @@ mod tests {
         // A second copy with the same name and size, and a new length on
         // the original UID, must both remain available for automatic play.
         fs::rename(&renamed, &video).unwrap();
-        fs::create_dir(root.join("other")).unwrap();
-        fs::copy(&video, root.join("other").join(name)).unwrap();
+        let second = root.join("Second copy");
+        fs::create_dir(&second).unwrap();
+        fs::copy(&video, second.join(name)).unwrap();
         bytes.extend_from_slice(b"\0\0\0\x08free");
         fs::write(&video, &bytes).unwrap();
         state.request_local_rescan().await.unwrap();
