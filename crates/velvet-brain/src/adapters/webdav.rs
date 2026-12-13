@@ -26,6 +26,7 @@ use velvet_proto::AdapterKind;
 use super::proxy::{
     AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl, path_within_root,
 };
+use super::sync::CatalogIdentity;
 use super::xml::parse_xml;
 use super::{
     AdapterProbeResult, RawAdapterItem, RawAdapterVariant, clamp_str, normalize_container,
@@ -387,7 +388,17 @@ pub async fn sync_inventory(
     http: &AdapterHttp,
     secret: &AdapterSecret,
     slots: &Semaphore,
+    existing_revisions: &HashMap<(String, String), String>,
+) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
+    crawl(http, secret, slots, existing_revisions, &mut None).await
+}
+
+pub(super) async fn crawl(
+    http: &AdapterHttp,
+    secret: &AdapterSecret,
+    slots: &Semaphore,
     _existing_revisions: &HashMap<(String, String), String>,
+    catalog: &mut Option<CatalogIdentity>,
 ) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
     let base = AdapterUrl::parse(&secret.url, secret.scope())?;
     let timeout = Duration::from_millis(adapter_timeout_ms(secret.timeout_ms));
@@ -436,6 +447,11 @@ pub async fn sync_inventory(
         dirs_scanned += 1;
 
         let (entries, listing_ok) = listing?;
+        // The first PROPFIND doubles as the probe. Only a subsequent
+        // directory listing can fail after the root has been verified.
+        if depth == 0 && listing_ok {
+            *catalog = Some(CatalogIdentity::Webdav);
+        }
         if !listing_ok {
             complete = false;
         }

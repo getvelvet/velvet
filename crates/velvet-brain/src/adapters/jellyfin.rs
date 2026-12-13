@@ -23,6 +23,7 @@ use velvet_plugins::{AdapterSecret, adapter_timeout_ms, sanitize_label};
 use velvet_proto::{AdapterKind, MediaKind};
 
 use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl};
+use super::sync::CatalogIdentity;
 use super::{
     AdapterProbeResult, AdaptivePageSizer, MAX_PAGE_REQUESTS, RawAdapterItem, RawAdapterVariant,
     RawWatchObservation, clamp_str, normalize_audio_codec, normalize_container,
@@ -509,7 +510,18 @@ pub async fn sync_inventory(
     device_id: &str,
     slots: &tokio::sync::Semaphore,
 ) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
+    crawl(http, secret, device_id, slots, &mut None).await
+}
+
+pub(super) async fn crawl(
+    http: &AdapterHttp,
+    secret: &AdapterSecret,
+    device_id: &str,
+    slots: &tokio::sync::Semaphore,
+    catalog: &mut Option<CatalogIdentity>,
+) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
     let probe_res = probe(http, secret, device_id).await?;
+    *catalog = CatalogIdentity::from_probe(secret.kind, &probe_res);
     let base = AdapterUrl::parse(&secret.url, secret.scope())?;
     let timeout = Duration::from_millis(adapter_timeout_ms(secret.timeout_ms));
     let headers = auth_headers(secret, device_id)?;

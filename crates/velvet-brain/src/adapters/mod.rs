@@ -12,7 +12,7 @@ pub mod xml;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -324,7 +324,24 @@ struct AdapterRuntime {
     inventory: Mutex<Option<Arc<sync::Snapshot>>>,
     /// An otherwise empty picker can offer the previous snapshot after a
     /// catalog-only failure. Never survives a new server/account runtime.
-    manual_retry: AtomicBool,
+    manual_retry: Mutex<sync::ManualRetry>,
+}
+
+impl AdapterRuntime {
+    fn retry(&self) -> std::sync::MutexGuard<'_, sync::ManualRetry> {
+        self.manual_retry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn can_retry(&self) -> bool {
+        self.retry().available
+    }
+
+    fn verify_retry(&self, generation: u64, identity: Option<&sync::CatalogIdentity>) {
+        let mut retry = self.retry();
+        if self.generation.load(Ordering::Acquire) == generation {
+            retry.verify(identity);
+        }
+    }
 }
 
 /// Brain-owned registry, ticket issuer, HTTP transport, sync coordinator, and
@@ -460,7 +477,7 @@ impl AdaptersService {
                         scope_key,
                         generation: AtomicU64::new(self.alloc_generation()),
                         inventory: Mutex::default(),
-                        manual_retry: AtomicBool::new(false),
+                        manual_retry: Mutex::default(),
                     })
                 }
             } else {
@@ -470,7 +487,7 @@ impl AdaptersService {
                     scope_key,
                     generation: AtomicU64::new(self.alloc_generation()),
                     inventory: Mutex::default(),
-                    manual_retry: AtomicBool::new(false),
+                    manual_retry: Mutex::default(),
                 })
             };
             next.insert(id.clone(), runtime);
@@ -516,7 +533,7 @@ impl AdaptersService {
         (matches!(scope.status.as_str(), "invalid" | "unreachable")
             && scope.scope_key == runtime.scope_key
             && scope.last_sync_at.is_some()
-            && runtime.manual_retry.load(Ordering::Acquire))
+            && runtime.can_retry())
         .then_some(runtime)
     }
 
@@ -733,12 +750,18 @@ impl AdaptersService {
 
     /// Display-safe view of all configured adapters (merged with DB sync scope stats).
     pub async fn describe_all(&self, db: &VelvetDb, probe: bool) -> Vec<AdapterInfo> {
-        let entries: Vec<(String, AdapterSecret)> = self
+        let entries: Vec<_> = self
             .runtimes
             .read()
             .unwrap()
             .iter()
-            .map(|(id, rt)| (id.clone(), rt.secret.clone()))
+            .map(|(id, rt)| {
+                (
+                    id.clone(),
+                    Arc::clone(rt),
+                    rt.generation.load(Ordering::Acquire),
+                )
+            })
             .collect();
         let scopes: HashMap<String, velvet_db::adapters::AdapterScope> = db
             .adapter_scopes()
@@ -749,16 +772,22 @@ impl AdaptersService {
             .collect();
 
         let mut out = Vec::with_capacity(entries.len());
-        for (id, secret) in entries {
+        for (id, runtime, generation) in entries {
+            let secret = &runtime.secret;
             let scope = scopes.get(&id);
-            let mut info = describe_one(&id, &secret, scope);
+            let mut info = describe_one(&id, secret, scope);
             let url_valid = AdapterUrl::parse(&secret.url, secret.scope()).is_ok();
             if probe && secret.enabled && secret.problem.is_none() && url_valid {
                 let device_id = self.device_id_for(&id);
-                match adapter_impl(secret.kind)
-                    .probe(&self.http, &secret, &device_id)
-                    .await
-                {
+                let probe = adapter_impl(secret.kind)
+                    .probe(&self.http, secret, &device_id)
+                    .await;
+                let identity = probe
+                    .as_ref()
+                    .ok()
+                    .and_then(|res| sync::CatalogIdentity::from_probe(secret.kind, res));
+                runtime.verify_retry(generation, identity.as_ref());
+                match probe {
                     Ok(res) => {
                         if res.server_version.is_some() {
                             info.server_version = res.server_version;
@@ -1172,7 +1201,7 @@ impl BrainState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .any(|rt| rt.manual_retry.load(Ordering::Acquire))
+            .any(|rt| rt.can_retry())
         {
             return Ok(Vec::new());
         }

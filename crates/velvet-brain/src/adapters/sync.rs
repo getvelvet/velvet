@@ -20,7 +20,7 @@ use velvet_proto::{
 };
 
 use super::proxy::{AdapterError, MAX_ART_RESPONSE_BYTES};
-use super::{AdaptersService, RawAdapterItem, jellyfin, plex, webdav};
+use super::{AdapterProbeResult, AdaptersService, RawAdapterItem, jellyfin, plex, webdav};
 use crate::BrainState;
 mod inventory;
 use inventory::Publication;
@@ -34,6 +34,49 @@ const HEARTBEAT_THROTTLE: Duration = Duration::from_secs(30);
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const MAX_ART_FETCHES_PER_SYNC: usize = 200;
+
+/// Evidence that this crawl reached the catalog. A URL alone cannot identify
+/// an unpinned server, or the Jellyfin user resolved from a token.
+#[derive(PartialEq, Eq)]
+pub(super) enum CatalogIdentity {
+    Server {
+        id: String,
+        user: Option<String>,
+    },
+    /// WebDAV identifies a collection by its configured origin and root.
+    Webdav,
+}
+
+impl CatalogIdentity {
+    pub(super) fn from_probe(kind: AdapterKind, probe: &AdapterProbeResult) -> Option<Self> {
+        if kind == AdapterKind::Webdav {
+            return Some(Self::Webdav);
+        }
+        let id = probe.server_id.as_ref().filter(|s| !s.trim().is_empty())?;
+        Some(Self::Server {
+            id: id.clone(),
+            user: probe.resolved_user_id.clone(),
+        })
+    }
+}
+
+/// Belongs to one runtime (including its credentials). A persisted snapshot
+/// alone cannot establish that it was indexed with the current credentials.
+#[derive(Default)]
+pub(super) struct ManualRetry {
+    published: Option<CatalogIdentity>,
+    pub(super) available: bool,
+}
+
+impl ManualRetry {
+    /// A probe can revoke an earlier publication. Only a successful sync
+    /// can establish a new one, even if a later probe succeeds.
+    pub(super) fn verify(&mut self, identity: Option<&CatalogIdentity>) {
+        if identity.is_none() || identity != self.published.as_ref() {
+            *self = Self::default();
+        }
+    }
+}
 
 /// Event enqueued by `/api/v1/progress` or `/api/v1/watched` after Turso commits.
 #[derive(Debug, Clone)]
@@ -387,7 +430,7 @@ pub(crate) async fn sync_adapter_timed(
     // Acquire the per-adapter sync lock BEFORE snapshotting runtime credentials/generation.
     let lock = state.adapters.sync_lock(adapter_id);
     let _guard = lock.lock().await;
-    let publication = Publication::begin(state, adapter_id).await?;
+    let mut publication = Publication::begin(state, adapter_id).await?;
     let secret = publication.runtime.secret.clone();
 
     let started = Instant::now();
@@ -414,17 +457,32 @@ pub(crate) async fn sync_adapter_timed(
     let crawl_started = Instant::now();
     let crawled = match secret.kind {
         AdapterKind::Jellyfin => {
-            jellyfin::sync_inventory(&state.adapters.http, &secret, &device_id, &slots).await
+            jellyfin::crawl(
+                &state.adapters.http,
+                &secret,
+                &device_id,
+                &slots,
+                &mut publication.catalog,
+            )
+            .await
         }
         AdapterKind::Plex => {
-            plex::sync_inventory(&state.adapters.http, &secret, &device_id, &slots).await
+            plex::crawl(
+                &state.adapters.http,
+                &secret,
+                &device_id,
+                &slots,
+                &mut publication.catalog,
+            )
+            .await
         }
         AdapterKind::Webdav => {
-            webdav::sync_inventory(
+            webdav::crawl(
                 &state.adapters.http,
                 &secret,
                 &slots,
                 &publication.revisions,
+                &mut publication.catalog,
             )
             .await
         }
@@ -440,13 +498,7 @@ pub(crate) async fn sync_adapter_timed(
                 _ => "unreachable",
             };
             let msg = remote_err.to_string();
-            // A catalog response may fail even while the server can still
-            // deliver the last known file directly. Never auto-play it.
-            let catalog_only = matches!(
-                err,
-                AdapterError::TooLarge | AdapterError::Status(500..=599)
-            );
-            publication.failure(status, &msg, catalog_only).await;
+            publication.failure(status, &msg, &err).await;
             receipt_guard.finish(AdapterSyncReceipt {
                 id: adapter_id.to_owned(),
                 state: AdapterSyncState::Error,
@@ -465,7 +517,9 @@ pub(crate) async fn sync_adapter_timed(
     // or overwriting counts/timestamps with partial results.
     if !complete {
         let msg = "adapter scan was incomplete; retained previous library snapshot".to_owned();
-        publication.failure("invalid", &msg, false).await;
+        publication
+            .failure("invalid", &msg, &AdapterError::InvalidResponse)
+            .await;
         receipt_guard.finish(AdapterSyncReceipt {
             id: adapter_id.to_owned(),
             state: AdapterSyncState::Error,

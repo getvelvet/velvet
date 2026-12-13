@@ -135,10 +135,236 @@ async fn index(
         .flat_map(|r| &r.variants)
         .map(|v| v.variant.variant_uid.clone())
         .collect();
-    let publication = Publication::begin(state, ADAPTER).await?;
+    let mut publication = Publication::begin(state, ADAPTER).await?;
+    publication.catalog = Some(fixture_catalog(publication.runtime.secret.kind));
     let lock = state.adapters.publish_lock(ADAPTER);
     let _guard = lock.lock().await;
     publication.success(scope, rows, &items, &variants).await
+}
+
+fn fixture_catalog(kind: AdapterKind) -> CatalogIdentity {
+    match kind {
+        AdapterKind::Webdav => CatalogIdentity::Webdav,
+        _ => CatalogIdentity::Server {
+            id: "fixture".into(),
+            user: (kind == AdapterKind::Jellyfin).then(|| "viewer".into()),
+        },
+    }
+}
+
+async fn fail_catalog(state: &BrainState) {
+    let mut publication = Publication::begin(state, ADAPTER).await.unwrap();
+    publication.catalog = Some(fixture_catalog(publication.runtime.secret.kind));
+    publication
+        .failure(
+            "unreachable",
+            "catalog unavailable",
+            &AdapterError::Status(503),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn empty_picker_retries_only_the_copy_matching_the_gathered_imdb_id() {
+    use crate::preflight::budget::Priority;
+    use crate::season::Mode as Planning;
+    use std::sync::Arc;
+
+    // Without local roots or scrapers a sparse TMDb card still hydrates.
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::BrainConfig {
+        data_dir: dir.path().join("data"),
+        plugins_dir: dir.path().join("plugins"),
+        secrets_path: dir.path().join("no-config"),
+        builtin_scrapers: false,
+        update_check: false,
+        prewarm_artwork: false,
+        ..Default::default()
+    };
+    let state = Arc::new(BrainState::new(config, Default::default()).await.unwrap());
+    let (_, scope) = configure(&state);
+    let mut right = item(&state, "imdb-only", 0);
+    let mut wrong = item(&state, "conflict", 0);
+    let mut card = crate::adapters::media_item_from_adapter(&right.item, Default::default());
+    state.db.upsert_catalog_item(&card).await.unwrap();
+    state
+        .db
+        .kv_set("hydrated:movie:4321", crate::HYDRATION_MARKER_WITH_IMDB)
+        .await
+        .unwrap();
+    right.item.tmdb_id = None;
+    wrong.item.imdb_id = Some("tt9999999".into());
+    let uid = right.variants[0].variant.variant_uid.clone();
+    index(&state, &scope, &[right, wrong]).await.unwrap();
+    let mut req = request(0);
+    req.ids.imdb = None;
+    let healthy = state.resolve_streams(req.clone()).await.unwrap();
+    assert_eq!(healthy.candidates.len(), 1);
+    assert_eq!(healthy.candidates[0].id, format!("adapter:{uid}"));
+    fail_catalog(&state).await;
+
+    for (priority, planning) in [
+        (Priority::Background, Planning::Picker),
+        (Priority::Interactive, Planning::Off),
+    ] {
+        let result = state
+            .resolve_streams_with_priority(req.clone(), None, priority, planning)
+            .await
+            .unwrap();
+        assert!(result.candidates.is_empty());
+    }
+    // A second lookup of the catalog after ranking would pick the wrong file.
+    card.ids.imdb = Some("tt9999999".into());
+    let retry = state
+        .resolve_ranked(
+            req,
+            None,
+            Priority::Interactive,
+            Planning::Picker,
+            || async {
+                state.db.upsert_catalog_item(&card).await.unwrap();
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.candidates.len(), 1);
+    assert_eq!(retry.candidates[0].id, healthy.candidates[0].id);
+    assert_eq!(retry.candidates[0].veto, 0);
+    assert!(retry.candidates[0].veto_line.is_some());
+    assert!(retry.auto_play.is_none());
+    assert_eq!(retry.auto_fallback_indices, Some(vec![]));
+    assert!(
+        state
+            .adapters
+            .load_source(&state.db, &uid)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let chosen = state
+        .adapters
+        .load_selection(&state.db, &uid, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chosen.variant_uid, uid);
+    assert_eq!(chosen.revision, "original");
+}
+
+#[tokio::test]
+async fn failed_identity_probes_revoke_manual_retry_until_a_successful_sync() {
+    // Fail the Plex root, both Jellyfin system-info paths, and the WebDAV
+    // root PROPFIND with the same status as the earlier catalog outage.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app =
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for kind in [
+        AdapterKind::Plex,
+        AdapterKind::Jellyfin,
+        AdapterKind::Webdav,
+    ] {
+        let (_dir, state) = brain().await;
+        let (mut config, mut scope) = configure_as(&state, kind);
+        config.url = format!("http://{addr}/");
+        config.allow_private_network = true;
+        config.token = Some("fixture".into());
+        scope.scope_key = crate::adapters::compute_scope_key(&config);
+        state
+            .adapters
+            .replace_configs(&[(ADAPTER.into(), config)].into());
+        let rows = [item(&state, "film", 0)];
+        let uid = &rows[0].variants[0].variant.variant_uid;
+        index(&state, &scope, &rows).await.unwrap();
+        fail_catalog(&state).await;
+        let req = request(0);
+        let retry = || state.retained_adapter_candidates(&req);
+        assert_eq!(retry().await.unwrap().len(), 1);
+        assert_eq!(
+            sync_adapter(&state, ADAPTER).await.unwrap_err(),
+            AdapterError::Status(503)
+        );
+        assert!(retry().await.unwrap().is_empty());
+        assert!(
+            state
+                .adapters
+                .load_selection(&state.db, uid, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        fail_catalog(&state).await;
+        assert!(retry().await.unwrap().is_empty());
+
+        index(&state, &scope, &rows).await.unwrap();
+        fail_catalog(&state).await;
+        state.adapters.describe_all(&state.db, false).await;
+        assert_eq!(retry().await.unwrap().len(), 1);
+        state.adapters.describe_all(&state.db, true).await;
+        assert!(retry().await.unwrap().is_empty());
+        fail_catalog(&state).await;
+        assert!(retry().await.unwrap().is_empty());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn changed_credentials_or_server_require_a_fresh_publication_before_retry() {
+    let (_dir, state) = brain().await;
+    let (mut config, scope) = configure(&state);
+    let rows = [item(&state, "film", 0)];
+    let uid = &rows[0].variants[0].variant.variant_uid;
+    let can_choose = || async {
+        state
+            .adapters
+            .load_selection(&state.db, uid, true)
+            .await
+            .unwrap()
+            .is_some()
+    };
+    index(&state, &scope, &rows).await.unwrap();
+    // A new token can have the same persisted scope and still change access.
+    config.token = Some("fixture".into());
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), config.clone())].into());
+    fail_catalog(&state).await;
+    assert!(!can_choose().await);
+
+    index(&state, &scope, &rows).await.unwrap();
+    fail_catalog(&state).await;
+    fail_catalog(&state).await;
+    assert!(can_choose().await);
+    // A late failure from an older generation cannot revoke the current one.
+    let stale = Publication::begin(&state, ADAPTER).await.unwrap();
+    state.adapters.bump_generation(ADAPTER);
+    stale
+        .failure("invalid", "oversized probe", &AdapterError::TooLarge)
+        .await;
+    assert!(can_choose().await);
+    let mut changed = Publication::begin(&state, ADAPTER).await.unwrap();
+    changed.catalog = Some(CatalogIdentity::Server {
+        id: "replacement".into(),
+        user: Some("viewer".into()),
+    });
+    changed
+        .failure("invalid", "catalog too large", &AdapterError::TooLarge)
+        .await;
+    assert!(!can_choose().await);
+    fail_catalog(&state).await;
+    assert!(!can_choose().await);
+
+    index(&state, &scope, &rows).await.unwrap();
+    fail_catalog(&state).await;
+    assert!(can_choose().await);
+    config.url = "https://replacement.invalid".into();
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), config)].into());
+    assert!(!can_choose().await);
+    fail_catalog(&state).await;
+    assert!(!can_choose().await);
 }
 
 #[tokio::test]
@@ -164,7 +390,7 @@ async fn server_inventory_invalidates_only_changed_titles_after_commit() {
         Publication::begin(&state, ADAPTER)
             .await
             .unwrap()
-            .failure(status, "offline", false)
+            .failure(status, "offline", &AdapterError::Network)
             .await;
         assert_eq!(generations(&state, ids).await, [2, 2, 0, 0]);
     }
@@ -189,7 +415,7 @@ async fn server_inventory_invalidates_only_changed_titles_after_commit() {
     Publication::begin(&state, ADAPTER)
         .await
         .unwrap()
-        .failure("invalid", "partial", false)
+        .failure("invalid", "partial", &AdapterError::InvalidResponse)
         .await;
     assert_eq!(generations(&state, ids).await, [4, 4, 2, 0]);
     index(&state, &scope, &rows[..1]).await.unwrap();
@@ -750,13 +976,7 @@ async fn retained_files_leave_cached_and_in_flight_resolves_until_the_server_rec
     assert_eq!(state.adapter_candidates(&direct).await.unwrap().len(), 1);
     let mut other = req.clone();
     other.device_id = Some("cast".into());
-    let mut failure = Some(async {
-        Publication::begin(&state, ADAPTER)
-            .await
-            .unwrap()
-            .failure("unreachable", "offline", false)
-            .await;
-    });
+    let mut failure = Some(fail_catalog(&state));
     let response = state
         .resolve_ranked(
             other,
@@ -786,6 +1006,10 @@ async fn retained_files_leave_cached_and_in_flight_resolves_until_the_server_rec
     );
     assert!(state.adapter_candidates(&direct).await.unwrap().is_empty());
     assert!(state.adapter_candidates(&req).await.unwrap().is_empty());
+    assert_eq!(
+        state.retained_adapter_candidates(&req).await.unwrap().len(),
+        1
+    );
     assert!(
         state
             .adapters

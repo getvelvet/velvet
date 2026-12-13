@@ -2643,6 +2643,10 @@ impl BrainState {
         // reading, then retry once if numbering changes during planning.
         for _ in 0..2 {
             let mut write = self.watch.begin_candidates(&media_id);
+            // Empty rankings have no season context and are never cached. Keep
+            // the final gather's hydrated IDs and normalized episode for the
+            // picker without repeating hydration or caching a manual choice.
+            let retry_request = Mutex::new(None);
             let (mut response, context) = self
                 .prefetch
                 .resolve_gathered(
@@ -2660,6 +2664,12 @@ impl BrainState {
                         )
                     },
                     |gathered| {
+                        if gathered.candidates.is_empty()
+                            && planning != season::Mode::Off
+                            && priority == preflight::budget::Priority::Interactive
+                        {
+                            *retry_request.lock().unwrap() = Some(gathered.request.clone());
+                        }
                         let brain = self.clone();
                         Box::pin(async move { Ok(brain.rank_gathered(gathered, required).await) })
                     },
@@ -2711,10 +2721,9 @@ impl BrainState {
                 );
             }
             if response.candidates.is_empty()
-                && planning != season::Mode::Off
-                && priority == preflight::budget::Priority::Interactive
+                && let Some(lookup) = retry_request.into_inner().unwrap()
             {
-                let retained = self.retained_adapter_candidates(&request).await?;
+                let retained = self.retained_adapter_candidates(&lookup).await?;
                 if !retained.is_empty() {
                     response.candidates = retained;
                     response.auto_play = None;

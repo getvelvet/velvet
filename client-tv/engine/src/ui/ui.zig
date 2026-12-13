@@ -5248,10 +5248,10 @@ pub const VelvetUi = struct {
             const kind = if (cand.parsed.is_remux) "Remux  ·  " else if (cand.parsed.is_webdl) "WEB-DL  ·  " else "";
             self.sourceText("picker.format", idx, null, self.fmt("{s}{s}{s}  ·  {s} {s}  ·  {s}", .{ kind, hdr, cand.parsed.codec, cand.parsed.audio, cand.parsed.channels, size_str }), theme.FONT_REGULAR, theme.SIZE_BODY, if (sel) self.dyeInk(row_a) else theme.fade(theme.COLOR_BODY, row_a), 30);
         }
-        if (vetoed) {
-            // Render the plain-English veto reason in the wide middle column at full contrast
-            // (>= 4.5:1) so it never clips inside the narrow right column or fades below legibility.
-            const reason = cand.veto_line orelse "Not recommended for this TV";
+        const warning = cand.veto_line orelse "";
+        if (vetoed or warning.len > 0) {
+            // Keep warnings legible even when the viewer can choose the copy manually.
+            const reason = if (warning.len > 0) warning else "Not recommended for this TV";
             self.sourceText("picker.details", idx, null, reason, theme.FONT_REGULAR, theme.SIZE_OPTICAL, if (sel) self.dyeMuted(a) else theme.fade(theme.COLOR_STONE, a), 26);
         } else if (sel) {
             // The raw release filename only on the selected row: quiet, decision-supporting detail.

@@ -42,6 +42,7 @@ pub(super) struct Publication<'a> {
     pub(super) runtime: Arc<AdapterRuntime>,
     generation: u64,
     previous: Arc<Snapshot>,
+    pub(super) catalog: Option<CatalogIdentity>,
     pub(super) revisions: HashMap<(String, String), String>,
 }
 
@@ -98,6 +99,7 @@ impl<'a> Publication<'a> {
             runtime,
             generation,
             previous,
+            catalog: None,
             revisions,
         })
     }
@@ -122,16 +124,18 @@ impl<'a> Publication<'a> {
         }
     }
 
-    pub(super) async fn failure(self, status: &str, message: &str, catalog_only: bool) {
-        let lock = self.state.adapters.publish_lock(self.id);
-        let _guard = lock.lock().await;
+    pub(super) async fn failure(self, status: &str, message: &str, error: &AdapterError) {
         // An identity, configuration or reachability failure revokes a prior
         // opportunity to retry. Later failed scans cannot bring it back.
-        let had_inventory =
-            !self.previous.0.is_empty() || self.runtime.manual_retry.load(Ordering::Acquire);
-        if !catalog_only {
-            self.runtime.manual_retry.store(false, Ordering::Release);
-        }
+        let identity = self.catalog.as_ref().filter(|_| {
+            matches!(
+                error,
+                AdapterError::TooLarge | AdapterError::Status(500..=599)
+            )
+        });
+        self.runtime.verify_retry(self.generation, identity);
+        let lock = self.state.adapters.publish_lock(self.id);
+        let _guard = lock.lock().await;
         if self.live()
             && self
                 .state
@@ -145,16 +149,19 @@ impl<'a> Publication<'a> {
                 .await
                 .is_ok()
         {
-            self.runtime
-                .manual_retry
-                .store(catalog_only && had_inventory, Ordering::Release);
+            {
+                let mut retry = self.runtime.retry();
+                if self.runtime.generation.load(Ordering::Acquire) == self.generation {
+                    retry.available = retry.published.is_some();
+                }
+            }
             self.committed(Arc::default()).await;
         }
     }
 
     /// Caller holds the server's publish lock through the watch imports.
     pub(super) async fn success(
-        self,
+        mut self,
         scope: &AdapterScope,
         updates: &[AdapterItemUpdate],
         items: &HashSet<String>,
@@ -180,7 +187,10 @@ impl<'a> Publication<'a> {
         } else {
             Arc::clone(&self.previous)
         };
-        self.runtime.manual_retry.store(false, Ordering::Release);
+        *self.runtime.retry() = ManualRetry {
+            published: self.catalog.take().filter(|_| !next.0.is_empty()),
+            available: false,
+        };
         self.committed(next).await;
         Ok(())
     }
