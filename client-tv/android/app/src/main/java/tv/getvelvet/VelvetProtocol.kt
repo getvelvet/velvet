@@ -1983,6 +1983,20 @@ class EpisodeProgress {
         return context.copy(item = item)
     }
 
+    /** Undo acknowledges a write but preserves the old play time. It supersedes an empty
+     * arrival for just this episode, even before the refreshed Home reaches the TV. */
+    fun restore(mediaId: String, workId: Long?, tmdbId: Long?, progress: JSONObject) {
+        val episode = progress.intOrNull("episode") ?: return
+        val keys = if (MediaIds.isNativeWork(mediaId)) {
+            workTitles(mediaId, workId, recordAlias = true).map { Key(it, 1, episode) }
+        } else {
+            val season = progress.intOrNull("season") ?: return
+            listOf(Key(ResponseCache.showTag(tmdbId ?: return), season, episode))
+        }
+        for (key in keys) if (byEpisode[key]?.progress == null) byEpisode.remove(key)
+        remember(keys, progress)
+    }
+
     /** Purges all cached per-episode progress for a show. */
     fun forget(tmdbId: Long?) {
         if (tmdbId == null) return
@@ -2150,18 +2164,8 @@ object LocalHistoryCleaner {
             for (item in searchItems) {
                 if (matchesItem(null, item, target)) item.put("progress", latestProgress)
             }
-            if (MediaIds.isNativeWork(mediaId)) {
-                val ep = latestProgress.intOrNull("episode")
-                if (target.kind != "movie" && ep != null) {
-                    episodeProgress.rememberWork(mediaId, target.workId, ep, latestProgress)
-                }
-            } else if (target.kind != "movie") {
-                episodeProgress.remember(
-                    target.tmdbId,
-                    latestProgress.intOrNull("season"),
-                    latestProgress.intOrNull("episode"),
-                    latestProgress,
-                )
+            if (target.kind != "movie") {
+                episodeProgress.restore(mediaId, target.workId, target.tmdbId, latestProgress)
             }
         }
         responses.invalidate(target.titleTag)
