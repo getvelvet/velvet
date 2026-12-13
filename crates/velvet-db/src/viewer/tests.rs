@@ -497,6 +497,91 @@ async fn guest_playback_rejection_survives_restart_without_history_or_lease_repl
 }
 
 #[tokio::test]
+async fn legacy_guest_markers_are_opaque_expiring_and_cannot_move_a_playhead() {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let device = GuestMarker::device("brain", "living-room");
+    let peer = GuestMarker::peer("brain", "192.0.2.42".parse().unwrap());
+    let markers = [device.clone(), peer.clone()];
+    db.guard_guest_playback(Some("random-play"), &markers)
+        .await
+        .unwrap();
+    db.guard_guest_playback(None, &markers).await.unwrap();
+    drop(db);
+    let db = dir.open().await;
+    assert!(db.playback_retired("random-play").await.unwrap());
+    assert!(db.legacy_guest_active(&device).await.unwrap());
+    assert!(db.legacy_guest_active(&peer).await.unwrap());
+    assert!(
+        !db.legacy_guest_active(&GuestMarker::device("brain", "192.0.2.42"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.legacy_guest_active(&GuestMarker::device("elsewhere", "living-room"))
+            .await
+            .unwrap()
+    );
+    {
+        let conn = db.lock_conn().await.unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT playback_id FROM playhead_retired WHERE viewer_id='' AND title_key=''
+             AND season_num=-1 AND unit_num=-1 AND owner_device IS NULL AND owner_peer IS NULL
+             AND owner_name='' AND last_event_seq IS NULL",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut keys = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            keys.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(keys.len(), 3);
+        assert!(keys.iter().all(|k| k == "random-play"
+            || (k.len() > 64 && !k.contains("living-room") && !k.contains("192.0.2.42"))));
+    }
+    let mut late = play(HOUSEHOLD_VIEWER, 300.0, 1);
+    late.writer.device = None;
+    late.writer.peer = Some("192.0.2.42".into());
+    late.fence = ProgressFence::UnscopedLegacy {
+        marker: GuestMarker::muted_play("brain", "unregistered"),
+        recovered_id: Some("unregistered".into()),
+    };
+    assert!(matches!(
+        db.apply_fenced_progress(late.clone()).await.unwrap(),
+        FenceOutcome::Superseded { .. }
+    ));
+    late.fence = ProgressFence::UnscopedLegacy {
+        marker: peer.clone(),
+        recovered_id: None,
+    };
+    assert!(matches!(
+        db.apply_fenced_progress(late.clone()).await.unwrap(),
+        FenceOutcome::Guest
+    ));
+    assert!(position(&db).await.is_none());
+    {
+        let conn = db.lock_write_conn().await.unwrap();
+        conn.execute(
+            "UPDATE playhead_retired SET retired_at=?1 WHERE playback_id=?2",
+            (
+                (Utc::now() - Duration::hours(13)).to_rfc3339(),
+                peer.0.as_str(),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(matches!(
+        db.apply_fenced_progress(late).await.unwrap(),
+        FenceOutcome::Applied { .. }
+    ));
+    assert_eq!(position(&db).await, Some(300.0));
+    assert!(db.legacy_guest_active(&device).await.unwrap());
+}
+
+#[tokio::test]
 async fn stamped_5606_upgrade_keeps_everyone_and_independent_named_resumes() {
     let dir = TestDir::new();
     let db = dir.open().await;

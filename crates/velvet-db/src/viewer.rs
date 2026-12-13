@@ -17,6 +17,31 @@ use crate::{HOUSEHOLD_VIEWER, VelvetDb, profiles::StoredProfile, saved, write};
 
 pub const GUEST: &str = "guest";
 
+/// A temporary rejection key, never a source of viewer identity. Domain
+/// separation keeps device names distinct from LAN addresses. The prefix
+/// puts these outside the wire format's 64-byte playback ID limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestMarker(pub(crate) String);
+
+impl GuestMarker {
+    fn new(brain: &str, kind: &str, value: &str) -> Self {
+        let digest = Sha256::digest(format!("{brain}\0{kind}\0{value}"));
+        Self(format!("guest:{digest:x}"))
+    }
+
+    pub fn device(brain: &str, device: &str) -> Self {
+        Self::new(brain, "device", device)
+    }
+
+    pub fn peer(brain: &str, peer: std::net::IpAddr) -> Self {
+        Self::new(brain, "peer", &peer.to_string())
+    }
+
+    pub fn muted_play(brain: &str, playback_id: &str) -> Self {
+        Self::new(brain, "muted", playback_id)
+    }
+}
+
 tokio::task_local! {
     static VIEWER: String;
 }

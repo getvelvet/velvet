@@ -5026,6 +5026,20 @@ async fn set_audience(
         if !state.hub.set_audience(&device_id, audience.clone()) {
             return Err(api_error(StatusCode::CONFLICT, "that TV is asleep"));
         }
+        // Only a successful legacy mid-play switch can mute a running
+        // lease. The TV may not report again until after a Brain restart.
+        if audience.kind == velvet_proto::AudienceKind::Guest
+            && let Some(playing) = state.hub.device(&device_id).and_then(|d| d.now_playing)
+        {
+            crate::playhead::guard_guest_switch(&state, &device_id, &before, &playing)
+                .await
+                .map_err(|_| {
+                    api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unable to guard Guest playback",
+                    )
+                })?;
+        }
     } else if !state
         .hub
         .switch_if_idle(&device_id, &before, audience.clone())

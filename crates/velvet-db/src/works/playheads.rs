@@ -221,6 +221,12 @@ pub enum ProgressFence {
     },
     /// An older writer that sends no `playback_id`.
     Legacy,
+    /// The client supplied neither ID. An ID recovered from the Brain's
+    /// live play cache may validate an existing lease, never create one.
+    UnscopedLegacy {
+        marker: viewer::GuestMarker,
+        recovered_id: Option<String>,
+    },
 }
 
 /// One live progress write to fence.
@@ -247,6 +253,8 @@ pub enum FenceOutcome {
     Superseded { current: Option<Playhead> },
     /// `event_seq` was not newer than the last accepted one.
     OutOfOrder,
+    /// A replay without proof of a personal play after Guest night.
+    Guest,
 }
 
 /// A completed acquisition.
@@ -360,6 +368,24 @@ async fn retired_viewer(conn: &Connection, playback_id: &str) -> Result<Option<S
         Some(row) => Ok(Some(row.get(0)?)),
         None => Ok(None),
     }
+}
+
+/// Match the Brain's 12-hour legacy play window. The normal retired-ID
+/// sweep collects the opaque rows even if this TV never connects again.
+async fn guest_since(
+    conn: &Connection,
+    marker: &viewer::GuestMarker,
+) -> Result<Option<DateTime<Utc>>> {
+    let mut rows = conn
+        .prepare_cached("SELECT retired_at FROM playhead_retired WHERE playback_id = ?1")
+        .await?
+        .query((marker.0.as_str(),))
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    let at = parse_timestamp(&row.get::<String>(0)?);
+    Ok((at > Utc::now() - Duration::hours(12)).then_some(at))
 }
 
 async fn retire(conn: &Connection, old: &Playhead, now: DateTime<Utc>) -> Result<()> {
@@ -661,17 +687,47 @@ impl VelvetDb {
     /// Reject delayed Guest reports even across restarts. Retain the same
     /// opaque marker and expiry as a deleted viewer, without a playhead.
     pub async fn retire_guest_playback(&self, playback_id: &str) -> Result<()> {
-        anyhow::ensure!(!playback_id.trim().is_empty(), "missing playback id");
-        let conn = self.lock_write_conn().await?;
-        conn.execute(
-            "INSERT OR IGNORE INTO playhead_retired
-             (playback_id, viewer_id, title_key, season_num, unit_num, retired_at)
-             SELECT ?1, '', '', -1, -1, ?2
-             WHERE NOT EXISTS (SELECT 1 FROM playheads WHERE playback_id = ?1)",
-            (playback_id, Utc::now().to_rfc3339()),
-        )
-        .await?;
-        Ok(())
+        self.guard_guest_playback(Some(playback_id), &[]).await
+    }
+
+    /// A Guest start retires its random ID and guards id-less fallbacks in
+    /// one commit. A mid-play switch only guards fallbacks, leaving the
+    /// existing personal lease and its sequence floor intact.
+    pub async fn guard_guest_playback(
+        &self,
+        playback_id: Option<&str>,
+        markers: &[viewer::GuestMarker],
+    ) -> Result<()> {
+        self.write_tx("guarding Guest playback", async |conn| {
+            let now = Utc::now().to_rfc3339();
+            if let Some(id) = playback_id {
+                anyhow::ensure!(!id.trim().is_empty(), "missing playback id");
+                conn.execute(
+                    "INSERT OR IGNORE INTO playhead_retired
+                     (playback_id, viewer_id, title_key, season_num, unit_num, retired_at)
+                     SELECT ?1, '', '', -1, -1, ?2
+                     WHERE NOT EXISTS (SELECT 1 FROM playheads WHERE playback_id = ?1)",
+                    (id, now.as_str()),
+                )
+                .await?;
+            }
+            for marker in markers {
+                conn.execute(
+                    "INSERT OR REPLACE INTO playhead_retired
+                     (playback_id, viewer_id, title_key, season_num, unit_num, retired_at)
+                     VALUES (?1, '', '', -1, -1, ?2)",
+                    (marker.0.as_str(), now.as_str()),
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn legacy_guest_active(&self, marker: &viewer::GuestMarker) -> Result<bool> {
+        let conn = self.lock_conn().await?;
+        Ok(guest_since(&conn, marker).await?.is_some())
     }
 
     /// Forget retired ids past their TTL (a report that late follows the legacy rule).
@@ -733,6 +789,25 @@ impl VelvetDb {
             p.owner()
                 .same_as(writer.device.as_deref(), writer.peer.as_deref())
         };
+        // A pre-Guest personal lease is not proof that an anonymous packet
+        // belongs to that viewer. Only a fresh lease on this very unit can
+        // resume writes. Still enforce ownership and sequence floors below.
+        if let ProgressFence::UnscopedLegacy {
+            marker,
+            recovered_id,
+        } = &write.fence
+        {
+            if let Some(id) = recovered_id
+                && current.as_ref().is_none_or(|p| p.playback_id != *id)
+            {
+                return Ok((FenceOutcome::Superseded { current: None }, None));
+            }
+            if let Some(at) = guest_since(conn, marker).await?
+                && current.as_ref().is_none_or(|p| p.acquired_at <= at)
+            {
+                return Ok((FenceOutcome::Guest, None));
+            }
+        }
         // Decide ownership first; nothing is written for a superseded writer.
         let mut lease = match (&write.fence, current) {
             (
@@ -791,7 +866,7 @@ impl VelvetDb {
                 .await?;
                 Some(acquired.playhead)
             }
-            (ProgressFence::Legacy, Some(current)) => {
+            (ProgressFence::Legacy | ProgressFence::UnscopedLegacy { .. }, Some(current)) => {
                 if !same_writer(&current) {
                     return Ok((
                         FenceOutcome::Superseded {
@@ -809,7 +884,7 @@ impl VelvetDb {
                 }
                 Some(current)
             }
-            (ProgressFence::Legacy, None) => None,
+            (ProgressFence::Legacy | ProgressFence::UnscopedLegacy { .. }, None) => None,
         };
         let mut progress = write.progress.clone();
         let timed = write.timer_bookmark_secs.is_some();
@@ -1199,6 +1274,7 @@ mod tests {
                 }
                 FenceOutcome::Superseded { .. } => {}
                 FenceOutcome::OutOfOrder => panic!("no sequence was sent"),
+                FenceOutcome::Guest => panic!("an identified lease was muted"),
             }
         }
         assert_eq!(applied, 12);
