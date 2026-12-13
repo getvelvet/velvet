@@ -94,7 +94,7 @@ function shell(active = "household", language) {
   for (const file of ["brain", "player"]) vm.runInContext(read("../js/" + file + ".js"), context);
   context.module = { exports: {} };
   vm.runInContext(read("../js/app.js").replace("module.exports = {", `
-    module.exports = { state, connectBrain, handleWsEvent, executeCommand, bindInput, applyFrameBlock, applySnapshots,
+    module.exports = { state, connectBrain, handleWsEvent, executeCommand, bindInput, applyFrameBlock, applySnapshots, tryNextFallback,
       renderChrome, renderOverlays, renderPlayback, renderDetail, renderSeries, renderBrowse, renderHero,
   `), context);
   const api = context.module.exports;
@@ -349,8 +349,8 @@ test("a legacy Brain clears profile features and still loads Home without prefli
   assert.equal(requests("home").length, 3);
 });
 
-test("opening the TV viewer picker sees a new phone profile without polling on redraws", async () => {
-  const { start, server, requests, actions, applySnapshots } = shell();
+test("opening the drawer or player viewer picker sees a new phone profile without polling on redraws", async () => {
+  const { start, server, requests, actions, applySnapshots, player } = shell();
   await start();
   const added = { id: "profile:added", name: "Lou" };
   server.route = req => req.path === "profiles" && response({ ...roster("household"), profiles: [...profiles, added] });
@@ -372,6 +372,17 @@ test("opening the TV viewer picker sees a new phone profile without polling on r
   show("Who's watching?");
   await flush();
   assert.equal(requests("profiles").length, 3);
+
+  show(null);
+  applySnapshots({ chrome: { drawer_open: false } });
+  await player.start({ mediaId: "movie:2", url: "https://video.test/2" });
+  server.route = () => null;
+  show("Who's watching?");
+  show("Who's watching?");
+  await flush();
+  assert.equal(requests("profiles").length, 4);
+  assert.deepEqual(actions().at(-1).profiles, profiles);
+  assert.equal(player.active, true);
 });
 
 test("device-list changes refresh this TV's audience and ignore telemetry and other TVs", async () => {
@@ -432,6 +443,133 @@ test("Saved, playback preferences, playhead and progress events use the top-leve
   await executeCommand(select("household", sam));
   handleWsEvent(events[4]);
   assert.equal(actions().at(-1).action, "external_saved");
+});
+
+test("Catch relinquishes the LG playhead before pause, Back and the next Play", async () => {
+  for (const back of [false, true]) {
+    const { start, server, brain, requests, player, handleWsEvent, executeCommand } = shell(sam);
+    const unit = { media_id: "series:42", season: 1, episode: 2 };
+    const progress = { ...unit, position_secs: 150, percent: 75 };
+    await start();
+    await player.start({ mediaId: unit.media_id, season: 1, episode: 2, playbackId: "ours",
+      url: "https://video.test/tv", leaseId: "lease" });
+    player.video.pause = () => { player.video.paused = true; player.video.pauseHandler(); };
+    brain.indexEpisode(unit.media_id, 1, 2, { position_secs: 95, percent: 47.5 });
+    const moved = { ...unit, type: "playhead_moved", viewer_id: sam, prev_playback_id: "ours",
+      playback_id: "phone", owner_device: "phone", epoch: 2, position_secs: 112 };
+    handleWsEvent({ ...moved, episode: 1 });
+    assert.equal(player.video.paused, false);
+    handleWsEvent(moved);
+    assert.equal(player.yielded, true);
+    assert.equal(player.video.paused, true);
+    assert.equal(brain.getIndexedMedia(unit.media_id).episodes[1][2].position_secs, 112);
+    handleWsEvent({ type: "watch_progress", viewer_id: sam, progress });
+    handleWsEvent(moved); // A duplicate ownership event cannot rewind a newer position.
+    server.route = req => req.path === "home" ?
+      response({ rails: [{ id: "continue_watching_tv", items: [{ id: unit.media_id, progress }] }] }) :
+      req.path === "streams/play" && response({ url: "https://video.test/tv2", playback_id: "returned" });
+    if (back) {
+      executeCommand({ cmd: "stop" });
+      await flush();
+      executeCommand({ cmd: "play_media", ...unit });
+    } else handleWsEvent({ type: "playback_control", action: "play" });
+    await flush();
+    assert.equal(requests("progress").length, 0);
+    assert.equal(requests("streams/release").length, 1);
+    assert.equal(requests("streams/play")[0].body.start_secs, 150);
+    assert.equal(player.playbackId, "returned");
+    assert.equal(player.yielded, false);
+  }
+});
+
+test("a pending backup stream cannot take playback back after Catch or a policy change", async () => {
+  for (const catchOnPhone of [true, false]) {
+    const { start, server, requests, player, executeCommand, handleWsEvent, tryNextFallback } = shell(sam);
+    const backup = Promise.withResolvers();
+    const primary = { id: "first", score: 9, cached: true };
+    const other = { id: "other", score: 7, cached: true };
+    const media_id = "movie:7";
+    server.route = req => req.path === "streams/resolve" ?
+      response({ candidates: [primary, other], auto_play: primary, auto_fallback_indices: [1] }) :
+      req.path === "streams/play" && (req.body.stream_id === "first" ?
+        response({ url: "https://video.test/first", playback_id: "first" }) : backup.promise);
+    await start();
+    executeCommand({ cmd: "play_media", media_id });
+    await flush();
+    assert.equal(tryNextFallback(95), true);
+    await flush();
+    handleWsEvent(catchOnPhone ? { type: "playhead_moved", viewer_id: sam, media_id,
+      playback_id: "phone", prev_playback_id: "first", epoch: 2 } : { type: "profiles_changed" });
+    backup.resolve(response({ url: "https://video.test/other", playback_id: "second", lease_id: "other" }));
+    await flush();
+    assert.equal(player.playbackId, "first");
+    assert.equal(player.yielded, catchOnPhone);
+    assert.deepEqual(requests("streams/release").map(req => req.body.lease_id), ["other"]);
+  }
+});
+
+test("only accepted positions enter the LG resume cache and Undo fences old superseded receipts", async () => {
+  const { start, server, brain, requests, player, handleWsEvent, executeCommand } = shell(sam);
+  const media_id = "movie:42";
+  await start();
+  await player.start({ mediaId: media_id, playbackId: "ours", url: "https://video.test/tv" });
+  const pending = Promise.withResolvers();
+  let reply = response({ applied: true });
+  server.route = req => req.path === "progress" && reply;
+  player._reportProgress(false, false);
+  await flush();
+  const cached = () => brain.getIndexedMedia(media_id).progress.position_secs;
+  assert.equal(cached(), 95);
+  player.video.currentTime = 87;
+  reply = response({ applied: false, reason: "stale" });
+  player._reportProgress(false, false);
+  await flush();
+  assert.equal(player.yielded, false);
+  assert.equal(cached(), 95);
+  reply = pending.promise;
+  player._reportProgress(false, false);
+  await flush();
+  const moved = { type: "playhead_moved", viewer_id: sam, media_id, prev_playback_id: "ours",
+    playback_id: "phone", owner_device: "phone", epoch: 2, position_secs: 111 };
+  handleWsEvent(moved);
+  handleWsEvent({ ...moved, epoch: 3, playback_id: "ours", owner_device: device });
+  handleWsEvent(moved);
+  pending.resolve(response({ applied: false, reason: "superseded" }));
+  await flush();
+  assert.equal(player.yielded, false);
+  executeCommand({ cmd: "playback_play" });
+  assert.equal(requests("streams/resolve").length, 0);
+  assert.equal(cached(), 111);
+
+  // If the socket missed a later Catch, the HTTP receipt itself is sufficient.
+  reply = response({ applied: false, reason: "superseded" });
+  player._reportProgress(false, false);
+  await flush();
+  assert.equal(player.yielded, true);
+  assert.equal(cached(), 111);
+});
+
+test("a delayed accepted LG stop cannot displace newer Home or socket progress", async () => {
+  for (const socket of [true, false]) {
+    const { start, server, brain, handleWsEvent, player } = shell(sam);
+    const unit = { media_id: "series:42", season: 1, episode: 2 };
+    const progress = { ...unit, position_secs: 150, percent: 75 };
+    const stop = Promise.withResolvers();
+    await start();
+    await player.start({ mediaId: unit.media_id, season: 1, episode: 2, url: "https://video.test/tv" });
+    server.route = req => req.path === "home" && !socket ?
+      response({ rails: [{ id: "continue_watching_tv", items: [{ id: unit.media_id, progress }] }] }) :
+      req.path === "progress" && stop.promise;
+    brain.indexEpisode(unit.media_id, 1, 2, { position_secs: 90 });
+    player.stop();
+    assert.equal(brain.getIndexedMedia(unit.media_id).episodes[1][2].position_secs, 90);
+    if (socket) handleWsEvent({ type: "watch_progress", viewer_id: sam, progress });
+    else await brain.getHomeRaw();
+    await flush();
+    stop.resolve(response({ applied: true }));
+    await flush();
+    assert.equal(brain.getIndexedMedia(unit.media_id).episodes[1][2].position_secs, 150);
+  }
 });
 
 test("playback and caption edits follow the viewer, coalesce repeats and retain newer socket fields", async () => {
@@ -601,8 +739,23 @@ test("a scoped Radar event quietly refreshes status and waits for the browse wal
   assert.equal(el("toast").hidden, true);
 });
 
+test("booting from an old offline Home keeps ordinary rails and strips every Newly Ready section", async () => {
+  const { start, storage, state, feeds, brain, server } = shell(sam);
+  const keep = { id: "continue_watching_tv", items: [{ id: "series:23", title: "Keep" }] };
+  const arrivals = ["newly_ready", "newly_ready_tv", "newly_ready_movies", "newly_ready_anime"]
+    .map(id => ({ id, items: [{ id: "movie:42", title: "Expired" }] }));
+  const raw = JSON.stringify({ rails: [...arrivals, keep] });
+  storage.set("velvet_home_cache_v2", JSON.stringify({ brainId: "brain-one", viewerId: sam, raw, ts: 1 }));
+  server.route = req => req.path === "home" ? response({}, 503) : req.path === "radar" && response({ items: [] });
+  await start();
+  assert.deepEqual(feeds.filter(f => f.kind === ABI.FeedKind.home).map(f => f.data), [{ rails: [keep] }]);
+  assert.deepEqual(JSON.parse(state.lastHomeRaw), { rails: [keep] });
+  assert.equal(brain.getIndexedMedia("series:23").title, "Keep");
+  assert.equal(brain.getIndexedMedia("movie:42"), null);
+});
+
 test("an older Home response cannot undo a newly ready rail or repopulate the offline cache", async () => {
-  const { start, state, brain, server, requests, handleWsEvent, frame } = shell(sam);
+  const { start, state, brain, server, requests, handleWsEvent, frame, storage } = shell(sam);
   await start();
   frame.focus_zone = ABI.FocusZone.content_grid;
   const old = Promise.withResolvers();
@@ -614,7 +767,8 @@ test("an older Home response cannot undo a newly ready rail or repopulate the of
   old.resolve(response({ rails: [{ id: "other", items: [{ id: "movie:42", title: "Stale" }] }] }));
   await flush();
   assert.deepEqual(JSON.parse(state.lastHomeRaw), fresh);
-  assert.deepEqual(JSON.parse(brain.getCachedHome()), fresh);
+  assert.deepEqual(JSON.parse(brain.getCachedHome()), { rails: [] });
+  assert.deepEqual(JSON.parse(JSON.parse(storage.get("velvet_home_cache_v2")).raw), { rails: [] });
   assert.equal(brain.getIndexedMedia("movie:42").title, "Fresh");
 });
 
@@ -702,6 +856,19 @@ test("Radar serializes successive choices after Back and dismisses only the disp
   assert.deepEqual(actions().at(-1), { action: "radar", items: [], ok: true });
 });
 
+test("a queued Radar choice for a different season does not suppress the first reply", async () => {
+  const { start, server, executeCommand, actions } = shell(sam);
+  const pending = Promise.withResolvers();
+  server.route = req => req.path === "radar" && req.body?.season === 1 && pending.promise;
+  await start();
+  const choose = season => executeCommand({ cmd: "set_radar", media_id: radar.media_id, mode: "season", season });
+  const first = choose(1);
+  const second = choose(2);
+  pending.resolve(response({}, 503));
+  await Promise.all([first, second]);
+  assert.deepEqual(actions().filter(a => a.mode === "season").map(a => [a.season, a.ok]), [[1, false], [2, true]]);
+});
+
 test("queued Radar writes never migrate to a different profile", async () => {
   const { start, server, requests, executeCommand, actions } = shell();
   await start();
@@ -730,14 +897,14 @@ test("Radar preserves requested mutation identity and ignores older refreshes", 
     const { cmd: _, ...expected } = cmd;
     assert.equal(posted.method, "POST");
     assert.deepEqual(posted.body, { ...expected, mode });
-    assert.deepEqual(actions().at(-1), { action: "radar", ok: true, items: [radar], media_id: radar.media_id, mode });
+    assert.deepEqual(actions().at(-1), { action: "radar", ok: true, items: [radar], media_id: radar.media_id, mode, season: 0 });
   }
   old.resolve(response({ items: [] }));
   await flush();
   assert.equal(actions().at(-1).mode, "dismiss");
   server.route = req => req.path === "radar" && response({ error: "unavailable" }, 503);
   await executeCommand(cmd);
-  assert.deepEqual(actions().at(-1), { action: "radar", ok: false, media_id: radar.media_id, mode: cmd.mode });
+  assert.deepEqual(actions().at(-1), { action: "radar", ok: false, media_id: radar.media_id, mode: cmd.mode, season: 0 });
   server.route = () => null;
   await executeCommand({ cmd: "set_saved", media_id: "movie:1", saved: true });
   await flush();
@@ -944,6 +1111,60 @@ test("policy edits revalidate profiles and retire stale automatic choices withou
   }
 });
 
+test("an unrelated profile edit preserves a playing episode's in-flight Play Next metadata", async () => {
+  const { start, server, requests, state, executeCommand, handleWsEvent } = shell(sam);
+  const pending = Promise.withResolvers();
+  const media_id = "series:42";
+  server.route = req => req.path === "streams/play" ? response({ url: "https://video.test/ep", playback_id: "first" }) :
+    req.path === "series/42" && pending.promise;
+  await start();
+  executeCommand({ cmd: "play_media", media_id, season: 1, episode: 1 });
+  await flush();
+  assert.equal(requests("series/42").length, 1);
+  handleWsEvent({ type: "profiles_changed" });
+  pending.resolve(response({ item: { id: media_id, title: "Series" }, active_season: 1,
+    episodes: [{ season: 1, episode: 1 }, { season: 1, episode: 2 }] }));
+  await flush();
+  assert.equal(state.playbackQueueCtx.next_episode.episode, 2);
+  executeCommand({ cmd: "play_next_episode", media_id, season: 1, episode: 2, playback_id: "first" });
+  await flush();
+  assert.deepEqual(requests("streams/play").map(req => req.body.episode), [1, 2]);
+});
+
+test("manual and named movie picks outlive profile edits and identify themselves even without season tokens", async () => {
+  for (const via of ["manual", "named"]) {
+    const { start, server, requests, state, executeCommand, handleWsEvent, player } = shell(sam);
+    const lookup = Promise.withResolvers();
+    const play = Promise.withResolvers();
+    server.route = req => req.path === "streams/resolve" ? lookup.promise : req.path === "streams/play" && play.promise;
+    const media_id = "movie:7";
+    const chosen = { id: "explicit", direct_url: "https://video.test/file", info_hash: "display-only", score: 0 };
+    await start();
+    executeCommand(via === "manual" ? { cmd: "fetch_streams", media_id, request_id: 3 } :
+      { cmd: "play_media", media_id, stream_id: chosen.id });
+    await flush();
+    handleWsEvent({ type: "profiles_changed" });
+    lookup.resolve(response({ candidates: [chosen] }));
+    await flush();
+    if (via === "manual") {
+      const resolve_id = state.resolvedSources.resolveId;
+      handleWsEvent({ type: "profiles_changed" });
+      await flush();
+      executeCommand({ cmd: "play_stream", resolve_id, stream_id: chosen.id });
+      await flush();
+    }
+    const [req] = requests("streams/play");
+    assert.equal(req.body.direct_url, chosen.direct_url);
+    assert.equal(req.body.season_choice, undefined);
+    assert.equal(req.body.manual_choice, true);
+    handleWsEvent({ type: "profiles_changed" });
+    play.resolve(response({ url: chosen.direct_url, playback_id: "manual" }));
+    await flush();
+    assert.equal(player.playbackId, "manual");
+    assert.equal(player.active, true);
+  }
+});
+
 test("a delayed or malformed Resume cannot replace another viewer's playback or interrupt a valid resolve", async () => {
   const { start, server, requests, player, state, executeCommand, handleWsEvent } = shell("viewer:alex");
   await start();
@@ -987,6 +1208,7 @@ test("a direct stream with a hash registers the chosen URL without a debrid look
   assert.equal(play.headers["X-Velvet-Profile"], sam);
   assert.equal(play.body.direct_url, direct.direct_url);
   assert.equal(play.body.stream_id, direct.id);
+  assert.equal(play.body.manual_choice, undefined);
   assert.equal(play.body.info_hash, undefined);
   assert.equal(play.body.candidate, undefined);
 });
@@ -1102,6 +1324,7 @@ test("the resolved work mode and profile language drive real track choices on au
       profile === "device_default" ? (row.locale ? "es" : "en") : profile, tag);
     assert.equal(req.preferred_subtitle_lang, "fr", tag);
     assert.equal(requests("streams/play").at(-1).body.stream_id, row.via ? "backup" : "best", tag);
+    assert.equal(requests("streams/play").at(-1).body.manual_choice, row.via === "manual" ? true : undefined, tag);
     assert.equal(player.active, true, tag);
     assert.equal(new URLSearchParams(requests("streams/p/tracks")[0].search).get("preferred_subtitle_lang"),
       row.mode ? "es" : "fr", tag);
@@ -1109,6 +1332,24 @@ test("the resolved work mode and profile language drive real track choices on au
     video.playingHandler();
     assert.deepEqual(video.audioTracks.map(t => t.enabled), video.audioTracks.map((_, i) => i === row.expect), tag);
   }
+});
+
+test("Dual falls back to the original with translated dialogue, ahead of an unrelated default dub", async () => {
+  const { start, player } = shell(sam);
+  await start();
+  const video = player.video;
+  video.audioTracks = [{ language: "eng", enabled: true }, { language: "jpn", enabled: false }];
+  await player.start({ mediaId: "movie:44", url: "https://video.test/dual",
+    languages: { mode: "dual", audio: "fr", original: "ja", subtitle: "es" } });
+  player.manifest = { subtitles: [{ lang: "es", origin: "embedded", label: "Spanish dialogue" }] };
+  video.loadedmetadataHandler();
+  assert.deepEqual(video.audioTracks.map(t => t.enabled), [false, true]);
+  video.audioTracks.push({ language: "fra", enabled: false });
+  video.playingHandler();
+  assert.deepEqual(video.audioTracks.map(t => t.enabled), [false, false, true]);
+  player.selectAudio(0);
+  video.playingHandler();
+  assert.deepEqual(video.audioTracks.map(t => t.enabled), [true, false, false]);
 });
 
 test("a promoted automatic row preserves its own season proof, never a different file's choice", async () => {
@@ -1129,7 +1370,7 @@ test("a promoted automatic row preserves its own season proof, never a different
   await flush();
   const [play] = requests("streams/play");
   assert.equal(play.body.season_choice, "pinned");
-  assert.equal(play.body.manual_choice, false);
+  assert.equal(play.body.manual_choice, undefined);
   assert.equal(player.active, false, "the unconfirmed pin must not play");
 });
 

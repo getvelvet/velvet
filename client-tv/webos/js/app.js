@@ -170,6 +170,7 @@
     workSpines: Object.create(null),
     seriesGen: 0,
     playGen: 0,
+    automaticGen: null,
     resolveSeq: 1,
     activeResolveGen: 0,
     activeRequestId: null,
@@ -368,6 +369,14 @@
     return payload;
   }
 
+  function samePlaybackUnit(ev, player) {
+    if (!player || !player.active) return false;
+    function key(id) { return String(id || "").replace(/^(tv|anime):/, "series:"); }
+    return (!ev.media_id || key(ev.media_id) === key(player.mediaId)) &&
+      (ev.season == null || ev.season === player.season) &&
+      (ev.episode == null || ev.episode === player.episode);
+  }
+
   function shouldYieldPlayhead(ev, myDeviceId, player) {
     if (!ev || !player || !player.active) return false;
     if (ev.owner_device && myDeviceId && ev.owner_device === myDeviceId) return false;
@@ -379,8 +388,7 @@
         return false;
       }
     }
-    if (ev.media_id && player.mediaId && ev.media_id !== player.mediaId) return false;
-    return true;
+    return samePlaybackUnit(ev, player);
   }
 
   function resolvePlaybackControlSeek(ev, currentSecs) {
@@ -601,7 +609,7 @@
     return "Could not start stream";
   }
 
-  function computeResumeSecs(mediaId, season, episode, startFromBeginning) {
+  function unitProgress(mediaId, season, episode) {
     var meta = state.brain ? state.brain.getIndexedMedia(mediaId) : null;
     var p = meta && meta.progress;
     if (season != null && episode != null) {
@@ -609,8 +617,24 @@
       if (rows && rows[episode] !== undefined) p = rows[episode];
       else if (p && (p.season !== season || p.episode !== episode)) p = null;
     }
-    var resumable = p && !p.watched && p.position_secs > 30 && p.percent < 98 ? p.position_secs : 0;
+    return p;
+  }
+
+  function computeResumeSecs(mediaId, season, episode, startFromBeginning) {
+    var p = unitProgress(mediaId, season, episode);
+    var resumable = p && !p.watched && p.position_secs > 30 && (p.percent == null || p.percent < 98) ? p.position_secs : 0;
     return { startSecs: startFromBeginning ? 0 : resumable, hadBookmark: resumable > 0 };
+  }
+
+  function playOrReclaim(toggle) {
+    var player = state.player;
+    if (!player.active || !player.yielded) return toggle ? player.togglePause() : player.play();
+    if (player.viewer !== state.brain.viewer) return;
+    // An explicit Play after Catch needs a new lease. Keep the old session
+    // yielded while resolving so Back cannot overwrite the phone's position.
+    var progress = unitProgress(player.mediaId, player.season, player.episode);
+    executeCommand({ cmd: "play_media", media_id: player.mediaId, title: player.title,
+      season: player.season, episode: player.episode, start_secs: progress && progress.position_secs });
   }
 
   // ---------------- Episodic Playback Queue (Up Next, Skip Intro/Recap, Episode Tray, Post-Episode) ----------------
@@ -816,7 +840,7 @@
     var brain = state.brain;
     var id = brain.viewer.id;
     if (!brain.connected || !persistentViewer(id)) {
-      if (cmd) historyAction({ action: "radar", ok: false, media_id: cmd.media_id, mode: cmd.mode });
+      if (cmd) historyAction({ action: "radar", ok: false, media_id: cmd.media_id, mode: cmd.mode, season: cmd.season });
       return;
     }
     if (state.radarWriting) {
@@ -848,11 +872,12 @@
       if (cmd) {
         reply.media_id = cmd.media_id;
         reply.mode = cmd.mode;
+        if (cmd.season != null) reply.season = cmd.season;
         if (reply.ok) invalidateSaved();
         else state.radarQueued = true;
       }
       var repeated = cmd && state.radarWrites.some(function (write) {
-        return write.cmd.media_id === cmd.media_id && write.cmd.mode === cmd.mode;
+        return write.cmd.media_id === cmd.media_id && write.cmd.mode === cmd.mode && write.cmd.season === cmd.season;
       });
       if (!repeated && (cmd || reply.ok)) historyAction(reply);
       if (state.radarWrites.length) {
@@ -1256,12 +1281,12 @@
 
       case "playback_toggle":
       case "toggle_pause":
-        state.player.togglePause();
+        playOrReclaim(true);
         requestFrame();
         break;
 
       case "playback_play":
-        state.player.play();
+        playOrReclaim(false);
         requestFrame();
         break;
 
@@ -1663,8 +1688,13 @@
   }
 
   // ---------------- Playback Launching & Multi-Source Fallback ----------------
+  function currentStart(gen, manualChoice) {
+    return gen === state.playGen && (manualChoice || gen === state.automaticGen);
+  }
+
   function startMediaPlayback(cmd) {
     var gen = ++state.playGen;
+    state.automaticGen = cmd.stream_id ? null : gen;
     var token = beginStreamResolve(state, cmd);
     state.fallbackQueue = [];
     var brain = state.brain;
@@ -1682,13 +1712,14 @@
 
     showToast("Finding the best stream…", true);
     brain.resolveStreamsRaw(streamResolveRequest(cmd, partId)).then(function (raw) {
-      if (gen !== state.playGen || !isCurrentStreamResolve(state, token)) return;
+      if (!currentStart(gen, cmd.stream_id) || !isCurrentStreamResolve(state, token)) return;
       var res = JSON.parse(raw);
       seasonEvidence(res);
       // A named source is an explicit choice, just like picking a row.
       var named = cmd.stream_id && namedCandidate(res.candidates || [], cmd.stream_id);
       var queue = cmd.stream_id ? (named ? [named] : []) : pickAutoPlayCandidates(res);
       if (!queue.length) {
+        state.automaticGen = null;
         hideToast();
         res.unsolicited = true;
         res.media_id = cmd.media_id;
@@ -1735,7 +1766,10 @@
         protectBookmark: protectBookmark
       });
     }).catch(function () {
-      if (gen === state.playGen && isCurrentStreamResolve(state, token)) showToast("Could not resolve stream");
+      if (currentStart(gen, cmd.stream_id) && isCurrentStreamResolve(state, token)) {
+        state.automaticGen = null;
+        showToast("Could not resolve stream");
+      }
     });
   }
 
@@ -1763,7 +1797,7 @@
     if (src && src.startSecs != null) {
       startSecs = src.startSecs;
       protectBookmark = src.protectBookmark;
-    } else if (!cmd.start_from_beginning && state.player && state.player.active && state.player.video &&
+    } else if (!cmd.start_from_beginning && state.player && state.player.active && !state.player.yielded && state.player.video &&
         state.player.mediaId === (partId || mediaId) && state.player.season == (partId ? 1 : season) &&
         state.player.episode == episode) {
       startSecs = isFinite(state.player.video.currentTime) ? state.player.video.currentTime : 0;
@@ -1802,6 +1836,10 @@
     var brain = state.brain;
     var viewer = brain.viewer;
     var gen = opts.gen || state.playGen;
+    function stillWanted() {
+      return currentStart(gen, opts.manualChoice) && viewer === brain.viewer &&
+        !(opts.isFallback && state.player.yielded);
+    }
     var cand = opts.candidate || null;
     var req = {
       media_id: opts.partId || opts.mediaId,
@@ -1809,6 +1847,9 @@
       episode: opts.episode,
       stream_id: cand ? cand.id : opts.streamId
     };
+    // Explicit picks stay explicit even for direct files and films without
+    // a season plan. Automatic retries never bypass Brain's quarantine.
+    if (opts.manualChoice) req.manual_choice = true;
     // A direct file can carry an informational torrent hash. Forwarding it
     // as a debrid choice would resolve another source instead of registering this URL.
     if (cand && /^https?:\/\//i.test(cand.direct_url || "") && cand.info_hash &&
@@ -1819,7 +1860,6 @@
       req.candidate = cand;
       if (cand.season_choice) {
         req.season_choice = cand.season_choice;
-        req.manual_choice = !!opts.manualChoice;
         if (cand.season_pin) state.fallbackQueue = [];
       }
       if (cand.info_hash) req.info_hash = cand.info_hash;
@@ -1834,7 +1874,7 @@
     return brain.playStream(req)
       .then(function (reply) {
         // Stale or cancelled play: release minted lease immediately and abort
-        if (gen !== state.playGen || viewer !== brain.viewer) {
+        if (!stillWanted()) {
           if (reply && reply.lease_id) brain.releaseStream(reply.lease_id, false, viewer);
           return;
         }
@@ -1873,6 +1913,7 @@
           isFallback: !!opts.isFallback
         }).then(function () {
           if (gen !== state.playGen || viewer !== brain.viewer) return;
+          state.automaticGen = null;
           loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, playbackId, opts.partId);
           pushWsDeviceState();
         }, function (err) {
@@ -1882,7 +1923,7 @@
         });
       })
       .catch(function (err) {
-        if (gen !== state.playGen || viewer !== brain.viewer) return;
+        if (!stillWanted()) return;
         // A settings change can invalidate even a learning-only offer.
         // Never spend a grab on a different source from that stale list.
         if (err && err.code === "PIN_CONFLICT") {
@@ -1933,6 +1974,7 @@
     if (state.fallbackQueue && state.fallbackQueue.length > 0 && state.fallbackMeta) {
       var nextCand = state.fallbackQueue.shift();
       var fm = state.fallbackMeta;
+      state.automaticGen = state.playGen;
       showToast("Switching to backup stream…", true);
       launchStreamCandidate({
         gen: state.playGen,
@@ -1994,11 +2036,10 @@
         state.snapshots[k] = patch[k];
       }
     }
-    // The drawer's only choice sheet is the viewer picker. Editing another
-    // profile on the phone leaves this TV's audience unchanged. Revalidate on
-    // entry, never on focus moves, the stop confirmation, or the reply itself.
+    // Watching opens the viewer picker from the drawer or the player.
+    // Refresh on entry, never on focus moves, confirmation or the reply.
     if (!wasChoosing && patch.overlays && patch.overlays.choice &&
-        state.snapshots.chrome && state.snapshots.chrome.drawer_open &&
+        ((state.snapshots.chrome && state.snapshots.chrome.drawer_open) || (state.player && state.player.active)) &&
         state.brain.viewer.id && !state.profileBusy) syncProfiles();
     if (patch.chrome !== undefined) renderChrome(patch.chrome);
     if (patch.browse !== undefined) renderBrowse(patch.browse);
@@ -4119,7 +4160,7 @@
       if (kc === 415) {
         ev.preventDefault();
         if (rep) return;
-        if (state.player && state.player.active) state.player.play();
+        if (state.player && state.player.active) playOrReclaim(false);
         else state.core.dpad(DA.play_pause, false);
         requestFrame();
         return;
@@ -4768,15 +4809,10 @@
     var brain = state.brain;
     if (kind === "device_list") return syncDeviceAudience(ev.devices);
     if (kind === "profiles_changed") {
-      // Keep a running movie playing, but invalidate pending automatic picks,
-      // backup candidates and any picker resolved under the former policy.
-      if (!state.toastTimer) hideToast();
-      if (state.activeRequestId != null && !state.resolvedSources) {
-        state.core.feed(FK.streams, JSON.stringify({ request_id: state.activeRequestId, failed: true, candidates: [] }), 0);
-        requestFrame();
-      }
-      state.playGen++;
-      beginStreamResolve(state, null);
+      // An unrelated rename also triggers this event. Cancel only a pending
+      // automatic choice, preserving manual sources and live Up Next reads.
+      if (state.automaticGen === state.playGen && !state.toastTimer) hideToast();
+      state.automaticGen = null;
       state.fallbackQueue = [];
       state.fallbackMeta = null;
       state.policyChanged = true;
@@ -4809,9 +4845,9 @@
       }
     } else if (kind === "playback_control") {
       var act = ev.action || "";
-      if (act === "play") state.player.play();
+      if (act === "play") playOrReclaim(false);
       else if (act === "pause") state.player.pause();
-      else if (act === "toggle") state.player.togglePause();
+      else if (act === "toggle") playOrReclaim(true);
       else if (act === "stop") executeCommand({ cmd: "stop" });
       else if (act === "seek") {
         var seekTarget = resolvePlaybackControlSeek(ev, state.player.video ? state.player.video.currentTime : 0);
@@ -4819,7 +4855,7 @@
       }
       requestFrame();
     } else if (kind === "play_pause") {
-      state.player.togglePause();
+      playOrReclaim(true);
       requestFrame();
     } else if (kind === "stop") {
       executeCommand({ cmd: "stop" });
@@ -4856,9 +4892,19 @@
       syncRadar();
     } else if (kind === "playhead_moved") {
       var myId = state.deviceProfile ? state.deviceProfile.device_id : "";
-      if (shouldYieldPlayhead(ev, myId, state.player)) {
-        state.player.pause();
-        showToast("Playback moved to another device");
+      var player = state.player;
+      if (!samePlaybackUnit(ev, player) || (ev.epoch && ev.epoch <= player.playheadEpoch)) return;
+      if (ev.playback_id && ev.playback_id === player.playbackId) {
+        // Undo returned this exact lease. Its next Play uses the same video.
+        player.setYielded(false);
+        player.playheadEpoch = ev.epoch || player.playheadEpoch;
+      } else if (shouldYieldPlayhead(ev, myId, player)) {
+        player.playheadEpoch = ev.epoch || player.playheadEpoch;
+        player.setYielded(true);
+        if (typeof ev.position_secs === "number" && isFinite(ev.position_secs) && ev.position_secs >= 0) {
+          brain.indexProgress({ media_id: player.mediaId, season: player.season, episode: player.episode,
+            position_secs: ev.position_secs });
+        }
         requestFrame();
       }
     } else if (kind === "home_updated" || kind === "watch_progress" || kind === "watched_changed" || kind === "history_removed") {
@@ -4866,7 +4912,10 @@
         state.brain.clearProgress(ev.media_id, ev.season, ev.episode);
       } else if (kind === "watch_progress") {
         var progress = ev.progress || ev;
-        state.brain.indexEpisode(progress.media_id, progress.season, progress.episode, progress);
+        brain.indexProgress(progress);
+        if (progress.media_id && samePlaybackUnit(progress, state.player) && progress.media_id !== state.player.mediaId) {
+          brain.indexProgress(Object.assign({}, progress, { media_id: state.player.mediaId }));
+        }
       }
       if (state.brain.connected && !(state.player && state.player.active)) {
         loadHome().catch(function () {});
@@ -4929,6 +4978,7 @@
         captions: captions,
         onStateChange: function (st) {
           if (st.error) showToast(st.error);
+          if (st.yielded) showToast("Playback moved to another device");
           if (st.active !== undefined) {
             document.body.classList.toggle("playing", !!st.active);
             $("starfish-video").hidden = !st.active;

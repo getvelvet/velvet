@@ -417,7 +417,7 @@ test("automatic and manual playback carry the same season offer and reject a cha
       await flush();
       assert.equal(plays.length, 1);
       assert.equal(plays[0].season_choice, "scoped-choice");
-      assert.equal(plays[0].manual_choice, manualChoice);
+      assert.equal(plays[0].manual_choice, manualChoice ? true : undefined);
       assert.equal(plays[0].file_idx, undefined);
       assert.equal(started.length, valid ? 1 : 0);
       assert.deepEqual(releases, valid ? [] : ["provisional"]);
