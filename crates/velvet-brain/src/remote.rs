@@ -570,8 +570,17 @@ impl RemoteHub {
                 } else {
                     None
                 };
-            let choice =
-                (audience.kind != velvet_proto::AudienceKind::Everyone).then_some(audience);
+            // A caught session can carry the pre-rename label. A saved
+            // viewer's ID is stable. Only the roster updates their name.
+            let choice = if audience.profile_id.is_some()
+                && before
+                    .as_ref()
+                    .is_some_and(|v| v.profile_id == audience.profile_id)
+            {
+                before.clone()
+            } else {
+                (audience.kind != velvet_proto::AudienceKind::Everyone).then_some(audience)
+            };
             // A Throw back to the same viewer continues the original session.
             // A paused TV can still owe its 4 AM reset when that play ends.
             if choice != before {
@@ -1319,8 +1328,14 @@ mod tests {
         hub.backdate_audience_for_tests("tv-1", 26);
         assert_eq!(hub.expire_audiences(), 0);
         assert_eq!(hub.audience("tv-1").profile_id, Some(sam.id.clone()));
-        // Send Back reasserts the caught session's viewer while still paused.
+        // The caught session still carries the old name after a rename.
+        let mut ash = sam.clone();
+        ash.name = "Ash".into();
+        hub.replace_profile(&sam.id, Some(&ash));
+        let revision = hub.device("tv-1").unwrap().room_rev;
         assert!(hub.set_audience("tv-1", sam.audience()));
+        assert_eq!(hub.audience("tv-1"), ash.audience());
+        assert_eq!(hub.device("tv-1").unwrap().room_rev, revision);
         assert_eq!(hub.expire_audiences(), 0);
         report(None);
         hub.expire_audiences();

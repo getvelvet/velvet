@@ -946,11 +946,11 @@ async fn build_plan(
             {
                 return Err(bad_request("unknown session"));
             }
+            let current = state.hub.audience(to);
             if let Some(s) = &session
-                && (s.meta.audience.profile_id.is_some()
-                    || state.hub.audience(to).profile_id.is_some())
+                && (s.meta.audience.profile_id.is_some() || current.profile_id.is_some())
                 && crate::profiles::viewer_for(&s.meta.audience)
-                    != crate::profiles::viewer_for(&state.hub.audience(to))
+                    != crate::profiles::viewer_for(&current)
             {
                 return Err(conflict(
                     "profile_changed",
@@ -963,14 +963,18 @@ async fn build_plan(
                     s.meta.season,
                     s.meta.episode,
                     Some(s.meta.title.clone()),
-                    s.meta.audience.clone(),
+                    if current.profile_id.is_some() {
+                        current
+                    } else {
+                        s.meta.audience.clone()
+                    },
                 ),
                 (None, Some(m)) if !m.media_id.trim().is_empty() => (
                     m.media_id.trim().to_string(),
                     m.season,
                     m.episode,
                     None,
-                    state.hub.audience(to),
+                    current,
                 ),
                 _ => return Err(bad_request("this plan needs `media` or a `session`")),
             };
