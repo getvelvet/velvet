@@ -7471,3 +7471,149 @@ test "source picker keeps season evidence on its row and forgets only the displa
     try std.testing.expect(app.source_picker.open);
     try std.testing.expect(app.popCommand() == null);
 }
+
+test "Marking a movie watched, unwatched, or removed updates poster check immediately on Back and rolls back on failure" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    app.onDpad(.up);
+    app.onDpad(.right); // trending
+    app.onDpad(.right); // popular
+    drainCmds(&app);
+
+    try app.setFeedJson(
+        \\{"feed":"popular_movies","title":"Popular Movies","section":"movies","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:1","ids":{"tmdb":1},"kind":"movie","title":"Arrival","overview":"","runtime_mins":116,"watched":false},
+        \\  {"id":"movie:2","ids":{"tmdb":2},"kind":"movie","title":"Dune","overview":"","runtime_mins":155,"watched":false}
+        \\]}
+    , false);
+    try std.testing.expect(!app.gridItem(0).?.watched);
+
+    // Enter grid, open Detail on movie:1, move to Mark Watched, select it, and go Back.
+    app.onDpad(.down);
+    app.onDpad(.long_select);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    drainCmds(&app);
+
+    var abuf: types.DetailActions = undefined;
+    const acts = app.detailActions(&abuf);
+    var mark_idx: ?usize = null;
+    for (acts, 0..) |act, i| {
+        if (act == .mark_watched) {
+            mark_idx = i;
+            break;
+        }
+    }
+    try std.testing.expect(mark_idx != null);
+    app.detail_action_idx = mark_idx.?;
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"mark_watched\"");
+
+    // Optimistic mark flips both Detail and the cached Movies feed immediately.
+    try std.testing.expect(app.detail_item.?.watched);
+    try std.testing.expect(app.feed.?.items[0].watched);
+    try std.testing.expect(!app.feed.?.items[1].watched);
+
+    // Going Back keeps the checkmark on the poster without switching sections.
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expect(app.gridItem(0).?.watched);
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":true,\"media_id\":\"movie:1\",\"scope\":\"title\",\"watched\":true}");
+    try std.testing.expect(app.gridItem(0).?.watched);
+
+    // Re-open Detail, mark unwatched, and verify rollback restores the checkmark on failure.
+    app.onDpad(.long_select);
+    drainCmds(&app);
+    const acts2 = app.detailActions(&abuf);
+    mark_idx = null;
+    for (acts2, 0..) |act, i| {
+        if (act == .mark_watched) {
+            mark_idx = i;
+            break;
+        }
+    }
+    app.detail_action_idx = mark_idx.?;
+    app.onDpad(.select);
+    try std.testing.expect(!app.detail_item.?.watched);
+    try std.testing.expect(!app.feed.?.items[0].watched);
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":false,\"media_id\":\"movie:1\",\"scope\":\"title\",\"watched\":false}");
+    try std.testing.expect(app.detail_item.?.watched);
+    try std.testing.expect(app.feed.?.items[0].watched);
+
+    // Remove from History clears the checkmark; Undo restores it.
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:1\",\"removal_id\":\"rm-1\",\"removed_rows\":1}");
+    try std.testing.expect(!app.detail_item.?.watched);
+    try std.testing.expect(!app.feed.?.items[0].watched);
+    try app.setHistoryActionJson("{\"action\":\"restore\",\"ok\":true,\"media_id\":\"movie:1\",\"removal_id\":\"rm-1\",\"restored_rows\":1,\"latest_progress\":{\"percent\":100.0,\"watched\":true}}");
+    try std.testing.expect(app.detail_item.?.watched);
+    try std.testing.expect(app.feed.?.items[0].watched);
+
+    // Cross-screen external_watched updates cached movie cards immediately.
+    app.onDpad(.back);
+    try app.setHistoryActionJson("{\"action\":\"external_watched\",\"ok\":true,\"media_id\":\"movie:2\",\"scope\":\"title\",\"watched\":true}");
+    try std.testing.expect(app.gridItem(1).?.watched);
+    try app.setHistoryActionJson("{\"action\":\"external_watched\",\"ok\":true,\"media_id\":\"movie:2\",\"scope\":\"title\",\"watched\":false}");
+    try std.testing.expect(!app.gridItem(1).?.watched);
+}
+
+test "Marking a show's final season or episode updates poster check and syncs from SeriesDetailResponse" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.clock.setFixedDate(12, 0, 2026, 12, 13, 0);
+    app.section = .tv_shows;
+    app.tab = .popular;
+    app.focus_zone = .content_grid;
+
+    try app.setFeedJson(
+        \\{"feed":"popular_tv","title":"Popular Shows","section":"tv","page":1,"has_more":false,"items":[
+        \\  {"id":"series:10","ids":{"tmdb":10},"kind":"series","title":"Severance","overview":"","watched":false}
+        \\]}
+    , false);
+    try std.testing.expect(!app.gridItem(0).?.watched);
+
+    app.openSeries(app.gridItem(0).?, .browse);
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:10","ids":{"tmdb":10},"kind":"series","title":"Severance","overview":"","watched":false},
+        \\ "seasons":[{"season_number":1,"name":"Season 1","episode_count":2,"watched_count":1}],
+        \\ "active_season":1,
+        \\ "episodes":[
+        \\   {"season":1,"episode":1,"title":"Ep 1","overview":"","air_date":"2026-01-01","progress":{"season":1,"episode":1,"percent":100.0,"watched":true}},
+        \\   {"season":1,"episode":2,"title":"Ep 2","overview":"","air_date":"2026-01-08"}
+        \\ ]}
+    );
+    try std.testing.expect(!app.feed.?.items[0].watched);
+
+    // Focus episode 2's inline Mark Watched chip and select it -> caught up on final season!
+    app.episode_idx = 1;
+    app.onDpad(.right); // inline mark chip
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"mark_watched\"");
+    try std.testing.expect(app.feed.?.items[0].watched);
+
+    // Press Back immediately (chip -> row -> browse): checkmark is already visible on the Shows wall.
+    app.onDpad(.back);
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expect(app.gridItem(0).?.watched);
+
+    // A rejected mark rolls the wall's checkmark back even after closing Series.
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":false,\"media_id\":\"series:10\",\"scope\":\"episode\",\"season\":1,\"episode\":2,\"watched\":true}");
+    try std.testing.expect(!app.gridItem(0).?.watched);
+
+    // An authoritative SeriesDetailResponse syncs item.watched back to the Shows wall.
+    app.openSeries(app.gridItem(0).?, .browse);
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:10","ids":{"tmdb":10},"kind":"series","title":"Severance","overview":"","watched":true},
+        \\ "seasons":[{"season_number":1,"name":"Season 1","episode_count":2,"watched_count":2}],
+        \\ "active_season":1,
+        \\ "episodes":[
+        \\   {"season":1,"episode":1,"title":"Ep 1","overview":"","air_date":"2026-01-01","progress":{"season":1,"episode":1,"percent":100.0,"watched":true}},
+        \\   {"season":1,"episode":2,"title":"Ep 2","overview":"","air_date":"2026-01-08","progress":{"season":1,"episode":2,"percent":100.0,"watched":true}}
+        \\ ]}
+    );
+    app.onDpad(.back);
+    try std.testing.expect(app.gridItem(0).?.watched);
+}

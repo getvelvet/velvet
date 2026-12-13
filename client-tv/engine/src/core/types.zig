@@ -376,6 +376,7 @@ pub const MediaItem = struct {
 
     pub fn clearHistory(self: *MediaItem) void {
         self.progress = null;
+        self.watched = false;
         if (!self.newly_ready_episode) self.up_next = null;
     }
 
@@ -977,6 +978,8 @@ pub const HistoryActionKind = enum {
     set_saved,
     /// Cross-screen WebSocket `saved_changed` broadcast.
     external_saved,
+    /// Cross-screen WebSocket `watched_changed` broadcast (title scope).
+    external_watched,
     profiles,
     radar,
 
@@ -987,6 +990,7 @@ pub const HistoryActionKind = enum {
         if (std.mem.eql(u8, s, "mark_watched")) return .mark_watched;
         if (std.mem.eql(u8, s, "set_saved")) return .set_saved;
         if (std.mem.eql(u8, s, "external_saved")) return .external_saved;
+        if (std.mem.eql(u8, s, "external_watched")) return .external_watched;
         if (std.mem.eql(u8, s, "profiles")) return .profiles;
         if (std.mem.eql(u8, s, "radar")) return .radar;
         return null;

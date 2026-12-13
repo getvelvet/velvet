@@ -2953,6 +2953,9 @@ class MainActivity :
         val tmdbId = if (MediaIds.isNativeWork(event.mediaId)) null else MediaRef.parse(event.mediaId).tmdbId
         val kind = event.kind ?: if (MediaIds.isNativeWork(event.mediaId)) "anime" else "series"
         responses.invalidate(ResponseCache.titleTag(kind, tmdbId, event.mediaId))
+        if (event.scope == "title" && event.watched != null && (event.kind == "movie" || event.mediaId.startsWith("movie:"))) {
+            engine?.setHistoryActionJson(EnginePayloads.externalWatchedChanged(event.mediaId, event.watched))
+        }
         if (event.scope == "season") {
             if (MediaIds.isNativeWork(event.mediaId)) {
                 val workId = event.workId ?: MediaIds.lookup(mediaIndex, event.mediaId)?.longOrNull("work_id")
@@ -6175,6 +6178,16 @@ class MainActivity :
         mediaIndex[context.mediaId]?.put("progress", localEcho)
         if (context.effectiveWireMediaId != context.mediaId) {
             mediaIndex[context.effectiveWireMediaId]?.put("progress", report)
+        }
+        if (context.effectiveWireKind == "movie") {
+            val watched = report.optBoolean("watched", false)
+            mediaIndex[context.mediaId]?.put("watched", watched)
+            if (context.effectiveWireMediaId != context.mediaId) {
+                mediaIndex[context.effectiveWireMediaId]?.put("watched", watched)
+            }
+            if (watched) {
+                engine?.setHistoryActionJson(EnginePayloads.externalWatchedChanged(context.mediaId, true))
+            }
         }
         if (context.isNativeWork && spineSeason != null && context.episode != null) {
             workSeasonEpisodesCache[context.mediaId to spineSeason]

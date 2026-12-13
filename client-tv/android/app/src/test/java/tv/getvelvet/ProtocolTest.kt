@@ -816,6 +816,21 @@ class ProtocolTest {
         assertEquals(true, ext.getBoolean("ok"))
         assertEquals(false, ext.getBoolean("saved"))
 
+        val watchedBroadcast = RemoteCommand.parse(
+            """{"type":"watched_changed","media_id":"movie:42","kind":"movie","scope":"title","watched":true}""",
+            deviceId = "tv-1",
+        ) as RemoteCommand.WatchedChanged
+        assertEquals("movie:42", watchedBroadcast.mediaId)
+        assertEquals("title", watchedBroadcast.scope)
+        assertEquals(true, watchedBroadcast.watched)
+
+        val extWatched = JSONObject(EnginePayloads.externalWatchedChanged(watchedBroadcast.mediaId, watchedBroadcast.watched!!))
+        assertEquals("external_watched", extWatched.getString("action"))
+        assertEquals(true, extWatched.getBoolean("ok"))
+        assertEquals("movie:42", extWatched.getString("media_id"))
+        assertEquals("title", extWatched.getString("scope"))
+        assertEquals(true, extWatched.getBoolean("watched"))
+
         assertEquals(null, ResponseCache.feedCacheKey("saved_all", page = 1, append = false))
         assertEquals(null, ResponseCache.feedCacheKey("saved_movies", page = 1, append = false))
         assertEquals("feed:trending_movies", ResponseCache.feedCacheKey("trending_movies", page = 1, append = false))

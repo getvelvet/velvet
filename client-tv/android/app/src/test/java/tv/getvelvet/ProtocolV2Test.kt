@@ -722,6 +722,17 @@ class ProtocolV2Test {
         LocalHistoryCleaner.restoreLocalProgress("series:7", restoredProg, mediaIndex, browsedItems, searchArray, ep, cache)
         assertEquals(640.0, PlayContext.of("anime:7", mediaIndex["anime:7"], null, null).resumeSecs(), 0.0)
         assertEquals(640.0, ep.apply(PlayContext.of("anime:7", null, 2, 4)).resumeSecs(), 0.0)
+
+        // Movie watched flag clears and restores alongside progress.
+        val movieCard = JSONObject("""{"id":"movie:42","kind":"movie","watched":true,"progress":{"percent":100.0,"watched":true}}""")
+        val movieMedia = mutableMapOf("movie:42" to movieCard)
+        val movieBrowsed = mutableMapOf("movie:42" to JSONObject(movieCard.toString()))
+        LocalHistoryCleaner.clearLocalProgress("movie:42", movieMedia, movieBrowsed, null, ep, cache)
+        assertFalse(movieMedia["movie:42"]!!.getBoolean("watched"))
+        assertFalse(movieBrowsed["movie:42"]!!.getBoolean("watched"))
+        LocalHistoryCleaner.restoreLocalProgress("movie:42", JSONObject("""{"percent":100.0,"watched":true}"""), movieMedia, movieBrowsed, null, ep, cache)
+        assertTrue(movieMedia["movie:42"]!!.getBoolean("watched"))
+        assertTrue(movieBrowsed["movie:42"]!!.getBoolean("watched"))
     }
 
     @Test

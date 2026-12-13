@@ -3507,7 +3507,7 @@
     var resKey = "";
     for (i = 0; i < results.length; i++) {
       var r = results[i];
-      resKey += (r ? (r.id + "\u0001" + (r.poster || r.backdrop || "")) : "") + "\u0002";
+      resKey += (r ? (r.id + "\u0001" + (r.poster || r.backdrop || "") + "\u0001" + (r.watched ? "1" : "0")) : "") + "\u0002";
     }
     if (resKey === state._searchResKey) return;
     state._searchResKey = resKey;
@@ -3532,6 +3532,7 @@
         scrim.appendChild(makeEl("div", "card-title", it.title));
         sc.appendChild(scrim);
       }
+      if (it.watched) sc.appendChild(makeEl("div", "card-watched"));
       grid.appendChild(sc);
     }
   }
@@ -4927,9 +4928,15 @@
         brain.historyRemoved(ev.media_id);
       } else if (kind === "watched_changed") {
         brain.watchedChanged(ev);
+        if (ev.scope === "title" && (ev.kind === "movie" || /^movie:/.test(ev.media_id || "")) && typeof ev.watched === "boolean") {
+          historyAction({ action: "external_watched", ok: true, media_id: ev.media_id, scope: "title", watched: ev.watched });
+        }
       } else if (kind === "watch_progress") {
         var progress = ev.progress || ev;
         brain.indexProgress(progress);
+        if (progress && (progress.kind === "movie" || /^movie:/.test(progress.media_id || "")) && progress.watched === true) {
+          historyAction({ action: "external_watched", ok: true, media_id: progress.media_id, scope: "title", watched: true });
+        }
       }
       if (state.brain.connected && !(state.player && state.player.active)) {
         loadHome().catch(function () {});
