@@ -482,6 +482,137 @@ test("Catch relinquishes the LG playhead before pause, Back and the next Play", 
   }
 });
 
+test("a stale Home and episode detail cannot rewind the phone's Catch position used by the next Play", async () => {
+  for (const order of ["in-flight", "after-event", "dated"]) {
+    const { start, server, requests, player, brain, state, executeCommand, handleWsEvent } = shell(sam);
+    const unit = { media_id: "series:42", season: 1, episode: 2 };
+    const progress = { ...unit, position_secs: 150, percent: 75 };
+    const old = { ...unit, position_secs: 65, percent: 32.5 };
+    if (order === "dated") {
+      progress.last_played = "2026-12-01T12:15:00Z";
+      old.last_played = "2026-12-01T12:14:00Z";
+    }
+    const home = Promise.withResolvers();
+    const detail = Promise.withResolvers();
+    await start();
+    server.route = req => req.path === "home" ? home.promise :
+      req.path === "series/42" ? detail.promise : req.path === "streams/play" && response({ url: "https://video.test/again" });
+    await player.start({ mediaId: unit.media_id, season: 1, episode: 2, playbackId: "ours", url: "https://video.test/tv" });
+    const series = brain.getSeriesRaw(42);
+    handleWsEvent({ type: "playhead_moved", ...unit, viewer_id: sam, prev_playback_id: "ours",
+      playback_id: "phone", epoch: 2, position_secs: 95 });
+    if (order === "in-flight") executeCommand({ cmd: "stop" });
+    handleWsEvent({ type: "watch_progress", viewer_id: sam, progress });
+    if (order !== "in-flight") executeCommand({ cmd: "stop" });
+    home.resolve(response({ rails: [{ id: "continue_watching_tv", items: [{ id: unit.media_id, progress: old }] }] }));
+    await flush();
+    assert.equal(brain.getIndexedMedia(unit.media_id).episodes[1][2].position_secs, 150, order);
+    assert.equal(JSON.parse(state.lastHomeRaw).rails[0].items[0].progress.position_secs, 150, order);
+    detail.resolve(response({ item: { id: unit.media_id, title: "Show", progress: old },
+      episodes: [{ ...unit, progress: old }, { ...unit, episode: 3, progress: { ...old, episode: 3 } }] }));
+    assert.equal(JSON.parse(await series).episodes[0].progress.position_secs, 150, order);
+    assert.equal(brain.getIndexedMedia(unit.media_id).episodes[1][3].position_secs, 65, "leave other episodes intact");
+    executeCommand({ cmd: "play_media", ...unit });
+    await flush();
+    assert.equal(requests("streams/play")[0].body.start_secs, 150, order);
+  }
+});
+
+test("a terminal update survives delayed Home before Back and a new Play", async () => {
+  for (const terminal of ["watched", "reset", "watched_changed", "history_removed"]) {
+    const { start, server, player, requests, executeCommand, handleWsEvent } = shell(sam);
+    const unit = { media_id: "series:42", season: 1, episode: 2 };
+    const progress = { ...unit, position_secs: 150, percent: 75 };
+    const home = Promise.withResolvers();
+    await start();
+    server.route = req => req.path === "home" ? home.promise : req.path === "streams/play" && response({ url: "https://video.test/restart" });
+    await player.start({ mediaId: unit.media_id, season: 1, episode: 2, playbackId: "ours", url: "https://video.test/tv" });
+    handleWsEvent({ type: "playhead_moved", ...unit, viewer_id: sam, prev_playback_id: "ours",
+      playback_id: "phone", epoch: 2, position_secs: 95 });
+    handleWsEvent({ type: "watch_progress", viewer_id: sam, progress });
+    executeCommand({ cmd: "stop" });
+    if (terminal === "history_removed") handleWsEvent({ type: terminal, media_id: unit.media_id, viewer_id: sam });
+    else if (terminal === "watched_changed") handleWsEvent({ type: terminal, ...unit, viewer_id: sam });
+    else handleWsEvent({ type: "watch_progress", viewer_id: sam, progress: { ...progress,
+      position_secs: terminal === "watched" ? 200 : 0, percent: terminal === "watched" ? 100 : 0, watched: terminal === "watched" } });
+    home.resolve(response({ rails: [{ id: "continue_watching_tv", items: [{ id: unit.media_id, progress }] }] }));
+    await flush();
+    executeCommand({ cmd: "play_media", ...unit });
+    await flush();
+    assert.equal(requests("streams/play")[0].body.start_secs, 0, terminal);
+  }
+});
+
+test("a missing phone receipt can be filled from Home, including on the next offline boot", async () => {
+  for (const position_secs of [undefined, 95]) {
+    const { start, server, player, storage, executeCommand, handleWsEvent, requests } = shell(sam);
+    const unit = { media_id: "series:42", season: 1, episode: 2 };
+    const progress = { ...unit, position_secs: 150, percent: 75 };
+    await start();
+    await player.start({ mediaId: unit.media_id, season: 1, episode: 2, playbackId: "ours", url: "https://video.test/tv" });
+    handleWsEvent({ type: "playhead_moved", ...unit, viewer_id: sam, prev_playback_id: "ours",
+      playback_id: "phone", epoch: 2, position_secs });
+    server.route = req => req.path === "home" &&
+      response({ rails: [{ id: "continue_watching_tv", items: [{ id: unit.media_id, progress }] }] });
+    executeCommand({ cmd: "stop" });
+    await flush();
+    executeCommand({ cmd: "play_media", ...unit });
+    await flush();
+    assert.equal(requests("streams/play")[0].body.start_secs, 150);
+    const restarted = shell(sam);
+    restarted.storage.set("velvet_home_cache_v2", storage.get("velvet_home_cache_v2"));
+    restarted.server.route = req => req.path === "home" && response({}, 503);
+    await restarted.start();
+    restarted.executeCommand({ cmd: "play_media", ...unit });
+    await flush();
+    assert.equal(restarted.requests("streams/play")[0].body.start_secs, 150);
+  }
+});
+
+test("history clear and Undo cover the same series under alternate title IDs and stay with the viewer", async () => {
+  const { start, server, brain, executeCommand, handleWsEvent } = shell(sam);
+  const unit = { media_id: "series:42", season: 1, episode: 2 };
+  const progress = { ...unit, position_secs: 150, percent: 75 };
+  const stale = { ...progress, position_secs: 65 };
+  await start();
+  server.route = req => req.path === "history/restore" ?
+    response({ media_id: "tv:42", restored_rows: 1, latest_progress: progress }) :
+    req.path === "home" && response({ rails: [{ id: "history_tv", items: [{ id: unit.media_id, progress: stale }] }] });
+  handleWsEvent({ type: "watch_progress", viewer_id: sam, progress });
+  handleWsEvent({ type: "history_removed", viewer_id: sam, media_id: "tv:42" });
+  await flush();
+  const position = () => brain.getIndexedMedia(unit.media_id).episodes?.[1]?.[2]?.position_secs;
+  assert.equal(position(), undefined);
+  await executeCommand({ cmd: "restore_history", removal_id: "undo" });
+  await flush();
+  assert.equal(position(), 150);
+  await executeCommand(select("household", sam));
+  await flush();
+  assert.equal(position(), 65);
+});
+
+test("a newer intentional rewind wins over a late phone receipt and a later completion reclaims from the top", async () => {
+  const { start, server, player, requests, brain, executeCommand, handleWsEvent } = shell(sam);
+  const unit = { media_id: "movie:42" };
+  const before = { ...unit, position_secs: 150, percent: 75, last_played: "2026-12-01T12:00:00Z" };
+  const rewind = { ...unit, position_secs: 65, percent: 32.5, last_played: "2026-12-01T12:00:01Z" };
+  await start();
+  await player.start({ mediaId: unit.media_id, playbackId: "ours", url: "https://video.test/tv" });
+  handleWsEvent({ type: "playhead_moved", ...unit, viewer_id: sam, prev_playback_id: "ours", playback_id: "phone", epoch: 2 });
+  const receipt = progress => handleWsEvent({ type: "watch_progress", viewer_id: sam, progress });
+  receipt(before);
+  server.route = req => req.path === "home" &&
+    response({ rails: [{ id: "continue_watching_movies", items: [{ id: unit.media_id, progress: rewind }] }] });
+  await brain.getHomeRaw();
+  receipt(before);
+  assert.equal(brain.getIndexedMedia(unit.media_id).progress.position_secs, 65);
+  receipt({ ...unit, position_secs: 200, percent: 100, watched: true, last_played: "2026-12-01T12:00:02Z" });
+  await brain.getHomeRaw();
+  executeCommand({ cmd: "playback_play" });
+  await flush();
+  assert.equal(requests("streams/play")[0].body.start_secs, 0);
+});
+
 test("a pending backup stream cannot take playback back after Catch or a policy change", async () => {
   for (const catchOnPhone of [true, false]) {
     const { start, server, requests, player, executeCommand, handleWsEvent, tryNextFallback } = shell(sam);

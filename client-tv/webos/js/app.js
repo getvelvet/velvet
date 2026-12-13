@@ -634,7 +634,8 @@
     // yielded while resolving so Back cannot overwrite the phone's position.
     var progress = unitProgress(player.mediaId, player.season, player.episode);
     executeCommand({ cmd: "play_media", media_id: player.mediaId, title: player.title,
-      season: player.season, episode: player.episode, start_secs: progress && progress.position_secs });
+      season: player.season, episode: player.episode,
+      start_secs: progress && !progress.watched && !(progress.percent >= 98) ? progress.position_secs : 0 });
   }
 
   // ---------------- Episodic Playback Queue (Up Next, Skip Intro/Recap, Episode Tray, Post-Episode) ----------------
@@ -4903,7 +4904,7 @@
         player.setYielded(true);
         if (typeof ev.position_secs === "number" && isFinite(ev.position_secs) && ev.position_secs >= 0) {
           brain.indexProgress({ media_id: player.mediaId, season: player.season, episode: player.episode,
-            position_secs: ev.position_secs });
+            position_secs: ev.position_secs }, true);
         }
         requestFrame();
       }
