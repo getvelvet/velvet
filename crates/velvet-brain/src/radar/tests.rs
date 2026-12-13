@@ -768,33 +768,22 @@ fn use_a_fresh_matching_file_for_next_and_preserve_pins_manual_order_and_vetoes(
     assert_eq!(response.candidates.len(), 2);
 }
 
-#[tokio::test]
-async fn closed_season_requires_every_file_and_recovers_without_reannouncing_after_dismissal() {
-    let (_dir, state) = brain().await;
-    let screen = "fire";
-    assert!(
-        state
-            .hub
-            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31(screen))
-    );
-    let show = |status| {
-        json!({
-            "id":4321, "original_language":"en", "status":status,
-            "seasons":[{"season_number":1, "episode_count":3}]
-        })
-        .to_string()
-    };
+async fn dated_season(state: &BrainState, status: &str) {
     let episodes = (1..=3)
-        .map(|episode| {
-            json!({
-                "season_number":1, "episode_number":episode, "air_date":"2021-01-01",
-                "episode_type":"standard",
-            })
-        })
+        .map(|episode| json!({
+            "season_number":1, "episode_number":episode, "air_date":"2021-01-01", "episode_type":"standard",
+        }))
         .collect::<Vec<_>>();
     state
         .db
-        .kv_set("tmdb:tv:4321", &show("Returning Series"))
+        .kv_set(
+            "tmdb:tv:4321",
+            &json!({
+                "id":4321, "original_language":"en", "status":status,
+                "seasons":[{"season_number":1, "episode_count":3}]
+            })
+            .to_string(),
+        )
         .await
         .unwrap();
     state
@@ -805,6 +794,149 @@ async fn closed_season_requires_every_file_and_recovers_without_reannouncing_aft
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn two_rooms_follow_the_same_show_for_different_episodes_and_languages() -> anyhow::Result<()>
+{
+    let (_dir, state) = brain().await;
+    let (a, _a_rx) = state.hub.connect().unwrap();
+    let (b, _b_rx) = state.hub.connect().unwrap();
+    assert!(
+        state
+            .hub
+            .register_device(a, DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    assert!(
+        state
+            .hub
+            .register_device(b, DeviceProfile::chromecast_sabrina("cast"))
+    );
+    dated_season(&state, "Ended").await;
+    let mut second = disk(2);
+    second.facts.as_mut().unwrap().audio_tracks_json =
+        r#"[{"track_idx":1,"codec":"aac","lang":"eng","channels":2},{"track_idx":2,"codec":"aac","lang":"fra","channels":2}]"#.into();
+    publish(&state, &[disk(1), second, disk(3)]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}/api/v1", listener.local_addr()?);
+    let server = tokio::spawn(crate::http::serve(listener, state.clone()));
+    let client = reqwest::Client::new();
+    let post = |device: &str, path: &str, body: Value| {
+        client
+            .post(format!("{base}/{path}"))
+            .header("x-velvet-device", device)
+            .json(&body)
+    };
+    let select = async |device: &str, id: &str| -> anyhow::Result<()> {
+        post(
+            device,
+            "profiles/select",
+            json!({"device_id":device,"profile_id":id}),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    };
+    let enroll = async |device: &str,
+                        name: &str,
+                        language: &str,
+                        mode: &str|
+           -> anyhow::Result<String> {
+        let profile = post(
+            device,
+            "profiles",
+            json!({"name":name,"audio_language":language}),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Profile>()
+        .await?;
+        select(device, &profile.id).await?;
+        if mode == "copy" {
+            // A completed first episode under a legacy title spelling.
+            viewer::scope(
+                profile.id.clone(),
+                state
+                    .db
+                    .upsert_watch_progress(&velvet_proto::WatchProgress {
+                        media_id: "tv:4321".into(),
+                        kind: MediaKind::Series,
+                        title: "Story".into(),
+                        season: Some(1),
+                        episode: Some(1),
+                        position_secs: 1500.,
+                        duration_secs: Some(1500.),
+                        percent: 100.,
+                        watched: true,
+                        last_played: Utc::now(),
+                    }),
+            )
+            .await?;
+        }
+        post(device,"radar",json!({"media_id":"series:4321","kind":"series","title":"Story","mode":mode,"season":1}))
+            .header("x-velvet-profile",&profile.id).send().await?.error_for_status()?;
+        Ok(profile.id)
+    };
+    let read = async |device: &str, profile: &str| -> anyhow::Result<velvet_proto::radar::Entry> {
+        let mut radar = client
+            .get(format!("{base}/radar"))
+            .header("x-velvet-device", device)
+            .header("x-velvet-profile", profile)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Radar>()
+            .await?;
+        assert_eq!(radar.items.len(), 1);
+        Ok(radar.items.remove(0))
+    };
+    let sam = enroll("fire", "Sam", "fr", "copy").await?;
+    let lee = enroll("cast", "Lee", "en", "season").await?;
+    assert!(!state.db.is_saved("series:4321", None));
+    for _ in 0..2 {
+        worker::tick(&state).await?;
+    }
+    let single = read("fire", &sam).await?;
+    let season = read("cast", &lee).await?;
+    assert_eq!(single.request.episode, Some(2));
+    assert_eq!(season.assessment.total, 3);
+    assert!(
+        single.newly_ready && season.newly_ready,
+        "{single:?} {season:?}"
+    );
+    // The finale is gone. Only Lee's full-season promise should change.
+    state
+        .db
+        .apply_local_scan(&[], &[], &[disk(3).file.file_id])
+        .await?;
+    state.refresh_radar_inventory(&["series:4321".into()]).await;
+    for _ in 0..2 {
+        worker::tick(&state).await?;
+    }
+    select("fire", &lee).await?;
+    let incomplete = read("fire", &lee).await?;
+    assert_eq!(incomplete.assessment.found, 2);
+    assert!(!incomplete.newly_ready);
+    select("cast", &sam).await?;
+    let moved = read("cast", &sam).await?;
+    assert_eq!(moved.revision, single.revision);
+    assert!(moved.newly_ready, "{moved:?}");
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_season_requires_every_file_and_recovers_without_reannouncing_after_dismissal() {
+    let (_dir, state) = brain().await;
+    let screen = "fire";
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31(screen))
+    );
+    dated_season(&state, "Returning Series").await;
     let watch = Request {
         media_id: "series:4321".into(),
         title: "Story".into(),
@@ -832,11 +964,7 @@ async fn closed_season_requires_every_file_and_recovers_without_reannouncing_aft
     assert_eq!(waiting.assessment.state, Readiness::Waiting, "{waiting:?}");
     assert!(!waiting.newly_ready);
 
-    state
-        .db
-        .kv_set("tmdb:tv:4321", &show("Ended"))
-        .await
-        .unwrap();
+    dated_season(&state, "Ended").await;
     state.refresh_radar(None).await;
     worker::tick(&state).await.unwrap();
     let ready = entries().await.unwrap().remove(0);
