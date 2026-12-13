@@ -547,21 +547,48 @@ impl VelvetDb {
         Ok(changed == 1)
     }
 
-    /// Private file hints and provider generations do not survive restart.
-    /// Check only titles that had an actionable result. Preserve backoff
-    /// for misses and preserve dismissals even when an edition changes.
+    /// Private hints are gone and a new process can reuse the old provider
+    /// generation. Recheck Ready, provider-backed counts and comparisons.
+    /// Keep genuine miss deadlines, miss counts and dismissals intact.
     pub async fn recheck_ready_after_restart(&self) -> Result<()> {
-        let conn = self.lock_write_conn().await?;
-        conn.execute(
-            "UPDATE radar_requests SET next_at=0, generation=generation+1
-             WHERE EXISTS (SELECT 1 FROM radar_results s
-                 WHERE s.viewer_id=radar_requests.viewer_id AND s.title_key=radar_requests.title_key
-                 AND s.revision=radar_requests.revision AND s.generation=radar_requests.generation
-                 AND json_extract(s.result,'$.state')='ready')",
-            (),
-        )
-        .await?;
-        Ok(())
+        self.write_tx("recheck Radar after restart", async |conn| {
+            let mut rows = conn.query(
+                "UPDATE radar_requests SET next_at=0, generation=generation+1
+                 WHERE EXISTS (SELECT 1 FROM radar_results s
+                     WHERE s.viewer_id=radar_requests.viewer_id AND s.title_key=radar_requests.title_key
+                     AND s.revision=radar_requests.revision AND s.generation=radar_requests.generation
+                     AND (json_extract(s.result,'$.state')='ready'
+                          OR json_extract(s.result,'$.source_tags[0]') IS NOT NULL
+                          OR json_extract(s.result,'$.comparison_tags[0]') IS NOT NULL))
+                 RETURNING viewer_id,title_key,revision,generation",
+                (),
+            ).await?;
+            let mut changed = Vec::new();
+            while let Some(row) = rows.next().await? {
+                changed.push((
+                    row.get::<String>(0)?,
+                    row.get::<String>(1)?,
+                    row.get::<String>(2)?,
+                    row.get::<i64>(3)?,
+                ));
+            }
+            drop(rows);
+            // Another room can still have a valid local count. Carry only
+            // current local evidence forward, dropping an alternative that
+            // relied on the old supplier even when the active count did not.
+            let mut keep = conn.prepare_cached(
+                "UPDATE radar_results SET generation=?4,
+                     result=CASE WHEN json_extract(result,'$.comparison_tags[0]') IS NOT NULL
+                                 THEN json_remove(result,'$.matching','$.comparison_tags') ELSE result END
+                 WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND generation=?4 - 1
+                   AND json_extract(result,'$.state')!='ready'
+                   AND json_extract(result,'$.source_tags[0]') IS NULL",
+            ).await?;
+            for request in changed {
+                keep.execute(request).await?;
+            }
+            Ok(())
+        }).await
     }
 
     pub async fn wake_radar(&self, viewer: Option<&str>) -> Result<BTreeSet<String>> {
@@ -841,6 +868,127 @@ mod tests {
         }
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_rechecks_only_ready_and_provider_dependent_results() {
+        use Confidence::{Confirmed, Unknown};
+        let root = std::env::temp_dir().join(format!("velvet-restart-{}", uuid::Uuid::new_v4()));
+        let path = root.join("test.db");
+        let db = VelvetDb::open(&path).await.unwrap();
+        let partial = Assessment {
+            state: State::Found,
+            found: 1,
+            total: 2,
+            checked_at: chrono::Utc::now().timestamp(),
+            ..Default::default()
+        };
+        let ready = Assessment {
+            state: State::Ready,
+            confidence: Confirmed,
+            found: 2,
+            ..partial.clone()
+        };
+        let tag = "a".repeat(64);
+        let missed = Some([Unknown; 3]);
+        for n in 1..=4 {
+            let request = Request {
+                media_id: format!("series:{n}"),
+                title: format!("Series {n}"),
+                kind: MediaKind::Series,
+                season: Some(1),
+                episode: None,
+                mode: Mode::Season,
+                work_id: None,
+            };
+            let (key, _) = db
+                .set_saved(&request.media_id, request.kind, &request.title, None, true)
+                .await
+                .unwrap();
+            assert!(db.monitor_title(&key, &request).await.unwrap());
+            let job = db.radar_due(0, 1).await.unwrap().remove(0);
+            let mut result = partial.clone();
+            let mut matching = missed;
+            let mut sources = Sources::default();
+            match n {
+                1 => {
+                    assert!(
+                        db.radar_publish(&job, "tv", "en", &ready, None)
+                            .await
+                            .unwrap()
+                    );
+                    assert!(
+                        db.radar_dismiss(&job.viewer, &key, &job.revision, "tv", "en")
+                            .await
+                            .unwrap()
+                    );
+                    assert!(
+                        db.radar_publish(&job, "other", "en", &partial, missed)
+                            .await
+                            .unwrap()
+                    );
+                    sources.active.push(tag.clone());
+                }
+                2 => {
+                    result.found = 2;
+                    matching = Some([Unknown, Confirmed, Confirmed]);
+                    sources.comparison.push(tag.clone());
+                }
+                3 => {} // A local partial with no provider-dependent comparison.
+                _ => {
+                    result = Assessment {
+                        total: 2,
+                        ..Default::default()
+                    }
+                }
+            }
+            assert!(
+                db.radar_publish_with_sources(&job, "tv", "en", &result, matching, sources)
+                    .await
+                    .unwrap()
+            );
+            assert!(db.radar_schedule(&job, 86400, 4).await.unwrap());
+        }
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        db.recheck_ready_after_restart().await.unwrap();
+        db.recheck_ready_after_restart().await.unwrap();
+        let due = db.radar_due(0, 10).await.unwrap();
+        assert_eq!(due.len(), 2);
+        assert_eq!(due[0].request.media_id, "series:1");
+        assert_eq!(due[1].request.media_id, "series:2");
+        assert!(due.iter().all(|job| job.generation == 1 && job.misses == 4));
+        assert_eq!(db.radar_due(86399, 10).await.unwrap().len(), 2);
+        assert_eq!(db.radar_due(86400, 10).await.unwrap().len(), 4);
+        let entries = db.radar_entries("tv", "en").await.unwrap();
+        let result = |id: &str| {
+            &entries
+                .iter()
+                .find(|e| e.request.media_id == id)
+                .unwrap()
+                .assessment
+        };
+        assert_eq!(result("series:1").state, State::Waiting);
+        assert_eq!(result("series:2").found, 2);
+        assert_eq!(result("series:3"), &partial);
+        let samples = db.radar_samples("tv", "en").await.unwrap();
+        assert_eq!(samples.len(), 2);
+        assert!(samples.iter().all(|s| s.matching == [Unknown; 3]));
+        assert_eq!(db.radar_samples("other", "en").await.unwrap().len(), 1);
+        assert!(
+            db.radar_publish(&due[0], "tv", "en", &ready, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.radar_entries("tv", "en")
+                .await
+                .unwrap()
+                .iter()
+                .all(|e| !e.newly_ready)
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

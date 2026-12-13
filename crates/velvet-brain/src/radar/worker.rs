@@ -50,9 +50,6 @@ pub(crate) struct Worker {
     signal: Arc<Notify>,
     /// A changed catalog must hide old judgments even during the scan.
     epoch: AtomicU64,
-    // A definitive loss can race the initial discovery of a title which
-    // has no persisted result to invalidate yet.
-    loss_revision: AtomicU64,
     config_changed: AtomicBool,
     // Coalesce all screens published for a viewer at the same time. These
     // deadlines are independent of the small playback-hint cache and survive
@@ -61,9 +58,41 @@ pub(crate) struct Worker {
     local_cursor: AtomicI64,
     /// Serialize only the short publish/invalidate step, never discovery.
     publication: tokio::sync::Mutex<()>,
-    observations: Mutex<VecDeque<CachedObservation>>,
+    observations: Mutex<Observations>,
     plans: Mutex<VecDeque<Plan>>,
     plays: Mutex<HashMap<String, Play>>,
+}
+
+#[derive(Default)]
+struct Observations {
+    entries: VecDeque<CachedObservation>,
+    // Home also changes on expiry and foreground losses. Only catalog
+    // edits need to fence insertion of an otherwise unrelated observation.
+    catalog_revision: u64,
+    // A loss may arrive before discovery knows which packs it will use.
+    // Retain it only for the single worker's current, time-bounded scan.
+    losses: Option<BTreeMap<String, BTreeSet<String>>>,
+}
+
+impl Observations {
+    fn lost<'a>(&self, mut suppliers: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+        self.losses.as_ref().is_some_and(|losses| {
+            !losses.is_empty()
+                && suppliers.any(|(provider, hash)| {
+                    losses
+                        .get(provider)
+                        .is_some_and(|hashes| hashes.contains(hash))
+                })
+        })
+    }
+}
+
+struct ScanGuard<'a>(&'a Worker);
+
+impl Drop for ScanGuard<'_> {
+    fn drop(&mut self) {
+        self.0.observations.lock().unwrap().losses = None;
+    }
 }
 
 struct CachedObservation {
@@ -127,6 +156,14 @@ impl Worker {
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
+
+    fn begin_scan(&self) -> Result<ScanGuard<'_>> {
+        let mut cache = self.observations.lock().unwrap();
+        anyhow::ensure!(cache.losses.is_none(), "Radar scan already in progress");
+        cache.losses = Some(BTreeMap::new());
+        Ok(ScanGuard(self))
+    }
+
     async fn observe(
         &self,
         state: &Arc<BrainState>,
@@ -135,20 +172,16 @@ impl Worker {
         local_only: bool,
     ) -> Result<Arc<evidence::Observation>> {
         let guard = self.publication.lock().await;
-        let epoch = self.epoch();
-        if let Some(hit) = self
-            .observations
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|obs| {
+        let revision = {
+            let cache = self.observations.lock().unwrap();
+            if let Some(hit) = cache.entries.iter().find(|obs| {
                 obs.evidence
                     .reusable(state, &target.stream, &target.units, mode)
-            })
-            .map(|obs| Arc::clone(&obs.evidence))
-        {
-            return Ok(hit);
-        }
+            }) {
+                return Ok(Arc::clone(&hit.evidence));
+            }
+            cache.catalog_revision
+        };
         drop(guard);
         // Never satisfy a later provider check from a local-only observation.
         if local_only {
@@ -162,9 +195,14 @@ impl Worker {
             .withdraw_discovery_losses(generation, scan.take_losses())
             .await?;
         let observation = Arc::new(scan);
-        let mut entries = self.observations.lock().unwrap();
-        if epoch == self.epoch() && !observation.deferred() && observation.file_count() <= MAX_FILES
+        let mut cache = self.observations.lock().unwrap();
+        if revision == cache.catalog_revision
+            && generation == state.plugins.provider_generation()
+            && !cache.lost(observation.suppliers())
+            && !observation.deferred()
+            && observation.file_count() <= MAX_FILES
         {
+            let entries = &mut cache.entries;
             entries.push_front(CachedObservation {
                 key: velvet_db::canonical_history_key(&target.stream.media_id),
                 work_id: target.stream.work_id,
@@ -401,8 +439,8 @@ impl BrainState {
         self.radar.notify();
     }
 
-    /// Interactive cache and Play misses can race the worker. Fence the
-    /// entire batch before yielding, even if publication is busy.
+    /// Interactive cache and Play misses can race the worker. Fence every
+    /// affected supplier before yielding, even if publication is busy.
     pub(crate) async fn radar_sources_lost(
         &self,
         generation: u64,
@@ -422,12 +460,21 @@ impl BrainState {
             .map(|(p, h)| (p.as_str(), h.as_str()))
             .collect::<BTreeSet<_>>();
         {
-            let mut entries = self.radar.observations.lock().unwrap();
+            let mut cache = self.radar.observations.lock().unwrap();
             if fence_scan {
                 self.radar.epoch.fetch_add(1, Ordering::AcqRel);
-                self.radar.loss_revision.fetch_add(1, Ordering::AcqRel);
+                if let Some(pending) = &mut cache.losses {
+                    for (provider, hash) in losses {
+                        pending
+                            .entry(provider.clone())
+                            .or_default()
+                            .insert(hash.clone());
+                    }
+                }
             }
-            entries.retain(|entry| !entry.evidence.suppliers().any(|key| lost.contains(&key)));
+            cache
+                .entries
+                .retain(|entry| !entry.evidence.suppliers().any(|key| lost.contains(&key)));
         }
         self.radar.plans.lock().unwrap().retain(|plan| {
             !plan
@@ -515,9 +562,13 @@ impl BrainState {
             }
         };
         self.radar.epoch.fetch_add(1, Ordering::AcqRel);
-        self.radar.observations.lock().unwrap().retain(|obs| {
-            !affected.contains_key(&obs.key) && !changes.contains(&obs.key, obs.work_id)
-        });
+        {
+            let mut cache = self.radar.observations.lock().unwrap();
+            cache.catalog_revision = cache.catalog_revision.wrapping_add(1);
+            cache.entries.retain(|obs| {
+                !affected.contains_key(&obs.key) && !changes.contains(&obs.key, obs.work_id)
+            });
+        }
         if !affected.is_empty() {
             self.radar.plans.lock().unwrap().retain(|p| {
                 !affected
@@ -547,7 +598,9 @@ impl BrainState {
     pub(crate) async fn refresh_radar(&self, viewer: Option<&str>) {
         if viewer.is_none() {
             self.radar.epoch.fetch_add(1, Ordering::AcqRel);
-            self.radar.observations.lock().unwrap().clear();
+            let mut cache = self.radar.observations.lock().unwrap();
+            cache.catalog_revision = cache.catalog_revision.wrapping_add(1);
+            cache.entries.clear();
         }
         self.reassess_radar(viewer).await;
     }
@@ -693,7 +746,7 @@ async fn check(
     local_only: bool,
 ) -> Result<()> {
     let first = &jobs[0];
-    let loss_revision = state.radar.loss_revision.load(Ordering::Acquire);
+    let _scan = state.radar.begin_scan()?;
     let target = if local_only {
         schedule::cached_target(state, &first.request).await
     } else {
@@ -769,10 +822,14 @@ async fn check(
                     result.checked_at = now;
                 }
                 let _guard = state.radar.publication.lock().await;
-                if state.hub.device(screen).is_none()
-                    || fingerprint != policy(state, &prefs, screen)
-                    || state.radar.loss_revision.load(Ordering::Acquire) != loss_revision
-                {
+                let current = |cache: &Observations| {
+                    state.hub.device(screen).is_some()
+                        && fingerprint == policy(state, &prefs, screen)
+                        && observation
+                            .as_ref()
+                            .is_none_or(|obs| !cache.lost(obs.suppliers()))
+                };
+                if !current(&state.radar.observations.lock().unwrap()) {
                     continue;
                 }
                 if state
@@ -787,6 +844,13 @@ async fn check(
                     )
                     .await?
                 {
+                    // A foreground loss can prune hints while the DB write
+                    // yields. Revalidate and record under the same lock as
+                    // that fence. The queued withdrawal retires the DB row.
+                    let cache = state.radar.observations.lock().unwrap();
+                    if !current(&cache) {
+                        continue;
+                    }
                     published = true;
                     ready |= result.state == State::Ready;
                     state.radar.record(job, screen, fingerprint, &result, hints);
@@ -809,15 +873,8 @@ async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn definitive_loss_fences_overlapping_discovery_and_withdraws_only_that_supplier() {
-        use crate::season::radar::{
-            test_hint,
-            tests::{brain, request, torrent},
-        };
-        use velvet_proto::radar::{Confidence, Mode};
-        let (_dir, state) = brain().await;
-        let movie = request(0);
+
+    async fn watch_movie(state: &BrainState, movie: &StreamResolveRequest) -> Monitor {
         let (key, _) = state
             .db
             .set_saved(&movie.media_id, movie.kind, &movie.title, None, true)
@@ -827,13 +884,25 @@ mod tests {
             media_id: movie.media_id.clone(),
             title: movie.title.clone(),
             kind: movie.kind,
-            mode: Mode::Copy,
+            mode: velvet_proto::radar::Mode::Copy,
             season: None,
             episode: None,
             work_id: None,
         };
         assert!(state.db.monitor_title(&key, &watch).await.unwrap());
-        let job = state.db.radar_due(0, 1).await.unwrap().remove(0);
+        state.db.radar_due(0, 1).await.unwrap().remove(0)
+    }
+
+    #[tokio::test]
+    async fn definitive_loss_fences_overlapping_discovery_and_withdraws_only_that_supplier() {
+        use crate::season::radar::{
+            test_hint,
+            tests::{brain, request, torrent},
+        };
+        use velvet_proto::radar::Confidence;
+        let (_dir, state) = brain().await;
+        let movie = request(0);
+        let job = watch_movie(&state, &movie).await;
         let hash = "b".repeat(40);
         let hint = test_hint(0, &torrent(0, &hash));
         let result = Assessment {
@@ -865,12 +934,21 @@ mod tests {
         let selected = || {
             state
                 .radar
-                .hint(&job.viewer, &key, "tv", "en", &movie)
+                .hint(&job.viewer, &job.key, "tv", "en", &movie)
                 .is_some()
         };
         assert!(selected());
         let generation = state.plugins.provider_generation();
         let loss_for = |provider: &str| BTreeSet::from([(provider.to_owned(), hash.clone())]);
+        let scan = state.radar.begin_scan().unwrap();
+        let fenced = |provider: &str, hash: &str| {
+            state
+                .radar
+                .observations
+                .lock()
+                .unwrap()
+                .lost(std::iter::once((provider, hash)))
+        };
         state
             .radar_sources_lost(generation, loss_for("other"))
             .await;
@@ -878,8 +956,10 @@ mod tests {
             .radar_sources_lost(generation.wrapping_add(1), loss_for("torbox"))
             .await;
         assert!(selected());
+        assert!(fenced("other", &hash));
+        assert!(!fenced("torbox", &hash));
         let publication = state.radar.publication.lock().await;
-        let before = state.radar.loss_revision.load(Ordering::Acquire);
+        let before = state.radar.epoch();
         let mut batch = loss_for("torbox");
         batch.insert(("other".to_owned(), "c".repeat(40)));
         let mut loss = std::pin::pin!(state.radar_sources_lost(generation, batch));
@@ -888,10 +968,10 @@ mod tests {
             _ = &mut loss => panic!("loss must wait for publication"),
             _ = std::future::ready(()) => {}
         }
-        assert_eq!(
-            state.radar.loss_revision.load(Ordering::Acquire),
-            before.wrapping_add(1)
-        );
+        assert_eq!(state.radar.epoch(), before.wrapping_add(1));
+        assert!(fenced("torbox", &hash));
+        assert!(fenced("other", &"c".repeat(40)));
+        assert!(!fenced("torbox", &"c".repeat(40)));
         assert!(
             !selected(),
             "never reuse a known failed file while the DB is busy"
@@ -899,6 +979,9 @@ mod tests {
         drop(publication);
         loss.await;
         assert!(!state.db.radar_entries("tv", "en").await.unwrap()[0].newly_ready);
+        drop(scan);
+        let _new_scan = state.radar.begin_scan().unwrap();
+        assert!(!fenced("torbox", &hash));
 
         // A fresh cache miss on another screen can invalidate a partial
         // assessment or just one of the alternatives behind a comparison.
@@ -953,6 +1036,7 @@ mod tests {
             .withdraw_discovery_losses(generation, losses)
             .await
             .unwrap();
+        assert!(!fenced("torbox", &hash), "discovery must not cancel itself");
         for screen in ["tv", "other"] {
             assert!(
                 state
@@ -970,6 +1054,80 @@ mod tests {
             0
         );
         assert!(state.db.radar_entries("other", "en").await.unwrap()[0].newly_ready);
+    }
+
+    #[tokio::test]
+    async fn unrelated_foreground_loss_does_not_strand_a_reserved_check() {
+        use crate::season::radar::tests::{brain, disk, publish, request};
+        use velvet_proto::DeviceProfile;
+        let (_dir, state) = brain().await;
+        let screen = "fire";
+        assert!(
+            state
+                .hub
+                .register_disconnected_device(DeviceProfile::fire_tv_aftdct31(screen))
+        );
+        publish(&state, &[disk(0)]).await;
+        let movie = request(0);
+        let job = watch_movie(&state, &movie).await;
+        let now = Utc::now().timestamp();
+        assert!(state.db.radar_schedule(&job, now + HOUR, 3).await.unwrap());
+        let jobs = state.db.radar_due(now + HOUR, 1).await.unwrap();
+
+        // Hold the worker before it can read the observation cache. Deliver
+        // an unrelated withdrawal while both operations wait to publish.
+        let publication = state.radar.publication.lock().await;
+        let screens = [screen.to_owned()];
+        let mut scan = std::pin::pin!(check(&state, &jobs, &screens, false));
+        tokio::select! {
+            biased;
+            _ = &mut scan => panic!("scan must wait for publication"),
+            _ = std::future::ready(()) => {}
+        }
+        let mut loss = std::pin::pin!(state.radar_sources_lost(
+            state.plugins.provider_generation(),
+            BTreeSet::from([("torbox".into(), "b".repeat(40))]),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut loss => panic!("withdrawal must wait for publication"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(publication);
+        let (checked, ()) = tokio::join!(scan, loss);
+        checked.unwrap();
+        let prefs = preferences(&state, &job.viewer).await.unwrap();
+        let fingerprint = policy(&state, &prefs, screen);
+        assert!(state.db.radar_entries(screen, &fingerprint).await.unwrap()[0].newly_ready);
+        assert!(
+            state
+                .radar
+                .hint(&job.viewer, &job.key, screen, &fingerprint, &movie)
+                .is_some()
+        );
+        assert_eq!(
+            state
+                .db
+                .radar_samples(screen, &fingerprint)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            state
+                .db
+                .radar_due(now + CHECK - 1, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let due = state
+            .db
+            .radar_due(Utc::now().timestamp() + CHECK, 1)
+            .await
+            .unwrap();
+        assert_eq!(due[0].misses, 0);
     }
 
     #[tokio::test]
@@ -1039,7 +1197,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &fresh));
         assert!(!Arc::ptr_eq(&local, &fresh));
         state.refresh_radar(None).await;
-        assert!(state.radar.observations.lock().unwrap().is_empty());
+        assert!(state.radar.observations.lock().unwrap().entries.is_empty());
     }
 
     #[test]
