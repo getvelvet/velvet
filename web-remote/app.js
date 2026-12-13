@@ -266,11 +266,12 @@
    * settles from a slight shrink. Callers draw only on the user's own mark; unmarks,
    * rollbacks and authoritative refreshes settle instead.
    */
+  /** Returns whether a draw actually started. */
   function drawWatchedCheck(button, delay = 0) {
     const icon = button?.querySelector?.(".icon");
-    if (!icon || typeof icon.animate !== "function") return;
+    if (!icon || typeof icon.animate !== "function") return false;
     settleWatchedCheck(button);
-    if (button.dataset.watched !== "true" || document.documentElement?.dataset?.input === "key") return;
+    if (button.dataset.watched !== "true" || document.documentElement?.dataset?.input === "key") return false;
     try {
       // Reduced motion keeps the confirmation but drops the movement: a plain fade-up.
       const frames = reducedMotion()
@@ -280,15 +281,16 @@
           { strokeDasharray: CHECK_DASH, strokeDashoffset: 0, transform: "scale(1)" },
         ];
       icon.animate(frames, { duration: CHECK_DRAW_MS, delay, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" });
-    } catch { /* engines without SVG stroke animation keep the static check */ }
+      return true;
+    } catch {
+      return false; // engines without SVG stroke animation keep the static check
+    }
   }
-
-  // When the last season cascade lands. The phone's own season echo waits for it.
-  let seasonDrawUntil = 0;
 
   /**
    * Cascades the first few freshly marked checks that are on screen, in list order.
-   * Reads layout only after every row is written, and stops at the fold.
+   * Reads layout only after every row is written, and stops at the fold. Returns
+   * how long until the last draw that actually started lands (0 if none did).
    */
   function drawVisibleChecks(checks) {
     const fold = window.innerHeight || Infinity;
@@ -298,9 +300,9 @@
       const rect = check.getBoundingClientRect?.();
       if (rect && rect.top >= fold) break;
       if (rect && rect.bottom <= 0) continue;
-      drawWatchedCheck(check, shown++ * CHECK_STAGGER_MS);
+      if (drawWatchedCheck(check, shown * CHECK_STAGGER_MS)) shown += 1;
     }
-    if (shown) seasonDrawUntil = performance.now() + (shown - 1) * CHECK_STAGGER_MS + CHECK_DRAW_MS;
+    return shown ? (shown - 1) * CHECK_STAGGER_MS + CHECK_DRAW_MS : 0;
   }
 
   let toastTimer = 0;
@@ -5478,6 +5480,7 @@
     const gen = detail.gen;
     const seasonGen = detail.seasonGen;
     haptic();
+    clearSeasonDraw();
     // Only rows that actually flip to watched can draw; drawVisibleChecks keeps it to a few on screen.
     const rows = episodeRowIndex();
     const fresh = [];
@@ -5488,7 +5491,8 @@
       if (changed && watched && check) fresh.push(check);
     }
     renderSeasonWatched();
-    drawVisibleChecks(fresh);
+    const drawMs = drawVisibleChecks(fresh);
+    if (drawMs) seasonDraw = { gen, seasonGen, key: detail.seasonKey, until: performance.now() + drawMs };
     try {
       await postWatched(body);
       toast(watched ? `${season.label} marked as watched` : `${season.label} marked unwatched`);
@@ -5496,7 +5500,7 @@
       refreshDetailNextUp(gen);
     } catch {
       if (gen === detail.gen && seasonGen === detail.seasonGen) {
-        seasonDrawUntil = 0;
+        clearSeasonDraw();
         const rows = episodeRowIndex();
         for (const [ep, snapshot] of before) {
           Object.assign(ep, snapshot);
@@ -5554,28 +5558,42 @@
       || (mediaId && activeSeason?.mediaId === mediaId)
       || (workId && detail.seasons.some((s) => s.workId === workId));
     if (!matchesTitle) return;
-    if (event.scope === "season" && detail.seasonKey) reloadSeasonAfterDraw();
+    if (event.scope === "season" && detail.seasonKey) reloadSeasonAfterDraw(event);
     refreshDetailNextUp(detail.gen);
   }
 
+  // This phone's season mark cascade still drawing ({ gen, seasonGen, key, until }),
+  // and a season reload held until it lands.
+  let seasonDraw = null;
   let seasonReloadTimer = 0;
 
-  /**
-   * A season refresh replaces every row. If this phone's own season mark is still
-   * drawing, hold the reload until it lands, then reload only if the same season is
-   * still open. Anything else reloads at once, as before.
-   */
-  function reloadSeasonAfterDraw() {
+  function clearSeasonDraw() {
+    seasonDraw = null;
     clearTimeout(seasonReloadTimer);
-    const wait = seasonDrawUntil - performance.now();
-    if (!(wait > 0)) {
+  }
+
+  /**
+   * A season refresh replaces every row. Only a "watched" echo for the very season
+   * load whose cascade is still drawing here waits for it to land; anything else
+   * (an unmark, another season, a newer load, no draw at all) reloads at once.
+   */
+  function reloadSeasonAfterDraw(event) {
+    const draw = seasonDraw;
+    clearSeasonDraw();
+    const wait = draw ? draw.until - performance.now() : 0;
+    const ours = event.watched === true && draw
+      && draw.gen === detail.gen && draw.seasonGen === detail.seasonGen && draw.key === detail.seasonKey;
+    if (!ours || !(wait > 0)) {
       selectSeason(detail.seasonKey);
       return;
     }
-    const gen = detail.gen;
-    const key = detail.seasonKey;
+    seasonDraw = draw;
     seasonReloadTimer = setTimeout(() => {
-      if (titleSheet.open && gen === detail.gen && key === detail.seasonKey) selectSeason(key);
+      seasonDraw = null;
+      // selectSeason bumps seasonGen, so a newer selection or switch voids this reload.
+      if (titleSheet.open && draw.gen === detail.gen && draw.seasonGen === detail.seasonGen && draw.key === detail.seasonKey) {
+        selectSeason(draw.key);
+      }
     }, wait);
   }
 

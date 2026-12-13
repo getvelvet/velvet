@@ -5212,7 +5212,7 @@ test("the phone's own season echo reloads the rows only after its cascade lands"
   const row = list.children[1];
 
   remote.elementById("season-watched").dispatch("click");
-  remote.socket.receive({ type: "watched_changed", media_id: "series:1399", scope: "season" });
+  remote.socket.receive({ type: "watched_changed", media_id: "series:1399", scope: "season", watched: true });
   await w3aSettle(20);
   assert.equal(list.children[1], row, "the cascade keeps its rows while it draws");
   await w3aSettle(400);
@@ -5223,6 +5223,64 @@ test("the phone's own season echo reloads the rows only after its cascade lands"
   remote.socket.receive({ type: "watched_changed", media_id: "series:1399", scope: "season" });
   await w3aSettle(20);
   assert.notEqual(list.children[1], reloaded);
+});
+
+test("a season reload waits only for this phone's own drawing mark: not keyboard, no WAAPI, an unmark, or after a season switch", async () => {
+  const twoSeasons = { ...GOT_DETAIL, seasons: [{ season_number: 1, episode_count: 3 }, { season_number: 2, episode_count: 3 }] };
+  const seasonTwo = { episodes: GOT_DETAIL.episodes.map(({ progress, ...ep }) => ({ ...ep, season: 2 })) };
+  const { remote } = await watchedRemote({
+    "/api/v1/series/1399": twoSeasons,
+    "/api/v1/series/1399/season/1": { episodes: GOT_DETAIL.episodes },
+    "/api/v1/series/1399/season/2": seasonTwo,
+  });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  const list = remote.elementById("episode-list");
+  const seasonButton = remote.elementById("season-watched");
+  const pills = remote.elementById("season-pills").children;
+  const echo = (watched) => remote.socket.receive({ type: "watched_changed", media_id: "series:1399", scope: "season", watched });
+  const replacedWithin = async (ms) => {
+    const row = list.children[1];
+    await w3aSettle(ms);
+    return list.children[1] !== row;
+  };
+
+  // Keyboard input draws nothing, so its echo reloads at once.
+  let { runs } = recordCheckDraws(list.children);
+  remote.sandbox.document.documentElement.dataset.input = "key";
+  seasonButton.dispatch("click");
+  assert.equal(runs.length, 0);
+  echo(true);
+  assert.ok(await replacedWithin(20), "keyboard: no draw, no hold");
+  delete remote.sandbox.document.documentElement.dataset.input;
+
+  // An engine without WAAPI draws nothing either (fresh rows carry no animate stub).
+  seasonButton.dispatch("click");
+  echo(true);
+  assert.ok(await replacedWithin(20), "no WAAPI: no draw, no hold");
+
+  // Marking then quickly unmarking drops the hold; the late mark echo reloads at once.
+  ({ runs } = recordCheckDraws(list.children));
+  seasonButton.dispatch("click");
+  assert.equal(runs.length, 2);
+  seasonButton.dispatch("click");
+  assert.equal(seasonButton.textContent, "Mark season watched");
+  echo(true);
+  assert.ok(await replacedWithin(20), "rapid unmark: no hold");
+  echo(false);
+  assert.ok(await replacedWithin(20), "an unwatched echo never waits");
+
+  // A held reload never replays after the season is switched away and back.
+  recordCheckDraws(list.children);
+  seasonButton.dispatch("click");
+  echo(true);
+  assert.equal(await replacedWithin(20), false, "held while its own cascade draws");
+  pills[1].dispatch("click");
+  await w3aSettle(20);
+  pills[0].dispatch("click");
+  await w3aSettle(20);
+  assert.ok(await replacedWithin(500) === false, "the stale held reload is void after a newer selection");
 });
 
 test("Mark watched on an anime part posts the part's media id and work id, by episode and by season", async () => {
