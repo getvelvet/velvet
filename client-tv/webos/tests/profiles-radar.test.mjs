@@ -10,12 +10,12 @@ const device = "LG / TV";
 const address = "http://brain.test:7420";
 const sam = "profile:9afcc002-d992-429c-a53c-ff3052520738";
 const profiles = [
-  { id: "household", name: "Everyone" }, { id: sam, name: "Sam" },
+  { id: "household", name: "Everyone" }, { id: sam, name: "Sam", color: "bottle" },
   { id: "viewer:alex", name: "Alex" }, { id: "guest", name: "Guest" },
 ];
 const roster = active_id => ({
   active_id, default_id: "household",
-  profiles: profiles.map(p => ({ ...p, avatar: "lamp", color: "blue", source_matching: {} })),
+  profiles: profiles.map(p => ({ ...p, avatar: "lamp", color: p.color || "blue", source_matching: {} })),
 });
 const radar = { media_id: "series:42", mode: "season", season: 0, summary: "New episode ready", newly_ready: true };
 const select = (profile_id, expected_profile_id = "household", stop_playback = false) =>
@@ -331,6 +331,27 @@ test("Guest never stores Home, fit, preferences, outcomes, progress, Saved or Ra
   assert.deepEqual([...storage], stored);
 });
 
+test("entering movie, series or anime details refreshes Radar once per title, not per season", async () => {
+  const { start, requests, executeCommand } = shell(sam);
+  await start();
+  const open = async cmd => {
+    executeCommand(cmd);
+    await flush();
+  };
+  const before = requests("radar").length;
+  await open({ cmd: "load_connections", media_id: "movie:7" });
+  await open({ cmd: "load_series", tmdb_id: 7 });
+  await open({ cmd: "load_season", tmdb_id: 7, season: 2 });
+  await open({ cmd: "load_work", work_id: 7 });
+  const refreshes = requests("radar").slice(before);
+  assert.equal(refreshes.length, 3);
+  assert.ok(refreshes.every(r => r.method === "GET" && r.headers["X-Velvet-Profile"] === sam));
+  await executeCommand(select("guest", sam));
+  const guest = requests("radar").length;
+  await open({ cmd: "load_connections", media_id: "movie:8" });
+  assert.equal(requests("radar").length, guest);
+});
+
 test("Radar preserves requested mutation identity and ignores older refreshes", async () => {
   const { start, server, requests, actions, executeCommand } = shell();
   await start();
@@ -499,6 +520,12 @@ test("the choice window keeps focus, marks selection separately, and points at a
   assert.equal(list.children[2].children[1].textContent, "Selected");
   assert.match(list.children[5].className, /focused/);
   assert.doesNotMatch(list.children[2].className, /focused/);
+  renderOverlays({ choice: { ...choice, total: 18, rows: rows.slice(11, 17).map(row => ({
+    ...row, color: row.focused ? "bottle" : "unknown",
+  })) } });
+  assert.equal(list.children[0].children[0].className, "option-label");
+  assert.equal(list.children[5].children[0].attributes["data-dye"], "bottle");
+  assert.match(el("choice-hints").textContent, /17 of 18/);
   click(list.children[5].children[0]);
   assert.deepEqual(pointers.pop(), [ABI.PointerKind.click, ABI.FocusZone.post_episode_actions + 1, 16]);
   renderOverlays({ choice: { title: "Radar", rows: [{ index: 6, label: "Stop", focused: true }] } });
@@ -536,6 +563,9 @@ test("the drawer, dynamic Newly Ready tab and detail Radar action use supplied l
   assert.equal(el("detail-radar-summary").textContent, "Looking for a copy");
   renderDetail(detail);
   assert.ok(el("detail-radar-summary").hidden);
+  assert.doesNotMatch(el("detail-actions").children[1].className, /full-row/);
+  renderDetail({ ...detail, actions: [detail.actions[0], { id: "toggle_saved", label: "Save" }, detail.actions[1]] });
+  assert.match(el("detail-actions").children[2].className, /full-row/);
 });
 
 test("Guest empty states explain that progress, history and saved titles need a profile", () => {

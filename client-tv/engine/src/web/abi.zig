@@ -96,6 +96,7 @@ pub const WasmCore = struct {
     pub fn feed(self: *WasmCore, kind: FeedKind, len: usize, arg: u32) i32 {
         if (len > self.input_buf.items.len) return -1;
         const payload = self.input_buf.items[0..len];
+        const viewer_epoch = self.state.viewer_epoch;
         const res: anyerror!void = switch (kind) {
             .home => self.state.setHomeJson(payload),
             .feed => self.state.setFeedJson(payload, arg != 0),
@@ -151,6 +152,13 @@ pub const WasmCore = struct {
             },
         };
         res catch return -2;
+        if (viewer_epoch != self.state.viewer_epoch) {
+            // Playback metadata is carried separately from the clock. A clock
+            // update from the new room must never reapply the old title.
+            self.pb_title_len = 0;
+            self.pb_badge_len = 0;
+            self.snapshots.invalidateViewer(&self.frame);
+        }
         self.dirty_mask = ALL_REGIONS;
         return 0;
     }

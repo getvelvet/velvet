@@ -38,6 +38,7 @@ pub fn zoneFromCode(code: u32) ?types.FocusZone {
 
 fn zoneAllowedInActiveLayer(s: *const AppState, zone: types.FocusZone) bool {
     // Topmost modals trap pointer focus strictly.
+    if (s.household.open()) return zone == .household;
     if (s.pairing.open) return zone == .pairing_modal;
     if (s.resume_prompt.open) return zone == .resume_prompt;
     if (s.source_picker.open) return zone == .source_picker;
@@ -112,9 +113,14 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
 fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
     s.focus_from_pointer = true;
     switch (zone) {
+        .household => {
+            if (s.household.pending or index < s.household.windowStart() or index >= s.household.windowEnd()) return false;
+            s.focus_zone = .household;
+            s.household.focus(index);
+            return true;
+        },
         .drawer => {
-            const sections = types.Section.drawerSections(s.wrestling_enabled);
-            if (index >= sections.len) return false;
+            if (index >= s.drawerCount()) return false;
             s.focus_zone = .drawer;
             s.drawer_idx = index;
             return true;
@@ -200,7 +206,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .detail_actions => {
-            var buf: [7]types.DetailAction = undefined;
+            var buf: types.DetailActions = undefined;
             const actions = s.detailActions(&buf);
             if (index >= actions.len) return false;
             s.focus_zone = .detail_actions;
@@ -233,6 +239,18 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .series_episodes => {
+            // Header actions are in the episode zone but have no episode index.
+            if (index >= 65533) {
+                if (s.series.item == null or s.household.guest()) return false;
+                s.series_ep_focus = switch (index) {
+                    65533 => if (s.household.canMonitor()) .radar else return false,
+                    65534 => .save_title,
+                    65535 => if (s.seasonHasAired()) .mark_season else return false,
+                    else => return false,
+                };
+                s.focus_zone = .series_episodes;
+                return true;
+            }
             if (index >= s.series.episodes.len) return false;
             s.focus_zone = .series_episodes;
             s.series_ep_focus = .row;

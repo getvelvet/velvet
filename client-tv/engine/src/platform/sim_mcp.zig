@@ -364,7 +364,7 @@ fn normalizeProbes(allocator: std.mem.Allocator, line: []const u8) ![]u8 {
 }
 
 fn modalOpen(app: *const core.AppState) bool {
-    return app.pairing.open or app.source_picker.open or app.resume_prompt.open or app.drawerOpen() or app.episode_tray.open or app.playback_rail.open or app.post_episode.active;
+    return app.household.open() or app.pairing.open or app.source_picker.open or app.resume_prompt.open or app.drawerOpen() or app.episode_tray.open or app.playback_rail.open or app.post_episode.active;
 }
 
 fn commandIsSensitive(app: *const core.AppState, cmd: []const u8) bool {
@@ -476,10 +476,10 @@ fn parseArgs(
     allocator: std.mem.Allocator,
     args_json: []const u8,
     name_buf: []u8,
-    action: ?* ?core.DpadAction,
+    action: ?*?core.DpadAction,
     is_repeat: ?*bool,
     settle: ?*u64,
-    fixture: ?* ?sim.SimFixture,
+    fixture: ?*?sim.SimFixture,
     clock: ?*sim.SimClock,
 ) !void {
     var cur = cursor_mod.Cursor{ .a = allocator, .rest = args_json };
@@ -526,7 +526,7 @@ const DPAD_SCHEMA =
 ;
 
 const FIXTURE_SCHEMA =
-    \\{"type":"object","properties":{"fixture":{"type":"string","enum":["home","search","series","streams","pairing","playback","connection_wall","settings"]},"clock":{"type":"object","properties":{"hour":{"type":"integer"},"minute":{"type":"integer"}}}},"required":["fixture"]}
+    \\{"type":"object","properties":{"fixture":{"type":"string","enum":["home","search","series","streams","pairing","playback","connection_wall","settings","profiles","radar"]},"clock":{"type":"object","properties":{"hour":{"type":"integer"},"minute":{"type":"integer"}}}},"required":["fixture"]}
 ;
 
 fn rpc(session: *Session, line: []const u8) ![]u8 {
@@ -645,7 +645,7 @@ test "mcp cpu protocol lists tools, drives fixtures, redacts pairing, and jails 
     defer std.testing.allocator.free(safe);
     try expectHas(safe, "CaptureUnsupported");
 
-    for ([_][]const u8{ "search", "series", "streams", "playback", "connection_wall", "settings" }) |name| {
+    for ([_][]const u8{ "search", "series", "streams", "playback", "connection_wall", "settings", "profiles", "radar" }) |name| {
         var line_buf: [256]u8 = undefined;
         const line = try std.fmt.bufPrint(&line_buf, "{{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{{\"name\":\"velvet_load_fixture\",\"arguments\":{{\"fixture\":\"{s}\"}}}}}}", .{name});
         const loaded = try rpc(session, line);

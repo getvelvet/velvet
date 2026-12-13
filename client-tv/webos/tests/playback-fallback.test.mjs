@@ -38,6 +38,23 @@ test("automatic play needs a cached, ranked top pick and skips ineligible backup
     [top.id, ready.id, addon(8, true).id]);
 });
 
+test("profile source matching filters automatic backups by original index without relaxing eligibility", () => {
+  const ready = id => ({ id, cached: true, score: 9 });
+  const top = ready("primary");
+  const candidates = [ready("first"), top, ready("excluded"), { ...ready("manual"), cached: false },
+    { ...ready("vetoed"), veto: 1 }, { ...ready("zero"), score: 0 }, ready("last")];
+  const resolve = { auto_play: top, candidates };
+  const picks = auto_fallback_indices => ids(pickAutoPlayCandidates({ ...resolve, auto_fallback_indices }));
+  assert.deepEqual(ids(pickAutoPlayCandidates(resolve)), ["primary", "first", "excluded", "last"]);
+  assert.deepEqual(picks([6, 5, 4, 3, 1, 0, 0]), ["primary", "first", "last"]);
+  assert.deepEqual(picks([6]), ["primary", "last"]);
+  assert.deepEqual(picks([]), ["primary"]);
+  for (const malformed of [null, false, "0", {}, [0, "6"], [6, -1], [0, 7], [6, 1.5], [0, null]]) {
+    assert.deepEqual(picks(malformed), ["primary"]);
+  }
+  assert.deepEqual(pickAutoPlayCandidates({ candidates, auto_fallback_indices: [0] }), []);
+});
+
 test("skip codes drop every queued source from the failed provider and keep the others", () => {
   for (const code of ["ADDON_RATE_LIMITED", "ADDON_RETRY_PAUSED", "ADDON_ACCOUNT", "ADDON_BASE_URL_MISMATCH", "PLAYBACK_EXPIRED"]) {
     assert.deepEqual(ids(pruneFallbackQueue(code, cand("aio:1", "aio"), queue(), Object.create(null))), ["torz:1", "torz:2"], code);

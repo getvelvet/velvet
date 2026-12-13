@@ -5,6 +5,7 @@
 const std = @import("std");
 const abi = @import("web/abi.zig");
 const fb = @import("web/frame_block.zig");
+const types = @import("core/types.zig");
 
 const t = std.testing;
 
@@ -107,15 +108,64 @@ fn wallCore(count: usize, has_more: bool) !*abi.WasmCore {
     return core;
 }
 
-test "ABI v2 appends hero and grid without renumbering the original regions" {
-    try t.expectEqual(@as(u32, 2), abi.ABI_VERSION);
-    try t.expectEqual(@as(u32, 2), (fb.FrameBlock{}).abi_version);
+test "ABI v3 keeps the original regions and appends the household zone" {
+    try t.expectEqual(@as(u32, 3), abi.ABI_VERSION);
+    try t.expectEqual(@as(u32, 3), (fb.FrameBlock{}).abi_version);
+    try t.expectEqual(@as(u32, 27), @backingInt(types.FocusZone.household));
     try t.expectEqual(@as(usize, 12), fb.REGION_COUNT);
     const names = [_][]const u8{ "chrome", "browse", "detail", "series", "picker", "overlays", "playback", "settings", "search", "wall", "hero", "grid" };
     inline for (@typeInfo(fb.Region).@"enum".field_names, @typeInfo(fb.Region).@"enum".field_values, 0..) |f_name, f_value, i| {
         try t.expectEqual(i, f_value);
         try t.expectEqualStrings(names[i], f_name);
     }
+}
+
+test "webOS personal snapshots expose the active controls and invalidate every old viewer region" {
+    const core = try abi.WasmCore.init(t.allocator, 3);
+    defer core.deinit();
+    try feed(core, .history_action,
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[
+        \\{"id":"household","name":"Everyone"},{"id":"guest","name":"Guest night","color":"teal"}]}
+    , 0);
+    try feed(core, .home, HOME, 0);
+    try feed(core, .history_action,
+        \\{"action":"radar","ok":true,"items":[{"media_id":"movie:1","mode":"copy","summary":"Waiting for English audio"}]}
+    , 0);
+    core.onDpad(@backingInt(types.DpadAction.long_select), false);
+    const detail = payload(core.snapshot(bit(.detail)));
+    try t.expect(std.mem.find(u8, detail, "\"id\":\"radar\",\"label\":\"On Radar\"") != null);
+    try t.expect(std.mem.find(u8, detail, "\"radar_summary\":\"Waiting for English audio\"") != null);
+
+    core.onDpad(@backingInt(types.DpadAction.home), false);
+    core.onDpad(DPAD_UP, false);
+    core.onDpad(DPAD_LEFT, false);
+    try t.expectEqual(1, core.onPointer(1, @backingInt(types.FocusZone.drawer), @intCast(core.state.drawerSections().len)));
+    try t.expectEqual(1, core.onPointer(0, 27, 1));
+    _ = core.tick(0.016);
+    try t.expectEqual(27, core.frame.focus_zone);
+    try t.expect(core.frame.overlay_mask & fb.OVERLAY_HOUSEHOLD != 0);
+    const choice = payload(core.snapshot(bit(.chrome) | bit(.overlays)));
+    try t.expect(std.mem.find(u8, choice, "\"id\":7,\"label\":\"Watching · Everyone\"") != null);
+    try t.expect(std.mem.find(u8, choice, "\"choice\":{\"title\":\"Who’s watching?\"") != null);
+    try t.expect(std.mem.find(u8, choice, "\"index\":1,\"label\":\"Guest night\",\"color\":\"teal\",\"selected\":false,\"focused\":true") != null);
+    try t.expectEqual(0, core.onPointer(1, FOCUS_CONTENT_GRID, 0));
+    try t.expectEqual(1, core.onPointer(1, 27, 1));
+    try t.expect(std.mem.find(u8, payload(core.drainCommands()), "\"profile_id\":\"guest\"") != null);
+    try feed(core, .playback_meta, "Old title\x00Old source", 0);
+    var revs = Revs{};
+    _ = revs.dirty(core);
+    try feed(core, .history_action,
+        \\{"action":"profiles","ok":true,"active_id":"guest","profiles":[{"id":"guest","name":"Guest night"}]}
+    , 0);
+    try t.expectEqual(abi.ALL_REGIONS, revs.dirty(core));
+    const empty = payload(core.snapshot(abi.ALL_REGIONS));
+    try t.expect(std.mem.find(u8, empty, "Watching · Guest night") != null);
+    try t.expect(std.mem.find(u8, empty, "\"guest\":true") != null);
+    try t.expect(std.mem.find(u8, empty, "\"choice\":null") != null);
+    try t.expect(std.mem.find(u8, empty, "Dune") == null);
+    try t.expect(std.mem.find(u8, empty, "Waiting for English audio") == null);
+    core.setPlaybackClock(1, 0, 100);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.playback))), "Old ") == null);
 }
 
 test "a wall focus move dirties only hero and chrome, and the hero payload stays small" {

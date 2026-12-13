@@ -224,6 +224,24 @@ pub const ConnectionWallData = struct {
     }
 };
 
+/// Matches two media IDs by canonical alias: identical `movie:<raw>` or identical `<raw>` across `series:`/`anime:`.
+pub fn mediaIdsMatch(a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    const Group = enum { movie, episodic, other };
+    const split = struct {
+        fn call(s: []const u8) struct { group: Group, raw: []const u8 } {
+            if (std.mem.startsWith(u8, s, "series:")) return .{ .group = .episodic, .raw = s["series:".len..] };
+            if (std.mem.startsWith(u8, s, "anime:")) return .{ .group = .episodic, .raw = s["anime:".len..] };
+            if (std.mem.startsWith(u8, s, "tv:")) return .{ .group = .episodic, .raw = s["tv:".len..] };
+            if (std.mem.startsWith(u8, s, "movie:")) return .{ .group = .movie, .raw = s["movie:".len..] };
+            return .{ .group = .other, .raw = s };
+        }
+    }.call;
+    const pa = split(a);
+    const pb = split(b);
+    return pa.group != .other and pa.group == pb.group and pa.raw.len > 0 and std.mem.eql(u8, pa.raw, pb.raw);
+}
+
 pub const MediaItem = struct {
     id: []u8,
     ids: ExternalIds = .{},
@@ -630,8 +648,10 @@ pub const FilterTab = enum(usize) {
     genres = 3,
     lists = 4,
     history = 5,
+    /// Only present when this section has matching arrivals. Keep old wire values.
+    newly_ready = 6,
 
-    pub const count: usize = 6;
+    pub const count: usize = @typeInfo(FilterTab).@"enum".field_names.len;
 
     pub fn label(self: FilterTab) []const u8 {
         return switch (self) {
@@ -641,6 +661,7 @@ pub const FilterTab = enum(usize) {
             .genres => "Genres",
             .lists => "Lists",
             .history => "History",
+            .newly_ready => "Newly Ready",
         };
     }
 
@@ -686,6 +707,7 @@ pub const FocusZone = enum {
     playback_tray_seasons,
     playback_tray_episodes,
     post_episode_actions,
+    household,
 };
 
 pub const SettingsTab = enum(usize) {
@@ -887,8 +909,12 @@ pub const DetailAction = enum {
     mark_watched,
     /// All titles: `Save` / `Saved` (OK toggles; optimistic, Brain `POST /api/v1/saved`).
     toggle_saved,
+    radar,
     remove_history,
 };
+
+/// A title offers either Episodes or Mark watched, never both.
+pub const DetailActions = [@typeInfo(DetailAction).@"enum".field_names.len - 1]DetailAction;
 
 /// What the Brain is asked to mark (`velvet_proto` `scope`).
 pub const MarkWatchedScope = enum {
@@ -916,6 +942,7 @@ pub const SeriesEpisodeFocus = enum {
     mark_episode,
     mark_season,
     save_title,
+    radar,
 };
 
 pub const HistoryActionKind = enum {
@@ -928,6 +955,8 @@ pub const HistoryActionKind = enum {
     set_saved,
     /// Cross-screen WebSocket `saved_changed` broadcast.
     external_saved,
+    profiles,
+    radar,
 
     pub fn fromStr(s: []const u8) ?HistoryActionKind {
         if (std.mem.eql(u8, s, "remove")) return .remove;
@@ -936,6 +965,8 @@ pub const HistoryActionKind = enum {
         if (std.mem.eql(u8, s, "mark_watched")) return .mark_watched;
         if (std.mem.eql(u8, s, "set_saved")) return .set_saved;
         if (std.mem.eql(u8, s, "external_saved")) return .external_saved;
+        if (std.mem.eql(u8, s, "profiles")) return .profiles;
+        if (std.mem.eql(u8, s, "radar")) return .radar;
         return null;
     }
 };
@@ -955,8 +986,10 @@ pub const HistoryActionPayload = struct {
     scope: MarkWatchedScope = .title,
     season: ?u16 = null,
     episode: ?u16 = null,
+    household: @import("household.zig").Payload = .{},
 
     pub fn deinit(self: *HistoryActionPayload, allocator: std.mem.Allocator) void {
+        self.household.deinit(allocator);
         allocator.free(self.media_id);
         if (self.removal_id) |s| allocator.free(s);
         self.removal_id = null;

@@ -500,8 +500,21 @@
     }
     if (res) add(res.auto_play);
     if (!out.length) return out;
+    // The Brain can narrow automatic retries for this viewer. Validate the
+    // whole list before queuing anything and retain the original ranking.
+    var allowed = null;
+    if (Object.prototype.hasOwnProperty.call(res, "auto_fallback_indices")) {
+      var indices = res.auto_fallback_indices;
+      if (!Array.isArray(indices)) return out;
+      allowed = Object.create(null);
+      for (var j = 0; j < indices.length; j++) {
+        var index = indices[j];
+        if (!Number.isSafeInteger(index) || index < 0 || index >= cands.length) return out;
+        allowed[index] = true;
+      }
+    }
     for (var i = 0; i < cands.length && out.length < 4; i++) {
-      add(cands[i]);
+      if (!allowed || allowed[i]) add(cands[i]);
     }
     return out;
   }
@@ -916,6 +929,7 @@
 
       case "load_series":
         if (!brain.connected || !cmd.tmdb_id) return;
+        if (brain.viewer.id !== "guest") syncRadar();
         state.activeSeriesTmdb = cmd.tmdb_id;
         state.activeWorkId = 0;
         state.seriesGen += 1;
@@ -956,6 +970,7 @@
 
       case "load_work":
         if (!brain.connected || (!cmd.work_id && !cmd.media_id)) return;
+        if (brain.viewer.id !== "guest") syncRadar();
         state.activeWorkId = cmd.work_id || 0;
         state.activeSeriesTmdb = 0;
         state.seriesGen += 1;
@@ -1051,6 +1066,7 @@
 
       case "load_connections":
         if (!brain.connected || !cmd.media_id) return;
+        if (brain.viewer.id !== "guest") syncRadar();
         (function (mid) {
           brain.getConnectionsRaw(mid)
             .then(brain.forViewer(function (raw) {
@@ -2505,7 +2521,7 @@
     $("view-detail").classList.toggle("with-radar", !!d.radar_summary);
     $("view-detail").classList.toggle("many-actions", acts.length > 6);
     for (var i = 0; i < acts.length; i++) {
-      var fullRow = acts[i].id === "remove_history";
+      var fullRow = acts[i].id === "remove_history" || (acts[i].id === "radar" && i % 2 === 0);
       var btn = makeEl("div", "action-btn" + (fullRow ? " full-row" : ""), acts[i].label);
       btn.dataset.z = String(FZ.detail_actions);
       btn.dataset.i = String(i);
@@ -2773,6 +2789,12 @@
     for (i = first; i < Math.min(first + 7, rows.length); i++) {
       var row = rows[i];
       var el = makeEl("div", "option-item" + (row.focused ? " focused" : ""));
+      if (DYE_NAMES.indexOf(row.color) >= 0) {
+        var swatch = makeEl("span", "profile-swatch");
+        swatch.setAttribute("data-dye", row.color);
+        swatch.setAttribute("aria-hidden", "true");
+        el.appendChild(swatch);
+      }
       el.appendChild(makeEl("span", "option-label", row.label));
       if (row.selected) el.appendChild(makeEl("span", "option-detail", "Selected"));
       if (!choice.pending) {
@@ -2781,7 +2803,8 @@
       }
       list.appendChild(el);
     }
-    var count = rows.length > 7 ? (focused + 1) + " of " + rows.length + " · " : "";
+    var total = choice.total || rows.length;
+    var count = rows.length && total > Math.min(7, rows.length) ? (rows[focused].index + 1) + " of " + total + " · " : "";
     setText("choice-hints", choice.pending ? "Working…" : count + "Up/Down Choose · OK Select · Back Cancel");
   }
 
@@ -4336,7 +4359,11 @@
       if (!data || !Array.isArray(data.profiles) || !data.active_id) throw new Error("Invalid profiles");
       return {
         action: "profiles", ok: true,
-        profiles: data.profiles.map(function (p) { return { id: p.id, name: p.name }; }),
+        profiles: data.profiles.map(function (p) {
+          var profile = { id: p.id, name: p.name };
+          if (DYE_NAMES.indexOf(p.color) >= 0) profile.color = p.color;
+          return profile;
+        }),
         active_id: data.active_id, default_id: data.default_id
       };
     }).then(finish, function (err) {

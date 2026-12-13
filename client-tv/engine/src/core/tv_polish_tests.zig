@@ -485,7 +485,7 @@ fn openDuneDetail(app: *state.AppState) !void {
 }
 
 fn focusDetail(app: *state.AppState, act: types.DetailAction) !void {
-    var abuf: [7]types.DetailAction = undefined;
+    var abuf: types.DetailActions = undefined;
     const acts = app.detailActions(&abuf);
     for (acts, 0..) |a, i| {
         if (a == act) {
@@ -501,7 +501,7 @@ test "Mark watched: Movie Detail emits the title mark, flips progress at once an
     defer app.deinit();
     try openDuneDetail(&app);
 
-    var abuf: [7]types.DetailAction = undefined;
+    var abuf: types.DetailActions = undefined;
     const acts = app.detailActions(&abuf);
     // Play · Choose Source · From Beginning · Trailer Audio · Mark Watched · Save · Remove
     try t.expectEqual(types.DetailAction.mark_watched, acts[acts.len - 3]);
@@ -561,7 +561,7 @@ test "Mark watched: a failed title mark rolls Detail and the cached cards back t
     try t.expect(d.hasResume());
     try approx(30.0, d.progress.?.percent);
     try t.expect(app.home.?.rails[0].items[0].hasResume());
-    var abuf: [7]types.DetailAction = undefined;
+    var abuf: types.DetailActions = undefined;
     const acts = app.detailActions(&abuf);
     try t.expectEqual(types.DetailAction.mark_watched, acts[app.detail_action_idx]);
 }

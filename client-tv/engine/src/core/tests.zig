@@ -679,7 +679,7 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     try expectCmd(&app, "{\"cmd\":\"play_trailer\",\"media_id\":\"movie:1\",\"muted\":false,\"rect\":[750,150,1080,608]}");
     try expectCmd(&app, "{\"cmd\":\"prepare_play\",\"media_id\":\"movie:1\"}");
 
-    var abuf: [7]types.DetailAction = undefined;
+    var abuf: types.DetailActions = undefined;
     const acts = app.detailActions(&abuf);
     try std.testing.expectEqual(@as(usize, 7), acts.len);
     try std.testing.expectEqual(types.DetailAction.play_from_beginning, acts[2]);
@@ -4737,7 +4737,7 @@ test "6-action Detail D-pad navigation isolates full-width Remove row below 2-co
     app.openDetail(&ep_item);
     drainCmds(&app);
 
-    var abuf: [7]types.DetailAction = undefined;
+    var abuf: types.DetailActions = undefined;
     const acts = app.detailActions(&abuf);
     try std.testing.expectEqual(@as(usize, 7), acts.len);
     try std.testing.expectEqual(types.DetailAction.toggle_saved, acts[5]);
@@ -4822,7 +4822,7 @@ test "Detail remove/undo re-targets action index on in-progress items, handles e
     // Open Detail on Continue Watching movie:1 (in-progress 40%, has trailer -> 7 actions)
     app.onDpad(.long_select);
     drainCmds(&app);
-    var abuf: [7]types.DetailAction = undefined;
+    var abuf: types.DetailActions = undefined;
     try std.testing.expectEqual(@as(usize, 7), app.detailActions(&abuf).len);
 
     // Move focus to index 6 (.remove_history)
@@ -4975,7 +4975,7 @@ test "remove_history with removed_rows == 0 clears progress without offering a b
     defer app.deinit();
     try app.setHomeJson(SAMPLE_HOME_JSON);
     app.onDpad(.long_select);
-    var abuf: [7]types.DetailAction = undefined;
+    var abuf: types.DetailActions = undefined;
     const before = app.detailActions(&abuf);
     try std.testing.expectEqual(types.DetailAction.remove_history, before[before.len - 1]);
     app.detail_action_idx = before.len - 1;
@@ -5375,7 +5375,7 @@ test "Continue Watching Up Next plays directly, survives detail Undo, and anchor
     app.onDpad(.back);
     drainCmds(&app);
 
-    var actions: [7]types.DetailAction = undefined;
+    var actions: types.DetailActions = undefined;
     app.detail_action_idx = app.detailActions(&actions).len - 1;
     app.onDpad(.select);
     try expectCmd(&app, "\"cmd\":\"remove_history\"");

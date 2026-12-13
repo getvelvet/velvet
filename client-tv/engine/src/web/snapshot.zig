@@ -40,6 +40,16 @@ pub const SnapshotTracker = struct {
         self.out.deinit(self.allocator);
     }
 
+    /// A failed allocation during refresh normally keeps the previous bytes.
+    /// At a viewer boundary, only an empty region is safe to reuse.
+    pub fn invalidateViewer(self: *SnapshotTracker, block: *fb.FrameBlock) void {
+        self.grid_key = null;
+        for (&self.cache, &block.region_rev) |*slot, *rev| {
+            slot.clearRetainingCapacity();
+            rev.* +%= 1;
+        }
+    }
+
     /// Re-serialize the regions in `mask` and bump `block.region_rev[r]` for each whose bytes
     /// changed. Returns the mask of bumped regions.
     pub fn refresh(self: *SnapshotTracker, s: *const AppState, block: *fb.FrameBlock, mask: u32) u32 {
@@ -386,12 +396,20 @@ fn writeChrome(s: *const AppState, w: anytype) !void {
         try jbool(w, sec == s.section);
         try w.writeByte('}');
     }
+    if (s.household.available()) {
+        var buf: [192]u8 = undefined;
+        try w.writeAll(",{\"id\":7,\"label\":");
+        try jstr(w, std.fmt.bufPrint(&buf, "Watching · {s}", .{s.household.activeName()}) catch "Profiles");
+        try w.writeAll(",\"active\":false}");
+    }
     try w.writeAll("]}");
 }
 
 fn writeBrowse(s: *const AppState, w: anytype) !void {
     try w.writeAll("{\"initial_loaded\":");
     try jbool(w, s.initial_home_loaded);
+    try w.writeAll(",\"guest\":");
+    try jbool(w, s.household.guest());
     try w.writeAll(",\"loading\":");
     try jbool(w, s.feed_loading);
     try w.writeAll(",\"failed\":");
@@ -491,6 +509,8 @@ fn writeDetail(s: *const AppState, w: anytype) !void {
     try w.writeAll("{\"item\":");
     if (s.detail_item) |*it| {
         try writeMediaItem(w, it);
+        try w.writeAll(",\"radar_summary\":");
+        try jopt(w, s.radarSummary(it));
     } else {
         try w.writeAll("null");
     }
@@ -515,7 +535,7 @@ fn writeDetail(s: *const AppState, w: anytype) !void {
     try jopt(w, s.trailBackLabel());
     try w.writeAll(",\"action_idx\":");
     try w.print("{d},\"actions\":[", .{s.detail_action_idx});
-    var act_buf: [7]types.DetailAction = undefined;
+    var act_buf: types.DetailActions = undefined;
     const actions = s.detailActions(&act_buf);
     for (actions, 0..) |act, i| {
         if (i > 0) try w.writeByte(',');
@@ -557,6 +577,7 @@ fn detailActionLabel(s: *const AppState, act: types.DetailAction, focused: bool,
         .trailer_audio => if (s.trailer_muted) "Trailer Sound Off" else "Trailer Sound On",
         .mark_watched => if (s.detail_item) |it| (if (it.progress) |p| (if (p.watched) (if (focused) "Mark Unwatched" else "Watched") else "Mark Watched") else "Mark Watched") else "Mark Watched",
         .toggle_saved => if (s.detail_item) |it| (if (it.saved) "Saved" else "Save") else "Save",
+        .radar => if (s.detail_item) |*it| s.radarLabel(it) else "Radar",
         .remove_history => switch (s.detail_history_state) {
             .idle => "Remove from History",
             .removing => "Removing…",
@@ -582,9 +603,17 @@ fn writeSeries(s: *const AppState, w: anytype) !void {
     try w.writeAll(",\"season_idx\":");
     try w.print("{d},\"episode_idx\":{d},\"ep_focus\":", .{ s.season_idx, s.episode_idx });
     try jstr(w, @tagName(s.series_ep_focus));
+    try w.writeAll(",\"guest\":");
+    try jbool(w, s.household.guest());
     try w.writeAll(",\"item\":");
     if (s.series.item) |*it| {
         try writeMediaItem(w, it);
+        if (s.household.canMonitor()) {
+            try w.writeAll(",\"radar_label\":");
+            try jstr(w, s.radarLabel(it));
+            try w.writeAll(",\"radar_summary\":");
+            try jopt(w, s.radarSummary(it));
+        }
     } else {
         try w.writeAll("null");
     }
@@ -711,7 +740,34 @@ fn writePicker(s: *const AppState, w: anytype) !void {
 }
 
 fn writeOverlays(s: *const AppState, w: anytype) !void {
-    try w.writeAll("{\"pairing\":");
+    const h = &s.household;
+    try w.writeAll("{\"choice\":");
+    if (h.open()) {
+        try w.writeAll("{\"title\":");
+        try jstr(w, h.title());
+        try w.writeAll(",\"subtitle\":");
+        try jstr(w, h.subtitle());
+        try w.writeAll(",\"pending\":");
+        try jbool(w, h.pending);
+        try w.print(",\"total\":{d},\"rows\":[", .{h.count()});
+        for (h.windowStart()..h.windowEnd()) |i| {
+            const row = h.row(i);
+            if (i != h.windowStart()) try w.writeByte(',');
+            try w.print("{{\"index\":{d},\"label\":", .{i});
+            try jstr(w, row.label);
+            if (row.color) |color| {
+                try w.writeAll(",\"color\":");
+                try jstr(w, color.name());
+            }
+            try w.writeAll(",\"selected\":");
+            try jbool(w, row.selected);
+            try w.writeAll(",\"focused\":");
+            try jbool(w, h.index == i);
+            try w.writeByte('}');
+        }
+        try w.writeAll("]}");
+    } else try w.writeAll("null");
+    try w.writeAll(",\"pairing\":");
     if (s.pairing.open) {
         try w.writeAll("{\"loading\":");
         try jbool(w, s.pairing.loading);

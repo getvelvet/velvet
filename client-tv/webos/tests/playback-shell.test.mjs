@@ -111,6 +111,27 @@ test("automatic launch needs a Brain pick and retries only eligible backups", as
   assert.deepEqual(started.map(o => o.streamId), ["backup"]);
 });
 
+test("automatic retries respect the Brain's match list and a manual pick can still play another source", async () => {
+  const { brain, started, handleWsEvent } = shell();
+  const other = { ...top, id: "other" };
+  const fallback = { ...top, id: "matched" };
+  const attempts = [];
+  brain.resolveStreamsRaw = async () => JSON.stringify({
+    auto_play: top, candidates: [top, other, fallback], auto_fallback_indices: [2],
+  });
+  brain.playStream = async req => {
+    attempts.push(req.stream_id);
+    if (req.stream_id === top.id) throw new Error("unavailable");
+    return { url: "fixture.mp4" };
+  };
+  handleWsEvent(movie);
+  await flush();
+  assert.deepEqual(attempts, ["top", "matched"]);
+  handleWsEvent({ ...movie, stream_id: other.id });
+  await flush();
+  assert.deepEqual(started.map(o => o.streamId), ["matched", "other"]);
+});
+
 const series = "series:77";
 const seasonData = season => ({
   media_id: series, season,

@@ -310,7 +310,17 @@ pub const SimFixture = enum {
     playback,
     connection_wall,
     settings,
+    profiles,
+    radar,
 };
+
+const SIM_PROFILES =
+    \\{"action":"profiles","ok":true,"active_id":"household","profiles":[
+    \\  {"id":"household","name":"Everyone","color":"oxblood"},
+    \\  {"id":"profile:alex","name":"Alex","color":"bottle"},
+    \\  {"id":"profile:sam","name":"Sam","color":"ochre"},
+    \\  {"id":"guest","name":"Guest night","color":"teal"}]}
+;
 
 pub const SimClock = struct {
     hour: u8 = 20,
@@ -328,6 +338,14 @@ pub fn applySimFixture(app: *core.AppState, fixture: SimFixture, clock: SimClock
             try app.setDiscoveryJson(SIM_DISCOVERY_JSON);
             app.ensureValidBrowseFocus();
         },
+        .profiles => {
+            try app.setHistoryActionJson(SIM_PROFILES);
+            try app.setHomeJson(SIM_HOME_JSON);
+            app.openDrawer();
+            app.drawer_idx = app.drawerSections().len;
+            app.onDpad(.select);
+            app.onDpad(.down);
+        },
         .search => {
             try app.setHomeJson(SIM_SEARCH_HOME_JSON);
             if (app.section != .search) {
@@ -336,7 +354,7 @@ pub fn applySimFixture(app: *core.AppState, fixture: SimFixture, clock: SimClock
             }
             app.ensureValidBrowseFocus();
         },
-        .series => {
+        .series, .radar => {
             try app.setHomeJson(SIM_HOME_JSON);
             app.section = .tv_shows;
             app.tab = .continue_watching;
@@ -347,6 +365,15 @@ pub fn applySimFixture(app: *core.AppState, fixture: SimFixture, clock: SimClock
             try app.setSeriesJson(SIM_SERIES_JSON);
             app.series.loading = false;
             app.series.load_failed = false;
+            if (fixture == .radar) {
+                try app.setHistoryActionJson(SIM_PROFILES);
+                try app.setHistoryActionJson(
+                    \\{"action":"radar","ok":true,"media_id":"series:77001","mode":"season","items":[
+                    \\{"media_id":"series:77001","mode":"season","season":1,"summary":"Season 1 · 8 of 8 episodes found · English dub unconfirmed"}]}
+                );
+                app.series_ep_focus = .radar;
+                app.onDpad(.select);
+            }
         },
         .streams => {
             try app.setHomeJson(SIM_HOME_JSON);

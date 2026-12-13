@@ -548,6 +548,7 @@ pub const VelvetUi = struct {
         if (app.resume_prompt.open or app.resume_prompt.tween.progress > core.state.OVERLAY_VISIBLE_EPS) {
             self.overlay(app, app.resume_prompt.open, buildResumePromptModal);
         }
+        if (app.household.open()) self.overlay(app, true, buildHouseholdMenu);
 
         close(); // VelvetRoot
     }
@@ -697,15 +698,15 @@ pub const VelvetUi = struct {
         close();
     }
 
-    /// Quiet `Save` / `Saved` pill in the Series / Anime header beside `Mark season watched`.
-    fn saveChip(self: *VelvetUi, focused: bool, saved: bool, h: f32) void {
+    /// Save and Radar share the small action pill beside Mark season watched.
+    fn libraryChip(self: *VelvetUi, focused: bool, saved: bool, radar: bool, h: f32) void {
         const glow: ?*anyopaque = if (focused) self.focusedButtonPill(h / 2.0, 16.0, 1.0) else null;
         open(.{
             .id = if (self.observing()) self.semanticId(.{
-                .id = "series.save_title",
-                .role = .toggle,
-                .label = "Save title",
-                .value = if (saved) "Saved" else "Unsaved",
+                .id = if (radar) "series.radar" else "series.save_title",
+                .role = if (radar) .button else .toggle,
+                .label = if (radar) "Release Radar" else "Save title",
+                .value = if (radar) (if (saved) "Monitoring" else "") else if (saved) "Saved" else "Unsaved",
                 .focused = focused,
                 .actions = activate,
             }) else .{},
@@ -722,9 +723,10 @@ pub const VelvetUi = struct {
             .custom = .{ .customData = glow },
         });
         const fg = if (focused or saved) theme.COLOR_INK else theme.COLOR_STONE;
-        const ic: custom.IconKind = if (saved) .bookmark_filled else .bookmark;
+        const ic: custom.IconKind = if (radar) .search else if (saved) .bookmark_filled else .bookmark;
         self.icon(ic, 18, theme.norm(if (focused or saved) theme.COLOR_LAMP else theme.COLOR_STONE));
-        text(if (saved) "Saved" else "Save", if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_HINT, fg, @intFromFloat(h));
+        const label: []const u8 = if (radar) (if (saved) "On Radar" else "Radar") else if (saved) "Saved" else "Save";
+        text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_HINT, fg, @intFromFloat(h));
         close();
     }
 
@@ -997,6 +999,13 @@ pub const VelvetUi = struct {
     fn buildHero(self: *VelvetUi, app: *const core.AppState) void {
         const item = app.focusedItem() orelse {
             openAbs(PAD_X, HERO_Y + 60, 900, 200, 10, clay.CLAY_TOP_TO_BOTTOM, 14);
+            if (app.household.guest() and (app.section == .saved or app.tab == .history or app.tab == .continue_watching)) {
+                const headline = if (app.section == .saved) "Saved is off for guests" else "History is off for guests";
+                text(headline, theme.FONT_SERIF, 56, theme.COLOR_INK, 66);
+                textWrap("Choose another tab to browse, or switch profiles in the TV menu to save titles and keep your place.", theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.COLOR_STONE, 34);
+                close();
+                return;
+            }
             // Distinct pending / failed / empty states (an empty genre or history is not "still loading").
             const waiting = app.browseWaiting();
             const empty_history_msg: []const u8 = switch (app.section) {
@@ -1083,7 +1092,7 @@ pub const VelvetUi = struct {
             // Every cell is sized to its BOLD width so moving focus never reflows its neighbours.
             const cell_w = self.measure(lbl, theme.FONT_BOLD, theme.SIZE_TAB);
             open(.{ .id = if (self.observing()) self.semanticId(.{
-                .id = if (app.section == .saved) self.fmt("saved.tab.{d}", .{i}) else self.fmt("browse.tab.{s}", .{@tagName(@as(core.types.FilterTab, @fromBackingInt(i)))}),
+                .id = if (app.section == .saved) self.fmt("saved.tab.{d}", .{i}) else self.fmt("browse.tab.{s}", .{@tagName(app.tabAt(i))}),
                 .label = lbl,
                 .role = .tab,
                 .focused = tabs_focused and active,
@@ -1408,7 +1417,7 @@ pub const VelvetUi = struct {
                 .id = "drawer",
                 .label = "Navigation menu",
                 .role = .dialog,
-                .modal = app.drawerOpen(),
+                .modal = app.drawerOpen() and !app.household.open(),
             }) else .{},
             .layout = .{
                 .sizing = fixed(DRAWER_W, theme.VIRTUAL_HEIGHT),
@@ -1435,7 +1444,7 @@ pub const VelvetUi = struct {
                 space(1, 22);
             }
             const major = sec.isBrowsable();
-            const focused = app.drawerOpen() and app.drawer_idx == i;
+            const focused = app.drawerOpen() and app.focus_zone == .drawer and app.drawer_idx == i;
             const active = app.section == sec;
             const row_h: f32 = if (major) 78 else 62;
             open(.{
@@ -1461,6 +1470,32 @@ pub const VelvetUi = struct {
             text(sec.label(), if (major) theme.FONT_TITLE else theme.FONT_REGULAR, if (major) theme.SIZE_DRAWER_MAJOR else theme.SIZE_DRAWER_MINOR, col, if (major) 48 else 36);
             close();
             space(1, 6);
+        }
+
+        if (app.household.available()) {
+            const selected = app.drawerOpen() and app.focus_zone == .drawer and app.drawer_idx == app.drawerSections().len;
+            const label = self.fmt("Watching · {s}", .{app.household.activeName()});
+            const fit = self.fitText(label, theme.FONT_REGULAR, theme.SIZE_DRAWER_MINOR, theme.SIZE_HINT, DRAWER_W - 176);
+            open(.{
+                .id = if (self.observing()) self.semanticId(.{
+                    .id = "drawer.profiles",
+                    .role = .button,
+                    .label = label,
+                    .focused = selected,
+                    .actions = activate,
+                }) else .{},
+                .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(62) },
+                    .padding = .{ .left = 38, .right = 18 },
+                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                },
+                .custom = .{ .customData = if (selected) self.lamp(12, 22, 0.06, t) else null },
+            });
+            text(fit.s, theme.FONT_REGULAR, fit.size, if (selected) self.dyeInk(1.0) else theme.COLOR_STONE, 36);
+            growX();
+            self.icon(.chevron_right, 18, theme.N_STONE);
+            close();
         }
 
         growY();
@@ -3323,8 +3358,98 @@ pub const VelvetUi = struct {
     }
 
     // =========================================================================
-    // PHONE PAIRING MODAL (QR code + 6-digit pair code + LAN/Tailscale URL)
+    // PROFILE AND RELEASE RADAR CHOICES
     // =========================================================================
+    fn buildHouseholdMenu(self: *VelvetUi, app: *const core.AppState) void {
+        const h = &app.household;
+        const rows = h.windowEnd() - h.windowStart();
+        // Keep room for qualifications at the end of a longer Radar summary.
+        const summary = h.subtitle();
+        const lines = std.math.clamp(@ceil(self.measure(summary, theme.FONT_REGULAR, theme.SIZE_BODY) / 680.0), 2.0, 6.0);
+        const height: f32 = 186.0 + lines * 30.0 + 74.0 * @as(f32, @floatFromInt(rows));
+        open(.{
+            .id = if (self.observing()) self.semanticId(.{
+                .id = "household.menu",
+                .role = .dialog,
+                .label = h.title(),
+                .value = summary,
+                .modal = true,
+            }) else .{},
+            .layout = .{
+                .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT),
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .backgroundColor = theme.rgba(10, 9, 8, 205),
+            .floating = rootFloat(0, 0, 85),
+        });
+        open(.{
+            .layout = .{
+                .sizing = fixed(840, height),
+                .padding = .{ .left = 40, .right = 40, .top = 34, .bottom = 30 },
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .backgroundColor = theme.rgba(24, 19, 16, 252),
+            .cornerRadius = clay_wrap.cornerRadius(20),
+            .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 36), .width = clay_wrap.borderAll(1) },
+        });
+        text(h.title(), theme.FONT_SERIF, theme.SIZE_SEASON, theme.COLOR_INK, 50);
+        space(1, 8);
+        open(.{ .layout = .{ .sizing = fixed(760, lines * 30.0) }, .clip = .{ .vertical = true } });
+        textWrap(self.clampLines(summary, theme.FONT_REGULAR, theme.SIZE_BODY, 760, @intFromFloat(lines)), theme.FONT_REGULAR, theme.SIZE_BODY, if (h.failed) theme.COLOR_ERROR else theme.COLOR_STONE, 30);
+        close();
+        space(1, 16);
+        for (h.windowStart()..h.windowEnd()) |i| {
+            const row = h.row(i);
+            const focused = i == h.index;
+            const font = if (focused) theme.FONT_BOLD else theme.FONT_REGULAR;
+            const fit = self.fitText(row.label, font, theme.SIZE_BUTTON, theme.SIZE_HINT, 620);
+            open(.{
+                .id = if (self.observing()) self.semanticId(.{
+                    .id = self.fmt("household.{s}.{d}", .{ @tagName(h.menu), i }),
+                    .role = .list_item,
+                    .label = row.label,
+                    .value = if (row.selected) "Selected" else "",
+                    .focused = focused,
+                    .actions = activate,
+                }) else .{},
+                .layout = .{
+                    .sizing = fixed(760, 64),
+                    .padding = .{ .left = 22, .right = 22 },
+                    .childGap = 14,
+                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                },
+                .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.rgba(242, 239, 234, 16),
+                .cornerRadius = clay_wrap.cornerRadius(12),
+                .custom = .{ .customData = if (focused) self.focusedButtonPill(12, 16, 1.0) else null },
+            });
+            if (row.color) |dye| {
+                const colors = core.DyeColors.fromId(dye);
+                self.customBox(32, 32, .{ .kind = .brand_swatch, .payload = .{ .brand_swatch = .{
+                    .with_col = theme.rgbNorm(colors.against, 1.0),
+                    .sheen_col = theme.rgbNorm(colors.sheen, 1.0),
+                    .alpha = 1.0,
+                } } });
+            }
+            text(fit.s, font, fit.size, theme.COLOR_INK, 34);
+            growX();
+            if (row.selected) self.icon(.check, 22, theme.norm(theme.COLOR_LAMP));
+            close();
+            space(1, 10);
+        }
+        growY();
+        open(.{ .layout = .{ .sizing = fixed(760, 32), .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+        text("OK Select  ·  Back Close", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 32);
+        if (h.count() > rows) {
+            growX();
+            text(self.fmt("{d} of {d}", .{ h.index + 1, h.count() }), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 32);
+        }
+        close();
+        close();
+        close();
+    }
+
+    // Phone pairing modal (QR code + 6-digit pair code + LAN/Tailscale URL).
     fn buildPairingModal(self: *VelvetUi, app: *const core.AppState) void {
         const a = app.pairing.overlay_alpha.value;
         open(.{
@@ -3528,25 +3653,26 @@ pub const VelvetUi = struct {
         self.buildTopBar(app, "Details", .arrow_left, 10);
 
         // ---- Left column (540px, generous 122px gutter before the 16:9 stage)
-        var abuf: [7]core.types.DetailAction = undefined;
+        var abuf: core.types.DetailActions = undefined;
         const actions = app.detailActions(&abuf);
         const has_remove = actions.len > 0 and actions[actions.len - 1] == .remove_history;
         const grid_count = if (has_remove) actions.len - 1 else actions.len;
         const grid_rows = (grid_count + 1) / 2;
-        // 5-button playback grid (3 rows) + full-width Remove + 2-line caption + progress bar + genres:
-        // gently trim logo/synopsis so every item fits cleanly inside the 830px vertical budget (y=150..980).
+        // With Radar, a resumable title can have four rows plus full-width Remove.
+        // Trim the logo and synopsis to stay inside the 830px vertical budget (y=150..980).
         // Latch `is_dense` while Remove/Undo is active so the column never jumps when "From Beginning" hides.
         const is_dense = (has_remove and grid_rows >= 3) or (app.detail_history_state != .idle and app.detail_dense_latched);
         const sel = @min(app.detail_action_idx, actions.len -| 1);
 
         const left_w: f32 = 540.0;
         openAbs(PAD_X, 150, left_w, 830, 10, clay.CLAY_TOP_TO_BOTTOM, 0);
-        self.clearlogo(item, left_w, if (is_dense) 136 else 150, theme.SIZE_HERO_SERIF, 2, 1.0);
+        const with_radar = is_dense and app.household.canMonitor();
+        self.clearlogo(item, left_w, if (with_radar) 100 else if (is_dense) 136 else 150, theme.SIZE_HERO_SERIF, 2, 1.0);
         space(1, if (is_dense) 16 else 24);
         self.buildMetaLine(app, item, theme.SIZE_BUTTON, true);
         space(1, if (is_dense) 12 else 14);
-        const syn_lines: usize = if (is_dense) 3 else 4;
-        open(.{ .layout = .{ .sizing = fixed(left_w, if (is_dense) 102 else 136) }, .clip = .{ .vertical = true } });
+        const syn_lines: usize = if (with_radar) 2 else if (is_dense) 3 else 4;
+        open(.{ .layout = .{ .sizing = fixed(left_w, if (with_radar) 68 else if (is_dense) 102 else 136) }, .clip = .{ .vertical = true } });
         textWrap(self.clampLines(item.overview, theme.FONT_REGULAR, theme.SIZE_BODY, left_w, syn_lines), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 33);
         close();
 
@@ -3615,7 +3741,8 @@ pub const VelvetUi = struct {
         while (i < grid_count) : (i += 2) {
             open(.{ .layout = .{ .sizing = fixed(left_w, 64), .childGap = 12, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
             for (i..@min(i + 2, grid_count)) |k| {
-                self.detailButton(app, item, actions[k], app.focus_zone == .detail_actions and k == sel, btn_w);
+                const lone_radar = i + 1 == grid_count and actions[k] == .radar;
+                self.detailButton(app, item, actions[k], app.focus_zone == .detail_actions and k == sel, if (lone_radar) left_w else btn_w);
             }
             close();
             space(1, 12);
@@ -3760,6 +3887,8 @@ pub const VelvetUi = struct {
             (if (item.isWatched()) "Mark unwatched" else "Mark watched")
         else if (app.focus_zone == .detail_actions and actions.len > 0 and actions[sel] == .toggle_saved)
             (if (item.saved) "Remove from Saved" else "Save for later")
+        else if (app.focus_zone == .detail_actions and actions.len > 0 and actions[sel] == .radar)
+            self.fitText(app.radarSummary(item) orelse "Release Radar", theme.FONT_REGULAR, theme.SIZE_HINT, theme.SIZE_HINT, 850).s
         else
             "";
         if (app.trailBackLabel()) |trail| {
@@ -4060,6 +4189,7 @@ pub const VelvetUi = struct {
             .trailer_audio => if (app.trailer_muted) "Unmute Trailer" else "Mute Trailer",
             .mark_watched => if (!item.isWatched()) "Mark Watched" else if (focused) "Mark Unwatched" else "Watched",
             .toggle_saved => if (item.saved) "Saved" else "Save",
+            .radar => app.radarLabel(item),
             .remove_history => switch (app.detail_history_state) {
                 .idle => "Remove from History",
                 .removing => "Removing…",
@@ -4075,6 +4205,7 @@ pub const VelvetUi = struct {
             .trailer_audio => if (app.trailer_muted) .speaker else .speaker_muted,
             .mark_watched => .check,
             .toggle_saved => if (item.saved) .bookmark_filled else .bookmark,
+            .radar => .search,
             .remove_history => switch (app.detail_history_state) {
                 .idle, .removing => .remove,
                 .removed, .restoring => .undo,
@@ -4274,21 +4405,25 @@ pub const VelvetUi = struct {
             close();
         }
         // Series header chips (`Save` / `Saved` and `Mark season watched`), right-aligned on the caps line.
-        const show_mark_season = series.episodes.len > 0 and app.seasonHasAired();
-        const show_save_chip = series.item != null;
+        const show_mark_season = !app.household.guest() and series.episodes.len > 0 and app.seasonHasAired();
+        const show_save_chip = !app.household.guest() and series.item != null;
         if (show_save_chip or show_mark_season) {
             open(.{
                 .layout = .{
-                    .sizing = fixed(560, 34),
+                    .sizing = fixed(660, 34),
                     .childGap = 12,
                     .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_CENTER },
                     .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 },
-                .floating = rootFloat(EP_LIST_X + EP_LIST_W - 560, EP_LIST_TOP - 42, 10),
+                .floating = rootFloat(EP_LIST_X + EP_LIST_W - 660, EP_LIST_TOP - 42, 10),
             });
             if (series.item) |it| {
+                if (app.household.canMonitor()) {
+                    const radar_on = app.focus_zone == .series_episodes and app.series_ep_focus == .radar;
+                    self.libraryChip(radar_on, app.radarSummary(&it) != null, true, 34);
+                }
                 const save_on = app.focus_zone == .series_episodes and app.series_ep_focus == .save_title;
-                self.saveChip(save_on, it.saved, 34);
+                self.libraryChip(save_on, it.saved, false, 34);
             }
             if (show_mark_season) {
                 const on = app.focus_zone == .series_episodes and app.series_ep_focus == .mark_season;
@@ -4350,7 +4485,10 @@ pub const VelvetUi = struct {
 
         const back_label = self.fmt("Back to {s}", .{app.section.label()});
         const focused_ep = app.focusedEpisode();
-        if (app.focus_zone == .series_episodes and focused_ep != null) {
+        if (app.focus_zone == .series_episodes and app.series_ep_focus == .radar and series.item != null) {
+            const summary = app.radarSummary(&series.item.?) orelse "Release Radar";
+            self.buildHintsEx("Back", "Episodes", self.fitText(summary, theme.FONT_REGULAR, theme.SIZE_HINT, theme.SIZE_HINT, 850).s, "", 10);
+        } else if (app.focus_zone == .series_episodes and focused_ep != null and !app.household.guest()) {
             const ep_watched = focused_ep.?.isWatched();
             const mark_label: []const u8 = if (ep_watched) "Mark unwatched" else "Mark watched";
             switch (app.series_ep_focus) {
@@ -4370,6 +4508,7 @@ pub const VelvetUi = struct {
                     "",
                     10,
                 ),
+                .radar => {},
             }
         } else {
             self.buildHints(back_label, "Play", "Hold OK for sources", 10);
@@ -4384,14 +4523,16 @@ pub const VelvetUi = struct {
         const still_w: f32 = 220.0 + (384.0 - 220.0) * e;
         const still_h: f32 = still_w * 9.0 / 16.0;
         const watched = ep.isWatched();
-        const ring_alpha: f32 = if (list_focused) e else e * 0.45;
+        // The expanded episode stays in view when a header button takes focus.
+        const row_has_focus = focused_row and list_focused and app.series_ep_focus == .row;
+        const ring_alpha: f32 = if (row_has_focus) e else 0;
 
         open(.{
             .id = if (self.observing()) self.semanticId(.{
                 .id = self.fmt("series.episode.{d}.{d}", .{ ep.season, ep.episode }),
                 .role = .list_item,
                 .label = ep.title,
-                .focused = focused_row and list_focused and app.series_ep_focus == .row,
+                .focused = row_has_focus,
                 .actions = activate,
             }) else .{},
             .layout = .{
@@ -4455,7 +4596,7 @@ pub const VelvetUi = struct {
                 close();
             }
             growX();
-            if (focused_row and list_focused and app.episodeAired(ep)) {
+            if (focused_row and list_focused and app.episodeAired(ep) and !app.household.guest()) {
                 // Inline `Mark watched` chip: Right from the row focuses it, OK toggles.
                 const on_chip = app.series_ep_focus == .mark_episode;
                 const label: []const u8 = if (!watched) "Mark watched" else if (on_chip) "Mark unwatched" else "Watched";
