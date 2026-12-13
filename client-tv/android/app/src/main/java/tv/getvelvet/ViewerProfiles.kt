@@ -69,11 +69,62 @@ internal class ViewerScope(
     }
 }
 
+/** Check both the wire identity and the uninterrupted stay on this viewer. A queued command
+ * from before a switch must not become valid again when the same viewer returns. */
+internal fun RemoteCommand.acceptedFor(active: ViewerScope?, receivedFor: ViewerScope? = active): Boolean =
+    when (this) {
+        is RemoteCommand.DeviceAudience, RemoteCommand.ProfilesChanged,
+        is RemoteCommand.HouseholdPrefs, is RemoteCommand.WrestlingPrefs -> true
+        else -> active != null && active === receivedFor && matches(active.viewerId)
+    }
+
+internal val RemoteCommand.isStop get() = this is RemoteCommand.Control && action == PlaybackAction.STOP
+
+/** A room can switch before its roster request returns. Keep at most one Play for the
+ * announced viewer. It can run only after that exact audience is confirmed by the Brain. */
+internal class PendingRoomPlay {
+    private var expected: String? = null
+    private var play: RemoteCommand.PlayMedia? = null
+
+    fun announce(target: String?, active: String?) {
+        if (target != expected) play = null
+        expected = target?.takeIf { it != active || expected != null }
+    }
+
+    fun hold(command: RemoteCommand): Boolean {
+        val target = expected ?: return false
+        if (command.isStop && command.matches(target)) play = null
+        if (command !is RemoteCommand.PlayMedia) return false
+        if (command.viewerId == target) play = command
+        return true
+    }
+
+    fun confirm(active: ViewerScope?): RemoteCommand.PlayMedia? {
+        val next = play?.takeIf { it.acceptedFor(active) }
+        clear()
+        return next
+    }
+
+    fun cancel() { play = null }
+    fun clear() {
+        expected = null
+        cancel()
+    }
+}
+
+internal data class ViewerPolicy(
+    val matching: String,
+    val audioMode: String,
+    val audioLanguage: String?,
+    val subtitleLanguage: String?,
+)
+
 /** Keep avatar, policy and provider details out of the engine's compact history-action payloads. */
 internal class ViewerProfiles private constructor(
     val activeId: String,
     private val defaultId: String,
     private val rows: JSONArray,
+    val policy: ViewerPolicy?,
 ) {
     fun engineJson(reset: Boolean): String = JSONObject()
         .put("action", "profiles").put("ok", true)
@@ -97,9 +148,14 @@ internal class ViewerProfiles private constructor(
             require(profiles.length() in 1..limit)
             val ids = mutableSetOf<String>()
             val rows = JSONArray()
+            var policy: ViewerPolicy? = null
             for (i in 0 until profiles.length()) {
                 val row = profiles.getJSONObject(i)
                 val id = requireNotNull(ViewerScope.id(row.opt("id")))
+                if (id == active) policy = ViewerPolicy(
+                    row.str("source_matching") ?: "balanced", row.str("audio_mode") ?: "sub",
+                    row.str("audio_language"), row.str("subtitle_language"),
+                )
                 val name = requireNotNull(row.opt("name") as? String)
                 require(ids.add(id) && name.isNotBlank() && name.toByteArray().size <= 160)
                 val projected = JSONObject().put("id", id).put("name", name)
@@ -113,7 +169,7 @@ internal class ViewerProfiles private constructor(
                 require(temporary && rows.length() < limit)
                 rows.put(JSONObject().put("id", active).put("name", active.removePrefix("viewer:")))
             }
-            return ViewerProfiles(active, default, rows)
+            return ViewerProfiles(active, default, rows, policy)
         }
 
         fun failure(confirmStop: Boolean = false, reset: Boolean = false): String =
@@ -146,6 +202,7 @@ internal object ReleaseRadar {
                     .put("mode", mode)
                     .put("summary", summary)
                     .put("newly_ready", item.optBoolean("newly_ready", false))
+                    .putOpt("revision", item.opt("revision") as? String)
                     .put("season", season),
             )
         }

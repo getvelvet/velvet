@@ -165,6 +165,10 @@ class VelvetBrainClient(
 
         fun onProfiles(json: String, viewerChanged: Boolean) {}
 
+        fun onPlaybackPolicyChanged() {}
+
+        fun onRadarSaved(mediaId: String) {}
+
         fun onRadar(json: String) {}
 
         fun onRemoteCommand(command: RemoteCommand)
@@ -270,6 +274,8 @@ class VelvetBrainClient(
     private var selectingProfile = false
     private var refreshAfterSelect = false
     private var audience: RemoteCommand.DeviceAudience? = null
+    private var policy: ViewerPolicy? = null
+    internal val pendingRoomPlay = PendingRoomPlay()
     private var radarRequest = 0L
     private var refreshAfterRadar = false
     private val radarChanges = ArrayDeque<EngineCommand.SetRadar>()
@@ -579,6 +585,7 @@ class VelvetBrainClient(
         selectingProfile = false
         refreshAfterSelect = false
         audience = null
+        pendingRoomPlay.clear()
         radarRequest++
         refreshAfterRadar = false
         for (command in radarChanges) listener.onRadar(ReleaseRadar.result(command))
@@ -587,14 +594,22 @@ class VelvetBrainClient(
 
     internal fun onDeviceAudience(next: RemoteCommand.DeviceAudience) {
         if (viewer?.profileId == null) return
-        if (next == audience) {
+        val sameAudience = next == audience
+        audience = next
+        if (sameAudience) {
             // Editing a different row broadcasts the same device audience. Coalesce those
             // notifications, since the Brain also publishes lists for playback ticks.
             main.removeCallbacks(refreshRoster)
             main.postDelayed(refreshRoster, PROFILE_RETRY_MS)
             return
         }
-        audience = next
+        pendingRoomPlay.announce(next.expectedViewer, viewer?.viewerId)
+        refreshProfiles()
+    }
+
+    internal fun onProfilesChanged() {
+        // A per-work preference can change even if every visible roster field is identical.
+        listener.onPlaybackPolicyChanged()
         refreshProfiles()
     }
 
@@ -622,6 +637,7 @@ class VelvetBrainClient(
             if (generation != profileRequest) return@executeRequest
             val failure = result.exceptionOrNull()
             if (failure != null && !isNotFound(failure)) {
+                pendingRoomPlay.cancel()
                 if (connecting) {
                     sessionFailed(IOException("Could not load TV profiles"))
                 } else {
@@ -642,6 +658,7 @@ class VelvetBrainClient(
         }
         if (selectingProfile) return
         if (current.profileId != command.expectedProfileId) return refreshProfiles()
+        pendingRoomPlay.announce(command.profileId, current.viewerId)
         val url = apiUrl("profiles", "select") ?: return listener.onProfiles(ViewerProfiles.failure(), false)
         val request = Request.Builder().url(url)
             .post(command.requestBody(current.deviceId).toString().toRequestBody(JSON))
@@ -658,6 +675,7 @@ class VelvetBrainClient(
             result.onSuccess {
                 activateViewer(current.fingerprint, it, connecting = false)
             }.onFailure { error ->
+                pendingRoomPlay.clear()
                 val conflict = (error as? BrainHttpFailure)?.profileConflict
                 if (conflict == "profile_changed") return@executeRequest refreshProfiles()
                 listener.onProfiles(ViewerProfiles.failure(confirmStop = conflict == "playback_active"), false)
@@ -689,6 +707,8 @@ class VelvetBrainClient(
         }
         verified = true
         resetProfiles = false
+        if (!changed && policy != profiles?.policy) listener.onPlaybackPolicyChanged()
+        policy = profiles?.policy
         if (profiles != null) {
             listener.onProfiles(profiles.engineJson(reset), changed)
         } else if (reset) {
@@ -703,6 +723,7 @@ class VelvetBrainClient(
             fetchPairing()
             openSocket()
         }
+        pendingRoomPlay.confirm(viewer)?.let(listener::onRemoteCommand)
     }
 
     // ---- Release Radar -------------------------------------------------------------------
@@ -742,6 +763,9 @@ class VelvetBrainClient(
         post(api, "/api/v1/radar", command.requestBody(), parse = { ReleaseRadar.parse(it, command) }) { result ->
             if (radarChanges.firstOrNull() !== command) return@post
             radarChanges.removeFirst()
+            if (result.isSuccess && (command.mode == "copy" || command.mode == "season")) {
+                listener.onRadarSaved(command.mediaId)
+            }
             listener.onRadar(result.getOrElse { ReleaseRadar.result(command) })
             if (radarChanges.isEmpty() && refreshAfterRadar) refreshRadar() else postNextRadarChange()
         }
@@ -1430,7 +1454,8 @@ class VelvetBrainClient(
 
     /** [done] gets the brain's verdict: a fenced report may be answered `applied: false`. */
     fun postProgress(progress: JSONObject, onFinally: () -> Unit = {}, done: (ProgressAck) -> Unit = {}) {
-        if (viewer?.guest == true) return onFinally()
+        if (viewer?.guest == true && (progress.opt("viewer_id") != "guest" ||
+                (progress.str("playback_id") == null && progress.str("lease_id") == null))) return onFinally()
         post(api, "/api/v1/progress", progress, parse = ProgressAck::parse) { result ->
             try {
                 result.onSuccess { done(it) }
@@ -1820,6 +1845,10 @@ class VelvetBrainClient(
         socket = socketClient.newWebSocket(
             request.build(),
             object : WebSocketListener() {
+                // Reader-thread only. Adjacent device_list and Play frames can both arrive
+                // before the main thread has even started the authoritative roster read.
+                private var announced: RemoteCommand.DeviceAudience? = null
+
                 private fun onMain(webSocket: WebSocket, block: () -> Unit) {
                     main.post { if (expected == epoch && socket === webSocket) block() }
                 }
@@ -1840,12 +1869,17 @@ class VelvetBrainClient(
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     val receivedFor = viewer
                     val command = RemoteCommand.parse(text, profile.deviceId) ?: return
+                    if (command is RemoteCommand.DeviceAudience) announced = command
+                    val hint = announced
+                    val target = hint?.expectedViewer
+                    val forAnnouncedViewer = target != null && target != receivedFor?.viewerId &&
+                        ((command is RemoteCommand.PlayMedia && command.viewerId == target) ||
+                            (command.isStop && command.matches(target)))
+                    if (!command.acceptedFor(receivedFor) && !forAnnouncedViewer) return
                     onMain(webSocket) {
-                        // Device-list hints always trigger an authoritative read. A queued
-                        // play, seek, or button press belongs to the previous screen.
-                        if (receivedFor === viewer || command is RemoteCommand.DeviceAudience ||
-                            command is RemoteCommand.HouseholdPrefs || command is RemoteCommand.WrestlingPrefs
-                        ) listener.onRemoteCommand(command)
+                        if (command.acceptedFor(viewer, receivedFor) || (forAnnouncedViewer && hint === audience)) {
+                            listener.onRemoteCommand(command)
+                        }
                     }
                 }
 

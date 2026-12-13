@@ -520,19 +520,250 @@ class ShellSeamTest {
         assertEquals("en", engine.settingsJsons.last().getString("audio_lang"))
         assertEquals(listOf("set_saved", "radar"), engine.historyActions.map { it.getString("action") })
         assertTrue(engine.historyActions.none { it.getBoolean("ok") })
+        playStreamReply = {
+            json("""{"url":"${server.url("/movie.mp4")}","lease_id":"temporary","playback_id":"guest-session"}""")
+        }
         playEpisode()
         val guestSession = requireNotNull(playback.session)
+        assertEquals("guest-session", guestSession.brainPlaybackId)
+        val registration = room.log.single { it.route == playRequest }
+        assertEquals("guest", registration.viewer)
+        assertEquals("one", JSONObject(registration.body).getString("stream_id"))
         activity.onMediaClosing(guestSession, 120.0, 360.0, ended = false)
         activity.onPlaybackError(VelvetPlaybackController.Mode.MEDIA, "decoder", guestSession, 4001)
-        settle()
+        fun stopped() = room.log.firstOrNull { it.route == "POST /api/v1/progress" && JSONObject(it.body).optBoolean("playback_stopped") }
+        await("Guest lease stop") { stopped() != null }
+        val stop = JSONObject(requireNotNull(stopped()).body)
+        assertEquals("guest", stop.getString("viewer_id"))
+        assertEquals("temporary", stop.getString("lease_id"))
+        assertEquals("guest-session", stop.getString("playback_id"))
+        assertTrue(stop.getBoolean("playback_stopped"))
+        assertFalse(stop.getBoolean("watched"))
+        assertNull(guestSession.context?.item?.optJSONObject("progress"))
         assertTrue(room.log.none {
-            it.route in setOf("POST /api/v1/progress", "POST /api/v1/saved", "POST /api/v1/radar",
+            it.route in setOf("POST /api/v1/watched", "POST /api/v1/saved", "POST /api/v1/radar",
                 "POST /api/v1/playback/outcome", "POST /api/v1/playback/prefs")
         })
         assertEquals("guest", room.log.first { it.route == "POST /api/v1/streams/resolve" }.viewer)
         selectProfile("guest", "profile:a")
         awaitViewer("profile:a")
         assertNull(playback.session)
+    }
+
+    @Test
+    fun householdGuestRenewsAndReleasesAStreamLeaseWithoutADurationOrPlaybackId() {
+        val room = withProfiles("guest")
+        playStreamReply = { json("""{"url":"${server.url("/movie.mp4")}","lease_id":"transient"}""") }
+        playEpisode()
+        val session = requireNotNull(playback.session)
+        room.log.clear()
+        fun progress() = room.log.filter { it.route.endsWith("/progress") }.map { JSONObject(it.body) }
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(16))
+        activity.onPlaybackChanged()
+        await("heartbeat during buffering") { progress().any { !it.optBoolean("playback_stopped") } }
+        val beat = progress().first()
+        assertEquals("transient", beat.getString("lease_id"))
+        assertEquals("guest", beat.getString("viewer_id"))
+        assertFalse(beat.has("playback_id"))
+        activity.onMediaClosing(session, 0.0, 0.0, ended = false, firstFrameRendered = false)
+        await("lease-only stop") { progress().any { it.optBoolean("playback_stopped") } }
+        assertTrue(progress().none { it.getBoolean("watched") })
+        assertTrue(room.log.none { it.route.endsWith("/home") || it.route.endsWith("/outcome") })
+        assertNull(session.context?.item?.optJSONObject("progress"))
+    }
+
+    @Test
+    fun phoneResumeFromThePreviousViewerCannotStartUnderTheNewViewer() {
+        val room = withProfiles()
+        val device = activity.currentProfile.deviceId
+        fun resume(id: Any) = JSONObject().put("type", "play_media").put("target_device_id", device)
+            .put("media_id", "series:1").put("season", 3).put("episode", 5)
+            .put("start_secs", 124).put("viewer_id", id).toString()
+        val delayed = resume(room.active)
+        selectProfile(room.active, "profile:b")
+        awaitViewer("profile:b")
+        room.log.clear()
+        resolveReply = ::playableResolve
+        val socket = requireNotNull(serverSocket)
+        assertTrue(socket.send(delayed))
+        assertTrue(socket.send(resume(JSONObject.NULL)))
+        // A later frame on the same socket makes this a deterministic delivery barrier.
+        assertTrue(socket.send("""{"type":"playback_prefs","viewer_id":"profile:b","rev":2,"audio_lang":"en"}"""))
+        await("Bo's following frame") { engine.settingsJsons.last().optString("audio_lang") == "en" }
+        assertTrue(room.log.none { it.route.endsWith("/streams/resolve") || it.route.endsWith("/streams/play") })
+        assertNull(playback.session)
+        assertTrue(socket.send(resume("profile:b")))
+        await("Bo's own Resume") { playback.session?.viewer?.viewerId == "profile:b" }
+        assertEquals("profile:b", room.log.single { it.route.endsWith("/streams/resolve") }.viewer)
+    }
+
+    @Test
+    fun savedEventsAndRadarEnrollmentExpireRawFeedsAndDetailsIncludingPendingReads() {
+        val room = withProfiles()
+        val gate = CountDownLatch(1)
+        val waiting = CountDownLatch(2)
+        fun item(): JSONObject {
+            val saved = gate.count == 0L
+            waiting.countDown()
+            gate.await(15, TimeUnit.SECONDS)
+            return JSONObject(SERIES).getJSONObject("item").put("saved", saved)
+        }
+        feedReply = { json(JSONObject().put("items", org.json.JSONArray().put(item())).toString()) }
+        series7Reply = { json(JSONObject(SERIES).put("item", item()).toString()) }
+        val feed = ResponseCache.feedKey("popular_tv")
+        val series = ResponseCache.seriesKey(7)
+        fun load() {
+            command("""{"cmd":"load_feed","feed":"popular_tv","page":1,"append":false}""")
+            command("""{"cmd":"load_series","tmdb_id":7,"media_id":"series:7"}""")
+        }
+        try {
+            load()
+            await("both reads before Saved change") { waiting.count == 0L }
+            remoteWire("""{"type":"saved_changed","viewer_id":"profile:a","media_id":"series:7","saved":true}""")
+        } finally {
+            gate.countDown()
+        }
+        await("fresh feed and detail") { engine.feeds.isNotEmpty() && engine.series.isNotEmpty() }
+        assertTrue(JSONObject(engine.feeds.single().first).getJSONArray("items").getJSONObject(0).getBoolean("saved"))
+        assertTrue(JSONObject(engine.series.single()).getJSONObject("item").getBoolean("saved"))
+        assertTrue(activity.hasCachedResponse(feed))
+        assertTrue(activity.hasCachedResponse(series))
+        remoteWire("""{"type":"saved_changed","viewer_id":"profile:a","media_id":"series:7","saved":false}""")
+        assertFalse(activity.hasCachedResponse(feed))
+        assertFalse(activity.hasCachedResponse(series))
+        load()
+        await("another cached feed and detail") { activity.hasCachedResponse(feed) && activity.hasCachedResponse(series) }
+        command("""{"cmd":"set_radar","media_id":"series:7","title":"Show","kind":"series","mode":"season","season":1}""")
+        await("Radar saves the title and invalidates both") {
+            room.log.any { it.route == "POST /api/v1/radar" } && !activity.hasCachedResponse(feed) && !activity.hasCachedResponse(series)
+        }
+        command("""{"cmd":"set_radar","media_id":"series:7","title":"Show","kind":"series","mode":"dismiss",
+            "season":1,"revision":"00091"}""")
+        await("dismiss") { room.log.count { it.route == "POST /api/v1/radar" } == 2 }
+        val dismiss = JSONObject(room.log.last { it.route == "POST /api/v1/radar" }.body)
+        assertEquals("00091", dismiss.getString("revision"))
+    }
+
+    @Test
+    fun queuedPhonePlayWaitsForAnnouncedViewerBeforeRegisteringADirectSource() {
+        val room = withProfiles("household")
+        val device = activity.currentProfile.deviceId
+        val gate = CountDownLatch(1)
+        val reading = CountDownLatch(1)
+        room.intercept = { call ->
+            if (call.route == "GET /api/v1/profiles") {
+                reading.countDown()
+                gate.await(15, TimeUnit.SECONDS)
+            }
+            null
+        }
+        val socket = requireNotNull(serverSocket)
+        room.active = "profile:a"
+        resolveReply = ::playableResolve
+        playStreamReply = {
+            json("""{"url":"${server.url("/movie.mp4")}","playback_id":"registered","lease_id":"reserve"}""")
+        }
+        try {
+            assertTrue(socket.send("""{"type":"device_list","devices":[{"device_id":"$device",
+                "audience":{"kind":"viewer","profile_id":"profile:a"}}]}"""))
+            assertTrue(socket.send("""{"type":"play_media","target_device_id":"$device","media_id":"series:1",
+                "season":3,"episode":5,"start_secs":23,"viewer_id":"profile:a"}"""))
+            assertTrue(socket.send("""{"type":"playback_prefs","viewer_id":"household","rev":2,"audio_lang":"en"}"""))
+            await("Play received while roster is blocked") {
+                reading.count == 0L && engine.settingsJsons.last().optString("audio_lang") == "en"
+            }
+            assertTrue(room.log.none { it.route.endsWith("/streams/resolve") || it.route == playRequest })
+        } finally {
+            gate.countDown()
+        }
+        awaitViewer("profile:a")
+        await("registered under confirmed viewer") { playback.session?.brainPlaybackId == "registered" }
+        val registration = room.log.single { it.route == playRequest }
+        assertEquals("profile:a", registration.viewer)
+        assertEquals(23.0, JSONObject(registration.body).getDouble("start_secs"), 0.0)
+        val session = requireNotNull(playback.session)
+        activity.onMediaClosing(session, 100.0, 300.0, ended = false)
+        await("registered report") { room.log.any { it.route.endsWith("/progress") } }
+        val report = JSONObject(room.log.first { it.route.endsWith("/progress") }.body)
+        assertEquals("registered", report.getString("playback_id"))
+        assertEquals("profile:a", report.getString("viewer_id"))
+    }
+
+    @Test
+    fun sameViewerPolicyAndLanguageChangesInvalidatePreparedAutomaticChoices() {
+        val room = withProfiles()
+        resolveReply = ::playableResolve
+        fun prepare() {
+            command("""{"cmd":"prepare_play","media_id":"series:1","season":3,"episode":5}""")
+            await("prepared title") { activity.hasPreparedPlay }
+        }
+        prepare()
+        room.intercept = { call ->
+            if (call.route == "GET /api/v1/profiles") {
+                json("""{"profiles":[{"id":"profile:a","name":"Ada","source_matching":"exact","audio_mode":"dual"}],
+                    "active_id":"profile:a","default_id":"profile:a"}""")
+            } else null
+        }
+        remoteWire("""{"type":"device_list","devices":[{"device_id":"fixture-tv",
+            "audience":{"kind":"viewer","profile_id":"profile:a"}}]}""")
+        await("same id and updated matching") { !activity.hasPreparedPlay }
+        prepare()
+        remoteWire("""{"type":"playback_prefs","viewer_id":"profile:a","rev":2,"audio_lang":"device_default"}""")
+        assertFalse(activity.hasPreparedPlay)
+        prepare()
+        val locale = java.util.Locale.getDefault().language
+        assertEquals(locale, resolveBodies().last().getString("preferred_audio_lang"))
+        assertFalse(resolveBodies().last().has("audio_mode"))
+        remoteWire("""{"type":"playback_prefs","viewer_id":"profile:a","rev":3,"audio_lang":"original"}""")
+        assertFalse(activity.hasPreparedPlay)
+        prepare()
+        assertFalse(resolveBodies().last().has("preferred_audio_lang"))
+        remoteWire("""{"type":"profiles_changed"}""")
+        assertFalse(activity.hasPreparedPlay)
+        assertEquals(4, resolveBodies().size)
+    }
+
+    @Test
+    fun sameViewerPolicyChangeDiscardsAnInFlightAutomaticResolve() {
+        val room = withProfiles()
+        val gate = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        resolveReply = {
+            entered.countDown()
+            gate.await(15, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            command("""{"cmd":"prepare_play","media_id":"series:1","season":3,"episode":5}""")
+            await("old request in flight") { entered.count == 0L }
+            remoteWire("""{"type":"profiles_changed"}""")
+        } finally {
+            gate.countDown()
+        }
+        settle()
+        assertFalse(activity.hasPreparedPlay)
+        assertTrue(room.log.none { it.route == playRequest })
+        command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5}""")
+        await("fresh selection") { playback.session != null }
+        assertEquals(2, resolveBodies().size)
+    }
+
+    @Test
+    fun sameViewerWorkChangeReleasesStagedPlayNextWithoutStoppingTheCurrentEpisode() {
+        withProfiles()
+        val queue = pinQueue()
+        val current = playback.session
+        creditsTick(queue)
+        awaitStage()
+        remoteWire("""{"type":"profiles_changed"}""")
+        await("old reservation released") { released("temporary") == 1 }
+        assertNull(queue.getPreResolved("work:71", 1, 2))
+        assertTrue(current === playback.session)
+        resolveReply = ::playableResolve
+        commitPin()
+        await("new successor") { playback.session?.context?.episode == 2 }
+        assertEquals(2, resolveBodies().size)
+        assertFalse(JSONObject(requests.single { it.first == playRequest }.second).has("confirm_pre_resolved"))
     }
 
     @Test
@@ -602,7 +833,7 @@ class ShellSeamTest {
         activity.onPlaybackError(VelvetPlaybackController.Mode.MEDIA, "decoder", old, 4001)
         settle()
         assertEquals("sub", playback.session?.context?.resolvedLanguages?.mode)
-        assertEquals(expected, attempts())
+        assertEquals(expected + ("profile:b" to "new"), attempts())
     }
 
     @Test

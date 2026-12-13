@@ -12,6 +12,11 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
     private var revision = -1L
     private var queued = JSONObject()
     private var sending: JSONObject? = null
+    private var confirmedAudio: AudioLanguagePref? = null
+    val deviceAudioConfirmed get() = confirmedAudio == AudioLanguagePref.DEVICE_DEFAULT &&
+        values.str("audio_lang") == AudioLanguagePref.DEVICE_DEFAULT.wire
+    val effectiveLanguages get() = values.str("audio_lang") to values.str("subtitle_lang")
+    val hasReply get() = revision >= 0
 
     fun playback(device: PlaybackSettings): PlaybackSettings = device.copy(
         audioLang = AudioLanguagePref.fromWire(values.str("audio_lang")) ?: AudioLanguagePref.ORIGINAL,
@@ -69,6 +74,7 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
         val rev = reply.optLong("rev", -1L)
         if (rev < 0 || rev < revision) return
         revision = rev
+        if (!reply.isNull("audio_lang")) confirmedAudio = AudioLanguagePref.fromWire(reply.str("audio_lang"))
         for (key in confirmed.keys()) {
             if (!reply.isNull(key)) confirmed.put(key, reply.get(key))
         }

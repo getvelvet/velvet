@@ -190,6 +190,117 @@ class ViewerProfilesTest {
     }
 
     @Test
+    fun radarDismissRoundTripsOpaqueRevisionAndRejectsWrongTypes() {
+        val revision = "00001982981234567890"
+        val list = JSONObject(ReleaseRadar.parse("""{"items":[{"media_id":"movie:1","mode":"copy","revision":"$revision"}]}"""))
+        val row = list.getJSONArray("items").getJSONObject(0)
+        val action = JSONObject("""{"cmd":"set_radar","media_id":"movie:1","title":"Film","kind":"movie","mode":"dismiss"}""")
+        action.put("revision", row.getString("revision"))
+        val dismiss = EngineCommand.parse(action.toString()) as EngineCommand.SetRadar
+        assertEquals(revision, dismiss.requestBody().getString("revision"))
+        assertNull(EngineCommand.parse(action.put("revision", 123).toString()))
+    }
+
+    @Test
+    fun pendingPlayNeedsOneConfirmationAndIsCancelledByStopOrSupersedingSwitch() {
+        val active = ViewerScope("base", "key", "tv", "profile:a")
+        val next = ViewerScope("base", "key", "tv", "viewer:zoë")
+        val announcement = RemoteCommand.DeviceAudience(null, "viewer", "Zoë")
+        assertEquals(next.viewerId, announcement.expectedViewer)
+        val pending = PendingRoomPlay()
+        val play = RemoteCommand.PlayMedia("movie:1", null, null, null, 32.0, next.viewerId)
+        fun queue() {
+            pending.announce(announcement.expectedViewer, active.viewerId)
+            assertTrue(pending.hold(play))
+        }
+        queue()
+        pending.hold(play.copy(viewerId = active.viewerId))
+        assertEquals(play, pending.confirm(next))
+        assertNull(pending.confirm(next))
+        queue()
+        pending.hold(RemoteCommand.Control(PlaybackAction.STOP, null))
+        assertNull(pending.confirm(next))
+        queue()
+        pending.announce("guest", active.viewerId)
+        pending.announce(announcement.expectedViewer, active.viewerId)
+        assertNull(pending.confirm(next))
+        queue()
+        assertNull(pending.confirm(active))
+        assertNull(pending.confirm(next))
+        queue()
+        val newer = play.copy(startSecs = 48.0)
+        pending.hold(newer)
+        assertEquals(newer, pending.confirm(next))
+    }
+
+    @Test
+    fun genericDirectRegistrationCannotBecomeAHashLookup() {
+        val context = PlayContext.of("series:7", null, 3, 4)
+        val source = JSONObject("""{"id":"plain","cached":true,"score":1,"direct_url":"https://example.invalid/watch",
+            "info_hash":"${"b".repeat(40)}","file_idx":1,"provider":"example"}""")
+        val direct = StreamPayloads.playRequest(source, context, "tv", startSecs = 119.0)
+        assertEquals("https://example.invalid/watch", direct.getString("direct_url"))
+        assertEquals("plain", direct.getString("stream_id"))
+        assertEquals(3, direct.getInt("season"))
+        assertEquals(4, direct.getInt("episode"))
+        assertEquals(119.0, direct.getDouble("start_secs"), 0.0)
+        assertFalse(direct.has("candidate"))
+        assertFalse(direct.has("info_hash"))
+        assertFalse(direct.has("file_idx"))
+        assertTrue(source.has("info_hash"))
+        for (id in listOf("local:abc", "adapter:server", "aio:play:${"1".repeat(32)}")) {
+            val req = StreamPayloads.playRequest(source.put("id", id), context, "tv")
+            assertEquals(id, req.getJSONObject("candidate").getString("id"))
+            assertFalse(req.has("direct_url"))
+        }
+    }
+
+    @Test
+    fun guestLeaseUsesValidProgressEvenBeforeDurationIsKnownAndNeverMarksWatched() {
+        val context = PlayContext.of("movie:1", null, null, null)
+        assertNull(ProgressReports.build(context, 0.0, 0.0))
+        val beat = requireNotNull(ProgressReports.build(context, 0.0, 0.0, guest = true))
+        assertEquals(0.0, beat.getDouble("duration_secs"), 0.0)
+        assertFalse(beat.getBoolean("watched"))
+        val ended = requireNotNull(ProgressReports.build(context, 120.0, 120.0, true, forceWatched = true, guest = true))
+        assertFalse(ended.getBoolean("watched"))
+    }
+
+    @Test
+    fun remoteResumeChecksTheRawViewerOnReceiptAndTheSameStayAtDispatch() {
+        fun scope(id: String?) = ViewerScope("base", "key", "tv", id)
+        val resume = JSONObject("""{"type":"play_media","target_device_id":"tv","media_id":"series:7",
+            "season":1,"episode":3,"start_secs":134,"season_pick":"season:one"}""")
+        fun parse() = RemoteCommand.parse(resume.toString(), "tv") as? RemoteCommand.PlayMedia
+        val legacy = requireNotNull(parse())
+        assertTrue(legacy.acceptedFor(scope(null)))
+        assertFalse(legacy.acceptedFor(null))
+        for (id in listOf("household", "guest", "profile:alex", "viewer:zoë +李")) {
+            val current = scope(id)
+            val switched = scope("profile:blake")
+            resume.put("viewer_id", id)
+            val play = requireNotNull(parse())
+            assertEquals(id, play.viewerId)
+            assertEquals("season:one", play.streamId)
+            assertEquals(134.0, play.startSecs)
+            assertTrue(play.acceptedFor(current))
+            assertFalse(play.acceptedFor(switched))
+            assertFalse(play.acceptedFor(switched, current))
+            assertFalse(play.acceptedFor(scope(id), current))
+            assertFalse(legacy.acceptedFor(switched, current))
+        }
+        for (bad in listOf(JSONObject.NULL, 7, true, "", " guest", "viewer:a\nb", "profile:zoë", JSONObject())) {
+            resume.put("viewer_id", bad)
+            assertNull(parse())
+        }
+        val queued = scope("profile:alex")
+        val active = scope("profile:blake")
+        assertFalse(RemoteCommand.Control(PlaybackAction.STOP, null).acceptedFor(active, queued))
+        assertFalse(RemoteCommand.Dpad(DpadAction.SELECT).acceptedFor(active, queued))
+        assertTrue(RemoteCommand.DeviceAudience(active.profileId, "viewer", "Blake").acceptedFor(active, queued))
+    }
+
+    @Test
     fun legacyBroadcastsAreHouseholdOnlyAndDeviceListIsAHintForThisTv() {
         val event = JSONObject("""{"type":"watch_progress","progress":{"media_id":"m","viewer_id":"profile:a"}}""")
         fun parsed() = RemoteCommand.parse(event.toString(), "tv") as RemoteCommand.ProgressUpdated

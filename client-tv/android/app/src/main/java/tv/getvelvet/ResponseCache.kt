@@ -77,14 +77,17 @@ class ResponseCache(
 
         /** The tags for a feed page's items. */
         fun feedTitles(feed: JSONObject): Set<String> =
-            feed.optJSONArray("items")?.objects().orEmpty().mapNotNullTo(HashSet()) { item ->
-                val id = item.str("id") ?: return@mapNotNullTo null
-                val ref = MediaRef.parse(id)
-                titleTag(
-                    item.str("kind") ?: ref.kind,
-                    item.optJSONObject("ids")?.longOrNull("tmdb") ?: ref.tmdbId,
-                    id,
-                )
+            buildSet {
+                for (item in feed.optJSONArray("items")?.objects().orEmpty()) {
+                    val id = item.str("id") ?: continue
+                    val ref = MediaRef.parse(id)
+                    if (MediaIds.isNativeWork(id)) add(MediaIds.normalize(id))
+                    add(titleTag(
+                        item.str("kind") ?: ref.kind,
+                        item.optJSONObject("ids")?.longOrNull("tmdb") ?: ref.tmdbId,
+                        id,
+                    ))
+                }
             }
     }
 }

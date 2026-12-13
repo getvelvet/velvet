@@ -347,12 +347,14 @@ sealed interface EngineCommand {
         val mode: String,
         val workId: Long? = null,
         val season: Int? = null,
+        val revision: String? = null,
     ) : EngineCommand {
         fun requestBody(): JSONObject = JSONObject()
             .put("media_id", mediaId).put("kind", kind).put("title", title).put("mode", mode)
             .apply {
                 workId?.let { put("work_id", it) }
                 season?.let { put("season", it) }
+                revision?.let { put("revision", it) }
             }
     }
     /** Detail opened: fetch its Connection Strip. */
@@ -637,6 +639,7 @@ sealed interface EngineCommand {
                     mode = o.str("mode")?.takeIf { it in ReleaseRadar.modes } ?: return null,
                     workId = o.optLong("work_id", 0L).takeIf { it > 0L },
                     season = season?.takeIf { it >= 0 },
+                    revision = if (o.isNull("revision")) null else o.opt("revision") as? String ?: return null,
                 )
                 "load_connections" -> o.str("media_id")?.takeIf { it.isNotEmpty() }?.let { LoadConnections(it) }
                 "open_connection" -> {
@@ -703,7 +706,17 @@ sealed interface RemoteCommand {
     }
 
     /** A hint to re-read this device's authoritative selection, never an assignment by name. */
-    data class DeviceAudience(val profileId: String?, val kind: String?, val name: String?) : RemoteCommand
+    data class DeviceAudience(val profileId: String?, val kind: String?, val name: String?) : RemoteCommand {
+        /** A hint can hold a matching Play, but only the roster response can authorize it. */
+        val expectedViewer: String? get() = when {
+            profileId != null -> ViewerScope.id(profileId)
+            kind == "guest" -> "guest"
+            kind == "viewer" -> name?.trim()?.takeIf { it.isNotEmpty() }?.let { ViewerScope.id("viewer:${it.lowercase()}") }
+            kind == "everyone" || kind == null -> ViewerScope.HOUSEHOLD
+            else -> null
+        }
+    }
+    data object ProfilesChanged : RemoteCommand
 
     data class Dpad(val action: DpadAction, val repeat: Boolean = false, override val viewerId: String? = null) : RemoteCommand
     data class PlayMedia(
@@ -778,13 +791,16 @@ sealed interface RemoteCommand {
         fun parse(json: String, deviceId: String): RemoteCommand? {
             val o = parseObject(json) ?: return null
             val type = o.str("type")
+            if (type == "profiles_changed") return ProfilesChanged
             if (type == "device_list") {
                 val device = o.optJSONArray("devices")?.objects()?.firstOrNull { it.str("device_id") == deviceId }
                     ?: return null
                 val audience = device.optJSONObject("audience")
                 return DeviceAudience(audience?.str("profile_id"), audience?.str("kind"), audience?.str("name"))
             }
-            val viewer = if (o.isNull("viewer_id")) null else ViewerScope.id(o.opt("viewer_id")) ?: return null
+            // Older Brains omit viewer_id. Never turn an explicitly malformed fence (including
+            // JSON null) into a command for whichever viewer happens to be watching now.
+            val viewer = if (!o.has("viewer_id")) null else ViewerScope.id(o.opt("viewer_id")) ?: return null
             if (type == "radar_changed") return viewer?.let { RadarChanged(it) }
             if (type == "history_removed") {
                 return o.str("media_id")?.let { HistoryRemoved(it, viewer) }
@@ -1523,6 +1539,17 @@ object StreamPayloads {
         if (startSecs != null && startSecs.isFinite() && startSecs >= 0.0) {
             body.put("start_secs", startSecs)
         }
+        // Register a generic direct link without forwarding optional scraper metadata. A hash
+        // in either the request or the nested candidate would request a new debrid resolution.
+        // The Brain must still validate local file identities, adapters and addon tickets.
+        val direct = candidate.str("direct_url")?.takeIf(BrainUrls::isHttp)
+        if (direct != null) {
+            val id = candidate.str("id").orEmpty()
+            val hash = candidate.str("info_hash").orEmpty()
+            if (!id.startsWith("local:") && !id.startsWith("adapter:") && ":play:" !in id &&
+                !hash.startsWith("loc:") && !hash.startsWith("adp:")
+            ) return body.put("direct_url", direct)
+        }
         if (skipHeadBytes != null && skipHeadBytes > 0L) {
             body.put("skip_head_bytes", skipHeadBytes)
         }
@@ -1918,7 +1945,7 @@ object LocalHistoryCleaner {
         return ResolvedTarget(kind, tmdbId, aliases, titleTag, canonicalKey)
     }
 
-    private fun matchesItem(
+    internal fun matchesItem(
         key: String?,
         item: JSONObject,
         target: ResolvedTarget,
@@ -2123,10 +2150,16 @@ object ProgressReports {
         ended: Boolean = false,
         now: Instant = Instant.now(),
         forceWatched: Boolean = false,
+        guest: Boolean = false,
     ): JSONObject? {
-        if (durationSecs <= 0 || (!ended && !forceWatched && positionSecs < 5)) return null
-        val position = if (ended) durationSecs else positionSecs.coerceIn(0.0, durationSecs)
-        val percent = (position / durationSecs * 100).coerceIn(0.0, 100.0)
+        val duration = durationSecs.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        if (!guest && (duration == 0.0 || (!ended && !forceWatched && positionSecs < 5))) return null
+        val position = when {
+            guest -> positionSecs.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            ended -> duration
+            else -> positionSecs.coerceIn(0.0, duration)
+        }
+        val percent = if (guest) 0.0 else (position / duration * 100).coerceIn(0.0, 100.0)
         val wireMediaId = context.effectiveWireMediaId
         val wireKind = context.effectiveWireKind
         val wireTitle = context.effectiveWireTitle
@@ -2141,9 +2174,9 @@ object ProgressReports {
             .put("season", wireSeason)
             .put("episode", wireEpisode)
             .put("position_secs", position)
-            .put("duration_secs", durationSecs)
+            .put("duration_secs", duration)
             .put("percent", percent)
-            .put("watched", forceWatched || percent >= threshold)
+            .put("watched", !guest && (forceWatched || percent >= threshold))
             .put("last_played", now.truncatedTo(ChronoUnit.MILLIS).toString())
     }
 }
