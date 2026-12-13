@@ -18,7 +18,7 @@ pub(super) const MAX_UNITS: usize = 200;
 pub(super) struct Target {
     pub media: String,
     pub work: Option<i64>,
-    show: Option<u64>,
+    pub(super) show: Option<u64>,
     pub season: Option<u16>,
     pub episode: u16,
     pub spans: Vec<AliasSpan>,

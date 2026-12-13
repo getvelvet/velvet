@@ -6,6 +6,7 @@ mod evidence;
 mod inventory;
 mod mapping;
 mod play;
+pub(crate) mod radar;
 mod scope;
 pub(crate) use diagnostics::routes;
 

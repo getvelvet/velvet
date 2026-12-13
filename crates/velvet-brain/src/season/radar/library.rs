@@ -1,0 +1,281 @@
+//! SQLite/Turso index reads only. In particular, don't call the stream or
+//! subtitle endpoints: even discovering a sidecar there mints a ticket.
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use anyhow::Result;
+use regex::Regex;
+use velvet_db::{adapters::AdapterLookup, local::LocalLookup, pins::MAX_FILE_BYTES};
+
+use super::{BrainState, Edition, File, Hint, Observation, Origin, Target, adapters, local, pins};
+
+const PER_ORIGIN: usize = 4;
+
+// The index matches work OR TMDb OR IMDb. One agreeing ID cannot override
+// another ID that points at a different film or show.
+fn agrees<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+    !matches!((a, b), (Some(a), Some(b)) if a != b)
+}
+
+fn edition(scope: String, parent: String, name: &str, id: &str) -> Edition {
+    // Keep the parent, release group, version and encoding labels. Two files
+    // from the same server alone are not evidence of a consistent edition.
+    static EPISODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(^|[^a-z0-9])(?:s[0-9]{1,3}e|[0-9]{1,2}x|e| - )[0-9]{1,5}([^a-z0-9]|$)")
+            .unwrap()
+    });
+    let signature = if EPISODE.is_match(name) {
+        EPISODE.replace(name, "$1#$2").to_lowercase()
+    } else {
+        id.to_owned()
+    };
+    Edition::Library(scope, parent, signature)
+}
+
+fn eligible(name: &str, bytes: u64, target: Option<&Target>, unit: u16) -> bool {
+    if !(1..=MAX_FILE_BYTES).contains(&bytes)
+        || pins::normalize_path(name).is_none()
+        || pins::is_noise(name)
+    {
+        return false;
+    }
+    match pins::episode_span(name) {
+        Some((span, _)) => target.is_some_and(|t| {
+            t.map_span(span)
+                .is_some_and(|s| s.unit_start == u32::from(unit) && s.unit_start == s.unit_end)
+        }),
+        // The index can establish the coordinates of an unnumbered library
+        // file. A conflicting or malformed explicit episode cannot be ignored.
+        None => crate::episode_markers(name).is_empty(),
+    }
+}
+
+pub(super) async fn gather(
+    state: &BrainState,
+    obs: &mut Observation,
+    target: Option<&Target>,
+) -> Result<()> {
+    let local_roots: HashSet<_> = if state.has_local_libraries() {
+        state
+            .db
+            .local_libraries()
+            .await?
+            .into_iter()
+            .filter(|lib| {
+                lib.status == "online"
+                    && state
+                        .local_config(&lib.library_id)
+                        .is_some_and(|cfg| cfg.path == std::path::Path::new(&lib.root_path))
+            })
+            .map(|lib| lib.library_id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let adapters_enabled = state.adapters.enabled_adapter_ids();
+    if local_roots.is_empty() && adapters_enabled.is_empty() {
+        return Ok(());
+    }
+    let r = &obs.request;
+    let tmdb = r
+        .ids
+        .tmdb
+        .or_else(|| crate::parse_tmdb_id(&r.media))
+        .or_else(|| target.and_then(|t| t.show))
+        .and_then(|id| i64::try_from(id).ok());
+    let imdb = r.ids.imdb.as_deref();
+    let direct_local = local::file_id(&r.media);
+    let direct_adapter = adapters::parse_adapter_media_id(&r.media);
+    let active: HashSet<_> = if adapters_enabled.is_empty() {
+        HashSet::new()
+    } else {
+        let keys = state.adapters.expected_scope_keys();
+        state
+            .db
+            .adapter_scopes()
+            .await?
+            .into_iter()
+            .filter(|s| {
+                adapters_enabled.contains(&s.adapter_id)
+                    && s.status == "ok"
+                    && keys.get(&s.adapter_id) == Some(&s.scope_key)
+            })
+            .map(|s| s.adapter_id)
+            .collect()
+    };
+    let mut owned = Vec::new();
+    for &unit in &obs.units {
+        let coords = target.and_then(|t| super::coordinates(t, unit));
+        if unit != 0 && coords.is_none() {
+            obs.unknown = true;
+            continue;
+        }
+        let season = coords.map(|(s, _)| i64::from(s));
+        let episode = coords.map(|(_, e)| i64::from(e));
+        let abs_episode = target
+            .filter(|t| t.season.is_none() && t.spans.is_empty())
+            .map(|_| i64::from(unit));
+        if !local_roots.is_empty() && direct_adapter.is_none() {
+            let files = if let Some(id) = direct_local {
+                state.db.local_file(id).await?.into_iter().collect()
+            } else {
+                state
+                    .db
+                    .local_lookup(LocalLookup {
+                        media_kind: r.kind.as_str(),
+                        tmdb_id: tmdb,
+                        imdb_id: imdb,
+                        work_id: obs.work,
+                        season,
+                        episode,
+                        abs_episode,
+                    })
+                    .await?
+            };
+            obs.unknown |= files.len() > PER_ORIGIN;
+            for f in files.iter().take(PER_ORIGIN) {
+                let name = local::filename(f);
+                let bytes = u64::try_from(f.revision.size_bytes).unwrap_or_default();
+                if !local_roots.contains(&f.library_id)
+                    || !local::valid_id(&f.file_id)
+                    || local::local_uid(&f.uid).is_none()
+                    || ((unit == 0) != (f.media_kind == "movie"))
+                    || !agrees(obs.work, f.work_id)
+                    || !agrees(tmdb, f.tmdb_id)
+                    || !agrees(imdb, f.imdb_id.as_deref())
+                    || !eligible(name, bytes, target, unit)
+                {
+                    continue;
+                }
+                let id = format!("local:{}", f.file_id);
+                let parent = f
+                    .rel_path
+                    .rsplit_once(['/', '\\'])
+                    .map_or("", |(dir, _)| dir);
+                let sidecars = state
+                    .db
+                    .local_sidecars(&f.file_id)
+                    .await?
+                    .into_iter()
+                    .filter(|s| !s.forced)
+                    .filter_map(|s| s.lang)
+                    .take(32)
+                    .collect();
+                owned.push(File {
+                    edition: edition(
+                        format!("local:{}", f.library_id),
+                        parent.to_owned(),
+                        name,
+                        &id,
+                    ),
+                    hint: Hint {
+                        unit,
+                        origin: Origin::Owned { id },
+                        hash: f.uid.clone(),
+                        path: name.into(),
+                        bytes,
+                    },
+                    unique_length: false,
+                    label: String::new(),
+                    seeders: 0,
+                    hints: None,
+                    sidecars,
+                });
+            }
+        }
+        if !active.is_empty() && direct_local.is_none() {
+            let rows = if let Some(id) = direct_adapter {
+                state.db.adapter_candidates_for_item(id).await?
+            } else {
+                state
+                    .db
+                    .adapter_lookup(AdapterLookup {
+                        media_kind: r.kind.as_str(),
+                        tmdb_id: tmdb,
+                        imdb_id: imdb,
+                        work_id: obs.work,
+                        season,
+                        episode,
+                        abs_episode,
+                    })
+                    .await?
+            };
+            obs.unknown |= rows.len() > PER_ORIGIN;
+            for row in rows.iter().take(PER_ORIGIN) {
+                let (item, v) = (&row.item, &row.variant);
+                let name = v.filename.as_str();
+                let bytes = u64::try_from(v.size_bytes).unwrap_or_default();
+                if !active.contains(&item.adapter_id)
+                    || item.adapter_id != v.adapter_id
+                    || adapters::adapter_id_from_uid(&v.variant_uid) != Some(&v.adapter_id)
+                    || adapters::variant_facts_hash(&v.variant_uid, &v.revision) != v.facts_hash
+                    || ((unit == 0) != (item.media_kind == "movie"))
+                    || !agrees(obs.work, item.work_id)
+                    || !agrees(tmdb, item.tmdb_id)
+                    || !agrees(imdb, item.imdb_id.as_deref())
+                    || !eligible(name, bytes, target, unit)
+                {
+                    continue;
+                }
+                let id = format!("adapter:{}", v.variant_uid);
+                let sidecars = state
+                    .db
+                    .adapter_sidecars(&v.variant_uid)
+                    .await?
+                    .into_iter()
+                    .filter(|s| !s.forced)
+                    .filter_map(|s| s.lang)
+                    .take(32)
+                    .collect();
+                owned.push(File {
+                    edition: edition(
+                        format!("adapter:{}", v.adapter_id),
+                        item.parent_upstream_id.clone().unwrap_or_default(),
+                        name,
+                        &id,
+                    ),
+                    hint: Hint {
+                        unit,
+                        origin: Origin::Owned { id },
+                        hash: v.facts_hash.clone(),
+                        path: name.into(),
+                        bytes,
+                    },
+                    unique_length: false,
+                    label: String::new(),
+                    seeders: 0,
+                    hints: None,
+                    sidecars,
+                });
+            }
+        }
+    }
+    // Combined files have no per-episode boundary. This also catches an
+    // unnumbered local file indexed for two units when watching just one.
+    let mut counts = HashMap::<_, usize>::new();
+    for f in &owned {
+        *counts.entry(f.hint.hash.clone()).or_default() += 1;
+    }
+    let local_ids: Vec<_> = owned
+        .iter()
+        .filter_map(|f| match &f.hint.origin {
+            Origin::Owned { id } if f.hint.unit != 0 => local::file_id(id),
+            _ => None,
+        })
+        .collect();
+    let mappings = state.db.local_units_for_files(&local_ids).await?;
+    for f in owned {
+        if counts[&f.hint.hash] != 1 {
+            continue;
+        }
+        if let Origin::Owned { id } = &f.hint.origin
+            && f.hint.unit != 0
+            && let Some(id) = local::file_id(id)
+            && mappings.get(id).is_none_or(|rows| rows.len() != 1)
+        {
+            continue;
+        }
+        obs.files.push(f);
+    }
+    Ok(())
+}

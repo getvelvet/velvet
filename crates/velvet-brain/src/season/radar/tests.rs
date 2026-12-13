@@ -1,0 +1,1035 @@
+//! Per-test databases and synthetic inventory only. Even the optional Wasm
+//! test dispatches every request through a recording transport.
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+use futures::future::BoxFuture;
+use serde_json::json;
+use velvet_db::{
+    OutcomeReport, PlaybackOutcomeKind, ReleaseFactsRow,
+    local::{FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalSidecar, LocalUnit},
+};
+use velvet_plugins::{
+    CacheAnswer, HttpTransport, InventoryFile, OutboundRequest, OutboundResponse, ScrapeTarget,
+    SecretConfig, TorrentInventory,
+};
+use velvet_proto::{
+    AliasSpan, DeviceProfile, EntityAlias, EntityKind, OpticalAudioBadge, WorkDomain, WorkRecord,
+    WorkStatus,
+    profiles::SourceMatching::{Balanced, Exact, Flexible},
+    radar::{Confidence, State},
+};
+
+use super::*;
+use crate::{
+    config::BrainConfig,
+    local::{LocalLibraryConfig, LocalLibraryKind},
+};
+
+const HASH: &str = "abcdef0123456789abcdef0123456789abcdef01";
+const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
+
+struct Offline;
+impl HttpTransport for Offline {
+    fn send(
+        &self,
+        _: OutboundRequest,
+    ) -> BoxFuture<'static, std::result::Result<OutboundResponse, String>> {
+        panic!("an index-only test tried to contact a provider");
+    }
+}
+
+fn config(dir: &std::path::Path) -> BrainConfig {
+    BrainConfig {
+        data_dir: dir.join("data"),
+        plugins_dir: dir.join("plugins"),
+        secrets_path: dir.join("no-config"),
+        enable_mdns: Some(false),
+        prewarm_artwork: false,
+        update_check: false,
+        local_libraries: vec![LocalLibraryConfig {
+            id: "library".into(),
+            name: "Fixture".into(),
+            path: dir.join("media"),
+            kind: LocalLibraryKind::Mixed,
+            enabled: true,
+            removable: false,
+            sentinel: None,
+        }],
+        ..Default::default()
+    }
+}
+
+async fn brain() -> (tempfile::TempDir, Arc<BrainState>) {
+    let dir = tempfile::tempdir().unwrap();
+    let b = Arc::new(
+        BrainState::new_with_plugin_transport(
+            config(dir.path()),
+            SecretConfig::default(),
+            Arc::new(Offline),
+        )
+        .await
+        .unwrap(),
+    );
+    b.db.register_device(&DeviceProfile::fire_tv_aftdct31("fire"))
+        .await
+        .unwrap();
+    b.db.register_device(&DeviceProfile::chromecast_sabrina("cast"))
+        .await
+        .unwrap();
+    (dir, b)
+}
+
+fn request(unit: u16) -> StreamResolveRequest {
+    let series = unit != 0;
+    StreamResolveRequest {
+        media_id: if series { "series:4321" } else { "movie:4321" }.into(),
+        kind: if series {
+            MediaKind::Series
+        } else {
+            MediaKind::Movie
+        },
+        ids: ExternalIds {
+            tmdb: Some(4321),
+            imdb: Some("tt1004321".into()),
+            trakt: None,
+        },
+        title: "Story".into(),
+        year: Some(2024),
+        work_id: None,
+        episode: series.then_some(unit),
+        season: series.then_some(1),
+        unit: None,
+        original_language: Some("en".into()),
+        preferred_audio_lang: None,
+        preferred_subtitle_lang: None,
+        audio_mode: Some("original".into()),
+        device_id: Some("fire".into()),
+        screen: None,
+    }
+}
+
+fn size(unit: u16) -> u64 {
+    1_000_000_000 + u64::from(unit)
+}
+
+fn facts(hash: &str, index: i64, unit: u16) -> ReleaseFactsRow {
+    ReleaseFactsRow {
+        info_hash: hash.into(),
+        file_idx: index,
+        container: "mkv".into(),
+        duration_ms: Some(1_500_000),
+        vcodec: Some("avc".into()),
+        width: Some(1920),
+        height: Some(1080),
+        bit_depth: Some(8),
+        fps_num: None,
+        fps_den: None,
+        hdr: Some("sdr".into()),
+        dv_profile: None,
+        dv_bl_compat: None,
+        dv_has_el: false,
+        has_cues: 1,
+        has_font_attachments: false,
+        attachment_bytes: 0,
+        has_ordered_chapters: false,
+        os_file_hash: None,
+        size_bytes: Some(size(unit) as i64),
+        audio_tracks_json: r#"[{"track_idx":1,"codec":"aac","lang":"eng","channels":2}]"#.into(),
+        sub_tracks_json: "[]".into(),
+        evidence: preflight::EVIDENCE_TRACKS_COMPLETE,
+        probed_at: Utc::now(),
+    }
+}
+
+fn name(unit: u16) -> String {
+    if unit == 0 {
+        "Story.2024.1080p.WEB-DL.H264.mkv".into()
+    } else {
+        format!("Story.S01E{unit:02}.1080p.WEB-DL.H264.mkv")
+    }
+}
+
+fn disk(unit: u16) -> LocalFileUpdate {
+    let id = u64::from(unit) + 1;
+    let mut f = LocalFileUpdate {
+        file: LocalFile {
+            file_id: format!("{id:032x}"),
+            uid: format!("loc:{id:016x}"),
+            library_id: "library".into(),
+            rel_path: format!("Private/{}", name(unit)),
+            revision: FileRevision {
+                dev: 1,
+                ino: id as i64,
+                size_bytes: size(unit) as i64,
+                mtime_ns: 1,
+            },
+            os_hash: None,
+            probed_fp: 1,
+            media_kind: request(unit).kind.as_str().into(),
+            title: "Story".into(),
+            year: Some(2024),
+            tmdb_id: Some(4321),
+            imdb_id: Some("tt1004321".into()),
+            work_id: None,
+            match_state: 1,
+            missing_since: None,
+        },
+        units: Vec::new(),
+        sidecars: Vec::new(),
+        facts: None,
+    };
+    if unit != 0 {
+        f.units.push(LocalUnit {
+            season: 1,
+            episode: i64::from(unit),
+            abs_episode: None,
+        });
+    }
+    f.facts = Some(facts(&f.file.uid, 0, unit));
+    f
+}
+
+async fn publish(b: &BrainState, files: &[LocalFileUpdate]) {
+    let library = LocalLibrary {
+        library_id: "library".into(),
+        root_path: b.config.local_libraries[0]
+            .path
+            .to_string_lossy()
+            .into_owned(),
+        kind: "mixed".into(),
+        root: Some((1, 1)),
+        sentinel_stamp: None,
+        status: "online".into(),
+        last_scan_at: None,
+        scan_ms: None,
+    };
+    b.db.apply_local_scan(&[library], files, &[]).await.unwrap();
+}
+
+fn torrent(unit: u16, hash: &str) -> StreamCandidate {
+    let filename = name(unit);
+    StreamCandidate {
+        id: format!("torrentio:{hash}:{unit}"),
+        provider: "torrentio".into(),
+        debrid_provider: Some("torbox".into()),
+        raw_title: filename.clone(),
+        filename: Some(filename.clone()),
+        info_hash: Some(hash.into()),
+        file_idx: Some(unit.into()),
+        direct_url: None,
+        size_bytes: size(unit),
+        seeders: 5,
+        cached: true,
+        parsed: velvet_ranker::parse_release(&filename, None),
+        score: 500,
+        optical_badge: OpticalAudioBadge::Unknown,
+        veto: 0,
+        why: 0,
+        provenance: None,
+        veto_line: None,
+        release_group: Some("GROUP".into()),
+        print: None,
+    }
+}
+
+fn inventory(units: &[u16]) -> TorrentInventory {
+    TorrentInventory {
+        cache: CacheAnswer::Ready,
+        complete: true,
+        files: units
+            .iter()
+            .map(|&unit| InventoryFile {
+                file_idx: Some(unit.into()),
+                file_path: format!("Private/{}", name(unit)),
+                byte_length: size(unit),
+                provider_file_id: Some(format!("f{unit}")),
+            })
+            .collect(),
+    }
+}
+
+async fn add(
+    b: &BrainState,
+    o: &mut Observation,
+    r: &StreamResolveRequest,
+    hash: &str,
+    inv: &TorrentInventory,
+) {
+    let mut target = Target::load(b, r).await;
+    if let Some(t) = &mut target {
+        t.aired.extend(&o.units);
+    }
+    let mut c = torrent(r.episode.unwrap_or(0), hash);
+    c.file_idx = None;
+    c.filename = None;
+    c.raw_title = if target.is_some() {
+        "Story.S01.WEB-DL"
+    } else {
+        "Story.2024.1080p"
+    }
+    .into();
+    let q = ScrapeTarget::new(&r.ids, r.kind, &r.title, r.year, r.season, r.episode);
+    let pack = inventory::Pack {
+        generation: o.generation,
+        hash: hash.into(),
+        provider: "torbox".into(),
+    };
+    providers::add_inventory(o, target.as_ref(), &q, &pack, &c, None, inv);
+}
+
+async fn check(
+    b: &BrainState,
+    o: &Observation,
+    r: &StreamResolveRequest,
+    policy: SourceMatching,
+    expected: State,
+) -> (Assessment, Vec<Hint>) {
+    let result = plan(b, o, r, policy).await.unwrap();
+    let (a, hints) = &result;
+    assert_eq!(a.state, expected, "{policy:?} {a:?}");
+    assert!(a.checked_at > 0 && a.summary.len() <= 320 && !a.summary.is_empty());
+    let public = serde_json::to_string(a).unwrap();
+    for forbidden in [
+        "Private", HASH, OTHER, "loc:", "adp:", "torbox", "http", ".mkv",
+    ] {
+        assert!(!public.contains(forbidden));
+    }
+    if expected == State::Ready {
+        assert_eq!(a.found, a.total);
+        assert_ne!(a.confidence, Confidence::Unknown);
+        assert!(hints.iter().map(|h| h.unit).eq(o.units.iter().copied()));
+    } else {
+        assert!(hints.is_empty());
+        assert_eq!(a.confidence, Confidence::Unknown);
+    }
+    result
+}
+
+#[tokio::test]
+async fn one_movie_observation_is_reduced_per_tv_and_viewer_with_real_disk_ids() {
+    let (_dir, b) = brain().await;
+    let mut f = disk(0);
+    f.facts.as_mut().unwrap().vcodec = Some("av1".into());
+    f.sidecars.push(LocalSidecar {
+        rel_path: "Private/en.srt".into(),
+        format: "srt".into(),
+        lang: Some("en".into()),
+        forced: false,
+        sdh: false,
+        is_default: false,
+        size_bytes: 99,
+        mtime_ns: 2,
+    });
+    publish(&b, &[f]).await;
+    let mut r = request(0);
+    r.device_id = Some("cast".into());
+    r.preferred_audio_lang = Some("ja".into());
+    let obs = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    assert_eq!(obs.files.len(), 1);
+    check(&b, &obs, &r, Flexible, State::Waiting).await;
+    r.preferred_audio_lang = None;
+    check(&b, &obs, &r, Flexible, State::Waiting).await;
+    r.device_id = Some("fire".into());
+    r.preferred_subtitle_lang = Some("eng".into());
+    let (a, hints) = check(&b, &obs, &r, Exact, State::Ready).await;
+    assert_eq!(a.confidence, Confidence::Confirmed);
+    let mut c = b.local_candidates(&r).await.unwrap().pop().unwrap();
+    c.score = 1;
+    assert!(hints[0].matches(&c));
+    c.info_hash = Some("loc:bbbbbbbbbbbbbbbb".into());
+    assert!(!hints[0].matches(&c));
+    r.preferred_subtitle_lang = Some("de".into());
+    check(&b, &obs, &r, Flexible, State::Waiting).await;
+    r.device_id = None;
+    check(&b, &obs, &r, Exact, State::Found).await;
+    r.device_id = Some("not-enrolled".into());
+    check(&b, &obs, &r, Balanced, State::Found).await;
+    r.media_id = "movie:7".into();
+    assert!(plan(&b, &obs, &r, Balanced).await.is_err());
+}
+
+#[tokio::test]
+async fn incomplete_and_contradictory_indexes_do_not_skip_the_requested_episode() {
+    let (_dir, b) = brain().await;
+    let mut multi = disk(2);
+    multi.units.push(LocalUnit {
+        season: 1,
+        episode: 3,
+        abs_episode: None,
+    });
+    let mut conflict = disk(4);
+    conflict.file.imdb_id = Some("tt99999".into());
+    let mut wrong = disk(5);
+    wrong.file.rel_path = name(7);
+    publish(&b, &[disk(1), multi, conflict, wrong]).await;
+    let r = request(2);
+    let o = observe(&b, &r, &[2], Mode::Copy).await.unwrap();
+    check(&b, &o, &r, Flexible, State::Waiting).await;
+    let o = observe(&b, &r, &[1, 2, 3, 4, 5], Mode::Season)
+        .await
+        .unwrap();
+    let (a, _) = check(&b, &o, &r, Flexible, State::Found).await;
+    assert_eq!((a.found, a.total), (1, 5));
+    for units in [&[][..], &[1, 3], &[1, 2, 2], &[1, 3, 2], &[0, 1, 2]] {
+        assert!(observe(&b, &r, units, Mode::Season).await.is_err());
+    }
+    assert!(observe(&b, &r, &[3], Mode::Copy).await.is_err());
+    assert!(observe(&b, &r, &[1, 2], Mode::Copy).await.is_err());
+}
+
+#[tokio::test]
+async fn exact_needs_one_edition_balanced_can_fill_a_gap_flexible_can_change_quality() {
+    let (_dir, b) = brain().await;
+    let r = request(1);
+    let mut other = disk(2);
+    other.file.rel_path = format!("Elsewhere/{}", name(2));
+    publish(&b, &[disk(1), other, disk(3)]).await;
+    let obs = observe(&b, &r, &[1, 2, 3], Mode::Season).await.unwrap();
+    let (a, _) = check(&b, &obs, &r, Exact, State::Found).await;
+    assert_eq!(a.found, 3);
+    check(&b, &obs, &r, Balanced, State::Ready).await;
+    let mut lower = facts(&disk(2).file.uid, 0, 2);
+    lower.height = Some(720);
+    lower.width = Some(1280);
+    b.db.upsert_release_facts(&lower).await.unwrap();
+    check(&b, &obs, &r, Balanced, State::Found).await;
+    let (a, _) = check(&b, &obs, &r, Flexible, State::Ready).await;
+    assert!(a.summary.contains("varies"));
+}
+
+#[tokio::test]
+async fn a_coherent_complete_pack_wins_and_inference_is_never_transitive() {
+    let (_dir, b) = brain().await;
+    let r = request(1);
+    let mut o = observe(&b, &r, &[1, 2, 3], Mode::Season).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[1, 2, 3])).await;
+    assert_eq!(o.files.len(), 3);
+    for policy in [Exact, Balanced, Flexible] {
+        check(&b, &o, &r, policy, State::Found).await;
+    }
+    for n in 1..=3 {
+        b.db.upsert_release_facts(&facts(HASH, i64::from(n), n))
+            .await
+            .unwrap();
+        let (a, _) = check(&b, &o, &r, Flexible, State::Ready).await;
+        assert_eq!(
+            a.confidence,
+            if n == 3 {
+                Confidence::Confirmed
+            } else {
+                Confidence::Likely
+            }
+        );
+        check(
+            &b,
+            &o,
+            &r,
+            Balanced,
+            if n >= 2 { State::Ready } else { State::Found },
+        )
+        .await;
+        check(
+            &b,
+            &o,
+            &r,
+            Exact,
+            if n == 3 { State::Ready } else { State::Found },
+        )
+        .await;
+    }
+    // A higher-quality but incomplete source cannot split a coherent release.
+    add(&b, &mut o, &r, OTHER, &inventory(&[1, 3])).await;
+    for n in [1, 3] {
+        let mut uhd = facts(OTHER, i64::from(n), n);
+        uhd.height = Some(2160);
+        uhd.width = Some(3840);
+        b.db.upsert_release_facts(&uhd).await.unwrap();
+    }
+    let (_, hints) = check(&b, &o, &r, Flexible, State::Ready).await;
+    assert!(hints.iter().all(|h| h.hash == HASH));
+    let mut misstated = facts(HASH, 2, 2);
+    misstated.size_bytes = Some(5);
+    b.db.upsert_release_facts(&misstated).await.unwrap();
+    check(&b, &o, &r, Flexible, State::Found).await;
+}
+
+#[test]
+fn fresh_hints_require_a_playable_matching_file_never_only_the_pack() {
+    let c = torrent(2, HASH);
+    let hint = test_hint(2, &c);
+    assert!(hint.matches(&c));
+    assert!(!hint.matches(&torrent(1, HASH)));
+    assert!(!hint.matches(&torrent(2, OTHER)));
+    for mutate in [
+        (|c: &mut StreamCandidate| c.veto = 1) as fn(&mut StreamCandidate),
+        |c| c.score = -1,
+        |c| c.cached = false,
+        |c| c.file_idx = Some(4),
+        |c| c.filename = Some(name(4)),
+        |c| {
+            c.file_idx = None;
+            c.filename = None;
+        },
+        |c| c.debrid_provider = Some("different".into()),
+        |c| c.direct_url = Some("https://invalid.example/stream".into()),
+        |c| c.raw_title = "Story.S01E02.HDCAM.mkv".into(),
+        |c| c.size_bytes += 1,
+    ] {
+        let mut changed = c.clone();
+        mutate(&mut changed);
+        assert!(!hint.matches(&changed));
+    }
+}
+
+#[tokio::test]
+async fn verified_audio_subtitle_and_playback_vetoes_always_win_over_quality() {
+    let (_dir, b) = brain().await;
+    let mut r = request(0);
+    r.original_language = Some("ja".into());
+    r.audio_mode = Some("sub".into());
+    r.preferred_subtitle_lang = Some("en".into());
+    let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[0])).await;
+    let mut f = facts(HASH, 0, 0);
+    f.audio_tracks_json = r#"[{"track_idx":1,"codec":"aac","lang":"jpn","channels":2},{"track_idx":2,"codec":"aac","lang":"eng","is_commentary":true}]"#.into();
+    f.sub_tracks_json = r#"[{"track_idx":3,"codec":"srt","lang":"eng","is_forced":true}]"#.into();
+    b.db.upsert_release_facts(&f).await.unwrap();
+    check(&b, &o, &r, Flexible, State::Waiting).await;
+    f.sub_tracks_json = r#"[{"track_idx":3,"codec":"srt","lang":"eng"}]"#.into();
+    b.db.upsert_release_facts(&f).await.unwrap();
+    check(&b, &o, &r, Exact, State::Ready).await;
+    r.audio_mode = Some("dub".into());
+    r.preferred_audio_lang = Some("en".into());
+    check(&b, &o, &r, Flexible, State::Waiting).await;
+    r.audio_mode = Some("dual".into());
+    check(&b, &o, &r, Balanced, State::Ready).await;
+    for mutate in [
+        (|f: &mut ReleaseFactsRow| f.has_cues = 0) as fn(&mut ReleaseFactsRow),
+        |f| f.has_ordered_chapters = true,
+        |f| f.evidence |= preflight::EVIDENCE_STEREO_3D,
+        |f| f.duration_ms = Some(60_000),
+        |f| f.bit_depth = Some(10),
+        |f| f.container = "avi".into(),
+    ] {
+        let mut bad = f.clone();
+        mutate(&mut bad);
+        b.db.upsert_release_facts(&bad).await.unwrap();
+        check(&b, &o, &r, Flexible, State::Waiting).await;
+    }
+    b.db.upsert_release_facts(&f).await.unwrap();
+    for _ in 0..2 {
+        b.db.record_release_outcome(&OutcomeReport {
+            info_hash: HASH.into(),
+            file_idx: 0,
+            device_model: "AFTDCT31".into(),
+            kind: PlaybackOutcomeKind::DecoderError,
+            ttff_ms: None,
+            drops_per_min: None,
+            error_code: None,
+            at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    }
+    check(&b, &o, &r, Flexible, State::Waiting).await;
+    r.device_id = Some("cast".into());
+    check(&b, &o, &r, Exact, State::Ready).await;
+}
+
+#[tokio::test]
+async fn partial_video_or_track_evidence_is_distinct_from_a_confirmed_match() {
+    let (_dir, b) = brain().await;
+    let r = request(0);
+    let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[0])).await;
+    check(&b, &o, &r, Flexible, State::Found).await;
+    let mut f = facts(HASH, 0, 0);
+    f.evidence = 0;
+    b.db.upsert_release_facts(&f).await.unwrap();
+    check(&b, &o, &r, Exact, State::Found).await;
+    let (a, _) = check(&b, &o, &r, Balanced, State::Ready).await;
+    assert_eq!(a.confidence, Confidence::Likely);
+    f.evidence = preflight::EVIDENCE_TRACKS_COMPLETE;
+    f.vcodec = None;
+    b.db.upsert_release_facts(&f).await.unwrap();
+    check(&b, &o, &r, Balanced, State::Found).await;
+    let (a, _) = check(&b, &o, &r, Flexible, State::Ready).await;
+    assert_eq!(a.confidence, Confidence::Likely);
+    f.audio_tracks_json = "[1]".into();
+    b.db.upsert_release_facts(&f).await.unwrap();
+    check(&b, &o, &r, Flexible, State::Found).await;
+}
+
+#[tokio::test]
+async fn synthetic_keys_require_a_unique_matching_length_and_a_complete_inventory() {
+    let (_dir, b) = brain().await;
+    let r = request(2);
+    let key = preflight::file_key(r.kind, None, Some(1), Some(2));
+    b.db.upsert_release_facts(&facts(HASH, key, 2))
+        .await
+        .unwrap();
+    let mut base = inventory(&[1, 2]);
+    for f in &mut base.files {
+        f.file_idx = None;
+    }
+    let mut cases = Vec::new();
+    cases.push((base.clone(), State::Ready));
+    let mut repeated = base.clone();
+    repeated.files[0].byte_length = size(2);
+    cases.push((repeated, State::Found));
+    let mut wrong = base.clone();
+    wrong.files[1].file_path = "Story.S02E02.mkv".into();
+    cases.push((wrong, State::Waiting));
+    let mut duplicate = base.clone();
+    duplicate.files[0].file_path = "Story.S01E02.other.mkv".into();
+    cases.push((duplicate, State::Found));
+    let mut combined = base.clone();
+    combined.files[0].file_path = "Story.S01E01-E02.mkv".into();
+    cases.push((combined, State::Found));
+    let mut partial = base.clone();
+    partial.complete = false;
+    cases.push((partial, State::Found));
+    let mut unknown = base.clone();
+    unknown.cache = CacheAnswer::Unknown;
+    cases.push((unknown, State::Found));
+    let mut unavailable = base;
+    unavailable.cache = CacheAnswer::Unavailable;
+    cases.push((unavailable, State::Waiting));
+    for (inv, expected) in cases {
+        let mut o = observe(&b, &r, &[2], Mode::Copy).await.unwrap();
+        add(&b, &mut o, &r, HASH, &inv).await;
+        check(&b, &o, &r, Exact, expected).await;
+    }
+}
+
+#[tokio::test]
+async fn movies_reject_another_year_or_episode_collections_samples_and_camera_copies() {
+    let (_dir, b) = brain().await;
+    let r = request(0);
+    b.db.upsert_release_facts(&facts(HASH, 0, 0)).await.unwrap();
+    for wrong in [
+        "Different.2024.1080p.mkv",
+        "Story.1999.1080p.mkv",
+        "Story.S01E02.mkv",
+        "Story.2024.1080p.HDCAM.mkv",
+        "Story.2024.1080p.TS.x264.mkv",
+        "Samples/Story.2024.1080p.mkv",
+        "../Story.2024.1080p.mkv",
+    ] {
+        let mut inv = inventory(&[0]);
+        inv.files[0].file_path = wrong.into();
+        let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+        add(&b, &mut o, &r, HASH, &inv).await;
+        check(&b, &o, &r, Flexible, State::Waiting).await;
+    }
+    let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[0, 1])).await;
+    check(&b, &o, &r, Flexible, State::Waiting).await;
+}
+
+#[tokio::test]
+async fn native_cour_is_not_the_first_episodes_of_its_parent_show() {
+    let (_dir, b) = brain().await;
+    let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+    cour.episode_count = Some(3);
+    cour.status = Some(WorkStatus::Finished);
+    let work = b.db.create_work(&cour).await.unwrap();
+    let mut alias = EntityAlias::new("tmdb", "tv", "4321", work);
+    alias.span = Some(AliasSpan {
+        season: Some(1),
+        ep_start: Some(13),
+        ep_end: Some(15),
+        work_ep_start: Some(1),
+    });
+    b.db.upsert_alias(&alias).await.unwrap();
+    b.db.upsert_alias(&EntityAlias::new("anilist", "anime", "70001", work))
+        .await
+        .unwrap();
+    let mut r = request(2);
+    r.media_id = "al:70001".into();
+    r.kind = MediaKind::Anime;
+    r.work_id = Some(work);
+    r.unit = Some(2);
+    let t = Target::load(&b, &r).await.unwrap();
+    assert_eq!(coordinates(&t, 2), Some((1, 14)));
+    assert!(observe(&b, &r, &[1, 2], Mode::Season).await.is_err());
+    let mut o = observe(&b, &r, &[1, 2, 3], Mode::Season).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[1, 2, 3])).await;
+    assert!(o.files.is_empty());
+    add(&b, &mut o, &r, HASH, &inventory(&[13, 14, 15])).await;
+    assert_eq!(o.files.len(), 3);
+    for n in 13..=15 {
+        b.db.upsert_release_facts(&facts(HASH, i64::from(n), n))
+            .await
+            .unwrap();
+    }
+    let (_, hints) = check(&b, &o, &r, Exact, State::Ready).await;
+    assert!(hints[1].matches(&torrent(14, HASH)));
+    assert!(!hints[1].matches(&torrent(2, HASH)));
+    r.unit = Some(1);
+    assert!(observe(&b, &r, &[2], Mode::Copy).await.is_err());
+}
+
+mod plugin_components {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/plugin_components.rs"
+    ));
+}
+
+#[derive(Default)]
+struct RecordReads(Mutex<Vec<&'static str>>);
+
+impl HttpTransport for RecordReads {
+    fn send(
+        &self,
+        req: OutboundRequest,
+    ) -> BoxFuture<'static, std::result::Result<OutboundResponse, String>> {
+        let path = req.url.path();
+        let mut calls = self.0.lock().unwrap();
+        assert_eq!(req.method, "GET");
+        assert!(req.body.is_none());
+        let body = if path.ends_with("/stream/series/tt1004321:1:2.json") {
+            calls.push("anchor");
+            assert!(
+                req.headers
+                    .iter()
+                    .all(|(k, _)| k.eq_ignore_ascii_case("accept"))
+            );
+            json!({"streams":[{"name":"Torrentio\n1080p","title":"Story.S01.1080p.WEB-DL.H264.AAC-GRP\n👤 50 💾 5.0 GB",
+                  "infoHash": HASH }]})
+        } else if path.ends_with("/checkcached") {
+            let list = req.url.query_pairs().any(|(k, _)| k == "list_files");
+            assert!(req.url.query_pairs().any(|(k, v)| k == "hash" && v == HASH));
+            calls.push(if list { "inspect" } else { "cache" });
+            let files: Vec<_> = (1..=12)
+                .map(|n| json!({"name":name(n), "size": size(n)}))
+                .collect();
+            json!({"success":true,"data":{(HASH):{"files":files,"complete":true}}})
+        } else {
+            calls.push("unexpected");
+            panic!("no account, link, mutation or unrelated search is allowed");
+        };
+        Box::pin(async move {
+            Ok(OutboundResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn approved_wasm_only_reads_the_anchor_cache_and_inventory_once_for_twelve_episodes() {
+    let Some(scraper) = plugin_components::component("pack", "torrentio") else {
+        return;
+    };
+    let Some(debrid) = plugin_components::component("dist-test", "debrid-v2-fixture") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir(&cfg.plugins_dir).unwrap();
+    std::fs::copy(scraper, cfg.plugins_dir.join("torrentio.component.wasm")).unwrap();
+    std::fs::copy(
+        debrid,
+        cfg.plugins_dir.join("debrid-v2-fixture.component.wasm"),
+    )
+    .unwrap();
+    let recorder = Arc::new(RecordReads::default());
+    let b = Arc::new(
+        BrainState::new_with_plugin_transport(
+            cfg,
+            SecretConfig {
+                extra_slots: [("torbox".into(), "test-only".into())].into(),
+                ..Default::default()
+            },
+            recorder.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    b.db.register_device(&DeviceProfile::fire_tv_aftdct31("fire"))
+        .await
+        .unwrap();
+    let r = request(2);
+    let units: Vec<_> = (1..=12).collect();
+    for &n in &units {
+        let key = preflight::file_key(r.kind, None, Some(1), Some(n));
+        b.db.upsert_release_facts(&facts(HASH, key, n))
+            .await
+            .unwrap();
+    }
+    let o = observe(&b, &r, &units, Mode::Season).await.unwrap();
+    assert_eq!(*recorder.0.lock().unwrap(), ["anchor", "cache", "inspect"]);
+    for policy in [Exact, Balanced, Flexible] {
+        let (a, _) = check(&b, &o, &r, policy, State::Ready).await;
+        assert_eq!((a.found, a.total), (12, 12));
+    }
+    assert!(
+        b.db.fresh_debrid_cache_states(&[HASH.into()], Utc::now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(*recorder.0.lock().unwrap(), ["anchor", "cache", "inspect"]);
+    assert_eq!(
+        b.preflight.budget.available(),
+        b.preflight.budget.config().permits
+    );
+    // Background work may not consume a reserved slot or a provider in cooldown.
+    b.preflight
+        .budget
+        .penalize("torbox", std::time::Duration::from_secs(120));
+    let waiting = observe(&b, &r, &units, Mode::Season).await.unwrap();
+    check(&b, &waiting, &r, Flexible, State::Found).await;
+    assert_eq!(
+        *recorder.0.lock().unwrap(),
+        ["anchor", "cache", "inspect", "anchor"]
+    );
+}
+
+#[tokio::test]
+async fn a_quarantined_file_cannot_be_reinstated_by_new_sibling_evidence() {
+    use velvet_db::pins::PinFileReport;
+    use velvet_proto::{
+        WatchCut,
+        pins::{FileDefect, PinFile, PinFileState, PinSpec},
+    };
+    let (_dir, b) = brain().await;
+    let work =
+        b.db.create_work(&WorkRecord::new(
+            EntityKind::Series,
+            WorkDomain::Tv,
+            "Story",
+        ))
+        .await
+        .unwrap();
+    b.db.upsert_alias(&EntityAlias::new("tmdb", "tv", "4321", work))
+        .await
+        .unwrap();
+    let r = request(1);
+    let mut o = observe(&b, &r, &[1, 2, 3], Mode::Season).await.unwrap();
+    let inv = inventory(&[1, 2, 3]);
+    add(&b, &mut o, &r, HASH, &inv).await;
+    let pin_files = inv
+        .files
+        .iter()
+        .map(|f| PinFile {
+            file_idx: f.file_idx.unwrap(),
+            path_only: false,
+            file_path: f.file_path.clone(),
+            byte_length: f.byte_length,
+            provider_file_id: f.provider_file_id.clone(),
+            span: Some(pins::episode_span(&f.file_path).unwrap().0),
+            confidence: 1.,
+            state: PinFileState::Verified,
+        })
+        .collect();
+    let pin =
+        b.db.install_print_pin(
+            work,
+            None,
+            PinSpec {
+                cut: WatchCut::Default,
+                scope: Default::default(),
+                info_hash: HASH.into(),
+                provider_id: "torbox".into(),
+                release_group: None,
+                curation_tier: Default::default(),
+                numbering_scheme: Default::default(),
+            },
+            pin_files,
+        )
+        .await
+        .unwrap()
+        .pin;
+    for n in 1..=3 {
+        b.db.upsert_release_facts(&facts(HASH, i64::from(n), n))
+            .await
+            .unwrap();
+    }
+    check(&b, &o, &r, Exact, State::Ready).await;
+    b.db.quarantine_print_file(
+        work,
+        PinFileReport::Active {
+            cut: WatchCut::Default,
+            expected: pin.revision,
+            file_idx: 2,
+        },
+        FileDefect::CorruptContainer,
+    )
+    .await
+    .unwrap();
+    for policy in [Exact, Balanced, Flexible] {
+        let (a, _) = check(&b, &o, &r, policy, State::Found).await;
+        assert_eq!(a.found, 2);
+    }
+}
+
+#[tokio::test]
+async fn adapter_candidates_use_the_variant_revision_not_the_item_or_a_display_name() {
+    use velvet_db::adapters::{
+        AdapterItem, AdapterItemUpdate, AdapterScope, AdapterVariant, AdapterVariantUpdate,
+    };
+    let (_dir, b) = brain().await;
+    let adapter = "living-room";
+    let cfg = velvet_plugins::AdapterSecret {
+        kind: velvet_proto::AdapterKind::Jellyfin,
+        url: "https://fixture.invalid".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    b.adapters.replace_configs(&[(adapter.into(), cfg)].into());
+    let item = b.adapters.mint_item_uid(adapter, "item");
+    let variant = b.adapters.mint_variant_uid(adapter, "video", "movie-file");
+    let hash = adapters::variant_facts_hash(&variant, "revision-1");
+    let scope = AdapterScope {
+        adapter_id: adapter.into(),
+        kind: "jellyfin".into(),
+        server_id: None,
+        server_name: None,
+        server_version: None,
+        status: "ok".into(),
+        last_sync_at: Some(Utc::now().to_rfc3339()),
+        sync_ms: None,
+        item_count: 1,
+        matched_count: 1,
+        unmatched_count: 0,
+        libraries: vec![],
+        last_error: None,
+        scope_key: b.adapters.expected_scope_keys()[adapter].clone(),
+    };
+    let update = AdapterItemUpdate {
+        item: AdapterItem {
+            item_uid: item.clone(),
+            adapter_id: adapter.into(),
+            upstream_id: "item".into(),
+            parent_upstream_id: None,
+            media_kind: "movie".into(),
+            title: "Story".into(),
+            norm_title: "story".into(),
+            year: Some(2024),
+            overview: String::new(),
+            genres: vec![],
+            runtime_mins: None,
+            tmdb_id: Some(4321),
+            imdb_id: None,
+            tvdb_id: None,
+            work_id: None,
+            match_state: 1,
+            poster_path: None,
+            backdrop_path: None,
+            landscape_path: None,
+            clearlogo_path: None,
+            poster_has_title: false,
+            art_tag: None,
+            date_added: None,
+            missing_since: None,
+        },
+        units: vec![],
+        variants: vec![AdapterVariantUpdate {
+            variant: AdapterVariant {
+                variant_uid: variant.clone(),
+                item_uid: item.clone(),
+                adapter_id: adapter.into(),
+                locator_kind: "video".into(),
+                locator_value: "movie-file".into(),
+                filename: name(0),
+                container: Some("mkv".into()),
+                size_bytes: size(0) as i64,
+                duration_ms: Some(1_500_000),
+                bitrate_bps: None,
+                revision: "revision-1".into(),
+                facts_hash: hash.clone(),
+                missing_since: None,
+            },
+            sidecars: vec![],
+            facts: Some(facts(&hash, 0, 0)),
+        }],
+    };
+    b.db.publish_adapter_sync(
+        &scope,
+        &[update],
+        &HashSet::from([item]),
+        &HashSet::from([variant.clone()]),
+        true,
+    )
+    .await
+    .unwrap();
+    let r = request(0);
+    let o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    let (_, hints) = check(&b, &o, &r, Exact, State::Ready).await;
+    let mut c = b.adapter_candidates(&r).await.unwrap().pop().unwrap();
+    c.score = 1;
+    assert!(hints[0].matches(&c));
+    c.info_hash = Some(adapters::variant_facts_hash(&variant, "revision-2"));
+    assert!(!hints[0].matches(&c));
+    b.adapters.replace_configs(&Default::default());
+    let gone = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    check(&b, &gone, &r, Flexible, State::Waiting).await;
+}
+
+#[tokio::test]
+async fn future_and_conflicting_episode_coordinates_never_start_discovery() {
+    let (_dir, b) = brain().await;
+    let r = request(2);
+    b.db.kv_set(
+        "tmdb:tv:4321",
+        &json!({"seasons":[{"season_number":1,"episode_count":3}]}).to_string(),
+    )
+    .await
+    .unwrap();
+    b.db.kv_set(
+        "tmdb:tv:4321:s:1",
+        &json!({"episodes":[
+            {"episode_number":1, "air_date":"2020-01-01"},
+            {"episode_number":2, "air_date":"2099-01-01"}
+        ]})
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    assert!(observe(&b, &r, &[1, 2, 3], Mode::Season).await.is_err());
+    assert!(observe(&b, &r, &[2], Mode::Copy).await.is_err());
+    assert!(observe(&b, &request(1), &[1], Mode::Copy).await.is_ok());
+    let mut wrong = request(1);
+    wrong.ids.tmdb = Some(222);
+    assert!(observe(&b, &wrong, &[1], Mode::Copy).await.is_err());
+    let mut wrong = request(0);
+    wrong.media_id = "series:4321".into();
+    assert!(observe(&b, &wrong, &[0], Mode::Copy).await.is_err());
+    assert!(observe(&b, &request(0), &[0], Mode::Season).await.is_err());
+}
+
+#[tokio::test]
+async fn indexed_and_episode_facts_cannot_cancel_each_others_vetoes() {
+    let (_dir, b) = brain().await;
+    let r = request(1);
+    let mut o = observe(&b, &r, &[1, 2, 3, 4], Mode::Season).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[1, 2, 3, 4])).await;
+    add(&b, &mut o, &r, OTHER, &inventory(&[3])).await;
+    for unit in 1..=3 {
+        b.db.upsert_release_facts(&facts(HASH, i64::from(unit), unit))
+            .await
+            .unwrap();
+    }
+    b.db.upsert_release_facts(&facts(OTHER, 3, 3))
+        .await
+        .unwrap();
+    check(&b, &o, &r, Balanced, State::Ready).await;
+    let key = preflight::file_key(r.kind, None, Some(1), Some(3));
+    let mut bad = facts(HASH, key, 3);
+    bad.audio_tracks_json = r#"[{"track_idx":1,"codec":"aac","lang":"ita","channels":2}]"#.into();
+    b.db.upsert_release_facts(&bad).await.unwrap();
+    // File 3 has a viable substitute. A verified conflict in the first
+    // pack makes file 4 unsafe to extrapolate from files 1 and 2.
+    check(&b, &o, &r, Flexible, State::Found).await;
+    b.db.upsert_release_facts(&facts(HASH, 4, 4)).await.unwrap();
+    check(&b, &o, &r, Exact, State::Found).await;
+    let (_, hints) = check(&b, &o, &r, Balanced, State::Ready).await;
+    assert!(hints[2].matches(&torrent(3, OTHER)));
+    assert!(!hints[2].matches(&torrent(3, HASH)));
+}
