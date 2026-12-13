@@ -3219,6 +3219,32 @@ test("Profiles ignore older room revisions during startup and Resume, and accept
   assert.equal(node("title-sheet").open, false);
 });
 
+test("Profiles keep the HTTP-confirmed viewer through queued playback ticks and a shared Throw", async () => {
+  for (const revision of [undefined, 0, 18, 19]) {
+    const { remote, node, roster, sent } = profileFixture({
+      "POST /api/v1/throw/resolve": () => [200, { recognized: true, primary: GOT }],
+    }, { href: "http://127.0.0.1:7420/?throw=tt0111161" });
+    await remote.api.applyLocationIntent();
+    await remote.api.connect();
+    roster.active_id = ALEX.id;
+    if (revision !== undefined) roster.room_rev = revision === 0 ? 1 : 20;
+    const report = (room_rev, audience, name = TV.name) => remote.socket.receive({
+      type: "device_list", devices: [{ ...TV, room_rev, audience, name }],
+    });
+    report(revision === 0 ? 0 : 18, null);
+    await settle();
+    assert.equal(node("throw-card").dataset.state, "found");
+    report(revision ?? 18, null);
+    assert.equal(node("room-bar-audience").textContent, ALEX.name);
+    report(roster.room_rev || 19, ALEX_AUDIENCE, "Den");
+    await settle();
+    assert.equal(node("room-bar-room").textContent, "Den");
+    assert.equal(sent("/throw/resolve").length, 1);
+    assert.equal(node("throw-card").dataset.state, "found");
+    assert.equal(node("search-sheet").open, true);
+  }
+});
+
 test("Profiles refresh the active room roster on profiles_changed without replacing a draft or accepting an older read", async () => {
   let older;
   const { connect, remote, node, roster, sent } = profileFixture({
@@ -4228,6 +4254,40 @@ test("Release Radar reconciles an unsave across a reconnect that missed the Save
     assert.equal(node("radar-summary").textContent, reenrolled ? "Waiting" : "Off");
     assert.equal(node("title-saved-label").textContent, reenrolled ? "Saved" : "Save");
   }
+});
+
+test("Reconnect restores Saved when a phone saw its own removal but missed the new enrollment", async () => {
+  let finish;
+  const enrolled = { media_id: MATRIX.id, kind: "movie", mode: "copy", state: "ready", confidence: "confirmed" };
+  const { remote, node, connect, setRoom, sent } = profileFixture({
+    "GET /api/v1/media/movie%3A603": () => [200, { ...MATRIX, saved: true }],
+    "GET /api/v1/radar": () => [200, { items: [enrolled] }],
+    "GET /api/v1/feed/saved_all": () => [200, { items: [MATRIX] }],
+    "POST /api/v1/saved": () => new Promise((resolve) => {
+      finish = () => resolve([200, { saved: false, canonical_key: MATRIX.id }]);
+    }),
+  });
+  await connect();
+  await remote.api.loadFeed("saved_all");
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle();
+  node("title-saved").dispatch("click");
+  remote.socket.receive({ type: "saved_changed", media_id: MATRIX.id, saved: false });
+  assert.equal(node("browse-grid").children.length, 0);
+  remote.socket.listeners.get("close")();
+  await remote.api.connect();
+  remote.socket.listeners.get("open")();
+  setRoom(null);
+  await settle();
+  finish();
+  await settle();
+  assert.equal(node("radar-summary").textContent, "Confirmed");
+  assert.equal(node("title-saved-label").textContent, "Saved");
+  assert.equal(node("browse-grid").children.length, 1);
+  node("title-saved").dispatch("click");
+  assert.equal(sent("/saved").at(-1).body.saved, false);
+  finish();
+  await settle();
 });
 
 test("Saved ignores removed works in delayed first and appended pages while keeping siblings", async () => {

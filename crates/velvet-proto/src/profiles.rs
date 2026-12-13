@@ -74,6 +74,9 @@ pub struct Profiles {
     pub profiles: Vec<Profile>,
     pub active_id: String,
     pub default_id: String,
+    /// Same room snapshot as active_id. Absent when no room is selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_rev: Option<u64>,
 }
 
 #[cfg(test)]

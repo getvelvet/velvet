@@ -1069,14 +1069,19 @@
       // Room revisions restart with the Brain. Within one connection, equal
       // revisions still carry playback ticks, but older snapshots are stale.
       const roomRev = positiveInt(entry.room_rev) || 0;
-      if (!reconnected && roomRev < (devices.get(entry.device_id)?.roomRev || 0)) continue;
+      const prior = devices.get(entry.device_id);
+      if (!reconnected && roomRev < (prior?.roomRev || 0)) continue;
+      // Room selection always advances the revision. A playback tick at
+      // the old revision must not undo a viewer just confirmed over HTTP.
+      const keepViewer = !reconnected && entry.room_rev != null && prior?.roomRev === roomRev
+        && viewerIdFor(prior.audience) !== viewerIdFor(entry.audience);
       upsert(entry.device_id, {
         roomRev,
         name: entry.name || "TV",
         model: entry.model || "",
         online: entry.online === true,
         // The brain decays a TV's audience at 4 AM and when it sleeps.
-        audience: normalizeAudience(entry.audience),
+        audience: keepViewer ? prior.audience : normalizeAudience(entry.audience),
         ...(entry.profile && typeof entry.profile === "object" ? { profile: entry.profile } : {}),
         ...(entry.telemetry && typeof entry.telemetry === "object" ? { telemetry: entry.telemetry } : {}),
         ...(typeof entry.screen === "string" ? { screen: entry.screen } : {}),
@@ -1109,7 +1114,10 @@
     render();
     // A different viewer already cleared the rails and reloaded Browse.
     // In the same room we may have missed a Radar change while disconnected.
-    if (reconnected && epoch === profiles.epoch && (radar.supported || radar.pending || radar.error)) onRadarChanged();
+    if (reconnected && epoch === profiles.epoch) {
+      if (browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
+      if (radar.supported || radar.pending || radar.error) onRadarChanged();
+    }
     if (!profiles.device && !profiles.list && profiles.supported !== false && !profiles.failed) refreshProfiles();
     if (initialRoom === "devices") {
       initialRoom = "profiles";
@@ -4782,6 +4790,15 @@
     radar.pending = getJson("/api/v1/radar").then((data) => {
       if (serial !== radar.reading) return;
       if (!applyRadar(data)) radar.supported = false;
+      // Every monitored work is Saved. An intervening disconnect can hide
+      // its re-enrollment even if our own removal was acknowledged on WS.
+      const title = detail.title;
+      if (radar.supported && title && !title.saved && savedWrite?.observed !== null
+          && radarEntry(title.mediaId, title.workId)) {
+        detail.savedOverride = true;
+        title.saved = true;
+        renderTitleSaved();
+      }
     }).catch((err) => {
       if (serial !== radar.reading) return;
       if (isUnsupportedError(err)) radar.supported = false;
@@ -16735,7 +16752,10 @@
     profiles.supported = true;
     const device = activeDevice();
     const selected = profileById(data.active_id);
-    if (device && selected) device.audience = profileAudience(selected);
+    if (device && selected && (data.room_rev == null || data.room_rev >= (device.roomRev || 0))) {
+      device.audience = profileAudience(selected);
+      if (data.room_rev != null) device.roomRev = data.room_rev;
+    }
     syncViewer(data);
     renderRoomBar();
     renderProfilePreferences();

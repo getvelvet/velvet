@@ -265,10 +265,15 @@ async fn snapshot(state: &BrainState, device: Option<&str>) -> Result<Json<Profi
     let default_id = device
         .map(|d| viewer_for(&state.hub.default_audience(d)))
         .unwrap_or_else(|| EVERYONE.into());
+    let room = device.and_then(|d| state.hub.device(d));
     Ok(Json(Profiles {
         profiles,
         default_id,
-        active_id: active(state, device),
+        room_rev: room.as_ref().map(|d| d.room_rev),
+        active_id: room
+            .and_then(|d| d.audience)
+            .map(|audience| viewer_for(&audience))
+            .unwrap_or_else(|| EVERYONE.into()),
     }))
 }
 
@@ -1178,12 +1183,20 @@ mod tests {
             .error_for_status()
             .unwrap();
         assert_eq!(state.hub.audience("tv").viewer_id().unwrap(), EVERYONE);
-        post("profiles/select", set)
+        let before = state.hub.device("tv").unwrap().room_rev;
+        let selected = post("profiles/select", set)
             .send()
             .await
             .unwrap()
             .error_for_status()
+            .unwrap()
+            .json::<Profiles>()
+            .await
             .unwrap();
+        let room = state.hub.device("tv").unwrap();
+        assert!(room.room_rev > before);
+        assert_eq!(selected.room_rev, Some(room.room_rev));
+        assert_eq!(selected.active_id, *id);
         assert_eq!(state.hub.audience("tv").viewer_id().as_ref(), Some(id));
         let prefs = get("playback/prefs")
             .send()
