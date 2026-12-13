@@ -565,6 +565,66 @@ fn fresh_hints_require_a_playable_matching_file_never_only_the_pack() {
 }
 
 #[tokio::test]
+async fn unknown_tracks_do_not_hide_other_language_conflicts_in_radar_or_playback() {
+    use velvet_db::profiles::StoredProfile;
+    use velvet_proto::{PlaybackPrefs, profiles::Profile};
+
+    let (_dir, b) = brain().await;
+    for require_audio in [false, true] {
+        let mut file = disk(0);
+        let row = file.facts.as_mut().unwrap();
+        let mut r = request(0);
+        if require_audio {
+            r.preferred_audio_lang = Some("fr".into());
+            row.sub_tracks_json = r#"[{"track_idx":3,"codec":"srt","lang":"und"}]"#.into();
+        } else {
+            r.preferred_subtitle_lang = Some("fr".into());
+            row.audio_tracks_json =
+                r#"[{"track_idx":1,"codec":"aac","lang":"eng"},{"track_idx":2,"codec":"aac"}]"#
+                    .into();
+        }
+        publish(&b, &[file]).await;
+        let obs = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+        for policy in [Exact, Balanced, Flexible] {
+            let (assessment, _) = check(&b, &obs, &r, policy, State::Waiting).await;
+            assert_eq!(assessment.found, 0);
+            assert!(assessment.summary.contains("audio or subtitles"));
+
+            let profile = StoredProfile {
+                profile: Profile {
+                    source_matching: policy,
+                    ..Profile::everyone()
+                },
+                playback: PlaybackPrefs::default(),
+            }
+            .with_playback(PlaybackPrefs {
+                audio_lang: r
+                    .preferred_audio_lang
+                    .clone()
+                    .unwrap_or_else(|| "original".into()),
+                subtitle_lang: r
+                    .preferred_subtitle_lang
+                    .clone()
+                    .unwrap_or_else(|| "device_default".into()),
+                ..Default::default()
+            });
+            b.db.store_profile(&profile).await.unwrap();
+            let resolved = b.resolve_streams(r.clone()).await.unwrap();
+            assert!(resolved.auto_play.is_none());
+            assert_eq!(
+                resolved.candidates.len(),
+                1,
+                "manual choice remains available"
+            );
+            assert_eq!(
+                resolved.candidates[0].veto,
+                velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn verified_audio_subtitle_and_playback_vetoes_always_win_over_quality() {
     let (_dir, b) = brain().await;
     let mut r = request(0);

@@ -3646,23 +3646,17 @@ impl BrainState {
                 };
                 let lang_unfit = lang_unfit
                     || (fact_is_specific
-                        && verified_lang.is_some_and(|vl| {
-                            vl.complete
-                                && ((require_subtitles && !vl.has_target_sub)
-                                    || (require_audio
-                                        && room.audio_mode == velvet_ranker::AudioMode::Original
-                                        && !vl.has_preferred_audio)
-                                    || (kind == MediaKind::Anime
-                                        && request.audio_mode.is_some()
-                                        && truth.as_ref().is_some_and(|facts| {
-                                            !vl.satisfies(
-                                                &langs,
-                                                room.audio_mode,
-                                                facts,
-                                                (require_audio, require_subtitles),
-                                            )
-                                        })))
-                        }));
+                        && verified_lang
+                            .zip(truth.as_ref())
+                            .is_some_and(|(vl, facts)| {
+                                vl.conflicts(
+                                    &langs,
+                                    room.audio_mode,
+                                    facts.has_target_audio,
+                                    (require_audio, require_subtitles),
+                                    kind == MediaKind::Anime && request.audio_mode.is_some(),
+                                )
+                            }));
                 let curation = match hint.and_then(|h| h.curation.as_deref()) {
                     Some("best") => CurationTier::Best,
                     Some("alt") => CurationTier::Alt,

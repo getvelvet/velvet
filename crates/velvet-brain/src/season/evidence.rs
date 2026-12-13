@@ -42,7 +42,13 @@ fn fit(
         let (truth, tracks) =
             preflight::truth_and_language_from_facts(row, &ctx.langs, ctx.kind, true);
         let suitable = tracks.satisfies(&ctx.langs, ctx.room.audio_mode, &truth, ctx.required);
-        signals.lang_unfit = tracks.complete && !suitable;
+        signals.lang_unfit = tracks.conflicts(
+            &ctx.langs,
+            ctx.room.audio_mode,
+            truth.has_target_audio,
+            ctx.required,
+            true,
+        );
         likely = suitable
             && tracks.complete
             && truth.vcodec.is_some()

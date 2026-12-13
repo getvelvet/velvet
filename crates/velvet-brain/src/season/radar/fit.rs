@@ -143,7 +143,13 @@ fn score<'a>(
         measured = truth.height > 0
             && truth.vcodec.is_some()
             && matches!(truth.container, TruthContainer::Mkv | TruthContainer::Mp4);
-        signals.lang_unfit = tracks.complete && !tracks_fit;
+        signals.lang_unfit = tracks.conflicts(
+            &viewer.langs,
+            viewer.room.audio_mode,
+            truth.has_target_audio,
+            viewer.required,
+            true,
+        );
         if truth.verified_duration_secs != 0 {
             truth.verified_size_bytes = file.hint.bytes;
         }

@@ -767,6 +767,116 @@ fn automatic_shortlist(
     browser_shortlist(&constrained, screen, ffmpeg)
 }
 
+/// An automatic pick may be the first time we can inspect this file.
+/// Keep the saved requests distinct from playback defaults such as English
+/// subtitles or the film's original soundtrack.
+struct AutomaticTracks {
+    kind: MediaKind,
+    langs: crate::preflight::TrackLanguages,
+    mode: velvet_ranker::AudioMode,
+    required: (bool, bool),
+    enforce_mode: bool,
+}
+
+impl AutomaticTracks {
+    fn for_resolve(
+        mut request: StreamResolveRequest,
+        resolved: &velvet_proto::StreamResolveResponse,
+    ) -> Option<Self> {
+        let required = (
+            request.preferred_audio_lang.is_some(),
+            request.preferred_subtitle_lang.is_some(),
+        );
+        let enforce_mode = request.kind == MediaKind::Anime
+            && (request.audio_mode.is_some()
+                || required.0
+                || required.1
+                || matches!(
+                    resolved.audio_mode.as_deref(),
+                    Some("dub" | "dual" | "original")
+                ));
+        if !enforce_mode && !required.0 && !required.1 {
+            return None;
+        }
+        // The resolver has applied per-work and viewer mode preferences.
+        request.audio_mode.clone_from(&resolved.audio_mode);
+        let (room, langs) = BrainState::room_preferences(
+            &request,
+            resolved.original_language.as_deref(),
+            (0, false),
+        );
+        Some(Self {
+            kind: request.kind,
+            langs,
+            mode: room.audio_mode,
+            required,
+            enforce_mode,
+        })
+    }
+
+    async fn conflicts(
+        &self,
+        state: &BrainState,
+        source: &SourceRecord,
+        facts: &lanes::SourceFacts,
+    ) -> bool {
+        if !facts.tracks_complete {
+            return false;
+        }
+        let (mut tracks, target_audio) = crate::preflight::VerifiedLanguage::from_probe(
+            &facts.audio_tracks,
+            &facts.sub_tracks,
+            facts.tracks_complete,
+            &self.langs,
+            self.kind,
+        );
+        let conflict = |tracks: crate::preflight::VerifiedLanguage| {
+            tracks.conflicts(
+                &self.langs,
+                self.mode,
+                target_audio,
+                self.required,
+                self.enforce_mode,
+            )
+        };
+        if !conflict(tracks) {
+            return false;
+        }
+        // A sidecar can cover missing dialogue, never a missing soundtrack.
+        tracks.has_target_sub = true;
+        if conflict(tracks) {
+            return true;
+        }
+        let matches = |lang: Option<&str>| {
+            lang.and_then(crate::subtitles::normalize_lang_code)
+                .as_deref()
+                == Some(&self.langs.subtitle)
+        };
+        match source.origin() {
+            SourceOrigin::Local(local) => state
+                .db
+                .local_sidecars(&local.file.file_id)
+                .await
+                .is_ok_and(|subs| !subs.iter().any(|s| !s.forced && matches(s.lang.as_deref()))),
+            SourceOrigin::Adapter { source, .. } => state
+                .db
+                .adapter_sidecars(&source.variant_uid)
+                .await
+                .is_ok_and(|subs| !subs.iter().any(|s| !s.forced && matches(s.lang.as_deref()))),
+            SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => true,
+        }
+    }
+}
+
+fn no_matching_source() -> crate::http::ApiError {
+    crate::http::coded_error(
+        StatusCode::NOT_FOUND,
+        "NO_SOURCE",
+        "No confirmed source matches your profile.",
+        Some("Open Choose Source to pick a copy manually."),
+    )
+}
+
 pub(super) fn browser_shortlist(
     candidates: &[StreamCandidate],
     screen: &ScreenCaps,
@@ -1289,6 +1399,7 @@ async fn start_for_viewer(
 
     let mut skipped_heavy_for_form = false;
     let mut resolved_audio = None;
+    let mut automatic_tracks = None;
     let choices: Vec<CandidateChoice> = if let Some(stream_id) = explicit_stream_id {
         let mut targets = vec![(wire_media_id.as_str(), wire_season, wire_episode)];
         if rewritten_part {
@@ -1362,7 +1473,7 @@ async fn start_for_viewer(
             screen: Some(request.screen.clone()),
         };
         let resolved = match state
-            .resolve_streams_with_bitrate(resolve_req, Some(screen_bitrate))
+            .resolve_streams_with_bitrate(resolve_req.clone(), Some(screen_bitrate))
             .await
         {
             Ok(resp) => resp,
@@ -1370,6 +1481,7 @@ async fn start_for_viewer(
                 return crate::http::api_error(StatusCode::BAD_GATEWAY, err).into_response();
             }
         };
+        automatic_tracks = AutomaticTracks::for_resolve(resolve_req, &resolved);
         resolved_audio = resolved.preferred_audio_lang.clone();
         skipped_heavy_for_form = matches!(
             request.screen.form,
@@ -1378,16 +1490,17 @@ async fn start_for_viewer(
             .candidates
             .iter()
             .any(|c| c.cached && (c.veto & velvet_ranker::VETO_OVER_LINK) != 0);
-        if resolved.auto_play.is_none() && resolved.auto_fallback_indices.is_some() {
-            return crate::http::coded_error(
-                StatusCode::NOT_FOUND,
-                "NO_SOURCE",
-                "No confirmed source matches your profile.",
-                Some("Open Choose Source to pick a copy manually."),
-            )
-            .into_response();
+        let shortlist = automatic_shortlist(&resolved, &request.screen, env.ffmpeg);
+        if shortlist.is_empty()
+            && (resolved.auto_fallback_indices.is_some()
+                || resolved
+                    .candidates
+                    .iter()
+                    .any(|c| c.veto & velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO != 0))
+        {
+            return no_matching_source().into_response();
         }
-        automatic_shortlist(&resolved, &request.screen, env.ffmpeg)
+        shortlist
             .into_iter()
             .map(|c| {
                 let over_cap = (c.veto & velvet_ranker::VETO_OVER_LINK) != 0;
@@ -1451,6 +1564,7 @@ async fn start_for_viewer(
 
     let mut winner: Option<PlannedCandidate> = None;
     let mut fallback_handoff: Option<PlannedCandidate> = None;
+    let mut skipped_language_conflict = false;
     let mut last_error: Option<crate::http::ApiError> = None;
     let mut queue = SourceQueue::default();
 
@@ -1529,15 +1643,12 @@ async fn start_for_viewer(
         if !state.watch.upstream_allowed(&source).await {
             continue;
         }
-        state.watch.remember_source(source.clone());
         // One resolve per tap (`docs/AIOSTREAMS.md`, section 5). A stream
         // the brain relays from an addon has been paid for by now: the
         // resolve may have cost its owner an indexer download, and the next
-        // source of that addon would cost another. So it is the one this
-        // tap plays, whatever its probe says: a probe that runs out of
-        // time, or a print this browser cannot play, plans a hand-off to
-        // an external player with what is known. It never moves on to
-        // resolve another candidate.
+        // source of that addon would cost another. A timeout or browser
+        // incompatibility allows hand-off. A proven language conflict
+        // stops the queue without resolving another candidate.
         let relayed = source.addon_relay().is_some();
         let probed = if relayed {
             // With under a second left to answer in, no look is started.
@@ -1550,6 +1661,16 @@ async fn start_for_viewer(
         } else {
             crate::plans::probe_source(&state, &source).await
         };
+        if let (Some(requirements), Some(probe)) = (&automatic_tracks, &probed)
+            && requirements.conflicts(&state, &source, &probe.facts).await
+        {
+            skipped_language_conflict = true;
+            if relayed {
+                break;
+            }
+            continue;
+        }
+        state.watch.remember_source(source.clone());
         let facts = probed
             .as_deref()
             .map(|probe| track_hints.select_audio(probe));
@@ -1615,6 +1736,9 @@ async fn start_for_viewer(
     }
 
     let Some(mut chosen) = winner.or(fallback_handoff) else {
+        if skipped_language_conflict {
+            return no_matching_source().into_response();
+        }
         if let Some(err) = last_error {
             return err.into_response();
         }
@@ -2954,6 +3078,127 @@ mod tests {
         resolved.auto_play = None;
         assert!(picks(&resolved).is_empty());
         assert_eq!(resolved.candidates.len(), 3);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn watch_rechecks_probed_languages_before_accepting_an_automatic_source() {
+        use crate::season::radar::tests::{brain, request};
+        use velvet_db::profiles::StoredProfile;
+        use velvet_proto::{PlanMedia, PlaybackPrefs, profiles::Profile};
+
+        let (dir, state) = brain().await;
+        let media = dir.path().join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let fixture = crate::preflight::mp4::local_fixture(); // English AAC, no subtitles
+        for (height, sub) in [(1080, "fr.forced"), (720, "fr")] {
+            let stem = format!("Story.2024.{height}p.WEB-DL.H264 {{tmdb-4321}}");
+            std::fs::write(media.join(format!("{stem}.mp4")), &fixture).unwrap();
+            std::fs::write(media.join(format!("{stem}.{sub}.srt")), "Bonjour").unwrap();
+        }
+        state.scan_local_libraries().await.unwrap();
+        let files = state.db.local_inventory().await.unwrap();
+        assert_eq!(files.len(), 2);
+        // Make only the picture available at rank time. The real MP4 probe
+        // will be the first evidence of the language of either soundtrack.
+        for file in &files {
+            let key = (file.uid.clone(), 0);
+            let mut row = state
+                .db
+                .release_facts(std::slice::from_ref(&key))
+                .await
+                .unwrap()
+                .remove(&key)
+                .unwrap();
+            if file.rel_path.contains("1080p") {
+                row.height = Some(1080);
+                row.width = Some(1920);
+            }
+            row.evidence &= !crate::preflight::EVIDENCE_TRACKS_COMPLETE;
+            row.audio_tracks_json = "[]".into();
+            row.probed_at = chrono::Utc::now();
+            state.db.upsert_release_facts(&row).await.unwrap();
+        }
+        let profile = StoredProfile {
+            profile: Profile::everyone(),
+            playback: PlaybackPrefs::default(),
+        };
+        state
+            .db
+            .store_profile(&profile.clone().with_playback(PlaybackPrefs {
+                audio_lang: "fr".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let mut r = request(0);
+        r.device_id = None;
+        r.screen = Some(ScreenCaps {
+            audio_decode: vec!["aac".into()],
+            containers: vec!["mp4".into()],
+            max_height: Some(1080),
+            ..Default::default()
+        });
+        let start = |stream_id| {
+            let request = WatchStartRequest {
+                media: PlanMedia {
+                    media_id: r.media_id.clone(),
+                    kind: Some(r.kind),
+                    title: Some(r.title.clone()),
+                    year: r.year,
+                    ids: Some(r.ids.clone()),
+                    stream_id,
+                    ..Default::default()
+                },
+                screen: r.screen.clone().unwrap(),
+                ..Default::default()
+            };
+            Box::pin(start_watch(
+                State(state.clone()),
+                None,
+                None,
+                HeaderMap::new(),
+                Json(request),
+            ))
+        };
+        let ranked = state.resolve_streams(r.clone()).await.unwrap();
+        let first = ranked.auto_play.unwrap();
+        assert!(first.raw_title.contains("1080p"));
+        let denied = start(None).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(denied.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["code"], "NO_SOURCE");
+        assert!(error["hint"].as_str().unwrap().contains("Choose Source"));
+        assert_eq!(state.watch.session_count(), 0);
+        assert_eq!(start(Some(first.id)).await.status(), StatusCode::OK);
+
+        // The higher-ranked print has only forced signs. The next print's
+        // French sidecar covers full dialogue, so the queue can use it.
+        state
+            .db
+            .store_profile(&profile.with_playback(PlaybackPrefs {
+                subtitle_lang: "fr".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let ranked = state.resolve_streams(r.clone()).await.unwrap();
+        assert!(ranked.auto_play.unwrap().raw_title.contains("1080p"));
+        let response = start(None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let session: WatchSession = serde_json::from_slice(&body).unwrap();
+        let source = state
+            .watch
+            .session_source_by_playback_id(&session.playback_id)
+            .unwrap();
+        assert!(source.filename.unwrap().contains("720p"));
+        state.watch.shutdown().await;
     }
 
     #[test]

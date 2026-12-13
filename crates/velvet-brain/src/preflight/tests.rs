@@ -1258,6 +1258,58 @@ fn a_seekhead_with_an_unusable_entry_never_proves_cues_absent() {
 }
 
 #[test]
+fn language_conflicts_only_depend_on_tracks_that_can_satisfy_the_mode() {
+    use velvet_ranker::AudioMode::{DualPreferred, Dub, Original, Sub};
+    let langs = TrackLanguages {
+        audio: Some("fr".into()),
+        original: Some("ja".into()),
+        subtitle: "en".into(),
+    };
+    let original = audio(1, "aac", 2, Some("jpn"), false);
+    let unknown = audio(2, "aac", 2, None, false);
+    let signs = sub(3, "ass", "eng", true);
+    let unknown_sub = sub(4, "srt", "und", false);
+    let check = |row: &ReleaseFactsRow, mode, required, expected| {
+        let (truth, tracks) = truth_and_language_from_facts(row, &langs, MediaKind::Anime, true);
+        assert!(!tracks.complete);
+        assert_eq!(
+            tracks.conflicts(&langs, mode, truth.has_target_audio, required, true),
+            expected,
+            "{mode:?} {required:?} {tracks:?}"
+        );
+    };
+
+    // The untagged soundtrack might be a dub. It cannot supply dialogue subtitles.
+    let mut row = row_with(&[original.clone(), unknown], &[signs]);
+    check(&row, Dub, (true, false), false);
+    check(&row, Sub, (false, false), true);
+    check(&row, DualPreferred, (true, false), false);
+    check(&row, DualPreferred, (true, true), true);
+    row.audio_tracks_json = "malformed".into();
+    check(&row, Sub, (false, false), true);
+    row.evidence = 0;
+    check(&row, Sub, (false, true), false);
+
+    // The untagged subtitle could complete the original + subtitles fallback.
+    // A French commentary cannot fulfill a request for French audio.
+    let mut row = row_with(
+        &[original, audio(2, "aac", 2, Some("fra"), true)],
+        &[unknown_sub],
+    );
+    check(&row, Original, (true, false), true);
+    check(&row, Dub, (true, false), true);
+    check(&row, Sub, (false, true), false);
+    check(&row, DualPreferred, (true, false), false);
+    row.sub_tracks_json = "malformed".into();
+    check(&row, Dub, (false, false), true);
+    row.audio_tracks_json = r#"[{"track_idx":1,"codec":"aac","lang":"ita"}]"#.into();
+    check(&row, DualPreferred, (true, false), true);
+    check(&row, Sub, (false, false), true);
+    row.evidence = 0;
+    check(&row, Dub, (true, false), false);
+}
+
+#[test]
 fn undetermined_tracks_never_prove_a_target_track_is_missing() {
     let langs = TrackLanguages {
         subtitle: "en".into(),

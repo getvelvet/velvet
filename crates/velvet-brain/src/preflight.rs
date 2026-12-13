@@ -1254,6 +1254,17 @@ struct AudioEvidence {
     understood: bool,
 }
 
+impl AudioEvidence {
+    fn record(&mut self, lang: Option<&str>, langs: &TrackLanguages, target: &str) {
+        self.non_commentary_count += 1;
+        self.target |= lang == Some(target);
+        self.original |= lang.is_some() && lang == langs.original.as_deref();
+        self.preferred |= lang.is_some() && lang == langs.audio.as_deref();
+        self.understood |= self.preferred || lang == Some(&langs.subtitle);
+        self.undetermined |= lang.is_none();
+    }
+}
+
 #[derive(Default)]
 struct SubEvidence {
     undetermined: bool,
@@ -1262,13 +1273,26 @@ struct SubEvidence {
     styled: bool,
 }
 
-/// Viewer-perspective verified track language summary from a stored `release_facts` row.
+impl SubEvidence {
+    fn record(&mut self, lang: Option<&str>, forced: bool, target: &str) {
+        if forced {
+            self.signs |= lang == Some(target);
+        } else {
+            self.target |= lang == Some(target);
+            self.undetermined |= lang.is_none();
+        }
+    }
+}
+
+/// Viewer-perspective language evidence from stored facts or a fresh probe.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VerifiedLanguage {
-    /// True only when `EVIDENCE_TRACKS_COMPLETE` is set, both track JSON arrays decoded
-    /// cleanly, at least one non-commentary audio track was seen, and no undetermined track
-    /// could hide a missing preferred language.
+    /// Both inventories are conclusive. Required for a confirmed match.
     pub complete: bool,
+    /// Whether missing audio languages can be ruled out.
+    pub audio_complete: bool,
+    /// Whether the absence of a dialogue subtitle can be established.
+    pub subtitles_complete: bool,
     /// Non-commentary audio matching the viewer's explicitly requested audio language.
     pub has_preferred_audio: bool,
     /// Non-commentary audio matching a language the viewer understands (`audio` or `subtitle`).
@@ -1280,6 +1304,53 @@ pub struct VerifiedLanguage {
 }
 
 impl VerifiedLanguage {
+    fn from_evidence(
+        audio: &AudioEvidence,
+        subs: &SubEvidence,
+        audio_read: bool,
+        subtitles_read: bool,
+    ) -> Self {
+        let audio_complete = audio_read && audio.non_commentary_count > 0 && !audio.undetermined;
+        let subtitles_complete = subtitles_read && (!subs.undetermined || subs.target);
+        Self {
+            complete: audio_complete && subtitles_complete,
+            audio_complete,
+            subtitles_complete,
+            has_preferred_audio: audio.preferred,
+            has_understood_audio: audio.understood,
+            has_original_audio: audio.original,
+            has_target_sub: subs.target,
+        }
+    }
+
+    /// Apply the same tag, commentary and forced-track rules to a newly
+    /// resolved file. The second result is the mode's target audio (dub).
+    pub(crate) fn from_probe(
+        audio_tracks: &[AudioTrack],
+        sub_tracks: &[SubTrack],
+        tracks_complete: bool,
+        langs: &TrackLanguages,
+        kind: MediaKind,
+    ) -> (Self, bool) {
+        let target = langs.target_audio(kind);
+        let mut audio = AudioEvidence::default();
+        for track in audio_tracks.iter().filter(|t| !t.is_commentary) {
+            audio.record(lang_code(track.lang.as_deref()).as_deref(), langs, target);
+        }
+        let mut subs = SubEvidence::default();
+        for track in sub_tracks {
+            subs.record(
+                lang_code(track.lang.as_deref()).as_deref(),
+                track.is_forced,
+                &langs.subtitle,
+            );
+        }
+        (
+            Self::from_evidence(&audio, &subs, tracks_complete, tracks_complete),
+            audio.target,
+        )
+    }
+
     /// Use the same track requirements for a release check, a season plan
     /// and an automatic movie choice. Dub needs its target audio. Sub and
     /// Dual allow the original soundtrack with the requested subtitles.
@@ -1288,20 +1359,61 @@ impl VerifiedLanguage {
         langs: &TrackLanguages,
         mode: velvet_ranker::AudioMode,
         truth: &ContainerTruth,
+        required: (bool, bool),
+    ) -> bool {
+        self.meets(langs, mode, truth.has_target_audio, required, true)
+    }
+
+    /// Veto only if even a favorable interpretation of the unknown tracks
+    /// fails. Never use these possibilities as positive evidence for a match.
+    pub(crate) fn conflicts(
+        self,
+        langs: &TrackLanguages,
+        mode: velvet_ranker::AudioMode,
+        target_audio: bool,
+        required: (bool, bool),
+        enforce_mode: bool,
+    ) -> bool {
+        let possible = Self {
+            has_preferred_audio: self.has_preferred_audio || !self.audio_complete,
+            has_understood_audio: self.has_understood_audio || !self.audio_complete,
+            has_original_audio: self.has_original_audio || !self.audio_complete,
+            has_target_sub: self.has_target_sub || !self.subtitles_complete,
+            ..self
+        };
+        !possible.meets(
+            langs,
+            mode,
+            target_audio || !self.audio_complete,
+            required,
+            enforce_mode,
+        )
+    }
+
+    fn meets(
+        self,
+        langs: &TrackLanguages,
+        mode: velvet_ranker::AudioMode,
+        target_audio: bool,
         (audio, subtitles): (bool, bool),
+        enforce_mode: bool,
     ) -> bool {
         use velvet_ranker::AudioMode;
         if (audio && mode == AudioMode::Original && !self.has_preferred_audio)
+            || (audio && mode == AudioMode::Dub && !target_audio)
             || (subtitles && !self.has_target_sub)
         {
             return false;
         }
+        if !enforce_mode {
+            return true;
+        }
         let original = langs.original.is_none() || self.has_original_audio;
         match mode {
-            AudioMode::Dub => truth.has_target_audio,
+            AudioMode::Dub => target_audio,
             AudioMode::Sub => original && self.has_target_sub,
             AudioMode::DualPreferred => {
-                truth.has_target_audio || (self.has_original_audio && self.has_target_sub)
+                target_audio || (self.has_original_audio && self.has_target_sub)
             }
             AudioMode::Original if langs.audio.is_some() => self.has_preferred_audio,
             AudioMode::Original if langs.original.is_some() => {
@@ -1415,15 +1527,9 @@ pub fn truth_and_language_from_facts(
             if track.is_commentary {
                 return;
             }
-            audio.non_commentary_count += 1;
             let lang = lang_code(track.lang.as_ref().map(|s| s.0.as_ref()));
             let lang = lang.as_deref();
-            audio.target |= lang == Some(target_audio);
-            audio.original |= lang.is_some() && lang == original;
-            audio.preferred |= chosen.is_some() && lang == chosen;
-            audio.understood |=
-                (chosen.is_some() && lang == chosen) || lang == Some(langs.subtitle.as_str());
-            audio.undetermined |= lang.is_none();
+            audio.record(lang, langs, target_audio);
             let rank = match lang {
                 Some(_) if lang == primary => 4,
                 Some("en") if english_fallback => 3,
@@ -1499,17 +1605,10 @@ pub fn truth_and_language_from_facts(
         &row.sub_tracks_json,
         CompactTracks::sub,
         |subs: &mut SubEvidence, track| {
-            match lang_code(track.lang.as_ref().map(|s| s.0.as_ref())).as_deref() {
-                None if !track.is_forced => subs.undetermined = true,
-                Some(lang) if lang == langs.subtitle => {
-                    if track.is_forced {
-                        subs.signs = true; // Signs & Songs never cover the full dialogue.
-                    } else {
-                        subs.target = true;
-                        subs.styled |= SubCodec::parse(&track.codec.0) == SubCodec::Ass;
-                    }
-                }
-                _ => {}
+            let lang = lang_code(track.lang.as_ref().map(|s| s.0.as_ref()));
+            subs.record(lang.as_deref(), track.is_forced, &langs.subtitle);
+            if !track.is_forced && lang.as_deref() == Some(&langs.subtitle) {
+                subs.styled |= SubCodec::parse(&track.codec.0) == SubCodec::Ass;
             }
         },
     );
@@ -1529,18 +1628,9 @@ pub fn truth_and_language_from_facts(
     {
         truth.tracks_complete = false;
     }
-    let verified_lang = VerifiedLanguage {
-        complete: (row.evidence & EVIDENCE_TRACKS_COMPLETE != 0)
-            && audio_ok
-            && subs_ok
-            && audio.non_commentary_count > 0
-            && !audio.undetermined
-            && !(subs.undetermined && !subs.target),
-        has_preferred_audio: audio.preferred,
-        has_understood_audio: audio.understood,
-        has_original_audio: audio.original,
-        has_target_sub: subs.target,
-    };
+    let complete = row.evidence & EVIDENCE_TRACKS_COMPLETE != 0;
+    let verified_lang =
+        VerifiedLanguage::from_evidence(&audio, &subs, complete && audio_ok, complete && subs_ok);
     (truth, verified_lang)
 }
 
