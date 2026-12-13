@@ -20,9 +20,11 @@ one TV may still be waiting for a match on another.
 selected TV. Each named profile keeps its own progress, Saved titles, Radar,
 preferences and remembered prints across renames and restarts. Deleting it
 removes that data and leaves media intact. **Guest night** leaves history
-unchanged and turns off Saved and Radar. Brain keeps a temporary, random
-playback ID with no title or viewer attached. This keeps an older TV from
-adding Guest progress to the next viewer’s history after a restart.
+unchanged and turns off Saved and Radar. Brain keeps temporary markers
+without the title or viewer so late Guest updates stay out of personal
+history after a restart. If older TVs share an address and send progress
+without any IDs, Brain may skip those updates for up to 12 hours. Updating
+the TV apps lets Brain tell the sessions apart.
 
 Profiles have no PIN, parental controls or access restrictions. Anyone with
 access to the remote can switch viewers. Libraries and provider accounts are

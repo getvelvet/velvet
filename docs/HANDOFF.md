@@ -80,8 +80,11 @@ The room can use **Everyone**, a named profile with a stable `profile_id`, or **
   that session even past 4 AM. Browse follows the selected room. If the TV has switched viewers,
   select the session's viewer there before sending playback back.
 - Guest progress can renew or end a stream reservation. It never creates a bookmark or
-  history entry. Brain retains a temporary, title-free playback ID so a late report from
-  an older TV cannot enter the default viewer's history after a restart.
+  history entry. Brain retains a temporary playback ID and title-free markers derived
+  from the TV and, on open LAN, its network address. For 12 hours, Brain rejects
+  ambiguous legacy reports even across restarts. This can include anonymous updates
+  from another client at the same address. A new, identified personal play can still
+  establish a lease.
 - A phone sends the expected `viewer_id` with `play_media`. Brain checks the room before
   forwarding, and the TV checks it again after any pending profile switch.
 - A named viewer's progress moves only their own playhead. Personal `watch_progress` events
