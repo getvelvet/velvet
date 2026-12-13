@@ -11,9 +11,9 @@ use std::{
 use tokio::time::Instant;
 use uuid::Uuid;
 use velvet_db::pins::PinBindMode;
-use velvet_plugins::{ResolvedPlayback, SelectedFile, canonical_info_hash};
+use velvet_plugins::{FileSelector, ResolvedPlayback, SelectedFile, canonical_info_hash};
 use velvet_proto::{
-    StreamCandidate, StreamResolveRequest, WatchCut,
+    StreamCandidate, StreamResolveRequest, StreamResolveResponse, WatchCut,
     pins::{NumberingScheme, PinFile, PinHit, PinSpec},
 };
 
@@ -37,6 +37,7 @@ pub(super) struct Offer {
     name: Option<String>,
     group: Option<String>,
     hit: Option<PinHit>,
+    inspected: Option<PinFile>,
 }
 
 impl Offer {
@@ -49,6 +50,7 @@ impl Offer {
         c: &StreamCandidate,
         flight: Option<Uuid>,
     ) -> Self {
+        let inspected = evaluation.mapping.requested(&target).cloned();
         Self {
             ctx,
             target,
@@ -64,6 +66,7 @@ impl Offer {
                 !s.trim().is_empty() && s.len() <= 80 && !s.chars().any(char::is_control)
             }),
             hit: evaluation.hit.clone(),
+            inspected,
         }
     }
 
@@ -218,6 +221,26 @@ fn learning_hint(
 }
 
 impl Selection<'_> {
+    // Movies and Watch Here have no season ticket. Bind their Exact
+    // primary to the same fields the player echoes, never just a stream ID.
+    fn exact_key(&self, c: &StreamCandidate) -> String {
+        let scope = serde_json::json!([
+            self.device,
+            self.media,
+            self.season.or(self.episode.map(|_| 1)),
+            self.episode,
+            self.token,
+            c.id,
+            c.provider,
+            c.debrid_provider,
+            c.info_hash.as_deref().and_then(canonical_info_hash),
+            c.file_idx,
+            c.filename,
+            c.size_bytes,
+        ]);
+        crate::sha256_hex(scope.to_string().as_bytes())
+    }
+
     fn stale_hint(&self, token: &str, generation: u64) -> Option<()> {
         let (nonce, _) = token.strip_prefix("learn:")?.split_once(':')?;
         let c = self.candidate?;
@@ -273,6 +296,14 @@ pub(crate) struct Intent {
 impl Intent {
     pub(crate) fn hit(&self) -> Option<&PinHit> {
         self.offer.hit.as_ref()
+    }
+
+    pub(crate) fn work(&self) -> Option<i64> {
+        self.offer.target.work
+    }
+
+    pub(crate) fn inspected(&self) -> Option<&PinFile> {
+        self.offer.inspected.as_ref()
     }
 
     pub(crate) async fn bind(
@@ -353,9 +384,46 @@ struct Proof {
     until: Instant,
 }
 
+/// A verified automatic selection without a pin. Kept out of the ranked
+/// response cache, just like a season offer. It cannot bind or learn a pin.
+pub(crate) struct ExactOffer {
+    viewer: String,
+    key: String,
+    pack: Pack,
+    until: Instant,
+    pub work: Option<i64>,
+    pub selector: FileSelector,
+}
+
+impl ExactOffer {
+    pub(crate) fn provider(&self) -> &str {
+        &self.pack.provider
+    }
+
+    pub(crate) fn current(&self, state: &BrainState) -> bool {
+        self.pack.generation == state.plugins.provider_generation()
+            && self.until > Instant::now()
+            && state
+                .seasons
+                .plays
+                .exact
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry.viewer == self.viewer
+                        && entry.key == self.key
+                        && entry.pack == self.pack
+                        && entry.work == self.work
+                        && entry.selector == self.selector
+                })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Plays {
     offers: Mutex<VecDeque<(String, Instant, Arc<Offer>)>>,
+    exact: Mutex<VecDeque<Arc<ExactOffer>>>,
     proofs: Mutex<VecDeque<Proof>>,
     // Hold this gate across only the final local compare-and-set, never a
     // provider call. An evicted marker fails closed just like a later play.
@@ -386,6 +454,7 @@ impl Plays {
 
     pub(super) fn invalidate(&self) {
         self.offers.lock().unwrap().clear();
+        self.exact.lock().unwrap().clear();
         self.proofs.lock().unwrap().clear();
     }
 
@@ -400,9 +469,131 @@ impl Plays {
 }
 
 impl Seasons {
+    pub(crate) fn forget_exact(&self, viewer: &str) {
+        self.plays
+            .exact
+            .lock()
+            .unwrap()
+            .retain(|e| e.viewer != viewer);
+    }
+
+    pub(crate) fn remember_exact(
+        &self,
+        request: &StreamResolveRequest,
+        response: &StreamResolveResponse,
+        inspected: &[super::InspectedFile],
+        generation: u64,
+    ) {
+        let Some(c) = &response.auto_play else { return };
+        let (Some(provider), Some(hash)) = (
+            c.debrid_provider.as_ref(),
+            c.info_hash.as_deref().and_then(canonical_info_hash),
+        ) else {
+            return;
+        };
+        let mut rows = response.candidates.iter().enumerate().filter(|(_, row)| {
+            row.id == c.id
+                && row.provider == c.provider
+                && row.debrid_provider == c.debrid_provider
+                && row.info_hash == c.info_hash
+                && row.file_idx == c.file_idx
+                && row.filename == c.filename
+                && row.size_bytes == c.size_bytes
+        });
+        let Some((index, _)) = rows.next() else {
+            return;
+        };
+        let plan = response.season_plan.as_ref();
+        let source = plan.and_then(|p| p.sources.iter().find(|s| s.index == index));
+        if rows.next().is_some() || source.is_some_and(|s| s.remembered) || c.direct_url.is_some() {
+            // A remembered file must always take the revision-bound pin path.
+            return;
+        }
+        let file = inspected.iter().find(|file| file.index == index);
+        let path = file
+            .map(|f| f.path.clone())
+            .or_else(|| c.filename.as_deref().and_then(pins::normalize_path));
+        let bytes = file.map_or(c.size_bytes, |f| f.bytes);
+        if bytes == 0 || (c.file_idx.is_none() && path.is_none()) {
+            return;
+        }
+        let key = Selection {
+            device: request.device_id.as_deref(),
+            media: Some(&request.media_id),
+            season: request.season,
+            episode: request
+                .episode
+                .or_else(|| u16::try_from(request.unit?).ok()),
+            token: source.and_then(|s| s.choice.as_deref()),
+            ..Default::default()
+        }
+        .exact_key(c);
+        let viewer = velvet_db::viewer::current();
+        let mut offers = self.plays.exact.lock().unwrap();
+        offers.retain(|e| e.viewer != viewer || e.key != key);
+        offers.push_front(Arc::new(ExactOffer {
+            viewer,
+            key,
+            pack: Pack {
+                provider: provider.clone(),
+                hash,
+                generation,
+            },
+            until: Instant::now() + TTL,
+            work: plan.and_then(|p| p.work_id).or(request.work_id),
+            selector: FileSelector::Exact {
+                file_idx: c.file_idx,
+                provider_file_id: None,
+                // An indexed scraper may know only a basename. Verify it
+                // against the selected file without pretending it is a path.
+                file_path: path
+                    .filter(|p| file.is_some() || c.file_idx.is_none() || p.contains('/')),
+                byte_length: Some(bytes),
+            },
+        }));
+        offers.truncate(MAX_OFFERS);
+    }
+
+    pub(crate) fn exact_offer(
+        &self,
+        selection: &Selection<'_>,
+        generation: u64,
+    ) -> Option<Arc<ExactOffer>> {
+        let c = selection.candidate?;
+        let key = selection.exact_key(c);
+        let viewer = velvet_db::viewer::current();
+        self.plays
+            .exact
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| {
+                e.viewer == viewer
+                    && e.key == key
+                    && e.pack.generation == generation
+                    && e.until > Instant::now()
+                    && selection.stream.is_none_or(|id| id == c.id)
+                    && selection
+                        .hash
+                        .is_none_or(|h| canonical_info_hash(h).as_ref() == Some(&e.pack.hash))
+                    && selection.index.is_none_or(|i| Some(i) == c.file_idx)
+                    && selection
+                        .providers
+                        .iter()
+                        .flatten()
+                        .all(|p| *p == e.pack.provider)
+                    && !selection.direct
+                    && c.direct_url.is_none()
+            })
+            .cloned()
+    }
+
     pub(crate) fn lost(&self, provider: &str, hash: &str, generation: u64) {
         self.cache.forget(provider, hash, generation);
         self.plays.offers.lock().unwrap().retain(|(_, _, o)| {
+            o.pack.provider != provider || o.pack.hash != hash || o.pack.generation != generation
+        });
+        self.plays.exact.lock().unwrap().retain(|o| {
             o.pack.provider != provider || o.pack.hash != hash || o.pack.generation != generation
         });
         self.recent.lock().unwrap().clear();

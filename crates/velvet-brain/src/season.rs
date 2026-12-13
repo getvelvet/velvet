@@ -10,7 +10,7 @@ pub(crate) mod radar;
 mod scope;
 pub(crate) use diagnostics::routes;
 
-pub(crate) use play::{Intent, Measurement, Selection};
+pub(crate) use play::{ExactOffer, Intent, Measurement, Selection};
 
 use std::{
     collections::VecDeque,

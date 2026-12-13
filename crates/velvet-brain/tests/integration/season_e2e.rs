@@ -21,6 +21,7 @@ use velvet_proto::{
 const GAP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const FULL: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SHOW: &str = "series:4321";
+const MOVIE: &str = "Story.2024.1080p.WEB-DL.H264.mkv";
 const FIRST: &str = "screen-one";
 const OTHER: &str = "screen-two";
 
@@ -99,10 +100,12 @@ struct Provider {
     native_ids: AtomicBool,
     mismatched_id: AtomicBool,
     gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    resolve_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     down: AtomicBool,
     partial: AtomicBool,
     changed: AtomicBool,
     selected: Mutex<Option<(String, u64)>>,
+    selected_index: Mutex<Option<u32>>,
     paths: Mutex<Option<Vec<String>>>,
 }
 
@@ -114,7 +117,13 @@ impl HttpTransport for Provider {
         if req.method != "GET" {
             self.mutations.fetch_add(1, SeqCst);
         }
-        let body = if path.contains("/stream/series/") {
+        let body = if path.contains("/stream/movie/") {
+            self.scrapes.fetch_add(1, SeqCst);
+            json!({"streams":[{
+                "title":MOVIE, "infoHash":FULL, "fileIdx":7,
+                "behaviorHints":{"filename":MOVIE, "videoSize":bytes(0)}
+            }]})
+        } else if path.contains("/stream/series/") {
             self.scrapes.fetch_add(1, SeqCst);
             let candidate = |hash: &str, seeds: usize| {
                 let height = if hash == FULL && self.lower_quality.load(SeqCst) {
@@ -201,6 +210,7 @@ impl HttpTransport for Provider {
                 }
             });
             json!({"success":true,"data":{"selected_path":path, "size":size, "provider_file_id":id,
+                "selected_index": *self.selected_index.lock().unwrap(),
                 "only_exact":self.only_exact.load(SeqCst)}})
         } else if path.ends_with("/requestdl") {
             self.links.fetch_add(1, SeqCst);
@@ -210,6 +220,8 @@ impl HttpTransport for Provider {
         };
         let gate = if req.url.query_pairs().any(|(k, _)| k == "list_files") {
             self.gate.lock().unwrap().clone()
+        } else if path.ends_with("/requestdl") {
+            self.resolve_gate.lock().unwrap().clone()
         } else {
             None
         };
@@ -777,6 +789,237 @@ async fn stale_and_mismatched_play_requests_do_not_roll_to_a_different_resolver(
         assert_eq!(f.ok(&play).await["recorded"], true);
         assert!(f.pin().await.is_none());
     }
+}
+
+fn movie_request() -> Value {
+    json!({"kind":"movie","media_id":"movie:8542","title":"Story","year":2024,
+        "ids":{"tmdb":8542,"imdb":"tt1008542"},"original_language":"en"})
+}
+
+fn watch_movie(f: &Fixture) -> reqwest::RequestBuilder {
+    f.client.post(format!("{}/watch", f.root)).json(&json!({
+        "media":movie_request(),
+        "screen":{"form":"desktop","mse":true,"audio_decode":["aac"],"containers":["mp4"]},
+    }))
+}
+
+async fn assert_changed(response: reqwest::Response) {
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "PIN_CONFLICT");
+    assert!(body.get("direct_url").is_none());
+    assert!(body.get("playback_id").is_none());
+}
+
+#[tokio::test]
+async fn exact_movie_keeps_the_probed_index_across_tv_browser_and_heuristic_memo_hits() {
+    use velvet_proto::profiles::{Profile, SourceMatching};
+    let dir = tempfile::tempdir().unwrap();
+    let Some(f) = Fixture::open(dir.path()).await else {
+        return;
+    };
+    f.brain
+        .db
+        .store_profile(&velvet_db::profiles::StoredProfile {
+            profile: Profile {
+                source_matching: SourceMatching::Exact,
+                ..Profile::everyone()
+            },
+            playback: Default::default(),
+        })
+        .await
+        .unwrap();
+    let mut row = fact(0, "eng", "avc");
+    row.file_idx = 7;
+    f.brain.db.upsert_release_facts(&row).await.unwrap();
+    let mut request = movie_request();
+    request["device_id"] = json!(FIRST);
+    let list = f
+        .client
+        .post(format!("{}/streams/resolve", f.root))
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let c = &list["auto_play"];
+    assert_eq!(c["file_idx"], 7, "{list}");
+    assert_eq!(list["auto_fallback_indices"], json!([]));
+    let play = |candidate: &Value, manual: bool| {
+        f.client
+            .post(format!("{}/streams/play", f.root))
+            .json(&json!({
+                "media_id":request["media_id"], "device_id":FIRST, "candidate":candidate,
+                "stream_id":candidate["id"], "manual_choice":manual
+            }))
+            .send()
+    };
+    let p = &f.provider;
+    *p.selected.lock().unwrap() = Some((format!("Movies/{MOVIE}"), bytes(0)));
+    *p.selected_index.lock().unwrap() = Some(8);
+    let mut replaced = c.clone();
+    replaced["file_idx"] = json!(8);
+    assert_changed(play(&replaced, false).await.unwrap()).await;
+    assert_eq!(p.resolves.load(SeqCst), 0);
+    // A successful manual Best(7) link must not be used for Exact(7).
+    play(c, true).await.unwrap().error_for_status().unwrap();
+    assert_changed(play(c, false).await.unwrap()).await;
+    assert_changed(watch_movie(&f).send().await.unwrap()).await;
+    assert_eq!(p.resolves.load(SeqCst), 3);
+    assert_eq!(f.brain.watch.session_count(), 0);
+    // Require the selector itself, then reuse just the verified result.
+    advance(8).await;
+    p.only_exact.store(true, SeqCst);
+    *p.selected_index.lock().unwrap() = Some(7);
+    for _ in 0..2 {
+        play(c, false).await.unwrap().error_for_status().unwrap();
+    }
+    assert_eq!(p.resolves.load(SeqCst), 4);
+    assert_eq!(p.mutations.load(SeqCst), 0);
+}
+
+async fn report_from_another_viewer(f: &Fixture, work: i64, episode: u16, path: String) {
+    use velvet_proto::{
+        UnitKind,
+        pins::{FileDefect, PinFile, PinFileState, PinSpec, UnitSpan},
+    };
+    velvet_db::viewer::scope("viewer:reporter".into(), async {
+        let db = &f.brain.db;
+        let unit = u32::from(episode.max(1));
+        let pin = db
+            .install_print_pin(
+                work,
+                None,
+                PinSpec {
+                    cut: WatchCut::Default,
+                    scope: Default::default(),
+                    info_hash: FULL.into(),
+                    provider_id: "torbox".into(),
+                    release_group: None,
+                    curation_tier: Default::default(),
+                    numbering_scheme: Default::default(),
+                },
+                vec![PinFile {
+                    file_idx: 7,
+                    path_only: false,
+                    provider_file_id: None,
+                    file_path: path,
+                    byte_length: bytes(episode),
+                    confidence: 1.0,
+                    state: PinFileState::Verified,
+                    span: Some(UnitSpan {
+                        unit_kind: if episode == 0 {
+                            UnitKind::Film
+                        } else {
+                            UnitKind::Episode
+                        },
+                        season_num: (episode != 0).then_some(1),
+                        unit_start: unit,
+                        unit_end: unit,
+                    }),
+                }],
+            )
+            .await
+            .unwrap();
+        db.quarantine_print_file(
+            work,
+            velvet_db::pins::PinFileReport::Active {
+                cut: WatchCut::Default,
+                expected: pin.pin.revision,
+                file_idx: 7,
+            },
+            FileDefect::WrongContent,
+        )
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn queued_unbound_play_next_rechecks_other_viewers_defects_before_reusing_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(f) = Fixture::open(dir.path()).await else {
+        return;
+    };
+    let mut queued = f.picker(2, FIRST).await;
+    let c = &queued["auto_play"];
+    assert_eq!(c["info_hash"], FULL);
+    assert_eq!(source(&queued, FULL)["remembered"], false);
+    assert!(
+        source(&queued, FULL)["choice"]
+            .as_str()
+            .unwrap()
+            .starts_with("learn:")
+    );
+    f.start(&queued, FULL, 2, FIRST).await;
+    report_from_another_viewer(&f, f.work, 2, file(2)).await;
+    assert_changed(f.play(&queued, FULL, 2, FIRST).send().await.unwrap()).await;
+    // Old clients can also submit the same candidate without its learning offer.
+    assert_changed(
+        f.client
+            .post(format!("{}/streams/play", f.root))
+            .json(&json!({
+                "media_id":SHOW, "device_id":FIRST, "season":1, "episode":2, "candidate":c,
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    queued["auto_play"] = Value::Null; // Fixture::play now submits a manual pick.
+    f.start(&queued, FULL, 2, FIRST).await;
+    assert_eq!(f.provider.resolves.load(SeqCst), 1);
+    assert!(f.pin().await.is_none());
+    // The report names one file, not the whole season.
+    let sibling = f.picker(3, FIRST).await;
+    assert_eq!(sibling["auto_play"]["info_hash"], FULL);
+    f.start(&sibling, FULL, 3, FIRST).await;
+    assert_eq!(f.provider.resolves.load(SeqCst), 2);
+}
+
+#[tokio::test]
+async fn watch_here_rejects_a_file_quarantined_while_the_provider_was_resolving() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(f) = Fixture::open(dir.path()).await else {
+        return;
+    };
+    let db = &f.brain.db;
+    let work = db
+        .create_work(&WorkRecord::new(
+            EntityKind::Movie,
+            WorkDomain::Movie,
+            "Story",
+        ))
+        .await
+        .unwrap();
+    db.upsert_alias(&EntityAlias::new("tmdb", "movie", "8542", work))
+        .await
+        .unwrap();
+    let p = &f.provider;
+    let path = format!("Movies/{MOVIE}");
+    *p.selected.lock().unwrap() = Some((path.clone(), bytes(0)));
+    *p.selected_index.lock().unwrap() = Some(7);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *p.resolve_gate.lock().unwrap() = Some(gate.clone());
+    let watch = tokio::spawn(watch_movie(&f).send());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while p.links.load(SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    report_from_another_viewer(&f, work, 0, path).await;
+    gate.add_permits(1);
+    assert_changed(watch.await.unwrap().unwrap()).await;
+    assert_eq!(f.brain.watch.session_count(), 0);
+    assert_eq!(p.resolves.load(SeqCst), 1);
 }
 
 #[tokio::test]

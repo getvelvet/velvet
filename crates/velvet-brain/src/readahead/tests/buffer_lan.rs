@@ -301,9 +301,7 @@ async fn replacement_source_only_retires_the_same_tvs_reserve_on_main_play() {
         (
             Some("fixture".into()),
             hash.clone(),
-            None,
-            None,
-            None,
+            velvet_plugins::FileSelector::Best(None),
             true,
             state.plugins.provider_generation(),
         ),

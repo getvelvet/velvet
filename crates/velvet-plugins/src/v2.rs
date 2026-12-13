@@ -1150,7 +1150,7 @@ impl std::fmt::Display for DebridFailure {
 impl std::error::Error for DebridFailure {}
 
 /// How `resolve` picks a file. See the WIT `file-selector`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FileSelector {
     /// Exactly this file. Supply an index, a provider id, or both a path
     /// and byte length. Every supplied field must match.
@@ -1229,7 +1229,7 @@ impl FileSelector {
 
     /// For exact selectors: does the file the plugin reports match every
     /// field that was asked for?
-    pub(crate) fn verify(&self, selected: &SelectedFile) -> bool {
+    pub fn verify(&self, selected: &SelectedFile) -> bool {
         match self {
             Self::Exact {
                 file_idx,

@@ -431,6 +431,7 @@ async fn save(
             .await
             .map_err(unavailable)?;
         state.watch.end_viewer_sessions(&legacy).await;
+        state.seasons.forget_exact(&legacy);
         state.hub.replace_profile(&legacy, Some(&p));
     } else {
         if edit.legacy_name.is_some() {
@@ -445,6 +446,7 @@ async fn save(
     if !creating
         && (changed || p.audio_mode != previous_mode || p.source_matching != previous_matching)
     {
+        state.seasons.forget_exact(&p.id);
         state.reassess_radar(Some(&p.id)).await;
         state.prefetch.clear_resolve_cache();
     }
@@ -591,6 +593,7 @@ async fn delete(
         .await
         .map_err(unavailable)?;
     state.watch.end_viewer_sessions(&req.profile_id).await;
+    state.seasons.forget_exact(&req.profile_id);
     state.radar.forget(&req.profile_id);
     state.hub.replace_profile(&req.profile_id, None);
     state.hub.profiles_changed();

@@ -1855,7 +1855,9 @@ async fn subtitle_file_reply(
     Ok((StatusCode::OK, headers, Body::from(bytes)).into_response())
 }
 
+mod admission;
 mod season_play;
+pub(crate) use admission::Admission;
 
 #[derive(Debug, Deserialize)]
 struct StreamPlayRequest {
@@ -1930,6 +1932,7 @@ struct DebridPlay<'a> {
 }
 
 const TORBOX_MONTHLY_LIMIT: &str = "TorBox has reached its monthly download limit.";
+const EXACT_FILE_CHANGED: &str = "provider did not confirm the exact file";
 
 pub(crate) fn torbox_monthly_limit() -> ApiError {
     coded_error(
@@ -1956,6 +1959,18 @@ impl DebridPlay<'_> {
         state: &Arc<BrainState>,
         (season, episode): FileCoords,
     ) -> Result<PlayResolveResult, String> {
+        self.resolve_selector(
+            state,
+            velvet_plugins::FileSelector::heuristic(self.file_idx, season, episode),
+        )
+        .await
+    }
+
+    async fn resolve_selector(
+        &self,
+        state: &Arc<BrainState>,
+        selector: velvet_plugins::FileSelector,
+    ) -> Result<PlayResolveResult, String> {
         use crate::config::DebridIpPolicy;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut errors = Vec::new();
@@ -1979,13 +1994,11 @@ impl DebridPlay<'_> {
             let key = (
                 Some(provider.clone()),
                 crate::preflight::normalize_hash(self.hash),
-                self.file_idx,
-                season,
-                episode,
+                selector.clone(),
                 origin.is_lan(),
                 state.plugins.provider_generation(),
             );
-            let selector = velvet_plugins::FileSelector::heuristic(self.file_idx, season, episode);
+            let selector = selector.clone();
             // Remote single-IP resolves bypass the shared memo so distinct remote IPs
             // or unknown forwarded peers can never inherit another peer's URL, while
             // still running on a detached task so caller disconnect preserves provider
@@ -2034,6 +2047,43 @@ impl DebridPlay<'_> {
         }
         Err(errors.join("; "))
     }
+}
+
+/// TV and Watch Here apply one admission policy to unbound debrid plays.
+/// A verified Exact file has one supplier and no episode-coordinate retries.
+async fn resolve_debrid_choice(
+    state: &Arc<BrainState>,
+    request: crate::season::Selection<'_>,
+    intent: Option<&crate::season::Intent>,
+    hash: &str,
+    origin: crate::debrid_play::RouteOrigin,
+    work: Option<i64>,
+    default_cut: bool,
+) -> Result<(PlayResolveResult, Admission), ApiError> {
+    let mut admission =
+        Admission::prepare(state, &request, intent, hash, work, default_cut).await?;
+    let result = if let Some(offer) = &admission.exact {
+        let play = DebridPlay {
+            providers: vec![offer.provider().to_owned()],
+            hash,
+            file_idx: None,
+            origin,
+        };
+        play.resolve_selector(state, offer.selector.clone()).await
+    } else {
+        resolve_heuristic(state, &request, hash, origin).await
+    };
+    let resolved = result.map_err(|err| {
+        if err.contains(TORBOX_MONTHLY_LIMIT) {
+            torbox_monthly_limit()
+        } else if admission.exact.is_some() && err == EXACT_FILE_CHANGED {
+            season_play::changed()
+        } else {
+            api_error(StatusCode::BAD_GATEWAY, err)
+        }
+    })?;
+    admission.served(state, &request, &resolved.0).await?;
+    Ok((resolved, admission))
 }
 
 /// Resolve on one provider under its own budget. Failures leave other
@@ -2098,6 +2148,13 @@ async fn resolve_debrid_budgeted(
     match outcome.result {
         Ok(playback) => Ok((playback, cleanup)),
         Err(_) if meter.monthly_limit => Err(TORBOX_MONTHLY_LIMIT.into()),
+        Err(
+            DebridFailure::SelectionMismatch
+            | DebridFailure::NoMatchingFile
+            | DebridFailure::Unsupported,
+        ) if matches!(selector, velvet_plugins::FileSelector::Exact { .. }) => {
+            Err(EXACT_FILE_CHANGED.into())
+        }
         Err(_) => Err(format!("{provider}: {}", message.unwrap_or_default())),
     }
 }
@@ -2727,16 +2784,19 @@ async fn play_stream_inner(
             addon_lease: None,
         });
     }
-    let explicit_provider = request.debrid_id.take().or(request.debrid_provider.take());
+    let explicit_provider = request
+        .debrid_id
+        .as_deref()
+        .or(request.debrid_provider.as_deref());
     let file_idx = request
         .file_idx
         .or_else(|| candidate.as_ref().and_then(|candidate| candidate.file_idx));
-    let direct_url = request.direct_url.take().or_else(|| {
+    let direct_url = request.direct_url.as_ref().or_else(|| {
         candidate
             .as_ref()
-            .and_then(|candidate| candidate.direct_url.clone())
+            .and_then(|candidate| candidate.direct_url.as_ref())
     });
-    let info_hash = request.info_hash.take().or_else(|| {
+    let info_hash = request.info_hash.clone().or_else(|| {
         candidate
             .as_ref()
             .and_then(|candidate| candidate.info_hash.clone())
@@ -2762,7 +2822,7 @@ async fn play_stream_inner(
         ));
     };
 
-    let missing_key = match explicit_provider.as_deref() {
+    let missing_key = match explicit_provider {
         Some(slot)
             if velvet_plugins::KNOWN_SLOTS
                 .iter()
@@ -2802,22 +2862,14 @@ async fn play_stream_inner(
             None
         }
     });
-    // Native `al:` / `work:` episodes are work-relative (cour-local): always normalize
-    // season to `Some(1)` for debrid file matching so synthetic spine part indices (`S02E01`)
-    // never miss a cour-relative `S01E01` file inside a pack.
-    let req_season = if is_native_media {
-        req_episode.map(|_| 1)
-    } else {
-        request.season
-    };
+    let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
+    let origin = crate::debrid_play::RouteOrigin::from_peer(lan, peer);
     if let Some(hit) = request
         .season_intent
         .as_ref()
         .and_then(|intent| intent.hit())
         .cloned()
     {
-        let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
-        let origin = crate::debrid_play::RouteOrigin::from_peer(lan, peer);
         let (resolved, cleanup) = season_play::exact(&state, &hit, origin).await?;
         let played = finish_debrid_play(
             state,
@@ -2839,119 +2891,18 @@ async fn play_stream_inner(
         }
         return Ok(played);
     }
-    // Native cours linked to a TMDb show: a torrent's files follow either the
-    // show's numbering (found by an IMDb/TMDb-numbered scraper, e.g. Frieren
-    // cour 2 E2 = S01E30 in a S01E01..S01E38 pack) or the cour's own (a SeaDex
-    // or Nyaa find). The resolve recorded which; try that first, then the other.
-    let native_plan: Vec<FileCoords> = match (request.media_id.as_deref(), req_episode) {
-        (Some(media_id), Some(unit)) if is_native_media => {
-            let local = (Some(1u16), Some(unit));
-            let (primary_show, tmdb_span) = match state.native_show_coords(media_id, unit).await {
-                Some(((ps, pe), Some((ts, te)))) => {
-                    (Some((Some(ps), Some(pe))), Some((Some(ts), Some(te))))
-                }
-                Some(((ps, pe), None)) => (Some((Some(ps), Some(pe))), None),
-                None => (None, None),
-            };
-            let recorded = state
-                .preflight
-                .native_numbering(media_id, unit, &info_hash)
-                .map(|n| ((Some(n.season), Some(n.episode)), n.show_first));
-            native_file_plan(local, recorded, primary_show, tmdb_span)
-        }
-        _ => Vec::new(),
-    };
-    let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
-    let origin = crate::debrid_play::RouteOrigin::from_peer(lan, peer);
-    let mapped_fut = async {
-        match (request.media_id.as_deref(), req_season, req_episode) {
-            // Native `al:` / `work:` episodes follow `native_plan` instead.
-            _ if is_native_media => None,
-            // Found by the TMDb-numbered retry: its files follow TMDb's numbering.
-            (Some(media_id), Some(s), Some(e))
-                if state.preflight.is_tmdb_numbered(media_id, s, e, &info_hash) =>
-            {
-                None
-            }
-            (Some(media_id), Some(s), Some(e)) if !media_id.starts_with("movie:") => {
-                let (imdb, tmdb) = state.imdb_and_tmdb_for_media(media_id).await;
-                Some(crate::episode_map::resolve_episode(&state, imdb.as_deref(), tmdb, s, e).await)
-            }
-            _ => None,
-        }
-    };
-    let had_explicit_provider = explicit_provider.is_some();
-    let providers_fut = async {
-        match explicit_provider {
-            Some(provider) => vec![provider],
-            None => {
-                crate::debrid_play::provider_order(
-                    &state,
-                    &info_hash,
-                    candidate
-                        .as_ref()
-                        .and_then(|item| item.debrid_provider.as_deref()),
-                    lan,
-                )
-                .await
-            }
-        }
-    };
-    let (mapped, mut providers) = tokio::join!(mapped_fut, providers_fut);
-    if !had_explicit_provider && providers.is_empty() && mapped.is_some() {
-        providers = crate::debrid_play::provider_order(
-            &state,
-            &info_hash,
-            candidate
-                .as_ref()
-                .and_then(|item| item.debrid_provider.as_deref()),
-            lan,
-        )
-        .await;
-    }
-    let (play_season, play_episode) = match (mapped, native_plan.first()) {
-        (Some(m), _) => (Some(m.season), Some(m.episode)),
-        (None, Some(&first)) => first,
-        (None, None) => (req_season, req_episode),
-    };
-    let play = DebridPlay {
-        providers,
-        hash: &info_hash,
-        file_idx,
+    let mut selection = season_play::selection(&request, device_id.as_deref());
+    selection.episode = req_episode;
+    let (resolved, _) = Box::pin(resolve_debrid_choice(
+        &state,
+        selection,
+        request.season_intent.as_ref(),
+        &info_hash,
         origin,
-    };
-    let mut result = play.resolve(&state, (play_season, play_episode)).await;
-    if let (Err(err), Some(m)) = (&result, mapped)
-        && m.remapped
-        && err.to_string().contains("no file matches")
-    {
-        // Anime batch packs sometimes use absolute numbering (e.g. "- 59") or TMDb's S01E59;
-        // retry with absolute episode then original TMDb coordinates before failing.
-        if let Some(abs_ep) = m.absolute {
-            result = play.resolve(&state, (None, Some(abs_ep))).await;
-        }
-        if let Err(err2) = &result
-            && err2.contains("no file matches")
-        {
-            result = play
-                .resolve(&state, (request.season, request.episode))
-                .await;
-        }
-    }
-    for &(season, episode) in native_plan.iter().skip(1) {
-        let Err(err) = &result else { break };
-        if !err.contains("no file matches") {
-            break;
-        }
-        result = play.resolve(&state, (season, episode)).await;
-    }
-    let resolved = result.map_err(|err| {
-        if err.contains(TORBOX_MONTHLY_LIMIT) {
-            torbox_monthly_limit()
-        } else {
-            api_error(StatusCode::BAD_GATEWAY, err)
-        }
-    })?;
+        None,
+        request.cut.as_deref().is_none_or(|cut| cut == "default"),
+    ))
+    .await?;
     finish_debrid_play(
         state,
         headers,
@@ -2967,6 +2918,117 @@ async fn play_stream_inner(
         None,
     )
     .await
+}
+
+async fn resolve_heuristic(
+    state: &Arc<BrainState>,
+    request: &crate::season::Selection<'_>,
+    info_hash: &str,
+    origin: crate::debrid_play::RouteOrigin,
+) -> Result<PlayResolveResult, String> {
+    let explicit_provider = request.providers[0].or(request.providers[1]);
+    let candidate_provider = request.candidate.and_then(|c| c.debrid_provider.as_deref());
+    let file_idx = request.index.or_else(|| request.candidate?.file_idx);
+    let is_native_media = request
+        .media
+        .is_some_and(|m| crate::parse_work_id(m).is_some() || crate::parse_anilist_id(m).is_some());
+    let req_episode = request.episode;
+    // Native episodes are work-relative. Never let a spine part index
+    // such as S02E01 miss the cour-relative S01E01 inside a pack.
+    let req_season = if is_native_media {
+        req_episode.map(|_| 1)
+    } else {
+        request.season
+    };
+    // Native cours linked to a TMDb show: a torrent's files follow either the
+    // show's numbering (found by an IMDb/TMDb-numbered scraper, e.g. Frieren
+    // cour 2 E2 = S01E30 in a S01E01..S01E38 pack) or the cour's own (a SeaDex
+    // or Nyaa find). The resolve recorded which; try that first, then the other.
+    let native_plan: Vec<FileCoords> = match (request.media, req_episode) {
+        (Some(media_id), Some(unit)) if is_native_media => {
+            let local = (Some(1u16), Some(unit));
+            let (primary_show, tmdb_span) = match state.native_show_coords(media_id, unit).await {
+                Some(((ps, pe), Some((ts, te)))) => {
+                    (Some((Some(ps), Some(pe))), Some((Some(ts), Some(te))))
+                }
+                Some(((ps, pe), None)) => (Some((Some(ps), Some(pe))), None),
+                None => (None, None),
+            };
+            let recorded = state
+                .preflight
+                .native_numbering(media_id, unit, info_hash)
+                .map(|n| ((Some(n.season), Some(n.episode)), n.show_first));
+            native_file_plan(local, recorded, primary_show, tmdb_span)
+        }
+        _ => Vec::new(),
+    };
+    let lan = origin.is_lan();
+    let mapped_fut = async {
+        match (request.media, req_season, req_episode) {
+            // Native `al:` / `work:` episodes follow `native_plan` instead.
+            _ if is_native_media => None,
+            // Found by the TMDb-numbered retry: its files follow TMDb's numbering.
+            (Some(media_id), Some(s), Some(e))
+                if state.preflight.is_tmdb_numbered(media_id, s, e, info_hash) =>
+            {
+                None
+            }
+            (Some(media_id), Some(s), Some(e)) if !media_id.starts_with("movie:") => {
+                let (imdb, tmdb) = state.imdb_and_tmdb_for_media(media_id).await;
+                Some(crate::episode_map::resolve_episode(state, imdb.as_deref(), tmdb, s, e).await)
+            }
+            _ => None,
+        }
+    };
+    let had_explicit_provider = explicit_provider.is_some();
+    let providers_fut = async {
+        match explicit_provider {
+            Some(provider) => vec![provider.to_owned()],
+            None => {
+                crate::debrid_play::provider_order(state, info_hash, candidate_provider, lan).await
+            }
+        }
+    };
+    let (mapped, mut providers) = tokio::join!(mapped_fut, providers_fut);
+    if !had_explicit_provider && providers.is_empty() && mapped.is_some() {
+        providers =
+            crate::debrid_play::provider_order(state, info_hash, candidate_provider, lan).await;
+    }
+    let (play_season, play_episode) = match (mapped, native_plan.first()) {
+        (Some(m), _) => (Some(m.season), Some(m.episode)),
+        (None, Some(&first)) => first,
+        (None, None) => (req_season, req_episode),
+    };
+    let play = DebridPlay {
+        providers,
+        hash: info_hash,
+        file_idx,
+        origin,
+    };
+    let mut result = play.resolve(state, (play_season, play_episode)).await;
+    if let (Err(err), Some(m)) = (&result, mapped)
+        && m.remapped
+        && err.contains("no file matches")
+    {
+        // Anime batch packs sometimes use absolute numbering (e.g. "- 59") or TMDb's S01E59;
+        // retry with absolute episode then original TMDb coordinates before failing.
+        if let Some(abs_ep) = m.absolute {
+            result = play.resolve(state, (None, Some(abs_ep))).await;
+        }
+        if let Err(err2) = &result
+            && err2.contains("no file matches")
+        {
+            result = play.resolve(state, (request.season, request.episode)).await;
+        }
+    }
+    for &(season, episode) in native_plan.iter().skip(1) {
+        let Err(err) = &result else { break };
+        if !err.contains("no file matches") {
+            break;
+        }
+        result = play.resolve(state, (season, episode)).await;
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3198,8 +3260,15 @@ fn adapter_resolved_source(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum WatchChoice {
+    Manual,
+    Automatic(Option<i64>),
+}
+
 /// A server-resolved source for `POST /api/v1/watch` (no playhead lease acquired yet).
 pub(crate) struct WatchResolvedSource {
+    pub(crate) admission: Admission,
     pub(crate) source: crate::playhead::ResolvedSource,
     pub(crate) reservation: Option<crate::debrid_play::Reservation>,
     /// For a stream the brain relays from an addon: the hold this press
@@ -3240,9 +3309,11 @@ pub(crate) async fn resolve_candidate_for_watch(
     media_id: &str,
     season: Option<u16>,
     episode: Option<u16>,
+    choice: WatchChoice,
 ) -> Result<WatchResolvedSource, WatchResolveError> {
     if let Some(local) = resolve_local_play(state, stream_id, candidate, None).await? {
         return Ok(WatchResolvedSource {
+            admission: Admission::default(),
             source: local_resolved_source(local),
             reservation: None,
             addon_hold: None,
@@ -3250,6 +3321,7 @@ pub(crate) async fn resolve_candidate_for_watch(
     }
     if let Some(adapter_src) = resolve_adapter_play(state, stream_id, candidate).await? {
         return Ok(WatchResolvedSource {
+            admission: Admission::default(),
             source: adapter_resolved_source(state, adapter_src),
             reservation: None,
             addon_hold: None,
@@ -3291,6 +3363,7 @@ pub(crate) async fn resolve_candidate_for_watch(
                     return Err(refused(ended));
                 }
                 return Ok(WatchResolvedSource {
+                    admission: Admission::default(),
                     source: crate::playhead::ResolvedSource {
                         filename: relay.filename().map(str::to_owned),
                         size_bytes: Some(relay.size().get()),
@@ -3307,6 +3380,7 @@ pub(crate) async fn resolve_candidate_for_watch(
             }
         };
         return Ok(WatchResolvedSource {
+            admission: Admission::default(),
             source: crate::playhead::ResolvedSource {
                 origin: crate::watch::SourceOrigin::Http {
                     url: playback.direct_url,
@@ -3347,6 +3421,7 @@ pub(crate) async fn resolve_candidate_for_watch(
             .filter(|u| !u.is_empty())
         {
             return Ok(WatchResolvedSource {
+                admission: Admission::default(),
                 source: crate::playhead::ResolvedSource {
                     origin: crate::watch::SourceOrigin::Http {
                         url: direct_url.to_string(),
@@ -3385,89 +3460,29 @@ pub(crate) async fn resolve_candidate_for_watch(
         .into());
     }
 
-    let is_native_media =
-        crate::parse_work_id(media_id).is_some() || crate::parse_anilist_id(media_id).is_some();
-    let req_season = if is_native_media {
-        episode.map(|_| 1)
-    } else {
-        season
+    // Watch Here always fetches upstream bytes from Brain's own egress.
+    let request = crate::season::Selection {
+        manual: matches!(choice, WatchChoice::Manual),
+        candidate: Some(candidate),
+        media: Some(media_id),
+        season,
+        episode,
+        ..Default::default()
     };
-    let native_plan: Vec<FileCoords> = match episode {
-        Some(unit) if is_native_media => {
-            let local = (Some(1u16), Some(unit));
-            let (primary_show, tmdb_span) = match state.native_show_coords(media_id, unit).await {
-                Some(((ps, pe), Some((ts, te)))) => {
-                    (Some((Some(ps), Some(pe))), Some((Some(ts), Some(te))))
-                }
-                Some(((ps, pe), None)) => (Some((Some(ps), Some(pe))), None),
-                None => (None, None),
-            };
-            let recorded = state
-                .preflight
-                .native_numbering(media_id, unit, info_hash)
-                .map(|n| ((Some(n.season), Some(n.episode)), n.show_first));
-            native_file_plan(local, recorded, primary_show, tmdb_span)
-        }
-        _ => Vec::new(),
+    let work = match choice {
+        WatchChoice::Manual => None,
+        WatchChoice::Automatic(work) => work,
     };
-    let mapped = match (req_season, episode) {
-        _ if is_native_media => None,
-        (Some(s), Some(e)) if state.preflight.is_tmdb_numbered(media_id, s, e, info_hash) => None,
-        (Some(s), Some(e)) if !media_id.starts_with("movie:") => {
-            let (imdb, tmdb) = state.imdb_and_tmdb_for_media(media_id).await;
-            Some(crate::episode_map::resolve_episode(state, imdb.as_deref(), tmdb, s, e).await)
-        }
-        _ => None,
-    };
-    let (play_season, play_episode) = match (mapped, native_plan.first()) {
-        (Some(m), _) => (Some(m.season), Some(m.episode)),
-        (None, Some(&first)) => first,
-        (None, None) => (req_season, episode),
-    };
-
-    // Watch Here always fetches upstream bytes from Brain's own egress (DirectVia::Brain or
-    // loopback ffmpeg), so debrid single-IP routing uses RouteOrigin::Lan.
-    let providers = crate::debrid_play::provider_order(
+    let ((playback, _, reservation, pending_created), admission) = Box::pin(resolve_debrid_choice(
         state,
+        request,
+        None,
         info_hash,
-        candidate.debrid_provider.as_deref(),
+        crate::debrid_play::RouteOrigin::Lan,
+        work,
         true,
-    )
-    .await;
-    let play = DebridPlay {
-        providers,
-        hash: info_hash,
-        file_idx: candidate.file_idx,
-        origin: crate::debrid_play::RouteOrigin::Lan,
-    };
-    let mut result = play.resolve(state, (play_season, play_episode)).await;
-    if let (Err(err), Some(m)) = (&result, mapped)
-        && m.remapped
-        && err.contains("no file matches")
-    {
-        if let Some(abs_ep) = m.absolute {
-            result = play.resolve(state, (None, Some(abs_ep))).await;
-        }
-        if let Err(err2) = &result
-            && err2.contains("no file matches")
-        {
-            result = play.resolve(state, (season, episode)).await;
-        }
-    }
-    for &(s, e) in native_plan.iter().skip(1) {
-        let Err(err) = &result else { break };
-        if !err.contains("no file matches") {
-            break;
-        }
-        result = play.resolve(state, (s, e)).await;
-    }
-    let (playback, _resolved_provider, reservation, pending_created) = result.map_err(|err| {
-        if err.contains(TORBOX_MONTHLY_LIMIT) {
-            torbox_monthly_limit()
-        } else {
-            api_error(StatusCode::BAD_GATEWAY, err)
-        }
-    })?;
+    ))
+    .await?;
     if let Some((memo_key, guard)) = pending_created {
         guard.keep();
         state.preflight.memo.publish(memo_key, playback.clone());
@@ -3480,6 +3495,7 @@ pub(crate) async fn resolve_candidate_for_watch(
         episode,
     ));
     Ok(WatchResolvedSource {
+        admission,
         source: crate::playhead::ResolvedSource {
             origin: crate::watch::SourceOrigin::Http {
                 url: playback.direct_url,

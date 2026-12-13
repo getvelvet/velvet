@@ -25,13 +25,31 @@ pub(super) fn mode(cut: Option<&str>, headers: &HeaderMap) -> crate::season::Mod
     }
 }
 
-fn changed() -> ApiError {
+pub(super) fn changed() -> ApiError {
     coded_error(
         StatusCode::CONFLICT,
         "PIN_CONFLICT",
         "This print has changed. Choose a source again.",
         None,
     )
+}
+
+pub(super) fn selection<'a>(r: &'a StreamPlayRequest, device: Option<&'a str>) -> Selection<'a> {
+    Selection {
+        token: r.season_choice.as_deref(),
+        manual: r.manual_choice,
+        device,
+        media: r.media_id.as_deref(),
+        stream: r.stream_id.as_deref(),
+        season: r.season,
+        episode: r.episode.or_else(|| u16::try_from(r.unit?).ok()),
+        unit: r.unit,
+        hash: r.info_hash.as_deref(),
+        index: r.file_idx,
+        direct: r.direct_url.is_some(),
+        providers: [r.debrid_id.as_deref(), r.debrid_provider.as_deref()],
+        candidate: r.candidate.as_ref(),
+    }
 }
 
 pub(super) async fn begin(
@@ -45,24 +63,7 @@ pub(super) async fn begin(
     }
     let intent = state
         .seasons
-        .begin(
-            state,
-            Selection {
-                token,
-                manual: r.manual_choice,
-                device,
-                media: r.media_id.as_deref(),
-                stream: r.stream_id.as_deref(),
-                season: r.season,
-                episode: r.episode.or_else(|| u16::try_from(r.unit?).ok()),
-                unit: r.unit,
-                hash: r.info_hash.as_deref(),
-                index: r.file_idx,
-                direct: r.direct_url.is_some(),
-                providers: [r.debrid_id.as_deref(), r.debrid_provider.as_deref()],
-                candidate: r.candidate.as_ref(),
-            },
-        )
+        .begin(state, selection(r, device))
         .await
         .map_err(|()| changed())?;
     // The existing handoff commits its own binding. A newer client can

@@ -1583,6 +1583,7 @@ async fn start_for_viewer(
 
     struct PlannedCandidate {
         source: SourceRecord,
+        admission: crate::http::Admission,
         probed: Option<Arc<ProbedSource>>,
         facts: Option<lanes::SourceFacts>,
         plan: LanePlan,
@@ -1600,6 +1601,11 @@ async fn start_for_viewer(
     let mut last_error: Option<crate::http::ApiError> = None;
     let mut queue = SourceQueue::default();
 
+    let selection = if explicit_stream_id.is_some() {
+        crate::http::WatchChoice::Manual
+    } else {
+        crate::http::WatchChoice::Automatic(wire_work_id)
+    };
     for choice in &choices {
         // The addon behind a ticketed source: failures are judged per addon.
         let addon = match choice {
@@ -1624,6 +1630,7 @@ async fn start_for_viewer(
                     &wire_media_id,
                     wire_season,
                     wire_episode,
+                    selection,
                 )
                 .await,
                 false,
@@ -1639,12 +1646,13 @@ async fn start_for_viewer(
                     &wire_media_id,
                     wire_season,
                     wire_episode,
+                    selection,
                 )
                 .await,
                 *over_cap,
             ),
         };
-        let (source, reservation, addon_hold) = match resolved {
+        let (source, reservation, addon_hold, admission) = match resolved {
             Ok(out) => {
                 queue.resolved(addon);
                 let source_id = uuid::Uuid::new_v4().simple().to_string();
@@ -1657,7 +1665,7 @@ async fn start_for_viewer(
                     out.source.file_key,
                     (Some(wire_media_id.clone()), wire_season, wire_episode),
                 );
-                (record, out.reservation, out.addon_hold)
+                (record, out.reservation, out.addon_hold, out.admission)
             }
             Err(err) => {
                 // A source picked by hand never falls through to another: it
@@ -1746,6 +1754,7 @@ async fn start_for_viewer(
         let is_browser_playable = matches!(plan.lane, Lane::Direct { .. } | Lane::Remux { .. });
         let candidate_plan = PlannedCandidate {
             source,
+            admission,
             probed,
             facts,
             plan,
@@ -1832,6 +1841,11 @@ async fn start_for_viewer(
         crate::http::peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers));
     let sync_peer = crate::http::direct_lan_sync_peer(&state, connect.as_ref(), &headers);
     let caller_owner = principal.enrolled().then_some(principal.id.as_str());
+    // A defect can be reported while probing this file or trying another
+    // browser lane. Recheck the actual winner before creating a session.
+    if let Err(err) = chosen.admission.check(&state).await {
+        return err.into_response();
+    }
     // Commit the debrid lease BEFORE publishing the session so eviction or shutdown can never miss it.
     let debrid_lease = chosen.reservation.map(|reservation| {
         let lease_id = reservation.commit_owned(

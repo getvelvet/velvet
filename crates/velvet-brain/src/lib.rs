@@ -2625,6 +2625,7 @@ impl BrainState {
     {
         let mut request = request;
         let profile = radar::play::prepare(self, &mut request).await?;
+        let generation = self.plugins.provider_generation();
         // Legacy clients send default language hints even if no viewer
         // chose a language. Only saved, explicit choices are mandatory.
         let required = profile
@@ -2678,9 +2679,10 @@ impl BrainState {
         };
         // Defects belong to the bytes, including for guests, non-default
         // cuts and browser resolves where the TV planner isn't available.
+        let profile = profile.as_ref().filter(|_| planning != season::Mode::Off);
         radar::play::apply(
             self,
-            profile.as_ref().filter(|_| planning != season::Mode::Off),
+            profile,
             &request,
             &mut response,
             context.as_deref(),
@@ -2688,6 +2690,13 @@ impl BrainState {
             required,
         )
         .await;
+        if profile
+            .is_some_and(|p| p.source_matching == velvet_proto::profiles::SourceMatching::Exact)
+            && generation == self.plugins.provider_generation()
+        {
+            self.seasons
+                .remember_exact(&request, &response, &inspected, generation);
+        }
         Ok(response)
     }
 

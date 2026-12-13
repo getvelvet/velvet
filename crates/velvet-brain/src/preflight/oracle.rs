@@ -505,13 +505,12 @@ pub async fn invalidate_ready(
 // Shared play resolves
 // ---------------------------------------------------------------------------
 
-/// Provider and exact file request, fenced by route class and provider generation.
+/// Key the flight and its result by the selector actually sent. An index
+/// hint cannot provide a link for an exact request, or vice versa.
 pub type ResolveKey = (
     Option<String>,
     String,
-    Option<u32>,
-    Option<u16>,
-    Option<u16>,
+    velvet_plugins::FileSelector,
     bool,
     u64,
 );

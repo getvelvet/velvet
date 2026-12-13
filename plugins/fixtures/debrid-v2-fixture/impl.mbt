@@ -110,7 +110,7 @@ fn download(selected~ : InventoryFile = account_file) -> Result[ResolvedFile, De
     Some(url) if !url.contains("TORRENT_NOT_DOWNLOADED") => Ok({
       direct_url: url,
       file: {
-        file_idx: None,
+        file_idx: selected.file_idx,
         provider_file_id: selected.provider_file_id,
         file_path: Some(selected.file_path),
         filename: @common.basename(selected.file_path),
@@ -131,15 +131,17 @@ pub fn resolve(hash : String, selector : FileSelector, account_ref : String?) ->
     Err(error) => return Err(error)
   }
   if @common.get_str(data, "selected_path") is Some(path) {
+    let index = @common.get_uint(data, "selected_index")
     if @common.get_bool(data, "only_exact") == Some(true) {
       match selector {
-        Exact(e) if e.file_idx is None && e.file_path == Some(path) &&
+        Exact(e) if e.file_idx == index &&
+          (e.file_path == Some(path) || (index is Some(_) && e.file_path is None)) &&
           e.byte_length == @common.get_u64(data, "size") => ()
         _ => return Err(NoMatchingFile)
       }
     }
     return download(selected={
-      file_idx: None, file_path: path,
+      file_idx: index, file_path: path,
       byte_length: @common.get_u64(data, "size").unwrap_or(0UL),
       provider_file_id: @common.get_str(data, "provider_file_id"),
     })
