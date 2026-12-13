@@ -2573,10 +2573,15 @@ pub const AppState = struct {
     /// choices before the shell loads the new viewer. Device settings stay intact.
     fn resetViewer(self: *AppState) void {
         self.viewer_epoch +%= 1;
-        for (self.commands.items) |cmd| self.allocator.free(cmd);
-        self.commands.clearRetainingCapacity();
         self.household.deinit(self.allocator);
         self.goHome();
+        // The shell has already ended the previous viewer's session. Discard
+        // even teardown commands from goHome: a fast Play can already belong
+        // to the new viewer when the shell drains this frame.
+        for (self.commands.items) |cmd| self.allocator.free(cmd);
+        self.commands.clearRetainingCapacity();
+        self.playback_stop_pending = false;
+        self.playback_stop_pending_secs = 0;
         self.playback = .{ .video_fit = self.playback.video_fit };
         self.post_episode = .{};
         self.source_picker.clearData(self.allocator);
@@ -2689,12 +2694,15 @@ pub const AppState = struct {
         self.removeArrival(id);
     }
 
-    fn applyRadar(self: *AppState, data: *personal.Payload, ok: bool, id: []const u8) !void {
+    fn applyRadar(self: *AppState, data: *personal.Payload, ok: bool, id: []const u8, season: ?u16) !void {
         const h = &self.household;
         if (!h.canMonitor()) return;
         const mutation = data.mode != null and id.len > 0;
+        // Back can leave an earlier season's write in the shell queue.
+        // Its snapshot is valid, but only the current target owns this sheet.
         const reply = mutation and h.menu == .radar and h.pending and
-            h.pending_mode == data.mode and mediaIdsMatch(id, h.media_id.get());
+            h.pending_mode == data.mode and mediaIdsMatch(id, h.media_id.get()) and
+            (season == null or season == h.season);
         if (ok) {
             const items = data.items orelse return error.InvalidHouseholdValue;
             const old_items = h.items;
@@ -2727,7 +2735,7 @@ pub const AppState = struct {
 
         switch (payload.action) {
             .profiles => return self.applyProfiles(&payload.household, payload.ok),
-            .radar => return self.applyRadar(&payload.household, payload.ok, payload.media_id),
+            .radar => return self.applyRadar(&payload.household, payload.ok, payload.media_id, payload.season),
             .remove => {
                 if (payload.ok) {
                     if (detail_matches) {

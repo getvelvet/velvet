@@ -249,10 +249,12 @@ test "a remote switch discards the old viewer's cache, pending actions and playb
     try t.expectEqualStrings("", app.currBackdropKey());
     try t.expectEqualStrings("", app.prevBackdropKey());
     try t.expect(app.household.radarFor("movie:7") == null);
-    while (app.popCommand()) |cmd| {
-        defer app.allocator.free(cmd);
-        try t.expect(std.mem.find(u8, cmd, "movie:7") == null);
-    }
+    try expectCommand(&app, null);
+    app.setPlaybackState(true, false, 0, 600, "New viewer", "HD");
+    try t.expect(app.playback.active);
+    try t.expectEqualStrings("New viewer", app.playback.title());
+    try expectCommand(&app, null);
+    app.setPlaybackState(false, false, 0, 0, "", "");
     // Even if a stale Radar reply reaches a guest, controls for writes stay hidden.
     try app.setHomeJson(HOME);
     app.openDetail(app.focusedItem().?);
@@ -363,6 +365,26 @@ test "series header targets the displayed season, reopens on the active choice a
         \\{"action":"external_saved","ok":true,"media_id":"series:4","saved":false}
     );
     try t.expect(!app.series.item.?.saved and app.household.radarFor("series:4") == null);
+}
+
+test "an earlier season cannot close a pending Radar choice or hide its failure" {
+    inline for (.{ "copy", "season" }, 0..) |mode, index| {
+        var app = App.init(t.allocator);
+        defer app.deinit();
+        try app.setHistoryActionJson(EVERYONE);
+        try openShow(&app);
+        try t.expect(pointer.handle(&app, .click, .series_episodes, 65533));
+        if (index == 1) app.onDpad(.down);
+        app.onDpad(.select);
+        try t.expect(app.household.pending);
+        try app.setHistoryActionJson("{\"action\":\"radar\",\"ok\":true,\"media_id\":\"series:4\",\"mode\":\"" ++ mode ++
+            "\",\"season\":1,\"items\":[{\"media_id\":\"series:4\",\"mode\":\"" ++ mode ++ "\",\"season\":1}]}");
+        try t.expect(app.household.open() and app.household.pending);
+        try t.expectEqual(1, app.household.radarFor("series:4").?.season.?);
+        try app.setHistoryActionJson("{\"action\":\"radar\",\"ok\":false,\"media_id\":\"series:4\",\"mode\":\"" ++ mode ++
+            "\",\"season\":2}");
+        try t.expect(app.household.open() and app.household.failed and !app.household.pending);
+    }
 }
 
 test "both Radar modes can move a regular show from one season to another" {
