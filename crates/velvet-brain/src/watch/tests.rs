@@ -27,6 +27,42 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+#[tokio::test]
+async fn a_corrected_gather_cannot_publish_before_old_browser_writers_retire() {
+    let (_dir, state) = crate::season::radar::tests::brain().await;
+    let watch = &state.watch;
+    let title = "al:70001";
+    let changes = state
+        .db
+        .radar_inventory_changes(&[title.to_owned()])
+        .await
+        .unwrap();
+    let stale = watch.begin_candidates(title);
+    let other = watch.begin_candidates("al:70002");
+    watch.retire_numbering(&changes, || {
+        state.prefetch.clear_inventory(&changes);
+        // Exactly where a second worker could previously publish the
+        // regathered E15, succeed, and immediately lose the selection.
+        assert!(matches!(
+            watch.candidates.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+    });
+    let publish = |write| {
+        watch.publish_candidates(
+            write,
+            Some(1),
+            Some(2),
+            "Story",
+            velvet_proto::MediaKind::Anime,
+            &[],
+        )
+    };
+    assert!(!publish(stale));
+    assert!(publish(other));
+    assert!(publish(watch.begin_candidates(title)));
+}
+
 /// 90 s of 24 fps H.264 (a keyframe every 2 s), with commentary before the main 5.1 AC-3.
 /// Longer than `ffmpeg`'s 36 s read burst, so generations really run at real time.
 async fn fixture(dir: &Path) -> Option<PathBuf> {

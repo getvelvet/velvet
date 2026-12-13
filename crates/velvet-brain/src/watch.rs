@@ -1952,11 +1952,21 @@ impl WatchService {
         }
     }
 
-    pub(crate) fn forget_candidates(&self, changes: Option<&velvet_db::radar::InventoryChanges>) {
+    /// Retire browser picks and their underlying lookups at one boundary.
+    /// A regather must not get a new ranking under the old writer marker.
+    /// The callback only clears synchronous caches. Resolve takes its writer
+    /// marker outside the prefetch lock, never in the reverse order.
+    pub(crate) fn retire_numbering(
+        &self,
+        changes: &velvet_db::radar::InventoryChanges,
+        retire_lookups: impl FnOnce(),
+    ) {
         let mut cache = self.candidates.lock().unwrap();
-        let keep = |id: &str| changes.is_some_and(|c| !c.contains(id, None));
-        cache.pending.retain(|key, _| keep(key));
-        cache.entries.retain(|key, _| keep(&key.title_key));
+        retire_lookups();
+        cache.pending.retain(|key, _| !changes.contains(key, None));
+        cache
+            .entries
+            .retain(|key, _| !changes.contains(&key.title_key, None));
     }
 
     /// Remember server-owned candidates produced by `resolve_streams` so Choose Source →

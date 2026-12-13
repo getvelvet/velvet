@@ -728,12 +728,11 @@ impl NumberingWrite<'_> {
         if !self.retired
             && let Some(changes) = &self.pending
         {
-            self.state.prefetch.clear_inventory(changes);
-            self.state.preflight.forget_native_numbering(Some(changes));
-            self.state.seasons.forget_numbering(Some(changes));
-            // Retire the browser writers last. A fresh writer must not be
-            // able to inherit a stale prefetch hit.
-            self.state.watch.forget_candidates(Some(changes));
+            self.state.watch.retire_numbering(changes, || {
+                self.state.prefetch.clear_inventory(changes);
+                self.state.preflight.forget_native_numbering(Some(changes));
+                self.state.seasons.forget_numbering(Some(changes));
+            });
             self.retired = true;
         }
     }
@@ -2091,7 +2090,7 @@ mod tests {
             || {
                 // The gather has already refreshed, but the associated
                 // browser marker is retired before its owner publishes.
-                state.watch.forget_candidates(Some(&changes));
+                state.watch.retire_numbering(&changes, || {});
                 ranks += 1;
                 std::future::ready(())
             },
