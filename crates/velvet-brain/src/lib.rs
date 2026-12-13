@@ -256,8 +256,17 @@ pub struct BrainState {
     pub(crate) xwalk_forward_cooldown: Mutex<HashMap<u64, Instant>>,
     /// Trakt episode-rating backfill: API base and the shared failure cooldown.
     pub(crate) trakt_ratings: trakt_ratings::TraktRatings,
-    /// Cached public Trakt account info (`username`, `name`, `vip`, etc.) for the signed-in user.
-    pub(crate) trakt_account: RwLock<Option<velvet_proto::ProviderAccountInfo>>,
+    /// Cached public Trakt account info (`username`, `name`, `vip`, etc.) bound
+    /// to a non-secret SHA-256 fingerprint of `(client_id, access_token)`.
+    pub(crate) trakt_account: RwLock<Option<setup::CachedTraktAccount>>,
+    /// Serializes Trakt account cache writes/deletes against `brain_kv`.
+    pub(crate) trakt_account_write: tokio::sync::Mutex<()>,
+    /// Serializes Trakt OAuth refresh rotations so concurrent callers never
+    /// double-spend a rotating refresh token or undo a concurrent sign-out.
+    pub(crate) trakt_refresh_lock: tokio::sync::Mutex<()>,
+    /// Backoff timestamp for background Trakt account warming so repeated
+    /// status checks during upstream outages do not hammer Trakt.
+    pub(crate) trakt_warm_last_attempt: Mutex<Option<Instant>>,
     /// Stage 4B: the household's opt-in wrestling section, mirrored from its
     /// own `brain_kv` key ([`wrestling::WRESTLING_KV_KEY`]).
     pub(crate) wrestling_enabled: AtomicBool,
@@ -684,14 +693,13 @@ impl BrainState {
             addon_media.clone(),
         ));
         let trakt_account =
-            if velvet_plugins::secret_for_slot("trakt_access_token", &secrets).is_some() {
+            if let Some(expected_fp) = setup::trakt_fingerprint_from_secrets(&secrets) {
                 db.kv_get(setup::TRAKT_ACCOUNT_KV_KEY)
                     .await
                     .ok()
                     .flatten()
-                    .and_then(|raw| {
-                        serde_json::from_str::<velvet_proto::ProviderAccountInfo>(&raw).ok()
-                    })
+                    .and_then(|raw| serde_json::from_str::<setup::CachedTraktAccount>(&raw).ok())
+                    .filter(|cached| cached.fingerprint == expected_fp)
             } else {
                 None
             };
@@ -710,6 +718,9 @@ impl BrainState {
             xwalk_forward_cooldown: Mutex::new(HashMap::new()),
             trakt_ratings: trakt_ratings::TraktRatings::default(),
             trakt_account: RwLock::new(trakt_account),
+            trakt_account_write: tokio::sync::Mutex::new(()),
+            trakt_refresh_lock: tokio::sync::Mutex::new(()),
+            trakt_warm_last_attempt: Mutex::new(None),
             setup_tokens: setup::SetupTokens::default(),
             device_auth: setup::DeviceAuth::default(),
             provider_http,
@@ -791,6 +802,19 @@ impl BrainState {
             loop {
                 state.refresh_tailscale_async().await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        })
+        .abort_handle()
+    }
+
+    /// Background best-effort refresher that keeps a signed-in Trakt OAuth
+    /// access token fresh ahead of expiry during normal Brain operation.
+    pub fn spawn_trakt_token_refresher(self: &Arc<Self>) -> tokio::task::AbortHandle {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+                let _ = state.refresh_trakt_token_if_needed(false).await;
             }
         })
         .abort_handle()
@@ -1272,10 +1296,18 @@ impl BrainState {
             config::set_secret_slot(secrets, slot, value.clone())
         });
         if res.is_ok() && slot == "trakt" {
-            *self
-                .trakt_account
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.device_auth.clear_trakt_sessions();
+        }
+        res
+    }
+
+    pub fn clear_trakt_session(&self, persist: bool) -> Result<()> {
+        let res = self.change_secrets(persist, |secrets| {
+            config::clear_trakt_session(secrets);
+            Ok(())
+        });
+        if res.is_ok() {
+            self.device_auth.clear_trakt_sessions();
         }
         res
     }
@@ -1457,6 +1489,24 @@ impl BrainState {
         self.radar.configuration_changed();
         if current.tmdb_api_key != secrets.tmdb_api_key {
             self.local.clear_tmdb_cache();
+        }
+        let next_trakt_fp = setup::trakt_fingerprint_from_secrets(&secrets);
+        {
+            let mut cached = self
+                .trakt_account
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let still_matches = match (&*cached, &next_trakt_fp) {
+                (Some(entry), Some(fp)) => entry.fingerprint == *fp,
+                _ => false,
+            };
+            if !still_matches {
+                *cached = None;
+                *self
+                    .trakt_warm_last_attempt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
         }
         *current = secrets;
     }

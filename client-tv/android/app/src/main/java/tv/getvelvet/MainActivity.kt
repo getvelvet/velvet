@@ -801,6 +801,7 @@ class MainActivity :
             .putBoolean(PREF_ADAPTIVE_COLOR_DEFAULT_V2, true)
             .putString(PREF_POSTER_SIZE, settings.posterSize.wire)
             .putBoolean(PREF_HIDE_WATCHED, settings.hideWatched)
+        brain.feedColumns = settings.posterSize.columns
         val personal = viewerPlaybackPrefs
         if (personal == null) {
             editor.putBoolean(PREF_VOLUME_LEVELING, settings.volumeLeveling)
@@ -813,6 +814,9 @@ class MainActivity :
                 .putBoolean(PREF_BLUR_UNWATCHED_EPISODES, settings.blurUnwatchedEpisodes)
         } else {
             personal.change(settings)
+            if (personal.hasReply && !personal.isServerSupported("blur_unwatched_episodes")) {
+                editor.putBoolean(PREF_BLUR_UNWATCHED_EPISODES, settings.blurUnwatchedEpisodes)
+            }
             sendViewerPreferences(personal)
         }
         val audioOverride = settings.audioOutput.toOverrideWire()
@@ -986,6 +990,7 @@ class MainActivity :
             profile.maxHeight >= 2160 -> "4K"
             else -> "${profile.maxHeight}p"
         }
+        brain.feedColumns = pb.posterSize.columns
         return JSONObject()
             .put("audio_output", pb.audioOutput.wire)
             .put("resolved_audio_output", profile.audioOutput.wire)
@@ -3176,7 +3181,7 @@ class MainActivity :
                 key = ResponseCache.feedCacheKey(command.feed, command.page, command.append),
                 fetch = { brain.fetchFeed(command.feed, command.page, it) },
                 titles = { payload -> payload.titleTags },
-                artPlanForHit = ArtworkPlan::forFeedPage,
+                artPlanForHit = { ArtworkPlan.forFeedPage(it, loadPlaybackSettings().posterSize.columns) },
             ) { result ->
                 if (replaceGeneration != feedGeneration) return@cachedFetch
                 if (command.append && appendGeneration != feedAppendGeneration) return@cachedFetch

@@ -25,6 +25,7 @@ class PlaybackSeriesQueue(
         val stillPath: String?,
         val runtimeMins: Int?,
         val preResolved: Boolean = false,
+        val watched: Boolean = false,
     )
 
     data class PreResolvedTarget(
@@ -517,6 +518,7 @@ class PlaybackSeriesQueue(
                 stillPath = inSeason.str("still_path"),
                 runtimeMins = inSeason.intOrNull("runtime_mins"),
                 preResolved = isPreResolved(seriesId, s, e),
+                watched = isEpisodeWatched(inSeason),
             )
         }
 
@@ -539,6 +541,7 @@ class PlaybackSeriesQueue(
                         stillPath = firstEp.str("still_path"),
                         runtimeMins = firstEp.intOrNull("runtime_mins"),
                         preResolved = isPreResolved(seriesId, sNum, e),
+                        watched = isEpisodeWatched(firstEp),
                     )
                 }
                 // Next season is loaded and has zero aired episodes yet -> finale for now.
@@ -746,6 +749,7 @@ class PlaybackSeriesQueue(
                 .put("still_path", next.stillPath ?: JSONObject.NULL)
                 .put("runtime_mins", next.runtimeMins ?: JSONObject.NULL)
                 .put("pre_resolved", next.preResolved)
+                .put("watched", next.watched)
         } else {
             JSONObject.NULL
         }
@@ -800,6 +804,11 @@ class PlaybackSeriesQueue(
 
     private fun isPreResolved(mediaId: String, season: Int, episode: Int): Boolean =
         getPreResolved(mediaId, season, episode) != null
+
+    private fun isEpisodeWatched(ep: JSONObject): Boolean {
+        val pr = ep.optJSONObject("progress") ?: return false
+        return pr.optBoolean("watched", false) || pr.optDouble("percent", 0.0) >= 98.0
+    }
 
     companion object {
         const val INACTIVE_JSON = """{"active":false}"""

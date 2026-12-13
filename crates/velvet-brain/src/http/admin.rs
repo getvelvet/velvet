@@ -657,8 +657,8 @@ async fn diagnostics(
         async move {
             let (status, account) = match probe {
                 Some((key, token)) => {
-                    let (key, token) = if spec.name == "trakt" && token.is_some() {
-                        match state.refresh_trakt_token_if_needed().await {
+                    let (mut key, mut token) = if spec.name == "trakt" && token.is_some() {
+                        match state.refresh_trakt_token_if_needed(false).await {
                             Some((k, t)) => (k, Some(t)),
                             None => (key, token),
                         }
@@ -666,7 +666,7 @@ async fn diagnostics(
                         (key, token)
                     };
                     let base = (spec.name == "trakt").then(|| state.trakt_api_base());
-                    let (status, acct) = providers::validate_with_account(
+                    let (mut status, mut acct) = providers::validate_with_account(
                         http,
                         spec.name,
                         &key,
@@ -675,11 +675,33 @@ async fn diagnostics(
                     )
                     .await;
                     if spec.name == "trakt"
-                        && token.is_some()
+                        && status == ProviderStatus::Invalid
+                        && let Some(ref prev_tok) = token
+                        && let Some((k2, t2)) = state.refresh_trakt_token_if_needed(true).await
+                        && &t2 != prev_tok
+                    {
+                        key = k2;
+                        token = Some(t2);
+                        let retry = providers::validate_with_account(
+                            http,
+                            spec.name,
+                            &key,
+                            token.as_deref(),
+                            base.as_deref(),
+                        )
+                        .await;
+                        status = retry.0;
+                        acct = retry.1;
+                    }
+                    if spec.name == "trakt"
                         && status == ProviderStatus::Ok
+                        && let Some(ref tok) = token
                         && let Some(ref acct) = acct
                     {
-                        state.set_trakt_account(Some(acct.clone())).await;
+                        let fp = crate::setup::trakt_session_fingerprint(&key, tok);
+                        state
+                            .set_trakt_account_for_session(Some(&fp), Some(acct.clone()))
+                            .await;
                     }
                     (
                         status,
@@ -814,7 +836,6 @@ async fn setup_status(
     uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    state.warm_trakt_account_if_missing();
     let mut status = state.setup_status();
     let host = host_from_parts(&headers, &uri);
     let peer = connect.map(|axum::extract::Extension(ConnectInfo(addr))| addr);
@@ -825,6 +846,15 @@ async fn setup_status(
             || setup_token_header_matches(&state, &headers)
             || bearer_token_matches(&state, &headers).await
             || first_run_open);
+    if status.setup_unlocked {
+        state.warm_trakt_account_if_missing();
+    } else {
+        // Never expose cached account identity (username, name, avatar, VIP/private)
+        // or trigger upstream Trakt requests for unauthenticated callers.
+        for slot in &mut status.slots {
+            slot.account = None;
+        }
+    }
     ([(header::CACHE_CONTROL, "no-store")], Json(status))
 }
 
@@ -906,9 +936,14 @@ async fn update_secret(
     tokio::spawn(async move {
         let persist = request.persist;
         let is_trakt = request.slot == "trakt";
+        let sign_out_only = is_trakt && request.clear && request.session_only;
         let state_for_write = state.clone();
         let response = tokio::task::spawn_blocking(move || {
-            state_for_write.update_secret_slot(&request.slot, value, persist)?;
+            if sign_out_only {
+                state_for_write.clear_trakt_session(persist)?;
+            } else {
+                state_for_write.update_secret_slot(&request.slot, value, persist)?;
+            }
             Ok::<_, anyhow::Error>(Json(SetupSecretUpdateResponse {
                 configured: state_for_write.has_secret(&request.slot),
                 slot: request.slot,
@@ -938,11 +973,13 @@ async fn validate_secret(
 ) -> Result<Json<SetupValidateResponse>, ApiError> {
     let request = payload_body(payload)?;
     check_slot(&request.slot)?;
-    let (value, token) = match request.value {
+    let using_stored = request.value.is_none();
+    let (mut value, mut token) = match request.value {
         Some(key) => (Some(key), None),
         None => {
             if request.slot == "trakt"
-                && let Some((client_id, access_token)) = state.refresh_trakt_token_if_needed().await
+                && let Some((client_id, access_token)) =
+                    state.refresh_trakt_token_if_needed(false).await
             {
                 (Some(client_id), Some(access_token))
             } else {
@@ -955,7 +992,7 @@ async fn validate_secret(
         }
     };
     let trakt_base = (request.slot == "trakt").then(|| state.trakt_api_base());
-    let (status, account) = match value.as_deref().map(str::trim) {
+    let (mut status, mut account) = match value.as_deref().map(str::trim) {
         Some(value) if value.len() <= 8192 && !value.chars().any(char::is_control) => {
             providers::validate_with_account(
                 &state.provider_http,
@@ -969,12 +1006,36 @@ async fn validate_secret(
         Some(_) => (ProviderStatus::Invalid, None),
         None => (ProviderStatus::Missing, None),
     };
-    if request.slot == "trakt"
-        && token.is_some()
-        && status == ProviderStatus::Ok
-        && let Some(ref acct) = account
+    if using_stored
+        && request.slot == "trakt"
+        && status == ProviderStatus::Invalid
+        && let Some(ref prev_tok) = token
+        && let Some((cid2, tok2)) = state.refresh_trakt_token_if_needed(true).await
+        && &tok2 != prev_tok
     {
-        state.set_trakt_account(Some(acct.clone())).await;
+        value = Some(cid2);
+        token = Some(tok2);
+        let retry = providers::validate_with_account(
+            &state.provider_http,
+            "trakt",
+            value.as_deref().unwrap_or(""),
+            token.as_deref(),
+            trakt_base.as_deref(),
+        )
+        .await;
+        status = retry.0;
+        account = retry.1;
+    }
+    if using_stored
+        && request.slot == "trakt"
+        && status == ProviderStatus::Ok
+        && let (Some(cid), Some(tok), Some(acct)) =
+            (value.as_deref(), token.as_deref(), account.as_ref())
+    {
+        let fp = crate::setup::trakt_session_fingerprint(cid.trim(), tok);
+        state
+            .set_trakt_account_for_session(Some(&fp), Some(acct.clone()))
+            .await;
     }
     Ok(Json(SetupValidateResponse {
         slot: request.slot,
@@ -1807,5 +1868,75 @@ mod tests {
             scoped_access(&Method::POST, "/api/v1/setup/future-endpoint"),
             Some(Access::SetupToken)
         ));
+    }
+
+    #[tokio::test]
+    async fn locked_setup_status_omits_trakt_account_and_unlock_reveals_it() {
+        let dir = std::env::temp_dir().join(format!("velvet-status-gate-{}", uuid::Uuid::new_v4()));
+        let cfg = crate::config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            require_auth: true,
+            ..Default::default()
+        };
+        let mut secrets = velvet_plugins::SecretConfig {
+            trakt_client_id: Some("trakt-cid".into()),
+            ..Default::default()
+        };
+        secrets
+            .extra_slots
+            .insert("trakt_access_token".into(), "trakt-tok".into());
+        let state = Arc::new(BrainState::new(cfg, secrets).await.unwrap());
+        state
+            .set_trakt_account(Some(velvet_proto::ProviderAccountInfo {
+                username: "privateuser".into(),
+                name: Some("Private User".into()),
+                slug: Some("privateuser".into()),
+                vip: Some(true),
+                private: Some(true),
+                joined_at: Some("2020-01-01T00:00:00Z".into()),
+                avatar_url: None,
+            }))
+            .await;
+
+        let uri: axum::http::Uri = "/api/v1/setup/status".parse().unwrap();
+        let locked_resp = setup_status(State(state.clone()), None, uri.clone(), HeaderMap::new())
+            .await
+            .into_response();
+        let locked_bytes = axum::body::to_bytes(locked_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let locked: SetupStatusResponse = serde_json::from_slice(&locked_bytes).unwrap();
+        assert!(!locked.setup_unlocked);
+        let locked_trakt = locked.slots.iter().find(|s| s.slot == "trakt").unwrap();
+        assert!(locked_trakt.signed_in);
+        assert!(
+            locked_trakt.account.is_none(),
+            "locked setup/status must not expose Trakt account identity"
+        );
+
+        let mut authed_headers = HeaderMap::new();
+        let setup_tok = state.mint_setup_token().unwrap().token;
+        authed_headers.insert(
+            header::HeaderName::from_static("x-velvet-setup-token"),
+            header::HeaderValue::from_str(&setup_tok).unwrap(),
+        );
+        let unlocked_resp = setup_status(State(state.clone()), None, uri, authed_headers)
+            .await
+            .into_response();
+        let unlocked_bytes = axum::body::to_bytes(unlocked_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let unlocked: SetupStatusResponse = serde_json::from_slice(&unlocked_bytes).unwrap();
+        assert!(unlocked.setup_unlocked);
+        let unlocked_trakt = unlocked.slots.iter().find(|s| s.slot == "trakt").unwrap();
+        assert_eq!(
+            unlocked_trakt.account.as_ref().map(|a| a.username.as_str()),
+            Some("privateuser")
+        );
+
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

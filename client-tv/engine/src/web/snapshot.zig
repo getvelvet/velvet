@@ -1101,7 +1101,7 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
                 try w.writeAll(",\"still\":");
                 try jopt(w, ne.still_path);
                 try w.writeAll(",\"watched\":");
-                try jbool(w, s.isQueueEpisodeWatched(ne.season, ne.episode));
+                try jbool(w, ne.watched orelse s.isQueueEpisodeWatched(ne.season, ne.episode));
                 try w.writeAll(",\"runtime_mins\":");
                 if (ne.runtime_mins) |m| try w.print("{d}", .{m}) else try w.writeAll("null");
                 try w.writeAll(",\"countdown_active\":");
@@ -1169,8 +1169,10 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
         try jopt(w, s.post_episode.backdropPath());
         try w.writeAll(",\"has_next\":");
         try jbool(w, s.post_episode.has_next);
+        try w.writeAll(",\"still_is_next\":");
+        try jbool(w, s.post_episode.still_is_next_episode);
         try w.writeAll(",\"next_watched\":");
-        try jbool(w, s.post_episode.has_next and s.isQueueEpisodeWatched(s.post_episode.next_season, s.post_episode.next_episode));
+        try jbool(w, s.post_episode.next_watched);
         try w.print(",\"next_season\":{d},\"next_episode\":{d},\"next_title\":", .{
             s.post_episode.next_season,
             s.post_episode.next_episode,

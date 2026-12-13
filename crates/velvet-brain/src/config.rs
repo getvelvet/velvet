@@ -471,6 +471,7 @@ pub fn set_secret_slot(
         "tmdb" => secrets.tmdb_api_key = value,
         "trakt" => {
             let clearing = value.is_none();
+            let id_changed = secrets.trakt_client_id.as_deref() != value.as_deref();
             secrets.trakt_client_id = value;
             for key in [
                 "trakt_access_token",
@@ -479,7 +480,7 @@ pub fn set_secret_slot(
             ] {
                 secrets.extra_slots.remove(key);
             }
-            if clearing {
+            if clearing || id_changed {
                 secrets.extra_slots.remove("trakt_client_secret");
             }
         }
@@ -506,6 +507,18 @@ pub fn set_secret_slot(
         _ => bail!("unknown provider slot"),
     }
     Ok(())
+}
+
+/// Sign out of the Trakt OAuth session while keeping the Trakt Client ID and
+/// Client Secret configured so catalog feeds and future sign-ins keep working.
+pub fn clear_trakt_session(secrets: &mut SecretConfig) {
+    for key in [
+        "trakt_access_token",
+        "trakt_refresh_token",
+        "trakt_expires_at",
+    ] {
+        secrets.extra_slots.remove(key);
+    }
 }
 
 pub fn write_secrets_atomic(path: &Path, secrets: &SecretConfig) -> Result<()> {
@@ -1317,7 +1330,14 @@ fn apply_secret_env(secrets: &mut SecretConfig) {
     }
     if let Some(v) = env_string("VELVET_TRAKT_CLIENT_ID") {
         if secrets.trakt_client_id.as_ref() != Some(&v) {
-            secrets.extra_slots.remove("trakt_access_token");
+            for key in [
+                "trakt_access_token",
+                "trakt_refresh_token",
+                "trakt_expires_at",
+                "trakt_client_secret",
+            ] {
+                secrets.extra_slots.remove(key);
+            }
         }
         secrets.trakt_client_id = Some(v);
     }

@@ -9089,4 +9089,100 @@ test("Trakt Setup card shows app credentials when missing, upgrades Client-ID-on
   await settle();
   const diagText = allText(remote.elementById("diag-content"));
   assert.match(diagText, /@cinephile/);
+
+  // 5) Sign out sends session_only: true so Client ID stays saved, and Replace on Client-ID-only opens manual entry.
+  const secretPosts = [];
+  const pollTimers = [];
+  const pollPayload = { status: "authorized", account: null };
+  const signOutRemote = loadRemoteHelpers({
+    dom: true,
+    globals: {
+      setTimeout(fn, ms) {
+        if (ms >= 2000) {
+          pollTimers.push(fn);
+          return pollTimers.length;
+        }
+        const t = setTimeout(fn, ms);
+        t.unref?.();
+        return t;
+      },
+      clearTimeout(id) {
+        if (typeof id === "number" && id <= pollTimers.length) pollTimers[id - 1] = null;
+        else clearTimeout(id);
+      },
+      setInterval() { return 0; },
+      clearInterval() {},
+    },
+    fetchImpl: async (url, init = {}) => {
+      const p = String(url);
+      if (p === "/api/v1/setup/status") {
+        return jsonReply(200, {
+          needs_setup: false,
+          require_auth: false,
+          setup_token_required: false,
+          setup_unlocked: true,
+          slots: [
+            { slot: "tmdb", label: "TMDb", role: "catalog", auth_mode: "api_key", configured: true },
+            {
+              slot: "trakt",
+              label: "Trakt",
+              role: "catalog",
+              auth_mode: "oauth_device",
+              configured: true,
+              signed_in: true,
+              app_credentials_configured: true,
+              account: diagAccount,
+            },
+          ],
+        });
+      }
+      if (p === "/api/v1/setup/secrets" && init.method === "POST") {
+        secretPosts.push(JSON.parse(init.body));
+        return jsonReply(200, { slot: "trakt", configured: true, persisted: true, needs_setup: false });
+      }
+      if (p === "/api/v1/setup/auth/trakt/start") {
+        return jsonReply(200, {
+          session_id: "sess-trakt-1",
+          user_code: "ABCD-1234",
+          verification_url: "https://trakt.tv/activate",
+          expires_in_secs: 300,
+          interval_secs: 2,
+        });
+      }
+      if (p === "/api/v1/setup/auth/trakt/poll") {
+        return jsonReply(200, pollPayload);
+      }
+      return jsonReply(200, { addons: [], libraries: [], adapters: [], plugins: [] });
+    },
+  });
+  signOutRemote.api.openSetupSheet("setup");
+  await settle();
+  let card = findAll(signOutRemote.elementById("setup-groups"), (n) => n.dataset?.slot === "trakt")[0];
+  // Reconnect as a new account whose lookup returns null must NOT announce the old @cinephile username.
+  const reconnectBtn = findAll(card, (n) => n.textContent === "Reconnect")[0];
+  reconnectBtn.dispatch("click");
+  card = findAll(signOutRemote.elementById("setup-groups"), (n) => n.dataset?.slot === "trakt")[0];
+  const oauthForm = findAll(card, (n) => n.className === "secret-form")[0];
+  oauthForm.dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.ok(pollTimers.length > 0, "OAuth poll scheduled");
+  await pollTimers.shift()();
+  await settle();
+  assert.doesNotMatch(signOutRemote.elementById("toast-text").textContent, /@cinephile/);
+
+  // Sign out sends session_only: true.
+  card = findAll(signOutRemote.elementById("setup-groups"), (n) => n.dataset?.slot === "trakt")[0];
+  const signOutBtn = findAll(card, (n) => n.textContent === "Sign out")[0];
+  signOutBtn.dispatch("click");
+  card = findAll(signOutRemote.elementById("setup-groups"), (n) => n.dataset?.slot === "trakt")[0];
+  const confirmSignOut = findAll(card, (n) => n.textContent === "Confirm sign out")[0];
+  assert.ok(confirmSignOut, "Sign out confirmation button rendered");
+  confirmSignOut.dispatch("click");
+  await settle();
+  assert.deepEqual(secretPosts[0], { slot: "trakt", clear: true, session_only: true });
+
+  // CSS tokens for .slot-account use defined Velvet variables (no undefined --ink / --stone).
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  const accountBlock = css.slice(css.indexOf(".slot-account {"), css.indexOf("/* ---------- Connections:"));
+  assert.doesNotMatch(accountBlock, /var\(--(ink|stone|surface-2|border-subtle)\b/);
 });

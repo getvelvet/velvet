@@ -133,9 +133,9 @@ enum class FeltDye(val wire: String) {
  * Browse & connection wall poster density on this TV.
  * Wire values match `client-tv/engine/src/core/types.zig::PosterSize`.
  */
-enum class PosterSize(val wire: String) {
-    REGULAR("regular"),
-    COMPACT("compact");
+enum class PosterSize(val wire: String, val columns: Int) {
+    REGULAR("regular", 6),
+    COMPACT("compact", 8);
 
     companion object {
         val DEFAULT: PosterSize = REGULAR

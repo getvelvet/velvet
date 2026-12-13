@@ -691,6 +691,8 @@ pub const PostEpisodeState = struct {
     next_overview_buf: [320]u8 = @splat(0),
     next_overview_len: usize = 0,
     next_runtime_mins: ?u16 = null,
+    next_watched: bool = false,
+    still_is_next_episode: bool = false,
     has_seasons_or_episodes: bool = false,
     action: PostEpisodeAction = .play_next,
     countdown_secs: f32 = 0.0,
@@ -3775,6 +3777,7 @@ pub const AppState = struct {
         else
             (q.current_still_path orelse q.backdrop_path);
         pe.still_len = if (still_src) |sp| copyClipped(&pe.still_buf, sp) else 0;
+        pe.still_is_next_episode = if (q.next_episode) |*nxt| nxt.still_path != null else false;
         pe.has_seasons_or_episodes = q.seasons.len > 0 or q.episodes.len > 0;
         if (q.next_episode) |*nxt| {
             pe.has_next = true;
@@ -3783,6 +3786,7 @@ pub const AppState = struct {
             pe.next_title_len = copyClipped(&pe.next_title_buf, nxt.title);
             pe.next_overview_len = copyClipped(&pe.next_overview_buf, nxt.overview);
             pe.next_runtime_mins = nxt.runtime_mins;
+            pe.next_watched = nxt.watched orelse self.isQueueEpisodeWatched(nxt.season, nxt.episode);
             pe.action = .play_next;
             pe.countdown_active = !q.is_wrestling and self.auto_play_next_enabled and !self.up_next_countdown_cancelled and !self.up_next_countdown_emitted;
             pe.countdown_secs = if (pe.countdown_active) POST_EPISODE_COUNTDOWN_SECS else 0.0;
@@ -3791,6 +3795,8 @@ pub const AppState = struct {
             pe.next_title_len = 0;
             pe.next_overview_len = 0;
             pe.next_runtime_mins = null;
+            pe.next_watched = false;
+            pe.still_is_next_episode = false;
             pe.action = if (pe.has_seasons_or_episodes) .episodes else .back_to_show;
             pe.countdown_active = false;
             pe.countdown_secs = 0.0;

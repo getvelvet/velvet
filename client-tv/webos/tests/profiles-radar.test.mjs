@@ -2548,3 +2548,21 @@ test("a delayed Up Next command can't replace a new session of the same show", a
   assert.equal(requests("streams/resolve").length, 1);
   assert.equal(requests("streams/resolve")[0].headers["X-Velvet-Profile"], sam);
 });
+
+test("older profile-aware Brains that omit blur_unwatched_episodes do not revert the local toggle", async () => {
+  const { start, server, state, feeds, storage, executeCommand } = shell(sam);
+  server.route = req => {
+    if (req.path === "playback/prefs") {
+      // Simulate an older Brain that supports profiles & playback/prefs but ignores blur_unwatched_episodes.
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: req.method === "POST" ? 4 : 3 });
+    }
+  };
+  await start();
+  assert.equal(state.playbackPrefs.blur_unwatched_episodes, false);
+  executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(state.playbackPrefs.blur_unwatched_episodes, true);
+  assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.settings).at(-1).data.blur_unwatched_episodes, true);
+  const stored = JSON.parse(storage.get("velvet_tv_blur_fallback_v1"));
+  assert.equal(stored[sam], true);
+});

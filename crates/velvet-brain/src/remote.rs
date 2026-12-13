@@ -1102,6 +1102,7 @@ pub(crate) fn playback_prefs_message(prefs: &velvet_proto::PlaybackPrefs) -> Str
         "auto_play_next": prefs.auto_play_next,
         "skip_segments": prefs.skip_segments,
         "chapters": prefs.chapters,
+        "blur_unwatched_episodes": prefs.blur_unwatched_episodes,
         "rev": prefs.rev,
     })
     .to_string()

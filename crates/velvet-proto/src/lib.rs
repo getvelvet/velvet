@@ -1659,6 +1659,8 @@ pub struct SetupSecretUpdateRequest {
     #[serde(default)]
     pub clear: bool,
     #[serde(default)]
+    pub session_only: bool,
+    #[serde(default)]
     pub validate: bool,
     #[serde(default = "default_persist")]
     pub persist: bool,

@@ -594,7 +594,7 @@ pub fn parsePlaybackQueuePayload(a: Allocator, bytes: []const u8) !types.Playbac
             const next = &payload.next_episode.?;
             var row = Object{};
             defer row.deinit(a);
-            const Next = enum { season, episode, title, overview, runtime_mins, pre_resolved, still_path };
+            const Next = enum { season, episode, title, overview, runtime_mins, pre_resolved, still_path, watched };
             while (try r.field(Next, &row)) |nk| switch (nk) {
                 .season => next.season = (try r.uint(u16, 65535)) orelse 1,
                 .episode => next.episode = (try r.uint(u16, 65535)) orelse 1,
@@ -603,6 +603,7 @@ pub fn parsePlaybackQueuePayload(a: Allocator, bytes: []const u8) !types.Playbac
                 .runtime_mins => next.runtime_mins = try r.uint(u16, 65535),
                 .pre_resolved => next.pre_resolved = (try r.boolean()) orelse false,
                 .still_path => next.still_path = try r.optString(),
+                .watched => next.watched = try r.boolean(),
             };
             try fallback(a, &next.title, "Next Episode");
         },

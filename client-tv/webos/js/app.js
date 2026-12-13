@@ -208,6 +208,7 @@
     prefsRev: -1,
     prefsWriting: null,
     prefsQueued: {},
+    serverPrefKeys: {},
     _drawerKey: "",
     _drawerActiveKey: "",
     _browseTabKey: "",
@@ -737,7 +738,8 @@
           title: nextEp.title || ("Episode " + nextEp.episode),
           overview: nextEp.overview || "",
           still_path: nextEp.still_path || null,
-          runtime_mins: nextEp.runtime_mins || null
+          runtime_mins: nextEp.runtime_mins || null,
+          watched: !!(nextEp.progress && (nextEp.progress.watched || nextEp.progress.percent >= 98))
         } : null
       };
       state.playbackQueueCtx = payload;
@@ -976,6 +978,7 @@
     state.confirmedPrefs = state.prefsWriting = null;
     state.prefsRev = -1;
     state.prefsQueued = {};
+    state.serverPrefKeys = {};
     state.snapshots = {};
     state._pairingPrefetched = false;
     // A null region can mean "off-screen" to the normal retained renderers.
@@ -2307,7 +2310,7 @@
   function updateArtWindow(focusIdx, force) {
     var recs = state.gridArt;
     var n = recs.length;
-    var cols = state.gridLandscape ? 3 : 6;
+    var cols = state.gridLandscape ? 3 : posterMetrics().cols;
     var row = Math.floor(Math.max(0, focusIdx) / cols);
     if (!force && row === art.row) return;
     var down = row >= art.row;
@@ -2509,6 +2512,9 @@
         de.style.setProperty("--poster-gap-x", pm.gap_x + "px");
         de.style.setProperty("--poster-gap-y", pm.row_gap + "px");
       }
+    }
+    if (state.gridArt && state.gridArt.length) {
+      updateArtWindow(Math.max(0, state.focusIdx), true);
     }
   }
 
@@ -3290,10 +3296,11 @@
     if (pb.post_episode) {
       var pe = pb.post_episode;
       postEl.hidden = false;
-      var pArt = pe.still || pe.backdrop;
+      var blurPost = !!(pb.blur_unwatched && pe.has_next && pe.still_is_next && !pe.next_watched);
+      var pArt = blurPost ? (pe.backdrop || pe.still) : (pe.still || pe.backdrop);
       var postBackdrop = $("post-ep-backdrop");
       if (pArt) postBackdrop.src = state.brain.resolveArtUrl(pArt, "backdrop");
-      postBackdrop.classList.toggle("spoiler-blur", !!(pb.blur_unwatched && pe.has_next && pe.still && !pe.next_watched));
+      postBackdrop.classList.toggle("spoiler-blur", !!(blurPost && !pe.backdrop && pe.still));
       $("post-ep-eyebrow").textContent = pe.has_next ? "UP NEXT" : "EPISODE FINISHED";
       $("post-ep-title").textContent = pe.has_next ? ("S" + pe.next_season + " · E" + pe.next_episode + " — " + pe.next_title) : pe.show_title;
       $("post-ep-sub").textContent = pe.show_title + " · Finished S" + pe.completed_season + " · E" + pe.completed_episode;
@@ -3753,6 +3760,10 @@
     for (var key in patch) {
       if (!VIEWER_FIELDS[key] || (!reset && state.playbackPrefs[key] === patch[key])) continue;
       state.playbackPrefs[key] = patch[key];
+      if (state.prefsRev >= 0 && state.confirmedPrefs && !state.serverPrefKeys[key]) {
+        // Older profile-aware Brains omit newer fields; keep local confirmed value aligned.
+        state.confirmedPrefs[key] = patch[key];
+      }
       if (store) state.prefsQueued[key] = patch[key];
     }
     if (store) sendViewerPrefs();
@@ -3782,7 +3793,16 @@
       var cur = loadLocalTvPrefs();
       var keys = Object.keys(patch || {});
       for (var i = 0; i < keys.length; i++) {
-        if (!state.playbackPrefs || !VIEWER_FIELDS[keys[i]]) cur[keys[i]] = patch[keys[i]];
+        var k = keys[i];
+        if (!state.playbackPrefs || !VIEWER_FIELDS[k]) {
+          cur[k] = patch[k];
+        } else if (k === "blur_unwatched_episodes" && state.prefsRev >= 0 && !state.serverPrefKeys[k]) {
+          try {
+            var map = JSON.parse(localStorage.getItem("velvet_tv_blur_fallback_v1") || "{}") || {};
+            map[state.brain.viewer.id || "household"] = !!patch[k];
+            localStorage.setItem("velvet_tv_blur_fallback_v1", JSON.stringify(map));
+          } catch (_) {}
+        }
       }
       localStorage.setItem(LOCAL_TV_PREFS_KEY, JSON.stringify(cur));
     } catch (_) {}
@@ -4541,12 +4561,23 @@
     if (!ev) return;
     // A late GET or POST cannot roll back a newer socket revision. Keep local
     // edits visible until the server has acknowledged the last key repeat.
-    var base = state.confirmedPrefs || (state.confirmedPrefs = Object.assign({}, VIEWER_DEFAULTS));
+    var base = state.confirmedPrefs;
+    if (!base) {
+      base = state.confirmedPrefs = Object.assign({}, VIEWER_DEFAULTS);
+      try {
+        var fbMap = JSON.parse(localStorage.getItem("velvet_tv_blur_fallback_v1") || "{}") || {};
+        var vid = (state.brain && state.brain.viewer && state.brain.viewer.id) || "household";
+        if (typeof fbMap[vid] === "boolean") base.blur_unwatched_episodes = fbMap[vid];
+      } catch (_) {}
+    }
     if (ev.rev == null || ev.rev >= state.prefsRev) {
       if (Number.isSafeInteger(ev.rev)) state.prefsRev = ev.rev;
       for (var key in VIEWER_FIELDS) {
         var value = ev[VIEWER_FIELDS[key]];
-        if (typeof value === typeof VIEWER_DEFAULTS[key]) base[key] = value;
+        if (typeof value === typeof VIEWER_DEFAULTS[key]) {
+          state.serverPrefKeys[key] = true;
+          base[key] = value;
+        }
       }
     }
     var pp = Object.assign({}, base, state.prefsWriting || {}, state.prefsQueued);

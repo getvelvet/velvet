@@ -2493,6 +2493,9 @@ pub const NextEpisodeInfo = struct {
     still_path: ?[]u8 = null,
     runtime_mins: ?u16 = null,
     pre_resolved: bool = false,
+    /// Watched status carried directly from the shell's queue so switching
+    /// Episode Tray seasons or crossing season boundaries never loses it.
+    watched: ?bool = null,
 
     pub fn deinit(self: *NextEpisodeInfo, allocator: std.mem.Allocator) void {
         allocator.free(self.title);

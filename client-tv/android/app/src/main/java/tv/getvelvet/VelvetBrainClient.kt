@@ -57,6 +57,10 @@ class VelvetBrainClient(
         val engineJson: String,
     )
 
+    /** Poster columns used to prioritize eager feed/wall prefetch rows. */
+    @Volatile
+    var feedColumns: Int = 6
+
     /** One `segments[]` / `timeline[]` entry of the episode timeline endpoint. */
     data class EpisodeSegment(
         val kind: MkvChapterReader.SegmentKind,
@@ -991,7 +995,7 @@ class VelvetBrainClient(
             Request.Builder().url(url).build(),
             parse = { raw ->
                 val json = JSONObject(raw)
-                ParsedPayload(raw = raw, json = json, artPlan = ArtworkPlan.forFeedPage(json))
+                ParsedPayload(raw = raw, json = json, artPlan = ArtworkPlan.forFeedPage(json, feedColumns))
             },
             done = done,
         )
@@ -1043,7 +1047,7 @@ class VelvetBrainClient(
                 ParsedPayload(
                     raw = raw,
                     json = json,
-                    artPlan = ArtworkPlan.forFeedPage(json),
+                    artPlan = ArtworkPlan.forFeedPage(json, feedColumns),
                     titleTags = if (feed.startsWith("history_")) {
                         null
                     } else {

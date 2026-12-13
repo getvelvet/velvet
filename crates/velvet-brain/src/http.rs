@@ -10546,7 +10546,8 @@ mod tests {
                 "subtitle_style": "glass",
                 "subtitle_size": "large",
                 "seek_step_secs": 30,
-                "chapters": true
+                "chapters": true,
+                "blur_unwatched_episodes": true
             }))
             .send()
             .await
@@ -10562,15 +10563,36 @@ mod tests {
         assert_eq!(updated.subtitle_size, "large");
         assert_eq!(updated.seek_step_secs, 30);
         assert!(updated.chapters);
+        assert!(updated.blur_unwatched_episodes);
         assert_eq!(updated.rev, 1);
 
         let pushed: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(pushed["type"], "playback_prefs");
         assert_eq!(pushed["subtitle_default"], "forced_only");
         assert_eq!(pushed["seek_step_secs"], 30);
+        assert_eq!(pushed["blur_unwatched_episodes"], true);
         assert_eq!(pushed["rev"], 1);
         let roster: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(roster["type"], "profiles_changed");
+
+        // Disabling blur_unwatched_episodes also broadcasts cleanly.
+        let disabled: velvet_proto::PlaybackPrefs = client
+            .post(format!("{base}/api/v1/playback/prefs"))
+            .json(&json!({ "blur_unwatched_episodes": false }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!disabled.blur_unwatched_episodes);
+        assert_eq!(disabled.rev, 2);
+        let pushed2: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(pushed2["type"], "playback_prefs");
+        assert_eq!(pushed2["blur_unwatched_episodes"], false);
+        assert_eq!(pushed2["rev"], 2);
 
         // Reload matches stored prefs.
         let reloaded: velvet_proto::PlaybackPrefs = client
@@ -10581,7 +10603,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(reloaded, updated);
+        assert_eq!(reloaded, disabled);
 
         // Invalid enum / seek step returns 400 Bad Request.
         let bad_step = client

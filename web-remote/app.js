@@ -8219,9 +8219,9 @@
             ui.verified = true;
             slot.configured = true;
             slot.signed_in = true;
-            if (result?.account && typeof result.account === "object") {
-              slot.account = result.account;
-            }
+            slot.account = result?.account && typeof result.account === "object"
+              ? result.account
+              : null;
             const connectedLabel = slot.account?.username
               ? `Connected to ${slot.label} as @${slot.account.username}`
               : (result?.message || `Connected to ${slot.label}`);
@@ -8349,6 +8349,11 @@
       if (liveInput) liveInput.value = "";
 
       slot.configured = res?.configured !== false;
+      if (slot.slot === "trakt") {
+        slot.signed_in = false;
+        slot.account = null;
+        slot.app_credentials_configured = false;
+      }
       ui.verified = res?.validated === true;
       ui.editing = false;
       ui.expanded = false;
@@ -8439,7 +8444,7 @@
     }
   }
 
-  async function clearSlotSecret(slot) {
+  async function clearSlotSecret(slot, { sessionOnly = false } = {}) {
     const ui = getSlotUi(slot.slot);
     cancelOAuth(slot.slot, { rerender: false });
     ui.busy = "removing";
@@ -8448,23 +8453,29 @@
     rerenderSingleSlot(slot.slot);
 
     try {
+      const body = sessionOnly
+        ? { slot: slot.slot, clear: true, session_only: true }
+        : { slot: slot.slot, clear: true };
       const res = await apiJson("/api/v1/setup/secrets", {
         method: "POST",
-        body: { slot: slot.slot, clear: true },
+        body,
         timeoutMs: 15000,
       });
-      slot.configured = false;
+      slot.configured = sessionOnly ? (res?.configured !== false) : false;
       slot.signed_in = false;
       slot.account = null;
-      if (slot.slot === "trakt") slot.app_credentials_configured = false;
+      if (slot.slot === "trakt" && !sessionOnly) slot.app_credentials_configured = false;
       ui.verified = false;
       ui.editing = false;
       ui.expanded = false;
       ui.manualMode = false;
       ui.busy = null;
-      ui.feedback = { state: "info", message: res?.message || `${slot.label} removed.` };
+      const doneMsg = sessionOnly
+        ? `Signed out of ${slot.label}.`
+        : (res?.message || `${slot.label} removed.`);
+      ui.feedback = { state: "info", message: doneMsg };
       haptic(10);
-      toast(`${slot.label} removed`);
+      toast(sessionOnly ? `Signed out of ${slot.label}` : `${slot.label} removed`);
       rerenderSingleSlot(slot.slot);
       loadSetupStatus({ silent: true });
     } catch (err) {
@@ -8777,6 +8788,7 @@
       replaceBtn.addEventListener("click", () => {
         haptic(6);
         ui.editing = true;
+        ui.manualMode = traktClientOnly;
         ui.confirmRemove = false;
         ui.feedback = null;
         rerenderSingleSlot(slot.slot);
@@ -8804,7 +8816,13 @@
 
       if (ui.confirmRemove) {
         const confirmBar = element("div", "confirm-bar");
-        confirmBar.append(element("span", "confirm-text", `Remove ${slot.label} credentials?`));
+        confirmBar.append(element(
+          "span",
+          "confirm-text",
+          traktSignedIn
+            ? "Sign out of Trakt? Your Client ID stays saved for catalog feeds."
+            : `Remove ${slot.label} credentials?`,
+        ));
         const confirmActions = element("div", "confirm-actions");
         const keepBtn = element("button", "btn-ghost btn-compact", "Keep");
         keepBtn.type = "button";
@@ -8813,11 +8831,15 @@
           ui.confirmRemove = false;
           rerenderSingleSlot(slot.slot);
         });
-        const yesBtn = element("button", "btn-ghost danger btn-compact", "Confirm remove");
+        const yesBtn = element(
+          "button",
+          "btn-ghost danger btn-compact",
+          traktSignedIn ? "Confirm sign out" : "Confirm remove",
+        );
         yesBtn.type = "button";
         yesBtn.addEventListener("click", () => {
           haptic(12);
-          clearSlotSecret(slot);
+          clearSlotSecret(slot, { sessionOnly: traktSignedIn });
         });
         confirmActions.append(keepBtn, yesBtn);
         confirmBar.append(confirmActions);
@@ -8837,7 +8859,10 @@
         const showTraktCreds = isTrakt && (ui.traktCustomApp || traktNeedsAppCreds);
         if (showTraktCreds) {
           const idGroup = element("div", "secret-field-group");
-          const idLabel = element("label", "field-label", traktNeedsAppCreds ? "Trakt Client ID" : "Trakt Client ID (optional)");
+          const idLabelText = traktNeedsAppCreds
+            ? (slot.configured ? "Trakt Client ID (saved — leave blank to keep)" : "Trakt Client ID")
+            : "Trakt Client ID (optional)";
+          const idLabel = element("label", "field-label", idLabelText);
           idLabel.htmlFor = "trakt-client-id";
           clientIdInput = element("input", "secret-input");
           clientIdInput.id = "trakt-client-id";

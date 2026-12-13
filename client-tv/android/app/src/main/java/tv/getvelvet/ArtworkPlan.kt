@@ -84,7 +84,8 @@ object ArtworkPlan {
     }
 
     /** One `FeedPageResponse`. */
-    fun forFeedPage(feedJson: JSONObject): List<ArtRequest> {
+    fun forFeedPage(feedJson: JSONObject, columns: Int = FEED_COLUMNS): List<ArtRequest> {
+        val cols = columns.coerceAtLeast(1)
         val items = feedJson.optJSONArray("items")?.objects().orEmpty()
         val plan = Plan()
         fun hero(item: JSONObject) {
@@ -93,9 +94,9 @@ object ArtworkPlan {
         }
         items.firstOrNull()?.let(::hero)
         // Row one left to right, then row two.
-        items.take(FEED_COLUMNS * VISIBLE_RAILS).forEach { plan.add(it, ArtVariant.POSTER) }
+        items.take(cols * VISIBLE_RAILS).forEach { plan.add(it, ArtVariant.POSTER) }
         items.take(HEROES_PER_RAIL).forEach(::hero)
-        items.take(FEED_COLUMNS).forEach { plan.add(it, ArtVariant.CLEARLOGO) }
+        items.take(cols).forEach { plan.add(it, ArtVariant.CLEARLOGO) }
         items.forEach { plan.add(it, ArtVariant.POSTER) }
         items.forEach { plan.add(it, ArtVariant.CLEARLOGO) }
         return plan.take(MAX_SCREEN_PREFETCH)

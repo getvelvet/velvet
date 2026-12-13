@@ -4098,7 +4098,13 @@ pub const VelvetUi = struct {
                 close();
             }
             close();
-            if (rows > 1) self.peekFade(@max(WALL_TOP + card_h, GRID_BOTTOM - 96.0), GRID_BOTTOM);
+            if (rows > 1) {
+                const wall_fade_y = if (app.poster_size == .regular)
+                    WALL_TOP + card_h
+                else
+                    @max(WALL_TOP + card_h, GRID_BOTTOM - 96.0);
+                self.peekFade(wall_fade_y, GRID_BOTTOM);
+            }
         } else if (has_data and !app.wall.swapping) {
             openAbs(PAD_X, WALL_TOP + 20, CONTENT_W, 120, 10, clay.CLAY_TOP_TO_BOTTOM, 12);
             text("Nothing on this wall yet", theme.FONT_SERIF, 44, theme.COLOR_INK, 54);
@@ -5774,7 +5780,7 @@ pub const VelvetUi = struct {
                 .hairline = true,
                 .anchor = .center,
                 .alpha = a,
-                .blur = app.blur_unwatched_episodes and nxt.still_path != null and !app.isQueueEpisodeWatched(nxt.season, nxt.episode),
+                .blur = app.blur_unwatched_episodes and nxt.still_path != null and !(nxt.watched orelse app.isQueueEpisodeWatched(nxt.season, nxt.episode)),
             } } }) },
         });
         close();
@@ -6146,7 +6152,7 @@ pub const VelvetUi = struct {
         for (q.episodes[first..last], first..) |*ep, ei| {
             const focused = ep_zone_focused and ei == app.episode_tray.episode_idx;
             const is_playing_ep = q.loaded_season == q.current_season and ep.episode == q.current_episode;
-            const is_watched = if (ep.progress) |pr| pr.watched else false;
+            const is_watched = ep.isWatched();
             const prog_frac: f32 = if (ep.progress) |pr|
                 (if (!pr.watched and pr.percent > 0.5) std.math.clamp(pr.percent / 100.0, 0.0, 1.0) else -1.0)
             else
@@ -6286,12 +6292,14 @@ pub const VelvetUi = struct {
             .floating = rootFloat(0, 0, 18),
         });
         const art_key = pe.stillPath() orelse pe.backdropPath() orelse "";
+        const blur_next_still = app.blur_unwatched_episodes and pe.has_next and pe.still_is_next_episode and !pe.next_watched;
+        const bg_key = if (blur_next_still) (pe.backdropPath() orelse "") else art_key;
         open(.{
             .layout = .{ .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT) },
             .floating = rootFloat(0, 0, 19),
             .custom = .{ .customData = self.allocCustom(.{ .kind = .ambient_backdrop, .payload = .{ .ambient_backdrop = .{
-                .prev_key = art_key,
-                .curr_key = art_key,
+                .prev_key = bg_key,
+                .curr_key = bg_key,
                 .prev_seed = core.state.hashSeed(pe.seriesId()),
                 .curr_seed = core.state.hashSeed(pe.seriesId()),
                 .crossfade = 1.0,
@@ -6420,6 +6428,7 @@ pub const VelvetUi = struct {
                 .hairline = true,
                 .anchor = .center,
                 .alpha = content_a,
+                .blur = blur_next_still,
             } } }) },
         });
         close();
@@ -7566,4 +7575,70 @@ test "fractional Clay width preserves the last fitting kerned glyph and the UTF-
     const limit = ui.measure(truncated, font, 30);
     const cut = ui.fitText(title, font, 30, 30, limit);
     try std.testing.expectEqualStrings(truncated, cut.s);
+}
+
+test "post-episode slate blurs unwatched next-episode preview still and uses show backdrop for ambient layer" {
+    const alloc = std.testing.allocator;
+    const atlas = try @import("../render/text.zig").initAtlas(alloc, false, true);
+    defer atlas.deinit();
+    const ui = try VelvetUi.init(alloc, atlas);
+    defer ui.deinit();
+
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    app.playback.active = false;
+    app.blur_unwatched_episodes = true;
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"ended":true,"series_id":"series:77001","show_title":"The Glass Coast",
+        \\"current_season":1,"current_episode":6,"episode_title":"Tide Line",
+        \\"backdrop_path":"/backdrop/show.jpg","current_still_path":"/still/6.jpg",
+        \\"seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":8}],
+        \\"loaded_season":1,"episodes":[],
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"A mystery.","still_path":"/still/7.jpg","watched":false,"runtime_mins":53}}
+    );
+    app.post_episode.tween.snap(true);
+
+    const cmds = ui.layout(&app);
+    var saw_blurred_preview = false;
+    var saw_show_backdrop = false;
+    for (0..@intCast(cmds.length)) |i| {
+        const cmd = cmds.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            switch (elem.kind) {
+                .media_card => {
+                    if (std.mem.eql(u8, elem.payload.media_card.art_key, "/still/7.jpg")) {
+                        try std.testing.expect(elem.payload.media_card.blur);
+                        saw_blurred_preview = true;
+                    }
+                },
+                .ambient_backdrop => {
+                    if (std.mem.eql(u8, elem.payload.ambient_backdrop.curr_key, "/backdrop/show.jpg")) {
+                        saw_show_backdrop = true;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    try std.testing.expect(saw_blurred_preview);
+    try std.testing.expect(saw_show_backdrop);
+
+    // When next episode is already watched, preview stays sharp.
+    app.post_episode.next_watched = true;
+    const cmds2 = ui.layout(&app);
+    var saw_sharp_preview = false;
+    for (0..@intCast(cmds2.length)) |i| {
+        const cmd = cmds2.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            if (elem.kind == .media_card and std.mem.eql(u8, elem.payload.media_card.art_key, "/still/7.jpg")) {
+                try std.testing.expect(!elem.payload.media_card.blur);
+                saw_sharp_preview = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_sharp_preview);
 }

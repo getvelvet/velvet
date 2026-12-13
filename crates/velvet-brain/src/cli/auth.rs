@@ -156,7 +156,10 @@ pub(super) async fn run(
         if let Some(obj) = body.as_object_mut() {
             obj.insert("account".into(), serde_json::to_value(&acct)?);
         }
-        eprintln!("Signed in to Trakt as @{}.", acct.username);
+        let safe_username = sanitize_terminal_text(&acct.username);
+        if !safe_username.is_empty() {
+            eprintln!("Signed in to Trakt as @{safe_username}.");
+        }
     }
     Ok(Output::new(body)?.failed(!configured))
 }
@@ -283,6 +286,44 @@ pub(super) async fn setup_url(cli: &CliOptions, brain: Option<Url>) -> Result<Ou
     }
     let text = url.to_string();
     Ok(Output::new(setup)?.human(text))
+}
+
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        // Strip ANSI/OSC escape sequences if present.
+        if ch == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            } else if matches!(chars.peek(), Some(']')) {
+                chars.next();
+                let mut prev_esc = false;
+                for c in chars.by_ref() {
+                    if c == '\x07' || (prev_esc && c == '\\') {
+                        break;
+                    }
+                    prev_esc = c == '\x1b';
+                }
+            }
+            continue;
+        }
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
 }
 
 fn validate_pair_link_url(raw: &str, label: &str) -> Result<String> {

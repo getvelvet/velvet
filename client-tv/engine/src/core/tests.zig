@@ -7740,3 +7740,23 @@ test "poster size updates browse columns, row pitch, and wall navigation" {
     app.onDpad(.down);
     try std.testing.expectEqual(@as(usize, 6), app.focused_item_idx);
 }
+
+test "next_episode watched flag survives switching Episode Tray seasons" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Even when loaded_season is Season 2 (so S1E7 is not in q.episodes),
+    // next_episode.watched=true must remain authoritative.
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"ended":true,"series_id":"series:77001","show_title":"The Glass Coast",
+        \\"current_season":1,"current_episode":6,"episode_title":"Tide Line",
+        \\"backdrop_path":"/backdrop/show.jpg","current_still_path":"/still/6.jpg",
+        \\"seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":8},{"season_number":2,"name":"Season 2","overview":"","episode_count":8}],
+        \\"loaded_season":2,"episodes":[{"season":2,"episode":1,"title":"Return","overview":""}],
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"","still_path":"/still/7.jpg","watched":true,"runtime_mins":53}}
+    );
+    try std.testing.expect(app.post_episode.has_next);
+    try std.testing.expect(app.post_episode.still_is_next_episode);
+    try std.testing.expect(app.post_episode.next_watched);
+}

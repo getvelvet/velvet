@@ -13,10 +13,12 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
     private var queued = JSONObject()
     private var sending: JSONObject? = null
     private var confirmedAudio: AudioLanguagePref? = null
+    private val serverSupportedKeys = mutableSetOf<String>()
     val deviceAudioConfirmed get() = confirmedAudio == AudioLanguagePref.DEVICE_DEFAULT &&
         values.str("audio_lang") == AudioLanguagePref.DEVICE_DEFAULT.wire
     val effectiveLanguages get() = values.str("audio_lang") to values.str("subtitle_lang")
     val hasReply get() = revision >= 0
+    fun isServerSupported(key: String): Boolean = key in serverSupportedKeys
 
     fun playback(device: PlaybackSettings): PlaybackSettings = device.copy(
         audioLang = AudioLanguagePref.fromWire(values.str("audio_lang")) ?: AudioLanguagePref.ORIGINAL,
@@ -50,6 +52,11 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
             val value = fields.get(key)
             if (value == values.opt(key)) continue
             values.put(key, value)
+            if (revision >= 0 && key !in serverSupportedKeys) {
+                // Older profile-aware Brains ignore newer fields in POST /playback/prefs.
+                // Keep the local confirmed copy aligned so reconcile() never snaps it back.
+                confirmed.put(key, value)
+            }
             queued.put(key, value)
         }
     }
@@ -77,7 +84,10 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
         revision = rev
         if (!reply.isNull("audio_lang")) confirmedAudio = AudioLanguagePref.fromWire(reply.str("audio_lang"))
         for (key in confirmed.keys()) {
-            if (!reply.isNull(key)) confirmed.put(key, reply.get(key))
+            if (!reply.isNull(key)) {
+                serverSupportedKeys.add(key)
+                confirmed.put(key, reply.get(key))
+            }
         }
         reconcile()
     }
