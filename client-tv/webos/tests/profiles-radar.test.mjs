@@ -613,6 +613,110 @@ test("a newer intentional rewind wins over a late phone receipt and a later comp
   assert.equal(requests("streams/play")[0].body.start_secs, 0);
 });
 
+function episodeReceipt(episode, overrides = {}) {
+  return { media_id: "series:42", title: "Show", kind: "series", season: 1, episode, duration_secs: 1,
+    position_secs: 1, percent: 100, watched: true, last_played: "2026-12-01T12:00:00.000Z", ...overrides };
+}
+
+function seasonRows(...progress) {
+  return { media_id: "series:42", season: 1,
+    episodes: progress.map((row, i) => ({ season: 1, episode: i + 1, title: "Episode " + (i + 1), progress: row })) };
+}
+
+test("Brain's watched_changed preserves the just-marked episode through a reload and an older season reply", async () => {
+  const { start, brain, server, handleWsEvent, requests, executeCommand } = shell(sam);
+  const pending = Promise.withResolvers();
+  const marked = episodeReceipt(1);
+  const path = "series/42/season/1";
+  server.route = req => req.path === path && (requests(path).length === 1 ? pending.promise : response(seasonRows(marked)));
+  await start();
+  const old = brain.getSeasonRaw(42, 1);
+  handleWsEvent({ type: "watch_progress", viewer_id: sam, progress: marked });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: marked.media_id, kind: "series",
+    scope: "episode", watched: true, season: 1, episode: 1, updated: 1 });
+  assert.equal(brain.getIndexedMedia(marked.media_id).episodes[1][1]?.watched, true);
+  await executeCommand({ cmd: "mark_watched", media_id: marked.media_id, season: 1, episode: 1, watched: true });
+  assert.deepEqual(JSON.parse(await brain.getSeasonRaw(42, 1)).episodes[0].progress, marked);
+  pending.resolve(response(seasonRows(null)));
+  assert.deepEqual(JSON.parse(await old).episodes[0].progress, marked);
+  assert.equal(brain.getIndexedMedia(marked.media_id).episodes[1][1]?.watched, true);
+});
+
+test("season unmark clears earlier episodes without disturbing other seasons, and a new season read can restore them", async () => {
+  const { start, brain, server, handleWsEvent } = shell(sam);
+  const media_id = "series:42";
+  let rows = seasonRows(episodeReceipt(1), episodeReceipt(2));
+  server.route = req => req.path === "series/42/season/1" && response(rows);
+  await start();
+  await brain.getSeasonRaw(42, 1);
+  brain.indexEpisode(media_id, 2, 1, episodeReceipt(1, { season: 2 }));
+  const progress = episodeReceipt(2, { duration_secs: null, position_secs: 0, percent: 0, watched: false,
+    last_played: "2026-12-01T12:01:00.000Z" });
+  handleWsEvent({ type: "watch_progress", viewer_id: sam, progress });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id, kind: "series", scope: "season",
+    watched: false, season: 1, episode: 2, updated: 2 });
+  const episodes = () => brain.getIndexedMedia(media_id).episodes;
+  assert.ok(!episodes()[1]?.[1]?.watched);
+  assert.equal(episodes()[2][1].watched, true);
+  rows = seasonRows(null, null);
+  assert.deepEqual(JSON.parse(await brain.getSeasonRaw(42, 1)), rows);
+  rows = seasonRows(episodeReceipt(1), episodeReceipt(2));
+  assert.deepEqual(JSON.parse(await brain.getSeasonRaw(42, 1)), rows);
+});
+
+test("a local season POST finishing after its socket update keeps the mark until a fresh detail replaces it", async () => {
+  const { start, brain, server, handleWsEvent } = shell(sam);
+  const responseToPost = Promise.withResolvers();
+  const media_id = "series:42";
+  const mark = { media_id, kind: "series", scope: "season", watched: true, season: 1 };
+  server.route = req => req.path === "watched" ? responseToPost.promise :
+    req.path === "series/42/season/1" && response(seasonRows(null, null));
+  await start();
+  const post = brain.markWatched(mark);
+  handleWsEvent({ type: "watch_progress", viewer_id: sam, progress: episodeReceipt(2) });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, ...mark, episode: 2, updated: 2 });
+  responseToPost.resolve(response({ ok: true, watched: true, updated: 2 }));
+  await post;
+  assert.equal(brain.getIndexedMedia(media_id).episodes[1]?.[2]?.watched, true);
+  // A later unmark may have happened while the socket was disconnected.
+  await brain.getSeasonRaw(42, 1);
+  assert.equal(brain.getIndexedMedia(media_id).episodes[1][2], null);
+});
+
+test("Undo on another TV broadcasts just the latest episode and a fresh season restores all rows", async () => {
+  const { start, brain, server, handleWsEvent, requests } = shell(sam);
+  const rows = seasonRows(episodeReceipt(1), episodeReceipt(2));
+  const pending = Promise.withResolvers();
+  const path = "series/42/season/1";
+  server.route = req => req.path === path && (requests(path).length === 2 ? pending.promise :
+    requests(path).length === 3 ? response(seasonRows(null, null)) : response(rows));
+  await start();
+  await brain.getSeasonRaw(42, 1);
+  handleWsEvent({ type: "history_removed", viewer_id: sam, media_id: "tv:42" });
+  const removed = brain.getSeasonRaw(42, 1);
+  await brain.getSeasonRaw(42, 1);
+  handleWsEvent({ type: "watch_progress", viewer_id: sam, progress: episodeReceipt(2) });
+  assert.deepEqual(JSON.parse(await brain.getSeasonRaw(42, 1)), rows);
+  pending.resolve(response(seasonRows(null, null)));
+  assert.deepEqual(JSON.parse(await removed), rows);
+  assert.equal(brain.getIndexedMedia("series:42").episodes[1][1].watched, true);
+});
+
+test("anime completion normalized on a season read wins over the same 89 percent phone receipt, including replay", async () => {
+  const { start, brain, server, handleWsEvent, requests, executeCommand } = shell(sam);
+  const partial = episodeReceipt(1, { kind: "anime", duration_secs: 1200, position_secs: 1068, percent: 89, watched: false });
+  const complete = { ...partial, watched: true };
+  server.route = req => req.path === "series/42/season/1" && response(seasonRows(complete));
+  await start();
+  const receipt = { type: "watch_progress", viewer_id: sam, progress: partial };
+  handleWsEvent(receipt);
+  assert.equal(JSON.parse(await brain.getSeasonRaw(42, 1)).episodes[0].progress.watched, true);
+  handleWsEvent(receipt);
+  executeCommand({ cmd: "play_media", media_id: partial.media_id, season: 1, episode: 1 });
+  await flush();
+  assert.equal(requests("streams/play")[0].body.start_secs, 0);
+});
+
 test("a pending backup stream cannot take playback back after Catch or a policy change", async () => {
   for (const catchOnPhone of [true, false]) {
     const { start, server, requests, player, executeCommand, handleWsEvent, tryNextFallback } = shell(sam);

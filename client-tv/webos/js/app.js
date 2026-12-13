@@ -4909,8 +4909,10 @@
         requestFrame();
       }
     } else if (kind === "home_updated" || kind === "watch_progress" || kind === "watched_changed" || kind === "history_removed") {
-      if (kind === "history_removed" || kind === "watched_changed") {
-        state.brain.clearProgress(ev.media_id, ev.season, ev.episode);
+      if (kind === "history_removed") {
+        brain.clearProgress(ev.media_id);
+      } else if (kind === "watched_changed") {
+        brain.watchedChanged(ev);
       } else if (kind === "watch_progress") {
         var progress = ev.progress || ev;
         brain.indexProgress(progress);
