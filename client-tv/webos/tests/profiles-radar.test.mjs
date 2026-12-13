@@ -975,6 +975,22 @@ test("a delayed or malformed Resume cannot replace another viewer's playback or 
   assert.equal(player.mediaId, "movie:8");
 });
 
+test("a direct stream with a hash registers the chosen URL without a debrid lookup", async () => {
+  const { start, requests, handleWsEvent, server } = shell(sam);
+  const direct = { id: "direct", direct_url: "https://video.test/chosen", info_hash: "a".repeat(40), cached: true, score: 9 };
+  server.route = req => req.path === "streams/resolve" ? response({ auto_play: direct }) :
+    req.path === "streams/play" && response({ direct_url: direct.direct_url, playback_id: "direct-play" });
+  await start();
+  handleWsEvent({ type: "play_media", media_id: "movie:7", start_secs: 9, viewer_id: sam });
+  await flush();
+  const [play] = requests("streams/play");
+  assert.equal(play.headers["X-Velvet-Profile"], sam);
+  assert.equal(play.body.direct_url, direct.direct_url);
+  assert.equal(play.body.stream_id, direct.id);
+  assert.equal(play.body.info_hash, undefined);
+  assert.equal(play.body.candidate, undefined);
+});
+
 test("Play accepts matching raw viewer IDs including Guest and Unicode, or a legacy omission", async () => {
   for (const id of ["household", "guest", sam, "viewer:zoë"]) {
     const { start, requests, handleWsEvent, server } = shell(id);

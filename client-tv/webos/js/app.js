@@ -1809,7 +1809,13 @@
       episode: opts.episode,
       stream_id: cand ? cand.id : opts.streamId
     };
-    if (cand) {
+    // A direct file can carry an informational torrent hash. Forwarding it
+    // as a debrid choice would resolve another source instead of registering this URL.
+    if (cand && /^https?:\/\//i.test(cand.direct_url || "") && cand.info_hash &&
+        !cand.season_choice && !/^(local|adapter):|:play:/.test(cand.id || "") &&
+        !/^(loc|adp):/.test(cand.info_hash)) {
+      req.direct_url = cand.direct_url;
+    } else if (cand) {
       req.candidate = cand;
       if (cand.season_choice) {
         req.season_choice = cand.season_choice;
