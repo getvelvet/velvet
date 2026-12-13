@@ -8495,3 +8495,206 @@ test("Browse category switcher: each section is discretely selectable and the me
   assert.equal(setStyle.get("--thumb-x"), `${(boxes.movies.left - 17).toFixed(1)}px`);
   assert.equal(setStyle.get("--thumb-w"), "88.0px");
 });
+
+test("unpaired browser on require_auth=true brain stops reconnecting and prompts for 6-digit pairing", async () => {
+  const sockets = [];
+  class MockWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = String(url);
+      this.readyState = MockWebSocket.CONNECTING;
+      this.listeners = new Map();
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, ev = {}) {
+      if (type === "open") this.readyState = MockWebSocket.OPEN;
+      if (type === "close") this.readyState = MockWebSocket.CLOSED;
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+    close() { this.readyState = MockWebSocket.CLOSED; }
+    send() {}
+  }
+
+  const fetched = [];
+  let retryScheduled = 0;
+  const remote = loadRemoteHelpers({
+    dom: true,
+    globals: {
+      WebSocket: MockWebSocket,
+      setTimeout: (fn, ms, ...args) => {
+        if (ms >= 500 && ms <= 9000) retryScheduled += 1;
+        const timer = setTimeout(fn, ms, ...args);
+        timer.unref?.();
+        return timer;
+      },
+    },
+    fetchImpl: async (url) => {
+      fetched.push(String(url));
+      if (String(url) === "/api/v1/pairing") {
+        return { ok: true, status: 200, json: async () => ({ brain_name: "Living Brain", pair_code: "" }) };
+      }
+      if (String(url) === "/api/v1/health") {
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+    },
+  });
+
+  await remote.api.connect();
+  assert.equal(sockets.length, 1);
+  // Server rejects unauthenticated /ws/remote with HTTP 401 -> browser emits close without open.
+  sockets[0].emit("close");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(remote.api.pairingRequired, true);
+  assert.equal(retryScheduled, 0, "must not schedule infinite WebSocket reconnects");
+  assert.equal(remote.elementById("link-state").dataset.state, "pairing");
+  assert.equal(remote.elementById("link-label").textContent, "Pairing needed");
+  assert.equal(remote.elementById("link-state").getAttribute("role"), "button");
+  assert.equal(remote.elementById("pairing-sheet").open, true, "pairing sheet opens automatically on fresh visit");
+  assert.match(remote.elementById("pair-feedback").textContent, /requires pairing/i);
+  assert.match(remote.elementById("pair-feedback").textContent, /6-digit code/);
+  assert.ok(fetched.includes("/api/v1/pairing"));
+
+  // Subsequent connect() attempts stay quietly on pairing without opening another WebSocket.
+  await remote.api.connect();
+  assert.equal(sockets.length, 1);
+});
+
+test("unpaired browser opening #setup on require_auth=true brain shows Pairing needed and Setup note without hijacking Setup", async () => {
+  const sockets = [];
+  class MockWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = String(url);
+      this.readyState = MockWebSocket.CONNECTING;
+      this.listeners = new Map();
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    close() { this.readyState = MockWebSocket.CLOSED; }
+    send() {}
+  }
+
+  const remote = loadRemoteHelpers({
+    dom: true,
+    globals: { WebSocket: MockWebSocket },
+    fetchImpl: async (url) => {
+      if (String(url) === "/api/v1/setup/status") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["content-type", "application/json"]]),
+          json: async () => ({
+            brain_name: "Living Brain",
+            needs_setup: false,
+            require_auth: true,
+            setup_token_required: true,
+            setup_unlocked: true,
+            slots: [],
+          }),
+        };
+      }
+      if (String(url) === "/api/v1/pairing") {
+        return { ok: true, status: 200, json: async () => ({ brain_name: "Living Brain", pair_code: "" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  remote.api.openSetupSheet("setup");
+  assert.equal(remote.elementById("setup-sheet").open, true);
+  await remote.api.loadSetupStatus({ silent: true });
+
+  assert.equal(remote.api.pairingRequired, true);
+  assert.equal(remote.elementById("link-state").dataset.state, "pairing");
+  assert.equal(remote.elementById("link-label").textContent, "Pairing needed");
+  assert.equal(remote.elementById("pairing-sheet").open, false, "must not cover an open Setup sheet");
+  assert.equal(remote.elementById("setup-pairing-note").hidden, false, "Setup shows distinct pairing notice");
+
+  // Calling connect() now avoids opening any unauthenticated WebSocket at all.
+  await remote.api.connect();
+  assert.equal(sockets.length, 0);
+
+  // Clicking the Setup pairing button switches cleanly to the Pairing sheet.
+  remote.elementById("setup-pairing-open").dispatch("click");
+  assert.equal(remote.elementById("setup-sheet").open, false);
+  assert.equal(remote.elementById("pairing-sheet").open, true);
+
+  // Also verify HTML carries the pairing notice and clear 6-digit code instructions.
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  assert.match(html, /id="setup-pairing-note"/);
+  assert.match(html, /separately from Web Remote pairing/);
+  assert.match(html, /\/api\/v1\/pairing/);
+});
+
+test("open-LAN brain still schedules reconnect when unauthenticated WebSocket closes before opening", async () => {
+  const sockets = [];
+  class MockWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = String(url);
+      this.readyState = MockWebSocket.CONNECTING;
+      this.listeners = new Map();
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, ev = {}) {
+      if (type === "close") this.readyState = MockWebSocket.CLOSED;
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+    close() { this.readyState = MockWebSocket.CLOSED; }
+    send() {}
+  }
+
+  let retryScheduled = 0;
+  const remote = loadRemoteHelpers({
+    dom: true,
+    globals: {
+      WebSocket: MockWebSocket,
+      setTimeout: (fn, ms, ...args) => {
+        if (ms >= 500 && ms <= 9000) retryScheduled += 1;
+        const timer = setTimeout(fn, ms, ...args);
+        timer.unref?.();
+        return timer;
+      },
+    },
+    fetchImpl: async (url) => {
+      if (String(url) === "/api/v1/pairing") {
+        return { ok: true, status: 200, json: async () => ({ brain_name: "Open LAN", pair_code: "482913" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  await remote.api.connect();
+  assert.equal(sockets.length, 1);
+  sockets[0].emit("close");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(remote.api.pairingRequired, false);
+  assert.equal(remote.elementById("link-state").dataset.state, "reconnecting");
+  assert.equal(remote.elementById("pairing-sheet").open, false);
+  assert.equal(retryScheduled, 1);
+});

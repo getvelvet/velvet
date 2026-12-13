@@ -49,6 +49,7 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, and LG we
   assert.ok(html.includes("/assets/screens/source-picker.webp"));
   assert.ok(html.includes("/assets/screens/settings-subtitles.webp"));
   assert.ok(html.includes("Optical native") && html.includes("Heavy for optical") && html.includes("Audio unverified"));
+  assert.ok(html.includes("Release Radar") && html.includes("household profiles"));
   assert.ok(html.includes("Night mix") && html.includes("built-in subtitles"));
   assert.ok(html.includes("bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv &lt;tv-ip&gt;"), "works on a fresh clone, with no Wasm build");
   assert.ok(html.includes("https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk"));

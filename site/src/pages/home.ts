@@ -174,11 +174,11 @@ export function renderHome(model: HomeModel): string {
       </article>
       <article class="pillar-card">
         <h3>Smart about what it plays</h3>
-        <p>Velvet knows what your TV and soundbar can play, so it starts the best 4K HDR copy and you don’t have to guess. Labels show what’s <strong>Optical native</strong>, <strong>Heavy for optical</strong>, or <strong>Audio unverified</strong>.</p>
+        <p>Velvet knows what your TV and soundbar can play, so it starts the best 4K HDR copy without guessing and watches upcoming titles with <strong>Release Radar</strong>. Labels show what’s <strong>Optical native</strong>, <strong>Heavy for optical</strong>, or <strong>Audio unverified</strong>.</p>
       </article>
       <article class="pillar-card">
         <h3>Works in any browser</h3>
-        <p>Open Velvet in Safari or Chrome on a phone or laptop to control the TV, or move playback to that screen with <strong>Watch Here</strong>, <strong>Night mix</strong>, and built-in subtitles.</p>
+        <p>Open Velvet in Safari or Chrome on a phone or laptop to control the TV, switch <strong>household profiles</strong>, or move playback to that screen with <strong>Watch Here</strong>, <strong>Night mix</strong>, and built-in subtitles.</p>
       </article>
       <article class="pillar-card">
         <h3>Your libraries from anywhere</h3>

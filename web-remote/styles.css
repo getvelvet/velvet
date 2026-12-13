@@ -321,7 +321,10 @@ button {
 .link-state[data-state="live"][data-tv="none"]::before { background: var(--accent); }
 .link-state[data-state="connecting"]::before,
 .link-state[data-state="reconnecting"]::before { background: var(--accent); animation: breathe 2.4s ease-in-out infinite; }
-.link-state[data-state="reconnecting"] { color: var(--text); }
+.link-state[data-state="reconnecting"],
+.link-state[data-state="pairing"] { color: var(--text); }
+.link-state[data-state="pairing"] { cursor: pointer; }
+.link-state[data-state="pairing"]::before { background: var(--accent); }
 .link-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @keyframes breathe { 50% { opacity: 0.45; } }
 
@@ -1365,6 +1368,10 @@ button {
 .pair-feedback[data-state="error"] { color: #e5a09a; }
 .pair-status-title { font: 500 16px/1.3 var(--font-body); color: var(--text); margin-bottom: 4px; }
 .pair-status .pair-hint { margin-bottom: 0; }
+.setup-pairing-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.setup-pairing-copy { flex: 1 1 220px; min-width: 0; }
+.setup-pairing-title { font: 500 14px/1.3 var(--font-body); color: var(--text); margin-bottom: 4px; }
+.setup-pairing-note .pair-hint { margin-bottom: 0; }
 .pair-add-head {
   display: flex;
   align-items: center;

@@ -443,6 +443,11 @@
   /** Bearer token from the one-time pairing exchange; absent on open LAN brains. */
   let authToken = readPreference("velvet.token");
   let pairingRequired = false;
+  let pairingPromptedOnBoot = false;
+  let authProbe = null;
+
+  const PAIRING_REQUIRED_NOTICE = "This Brain requires pairing. Enter the 6-digit code from a paired TV (Settings › Remote & Brain › Phone Remote & Pairing), another paired browser, or the Brain host.";
+  const PAIRING_REVOKED_NOTICE = "This phone’s pairing was revoked or expired. Enter the 6-digit code shown on your TV.";
 
   function clearAuthToken(expectedToken = null) {
     if (!authToken) return false;
@@ -469,13 +474,46 @@
     }
   }
 
-  function promptRepairing(notice = "This phone’s pairing was revoked or expired. Enter the 6-digit code shown on your TV.") {
+  function updateSetupPairingNote() {
+    const note = $("setup-pairing-note");
+    if (!note) return;
+    const show = Boolean(!authToken && (pairingRequired || setupStatus?.require_auth === true) && activeSetupTab !== "prefs");
+    note.hidden = !show;
+  }
+
+  function enterPairingRequired({ openDialog = false, notice = PAIRING_REQUIRED_NOTICE } = {}) {
     pairingRequired = true;
     abortPendingConnect();
     clearTimeout(retryTimer);
     retryTimer = 0;
     clearSocketProbe();
+    if (socket) {
+      const previous = socket;
+      socket = null;
+      try { previous.close(); } catch { /* ignore */ }
+    }
     setLinkState("pairing");
+    updateSetupPairingNote();
+    if (openDialog && !setupSheet?.open && !$("pairing-sheet")?.open) {
+      pairingPromptedOnBoot = true;
+      openPairing({ focusManual: true, notice });
+    }
+  }
+
+  function promptRepairing(notice = PAIRING_REVOKED_NOTICE) {
+    pairingRequired = true;
+    pairingPromptedOnBoot = true;
+    abortPendingConnect();
+    clearTimeout(retryTimer);
+    retryTimer = 0;
+    clearSocketProbe();
+    if (socket) {
+      const previous = socket;
+      socket = null;
+      try { previous.close(); } catch { /* ignore */ }
+    }
+    setLinkState("pairing");
+    updateSetupPairingNote();
     openPairing({ focusManual: true, notice });
   }
 
@@ -632,7 +670,9 @@
       }
       authToken = body.token;
       pairingRequired = false;
+      pairingPromptedOnBoot = false;
       writePreference("velvet.token", authToken);
+      updateSetupPairingNote();
       return { ok: true };
     } catch {
       return { ok: false, error: "Could not reach brain to exchange pair code." };
@@ -747,6 +787,11 @@
   }
 
   function abortPendingConnect() {
+    if (authProbe) {
+      const pendingProbe = authProbe;
+      authProbe = null;
+      pendingProbe.abort();
+    }
     if (!connecting) return;
     const pendingAttempt = connecting;
     connecting = null;
@@ -755,6 +800,7 @@
 
   function reconnect() {
     pairingRequired = false;
+    pairingPromptedOnBoot = false;
     clearTimeout(retryTimer);
     retryTimer = 0;
     clearSocketProbe();
@@ -765,6 +811,7 @@
       socket = null;
       try { previous.close(); } catch { /* ignore stale socket close */ }
     }
+    updateSetupPairingNote();
     connect();
   }
 
@@ -783,11 +830,11 @@
     clearTimeout(retryTimer);
     retryTimer = 0;
     if (!networkUsable()) return;
-    if (pairingRequired && !authToken) {
-      setLinkState("pairing");
+    if (!authToken && (pairingRequired || setupStatus?.require_auth === true)) {
+      enterPairingRequired({ openDialog: !pairingPromptedOnBoot, notice: PAIRING_REQUIRED_NOTICE });
       return;
     }
-    if (connecting || (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING))) return;
+    if (connecting || authProbe || (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING))) return;
     setLinkState(everConnected ? "reconnecting" : "connecting");
 
     const attempt = new AbortController();
@@ -836,14 +883,18 @@
     }
     socket = next;
     rejoiningRoom = initialRoom !== "devices";
+    let socketOpened = false;
 
     next.addEventListener("open", () => {
       if (socket !== next) return;
+      socketOpened = true;
       pairingRequired = false;
+      pairingPromptedOnBoot = false;
       everConnected = true;
       retryMs = 500;
       lastMessageAt = performance.now();
       setLinkState("live");
+      updateSetupPairingNote();
       if (!setupStatus && !setupUnsupported) loadSetupStatus({ silent: true });
       loadHousehold();
       loadPlaybackPrefs();
@@ -853,6 +904,7 @@
 
     next.addEventListener("message", (message) => {
       if (socket !== next || typeof message.data !== "string") return;
+      socketOpened = true;
       lastMessageAt = performance.now();
       clearSocketProbe();
       let event;
@@ -873,6 +925,28 @@
       if (pairingRequired && !authToken) {
         setLinkState("pairing");
         render();
+        return;
+      }
+      if (!socketOpened && !authToken) {
+        if (setupStatus?.require_auth === true) {
+          enterPairingRequired({ openDialog: !pairingPromptedOnBoot, notice: PAIRING_REQUIRED_NOTICE });
+          render();
+          return;
+        }
+        const probe = new AbortController();
+        authProbe = probe;
+        probeAuthRequired(probe.signal).then((requiresPairing) => {
+          if (authProbe === probe) authProbe = null;
+          if (probe.signal.aborted || authToken || socket || connecting || !networkUsable()) return;
+          if (requiresPairing) {
+            enterPairingRequired({ openDialog: !pairingPromptedOnBoot, notice: PAIRING_REQUIRED_NOTICE });
+            render();
+            return;
+          }
+          setLinkState("reconnecting");
+          render();
+          scheduleReconnect();
+        });
         return;
       }
       setLinkState("reconnecting");
@@ -899,6 +973,15 @@
     const node = $("link-state");
     const label = $("link-label");
     node.dataset.state = state;
+    if (state === "pairing") {
+      node.tabIndex = 0;
+      node.setAttribute("role", "button");
+      node.setAttribute("aria-label", "Pairing needed — open Phone Pairing");
+    } else {
+      node.removeAttribute("tabindex");
+      node.setAttribute("role", "status");
+      node.removeAttribute("aria-label");
+    }
     if (state === "live") {
       clearAwayRecoveryTimer();
       hideAwayRecoveryHint();
@@ -923,6 +1006,19 @@
       clearAwayRecoveryTimer();
     }
   }
+
+  $("link-state")?.addEventListener("click", () => {
+    if (!pairingRequired || authToken) return;
+    haptic();
+    openPairing({ focusManual: true, notice: PAIRING_REQUIRED_NOTICE });
+  });
+  $("link-state")?.addEventListener("keydown", (event) => {
+    if (!pairingRequired || authToken) return;
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    haptic();
+    openPairing({ focusManual: true, notice: PAIRING_REQUIRED_NOTICE });
+  });
 
   // Phones drop sockets in the background; come back without waiting out the backoff.
   function reconnectNow() {
@@ -7612,6 +7708,7 @@
   }
 
   function updateTokenGate() {
+    updateSetupPairingNote();
     // A rejected legacy link only matters when this brain actually requires a setup token.
     if (setupTokenPromptReason?.legacyLink && setupStatus && !setupStatus.setup_token_required) {
       setupTokenPromptReason = null;
@@ -8753,6 +8850,16 @@
         loadAddons();
       }
       setupStatus = data;
+      if (data?.require_auth === true && !authToken) {
+        enterPairingRequired({ openDialog: !setupSheet.open && !pairingPromptedOnBoot, notice: PAIRING_REQUIRED_NOTICE });
+      } else if (data?.require_auth === false && pairingRequired && !authToken) {
+        pairingRequired = false;
+        pairingPromptedOnBoot = false;
+        updateSetupPairingNote();
+        if (!isLive() && !connecting) reconnect();
+      } else {
+        updateSetupPairingNote();
+      }
       for (const slot of Array.isArray(data?.slots) ? data.slots : []) {
         if (slot && !slot.configured) {
           const ui = slotUiState.get(slot.slot);
@@ -13400,6 +13507,12 @@
     openPairing({ focusManual: true });
   });
 
+  $("setup-pairing-open")?.addEventListener("click", () => {
+    haptic();
+    setupSheet.close?.();
+    openPairing({ focusManual: true, notice: PAIRING_REQUIRED_NOTICE });
+  });
+
   $("setup-banner-open").addEventListener("click", () => {
     haptic();
     openSetupSheet("setup");
@@ -17739,8 +17852,10 @@
       loadSetupStatus,
       loadPairing,
       openPairing,
+      updateSetupPairingNote,
       renderPreferences,
       get authToken() { return authToken; },
+      get pairingRequired() { return pairingRequired; },
       resolvePairShare,
       resolveAwayShare,
       buildAwaySpareHref,

@@ -838,8 +838,8 @@
       </details>
 
       <details class="panel pair-manual" id="pair-manual">
-        <summary class="pair-manual-summary">Enter a TV code</summary>
-        <p class="pair-hint">Open Settings &#8250; Remote &amp; Brain &#8250; Phone Remote &amp; Pairing on your TV and enter the 6-digit code.</p>
+        <summary class="pair-manual-summary">Enter a 6-digit pair code</summary>
+        <p class="pair-hint">Enter the 6-digit code from a paired TV (Settings &#8250; Remote &amp; Brain &#8250; Phone Remote &amp; Pairing), another paired browser, or the Brain host (<code class="mono-inline">/api/v1/pairing</code> with <code class="mono-inline">admin.token</code>).</p>
         <form class="pair-form" id="pair-form">
           <input
             id="pair-input"
@@ -1232,6 +1232,14 @@
           <button type="submit" class="btn-primary" id="setup-token-submit">Unlock</button>
         </form>
         <p class="token-gate-foot">Connecting a TV instead? <button type="button" class="text-button compact-link" id="setup-open-pairing">Use 6-digit Phone Pairing</button></p>
+      </section>
+
+      <section class="panel setup-pairing-note" id="setup-pairing-note" aria-label="Browser pairing notice" hidden>
+        <div class="setup-pairing-copy">
+          <p class="setup-pairing-title">Pairing needed for Web Remote</p>
+          <p class="pair-hint">Your setup token unlocks Brain settings here, separately from Web Remote pairing. To control TVs or browse from this browser, pair with the 6-digit code from a paired TV, another paired browser, or the Brain host.</p>
+        </div>
+        <button type="button" class="btn-secondary btn-compact" id="setup-pairing-open">Pair this browser</button>
       </section>
 
       <section class="tab-panel" id="panel-setup" role="tabpanel" aria-labelledby="tab-setup" hidden>
