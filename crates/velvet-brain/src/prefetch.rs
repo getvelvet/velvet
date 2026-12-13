@@ -241,12 +241,18 @@ impl PrefetchCoordinator {
     /// Fence a DB write from before its first await through commit or cancellation.
     /// Existing hits containing this hash are evicted when the write starts.
     pub(crate) fn begin_info_hash_write(&self, hash: &str) -> ResolveWrite {
+        let hash = hash.trim();
+        // Resolve the second spelling once, outside the cache lock.
+        let alias = velvet_db::alternate_btih(&hash.to_ascii_lowercase());
         self.begin_write(None, |_, entry| {
             entry.response.0.candidates.iter().any(|candidate| {
-                candidate
-                    .info_hash
-                    .as_deref()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(hash))
+                candidate.info_hash.as_deref().is_some_and(|h| {
+                    let h = h.trim();
+                    h.eq_ignore_ascii_case(hash)
+                        || alias
+                            .as_deref()
+                            .is_some_and(|other| h.eq_ignore_ascii_case(other))
+                })
             })
         })
     }
@@ -687,6 +693,29 @@ mod tests {
         assert_eq!(resolve().await.unwrap().elapsed_ms, 0);
         coordinator.forget_sources(|p, h| p == "realdebrid" && h == hash);
         assert_ne!(resolve().await.unwrap().elapsed_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn outcomes_and_probes_evict_equivalent_hash_spellings() {
+        let hex = "abcdef0123456789abcdef0123456789abcdef01";
+        let base32 = "VPG66AJDIVTYTK6N54ASGRLHRGV433YB";
+        let key = ResolveKey::from_request(&sample_request("movie:1"), None);
+        for (hash, alias) in [(hex, base32), (base32, hex)] {
+            let coordinator = PrefetchCoordinator::new();
+            let resolve = || {
+                coordinator.resolve_single_flight(key.clone(), || async {
+                    let mut response = sample_response(1);
+                    response.candidates[0].info_hash = Some(hash.into());
+                    response.auto_play = response.candidates.first().cloned();
+                    Ok(response)
+                })
+            };
+            assert_ne!(resolve().await.unwrap().elapsed_ms, 0);
+            drop(coordinator.begin_info_hash_write(&"a".repeat(40)));
+            assert_eq!(resolve().await.unwrap().elapsed_ms, 0);
+            drop(coordinator.begin_info_hash_write(alias));
+            assert_ne!(resolve().await.unwrap().elapsed_ms, 0);
+        }
     }
 
     #[tokio::test]

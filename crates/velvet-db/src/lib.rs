@@ -29,7 +29,7 @@ mod works;
 
 pub use releases::{
     CacheState, CacheStateRow, OutcomeReport, PlaybackOutcomeKind, ReleaseFactsRow,
-    ReleaseOutcomeRow,
+    ReleaseOutcomeRow, alternate_btih,
 };
 pub use works::playheads::{
     Acquired, FenceOutcome, FencedProgress, HOUSEHOLD_VIEWER, LeaseExpectation, LeaseOwner,

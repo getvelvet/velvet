@@ -132,6 +132,12 @@ non-null key:
 | `-1` | A movie's whole torrent |
 | `-(1,000,000,000 + season * 65,536 + episode)` | An episode of a season pack (distinct for every `u16` pair) |
 
+For the same file index, the hex and base32 spellings of a torrent hash identify one file.
+Ranking and Radar read the most recent probe across both spellings. The next playback report
+combines any older outcome rows for that file and TV model into one row. A successful play
+resets the decoder failure streak even when the provider changed spellings. A write under
+either spelling invalidates cached rankings that use that file.
+
 A debrid may serve a different file than the index asked for when an episode match wins. So a
 series index keys facts only when the served filename matches the candidate's; otherwise the
 facts go to the episode key, and ranking reads both keys (the episode key first, since an

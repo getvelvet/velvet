@@ -130,6 +130,28 @@ static SELECT_FACTS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Consolidate an old base32 outcome into its hex row on the first new report.
+/// The historical counters are disjoint. Subsequent reports share one streak,
+/// so an Ok resets all failures, regardless of the spelling used to play.
+const JOIN_LEGACY_OUTCOMES: &str = "
+    INSERT INTO release_outcome
+        (info_hash,file_idx,device_model,plays_ok,decoder_fails,network_fails,
+         last_ttff_ms,avg_drops_pmin,last_error_code,updated_at)
+    SELECT ?1,file_idx,device_model,plays_ok,decoder_fails,network_fails,
+           last_ttff_ms,avg_drops_pmin,last_error_code,updated_at
+    FROM release_outcome WHERE info_hash=?2 AND file_idx=?3 AND device_model=?4
+    ON CONFLICT(info_hash,file_idx,device_model) DO UPDATE SET
+        plays_ok = release_outcome.plays_ok + excluded.plays_ok,
+        decoder_fails = release_outcome.decoder_fails + excluded.decoder_fails,
+        network_fails = release_outcome.network_fails + excluded.network_fails,
+        last_ttff_ms = CASE WHEN excluded.updated_at > release_outcome.updated_at
+            THEN excluded.last_ttff_ms ELSE release_outcome.last_ttff_ms END,
+        avg_drops_pmin = CASE WHEN excluded.updated_at > release_outcome.updated_at
+            THEN excluded.avg_drops_pmin ELSE release_outcome.avg_drops_pmin END,
+        last_error_code = CASE WHEN excluded.updated_at > release_outcome.updated_at
+            THEN excluded.last_error_code ELSE release_outcome.last_error_code END,
+        updated_at = MAX(release_outcome.updated_at,excluded.updated_at)";
+
 /// One atomic statement: insert-or-increment, EWMA, and the post-update row via RETURNING.
 /// `excluded.plays_ok` is 1 exactly for an Ok report: it resets the decoder-failure streak and
 /// keeps the last failure code; a failure report (`plays_ok = 0`) replaces the code.
@@ -413,8 +435,8 @@ impl VelvetDb {
         Ok(out)
     }
 
-    /// Fold one playback report into its `(info_hash, file_idx, device_model)` row in a single
-    /// atomic statement and return the updated row.
+    /// Fold one playback report into its `(info_hash, file_idx, device_model)` row
+    /// in a single transaction and return the updated aggregates.
     pub async fn record_release_outcome(
         &self,
         report: &OutcomeReport,
@@ -435,10 +457,15 @@ impl VelvetDb {
             normalize_error_code(report.error_code.as_deref())
         };
         let drops = report.drops_per_min.filter(|d| d.is_finite() && *d >= 0.0);
+        let model = normalize_device_model(&report.device_model);
+        let (key, legacy) = match alternate_btih(&info_hash) {
+            Some(hex) if info_hash.len() == 32 => (hex, Some(info_hash.clone())),
+            alias => (info_hash.clone(), alias),
+        };
         let params: Vec<Value> = vec![
-            Value::Text(info_hash),
+            Value::Text(key.clone()),
             Value::Integer(report.file_idx),
-            Value::Text(normalize_device_model(&report.device_model)),
+            Value::Text(model.clone()),
             Value::Integer(i64::from(is_ok)),
             Value::Integer(i64::from(report.kind == PlaybackOutcomeKind::DecoderError)),
             Value::Integer(i64::from(report.kind == PlaybackOutcomeKind::NetworkError)),
@@ -447,8 +474,15 @@ impl VelvetDb {
             error_code.into(),
             Value::Text(fmt_ts(report.at)),
         ];
-        let row = {
-            let conn = self.lock_write_conn().await?;
+        self.write_tx("combining playback outcomes", async move |conn| {
+            if let Some(base32) = legacy {
+                let changed = conn.prepare_cached(JOIN_LEGACY_OUTCOMES).await?
+                    .execute((key.as_str(), base32.as_str(), report.file_idx, model.as_str())).await?;
+                if changed != 0 {
+                    conn.execute("DELETE FROM release_outcome WHERE info_hash=?1 AND file_idx=?2 AND device_model=?3",
+                        (base32.as_str(), report.file_idx, model.as_str())).await?;
+                }
+            }
             let mut stmt = conn.prepare_cached(RECORD_OUTCOME_SQL.as_str()).await?;
             let mut rows = stmt
                 .query(params)
@@ -460,10 +494,11 @@ impl VelvetDb {
                 .context("failed to record playback outcome")?;
             // Drain so the statement runs to completion and the write commits.
             while rows.next().await?.is_some() {}
-            first
-        };
-        let row = row.ok_or_else(|| anyhow!("playback outcome upsert returned no row"))?;
-        row_to_outcome(&row).context("stored release_outcome row is malformed")
+            let row = first.ok_or_else(|| anyhow!("playback outcome upsert returned no row"))?;
+            let mut result = row_to_outcome(&row).context("stored release_outcome row is malformed")?;
+            result.info_hash = info_hash;
+            Ok(result)
+        }).await
     }
 
     /// Outcome rows for one device model (normalized like reports), keyed by the normalized
@@ -811,7 +846,9 @@ impl EvidenceKeys {
     }
 }
 
-fn alternate_btih(hash: &str) -> Option<String> {
+/// Alternate lowercase spelling of a normalized BTIH, for file evidence
+/// and invalidating rankings that used the other spelling.
+pub fn alternate_btih(hash: &str) -> Option<String> {
     use data_encoding::{BASE32_NOPAD, HEXLOWER};
     match hash.len() {
         40 => Some(
@@ -1645,6 +1682,56 @@ mod tests {
                 assert_eq!(outcomes[key].decoder_fails, 2);
                 assert_eq!(outcomes[key].info_hash, key.0);
                 assert_eq!(facts[key].info_hash, key.0);
+            }
+        }
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn successful_play_clears_decoder_streak_across_btih_spellings() {
+        use PlaybackOutcomeKind::{DecoderError, NetworkError, Ok as Played};
+        let (db, path) = test_db("btih-streak").await;
+        let hex = "abcdef0123456789abcdef0123456789abcdef01";
+        let base32 = "vpg66ajdivtytk6n54asgrlhrgv433yb";
+        // Upgrade path: older clients wrote independent per-spelling rows.
+        for hash in [hex, base32] {
+            db.lock_write_conn()
+                .await
+                .unwrap()
+                .execute(
+                    "INSERT INTO release_outcome
+                 (info_hash,file_idx,device_model,plays_ok,decoder_fails,network_fails,updated_at)
+                 VALUES (?1,0,'Fire',0,1,0,?2)",
+                    (hash, fmt_ts(t0())),
+                )
+                .await
+                .unwrap();
+        }
+        let keys = [(hex.to_owned(), 0), (base32.to_owned(), 0)];
+        let old = db.release_outcomes("Fire", &keys).await.unwrap();
+        assert!(old.values().all(|row| row.decoder_fails == 2));
+        for (hash, kind, ok, failures) in [
+            (base32, Played, 1, 0),
+            (hex, DecoderError, 1, 1),
+            (base32, Played, 2, 0),
+            (base32, DecoderError, 2, 1),
+            (hex, NetworkError, 2, 1),
+            (hex, DecoderError, 2, 2),
+            (base32, Played, 3, 0),
+            (base32, DecoderError, 3, 1),
+            (base32, DecoderError, 3, 2),
+            (hex, Played, 4, 0),
+        ] {
+            let row = db
+                .record_release_outcome(&report(hash, "Fire", kind, t0()))
+                .await
+                .unwrap();
+            assert_eq!((row.plays_ok, row.decoder_fails), (ok, failures));
+            let both = db.release_outcomes("Fire", &keys).await.unwrap();
+            assert_eq!(both.len(), 2);
+            for value in both.values() {
+                assert_eq!((value.plays_ok, value.decoder_fails), (ok, failures));
             }
         }
         drop(db);
