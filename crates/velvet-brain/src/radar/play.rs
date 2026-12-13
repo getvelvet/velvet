@@ -284,22 +284,33 @@ pub(super) fn choose(
     let allowed = |i: usize| !proof.blocked.contains(&i) && candidates.get(i).is_some_and(eligible);
     let first = (0..candidates.len()).find(|&i| allowed(i));
     let pinned = remembered(response).filter(|&i| allowed(i));
+    let matched =
+        hint.and_then(|h| (0..candidates.len()).find(|&i| allowed(i) && h.matches(&candidates[i])));
+    // A fresh scraper can omit the torrent index that keyed the probe used
+    // by Radar. For that file keep the assessed tier through every retry.
+    let quality_at = |i: usize| {
+        if Some(i) == matched
+            && let Some(q) = hint.and_then(|h| h.quality)
+        {
+            Some(q)
+        } else {
+            tier(&candidates[i])
+        }
+    };
     // The planner already moved a proven pin to the front when the quality
     // floor and owned-source ordering allowed it. A remembered flag alone
     // must never promote a learned release that lost that comparison.
     let preferred = pinned.filter(|&i| first == Some(i));
     if mode == SourceMatching::Balanced
-        && let Some(q) = pinned.and_then(|i| tier(&candidates[i]))
+        && let Some(q) = pinned.and_then(quality_at)
         && first
-            .and_then(|i| tier(&candidates[i]))
+            .and_then(quality_at)
             .is_none_or(|top| top.height < q.height)
     {
         // The ordinary floor can also favor a lower-resolution owned copy.
         // Neither silently demote the edition nor override that ordering.
         return manual(response);
     }
-    let matched =
-        hint.and_then(|h| (0..candidates.len()).find(|&i| allowed(i) && h.matches(&candidates[i])));
     let active = proof.active
         || response
             .season_plan
@@ -313,7 +324,7 @@ pub(super) fn choose(
         // A present pin below the floor yields to the higher-ranked source.
         _ if pinned.is_some() => first,
         SourceMatching::Balanced if proof.gap.is_some() => {
-            let fits = |&i: &usize| tier(&candidates[i]) == proof.gap;
+            let fits = |&i: &usize| quality_at(i) == proof.gap;
             matched
                 .filter(fits)
                 .or_else(|| (0..candidates.len()).filter(|&i| allowed(i)).find(fits))
@@ -326,7 +337,7 @@ pub(super) fn choose(
         return;
     };
     let primary = &candidates[index];
-    let quality = tier(primary);
+    let quality = quality_at(index);
     response.auto_play = Some(primary.clone());
     response.auto_fallback_indices = match mode {
         SourceMatching::Exact => Some(Vec::new()),
@@ -339,7 +350,7 @@ pub(super) fn choose(
                     (allowed(i)
                         && c.id != primary.id
                         && (mode == SourceMatching::Flexible
-                            || (quality.is_some() && tier(c) == quality)))
+                            || (quality.is_some() && quality_at(i) == quality)))
                         .then_some(i)
                 })
                 .collect(),

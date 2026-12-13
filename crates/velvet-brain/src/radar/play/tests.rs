@@ -147,6 +147,31 @@ async fn a_remembered_4k_gap_requires_a_matching_primary_even_without_a_planner(
 }
 
 #[tokio::test]
+async fn balanced_retries_keep_radar_quality_when_the_scraper_drops_the_file_index() {
+    let (_dir, state) = brain().await;
+    let req = request(2);
+    let mut initial = source(2, A, "1080p");
+    let mut hint = crate::season::radar::test_hint(2, &initial);
+    initial.file_idx = None;
+    let (mut r, _) = rank(
+        &state,
+        &req,
+        vec![initial, source(2, B, "1080p"), source(2, C, "2160p")],
+    )
+    .await;
+    r.candidates.sort_by_key(|c| c.id.clone());
+    let high = tier(&r.candidates[2]).unwrap();
+    assert_eq!(high.height, 2160);
+    assert_eq!(tier(&r.candidates[0]).unwrap().height, 1080);
+    assert!(hint.matches(&r.candidates[0]));
+    hint.quality = Some(high);
+    r.auto_play = Some(r.candidates[0].clone());
+    choose(&mut r, Balanced, Some(&hint), None);
+    assert_eq!(r.auto_play.unwrap().info_hash.as_deref(), Some(A));
+    assert_eq!(r.auto_fallback_indices, Some(vec![2]));
+}
+
+#[tokio::test]
 async fn retries_use_the_actual_anime_tier_and_never_promote_a_lower_remembered_row() {
     let (_dir, state) = brain().await;
     let mut req = request(2);
