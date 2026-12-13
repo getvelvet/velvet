@@ -62,6 +62,12 @@ and providers enabled, it can also send title queries, check cache status and
 inspect existing file lists. Radar never orders a download, starts a paid
 grab, generates playback links or runs AIOStreams automatically.
 
+A cache hit alone can tell you a copy exists. A brand-new provider file
+can stay at **Source found** until Velvet learns enough about its picture and
+tracks. A file list can prove that a season has 12 episodes without
+proving all 12 will play. Indexed files and previous playback checks
+can supply that extra evidence.
+
 Brain waits during playback and normally retries after six hours, then daily
 after four misses. A ready result older than seven hours needs a fresh check.
 On restart, Brain rechecks previous matches and keeps your dismissals.

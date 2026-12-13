@@ -108,6 +108,29 @@ The Brain identity uses P-256 ECDSA with SHA-256. The `/api/v1/identity/challeng
 
 The Brain omits query strings from request spans. Configure reverse proxies to omit queries on WebSocket routes as well. Use HTTPS/WSS to protect credentials and traffic in transit; on plain HTTP, a live intermediary can relay the challenge and read subsequent traffic.
 
+### Viewer context and automatic playback
+
+Read `GET /api/v1/profiles?device_id=…` to learn the room’s `active_id`.
+On personal requests send `X-Velvet-Device` with the room ID and
+`X-Velvet-Profile` with the expected viewer ID. Brain uses the room to
+choose the viewer. If the viewer changes, handle `409 profile_changed` by
+refreshing the room before showing or submitting more personal data.
+A phone without a selected room uses `household` (Everyone).
+
+Use the opaque ID as returned. For a legacy `viewer:` ID containing
+non-ASCII characters, send `utf8:` followed by the percent-encoded UTF-8
+ID in the HTTP header only. For example, `viewer:zoë` becomes
+`utf8:viewer%3Azo%C3%AB`. Keep the original ID on the playback session
+for progress and outcome reports, including after a switch or handoff.
+See [playback ownership](HANDOFF.md) and the
+[profile contract](../crates/velvet-proto/src/profiles.rs).
+
+Start automatic playback from `auto_play`. It can point past the first
+candidate. If `auto_fallback_indices` is present, only those zero-based
+positions in `candidates` are eligible for automatic retries. An empty
+array disables retries. Omission preserves the existing fallback behavior.
+The manual source picker keeps the full list.
+
 ## Headless-First & Swappable UI Contract
 
 - **Zero UI coupling in `velvet-brain`:** The brain only exposes versioned `velvet-proto` HTTP and WebSocket contracts over LAN or Tailscale. A Zig/Clay TV client, a future Swift/Apple TV app, a desktop client, or a CLI can connect or swap in without changing brain, database, ranker, or plugin code.
