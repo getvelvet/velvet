@@ -710,7 +710,7 @@ async fn legacy_guest_markers_are_opaque_expiring_and_cannot_move_a_playhead() {
             "UPDATE playhead_retired SET retired_at=?1 WHERE playback_id=?2",
             (
                 (Utc::now() - Duration::hours(13)).to_rfc3339(),
-                peer.0.as_str(),
+                peer.key.as_str(),
             ),
         )
         .await
@@ -722,6 +722,96 @@ async fn legacy_guest_markers_are_opaque_expiring_and_cannot_move_a_playhead() {
     ));
     assert_eq!(position(&db).await, Some(300.0));
     assert!(db.legacy_guest_active(&device).await.unwrap());
+}
+
+#[tokio::test]
+async fn guarded_direct_reconnect_keeps_no_title_and_mutes_the_displaced_play_for_twelve_hours() {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let tv = LeaseOwner {
+        device: Some("fire".into()),
+        peer: Some("192.0.2.7".into()),
+        ..Default::default()
+    };
+    let marker = GuestMarker::device("brain", "fire");
+    let peer = GuestMarker::peer("brain", "192.0.2.7".parse().unwrap());
+    let key = PlayheadKey::of_progress(A, &episode(0.0));
+    db.guard_guest_playback(None, std::slice::from_ref(&marker))
+        .await
+        .unwrap();
+    db.acquire_playhead(&key, &tv, "personal", None)
+        .await
+        .unwrap();
+    let phone = LeaseOwner {
+        peer: Some("192.0.2.8".into()),
+        ..Default::default()
+    };
+    db.acquire_playhead(&key, &phone, "catch", None)
+        .await
+        .unwrap();
+    drop(db);
+
+    // A reconnect under a different default could be Guest. Its UUID
+    // must neither take a lease nor persist that viewer or the title.
+    let db = dir.open().await;
+    let other = PlayheadKey {
+        viewer_id: B.into(),
+        ..key.clone()
+    };
+    db.observe_direct_tv_play(&other, &tv, "local", &marker)
+        .await
+        .unwrap();
+    assert!(db.playhead(&other).await.unwrap().is_none());
+    {
+        let conn = db.lock_conn().await.unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT playback_id FROM playhead_retired WHERE playback_id = 'local'
+             AND viewer_id = '' AND title_key = '' AND season_num = -1 AND unit_num = -1
+             AND owner_device IS NULL AND owner_peer IS NULL AND owner_name = ''",
+                (),
+            )
+            .await
+            .unwrap();
+        assert!(rows.next().await.unwrap().is_some());
+    }
+    let undo = db
+        .restore_previous_playhead("catch")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(undo.playback_id, "personal");
+    let mut late = play(A, 300.0, 1);
+    for guard in [marker, peer, GuestMarker::muted_play("brain", "personal")] {
+        late.writer = tv.clone();
+        if !matches!(guard.scope, GuestScope::Device(_)) {
+            late.writer.device = None;
+        }
+        late.fence = ProgressFence::UnscopedLegacy {
+            marker: guard,
+            recovered_id: Some("personal".into()),
+        };
+        assert!(matches!(
+            db.apply_fenced_progress(late.clone()).await.unwrap(),
+            FenceOutcome::Guest
+        ));
+    }
+    assert!(scope(A.into(), position(&db)).await.is_none());
+    // The opaque rows outlive the 12h guard, but cannot block a write after it.
+    db.lock_write_conn()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE playhead_retired SET retired_at=?1 WHERE playback_id LIKE 'guest:%'",
+            [(Utc::now() - Duration::hours(13)).to_rfc3339()],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.apply_fenced_progress(late).await.unwrap(),
+        FenceOutcome::Applied { .. }
+    ));
+    assert_eq!(scope(A.into(), position(&db)).await, Some(300.0));
 }
 
 #[tokio::test]

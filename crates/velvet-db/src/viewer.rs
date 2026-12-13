@@ -35,24 +35,49 @@ pub enum LegacyPlay {
 /// separation keeps device names distinct from LAN addresses. The prefix
 /// puts these outside the wire format's 64-byte playback ID limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GuestMarker(pub(crate) String);
+pub struct GuestMarker {
+    pub(crate) key: String,
+    // Only the opaque key is stored. The fingerprint lets a broad lookup
+    // check the specific play it recovered, even without Brain's RAM cache.
+    pub(crate) scope: GuestScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GuestScope {
+    Device(String),
+    Peer(String),
+    Playback,
+}
 
 impl GuestMarker {
-    fn new(brain: &str, kind: &str, value: &str) -> Self {
+    fn new(brain: &str, kind: &str, value: &str, scope: GuestScope) -> Self {
         let digest = Sha256::digest(format!("{brain}\0{kind}\0{value}"));
-        Self(format!("guest:{digest:x}"))
+        Self {
+            key: format!("guest:{digest:x}"),
+            scope,
+        }
     }
 
     pub fn device(brain: &str, device: &str) -> Self {
-        Self::new(brain, "device", device)
+        Self::new(brain, "device", device, GuestScope::Device(brain.into()))
     }
 
     pub fn peer(brain: &str, peer: std::net::IpAddr) -> Self {
-        Self::new(brain, "peer", &peer.to_string())
+        Self::new(
+            brain,
+            "peer",
+            &peer.to_string(),
+            GuestScope::Peer(brain.into()),
+        )
     }
 
     pub fn muted_play(brain: &str, playback_id: &str) -> Self {
-        Self::new(brain, "muted", playback_id)
+        Self::new(brain, "muted", playback_id, GuestScope::Playback)
+    }
+
+    /// A second TV at the same address can still identify itself by device.
+    pub(crate) fn muted_device_play(brain: &str, playback_id: &str) -> Self {
+        Self::new(brain, "muted-device", playback_id, GuestScope::Playback)
     }
 }
 

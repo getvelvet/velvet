@@ -590,12 +590,14 @@ async fn legacy_direct_start_as_guest_before_the_first_http_report_survives_rest
     let id = Uuid::new_v4().to_string();
     legacy_direct_start(&state, &fire, &id).await;
     let state = restart(state).await;
+    assert!(state.db.playback_retired(&id).await.unwrap());
     let fire = tv(&state, "fire", "Fire");
     // Reconnection repeats the same state under the restored room default.
     legacy_direct_start(&state, &fire, &id).await;
     for report in [
         json!({"media_id":"movie:35","device_id":"fire"}),
         json!({"media_id":"movie:35"}),
+        json!({"media_id":"movie:35","device_id":"fire","playback_id":id}),
     ] {
         let reply = lan_progress(&state, report).await;
         assert_eq!(reply["applied"], false, "{reply}");
@@ -606,6 +608,78 @@ async fn legacy_direct_start_as_guest_before_the_first_http_report_survives_rest
         assert!(state.db.title_watch_progress("movie:35").is_empty());
     })
     .await;
+}
+
+#[tokio::test]
+async fn legacy_direct_start_after_an_older_guard_cannot_borrow_a_newer_tv_lease() {
+    for deleted in [false, true] {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let fire = tv(&state, "fire", "Fire");
+        let lee = named_profile(&state, "Lee").await;
+        let sam = named_profile(&state, "Sam").await;
+        state.db.set_profile_default("fire", &sam.id).await.unwrap();
+        let direct = if deleted {
+            // The deleted play never made it into the live peer cache.
+            let old = named_profile(&state, "Old").await;
+            assert!(state.hub.set_audience("fire", old.audience()));
+            legacy_direct_start(&state, &fire, &Uuid::new_v4().to_string()).await;
+            report(&state, &fire, "fire", None, "home");
+            state
+                .db
+                .delete_viewer_data(&old.id, &state.identity_fingerprint())
+                .await
+                .unwrap();
+            Profile::everyone()
+        } else {
+            assert!(state.hub.set_audience("fire", Profile::guest().audience()));
+            lan_play(&state, "fire", "movie:34").await;
+            let _cast = tv(&state, "cast", "Cast");
+            assert!(state.hub.set_audience("cast", lee.audience()));
+            lan_play(&state, "cast", "movie:35").await;
+            lee
+        };
+        assert!(state.hub.set_audience("fire", sam.audience()));
+        let sam_play = lan_play(&state, "fire", "movie:35").await;
+        assert!(state.hub.set_audience("fire", direct.audience()));
+        let id = Uuid::new_v4().to_string();
+        legacy_direct_start(&state, &fire, &id).await;
+        report(&state, &fire, "fire", None, "home");
+
+        let mut state = state;
+        for reboot in [false, true] {
+            if reboot {
+                state = restart(state).await;
+                let fire = tv(&state, "fire", "Fire");
+                assert_eq!(
+                    crate::playhead::tv_viewer(&state, Some("fire")).as_deref(),
+                    Some(sam.id.as_str())
+                );
+                legacy_direct_start(&state, &fire, &id).await;
+                report(&state, &fire, "fire", None, "home");
+            }
+            for packet in [
+                json!({"media_id":"movie:35","device_id":"fire","playback_stopped":true}),
+                json!({"media_id":"movie:35","playback_stopped":true}),
+                json!({"media_id":"movie:35","device_id":"fire","playback_id":id}),
+            ] {
+                let reply = lan_progress(&state, packet).await;
+                assert_eq!(
+                    reply["applied"], false,
+                    "deleted={deleted} reboot={reboot}: {reply}"
+                );
+            }
+        }
+        let head = state
+            .db
+            .playhead_by_playback(&sam_play)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(head.receipt_at.is_none());
+        assert!(state.db.title_watch_progress("movie:35").is_empty());
+        let identified = json!({"media_id":"movie:35","device_id":"fire","playback_id":sam_play});
+        assert_eq!(lan_progress(&state, identified).await["applied"], true);
+    }
 }
 
 #[tokio::test]
@@ -742,6 +816,82 @@ async fn deleting_an_unregistered_direct_play_still_blocks_cached_peer_only_stop
     let fresh =
         json!({"media_id":"movie:35","device_id":"fire","playback_id":lee_play,"event_seq":1});
     assert_eq!(lan_progress(&state, fresh).await["applied"], true);
+}
+
+#[tokio::test]
+async fn undo_cannot_unmute_a_legacy_stop_after_an_overlapping_viewer_is_deleted() {
+    for (during_catch, lee_tv) in [(false, "fire"), (true, "fire"), (true, "cast")] {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let fire = tv(&state, "fire", "Fire");
+        let _cast = tv(&state, "cast", "Cast");
+        let lee = named_profile(&state, "Lee").await;
+        let sam = named_profile(&state, "Sam").await;
+        assert!(state.hub.set_audience(lee_tv, lee.audience()));
+        let id = lan_play(&state, lee_tv, "movie:35").await;
+        let key = state
+            .db
+            .playhead_by_playback(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .key;
+        assert!(state.hub.set_audience("fire", sam.audience()));
+        legacy_direct_start(&state, &fire, &Uuid::new_v4().to_string()).await;
+        report(&state, &fire, "fire", None, "home");
+        assert!(state.hub.set_audience("fire", lee.audience()));
+        let brain = state.identity_fingerprint();
+        if !during_catch {
+            state.db.delete_viewer_data(&sam.id, &brain).await.unwrap();
+        }
+        // The old peer still has Lee's play in RAM. During Catch its only
+        // matching SQL claim is retired, since the phone is elsewhere.
+        let phone = velvet_db::LeaseOwner {
+            device: Some("screen:lan:127.0.0.2".into()),
+            peer: Some("127.0.0.2".into()),
+            name: "Phone".into(),
+        };
+        state
+            .db
+            .acquire_playhead(&key, &phone, "catch", None)
+            .await
+            .unwrap();
+        if during_catch {
+            state.db.delete_viewer_data(&sam.id, &brain).await.unwrap();
+        }
+        let restored = state
+            .db
+            .restore_previous_playhead("catch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.playback_id, id);
+        let mut state = state;
+        for reboot in [false, true] {
+            if reboot {
+                state = restart(state).await;
+            }
+            let stop = json!({"media_id":"movie:35","playback_stopped":true});
+            let reply = lan_progress(&state, stop).await;
+            assert_eq!(
+                reply["applied"], false,
+                "{lee_tv} during={during_catch} reboot={reboot}: {reply}"
+            );
+            let stop = json!({"media_id":"movie:35","device_id":"fire","playback_stopped":true});
+            assert_eq!(lan_progress(&state, stop).await["applied"], false);
+        }
+        assert_eq!(state.db.playhead(&key).await.unwrap().unwrap(), restored);
+        assert!(state.db.title_watch_progress("movie:35").is_empty());
+        let valid = json!({"media_id":"movie:35","device_id":lee_tv,"playback_id":id});
+        assert_eq!(lan_progress(&state, valid).await["applied"], true);
+        if lee_tv == "fire" {
+            // A new personal ID really does supersede the old mute.
+            let _fire = tv(&state, "fire", "Fire");
+            assert!(state.hub.set_audience("fire", lee.audience()));
+            lan_play(&state, "fire", "movie:35").await;
+        }
+        let named = json!({"media_id":"movie:35","device_id":lee_tv});
+        assert_eq!(lan_progress(&state, named).await["applied"], true);
+    }
 }
 
 #[tokio::test]

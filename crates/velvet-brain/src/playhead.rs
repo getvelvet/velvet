@@ -280,46 +280,29 @@ pub(crate) async fn guard_guest_switch(
     tv: &str,
     playing: &velvet_proto::NowPlayingState,
 ) -> anyhow::Result<()> {
-    let Some(id) = playing
+    let unit = if let Some(id) = playing
         .playback_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-    else {
-        // The last audience need not be the one that started this play.
-        let unit = PlayheadKey::for_media(
+        && let Some(lease) = state.db.playhead_by_playback(id).await?
+        && lease.owner_device.as_deref() == Some(tv)
+    {
+        lease.key
+    } else {
+        // During Catch the TV's play is retired. Look it up by unit so
+        // Undo cannot bypass the switch by restoring its original ID.
+        PlayheadKey::for_media(
             HOUSEHOLD_VIEWER,
             &playing.media_id,
             playing.season,
             playing.episode,
-        );
-        return state
-            .db
-            .guard_guest_unit(&state.identity_fingerprint(), tv, &unit, None)
-            .await;
+        )
     };
-    let lease = state
+    state
         .db
-        .playhead_by_playback(id)
-        .await?
-        .filter(|p| p.owner_device.as_deref() == Some(tv));
-    let peer = if state.db.tv_enrolled(tv).await? {
-        None
-    } else {
-        lease
-            .as_ref()
-            .and_then(|p| p.owner_peer.as_ref()?.parse().ok())
-    };
-    let mut markers = guest_markers(state, tv, peer);
-    if let Some(lease) = lease {
-        // A headerless report may still recover this ID from RAM. Mute
-        // that lookup without retiring the real owner's personal lease.
-        markers.push(GuestMarker::muted_play(
-            &state.identity_fingerprint(),
-            &lease.playback_id,
-        ));
-    }
-    state.db.guard_guest_playback(None, &markers).await
+        .guard_guest_unit(&state.identity_fingerprint(), tv, &unit, None)
+        .await
 }
 
 /// The pre-profile Android direct player sent a local UUID over the
@@ -333,18 +316,23 @@ pub(crate) async fn observe_tv_start(
     let now = start.playing;
     let tv = &start.device;
     let unit = PlayheadKey::for_media(
-        start.viewer.as_deref().unwrap_or(HOUSEHOLD_VIEWER),
+        start.viewer.as_deref().unwrap_or(velvet_db::viewer::GUEST),
         &now.media_id,
         now.season,
         now.episode,
     );
-    if start.viewer.is_none() {
-        // The key is for finding older leases only. Guest never creates a
-        // title row. A registration already recorded by Brain has its guard.
-        if !now
-            .playback_id
-            .as_deref()
-            .is_some_and(|id| state.watch.guest_play(id))
+    // Android UUID.randomUUID().toString() is hyphenated. Brain-issued
+    // playback IDs are compact and have already gone through after_play.
+    let Some(id) = now.playback_id.as_deref().filter(|s| {
+        s.len() == 36 && uuid::Uuid::parse_str(s).is_ok_and(|v| v.get_version_num() == 4)
+    }) else {
+        // Never persist an arbitrary now-playing string for Guest. A play
+        // already registered by Brain has its own guard.
+        if start.viewer.is_none()
+            && !now
+                .playback_id
+                .as_deref()
+                .is_some_and(|id| state.watch.guest_play(id))
         {
             state
                 .db
@@ -352,15 +340,8 @@ pub(crate) async fn observe_tv_start(
                 .await?;
         }
         return Ok(());
-    }
-    // Android UUID.randomUUID().toString() is hyphenated. Brain-issued
-    // playback IDs are compact and have already gone through after_play.
-    let Some(id) = now.playback_id.as_deref().filter(|s| {
-        s.len() == 36 && uuid::Uuid::parse_str(s).is_ok_and(|v| v.get_version_num() == 4)
-    }) else {
-        return Ok(());
     };
-    if now.media_id.trim().is_empty() {
+    if start.viewer.is_some() && now.media_id.trim().is_empty() {
         return Ok(());
     }
     let owner = LeaseOwner {

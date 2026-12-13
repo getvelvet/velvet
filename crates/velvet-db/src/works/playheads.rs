@@ -21,7 +21,7 @@ use velvet_proto::WatchProgress;
 
 use super::super::{
     VelvetDb, canonical_history_key, nullable_text, parse_timestamp, read,
-    viewer::{self, GuestMarker, LegacyPlay},
+    viewer::{self, GuestMarker, GuestScope, LegacyPlay},
     works,
 };
 
@@ -469,7 +469,7 @@ async fn guest_since(conn: &Connection, marker: &GuestMarker) -> Result<Option<D
     let mut rows = conn
         .prepare_cached("SELECT retired_at FROM playhead_retired WHERE playback_id = ?1")
         .await?
-        .query((marker.0.as_str(),))
+        .query((marker.key.as_str(),))
         .await?;
     let Some(row) = rows.next().await? else {
         return Ok(None);
@@ -485,10 +485,46 @@ async fn guard_markers(conn: &Connection, markers: &[GuestMarker]) -> Result<()>
             "INSERT OR REPLACE INTO playhead_retired
              (playback_id, viewer_id, title_key, season_num, unit_num, retired_at)
              VALUES (?1, '', '', -1, -1, ?2)",
-            (marker.0.as_str(), now.as_str()),
+            (marker.key.as_str(), now.as_str()),
         )
         .await?;
     }
+    Ok(())
+}
+
+/// A cached peer hit already carries the specific playback marker. Without
+/// the cache, check the same mute for the recovered peer or TV play. Undo
+/// advances acquired_at but restores the old ID, so only a *new* ID can
+/// establish a fresh personal play during the guard window.
+async fn guarded_legacy_play(
+    conn: &Connection,
+    marker: &GuestMarker,
+    current: Option<&Playhead>,
+) -> Result<bool> {
+    let Some(at) = guest_since(conn, marker).await? else {
+        return Ok(false);
+    };
+    let Some(play) = current.filter(|p| p.acquired_at > at) else {
+        return Ok(true);
+    };
+    let specific = match &marker.scope {
+        GuestScope::Playback => return Ok(true),
+        GuestScope::Device(brain) => GuestMarker::muted_device_play(brain, &play.playback_id),
+        GuestScope::Peer(brain) => GuestMarker::muted_play(brain, &play.playback_id),
+    };
+    Ok(guest_since(conn, &specific).await?.is_some())
+}
+
+async fn retire_guest_id(conn: &Connection, id: &str) -> Result<()> {
+    anyhow::ensure!(!id.trim().is_empty(), "missing playback id");
+    conn.execute(
+        "INSERT OR IGNORE INTO playhead_retired
+         (playback_id, viewer_id, title_key, season_num, unit_num, retired_at)
+         SELECT ?1, '', '', -1, -1, ?2
+         WHERE NOT EXISTS (SELECT 1 FROM playheads WHERE playback_id = ?1)",
+        (id, Utc::now().to_rfc3339()),
+    )
+    .await?;
     Ok(())
 }
 
@@ -826,11 +862,25 @@ impl VelvetDb {
         marker: &GuestMarker,
     ) -> Result<()> {
         self.write_tx("recording a legacy TV play", async |conn| {
-            if guest_since(conn, marker).await?.is_some()
-                || select_by_playback(conn, id).await?.is_some()
-                || retired_viewer(conn, id).await?.is_some()
+            let guest = key.viewer_id == viewer::GUEST;
+            if !guest
+                && (select_by_playback(conn, id).await?.is_some()
+                    || retired_viewer(conn, id).await?.is_some())
             {
                 return Ok(());
+            }
+            if guest || guest_since(conn, marker).await?.is_some() {
+                // The restored default cannot tell a new direct play from a
+                // Guest reconnect. Keep only the opaque ID, and guard even
+                // leases acquired since the *previous* Guest or deletion.
+                let (GuestScope::Device(brain), Some(tv)) =
+                    (&marker.scope, owner.device.as_deref())
+                else {
+                    anyhow::bail!("expected a TV device marker");
+                };
+                let peer = owner.peer.as_deref().and_then(|p| p.parse().ok());
+                retire_guest_id(conn, id).await?;
+                return self.guard_guest_unit_conn(conn, brain, tv, key, peer).await;
             }
             if select_by_key(conn, key).await?.is_some() {
                 // Another screen can still own this unit. Keep the rejected
@@ -855,18 +905,21 @@ impl VelvetDb {
     ) -> Result<()> {
         let mut rows = conn
             .query(
-                "WITH leaving AS (
-                     SELECT owner_device, owner_peer, title_key, season_num, unit_num
-                       FROM playheads WHERE viewer_id = ?1
+                "WITH claims AS (
+                     SELECT viewer_id, playback_id, owner_device, owner_peer, title_key, season_num, unit_num
+                       FROM playheads
                      UNION ALL
-                     SELECT owner_device, owner_peer, title_key, season_num, unit_num
-                       FROM playhead_retired WHERE viewer_id = ?1
+                     SELECT viewer_id, playback_id, owner_device, owner_peer, title_key, season_num, unit_num
+                       FROM playhead_retired WHERE viewer_id <> ''
                  )
-                 SELECT DISTINCT l.owner_device, l.owner_peer, p.playback_id
-                   FROM leaving l LEFT JOIN playheads p
-                     ON p.owner_peer = l.owner_peer AND p.viewer_id <> ?1
+                 SELECT DISTINCT l.owner_device, l.owner_peer,
+                        CASE WHEN p.owner_device = l.owner_device THEN p.playback_id END,
+                        CASE WHEN p.owner_peer = l.owner_peer THEN p.playback_id END
+                   FROM claims l LEFT JOIN claims p
+                     ON p.viewer_id <> ?1 AND (p.owner_device = l.owner_device OR p.owner_peer = l.owner_peer)
                     AND p.title_key = l.title_key AND p.season_num = l.season_num
-                    AND p.unit_num = l.unit_num",
+                    AND p.unit_num = l.unit_num
+                  WHERE l.viewer_id = ?1",
                 [viewer],
             )
             .await?;
@@ -880,6 +933,11 @@ impl VelvetDb {
                 }
                 if !device.starts_with("screen:") {
                     markers.push(GuestMarker::device(brain, &device));
+                    // Undo can restore an overlapping TV claim even when
+                    // the currently active lease is on a different peer.
+                    if let Some(other) = nullable_text(row.get_value(2)?) {
+                        markers.push(GuestMarker::muted_device_play(brain, &other));
+                    }
                     if self.tv_enrolled(&device).await? {
                         continue;
                     }
@@ -891,7 +949,7 @@ impl VelvetDb {
                 // lease for the same unit after this one's ownership is scrubbed.
                 // Mute just that fallback. Identified writes and unrelated
                 // units on the same network retain their original leases.
-                if let Some(other) = nullable_text(row.get_value(2)?) {
+                if let Some(other) = nullable_text(row.get_value(3)?) {
                     markers.push(GuestMarker::muted_play(brain, &other));
                 }
             }
@@ -916,15 +974,7 @@ impl VelvetDb {
     ) -> Result<()> {
         self.write_tx("guarding Guest playback", async |conn| {
             if let Some(id) = playback_id {
-                anyhow::ensure!(!id.trim().is_empty(), "missing playback id");
-                conn.execute(
-                    "INSERT OR IGNORE INTO playhead_retired
-                     (playback_id, viewer_id, title_key, season_num, unit_num, retired_at)
-                     SELECT ?1, '', '', -1, -1, ?2
-                     WHERE NOT EXISTS (SELECT 1 FROM playheads WHERE playback_id = ?1)",
-                    (id, Utc::now().to_rfc3339()),
-                )
-                .await?;
+                retire_guest_id(conn, id).await?;
             }
             guard_markers(conn, markers).await
         })
@@ -941,30 +991,42 @@ impl VelvetDb {
         unit: &PlayheadKey,
         lan_peer: Option<std::net::IpAddr>,
     ) -> Result<()> {
-        let enrolled = self.tv_enrolled(tv).await?;
         self.write_tx("guarding legacy Guest playback", async |conn| {
-            let mut markers = vec![GuestMarker::device(brain, tv)];
-            if let Some(peer) = lan_peer {
-                markers.push(GuestMarker::peer(brain, peer));
-            }
-            // For rejection only, both identities matter. An anonymous
-            // retry could also hit another TV's cached play on this peer.
-            let peer = lan_peer.map(|ip| ip.to_string());
-            for claim in legacy_claims(conn, unit, Some(tv), peer.as_deref()).await? {
-                if claim.retired {
-                    continue;
-                }
-                if !enrolled
-                    && let Some(ip) = claim.peer.and_then(|p| p.parse().ok())
-                    && Some(ip) != lan_peer
-                {
-                    markers.push(GuestMarker::peer(brain, ip));
-                }
-                markers.push(GuestMarker::muted_play(brain, &claim.playback_id));
-            }
-            guard_markers(conn, &markers).await
+            self.guard_guest_unit_conn(conn, brain, tv, unit, lan_peer)
+                .await
         })
         .await
+    }
+
+    async fn guard_guest_unit_conn(
+        &self,
+        conn: &Connection,
+        brain: &str,
+        tv: &str,
+        unit: &PlayheadKey,
+        lan_peer: Option<std::net::IpAddr>,
+    ) -> Result<()> {
+        let enrolled = self.tv_enrolled(tv).await?;
+        let mut markers = vec![GuestMarker::device(brain, tv)];
+        if let Some(peer) = lan_peer {
+            markers.push(GuestMarker::peer(brain, peer));
+        }
+        // Include displaced plays: a Catch can still be undone. A shared
+        // peer can mute an anonymous recovery but never another TV's ID.
+        let peer = lan_peer.map(|ip| ip.to_string());
+        for claim in legacy_claims(conn, unit, Some(tv), peer.as_deref()).await? {
+            if claim.device.as_deref() == Some(tv) {
+                markers.push(GuestMarker::muted_device_play(brain, &claim.playback_id));
+            }
+            if !enrolled
+                && let Some(ip) = claim.peer.and_then(|p| p.parse().ok())
+                && Some(ip) != lan_peer
+            {
+                markers.push(GuestMarker::peer(brain, ip));
+            }
+            markers.push(GuestMarker::muted_play(brain, &claim.playback_id));
+        }
+        guard_markers(conn, &markers).await
     }
 
     pub async fn legacy_guest_active(&self, marker: &GuestMarker) -> Result<bool> {
@@ -1039,9 +1101,7 @@ impl VelvetDb {
             recovered_id,
         } = &write.fence
         {
-            if let Some(at) = guest_since(conn, marker).await?
-                && current.as_ref().is_none_or(|p| p.acquired_at <= at)
-            {
+            if guarded_legacy_play(conn, marker, current.as_ref()).await? {
                 return Ok((FenceOutcome::Guest, None));
             }
             // The lookup before viewer selection is only a snapshot. A
