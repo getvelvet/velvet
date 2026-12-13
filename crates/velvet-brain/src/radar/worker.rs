@@ -126,7 +126,12 @@ struct Play {
 
 impl Play {
     /// Never infer a sustained start from a single seek or resume offset.
-    fn sustained(&mut self, progress: &WatchProgress, watched_secs: Option<f64>) -> bool {
+    fn sustained(
+        &mut self,
+        progress: &WatchProgress,
+        watched_secs: Option<f64>,
+        stopped: bool,
+    ) -> bool {
         // Current players measure continuous playback on their own clocks.
         // Once present, never let a missing sample or an Undo substitute
         // changes in the scrubber position for active viewing time.
@@ -147,7 +152,13 @@ impl Play {
         // The TV clients report every 15 seconds, the phone every 10.
         // They fall silent on pause. Never credit an unobserved gap,
         // including a paused seek followed by a single terminal report.
-        const REPORT_GRACE: Duration = Duration::from_secs(22);
+        const REPORT_GRACE: Duration = Duration::from_secs(17);
+        // Older LG players also report on Pause. After a quiet interval
+        // a single skip at Stop can look like an entire heartbeat. Only
+        // count a partial final interval consistent with normal playback.
+        if stopped && (step >= 15. || (step - interval.as_secs_f64()).abs() > 1.) {
+            return false;
+        }
         if step < 0. || step > interval.as_secs_f64() * 1.1 + 1. {
             self.observed_secs = 0.;
         } else if interval <= REPORT_GRACE && step > 0. {
@@ -412,7 +423,7 @@ impl BrainState {
                 }
                 // A stop can be the first report to cross both thresholds.
                 // A lone terminal report, or a seek followed by a stop, cannot.
-                let pending = if play.sustained(progress, watched_secs) {
+                let pending = if play.sustained(progress, watched_secs, stopped) {
                     play.arrival.clone()
                 } else {
                     None
@@ -1498,6 +1509,20 @@ mod tests {
             play.position_secs = position;
             state
                 .radar_progress("short-pause", EVERYONE, &play, position == 57., None)
+                .await
+                .unwrap();
+        }
+        assert!(state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
+
+        // An old LG can remain paused through a whole heartbeat, then
+        // report a single remote skip at Stop without an intervening seek.
+        for (secs, position) in [(0, 7.), (8, 14.), (12, 26.), (18, 41.)] {
+            if secs > 0 {
+                advance("silent-pause", secs);
+            }
+            play.position_secs = position;
+            state
+                .radar_progress("silent-pause", EVERYONE, &play, position == 41., None)
                 .await
                 .unwrap();
         }
