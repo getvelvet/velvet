@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use turso::Connection;
 
-use crate::{HOUSEHOLD_VIEWER, VelvetDb, saved, write};
+use crate::{HOUSEHOLD_VIEWER, VelvetDb, profiles::StoredProfile, saved, write};
 
 pub const GUEST: &str = "guest";
 
@@ -177,18 +177,44 @@ pub(super) async fn migrate(conn: &Connection) -> Result<()> {
     )
     .await?
     {
-        // Older named viewers only have a position on the lease. Never
-        // invent a percent, duration or completion, nor copy Everyone's.
+        // Older named viewers only have a position on the lease. A new
+        // lease carries that position but clears receipt_at until the next
+        // report. Keep positive carries at the Brain's acquisition time.
+        // Resolve display data from shared metadata, never Everyone's history.
         conn.execute(
-            "INSERT INTO watch_progress (viewer_id, media_id, kind, title, season, episode, position_secs, last_played, timer_stopped)
-             SELECT viewer_id,
-                    CASE WHEN title_key LIKE 'show:%' THEN 'series:' || substr(title_key, 6) ELSE title_key END,
-                    CASE WHEN title_key LIKE 'movie:%' THEN 'movie'
-                         WHEN title_key LIKE 'al:%' THEN 'anime' ELSE 'series' END,
-                    title_key, season_num, unit_num, position_secs, receipt_at, timer_bookmark_secs IS NOT NULL
-             FROM playheads WHERE viewer_id LIKE 'viewer:%' AND receipt_at IS NOT NULL AND position_secs IS NOT NULL",
+            r#"INSERT INTO watch_progress (viewer_id, media_id, kind, title, season, episode,
+                                           position_secs, last_played, timer_stopped)
+               SELECT p.viewer_id,
+                      CASE WHEN p.title_key LIKE 'show:%' THEN 'series:' || substr(p.title_key, 6)
+                           ELSE p.title_key END,
+                      CASE WHEN p.title_key LIKE 'movie:%' THEN 'movie'
+                           WHEN a.media_kind IN ('movie','series','anime') THEN a.media_kind
+                           WHEN f.media_kind IN ('movie','series','anime') THEN f.media_kind
+                           WHEN w.entity_kind = 'movie' OR w.domain = 'movie' THEN 'movie'
+                           WHEN w.domain = 'anime' OR p.title_key LIKE 'al:%' THEN 'anime'
+                           WHEN c.kind IN ('movie','series','anime') THEN c.kind
+                           WHEN w.domain = 'tv' OR p.title_key LIKE 'show:%'
+                                OR p.season_num >= 0 OR p.unit_num >= 0 THEN 'series'
+                           ELSE 'movie' END,
+                      COALESCE(NULLIF(a.title,''), NULLIF(f.title,''),
+                               CASE WHEN json_valid(c.payload) THEN NULLIF(json_extract(c.payload,'$.title'),'') END,
+                               NULLIF(w.canonical_title,''), p.title_key),
+                      p.season_num, p.unit_num, p.position_secs, COALESCE(p.receipt_at, p.acquired_at),
+                      p.timer_bookmark_secs IS NOT NULL
+               FROM playheads AS p
+               LEFT JOIN adapter_items AS a ON p.title_key LIKE 'adapter:%' AND a.item_uid = substr(p.title_key, 9)
+               LEFT JOIN local_files AS f ON p.title_key LIKE 'local:%' AND f.file_id = substr(p.title_key, 7)
+               LEFT JOIN entity_aliases AS e ON e.namespace='legacy' AND e.entity_kind='work' AND e.external_id=p.title_key
+               LEFT JOIN works AS w ON w.work_id = CASE WHEN p.title_key LIKE 'work:%'
+                    THEN CAST(substr(p.title_key, 6) AS INTEGER) ELSE e.work_id END
+               LEFT JOIN catalog_items AS c ON c.id = CASE WHEN p.title_key LIKE 'show:%'
+                    THEN 'series:' || substr(p.title_key, 6) ELSE p.title_key END
+               WHERE p.viewer_id LIKE 'viewer:%' AND p.position_secs IS NOT NULL
+                 AND (p.receipt_at IS NOT NULL OR p.position_secs > 0)"#,
             (),
-        ).await.context("preserving named viewer lease positions")?;
+        )
+        .await
+        .context("preserving named viewer lease positions")?;
     }
     Ok(())
 }
@@ -216,6 +242,12 @@ pub(crate) async fn writable(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+enum Retirement<'a> {
+    Delete,
+    Move(&'a str),
+    Import(&'a StoredProfile),
+}
+
 impl VelvetDb {
     /// A device using an old local viewer name must never re-create the
     /// identity after an explicit import.
@@ -230,31 +262,46 @@ impl VelvetDb {
     }
 
     pub async fn delete_viewer_data(&self, id: &str) -> Result<()> {
-        ensure!(
-            id.starts_with("profile:") || id.starts_with("viewer:"),
-            "expected personal viewer"
-        );
-        self.retire_viewer(id, None).await
+        self.retire_viewer(id, Retirement::Delete).await
     }
 
     /// Transfer an imported phone name to a fresh, never reused profile.
     /// An existing target fails the entire transaction rather than merging.
     pub async fn move_viewer_data(&self, old: &str, new: &str) -> Result<()> {
-        ensure!(
-            old.starts_with("viewer:") && new.starts_with("profile:"),
-            "expected viewer to profile import"
-        );
-        self.retire_viewer(old, Some(new)).await
+        self.retire_viewer(old, Retirement::Move(new)).await
     }
 
-    async fn retire_viewer(&self, id: &str, replacement: Option<&str>) -> Result<()> {
+    /// Create a profile and transfer the legacy viewer in the same commit.
+    /// A collision or failed transfer leaves the old viewer entirely intact.
+    pub async fn import_viewer_profile(&self, profile: &StoredProfile, legacy: &str) -> Result<()> {
+        self.retire_viewer(legacy, Retirement::Import(profile))
+            .await
+    }
+
+    async fn retire_viewer(&self, id: &str, action: Retirement<'_>) -> Result<()> {
+        let replacement = match action {
+            Retirement::Delete => None,
+            Retirement::Move(new) => Some(new),
+            Retirement::Import(profile) => Some(profile.profile.id.as_str()),
+        };
+        ensure!(
+            id.starts_with("profile:") || id.starts_with("viewer:"),
+            "expected personal viewer"
+        );
         let conn = self.lock_write_conn().await?;
         if let Some(new) = replacement {
+            ensure!(
+                id.starts_with("viewer:") && new.starts_with("profile:"),
+                "expected viewer to profile import"
+            );
             writable(&conn, id).await?;
             writable(&conn, new).await?;
         }
         conn.execute("BEGIN IMMEDIATE", ()).await?;
         let result: Result<()> = async {
+            if let Retirement::Import(profile) = action {
+                crate::profiles::insert_import(&conn, profile).await?;
+            }
             conn.execute("INSERT OR IGNORE INTO retired_viewers (digest) VALUES (?1)", (digest(id),)).await?;
             if replacement.is_none() {
                 // Keep only a short-lived rejection marker for untrusted late

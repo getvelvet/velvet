@@ -658,6 +658,22 @@ impl VelvetDb {
         Ok(retired_viewer(&conn, playback_id).await?.is_some())
     }
 
+    /// Reject delayed Guest reports even across restarts. Retain the same
+    /// opaque marker and expiry as a deleted viewer, without a playhead.
+    pub async fn retire_guest_playback(&self, playback_id: &str) -> Result<()> {
+        anyhow::ensure!(!playback_id.trim().is_empty(), "missing playback id");
+        let conn = self.lock_write_conn().await?;
+        conn.execute(
+            "INSERT OR IGNORE INTO playhead_retired
+             (playback_id, viewer_id, title_key, season_num, unit_num, retired_at)
+             SELECT ?1, '', '', -1, -1, ?2
+             WHERE NOT EXISTS (SELECT 1 FROM playheads WHERE playback_id = ?1)",
+            (playback_id, Utc::now().to_rfc3339()),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Forget retired ids past their TTL (a report that late follows the legacy rule).
     pub async fn prune_retired_playheads(&self) -> Result<u64> {
         let conn = self.lock_write_conn().await?;

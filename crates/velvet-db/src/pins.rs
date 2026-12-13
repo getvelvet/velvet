@@ -129,7 +129,8 @@ fn pin_viewer() -> Result<String, PinFault> {
 /// their globally unique pin ID, including on deletion via the foreign keys.
 /// The file defect ledger belongs to the work, independent of its viewers.
 pub(crate) async fn retire(conn: &Connection, old: &str, new: Option<&str>) -> Result<()> {
-    pin_viewer()?;
+    // Profile management validates explicit old/new ids in viewer::retire_viewer.
+    // The currently selected screen (which may be Guest) owns neither operation.
     for table in ["print_pins", "print_choices", "print_pin_bindings"] {
         if let Some(new) = new {
             let mut existing = conn

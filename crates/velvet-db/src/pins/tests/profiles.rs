@@ -310,7 +310,7 @@ async fn guest_cannot_read_change_or_create_personal_print_state() {
             db.forgive_print_file(id, &hit.identity()).await,
             PinFault::Missing,
         );
-        assert!(db.delete_viewer_data(A).await.is_err());
+        assert!(db.delete_viewer_data(viewer::GUEST).await.is_err());
     })
     .await;
     assert_eq!(db.print_pin_binding(id, "home").await.unwrap(), hit);
@@ -412,14 +412,42 @@ async fn import_transfers_legacy_pins_and_deletion_fences_late_playback() {
         db.clear_print_pin(id, CUT, revision).await.unwrap();
     })
     .await;
-    assert!(db.move_viewer_data(LEGACY, B).await.is_err());
+    let profile = |target: &str| crate::profiles::StoredProfile {
+        profile: velvet_proto::profiles::Profile {
+            id: target.into(),
+            name: "Sam".into(),
+            ..velvet_proto::profiles::Profile::everyone()
+        },
+        playback: Default::default(),
+    };
+    // Profile management is independent of the Guest scope. The destination
+    // pin collision happens *after* the insert and must undo the whole import.
+    assert!(
+        scope(
+            viewer::GUEST.into(),
+            db.import_viewer_profile(&profile(B), LEGACY)
+        )
+        .await
+        .is_err()
+    );
+    assert!(db.stored_profile(B).await.unwrap().is_none());
+    assert!(!db.viewer_retired(LEGACY).await.unwrap());
     assert_eq!(
         scope(LEGACY.into(), db.print_pin(id, WatchCut::Bd))
             .await
             .unwrap(),
         bd
     );
-    db.move_viewer_data(LEGACY, A).await.unwrap();
+    scope(
+        viewer::GUEST.into(),
+        db.import_viewer_profile(&profile(A), LEGACY),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.stored_profile(A).await.unwrap().unwrap().profile.name,
+        "Sam"
+    );
     assert_fault(
         scope(LEGACY.into(), db.print_pin_binding(id, "archive")).await,
         PinFault::Missing,
@@ -439,7 +467,10 @@ async fn import_transfers_legacy_pins_and_deletion_fences_late_playback() {
         db.print_choice(id, WatchCut::Extended).await.unwrap().epoch
     })
     .await;
-    db.delete_viewer_data(A).await.unwrap();
+    scope(viewer::GUEST.into(), db.delete_viewer_data(A))
+        .await
+        .unwrap();
+    assert!(db.stored_profile(A).await.unwrap().is_none());
     scope(A.into(), async {
         assert_fault(db.print_pin(id, WatchCut::Bd).await, PinFault::Missing);
         assert_fault(db.print_pin_binding(id, "archive").await, PinFault::Missing);

@@ -918,7 +918,6 @@ impl VelvetDb {
         }
         pins::migrate(conn).await?;
         saved::migrate(conn).await?;
-        viewer::migrate(conn).await?;
         profiles::migrate(conn).await?;
         radar::migrate(conn).await?;
         conn.execute_batch(plans::SCHEMA)
@@ -928,6 +927,8 @@ impl VelvetDb {
         releases::init_schema(conn).await?;
         local::init_schema(conn).await?;
         adapters::init_schema(conn).await?;
+        // Legacy private playheads need the shared library metadata above.
+        viewer::migrate(conn).await?;
         Ok(())
     }
 

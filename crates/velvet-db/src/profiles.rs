@@ -59,6 +59,14 @@ pub struct StoredProfile {
 }
 
 impl StoredProfile {
+    fn values(&self) -> Result<(String, String, String)> {
+        Ok((
+            self.profile.id.clone(),
+            self.profile.name.to_lowercase(),
+            serde_json::to_string(self)?,
+        ))
+    }
+
     pub fn with_playback(mut self, prefs: PlaybackPrefs) -> Self {
         self.profile.audio_language = match prefs.audio_lang.as_str() {
             "original" | "device_default" => None,
@@ -69,6 +77,17 @@ impl StoredProfile {
         self.playback = prefs;
         self
     }
+}
+
+/// A legacy import must create its own row, never replace an existing profile.
+/// The caller owns the personal-data retirement transaction and writer gate.
+pub(crate) async fn insert_import(conn: &Connection, data: &StoredProfile) -> Result<()> {
+    conn.execute(
+        "INSERT INTO household_profiles (id,name_key,data) VALUES (?1,?2,?3)",
+        data.values()?,
+    )
+    .await?;
+    Ok(())
 }
 
 impl VelvetDb {
@@ -101,11 +120,7 @@ impl VelvetDb {
         conn.execute(
             "INSERT INTO household_profiles (id,name_key,data) VALUES (?1,?2,?3)
             ON CONFLICT(id) DO UPDATE SET name_key=excluded.name_key,data=excluded.data",
-            (
-                data.profile.id.clone(),
-                data.profile.name.to_lowercase(),
-                serde_json::to_string(data)?,
-            ),
+            data.values()?,
         )
         .await?;
         Ok(())

@@ -283,9 +283,145 @@ async fn import_delete_and_guest_cannot_resurrect_personal_data() {
 }
 
 #[tokio::test]
+async fn profile_import_is_create_only_and_atomic_even_during_guest_night() {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let profile = |id: &str, name: &str| StoredProfile {
+        profile: velvet_proto::profiles::Profile {
+            id: id.into(),
+            name: name.into(),
+            ..velvet_proto::profiles::Profile::everyone()
+        },
+        playback: Default::default(),
+    };
+    let old = "viewer:lee";
+    db.apply_fenced_progress(play(old, 130.0, 1)).await.unwrap();
+    scope(old.into(), save(&db, true)).await.unwrap();
+    scope(old.into(), db.set_viewer_preference("audio:41", "dub"))
+        .await
+        .unwrap();
+    scope(GUEST.into(), async {
+        db.store_profile(&profile(B, "Kai")).await.unwrap();
+        assert!(
+            db.import_viewer_profile(&profile(B, "Lee"), old)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.import_viewer_profile(&profile(A, "Kai"), old)
+                .await
+                .is_err()
+        );
+        assert!(db.stored_profile(A).await.unwrap().is_none());
+        assert_eq!(
+            db.stored_profile(B).await.unwrap().unwrap().profile.name,
+            "Kai"
+        );
+        assert!(!db.viewer_retired(old).await.unwrap());
+        assert_personal(&db, old, 130.0, true).await;
+        db.import_viewer_profile(&profile(A, "Lee"), old)
+            .await
+            .unwrap();
+        assert!(db.viewer_retired(old).await.unwrap());
+        assert!(
+            db.import_viewer_profile(&profile("profile:extra", "Alex"), old)
+                .await
+                .is_err()
+        );
+        assert!(db.stored_profile("profile:extra").await.unwrap().is_none());
+        assert!(db.set_viewer_preference("audio:41", "sub").await.is_err());
+        assert!(save(&db, true).await.is_err());
+    })
+    .await;
+    drop(db);
+    let db = dir.open().await;
+    assert_personal(&db, A, 130.0, true).await;
+    assert_eq!(db.stored_profiles().await.unwrap().len(), 2);
+    assert_eq!(
+        db.kv_get(&crate::profiles::viewer_key(A, "audio:41"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("dub")
+    );
+    scope(GUEST.into(), db.delete_viewer_data(A)).await.unwrap();
+    assert!(db.stored_profile(A).await.unwrap().is_none());
+    assert!(db.stored_profile(B).await.unwrap().is_some());
+    assert!(scope(A.into(), position(&db)).await.is_none());
+}
+
+#[tokio::test]
+async fn guest_playback_rejection_survives_restart_without_history_or_lease_replacement() {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let guest = "opaque-guest-play";
+    scope(GUEST.into(), db.retire_guest_playback(guest))
+        .await
+        .unwrap();
+    assert!(db.playhead_by_playback(guest).await.unwrap().is_none());
+    assert!(scope(GUEST.into(), position(&db)).await.is_none());
+    let original = format!("play-{A}");
+    db.apply_fenced_progress(play(A, 99.0, 1)).await.unwrap();
+    db.retire_guest_playback(&original).await.unwrap();
+    assert!(!db.playback_retired(&original).await.unwrap());
+    let key = PlayheadKey::of_progress(A, &episode(0.0));
+    let owner = play(A, 0.0, 1).writer;
+    db.acquire_playhead(&key, &owner, "next", None)
+        .await
+        .unwrap();
+    assert!(db.playback_retired(&original).await.unwrap());
+    db.retire_guest_playback(&original).await.unwrap();
+    drop(db);
+    let db = dir.open().await;
+    assert!(db.playback_retired(guest).await.unwrap());
+    // A repeated Guest call cannot overwrite a real owner's retirement.
+    db.acquire_playhead(&key, &owner, &original, None)
+        .await
+        .unwrap();
+    for viewer in [HOUSEHOLD_VIEWER, B] {
+        let mut late = play(viewer, 50.0, 1);
+        let key = PlayheadKey::of_progress(viewer, &late.progress);
+        assert!(
+            db.acquire_playhead(&key, &late.writer, guest, None)
+                .await
+                .is_err()
+        );
+        late.fence = ProgressFence::Lease {
+            playback_id: guest.into(),
+            event_seq: Some(1),
+        };
+        assert!(matches!(
+            db.apply_fenced_progress(late).await.unwrap(),
+            FenceOutcome::Superseded { .. }
+        ));
+        assert!(scope(viewer.into(), position(&db)).await.is_none());
+    }
+    {
+        let conn = db.lock_write_conn().await.unwrap();
+        assert_eq!(conn.execute(
+            "UPDATE playhead_retired SET retired_at='2000-01-01T00:00:00Z'
+             WHERE playback_id=?1 AND viewer_id='' AND title_key='' AND season_num=-1 AND unit_num=-1
+               AND owner_device IS NULL AND owner_peer IS NULL AND owner_name='' AND last_event_seq IS NULL",
+            [guest],
+        ).await.unwrap(), 1);
+    }
+    db.retire_guest_playback(guest).await.unwrap();
+    assert_eq!(db.prune_retired_playheads().await.unwrap(), 1);
+    assert!(!db.playback_retired(guest).await.unwrap());
+}
+
+#[tokio::test]
 async fn stamped_5606_upgrade_keeps_everyone_and_independent_named_resumes() {
     let dir = TestDir::new();
     let db = dir.open().await;
+    let movie = db
+        .create_work(&velvet_proto::WorkRecord::new(
+            velvet_proto::EntityKind::Movie,
+            velvet_proto::WorkDomain::Movie,
+            "A work film",
+        ))
+        .await
+        .unwrap();
     // Representative 0x5606 tables. Stamp the actual cookie *after* DDL so
     // the migration must be triggered even when all sentinels still exist.
     {
@@ -312,8 +448,18 @@ async fn stamped_5606_upgrade_keeps_everyone_and_independent_named_resumes() {
             INSERT INTO saved_items VALUES ('show:41','series:41','series','Example',NULL,'2026-03-03T00:00:00Z');
             INSERT INTO history_tombstones VALUES ('movie:9','2026-03-01T00:00:00Z',NULL);
             INSERT INTO playheads (viewer_id,title_key,season_num,unit_num,epoch,playback_id,acquired_at,position_secs,receipt_at)
-              VALUES ('viewer:alex','show:41',1,4,1,'old-player','2026-03-04T00:00:00Z',143.0,'2026-03-04T00:03:00Z');
+              VALUES ('viewer:alex','show:41',1,4,1,'old-player','2026-03-04T00:00:00Z',143.0,'2026-03-04T00:03:00Z'),
+                     ('viewer:lee','adapter:film',-1,-1,2,'resumed','2026-03-04T00:04:00Z',233.0,NULL),
+                     ('viewer:lee','adapter:missing',-1,-1,1,'film','2026-03-04T00:05:00Z',82.0,NULL),
+                     ('viewer:lee','adapter:episode',2,3,1,'episode','2026-03-04T00:06:00Z',183.0,NULL),
+                     ('viewer:lee','local:clip',-1,-1,1,'unused','2026-03-04T00:07:00Z',0.0,NULL);
+            INSERT INTO adapter_items (item_uid,adapter_id,upstream_id,media_kind,title,norm_title,
+                                       overview,genres_json,match_state,indexed_at)
+              VALUES ('film','test','1','movie','A library film','a library film','','[]',0,'2026-03-01T00:00:00Z');
         "#).await.unwrap();
+        conn.execute("INSERT INTO playheads (viewer_id,title_key,epoch,playback_id,acquired_at,position_secs,receipt_at)
+                      VALUES ('viewer:lee',?1,1,'work-play','2026-03-04T00:08:00Z',150.0,'2026-03-04T00:09:00Z')",
+                      [format!("work:{movie}")]).await.unwrap();
         let cookie = crate::read_integer_pragma(&conn, "PRAGMA schema_version")
             .await
             .unwrap();
@@ -341,8 +487,63 @@ async fn stamped_5606_upgrade_keeps_everyone_and_independent_named_resumes() {
             assert!(old.duration_secs.is_none());
             assert_eq!(old.percent, 0.0);
             assert!(!old.watched);
+            assert_eq!(
+                old.last_played,
+                "2026-03-04T00:03:00Z"
+                    .parse::<chrono::DateTime<Utc>>()
+                    .unwrap()
+            );
         })
         .await;
+        scope("viewer:lee".into(), async {
+            let library = db
+                .watch_progress("adapter:film", None, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(library.kind, MediaKind::Movie);
+            assert_eq!(library.title, "A library film");
+            assert_eq!(library.position_secs, 233.0);
+            assert_eq!(
+                library.last_played,
+                "2026-03-04T00:04:00Z"
+                    .parse::<chrono::DateTime<Utc>>()
+                    .unwrap()
+            );
+            assert!(library.duration_secs.is_none() && !library.watched);
+            assert_eq!(library.percent, 0.0);
+            let native = db
+                .watch_progress(&format!("work:{movie}"), None, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(native.kind, MediaKind::Movie);
+            assert_eq!(native.title, "A work film");
+            assert_eq!(
+                db.watch_progress("adapter:missing", None, None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .kind,
+                MediaKind::Movie
+            );
+            assert_eq!(
+                db.watch_progress("adapter:episode", Some(2), Some(3))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .kind,
+                MediaKind::Series
+            );
+            assert!(
+                db.watch_progress("local:clip", None, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        })
+        .await;
+        assert!(db.title_watch_progress("adapter:film").is_empty());
         let conn = db.lock_conn().await.unwrap();
         let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version")
             .await
