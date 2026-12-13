@@ -39,8 +39,40 @@ impl PluginHost {
             return ScrapeResult::default();
         };
         let started = self.inner.context();
-        let outcomes = self.scrape_builtins(target, Some(Arc::new(plan))).await;
-        merge_scrape_outcomes(outcomes, &[&started, &self.inner.context()])
+        let (outcomes, skipped) = self.scrape_builtins(target, Some(Arc::new(plan))).await;
+        let mut result = merge_scrape_outcomes(outcomes, &[&started, &self.inner.context()]);
+        result.incomplete |= skipped;
+        result
+    }
+}
+
+/// Only the approved Radar routes can consume these entries. A supplier's
+/// backoff applies to its next title, even for a different viewer or screen.
+#[derive(Default)]
+pub(super) struct Cooldowns(
+    std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
+);
+
+impl Cooldowns {
+    pub(super) fn active(&self, id: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        self.0
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|until| *until > now)
+    }
+
+    pub(super) fn observe(&self, id: &str, meter: crate::MeterSnapshot) {
+        if !meter.rate_limited {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let until = now + meter.retry_after.unwrap_or(Duration::from_secs(30));
+        let mut deadlines = self.0.lock().unwrap();
+        deadlines.retain(|_, deadline| *deadline > now);
+        let deadline = deadlines.entry(id.to_owned()).or_insert(until);
+        *deadline = (*deadline).max(until);
     }
 }
 

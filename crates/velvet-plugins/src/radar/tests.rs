@@ -415,3 +415,26 @@ async fn only_a_successful_lookup_can_supply_bounded_unverified_hashes() {
             .all(|s| s.raw.direct_url.is_none() && s.raw.cached_hint.is_none())
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn scraper_backoff_honors_the_longest_wait_and_expires() {
+    let limits = Cooldowns::default();
+    let mut meter = crate::MeterSnapshot {
+        rate_limited: true,
+        ..Default::default()
+    };
+    limits.observe("comet", meter);
+    assert!(limits.active("comet"));
+    assert!(!limits.active("nyaa"));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(!limits.active("comet"));
+
+    meter.retry_after = Some(Duration::from_secs(120));
+    limits.observe("comet", meter);
+    meter.retry_after = Some(Duration::from_secs(5));
+    limits.observe("comet", meter);
+    tokio::time::advance(Duration::from_secs(119)).await;
+    assert!(limits.active("comet"));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!limits.active("comet"));
+}

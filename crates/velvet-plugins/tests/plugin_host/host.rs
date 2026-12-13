@@ -888,6 +888,31 @@ async fn radar_never_opens_addons_or_unrecognized_guests_and_playback_still_does
 }
 
 #[tokio::test]
+async fn radar_honors_a_scrapers_retry_after_across_titles_without_blocking_others() {
+    let staged = staged!("pack" / "torrentio", "pack" / "comet");
+    let mock = MockTransport::new(|req| match req.url.host_str() {
+        Some("torrentio.strem.fun") => Reply::status(429, "{}").header("Retry-After", "300"),
+        Some("comet.elfhosted.com") => Reply::raw(fixture("comet_movie.json")),
+        _ => panic!("unexpected route"),
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    let mut target =
+        ScrapeTarget::new(&matrix_ids(), MediaKind::Movie, "Example", None, None, None);
+    assert!(host.scrape_radar_target(&target).await.incomplete);
+    assert_eq!(mock.requests().len(), 2);
+
+    target.ids.imdb = Some("tt0234215".into());
+    target.title = "Another film".into();
+    let next = host.scrape_radar_target(&target).await;
+    assert!(next.incomplete, "a skipped search cannot establish a miss");
+    let seen = mock.requests();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[2].url.host_str(), Some("comet.elfhosted.com"));
+    assert!(seen[2].url.path().ends_with("/movie/tt0234215.json"));
+    assert!(next.candidates.iter().any(|c| c.provider == "comet"));
+}
+
+#[tokio::test]
 async fn radar_uses_one_keyless_lookup_per_approved_route_and_merges_only_hashes() {
     let staged = staged!(
         "pack" / "torrentio",
