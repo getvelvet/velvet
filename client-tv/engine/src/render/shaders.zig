@@ -306,6 +306,7 @@ const CARD_VARYINGS =
     \\flat VARYING highp vec4 vDecor;
     \\flat VARYING mediump int vTexture;
     \\flat VARYING mediump float vWatched;
+    \\flat VARYING mediump float vBlur;
     \\
 ;
 
@@ -315,7 +316,7 @@ pub const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#defin
     \\layout(location=2) in vec4 aLight;    // luminance, halo, breathing enabled, scrim
     \\layout(location=3) in vec3 aAccent;
     \\layout(location=4) in vec4 aDecor;    // progress, hairline, inset, alpha
-    \\layout(location=5) in vec2 aTexture;   // texture slot, watched badge
+    \\layout(location=5) in vec3 aTexture;   // texture slot, watched badge, spoiler blur
     \\uniform vec2 uVirtualRes;
     \\uniform float uHaloBreath;
     \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
@@ -329,6 +330,7 @@ pub const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#defin
     \\    vDecor = aDecor;
     \\    vTexture = int(aTexture.x);
     \\    vWatched = aTexture.y;
+    \\    vBlur = aTexture.z;
     \\}
 ;
 
@@ -389,7 +391,30 @@ pub const MEDIA_CARD_FRAG_SRC = withDither("#define VARYING in\n" ++ CARD_VARYIN
     \\    highp vec2 dy = dFdy(cardUv) * 0.70710678;
     \\    vec3 rgb = vec3(0.0);
     \\    if (cardMask > 0.001) {
-    \\        rgb = sampleCard(cardUv, dx, dy) * uLuminance;
+    \\        if (vBlur > 0.5) {
+    \\            // 13-tap dual-ring aspect-corrected Gaussian spoiler veil with mip softening (zero cost on sharp cards).
+    \\            highp float aspect = uBoxSize.x / max(uBoxSize.y, 1.0);
+    \\            highp vec2 r1 = vec2(0.045, 0.045 * aspect);
+    \\            highp vec2 r2 = vec2(0.095, 0.095 * aspect);
+    \\            highp vec2 bdx = dx * 4.0;
+    \\            highp vec2 bdy = dy * 4.0;
+    \\            vec3 acc = sampleCard(cardUv, bdx, bdy) * 0.16;
+    \\            acc += sampleCard(clamp(cardUv + vec2( r1.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.11;
+    \\            acc += sampleCard(clamp(cardUv + vec2(-r1.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.11;
+    \\            acc += sampleCard(clamp(cardUv + vec2(0.0,  r1.y), 0.02, 0.98), bdx, bdy) * 0.11;
+    \\            acc += sampleCard(clamp(cardUv + vec2(0.0, -r1.y), 0.02, 0.98), bdx, bdy) * 0.11;
+    \\            acc += sampleCard(clamp(cardUv + vec2( r2.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.05;
+    \\            acc += sampleCard(clamp(cardUv + vec2(-r2.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.05;
+    \\            acc += sampleCard(clamp(cardUv + vec2(0.0,  r2.y), 0.02, 0.98), bdx, bdy) * 0.05;
+    \\            acc += sampleCard(clamp(cardUv + vec2(0.0, -r2.y), 0.02, 0.98), bdx, bdy) * 0.05;
+    \\            acc += sampleCard(clamp(cardUv + vec2( r2.x * 0.707,  r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
+    \\            acc += sampleCard(clamp(cardUv + vec2(-r2.x * 0.707,  r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
+    \\            acc += sampleCard(clamp(cardUv + vec2( r2.x * 0.707, -r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
+    \\            acc += sampleCard(clamp(cardUv + vec2(-r2.x * 0.707, -r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
+    \\            rgb = mix(acc * 0.84, CANVAS, 0.14) * uLuminance;
+    \\        } else {
+    \\            rgb = sampleCard(cardUv, dx, dy) * uLuminance;
+    \\        }
     \\    }
     \\
     \\    if (uBottomScrim > 0.001) {

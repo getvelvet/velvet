@@ -1839,6 +1839,15 @@
 
   const FELT_PREF_KEY = "velvet.felt";
   const ADAPTIVE_COLOR_KEY = "velvet.adaptiveColor";
+  const POSTER_SIZE_PREF_KEY = "velvet.posterSize";
+  const POSTER_SIZE_SPECS = Object.freeze({
+    regular: Object.freeze({ label: "Regular", detail: "Standard browsing grid" }),
+    compact: Object.freeze({ label: "Compact", detail: "Smaller posters · more titles at once" }),
+  });
+
+  function normalizePosterSize(size) {
+    return Object.prototype.hasOwnProperty.call(POSTER_SIZE_SPECS, size) ? size : "regular";
+  }
 
   function normalizeDye(dye) {
     return Object.prototype.hasOwnProperty.call(SWATCH_BOOK, dye) ? dye : "oxblood";
@@ -1890,9 +1899,22 @@
 
   let defaultFelt = normalizeDye(readPreference(FELT_PREF_KEY));
   let adaptiveColor = readPreference(ADAPTIVE_COLOR_KEY) === "true";
+  let posterSize = normalizePosterSize(readPreference(POSTER_SIZE_PREF_KEY));
   let currentArtworkRgb = null;
   let activeDye = defaultFelt;
   let dyeFallbackTimer = 0;
+
+  function applyPosterSize(size, { persist = false, render = false } = {}) {
+    posterSize = normalizePosterSize(size);
+    if (persist) writePreference(POSTER_SIZE_PREF_KEY, posterSize);
+    const root = document.documentElement;
+    if (root?.dataset) {
+      if (posterSize === "regular") delete root.dataset.posterSize;
+      else root.dataset.posterSize = posterSize;
+    }
+    if (render && typeof renderPreferences === "function") renderPreferences();
+  }
+  applyPosterSize(posterSize);
 
   function applyDye(dye) {
     const next = normalizeDye(dye);
@@ -7760,8 +7782,8 @@
       linkLabel: "Get API key",
     },
     trakt: {
-      desc: "Sync watch history, lists, and progress.",
-      placeholder: "Paste Trakt access token",
+      desc: "Catalog feeds, episode ratings, and Trakt account connection.",
+      placeholder: "Paste Trakt Client ID",
       linkLabel: "Trakt applications",
     },
     mdblist: {
@@ -8196,9 +8218,16 @@
             ui.expanded = false;
             ui.verified = true;
             slot.configured = true;
-            ui.feedback = { state: "ok", message: result?.message || `Connected to ${slot.label}` };
+            slot.signed_in = true;
+            if (result?.account && typeof result.account === "object") {
+              slot.account = result.account;
+            }
+            const connectedLabel = slot.account?.username
+              ? `Connected to ${slot.label} as @${slot.account.username}`
+              : (result?.message || `Connected to ${slot.label}`);
+            ui.feedback = { state: "ok", message: connectedLabel };
             haptic(14);
-            toast(result?.message || `Connected to ${slot.label}`);
+            toast(connectedLabel);
             rerenderSingleSlot(slot.slot);
             loadSetupStatus({ silent: true });
             return;
@@ -8374,7 +8403,14 @@
       ui.busy = null;
       if (res?.valid === true) {
         ui.verified = true;
-        ui.feedback = { state: "ok", message: res.message || `Connected to ${slot.label}` };
+        if (res.account && typeof res.account === "object") {
+          slot.account = res.account;
+          slot.signed_in = true;
+        }
+        const okMsg = res.account?.username
+          ? `Connected to ${slot.label} as @${res.account.username}`
+          : (res.message || `Connected to ${slot.label}`);
+        ui.feedback = { state: "ok", message: okMsg };
         haptic(12);
         toast(ui.feedback.message);
       } else {
@@ -8418,6 +8454,9 @@
         timeoutMs: 15000,
       });
       slot.configured = false;
+      slot.signed_in = false;
+      slot.account = null;
+      if (slot.slot === "trakt") slot.app_credentials_configured = false;
       ui.verified = false;
       ui.editing = false;
       ui.expanded = false;
@@ -8597,10 +8636,52 @@
     return box;
   }
 
+  function buildAccountBadge(account) {
+    if (!account || !account.username) return null;
+    const wrap = element("div", "slot-account");
+    const avatar = element("div", "slot-account-avatar");
+    const safeAvatar = safeExternalUrl(account.avatar_url);
+    if (safeAvatar && safeAvatar.href.startsWith("https://")) {
+      const img = element("img", "");
+      img.src = safeAvatar.href;
+      img.alt = "";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => {
+        avatar.replaceChildren(document.createTextNode(account.username.slice(0, 1).toUpperCase()));
+      });
+      avatar.append(img);
+    } else {
+      avatar.textContent = account.username.slice(0, 1).toUpperCase();
+    }
+
+    const copy = element("div", "slot-account-copy");
+    const head = element("div", "slot-account-head");
+    head.append(element("span", "slot-account-name", account.name || `@${account.username}`));
+    if (account.vip === true) head.append(element("span", "slot-account-badge", "VIP"));
+    if (account.private === true) head.append(element("span", "slot-account-badge", "Private"));
+    copy.append(head);
+
+    const metaParts = [];
+    if (account.name) metaParts.push(`@${account.username}`);
+    if (account.joined_at) {
+      const yr = String(account.joined_at).slice(0, 4);
+      if (/^\d{4}$/.test(yr)) metaParts.push(`Member since ${yr}`);
+    }
+    if (metaParts.length === 0) metaParts.push("Signed in with Trakt");
+    copy.append(element("span", "slot-account-meta", metaParts.join(" · ")));
+
+    wrap.append(avatar, copy);
+    return wrap;
+  }
+
   function populateSlotCard(card, slot, { isPrimary }) {
     const ui = getSlotUi(slot.slot);
     const meta = SLOT_META[slot.slot] || {};
     const isOauth = slot.auth_mode === "oauth_device";
+    const isTrakt = slot.slot === "trakt";
+    const traktSignedIn = isTrakt && (slot.signed_in === true || Boolean(slot.account?.username));
+    const traktClientOnly = isTrakt && slot.configured && !traktSignedIn;
 
     card.dataset.slot = slot.slot;
     card.dataset.primary = String(Boolean(isPrimary));
@@ -8649,7 +8730,32 @@
 
     // Body: Configured actions vs OAuth flow vs API key form vs collapsed secondary CTA
     if (slot.configured && !ui.editing && !ui.oauth) {
+      if (isTrakt && slot.account?.username) {
+        const acctNode = buildAccountBadge(slot.account);
+        if (acctNode) card.append(acctNode);
+      } else if (traktSignedIn) {
+        card.append(element("p", "slot-account-note", "Signed in with Trakt · Tap Test to load account details."));
+      } else if (traktClientOnly) {
+        card.append(element("p", "slot-account-note", "Client ID saved · Sign in to link your Trakt account."));
+      }
+
       const actions = element("div", "action-row");
+
+      if (traktClientOnly) {
+        const signInBtn = element("button", "btn-primary btn-compact", "Sign in with Trakt");
+        signInBtn.type = "button";
+        signInBtn.disabled = Boolean(ui.busy);
+        signInBtn.addEventListener("click", () => {
+          haptic();
+          ui.editing = true;
+          ui.manualMode = false;
+          ui.confirmRemove = false;
+          ui.feedback = null;
+          if (slot.app_credentials_configured === false) ui.traktCustomApp = true;
+          rerenderSingleSlot(slot.slot);
+        });
+        actions.append(signInBtn);
+      }
 
       const testBtn = element("button", "btn-secondary btn-compact");
       testBtn.type = "button";
@@ -8665,7 +8771,7 @@
         validateSlot(slot);
       });
 
-      const replaceBtn = element("button", "btn-ghost btn-compact", isOauth ? "Reconnect" : "Replace");
+      const replaceBtn = element("button", "btn-ghost btn-compact", isOauth ? (traktSignedIn ? "Reconnect" : "Replace") : "Replace");
       replaceBtn.type = "button";
       replaceBtn.disabled = Boolean(ui.busy);
       replaceBtn.addEventListener("click", () => {
@@ -8685,7 +8791,7 @@
         removeBtn.setAttribute("aria-busy", "true");
         removeBtn.append(element("span", "spinner"), element("span", "", "Removing…"));
       } else {
-        removeBtn.textContent = "Remove";
+        removeBtn.textContent = traktSignedIn ? "Sign out" : "Remove";
       }
       removeBtn.addEventListener("click", () => {
         haptic(6);
@@ -8727,9 +8833,11 @@
       if (!ui.manualMode) {
         const oauthForm = element("form", "secret-form");
         oauthForm.noValidate = true;
-        if (slot.slot === "trakt" && ui.traktCustomApp) {
+        const traktNeedsAppCreds = isTrakt && slot.app_credentials_configured === false;
+        const showTraktCreds = isTrakt && (ui.traktCustomApp || traktNeedsAppCreds);
+        if (showTraktCreds) {
           const idGroup = element("div", "secret-field-group");
-          const idLabel = element("label", "field-label", "Trakt Client ID (optional)");
+          const idLabel = element("label", "field-label", traktNeedsAppCreds ? "Trakt Client ID" : "Trakt Client ID (optional)");
           idLabel.htmlFor = "trakt-client-id";
           clientIdInput = element("input", "secret-input");
           clientIdInput.id = "trakt-client-id";
@@ -8740,7 +8848,7 @@
           idGroup.append(idLabel, clientIdInput);
 
           const secGroup = element("div", "secret-field-group");
-          const secLabel = element("label", "field-label", "Trakt Client Secret (optional)");
+          const secLabel = element("label", "field-label", traktNeedsAppCreds ? "Trakt Client Secret" : "Trakt Client Secret (optional)");
           secLabel.htmlFor = "trakt-client-secret";
           clientSecretInput = element("input", "secret-input");
           clientSecretInput.id = "trakt-client-secret";
@@ -8791,7 +8899,7 @@
         });
         card.append(oauthForm);
 
-        if (slot.slot === "trakt") {
+        if (isTrakt && slot.app_credentials_configured !== false) {
           const appToggle = element(
             "button",
             "subtle-toggle",
@@ -8806,7 +8914,11 @@
           card.append(appToggle);
         }
 
-        const manualToggle = element("button", "subtle-toggle", "Or paste API token manually");
+        const manualToggle = element(
+          "button",
+          "subtle-toggle",
+          isTrakt ? "Or use a Trakt Client ID only" : "Or paste API token manually",
+        );
         manualToggle.type = "button";
         manualToggle.addEventListener("click", () => {
           haptic(6);
@@ -13026,7 +13138,8 @@
         const top = element("div", "diag-row-top");
         const nameWrap = element("span");
         nameWrap.append(element("span", "diag-row-name", p.label || p.slot));
-        if (p.role) nameWrap.append(element("span", "diag-row-role", p.role));
+        const roleParts = [p.role, p.account?.username ? `@${p.account.username}` : null].filter(Boolean);
+        if (roleParts.length) nameWrap.append(element("span", "diag-row-role", roleParts.join(" · ")));
         const info = formatStatusPill(p.status, p.configured);
         const pill = element("span", "status-pill", info.label);
         pill.dataset.tone = info.tone;
@@ -13399,6 +13512,7 @@
     auto_play_next: true,
     skip_segments: "ask",
     chapters: false,
+    blur_unwatched_episodes: false,
     rev: 0,
   };
 
@@ -13570,6 +13684,17 @@
       adaptiveSwitch.setAttribute("aria-checked", String(adaptiveColor));
     }
 
+    // Appearance: Poster size sync
+    for (const radio of $("pref-poster-size")?.children || []) {
+      const checked = radio.dataset?.posterSize === posterSize;
+      radio.setAttribute?.("aria-checked", String(checked));
+      radio.tabIndex = checked ? 0 : -1;
+    }
+    const posterSpec = POSTER_SIZE_SPECS[posterSize];
+    if (posterSpec) {
+      setText($("pref-poster-size-desc"), `${posterSpec.label} · ${posterSpec.detail}`);
+    }
+
     // External player preference
     const extRow = $("pref-ext-player-row");
     const extList = $("pref-ext-player");
@@ -13717,6 +13842,12 @@
       haptic();
       setAdaptiveColor(!adaptiveColor, { persist: true });
     });
+    for (const radio of $("pref-poster-size")?.children || []) {
+      radio.addEventListener("click", () => {
+        haptic();
+        applyPosterSize(radio.dataset?.posterSize, { persist: true, render: true });
+      });
+    }
     applySkipStepUi();
     applySubtitleAppearanceToStage();
     renderPreferences();
@@ -18105,6 +18236,8 @@
       setAdaptiveColor,
       setSleep,
       applyPadMode,
+      applyPosterSize,
+      get posterSizeView() { return posterSize; },
       extractSetupTokenInput,
       computeEssentials,
       openSetupSheet,

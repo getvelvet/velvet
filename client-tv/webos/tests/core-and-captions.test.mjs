@@ -940,3 +940,35 @@ test("CaptionsEngine applies full 7-field appearance, safe rect, defaultMode, an
   await engine.setOriginalTiming(true, 2);
   assert.ok(fetchedUrls.some((u) => u.includes("original=1")), "original timing toggle should append original=1");
 });
+
+test("Wasm32 core exports POSTER_SIZES table, updates browse cols for compact, and surfaces blur_unwatched", async () => {
+  assert.equal(ABI.LAYOUT.POSTER_SIZES.regular.cols, 6);
+  assert.equal(ABI.LAYOUT.POSTER_SIZES.compact.cols, 8);
+  assert.equal(ABI.LAYOUT.POSTER_SIZES.compact.w, 190);
+  assert.equal(ABI.LAYOUT.POSTER_SIZES.compact.h, 285);
+
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(readWasm("velvet_core.wasm"), 0);
+  host.feed(ABI.FeedKind.home, JSON.stringify({
+    brain_name: "Test Brain",
+    rails: [{
+      id: "trending_movies",
+      section: "movies",
+      title: "Trending",
+      card_style: "poster",
+      items: Array.from({ length: 16 }, (_, i) => ({ id: `movie:${i + 1}`, kind: "movie", title: `Film ${i + 1}` })),
+    }],
+  }), 0);
+  host.pointer(ABI.PointerKind.click, ABI.FocusZone.top_tabs, 1);
+  host.tick(0.016);
+  const b0 = host.readSnapshot(1 << ABI.Region.browse).browse;
+  assert.equal(b0.poster_size, "regular");
+  assert.equal(b0.cols, 6);
+
+  host.feed(ABI.FeedKind.settings, JSON.stringify({ poster_size: "compact", blur_unwatched_episodes: true }), 0);
+  host.tick(0.016);
+  const b1 = host.readSnapshot(1 << ABI.Region.browse).browse;
+  assert.equal(b1.poster_size, "compact");
+  assert.equal(b1.cols, 8);
+  assert.equal(host.u32("grid_cols"), 8);
+});

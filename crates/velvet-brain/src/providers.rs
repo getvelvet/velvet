@@ -4,7 +4,7 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use velvet_plugins::looks_like_jwt;
-use velvet_proto::ProviderStatus;
+use velvet_proto::{ProviderAccountInfo, ProviderStatus};
 
 pub(crate) const PROVIDER_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_PROVIDER_BODY: usize = 128 * 1024;
@@ -33,6 +33,64 @@ pub async fn validate_provider_slot(http: &Client, slot: &str, secret: &str) -> 
     validate(http, slot, secret, None, None).await
 }
 
+fn clean_account_field(raw: Option<&str>, max_len: usize) -> Option<String> {
+    let trimmed = raw?.trim();
+    (!trimmed.is_empty() && trimmed.len() <= max_len && !trimmed.chars().any(char::is_control))
+        .then(|| trimmed.to_owned())
+}
+
+fn clean_avatar_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = clean_account_field(raw, 512)?;
+    let parsed = url::Url::parse(&trimmed).ok()?;
+    (parsed.scheme() == "https"
+        && parsed.host().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none())
+    .then(|| parsed.into())
+}
+
+pub(crate) fn parse_trakt_account(value: &Value) -> Option<ProviderAccountInfo> {
+    let user = value.get("user")?.as_object()?;
+    let username = clean_account_field(user.get("username").and_then(Value::as_str), 128)?;
+    let name = clean_account_field(user.get("name").and_then(Value::as_str), 128)
+        .filter(|n| !n.eq_ignore_ascii_case(&username));
+    let slug = clean_account_field(
+        user.get("ids")
+            .and_then(|ids| ids.get("slug"))
+            .and_then(Value::as_str),
+        128,
+    );
+    let vip = user.get("vip").and_then(Value::as_bool);
+    let private = user.get("private").and_then(Value::as_bool);
+    let joined_at = clean_account_field(user.get("joined_at").and_then(Value::as_str), 64);
+    let avatar_url = clean_avatar_url(
+        user.get("images")
+            .and_then(|imgs| imgs.get("avatar"))
+            .and_then(|av| av.get("full"))
+            .and_then(Value::as_str),
+    );
+    Some(ProviderAccountInfo {
+        username,
+        name,
+        slug,
+        vip,
+        private,
+        joined_at,
+        avatar_url,
+    })
+}
+
+pub(crate) async fn fetch_trakt_account(
+    http: &Client,
+    client_id: &str,
+    access_token: &str,
+    base_override: Option<&str>,
+) -> Option<ProviderAccountInfo> {
+    let (status, account) =
+        validate_with_account(http, "trakt", client_id, Some(access_token), base_override).await;
+    (status == ProviderStatus::Ok).then_some(account).flatten()
+}
+
 pub(crate) async fn validate(
     http: &Client,
     slot: &str,
@@ -40,42 +98,61 @@ pub(crate) async fn validate(
     trakt_access_token: Option<&str>,
     base_override: Option<&str>,
 ) -> ProviderStatus {
+    validate_with_account(http, slot, secret, trakt_access_token, base_override)
+        .await
+        .0
+}
+
+pub(crate) async fn validate_with_account(
+    http: &Client,
+    slot: &str,
+    secret: &str,
+    trakt_access_token: Option<&str>,
+    base_override: Option<&str>,
+) -> (ProviderStatus, Option<ProviderAccountInfo>) {
     use ProviderStatus::{Invalid, Missing, Ok, Unreachable};
     if secret.trim().is_empty() {
-        return Missing;
+        return (Missing, None);
     }
     let Some(request) = probe_request(http, slot, secret, trakt_access_token, base_override) else {
-        return Invalid;
+        return (Invalid, None);
     };
     // Never render transport errors, URLs, or upstream bodies in diagnostics.
     let response = match request.timeout(PROVIDER_TIMEOUT).send().await {
         std::result::Result::Ok(response) => response,
-        Err(err) if err.is_builder() => return Invalid,
-        Err(_) => return Unreachable,
+        Err(err) if err.is_builder() => return (Invalid, None),
+        Err(_) => return (Unreachable, None),
     };
     if matches!(
         response.status(),
         StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
     ) {
-        return Invalid;
+        return (Invalid, None);
     }
     if !response.status().is_success() {
-        return Unreachable;
+        return (Unreachable, None);
     }
     let Some(value) = bounded_json::<Value>(response).await else {
-        return Unreachable;
+        return (Unreachable, None);
     };
     match slot {
-        "premiumize" | "alldebrid" if value["status"] == "success" => Ok,
-        "premiumize" | "alldebrid" if value["status"] == "error" => Invalid,
-        "torbox" if value["success"] == true => Ok,
-        "torbox" if value["success"] == false => Invalid,
-        "tmdb" if value.get("images").is_some() => Ok,
-        "realdebrid" if value.get("id").is_some() => Ok,
-        "trakt" if value.is_array() || value.get("user").is_some() => Ok,
-        "mdblist" if value.get("error").is_some() || value["response"] == false => Invalid,
-        "mdblist" if value.is_object() => Ok,
-        _ => Unreachable,
+        "premiumize" | "alldebrid" if value["status"] == "success" => (Ok, None),
+        "premiumize" | "alldebrid" if value["status"] == "error" => (Invalid, None),
+        "torbox" if value["success"] == true => (Ok, None),
+        "torbox" if value["success"] == false => (Invalid, None),
+        "tmdb" if value.get("images").is_some() => (Ok, None),
+        "realdebrid" if value.get("id").is_some() => (Ok, None),
+        "trakt" if value.is_array() || value.get("user").is_some() => {
+            let account = if trakt_access_token.is_some() {
+                parse_trakt_account(&value)
+            } else {
+                None
+            };
+            (Ok, account)
+        }
+        "mdblist" if value.get("error").is_some() || value["response"] == false => (Invalid, None),
+        "mdblist" if value.is_object() => (Ok, None),
+        _ => (Unreachable, None),
     }
 }
 
@@ -219,5 +296,48 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[test]
+    fn parse_trakt_account_extracts_sanitized_profile_fields() {
+        let payload = json!({
+            "user": {
+                "username": "cinephile",
+                "name": "Alex Rivera",
+                "vip": true,
+                "private": false,
+                "joined_at": "2019-04-12T10:00:00.000Z",
+                "ids": { "slug": "cinephile" },
+                "images": { "avatar": { "full": "https://walter.trakt.tv/images/avatar.png" } }
+            }
+        });
+        let acct = parse_trakt_account(&payload).expect("valid account");
+        assert_eq!(acct.username, "cinephile");
+        assert_eq!(acct.name.as_deref(), Some("Alex Rivera"));
+        assert_eq!(acct.slug.as_deref(), Some("cinephile"));
+        assert_eq!(acct.vip, Some(true));
+        assert_eq!(acct.private, Some(false));
+        assert_eq!(acct.joined_at.as_deref(), Some("2019-04-12T10:00:00.000Z"));
+        assert_eq!(
+            acct.avatar_url.as_deref(),
+            Some("https://walter.trakt.tv/images/avatar.png")
+        );
+
+        // Rejects non-https or userinfo avatars and duplicate display name.
+        let unsafe_payload = json!({
+            "user": {
+                "username": "bread",
+                "name": "BREAD",
+                "images": { "avatar": { "full": "http://evil.example/a.png" } }
+            }
+        });
+        let safe = parse_trakt_account(&unsafe_payload).expect("sanitized account");
+        assert_eq!(safe.username, "bread");
+        assert_eq!(safe.name, None);
+        assert_eq!(safe.avatar_url, None);
+
+        // Rejects missing or control-character usernames.
+        assert!(parse_trakt_account(&json!({"user": {}})).is_none());
+        assert!(parse_trakt_account(&json!({"user": {"username": "bad\nname"}})).is_none());
     }
 }

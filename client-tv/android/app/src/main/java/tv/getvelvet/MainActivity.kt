@@ -782,7 +782,9 @@ class MainActivity :
             chaptersEnabled = prefs.getBoolean(PREF_CHAPTERS_ENABLED, false),
             defaultFelt = FeltDye.fromWire(prefs.getString(PREF_DEFAULT_FELT, null)),
             adaptiveColor = adaptiveColor,
+            posterSize = PosterSize.fromWire(prefs.getString(PREF_POSTER_SIZE, null)),
             hideWatched = prefs.getBoolean(PREF_HIDE_WATCHED, false),
+            blurUnwatchedEpisodes = prefs.getBoolean(PREF_BLUR_UNWATCHED_EPISODES, false),
         )
         return viewerPlaybackPrefs?.playback(device) ?: device
     }
@@ -797,6 +799,7 @@ class MainActivity :
             .putString(PREF_DEFAULT_FELT, settings.defaultFelt.wire)
             .putBoolean(PREF_ADAPTIVE_COLOR, settings.adaptiveColor)
             .putBoolean(PREF_ADAPTIVE_COLOR_DEFAULT_V2, true)
+            .putString(PREF_POSTER_SIZE, settings.posterSize.wire)
             .putBoolean(PREF_HIDE_WATCHED, settings.hideWatched)
         val personal = viewerPlaybackPrefs
         if (personal == null) {
@@ -807,6 +810,7 @@ class MainActivity :
                 .putBoolean(PREF_AUTO_PLAY_NEXT, settings.autoPlayNext)
                 .putString(PREF_SKIP_SEGMENTS, settings.skipSegments.wire)
                 .putBoolean(PREF_CHAPTERS_ENABLED, settings.chaptersEnabled)
+                .putBoolean(PREF_BLUR_UNWATCHED_EPISODES, settings.blurUnwatchedEpisodes)
         } else {
             personal.change(settings)
             sendViewerPreferences(personal)
@@ -997,7 +1001,9 @@ class MainActivity :
             .put("chapters_enabled", pb.chaptersEnabled)
             .put("default_felt", pb.defaultFelt.wire)
             .put("adaptive_color", pb.adaptiveColor)
+            .put("poster_size", pb.posterSize.wire)
             .put("hide_watched", pb.hideWatched)
+            .put("blur_unwatched_episodes", pb.blurUnwatchedEpisodes)
             .put("reduced_motion", pb.reducedMotion)
             .put("tray_hint_uses", loadTrayHintUses())
             .put("wrestling_enabled", wrestlingEnabled)
@@ -2267,7 +2273,9 @@ class MainActivity :
                         chaptersEnabled = command.chaptersEnabled ?: existing.chaptersEnabled,
                         defaultFelt = command.defaultFelt ?: existing.defaultFelt,
                         adaptiveColor = command.adaptiveColor ?: existing.adaptiveColor,
+                        posterSize = command.posterSize ?: existing.posterSize,
                         hideWatched = command.hideWatched ?: existing.hideWatched,
+                        blurUnwatchedEpisodes = command.blurUnwatchedEpisodes ?: existing.blurUnwatchedEpisodes,
                     ),
                 )
             }
@@ -6533,7 +6541,9 @@ class MainActivity :
         private const val PREF_CHAPTERS_ENABLED = "chapters_enabled"
         private const val PREF_DEFAULT_FELT = "default_felt"
         private const val PREF_ADAPTIVE_COLOR = "adaptive_color"
+        private const val PREF_POSTER_SIZE = "poster_size"
         private const val PREF_HIDE_WATCHED = "hide_watched"
+        private const val PREF_BLUR_UNWATCHED_EPISODES = "blur_unwatched_episodes"
         internal const val PREF_ADAPTIVE_COLOR_DEFAULT_V2 = "adaptive_color_default_v2"
         private const val PREF_NAV_SOUND = "nav_sound"
         private const val PREF_LIGHTS_OUT = "lights_out_mins"

@@ -256,6 +256,8 @@ pub struct BrainState {
     pub(crate) xwalk_forward_cooldown: Mutex<HashMap<u64, Instant>>,
     /// Trakt episode-rating backfill: API base and the shared failure cooldown.
     pub(crate) trakt_ratings: trakt_ratings::TraktRatings,
+    /// Cached public Trakt account info (`username`, `name`, `vip`, etc.) for the signed-in user.
+    pub(crate) trakt_account: RwLock<Option<velvet_proto::ProviderAccountInfo>>,
     /// Stage 4B: the household's opt-in wrestling section, mirrored from its
     /// own `brain_kv` key ([`wrestling::WRESTLING_KV_KEY`]).
     pub(crate) wrestling_enabled: AtomicBool,
@@ -681,6 +683,18 @@ impl BrainState {
             adapters.relay_limits.clone(),
             addon_media.clone(),
         ));
+        let trakt_account =
+            if velvet_plugins::secret_for_slot("trakt_access_token", &secrets).is_some() {
+                db.kv_get(setup::TRAKT_ACCOUNT_KV_KEY)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| {
+                        serde_json::from_str::<velvet_proto::ProviderAccountInfo>(&raw).ok()
+                    })
+            } else {
+                None
+            };
         Ok(Self {
             wrestling_enabled: AtomicBool::new(wrestling_enabled),
             wrestling_write: tokio::sync::Mutex::new(()),
@@ -695,6 +709,7 @@ impl BrainState {
             household_write: tokio::sync::Mutex::new(()),
             xwalk_forward_cooldown: Mutex::new(HashMap::new()),
             trakt_ratings: trakt_ratings::TraktRatings::default(),
+            trakt_account: RwLock::new(trakt_account),
             setup_tokens: setup::SetupTokens::default(),
             device_auth: setup::DeviceAuth::default(),
             provider_http,
@@ -1253,9 +1268,16 @@ impl BrainState {
         value: Option<String>,
         persist: bool,
     ) -> Result<()> {
-        self.change_secrets(persist, |secrets| {
+        let res = self.change_secrets(persist, |secrets| {
             config::set_secret_slot(secrets, slot, value.clone())
-        })
+        });
+        if res.is_ok() && slot == "trakt" {
+            *self
+                .trakt_account
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        res
     }
 
     fn change_secrets(

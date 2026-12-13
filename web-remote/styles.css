@@ -2932,6 +2932,10 @@ button {
   grid-template-columns: repeat(auto-fill, minmax(min(30%, 120px), 1fr));
   gap: 16px 12px;
 }
+:root[data-poster-size="compact"] .poster-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(22%, 86px), 1fr));
+  gap: 12px 9px;
+}
 .grid-item { min-width: 0; content-visibility: auto; contain-intrinsic-size: auto 230px; }
 .browse-status:empty { display: none; }
 .browse-more { align-self: center; min-width: 160px; }
@@ -3312,6 +3316,81 @@ button {
   .chip-button { min-width: 44px; min-height: 44px; padding: 0 6px; }
   .app[data-mode="browse"] { display: flex; }
   .poster-grid { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); }
+  :root[data-poster-size="compact"] .poster-grid { grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); }
+}
+
+/* ---------- Trakt account info card inside Setup ---------- */
+.slot-account {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-2, #1c1917);
+  border: 1px solid var(--border-subtle, rgb(242 239 234 / 0.09));
+}
+.slot-account-avatar {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: var(--dye-against);
+  color: var(--dye-ink);
+  font-weight: 700;
+  font-size: 14px;
+  border: 1px solid rgb(242 239 234 / 0.14);
+}
+.slot-account-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.slot-account-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.slot-account-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.slot-account-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.slot-account-meta {
+  font-size: 12px;
+  color: var(--stone);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.slot-account-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgb(233 218 187 / 0.14);
+  color: var(--lamp, #e9dabb);
+}
+.slot-account-note {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--stone);
 }
 
 /* ---------- Connections: the phone's strip, hops and sheet (Wave 3A) ---------- */

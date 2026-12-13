@@ -1467,7 +1467,8 @@ test("playback and caption edits follow the viewer, coalesce repeats and retain 
   assert.equal(feeds.at(-1).data.translate_foreign, true);
   executeCommand({ cmd: "reset_settings" });
   await flush();
-  assert.equal(Object.keys(writes().at(-1).body).length, 16);
+  assert.equal(Object.keys(writes().at(-1).body).length, 17);
+  assert.equal(writes().at(-1).body.blur_unwatched_episodes, false);
   assert.equal(state.playbackPrefs.audio_lang, "original");
   assert.equal(player.preferredSubLang, "device_default");
 });

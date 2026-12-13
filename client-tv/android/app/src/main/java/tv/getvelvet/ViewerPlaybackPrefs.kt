@@ -25,6 +25,7 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
         autoPlayNext = values.optBoolean("auto_play_next", true),
         skipSegments = SkipSegmentsMode.fromWire(values.str("skip_segments")),
         chaptersEnabled = values.optBoolean("chapters"),
+        blurUnwatchedEpisodes = values.optBoolean("blur_unwatched_episodes"),
     )
 
     fun captions(reducedMotion: Boolean): CaptionSettings = CaptionSettings(
@@ -98,6 +99,7 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
         .put("auto_play_next", p.autoPlayNext)
         .put("skip_segments", p.skipSegments.wire)
         .put("chapters", p.chaptersEnabled)
+        .put("blur_unwatched_episodes", p.blurUnwatchedEpisodes)
 
     private fun captionFields(c: CaptionSettings) = JSONObject()
         .put("subtitle_default", c.defaultMode.wire)

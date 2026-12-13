@@ -470,8 +470,18 @@ pub fn set_secret_slot(
     match slot {
         "tmdb" => secrets.tmdb_api_key = value,
         "trakt" => {
+            let clearing = value.is_none();
             secrets.trakt_client_id = value;
-            secrets.extra_slots.remove("trakt_access_token");
+            for key in [
+                "trakt_access_token",
+                "trakt_refresh_token",
+                "trakt_expires_at",
+            ] {
+                secrets.extra_slots.remove(key);
+            }
+            if clearing {
+                secrets.extra_slots.remove("trakt_client_secret");
+            }
         }
         "mdblist" => secrets.mdblist_api_key = value,
         "premiumize" => secrets.premiumize_api_key = value,

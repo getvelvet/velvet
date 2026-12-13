@@ -119,6 +119,8 @@ pub const MediaCard = struct {
     title_caption: bool = false,
     /// Quiet top-right check: the title is watched (movie finished / show caught up).
     watched: bool = false,
+    /// Spoiler veil: heavy GPU Gaussian blur on unwatched episode thumbnails.
+    blur: bool = false,
 };
 
 pub const ScaleAnchor = enum(u8) { left, center, right };

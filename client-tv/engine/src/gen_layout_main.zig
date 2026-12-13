@@ -75,6 +75,20 @@ pub fn main(init: std.process.Init) !void {
     try w.print("    POSTER_W: {d},\n", .{state_mod.POSTER_W});
     try w.print("    POSTER_H: {d},\n", .{state_mod.POSTER_H});
     try w.print("    POSTER_ROW_PITCH: {d},\n", .{state_mod.POSTER_ROW_PITCH});
+    try w.writeAll("    POSTER_SIZES: Object.freeze({\n");
+    inline for (types.PosterSize.ALL) |ps| {
+        const sp = ps.spec();
+        try w.print("      {s}: Object.freeze({{ cols: {d}, w: {d}, h: {d}, gap_x: {d}, row_gap: {d}, row_pitch: {d} }}),\n", .{
+            sp.wire,
+            sp.columns,
+            sp.card_w,
+            sp.card_h,
+            sp.gap_x,
+            sp.row_gap,
+            sp.rowPitch(),
+        });
+    }
+    try w.writeAll("    }),\n");
     try w.print("    LANDSCAPE_W: {d},\n", .{state_mod.LANDSCAPE_W});
     try w.print("    LANDSCAPE_H: {d},\n", .{state_mod.LANDSCAPE_H});
     try w.print("    LANDSCAPE_ROW_PITCH: {d},\n", .{state_mod.LANDSCAPE_ROW_PITCH});

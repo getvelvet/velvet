@@ -1166,9 +1166,12 @@ pub const AppState = struct {
     reduced_motion: bool = false,
     default_felt_dye: dye.DyeId = .oxblood,
     adaptive_color: bool = false,
+    poster_size: types.PosterSize = .regular,
     /// Settings › Hide watched: browse feeds drop titles the Brain stamps `watched`
     /// (History, Saved and Continue Watching always keep them).
     hide_watched: bool = false,
+    /// Settings › Blur unwatched episodes: blur episode thumbnails until watched to avoid spoilers.
+    blur_unwatched_episodes: bool = false,
     elapsed_secs: f32 = 0.0,
     card_anims: [MAX_CARD_ANIM]CardAnim = @splat(.{}),
     palette: motion.AnimatedPalette = motion.AnimatedPalette.init(types.AdaptivePalette.default),
@@ -1398,7 +1401,9 @@ pub const AppState = struct {
         if (patch.reduced_motion) |v| self.setReducedMotion(v);
         if (patch.default_felt) |v| self.setDefaultFeltDye(v, true);
         if (patch.adaptive_color) |v| self.setAdaptiveColor(v, true);
+        if (patch.poster_size) |v| self.setPosterSize(v);
         if (patch.hide_watched) |v| self.setHideWatched(v);
+        if (patch.blur_unwatched_episodes) |v| self.blur_unwatched_episodes = v;
         if (patch.lights_out) |v| self.setLightsOut(v, false);
         if (patch.wrestling_enabled) |v| self.setWrestlingEnabled(v, false);
 
@@ -1448,10 +1453,10 @@ pub const AppState = struct {
     }
 
     fn emitPlaybackSettings(self: *AppState) void {
-        var buf: [512]u8 = undefined;
+        var buf: [640]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"trailer_sound\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s},\"chapters_enabled\":{s},\"default_felt\":\"{s}\",\"adaptive_color\":{s},\"hide_watched\":{s}}}",
+            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"trailer_sound\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s},\"chapters_enabled\":{s},\"default_felt\":\"{s}\",\"adaptive_color\":{s},\"poster_size\":\"{s}\",\"hide_watched\":{s},\"blur_unwatched_episodes\":{s}}}",
             .{
                 self.audio_output.wire(),
                 if (self.volume_leveling_enabled) "true" else "false",
@@ -1466,7 +1471,9 @@ pub const AppState = struct {
                 if (self.chapters_enabled) "true" else "false",
                 self.default_felt_dye.name(),
                 if (self.adaptive_color) "true" else "false",
+                self.poster_size.wire(),
                 if (self.hide_watched) "true" else "false",
+                if (self.blur_unwatched_episodes) "true" else "false",
             },
         ) catch return;
         self.pushCommand(msg);
@@ -2192,6 +2199,23 @@ pub const AppState = struct {
         if (!self.isFeedActive() or !self.feed_has_more or self.feedPendingForCurrent()) return;
         if (self.gridCount() >= self.gridColumns() * 3) return;
         self.requestFeed(self.feed_page + 1, true);
+    }
+
+    pub fn setPosterSize(self: *AppState, size: types.PosterSize) void {
+        if (self.poster_size == size) return;
+        self.poster_size = size;
+        self.grid_scroll_y.snap(self.gridScrollTarget());
+        if (self.screen_mode == .connection_wall) {
+            self.syncFocusTargets(true);
+        }
+    }
+
+    pub fn isQueueEpisodeWatched(self: *const AppState, season: u16, episode: u16) bool {
+        const q = if (self.playback_queue.payload) |*p| p else return false;
+        for (q.episodes) |*ep| {
+            if (ep.season == season and ep.episode == episode) return ep.isWatched();
+        }
+        return false;
     }
 
     pub fn setHideWatched(self: *AppState, enabled: bool) void {
@@ -4689,7 +4713,11 @@ pub const AppState = struct {
     pub fn gridColumns(self: *const AppState) usize {
         if (self.section == .search) return SEARCH_COLS;
         if (self.isLandscapeMode()) return 3;
-        return 6;
+        return self.poster_size.columns();
+    }
+
+    pub fn wallColumns(self: *const AppState) usize {
+        return self.poster_size.columns();
     }
 
     /// Number of items in the current grid (Search applies the kind filter).
@@ -5724,7 +5752,11 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .adaptive_color;
                 n += 1;
+                buf[n] = .poster_size;
+                n += 1;
                 buf[n] = .hide_watched;
+                n += 1;
+                buf[n] = .blur_unwatched;
                 n += 1;
                 buf[n] = .wrestling_section;
                 n += 1;
@@ -5767,6 +5799,7 @@ pub const AppState = struct {
             },
             .nav_sound => self.nav_sound.ladderIndex(),
             .default_felt => @backingInt(self.default_felt_dye),
+            .poster_size => self.poster_size.index(),
             .seek_step => switch (self.seek_step) {
                 .s10 => 0,
                 .s15 => 1,
@@ -5856,6 +5889,12 @@ pub const AppState = struct {
                 const next = opts[@min(idx, opts.len - 1)];
                 if (next == self.default_felt_dye) return;
                 self.setDefaultFeltDye(next, false);
+                self.emitPlaybackSettings();
+            },
+            .poster_size => {
+                const next = types.PosterSize.fromIndex(idx);
+                if (next == self.poster_size) return;
+                self.setPosterSize(next);
                 self.emitPlaybackSettings();
             },
             .seek_step => {
@@ -6104,8 +6143,16 @@ pub const AppState = struct {
                 self.setAdaptiveColor(!self.adaptive_color, false);
                 self.emitPlaybackSettings();
             },
+            .poster_size => {
+                self.setPosterSize(self.poster_size.next());
+                self.emitPlaybackSettings();
+            },
             .hide_watched => {
                 self.setHideWatched(!self.hide_watched);
+                self.emitPlaybackSettings();
+            },
+            .blur_unwatched => {
+                self.blur_unwatched_episodes = !self.blur_unwatched_episodes;
                 self.emitPlaybackSettings();
             },
             .wrestling_section => self.setWrestlingEnabled(!self.wrestling_enabled, true),
@@ -6206,7 +6253,9 @@ pub const AppState = struct {
         self.setReducedMotion(false);
         self.setDefaultFeltDye(.oxblood, false);
         self.setAdaptiveColor(false, false);
+        self.setPosterSize(.regular);
         self.setHideWatched(false);
+        self.blur_unwatched_episodes = false;
         self.setLightsOut(.default, false);
         self.subtitle_default = .on;
         self.subtitle_lang = .device_default;
@@ -6902,8 +6951,9 @@ pub const AppState = struct {
             self.card_anims[i].luminance.setTarget(if (is_focused) 1.0 else if (in_grid) UNFOCUSED_DIM else OUT_OF_GRID_DIM, s);
             self.card_anims[i].halo.setTarget(if (is_focused) 1.0 else 0.0, s);
         }
-        const row = if (items.len == 0) 0 else @min(self.wall.focus_idx, items.len - 1) / WALL_COLS;
-        self.wall.scroll_y.setTarget(@as(f32, @floatFromInt(row)) * POSTER_ROW_PITCH, s);
+        const cols = self.wallColumns();
+        const row = if (items.len == 0) 0 else @min(self.wall.focus_idx, items.len - 1) / cols;
+        self.wall.scroll_y.setTarget(@as(f32, @floatFromInt(row)) * self.poster_size.rowPitch(), s);
         self.syncBackdrop(snap);
     }
 
@@ -6940,17 +6990,18 @@ pub const AppState = struct {
             }
             return;
         }
+        const cols = self.wallColumns();
         const idx = if (n == 0) 0 else @min(self.wall.focus_idx, n - 1);
         const before = idx;
         switch (action) {
-            .left => if (idx % WALL_COLS > 0) {
+            .left => if (idx % cols > 0) {
                 self.wall.focus_idx = idx - 1;
             },
-            .right => if (idx % WALL_COLS + 1 < WALL_COLS and idx + 1 < n) {
+            .right => if (idx % cols + 1 < cols and idx + 1 < n) {
                 self.wall.focus_idx = idx + 1;
             },
-            .up => if (idx >= WALL_COLS) {
-                self.wall.focus_idx = idx - WALL_COLS;
+            .up => if (idx >= cols) {
+                self.wall.focus_idx = idx - cols;
             } else if (self.wallStripNavigable()) {
                 // Up lands on the chip whose wall is on screen.
                 self.wall.strip_focus = self.wall.strip_active;
@@ -6958,9 +7009,9 @@ pub const AppState = struct {
                 self.syncFocusTargets(false);
             },
             .down => if (n > 0) {
-                if (idx + WALL_COLS < n) {
-                    self.wall.focus_idx = idx + WALL_COLS;
-                } else if (idx / WALL_COLS < (n - 1) / WALL_COLS) {
+                if (idx + cols < n) {
+                    self.wall.focus_idx = idx + cols;
+                } else if (idx / cols < (n - 1) / cols) {
                     self.wall.focus_idx = n - 1;
                 }
             },
@@ -9670,7 +9721,7 @@ pub const AppState = struct {
     pub fn gridRowPitch(self: *const AppState) f32 {
         if (self.section == .search) return SEARCH_ROW_PITCH;
         if (self.isLandscapeMode()) return LANDSCAPE_ROW_PITCH;
-        return POSTER_ROW_PITCH;
+        return self.poster_size.rowPitch();
     }
 
     /// Scroll that frames the focused row (one row under the hero, the next peeking below).

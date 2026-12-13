@@ -653,13 +653,50 @@ async fn diagnostics(
     };
     let slots = futures::future::join_all(inputs.into_iter().map(|(spec, configured, probe)| {
         let http = &state.provider_http;
+        let state = &state;
         async move {
-            let status = match probe {
+            let (status, account) = match probe {
                 Some((key, token)) => {
-                    providers::validate(http, spec.name, &key, token.as_deref(), None).await
+                    let (key, token) = if spec.name == "trakt" && token.is_some() {
+                        match state.refresh_trakt_token_if_needed().await {
+                            Some((k, t)) => (k, Some(t)),
+                            None => (key, token),
+                        }
+                    } else {
+                        (key, token)
+                    };
+                    let base = (spec.name == "trakt").then(|| state.trakt_api_base());
+                    let (status, acct) = providers::validate_with_account(
+                        http,
+                        spec.name,
+                        &key,
+                        token.as_deref(),
+                        base.as_deref(),
+                    )
+                    .await;
+                    if spec.name == "trakt"
+                        && token.is_some()
+                        && status == ProviderStatus::Ok
+                        && let Some(ref acct) = acct
+                    {
+                        state.set_trakt_account(Some(acct.clone())).await;
+                    }
+                    (
+                        status,
+                        acct.or_else(|| {
+                            (spec.name == "trakt" && token.is_some())
+                                .then(|| state.cached_trakt_account())
+                                .flatten()
+                        }),
+                    )
                 }
-                None if configured => ProviderStatus::Unchecked,
-                None => ProviderStatus::Missing,
+                None if configured => (
+                    ProviderStatus::Unchecked,
+                    (spec.name == "trakt")
+                        .then(|| state.cached_trakt_account())
+                        .flatten(),
+                ),
+                None => (ProviderStatus::Missing, None),
             };
             ProviderSlotStatus {
                 slot: spec.name.into(),
@@ -667,6 +704,7 @@ async fn diagnostics(
                 label: spec.label.into(),
                 role: spec.role.into(),
                 status,
+                account,
             }
         }
     }));
@@ -776,6 +814,7 @@ async fn setup_status(
     uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    state.warm_trakt_account_if_missing();
     let mut status = state.setup_status();
     let host = host_from_parts(&headers, &uri);
     let peer = connect.map(|axum::extract::Extension(ConnectInfo(addr))| addr);
@@ -866,6 +905,7 @@ async fn update_secret(
     // Finish revocation even if the HTTP client disconnects during the disk write.
     tokio::spawn(async move {
         let persist = request.persist;
+        let is_trakt = request.slot == "trakt";
         let state_for_write = state.clone();
         let response = tokio::task::spawn_blocking(move || {
             state_for_write.update_secret_slot(&request.slot, value, persist)?;
@@ -880,6 +920,9 @@ async fn update_secret(
         .await
         .map_err(|_| internal("could not update credentials"))?
         .map_err(|_| internal("could not update credentials"))?;
+        if is_trakt {
+            state.set_trakt_account(None).await;
+        }
         if persist {
             state.persist_setup_completed_if_ready().await;
         }
@@ -898,31 +941,46 @@ async fn validate_secret(
     let (value, token) = match request.value {
         Some(key) => (Some(key), None),
         None => {
-            let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
-            (
-                secret_for_slot(&request.slot, &secrets).map(str::to_owned),
-                configured_trakt_token(&request.slot, &secrets),
-            )
+            if request.slot == "trakt"
+                && let Some((client_id, access_token)) = state.refresh_trakt_token_if_needed().await
+            {
+                (Some(client_id), Some(access_token))
+            } else {
+                let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
+                (
+                    secret_for_slot(&request.slot, &secrets).map(str::to_owned),
+                    configured_trakt_token(&request.slot, &secrets),
+                )
+            }
         }
     };
-    let status = match value.as_deref().map(str::trim) {
+    let trakt_base = (request.slot == "trakt").then(|| state.trakt_api_base());
+    let (status, account) = match value.as_deref().map(str::trim) {
         Some(value) if value.len() <= 8192 && !value.chars().any(char::is_control) => {
-            providers::validate(
+            providers::validate_with_account(
                 &state.provider_http,
                 &request.slot,
                 value,
                 token.as_deref(),
-                None,
+                trakt_base.as_deref(),
             )
             .await
         }
-        Some(_) => ProviderStatus::Invalid,
-        None => ProviderStatus::Missing,
+        Some(_) => (ProviderStatus::Invalid, None),
+        None => (ProviderStatus::Missing, None),
     };
+    if request.slot == "trakt"
+        && token.is_some()
+        && status == ProviderStatus::Ok
+        && let Some(ref acct) = account
+    {
+        state.set_trakt_account(Some(acct.clone())).await;
+    }
     Ok(Json(SetupValidateResponse {
         slot: request.slot,
         valid: status == ProviderStatus::Ok,
         status,
+        account,
     }))
 }
 

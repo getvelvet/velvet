@@ -129,6 +129,22 @@ enum class FeltDye(val wire: String) {
     }
 }
 
+/**
+ * Browse & connection wall poster density on this TV.
+ * Wire values match `client-tv/engine/src/core/types.zig::PosterSize`.
+ */
+enum class PosterSize(val wire: String) {
+    REGULAR("regular"),
+    COMPACT("compact");
+
+    companion object {
+        val DEFAULT: PosterSize = REGULAR
+
+        fun fromWire(raw: String?): PosterSize =
+            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) } ?: DEFAULT
+    }
+}
+
 data class PlaybackSettings(
     val audioOutput: AudioOutputSetting = AudioOutputSetting.AUTO,
     val volumeLeveling: Boolean = false,
@@ -147,6 +163,10 @@ data class PlaybackSettings(
     val defaultFelt: FeltDye = FeltDye.DEFAULT,
     /** Settings › System › Adaptive color: shift title/playback accents toward focused artwork (default Off). */
     val adaptiveColor: Boolean = false,
+    /** Settings › System › Poster size: browse & connection wall poster density (default Regular / 6 per row). */
+    val posterSize: PosterSize = PosterSize.DEFAULT,
     /** Settings › System › Hide watched: browse walls drop watched titles (default Off). */
     val hideWatched: Boolean = false,
+    /** Settings › System › Blur unwatched episodes: blur episode thumbnails until watched (default Off). */
+    val blurUnwatchedEpisodes: Boolean = false,
 )

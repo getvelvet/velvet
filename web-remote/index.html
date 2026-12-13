@@ -943,6 +943,17 @@
                 </span>
                 <span class="watch-switch" aria-hidden="true"></span>
               </button>
+
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-poster-size-label">Poster size</span>
+                  <span class="pref-desc" id="pref-poster-size-desc">Regular · Standard browsing grid</span>
+                </div>
+                <div class="pref-segment" id="pref-poster-size" role="radiogroup" aria-labelledby="pref-poster-size-label">
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" data-poster-size="regular">Regular</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-poster-size="compact">Compact</button>
+                </div>
+              </div>
             </div>
           </section>
 
@@ -1135,6 +1146,14 @@
                 <span class="watch-night-copy">
                   <span class="watch-night-title">Chapters on scrub bar</span>
                   <span class="watch-night-detail">Show chapter markers and detents when available.</span>
+                </span>
+                <span class="watch-switch" aria-hidden="true"></span>
+              </button>
+
+              <button type="button" class="watch-night pref-switch" id="pref-blur-unwatched" role="switch" aria-checked="false" data-pref-bool="blur_unwatched_episodes">
+                <span class="watch-night-copy">
+                  <span class="watch-night-title">Blur unwatched episode thumbnails</span>
+                  <span class="watch-night-detail">Softly blur episode thumbnails on TV until you finish each episode to avoid spoilers.</span>
                 </span>
                 <span class="watch-switch" aria-hidden="true"></span>
               </button>

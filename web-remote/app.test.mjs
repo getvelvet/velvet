@@ -8909,3 +8909,184 @@ test("Issue #61 adversarial hardening: single-use 64-hex link, overlapping probe
   assert.equal(hashWhileSetup.elementById("pairing-sheet").open, true);
   assert.match(hashWhileSetup.elementById("pair-feedback").textContent, /incomplete/i);
 });
+
+test("Poster size and blur unwatched episodes preferences persist and sync cleanly", async () => {
+  const posted = [];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url, init = {}) => {
+      const path = String(url);
+      if (path === "/api/v1/playback/prefs") {
+        if (init.method === "POST") {
+          const body = JSON.parse(init.body);
+          posted.push(body);
+          return jsonReply(200, { ...body, rev: posted.length });
+        }
+        return jsonReply(200, { blur_unwatched_episodes: false, rev: 0 });
+      }
+      return jsonReply(200, {});
+    },
+  });
+  const { api, sandbox } = remote;
+
+  // Poster size defaults to regular (no data-poster-size attribute), toggles to compact, and persists locally.
+  assert.equal(api.posterSizeView, "regular");
+  assert.equal(sandbox.document.documentElement.dataset.posterSize, undefined);
+  api.applyPosterSize("compact", { persist: true, render: true });
+  assert.equal(api.posterSizeView, "compact");
+  assert.equal(sandbox.document.documentElement.dataset.posterSize, "compact");
+  assert.equal(sandbox.localStorage.getItem("velvet.posterSize"), "compact");
+  assert.match(remote.elementById("pref-poster-size-desc").textContent, /Smaller posters/i);
+
+  // Unknown poster size falls back to regular and clears data-poster-size.
+  api.applyPosterSize("giant", { persist: true, render: true });
+  assert.equal(api.posterSizeView, "regular");
+  assert.equal(sandbox.document.documentElement.dataset.posterSize, undefined);
+  assert.equal(sandbox.localStorage.getItem("velvet.posterSize"), "regular");
+
+  // Reloading with preset compact restores compact mode on boot.
+  const presetCompact = loadRemoteHelpers({ dom: true, preset: { "velvet.posterSize": "compact" } });
+  assert.equal(presetCompact.api.posterSizeView, "compact");
+  assert.equal(presetCompact.sandbox.document.documentElement.dataset.posterSize, "compact");
+
+  // Blur unwatched episodes syncs through /api/v1/playback/prefs.
+  await api.loadPlaybackPrefs();
+  assert.equal(api.playbackPrefsView.blur_unwatched_episodes, false);
+  await api.patchPlaybackPrefs({ blur_unwatched_episodes: true });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].blur_unwatched_episodes, true);
+  assert.equal(api.playbackPrefsView.blur_unwatched_episodes, true);
+
+  // Markup and CSS hooks are wired.
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(html, /id="pref-poster-size"[\s\S]*data-poster-size="regular"[\s\S]*data-poster-size="compact"/);
+  assert.match(html, /id="pref-blur-unwatched"[^>]*data-pref-bool="blur_unwatched_episodes"/);
+  assert.match(css, /:root\[data-poster-size="compact"\] \.poster-grid/);
+});
+
+test("Trakt Setup card shows app credentials when missing, upgrades Client-ID-only, and renders account info in Setup and Diagnostics", async () => {
+  const findAll = (root, pred, out = []) => {
+    if (!root) return out;
+    if (pred(root)) out.push(root);
+    for (const c of root.children || []) findAll(c, pred, out);
+    return out;
+  };
+  const allText = (node) => [node.textContent || "", ...(node.children || []).map(allText)].join(" ");
+
+  // 1) No app credentials configured yet: shows Client ID & Secret inputs up front + honest copy.
+  let traktSlot = {
+    slot: "trakt",
+    label: "Trakt",
+    role: "catalog",
+    auth_mode: "oauth_device",
+    configured: false,
+    signed_in: false,
+    app_credentials_configured: false,
+  };
+  const diagAccount = {
+    username: "cinephile",
+    name: "Maya Lin",
+    slug: "cinephile",
+    vip: true,
+    private: false,
+    joined_at: "2019-04-12T00:00:00Z",
+    avatar_url: null,
+  };
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/setup/status") {
+        return jsonReply(200, {
+          needs_setup: false,
+          require_auth: false,
+          setup_token_required: false,
+          setup_unlocked: true,
+          slots: [
+            { slot: "tmdb", label: "TMDb", role: "catalog", auth_mode: "api_key", configured: true },
+            traktSlot,
+          ],
+        });
+      }
+      if (path.startsWith("/api/v1/diagnostics")) {
+        return jsonReply(200, {
+          version: "0.9.0",
+          brain_name: "Living Room Brain",
+          uptime_secs: 120,
+          require_auth: false,
+          needs_setup: false,
+          ranker: "c11",
+          plugins: [],
+          slots: [
+            { slot: "tmdb", label: "TMDb", role: "catalog", configured: true, status: "ok" },
+            { slot: "trakt", label: "Trakt", role: "catalog", configured: true, status: "ok", account: diagAccount },
+          ],
+          devices: [],
+          recent_resolves: [],
+          addons: [],
+          adapters: [],
+        });
+      }
+      return jsonReply(200, { addons: [], libraries: [], adapters: [], plugins: [] });
+    },
+  });
+
+  remote.api.openSetupSheet("setup");
+  await settle();
+
+  let traktCard = findAll(remote.elementById("setup-groups"), (n) => n.dataset?.slot === "trakt")[0];
+  assert.ok(traktCard, "Trakt slot card rendered");
+  const unconfiguredText = allText(traktCard);
+  assert.match(unconfiguredText, /Catalog feeds, episode ratings, and Trakt account connection/);
+  assert.doesNotMatch(unconfiguredText, /two-way scrobbling/i);
+  const clientIdInput = findAll(traktCard, (n) => n.id === "trakt-client-id")[0];
+  const clientSecretInput = findAll(traktCard, (n) => n.id === "trakt-client-secret")[0];
+  assert.ok(clientIdInput, "Trakt Client ID input rendered up front when app_credentials_configured is false");
+  assert.ok(clientSecretInput, "Trakt Client Secret input rendered up front when app_credentials_configured is false");
+
+  // 2) Client-ID-only configured: shows Client ID saved status and Sign in with Trakt upgrade CTA.
+  traktSlot = {
+    slot: "trakt",
+    label: "Trakt",
+    role: "catalog",
+    auth_mode: "oauth_device",
+    configured: true,
+    signed_in: false,
+    app_credentials_configured: true,
+  };
+  await remote.api.loadSetupStatus();
+  traktCard = findAll(remote.elementById("setup-groups"), (n) => n.dataset?.slot === "trakt")[0];
+  const clientOnlyText = allText(traktCard);
+  assert.match(clientOnlyText, /Client ID saved/);
+  assert.match(clientOnlyText, /Sign in with Trakt/);
+
+  // 3) Signed in with account info: renders account badge (monogram, name, @username, VIP, Member since 2019) and Sign out.
+  traktSlot = {
+    slot: "trakt",
+    label: "Trakt",
+    role: "catalog",
+    auth_mode: "oauth_device",
+    configured: true,
+    signed_in: true,
+    app_credentials_configured: true,
+    account: diagAccount,
+  };
+  await remote.api.loadSetupStatus();
+  traktCard = findAll(remote.elementById("setup-groups"), (n) => n.dataset?.slot === "trakt")[0];
+  const accountEl = findAll(traktCard, (n) => n.className === "slot-account")[0];
+  assert.ok(accountEl, "Trakt account card rendered when signed in");
+  const accountText = allText(accountEl);
+  assert.match(accountText, /\bC\b/);
+  assert.match(accountText, /Maya Lin/);
+  assert.match(accountText, /@cinephile/);
+  assert.match(accountText, /VIP/);
+  assert.match(accountText, /Member since 2019/);
+  assert.match(allText(traktCard), /Sign out/);
+
+  // 4) Diagnostics tab renders @username on Trakt provider status row.
+  remote.api.setActiveSetupTab("diagnostics");
+  await settle();
+  const diagText = allText(remote.elementById("diag-content"));
+  assert.match(diagText, /@cinephile/);
+});

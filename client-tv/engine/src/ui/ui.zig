@@ -1301,14 +1301,20 @@ pub const VelvetUi = struct {
     fn buildPosterWall(self: *VelvetUi, app: *const core.AppState, items: []const core.MediaItem) void {
         const count = items.len;
         if (count == 0) return;
-        const cols: usize = 6;
+        const spec = app.poster_size.spec();
+        const cols = spec.columns;
+        const card_w = spec.card_w;
+        const card_h = spec.card_h;
+        const gap_x = spec.gap_x;
+        const row_gap = spec.row_gap;
+        const row_pitch = spec.rowPitch();
         const rows = (count + cols - 1) / cols;
         const top = gridTop(app);
-        const win = openGridClip(PAD_X, top, CONTENT_W, GRID_BOTTOM, app.grid_scroll_y.value, S.POSTER_ROW_PITCH, S.POSTER_ROW_PITCH - S.POSTER_H, rows);
+        const win = openGridClip(PAD_X, top, CONTENT_W, GRID_BOTTOM, app.grid_scroll_y.value, row_pitch, row_gap, rows);
         for (win.first..win.last) |r| {
             open(.{ .layout = .{
-                .sizing = fixed(CONTENT_W, S.POSTER_H),
-                .childGap = @intFromFloat(POSTER_GAP_X),
+                .sizing = fixed(CONTENT_W, card_h),
+                .childGap = @intFromFloat(gap_x),
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             } });
             for (0..cols) |c| {
@@ -1317,12 +1323,12 @@ pub const VelvetUi = struct {
                 const item = &items[idx];
                 const art = item.poster_path orelse item.landscape_path orelse item.id;
                 const prog: f32 = if (item.hasResume()) item.progress.?.percent / 100.0 else -1.0;
-                self.customBoxId(self.gridItemId(app, idx, item.title), S.POSTER_W, S.POSTER_H, posterCardElem(app, item, idx, cols, art, 30, prog));
+                self.customBoxId(self.gridItemId(app, idx, item.title), card_w, card_h, posterCardElem(app, item, idx, cols, art, spec.fallback_px, prog));
             }
             close();
         }
         close();
-        if (rows > 1) self.peekFade(top + S.POSTER_H, GRID_BOTTOM);
+        if (rows > 1) self.peekFade(@max(top + card_h, GRID_BOTTOM - 96.0), GRID_BOTTOM);
     }
 
     fn buildLandscapeWall(self: *VelvetUi, app: *const core.AppState, items: []const core.MediaItem) void {
@@ -1845,9 +1851,11 @@ pub const VelvetUi = struct {
             .reset_settings => "Reset settings",
             .default_felt => "Default felt",
             .adaptive_color => "Adaptive color",
+            .poster_size => "Poster size",
             .device_codecs => "Device & codecs",
             .about_velvet => "About Velvet",
             .hide_watched => "Hide watched",
+            .blur_unwatched => "Blur unwatched episodes",
             .wrestling_section => "Wrestling",
         };
     }
@@ -1864,6 +1872,7 @@ pub const VelvetUi = struct {
             .sub_speaker_sfx => app.speaker_sfx_styling,
             .adaptive_color => app.adaptive_color,
             .hide_watched => app.hide_watched,
+            .blur_unwatched => app.blur_unwatched_episodes,
             .wrestling_section => app.wrestling_enabled,
             else => null,
         };
@@ -1878,6 +1887,7 @@ pub const VelvetUi = struct {
             .audio_lang => app.audio_lang.label(),
             .nav_sound => app.nav_sound.label(),
             .default_felt => app.default_felt_dye.label(),
+            .poster_size => app.poster_size.label(),
             .seek_step => app.seek_step.label(),
             .lights_out => blk: {
                 var vbuf: [24]u8 = undefined;
@@ -1902,7 +1912,7 @@ pub const VelvetUi = struct {
             .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Restore",
             .device_codecs => app.runtime.deviceModel(),
             .about_velvet => if (app.brain_update.notice() != null) "Update available" else self.fmt("v{s}", .{app.runtime.appVersion()}),
-            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .wrestling_section => "",
+            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .blur_unwatched, .wrestling_section => "",
         };
     }
 
@@ -3279,6 +3289,30 @@ pub const VelvetUi = struct {
             close();
             return;
         }
+        if (focused_row == .poster_size) {
+            self.settingsInspectorHeader(
+                "APPEARANCE",
+                "Poster Size",
+                "Adjust how many posters fit across browse and connection walls. Smaller sizes show more titles at once.",
+                false,
+            );
+            for (core.types.PosterSize.ALL, 0..) |sz, oi| {
+                self.settingsOptionItem(
+                    focused_row,
+                    oi,
+                    sz.label(),
+                    sz.shortDetail(),
+                    app.poster_size == sz,
+                    opts_focused and app.settings_option_idx == oi,
+                    null,
+                    56.0,
+                );
+                if (oi + 1 < core.types.PosterSize.ALL.len) space(1, 6);
+            }
+            settingsInspectorFooter("Applies to browse walls and connection walls on this TV.");
+            close();
+            return;
+        }
         if (focused_row == .hide_watched) {
             self.settingsInspectorHeader(
                 "LIBRARY",
@@ -3290,6 +3324,20 @@ pub const VelvetUi = struct {
             self.settingsSpecRow("Watched titles", "Marked with a check", false, null);
             self.settingsSpecRow("History & Saved", "Always complete", false, null);
             settingsInspectorFooter("A show comes back the moment a new episode airs.");
+            close();
+            return;
+        }
+        if (focused_row == .blur_unwatched) {
+            self.settingsInspectorHeader(
+                "LIBRARY",
+                "Blur Unwatched Episodes",
+                "Softly blurs episode thumbnails until you finish watching them so key frames don't spoil plot turns.",
+                false,
+            );
+            self.settingsSpecRow("Episode lists & tray", if (app.blur_unwatched_episodes) "Unwatched blurred" else "Sharp thumbnails", app.blur_unwatched_episodes, null);
+            self.settingsSpecRow("Up Next card", if (app.blur_unwatched_episodes) "Blurred until watched" else "Sharp thumbnail", app.blur_unwatched_episodes, null);
+            self.settingsSpecRow("Watched episodes", "Always sharp", false, null);
+            settingsInspectorFooter("Synced to your profile across TV and Phone Remote.");
             close();
             return;
         }
@@ -3987,13 +4035,20 @@ pub const VelvetUi = struct {
         close();
 
         if (items.len > 0) {
-            const cols = core.state.WALL_COLS;
+            const spec = app.poster_size.spec();
+            const cols = app.wallColumns();
+            const card_w = spec.card_w;
+            const card_h = spec.card_h;
+            const gap_x = spec.gap_x;
+            const row_gap = spec.row_gap;
+            const row_pitch = spec.rowPitch();
+            const fallback_px = spec.fallback_px;
             const rows = (items.len + cols - 1) / cols;
-            const win = openGridClip(PAD_X, WALL_TOP, CONTENT_W, GRID_BOTTOM, app.wall.scroll_y.value, S.POSTER_ROW_PITCH, S.POSTER_ROW_PITCH - S.POSTER_H, rows);
+            const win = openGridClip(PAD_X, WALL_TOP, CONTENT_W, GRID_BOTTOM, app.wall.scroll_y.value, row_pitch, row_gap, rows);
             for (win.first..win.last) |r| {
                 open(.{ .layout = .{
-                    .sizing = fixed(CONTENT_W, S.POSTER_H),
-                    .childGap = @intFromFloat(POSTER_GAP_X),
+                    .sizing = fixed(CONTENT_W, card_h),
+                    .childGap = @intFromFloat(gap_x),
                     .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 } });
                 for (0..cols) |c| {
@@ -4002,7 +4057,7 @@ pub const VelvetUi = struct {
                     const item = &items[idx];
                     const art = item.poster_path orelse item.landscape_path orelse item.id;
                     const prog: f32 = if (item.hasResume()) item.progress.?.percent / 100.0 else -1.0;
-                    var card = posterCardElem(app, item, idx, cols, art, 30, prog);
+                    var card = posterCardElem(app, item, idx, cols, art, fallback_px, prog);
                     card.payload.media_card.luminance *= a;
                     open(.{
                         .id = if (self.observing()) self.semanticId(.{
@@ -4013,7 +4068,7 @@ pub const VelvetUi = struct {
                             .actions = activate,
                         }) else .{},
                         .layout = .{
-                            .sizing = fixed(S.POSTER_W, S.POSTER_H),
+                            .sizing = fixed(card_w, card_h),
                             .padding = .{ .top = 12, .right = 12 },
                             .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT },
                         },
@@ -4043,7 +4098,7 @@ pub const VelvetUi = struct {
                 close();
             }
             close();
-            if (rows > 1) self.peekFade(WALL_TOP + S.POSTER_H, GRID_BOTTOM);
+            if (rows > 1) self.peekFade(@max(WALL_TOP + card_h, GRID_BOTTOM - 96.0), GRID_BOTTOM);
         } else if (has_data and !app.wall.swapping) {
             openAbs(PAD_X, WALL_TOP + 20, CONTENT_W, 120, 10, clay.CLAY_TOP_TO_BOTTOM, 12);
             text("Nothing on this wall yet", theme.FONT_SERIF, 44, theme.COLOR_INK, 54);
@@ -4571,6 +4626,7 @@ pub const VelvetUi = struct {
             .progress = prog,
             .hairline = true,
             .slate = is_slate,
+            .blur = app.blur_unwatched_episodes and !watched and !is_slate,
         } } });
 
         if (e > 0.5) {
@@ -5718,6 +5774,7 @@ pub const VelvetUi = struct {
                 .hairline = true,
                 .anchor = .center,
                 .alpha = a,
+                .blur = app.blur_unwatched_episodes and nxt.still_path != null and !app.isQueueEpisodeWatched(nxt.season, nxt.episode),
             } } }) },
         });
         close();
@@ -6140,6 +6197,7 @@ pub const VelvetUi = struct {
                     .anchor = anchor,
                     .bar_inset = 16.0,
                     .alpha = a,
+                    .blur = app.blur_unwatched_episodes and ep.still_path != null and !is_watched,
                 } } }) },
             });
             close();

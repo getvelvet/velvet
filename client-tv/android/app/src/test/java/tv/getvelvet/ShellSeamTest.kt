@@ -1885,7 +1885,7 @@ class ShellSeamTest {
 
         // Changing audio_output updates profile, re-registers with Brain, and persists all playback toggles.
         command(
-            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"device_default","seek_step_secs":30,"instant_trailer":true,"trailer_sound":false,"auto_play_next":false,"reduced_motion":true,"default_felt":"bottle","adaptive_color":true,"hide_watched":true}""",
+            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"device_default","seek_step_secs":30,"instant_trailer":true,"trailer_sound":false,"auto_play_next":false,"reduced_motion":true,"default_felt":"bottle","adaptive_color":true,"poster_size":"compact","hide_watched":true,"blur_unwatched_episodes":true}""",
         )
         assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
         assertEquals(true, activity.currentPlaybackSettings.volumeLeveling)
@@ -1897,7 +1897,9 @@ class ShellSeamTest {
         assertEquals(true, activity.currentPlaybackSettings.reducedMotion)
         assertEquals(FeltDye.BOTTLE, activity.currentPlaybackSettings.defaultFelt)
         assertEquals(true, activity.currentPlaybackSettings.adaptiveColor)
+        assertEquals(PosterSize.COMPACT, activity.currentPlaybackSettings.posterSize)
         assertEquals(true, activity.currentPlaybackSettings.hideWatched)
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
         assertEquals(true, activity.subtitleView.currentSettings.reducedMotion)
 
         await("device re-register") {
@@ -1917,7 +1919,9 @@ class ShellSeamTest {
         assertEquals(false, hydrated.getBoolean("chapters_enabled"))
         assertEquals("bottle", hydrated.getString("default_felt"))
         assertEquals(true, hydrated.getBoolean("adaptive_color"))
+        assertEquals("compact", hydrated.getString("poster_size"))
         assertEquals(true, hydrated.getBoolean("hide_watched"))
+        assertEquals(true, hydrated.getBoolean("blur_unwatched_episodes"))
 
         // EGL recreate replays full settings JSON including volume_leveling, reduced_motion & instant_trailer.
         engine.settingsJsons.clear()
@@ -1948,7 +1952,9 @@ class ShellSeamTest {
             assertEquals(true, prefs.reducedMotion)
             assertEquals(FeltDye.BOTTLE, prefs.defaultFelt)
             assertEquals(true, prefs.adaptiveColor)
+            assertEquals(PosterSize.COMPACT, prefs.posterSize)
             assertEquals(true, prefs.hideWatched)
+            assertEquals(true, prefs.blurUnwatchedEpisodes)
         } finally {
             runCatching { rebooted.pause().stop().destroy() }
         }
@@ -1959,7 +1965,9 @@ class ShellSeamTest {
         assertEquals(false, activity.currentPlaybackSettings.volumeLeveling)
         assertEquals(FeltDye.OXBLOOD, activity.currentPlaybackSettings.defaultFelt)
         assertEquals(false, activity.currentPlaybackSettings.adaptiveColor)
+        assertEquals(PosterSize.REGULAR, activity.currentPlaybackSettings.posterSize)
         assertEquals(false, activity.currentPlaybackSettings.hideWatched)
+        assertEquals(false, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
         assertEquals(AudioLanguagePref.ORIGINAL, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S15, activity.currentPlaybackSettings.seekStep)
         assertEquals(false, activity.currentPlaybackSettings.instantTrailer)

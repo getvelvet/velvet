@@ -629,6 +629,16 @@ body.playing .app {
   margin-right: 0;
 }
 
+:root[data-poster-cols="7"] .card-poster:nth-child(6n),
+:root[data-poster-cols="8"] .card-poster:nth-child(6n) {
+  margin-right: var(--poster-gap-x);
+}
+
+:root[data-poster-cols="7"] .card-poster:nth-child(7n),
+:root[data-poster-cols="8"] .card-poster:nth-child(8n) {
+  margin-right: 0;
+}
+
 .card-poster.focused {
   opacity: 1;
   z-index: 4;
@@ -1365,6 +1375,18 @@ body.playing .app {
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+.spoiler-blur {
+  -webkit-filter: blur(22px) brightness(0.76);
+  filter: blur(22px) brightness(0.76);
+  transform: scale(1.22);
+}
+
+.up-next-still.spoiler-blur {
+  transform: none;
+  -webkit-clip-path: inset(0 round 8px);
+  clip-path: inset(0 round 8px);
 }
 
 .ep-progress-bar {
@@ -3159,6 +3181,13 @@ body.playing .app {
 
 .tray-ep-card.focused {
   border: 3px solid var(--focus-ring);
+}
+
+.tray-ep-still-wrap {
+  width: 328px;
+  height: 164px;
+  overflow: hidden;
+  background: var(--basalt);
 }
 
 .tray-ep-still {

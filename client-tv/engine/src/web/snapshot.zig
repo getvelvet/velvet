@@ -410,6 +410,8 @@ fn writeBrowse(s: *const AppState, w: anytype) !void {
     try jbool(w, s.initial_home_loaded);
     try w.writeAll(",\"guest\":");
     try jbool(w, s.household.guest());
+    try w.writeAll(",\"blur_unwatched\":");
+    try jbool(w, s.blur_unwatched_episodes);
     try w.writeAll(",\"loading\":");
     try jbool(w, s.feed_loading);
     try w.writeAll(",\"failed\":");
@@ -418,6 +420,8 @@ fn writeBrowse(s: *const AppState, w: anytype) !void {
     try jbool(w, s.isLandscapeMode());
     try w.writeAll(",\"cols\":");
     try w.print("{d}", .{s.gridColumns()});
+    try w.writeAll(",\"poster_size\":");
+    try jstr(w, s.poster_size.wire());
     try w.writeAll(",\"tab\":");
     try w.print("{d}", .{s.activeTopTabIndex()});
     try w.writeAll(",\"tonight_lens\":");
@@ -605,6 +609,8 @@ fn writeSeries(s: *const AppState, w: anytype) !void {
     try jstr(w, @tagName(s.series_ep_focus));
     try w.writeAll(",\"guest\":");
     try jbool(w, s.household.guest());
+    try w.writeAll(",\"blur_unwatched\":");
+    try jbool(w, s.blur_unwatched_episodes);
     try w.writeAll(",\"item\":");
     if (s.series.item) |*it| {
         try writeMediaItem(w, it);
@@ -1084,6 +1090,8 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
     }
 
     // Up Next card (uses next_episode from playback_queue, NOT current episode)
+    try w.writeAll(",\"blur_unwatched\":");
+    try jbool(w, s.blur_unwatched_episodes);
     try w.writeAll(",\"up_next\":");
     if (s.up_next_tween.open) {
         if (s.playback_queue.payload) |*q| {
@@ -1092,6 +1100,8 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
                 try jstr(w, ne.title);
                 try w.writeAll(",\"still\":");
                 try jopt(w, ne.still_path);
+                try w.writeAll(",\"watched\":");
+                try jbool(w, s.isQueueEpisodeWatched(ne.season, ne.episode));
                 try w.writeAll(",\"runtime_mins\":");
                 if (ne.runtime_mins) |m| try w.print("{d}", .{m}) else try w.writeAll("null");
                 try w.writeAll(",\"countdown_active\":");
@@ -1159,6 +1169,8 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
         try jopt(w, s.post_episode.backdropPath());
         try w.writeAll(",\"has_next\":");
         try jbool(w, s.post_episode.has_next);
+        try w.writeAll(",\"next_watched\":");
+        try jbool(w, s.post_episode.has_next and s.isQueueEpisodeWatched(s.post_episode.next_season, s.post_episode.next_episode));
         try w.print(",\"next_season\":{d},\"next_episode\":{d},\"next_title\":", .{
             s.post_episode.next_season,
             s.post_episode.next_episode,
@@ -1191,6 +1203,7 @@ fn settingsRowToggleState(s: *const AppState, row: types.SettingsRowId) ?bool {
         .sub_speaker_sfx => s.speaker_sfx_styling,
         .adaptive_color => s.adaptive_color,
         .hide_watched => s.hide_watched,
+        .blur_unwatched => s.blur_unwatched_episodes,
         .wrestling_section => s.wrestling_enabled,
         else => null,
     };
@@ -1428,11 +1441,23 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             desc = "Subtly shifts room accents and detail dye toward the focused title's poster palette.";
             footer = "Leave off to keep your chosen Default felt across every screen.";
         },
+        .poster_size => {
+            eyebrow = "APPEARANCE";
+            title = "Poster Size";
+            desc = "Adjust how many posters fit across browse and connection walls. Smaller sizes show more titles at once.";
+            footer = "Applies to browse walls and connection walls on this TV.";
+        },
         .hide_watched => {
             eyebrow = "LIBRARY";
             title = "Hide Watched";
             desc = "Takes films you've finished and shows you're caught up on off the browse walls. A quiet check marks them everywhere else.";
             footer = "A show comes back the moment a new episode airs.";
+        },
+        .blur_unwatched => {
+            eyebrow = "LIBRARY";
+            title = "Blur Unwatched Episodes";
+            desc = "Softly blurs episode thumbnails until you finish watching them so key frames don't spoil plot turns.";
+            footer = "Synced to your profile across TV and Phone Remote.";
         },
         .wrestling_section => {
             eyebrow = "LIBRARY";
@@ -1621,6 +1646,11 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
                 try writeSettingOption(w, &opt_first, o.label(), o.shortDetail(), s.default_felt_dye == o, fmtRgbHex(o.spec().sheen, &hex_buf));
             }
         },
+        .poster_size => {
+            for (types.PosterSize.ALL) |o| {
+                try writeSettingOption(w, &opt_first, o.label(), o.shortDetail(), s.poster_size == o, null);
+            }
+        },
         else => {},
     }
 
@@ -1664,6 +1694,11 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             try writeSettingSpec(w, &spec_first, "Browse walls", if (s.hide_watched) "Unwatched only" else "Everything", s.hide_watched);
             try writeSettingSpec(w, &spec_first, "Watched titles", "Marked with a check", false);
             try writeSettingSpec(w, &spec_first, "History & Saved", "Always complete", false);
+        },
+        .blur_unwatched => {
+            try writeSettingSpec(w, &spec_first, "Episode lists & tray", if (s.blur_unwatched_episodes) "Unwatched blurred" else "Sharp thumbnails", s.blur_unwatched_episodes);
+            try writeSettingSpec(w, &spec_first, "Up Next card", if (s.blur_unwatched_episodes) "Blurred until watched" else "Sharp thumbnail", s.blur_unwatched_episodes);
+            try writeSettingSpec(w, &spec_first, "Watched episodes", "Always sharp", false);
         },
         .reduced_motion => {
             try writeSettingSpec(w, &spec_first, "Focus & drawer", if (s.reduced_motion) "Instant snap" else "Spring physics", s.reduced_motion);
@@ -1800,7 +1835,9 @@ fn settingsRowLabel(row: types.SettingsRowId) []const u8 {
         .refresh_library => "Refresh library",
         .default_felt => "Default felt",
         .adaptive_color => "Adaptive color",
+        .poster_size => "Poster size",
         .hide_watched => "Hide watched",
+        .blur_unwatched => "Blur unwatched episodes",
         .wrestling_section => "Wrestling",
         .device_codecs => "Device & codecs",
         .about_velvet => "About Velvet",
@@ -1843,7 +1880,9 @@ fn settingsRowValue(s: *const AppState, row: types.SettingsRowId, buf: *[48]u8) 
         .refresh_library => "Refresh",
         .default_felt => s.default_felt_dye.label(),
         .adaptive_color => if (s.adaptive_color) "On" else "Off",
+        .poster_size => s.poster_size.label(),
         .hide_watched => if (s.hide_watched) "On" else "Off",
+        .blur_unwatched => if (s.blur_unwatched_episodes) "On" else "Off",
         .wrestling_section => if (s.wrestling_enabled) "On" else "Off",
         .device_codecs => s.runtime.deviceModel(),
         .about_velvet => if (s.brain_update.notice() != null)
@@ -1908,6 +1947,8 @@ fn writeWall(s: *const AppState, w: anytype) !void {
     try jstr(w, s.wall.origin.get());
     try w.writeAll(",\"has_data\":");
     try jbool(w, s.wall.data != null);
+    try w.print(",\"cols\":{d},\"poster_size\":", .{s.wallColumns()});
+    try jstr(w, s.poster_size.wire());
     try w.print(",\"focus_idx\":{d},\"strip_active\":{d},\"strip_focus\":{d},\"strip\":[", .{
         s.wall.focus_idx,
         s.wall.strip_active,

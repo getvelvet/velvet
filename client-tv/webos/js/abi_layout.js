@@ -212,6 +212,10 @@
     POSTER_W: 256,
     POSTER_H: 384,
     POSTER_ROW_PITCH: 424,
+    POSTER_SIZES: Object.freeze({
+      regular: Object.freeze({ cols: 6, w: 256, h: 384, gap_x: 41.6, row_gap: 40, row_pitch: 424 }),
+      compact: Object.freeze({ cols: 8, w: 190, h: 285, gap_x: 32, row_gap: 34, row_pitch: 319 }),
+    }),
     LANDSCAPE_W: 552,
     LANDSCAPE_H: 310,
     LANDSCAPE_ROW_PITCH: 354,

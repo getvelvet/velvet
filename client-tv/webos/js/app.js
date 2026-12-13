@@ -1477,9 +1477,12 @@
       default_felt: cmd.default_felt || "oxblood",
       adaptive_color: cmd.adaptive_color === true,
       adaptive_color_v2: true,
+      poster_size: cmd.poster_size || "regular",
       hide_watched: cmd.hide_watched === true,
+      blur_unwatched_episodes: cmd.blur_unwatched_episodes === true,
       reduced_motion: !!cmd.reduced_motion
     };
+    applyPosterSize(patch.poster_size);
     saveLocalTvPrefs(patch);
     if (state.brain.viewer.id === "guest") return;
     if (root.VelvetLuna && root.VelvetLuna.setAudioOverride) {
@@ -2477,8 +2480,41 @@
     setTransform("category-strip", "translate3d(" + (-shift) + "px, 0, 0)");
   }
 
+  function posterMetrics(sizeKey) {
+    var L = ABI.LAYOUT;
+    var sizes = L.POSTER_SIZES || null;
+    var key = sizeKey || state.posterSize || "regular";
+    if (sizes && sizes[key]) return sizes[key];
+    if (sizes && sizes.regular) return sizes.regular;
+    return { cols: 6, w: L.POSTER_W, h: L.POSTER_H, gap_x: 41.6, row_gap: 40, row_pitch: L.POSTER_ROW_PITCH };
+  }
+
+  function applyPosterSize(size) {
+    var sizes = ABI.LAYOUT.POSTER_SIZES || null;
+    var next = (sizes && sizes[size]) ? size : (size === "compact" ? "compact" : "regular");
+    if (state.posterSize === next) return;
+    state.posterSize = next;
+    state.focusIdx = -1;
+    state.lampSize = "";
+    var pm = posterMetrics(next);
+    var de = document.documentElement;
+    if (de) {
+      if (next === "regular") de.removeAttribute("data-poster-size");
+      else de.setAttribute("data-poster-size", next);
+      if (pm.cols === 6) de.removeAttribute("data-poster-cols");
+      else de.setAttribute("data-poster-cols", String(pm.cols));
+      if (de.style && de.style.setProperty) {
+        de.style.setProperty("--poster-w", pm.w + "px");
+        de.style.setProperty("--poster-h", pm.h + "px");
+        de.style.setProperty("--poster-gap-x", pm.gap_x + "px");
+        de.style.setProperty("--poster-gap-y", pm.row_gap + "px");
+      }
+    }
+  }
+
   function renderBrowse(b) {
     if (!b) return;
+    if (b.poster_size) applyPosterSize(b.poster_size);
     var FZ = ABI.FocusZone;
 
     var tabBar = $("tab-bar");
@@ -2852,7 +2888,7 @@
       er.dataset.i = String(j);
       var stWrap = makeEl("div", "ep-still-wrap");
       if (ep.still) {
-        var st = makeEl("img", "ep-still");
+        var st = makeEl("img", "ep-still" + (s.blur_unwatched && !ep.watched ? " spoiler-blur" : ""));
         st.alt = "";
         st.src = state.brain.resolveArtUrl(ep.still, "backdrop");
         stWrap.appendChild(st);
@@ -3157,8 +3193,10 @@
       var stillEl = $("up-next-still");
       if (un.still) {
         stillEl.src = state.brain.resolveArtUrl(un.still, "backdrop");
+        stillEl.classList.toggle("spoiler-blur", !!(pb.blur_unwatched && !un.watched));
         stillEl.hidden = false;
       } else {
+        stillEl.classList.remove("spoiler-blur");
         stillEl.hidden = true;
       }
       var frac = un.countdown_active ? Math.min(1, Math.max(0, 1 - (un.countdown / 8))) : 0;
@@ -3233,10 +3271,12 @@
         card.dataset.z = String(FZ.playback_tray_episodes);
         card.dataset.i = String(ei);
         if (tep.still) {
-          var im = makeEl("img", "tray-ep-still");
+          var wrap = makeEl("div", "tray-ep-still-wrap");
+          var im = makeEl("img", "tray-ep-still" + (pb.blur_unwatched && !tep.watched ? " spoiler-blur" : ""));
           im.alt = "";
           im.src = state.brain.resolveArtUrl(tep.still, "backdrop");
-          card.appendChild(im);
+          wrap.appendChild(im);
+          card.appendChild(wrap);
         }
         card.appendChild(makeEl("div", "tray-ep-meta", "E" + tep.episode + " · " + (tep.title || ("Episode " + tep.episode))));
         tEps.appendChild(card);
@@ -3251,7 +3291,9 @@
       var pe = pb.post_episode;
       postEl.hidden = false;
       var pArt = pe.still || pe.backdrop;
-      if (pArt) $("post-ep-backdrop").src = state.brain.resolveArtUrl(pArt, "backdrop");
+      var postBackdrop = $("post-ep-backdrop");
+      if (pArt) postBackdrop.src = state.brain.resolveArtUrl(pArt, "backdrop");
+      postBackdrop.classList.toggle("spoiler-blur", !!(pb.blur_unwatched && pe.has_next && pe.still && !pe.next_watched));
       $("post-ep-eyebrow").textContent = pe.has_next ? "UP NEXT" : "EPISODE FINISHED";
       $("post-ep-title").textContent = pe.has_next ? ("S" + pe.next_season + " · E" + pe.next_episode + " — " + pe.next_title) : pe.show_title;
       $("post-ep-sub").textContent = pe.show_title + " · Finished S" + pe.completed_season + " · E" + pe.completed_episode;
@@ -3581,6 +3623,7 @@
     }
 
     var container = $("wall-items");
+    if (w.poster_size) applyPosterSize(w.poster_size);
     clearEl(container);
     for (var i = 0; i < items.length; i++) {
       var it = items[i];
@@ -3691,6 +3734,7 @@
   var VIEWER_FIELDS = {
     audio_lang: "audio_lang", volume_leveling: "volume_leveling", seek_step_secs: "seek_step_secs",
     auto_play_next: "auto_play_next", skip_segments: "skip_segments", chapters_enabled: "chapters",
+    blur_unwatched_episodes: "blur_unwatched_episodes",
     sub_default: "subtitle_default", sub_lang: "subtitle_lang", translate_foreign: "subtitle_translate_foreign",
     sub_style: "subtitle_style", sub_opacity: "subtitle_opacity", sub_color: "subtitle_color",
     sub_size: "subtitle_size", sub_position: "subtitle_position", sub_stream_styling: "subtitle_stream_styling",
@@ -3698,7 +3742,7 @@
   };
   var VIEWER_DEFAULTS = {
     audio_lang: "original", volume_leveling: false, seek_step_secs: 15, auto_play_next: true,
-    skip_segments: "ask", chapters_enabled: false, sub_default: "on", sub_lang: "device_default",
+    skip_segments: "ask", chapters_enabled: false, blur_unwatched_episodes: false, sub_default: "on", sub_lang: "device_default",
     translate_foreign: true, sub_style: "minimal", sub_opacity: "default", sub_color: "white",
     sub_size: "default", sub_position: "default", sub_stream_styling: "velvet", sub_speaker_sfx: true
   };
@@ -3746,6 +3790,7 @@
 
   function resetLocalTvPrefs() {
     editViewerPrefs(VIEWER_DEFAULTS, true);
+    applyPosterSize("regular");
     if (state.brain && state.brain.viewer.id === "guest") return;
     try { localStorage.removeItem(LOCAL_TV_PREFS_KEY); } catch (_) {}
   }
@@ -3864,17 +3909,18 @@
     if (card) {
       var L = ABI.LAYOUT;
       var land = state.gridLandscape;
-      var cardW = land ? L.LANDSCAPE_W : L.POSTER_W;
+      var pm = posterMetrics();
+      var cardW = land ? L.LANDSCAPE_W : pm.w;
       if (nextFocus !== state.focusIdx) {
         state.focusIdx = nextFocus;
         state.focusScale = -1;
-        var cols = land ? 3 : 6;
-        var cardH = land ? L.LANDSCAPE_H : L.POSTER_H;
+        var cols = land ? 3 : pm.cols;
+        var cardH = land ? L.LANDSCAPE_H : pm.h;
         var pitchX = cardW + (WALL_TRACK_W - cols * cardW) / (cols - 1);
-        var pitchY = land ? L.LANDSCAPE_ROW_PITCH : L.POSTER_ROW_PITCH;
+        var pitchY = land ? L.LANDSCAPE_ROW_PITCH : pm.row_pitch;
         state.lampPos = "translate3d(" + ((nextFocus % cols) * pitchX - LAMP_PAD).toFixed(1) + "px, " +
           (Math.floor(nextFocus / cols) * pitchY - LAMP_PAD) + "px, 0) scale(";
-        var lampSize = land ? "L" : "P";
+        var lampSize = land ? "L" : ("P" + cols);
         if (lampSize !== state.lampSize) {
           state.lampSize = lampSize;
           var lamp = $("wall-focus-lamp");
@@ -4977,6 +5023,7 @@
     };
 
     var tvPrefs = loadLocalTvPrefs();
+    applyPosterSize(tvPrefs.poster_size || "regular");
     var bootFlags = (tvPrefs.reduced_motion ? FLAG_REDUCED_MOTION : 0) | FLAG_WEBOS_PLATFORM;
 
     var hwPromise = root.VelvetLuna && root.VelvetLuna.probeHardware
