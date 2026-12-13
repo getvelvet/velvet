@@ -889,6 +889,19 @@ pub struct PairingInfo {
     pub mdns_url: Option<String>,
 }
 
+/// Short-lived, single-use pairing handoff minted by `POST /api/v1/pairing/link`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingLinkResponse {
+    pub brain_name: String,
+    pub pair_url: String,
+    pub expires_in_secs: u64,
+    pub single_use: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdns_pair_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_pair_url: Option<String>,
+}
+
 pub use timeline::{EpisodeSegmentsResponse, SegmentKind, SegmentSource, SkipSegment};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

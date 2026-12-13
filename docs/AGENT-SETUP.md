@@ -316,13 +316,14 @@ the server.
 velvet-brain pair-url [--config PATH] [--brain URL] [--json]
 ```
 
-Reads the active one-time 6-digit phone/browser pairing code from `GET /api/v1/pairing` and prints a
-clickable `http://<lan-url>/remote#pair=<code>` link (and in `--json`, `{ "brain_name", "pair_code",
-"pair_url", "remote_url", "lan_url", "mdns_pair_url"?, "tailscale_pair_url"? }`). On brains with
-`brain.require_auth = true`, the local `admin.token` (read automatically on the brain host) or
-`VELVET_ADMIN_TOKEN` / an enrolled Remote `VELVET_BEARER_TOKEN` is required; if the brain redacts the
-code, `pair-url` exits non-zero with `pairing_auth_required`. The code rotates immediately after a
-successful pairing exchange.
+Mints a short-lived (5-minute), single-use, 256-bit browser pairing link via `POST /api/v1/pairing/link`
+and prints `http://<lan-url>/remote#pair=<token>` (and in `--json`, `{ "brain_name", "pair_url",
+"expires_in_secs": 300, "single_use": true, "mdns_pair_url"?, "tailscale_pair_url"? }`). All returned
+URLs carry the same single-use token, so open only one link. Requires `brain.require_auth = true`
+(returns `409 AUTH_NOT_REQUIRED` on open-LAN brains) and admin scope: the local `admin.token` (read
+automatically on the brain host) or `VELVET_ADMIN_TOKEN` / an enrolled Remote `VELVET_BEARER_TOKEN`
+against a remote brain. Unlike reading `/api/v1/pairing`, `pair-url` never prints the persistent
+6-digit manual code.
 
 ### `addon list` / `addon add` / `addon remove`
 
@@ -577,7 +578,7 @@ is for and which HTTP contract its result mirrors.
 | `velvet_start_device_auth` | Begin OAuth device code for `realdebrid` / `trakt` | `provider`, optional `client_id` | `DeviceAuthStartResponse`: `session_id`, `user_code`, `verification_url`, `expires_in_secs`, `interval_secs` |
 | `velvet_poll_device_auth` | Check whether the user approved | `provider`, `session_id` | `DeviceAuthPollResponse`: `status` (`pending`/`authorized`/`expired`/`denied`), `retry_after_secs` |
 | `velvet_get_setup_url` | Browser handoff for API keys, custom addon URLs, and media-server credentials | none | `SetupTokenResponse`: `setup_url`, `expires_in_secs` |
-| `velvet_get_pair_url` | One-time 6-digit phone/browser pairing link and code (`require_auth` brains or adding another phone) | none | `brain_name`, `pair_code`, `pair_url`, `remote_url`, optional `mdns_pair_url`/`tailscale_pair_url` |
+| `velvet_get_pair_url` | Mint a short-lived (5 min), single-use browser pairing link for a `require_auth` brain | none | `PairingLinkResponse`: `brain_name`, `pair_url`, `expires_in_secs`, `single_use`, optional `mdns_pair_url`/`tailscale_pair_url` |
 | `velvet_list_local_libraries` | List configured folders and scan status | none | Local library inventory |
 | `velvet_test_local_library` | Check a folder before adding it | `path`, optional `id`, `removable`, `sentinel` | Local library diagnostic |
 | `velvet_rescan_local_library` | Request a targeted scan | `id` | Scan receipt |

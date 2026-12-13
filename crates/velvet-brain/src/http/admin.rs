@@ -37,6 +37,7 @@ pub(super) fn routes() -> Router<Arc<BrainState>> {
         .route("/api/v1/devices/{device_id}/profile", post(patch_device))
         .route("/api/v1/setup/status", get(setup_status))
         .route("/api/v1/setup/token", post(mint_token))
+        .route("/api/v1/pairing/link", post(mint_pairing_link))
         .route("/api/v1/setup/secrets", post(update_secret))
         .route("/api/v1/setup/validate", post(validate_secret))
         .route("/api/v1/setup/auth/{provider}/start", post(auth_start))
@@ -68,8 +69,13 @@ async fn index() -> Json<serde_json::Value> {
         ),
         (
             "POST",
+            "/api/v1/pairing/link",
+            "Mint a short-lived single-use browser pairing link",
+        ),
+        (
+            "POST",
             "/api/v1/pairing/exchange",
-            "Exchange a pairing code for a bearer token",
+            "Exchange a pairing code or link token for a bearer token",
         ),
         (
             "POST",
@@ -352,7 +358,7 @@ pub(super) fn scoped_access(method: &Method, path: &str) -> Option<Access> {
     match (method, path) {
         // Public setup metadata stays auth-exempt so the browser setup shell can render.
         (&Method::GET | &Method::HEAD, "/api/v1/setup/status") => None,
-        (_, "/api/v1/setup/token") => Some(Access::Token),
+        (_, "/api/v1/setup/token" | "/api/v1/pairing/link") => Some(Access::Token),
         (_, "/api/v1/diagnostics" | "/api/v1/streams/lan/telemetry") => Some(Access::SetupToken),
         (_, "/api/v1/setup/secrets" | "/api/v1/setup/validate") => Some(Access::FirstRunLan),
         (_, p) if p == "/api/v1/setup/auth" || p.starts_with("/api/v1/setup/auth/") => {
@@ -790,6 +796,26 @@ async fn mint_token(
         .mint_setup_token()
         .map(Json)
         .map_err(|_| internal("could not mint setup token"))
+}
+
+async fn mint_pairing_link(
+    State(state): State<Arc<BrainState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    match state.mint_pairing_link() {
+        Ok(link) => Ok(([(header::CACHE_CONTROL, "no-store")], Json(link))),
+        Err(crate::PairingError::AuthDisabled) => {
+            let remote_url = state.pairing_info().remote_url;
+            Err(coded_error(
+                StatusCode::CONFLICT,
+                "AUTH_NOT_REQUIRED",
+                "pairing links are only needed when require_auth is enabled",
+                Some(&format!(
+                    "Authentication is disabled on this Brain; open {remote_url} directly."
+                )),
+            ))
+        }
+        Err(_) => Err(internal("could not mint pairing link")),
+    }
 }
 
 async fn update_secret(

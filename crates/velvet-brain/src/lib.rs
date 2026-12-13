@@ -60,7 +60,7 @@ pub mod wrestling;
 pub use local::LocalScanPhaseTimes;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -82,9 +82,9 @@ use velvet_plugins::{
 };
 use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HistoryRemoveResponse,
-    HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, PairingInfo, RemoteEvent,
-    ResolveTrace, StreamCandidate, StreamResolveRequest, StreamResolveResponse,
-    SubtitleSearchRequest, SubtitleSearchResponse, WatchProgress,
+    HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, PairingInfo,
+    PairingLinkResponse, RemoteEvent, ResolveTrace, StreamCandidate, StreamResolveRequest,
+    StreamResolveResponse, SubtitleSearchRequest, SubtitleSearchResponse, WatchProgress,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,10 +163,11 @@ pub struct BrainState {
     setup_completion_persisted: tokio::sync::Mutex<bool>,
     bound_addr: OnceLock<SocketAddr>,
     pair_code: RwLock<String>,
+    pairing_links: PairingLinkTokens,
     pairing_lock: tokio::sync::Mutex<()>,
     identity: identity::BrainIdentity,
     ws_tickets: tickets::Tickets,
-    pairing_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    pairing_attempts: Mutex<PairingRateLimiter>,
     catalog_lock: tokio::sync::Mutex<()>,
     /// Adaptive palettes by cached artwork key: warm feeds never re-decode
     /// a poster just to recompute its palette.
@@ -344,8 +345,131 @@ const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// Bound for the in-memory palette / pending-artwork maps (cleared when full).
 const MEMO_CAPACITY: usize = 16_384;
 
-/// Pairing exchange attempts allowed per client IP per minute.
+/// Pairing exchange attempts allowed per client bucket (IPv4 or IPv6 /64) per minute.
 pub const PAIRING_ATTEMPTS_PER_MINUTE: usize = 5;
+/// Global pairing exchange attempts allowed across all buckets per minute.
+pub const PAIRING_GLOBAL_ATTEMPTS_PER_MINUTE: usize = 60;
+/// Hard ceiling on tracked pairing rate-limit buckets.
+const MAX_PAIRING_BUCKETS: usize = 4096;
+/// Lifetime of single-use high-entropy pairing links from `POST /api/v1/pairing/link`.
+pub const PAIRING_LINK_TTL: Duration = Duration::from_secs(5 * 60);
+/// Maximum concurrent unconsumed single-use pairing links.
+const PAIRING_LINK_CAPACITY: usize = 16;
+
+#[derive(Default)]
+struct PairingLinkTokens(Mutex<VecDeque<([u8; 32], Instant)>>);
+
+impl PairingLinkTokens {
+    fn mint(&self, now: Instant, ttl: Duration) -> Result<String> {
+        let token = setup::new_token()?;
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(_, expiry)| *expiry > now);
+        if entries.len() == PAIRING_LINK_CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back((token, now + ttl));
+        Ok(token.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    fn consume(&self, token: &str, now: Instant) -> bool {
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let mut decoded = [0u8; 32];
+        for (i, byte) in decoded.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&token[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(_, expiry)| *expiry > now);
+        let mut matched_idx: Option<usize> = None;
+        for (idx, (expected, _)) in entries.iter().enumerate() {
+            if bool::from(expected.ct_eq(&decoded)) {
+                matched_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = matched_idx {
+            entries.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PairingAttemptBucket {
+    V4(Ipv4Addr),
+    V6Prefix([u8; 8]),
+}
+
+impl PairingAttemptBucket {
+    fn from_ip(ip: IpAddr) -> Self {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => Self::V4(v4),
+            IpAddr::V6(v6) => {
+                let octets = v6.octets();
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&octets[..8]);
+                Self::V6Prefix(prefix)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PairingRateLimiter {
+    buckets: HashMap<PairingAttemptBucket, VecDeque<Instant>>,
+    global: VecDeque<Instant>,
+}
+
+impl PairingRateLimiter {
+    fn note_attempt(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let window = Duration::from_secs(60);
+        while self
+            .global
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= window)
+        {
+            self.global.pop_front();
+        }
+        if self.global.len() >= PAIRING_GLOBAL_ATTEMPTS_PER_MINUTE {
+            return false;
+        }
+
+        let bucket = PairingAttemptBucket::from_ip(ip);
+        if !self.buckets.contains_key(&bucket) && self.buckets.len() >= MAX_PAIRING_BUCKETS {
+            self.buckets.retain(|_, q| {
+                while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if self.buckets.len() >= MAX_PAIRING_BUCKETS
+                && let Some(oldest_key) = self
+                    .buckets
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied())
+                    .map(|(k, _)| *k)
+            {
+                self.buckets.remove(&oldest_key);
+            }
+        }
+
+        let queue = self.buckets.entry(bucket).or_default();
+        while queue
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= window)
+        {
+            queue.pop_front();
+        }
+        if queue.len() >= PAIRING_ATTEMPTS_PER_MINUTE {
+            return false;
+        }
+        queue.push_back(now);
+        self.global.push_back(now);
+        true
+    }
+}
 
 /// How a request or WebSocket authenticated to the Brain.
 #[derive(Clone, Debug)]
@@ -370,6 +494,7 @@ struct NotDeviceOwner;
 pub enum PairingError {
     RateLimited,
     InvalidCode,
+    AuthDisabled,
     DeviceAlreadyEnrolled,
     Storage(String),
 }
@@ -378,7 +503,11 @@ impl std::fmt::Display for PairingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RateLimited => write!(f, "too many pairing attempts; wait a minute"),
-            Self::InvalidCode => write!(f, "invalid pairing code"),
+            Self::InvalidCode => write!(f, "invalid or expired pairing code"),
+            Self::AuthDisabled => write!(
+                f,
+                "pairing is only needed when require_auth is enabled on this Brain"
+            ),
             Self::DeviceAlreadyEnrolled => write!(f, "this TV ID is already enrolled"),
             Self::Storage(err) => write!(f, "failed to store enrollment: {err}"),
         }
@@ -585,10 +714,11 @@ impl BrainState {
             setup_completion_persisted: tokio::sync::Mutex::new(setup_completed),
             bound_addr: OnceLock::new(),
             pair_code: RwLock::new(pair_code),
+            pairing_links: PairingLinkTokens::default(),
             pairing_lock: tokio::sync::Mutex::new(()),
             identity,
             ws_tickets: tickets::Tickets::default(),
-            pairing_attempts: Mutex::new(HashMap::new()),
+            pairing_attempts: Mutex::new(PairingRateLimiter::default()),
             air_ledgers: RwLock::new(HashMap::new()),
             air_ledger_revision: AtomicU64::new(0),
             radar: radar::Worker::default(),
@@ -1635,9 +1765,37 @@ impl BrainState {
         }
     }
 
-    /// One-time pairing exchange: validates the active code (rate limited per
-    /// IP), issues a random 256-bit bearer token, stores only its SHA-256, and
-    /// rotates the code so it cannot be replayed.
+    /// Mint a short-lived (5-minute), high-entropy, single-use browser pairing link
+    /// for `require_auth = true` brains without exposing the persistent 6-digit code.
+    pub fn mint_pairing_link(&self) -> Result<PairingLinkResponse, PairingError> {
+        if !self.config.require_auth {
+            return Err(PairingError::AuthDisabled);
+        }
+        let token = self
+            .pairing_links
+            .mint(Instant::now(), PAIRING_LINK_TTL)
+            .map_err(|err| PairingError::Storage(err.to_string()))?;
+        let info = self.pairing_info();
+        let make_url = |origin: &str| {
+            format!(
+                "{}/remote#pair={token}",
+                origin.trim_end_matches('/').trim_end_matches("/remote")
+            )
+        };
+        Ok(PairingLinkResponse {
+            brain_name: info.brain_name,
+            pair_url: make_url(&info.remote_url),
+            expires_in_secs: PAIRING_LINK_TTL.as_secs(),
+            single_use: true,
+            mdns_pair_url: info.mdns_url.as_deref().map(make_url),
+            tailscale_pair_url: info.tailscale_url.as_deref().map(make_url),
+        })
+    }
+
+    /// One-time pairing exchange: validates either the active 6-digit code or a
+    /// short-lived single-use pairing link token (rate limited per IP/prefix),
+    /// issues a random 256-bit bearer token, stores only its SHA-256, and rotates
+    /// the manual code (or consumes the single-use link token) so it cannot replay.
     pub async fn exchange_pairing(
         &self,
         client_ip: IpAddr,
@@ -1645,23 +1803,37 @@ impl BrainState {
         device_name: &str,
         role: EnrolledRole,
     ) -> Result<String, PairingError> {
+        if !self.config.require_auth && matches!(role, EnrolledRole::Remote) {
+            return Err(PairingError::AuthDisabled);
+        }
         if !self.note_pairing_attempt(client_ip, Instant::now()) {
             return Err(PairingError::RateLimited);
         }
         let _guard = self.pairing_lock.lock().await;
         let storage_error = |err: anyhow::Error| PairingError::Storage(err.to_string());
-        let expected = match &role {
-            EnrolledRole::Remote => self
-                .pair_code
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-            EnrolledRole::Tv(_) => {
-                identity::load_tv_pair_code(&self.config.data_dir).map_err(storage_error)?
+        let trimmed = code.trim();
+        let used_link_token = matches!(role, EnrolledRole::Remote)
+            && trimmed.len() == 64
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+        let current_pair_code = self
+            .pair_code
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if used_link_token {
+            if !self.pairing_links.consume(trimmed, Instant::now()) {
+                return Err(PairingError::InvalidCode);
             }
-        };
-        if !constant_time_eq(code.trim().as_bytes(), expected.as_bytes()) {
-            return Err(PairingError::InvalidCode);
+        } else {
+            let expected = match &role {
+                EnrolledRole::Remote => current_pair_code.clone(),
+                EnrolledRole::Tv(_) => {
+                    identity::load_tv_pair_code(&self.config.data_dir).map_err(storage_error)?
+                }
+            };
+            if !constant_time_eq(trimmed.as_bytes(), expected.as_bytes()) {
+                return Err(PairingError::InvalidCode);
+            }
         }
         let token = generate_device_token();
         let name: String = device_name.trim().chars().take(64).collect();
@@ -1670,13 +1842,23 @@ impl BrainState {
         } else {
             name
         };
-        let next = loop {
-            let code = match &role {
-                EnrolledRole::Remote => generate_pair_code(),
-                EnrolledRole::Tv(_) => generate_tv_pair_code(),
+        let next = if used_link_token {
+            current_pair_code
+        } else {
+            let expected = match &role {
+                EnrolledRole::Remote => current_pair_code,
+                EnrolledRole::Tv(_) => {
+                    identity::load_tv_pair_code(&self.config.data_dir).map_err(storage_error)?
+                }
             };
-            if code != expected {
-                break code;
+            loop {
+                let code = match &role {
+                    EnrolledRole::Remote => generate_pair_code(),
+                    EnrolledRole::Tv(_) => generate_tv_pair_code(),
+                };
+                if code != expected {
+                    break code;
+                }
             }
         };
         if let EnrolledRole::Tv(id) = &role {
@@ -1695,38 +1877,21 @@ impl BrainState {
             return Err(PairingError::DeviceAlreadyEnrolled);
         }
         match role {
-            EnrolledRole::Remote => {
+            EnrolledRole::Remote if !used_link_token => {
                 *self.pair_code.write().unwrap_or_else(|e| e.into_inner()) = next
             }
+            EnrolledRole::Remote => {}
             EnrolledRole::Tv(id) => self.hub.reserve_device(&id),
         }
         Ok(token)
     }
 
-    /// Sliding one-minute window per IP. Returns false once the budget is spent.
+    /// Sliding one-minute window per IPv4 / IPv6 /64 bucket plus global ceiling.
     fn note_pairing_attempt(&self, ip: IpAddr, now: Instant) -> bool {
-        let mut attempts = self
-            .pairing_attempts
+        self.pairing_attempts
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if attempts.len() > 4096 {
-            attempts.retain(|_, q| {
-                q.back()
-                    .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60))
-            });
-        }
-        let queue = attempts.entry(ip).or_default();
-        while queue
-            .front()
-            .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
-        {
-            queue.pop_front();
-        }
-        if queue.len() >= PAIRING_ATTEMPTS_PER_MINUTE {
-            return false;
-        }
-        queue.push_back(now);
-        true
+            .unwrap_or_else(|e| e.into_inner())
+            .note_attempt(ip, now)
     }
 
     pub(crate) fn token_hash(token: &str) -> Option<String> {
@@ -7766,5 +7931,52 @@ mod tests {
 
         drop(brain);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pairing_link_tokens_expire_and_consume_once() {
+        let store = PairingLinkTokens::default();
+        let t0 = Instant::now();
+        let token = store.mint(t0, PAIRING_LINK_TTL).unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        // Expired token cannot be consumed.
+        assert!(!store.consume(&token, t0 + PAIRING_LINK_TTL + Duration::from_secs(1)));
+
+        let fresh = store.mint(t0, PAIRING_LINK_TTL).unwrap();
+        assert!(store.consume(&fresh, t0 + Duration::from_secs(10)));
+        // Single-use: second consume fails.
+        assert!(!store.consume(&fresh, t0 + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn pairing_rate_limiter_buckets_ipv6_64_and_caps_global_and_map_growth() {
+        let mut limiter = PairingRateLimiter::default();
+        let t0 = Instant::now();
+        // Rotating IIDs inside the same IPv6 /64 share the 5/min bucket.
+        for i in 1u16..=5 {
+            let ip: IpAddr = format!("2001:db8:abcd:1234::{i}").parse().unwrap();
+            assert!(limiter.note_attempt(ip, t0));
+        }
+        let sixth: IpAddr = "2001:db8:abcd:1234::ffff".parse().unwrap();
+        assert!(
+            !limiter.note_attempt(sixth, t0),
+            "6th attempt in same IPv6 /64 must be rate limited"
+        );
+        // Distinct IPv6 /64 still gets its own budget until the global cap hits.
+        let other_prefix: IpAddr = "2001:db8:abcd:5678::1".parse().unwrap();
+        assert!(limiter.note_attempt(other_prefix, t0));
+
+        // Distributed spray across distinct IPv4s stops at the global 60/min ceiling.
+        for i in 1u32..=(PAIRING_GLOBAL_ATTEMPTS_PER_MINUTE as u32 - 6) {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xff) as u8));
+            assert!(limiter.note_attempt(ip, t0));
+        }
+        let over_global = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+        assert!(
+            !limiter.note_attempt(over_global, t0),
+            "global ceiling must halt distributed brute force"
+        );
+        assert!(limiter.buckets.len() <= MAX_PAIRING_BUCKETS);
     }
 }

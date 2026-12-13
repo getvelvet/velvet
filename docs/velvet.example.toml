@@ -10,7 +10,7 @@ bind_addr = "0.0.0.0:7420"
 data_dir = "./data"
 plugins_dir = "./plugins/dist"
 enable_web_remote = true
-# Enforce Bearer token auth on REST/WebSocket control routes (pair via POST /api/v1/pairing/exchange)
+# Enforce Bearer token auth on REST/WebSocket control routes (mint a 5-min browser link with `velvet-brain pair-url`)
 # require_auth = true
 # Optional explicit LAN / Tailscale base URLs advertised in pairing payloads
 # lan_url = "http://192.168.1.50:7420"

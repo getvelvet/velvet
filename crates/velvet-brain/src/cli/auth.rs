@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use url::Url;
 use velvet_proto::{
     DeviceAuthPollRequest, DeviceAuthPollResponse, DeviceAuthStartRequest, DeviceAuthStartResponse,
-    DeviceAuthStatus, PairingInfo, SetupTokenResponse,
+    DeviceAuthStatus, PairingLinkResponse, SetupTokenResponse,
 };
 
 use super::{BrainClient, Output, brain_target, is_loopback, response_json};
@@ -275,47 +275,26 @@ pub(super) async fn setup_url(cli: &CliOptions, brain: Option<Url>) -> Result<Ou
     Ok(Output::new(setup)?.human(text))
 }
 
-#[derive(serde::Serialize)]
-struct PairUrlOutput {
-    brain_name: String,
-    pair_code: String,
-    pair_url: String,
-    remote_url: String,
-    lan_url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mdns_pair_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tailscale_pair_url: Option<String>,
-}
-
-fn validate_brain_url(raw: &str, label: &str) -> Result<Url> {
+fn validate_pair_link_url(raw: &str, label: &str) -> Result<String> {
     if raw.chars().any(char::is_control) {
         bail!("brain returned an invalid {label}");
     }
     let url = Url::parse(raw).with_context(|| format!("brain returned an invalid {label}"))?;
+    let token = url
+        .fragment()
+        .and_then(|f| f.strip_prefix("pair="))
+        .unwrap_or("");
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
+        || url.query().is_some()
+        || !url.path().trim_end_matches('/').ends_with("/remote")
+        || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
     {
         bail!("brain returned an invalid {label}");
     }
-    Ok(url)
-}
-
-fn pair_url_for_origin(raw: &str, code: &str, label: &str) -> Result<String> {
-    let mut url = validate_brain_url(raw, label)?;
-    let path = url.path().trim_end_matches('/');
-    if !path.ends_with("/remote") {
-        let next = if path.is_empty() {
-            "/remote".to_owned()
-        } else {
-            format!("{path}/remote")
-        };
-        url.set_path(&next);
-    }
-    url.set_query(None);
-    url.set_fragment(Some(&format!("pair={code}")));
     Ok(url.to_string())
 }
 
@@ -323,54 +302,33 @@ pub(super) async fn pair_url(cli: &CliOptions, brain: Option<Url>) -> Result<Out
     let (base, config) = brain_target(cli, brain)?;
     let client = BrainClient::new(base, config.as_ref())?;
     let response = client
-        .request(Method::GET, "/api/v1/pairing")
+        .request(Method::POST, "/api/v1/pairing/link")
         .send()
         .await
         .map_err(|_| {
             super::CliError::runtime(
                 "brain_unreachable",
-                "could not reach the brain to read pairing details",
+                "could not reach the brain to mint a pairing link",
                 Some("Start velvet-brain serve or verify --brain URL."),
             )
         })?;
-    let info: PairingInfo = response_json(response, "pairing request").await?;
-    let code = info.pair_code.trim();
-    if code.is_empty() {
-        return Err(super::CliError::runtime(
-            "pairing_auth_required",
-            "brain redacted the pairing code because authentication is required",
-            Some(
-                "Run velvet-brain pair-url on the brain host (or set VELVET_BRAIN_URL and VELVET_ADMIN_TOKEN / VELVET_BEARER_TOKEN).",
-            ),
-        )
-        .into());
+    let mut link: PairingLinkResponse = response_json(response, "pairing link request").await?;
+    if link.expires_in_secs == 0 {
+        bail!("brain returned an invalid pairing link expiry");
     }
-    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-        bail!("brain returned an invalid pairing code");
-    }
-    let remote_url = validate_brain_url(&info.remote_url, "remote URL")?;
-    let lan_url = validate_brain_url(&info.lan_url, "LAN URL")?;
-    let pair_url = pair_url_for_origin(remote_url.as_str(), code, "remote URL")?;
-    let mdns_pair_url = info
-        .mdns_url
+    link.pair_url = validate_pair_link_url(&link.pair_url, "pairing URL")?;
+    link.mdns_pair_url = link
+        .mdns_pair_url
         .as_deref()
         .filter(|u| !u.trim().is_empty())
-        .map(|u| pair_url_for_origin(u, code, "mDNS URL"))
+        .map(|u| validate_pair_link_url(u, "mDNS pairing URL"))
         .transpose()?;
-    let tailscale_pair_url = info
-        .tailscale_url
+    link.tailscale_pair_url = link
+        .tailscale_pair_url
         .as_deref()
         .filter(|u| !u.trim().is_empty())
-        .map(|u| pair_url_for_origin(u, code, "Tailscale URL"))
+        .map(|u| validate_pair_link_url(u, "Tailscale pairing URL"))
         .transpose()?;
-    let output = PairUrlOutput {
-        brain_name: info.brain_name,
-        pair_code: code.to_owned(),
-        pair_url: pair_url.clone(),
-        remote_url: remote_url.to_string(),
-        lan_url: lan_url.to_string(),
-        mdns_pair_url,
-        tailscale_pair_url,
-    };
-    Ok(Output::new(output)?.human(pair_url))
+    let text = link.pair_url.clone();
+    Ok(Output::new(link)?.human(text))
 }

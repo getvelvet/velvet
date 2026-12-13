@@ -84,7 +84,7 @@
           </svg>
         </button>
       </h1>
-      <button type="button" class="link-state" id="link-state" data-state="connecting" data-tv="none" aria-haspopup="dialog"><span class="link-label" id="link-label" role="status">Connecting…</span></button>
+      <button type="button" class="link-state" id="link-state" data-state="connecting" data-tv="none" disabled aria-disabled="true" tabindex="-1"><span class="link-label" id="link-label" role="status">Connecting…</span></button>
       <div class="top-actions">
         <button type="button" class="icon-button" id="open-pairing" aria-label="Phone pairing" aria-haspopup="dialog">
           <svg class="icon"><use href="#i-phone"/></svg>
@@ -124,6 +124,7 @@
         <p class="now-idle-title" id="idle-title">No TV connected</p>
         <p class="now-idle-detail" id="idle-detail">Open Velvet on a TV and it appears here.</p>
         <button type="button" class="text-button idle-browse" id="idle-browse" hidden>Browse catalog</button>
+        <button type="button" class="text-button idle-pair" id="idle-pair" hidden>Pair this browser</button>
       </div>
 
       <div class="now-live" id="now-live" hidden>
@@ -839,7 +840,7 @@
 
       <details class="panel pair-manual" id="pair-manual">
         <summary class="pair-manual-summary">Enter a 6-digit pair code</summary>
-        <p class="pair-hint" id="pair-manual-hint">Run <code class="mono-inline">velvet-brain pair-url</code> on your Brain host (or inside Docker), or copy the 6-digit code from another paired phone or <code class="mono-inline">/api/v1/pairing</code> with <code class="mono-inline">admin.token</code>.</p>
+        <p class="pair-hint" id="pair-manual-hint">Run <code class="mono-inline">velvet-brain pair-url</code> on your Brain host (Docker: <code class="mono-inline">docker compose exec velvet velvet pair-url</code>) for a single-use link, or open Phone Pairing &#8250; Pair another device on an already-paired phone for a 6-digit code.</p>
         <form class="pair-form" id="pair-form">
           <input
             id="pair-input"
@@ -1239,7 +1240,7 @@
           >
           <button type="submit" class="btn-primary" id="setup-token-submit">Unlock</button>
         </form>
-        <p class="token-gate-foot">Pairing this browser instead? <button type="button" class="text-button compact-link" id="setup-open-pairing">Use 6-digit Phone Pairing</button></p>
+        <p class="token-gate-foot" id="setup-token-gate-foot">Pairing this browser instead? <button type="button" class="text-button compact-link" id="setup-open-pairing">Use 6-digit Phone Pairing</button></p>
       </section>
 
       <section class="tab-panel" id="panel-setup" role="tabpanel" aria-labelledby="tab-setup" hidden>

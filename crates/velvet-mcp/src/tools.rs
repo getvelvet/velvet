@@ -169,37 +169,32 @@ impl McpServer {
                 Ok(json!({"setup_url":res.setup_url,"expires_in_secs":res.expires_in_secs}))
             }
             "velvet_get_pair_url" => {
-                let info: PairingInfo = decode(
-                    self.send(self.request(Method::GET, "api/v1/pairing"))
+                let res: PairingLinkResponse = decode(
+                    self.send(self.request(Method::POST, "api/v1/pairing/link"))
                         .await?,
                 )?;
-                let code = info.pair_code.trim();
-                if code.is_empty() {
-                    return Err(error(
-                        "pairing_auth_required",
-                        "Brain redacted the pairing code because authentication is required",
-                        "Run velvet-brain mcp on the brain host or set VELVET_ADMIN_TOKEN / VELVET_BEARER_TOKEN.",
-                    ));
-                }
-                if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                if res.expires_in_secs == 0 {
                     return Err(invalid_response());
                 }
-                let pair_url = pair_url_for(&info.remote_url, code)?;
                 let mut out = json!({
-                    "brain_name": compact_text(&info.brain_name),
-                    "pair_code": code,
-                    "pair_url": pair_url,
-                    "remote_url": validate_http_origin(&info.remote_url)?.to_string(),
+                    "brain_name": compact_text(&res.brain_name),
+                    "pair_url": validate_pair_link_url(&res.pair_url)?,
+                    "expires_in_secs": res.expires_in_secs,
+                    "single_use": res.single_use,
                 });
-                if let Some(mdns) = info.mdns_url.as_deref().filter(|u| !u.trim().is_empty()) {
-                    out["mdns_pair_url"] = json!(pair_url_for(mdns, code)?);
-                }
-                if let Some(ts) = info
-                    .tailscale_url
+                if let Some(mdns) = res
+                    .mdns_pair_url
                     .as_deref()
                     .filter(|u| !u.trim().is_empty())
                 {
-                    out["tailscale_pair_url"] = json!(pair_url_for(ts, code)?);
+                    out["mdns_pair_url"] = json!(validate_pair_link_url(mdns)?);
+                }
+                if let Some(ts) = res
+                    .tailscale_pair_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                {
+                    out["tailscale_pair_url"] = json!(validate_pair_link_url(ts)?);
                 }
                 Ok(out)
             }
@@ -418,34 +413,26 @@ fn plan_segment(id: &str) -> ToolResult<&str> {
     }
 }
 
-fn validate_http_origin(raw: &str) -> ToolResult<Url> {
+fn validate_pair_link_url(raw: &str) -> ToolResult<String> {
     if raw.chars().any(char::is_control) {
         return Err(invalid_response());
     }
     let url = Url::parse(raw).map_err(|_| invalid_response())?;
+    let token = url
+        .fragment()
+        .and_then(|f| f.strip_prefix("pair="))
+        .unwrap_or("");
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
+        || url.query().is_some()
+        || !url.path().trim_end_matches('/').ends_with("/remote")
+        || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(invalid_response());
     }
-    Ok(url)
-}
-
-fn pair_url_for(raw: &str, code: &str) -> ToolResult<String> {
-    let mut url = validate_http_origin(raw)?;
-    let path = url.path().trim_end_matches('/');
-    if !path.ends_with("/remote") {
-        let next = if path.is_empty() {
-            "/remote".to_owned()
-        } else {
-            format!("{path}/remote")
-        };
-        url.set_path(&next);
-    }
-    url.set_query(None);
-    url.set_fragment(Some(&format!("pair={code}")));
     Ok(url.to_string())
 }
 

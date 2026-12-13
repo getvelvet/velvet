@@ -124,9 +124,9 @@ pub fn catalog() -> &'static [Value] {
             ),
             tool(
                 "velvet_get_pair_url",
-                "Get the active one-time 6-digit phone/browser pairing code and #pair= link (for require_auth brains or onboarding another phone).",
+                "Mint a short-lived (5 min), single-use browser pairing link for a require_auth Brain (open only one URL; expires automatically).",
                 object(json!({}), &[]),
-                &read,
+                &create,
             ),
             tool(
                 "velvet_list_devices",

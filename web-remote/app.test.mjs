@@ -8687,3 +8687,166 @@ test("Issue #61: closing Setup sheet, failed #pair= link, unpaired HTTP 401, and
   assert.equal(http401.elementById("link-state").dataset.state, "pairing");
   assert.equal(http401.elementById("pairing-sheet").open, true);
 });
+
+test("Issue #61 adversarial hardening: single-use 64-hex link, overlapping probes, require_auth disable, Setup deferral, idle card, and #link-state", async () => {
+  // 1) 64-hex single-use pairing link token in #pair= exchanges cleanly via { token } and gates reconnectNow() while in flight.
+  const linkToken = "a".repeat(64);
+  let resolveExchange;
+  let exchangeBody = null;
+  let earlyWsCount = 0;
+  const slowPair = loadRemoteHelpers({
+    dom: true,
+    href: `http://192.168.1.50:7420/remote#pair=${linkToken}`,
+    fetchImpl: (url, init) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing/exchange") {
+        exchangeBody = JSON.parse(init.body);
+        return new Promise((resolve) => {
+          resolveExchange = () => resolve(jsonReply(200, { token: "tok-from-link", token_type: "Bearer" }));
+        });
+      }
+      if (path === "/api/v1/pairing") return Promise.resolve(jsonReply(200, { brain_name: "Brain", pair_code: "" }));
+      return Promise.resolve(jsonReply(200, {}));
+    },
+    globals: {
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        constructor() { earlyWsCount += 1; }
+        addEventListener() {}
+        close() {}
+      },
+    },
+  });
+  const intentPromise = slowPair.api.applyLocationIntent({ fromHashChange: false });
+  // Simulate visibilitychange / online resume arriving mid-exchange.
+  slowPair.api.reconnectNow();
+  await settle();
+  assert.equal(earlyWsCount, 0, "must not open unpaired WebSocket while #pair= exchange is in flight");
+  assert.equal(slowPair.elementById("pairing-sheet").open, false, "must not pop erroneous pairing modal during slow valid exchange");
+  resolveExchange();
+  await intentPromise;
+  assert.deepEqual(exchangeBody, { token: linkToken, role: "remote", device_name: "Web Remote" });
+  assert.equal(slowPair.api.authToken, "tok-from-link");
+
+  // 2) Astra P1 #1: Overlapping WS-close probe + HTTP 401 probe returning 502 preserves reconnect scheduling.
+  let resolveProbe;
+  let scheduledDelays = [];
+  const sockets = [];
+  const overlap = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: (url) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing") {
+        return new Promise((resolve) => {
+          resolveProbe = () => resolve(jsonReply(502, { error: "bad gateway" }));
+        });
+      }
+      if (path === "/api/v1/home") return Promise.resolve(jsonReply(401, { code: "UNAUTHORIZED", error: "auth" }));
+      return Promise.resolve(jsonReply(200, {}));
+    },
+    globals: {
+      setTimeout: (fn, ms) => {
+        scheduledDelays.push(ms);
+        const timer = setTimeout(fn, ms);
+        timer.unref?.();
+        return timer;
+      },
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 0;
+        listeners = new Map();
+        constructor() { sockets.push(this); }
+        addEventListener(t, fn) { this.listeners.set(t, fn); }
+        close() {}
+      },
+    },
+  });
+  await overlap.api.connect();
+  scheduledDelays = [];
+  sockets[0].listeners.get("close")?.();
+  await assert.rejects(() => overlap.api.getJson("/api/v1/home"));
+  resolveProbe();
+  await settle();
+  assert.equal(overlap.elementById("link-state").dataset.state, "reconnecting");
+  assert.ok(scheduledDelays.some((ms) => ms >= 500 && ms < 2000), "must preserve WS reconnect timer after overlapping 502 probe");
+
+  // 3) Astra P1 #2: Disabling require_auth recovers on reconnectNow() AND on loadPairing() returning a live code.
+  let openLanNow = false;
+  const openSockets = [];
+  const recover = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/setup/status") {
+        return jsonReply(200, { require_auth: !openLanNow, setup_token_required: !openLanNow, setup_unlocked: openLanNow, needs_setup: false, slots: [] });
+      }
+      if (path === "/api/v1/pairing") {
+        return jsonReply(200, { brain_name: "Brain", lan_url: "http://192.168.1.50:7420", pair_code: openLanNow ? "654321" : "" });
+      }
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, {});
+    },
+    globals: {
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 1;
+        listeners = new Map();
+        constructor() { openSockets.push(this); }
+        addEventListener(t, fn) { this.listeners.set(t, fn); }
+        close() {}
+      },
+    },
+  });
+  await recover.api.loadSetupStatus({ silent: true });
+  await settle();
+  assert.equal(recover.api.pairingRequired, true);
+  assert.equal(recover.elementById("idle-title").textContent, "Pair this browser");
+  assert.equal(recover.elementById("idle-pair").hidden, false);
+  assert.equal(recover.elementById("link-state").disabled, false);
+  assert.equal(recover.elementById("link-state").getAttribute("aria-label"), "Pairing needed — pair this browser");
+
+  // Brain restarts into open-LAN mode -> resume revalidates and reconnects!
+  openLanNow = true;
+  recover.api.reconnectNow();
+  await settle();
+  assert.equal(recover.api.pairingRequired, false, "reconnectNow must clear stale pairingRequired once Brain is open LAN");
+  assert.equal(openSockets.length, 1, "must reconnect WebSocket on open LAN");
+  openSockets[0].listeners.get("open")?.();
+  await settle();
+  assert.equal(recover.elementById("link-state").disabled, true, "#link-state must not be interactive while live");
+  assert.equal(recover.elementById("idle-pair").hidden, true);
+
+  // 4) Astra P2 #3 & #6 + Opus #12: Stale token + #setup?token= and combined #setup?token=&pair=<bad> do not stack Pairing above Setup and preserve error.
+  const combined = loadRemoteHelpers({
+    dom: true,
+    preset: { "velvet.token": "revoked-tok" },
+    href: `http://192.168.1.50:7420/remote#setup?token=setup-tok&pair=${"f".repeat(64)}`,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing/exchange") return jsonReply(403, { error: "invalid or expired" });
+      if (path === "/api/v1/ws/ticket") return jsonReply(401, { code: "UNAUTHORIZED", error: "revoked" });
+      if (path === "/api/v1/setup/status") {
+        return jsonReply(200, { require_auth: true, setup_token_required: true, setup_unlocked: true, needs_setup: false, slots: [] });
+      }
+      if (path === "/api/v1/pairing") return jsonReply(200, { brain_name: "Brain", pair_code: "" });
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, { addons: [], libraries: [], adapters: [], plugins: [] });
+    },
+  });
+  await combined.api.applyLocationIntent({ fromHashChange: false });
+  await combined.api.connect();
+  await settle();
+  assert.equal(combined.elementById("setup-sheet").open, true);
+  assert.equal(combined.elementById("pairing-sheet").open, false, "revoked token must not stack Pairing above open Setup");
+  assert.equal(combined.elementById("setup-pairing-notice").hidden, false);
+  assert.equal(combined.elementById("setup-token-gate-foot").hidden, true, "must hide redundant gate footer while pairing notice is shown");
+
+  combined.elementById("setup-sheet").close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await settle();
+  assert.equal(combined.elementById("pairing-sheet").open, true, "closing Setup shows deferred pairing prompt");
+  assert.match(combined.elementById("pair-feedback").textContent, /expired|revoked/i);
+});

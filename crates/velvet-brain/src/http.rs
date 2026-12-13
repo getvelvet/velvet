@@ -770,7 +770,10 @@ enum PairingRole {
 
 #[derive(Deserialize)]
 struct PairingExchangeRequest {
-    code: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
     #[serde(default)]
     device_name: Option<String>,
     #[serde(default)]
@@ -784,6 +787,16 @@ async fn pairing_exchange(
     Json(request): Json<PairingExchangeRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let ip = peer_ip(connect.as_ref()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+    let credential = match (request.token, request.code) {
+        (Some(t), _) if !t.trim().is_empty() => t,
+        (_, Some(c)) if !c.trim().is_empty() => c,
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "a pairing code or pairing link token is required",
+            ));
+        }
+    };
     let role = match (request.role, request.device_id) {
         (PairingRole::Remote, None) => EnrolledRole::Remote,
         (PairingRole::Tv, Some(id))
@@ -807,7 +820,7 @@ async fn pairing_exchange(
         state
             .exchange_pairing(
                 ip,
-                &request.code,
+                &credential,
                 request.device_name.as_deref().unwrap_or_default(),
                 role,
             )
@@ -819,6 +832,12 @@ async fn pairing_exchange(
         Ok(token) => Ok((
             [(header::CACHE_CONTROL, "no-store")],
             Json(json!({ "token": token, "token_type": "Bearer" })),
+        )),
+        Err(err @ crate::PairingError::AuthDisabled) => Err(coded_error(
+            StatusCode::CONFLICT,
+            "AUTH_NOT_REQUIRED",
+            err.to_string(),
+            Some("This Brain does not require authentication; open /remote directly."),
         )),
         Err(err @ crate::PairingError::DeviceAlreadyEnrolled) => {
             Err(api_error(StatusCode::CONFLICT, err))
@@ -8652,6 +8671,136 @@ mod tests {
         }
         assert!(limited, "pairing attempts must be rate limited");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pairing_link_mints_short_lived_single_use_token_and_blocks_open_lan_enrollment() {
+        // 1. require_auth = true: admin token mints single-use 5-min link; unauth/setup-token/TV blocked.
+        let (base, state, dir) = test_server_with(|c| {
+            c.require_auth = true;
+            c.lan_url = Some("http://192.168.1.50:7420".into());
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let setup_tok = state.mint_setup_token().unwrap().token;
+
+        // Unauthenticated and setup-token callers cannot mint pairing links.
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/pairing/link"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/pairing/link"))
+                .header(&SETUP_HEADER, &setup_tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let tv_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let tv_token = state
+            .exchange_pairing(
+                IpAddr::from([127, 0, 0, 1]),
+                &tv_code,
+                "Living Room TV",
+                EnrolledRole::Tv("tv-link-test".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/pairing/link"))
+                .bearer_auth(&tv_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Local admin token mints a high-entropy single-use link without exposing pair_code or raw token fields.
+        let resp = client
+            .post(format!("{base}/api/v1/pairing/link"))
+            .header(&ADMIN_HEADER, &state.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["expires_in_secs"], 300);
+        assert_eq!(body["single_use"], true);
+        assert!(body.get("pair_code").is_none());
+        assert!(body.get("token").is_none());
+        let pair_url = body["pair_url"].as_str().unwrap();
+        let link_token = pair_url
+            .strip_prefix("http://192.168.1.50:7420/remote#pair=")
+            .expect("pair_url must end in #pair=<64-hex>");
+        assert_eq!(link_token.len(), 64);
+
+        // Exchanging the link token issues a durable Remote bearer and consumes the link token.
+        let manual_before = state.pairing_info().pair_code;
+        let exchanged = client
+            .post(format!("{base}/api/v1/pairing/exchange"))
+            .json(&json!({ "token": link_token, "role": "remote", "device_name": "Phone" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exchanged.status(), StatusCode::OK);
+        let bearer = exchanged.json::<serde_json::Value>().await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(bearer.len(), 64);
+        assert_eq!(state.pairing_info().pair_code, manual_before);
+
+        // Replay is rejected with 403.
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/pairing/exchange"))
+                .json(&json!({ "token": link_token, "role": "remote", "device_name": "Replay" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 2. require_auth = false: both /api/v1/pairing/link and Remote /api/v1/pairing/exchange are refused (409)
+        // so open-LAN callers can never pre-enroll dormant admin-capable Remote tokens.
+        let (open_base, open_state, open_dir) = test_server_with(|c| c.require_auth = false).await;
+        let open_link = client
+            .post(format!("{open_base}/api/v1/pairing/link"))
+            .header(&ADMIN_HEADER, &open_state.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(open_link.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            open_link.json::<serde_json::Value>().await.unwrap()["code"],
+            "AUTH_NOT_REQUIRED"
+        );
+        let open_exchange = client
+            .post(format!("{open_base}/api/v1/pairing/exchange"))
+            .json(&json!({ "code": open_state.pairing_info().pair_code, "role": "remote", "device_name": "Sneaky" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(open_exchange.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            open_exchange.json::<serde_json::Value>().await.unwrap()["code"],
+            "AUTH_NOT_REQUIRED"
+        );
+        let _ = std::fs::remove_dir_all(open_dir);
     }
 
     #[tokio::test]

@@ -45,7 +45,7 @@ Commands:
   plugin list|install|remove  Manage Wasm components in brain.plugins_dir
   auth realdebrid|trakt      Authorize a provider using a device code
   setup-url                 Mint a short-lived browser setup link
-  pair-url                  Print a one-time phone/browser pairing link and code
+  pair-url                  Mint a short-lived single-use browser pairing link
   service install|status|restart|uninstall  Manage the per-user background service
   update                    Check for or install a verified release
   uninstall                 Stop/remove service & binary (keeps data unless --purge-data)

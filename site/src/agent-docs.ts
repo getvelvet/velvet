@@ -231,7 +231,7 @@ ${tvSection(m)}
 | \`velvet-brain setup --non-interactive --json\` | Config, background service, and setup link in one step |
 | \`velvet-brain doctor --json --probe\` | Fresh provider checks and addon sample searches. For routine status, omit \`--probe\`. |
 | \`velvet-brain setup-url --json\` | A fresh 15-minute link for adding keys |
-| \`velvet-brain pair-url --json\` | One-time 6-digit phone/browser pairing link and code (for \`require_auth\` brains) |
+| \`velvet-brain pair-url --json\` | A 5-minute single-use browser pairing link (for \`require_auth\` brains) |
 | \`velvet-brain auth <realdebrid\\|trakt> --no-wait --json\` | Device-code sign-in |
 | \`velvet-brain plugin list\\|install\\|remove\` | Manage plugins |
 | \`velvet-brain library list\\|test\\|add\\|update\\|remove\\|rescan\` | The user's own movie folders |
@@ -362,7 +362,7 @@ ${mcpSection()}
 | --- | --- |
 | \`velvet_doctor\` | Health, slots, devices, adapters, \`next_steps\` |
 | \`velvet_get_setup_url\` | Link for the user to add keys, addon URLs, and adapters |
-| \`velvet_get_pair_url\` | One-time 6-digit phone/browser pairing link and code (\`require_auth\` brains or adding another phone) |
+| \`velvet_get_pair_url\` | Mint a 5-minute single-use browser pairing link (\`require_auth\` brains) |
 | \`velvet_start_device_auth\` / \`velvet_poll_device_auth\` | Real-Debrid or Trakt sign-in |
 | \`velvet_list_devices\` | Connected TVs and remotes |
 | \`velvet_set_device_audio_profile\` | \`optical_spdif\`, \`hdmi_earc\`, or \`stereo_pcm\` for one TV |

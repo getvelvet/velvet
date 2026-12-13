@@ -3220,16 +3220,20 @@ async fn an_enrolled_remote_cannot_speak_for_a_tv_by_claiming_its_device_id() {
     .await;
     assert_eq!(applied["applied"], true, "{applied}");
 
-    let code = state.pairing_info().pair_code;
-    let remote = state
-        .exchange_pairing(
-            "127.0.0.1".parse().unwrap(),
-            &code,
-            "Phone",
-            velvet_db::EnrolledRole::Remote,
-        )
-        .await
-        .unwrap();
+    let remote = "a".repeat(64);
+    let current_code = state.pairing_info().pair_code;
+    assert!(
+        state
+            .db
+            .enroll_device(
+                &crate::sha256_hex(remote.as_bytes()),
+                "Phone",
+                &velvet_db::EnrolledRole::Remote,
+                &current_code,
+            )
+            .await
+            .unwrap()
+    );
     let spoof = progress(
         60.0,
         json!({"playback_id": tv_id, "event_seq": 2, "device_id": "tv-lr"}),

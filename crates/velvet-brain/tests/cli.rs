@@ -1015,63 +1015,59 @@ async fn setup_url_uses_the_lan_url_from_the_brain() {
 }
 
 #[tokio::test]
-async fn pair_url_formats_links_and_rejects_redacted_code() {
+async fn pair_url_mints_short_lived_links_and_surfaces_auth_errors() {
     let dir = Scratch::new();
-    let info = json!({
+    let tok = "a".repeat(64);
+    let expected = json!({
         "brain_name": "Living Room Brain",
-        "lan_url": "http://192.168.1.50:7420",
-        "mdns_url": "http://velvet.local:7420",
-        "tailscale_url": "http://100.64.0.9:7420",
-        "pair_code": "482913",
-        "remote_url": "http://192.168.1.50:7420/remote",
+        "pair_url": format!("http://192.168.1.50:7420/remote#pair={tok}"),
+        "expires_in_secs": 300,
+        "single_use": true,
+        "mdns_pair_url": format!("http://velvet.local:7420/remote#pair={tok}"),
+        "tailscale_pair_url": format!("http://100.64.0.9:7420/remote#pair={tok}"),
     });
-    let server =
-        Mock::serve(Router::new().route("/api/v1/pairing", get(move || async move { Json(info) })))
-            .await;
+    let reply = expected.clone();
+    let server = Mock::serve(Router::new().route(
+        "/api/v1/pairing/link",
+        post(move || async move { Json(reply) }),
+    ))
+    .await;
     let json_out = parsed(
         &dir.run(&["pair-url", "--brain", &server.url, "--json"])
             .await,
         0,
     );
-    assert_eq!(json_out["pair_code"], "482913");
-    assert_eq!(
-        json_out["pair_url"],
-        "http://192.168.1.50:7420/remote#pair=482913"
-    );
-    assert_eq!(
-        json_out["mdns_pair_url"],
-        "http://velvet.local:7420/remote#pair=482913"
-    );
-    assert_eq!(
-        json_out["tailscale_pair_url"],
-        "http://100.64.0.9:7420/remote#pair=482913"
-    );
+    assert_eq!(json_out, expected);
+    assert!(json_out.get("pair_code").is_none());
+    assert!(json_out.get("token").is_none());
 
     let human = dir.run(&["pair-url", "--brain", &server.url]).await;
     assert_eq!(human.status.code(), Some(0));
     assert_eq!(
         String::from_utf8(human.stdout).unwrap().trim(),
-        "http://192.168.1.50:7420/remote#pair=482913"
+        format!("http://192.168.1.50:7420/remote#pair={tok}")
     );
 
-    let redacted = Mock::serve(Router::new().route(
-        "/api/v1/pairing",
-        get(|| async {
-            Json(json!({
-                "brain_name": "Locked Brain",
-                "lan_url": "http://192.168.1.50:7420",
-                "pair_code": "",
-                "remote_url": "http://192.168.1.50:7420/remote",
-            }))
+    let open_lan = Mock::serve(Router::new().route(
+        "/api/v1/pairing/link",
+        post(|| async {
+            (
+                axum::http::StatusCode::CONFLICT,
+                Json(json!({
+                    "code": "AUTH_NOT_REQUIRED",
+                    "error": "pairing links are only needed when require_auth is enabled",
+                    "hint": "Authentication is disabled on this Brain; open http://192.168.1.50:7420/remote directly.",
+                })),
+            )
         }),
     ))
     .await;
     let err = parsed(
-        &dir.run(&["pair-url", "--brain", &redacted.url, "--json"])
+        &dir.run(&["pair-url", "--brain", &open_lan.url, "--json"])
             .await,
         1,
     );
-    assert_eq!(err["code"], "pairing_auth_required");
+    assert_eq!(err["code"], "AUTH_NOT_REQUIRED");
 }
 
 #[tokio::test]
