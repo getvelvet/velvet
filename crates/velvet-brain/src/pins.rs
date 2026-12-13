@@ -1858,8 +1858,13 @@ pub(crate) async fn exact_playback(
         return Err(crate::http::torbox_monthly_limit());
     }
     let cleanup = outcome.take_cleanup();
-    if mode == ExactMode::Season {
-        crate::http::note_debrid_availability(state, provider, hash, started, &outcome);
+    if mode == ExactMode::Season
+        || matches!(
+            outcome.result,
+            Err(velvet_plugins::DebridFailure::NotCached)
+        )
+    {
+        crate::http::note_debrid_availability(state, provider, hash, started, &outcome).await;
     }
     let file = outcome.result.map_err(|err| {
         use velvet_plugins::DebridFailure;

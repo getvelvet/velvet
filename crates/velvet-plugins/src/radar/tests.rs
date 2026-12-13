@@ -199,6 +199,7 @@ fn state(
         ctx: Arc::new(HostContext {
             transport: transport.clone(),
             generation: 0,
+            account_generation: 0,
             secrets,
             redactions,
             secret_values,
@@ -397,10 +398,16 @@ async fn only_a_successful_lookup_can_supply_bounded_unverified_hashes() {
             .as_ref()
             .unwrap()
             .results(Ok(streams()))
-            .is_empty()
+            .is_err()
     );
     h1::Host::fetch(&mut state, get_v1()).await.unwrap();
-    let results = state.radar.as_ref().unwrap().results(Ok(streams()));
+    let permit = state.radar.as_ref().unwrap();
+    let failed = permit.results(Err("private upstream body".into()));
+    assert!(matches!(&failed, Err(e) if e == "radar lookup failed"));
+    let merged = |answer| merge_scrape_outcomes(vec![("torrentio".into(), 0, answer)], &[]);
+    assert!(merged(failed).incomplete);
+    assert!(!merged(permit.results(Ok(Vec::new()))).incomplete);
+    let results = permit.results(Ok(streams())).unwrap();
     assert_eq!(results.len(), 64);
     assert!(
         results

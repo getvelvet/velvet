@@ -1014,9 +1014,7 @@ async fn reload(
             tracing::warn!(%error, "could not lock plugins directory for reload");
             internal("could not lock plugins directory")
         })?;
-        state
-            .plugins
-            .reload_components(&state.config.plugins_dir)
+        crate::plugin_install::reload_live(&state, None)
             .await
             .map_err(|error| {
                 tracing::warn!(%error, "plugin reload failed");

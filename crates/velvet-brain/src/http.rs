@@ -2094,7 +2094,7 @@ async fn resolve_debrid_budgeted(
         state.preflight.budget.penalize(provider, cooldown);
     }
     permit.settle(f64::from(meter.requests));
-    note_debrid_availability(state, provider, info_hash, started, &outcome);
+    note_debrid_availability(state, provider, info_hash, started, &outcome).await;
     match outcome.result {
         Ok(playback) => Ok((playback, cleanup)),
         Err(_) if meter.monthly_limit => Err(TORBOX_MONTHLY_LIMIT.into()),
@@ -2102,13 +2102,16 @@ async fn resolve_debrid_budgeted(
     }
 }
 
-pub(crate) fn note_debrid_availability(
+pub(crate) async fn note_debrid_availability(
     state: &BrainState,
     provider: &str,
     info_hash: &str,
     started: chrono::DateTime<chrono::Utc>,
     outcome: &velvet_plugins::DebridResolveOutcome,
 ) {
+    if outcome.generation != state.plugins.credential_generation() {
+        return;
+    }
     let db = state.db.clone();
     match &outcome.result {
         Ok(playback) if !playback.account_scoped => {
@@ -2118,25 +2121,27 @@ pub(crate) fn note_debrid_availability(
             });
         }
         Err(err)
-            if *err == velvet_plugins::DebridFailure::NotCached
-                || is_definitive_miss(provider, &err.legacy_text(false)) =>
+            if !outcome.meter.rate_limited
+                && !outcome.meter.monthly_limit
+                && !outcome.meter.mutation_blocked
+                && outcome.meter.refused == 0
+                && (*err == velvet_plugins::DebridFailure::NotCached
+                    || is_definitive_miss(provider, &err.legacy_text(false))) =>
         {
-            forget_failed_play(state, provider, info_hash, outcome.generation);
-            let (provider, hash) = (provider.to_owned(), info_hash.to_owned());
+            let (providers, hash) = ([provider.to_owned()], info_hash.to_owned());
             tokio::spawn(async move {
-                crate::preflight::oracle::invalidate_ready(&db, &[provider], &hash, started).await;
+                crate::preflight::oracle::invalidate_ready(&db, &providers, &hash, started).await;
             });
+            forget_failed_play(state, provider, info_hash, outcome.generation).await;
         }
         _ => {}
     }
 }
 
-/// A definitive miss through `provider` under credential `generation`,
-/// settled at once rather than after a DB write: the account snapshot stops
-/// serving the hash (and fences any sweep page read before now from bringing
-/// it back), and the plugin host forgets its account ref, both only for that
-/// generation. The `debrid_cache_state` tombstone follows.
-fn forget_failed_play(state: &BrainState, provider: &str, info_hash: &str, generation: u64) {
+/// A definitive miss immediately retires the account snapshot and ref for
+/// this supplier, hash and generation. An older sweep cannot bring them
+/// back while the cache tombstone is being written.
+async fn forget_failed_play(state: &BrainState, provider: &str, info_hash: &str, generation: u64) {
     if let Some(hash) = velvet_plugins::canonical_info_hash(info_hash) {
         state.seasons.lost(provider, &hash, generation);
         state
@@ -2146,6 +2151,11 @@ fn forget_failed_play(state: &BrainState, provider: &str, info_hash: &str, gener
         state
             .plugins
             .forget_account_ref(provider, &hash, generation);
+        // A late failure from a replaced supplier must not withdraw a
+        // current plan. Invalidate before another playback can use it.
+        if generation == state.plugins.credential_generation() {
+            state.radar_source_lost(provider, &hash).await;
+        }
     }
 }
 
@@ -6322,13 +6332,13 @@ mod tests {
 
         // An uppercase spelling of the same hash: canonicalized before eviction.
         // A late failure under older credentials evicts nothing.
-        forget_failed_play(&state, "realdebrid", &hash, generation.wrapping_sub(1));
+        forget_failed_play(&state, "realdebrid", &hash, generation.wrapping_sub(1)).await;
         assert!(
             accounts
                 .ready_since("realdebrid", &hash, generation, chrono::Utc::now())
                 .is_some()
         );
-        forget_failed_play(&state, "realdebrid", &hash.to_uppercase(), generation);
+        forget_failed_play(&state, "realdebrid", &hash.to_uppercase(), generation).await;
         assert_eq!(
             accounts.ready_since("realdebrid", &hash, generation, chrono::Utc::now()),
             None

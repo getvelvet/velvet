@@ -307,6 +307,39 @@ async fn check(
 }
 
 #[tokio::test]
+async fn local_only_evidence_can_plan_a_play_but_never_settles_discovery() {
+    let (_dir, b) = brain().await;
+    let r = request(0);
+    publish(&b, &[disk(0)]).await;
+    let local = observe_local(&b, &r, &[0], Mode::Copy).await.unwrap();
+    assert!(local.deferred());
+    assert!(!local.reusable(&b, &r, &[0], Mode::Copy));
+    let (_, hints) = check(&b, &local, &r, Exact, State::Ready).await;
+    assert!(!hints[0].uses_source("torbox", &hints[0].hash));
+    let full = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    assert!(!full.deferred());
+    assert!(full.reusable(&b, &r, &[0], Mode::Copy));
+    assert!(observe_local(&b, &r, &[1], Mode::Copy).await.is_err());
+}
+
+#[tokio::test]
+async fn loss_matches_all_episodes_of_a_pack_only_on_the_supplier_that_lost_it() {
+    let (_dir, b) = brain().await;
+    let r = request(2);
+    let mut o = observe(&b, &r, &[1, 2], Mode::Season).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[1, 2])).await;
+    assert_eq!(o.file_count(), 2);
+    assert!(o.uses_source("torbox", HASH));
+    assert!(!o.uses_source("torbox", OTHER));
+    assert!(!o.uses_source("realdebrid", HASH));
+    for file in &o.files {
+        assert!(file.hint.uses_source("torbox", HASH));
+        assert!(!file.hint.uses_source("realdebrid", HASH));
+        assert!(!file.hint.uses_source("torbox", OTHER));
+    }
+}
+
+#[tokio::test]
 async fn one_movie_observation_is_reduced_per_tv_and_viewer_with_real_disk_ids() {
     let (_dir, b) = brain().await;
     let mut f = disk(0);
@@ -623,31 +656,36 @@ async fn synthetic_keys_require_a_unique_matching_length_and_a_complete_inventor
         f.file_idx = None;
     }
     let mut cases = Vec::new();
-    cases.push((base.clone(), State::Ready));
+    cases.push((base.clone(), State::Ready, false));
     let mut repeated = base.clone();
     repeated.files[0].byte_length = size(2);
-    cases.push((repeated, State::Found));
+    cases.push((repeated, State::Found, false));
     let mut wrong = base.clone();
     wrong.files[1].file_path = "Story.S02E02.mkv".into();
-    cases.push((wrong, State::Waiting));
+    cases.push((wrong, State::Waiting, false));
     let mut duplicate = base.clone();
     duplicate.files[0].file_path = "Story.S01E02.other.mkv".into();
-    cases.push((duplicate, State::Found));
+    cases.push((duplicate, State::Found, false));
     let mut combined = base.clone();
     combined.files[0].file_path = "Story.S01E01-E02.mkv".into();
-    cases.push((combined, State::Found));
+    cases.push((combined, State::Found, false));
     let mut partial = base.clone();
     partial.complete = false;
-    cases.push((partial, State::Found));
+    cases.push((partial, State::Found, true));
     let mut unknown = base.clone();
     unknown.cache = CacheAnswer::Unknown;
-    cases.push((unknown, State::Found));
+    cases.push((unknown, State::Found, true));
+    let mut pending = base.clone();
+    pending.cache = CacheAnswer::Pending;
+    cases.push((pending, State::Waiting, true));
     let mut unavailable = base;
     unavailable.cache = CacheAnswer::Unavailable;
-    cases.push((unavailable, State::Waiting));
-    for (inv, expected) in cases {
+    cases.push((unavailable, State::Waiting, false));
+    for (inv, expected, deferred) in cases {
         let mut o = observe(&b, &r, &[2], Mode::Copy).await.unwrap();
         add(&b, &mut o, &r, HASH, &inv).await;
+        assert_eq!(o.deferred(), deferred);
+        assert_eq!(o.reusable(&b, &r, &[2], Mode::Copy), !deferred);
         check(&b, &o, &r, Exact, expected).await;
     }
 }
@@ -725,6 +763,75 @@ mod plugin_components {
         env!("CARGO_MANIFEST_DIR"),
         "/../../testdata/plugin_components.rs"
     ));
+}
+
+#[tokio::test]
+async fn setup_supplier_changes_retire_observations_but_failed_and_identical_reloads_do_not() {
+    use crate::plugin_install::{InstallPolicy, reload_live, remove_plugin_live};
+    let Some(fixture) = plugin_components::component("dist-test", "scraper-v1-fixture") else {
+        return;
+    };
+    let (_dir, b) = brain().await;
+    let r = request(0);
+    let before = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    std::fs::create_dir_all(&b.config.plugins_dir).unwrap();
+    let filename = "scraper-v1-fixture.component.wasm";
+    let path = b.config.plugins_dir.join(filename);
+    let mut bytes = std::fs::read(fixture).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let names = [filename.to_string()].into();
+    reload_live(&b, Some(&names)).await.unwrap();
+    assert!(!before.reusable(&b, &r, &[0], Mode::Copy));
+    assert!(plan(&b, &before, &r, Exact).await.is_err());
+
+    let installed = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    reload_live(&b, None).await.unwrap();
+    let missing = ["missing.component.wasm".to_string()].into();
+    assert!(reload_live(&b, Some(&missing)).await.is_err());
+    assert!(installed.reusable(&b, &r, &[0], Mode::Copy));
+
+    // A valid custom section changes the component without changing its
+    // advertised plugin ID, version or filename.
+    bytes.extend_from_slice(b"\0\x02\x01x");
+    std::fs::write(&path, bytes).unwrap();
+    reload_live(&b, None).await.unwrap();
+    assert!(!installed.reusable(&b, &r, &[0], Mode::Copy));
+    let replaced = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    remove_plugin_live(&b, "scraper-v1-fixture", InstallPolicy::HttpSetup)
+        .await
+        .unwrap();
+    assert!(!replaced.reusable(&b, &r, &[0], Mode::Copy));
+    assert!(plan(&b, &replaced, &r, Exact).await.is_err());
+    assert!(!before.reusable(&b, &r, &[0], Mode::Copy));
+}
+
+#[tokio::test]
+async fn removing_a_configured_supplier_invalidates_its_previously_playable_pack() {
+    use crate::plugin_install::{InstallPolicy, reload_live, remove_plugin_live};
+    let Some(fixture) = plugin_components::component("dist-test", "debrid-v2-fixture") else {
+        return;
+    };
+    let (_dir, b) = brain().await;
+    b.plugins.update_secrets(SecretConfig {
+        extra_slots: [("torbox".into(), "test-only".into())].into(),
+        ..Default::default()
+    });
+    std::fs::create_dir_all(&b.config.plugins_dir).unwrap();
+    std::fs::copy(fixture, b.config.plugins_dir.join("torbox.component.wasm")).unwrap();
+    reload_live(&b, None).await.unwrap();
+    assert_eq!(b.plugins.debrid_provider_ids(), ["torbox"]);
+    let r = request(1);
+    let mut o = observe(&b, &r, &[1], Mode::Copy).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[1])).await;
+    b.db.upsert_release_facts(&facts(HASH, 1, 1)).await.unwrap();
+    check(&b, &o, &r, Exact, State::Ready).await;
+
+    remove_plugin_live(&b, "torbox", InstallPolicy::HttpSetup)
+        .await
+        .unwrap();
+    assert!(b.plugins.debrid_provider_ids().is_empty());
+    assert!(!o.reusable(&b, &r, &[1], Mode::Copy));
+    assert!(plan(&b, &o, &r, Exact).await.is_err());
 }
 
 #[derive(Default)]
@@ -811,7 +918,12 @@ async fn approved_wasm_only_reads_the_anchor_cache_and_inventory_once_for_twelve
             .await
             .unwrap();
     }
+    let local = observe_local(&b, &r, &units, Mode::Season).await.unwrap();
+    assert!(!local.reusable(&b, &r, &units, Mode::Season));
+    assert!(recorder.0.lock().unwrap().is_empty());
     let o = observe(&b, &r, &units, Mode::Season).await.unwrap();
+    assert!(!o.deferred());
+    assert!(o.uses_source("torbox", HASH));
     assert_eq!(*recorder.0.lock().unwrap(), ["anchor", "cache", "inspect"]);
     for policy in [Exact, Balanced, Flexible] {
         let (a, _) = check(&b, &o, &r, policy, State::Ready).await;
@@ -833,6 +945,8 @@ async fn approved_wasm_only_reads_the_anchor_cache_and_inventory_once_for_twelve
         .budget
         .penalize("torbox", std::time::Duration::from_secs(120));
     let waiting = observe(&b, &r, &units, Mode::Season).await.unwrap();
+    assert!(waiting.deferred());
+    assert!(!waiting.reusable(&b, &r, &units, Mode::Season));
     check(&b, &waiting, &r, Flexible, State::Found).await;
     assert_eq!(
         *recorder.0.lock().unwrap(),

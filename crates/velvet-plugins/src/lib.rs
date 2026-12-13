@@ -252,6 +252,7 @@ pub struct DebridCacheCheck {
 // Store state + capability-gated http host import
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct HostContext {
     secrets: SecretConfig,
     transport: Arc<dyn HttpTransport>,
@@ -260,9 +261,12 @@ struct HostContext {
     secret_values: Vec<Vec<u8>>,
     /// Every spelling of every secret, compiled for content served verbatim.
     secret_matcher: Arc<policy::SecretMatcher>,
-    /// Bumped on every credential change; captured with `secrets` so a call
-    /// always sees one consistent pair.
+    /// Bumped on credential or supplier route changes. In-flight stores
+    /// retain the generation they started with.
     generation: u64,
+    /// Last credential change. A component reload cannot let a new resolve
+    /// race an outstanding cleanup on the same account.
+    account_generation: u64,
 }
 
 /// Transports for custom addons, one per [`NetworkScope`].
@@ -506,6 +510,28 @@ struct PluginRoutes {
     addon_listing: Arc<[AddonInfo]>,
 }
 
+impl PluginRoutes {
+    /// Load order decides which provider wins. The filename participates in
+    /// Radar's permit, and a replacement can keep its ID and version.
+    fn same_sources(&self, other: &Self) -> bool {
+        fn same(a: &[Arc<LoadedPlugin>], b: &[Arc<LoadedPlugin>]) -> bool {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| {
+                    a.sha256 == b.sha256
+                        && a.info.id == b.info.id
+                        && a.info.path.file_name() == b.info.path.file_name()
+                        && a.allowed_hosts == b.allowed_hosts
+                        && match (&a.kind, &b.kind) {
+                            (PluginKind::DebridV2(_, x), PluginKind::DebridV2(_, y)) => x == y,
+                            (PluginKind::ScraperV2(_, x), PluginKind::ScraperV2(_, y)) => x == y,
+                            _ => true,
+                        }
+                })
+        }
+        same(&self.scrapers, &other.scrapers) && same(&self.debrids, &other.debrids)
+    }
+}
+
 struct Inner {
     /// The engine, its epoch ticker and compiled components, shared with
     /// this host's validation siblings.
@@ -555,7 +581,7 @@ struct Inner {
     caps: Arc<addon_caps::CapsCache>,
     /// Addon subtitle URLs behind opaque tickets (never handed out).
     subtitle_tickets: Arc<Mutex<addon_subtitles::SubtitleTickets>>,
-    /// Per-torrent `(credential_generation, info_hash)` settlement barrier for
+    /// Per-torrent `(account_generation, info_hash)` settlement barrier for
     /// TorBox mutating resolves: blocks overlapping resolves (including across
     /// LAN/remote or different files in the same torrent) until any newly
     /// created torrent is either kept or deleted.
@@ -1377,6 +1403,7 @@ impl PluginHost {
             secret_values,
             secret_matcher,
             generation,
+            account_generation: generation,
         });
         self.inner.publish_routes(routes);
         drop(ctx);
@@ -1389,9 +1416,8 @@ impl PluginHost {
             .retire_before(generation);
     }
 
-    /// Bumped on every credential change. Anything derived from provider
-    /// answers (an account snapshot) is only valid for the generation it was
-    /// observed under.
+    /// Bumped on every credential or supplier route change. Provider
+    /// observations are only valid for the generation they were made under.
     pub fn credential_generation(&self) -> u64 {
         self.inner.context().generation
     }
@@ -1557,6 +1583,7 @@ impl PluginHost {
             secret_values,
             secret_matcher,
             generation: 0,
+            account_generation: 0,
         })));
 
         let inner = Inner {
@@ -1791,11 +1818,26 @@ impl PluginHost {
             release_freed_heap();
         }
 
-        // Hold the credential read lock through publication so a concurrent
-        // credential update always computes routes from the current plugin set.
-        {
-            let ctx = inner.ctx.read().unwrap();
-            inner.publish_routes(Inner::compute_routes(plugins.into(), &ctx.secrets));
+        // Publish under the same lock as update_secrets. A generation read
+        // must never observe the new routes with the old generation. Only
+        // successful live supplier changes invalidate existing observations.
+        let new_generation = {
+            let mut ctx = inner.ctx.write().unwrap();
+            let routes = Inner::compute_routes(plugins.into(), &ctx.secrets);
+            let changed = !startup && !inner.sibling && !inner.routes().same_sources(&routes);
+            if changed {
+                Arc::make_mut(&mut ctx).generation =
+                    inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            }
+            inner.publish_routes(routes);
+            changed.then_some(ctx.generation)
+        };
+        if let Some(generation) = new_generation {
+            inner
+                .account_refs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retire_before(generation);
         }
         // With the new routes live, bound the cache off the critical install
         // transaction so post-publication GC cannot delay or expose rollback
@@ -2151,7 +2193,7 @@ impl PluginHost {
                         _ => unreachable!("only scrapers are fanned out"),
                     };
                     if let Some(permit) = &store.data().radar {
-                        return Ok(Ok(permit.results(answer)));
+                        return Ok(permit.results(answer));
                     }
                     Ok(answer)
                 }
@@ -3020,6 +3062,9 @@ pub struct ScrapeResult {
     pub candidates: Vec<StreamCandidate>,
     pub tmdb_numbered: Vec<String>,
     pub hints: HashMap<String, ScrapeHints>,
+    /// At least one attempted lookup failed. A successful empty answer
+    /// remains distinguishable from a timeout or refused request.
+    pub incomplete: bool,
 }
 
 /// `(provider id, elapsed ms, streams or error)` for one scraper or addon.
@@ -3056,6 +3101,7 @@ fn merge_scrape_outcomes(
         }
     }
     let mut out: Vec<StreamCandidate> = Vec::new();
+    let mut incomplete = false;
     let mut out_file_scoped: Vec<bool> = Vec::new();
     // Torrent (canonical hash) -> (found by a TMDb-numbered route, found by
     // any other route, the spellings it was found under).
@@ -3072,6 +3118,7 @@ fn merge_scrape_outcomes(
         let streams = match outcome {
             Ok(s) => s,
             Err(e) => {
+                incomplete = true;
                 tracing::warn!(plugin = %plugin_id, error = %e, "scraper failed");
                 continue;
             }
@@ -3240,6 +3287,7 @@ fn merge_scrape_outcomes(
         candidates: out,
         tmdb_numbered,
         hints: fused_hints,
+        incomplete,
     }
 }
 
@@ -3701,6 +3749,7 @@ impl PluginHost {
         let meter = store.data().call.meter.clone();
         let needles = store.data().ctx.redactions.clone();
         let cleanup = if id == "torbox" {
+            let key = (store.data().ctx.account_generation, hash.to_owned());
             loop {
                 let wait = {
                     let mut pending = self
@@ -3709,14 +3758,14 @@ impl PluginHost {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     pending.retain(|_, rx| !*rx.borrow());
-                    if let Some(rx) = pending.get(&(generation, hash.to_owned())) {
+                    if let Some(rx) = pending.get(&key) {
                         Some(rx.clone())
                     } else {
                         // Register BOTH Mutating and ExistingPlayback resolves on the
                         // per-torrent barrier so ExistingPlayback can never race a
                         // subsequent Mutating create before reading the account list.
                         let cleanup = v2::TorBoxCleanup::arm(store.data_mut());
-                        pending.insert((generation, hash.to_owned()), cleanup.settled_rx());
+                        pending.insert(key, cleanup.settled_rx());
                         break Some(cleanup);
                     }
                 };
@@ -5788,6 +5837,7 @@ mod tests {
                 secrets,
                 transport,
                 generation: 1,
+                account_generation: 1,
             }),
             limits: plugin_store_limits(),
             fetches: 0,

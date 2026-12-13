@@ -214,8 +214,10 @@ async fn available(
                 Some(CacheAnswer::Ready) => {
                     plan.cached.entry(hash).or_insert_with(|| provider.clone());
                 }
-                Some(CacheAnswer::Unavailable | CacheAnswer::Pending) => {}
-                _ => {
+                Some(CacheAnswer::Unavailable) => {}
+                Some(CacheAnswer::Pending) => obs.deferred = true,
+                Some(CacheAnswer::Unknown) | None => {
+                    obs.deferred = true;
                     uncertain.insert(hash);
                 }
             }
@@ -340,14 +342,20 @@ pub(super) fn add_inventory(
     inv: &TorrentInventory,
 ) {
     match inv.cache {
-        CacheAnswer::Pending | CacheAnswer::Unavailable => return,
+        CacheAnswer::Unavailable => return,
+        CacheAnswer::Pending => {
+            obs.deferred = true;
+            return;
+        }
         CacheAnswer::Unknown => {
+            obs.deferred = true;
             obs.unknown = true;
             return;
         }
         CacheAnswer::Ready => {}
     }
     if !inv.complete || inv.files.is_empty() || inv.files.len() > inventory::MAX_FILES {
+        obs.deferred = true;
         obs.unknown = true;
         return;
     }
@@ -463,6 +471,7 @@ pub(super) async fn gather(
         state.plugins.credential_generation() == obs.generation,
         "source configuration changed"
     );
+    obs.deferred |= result.incomplete;
     let mut candidates = HashMap::<String, &StreamCandidate>::new();
     let mut disputed = HashSet::new();
     let mut hashes = Vec::new();
@@ -515,6 +524,7 @@ pub(super) async fn gather(
     let _ = timeout(INSPECTION_WAIT, join_all(flights)).await;
     for pack in packs {
         let Some(inv) = state.seasons.cache.current(&pack) else {
+            obs.deferred = true;
             obs.unknown = true;
             continue;
         };

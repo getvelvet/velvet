@@ -838,6 +838,31 @@ pub(crate) fn list_plugins_view(
     Ok(out)
 }
 
+/// Setup serializes all three live changes (install, remove and reload).
+/// Signal only after the host published different supplier routes, before
+/// any asynchronous staging cleanup. Failed activations keep the old routes.
+pub(crate) async fn reload_live(
+    state: &BrainState,
+    required: Option<&BTreeSet<String>>,
+) -> Result<Vec<LoadedPluginInfo>> {
+    let host = &state.plugins;
+    let dir = &state.config.plugins_dir;
+    let generation = host.credential_generation();
+    let loaded = match required {
+        Some(names) => host.reload_components_checked(dir, names).await?,
+        None => {
+            host.reload_components(dir).await?;
+            host.loaded_plugins()
+        }
+    };
+    if host.credential_generation() != generation {
+        state.prefetch.clear_resolve_cache();
+        state.seasons.invalidate();
+        state.radar.configuration_changed();
+    }
+    Ok(loaded)
+}
+
 /// Install verified remote plugin(s) into a live `BrainState` over HTTP setup API.
 pub(crate) async fn install_remote_live(
     state: &Arc<BrainState>,
@@ -872,7 +897,7 @@ pub(crate) async fn install_remote_live(
         policy,
         &addon_ids,
         &existing_loaded,
-        Some(&state.plugins),
+        Some(state),
         None,
     )
     .await?;
@@ -1309,7 +1334,7 @@ async fn stage_validate_and_publish(
     policy: InstallPolicy,
     addon_ids: &HashSet<String>,
     existing_loaded: &[LoadedPluginInfo],
-    live_host: Option<&PluginHost>,
+    live: Option<&BrainState>,
     artifact_cache: Option<&Path>,
 ) -> Result<(Vec<String>, Vec<LoadedPluginInfo>), PluginInstallError> {
     if components.is_empty() {
@@ -1331,7 +1356,7 @@ async fn stage_validate_and_publish(
     // and empty SecretConfig so untrusted guest init can never phone home.
     // The validator stays alive until activation is over: the components it
     // compiled are the ones the live reload then adopts.
-    let validator = validation_host(live_host, &candidate_dir, artifact_cache)
+    let validator = validation_host(live.map(|s| &s.plugins), &candidate_dir, artifact_cache)
         .await
         .map_err(|_| PluginInstallError::NotAComponent("component validation failed"))?;
     let staged_loaded = validator.loaded_plugins();
@@ -1418,11 +1443,8 @@ async fn stage_validate_and_publish(
 
     // Step 5: Live verified reload (with automatic rollback if activation fails!).
     let outcome =
-        match live_host {
-            Some(host) => match host
-                .reload_components_checked(plugins_dir, &incoming_names)
-                .await
-            {
+        match live {
+            Some(state) => match reload_live(state, Some(&incoming_names)).await {
                 Ok(loaded_after) => {
                     staging.disarm();
                     Ok((installed_list, loaded_after))
@@ -1540,10 +1562,7 @@ pub(crate) async fn remove_plugin_live(
         .await?
     };
 
-    let reloaded = state
-        .plugins
-        .reload_components_checked(&plugins_dir, &remaining_required)
-        .await;
+    let reloaded = reload_live(state, Some(&remaining_required)).await;
     let restore = reloaded.is_err();
     if !restore {
         staging.disarm();

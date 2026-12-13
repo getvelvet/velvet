@@ -197,14 +197,16 @@ impl Permit {
         }
     }
 
-    pub(super) fn results(&self, answer: Result<Vec<Scraped>, String>) -> Vec<Scraped> {
+    pub(super) fn results(
+        &self,
+        answer: Result<Vec<Scraped>, String>,
+    ) -> Result<Vec<Scraped>, String> {
         // Discard unsolicited results and guest errors (which may quote an
         // upstream body). A public scraper cannot attest a user's cache.
-        if !self.answered {
-            return Vec::new();
-        }
-        answer
-            .unwrap_or_default()
+        let (true, Ok(streams)) = (self.answered, answer) else {
+            return Err("radar lookup failed".into());
+        };
+        Ok(streams
             .into_iter()
             .filter(|s| s.raw.info_hash.is_some() && s.ticket.is_none())
             .take(MAX_RESULTS)
@@ -213,7 +215,7 @@ impl Permit {
                 s.raw.cached_hint = None;
                 s
             })
-            .collect()
+            .collect())
     }
 }
 

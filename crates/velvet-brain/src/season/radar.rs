@@ -65,11 +65,24 @@ pub(crate) struct Observation {
     // A plausible result was found, but availability or file identity could
     // not be established. This is different from a definitive cache miss.
     unknown: bool,
+    // Discovery was skipped or a provider check did not complete. This is
+    // independent of whether we found any plausible or even playable files.
+    deferred: bool,
 }
 
 impl Observation {
     pub(crate) fn file_count(&self) -> usize {
         self.files.len()
+    }
+
+    pub(crate) fn deferred(&self) -> bool {
+        self.deferred
+    }
+
+    pub(crate) fn uses_source(&self, provider: &str, hash: &str) -> bool {
+        self.files
+            .iter()
+            .any(|f| f.hint.uses_source(provider, hash))
     }
 
     pub(crate) fn reusable(
@@ -79,7 +92,8 @@ impl Observation {
         units: &[u16],
         mode: Mode,
     ) -> bool {
-        self.generation == state.plugins.credential_generation()
+        !self.deferred()
+            && self.generation == state.plugins.credential_generation()
             && self.mode == mode
             && self.units == units
             && self.request == RequestKey::from(stream)
@@ -108,6 +122,13 @@ pub(crate) struct Hint {
 }
 
 impl Hint {
+    /// A cache miss invalidates every file in this supplier's torrent.
+    /// The loss path supplies the canonical hash, just like inventory.
+    pub(crate) fn uses_source(&self, provider: &str, hash: &str) -> bool {
+        matches!(&self.origin, Origin::Torrent { provider: id, .. } if id == provider)
+            && self.hash == hash
+    }
+
     /// A hint only reorders an independently eligible row on a fresh resolve.
     /// A matching pack hash alone never identifies an episode.
     pub(crate) fn matches(&self, c: &StreamCandidate) -> bool {
@@ -260,6 +281,27 @@ pub(crate) async fn observe(
     units: &[u16],
     mode: Mode,
 ) -> Result<Observation> {
+    collect(state, request, units, mode, true).await
+}
+
+/// Read the local and media-server indexes only. The next full pass must
+/// still check providers, even if the local evidence is fresh.
+pub(crate) async fn observe_local(
+    state: &Arc<BrainState>,
+    request: &StreamResolveRequest,
+    units: &[u16],
+    mode: Mode,
+) -> Result<Observation> {
+    collect(state, request, units, mode, false).await
+}
+
+async fn collect(
+    state: &Arc<BrainState>,
+    request: &StreamResolveRequest,
+    units: &[u16],
+    mode: Mode,
+    include_providers: bool,
+) -> Result<Observation> {
     ensure!(
         !units.is_empty()
             && units.len() <= super::scope::MAX_UNITS
@@ -337,9 +379,12 @@ pub(crate) async fn observe(
         checked_at: 0,
         files: Vec::new(),
         unknown: false,
+        deferred: !include_providers,
     };
     library::gather(state, &mut observation, target.as_ref()).await?;
-    providers::gather(state, &mut observation, target.as_ref()).await?;
+    if include_providers {
+        providers::gather(state, &mut observation, target.as_ref()).await?;
+    }
     ensure!(
         generation == state.plugins.credential_generation(),
         "source configuration changed"
