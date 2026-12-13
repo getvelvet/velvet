@@ -65,25 +65,23 @@ which `playback_id`.
 
 ## 2. Tonight's audience
 
-A TV's audience is **Everyone** (the household history), a **named viewer** (their own history,
-`viewer:<name>`), or **Guest night**: nothing tonight is saved to history.
+See [Household profiles and Release Radar](PROFILES-AND-RADAR.md) for the viewer controls.
+The room can use **Everyone**, a named profile with a stable `profile_id`, or **Guest night**.
 
-- `POST /api/v1/devices/{device_id}/audience` with `{"audience":{"kind":"guest"}}`,
-  `{"kind":"viewer","name":"Sam"}` or `{"kind":"everyone"}`. The TV must be connected
-  (`409` "that TV is asleep" otherwise).
-- `device_list` carries `audience` when it isn't Everyone. A TV's audience **decays** when the TV
-  disconnects (sleeps) and at the next local 4 AM.
-- **A handoff inherits the audience.** A catch takes the TV's audience. The phone keeps it for
-  that session even past 4 AM, and stores it as `velvet.audience`. A send-back sets the TV's
-  audience to the session's.
+- `GET /api/v1/profiles?device_id=…` returns the roster, active viewer and TV default.
+  `POST /api/v1/profiles/select` checks the expected viewer and requires an idle TV.
+  A confirmed switch can request a stop first. A TV credential can select only its own room.
+- `device_list` carries the room's `audience`. A temporary selection returns to the TV's
+  default on disconnect or at the next local 4 AM. The legacy `POST /api/v1/devices/{device_id}/audience`
+  still accepts temporary names (`viewer:<name>`). Import one explicitly to keep its progress.
+- **A handoff inherits the audience.** A catch takes the TV's viewer. The phone keeps it for
+  that session even past 4 AM. Browse follows the selected room. If the TV has switched viewers,
+  select the session's viewer there before sending playback back.
 - Guest progress is answered `{"ok":true,"applied":false,"reason":"guest"}` and nothing is written.
-- A named viewer's progress moves only their own playhead. It never touches the household
-  history, the shelf cache or the legacy bridge, and it isn't broadcast as `watch_progress`.
-- A TV credential may set only its own room's audience (`403` otherwise).
-- Changing a TV's audience moves its `room_rev`, so a plan made before the change is stale. The
-  4 AM decay is real the moment anything reads the room: that read clears the audience, moves
-  `room_rev` and sends a fresh `device_list`. A one-minute sweep does the same for rooms nobody
-  reads.
+- A named viewer's progress moves only their own playhead. Personal `watch_progress` events
+  carry `viewer_id`. An absent viewer ID means Everyone.
+- Changing the viewer advances `room_rev` and makes earlier plans stale. The first read after
+  4 AM applies any reset and sends a fresh `device_list`. A one-minute sweep covers idle rooms.
 
 ## 3. Plan → Commit
 
@@ -229,7 +227,7 @@ The `direct` lane reads the MP4 sample entry: HEVC goes direct only when it is t
   - `Send to Living Room` plans a throw from 5 s back and keeps playing until the TV confirms.
     `Open in …` asks once and lists only players for this platform (Infuse on iOS and macOS, IINA
     on macOS, VLC everywhere).
-  - The room bar opens `Tonight's audience`.
+  - The room bar opens `Who’s watching?`. Older Brains retain `Tonight’s audience`.
 - **TV** (`client-tv/android`). The TV uses the brain's `playback_id` as its session id, and sends
   the wire `media_id` (an anime part's own id, not its franchise) with season and episode in
   `now_playing`. Its progress is fenced with `playback_id`, `event_seq` and

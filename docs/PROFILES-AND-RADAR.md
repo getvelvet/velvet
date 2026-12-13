@@ -1,0 +1,71 @@
+# Household profiles and Release Radar
+
+Two people can follow the same show at different points. A copy that suits
+one TV may still be waiting for a match on another.
+
+## Choose a viewer
+
+1. Tap the room and viewer on the phone remote. In **Who’s watching?**, choose
+   **Add profile**. To keep an old viewer’s progress, import their name under
+   **From this phone**.
+2. Select the viewer on the phone or open **Watching** in the TV menu.
+   During playback, choose **Cancel** or **Stop and switch**. Progress stays
+   with the original viewer.
+3. Use **Edit** on the phone to set languages, anime audio and source matching.
+   **Make default** sets the viewer this TV returns to after sleep or at 4 AM
+   on Brain’s clock. Each TV starts with **Everyone**.
+
+**Everyone** keeps the household history. The phone uses Everyone without a
+selected TV. Each named profile keeps its own progress, Saved titles, Radar,
+preferences and remembered prints across renames and restarts. Deleting it
+removes that data and leaves media intact. **Guest night** leaves history
+unchanged and turns off Saved and Radar.
+
+Profiles have no PIN, parental controls or access restrictions. Anyone with
+access to the remote can switch viewers. Libraries and provider accounts are
+shared. Optional watch-state sync with Jellyfin or Plex applies to Everyone only.
+
+## Follow a release
+
+Open **Release Radar** on a title (**Radar** on TV). Both options save the
+title. **Save** alone never starts monitoring.
+
+- **Watch for a copy** follows one movie or episode. Pick an episode on the
+  phone or let Velvet select the next unwatched one when monitoring starts.
+- **Wait for full season** follows the selected season or anime cour. Velvet
+  needs evidence that the run has ended and every episode has aired.
+
+| Source matching | What counts for a season |
+| --- | --- |
+| Exact | One consistent release with confirmed compatibility throughout. |
+| Balanced (default) | Prefer one release. Fill gaps with compatible copies in the same quality tier. |
+| Flexible | Allow quality to vary between episodes. Known playback or language conflicts still rule a copy out. |
+
+Check the title or **Saved** for progress. **Likely** means Velvet inferred
+some details, for example from other episodes in the same release.
+**Confirmed** requires measured picture and track evidence for every file.
+Only confirmed matches for this viewer and TV appear in **Newly Ready** on
+Home. Dismiss an arrival or let Velvet record at least 30 seconds of playback
+to clear it. Stopping monitoring keeps the title in Saved. Removing it from
+Saved stops monitoring.
+
+## What Velvet checks
+
+Brain checks indexed local and media-server files. With supported scrapers
+and providers enabled, it can also send title queries, check cache status and
+inspect existing file lists. Radar never orders a download, starts a paid
+grab, generates playback links or runs AIOStreams automatically.
+
+Brain waits during playback and normally retries after six hours, then daily
+after four misses. A ready result older than seven hours needs a fresh check.
+Without a TV, compatibility stays unconfirmed. Playback checks the current
+offer again. [Remembered prints](SEASON-PLAYBACK.md) require a clean play.
+
+## Verify a change
+
+Use [source fixtures](../crates/velvet-brain/src/season/radar/tests.rs) to check
+missing episodes, mixed quality, track conflicts and stale files. On
+[physical TVs](HARDWARE-VERIFICATION.md), switch between two viewers, check
+the default after sleep and [hand playback to a phone](HANDOFF.md). Verify
+the original viewer keeps progress, then play a confirmed arrival and check
+the actual picture, audio, subtitles and episode transition on each target.

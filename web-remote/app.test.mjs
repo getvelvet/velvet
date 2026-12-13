@@ -3366,6 +3366,7 @@ test("Guest night offers playback without personal writes or Radar enrollments",
 test("Release Radar stays opt-in, qualifies likely arrivals, and separates dismiss, stop and unsave", async () => {
   let matches = [];
   const posted = [];
+  const likelySummary = "1080p copy · Likely compatible. Some details are inferred.";
   const fixture = profileFixture({
     "POST /api/v1/saved": (body) => [200, { ...body, ok: true }],
     "GET /api/v1/radar": () => [200, { items: matches }],
@@ -3373,7 +3374,7 @@ test("Release Radar stays opt-in, qualifies likely arrivals, and separates dismi
       posted.push({ body, viewer: init.headers["X-Velvet-Profile"] });
       if (body.mode === "stop") matches = [];
       else if (body.mode === "dismiss") matches = matches.map((row) => ({ ...row, newly_ready: false }));
-      else matches = [{ ...body, newly_ready: true, state: "ready", confidence: "likely", summary: "English audio", checked_at: 1796918400 }];
+      else matches = [{ ...body, newly_ready: true, state: "ready", confidence: "likely", summary: likelySummary, checked_at: 1796918400 }];
       return [200, { items: matches }];
     },
     "GET /api/v1/home": () => [200, { rails: [
@@ -3396,14 +3397,14 @@ test("Release Radar stays opt-in, qualifies likely arrivals, and separates dismi
   await settle();
   assert.deepEqual(posted, [{ viewer: ALEX.id, body: { mode: "copy", media_id: MATRIX.id, kind: "movie", title: MATRIX.title } }]);
   assert.equal(node("radar-summary").textContent, "Likely match");
-  assert.match(node("radar-status").textContent, /English audio\. Some details are inferred/);
+  assert.equal(node("radar-status").textContent, likelySummary);
   assert.match(node("radar-checked").textContent, /Last checked/);
   assert.equal(node("radar-dismiss").hidden, true);
   remote.api.setMode("browse");
   await settle();
   assert.equal(node("continue-rail").hidden, false);
   assert.equal(node("ready-rail").hidden, true, "a likely match is not a confirmed Home arrival");
-  matches = matches.map((row) => ({ ...row, confidence: "confirmed" }));
+  matches = matches.map((row) => ({ ...row, confidence: "confirmed", summary: "1080p copy · Confirmed for this TV." }));
   remote.api.setMode("remote");
   remote.api.setMode("browse");
   await settle();

@@ -29,7 +29,8 @@ when the provider knows nothing about a pack.
   the exact bytes until forgiven. Transport errors do not quarantine a file.
 * Share the read-only result with Choose Source and remote Diagnostics. Keep raw
   paths, links, hashes, device names and supplier details out of the summary.
-  Release Radar, profiles, notifications and relay changes are separate work.
+  [Release Radar](PROFILES-AND-RADAR.md) separately checks for a complete
+  season. The aired run in Choose Source can end before the season finale.
 
 ## Viewer path
 
@@ -40,10 +41,11 @@ when the provider knows nothing about a pack.
 | Inspecting a saved choice required pin APIs. | Hold OK on TV or use [Forget print on the remote](images/season-forget.png). Diagnostics also lists saved choices. | The screen shows the opt-out. A stale clear cannot delete a newer choice. |
 
 An explicit clear turns off automatic remembering for the work and cut until
-another explicit pin. There is one active choice per work and cut. A series
+another explicit pin. Each viewer has one active choice per work and cut. A series
 can have several seasons, but starting another season won't silently replace
 that choice. A verified manual switch can replace it. Existing resumes still
-address their original files.
+address their original files. Balanced and Flexible can fill gaps for Radar.
+Neither relaxes the file identity checks for a remembered print.
 
 The phone includes the original stream ID for a unique choice. Current TV apps
 prefer the separate `season_pick` and must find one matching row on a fresh

@@ -4582,7 +4582,7 @@
     setText($("radar-summary"), radar.error ? "Check again" : radarLabel(row) || "Off");
     let explanation = row ? [tag, row.summary || radarLabel(row)].filter(Boolean).join(" · ")
       : "Velvet saves this title and checks for a match in the background.";
-    if (row?.confidence === "likely" && row.state === "ready") {
+    if (row?.confidence === "likely" && row.state === "ready" && !explanation.includes("Some details are inferred.")) {
       explanation += /[.!?]$/.test(explanation) ? " Some details are inferred." : ". Some details are inferred.";
     }
     let checkedText = "";
