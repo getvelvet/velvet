@@ -463,6 +463,25 @@
     return part ? (part.media_id || "work:" + part.work_id) : null;
   }
 
+  function wireUnit(mediaId, season, episode, partId) {
+    var spine = partId && state.workSpines[mediaId];
+    var part = spine && spine[season];
+    var film = part && part.entity_kind === "movie";
+    return { media_id: partId || mediaId, season: film ? undefined : (partId ? 1 : season),
+      episode: film ? undefined : episode };
+  }
+
+  function watchedUnit(cmd) {
+    if (cmd.scope === "title" || !/^(?:al|work):/.test(cmd.media_id)) return cmd;
+    var spine = state.workSpines[cmd.media_id];
+    var part = spine && spine[cmd.season];
+    if (!part) return cmd;
+    var unit = wireUnit(cmd.media_id, cmd.season, cmd.episode, part.media_id || "work:" + part.work_id);
+    var film = part.entity_kind === "movie";
+    return Object.assign({}, cmd, unit, { work_id: part.work_id, title: part.work_title || part.name || cmd.title,
+      kind: film ? "movie" : "anime", scope: film ? "title" : cmd.scope });
+  }
+
   function pushWsDeviceState() {
     if (!state.brain || !state.brain.wsConnected || !state.core) return;
     var isSearch = ABI && ABI.Section ? (state.core.u32("section") === ABI.Section.search) : false;
@@ -498,12 +517,9 @@
 
   function streamResolveRequest(cmd, partId) {
     var prefs = state.playbackPrefs || loadLocalTvPrefs();
-    var req = {
-      media_id: partId || cmd.media_id,
-      season: partId ? 1 : cmd.season,
-      episode: cmd.episode,
-      season_is_spine: !partId && !!cmd.season_is_spine
-    };
+    var req = wireUnit(cmd.media_id, cmd.season, cmd.episode, partId);
+    if (partId && req.season == null) req.kind = "movie";
+    req.season_is_spine = !partId && !!cmd.season_is_spine;
     var audio = audioLanguage(prefs);
     if (audio) req.preferred_audio_lang = audio;
     if (prefs.sub_lang && prefs.sub_lang !== "device_default") {
@@ -795,7 +811,7 @@
       reply.episode = cmd.episode;
       reply.watched = !!cmd.watched;
       reply.scope = cmd.episode != null ? "episode" : (cmd.season != null ? "season" : "title");
-      if (writable) request = brain.markWatched(cmd);
+      if (writable) request = brain.markWatched(watchedUnit(cmd));
     } else if (cmd.cmd === "remove_history") {
       if (!cmd.media_id) return;
       reply.action = "remove";
@@ -1703,7 +1719,8 @@
     var meta = brain.getIndexedMedia(cmd.media_id);
     // Zig omits the default true for play_next_episode and false for play_media.
     var fresh = cmd.start_from_beginning == null ? cmd.cmd === "play_next_episode" : cmd.start_from_beginning;
-    var resumeInfo = computeResumeSecs(cmd.media_id, cmd.season, cmd.episode, fresh);
+    var unit = wireUnit(cmd.media_id, cmd.season, cmd.episode, partId);
+    var resumeInfo = computeResumeSecs(unit.media_id, unit.season, unit.episode, fresh);
     if (typeof cmd.start_secs === "number" && isFinite(cmd.start_secs) && cmd.start_secs >= 0) {
       resumeInfo.startSecs = cmd.start_secs;
     }
@@ -1791,6 +1808,7 @@
     var episode = (src && src.episode != null) ? src.episode : (cmd.episode != null ? cmd.episode : (state.player ? state.player.episode : null));
     var title = (src && src.title) || cmd.title || (state.player && state.player.title) || "";
     var kind = (src && src.kind) || (state.player && state.player.kind) || (season != null ? "series" : "movie");
+    var unit = wireUnit(mediaId, season, episode, partId);
 
     // Preserve live playhead when switching source mid-playback; otherwise use resume/start_fresh
     var startSecs = 0;
@@ -1799,11 +1817,11 @@
       startSecs = src.startSecs;
       protectBookmark = src.protectBookmark;
     } else if (!cmd.start_from_beginning && state.player && state.player.active && !state.player.yielded && state.player.video &&
-        state.player.mediaId === (partId || mediaId) && state.player.season == (partId ? 1 : season) &&
-        state.player.episode == episode) {
+        state.player.mediaId === unit.media_id && state.player.season == unit.season &&
+        state.player.episode == unit.episode) {
       startSecs = isFinite(state.player.video.currentTime) ? state.player.video.currentTime : 0;
     } else {
-      var resInfo = computeResumeSecs(mediaId, season, episode, !!cmd.start_from_beginning);
+      var resInfo = computeResumeSecs(unit.media_id, unit.season, unit.episode, !!cmd.start_from_beginning);
       startSecs = resInfo.startSecs;
       protectBookmark = !!cmd.start_from_beginning && resInfo.hadBookmark;
     }
@@ -1842,12 +1860,8 @@
         !(opts.isFallback && state.player.yielded);
     }
     var cand = opts.candidate || null;
-    var req = {
-      media_id: opts.partId || opts.mediaId,
-      season: opts.partId ? 1 : opts.season,
-      episode: opts.episode,
-      stream_id: cand ? cand.id : opts.streamId
-    };
+    var req = wireUnit(opts.mediaId, opts.season, opts.episode, opts.partId);
+    req.stream_id = cand ? cand.id : opts.streamId;
     // Explicit picks stay explicit even for direct files and films without
     // a season plan. Automatic retries never bypass Brain's quarantine.
     if (opts.manualChoice) req.manual_choice = true;
@@ -1904,9 +1918,9 @@
           leaseId: reply && reply.lease_id ? reply.lease_id : null,
           streamId: req.stream_id || "",
           mediaId: req.media_id,
-          kind: opts.kind || "movie",
+          kind: opts.partId && req.season == null ? "movie" : opts.kind || "movie",
           season: req.season,
-          episode: opts.episode,
+          episode: req.episode,
           title: title,
           badge: badge,
           startSecs: opts.startSecs || 0,
@@ -4916,9 +4930,6 @@
       } else if (kind === "watch_progress") {
         var progress = ev.progress || ev;
         brain.indexProgress(progress);
-        if (progress.media_id && samePlaybackUnit(progress, state.player) && progress.media_id !== state.player.mediaId) {
-          brain.indexProgress(Object.assign({}, progress, { media_id: state.player.mediaId }));
-        }
       }
       if (state.brain.connected && !(state.player && state.player.active)) {
         loadHome().catch(function () {});

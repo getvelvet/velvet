@@ -268,6 +268,7 @@
     this._progressRevision = 0;
     this._pendingProgress = Object.create(null);
     this._liveProgress = Object.create(null);
+    this._nativeParts = Object.create(null);
     this.ws = null;
     this._wsGen = 0;
     this._wsTimer = null;
@@ -620,6 +621,7 @@
     this._mediaIndex = Object.create(null);
     this._pendingProgress = Object.create(null);
     this._liveProgress = Object.create(null);
+    this._nativeParts = Object.create(null);
     this._progressRevision = 0;
     this.clearResponseCache();
   };
@@ -633,13 +635,29 @@
     };
   };
 
-  function progressTitle(mediaId) {
-    return String(mediaId).replace(/^(?:tv|anime):(\d+)$/, "series:$1");
-  }
+  // Catalogue metadata stays under its original spelling. The playhead
+  // belongs to one title, whether opened via TV, Series or Anime.
+  BrainClient.prototype._progressTitle = function (mediaId) {
+    var part = this._nativeParts[mediaId];
+    return part ? part.key : String(mediaId).replace(/^(?:tv|anime|show):(\d+)$/, "series:$1");
+  };
 
-  function progressAliases(id) {
-    if (!/^series:\d+$/.test(id)) return [id];
-    return [id, "tv:" + id.slice(7), "anime:" + id.slice(7)];
+  BrainClient.prototype._rememberPart = function (part) {
+    if (!part || !(part.work_id > 0)) return;
+    var work = "work:" + part.work_id;
+    var id = part.media_id || (part.anilist_id ? "al:" + part.anilist_id : work);
+    if (id !== work && !/^al:\d+$/.test(id)) return;
+    var previous = this._nativeParts[work];
+    if (previous && id === work) return;
+    var key = previous ? previous.key : (this._liveProgress[work] ? work : id);
+    this._nativeParts[work] = this._nativeParts[id] = { key: key, media_id: id, film: part.entity_kind === "movie" };
+  };
+
+  function indexedPosition(live, season, episode) {
+    if (!live) return null;
+    if (season == null || episode == null) return live.progress || null;
+    var rows = live.episodes && live.episodes[season];
+    return (rows && rows[episode]) || null;
   }
 
   function progressUnit(season, episode) {
@@ -659,8 +677,8 @@
     return a > b || (a === b && next.watched && !current.watched);
   }
 
-  BrainClient.prototype._progressRead = function (detail) {
-    var read = { revision: this._progressRevision, detail: !!detail };
+  BrainClient.prototype._progressRead = function (detail, workId) {
+    var read = { revision: this._progressRevision, detail: !!detail, workId: workId };
     var self = this;
     return this.forViewer(function (raw) { return self._indexMediaFromRaw(raw, read); });
   };
@@ -669,7 +687,7 @@
   // when requested after the socket update. Only Brain's receipt times can
   // order them. A lower position can be a real seek, completion or restart.
   BrainClient.prototype._snapshotProgress = function (mediaId, season, episode, incoming, read) {
-    var live = this._liveProgress[progressTitle(mediaId)];
+    var live = this._liveProgress[this._progressTitle(mediaId)];
     if (!live) return incoming;
     var key = progressUnit(season, episode);
     var current = live[key];
@@ -678,16 +696,17 @@
       if (read.revision < edit.revision) {
         // This read began before a mark, removal or Undo. Keep the current
         // row, including one already restored by a newer season response.
-        var meta = this.getIndexedMedia(mediaId);
-        var rows = meta && meta.episodes && meta.episodes[season];
-        return current || (episode != null ? rows && rows[episode] : meta && meta.progress) || null;
+        return current || indexedPosition(live, season, episode);
       }
       // An aggregate rail can still be stale after a removal. A fresh
       // detail read or the next live receipt reconciles the affected scope.
       if (read.detail || !incoming || Date.parse(incoming.last_played) > edit.clearedAt) edit.pending = false;
       if (edit.pending && !current) return null;
     }
-    if (current === undefined) return incoming;
+    if (current === undefined) {
+      var stored = indexedPosition(live, season, episode);
+      return incoming && stored && supersedesProgress(stored, incoming) ? stored : incoming;
+    }
     if (incoming && supersedesProgress(incoming, current)) {
       live[key] = incoming;
       return incoming;
@@ -699,8 +718,16 @@
     if (!item || typeof item !== "object" || !item.id) return;
     var incoming = item.progress;
     if (incoming !== undefined) {
-      item.progress = this._snapshotProgress(item.id, incoming && incoming.season, incoming && incoming.episode, incoming, read);
-      delete this._pendingProgress[item.id];
+      var owner = incoming && /^(?:al|work):/.test(incoming.media_id) ? incoming.media_id : item.id;
+      var id = this._progressTitle(owner);
+      item.progress = this._snapshotProgress(owner, incoming && incoming.season, incoming && incoming.episode, incoming, read);
+      delete this._pendingProgress[id];
+      if (item.progress || this._liveProgress[id]) {
+        var live = this._liveProgress[id] || (this._liveProgress[id] = Object.create(null));
+        live.progress = item.progress;
+        var p = item.progress;
+        if (p && p.season != null && p.episode != null) this.indexEpisode(owner, p.season, p.episode, p);
+      }
     }
     var existing = this._mediaIndex[String(item.id)];
     this._mediaIndex[String(item.id)] = {
@@ -710,40 +737,40 @@
       title: item.title || (existing && existing.title) || "",
       original_language: item.original_language || (existing && existing.original_language),
       year: item.year != null ? item.year : (existing ? existing.year : undefined),
-      episodes: existing && existing.episodes,
-      progress: item.progress !== undefined ? item.progress : (existing ? existing.progress : null),
       runtime_mins: item.runtime_mins != null ? item.runtime_mins : (existing ? existing.runtime_mins : null)
     };
-    // The episode lookup takes precedence over the title bookmark. A fresh
-    // Home receipt for the same unit must replace both copies together.
-    var p = item.progress;
-    if (p && p.season != null && p.episode != null) this.indexEpisode(item.id, p.season, p.episode, p);
-    return p !== incoming;
+    return item.progress !== incoming;
   };
 
   BrainClient.prototype.getIndexedMedia = function (mediaId) {
     if (!mediaId) return null;
-    return this._mediaIndex[String(mediaId)] || null;
+    var live = this._liveProgress[this._progressTitle(mediaId)];
+    if (!this._mediaIndex[mediaId] && live && (live.progress || live.episodes)) this._indexMediaItem({ id: mediaId });
+    var meta = this._mediaIndex[mediaId];
+    if (!meta) return null;
+    meta.progress = live && live.progress || null;
+    meta.episodes = live && live.episodes;
+    return meta;
   };
 
   BrainClient.prototype.indexEpisode = function (mediaId, season, episode, progress) {
     if (!mediaId || season == null || episode == null) return;
-    var pending = this._pendingProgress[mediaId];
-    if (pending && pending.season === season && pending.episode === episode) delete this._pendingProgress[mediaId];
-    if (!this.getIndexedMedia(mediaId)) this._indexMediaItem({ id: mediaId });
-    var meta = this.getIndexedMedia(mediaId);
-    var episodes = meta.episodes || (meta.episodes = Object.create(null));
+    var id = this._progressTitle(mediaId);
+    var pending = this._pendingProgress[id];
+    if (pending && pending.season === season && pending.episode === episode) delete this._pendingProgress[id];
+    var live = this._liveProgress[id] || (this._liveProgress[id] = Object.create(null));
+    var episodes = live.episodes || (live.episodes = Object.create(null));
     if (!episodes[season]) episodes[season] = Object.create(null);
-    // Native progress uses work-local coordinates. The row carries the display season.
     episodes[season][episode] = progress || null;
+    if (live.progress && live.progress.season === season && live.progress.episode === episode) live.progress = progress || null;
   };
 
   BrainClient.prototype.indexProgress = function (progress, provisional) {
     if (!progress || !progress.media_id || this.viewer.id === "guest") return;
-    var id = progressTitle(progress.media_id);
+    var id = this._progressTitle(progress.media_id);
     var key = progressUnit(progress.season, progress.episode);
     var live = this._liveProgress[id] || (this._liveProgress[id] = Object.create(null));
-    var current = live[key];
+    var current = live[key] || indexedPosition(live, progress.season, progress.episode);
     if (current && supersedesProgress(current, progress)) return;
     var edit = progressEdit(live, progress.season, progress.episode);
     if (edit && edit.awaitingProgress) {
@@ -756,12 +783,7 @@
     // Catch and a local HTTP acknowledgement lack Brain's receipt time.
     // They seed Resume but a later Home can still supply the missing update.
     live[key] = progress;
-    var ids = progressAliases(id);
-    for (var i = 0; i < ids.length; i++) {
-      if (ids[i] === progress.media_id || this.getIndexedMedia(ids[i])) {
-        this._indexMediaItem({ id: ids[i], progress: progress });
-      }
-    }
+    this._indexMediaItem({ id: progress.media_id, progress: progress });
     if (provisional) delete live[key];
   };
 
@@ -770,7 +792,7 @@
     // sending its progress. Preserve that mark but invalidate the full scope.
     var season = event.scope === "title" ? null : event.season;
     var episode = event.scope === "season" || event.scope === "title" ? null : event.episode;
-    var live = this._liveProgress[progressTitle(event.media_id)];
+    var live = this._liveProgress[this._progressTitle(event.media_id)];
     var marked = live && live[progressUnit(event.season, event.episode)];
     this.clearProgress(event.media_id, season, episode, event.watched, marked && marked.last_played);
     if (event.watched && marked && marked.watched) this.indexProgress(marked, true);
@@ -778,7 +800,7 @@
 
   BrainClient.prototype.clearProgress = function (mediaId, season, episode, watched, lastPlayed) {
     if (!mediaId || this.viewer.id === "guest") return;
-    var id = progressTitle(mediaId);
+    var id = this._progressTitle(mediaId);
     var live = this._liveProgress[id];
     if (!live || season == null) live = this._liveProgress[id] = Object.create(null);
     var edits = live.edits || (live.edits = Object.create(null));
@@ -788,23 +810,15 @@
     }
     var key = progressUnit(season, episode);
     delete live[key];
-    edits[key] = { revision: ++this._progressRevision, pending: !watched,
+    var revision = ++this._progressRevision;
+    edits[key] = { revision: revision, written: revision, pending: !watched,
       awaitingProgress: !watched, clearedAt: Date.parse(lastPlayed) };
     this.clearCachedHome();
-    var ids = progressAliases(id);
-    for (var i = 0; i < ids.length; i++) {
-      delete this._pendingProgress[ids[i]];
-      var meta = this.getIndexedMedia(ids[i]);
-      if (!meta) continue;
-      var p = meta.progress;
-      if (p && (season == null || season === p.season) && (episode == null || episode === p.episode)) {
-        meta.progress = null;
-      }
-      if (season == null) meta.episodes = null;
-      else if (episode == null) {
-        if (meta.episodes) delete meta.episodes[season];
-      } else this.indexEpisode(ids[i], season, episode, null);
-    }
+    delete this._pendingProgress[id];
+    var p = live.progress;
+    if (p && season === p.season && (episode == null || episode === p.episode)) live.progress = null;
+    if (season != null && episode == null && live.episodes) delete live.episodes[season];
+    if (episode != null) this.indexEpisode(mediaId, season, episode, null);
   };
 
   BrainClient.prototype._indexMediaFromRaw = function (rawJson, read) {
@@ -817,6 +831,16 @@
     try {
       var data = JSON.parse(rawJson);
       if (!data || typeof data !== "object") return rawJson;
+      var parts = data.work_native ? data.seasons : data.spine;
+      var activePart = read && read.workId ? this._nativeParts["work:" + read.workId] ||
+        { media_id: "work:" + read.workId } : null;
+      if (Array.isArray(parts)) {
+        for (var s = 0; s < parts.length; s++) {
+          var part = parts[s];
+          this._rememberPart(part);
+          if (data.work_native && part.season_number === data.active_season) activePart = this._nativeParts["work:" + part.work_id];
+        }
+      }
       if (Array.isArray(data)) {
         for (var a = 0; a < data.length; a++) index(data[a]);
       }
@@ -843,12 +867,18 @@
         for (var e = 0; e < data.episodes.length; e++) {
           var ep = data.episodes[e];
           if (!ep) continue;
-          var progress = this._snapshotProgress(mediaId, ep.season, ep.episode, ep.progress, read);
+          // Keep the display season for Zig. History belongs to the selected
+          // work at local season 1, even when another part owns the hero.
+          var owner = activePart ? activePart.media_id : mediaId;
+          var season = activePart ? (activePart.film ? null : 1) : ep.season;
+          var episode = activePart && activePart.film ? null : ep.episode;
+          var progress = this._snapshotProgress(owner, season, episode, ep.progress, read);
           if (progress !== ep.progress) {
             ep.progress = progress;
             changed = true;
           }
-          this.indexEpisode(mediaId, ep.season, ep.episode, progress);
+          if (activePart && activePart.film) this._indexMediaItem({ id: owner, progress: progress }, read);
+          else this.indexEpisode(owner, season, episode, progress);
         }
       }
       if (changed) return JSON.stringify(data);
@@ -1477,7 +1507,7 @@
   };
 
   BrainClient.prototype.getWorkSeasonRaw = function (workId, seasonNumber, rootMediaId, partName) {
-    var index = this._progressRead(true);
+    var index = this._progressRead(true, workId);
     var wid = Number(workId || 0);
     if (wid <= 0) return Promise.reject(new Error("Invalid work_id"));
     var sn = Number(seasonNumber) > 0 ? Number(seasonNumber) : 1;
@@ -1552,7 +1582,7 @@
     return this.postJson("/api/v1/watched", body).then(this.forViewer(function (result) {
       // The socket carries the representative episode. An HTTP reply that
       // arrives second must not clear that richer update (or a later Undo).
-      var edit = progressEdit(self._liveProgress[progressTitle(body.media_id)], body.season, body.episode);
+      var edit = progressEdit(self._liveProgress[self._progressTitle(body.media_id)], body.season, body.episode);
       if ((!edit || edit.revision <= revision) && result && result.ok !== false && result.updated !== 0) {
         self.watchedChanged(body);
       }
@@ -1564,7 +1594,7 @@
     var self = this;
     var revision = this._progressRevision;
     return this.postJson("/api/v1/history/remove", { media_id: mediaId }).then(this.forViewer(function (result) {
-      var edit = progressEdit(self._liveProgress[progressTitle(mediaId)]);
+      var edit = progressEdit(self._liveProgress[self._progressTitle(mediaId)]);
       if (!edit || edit.revision <= revision) self.clearProgress(mediaId);
       return result;
     }));
@@ -1572,9 +1602,16 @@
 
   BrainClient.prototype.restoreHistory = function (removalId) {
     var self = this;
+    var revision = this._progressRevision;
     return this.postJson("/api/v1/history/restore", { removal_id: removalId }).then(this.forViewer(function (result) {
       if (result && result.media_id && result.restored_rows > 0) {
-        self.indexProgress(result.latest_progress);
+        var progress = result.latest_progress;
+        var live = self._liveProgress[self._progressTitle(result.media_id)];
+        var edit = progressEdit(live, progress && progress.season, progress && progress.episode);
+        // Its own broadcast may arrive first. Only a subsequent edit
+        // supersedes this Undo, for both the resume cache and Zig.
+        if (edit && edit.written > revision) return { ok: false };
+        self.indexProgress(progress);
       }
       return result;
     }));
@@ -1691,7 +1728,8 @@
       device_id: viewer.deviceId || (this.deviceProfile && this.deviceProfile.device_id)
     });
     if (viewer.id) body.viewer_id = viewer.id;
-    if (viewer === self.viewer && viewer.id !== "guest") self._pendingProgress[body.media_id] = body;
+    var key = self._progressTitle(body.media_id);
+    if (viewer === self.viewer && viewer.id !== "guest") self._pendingProgress[key] = body;
     return this.requestJson("/api/v1/progress", {
       viewer: viewer,
       method: "POST",
@@ -1701,8 +1739,8 @@
     }).catch(function () { return null; }).then(function (ack) {
       // A superseded or out-of-order report still returns HTTP 200. Even
       // an accepted reply can arrive after a newer Home or socket receipt.
-      if (viewer !== self.viewer || self._pendingProgress[body.media_id] !== body) return ack;
-      delete self._pendingProgress[body.media_id];
+      if (viewer !== self.viewer || self._pendingProgress[key] !== body) return ack;
+      delete self._pendingProgress[key];
       if (ack && ack.applied === true) {
         self.indexProgress({ media_id: body.media_id, season: body.season, episode: body.episode,
           position_secs: body.position_secs, percent: body.percent, watched: body.watched }, true);

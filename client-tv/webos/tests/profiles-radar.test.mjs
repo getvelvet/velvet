@@ -702,19 +702,144 @@ test("Undo on another TV broadcasts just the latest episode and a fresh season r
   assert.equal(brain.getIndexedMedia("series:42").episodes[1][1].watched, true);
 });
 
-test("anime completion normalized on a season read wins over the same 89 percent phone receipt, including replay", async () => {
-  const { start, brain, server, handleWsEvent, requests, executeCommand } = shell(sam);
-  const partial = episodeReceipt(1, { kind: "anime", duration_secs: 1200, position_secs: 1068, percent: 89, watched: false });
-  const complete = { ...partial, watched: true };
-  server.route = req => req.path === "series/42/season/1" && response(seasonRows(complete));
+test("a normalized anime completion wins in either event order and across aliases when reclaiming after Catch", async () => {
+  for (const alias of ["series:42", "anime:42", "tv:42"]) for (const socketFirst of [false, true]) {
+    const { start, brain, server, handleWsEvent, requests, executeCommand, player } = shell(sam);
+    const partial = episodeReceipt(1, { media_id: alias, kind: "anime", duration_secs: 1200,
+      position_secs: 1068, percent: 89, watched: false });
+    const complete = { ...partial, media_id: "series:42", watched: true };
+    server.route = req => req.path === "series/42/season/1" && response(seasonRows(complete));
+    await start();
+    await player.start({ mediaId: alias, season: 1, episode: 1, playbackId: "tv", url: "https://video.test/anime" });
+    handleWsEvent({ type: "playhead_moved", viewer_id: sam, media_id: alias, season: 1, episode: 1,
+      prev_playback_id: "tv", playback_id: "phone", epoch: 2, position_secs: 1044 });
+    const receipt = { type: "watch_progress", viewer_id: sam, progress: partial };
+    if (socketFirst) handleWsEvent(receipt);
+    assert.equal(JSON.parse(await brain.getSeasonRaw(42, 1)).episodes[0].progress.watched, true);
+    if (!socketFirst) handleWsEvent(receipt);
+    executeCommand({ cmd: "playback_play" });
+    await flush();
+    assert.equal(requests("streams/play")[0].body.start_secs, 0, alias + " socket first " + socketFirst);
+    for (const id of ["series:42", "anime:42", "tv:42"]) {
+      assert.equal(brain.getIndexedMedia(id).episodes[1][1].watched, true);
+    }
+  }
+});
+
+test("Undo's delayed HTTP response cannot revive a newer history removal or watched edit", async () => {
+  for (const action of ["history_removed", "watched_changed"]) {
+    const { start, brain, server, handleWsEvent, executeCommand, requests, actions } = shell(sam);
+    const progress = episodeReceipt(1, { duration_secs: 600, position_secs: 300, percent: 50, watched: false });
+    const pending = Promise.withResolvers();
+    server.route = req => req.path === "history/restore" ? pending.promise :
+      req.path === "series/42/season/1" && response(seasonRows(null));
+    await start();
+    const remove = { type: "history_removed", viewer_id: sam, media_id: "series:42" };
+    handleWsEvent(remove);
+    const undo = executeCommand({ cmd: "restore_history", removal_id: "undo" });
+    handleWsEvent({ type: "watch_progress", viewer_id: sam, progress });
+    if (action === "history_removed") handleWsEvent(remove);
+    else handleWsEvent({ type: action, viewer_id: sam, media_id: "anime:42", scope: "episode",
+      watched: false, season: 1, episode: 1 });
+    pending.resolve(response({ media_id: progress.media_id, restored_rows: 1, latest_progress: progress }));
+    await undo;
+    await flush();
+    const reply = actions().find(a => a.action === "restore");
+    assert.equal(reply.ok, false);
+    assert.equal(reply.latest_progress, undefined);
+    assert.equal(JSON.parse(await brain.getSeasonRaw(42, 1)).episodes[0].progress, null);
+    executeCommand({ cmd: "play_media", media_id: progress.media_id, season: 1, episode: 1 });
+    await flush();
+    assert.equal(requests("streams/play")[0].body.start_secs, 0);
+  }
+});
+
+test("editing the second native work cannot erase another part occupying display season one", async () => {
+  for (const edited of ["al:456", "work:59"]) for (const watched of [true, false]) {
+    const { start, server, requests, handleWsEvent, executeCommand } = shell(sam);
+    const spine = [{ work_id: 41, media_id: "al:123" }, { work_id: 59, media_id: "al:456" }];
+    const progress = episodeReceipt(1, { media_id: "al:123", kind: "anime", duration_secs: 1200,
+      position_secs: 540, percent: 45, watched: false });
+    const root = { work_id: 59, item: { id: "al:456", title: "Show", kind: "anime" },
+      active_work_id: 41, spine, total_units: 1, units: [{ unit: 1, progress }] };
+    server.route = req => req.path === "works/59" ? response(root) :
+      req.path === "works/41/units" && response({ total: 1, units: root.units });
+    await start();
+    executeCommand({ cmd: "load_work", media_id: "al:456", work_id: 59 });
+    await flush();
+    if (edited === "work:59") {
+      executeCommand({ cmd: "load_work_season", media_id: "al:456", season: 1, work_id: 41 });
+      await flush();
+    }
+    handleWsEvent({ type: "watch_progress", viewer_id: sam, progress: episodeReceipt(1,
+      { media_id: edited, watched, position_secs: watched ? 1 : 0, percent: watched ? 100 : 0 }) });
+    handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: edited, kind: "anime", work_id: 59,
+      scope: "season", season: 1, episode: 1, watched, updated: 1 });
+    executeCommand({ cmd: "play_media", media_id: "al:456", season: 1, episode: 1, season_is_spine: true });
+    await flush();
+    const play = requests("streams/play")[0].body;
+    assert.deepEqual([play.media_id, play.season, play.start_secs], ["al:123", 1, 540]);
+  }
+});
+
+test("native episode, season and film watched commands use the selected part on the wire and display coordinates in replies", async () => {
+  const { start, server, executeCommand, requests, actions } = shell(sam);
+  const spine = [{ work_id: 41, media_id: "al:123", title: "First" }, { work_id: 59, media_id: "al:456", title: "Second" },
+    { work_id: 81, media_id: "al:789", title: "The Film", entity_kind: "movie" }];
+  server.route = req => req.path === "works/59" &&
+    response({ work_id: 59, item: { id: "al:456", title: "Show" }, active_work_id: 59, spine, units: [] });
   await start();
-  const receipt = { type: "watch_progress", viewer_id: sam, progress: partial };
-  handleWsEvent(receipt);
-  assert.equal(JSON.parse(await brain.getSeasonRaw(42, 1)).episodes[0].progress.watched, true);
-  handleWsEvent(receipt);
-  executeCommand({ cmd: "play_media", media_id: partial.media_id, season: 1, episode: 1 });
+  executeCommand({ cmd: "load_work", media_id: "al:456", work_id: 59 });
   await flush();
-  assert.equal(requests("streams/play")[0].body.start_secs, 0);
+  const mark = { cmd: "mark_watched", media_id: "al:456", title: "Show", kind: "anime", work_id: 59, watched: true };
+  await executeCommand({ ...mark, scope: "episode", season: 1, episode: 2 });
+  await executeCommand({ ...mark, scope: "season", season: 2 });
+  await executeCommand({ ...mark, scope: "episode", season: 3, episode: 1 });
+  await flush();
+  assert.deepEqual(requests("watched").map(r => r.body), [
+    { media_id: "al:123", work_id: 41, kind: "anime", title: "First", scope: "episode", season: 1, episode: 2, watched: true },
+    { media_id: "al:456", work_id: 59, kind: "anime", title: "Second", scope: "season", season: 1, watched: true },
+    { media_id: "al:789", work_id: 81, kind: "movie", title: "The Film", scope: "title", watched: true },
+  ]);
+  assert.deepEqual(actions().filter(a => a.action === "mark_watched").map(a => [a.media_id, a.season, a.episode]),
+    [["al:456", 1, 2], ["al:456", 2, undefined], ["al:456", 3, 1]]);
+});
+
+test("native manual picks, remote resumes and film playback use the actual part's bookmark", async () => {
+  const { start, server, brain, state, executeCommand, handleWsEvent, requests } = shell(sam);
+  const spine = [{ work_id: 41, media_id: "al:123" }, { work_id: 59, media_id: "al:456" },
+    { work_id: 81, media_id: "al:789", entity_kind: "movie" }];
+  const row = (media_id, position_secs, film) => ({ unit: 1, progress: episodeReceipt(1, {
+    media_id, kind: film ? "movie" : "anime", duration_secs: 1200, position_secs, percent: position_secs / 12,
+    watched: false, season: film ? null : 1, episode: film ? null : 1 }) });
+  const source = { id: "source", cached: true, score: 10 };
+  server.route = req => {
+    if (req.path === "works/59") return response({ work_id: 59, item: { id: "al:456", title: "Show" },
+      active_work_id: 59, spine, units: [row("al:456", 690)] });
+    if (req.path === "works/41/units") return response({ total: 1, units: [row("al:123", 540)] });
+    if (req.path === "works/81/units") return response({ total: 1, units: [row("al:789", 720, true)] });
+    if (req.path === "streams/resolve") return response({ candidates: [source], auto_play: source });
+  };
+  await start();
+  executeCommand({ cmd: "load_work", media_id: "al:456", work_id: 59 });
+  await flush();
+  executeCommand({ cmd: "load_work_season", media_id: "al:456", season: 1, work_id: 41 });
+  await flush();
+  assert.equal(brain.getIndexedMedia("work:41").episodes[1][1].position_secs, 540);
+  assert.equal(brain.getIndexedMedia("al:456").episodes[1][1].position_secs, 690);
+  executeCommand({ cmd: "fetch_streams", media_id: "al:456", season: 1, episode: 1, season_is_spine: true, request_id: 3 });
+  await flush();
+  executeCommand({ cmd: "play_stream", resolve_id: state.resolvedSources.resolveId, stream_id: source.id });
+  await flush();
+  handleWsEvent({ type: "play_media", viewer_id: sam, media_id: "al:456", season: 1, episode: 1 });
+  await flush();
+  executeCommand({ cmd: "load_work_season", media_id: "al:456", season: 3, work_id: 81 });
+  await flush();
+  executeCommand({ cmd: "play_media", media_id: "al:456", season: 3, episode: 1, season_is_spine: true });
+  await flush();
+  assert.deepEqual(requests("streams/play").map(({ body }) => [body.media_id, body.season, body.episode, body.start_secs]),
+    [["al:123", 1, 1, 540], ["al:456", 1, 1, 690], ["al:789", undefined, undefined, 720]]);
+  assert.equal(requests("streams/resolve").at(-1).body.kind, "movie");
 });
 
 test("a pending backup stream cannot take playback back after Catch or a policy change", async () => {
