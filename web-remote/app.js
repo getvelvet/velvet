@@ -245,6 +245,34 @@
     } catch { /* older engines without WAAPI filter support */ }
   }
 
+  // The i-check path ("m5 12.5 4.5 4.5L19 7.5") is ~19.8 user units long. One dash
+  // covers it; offsetting by the dash plus a gap wider than the round cap hides it
+  // whole, with no stray cap dot at the start, before the stroke draws in.
+  const CHECK_DASH = "22 24";
+  const CHECK_HIDDEN = 24;
+
+  /**
+   * Confirms a fresh "watched": the check strokes in short-to-long while its icon
+   * settles from a slight shrink. Only ever on the user's own mark, never on render
+   * or unwatch, and a second tap cancels it so the state shows at once.
+   */
+  function drawWatchedCheck(button, delay = 0) {
+    const icon = button?.querySelector?.(".icon");
+    if (!icon || typeof icon.animate !== "function") return;
+    icon.getAnimations?.().forEach((a) => a.cancel());
+    if (button.dataset.watched !== "true" || document.documentElement?.dataset?.input === "key") return;
+    try {
+      // Reduced motion keeps the confirmation but drops the movement: a plain fade-up.
+      const frames = reducedMotion()
+        ? [{ opacity: 0.35 }, { opacity: 1 }]
+        : [
+          { strokeDasharray: CHECK_DASH, strokeDashoffset: CHECK_HIDDEN, transform: "scale(0.86)" },
+          { strokeDasharray: CHECK_DASH, strokeDashoffset: 0, transform: "scale(1)" },
+        ];
+      icon.animate(frames, { duration: 280, delay, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" });
+    } catch { /* engines without SVG stroke animation keep the static check */ }
+  }
+
   let toastTimer = 0;
   let toastActionHandler = null;
   let toastDeadline = 0;
@@ -4841,6 +4869,11 @@
     if (parts.check) syncEpisodeCheck(parts.check, ep);
   }
 
+  function drawEpisodeCheck(ep, delay = 0) {
+    const row = episodeRowFor(ep);
+    drawWatchedCheck(row && episodeParts.get(row)?.check, delay);
+  }
+
   /* ---------- Mark watched: a film, an episode or a whole season, from the phone ---------- */
 
   const WATCH_FIELDS = ["watched", "hasProgress", "progressPct", "progressSecs", "durationSecs", "progressDurationSecs"];
@@ -4880,6 +4913,7 @@
     haptic();
     setWatchedState(title, watched);
     renderTitleHeader(title);
+    drawWatchedCheck($("title-watched"));
     try {
       await postWatched({
         media_id: title.mediaId,
@@ -4896,6 +4930,7 @@
       if (detail.title === title && title.watched === watched) {
         Object.assign(title, before);
         renderTitleHeader(title);
+        drawWatchedCheck($("title-watched"));
       }
       if (epoch === profiles.epoch) toast("Couldn’t update watched");
     }
@@ -5361,6 +5396,7 @@
     haptic();
     setWatchedState(ep, watched);
     refreshEpisodeRow(ep);
+    drawEpisodeCheck(ep);
     renderSeasonWatched();
     try {
       await postWatched(episodeWatchedBody(ep, watched));
@@ -5371,6 +5407,7 @@
       if (gen === detail.gen && ep.watched === watched) {
         Object.assign(ep, before);
         refreshEpisodeRow(ep);
+        drawEpisodeCheck(ep);
         renderSeasonWatched();
       }
       if (gen === detail.gen) toast("Couldn’t update watched");
@@ -5400,9 +5437,14 @@
     const gen = detail.gen;
     const seasonGen = detail.seasonGen;
     haptic();
+    // Only rows that actually flip get the check, cascading down the list in a
+    // short stagger (capped so a long season still lands together).
+    let flipped = 0;
     for (const ep of aired) {
+      const changed = ep.watched !== watched;
       setWatchedState(ep, watched);
       refreshEpisodeRow(ep);
+      if (changed) drawEpisodeCheck(ep, Math.min(flipped++ * 30, 240));
     }
     renderSeasonWatched();
     try {
@@ -5415,6 +5457,7 @@
         for (const [ep, snapshot] of before) {
           Object.assign(ep, snapshot);
           refreshEpisodeRow(ep);
+          drawEpisodeCheck(ep);
         }
         renderSeasonWatched();
       }

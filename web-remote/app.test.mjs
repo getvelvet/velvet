@@ -5037,6 +5037,52 @@ test("Mark watched on episodes and seasons: a quiet check per aired row, a seaso
   assert.equal(rows[3].children.length, 2);
 });
 
+test("Marking watched draws the check in: only on the user's own mark, cancelled by unmark, staggered across a season", async () => {
+  const { remote } = await watchedRemote({ "/api/v1/series/1399": GOT_DETAIL });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  const rows = remote.elementById("episode-list").children;
+  const runs = [];
+  const icons = [0, 1, 2].map((i) => {
+    const icon = rows[i].children[2].querySelector(".icon");
+    icon.cancels = 0;
+    icon.animate = (frames, opts) => runs.push({ row: i, frames, opts });
+    icon.getAnimations = () => [{ cancel: () => { icon.cancels += 1; } }];
+    return icon;
+  });
+  assert.equal(runs.length, 0, "opening the sheet draws nothing");
+
+  rows[2].children[2].dispatch("click");
+  assert.equal(runs.length, 1);
+  assert.deepEqual(Array.from(runs[0].frames, (f) => f.strokeDashoffset), [24, 0]);
+  assert.equal(runs[0].opts.delay, 0);
+  assert.ok(runs[0].opts.duration <= 300, "UI motion stays under 300ms");
+  await w3aSettle(10);
+
+  // Unmarking cancels any draw in flight and animates nothing.
+  const cancelsBefore = icons[2].cancels;
+  rows[2].children[2].dispatch("click");
+  assert.equal(runs.length, 1);
+  assert.equal(icons[2].cancels, cancelsBefore + 1);
+  await w3aSettle(10);
+
+  // A season mark cascades over only the rows that flip (E01 was already watched).
+  runs.length = 0;
+  remote.elementById("season-watched").dispatch("click");
+  assert.deepEqual(runs.map((r) => [r.row, r.opts.delay]), [[1, 0], [2, 30]]);
+  await w3aSettle(10);
+
+  // Keyboard use never waits on motion.
+  runs.length = 0;
+  remote.sandbox.document.documentElement.dataset.input = "key";
+  rows[0].children[2].dispatch("click");
+  rows[0].children[2].dispatch("click");
+  assert.equal(runs.length, 0);
+  delete remote.sandbox.document.documentElement.dataset.input;
+  await w3aSettle(10);
+});
+
 test("Mark watched on an anime part posts the part's media id and work id, by episode and by season", async () => {
   const FRIEREN = { id: "al:154587", kind: "anime", title: "Frieren" };
   const work = {
