@@ -125,7 +125,7 @@ class TestGenerateManifests(unittest.TestCase):
             self.assertEqual(ver_doc["PackageIdentifier"], "getvelvet.Velvet")
             self.assertEqual(ver_doc["PackageVersion"], "0.2.0")
             self.assertEqual(ver_doc["ManifestType"], "version")
-            self.assertEqual(ver_doc["ManifestVersion"], "1.6.0")
+            self.assertEqual(ver_doc["ManifestVersion"], "1.28.0")
 
             self.assertEqual(loc_doc["PackageLocale"], "en-US")
             self.assertEqual(loc_doc["License"], "AGPL-3.0-only")
@@ -261,6 +261,29 @@ class TestGenerateManifests(unittest.TestCase):
                 "--verify-no-downgrade", str(existing),
             ])
             self.assertEqual(rc, gen.EXIT_DOWNGRADE)
+
+            existing_scoop = root / "velvet.json"
+            existing_scoop.write_text(json.dumps({"version": "0.3.0"}) + "\n", encoding="utf-8")
+            gen.verify_no_downgrade(existing_scoop, gen.parse_tag("v0.3.0"))
+            gen.verify_no_downgrade(existing_scoop, gen.parse_tag("v0.3.1"))
+            gen.verify_no_downgrade(existing_scoop, gen.parse_tag("v0.10.0"))
+            with self.assertRaises(gen.DowngradeError):
+                gen.verify_no_downgrade(existing_scoop, gen.parse_tag("v0.2.9"))
+            with self.assertRaises(gen.DowngradeError):
+                gen.verify_no_downgrade(existing_scoop, gen.parse_tag("v0.4.0-rc.1"))
+            rc_scoop = gen.main([
+                "--tag", "v0.2.9",
+                "--checksums", str(sums),
+                "--out", str(root / "out_scoop"),
+                "--targets", "scoop",
+                "--verify-no-downgrade", str(existing_scoop),
+            ])
+            self.assertEqual(rc_scoop, gen.EXIT_DOWNGRADE)
+
+            bad_scoop = root / "bad.json"
+            bad_scoop.write_text('{"name": "velvet"}\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                gen.verify_no_downgrade(bad_scoop, gen.parse_tag("v0.3.0"))
 
 
 class TestElfAbiCheck(unittest.TestCase):

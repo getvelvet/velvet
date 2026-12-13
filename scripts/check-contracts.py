@@ -793,8 +793,19 @@ def check_linux_abi_and_packaging_contract() -> None:
             raise AssertionError(f"homebrew-tap job missing safety token: {tok!r}")
     if "--ignore-missing" in tap_blob:
         raise AssertionError("homebrew-tap must not use sha256sum --ignore-missing")
+
+    scoop_job = jobs["scoop-bucket"]
+    if (scoop_job.get("if") or "").strip() != expected_tap_if:
+        raise AssertionError(f"unexpected scoop-bucket job condition: {scoop_job.get('if')!r}")
+    scoop_blob = json.dumps(scoop_job)
+    for tok in ("secrets.SCOOP_BUCKET_TOKEN", "--verify-no-downgrade", "sha256sum --check --strict SCOOP_SUMS.txt"):
+        if tok not in scoop_blob:
+            raise AssertionError(f"scoop-bucket job missing safety token: {tok!r}")
+    if "--ignore-missing" in scoop_blob:
+        raise AssertionError("scoop-bucket must not use sha256sum --ignore-missing")
+
     if re.search(r"git\s+push\b[^\n]*(?:\s-f\b|--force|\s\+\S)", release):
-        raise AssertionError("release.yml must never force-push to the Homebrew tap")
+        raise AssertionError("release.yml must never force-push to package manager repos")
     if re.search(r"https://[^\s\"'/]*@", release):
         raise AssertionError("release.yml must never embed credentials/tokens in HTTPS URLs")
 
@@ -889,7 +900,7 @@ def check_linux_abi_and_packaging_contract() -> None:
             raise AssertionError("Scoop manifest SHA-256 mismatch")
         if win_sha.upper() not in wg_inst:
             raise AssertionError("WinGet installer manifest missing uppercase SHA-256")
-    print(f"  [ok] Linux glibc {glibc_floor} floor, canonical tag regex parity, Homebrew tap guards, and packaging manifest parity verified")
+    print(f"  [ok] Linux glibc {glibc_floor} floor, canonical tag regex parity, Homebrew/Scoop tap guards, and packaging manifest parity verified")
 
 
 def main() -> int:

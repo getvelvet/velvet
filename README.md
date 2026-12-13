@@ -167,7 +167,7 @@ cargo test --workspace                                                          
 (cd client-tv/android && ./gradlew testDebugUnitTest)                           # Android TV / Fire TV Kotlin shell
 ```
 
-Build the container image locally with `docker build -t velvet-brain .` (see the build arguments at the top of [`Dockerfile`](Dockerfile)). Tagging `v*` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), publishing native binaries, `velvet-tv.apk`, `velvet-webos.ipk`, multi-arch `ghcr.io` images, and package-manager manifests (including automated `getvelvet/homebrew-tap` bumps on stable releases).
+Build the container image locally with `docker build -t velvet-brain .` (see the build arguments at the top of [`Dockerfile`](Dockerfile)). Tagging `v*` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), publishing native binaries, `velvet-tv.apk`, `velvet-webos.ipk`, multi-arch `ghcr.io` images, and package-manager manifests (including automated `getvelvet/homebrew-tap` and `getvelvet/scoop-bucket` bumps on stable releases).
 
 #### 3. Run locally & sideload onto TVs
 

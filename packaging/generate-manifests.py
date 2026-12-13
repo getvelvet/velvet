@@ -4,7 +4,7 @@
 Reads a canonical release tag and release-level SHA256SUMS.txt and writes:
   - Homebrew formula:       <out>/homebrew/Formula/velvet.rb
   - Scoop manifest:         <out>/scoop/bucket/velvet.json
-  - WinGet v1.6 manifests:  <out>/winget/manifests/<first>/<owner>/<pkg>/<ver>/
+  - WinGet v1.28 manifests: <out>/winget/manifests/<first>/<owner>/<pkg>/<ver>/
 
 Design invariants:
   - Zero third-party Python dependencies (stdlib only; Python 3.10+ compatible).
@@ -29,7 +29,7 @@ DEFAULT_REPO = "getvelvet/velvet"
 HOMEPAGE = "https://getvelvet.tv"
 DESCRIPTION = "Headless media streaming brain with Wasm providers and optical-aware ranking"
 LICENSE_SPDX = "AGPL-3.0-only"
-WINGET_MANIFEST_VERSION = "1.6.0"
+WINGET_MANIFEST_VERSION = "1.28.0"
 
 EXIT_DOWNGRADE = 2
 
@@ -64,7 +64,7 @@ _FORMULA_VERSION_RE = re.compile(r'^\s*version\s+"([^"]+)"\s*$', re.M)
 
 
 class DowngradeError(ValueError):
-    """Raised when a target tag would downgrade or prerelease-replace an existing formula."""
+    """Raised when a target tag would downgrade or prerelease-replace an existing manifest."""
 
 
 @dataclass(frozen=True)
@@ -455,23 +455,33 @@ def render_winget_manifests(
     }
 
 
-def verify_no_downgrade(existing_formula: pathlib.Path, target_sv: SemVer) -> None:
-    """Refuse to downgrade an existing Homebrew formula or replace stable with prerelease."""
-    if not existing_formula.exists():
+def verify_no_downgrade(existing_manifest: pathlib.Path, target_sv: SemVer) -> None:
+    """Refuse to downgrade an existing Homebrew formula or Scoop manifest, or replace stable with prerelease."""
+    if not existing_manifest.exists():
         return
-    text = existing_formula.read_text(encoding="utf-8")
-    m = _FORMULA_VERSION_RE.search(text)
-    if not m:
-        raise ValueError(f"could not parse existing version from {existing_formula}")
-    current_sv = parse_tag(f"v{m.group(1)}")
+    text = existing_manifest.read_text(encoding="utf-8")
+    if existing_manifest.suffix.lower() == ".json":
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"could not parse existing JSON manifest {existing_manifest}: {exc}") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("version"), str):
+            raise ValueError(f"could not parse existing version from {existing_manifest}")
+        raw_version = payload["version"]
+    else:
+        m = _FORMULA_VERSION_RE.search(text)
+        if not m:
+            raise ValueError(f"could not parse existing version from {existing_manifest}")
+        raw_version = m.group(1)
+    current_sv = parse_tag(f"v{raw_version}")
     if not current_sv.is_prerelease and target_sv.is_prerelease:
         raise DowngradeError(
-            f"refusing to replace stable formula version {current_sv.version} "
+            f"refusing to replace stable manifest version {current_sv.version} "
             f"with prerelease {target_sv.version}"
         )
     if compare_semver(target_sv, current_sv) < 0:
         raise DowngradeError(
-            f"refusing to downgrade formula version from {current_sv.version} to {target_sv.version}"
+            f"refusing to downgrade manifest version from {current_sv.version} to {target_sv.version}"
         )
 
 
@@ -549,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
         "--verify-no-downgrade",
         type=pathlib.Path,
         default=None,
-        help="Existing Homebrew Formula/velvet.rb path; exit 2 if --tag would downgrade it",
+        help="Existing Homebrew Formula/velvet.rb or Scoop bucket/velvet.json path; exit 2 if --tag would downgrade it",
     )
     args = ap.parse_args(argv)
     if args.validate_tag:

@@ -130,7 +130,9 @@ keytool -list -v -keystore velvet-release.p12 -alias velvet-release \
 - On every published tag, `release.yml` runs [`packaging/generate-manifests.py`](../packaging/generate-manifests.py) against the final `SHA256SUMS.txt` and uploads the `package-manifests` workflow artifact containing:
   - `homebrew/Formula/velvet.rb` (installs core plugins into persistent `var/velvet/plugins` on `post_install` so user-installed companion plugins survive `brew upgrade` and `brew cleanup`)
   - `scoop/bucket/velvet.json` (refreshes core plugins into persistent `%LOCALAPPDATA%\Velvet\plugins` on `post_install`)
-  - `winget/manifests/g/getvelvet/Velvet/<version>/*.yaml` (`ManifestVersion: 1.6.0`, portable zip)
+  - `winget/manifests/g/getvelvet/Velvet/<version>/*.yaml` (`ManifestVersion: 1.28.0`, portable zip)
 - **Homebrew tap auto-bump (`homebrew-tap` job):**
   Runs only on **stable** published releases (`prerelease == 'false'`) when `secrets.HOMEBREW_TAP_TOKEN` (a fine-grained PAT with `Contents: Read and write` scoped strictly to `getvelvet/homebrew-tap`) is configured. It downloads all four explicit Unix tarballs, verifies all four against `SHA256SUMS.txt` without `--ignore-missing`, skips gracefully if a maintenance tag is older than the existing formula (`--verify-no-downgrade` exit code `2`), checks Ruby syntax (`ruby -c`), and pushes `Formula/velvet.rb` without `--force`.
-  > **Private repo note:** Keep `HOMEBREW_TAP_TOKEN` unset while `getvelvet/velvet` is private; Homebrew, Scoop, and WinGet users require anonymously downloadable release assets.
+- **Scoop bucket auto-bump (`scoop-bucket` job):**
+  Runs only on **stable** published releases (`prerelease == 'false'`) when `secrets.SCOOP_BUCKET_TOKEN` (a fine-grained PAT with `Contents: Read and write` scoped strictly to `getvelvet/scoop-bucket`) is configured. It downloads `velvet-brain-x86_64-pc-windows-msvc.zip`, verifies it strictly against `SHA256SUMS.txt`, skips gracefully if a maintenance tag is older than the existing manifest (`--verify-no-downgrade` exit code `2`), validates the JSON output, and pushes `bucket/velvet.json` without `--force`.
+  > **Private repo note:** Keep `HOMEBREW_TAP_TOKEN` and `SCOOP_BUCKET_TOKEN` unset while `getvelvet/velvet` is private; Homebrew, Scoop, and WinGet users require anonymously downloadable release assets.
