@@ -127,7 +127,7 @@
     list: null, load: 0, pending: null, unavailable: false, failed: false,
     editing: null, confirm: null, busy: false,
   };
-  const radar = { items: [], home: [], supported: null, error: false, reading: 0, pending: null, writing: false };
+  const radar = { items: [], home: [], supported: null, error: false, reading: 0, pending: null, writing: false, dirty: false };
 
   /* ---------- Small helpers ---------- */
 
@@ -1003,7 +1003,7 @@
     if (!event || typeof event !== "object") return;
     // Pre-profile events describe Everyone. A late household event cannot
     // update the open detail sheet or playback settings of a named viewer.
-    if (["watch_progress", "progress_updated", "watched_changed", "saved_changed", "playback_prefs", "playback_prefs_changed"].includes(event.type)
+    if (["watch_progress", "progress_updated", "watched_changed", "saved_changed", "radar_changed", "playback_prefs", "playback_prefs_changed"].includes(event.type)
         && (event.viewer_id ?? event.progress?.viewer_id ?? "household") !== profiles.id) return;
     if (event.type === "playhead_moved") {
       onPlayheadMoved(event);
@@ -1015,6 +1015,10 @@
     }
     if (event.type === "watched_changed") {
       applyWatchedChanged(event);
+      return;
+    }
+    if (event.type === "radar_changed") {
+      onRadarChanged();
       return;
     }
     if (event.type === "saved_changed") {
@@ -4658,6 +4662,21 @@
     return true;
   }
 
+  function onRadarChanged() {
+    if (!canUseRadar()) return;
+    if (radar.writing) {
+      radar.dirty = true;
+      return;
+    }
+    // A read started before the event could still contain Waiting. Supersede
+    // it without closing the sheet, resetting the episode or showing a toast.
+    radar.dirty = false;
+    radar.reading++;
+    radar.pending = null;
+    loadRadar();
+    if (app.dataset.mode === "browse") loadContinue({ refreshRadar: false });
+  }
+
   function loadRadar() {
     if (radar.supported === false || !canUseRadar() || radar.writing) return;
     if (radar.pending) return radar.pending;
@@ -4722,6 +4741,7 @@
         radar.writing = false;
         $("title-saved").disabled = false;
         renderRadar();
+        if (radar.dirty) onRadarChanged();
       }
     }
   }
@@ -16500,6 +16520,7 @@
     radar.error = false;
     radar.reading++;
     radar.writing = false;
+    radar.dirty = false;
     browse.abort?.abort();
     browse.gen++;
     browse.loaded = false;
@@ -16760,7 +16781,7 @@
     $("profile-name").readOnly = shared || Boolean(legacy);
     $("profile-avatar").value = profile?.avatar || "initials";
     $("profile-color").value = normalizeDye(profile?.color);
-    $("profile-audio-mode").value = profile?.audio_mode || "original";
+    $("profile-audio-mode").value = profile?.audio_mode || "sub";
     $("profile-audio-language").value = profile?.audio_language || "";
     $("profile-subtitle-language").value = profile?.subtitle_language || "";
     setMatching(profile?.source_matching);

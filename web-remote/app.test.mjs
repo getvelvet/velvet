@@ -3405,8 +3405,11 @@ test("Release Radar stays opt-in, qualifies likely arrivals, and separates dismi
   assert.equal(node("continue-rail").hidden, false);
   assert.equal(node("ready-rail").hidden, true, "a likely match is not a confirmed Home arrival");
   matches = matches.map((row) => ({ ...row, confidence: "confirmed", summary: "1080p copy · Confirmed for this TV." }));
-  remote.api.setMode("remote");
-  remote.api.setMode("browse");
+  remote.socket.receive({ type: "radar_changed", viewer_id: "household" });
+  await settle();
+  assert.equal(node("radar-dismiss").hidden, true);
+  assert.equal(node("ready-rail").hidden, true);
+  remote.socket.receive({ type: "radar_changed", viewer_id: ALEX.id });
   await settle();
   assert.equal(node("radar-dismiss").hidden, false);
   assert.equal(node("ready-track").children.length, 1);
