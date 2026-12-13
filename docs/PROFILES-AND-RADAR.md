@@ -35,6 +35,11 @@ shared. Optional watch-state sync with Jellyfin or Plex applies to Everyone only
 <details>
 <summary>Upgrading from Tonight’s audience</summary>
 
+When you upgrade from v0.2.0, Brain takes a snapshot of the existing
+database before it moves your data. The household’s Saved titles, history
+and remembered prints stay with **Everyone**. Import a name to bring that
+viewer’s own bookmarks across.
+
 In this example, Alex and Morgan have already moved to Brain. Robin is
 still saved on the phone. Tap **Import Robin** to keep Robin’s progress
 when you switch between screens. If that name is already in use, choose a
@@ -68,10 +73,11 @@ Velvet checks a remembered print first and skips copies with known playback
 defects. When you use **Watch Here**, your browser still has to be able to
 play the file.
 
-If a library refresh fails because the catalog response was too large or the
-server returned a temporary error, **Choose Source** may still offer the last
-known copy when there’s nothing else to try. Velvet waits for a successful
-refresh before using that server for automatic playback or Radar again.
+If a library refresh fails while reading the catalog, **Choose Source** may
+offer the last known copy with a warning when there’s nothing else to try.
+Brain must have synced that library since startup and confirmed it’s still
+talking to the same server. Automatic playback and Radar wait for a
+successful refresh.
 
 Check the title or **Saved** for progress. **Likely** means Velvet inferred
 some details, for example from other episodes in the same release.
