@@ -277,6 +277,22 @@ pub(crate) async fn after_play(
     } else {
         tv_viewer(state, tv.as_deref())
     };
+    if play.attempt_id.is_some() {
+        state.preflight.bind_attempt_origin(
+            &playback_id,
+            crate::preflight::AttemptOrigin {
+                viewer: viewer
+                    .clone()
+                    .unwrap_or_else(|| velvet_proto::profiles::GUEST.into()),
+                device: tv.clone().or_else(crate::profiles::current_device),
+                lan_peer: if principal.enrolled() {
+                    None
+                } else {
+                    principal.peer
+                },
+            },
+        );
+    }
     let legacy_tv = match (&tv, principal.peer, play.media_id) {
         (Some(device), Some(peer), Some(media)) if !principal.enrolled() => Some((
             legacy_unit(peer, media, play.season, play.episode),
@@ -394,6 +410,7 @@ pub(crate) async fn report_viewer(
     device: Option<&str>,
     declared: Option<&str>,
     playback_id: Option<&str>,
+    attempt: Option<Arc<crate::preflight::AttemptOrigin>>,
 ) -> Result<ReportViewer, crate::http::ApiError> {
     use ReportViewer::{Ignore, Save};
     use velvet_proto::profiles::GUEST;
@@ -416,14 +433,35 @@ pub(crate) async fn report_viewer(
     {
         return Ok(stale());
     }
-    let active = tv_viewer(state, tv.as_deref()).unwrap_or_else(|| GUEST.into());
+    // Older LAN players report outcomes using only the attempt id. They
+    // have no authority to move progress, but the same screen can finish
+    // reporting its attempt even if its playhead has since been replaced.
+    if let Some(origin) = &attempt
+        && (origin
+            .lan_peer
+            .is_some_and(|peer| principal.peer != Some(peer))
+            || origin.device.as_ref().is_some_and(|d| {
+                tv.as_ref().is_some_and(|id| id != d) || room.as_ref().is_some_and(|id| id != d)
+            }))
+    {
+        return Ok(Ignore("wrong_owner"));
+    }
+    let screen = tv
+        .as_deref()
+        .or_else(|| attempt.as_ref()?.device.as_deref());
+    let active = tv_viewer(state, screen).unwrap_or_else(|| GUEST.into());
     let pid = playback_id.map(str::trim).filter(|p| !p.is_empty());
     if pid.is_some_and(|id| id.len() > 64) {
         return Ok(stale());
     }
     let unavailable = |err| crate::http::api_error(StatusCode::SERVICE_UNAVAILABLE, err);
-    let mut original = None;
-    if let Some(id) = pid {
+    let mut original = attempt.map(|origin| origin.viewer.clone());
+    if original.is_some() && active == GUEST && body.is_none() && header.is_none() {
+        return Ok(Ignore("guest"));
+    }
+    if original.is_none()
+        && let Some(id) = pid
+    {
         if state.watch.guest_play(id) {
             return Ok(Ignore("guest"));
         }
@@ -622,6 +660,7 @@ pub(crate) async fn progress(
             .playback_id
             .as_deref()
             .or_else(|| legacy.as_ref().map(|(id, _)| id.as_str())),
+        None,
     )
     .await
     {

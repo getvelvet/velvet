@@ -3783,6 +3783,9 @@ async fn playback_outcome(
         request.device_id.as_deref(),
         request.viewer_id.as_deref(),
         attempt_id,
+        attempt_id
+            .filter(|id| id.len() <= 64)
+            .and_then(|id| state.preflight.attempt_origin(id)),
     )
     .await;
     let (info_hash, file_idx, device_model, adapter) = match attempt_id {
@@ -10664,7 +10667,10 @@ mod tests {
         };
 
         assert!(state.hub.set_audience("fire", profile.audience()));
+        let older = play().await;
         let original = play().await;
+        let crossed = report(json!({"device_id":"other","playback_id":older,"result":"ok"}));
+        assert_eq!(send(crossed).await["recorded"], false);
         let stale = report(
             json!({"device_id":"fire", "playback_id":original,"viewer_id":EVERYONE, "result":"ok"}),
         );
@@ -10679,6 +10685,14 @@ mod tests {
             .header("x-velvet-profile", &profile.id);
         let reply = send(valid).await;
         assert_eq!(reply["plays_ok"], 1, "{reply}");
+
+        // The old TV reports by playback id alone. It can still describe
+        // its attempt after Kai's playhead and the room have both moved.
+        let late = report(json!({"playback_id":older,"result":"ok"}));
+        let reply = send(late).await;
+        assert_eq!(reply["plays_ok"], 2, "{reply}");
+        let again = report(json!({"playback_id":older,"result":"ok"}));
+        assert_eq!(send(again).await["recorded"], false);
 
         assert!(state.hub.set_audience("fire", profile.audience()));
         let deleted = play().await;

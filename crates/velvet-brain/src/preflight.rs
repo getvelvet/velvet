@@ -1548,6 +1548,15 @@ pub fn truth_and_language_from_facts(
 // The brain-side service
 // ---------------------------------------------------------------------------
 
+/// The screen and viewer that actually started a play. A terminal outcome
+/// describes this attempt even after another play takes over the playhead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttemptOrigin {
+    pub viewer: String,
+    pub device: Option<String>,
+    pub lan_peer: Option<IpAddr>,
+}
+
 /// A play the TV may later report an outcome for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackAttempt {
@@ -1556,6 +1565,7 @@ pub struct PlaybackAttempt {
     pub device_model: String,
     pub owner: Option<String>,
     pub reported: bool,
+    origin: Option<Arc<AttemptOrigin>>,
     pub(crate) adapter: Option<crate::adapters::byte_truth::Key>,
 }
 
@@ -1905,6 +1915,7 @@ impl PreflightService {
             device_model: device_model.to_string(),
             owner: owner.map(str::to_owned),
             reported: false,
+            origin: None,
             adapter: None,
         };
         self.attempts
@@ -1912,6 +1923,28 @@ impl PreflightService {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), attempt);
         id
+    }
+
+    pub(crate) fn bind_attempt_origin(&self, id: &str, origin: AttemptOrigin) {
+        if let Some(attempt) = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&id.to_owned())
+        {
+            attempt.origin.get_or_insert_with(|| Arc::new(origin));
+        }
+    }
+
+    /// Peek before the one-shot claim so a cancelled profile lookup cannot
+    /// consume a report. The claim still enforces the enrolled principal.
+    pub(crate) fn attempt_origin(&self, id: &str) -> Option<Arc<AttemptOrigin>> {
+        self.attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id.to_owned())?
+            .origin
+            .clone()
     }
 
     pub(crate) fn note_adapter_attempt(
