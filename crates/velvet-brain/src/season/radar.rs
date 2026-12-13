@@ -78,17 +78,8 @@ impl Observation {
         std::mem::take(&mut self.lost)
     }
 
-    pub(crate) fn source_tags(&self) -> Vec<String> {
-        self.files
-            .iter()
-            .filter_map(|f| match &f.edition {
-                Edition::Pack(provider, hash) => Some((provider, hash)),
-                Edition::Library(..) => None,
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .map(|(p, h)| source_tag(p, h))
-            .collect()
+    pub(crate) fn suppliers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.files.iter().filter_map(|f| f.hint.supplier())
     }
 
     pub(crate) fn file_count(&self) -> usize {
@@ -99,10 +90,9 @@ impl Observation {
         self.deferred
     }
 
-    pub(crate) fn uses_source(&self, provider: &str, hash: &str) -> bool {
-        self.files
-            .iter()
-            .any(|f| f.hint.uses_source(provider, hash))
+    #[cfg(test)]
+    fn uses_source(&self, provider: &str, hash: &str) -> bool {
+        self.suppliers().any(|key| key == (provider, hash))
     }
 
     pub(crate) fn reusable(
@@ -174,9 +164,9 @@ impl Hint {
 
     /// A cache miss invalidates every file in this supplier's torrent.
     /// The loss path supplies the canonical hash, just like inventory.
-    pub(crate) fn uses_source(&self, provider: &str, hash: &str) -> bool {
-        matches!(&self.origin, Origin::Torrent { provider: id, .. } if id == provider)
-            && self.hash == hash
+    #[cfg(test)]
+    fn uses_source(&self, provider: &str, hash: &str) -> bool {
+        self.supplier() == Some((provider, hash))
     }
 
     /// A hint only reorders an independently eligible row on a fresh resolve.

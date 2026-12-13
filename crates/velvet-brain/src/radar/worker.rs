@@ -400,79 +400,81 @@ impl BrainState {
         self.radar.notify();
     }
 
-    /// A provider has positively rejected a file. Drop matching in-memory
-    /// evidence before yielding, then serialize withdrawal with publication.
-    pub(crate) async fn radar_source_lost(&self, provider: &str, hash: &str) {
-        {
-            let mut entries = self.radar.observations.lock().unwrap();
-            self.radar.epoch.fetch_add(1, Ordering::AcqRel);
-            entries.retain(|obs| !obs.evidence.uses_source(provider, hash));
-            self.radar.loss_revision.fetch_add(1, Ordering::AcqRel);
+    /// Interactive cache and Play misses can race the worker. Fence the
+    /// entire batch before yielding, even if publication is busy.
+    pub(crate) async fn radar_sources_lost(
+        &self,
+        generation: u64,
+        losses: BTreeSet<(String, String)>,
+    ) {
+        if losses.is_empty() || generation != self.plugins.provider_generation() {
+            return;
         }
-        let drop_plans = || {
-            self.radar
-                .plans
-                .lock()
-                .unwrap()
-                .retain(|p| !p.hints.iter().any(|h| h.uses_source(provider, hash)))
-        };
-        drop_plans();
-        let _guard = self.radar.publication.lock().await;
-        // A publish already holding the lock might have recorded a plan.
-        drop_plans();
-        let tag = evidence::source_tag(provider, hash);
-        match self.db.radar_withdraw_sources(&BTreeSet::from([tag])).await {
-            Ok(viewers) if !viewers.is_empty() => self.radar_invalidated(viewers),
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, "could not withdraw unavailable Radar source");
-                self.radar.configuration_changed();
-            }
+        if let Err(error) = self.withdraw_losses(generation, losses, true).await {
+            tracing::warn!(%error, "could not withdraw unavailable Radar sources");
         }
     }
 
-    /// Called once per fresh background scan, before it can be reused. The
-    /// one Radar worker serializes discoveries. Unlike a concurrent Play loss,
-    /// its own negative answers must not cancel the rest of this scan.
+    fn prune_lost_sources(&self, losses: &BTreeSet<(String, String)>, fence_scan: bool) {
+        let lost = losses
+            .iter()
+            .map(|(p, h)| (p.as_str(), h.as_str()))
+            .collect::<BTreeSet<_>>();
+        {
+            let mut entries = self.radar.observations.lock().unwrap();
+            if fence_scan {
+                self.radar.epoch.fetch_add(1, Ordering::AcqRel);
+                self.radar.loss_revision.fetch_add(1, Ordering::AcqRel);
+            }
+            entries.retain(|entry| !entry.evidence.suppliers().any(|key| lost.contains(&key)));
+        }
+        self.radar.plans.lock().unwrap().retain(|plan| {
+            !plan
+                .hints
+                .iter()
+                .filter_map(Hint::supplier)
+                .any(|key| lost.contains(&key))
+        });
+    }
+
+    /// The worker serializes discoveries. A scan's own negatives must
+    /// withdraw prior results without cancelling the rest of that scan.
     async fn withdraw_discovery_losses(
         &self,
         generation: u64,
         losses: BTreeSet<(String, String)>,
     ) -> Result<()> {
+        self.withdraw_losses(generation, losses, false).await
+    }
+
+    async fn withdraw_losses(
+        &self,
+        generation: u64,
+        losses: BTreeSet<(String, String)>,
+        concurrent: bool,
+    ) -> Result<()> {
         if losses.is_empty() {
             return Ok(());
+        }
+        if concurrent {
+            self.prune_lost_sources(&losses, true);
+            crate::preflight::oracle::forget_sources(self, generation, &losses);
         }
         let _guard = self.radar.publication.lock().await;
         anyhow::ensure!(
             generation == self.plugins.provider_generation(),
             "supplier set changed"
         );
+        // An overlapping publication may have recorded a plan after the
+        // foreground fence. A second pass under the lock closes that window.
+        self.prune_lost_sources(&losses, false);
+        if !concurrent {
+            crate::preflight::oracle::forget_sources(self, generation, &losses);
+        }
         let tags = losses
             .iter()
             .map(|(p, h)| evidence::source_tag(p, h))
-            .collect::<BTreeSet<_>>();
-        self.radar.observations.lock().unwrap().retain(|entry| {
-            !entry
-                .evidence
-                .source_tags()
-                .iter()
-                .any(|tag| tags.contains(tag))
-        });
-        let lost = losses
-            .iter()
-            .map(|(p, h)| (p.as_str(), h.as_str()))
-            .collect::<BTreeSet<_>>();
-        self.radar.plans.lock().unwrap().retain(|plan| {
-            !plan
-                .hints
-                .iter()
-                .filter_map(Hint::supplier)
-                .any(|k| lost.contains(&k))
-        });
-        // Drop a positive inventory as well as the selected Radar plans.
-        for (provider, hash) in &losses {
-            self.seasons.forget_inventory(provider, hash, generation);
-        }
+            .collect();
         let viewers = self
             .db
             .radar_withdraw_sources(&tags)
@@ -866,17 +868,29 @@ mod tests {
                 .is_some()
         };
         assert!(selected());
-        state.radar_source_lost("other", &hash).await;
+        let generation = state.plugins.provider_generation();
+        let loss_for = |provider: &str| BTreeSet::from([(provider.to_owned(), hash.clone())]);
+        state
+            .radar_sources_lost(generation, loss_for("other"))
+            .await;
+        state
+            .radar_sources_lost(generation.wrapping_add(1), loss_for("torbox"))
+            .await;
         assert!(selected());
         let publication = state.radar.publication.lock().await;
         let before = state.radar.loss_revision.load(Ordering::Acquire);
-        let mut loss = std::pin::pin!(state.radar_source_lost("torbox", &hash));
+        let mut batch = loss_for("torbox");
+        batch.insert(("other".to_owned(), "c".repeat(40)));
+        let mut loss = std::pin::pin!(state.radar_sources_lost(generation, batch));
         tokio::select! {
             biased;
             _ = &mut loss => panic!("loss must wait for publication"),
             _ = std::future::ready(()) => {}
         }
-        assert_ne!(state.radar.loss_revision.load(Ordering::Acquire), before);
+        assert_eq!(
+            state.radar.loss_revision.load(Ordering::Acquire),
+            before.wrapping_add(1)
+        );
         assert!(
             !selected(),
             "never reuse a known failed file while the DB is busy"
@@ -887,7 +901,6 @@ mod tests {
 
         // A fresh cache miss on another screen can invalidate a partial
         // assessment or just one of the alternatives behind a comparison.
-        let generation = state.plugins.provider_generation();
         let tag = evidence::source_tag("torbox", &hash);
         let partial = Assessment {
             state: State::Found,
