@@ -819,11 +819,22 @@ for (const homeFirst of [true, false]) for (const dated of [false, true]) {
   });
 }
 
+function socketShell() {
+  return shell(sam, undefined, class { readyState = 1; send() {} close() {} });
+}
+
+async function retrySocket({ brain, timers }) {
+  timers.get(brain._wsTimer).fn();
+  await flush();
+  brain.ws.onopen();
+  assert.equal(brain.wsConnected, true);
+}
+
 for (const surface of ["season", "Home movie card", "movie detail"]) {
   test(`after socket retry, a fresh ${surface} clears an accepted Stop without reviving older reads`, async () => {
     for (const homeFirst of [true, false]) {
-      const { start, brain, server, player, executeCommand, requests, timers, feeds } = shell(sam, undefined,
-        class { readyState = 1; send() {} close() {} });
+      const tv = socketShell();
+      const { start, brain, server, player, executeCommand, requests, feeds } = tv;
       const movie = surface !== "season";
       const unit = movie ? { media_id: "movie:42", season: null, episode: null } :
         { media_id: "anime:42", season: 1, episode: 1 };
@@ -869,11 +880,8 @@ for (const surface of ["season", "Home movie card", "movie detail"]) {
       const beforeRetry = read();
       snapshot = old.promise;
       const delayed = read();
-      timers.get(brain._wsTimer).fn();
-      await flush();
-      brain.ws.onopen();
+      await retrySocket(tv);
       assert.equal(brain.viewer, viewer);
-      assert.equal(brain.wsConnected, true);
       empty.resolve(response(detail(null)));
       assert.equal((await beforeRetry).position_secs, 315, "a request already in flight on reconnect cannot clear");
       await brain.searchRaw("Rewatch");
@@ -901,6 +909,164 @@ for (const surface of ["season", "Home movie card", "movie detail"]) {
     }
   });
 }
+
+for (const movie of [false, true]) for (const [delayed, legacy] of [
+  ["Stop receipt"], ["Stop receipt", true], ["Undo receipt"], ["detail read"], ["detail read", true],
+]) {
+  for (const clearFirst of [false, true]) {
+    const surface = movie ? "movie Home" : "season";
+    const order = clearFirst ? "after" : "before";
+    test(`reconnect clears ${surface} with ${delayed} ${order} the clear${legacy ? " (legacy Brain)" : ""}`, async () => {
+      const tv = socketShell();
+      const { start, brain, server, player, executeCommand, requests, feeds, actions } = tv;
+      const unit = movie ? { media_id: "movie:42", season: null, episode: null } :
+        { media_id: "anime:42", season: 1, episode: 1 };
+      const id = movie ? unit.media_id : "tv:42";
+      const undo = delayed === "Undo receipt", olderRead = delayed === "detail read";
+      const position = undo ? 540 : 315;
+      const progress = episodeReceipt(1, { ...unit, media_id: id, kind: movie ? "movie" : "anime",
+        duration_secs: 1200, position_secs: position, percent: position / 12, watched: false });
+      const ack = undo ? { media_id: id, restored_rows: 1, latest_progress: progress } :
+        { applied: true, receipt_at: legacy ? undefined : "2026-12-01T12:00:00Z" };
+      const old = Promise.withResolvers(), fresh = Promise.withResolvers();
+      const path = movie ? "media/movie%3A42" : "series/42/season/1";
+      let snapshot;
+      server.route = req => req.path === "progress" ? (olderRead ? response(ack) : old.promise) :
+        req.path === "history/restore" ? old.promise : (req.path === path || req.path === "home") && snapshot;
+      await start();
+      brain.ws.onopen();
+      const emit = event => brain.ws.onmessage({ data: JSON.stringify({ viewer_id: sam, ...event }) });
+      if (undo) {
+        emit({ type: "history_removed", media_id: unit.media_id });
+        executeCommand({ cmd: "restore_history", removal_id: "undo" });
+      } else {
+        await player.start({ mediaId: unit.media_id, season: unit.season, episode: unit.episode,
+          kind: progress.kind, playbackId: "rewatch", url: "https://video.test/rewatch" });
+        player.video.duration = 1200;
+        player.video.currentTime = position;
+        executeCommand({ cmd: "stop" });
+        assert.equal(requests("progress")[0].body.playback_stopped, true);
+      }
+      // Brain can broadcast a committed row well before the HTTP reply arrives.
+      if (!olderRead) emit({ type: "watch_progress", progress });
+      await flush();
+      const bookmark = () => movie ? brain.getIndexedMedia(id).progress : brain.getIndexedMedia("series:42").episodes[1][1];
+      assert.equal(bookmark().position_secs, position);
+      let prior, delayedBody = ack;
+      if (olderRead) {
+        snapshot = old.promise;
+        prior = movie ? brain.getMedia(id).then(card => card.progress) :
+          brain.getSeasonRaw(42, 1).then(raw => JSON.parse(raw).episodes[0].progress);
+        const newer = { ...progress, position_secs: 405, percent: 33.75, last_played: "2026-12-01T12:01:00Z" };
+        delayedBody = movie ? { id, progress: newer } : seasonRows(newer);
+      }
+      brain.ws.onclose(); // History is removed elsewhere while this TV misses broadcasts.
+      await retrySocket(tv);
+      snapshot = fresh.promise;
+      executeCommand(movie ? { cmd: "load_home" } : { cmd: "load_season", tmdb_id: 42, season: 1 });
+      const finishOld = () => old.resolve(response(delayedBody));
+      const clear = () => fresh.resolve(response(movie ?
+        { rails: [{ id: "warm-movies", items: [{ id, progress: null }] }] } : seasonRows(null)));
+      if (clearFirst) clear(); else finishOld();
+      await flush();
+      if (clearFirst) finishOld(); else clear();
+      await flush();
+      executeCommand({ cmd: "play_media", ...unit });
+      await flush();
+      assert.equal(requests("streams/play")[0].body.start_secs, 0);
+      assert.equal(bookmark(), null);
+      const payload = feeds.findLast(f => f.kind === (movie ? ABI.FeedKind.home : ABI.FeedKind.series)).data;
+      assert.equal(movie ? payload.rails[0].items[0].progress : payload.episodes[0].progress, null);
+      if (movie) assert.equal(JSON.parse(brain.getCachedHome()).rails[0].items[0].progress, null);
+      if (olderRead) assert.equal((await prior)?.position_secs, clearFirst ? undefined : 405);
+      if (undo) assert.equal(actions().find(a => a.action === "restore").ok, !clearFirst);
+    });
+  }
+}
+
+for (const offline of [true, false]) for (const homeFirst of [true, false]) {
+  test(`a new Stop ${offline ? "during" : "after"} retry survives overlapping Home (${homeFirst ? "Home" : "Stop"} first)`, async () => {
+    for (const receipt_at of [undefined, "2026-12-01T12:01:00.123457Z"]) {
+      const tv = socketShell();
+      const { start, brain, server, executeCommand, requests } = tv;
+      const id = "movie:42";
+      const stop = Promise.withResolvers(), home = Promise.withResolvers();
+      const rails = card => response({ rails: [{ id: "warm-movies", items: [card] }] });
+      await start();
+      brain.ws.onopen();
+      const progress = { media_id: id, position_secs: 315, last_played: "2026-12-01T12:01:00.123455Z" };
+      brain.ws.onmessage({ data: JSON.stringify({ type: "watch_progress", viewer_id: sam, progress }) });
+      await flush();
+      brain.ws.onclose();
+      if (!offline) await retrySocket(tv);
+      // A dated Stop can outrank an intervening seek. A legacy Stop can
+      // replace its original row even if a later read confirms that row.
+      const prior = receipt_at ? { ...progress, position_secs: 405, last_played: "2026-12-01T12:01:00.123456Z" } : progress;
+      server.route = req => req.path === "progress" ? stop.promise : req.path === "home" ? home.promise :
+        req.path === "media/movie%3A42" && response({ id, progress: prior });
+      const write = brain.postProgress({ media_id: id, position_secs: 98, playback_stopped: true, playback_id: "new" });
+      await brain.getMedia(id);
+      if (offline) await retrySocket(tv);
+      const read = brain.getHomeRaw();
+      const accept = async () => { stop.resolve(response({ applied: true, receipt_at })); await write; };
+      const stale = async () => { home.resolve(rails({ id, progress: null })); await read; };
+      if (homeFirst) { await stale(); await accept(); } else { await accept(); await stale(); }
+      server.route = req => req.path === "home" && rails({ id, title: "No progress field" });
+      await brain.getHomeRaw();
+      executeCommand({ cmd: "play_media", media_id: id });
+      await flush();
+      assert.equal(requests("streams/play")[0].body.start_secs, 98);
+    }
+  });
+}
+
+test("a detail started before Stop can show a newer seek without reviving the Stop after a clear", async () => {
+  const tv = socketShell();
+  const { brain, server, start } = tv;
+  const id = "movie:42";
+  const detail = Promise.withResolvers(), stop = Promise.withResolvers();
+  const progress = { media_id: id, position_secs: 315, last_played: "2026-12-01T12:01:00Z" };
+  server.route = req => req.path === "progress" ? stop.promise : req.path === "media/movie%3A42" && detail.promise;
+  await start();
+  brain.ws.onopen();
+  const prior = brain.getMedia(id);
+  const post = brain.postProgress({ ...progress, playback_id: "tv", playback_stopped: true });
+  brain.ws.onmessage({ data: JSON.stringify({ type: "watch_progress", viewer_id: sam, progress }) });
+  brain.ws.onclose();
+  await retrySocket(tv);
+  detail.resolve(response({ id, progress: { ...progress, position_secs: 405, last_played: "2026-12-01T12:02:00Z" } }));
+  assert.equal((await prior).progress.position_secs, 405);
+  server.route = req => req.path === "media/movie%3A42" && response({ id, progress: null });
+  assert.equal((await brain.getMedia(id)).progress, null);
+  stop.resolve(response({ applied: true, receipt_at: progress.last_played }));
+  await post;
+  assert.equal(brain.getIndexedMedia(id).progress, null);
+});
+
+test("a repeated season read confirms the bookmark or clear ahead of older conflicting reads", async () => {
+  // A season can normalize the same Brain timestamp to watched while
+  // another view reports it unwatched. Either view confirms the receipt.
+  for (const [cleared, first, second] of [[true], [false, false, false], [false, false, true], [false, true, false]]) {
+    const { start, brain, server } = shell(sam);
+    const progress = episodeReceipt(1, { duration_secs: 1200, position_secs: 315, percent: 26.25, watched: false });
+    const view = watched => cleared ? null : { ...progress, watched };
+    const kept = cleared ? null : view(first || second);
+    const old = Promise.withResolvers();
+    let snapshot = response(seasonRows(view(first)));
+    server.route = req => req.path === "progress" ? response({ applied: true, receipt_at: progress.last_played }) :
+      req.path === "series/42/season/1" && snapshot;
+    const read = () => brain.getSeasonRaw(42, 1).then(raw => JSON.parse(raw).episodes[0].progress);
+    await start();
+    await brain.postProgress({ ...progress, playback_id: "tv" });
+    assert.deepEqual(await read(), view(first));
+    snapshot = old.promise;
+    const pending = read();
+    snapshot = response(seasonRows(view(second)));
+    assert.deepEqual(await read(), kept, "the same timestamp keeps its watched normalization");
+    old.resolve(response(seasonRows(cleared ? progress : null)));
+    assert.deepEqual(await pending, kept);
+  }
+});
 
 for (const restore of ["Undo", "season refresh"]) {
   test(`a missed clear protects a later ${restore} and rewatch from older replies`, async () => {

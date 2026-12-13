@@ -678,13 +678,23 @@
     return row && { row: row };
   }
 
-  // A null row records a confirmed clear. An absent row keeps just the
-  // revision while a provisional position waits for a full receipt.
-  // Keep the last clear across Undo, which can restore an earlier clock.
-  function recordProgress(client, live, key, receipt) {
+  // Order snapshots by request start. An earlier request can still carry
+  // a newer Brain timestamp, but must never roll a live revision back.
+  // A later read can confirm the position without changing it.
+  function recordProgress(live, key, receipt, revision) {
     var previous = live[key];
-    receipt.revision = ++client._progressRevision;
-    receipt.cleared = receipt.row === null ? receipt.revision : previous && previous.cleared;
+    receipt.revision = previous ? Math.max(previous.revision, revision) : revision;
+    receipt.confirmed = previous ? Math.max(previous.confirmed, revision) : revision;
+    // A null row is a clear. An absent row is a provisional position.
+    // Retain the clear across Undo, which can restore an earlier clock.
+    receipt.cleared = previous && previous.cleared;
+    receipt.retired = previous && previous.retired;
+    if (receipt.row === null) {
+      receipt.cleared = revision;
+      if (previous && previous.row !== null) {
+        receipt.retired = { revision: previous.revision, at: previous.row && previous.row.last_played };
+      }
+    }
     live[key] = receipt;
   }
 
@@ -704,6 +714,10 @@
     return subMillis(a) - subMillis(b);
   }
 
+  function sameDatedReceipt(a, b) {
+    return a && b && compareReceiptTimes(a.last_played, b.last_played) === 0;
+  }
+
   // A legacy acknowledgement is strictly after the receipt it replaced,
   // but has no timestamp of its own. Keep that bound off the wire. Only
   // two projections of the same dated receipt can tie on completion (a
@@ -715,8 +729,19 @@
     return (next.row.watched ? 1 : 0) - (current.row.watched ? 1 : 0);
   }
 
+  // Brain broadcasts before replying to Stop and Undo. A clear retires
+  // that receipt but a newer Stop may still be in flight. Without a
+  // server clock, check whether the cleared row changed during the POST.
+  function replyWasCleared(live, progress, sent, at) {
+    var unit = live && progress && live[progressUnit(progress.season, progress.episode)];
+    var retired = unit && unit.retired;
+    if (!retired || sent >= retired.revision) return false;
+    var order = compareReceiptTimes(at, retired.at);
+    return !isFinite(order) || order <= 0;
+  }
+
   BrainClient.prototype._progressRead = function (source, workId) {
-    var read = { revision: this._progressRevision, source: source, workId: workId };
+    var read = { revision: ++this._progressRevision, source: source, workId: workId };
     var self = this;
     return this.forViewer(function (raw) { return self._indexMediaFromRaw(raw, read); });
   };
@@ -731,8 +756,10 @@
     var current = live[key];
     var edit = progressEdit(live, season, episode);
     var authoritative = read && (read.source === "home" || read.source === "detail");
-    var boundary = current && (incoming === null ? current.revision : current.cleared);
-    if ((boundary && (!read || read.revision < boundary)) || (edit && read && read.revision < edit.revision)) {
+    var boundary = current && (incoming === null ? current.confirmed : current.cleared);
+    if ((boundary && (!read || read.revision < boundary)) ||
+        (current && incoming === null && (!authoritative || read.revision < this._wsOpenRevision)) ||
+        (edit && read && read.revision < edit.revision)) {
       return current && current.row !== undefined ? current.row : indexedPosition(live, season, episode);
     }
     if (edit && read) {
@@ -741,27 +768,30 @@
       if (read.source === "detail" || !incoming || compareReceiptTimes(incoming.last_played, edit.clearedAt) > 0) edit.pending = false;
       if (edit.pending && !(current && current.row)) return null;
     }
+    // A removal missed on the socket has no receipt time. Only explicit
+    // nulls from live Home or detail requests started after the last
+    // connection can clear a bookmark, including a provisional one.
+    if (current && incoming === null) {
+      if (current.row !== null) this.clearCachedHome();
+      recordProgress(live, key, { row: null }, read.revision);
+      return null;
+    }
     var next = incoming && { row: incoming };
     if (!current || !current.row) {
       if (current && current.row === null && !authoritative) return null;
       var stored = progressReceipt(live, season, episode);
       if (next && stored && compareProgress(stored, next) > 0) return stored.row;
       if (current && next && authoritative) {
-        recordProgress(this, live, key, isFinite(Date.parse(receiptTime(next))) ? next : {});
+        recordProgress(live, key, isFinite(Date.parse(receiptTime(next))) ? next : {}, read.revision);
       }
       return incoming;
     }
-    // A removal missed on the socket has no receipt time. Only live Home
-    // (keyed by Brain's committed revision) and detail reads begun after
-    // this receipt and the last connection can establish an explicit null.
-    // Record the observation separately from edits so pending writes survive.
-    if (incoming === null && authoritative && read.revision >= this._wsOpenRevision) {
-      recordProgress(this, live, key, { row: null });
-      this.clearCachedHome();
-      return null;
-    }
+    // A fresh read confirms this receipt even if another projection
+    // already normalized the same timestamp to watched.
+    var same = sameDatedReceipt(incoming, current.row);
+    if (same && authoritative) current.confirmed = Math.max(current.confirmed, read.revision);
     if (next && compareProgress(next, current) > 0) {
-      recordProgress(this, live, key, next);
+      recordProgress(live, key, next, read && !same ? read.revision : current.revision);
       return incoming;
     }
     return current.row;
@@ -839,14 +869,17 @@
       var prior = receiptTime(previous);
       if (isFinite(Date.parse(prior))) next.after = prior;
     }
+    // Receiving the same dated write twice cannot move it past a
+    // read already in flight. Keep a stronger watched projection.
+    var echo = current && current.revision && sameDatedReceipt(progress, current.row);
     if (current) {
       var order = compareProgress(next, current);
-      if (order < 0) return;
+      if (order < 0 || (echo && order === 0)) return;
       // Without comparable dates a delayed POST cannot displace a row
       // that changed while the write was in flight.
       if (source === "local" && !isFinite(order) && (!previous || current.row !== previous.row)) return;
     }
-    recordProgress(this, live, key, next);
+    recordProgress(live, key, next, echo ? current.revision : ++this._progressRevision);
     var edit = progressEdit(live, progress.season, progress.episode);
     if (edit && edit.awaitingProgress) {
       // Undo on another screen broadcasts just the latest restored row.
@@ -1525,12 +1558,14 @@
   };
 
   BrainClient.prototype.getSeriesRaw = function (tmdbId) {
-    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId))).then(this._progressRead("detail"));
+    var index = this._progressRead("detail");
+    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId))).then(index);
   };
 
   BrainClient.prototype.getSeasonRaw = function (tmdbId, season) {
+    var index = this._progressRead("detail");
     return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId)) + "/season/" +
-      encodeURIComponent(String(season))).then(this._progressRead("detail"));
+      encodeURIComponent(String(season))).then(index);
   };
 
   BrainClient.prototype._fetchAllWorkUnits = function (workId, expectedTotal) {
@@ -1613,7 +1648,8 @@
 
   // `signal` (optional AbortSignal) lets the caller drop a superseded query mid-flight.
   BrainClient.prototype.searchRaw = function (query, signal) {
-    return this.requestRaw("/api/v1/search?q=" + encodeURIComponent(query), { signal: signal }).then(this._progressRead());
+    var index = this._progressRead();
+    return this.requestRaw("/api/v1/search?q=" + encodeURIComponent(query), { signal: signal }).then(index);
   };
 
   BrainClient.prototype.recallRaw = function (query, signal) {
@@ -1622,7 +1658,7 @@
 
   BrainClient.prototype.getMedia = function (mediaId) {
     var self = this;
-    var read = { revision: this._progressRevision, source: "detail" };
+    var read = { revision: ++this._progressRevision, source: "detail" };
     return this.requestJson("/api/v1/media/" + encodeURIComponent(mediaId)).then(this.forViewer(function (data) {
       var item = (data && (data.item || data.media)) || data;
       self._indexMediaItem(item, read);
@@ -1708,7 +1744,8 @@
         var edit = progressEdit(live, progress && progress.season, progress && progress.episode);
         // Its own broadcast may arrive first. Only a subsequent edit
         // supersedes this Undo, for both the resume cache and Zig.
-        if (edit && edit.written > revision) return { ok: false };
+        if ((edit && edit.written > revision) ||
+            replyWasCleared(live, progress, revision, progress && progress.last_played)) return { ok: false };
         self.indexProgress(progress);
       }
       return result;
@@ -1828,6 +1865,7 @@
     if (viewer.id) body.viewer_id = viewer.id;
     var key = self._progressTitle(body.media_id);
     var previous = progressReceipt(self._liveProgress[key], body.season, body.episode);
+    var revision = self._progressRevision;
     if (viewer === self.viewer && viewer.id !== "guest") self._pendingProgress[key] = body;
     return this.requestJson("/api/v1/progress", {
       viewer: viewer,
@@ -1840,7 +1878,7 @@
       // Stop requests Home concurrently and either response can arrive first.
       if (viewer !== self.viewer || self._pendingProgress[key] !== body) return ack;
       delete self._pendingProgress[key];
-      if (ack && ack.applied === true) {
+      if (ack && ack.applied === true && !replyWasCleared(self._liveProgress[key], body, revision, ack.receipt_at)) {
         self.indexProgress({ media_id: body.media_id, season: body.season, episode: body.episode,
           kind: body.kind, title: body.title, duration_secs: body.duration_secs,
           last_played: isFinite(Date.parse(ack.receipt_at)) ? ack.receipt_at : undefined,
