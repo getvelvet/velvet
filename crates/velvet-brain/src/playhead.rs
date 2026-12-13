@@ -1097,7 +1097,9 @@ pub(crate) async fn progress(
         };
     match outcome {
         FenceOutcome::Applied {
-            changed, progress, ..
+            changed,
+            progress,
+            playhead,
         } => {
             if defer_ledger
                 && let Some((tmdb_id, season)) = target
@@ -1169,7 +1171,12 @@ pub(crate) async fn progress(
                     crate::series::rebuild_air_ledger(&state, tmdb_id, season).await;
                 });
             }
-            ok_reply(true, None, None).into_response()
+            // The transaction can advance the lease clock past a stored
+            // bookmark. Return that exact receipt, never the device clock.
+            let receipt = playhead
+                .and_then(|lease| lease.receipt_at)
+                .map(|at| ("receipt_at", json!(at)));
+            ok_reply(true, None, receipt).into_response()
         }
         FenceOutcome::Superseded { current } => ok_reply(
             false,
@@ -1503,6 +1510,54 @@ pub(crate) async fn source_subtitles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn progress_reply_uses_the_committed_lease_receipt() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let report: ProgressReport = serde_json::from_value(json!({
+            "media_id": "movie:42", "kind": "movie", "title": "Rewatch",
+            "position_secs": 315.0, "duration_secs": 1200.0, "percent": 26.25,
+            "watched": false, "last_played": "2000-01-01T00:00:00Z",
+            "playback_id": "rewatch", "event_seq": 1, "playback_stopped": true
+        }))
+        .unwrap();
+        // A skewed older bookmark forces the transaction to move the
+        // receipt past both the incoming device time and the wall clock.
+        let mut previous = report.progress.clone();
+        previous.last_played = chrono::Utc::now() + chrono::Duration::days(1);
+        previous.watched = true;
+        state.db.upsert_watch_progress(&previous).await.unwrap();
+        let response = progress(
+            State(state.clone()),
+            None,
+            None,
+            HeaderMap::new(),
+            Json(report),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        let stored = state
+            .db
+            .watch_progress("movie:42", None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let lease = state
+            .db
+            .playhead_by_playback("rewatch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["applied"], true);
+        assert!(stored.last_played > previous.last_played);
+        assert_eq!(reply["receipt_at"], json!(stored.last_played));
+        assert_eq!(lease.receipt_at, Some(stored.last_played));
+        assert_ne!(lease.receipt_at, lease.client_played_at);
+    }
 
     #[tokio::test]
     async fn a_restarted_brain_wont_adopt_headerless_guest_progress_into_the_default() {

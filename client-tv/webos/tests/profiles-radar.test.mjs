@@ -746,6 +746,110 @@ test("a confirmed local rewatch can resume before the socket echoes its new rece
   }
 });
 
+for (const homeFirst of [true, false]) for (const dated of [false, true]) {
+  test(`Stop during a rewatch keeps the accepted bookmark (${homeFirst ? "Home" : "POST"} first, ${dated ? "dated" : "legacy"} reply)`, async () => {
+    const aliases = ["anime:42", "series:42", "tv:42"];
+    for (const id of [...aliases, "movie:42"]) for (const homeId of id === "movie:42" ? [id] : aliases) {
+      const { start, brain, server, player, handleWsEvent, executeCommand, requests } = shell(sam);
+      const movie = id === "movie:42";
+      const unit = { media_id: id, season: movie ? null : 1, episode: movie ? null : 1 };
+      const old = episodeReceipt(1, { ...unit, kind: movie ? "movie" : "anime", duration_secs: 1200,
+        position_secs: 1068, percent: 89, watched: movie });
+      const complete = { ...old, media_id: homeId, watched: true };
+      const home = Promise.withResolvers(), stop = Promise.withResolvers();
+      await start();
+      await player.start({ mediaId: id, kind: old.kind, season: unit.season, episode: unit.episode,
+        playbackId: "rewatch", url: "https://video.test/rewatch" });
+      server.route = req => req.path === "progress" ? stop.promise : req.path === "home" ? home.promise :
+        req.path === "series/42/season/1" && response(seasonRows(complete));
+      handleWsEvent({ type: "watch_progress", viewer_id: sam, progress: old });
+      if (!movie) await brain.getSeasonRaw(42, 1); // Anime normalizes the same 89% receipt to watched.
+      const bookmark = () => movie ? brain.getIndexedMedia(id).progress : brain.getIndexedMedia(homeId).episodes[1][1];
+      assert.equal(bookmark().watched, true);
+      player.video.duration = 1200;
+      player.video.currentTime = 315;
+      const homes = requests("home").length;
+      executeCommand({ cmd: "stop" });
+      await flush();
+      assert.equal(requests("progress")[0].body.playback_stopped, true);
+      assert.equal(requests("home").length, homes + 1, "Stop refreshes Home before the POST settles");
+      const resolveHome = () => home.resolve(response({ rails: [{ id: "history", items: [{ id: homeId, progress: complete }] }] }));
+      const receipt_at = dated ? "2026-12-01T12:01:00Z" : undefined;
+      const accept = () => stop.resolve(response({ applied: true, receipt_at }));
+      if (homeFirst) resolveHome(); else accept();
+      await flush();
+      if (homeFirst && !movie) await brain.getSeasonRaw(42, 1);
+      if (homeFirst) accept(); else resolveHome();
+      await flush();
+      assert.equal(bookmark().position_secs, 315, id + " via " + homeId);
+      assert.equal(bookmark().last_played, receipt_at, "never publish the TV clock or the previous completion's time");
+      if (!movie) assert.equal(JSON.parse(await brain.getSeasonRaw(42, 1)).episodes[0].progress.position_secs, 315);
+      executeCommand({ cmd: "play_media", ...unit });
+      await flush();
+      assert.equal(requests("streams/play")[0].body.start_secs, 315, id + " via " + homeId);
+      assert.equal(JSON.parse(brain.getCachedHome()).rails[0].items[0].progress.position_secs, 315);
+    }
+  });
+}
+
+test("Brain's receipt orders a Stop against concurrent season reads and socket updates, even with a skewed TV clock", async () => {
+  const at = "2026-12-01T12:01:00.123456Z";
+  for (const replyFirst of [true, false]) for (const socket of [true, false]) {
+    for (const [receipt_at, incoming, expected] of [
+      [at, "2026-12-01T12:01:00.123455Z", 315],
+      [at, "2026-12-01T12:01:00.123457Z", 45],
+      [undefined, "2026-12-01T12:02:00Z", 45],
+    ]) {
+      const { start, brain, server, handleWsEvent } = shell(sam);
+      const stop = Promise.withResolvers();
+      let row = episodeReceipt(1, { duration_secs: 1200, position_secs: 1200 });
+      await start();
+      server.route = req => req.path === "progress" ? stop.promise :
+        req.path === "series/42/season/1" && response(seasonRows(row));
+      await brain.getSeasonRaw(42, 1);
+      const post = brain.postProgress({ ...row, media_id: "anime:42", position_secs: 315, percent: 26,
+        watched: false, playback_id: "rewatch", last_played: "2099-01-01T00:00:00Z" });
+      row = { ...row, position_secs: 45, percent: 4, watched: false, last_played: incoming };
+      const accept = async () => { stop.resolve(response({ applied: true, receipt_at })); await post; };
+      if (replyFirst) await accept();
+      if (socket) handleWsEvent({ type: "watch_progress", viewer_id: sam, progress: row });
+      else await brain.getSeasonRaw(42, 1);
+      if (!replyFirst) await accept();
+      const result = brain.getIndexedMedia("tv:42").episodes[1][1];
+      assert.equal(result.position_secs, expected, JSON.stringify({ replyFirst, socket, receipt_at, incoming }));
+      assert.equal(result.last_played, expected === 315 ? at : incoming);
+    }
+  }
+});
+
+test("a clear or Undo supersedes only the affected Stop in either reply order", async () => {
+  for (const replyFirst of [true, false]) for (const [edit, expected] of [
+    ["unmark", undefined], ["remove", undefined], ["undo", 54], ["other episode", 315],
+  ]) {
+    const { start, brain, server, handleWsEvent } = shell(sam);
+    const stop = Promise.withResolvers();
+    const restored = episodeReceipt(1, { duration_secs: 1200, position_secs: 54, percent: 4.5, watched: false });
+    await start();
+    server.route = req => req.path === "progress" ? stop.promise : req.path === "history/restore" &&
+      response({ media_id: "tv:42", restored_rows: 1, latest_progress: restored });
+    const post = brain.postProgress({ ...restored, media_id: "anime:42",
+      playback_id: "rewatch", position_secs: 315, percent: 26.25 });
+    const accept = async () => {
+      stop.resolve(response({ applied: true, receipt_at: "2026-12-01T12:01:00Z" }));
+      await post;
+    };
+    if (replyFirst) await accept();
+    if (edit === "unmark" || edit === "other episode") {
+      handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "tv:42",
+        scope: "episode", season: 1, episode: edit === "unmark" ? 1 : 2, watched: false });
+    } else handleWsEvent({ type: "history_removed", viewer_id: sam, media_id: "tv:42" });
+    if (edit === "undo") await brain.restoreHistory("undo");
+    if (!replyFirst) await accept();
+    const row = brain.getIndexedMedia("series:42")?.episodes?.[1]?.[1];
+    assert.equal(row?.position_secs, expected, edit);
+  }
+});
+
 test("Undo succeeds when its original removal echo follows the HTTP response", async () => {
   for (const receiptFirst of [true, false]) {
     const { start, brain, server, handleWsEvent, executeCommand, actions } = shell(sam);

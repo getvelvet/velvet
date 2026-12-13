@@ -669,12 +669,38 @@
     return edits && (edits[progressUnit(season, episode)] || edits[progressUnit(season, null)] || edits["*/*"]);
   }
 
-  // A season response can normalize the very same receipt as completed
-  // (notably anime at 88%). A repeated phone event must not undo that.
-  function supersedesProgress(next, current) {
-    var a = Date.parse(next.last_played);
-    var b = Date.parse(current.last_played);
-    return a > b || (a === b && next.watched && !current.watched);
+  function progressReceipt(live, season, episode) {
+    var receipt = live && live[progressUnit(season, episode)];
+    if (receipt) return receipt;
+    var row = indexedPosition(live, season, episode);
+    return row && { row: row };
+  }
+
+  function receiptTime(receipt) {
+    return receipt && (receipt.after || receipt.row.last_played);
+  }
+
+  // Date.parse handles offsets but truncates Brain's RFC 3339 fractions
+  // to milliseconds. Distinct writes can still arrive in that interval.
+  function compareReceiptTimes(a, b) {
+    var delta = Date.parse(a) - Date.parse(b);
+    if (delta !== 0 || a === b) return delta;
+    function subMillis(value) {
+      var fraction = /\.(\d+)/.exec(value);
+      return fraction ? Number((fraction[1] + "000000000").slice(3, 9)) : 0;
+    }
+    return subMillis(a) - subMillis(b);
+  }
+
+  // A legacy acknowledgement is strictly after the receipt it replaced,
+  // but has no timestamp of its own. Keep that bound off the wire. Only
+  // two projections of the same dated receipt can tie on completion (a
+  // season can normalize anime to watched at 88% before a phone does).
+  function compareProgress(next, current) {
+    var delta = compareReceiptTimes(receiptTime(next), receiptTime(current));
+    if (delta !== 0) return delta; // NaN when either receipt is undated.
+    if (next.after || current.after) return (next.after ? 1 : 0) - (current.after ? 1 : 0);
+    return (next.row.watched ? 1 : 0) - (current.row.watched ? 1 : 0);
   }
 
   BrainClient.prototype._progressRead = function (detail, workId) {
@@ -696,22 +722,23 @@
       if (read.revision < edit.revision) {
         // This read began before a mark, removal or Undo. Keep the current
         // row, including one already restored by a newer season response.
-        return current || indexedPosition(live, season, episode);
+        return current ? current.row : indexedPosition(live, season, episode);
       }
       // An aggregate rail can still be stale after a removal. A fresh
       // detail read or the next live receipt reconciles the affected scope.
-      if (read.detail || !incoming || Date.parse(incoming.last_played) > edit.clearedAt) edit.pending = false;
+      if (read.detail || !incoming || compareReceiptTimes(incoming.last_played, edit.clearedAt) > 0) edit.pending = false;
       if (edit.pending && !current) return null;
     }
-    if (current === undefined) {
-      var stored = indexedPosition(live, season, episode);
-      return incoming && stored && supersedesProgress(stored, incoming) ? stored : incoming;
+    var next = incoming && { row: incoming };
+    if (!current) {
+      var stored = progressReceipt(live, season, episode);
+      return next && stored && compareProgress(stored, next) > 0 ? stored.row : incoming;
     }
-    if (incoming && supersedesProgress(incoming, current)) {
-      live[key] = incoming;
+    if (next && compareProgress(next, current) > 0) {
+      live[key] = next;
       return incoming;
     }
-    return current;
+    return current.row;
   };
 
   BrainClient.prototype._indexMediaItem = function (item, read) {
@@ -721,7 +748,6 @@
       var owner = incoming && /^(?:al|work):/.test(incoming.media_id) ? incoming.media_id : item.id;
       var id = this._progressTitle(owner);
       item.progress = this._snapshotProgress(owner, incoming && incoming.season, incoming && incoming.episode, incoming, read);
-      delete this._pendingProgress[id];
       if (item.progress || this._liveProgress[id]) {
         var live = this._liveProgress[id] || (this._liveProgress[id] = Object.create(null));
         live.progress = item.progress;
@@ -756,8 +782,6 @@
   BrainClient.prototype.indexEpisode = function (mediaId, season, episode, progress) {
     if (!mediaId || season == null || episode == null) return;
     var id = this._progressTitle(mediaId);
-    var pending = this._pendingProgress[id];
-    if (pending && pending.season === season && pending.episode === episode) delete this._pendingProgress[id];
     var live = this._liveProgress[id] || (this._liveProgress[id] = Object.create(null));
     var episodes = live.episodes || (live.episodes = Object.create(null));
     if (!episodes[season]) episodes[season] = Object.create(null);
@@ -765,17 +789,31 @@
     if (live.progress && live.progress.season === season && live.progress.episode === episode) live.progress = progress || null;
   };
 
-  BrainClient.prototype.indexProgress = function (progress, provisional) {
+  BrainClient.prototype.indexProgress = function (progress, source, previous) {
     if (!progress || !progress.media_id || this.viewer.id === "guest") return;
     var id = this._progressTitle(progress.media_id);
     var key = progressUnit(progress.season, progress.episode);
     var live = this._liveProgress[id] || (this._liveProgress[id] = Object.create(null));
-    var current = live[key] || indexedPosition(live, progress.season, progress.episode);
+    var current = progressReceipt(live, progress.season, progress.episode);
     // Catch supplies only a position. It cannot reopen a completed
     // episode already confirmed by a timestamped season receipt. A later
     // dated playback report can still establish a genuine rewatch.
-    if (provisional === "catch" && current && current.watched && isFinite(Date.parse(current.last_played))) return;
-    if (current && supersedesProgress(current, progress)) return;
+    if (source === "catch") {
+      delete this._pendingProgress[id];
+      if (current && current.row.watched && isFinite(Date.parse(receiptTime(current)))) return;
+    }
+    var next = { row: progress };
+    if (source === "local" && !progress.last_played) {
+      var prior = receiptTime(previous);
+      if (isFinite(Date.parse(prior))) next.after = prior;
+    }
+    if (current) {
+      var order = compareProgress(next, current);
+      if (order < 0) return;
+      // Without comparable dates a delayed POST cannot displace a row
+      // that changed while the write was in flight.
+      if (source === "local" && !isFinite(order) && (!previous || current.row !== previous.row)) return;
+    }
     var edit = progressEdit(live, progress.season, progress.episode);
     if (edit && edit.awaitingProgress) {
       // Undo on another screen broadcasts just the latest restored row.
@@ -784,11 +822,11 @@
       edit.awaitingProgress = false;
       edit.revision = ++this._progressRevision;
     }
-    // Catch and a local HTTP acknowledgement lack Brain's receipt time.
-    // They seed Resume but a later Home can still supply the missing update.
-    live[key] = progress;
+    live[key] = next;
     this._indexMediaItem({ id: progress.media_id, progress: progress });
-    if (provisional) delete live[key];
+    // Position-only Catch, a representative mark and an acknowledgement
+    // with no clock or lower bound can be filled in by a fresh snapshot.
+    if (source === "catch" || source === "mark" || (source === "local" && !receiptTime(next))) delete live[key];
   };
 
   BrainClient.prototype.watchedChanged = function (event) {
@@ -797,13 +835,17 @@
     var season = event.scope === "title" ? null : event.season;
     var episode = event.scope === "season" || event.scope === "title" ? null : event.episode;
     var live = this._liveProgress[this._progressTitle(event.media_id)];
-    var marked = live && live[progressUnit(event.season, event.episode)];
+    var receipt = live && live[progressUnit(event.season, event.episode)];
+    var marked = receipt && receipt.row;
     this.clearProgress(event.media_id, season, episode, event.watched, marked && marked.last_played);
     if (event.watched && marked && marked.watched) this.indexProgress(marked, "mark");
   };
 
   BrainClient.prototype.clearProgress = function (mediaId, season, episode, watched, lastPlayed) {
     if (!mediaId || this.viewer.id === "guest") return;
+    function affected(row) {
+      return row && (season == null || (row.season === season && (episode == null || row.episode === episode)));
+    }
     var id = this._progressTitle(mediaId);
     var live = this._liveProgress[id];
     if (!live || season == null) live = this._liveProgress[id] = Object.create(null);
@@ -816,11 +858,10 @@
     delete live[key];
     var revision = ++this._progressRevision;
     edits[key] = { revision: revision, written: revision, pending: !watched,
-      awaitingProgress: !watched, clearedAt: Date.parse(lastPlayed) };
+      awaitingProgress: !watched, clearedAt: lastPlayed };
     this.clearCachedHome();
-    delete this._pendingProgress[id];
-    var p = live.progress;
-    if (p && season === p.season && (episode == null || episode === p.episode)) live.progress = null;
+    if (affected(this._pendingProgress[id])) delete this._pendingProgress[id];
+    if (affected(live.progress)) live.progress = null;
     if (season != null && episode == null && live.episodes) delete live.episodes[season];
     if (episode != null) this.indexEpisode(mediaId, season, episode, null);
     return edits[key];
@@ -1749,6 +1790,7 @@
     });
     if (viewer.id) body.viewer_id = viewer.id;
     var key = self._progressTitle(body.media_id);
+    var previous = progressReceipt(self._liveProgress[key], body.season, body.episode);
     if (viewer === self.viewer && viewer.id !== "guest") self._pendingProgress[key] = body;
     return this.requestJson("/api/v1/progress", {
       viewer: viewer,
@@ -1757,13 +1799,15 @@
       body: JSON.stringify(body),
       keepalive: !!keepalive
     }).catch(function () { return null; }).then(function (ack) {
-      // A superseded or out-of-order report still returns HTTP 200. Even
-      // an accepted reply can arrive after a newer Home or socket receipt.
+      // A later report, edit or handoff retires this write. Reads don't:
+      // Stop requests Home concurrently and either response can arrive first.
       if (viewer !== self.viewer || self._pendingProgress[key] !== body) return ack;
       delete self._pendingProgress[key];
       if (ack && ack.applied === true) {
         self.indexProgress({ media_id: body.media_id, season: body.season, episode: body.episode,
-          position_secs: body.position_secs, percent: body.percent, watched: body.watched }, "local");
+          kind: body.kind, title: body.title, duration_secs: body.duration_secs,
+          last_played: isFinite(Date.parse(ack.receipt_at)) ? ack.receipt_at : undefined,
+          position_secs: body.position_secs, percent: body.percent, watched: body.watched }, "local", previous);
       }
       return ack;
     });
