@@ -2719,6 +2719,17 @@ impl BrainState {
                 &check,
             );
         }
+        if response.candidates.is_empty()
+            && planning != season::Mode::Off
+            && priority == preflight::budget::Priority::Interactive
+        {
+            let retained = self.retained_adapter_candidates(&request).await?;
+            if !retained.is_empty() {
+                response.candidates = retained;
+                response.auto_play = None;
+                response.auto_fallback_indices = Some(Vec::new());
+            }
+        }
         Ok(response)
     }
 

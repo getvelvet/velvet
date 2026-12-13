@@ -916,6 +916,8 @@ async fn jellyfin_single_item_over_cap_returns_422_preserves_snapshot_and_report
         1,
         "failed TooLarge sync must preserve prior snapshot"
     );
+    assert!(resolved.auto_play.is_none());
+    assert_eq!(resolved.auto_fallback_indices, Some(Vec::new()));
 
     // Diagnostics probe=0: Invalid (NOT Unreachable), problem mentions "size cap".
     let diag0 = get_diagnostics(&brain, false).await;

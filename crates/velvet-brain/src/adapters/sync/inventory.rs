@@ -122,9 +122,16 @@ impl<'a> Publication<'a> {
         }
     }
 
-    pub(super) async fn failure(self, status: &str, message: &str) {
+    pub(super) async fn failure(self, status: &str, message: &str, catalog_only: bool) {
         let lock = self.state.adapters.publish_lock(self.id);
         let _guard = lock.lock().await;
+        // An identity, configuration or reachability failure revokes a prior
+        // opportunity to retry. Later failed scans cannot bring it back.
+        let had_inventory =
+            !self.previous.0.is_empty() || self.runtime.manual_retry.load(Ordering::Acquire);
+        if !catalog_only {
+            self.runtime.manual_retry.store(false, Ordering::Release);
+        }
         if self.live()
             && self
                 .state
@@ -138,6 +145,9 @@ impl<'a> Publication<'a> {
                 .await
                 .is_ok()
         {
+            self.runtime
+                .manual_retry
+                .store(catalog_only && had_inventory, Ordering::Release);
             self.committed(Arc::default()).await;
         }
     }
@@ -170,6 +180,7 @@ impl<'a> Publication<'a> {
         } else {
             Arc::clone(&self.previous)
         };
+        self.runtime.manual_retry.store(false, Ordering::Release);
         self.committed(next).await;
         Ok(())
     }

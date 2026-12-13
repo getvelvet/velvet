@@ -869,6 +869,45 @@ async fn jellyfin_full_e2e_sync_resolve_range_play_security_and_scrobble() {
         1,
         "failed sync must preserve previously published inventory"
     );
+    assert!(still_there.auto_play.is_none());
+    assert_eq!(still_there.auto_fallback_indices, Some(Vec::new()));
+    let retry = &still_there.candidates[0];
+    assert_eq!(retry.id, cand.id);
+    assert_eq!(retry.score, 0);
+    assert!(
+        retry
+            .veto_line
+            .as_deref()
+            .is_some_and(|line| line.contains("manually"))
+    );
+    // A prepared automatic choice from before the failed scan must be
+    // rejected. An explicit selection still goes through the normal grant.
+    for manual in [false, true] {
+        let reply = brain
+            .client
+            .post(format!("{}/api/v1/streams/play", brain.base_url))
+            .json(&json!({ "media_id": "movie:693134", "stream_id": retry.id,
+                "candidate": retry, "manual_choice": manual }))
+            .send()
+            .await
+            .unwrap();
+        if !manual {
+            assert_eq!(reply.status(), StatusCode::GONE);
+            continue;
+        }
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body: Value = reply.json().await.unwrap();
+        let url = body["direct_url"].as_str().unwrap();
+        assert_eq!(
+            brain.client.head(url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        brain.state.adapters.bump_generation("home-jf");
+        assert_eq!(
+            brain.client.head(url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
 }
 
 // ===========================================================================

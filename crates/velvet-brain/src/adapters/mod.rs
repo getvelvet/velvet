@@ -12,7 +12,7 @@ pub mod xml;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -322,6 +322,9 @@ struct AdapterRuntime {
     generation: AtomicU64,
     /// Last committed playable inventory for this particular server scope.
     inventory: Mutex<Option<Arc<sync::Snapshot>>>,
+    /// An otherwise empty picker can offer the previous snapshot after a
+    /// catalog-only failure. Never survives a new server/account runtime.
+    manual_retry: AtomicBool,
 }
 
 /// Brain-owned registry, ticket issuer, HTTP transport, sync coordinator, and
@@ -457,6 +460,7 @@ impl AdaptersService {
                         scope_key,
                         generation: AtomicU64::new(self.alloc_generation()),
                         inventory: Mutex::default(),
+                        manual_retry: AtomicBool::new(false),
                     })
                 }
             } else {
@@ -466,6 +470,7 @@ impl AdaptersService {
                     scope_key,
                     generation: AtomicU64::new(self.alloc_generation()),
                     inventory: Mutex::default(),
+                    manual_retry: AtomicBool::new(false),
                 })
             };
             next.insert(id.clone(), runtime);
@@ -504,6 +509,15 @@ impl AdaptersService {
     fn available_runtime(&self, scope: &AdapterScope) -> Option<Arc<AdapterRuntime>> {
         let runtime = self.enabled_runtime(&scope.adapter_id)?;
         (scope.status == "ok" && scope.scope_key == runtime.scope_key).then_some(runtime)
+    }
+
+    fn retry_runtime(&self, scope: &AdapterScope) -> Option<Arc<AdapterRuntime>> {
+        let runtime = self.enabled_runtime(&scope.adapter_id)?;
+        (matches!(scope.status.as_str(), "invalid" | "unreachable")
+            && scope.scope_key == runtime.scope_key
+            && scope.last_sync_at.is_some()
+            && runtime.manual_retry.load(Ordering::Acquire))
+        .then_some(runtime)
     }
 
     pub(crate) async fn available_inventory(
@@ -669,6 +683,15 @@ impl AdaptersService {
         db: &VelvetDb,
         variant_uid: &str,
     ) -> Result<Option<Arc<AdapterSource>>> {
+        self.load_selection(db, variant_uid, false).await
+    }
+
+    pub(crate) async fn load_selection(
+        &self,
+        db: &VelvetDb,
+        variant_uid: &str,
+        manual: bool,
+    ) -> Result<Option<Arc<AdapterSource>>> {
         let Some(row) = db.adapter_variant(variant_uid).await? else {
             return Ok(None);
         };
@@ -676,7 +699,15 @@ impl AdaptersService {
         let Some(runtime) = db
             .adapter_scope(&row.variant.adapter_id)
             .await?
-            .and_then(|scope| self.available_runtime(&scope))
+            .and_then(|scope| {
+                self.available_runtime(&scope).or_else(|| {
+                    if manual {
+                        self.retry_runtime(&scope)
+                    } else {
+                        None
+                    }
+                })
+            })
         else {
             return Ok(None);
         };
@@ -1126,6 +1157,33 @@ impl BrainState {
         &self,
         req: &StreamResolveRequest,
     ) -> Result<Vec<StreamCandidate>> {
+        self.candidates_from_inventory(req, false).await
+    }
+
+    /// Only for an otherwise empty interactive picker, after automatic
+    /// selection and all retry plans have finished.
+    pub(crate) async fn retained_adapter_candidates(
+        &self,
+        req: &StreamResolveRequest,
+    ) -> Result<Vec<StreamCandidate>> {
+        if !self
+            .adapters
+            .runtimes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|rt| rt.manual_retry.load(Ordering::Acquire))
+        {
+            return Ok(Vec::new());
+        }
+        self.candidates_from_inventory(req, true).await
+    }
+
+    async fn candidates_from_inventory(
+        &self,
+        req: &StreamResolveRequest,
+        retained: bool,
+    ) -> Result<Vec<StreamCandidate>> {
         if !self.adapters.has_enabled_adapters() || crate::local::file_id(&req.media_id).is_some() {
             return Ok(Vec::new());
         }
@@ -1158,14 +1216,31 @@ impl BrainState {
             });
             rows
         };
-        let active = self.adapters.available_inventory(&self.db).await?;
+        let active = if retained {
+            self.db
+                .adapter_scopes()
+                .await?
+                .into_iter()
+                .filter_map(|scope| {
+                    let runtime = self.adapters.retry_runtime(&scope)?;
+                    Some((scope.adapter_id, runtime.secret.kind))
+                })
+                .collect()
+        } else {
+            self.adapters.available_inventory(&self.db).await?
+        };
         Ok(rows
             .iter()
             .filter(|row| row.item.adapter_id == row.variant.adapter_id)
             .filter_map(|row| {
-                active
-                    .get(&row.variant.adapter_id)
-                    .map(|&kind| candidate_from_row(row, kind))
+                active.get(&row.variant.adapter_id).map(|&kind| {
+                    let mut candidate = candidate_from_row(row, kind);
+                    if retained {
+                        candidate.veto_line =
+                            Some("Library refresh failed. Try this copy manually.".into());
+                    }
+                    candidate
+                })
             })
             .collect())
     }

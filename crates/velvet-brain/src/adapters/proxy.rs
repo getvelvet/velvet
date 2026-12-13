@@ -774,7 +774,13 @@ async fn serve_media(
     ) else {
         return sandbox_status(StatusCode::NOT_FOUND);
     };
-    let source = match state.adapters.load_source(&state.db, &variant_uid).await {
+    // An existing grant already passed automatic or explicit admission.
+    // Continue to check its server generation and exact file revision.
+    let source = match state
+        .adapters
+        .load_selection(&state.db, &variant_uid, true)
+        .await
+    {
         Ok(Some(src)) => src,
         Ok(None) => return sandbox_status(StatusCode::GONE),
         Err(_) => return sandbox_status(StatusCode::INTERNAL_SERVER_ERROR),

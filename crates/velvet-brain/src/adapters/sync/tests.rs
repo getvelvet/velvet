@@ -164,7 +164,7 @@ async fn server_inventory_invalidates_only_changed_titles_after_commit() {
         Publication::begin(&state, ADAPTER)
             .await
             .unwrap()
-            .failure(status, "offline")
+            .failure(status, "offline", false)
             .await;
         assert_eq!(generations(&state, ids).await, [2, 2, 0, 0]);
     }
@@ -189,7 +189,7 @@ async fn server_inventory_invalidates_only_changed_titles_after_commit() {
     Publication::begin(&state, ADAPTER)
         .await
         .unwrap()
-        .failure("invalid", "partial")
+        .failure("invalid", "partial", false)
         .await;
     assert_eq!(generations(&state, ids).await, [4, 4, 2, 0]);
     index(&state, &scope, &rows[..1]).await.unwrap();
@@ -671,7 +671,7 @@ async fn retained_files_leave_cached_and_in_flight_resolves_until_the_server_rec
         Publication::begin(&state, ADAPTER)
             .await
             .unwrap()
-            .failure("unreachable", "offline")
+            .failure("unreachable", "offline", false)
             .await;
     });
     let response = state

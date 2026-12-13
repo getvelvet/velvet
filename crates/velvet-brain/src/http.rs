@@ -2672,8 +2672,13 @@ async fn play_stream_inner(
             addon_lease: None,
         });
     }
-    if let Some(adapter_src) =
-        resolve_adapter_play(&state, request.stream_id.as_deref(), candidate.as_ref()).await?
+    if let Some(adapter_src) = resolve_adapter_play(
+        &state,
+        request.stream_id.as_deref(),
+        candidate.as_ref(),
+        request.manual_choice,
+    )
+    .await?
     {
         let name = adapter_src.filename.clone();
         let size = adapter_src.size_bytes;
@@ -3221,6 +3226,7 @@ async fn resolve_adapter_play(
     state: &BrainState,
     stream_id: Option<&str>,
     candidate: Option<&StreamCandidate>,
+    manual: bool,
 ) -> Result<Option<Arc<crate::adapters::AdapterSource>>, ApiError> {
     let variant_uid = stream_id
         .into_iter()
@@ -3231,7 +3237,7 @@ async fn resolve_adapter_play(
     };
     let source = state
         .adapters
-        .load_source(&state.db, variant_uid)
+        .load_selection(&state.db, variant_uid, manual)
         .await
         .map_err(|_| {
             api_error(
@@ -3324,7 +3330,14 @@ pub(crate) async fn resolve_candidate_for_watch(
             addon_hold: None,
         });
     }
-    if let Some(adapter_src) = resolve_adapter_play(state, stream_id, candidate).await? {
+    if let Some(adapter_src) = resolve_adapter_play(
+        state,
+        stream_id,
+        candidate,
+        matches!(choice, WatchChoice::Manual),
+    )
+    .await?
+    {
         return Ok(WatchResolvedSource {
             admission: Admission::default(),
             source: adapter_resolved_source(state, adapter_src),

@@ -440,7 +440,13 @@ pub(crate) async fn sync_adapter_timed(
                 _ => "unreachable",
             };
             let msg = remote_err.to_string();
-            publication.failure(status, &msg).await;
+            // A catalog response may fail even while the server can still
+            // deliver the last known file directly. Never auto-play it.
+            let catalog_only = matches!(
+                err,
+                AdapterError::TooLarge | AdapterError::Status(500..=599)
+            );
+            publication.failure(status, &msg, catalog_only).await;
             receipt_guard.finish(AdapterSyncReceipt {
                 id: adapter_id.to_owned(),
                 state: AdapterSyncState::Error,
@@ -459,7 +465,7 @@ pub(crate) async fn sync_adapter_timed(
     // or overwriting counts/timestamps with partial results.
     if !complete {
         let msg = "adapter scan was incomplete; retained previous library snapshot".to_owned();
-        publication.failure("invalid", &msg).await;
+        publication.failure("invalid", &msg, false).await;
         receipt_guard.finish(AdapterSyncReceipt {
             id: adapter_id.to_owned(),
             state: AdapterSyncState::Error,
