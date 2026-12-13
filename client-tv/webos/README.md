@@ -41,7 +41,9 @@ curl -fsSLO https://github.com/getvelvet/velvet/releases/latest/download/velvet-
 | `js/app.js` | Unified 5-way D-pad + Magic Remote focus engine, Home/Movies/TV/Anime/Search/Settings views, Detail & Source picker |
 | `js/core-host.js`, `js/abi_layout.js`, `wasm/` | Wasm32 core host (FrameBlock reads, dirty-region snapshots, command drain), the generated ABI table, and the MVP + SIMD core builds (all three are outputs of `zig build wasm`) |
 
-## D-pad scroll pipeline (ABI v2)
+## D-pad scroll pipeline
+
+Profiles and Release Radar use ABI v3. Rebuild the Wasm modules and the generated `js/abi_layout.js` together with `zig build wasm` in `client-tv/engine`. The shell checks the version at startup.
 
 The Zig core tells the shell what changed through per-region revisions. A focus move on the wall dirties two small regions, `hero` (the focused title) and `chrome` (its backdrop key), about 1 KB of JSON in total. The wall itself is the `grid` region of slim cards and only changes when the cards do, so loading flips and focus moves never rebuild it.
 

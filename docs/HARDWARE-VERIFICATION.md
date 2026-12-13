@@ -40,7 +40,7 @@ By default, `scripts/tv-qa-matrix.py` runs in **read-only** mode and enforces th
 | --- | --- |
 | **Velvet Brain** | `/health` latency, plugin count & Goose C ranker status; `/api/v1/home`; live `VET2`/`ETC2` artwork header & mip-chain byte validation (`application/vnd.velvet.etc2`) + VRAM reduction ratio vs RGBA8; `/api/v1/streams/resolve` latency & candidate ranking; `/api/v1/subtitles/search` reachability |
 | **Android / Fire TV (ADB)** | OS/ABI props, installed APK SHA-256 + `libvelvet_engine.so` + `assets/licenses/`, display modes & HDR flags, `media.audio_policy` / `media.audio_flinger` formats (`AC3`, `E_AC3`, `DTS`, `DTS_HD`, `TrueHD`), hardware `media_codecs*.xml` decoders (HEVC/AV1/DV), `dumpsys meminfo` (`TOTAL PSS`, `GL mtrack`), `VelvetPerf` / `VelvetState` / `VelvetEngineView` (`etc2=true`) logcat telemetry, crash/ANR audit, optional D-pad browse sweep (`--allow-input`) |
-| **LG webOS (SSH + Luna + CDP)** | Luna `getSystemInfo` / `soundOutput` / HDR & optical hardware config, byte-for-byte SHA-256 bundle parity against `client-tv/webos/`, stale-renderer detection (`handlesRelaunch` check), Velvet v3 Nap × Oxblood CSS tokens & loaded WOFF2 fonts, Wasm32 SIMD & ABI v1, cold-launch Brain URL persistence (`velvet_brain_url_v2`, `velvet_brain_id_v2`), Starfish `<video>.canPlayType` codec matrix, renderer `VmRSS`, zero JS exceptions, optional silent D-pad + pointer modality-latch + `rAF` / `longtask` sweep (`--allow-input`) |
+| **LG webOS (SSH + Luna + CDP)** | Luna `getSystemInfo` / `soundOutput` / HDR & optical hardware config, byte-for-byte SHA-256 bundle parity against `client-tv/webos/`, stale-renderer detection (`handlesRelaunch` check), Velvet v3 Nap × Oxblood CSS tokens & loaded WOFF2 fonts, Wasm32 SIMD and the reported ABI version, cold-launch Brain URL persistence (`velvet_brain_url_v2`, `velvet_brain_id_v2`), Starfish `<video>.canPlayType` codec matrix, renderer `VmRSS`, zero JS exceptions, optional silent D-pad + pointer modality-latch + `rAF` / `longtask` sweep (`--allow-input`) |
 
 ## Sanitized Reporting
 
@@ -53,3 +53,29 @@ Hardware telemetry verifies codecs, HAL passthrough formats, `VET2` compression,
 - **TV picture-mode badge:** Confirm TV displays `HDR10` or `Dolby Vision` banner on 4K HDR/DV P8 direct play and switches refresh rate (`24p`) cleanly when Match Frame Rate is enabled.
 - **AVR / soundbar display:** Confirm optical S/PDIF shows Dolby Digital (`AC-3`) / `DTS 5.1` and HDMI eARC receiver shows `Dolby TrueHD` / `DTS-HD MA` / `DD+ Atmos` with zero lip-sync drift.
 - **LG Magic Remote ergonomics:** Confirm physical pointer wake/sleep, wheel scroll, and Back button feel natural from the couch.
+
+### Household profiles and Release Radar
+
+Use two test profiles, two TVs with different capabilities and a short local
+season with known tracks. Repeat the remote checks on Android TV, Fire TV and
+LG webOS. On LG, check the pointer as well as the D-pad and confirm the shell
+and both Wasm builds report ABI v3.
+
+1. Give each TV a different default. Change viewers on one, put it to sleep
+   and wake it. Check that the defaults, Saved titles and resume positions
+   stay independent.
+2. Open **Watching** during playback. Cancel once and check that the picture
+   and sound continue. Then choose **Stop and switch**. The first viewer
+   should keep the final position. Repeat a handoff to the phone and back.
+3. Start **Guest night**, play for at least two minutes and stop. Check that
+   neither profile gained a title, a resume point or a remembered print.
+4. Follow a whole season. Check **Newly Ready** against each TV’s actual
+   decoder and audio output. Verify the episode, audio and captions at
+   playback and at the next episode. Take the only eligible file for one
+   episode out of the test library and rescan. The confirmation should clear.
+5. Use **Exact** with a missing episode and verify the automatic choice
+   stops. Try **Balanced** with a matching substitute, then **Flexible** with
+   a lower resolution. Check the manual source picker in each case.
+
+Record the client builds, TV model, sound output, file formats and observed
+results. Keep real names, local addresses and provider links out of reports.
