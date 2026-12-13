@@ -387,7 +387,8 @@
     }
 
     this._progressTimer = setInterval(function () {
-      if (gen === self.sessionGen && self.active && !self.video.paused) self._reportProgress(false, false);
+      if (gen === self.sessionGen && self.active &&
+          (!self.video.paused || (self.viewer && self.viewer.id === "guest"))) self._reportProgress(false, false);
     }, 15000);
 
     if (this.playbackId) {
@@ -737,9 +738,10 @@
     var pos = isFinite(this.video.currentTime) ? this.video.currentTime : 0;
     var dur = isFinite(this.video.duration) && this.video.duration > 0 ? this.video.duration : null;
     // Never clobber an existing bookmark with 0s on error or immediate exit
-    if (!force && pos < 5.0) return;
+    var guest = this.viewer && this.viewer.id === "guest";
+    if (!guest && !force && pos < 5.0) return;
     // Start Fresh 120s bookmark protection
-    if (!force && this._protectBookmarkUntil && Date.now() < this._protectBookmarkUntil && pos < BOOKMARK_PROTECT_SECS) {
+    if (!guest && !force && this._protectBookmarkUntil && Date.now() < this._protectBookmarkUntil && pos < BOOKMARK_PROTECT_SECS) {
       return;
     }
     var pct = dur ? Math.min(100, (pos / dur) * 100) : (force ? 100 : 0);

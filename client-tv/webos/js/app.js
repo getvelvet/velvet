@@ -191,9 +191,17 @@
     profileBusy: false,
     profileQueued: false,
     audienceKey: null,
+    pendingAudience: null,
+    pendingPlay: null,
+    selectingViewer: null,
+    profileRetry: 0,
+    profileFailures: 0,
+    profileConflictMs: 0,
+    policyChanged: false,
     radarSeq: 0,
     radarWriting: false,
     radarQueued: false,
+    radarWrites: [],
     playbackPrefs: null,
     confirmedPrefs: null,
     prefsRev: -1,
@@ -234,7 +242,7 @@
     if (!el || !msg) return;
     el.textContent = String(msg);
     el.hidden = false;
-    if (state.toastTimer) clearTimeout(state.toastTimer);
+    if (state.toastTimer) { clearTimeout(state.toastTimer); state.toastTimer = 0; }
     if (!persist) {
       state.toastTimer = setTimeout(function () { el.hidden = true; }, 3400);
     }
@@ -785,7 +793,8 @@
         reply.restored_rows = (res && res.restored_rows) || 0;
         reply.latest_progress = (res && res.latest_progress) || null;
       }
-      brain.clearResponseCache();
+      if (cmd.cmd === "set_saved") invalidateSaved();
+      else brain.clearResponseCache();
       historyAction(reply);
       syncRadar();
     }), brain.forViewer(function () { historyAction(reply); }));
@@ -793,6 +802,12 @@
 
   function persistentViewer(id) {
     return id === "household" || /^profile:.+/.test(id);
+  }
+
+  function invalidateSaved() {
+    state.brain.invalidateSaved();
+    state.lastHomeRaw = "";
+    state.radarHomeStale = true;
   }
 
   // A read started before a write cannot undo the write. Coalesce refreshes
@@ -804,8 +819,13 @@
       if (cmd) historyAction({ action: "radar", ok: false, media_id: cmd.media_id, mode: cmd.mode });
       return;
     }
-    if (!cmd && state.radarWriting) {
+    if (state.radarWriting) {
       state.radarQueued = true;
+      // Back closes the sheet before the previous write has necessarily
+      // committed. Serialize intent on the wire, then reconcile once.
+      if (cmd) return new Promise(function (resolve) {
+        state.radarWrites.push({ cmd: cmd, resolve: resolve });
+      });
       return;
     }
     var seq = ++state.radarSeq;
@@ -821,15 +841,24 @@
         reply.items = items.map(function (item) {
           var row = { media_id: item.media_id, mode: item.mode, summary: item.summary, newly_ready: !!item.newly_ready };
           if (item.season != null) row.season = item.season;
+          if (typeof item.revision === "string") row.revision = item.revision;
           return row;
         });
       }
       if (cmd) {
         reply.media_id = cmd.media_id;
         reply.mode = cmd.mode;
+        if (reply.ok) invalidateSaved();
+        else state.radarQueued = true;
       }
-      if (cmd || reply.ok) historyAction(reply);
-      if (state.radarQueued) {
+      var repeated = cmd && state.radarWrites.some(function (write) {
+        return write.cmd.media_id === cmd.media_id && write.cmd.mode === cmd.mode;
+      });
+      if (!repeated && (cmd || reply.ok)) historyAction(reply);
+      if (state.radarWrites.length) {
+        var next = state.radarWrites.shift();
+        Promise.resolve(syncRadar(next.cmd)).then(next.resolve, next.resolve);
+      } else if (state.radarQueued) {
         state.radarQueued = false;
         syncRadar();
       }
@@ -865,6 +894,7 @@
         return;
       }
       state.lastHomeRaw = raw;
+      if (Date.now() - state.profileConflictMs >= 10000) state.profileFailures = 0;
       state.core.feed(ABI.FeedKind.home, raw, 0);
       requestFrame();
     }));
@@ -921,6 +951,7 @@
     state._searchResKey = state._hintsKey = "";
     state.radarSeq += 1;
     state.radarWriting = state.radarQueued = false;
+    while (state.radarWrites.length) state.radarWrites.shift().resolve();
   }
 
   // ---------------- Command Executor (Complete Zig Command Parity) ----------------
@@ -931,14 +962,26 @@
     }
   }
 
+  function playbackViewerMatches(cmd, viewer) {
+    // Old remotes omit the field. An explicit empty, null or encoded ID
+    // must never make a delayed Resume apply to whoever is watching now.
+    if (!Object.prototype.hasOwnProperty.call(cmd, "viewer_id")) return true;
+    var id = cmd.viewer_id;
+    return id === (viewer.id || "household") && !!root.VelvetBrain.profileHeader(id) &&
+      (persistentViewer(id) || id === "guest" || /^viewer:.+/.test(id));
+  }
+
   function executeCommand(cmd) {
     if (!cmd || !cmd.cmd) return;
+    if (cmd.cmd === "stop" || cmd.cmd === "stop_playback") state.pendingPlay = null;
     var brain = state.brain;
     var core = state.core;
     var FK = ABI.FeedKind;
     // Only a profiles 404 enables legacy household access. A failed lookup
     // leaves the viewer unresolved until a new connection or device update.
     if (brain.viewer.id == null && cmd.cmd !== "reconnect_brain" && cmd.cmd !== "edit_brain_url") return;
+    if ((cmd.cmd === "play_media" || cmd.cmd === "play_next_episode" || cmd.cmd === "play_stream") &&
+        !playbackViewerMatches(cmd, brain.viewer)) return;
 
     switch (cmd.cmd) {
       case "select_profile":
@@ -1486,12 +1529,14 @@
     resolveState.resolvedSources = null;
     return {
       gen: resolveState.activeResolveGen,
+      viewer: resolveState.brain && resolveState.brain.viewer,
       requestId: resolveState.activeRequestId
     };
   }
 
   function isCurrentStreamResolve(resolveState, token) {
     if (!resolveState || !token) return false;
+    if (token.viewer && token.viewer !== resolveState.brain.viewer) return false;
     if (token.gen !== resolveState.activeResolveGen) return false;
     if (token.requestId != null && token.requestId !== resolveState.activeRequestId) return false;
     return true;
@@ -1564,6 +1609,7 @@
     parsed.resolve_id = rid;
     resolveState.resolvedSources = {
       resolveId: rid,
+      viewer: token.viewer,
       remembered: seasonEvidence(parsed),
       languages: playbackLanguages(parsed, meta),
       mediaId: cmd.media_id,
@@ -1593,6 +1639,7 @@
 
   function selectResolvedStream(resolveState, cmd) {
     var src = resolveState && resolveState.resolvedSources;
+    if (src && src.viewer && src.viewer !== resolveState.brain.viewer) return { ok: false, reason: "stale_resolve" };
     var hasResolveId = !!(cmd && cmd.resolve_id != null);
     if (hasResolveId && (!src || src.resolveId !== cmd.resolve_id)) {
       return { ok: false, reason: "stale_resolve" };
@@ -1635,7 +1682,7 @@
 
     showToast("Finding the best stream…", true);
     brain.resolveStreamsRaw(streamResolveRequest(cmd, partId)).then(function (raw) {
-      if (gen !== state.playGen) return;
+      if (gen !== state.playGen || !isCurrentStreamResolve(state, token)) return;
       var res = JSON.parse(raw);
       seasonEvidence(res);
       // A named source is an explicit choice, just like picking a row.
@@ -1663,6 +1710,7 @@
       state.fallbackRetried = Object.create(null);
       state.fallbackBestPos = resumeInfo.startSecs;
       state.fallbackMeta = {
+        viewer: token.viewer,
         languages: playbackLanguages(res, meta),
         mediaId: cmd.media_id,
         partId: partId,
@@ -1687,7 +1735,7 @@
         protectBookmark: protectBookmark
       });
     }).catch(function () {
-      if (gen === state.playGen) showToast("Could not resolve stream");
+      if (gen === state.playGen && isCurrentStreamResolve(state, token)) showToast("Could not resolve stream");
     });
   }
 
@@ -1780,7 +1828,7 @@
     return brain.playStream(req)
       .then(function (reply) {
         // Stale or cancelled play: release minted lease immediately and abort
-        if (gen !== state.playGen) {
+        if (gen !== state.playGen || viewer !== brain.viewer) {
           if (reply && reply.lease_id) brain.releaseStream(reply.lease_id, false, viewer);
           return;
         }
@@ -1818,7 +1866,7 @@
           protectBookmark: !!opts.protectBookmark,
           isFallback: !!opts.isFallback
         }).then(function () {
-          if (gen !== state.playGen) return;
+          if (gen !== state.playGen || viewer !== brain.viewer) return;
           loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, playbackId, opts.partId);
           pushWsDeviceState();
         }, function (err) {
@@ -1828,7 +1876,7 @@
         });
       })
       .catch(function (err) {
-        if (gen !== state.playGen) return;
+        if (gen !== state.playGen || viewer !== brain.viewer) return;
         // A settings change can invalidate even a learning-only offer.
         // Never spend a grab on a different source from that stale list.
         if (err && err.code === "PIN_CONFLICT") {
@@ -1874,6 +1922,7 @@
   }
 
   function tryNextFallback(currentPos) {
+    if (state.fallbackMeta && state.fallbackMeta.viewer !== state.brain.viewer) return false;
     if (currentPos > state.fallbackBestPos) state.fallbackBestPos = currentPos;
     if (state.fallbackQueue && state.fallbackQueue.length > 0 && state.fallbackMeta) {
       var nextCand = state.fallbackQueue.shift();
@@ -4467,6 +4516,39 @@
     return { action: "profiles", ok: true, profiles: profiles, active_id: active, default_id: data.default_id };
   }
 
+  function suspendViewer() {
+    state.audienceKey = null;
+    if (state.brain.viewer.id == null) return;
+    clearViewer();
+    state.brain.setViewer(null);
+    historyAction({ action: "profiles", ok: false, reset: true });
+  }
+
+  function retryProfiles() {
+    var delays = [750, 2000, 5000];
+    if (state.profileRetry) return;
+    if (state.profileFailures >= delays.length) {
+      state.pendingPlay = null;
+      return;
+    }
+    state.profileRetry = setTimeout(function () {
+      state.profileRetry = 0;
+      if (!state.profileBusy) syncProfiles();
+    }, delays[state.profileFailures++]);
+  }
+
+  function profileConflict() {
+    suspendViewer();
+    // A broken endpoint returning 409 even after reconciliation must not
+    // start an unbounded loop of Home → profiles → Home requests.
+    var now = Date.now();
+    var recent = now - state.profileConflictMs < 10000;
+    state.profileConflictMs = now;
+    if (state.profileBusy) state.profileQueued = true;
+    else if (recent) retryProfiles();
+    else syncProfiles();
+  }
+
   // The server owns the active audience. A device-list change during a switch
   // queues one authoritative read rather than racing the selection response.
   function syncProfiles(cmd, reset, initial) {
@@ -4475,16 +4557,25 @@
       if (cmd) historyAction({ action: "profiles", ok: false });
       return;
     }
+    if (state.profileRetry) clearTimeout(state.profileRetry);
+    state.profileRetry = 0;
     var seq = ++state.profileSeq;
+    state.selectingViewer = cmd ? cmd.profile_id : null;
     state.profileBusy = true;
     state.profileQueued = false;
     function finish(reply) {
       if (seq !== state.profileSeq) return;
+      if (state.profileQueued) return syncProfiles(null, reset, initial);
       state.profileBusy = false;
+      state.selectingViewer = null;
       var changed = false;
       var resolved = reply.ok || reply.reset;
       if (resolved) {
         var id = reply.ok ? reply.active_id : "";
+        if (state.pendingAudience) {
+          state.audienceKey = state.pendingAudience.id === id ? state.pendingAudience.key : null;
+          state.pendingAudience = null;
+        }
         changed = brain.viewer.id !== id || !!reset;
         if (changed) {
           clearViewer();
@@ -4506,21 +4597,46 @@
         }
         applyPlaybackPrefs({});
       }
-      if (state.profileQueued && brain.viewer.id) syncProfiles();
-      if (changed || (initial && resolved)) return loadViewer();
+      if (!resolved) {
+        if (cmd) state.pendingPlay = null;
+        return;
+      }
+      var loading;
+      if (changed || initial) loading = loadViewer();
+      else if (state.policyChanged && persistentViewer(brain.viewer.id)) {
+        brain.getPlaybackPrefs().then(brain.forViewer(applyPlaybackPrefs)).catch(function () {});
+        syncRadar();
+        state.radarHomeStale = true;
+      }
+      state.policyChanged = false;
+      var play = state.pendingPlay;
+      state.pendingPlay = null;
+      if (play && play.viewer_id === brain.viewer.id) executeCommand(play);
+      return loading;
     }
     var request = cmd ? brain.selectProfile(cmd) : brain.getProfiles();
     return request.then(projectProfiles).then(finish, function (err) {
       if (seq !== state.profileSeq) return;
-      if (!cmd && err.status === 404) {
+      var confirm = cmd && err.status === 409 && err.serverMessage === "playback_active";
+      if (state.profileQueued) {
+        if (confirm && brain.viewer.id === cmd.expected_profile_id) {
+          historyAction({ action: "profiles", ok: false, confirm_stop: true });
+          state.pendingPlay = null;
+        }
+        return syncProfiles(null, reset, initial);
+      }
+      if (initial && !cmd && err.status === 404) {
         // Legacy Brain: keep all existing routes usable, with no profile headers.
         return finish({ action: "profiles", ok: false, reset: true });
       }
-      if (cmd && err.status === 409 && err.serverMessage === "profile_changed") return syncProfiles();
+      if (cmd && err.status === 409 && err.serverMessage === "profile_changed") {
+        suspendViewer();
+        return syncProfiles();
+      }
       var failed = { action: "profiles", ok: false };
-      if (cmd && err.status === 409 && err.serverMessage === "playback_active") failed.confirm_stop = true;
+      if (confirm) failed.confirm_stop = true;
       finish(failed);
-      if (initial) throw err;
+      if (!cmd && (initial || state.pendingAudience || state.policyChanged || brain.viewer.id == null)) retryProfiles();
     });
   }
 
@@ -4535,6 +4651,11 @@
     state.profileBusy = true;
     state.profileQueued = false;
     state.audienceKey = null;
+    state.pendingPlay = state.pendingAudience = state.selectingViewer = null;
+    if (state.profileRetry) clearTimeout(state.profileRetry);
+    state.profileRetry = state.profileFailures = state.profileConflictMs = 0;
+    state.policyChanged = false;
+    brain.onProfileChanged = profileConflict;
     if (targetChanged && previousBrain) clearViewer();
     return brain.connect(url, state.deviceProfile)
       .then(function (res) {
@@ -4614,8 +4735,16 @@
       // A playing TV also receives device_list on telemetry changes. Compare
       // only the audience on this screen, including legacy names and Guest.
       var key = JSON.stringify([audience.profile_id, audience.kind, audience.name]);
-      if (key === state.audienceKey) return;
-      state.audienceKey = key;
+      if (!state.pendingAudience && key === state.audienceKey) return;
+      if (state.pendingAudience && key === state.pendingAudience.key && state.profileBusy) return;
+      var id = audience.profile_id || (audience.kind === "guest" ? "guest" :
+        audience.kind === "viewer" ? "viewer:" + String(audience.name || "").trim().toLowerCase() : "household");
+      if (state.selectingViewer && !state.pendingAudience && id === state.brain.viewer.id) return;
+      // A hint is enough to retire the previous screen, never to enter the
+      // new one. A failed roster read leaves the hint unacknowledged.
+      state.pendingAudience = { key: key, id: id };
+      if (state.pendingPlay && state.pendingPlay.viewer_id !== id) state.pendingPlay = null;
+      if (id !== state.brain.viewer.id) suspendViewer();
       if (state.profileBusy) state.profileQueued = true;
       else syncProfiles();
       return;
@@ -4631,9 +4760,39 @@
     var FK = ABI.FeedKind;
     var brain = state.brain;
     if (kind === "device_list") return syncDeviceAudience(ev.devices);
+    if (kind === "profiles_changed") {
+      // Keep a running movie playing, but invalidate pending automatic picks,
+      // backup candidates and any picker resolved under the former policy.
+      if (!state.toastTimer) hideToast();
+      if (state.activeRequestId != null && !state.resolvedSources) {
+        state.core.feed(FK.streams, JSON.stringify({ request_id: state.activeRequestId, failed: true, candidates: [] }), 0);
+        requestFrame();
+      }
+      state.playGen++;
+      beginStreamResolve(state, null);
+      state.fallbackQueue = [];
+      state.fallbackMeta = null;
+      state.policyChanged = true;
+      if (state.profileBusy) state.profileQueued = true;
+      else syncProfiles();
+      return;
+    }
+    if (kind === "play_media" && ev.media_id) {
+      var play = Object.assign({}, ev, { cmd: "play_media", stream_id: ev.season_pick || ev.stream_id });
+      var expected = state.pendingAudience ? state.pendingAudience.id : state.selectingViewer;
+      if (brain.viewer.id == null || (expected && expected !== brain.viewer.id)) {
+        // Throws can follow device_list immediately. Queue only an explicit
+        // identity and check it again after the authoritative roster arrives.
+        if ((state.profileBusy || state.pendingAudience || state.profileRetry) && play.viewer_id &&
+            playbackViewerMatches(play, { id: expected || play.viewer_id })) state.pendingPlay = play;
+      } else executeCommand(play);
+      return;
+    }
+    if ((kind === "stop" || (kind === "playback_control" && ev.action === "stop")) &&
+        state.pendingPlay && (!ev.viewer_id || ev.viewer_id === state.pendingPlay.viewer_id)) state.pendingPlay = null;
     var personal = /^(saved_changed|playhead_moved|watch_progress|watched_changed|history_removed|home_updated|playback_prefs|radar_changed)$/.test(kind);
     if ((personal || ev.viewer_id) && (ev.viewer_id || "household") !== (brain.viewer.id || "household")) return;
-    if (brain.viewer.id == null && (personal || kind === "play_media" || kind === "search_text")) return;
+    if (brain.viewer.id == null && (personal || kind === "search_text")) return;
 
     if (kind === "dpad" && typeof ev.action === "string") {
       var code = ABI.DpadAction[ev.action];
@@ -4657,8 +4816,6 @@
       requestFrame();
     } else if (kind === "stop") {
       executeCommand({ cmd: "stop" });
-    } else if (kind === "play_media" && ev.media_id) {
-      startMediaPlayback(ev.season_pick ? Object.assign({}, ev, { stream_id: ev.season_pick }) : ev);
     } else if (kind === "search_text" && typeof ev.query === "string") {
       state.core.feed(FK.search_query, ev.query, 0);
       if (ev.query.trim()) runSearch(ev.query.trim());
@@ -4682,6 +4839,7 @@
       state.radarHomeStale = true;
       refreshRadarHome();
     } else if (kind === "saved_changed" && typeof ev.media_id === "string" && typeof ev.saved === "boolean") {
+      invalidateSaved();
       historyAction({
         action: "external_saved",
         ok: true,

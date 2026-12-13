@@ -273,6 +273,8 @@
     this.wsConnected = false;
     this.requireAuth = false;
     this.onEvent = null;
+    this.onProfileChanged = null;
+    this.savedRevision = 0;
     this.onStatus = null;
     this._mediaIndex = Object.create(null);
     this._cache = Object.create(null);
@@ -584,6 +586,11 @@
   BrainClient.prototype.clearResponseCache = function () {
     this._cache = Object.create(null);
     this._cacheKeys = [];
+  };
+
+  BrainClient.prototype.invalidateSaved = function () {
+    this.savedRevision++;
+    this.clearCachedHome();
   };
 
   // Legacy Tonight IDs are names. Encode just the header for Unicode
@@ -1036,7 +1043,9 @@
       var profile = profileHeader(viewer.id);
       if (!profile) return Promise.reject(new Error("Invalid viewer"));
       fetchOpts.headers["X-Velvet-Device"] = viewer.deviceId;
-      fetchOpts.headers["X-Velvet-Profile"] = profile;
+      // Lease cleanup is device-owned and can finish after the viewer has
+      // switched. A stale profile header would reject the release.
+      if (resolved.pathname !== "/api/v1/streams/release") fetchOpts.headers["X-Velvet-Profile"] = profile;
       // Fetch otherwise forwards custom headers across redirects.
       fetchOpts.redirect = "error";
       fetchOpts.cache = "no-store";
@@ -1045,6 +1054,7 @@
     var timeoutMs = o.timeoutMs > 0 ? o.timeoutMs : 0;
     var ctrl = timeoutMs && !o.signal && typeof AbortController !== "undefined" ? new AbortController() : null;
     if (ctrl) fetchOpts.signal = ctrl.signal;
+    var savedRevision = this.savedRevision;
     var pending = fetch(resolved.href, fetchOpts).then(function (r) {
       if (r.status === 401 && sameOrigin && viewer === self.viewer) {
         self.requireAuth = true;
@@ -1054,12 +1064,24 @@
         var err = new Error("HTTP " + r.status);
         err.status = r.status;
         return r.text().then(function (body) {
-          throw readBrainError(err, body);
+          readBrainError(err, body);
+          if (r.status === 409 && err.serverMessage === "profile_changed" && viewer === self.viewer &&
+              fetchOpts.headers["X-Velvet-Profile"] && resolved.pathname.indexOf("/api/v1/profiles") !== 0 &&
+              self.onProfileChanged) self.onProfileChanged();
+          throw err;
         }, function () {
           throw err;
         });
       }
-      return r.text();
+      return r.text().then(function (raw) {
+        // The response can outlive a Saved mutation. Do not let it overwrite
+        // the new state or refill the raw cache with the previous value.
+        if (savedRevision !== self.savedRevision && viewer === self.viewer && sameOrigin &&
+            fetchOpts.method === "GET" && /^\/api\/v1\/(home|feed|media|search|series|works|connections)(\/|$)/.test(resolved.pathname)) {
+          return self.requestRaw(path, opts);
+        }
+        return raw;
+      });
     });
     return timeoutMs ? withTimeout(pending, timeoutMs, ctrl) : pending;
   };
@@ -1160,7 +1182,12 @@
     var cacheable = !/^(history|saved|newly_ready)(_|$)/.test(feedKey);
     if (cacheable) {
       var hit = this._cacheGet(cacheKey);
-      if (hit) return Promise.resolve(hit);
+      if (hit) {
+        var revision = this.savedRevision;
+        return Promise.resolve(hit).then(this.forViewer(function (txt) {
+          return revision === self.savedRevision ? txt : self.getFeedRaw(feedKey, page);
+        }));
+      }
     }
     return this.requestRaw("/api/v1/feed/" + encodeURIComponent(feedKey) + q).then(this.forViewer(function (txt) {
       self._indexMediaFromRaw(txt);
@@ -1272,6 +1299,7 @@
       return Promise.reject(new Error("Missing work_id and media_id"));
     }
     return this.requestRaw(path).then(this.forViewer(function (workTxt) {
+      var revision = self.savedRevision;
       self._indexMediaFromRaw(workTxt);
       var parsed = null;
       try { parsed = JSON.parse(workTxt); } catch (_) { parsed = null; }
@@ -1282,6 +1310,7 @@
         ? self._fetchAllWorkUnits(activeWorkId, totalUnits).catch(function () { return null; })
         : Promise.resolve(null);
       return unitsPromise.then(self.forViewer(function (fullUnits) {
+        if (revision !== self.savedRevision) return self.getWorkRaw(workIdOrOpts, fallbackMediaId);
         var adapted = adaptWorkDetailToSeries(parsed || workTxt, fullUnits, mediaId || undefined);
         if (adapted) self._indexMediaFromRaw(adapted);
         return adapted || workTxt;
@@ -1488,12 +1517,12 @@
 
   BrainClient.prototype.postProgress = function (payload, keepalive, viewer) {
     viewer = viewer || this.viewer;
-    if (viewer.id === "guest") return Promise.resolve(null);
+    if (viewer.id === "guest" && !(payload.lease_id || payload.playback_id)) return Promise.resolve(null);
     var body = extend(payload, {
       device_id: viewer.deviceId || (this.deviceProfile && this.deviceProfile.device_id)
     });
     if (viewer.id) body.viewer_id = viewer.id;
-    if (viewer === this.viewer) this.indexEpisode(body.media_id, body.season, body.episode, {
+    if (viewer === this.viewer && viewer.id !== "guest") this.indexEpisode(body.media_id, body.season, body.episode, {
       position_secs: body.position_secs, percent: body.percent, watched: body.watched
     });
     return this.requestJson("/api/v1/progress", {
