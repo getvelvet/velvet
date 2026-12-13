@@ -12,7 +12,8 @@ use velvet_db::local::{
 };
 
 use super::{
-    LocalLibraryConfig, MATCH_STATE_MANUAL, RootIssue, fs_safe, matcher, nfo, probe, tmdb_lookup,
+    InventoryChanges, LocalLibraryConfig, MATCH_STATE_MANUAL, RootIssue, fs_safe, matcher, nfo,
+    probe, tmdb_lookup,
 };
 use crate::BrainState;
 use crate::preflight::{ProbeReport, facts_row};
@@ -718,6 +719,7 @@ pub struct PreparedScopedScan {
     pub updated_issues: HashMap<String, Option<RootIssue>>,
     pub statuses: HashMap<String, String>,
     pub availability_changed: bool,
+    pub changes: InventoryChanges,
 }
 
 /// Walk, probe, and verify the selected libraries without mutating Turso yet.
@@ -740,6 +742,7 @@ pub async fn prepare_scoped_scan(
             updated_issues: HashMap::new(),
             statuses: HashMap::new(),
             availability_changed: false,
+            changes: InventoryChanges::default(),
         });
     }
     let selected_configs: Vec<LocalLibraryConfig> = match &target_ids {
@@ -759,6 +762,7 @@ pub async fn prepare_scoped_scan(
             updated_issues: HashMap::new(),
             statuses: HashMap::new(),
             availability_changed: false,
+            changes: InventoryChanges::default(),
         });
     }
     let selected_set: HashSet<String> = selected_configs.iter().map(|c| c.id.clone()).collect();
@@ -881,7 +885,7 @@ pub async fn prepare_scoped_scan(
     let mut claimed = HashSet::new();
     let mut updates = Vec::new();
     let mut to_match = Vec::new();
-    let mut rematch_old: HashMap<usize, Option<LocalFile>> = HashMap::new();
+    let mut rematch_old: HashMap<usize, &LocalFile> = HashMap::new();
     for (cfg, scan) in &scans {
         for seen in &scan.seen {
             let path = (cfg.id.clone(), seen.path.clone());
@@ -915,24 +919,21 @@ pub async fn prepare_scoped_scan(
                 .as_mut()
                 .and_then(|p| matcher::apply_nfo(p, &seen.nfo));
             let fingerprint = inventory_fingerprint(seen.revision, effective);
-            let same_file = old.is_some_and(|f| {
+            let same_file = old.filter(|f| {
                 f.library_id == cfg.id
                     && f.rel_path == seen.path
                     && f.revision == seen.revision
-                    && f.probed_fp == fingerprint
                     && f.missing_since.is_none()
                     && seen.report.is_none()
                     && old_sidecars.get(&f.file_id).map_or(&[][..], Vec::as_slice) == seen.sidecars
                     && (cfg.kind == super::LocalLibraryKind::Mixed
                         || cfg.kind.media_kind() == f.media_kind)
             });
-            let unchanged = same_file && old.is_some_and(|f| f.match_state != 0);
+            let unchanged =
+                same_file.is_some_and(|f| f.probed_fp == fingerprint && f.match_state != 0);
             if unchanged && !force {
                 continue;
             }
-            // Unmatched files are re-matched every scan; if the identity comes
-            // back the same, the row would be rewritten unchanged.
-            let rematch_only = same_file && !force;
             let (file_id, uid) = match old {
                 Some(f) => (f.file_id.clone(), f.uid.clone()),
                 None => {
@@ -1008,8 +1009,8 @@ pub async fn prepare_scoped_scan(
                 }
                 sidecars.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
             }
-            if rematch_only {
-                rematch_old.insert(updates.len(), old.cloned());
+            if let Some(old) = same_file {
+                rematch_old.insert(updates.len(), old);
             }
             updates.push(LocalFileUpdate {
                 file,
@@ -1069,14 +1070,15 @@ pub async fn prepare_scoped_scan(
     // Drop re-matched rows whose stored identity and persisted units did not change.
     let rematch_unit_ids: Vec<&str> = rematch_old
         .values()
-        .filter_map(|old| old.as_ref().map(|f| f.file_id.as_str()))
+        .map(|old| old.file_id.as_str())
         .collect();
     let persisted_units = db.local_units_for_files(&rematch_unit_ids).await?;
     let unit_key = |u: &LocalUnit| (u.season, u.episode, u.abs_episode);
     let mut index = 0;
+    let mut metadata_only = HashSet::new();
     updates.retain(|update| {
         let keep = match rematch_old.get(&index) {
-            Some(Some(old)) => {
+            Some(old) => {
                 let f = &update.file;
                 let units_same = {
                     let mut incoming: Vec<_> = update.units.iter().map(unit_key).collect();
@@ -1088,18 +1090,18 @@ pub async fn prepare_scoped_scan(
                     existing.sort_unstable();
                     incoming == existing
                 };
-                !(f.file_id == old.file_id
-                    && f.media_kind == old.media_kind
-                    && f.title == old.title
-                    && f.year == old.year
-                    && f.tmdb_id == old.tmdb_id
-                    && f.imdb_id == old.imdb_id
-                    && f.work_id == old.work_id
-                    && f.match_state == old.match_state
+                let same_evidence = f.media_kind == old.media_kind
+                    && (old.match_state == MATCH_STATE_MANUAL || super::same_match(old, f))
                     && f.os_hash == old.os_hash
-                    && f.probed_fp == old.probed_fp
-                    && update.facts.is_none()
-                    && units_same)
+                    && units_same;
+                // A new NFO fingerprint still needs to be persisted, even
+                // when a manual match kept the same file on the same title.
+                let rewrite =
+                    f.probed_fp != old.probed_fp || f.title != old.title || f.year != old.year;
+                if same_evidence && rewrite {
+                    metadata_only.insert(f.file_id.clone());
+                }
+                !same_evidence || rewrite
             }
             _ => true,
         };
@@ -1139,6 +1141,40 @@ pub async fn prepare_scoped_scan(
             .is_some_and(|old| old.status == "online");
         was_online != (lib.status == "online")
     };
+    // Reuse the scoped inventory already read for the walk. A removed
+    // match (including the old side of an NFO edit) is gone after commit.
+    let changes = |libraries: &[LocalLibrary], updates: &[LocalFileUpdate], missing: &[String]| {
+        let roots: HashSet<_> = libraries
+            .iter()
+            .filter(|l| availability_changed(l))
+            .map(|l| l.library_id.as_str())
+            .collect();
+        let mut changes = InventoryChanges::default();
+        if roots.is_empty() && updates.is_empty() && missing.is_empty() {
+            return changes;
+        }
+        let changed = || {
+            updates
+                .iter()
+                .filter(|u| !metadata_only.contains(&u.file.file_id))
+        };
+        let files: HashSet<_> = missing
+            .iter()
+            .chain(changed().map(|u| &u.file.file_id))
+            .collect();
+        for file in previous.values() {
+            if (file.missing_since.is_none() && roots.contains(file.library_id.as_str()))
+                || (files.contains(&file.file_id)
+                    && (file.missing_since.is_none() || file.match_state == MATCH_STATE_MANUAL))
+            {
+                changes.local(file);
+            }
+        }
+        for update in changed() {
+            changes.local(&update.file);
+        }
+        changes
+    };
     if !failed.is_empty() {
         // A move can span two roots. Keep the whole scanned inventory snapshot intact
         // when any contributing root vanished before this scan could commit, while
@@ -1158,6 +1194,7 @@ pub async fn prepare_scoped_scan(
         }
         return Ok(PreparedScopedScan {
             availability_changed: failed.iter().any(availability_changed),
+            changes: changes(&failed, &[], &[]),
             libraries: failed,
             updates: Vec::new(),
             missing: Vec::new(),
@@ -1178,6 +1215,7 @@ pub async fn prepare_scoped_scan(
     }
     Ok(PreparedScopedScan {
         availability_changed: libraries.iter().any(availability_changed),
+        changes: changes(&libraries, &updates, &missing),
         libraries,
         updates,
         missing,

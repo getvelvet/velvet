@@ -295,9 +295,25 @@ async fn resolve_target(
     };
     if req.kind == MediaKind::Movie {
         if native {
+            let id = req.work_id.ok_or(WAIT_DATE)?;
+            let anilist = if let Some(al) = crate::parse_anilist_id(&req.media_id) {
+                Some(al)
+            } else if crate::parse_work_id(&req.media_id) == Some(id) {
+                crate::anime_crosswalk::anilist_id_of(state, id).await
+            } else {
+                return Err(WAIT_DATE);
+            };
+            // The background hydrator checks the AniList freshness stamp and
+            // may return the old work after a failed refresh. Read its status
+            // *after* that attempt, and never follow a reassigned alias.
+            if let Some(al) = anilist
+                && crate::anime::hydrate_anilist_work_for(state, al, true).await != Some(id)
+            {
+                return Err(WAIT_DATE);
+            }
             let work = state
                 .db
-                .get_work(req.work_id.ok_or(WAIT_DATE)?)
+                .get_work(id)
                 .await
                 .map_err(|_| WAIT_DATE)?
                 .ok_or(WAIT_DATE)?;
@@ -307,7 +323,7 @@ async fn resolve_target(
             {
                 return Err(WAIT_DATE);
             }
-            stream.year = stream.year.or(work.year);
+            stream.year = work.year.or(stream.year);
             stream.original_language = stream.original_language.or(work.original_lang);
             stream.title = work.canonical_title;
         }
@@ -507,6 +523,105 @@ mod tests {
             season: Some(1),
             episode: None,
         }
+    }
+
+    async fn upcoming_film(state: &BrainState) -> Request {
+        let mut film = WorkRecord::new(EntityKind::Movie, WorkDomain::Anime, "Signal");
+        film.status = Some(WorkStatus::Upcoming);
+        let id = state.db.create_work(&film).await.unwrap();
+        state
+            .db
+            .upsert_alias(&velvet_proto::EntityAlias::new(
+                "anilist", "anime", "70001", id,
+            ))
+            .await
+            .unwrap();
+        Request {
+            media_id: "al:70001".into(),
+            kind: MediaKind::Movie,
+            work_id: Some(id),
+            season: None,
+            ..copy()
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_native_movie_cannot_follow_a_different_work_or_assume_release() {
+        let (_dir, state) = fixture().await;
+        let mut request = upcoming_film(&state).await;
+        assert_eq!(target(&state, &request).await.err(), Some(WAIT_DATE));
+        let mut released = WorkRecord::new(EntityKind::Movie, WorkDomain::Anime, "Other");
+        released.status = Some(WorkStatus::Finished);
+        let other = state.db.create_work(&released).await.unwrap();
+        request.work_id = Some(other);
+        assert_eq!(target(&state, &request).await.err(), Some(WAIT_DATE));
+        request.media_id = format!("work:{other}");
+        assert_eq!(target(&state, &request).await.unwrap().units, [0]);
+    }
+
+    mod plugin_components {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/plugin_components.rs"
+        ));
+    }
+
+    #[tokio::test]
+    async fn native_movie_refreshes_upcoming_anilist_status_before_the_release_check() {
+        use velvet_plugins::{HttpTransport, OutboundRequest, OutboundResponse};
+
+        struct ReleasedFilm;
+        impl HttpTransport for ReleasedFilm {
+            fn send(
+                &self,
+                req: OutboundRequest,
+            ) -> futures::future::BoxFuture<'static, Result<OutboundResponse, String>> {
+                assert_eq!(req.url.host_str(), Some("graphql.anilist.co"));
+                let data = json!({"data":{"Media":{
+                    "id":70001, "format":"MOVIE", "status":"FINISHED", "type":"ANIME",
+                    "title":{"english":"Signal","romaji":"Signal","native":"Signal"},
+                    "isAdult":false, "episodes":1, "duration":90, "startDate":{"year":2020},
+                    "genres":[], "tags":[], "synonyms":[], "relations":{"edges":[]},
+                    "studios":{"edges":[],"nodes":[]}, "staff":{"edges":[]}
+                }}});
+                Box::pin(async move {
+                    Ok(OutboundResponse {
+                        status: 200,
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body: serde_json::to_vec(&data).unwrap(),
+                    })
+                })
+            }
+        }
+
+        let Some(component) = plugin_components::component("dist", "anilist") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::BrainConfig {
+            data_dir: dir.path().join("data"),
+            plugins_dir: dir.path().join("plugins"),
+            secrets_path: dir.path().join("unused"),
+            ..Default::default()
+        };
+        std::fs::create_dir(&config.plugins_dir).unwrap();
+        std::fs::copy(component, config.plugins_dir.join("anilist.component.wasm")).unwrap();
+        let state = Arc::new(
+            BrainState::new_with_plugin_transport(
+                config,
+                Default::default(),
+                Arc::new(ReleasedFilm),
+            )
+            .await
+            .unwrap(),
+        );
+        let mut request = upcoming_film(&state).await;
+        request.media_id = format!("work:{}", request.work_id.unwrap());
+        let released = target(&state, &request).await.unwrap();
+        assert_eq!(released.units, [0]);
+        assert_eq!(released.stream.year, Some(2020));
+        request.media_id = "al:70001".into();
+        assert_eq!(target(&state, &request).await.unwrap().units, [0]);
     }
 
     #[tokio::test]

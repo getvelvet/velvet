@@ -1,5 +1,8 @@
 //! Host-configured local inventory and revision-pinned playback.
 
+mod changes;
+#[cfg(test)]
+pub(crate) use changes::tests as inventory_tests;
 pub(crate) mod config_edit;
 #[cfg(unix)]
 mod fs_safe;
@@ -10,6 +13,7 @@ mod fs_safe;
 mod fs_safe_darwin;
 pub(crate) mod matcher;
 pub(crate) mod nfo;
+mod owned;
 pub(crate) mod preflight;
 mod probe;
 mod scanner;
@@ -30,7 +34,9 @@ use velvet_db::local::{LocalFile, LocalLibraryReconcileOp, LocalLookup};
 use velvet_proto::{OpticalAudioBadge, StreamCandidate, StreamResolveRequest};
 
 use crate::BrainState;
+pub(crate) use changes::{InventoryChanges, same_match};
 use config_edit::{LibraryEditError, LibraryPatch, TomlOp, commit_toml_edit, rollback_toml_edit};
+pub(crate) use owned::OwnedLookup;
 
 /// Wall-clock phase breakdown of one local scan (bench/diagnostics only).
 #[doc(hidden)]
@@ -494,7 +500,9 @@ struct ScanScheduler {
 pub(crate) struct LocalMedia {
     libraries: RwLock<LibrarySnapshot>,
     edit_lock: AsyncMutex<()>,
-    pub(crate) publish_gate: AsyncMutex<()>,
+    // While a scan is being prepared, retain the latest manual matches.
+    // A removal or offline transition must retire those matches too.
+    pub(crate) publish_gate: AsyncMutex<Option<HashMap<String, LocalFile>>>,
     scan: AsyncMutex<scanner::ScanCache>,
     scheduler: Mutex<ScanScheduler>,
     root_issues: Mutex<HashMap<String, RootIssue>>,
@@ -510,7 +518,7 @@ impl LocalMedia {
         Ok(Self {
             libraries: RwLock::new(LibrarySnapshot::from_initial(initial_libraries)),
             edit_lock: AsyncMutex::new(()),
-            publish_gate: AsyncMutex::new(()),
+            publish_gate: AsyncMutex::new(None),
             scan: Default::default(),
             scheduler: Default::default(),
             root_issues: Default::default(),
@@ -884,14 +892,17 @@ impl BrainState {
                 selected_caches.insert(cfg.id.clone(), entry);
             }
         }
+        *self.local.publish_gate.lock().await = Some(HashMap::new());
         let prepared =
-            scanner::prepare_scoped_scan(self, configs, target_ids, selected_caches, force).await?;
+            scanner::prepare_scoped_scan(self, configs, target_ids, selected_caches, force).await;
         phases.walk_probe_ms = walk_started.elapsed().as_secs_f64() * 1000.0;
 
         // Coordinate DB commit + cache + issue publication with live config
         // mutations under `publish_gate` so a superseded scan can never
         // resurrect deleted/repointed rows in Turso or memory.
-        let _gate = self.local.publish_gate.lock().await;
+        let mut gate = self.local.publish_gate.lock().await;
+        let edits = gate.take().unwrap_or_default();
+        let mut prepared = prepared?;
         let (live_gen, live_configs) = self.local_generation_and_configs();
         let live_ids: HashSet<&str> = live_configs.iter().map(|c| c.id.as_str()).collect();
         let superseded = captured_gen != live_gen;
@@ -906,7 +917,8 @@ impl BrainState {
                 // A newly matched file can also change a cached remote-only
                 // result. Retire hits and make overlapping flights gather again.
                 self.prefetch.clear_resolve_cache();
-                self.refresh_radar(None).await;
+                prepared.changes.include_edits(edits.into_values());
+                prepared.changes.refresh(self).await;
             }
             phases.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
             for (id, entry) in prepared.scanned_caches {
@@ -971,23 +983,49 @@ impl BrainState {
         let plan = build_reconcile_plan(&prev, &next)?;
 
         let _gate = self.local.publish_gate.lock().await;
-        if let Err(err) = self.db.apply_local_library_reconcile(&plan.ops).await {
-            if let Some(snapshot) = rollback_snapshot
-                && let Err(rb_err) = rollback_toml_edit(snapshot)
-            {
-                tracing::error!(
-                    db_error = %err,
-                    rollback_error = %rb_err,
-                    "failed to roll back velvet.toml after local library DB error"
-                );
+        let reconcile = async {
+            let mut changes = InventoryChanges::default();
+            if !plan.revoke.is_empty() {
+                // Deleting or repointing a root can erase the only record of
+                // its old matches. Read only live roots being taken offline.
+                let online = self
+                    .db
+                    .local_libraries()
+                    .await?
+                    .into_iter()
+                    .filter(|l| l.status == "online" && plan.revoke.contains(&l.library_id))
+                    .map(|l| l.library_id)
+                    .collect();
+                for file in self.db.local_scan_inventory(Some(&online)).await?.0 {
+                    if file.missing_since.is_none() {
+                        changes.local(&file);
+                    }
+                }
+            }
+            self.db.apply_local_library_reconcile(&plan.ops).await?;
+            Ok::<_, anyhow::Error>(changes)
+        }
+        .await;
+        let changes = match reconcile {
+            Ok(changes) => changes,
+            Err(err) => {
+                if let Some(snapshot) = rollback_snapshot
+                    && let Err(rb_err) = rollback_toml_edit(snapshot)
+                {
+                    tracing::error!(
+                        db_error = %err,
+                        rollback_error = %rb_err,
+                        "failed to roll back velvet.toml after local library DB error"
+                    );
+                    return Err(LibraryEditError::Storage(format!(
+                        "could not persist library state ({err}) and config rollback also failed ({rb_err})"
+                    )));
+                }
                 return Err(LibraryEditError::Storage(format!(
-                    "could not persist library state ({err}) and config rollback also failed ({rb_err})"
+                    "could not persist library state: {err}"
                 )));
             }
-            return Err(LibraryEditError::Storage(format!(
-                "could not persist library state: {err}"
-            )));
-        }
+        };
 
         self.local
             .libraries
@@ -996,7 +1034,7 @@ impl BrainState {
             .publish(next, &plan.revoke);
         if !plan.revoke.is_empty() {
             self.prefetch.clear_resolve_cache();
-            self.refresh_radar(None).await;
+            changes.refresh(self).await;
         }
         {
             let mut issues = self.local.root_issues.lock().expect("local root issues");
@@ -1222,35 +1260,34 @@ impl BrainState {
                 .map(|s| candidate(&s.file))
                 .collect());
         }
-        let tmdb = req
-            .ids
-            .tmdb
-            .or_else(|| crate::parse_tmdb_id(&req.media_id))
-            .and_then(|id| i64::try_from(id).ok());
-        let work_id = match crate::parse_work_id(&req.media_id) {
-            Some(id) => Some(id),
-            None => self.db.resolve_legacy_media_id(&req.media_id).await?,
+        let Some(lookup) = OwnedLookup::load(self, req).await? else {
+            return Ok(Vec::new());
         };
-        let imdb = req.ids.imdb.as_deref().or_else(|| {
-            req.media_id
-                .starts_with("tt")
-                .then_some(req.media_id.as_str())
-        });
-        let files = self
+        let mut files = self
             .db
             .local_lookup(LocalLookup {
                 media_kind: req.kind.as_str(),
-                tmdb_id: tmdb,
-                imdb_id: imdb,
-                work_id,
-                season: req.season.map(i64::from),
-                episode: req.episode.map(i64::from),
-                abs_episode: req.unit.map(i64::from),
+                tmdb_id: lookup.tmdb_id,
+                imdb_id: lookup.imdb_id.as_deref(),
+                work_id: lookup.work_id,
+                season: lookup.season,
+                episode: lookup.episode,
+                abs_episode: lookup.abs_episode,
             })
             .await?;
+        if lookup.native_episode() {
+            // An unnumbered combined file can satisfy the SQL EXISTS for
+            // several different episodes. Radar only accepts a single unit.
+            let ids: Vec<_> = files.iter().map(|f| f.file_id.as_str()).collect();
+            let units = self.db.local_units_for_files(&ids).await?;
+            files.retain(|f| units.get(&f.file_id).is_some_and(|rows| rows.len() == 1));
+        }
         Ok(files
             .iter()
-            .filter(|f| self.local_config(&f.library_id).is_some())
+            .filter(|f| {
+                self.local_config(&f.library_id).is_some()
+                    && lookup.accepts(f.work_id, f.tmdb_id, f.imdb_id.as_deref(), filename(f))
+            })
             .map(candidate)
             .collect())
     }

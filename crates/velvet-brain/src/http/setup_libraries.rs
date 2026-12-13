@@ -537,7 +537,7 @@ async fn set_file_match(
         ));
     }
 
-    let _gate = state.local.publish_gate.lock().await;
+    let mut gate = state.local.publish_gate.lock().await;
     let file = state
         .db
         .local_file(&file_id)
@@ -638,7 +638,16 @@ async fn set_file_match(
         )
     })?;
 
-    state.prefetch.clear_resolve_cache();
+    if !crate::local::same_match(&file, &updated) {
+        if let Some(edits) = gate.as_mut() {
+            edits.insert(file_id.clone(), updated.clone());
+        }
+        let mut changes = crate::local::InventoryChanges::default();
+        changes.local(&file);
+        changes.local(&updated);
+        state.prefetch.clear_resolve_cache();
+        changes.refresh(&state).await;
+    }
     let counts = state
         .db
         .local_library_counts()

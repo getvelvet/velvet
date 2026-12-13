@@ -320,6 +320,8 @@ struct AdapterRuntime {
     fingerprint: [u8; 32],
     scope_key: String,
     generation: AtomicU64,
+    /// Last committed playable inventory for this particular server scope.
+    inventory: Mutex<Option<Arc<sync::Snapshot>>>,
 }
 
 /// Brain-owned registry, ticket issuer, HTTP transport, sync coordinator, and
@@ -454,6 +456,7 @@ impl AdaptersService {
                         fingerprint: fp,
                         scope_key,
                         generation: AtomicU64::new(self.alloc_generation()),
+                        inventory: Mutex::default(),
                     })
                 }
             } else {
@@ -462,6 +465,7 @@ impl AdaptersService {
                     fingerprint: fp,
                     scope_key,
                     generation: AtomicU64::new(self.alloc_generation()),
+                    inventory: Mutex::default(),
                 })
             };
             next.insert(id.clone(), runtime);
@@ -515,12 +519,17 @@ impl AdaptersService {
             .map(|rt| rt.secret.clone())
     }
 
-    pub fn active_runtime(&self, id: &str) -> Option<(AdapterSecret, u64)> {
+    fn enabled_runtime(&self, id: &str) -> Option<Arc<AdapterRuntime>> {
         let map = self.runtimes.read().unwrap_or_else(|e| e.into_inner());
         let rt = map.get(id)?;
         if !rt.secret.enabled || rt.secret.problem.is_some() {
             return None;
         }
+        Some(rt.clone())
+    }
+
+    pub fn active_runtime(&self, id: &str) -> Option<(AdapterSecret, u64)> {
+        let rt = self.enabled_runtime(id)?;
         Some((rt.secret.clone(), rt.generation.load(Ordering::Acquire)))
     }
 
@@ -1098,31 +1107,31 @@ impl BrainState {
         let rows = if let Some(item_uid) = parse_adapter_media_id(&req.media_id) {
             self.db.adapter_candidates_for_item(item_uid).await?
         } else {
-            let tmdb = req
-                .ids
-                .tmdb
-                .or_else(|| crate::parse_tmdb_id(&req.media_id))
-                .and_then(|id| i64::try_from(id).ok());
-            let work_id = match crate::parse_work_id(&req.media_id) {
-                Some(id) => Some(id),
-                None => self.db.resolve_legacy_media_id(&req.media_id).await?,
+            let Some(lookup) = crate::local::OwnedLookup::load(self, req).await? else {
+                return Ok(Vec::new());
             };
-            let imdb = req.ids.imdb.as_deref().or_else(|| {
-                req.media_id
-                    .starts_with("tt")
-                    .then_some(req.media_id.as_str())
-            });
-            self.db
+            let mut rows = self
+                .db
                 .adapter_lookup(AdapterLookup {
                     media_kind: req.kind.as_str(),
-                    tmdb_id: tmdb,
-                    imdb_id: imdb,
-                    work_id,
-                    season: req.season.map(i64::from),
-                    episode: req.episode.map(i64::from),
-                    abs_episode: req.unit.map(i64::from),
+                    tmdb_id: lookup.tmdb_id,
+                    imdb_id: lookup.imdb_id.as_deref(),
+                    work_id: lookup.work_id,
+                    season: lookup.season,
+                    episode: lookup.episode,
+                    abs_episode: lookup.abs_episode,
                 })
-                .await?
+                .await?;
+            rows.retain(|row| {
+                let item = &row.item;
+                lookup.accepts(
+                    item.work_id,
+                    item.tmdb_id,
+                    item.imdb_id.as_deref(),
+                    &row.variant.filename,
+                )
+            });
+            rows
         };
         let mut out = Vec::new();
         for row in rows {

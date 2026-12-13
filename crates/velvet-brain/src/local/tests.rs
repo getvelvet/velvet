@@ -8,6 +8,7 @@ use velvet_plugins::SecretConfig;
 use velvet_proto::watch::{PlanMedia, ScreenCaps, WatchSession, WatchStartRequest};
 use velvet_proto::{MediaKind, StreamResolveResponse};
 
+use super::inventory_tests::{generations, monitor};
 use super::*;
 use crate::config::BrainConfig;
 use crate::preflight::{CuesState, VideoCodec, mkv, model::Container, mp4};
@@ -1659,6 +1660,10 @@ async fn manual_match_api_auth_boundaries_persistence_across_force_rescan_and_cl
         .await
         .unwrap();
 
+    let work = format!("work:{wid1}");
+    let monitored = [work.as_str(), "movie:90909"];
+    monitor(&brain, &work, Some(wid1)).await;
+    monitor(&brain, monitored[1], None).await;
     let (base, server) = serve(brain.clone()).await;
     let client = reqwest::Client::new();
 
@@ -1725,6 +1730,7 @@ async fn manual_match_api_auth_boundaries_persistence_across_force_rescan_and_cl
         .await
         .unwrap();
     assert_eq!(conflict.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(generations(&brain, monitored).await, [0, 0]);
 
     // Valid manual match -> match_state=2, resolves work_id, leaves unmatched, survives force rescan!
     let matched: Value = client
@@ -1745,6 +1751,19 @@ async fn manual_match_api_auth_boundaries_persistence_across_force_rescan_and_cl
     assert_eq!(matched["tmdb_id"], 777001);
     assert_eq!(matched["work_id"], wid1);
     assert_eq!(matched["counts"]["matched_files"], 1);
+    assert_eq!(generations(&brain, monitored).await, [1, 0]);
+    client
+        .post(format!(
+            "{base}/api/v1/setup/local-libraries/files/{file_id}/match"
+        ))
+        .header("X-Velvet-Setup-Token", &setup_token)
+        .json(&json!({ "tmdb_id": 777001 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(generations(&brain, monitored).await, [1, 0]);
 
     // NFO edits must leave a manual match in charge on both scan paths.
     write_movie_nfo(&dir.path().join("lib-a/Mystery A (2026).nfo"), 222222);
@@ -1784,6 +1803,7 @@ async fn manual_match_api_auth_boundaries_persistence_across_force_rescan_and_cl
     );
 
     // Clear resets match_state back to 0 and file reappears in unmatched.
+    assert_eq!(generations(&brain, monitored).await, [1, 0]);
     let cleared: Value = client
         .post(format!(
             "{base}/api/v1/setup/local-libraries/files/{file_id}/match"
@@ -1800,6 +1820,7 @@ async fn manual_match_api_auth_boundaries_persistence_across_force_rescan_and_cl
         .unwrap();
     assert_eq!(cleared["match_state"], 0);
     assert_eq!(cleared["counts"]["matched_files"], 0);
+    assert_eq!(generations(&brain, monitored).await, [2, 0]);
 
     let refreshed = brain.resolve_streams(movie_request(777001)).await.unwrap();
     assert!(!refreshed.candidates.iter().any(is_candidate));
@@ -1821,6 +1842,53 @@ async fn manual_match_api_auth_boundaries_persistence_across_force_rescan_and_cl
 
 fn write_movie_nfo(path: &Path, id: i64) {
     fs::write(path, format!("<movie><tmdbid>{id}</tmdbid></movie>")).unwrap();
+}
+
+#[tokio::test]
+async fn committed_scan_wakes_only_changed_matches_and_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    let marker = cfg.path.join(".mounted");
+    fs::write(&marker, "").unwrap();
+    let file = cfg.path.join("First.mp4");
+    let nfo = cfg.path.join("First.nfo");
+    fs::write(&file, mp4::local_fixture()).unwrap();
+    write_movie_nfo(&nfo, 111);
+    fs::write(cfg.path.join("Other {tmdb-333}.mp4"), mp4::local_fixture()).unwrap();
+    let state = unscanned_state(&dir, cfg, false).await;
+    let titles = ["movie:111", "movie:222", "movie:333", "movie:444"];
+    for title in titles {
+        monitor(&state, title, None).await;
+    }
+    state.scan_local_libraries().await.unwrap();
+    assert_eq!(generations(&state, titles).await, [1, 0, 1, 0]);
+    state.request_local_rescan().await.unwrap();
+    assert_eq!(generations(&state, titles).await, [1, 0, 1, 0]);
+
+    write_movie_nfo(&nfo, 222);
+    state.db.set_local_scan_failpoint(Some(0));
+    assert!(state.request_local_rescan().await.is_err());
+    state.db.set_local_scan_failpoint(None);
+    assert_eq!(generations(&state, titles).await, [1, 0, 1, 0]);
+    state.request_local_rescan().await.unwrap();
+    assert_eq!(generations(&state, titles).await, [2, 1, 1, 0]);
+
+    fs::remove_file(&file).unwrap();
+    state.request_local_rescan().await.unwrap();
+    assert_eq!(generations(&state, titles).await, [2, 2, 1, 0]);
+    fs::remove_file(&marker).unwrap();
+    state.scan_local_libraries().await.unwrap();
+    state.scan_local_libraries().await.unwrap();
+    assert_eq!(generations(&state, titles).await, [2, 2, 2, 0]);
+    fs::write(marker, "").unwrap();
+    state.scan_local_libraries().await.unwrap();
+    assert_eq!(generations(&state, titles).await, [2, 2, 3, 0]);
+    state
+        .commit_live_library_transition(vec![], None)
+        .await
+        .unwrap();
+    assert_eq!(generations(&state, titles).await, [2, 2, 4, 0]);
 }
 
 #[tokio::test]

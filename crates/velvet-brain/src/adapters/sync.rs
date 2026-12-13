@@ -22,6 +22,12 @@ use velvet_proto::{
 use super::proxy::{AdapterError, MAX_ART_RESPONSE_BYTES};
 use super::{AdaptersService, RawAdapterItem, jellyfin, plex, webdav};
 use crate::BrainState;
+mod inventory;
+use inventory::Publication;
+pub(super) use inventory::Snapshot;
+
+#[cfg(test)]
+mod tests;
 
 const SCROBBLE_QUEUE_CAP: usize = 256;
 const HEARTBEAT_THROTTLE: Duration = Duration::from_secs(30);
@@ -381,13 +387,8 @@ pub(crate) async fn sync_adapter_timed(
     // Acquire the per-adapter sync lock BEFORE snapshotting runtime credentials/generation.
     let lock = state.adapters.sync_lock(adapter_id);
     let _guard = lock.lock().await;
-    let (secret, start_gen) =
-        state
-            .adapters
-            .active_runtime(adapter_id)
-            .ok_or(AdapterError::InvalidUrl(
-                "adapter is not configured or is disabled",
-            ))?;
+    let publication = Publication::begin(state, adapter_id).await?;
+    let secret = publication.runtime.secret.clone();
 
     let started = Instant::now();
     let started_at = Utc::now().to_rfc3339();
@@ -409,12 +410,6 @@ pub(crate) async fn sync_adapter_timed(
     };
 
     let device_id = state.adapters.device_id_for(adapter_id);
-    let existing_revs = state
-        .db
-        .adapter_variant_revisions(adapter_id)
-        .await
-        .unwrap_or_default();
-
     let slots = state.adapters.sync_slots(adapter_id);
     let crawl_started = Instant::now();
     let crawled = match secret.kind {
@@ -425,7 +420,13 @@ pub(crate) async fn sync_adapter_timed(
             plex::sync_inventory(&state.adapters.http, &secret, &device_id, &slots).await
         }
         AdapterKind::Webdav => {
-            webdav::sync_inventory(&state.adapters.http, &secret, &slots, &existing_revs).await
+            webdav::sync_inventory(
+                &state.adapters.http,
+                &secret,
+                &slots,
+                &publication.revisions,
+            )
+            .await
         }
     };
 
@@ -439,14 +440,7 @@ pub(crate) async fn sync_adapter_timed(
                 _ => "unreachable",
             };
             let msg = remote_err.to_string();
-            let pub_lock = state.adapters.publish_lock(adapter_id);
-            let _pub_guard = pub_lock.lock().await;
-            if state.adapters.is_generation_live(adapter_id, start_gen) {
-                let _ = state
-                    .db
-                    .record_adapter_sync_failure(adapter_id, secret.kind.as_str(), status, &msg)
-                    .await;
-            }
+            publication.failure(status, &msg).await;
             receipt_guard.finish(AdapterSyncReceipt {
                 id: adapter_id.to_owned(),
                 state: AdapterSyncState::Error,
@@ -465,14 +459,7 @@ pub(crate) async fn sync_adapter_timed(
     // or overwriting counts/timestamps with partial results.
     if !complete {
         let msg = "adapter scan was incomplete; retained previous library snapshot".to_owned();
-        let pub_lock = state.adapters.publish_lock(adapter_id);
-        let _pub_guard = pub_lock.lock().await;
-        if state.adapters.is_generation_live(adapter_id, start_gen) {
-            let _ = state
-                .db
-                .record_adapter_sync_failure(adapter_id, secret.kind.as_str(), "invalid", &msg)
-                .await;
-        }
+        publication.failure("invalid", &msg).await;
         receipt_guard.finish(AdapterSyncReceipt {
             id: adapter_id.to_owned(),
             state: AdapterSyncState::Error,
@@ -486,7 +473,7 @@ pub(crate) async fn sync_adapter_timed(
         return Err(AdapterError::InvalidResponse);
     }
 
-    if !state.adapters.is_generation_live(adapter_id, start_gen) {
+    if !publication.live() {
         return Err(AdapterError::ServerMismatch);
     }
 
@@ -692,27 +679,9 @@ pub(crate) async fn sync_adapter_timed(
     let publish_started = Instant::now();
     let pub_lock = state.adapters.publish_lock(adapter_id);
     let _pub_guard = pub_lock.lock().await;
-    if !state.adapters.is_generation_live(adapter_id, start_gen) {
-        return Err(AdapterError::ServerMismatch);
-    }
-
-    state
-        .db
-        .publish_adapter_sync(&scope, &updates, &seen_items, &seen_variants, true)
-        .await
-        .map_err(|_| AdapterError::InvalidResponse)?;
-
-    // Watch-state and artwork changes are common. They don't change the
-    // playable inventory and must not cause a fresh round of source queries.
-    if existing_revs.len() != seen_variants.len()
-        || updates.iter().flat_map(|item| &item.variants).any(|entry| {
-            let v = &entry.variant;
-            existing_revs.get(&(v.locator_kind.clone(), v.locator_value.clone()))
-                != Some(&v.revision)
-        })
-    {
-        state.refresh_radar(None).await;
-    }
+    publication
+        .success(&scope, &updates, &seen_items, &seen_variants)
+        .await?;
     // The complete crawl contains every live revision: changed and missing
     // variants are invalidated while the inventory publication lock is held.
     let tracked = state.adapters.byte_truth.tracked_variants(adapter_id);
