@@ -45,6 +45,7 @@ data/
 cache/
 
 # Local design / agent scratch
+/.crumb/design/
 .claude/worktrees/
 .claude/settings.local.json
 

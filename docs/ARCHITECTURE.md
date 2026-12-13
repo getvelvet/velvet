@@ -78,7 +78,7 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 | `/api/v1/pairing/exchange` | `POST` | Exchange a one-time 6-digit code for a durable bearer with role `remote` or `tv` (TV enrollment also requires `device_id`); rate-limited per IP |
 | `/api/v1/identity/challenge` | `POST` | Sign a client-provided 32-byte hex nonce and the current `require_auth` setting with the persisted Brain P-256 identity key |
 | `/api/v1/ws/ticket` | `POST` | Exchange a `remote` bearer for a single-use WebSocket ticket that expires after 30 seconds |
-| `/api/v1/home` | `GET` | `HomeSnapshot`: warm Continue Watching (16:9) + Movies/TV/Anime rails with `AdaptivePalette` |
+| `/api/v1/home` | `GET` | `HomeSnapshot` with the viewer’s Continue Watching, confirmed Newly Ready titles for this TV and Movies/TV/Anime rails |
 | `/api/v1/discovery` | `GET` | `DiscoveryCatalog`: browse categories, genres, and curated feeds |
 | `/api/v1/feed/{feed}?page=1` | `GET` | `FeedPageResponse`: paginated catalog rail items for a discovery feed |
 | `/api/v1/series/{tmdb_id}` | `GET` | `SeriesDetailResponse`: series metadata, season list, and active season episodes with per-episode progress |
@@ -93,7 +93,10 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 | `/api/v1/trailer/{kind}/{tmdb_id}` | `GET` | `TrailerResponse`: cached direct streamable MP4/WebM URL for inline hero/detail preview |
 | `/api/v1/progress` | `POST` | Upsert a single `WatchProgress` entry and broadcast the live delta over `/ws/remote` |
 | `/api/v1/progress/batch` | `POST` | Transactionally upsert up to 5,000 `WatchProgress` items idempotently (see [Watch History Import](HISTORY-IMPORT.md)) |
-| `/api/v1/saved` | `GET`/`POST` | Read (`?section=all\|movies\|tv\|anime\|wrestling&page=1`) or toggle (`SetSavedRequest` → `SetSavedResponse`) the household Saved ("save for later") list and broadcast `saved_changed` over `/ws/remote` (also served live via `/api/v1/feed/saved_*`) |
+| `/api/v1/saved` | `GET`/`POST` | Read (`?section=all\|movies\|tv\|anime\|wrestling&page=1`) or toggle (`SetSavedRequest` → `SetSavedResponse`) the current viewer’s Saved list and broadcast `saved_changed` over `/ws/remote` (also served live via `/api/v1/feed/saved_*`) |
+| `/api/v1/profiles` | `GET`/`POST` | Read the roster, active viewer and room default, or save a profile. Use `POST` on `/select`, `/default` or `/delete` under this path for room selection, a default or confirmed removal. |
+| `/api/v1/radar` | `GET`/`POST` | Read [Release Radar](PROFILES-AND-RADAR.md) for this room or submit `copy`, `season`, `dismiss` or `stop`. A `radar_changed` event asks clients to refresh their own results. |
+| `/api/v1/radar/measurements` | `GET` | Compare all three matching settings on the same current evidence for this viewer and screen. Returns counts only. |
 | `/api/v1/devices/register` | `POST` | Register or update a `DeviceProfile` (`AFTDCT31` optical vs `sabrina` vs HDMI eARC) |
 | `/api/v1/artwork/{variant}/{filename}` | `GET` | Pre-sized artwork (JPEG q84 for `poster`, `landscape`, `backdrop`; lossless WebP for `clearlogo`) with immutable cache headers (auth-exempt, mounted outside CORS so caches keep one copy) |
 | `/ws/remote` | `WS` | Bidirectional `RemoteEvent` stream connecting TV clients and phone web remotes (up to 32 concurrent connections; enrolled TVs send an `Authorization: Bearer` header and paired browsers use `?ticket=…`) |

@@ -41,6 +41,12 @@ title. **Save** alone never starts monitoring.
 | Balanced (default) | Prefer one release. Fill gaps with compatible copies in the same quality tier. |
 | Flexible | Allow quality to vary between episodes. Known playback or language conflicts still rule a copy out. |
 
+Source matching also affects automatic playback and Play Next. If **Exact**
+can’t confirm a match, use **Choose Source** to pick a copy yourself.
+Velvet checks a remembered print first and skips copies with known playback
+defects. When you use **Watch Here**, your browser still has to be able to
+play the file.
+
 Check the title or **Saved** for progress. **Likely** means Velvet inferred
 some details, for example from other episodes in the same release.
 **Confirmed** requires measured picture and track evidence for every file.
@@ -58,8 +64,16 @@ grab, generates playback links or runs AIOStreams automatically.
 
 Brain waits during playback and normally retries after six hours, then daily
 after four misses. A ready result older than seven hours needs a fresh check.
+On restart, Brain rechecks previous matches and keeps your dismissals.
 Without a TV, compatibility stays unconfirmed. Playback checks the current
 offer again. [Remembered prints](SEASON-PLAYBACK.md) require a clean play.
+
+For a local comparison, `GET /api/v1/radar/measurements` counts the current
+viewer’s fresh checks on the selected TV. It reports confirmed, likely and
+unavailable matches for each setting, split into movies, single episodes and
+whole seasons. All three settings use the same evidence. The comparison
+makes no extra provider requests and sends no analytics. It measures
+availability. It can’t tell you how many plays succeeded.
 
 ## Verify a change
 
