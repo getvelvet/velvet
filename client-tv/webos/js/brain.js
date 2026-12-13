@@ -264,6 +264,7 @@
     // A fresh object for every switch, even when A → B → A returns to the same ID.
     // null is unresolved. The empty ID is a Brain without the profiles API.
     this.viewer = { id: null };
+    this._homeSeq = 0;
     this.ws = null;
     this._wsGen = 0;
     this._wsTimer = null;
@@ -314,6 +315,7 @@
     if (req.episode != null) payload.episode = req.episode;
     if (req.season_is_spine) payload.season_is_spine = true;
     if (deviceId) payload.device_id = deviceId;
+    if (req.original_language || meta.original_language) payload.original_language = req.original_language || meta.original_language;
     if (req.preferred_audio_lang) payload.preferred_audio_lang = req.preferred_audio_lang;
     if (req.preferred_subtitle_lang) payload.preferred_subtitle_lang = req.preferred_subtitle_lang;
     if (req.audio_mode) payload.audio_mode = req.audio_mode;
@@ -612,6 +614,7 @@
       ids: item.ids || (existing && existing.ids) || inferIdsFromMediaId(item.id),
       kind: item.kind || (existing && existing.kind) || inferKindFromMediaId(item.id),
       title: item.title || (existing && existing.title) || "",
+      original_language: item.original_language || (existing && existing.original_language),
       year: item.year != null ? item.year : (existing ? existing.year : undefined),
       episodes: existing && existing.episodes,
       progress: item.progress !== undefined ? item.progress : (existing ? existing.progress : null),
@@ -972,7 +975,7 @@
 
   // Only Brain endpoints that read or mutate a viewer's data. Artwork, subtitles,
   // discovery, pairing, device registration and external URLs stay untagged.
-  var PERSONAL_API = /^\/api\/v1\/(?:home|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release))(?:\/|$)/;
+  var PERSONAL_API = /^\/api\/v1\/(?:home|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
 
   BrainClient.prototype.requestRaw = function (path, opts) {
     var self = this;
@@ -1090,7 +1093,11 @@
   };
 
   BrainClient.prototype.getPlaybackPrefs = function () {
-    return this.requestJson("/api/v1/playback/prefs");
+    return this.requestJson("/api/v1/playback/prefs", { timeoutMs: 10000 });
+  };
+
+  BrainClient.prototype.setPlaybackPrefs = function (patch) {
+    return this.postJson("/api/v1/playback/prefs", patch, { timeoutMs: 10000 });
   };
 
   BrainClient.prototype.enrollWithCode = function (pairCode, deviceProfile) {
@@ -1121,7 +1128,9 @@
 
   BrainClient.prototype.getHomeRaw = function () {
     var self = this;
+    var seq = ++this._homeSeq;
     return this.requestRaw("/api/v1/home").then(this.forViewer(function (txt) {
+      if (seq !== self._homeSeq) return null;
       self._indexMediaFromRaw(txt);
       self.saveCachedHome(txt);
       return txt;
@@ -1389,6 +1398,7 @@
     var body = extend(payload, {
       device_id: viewer.deviceId || (this.deviceProfile && this.deviceProfile.device_id)
     });
+    if (viewer.id) body.viewer_id = viewer.id;
     if (!body.result && body.status) {
       body.result = body.status;
     }
@@ -1466,6 +1476,7 @@
     var body = extend(payload, {
       device_id: viewer.deviceId || (this.deviceProfile && this.deviceProfile.device_id)
     });
+    if (viewer.id) body.viewer_id = viewer.id;
     if (viewer === this.viewer) this.indexEpisode(body.media_id, body.season, body.episode, {
       position_secs: body.position_secs, percent: body.percent, watched: body.watched
     });
@@ -1493,14 +1504,15 @@
     }
     var q = params.length ? ("?" + params.join("&")) : "";
     return this.requestJson("/api/v1/streams/" + encodeURIComponent(playbackId) + "/tracks" + q, {
+      viewer: o.viewer,
       signal: o.signal
     });
   };
 
-  BrainClient.prototype.fetchDirectVtt = function (vttPath, fromSecs, signal) {
+  BrainClient.prototype.fetchDirectVtt = function (vttPath, fromSecs, signal, viewer) {
     var sep = vttPath.indexOf("?") >= 0 ? "&" : "?";
     var url = vttPath + (typeof fromSecs === "number" && isFinite(fromSecs) ? (sep + "from=" + fromSecs.toFixed(3)) : "");
-    return this.requestRaw(url, { signal: signal });
+    return this.requestRaw(url, { signal: signal, viewer: viewer });
   };
 
   // Discover Brain on common LAN /24 candidates without sending any bearer token.

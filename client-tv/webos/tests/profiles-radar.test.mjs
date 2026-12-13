@@ -50,17 +50,18 @@ function element() {
 
 // No Wasm or network. Use the actual adapters, a deterministic Brain, and only
 // elements present in the shipped shell. The ABI integration check lives in core-and-captions.
-function shell(active = "household") {
+function shell(active = "household", language) {
   const elements = new Map([...read("../index.html").matchAll(/\bid="([^"]+)"/g)].map(m => [m[1], element()]));
   const el = id => elements.get(id);
   const document = {
     ...element(), body: element(), documentElement: element(), createElement: element, getElementById: el,
+    createTextNode: textContent => ({ textContent }),
   };
   const storage = new Map(), calls = [], feeds = [], pointers = [], intervals = [];
   const server = { active, id: "brain-one", route: () => null };
   const context = vm.createContext({
     VELVET_ABI: { ...ABI, FocusZone: { ...ABI.FocusZone, household: ABI.FocusZone.post_episode_actions + 1 } },
-    URL, document, window: element(), AbortController,
+    URL, document, window: element(), AbortController, navigator: { language },
     requestAnimationFrame: () => 1, setTimeout: () => 1, clearTimeout() {},
     setInterval(fn) { intervals.push(fn); return intervals.length; }, clearInterval() {},
     VelvetLuna: { setAudioOverride(value) { storage.set("audio_override", value); } },
@@ -90,7 +91,7 @@ function shell(active = "household") {
   for (const file of ["brain", "player"]) vm.runInContext(read("../js/" + file + ".js"), context);
   context.module = { exports: {} };
   vm.runInContext(read("../js/app.js").replace("module.exports = {", `
-    module.exports = { state, connectBrain, handleWsEvent, executeCommand, bindInput, applyFrameBlock,
+    module.exports = { state, connectBrain, handleWsEvent, executeCommand, bindInput, applyFrameBlock, applySnapshots,
       renderChrome, renderOverlays, renderDetail, renderSeries, renderBrowse, renderHero,
   `), context);
   const api = context.module.exports;
@@ -274,8 +275,10 @@ test("profile_changed re-reads the TV, other failures never commit an optimistic
 });
 
 test("a legacy Brain clears profile features and still loads Home without preflight-only headers", async () => {
-  const { start, connectBrain, brain, server, requests, actions, handleWsEvent } = shell(sam);
+  const { start, connectBrain, player, storage, brain, server, requests, actions, handleWsEvent } = shell(sam);
+  storage.set("velvet_tv_prefs_v1", JSON.stringify({ sub_lang: "es" }));
   await start();
+  assert.equal(player.preferredSubLang, "ja");
   server.id = "brain-two";
   server.route = req => req.path === "profiles" && response({ error: "not_found" }, 404);
   await connectBrain("http://other.test:7420");
@@ -283,6 +286,7 @@ test("a legacy Brain clears profile features and still loads Home without prefli
   assert.equal(requests("radar").length, 1);
   assert.equal(requests("home").length, 2);
   assert.equal(brain.viewer.id, "");
+  assert.equal(player.preferredSubLang, "es", "the legacy Brain uses the TV-local setting");
   for (const path of ["profiles", "home"]) {
     const req = requests(path).at(-1);
     assert.equal(req.origin, "http://other.test:7420");
@@ -293,6 +297,31 @@ test("a legacy Brain clears profile features and still loads Home without prefli
   assert.equal(requests("profiles").length, 2);
   await connectBrain("http://other.test:7420");
   assert.equal(requests("home").length, 3);
+});
+
+test("opening the TV viewer picker sees a new phone profile without polling on redraws", async () => {
+  const { start, server, requests, actions, applySnapshots } = shell();
+  await start();
+  const added = { id: "profile:added", name: "Lou" };
+  server.route = req => req.path === "profiles" && response({ ...roster("household"), profiles: [...profiles, added] });
+  const show = title => applySnapshots({ overlays: { choice: title ? { title, rows: [] } : null } });
+  applySnapshots({ chrome: { drawer_open: true } });
+  show("Who's watching?");
+  await flush();
+  assert.deepEqual(actions().at(-1).profiles, [...profiles, added]);
+  show("Who's watching?");
+  show("Stop and switch?");
+  show(null);
+  applySnapshots({ chrome: { drawer_open: false } });
+  show("Radar");
+  await flush();
+  assert.equal(requests("profiles").length, 2);
+  assert.equal(requests("home").length, 1);
+  show(null);
+  applySnapshots({ chrome: { drawer_open: true } });
+  show("Who's watching?");
+  await flush();
+  assert.equal(requests("profiles").length, 3);
 });
 
 test("device-list changes refresh this TV's audience and ignore telemetry and other TVs", async () => {
@@ -355,6 +384,84 @@ test("Saved, playback preferences, playhead and progress events use the top-leve
   assert.equal(actions().at(-1).action, "external_saved");
 });
 
+test("playback and caption edits follow the viewer, coalesce repeats and retain newer socket fields", async () => {
+  const { start, server, requests, state, feeds, player, storage, handleWsEvent, executeCommand } = shell(sam);
+  const pending = Promise.withResolvers();
+  const writes = () => requests("playback/prefs").filter(req => req.method === "POST");
+  let prefs = { rev: 5, subtitle_lang: "ja", audio_lang: "es" };
+  server.route = req => {
+    if (req.path !== "playback/prefs") return null;
+    if (req.method === "POST") {
+      if (writes().length === 1) return pending.promise;
+      prefs = { ...prefs, ...req.body, rev: prefs.rev + 1 };
+    }
+    return response(prefs);
+  };
+  await start();
+  assert.equal(state.playbackPrefs.audio_lang, "es");
+  executeCommand({ cmd: "set_playback_settings", audio_output: "optical_spdif", audio_lang: "ja",
+    auto_play_next: false, volume_leveling: true, seek_step_secs: 30, skip_segments: "auto_all", chapters_enabled: true });
+  assert.deepEqual(writes()[0].body, { audio_lang: "ja", volume_leveling: true, seek_step_secs: 30,
+    auto_play_next: false, skip_segments: "auto_all", chapters: true });
+  executeCommand({ cmd: "set_subtitle_settings", lang: "en", style: "cinema", translate_foreign: false,
+    default_mode: "off", opacity: "solid", color: "gold", size: "large", position: "raised",
+    stream_styling: "as_authored", speaker_sfx: false });
+  executeCommand({ cmd: "set_subtitle_settings", lang: "fr" });
+  assert.equal(writes().length, 1);
+  const earlier = { ...prefs, ...writes()[0].body, rev: 6 };
+  prefs = { ...earlier, rev: 7, subtitle_lang: "es", seek_step_secs: 10 };
+  handleWsEvent({ type: "playback_prefs", viewer_id: sam, ...prefs });
+  assert.equal(player.preferredSubLang, "fr");
+  pending.resolve(response(earlier));
+  await flush();
+  assert.equal(writes().length, 2);
+  assert.deepEqual(writes()[1].body, { subtitle_default: "off", subtitle_lang: "fr",
+    subtitle_translate_foreign: false, subtitle_style: "cinema", subtitle_opacity: "solid",
+    subtitle_color: "gold", subtitle_size: "large", subtitle_position: "raised",
+    subtitle_stream_styling: "as_authored", subtitle_speaker_sfx: false });
+  assert.ok(writes().every(req => req.headers["X-Velvet-Profile"] === sam));
+  const last = feeds.filter(f => f.kind === ABI.FeedKind.settings).at(-1).data;
+  assert.equal(last.translate_foreign, false);
+  assert.equal(last.chapters_enabled, true);
+  assert.equal(last.seek_step_secs, 10);
+  assert.equal(last.sub_lang, "fr");
+  assert.equal(last.sub_style, "cinema");
+  const hardware = JSON.parse(storage.get("velvet_tv_prefs_v1"));
+  assert.equal(hardware.audio_output, "optical_spdif");
+  assert.ok(!Object.keys(last).some(k => k in hardware));
+  handleWsEvent({ type: "playback_prefs", viewer_id: sam, rev: 9, subtitle_translate_foreign: true });
+  assert.equal(feeds.at(-1).data.translate_foreign, true);
+  executeCommand({ cmd: "reset_settings" });
+  await flush();
+  assert.equal(Object.keys(writes().at(-1).body).length, 16);
+  assert.equal(state.playbackPrefs.audio_lang, "original");
+  assert.equal(player.preferredSubLang, "device_default");
+});
+
+test("failed preference writes roll back, late replies and temporary viewers cannot write into the next profile", async () => {
+  const { start, server, requests, state, player, executeCommand } = shell(sam);
+  await start();
+  const pending = Promise.withResolvers();
+  let fail = true;
+  server.route = req => req.path === "playback/prefs" && req.method === "POST" &&
+    (fail ? response({}, 500) : pending.promise);
+  executeCommand({ cmd: "set_subtitle_settings", lang: "fr" });
+  await flush();
+  assert.equal(player.preferredSubLang, "ja");
+  fail = false;
+  executeCommand({ cmd: "set_subtitle_settings", lang: "fr" });
+  executeCommand({ cmd: "set_subtitle_settings", lang: "es" });
+  await executeCommand(select("viewer:alex", sam));
+  executeCommand({ cmd: "set_subtitle_settings", lang: "es" });
+  await executeCommand(select("household", "viewer:alex"));
+  pending.resolve(response({ subtitle_lang: "fr", rev: 10 }));
+  await flush();
+  assert.equal(state.playbackPrefs.sub_lang, "en");
+  assert.equal(player.preferredSubLang, "en");
+  assert.deepEqual(requests("playback/prefs").map(r => [r.method, r.headers["X-Velvet-Profile"]]),
+    [["GET", sam], ["POST", sam], ["POST", sam], ["GET", "household"]]);
+});
+
 test("Guest never stores Home, fit, preferences, outcomes, progress, Saved or Radar", async () => {
   const { start, player, storage, calls, brain, requests, executeCommand } = shell();
   await start();
@@ -372,6 +479,7 @@ test("Guest never stores Home, fit, preferences, outcomes, progress, Saved or Ra
   await executeCommand({ cmd: "set_radar", media_id: "series:42", mode: "copy" });
   await executeCommand({ cmd: "set_nav_sound", sound: "amber_chime" });
   await executeCommand({ cmd: "set_playback_settings", audio_output: "external" });
+  await executeCommand({ cmd: "set_subtitle_settings", lang: "es", translate_foreign: false });
   await executeCommand({ cmd: "set_lights_out", mins: 80 });
   await executeCommand({ cmd: "set_wrestling_enabled", enabled: true });
   await executeCommand({ cmd: "reset_settings" });
@@ -399,6 +507,57 @@ test("entering movie, series or anime details refreshes Radar once per title, no
   const guest = requests("radar").length;
   await open({ cmd: "load_connections", media_id: "movie:8" });
   assert.equal(requests("radar").length, guest);
+});
+
+test("a scoped Radar event quietly refreshes status and waits for the browse wall to update Home", async () => {
+  const { start, handleWsEvent, requests, state, player, applyFrameBlock, actions, frame, el } = shell(sam);
+  await start();
+  frame.focus_zone = ABI.FocusZone.content_grid;
+  const change = { type: "radar_changed", viewer_id: sam };
+  for (const viewer_id of [undefined, "household", "guest"]) handleWsEvent({ ...change, viewer_id });
+  assert.equal(requests("radar").length, 1);
+  assert.equal(requests("home").length, 1);
+  handleWsEvent(change);
+  await flush();
+  assert.equal(requests("radar").length, 2);
+  assert.equal(requests("home").length, 2);
+  assert.deepEqual(actions().at(-1).items, [radar]);
+  await player.start({ mediaId: "movie:2", url: "https://video.test/movie" });
+  handleWsEvent(change);
+  await flush();
+  assert.equal(requests("radar").length, 3);
+  assert.equal(requests("home").length, 2);
+  assert.equal(player.active, true);
+  assert.equal(state.radarHomeStale, true);
+  player.stop(true);
+  frame.section = ABI.Section.search;
+  applyFrameBlock(true);
+  assert.equal(requests("home").length, 2);
+  frame.section = ABI.Section.movies;
+  applyFrameBlock(true);
+  applyFrameBlock(true);
+  await flush();
+  assert.equal(requests("home").length, 3);
+  assert.equal(requests("radar").length, 3);
+  assert.equal(state.radarHomeStale, false);
+  assert.equal(el("toast").hidden, true);
+});
+
+test("an older Home response cannot undo a newly ready rail or repopulate the offline cache", async () => {
+  const { start, state, brain, server, requests, handleWsEvent, frame } = shell(sam);
+  await start();
+  frame.focus_zone = ABI.FocusZone.content_grid;
+  const old = Promise.withResolvers();
+  const fresh = { rails: [{ id: "newly_ready_movies", items: [{ id: "movie:42", title: "Fresh" }] }] };
+  server.route = req => req.path === "home" && (requests("home").length === 2 ? old.promise : response(fresh));
+  handleWsEvent({ type: "home_updated", viewer_id: sam });
+  handleWsEvent({ type: "radar_changed", viewer_id: sam });
+  await flush();
+  old.resolve(response({ rails: [{ id: "other", items: [{ id: "movie:42", title: "Stale" }] }] }));
+  await flush();
+  assert.deepEqual(JSON.parse(state.lastHomeRaw), fresh);
+  assert.deepEqual(JSON.parse(brain.getCachedHome()), fresh);
+  assert.equal(brain.getIndexedMedia("movie:42").title, "Fresh");
 });
 
 test("Radar preserves requested mutation identity and ignores older refreshes", async () => {
@@ -509,6 +668,155 @@ test("a switch while resolving or launching never starts the old episode or stra
   }
 });
 
+test("the resolved work mode and profile language drive real track choices on auto, manual and backup play", async () => {
+  const cases = [
+    { mode: "dub", target: "en", expect: 2, via: "backup" },
+    { mode: "original", target: "ja", expect: 0, profile: "original" },
+    { mode: "dual", target: "fr", expect: 3, via: "manual" },
+    { mode: "sub", target: "ja", expect: 0, profile: "fr" },
+    { mode: "original", target: "es", expect: 4, profile: "es" },
+    { profile: "fr", expect: 3 },
+    { profile: "original", expect: 0 },
+    { profile: "device_default", locale: "es-MX", expect: 4 },
+    { profile: "device_default", expect: 2 },
+  ];
+  for (const row of cases) {
+    const { start, brain, state, server, player, requests, executeCommand } = shell(sam, row.locale);
+    const primary = { id: "best", score: 10, cached: true };
+    const backup = { id: "backup", score: 8, cached: true };
+    const profile = row.profile || "original";
+    server.route = req => {
+      if (req.path === "playback/prefs") return response({ audio_lang: profile, subtitle_lang: "fr" });
+      if (req.path === "streams/resolve") return response({
+        candidates: [primary, backup], auto_play: row.via === "manual" ? null : primary,
+        auto_fallback_indices: [1], audio_mode: row.mode, preferred_audio_lang: row.target,
+        preferred_subtitle_lang: row.mode ? "es" : undefined,
+      });
+      if (req.path === "streams/play") return row.via === "backup" && req.body.stream_id === "best" ?
+        response({}, 502) : response({ direct_url: "https://video.test/play", playback_id: "p" });
+    };
+    await start();
+    brain._indexMediaItem({ id: "movie:44", title: "Movie", original_language: "ja" });
+    const video = player.video;
+    video.audioTracks = ["jpn", "eng", "en-US", "fre", "spa"].map((language, index) =>
+      ({ language, enabled: index === (row.expect === 0 ? 4 : 0), kind: index === 1 ? "commentary" : "main" }));
+    executeCommand({ cmd: "play_media", media_id: "movie:44" });
+    await flush();
+    if (row.via === "manual") {
+      executeCommand({ cmd: "play_stream", resolve_id: state.resolvedSources.resolveId, stream_id: "backup" });
+      await flush();
+    }
+    const tag = JSON.stringify(row);
+    const req = requests("streams/resolve")[0].body;
+    assert.equal(req.audio_mode, undefined, tag);
+    assert.equal(req.original_language, "ja", tag);
+    assert.equal(req.preferred_audio_lang, profile === "original" ? undefined :
+      profile === "device_default" ? (row.locale ? "es" : "en") : profile, tag);
+    assert.equal(req.preferred_subtitle_lang, "fr", tag);
+    assert.equal(requests("streams/play").at(-1).body.stream_id, row.via ? "backup" : "best", tag);
+    assert.equal(player.active, true, tag);
+    assert.equal(new URLSearchParams(requests("streams/p/tracks")[0].search).get("preferred_subtitle_lang"),
+      row.mode ? "es" : "fr", tag);
+    video.loadedmetadataHandler();
+    video.playingHandler();
+    assert.deepEqual(video.audioTracks.map(t => t.enabled), video.audioTracks.map((_, i) => i === row.expect), tag);
+  }
+});
+
+test("a promoted automatic row preserves its own season proof, never a different file's choice", async () => {
+  const { start, server, player, requests, executeCommand } = shell(sam);
+  const pick = { id: "copy", cached: true, score: 5, info_hash: "hash", debrid_provider: "catalog",
+    file_idx: 1, filename: "s1e1.mkv", size_bytes: 42 };
+  server.route = req => {
+    if (req.path === "streams/resolve") return response({
+      candidates: [{ ...pick, file_idx: 3 }, pick], auto_play: pick, auto_fallback_indices: [],
+      season_plan: { work_id: 1, remembered: { pin_id: 2, revision: 3 }, sources: [
+        { index: 0, choice: "other" }, { index: 1, choice: "pinned", remembered: true },
+      ] },
+    });
+    if (req.path === "streams/play") return response({ direct_url: "https://video.test/unverified" });
+  };
+  await start();
+  executeCommand({ cmd: "play_media", media_id: "series:44", season: 1, episode: 1 });
+  await flush();
+  const [play] = requests("streams/play");
+  assert.equal(play.body.season_choice, "pinned");
+  assert.equal(play.body.manual_choice, false);
+  assert.equal(player.active, false, "the unconfirmed pin must not play");
+});
+
+test("late track metadata resolves known languages, fences stale captions and respects the viewer's manual choice", async () => {
+  const { start, server, player, requests } = shell(sam);
+  const path = "streams/track-race/tracks";
+  const opts = { mediaId: "movie:1", url: "https://video.test/a", playbackId: "track-race",
+    languages: { mode: "dub", audio: "es", subtitle: "fr" } };
+  const manifest = { audio_tracks: [{ index: 0, lang: "ja" }, { index: 1, lang: "es" }], subtitles: [] };
+  const applied = [];
+  player.captions = { resetForPlayback() {}, applyManifest(m) { applied.push(m.audio_index); } };
+  const older = Promise.withResolvers();
+  server.route = req => {
+    if (req.path !== path) return null;
+    if (requests(path).length === 1) return older.promise;
+    return response({ ...manifest, audio_index: Number(new URLSearchParams(req.search).get("audio_index")) });
+  };
+  await start();
+  const video = player.video;
+  video.audioTracks = [{ enabled: true, language: "jpn" }, { enabled: false, language: "es" }];
+  await player.start(opts);
+  video.loadedmetadataHandler();
+  await flush();
+  assert.deepEqual(applied, [1]);
+  assert.equal(requests(path).length, 2);
+  assert.equal(requests(path)[1].headers["X-Velvet-Profile"], sam);
+  assert.equal(new URLSearchParams(requests(path)[1].search).get("audio_index"), "1");
+  older.resolve(response({ ...manifest, audio_index: 0 }));
+  await flush();
+  assert.deepEqual(applied, [1]);
+  player.selectAudio("0");
+  video.playingHandler();
+  await flush();
+  assert.deepEqual(applied, [1, 0]);
+  assert.equal(video.audioTracks[0].enabled, true);
+  player.selectAudio("1");
+  player.selectAudio("0");
+  await flush();
+  assert.equal(applied.at(-1), 0, "a pending refresh for 1 cannot outlive the switch back to 0");
+  video.audioTracks = [{ enabled: true }, { enabled: false }];
+  await player.start(opts);
+  video.loadedmetadataHandler();
+  await flush();
+  assert.equal(video.audioTracks[1].enabled, true, "aligned metadata can fill in missing language tags");
+  assert.equal(applied.at(-1), 1);
+  const before = requests(path).length;
+  video.audioTracks = [{ enabled: true, language: "es" }, { enabled: false, language: "ja" }];
+  await player.start(opts);
+  video.loadedmetadataHandler();
+  await flush();
+  assert.equal(requests(path).length, before + 1, "the player reuses a matching default");
+});
+
+test("unsupported, untagged and mismatched audio tracks leave the original sound intact", async () => {
+  const { start, player } = shell(sam);
+  await start();
+  const opts = { url: "https://video.test/a", languages: { mode: "dual", audio: "es" } };
+  const video = player.video;
+  for (const audio of [undefined, [], [{ enabled: true, language: "ja" }, Object.freeze({ enabled: false, language: "es" })],
+    [{ enabled: true }, { enabled: false }], [{ enabled: true, language: "ja" }, { enabled: false, language: "fr" }]]) {
+    video.audioTracks = audio;
+    await player.start(opts);
+    player.manifest = { audio_tracks: [{ index: 1, lang: "es" }] };
+    video.loadedmetadataHandler();
+    video.playingHandler();
+    assert.equal(player.active, true);
+    if (audio?.length) assert.deepEqual(audio.map(t => t.enabled), [true, false]);
+  }
+  Object.defineProperty(video, "audioTracks", { get() { throw new TypeError("unsupported"); } });
+  await player.start(opts);
+  video.loadedmetadataHandler();
+  player.selectAudio("0");
+  assert.equal(player.active, true);
+});
+
 test("late progress and outcomes keep their originating viewer and never cross Brain targets", async () => {
   const { start, brain, player, requests, intervals, executeCommand, connectBrain } = shell();
   await start();
@@ -522,12 +830,20 @@ test("late progress and outcomes keep their originating viewer and never cross B
   await brain.postPlaybackOutcome({ media_id: playback.mediaId, result: "ok" }, origin);
   assert.equal(brain.getIndexedMedia(playback.mediaId), null);
   assert.deepEqual(requests("progress").map(r => r.headers["X-Velvet-Profile"]), ["household", "household"]);
+  assert.deepEqual(requests("progress").map(r => r.body.viewer_id), ["household", "household"]);
   assert.equal(requests("playback/outcome")[0].headers["X-Velvet-Profile"], "household");
+  assert.equal(requests("playback/outcome")[0].body.viewer_id, "household");
+  await brain.getDirectTracks("old", { viewer: origin });
+  await brain.fetchDirectVtt("/api/v1/streams/old/subs/9.vtt", 1, undefined, origin);
+  for (const path of ["streams/old/tracks", "streams/old/subs/9.vtt"]) {
+    assert.equal(requests(path)[0].headers["X-Velvet-Profile"], "household");
+  }
   await player.start(playback);
   firstTimer();
   assert.equal(requests("progress").length, 2);
   intervals[1]();
   assert.equal(requests("progress").at(-1).headers["X-Velvet-Profile"], sam);
+  assert.equal(requests("progress").at(-1).body.viewer_id, sam);
   await connectBrain("http://elsewhere.test:7420");
   const count = requests("progress").length;
   await brain.postProgress(payload, true, origin);
@@ -693,7 +1009,7 @@ test("while a new Home is pending the wall, hero, search and old preferences are
   assert.equal(el("search-input").value, "");
   assert.equal(player.preferredSubLang, "device_default");
   assert.equal(appearance.default_mode, "on");
-  assert.equal(appearance.style, "cinema");
+  assert.equal(appearance.style, "minimal");
   pending.resolve(response({ rails: [] }));
   await switching;
 });

@@ -47,8 +47,41 @@
       case "ja": return "Japanese";
       case "es": return "Spanish";
       case "fr": return "French";
-      default: return "English";
+      default: return code && code !== "device_default" ? code.toUpperCase() : "Device default";
     }
+  }
+
+  // Starfish can expose BCP 47 tags or Matroska three-letter codes for the
+  // same track. Do not guess a language from track order or from the title.
+  var ISO_LANG = {
+    eng: "en", jpn: "ja", spa: "es", fre: "fr", fra: "fr", deu: "de", ger: "de",
+    chi: "zh", zho: "zh", por: "pt", ita: "it", kor: "ko", rus: "ru", ara: "ar",
+    dut: "nl", nld: "nl", pol: "pl", tur: "tr", vie: "vi", tha: "th", heb: "he",
+    gre: "el", ell: "el", swe: "sv", nor: "no", dan: "da", fin: "fi", ces: "cs",
+    cze: "cs", ron: "ro", rum: "ro", hun: "hu", ukr: "uk", ind: "id", hin: "hi",
+    slk: "sk", slo: "sk", bul: "bg", hrv: "hr", srp: "sr", yue: "yue"
+  };
+  function language(tag) {
+    var code = typeof tag === "string" && tag.trim().toLowerCase().split(/[-_]/)[0];
+    return /^[a-z]{2}$/.test(code) ? code : (/^[a-z]{3}$/.test(code) && ISO_LANG[code] || "");
+  }
+
+  function liveAudio(video) {
+    try { return video && video.audioTracks; } catch (_) { return null; }
+  }
+
+  // Only borrow missing labels from Brain when both lists describe the same
+  // tracks in the same order. A TV can hide codecs it cannot decode.
+  function alignedAudio(list, manifest) {
+    var audio = manifest && manifest.audio_tracks;
+    if (!Array.isArray(audio) || !list || list.length !== audio.length) return [];
+    for (var i = 0; i < list.length; i++) {
+      var track = audio[i];
+      if (!track || !list[i] || (track.index != null && track.index !== i)) return [];
+      var live = language(list[i].language);
+      if (live && language(track.lang) && live !== language(track.lang)) return [];
+    }
+    return audio;
   }
 
   function StarfishPlayer(opts) {
@@ -82,6 +115,7 @@
     this.externalMessage = "";
 
     this._tracksAbort = null;
+    this._trackSeq = 0;
     this._progressTimer = null;
     this._eventSeq = 0;
     this._startMs = 0;
@@ -101,6 +135,8 @@
 
     v.addEventListener("loadedmetadata", function () {
       if (!self.active) return;
+      self._metadataReady = true;
+      self._applyPreferredAudio();
       self._syncCoreClock();
       self._reportVideoGeometry();
       self._pushTracksToCore();
@@ -108,6 +144,8 @@
 
     v.addEventListener("playing", function () {
       if (!self.active) return;
+      self._metadataReady = true;
+      self._applyPreferredAudio();
       if (!self._firstFrameMs && self._startMs) {
         self._firstFrameMs = Date.now() - self._startMs;
       }
@@ -117,6 +155,16 @@
       }
       self._syncCoreClock();
     });
+
+    var list = liveAudio(v);
+    if (list && typeof list.addEventListener === "function") {
+      list.addEventListener("addtrack", function () {
+        if (self.active && self._metadataReady) {
+          self._applyPreferredAudio();
+          self._pushTracksToCore();
+        }
+      });
+    }
 
     v.addEventListener("canplay", function () {
       if (!self.active) return;
@@ -284,6 +332,10 @@
     this.sessionGen += 1;
     var gen = this.sessionGen;
     this.viewer = opts.viewer || (this.brain && this.brain.viewer);
+    this.languages = opts.languages || {};
+    this._metadataReady = false;
+    this._audioChosen = false;
+    this._audioIndex = undefined;
     this.active = true;
     this.buffering = true;
     this.playbackId = String(opts.playbackId || "");
@@ -402,6 +454,9 @@
 
   StarfishPlayer.prototype._loadDirectTracks = function (gen, startSecs, audioIndex, forceExternals) {
     var self = this;
+    var seq = ++this._trackSeq;
+    var subtitle = language(this.languages && this.languages.subtitle) || language(this.preferredSubLang) || undefined;
+    if (audioIndex == null) audioIndex = this._audioIndex;
     if (this._tracksAbort) {
       try { this._tracksAbort.abort(); } catch (_) {}
     }
@@ -410,15 +465,25 @@
 
     this.brain
       .getDirectTracks(this.playbackId, {
+        viewer: this.viewer,
         externals: !!forceExternals,
         start: startSecs,
         audioIndex: audioIndex,
-        preferredSubtitleLang: this.preferredSubLang !== "device_default" ? this.preferredSubLang : undefined,
+        preferredSubtitleLang: subtitle,
         signal: ctrl ? ctrl.signal : undefined
       })
       .then(function (manifest) {
-        if (gen !== self.sessionGen || !self.active) return;
+        if (gen !== self.sessionGen || seq !== self._trackSeq || !self.active) return;
         self.manifest = manifest;
+        self._applyPreferredAudio();
+        if (seq !== self._trackSeq) return;
+        // When the requested language was already enabled we could reuse
+        // this first read. Only reconcile a conflicting Brain selection.
+        if (audioIndex == null && self._audioIndex != null && manifest && manifest.audio_index != null &&
+            manifest.audio_index !== self._audioIndex && self.captions && !self.captions.userPinned) {
+          self._loadDirectTracks(gen, self.video.currentTime || startSecs, self._audioIndex, forceExternals);
+          return;
+        }
         if (forceExternals) {
           var extCount = 0;
           var subs = (manifest && Array.isArray(manifest.subtitles)) ? manifest.subtitles : [];
@@ -440,14 +505,15 @@
         if (!forceExternals && manifest && manifest.externals_pending) {
           return self.brain
             .getDirectTracks(self.playbackId, {
+              viewer: self.viewer,
               externals: true,
               start: self.video.currentTime || startSecs,
               audioIndex: audioIndex,
-              preferredSubtitleLang: self.preferredSubLang !== "device_default" ? self.preferredSubLang : undefined,
+              preferredSubtitleLang: subtitle,
               signal: ctrl ? ctrl.signal : undefined
             })
             .then(function (full) {
-              if (gen !== self.sessionGen || !self.active) return;
+              if (gen !== self.sessionGen || seq !== self._trackSeq || !self.active) return;
               self.manifest = full;
               self.externalStatus = "done";
               self.externalMessage = "";
@@ -461,7 +527,7 @@
         }
       })
       .catch(function () {
-        if (gen !== self.sessionGen || !self.active) return;
+        if (gen !== self.sessionGen || seq !== self._trackSeq || !self.active) return;
         if (forceExternals) {
           self.externalStatus = "error";
           self.externalMessage = "Online search failed";
@@ -472,11 +538,12 @@
 
   StarfishPlayer.prototype._getStarfishAudioTracks = function () {
     var out = [];
-    var list = this.video && this.video.audioTracks ? this.video.audioTracks : null;
+    var list = liveAudio(this.video);
     var manifestAudio = (this.manifest && Array.isArray(this.manifest.audio_tracks))
       ? this.manifest.audio_tracks
       : [];
     if (list && list.length > 0) {
+      manifestAudio = alignedAudio(list, this.manifest);
       for (var i = 0; i < list.length; i++) {
         var t = list[i];
         var m = manifestAudio[i];
@@ -537,7 +604,7 @@
       audio_label: activeAudio ? activeAudio.label : "Default Audio",
       subtitle_label: activeSub ? activeSub.label : "Off",
       text_disabled: activeSubId === null,
-      preferred_lang_label: langLabelForCode(this.preferredSubLang),
+      preferred_lang_label: langLabelForCode(language(this.languages && this.languages.subtitle) || this.preferredSubLang),
       external_status: this.externalStatus,
       external_message: this.externalMessage || "",
       sync_timing: {
@@ -564,20 +631,58 @@
     this._pushTracksToCore();
   };
 
-  StarfishPlayer.prototype.selectAudio = function (trackId) {
-    var idx = parseInt(String(trackId), 10);
-    if (!isFinite(idx) || idx < 0) return;
-    var list = this.video && this.video.audioTracks ? this.video.audioTracks : null;
-    if (list && idx < list.length) {
-      for (var i = 0; i < list.length; i++) {
-        list[i].enabled = (i === idx);
-      }
-      if (this.playbackId && this.captions && !this.captions.userPinned) {
-        this._loadDirectTracks(this.sessionGen, this.video.currentTime || 0, idx, false);
-      } else {
-        this._pushTracksToCore();
-      }
+  StarfishPlayer.prototype._applyPreferredAudio = function () {
+    if (this._audioChosen || !this._metadataReady) return;
+    var prefs = this.languages;
+    var original = language(prefs.original);
+    var target = language(prefs.audio);
+    if (prefs.mode === "sub") target = original || target;
+    else if (prefs.mode === "dub" || prefs.mode === "dual") target = target || language(prefs.subtitle) || "en";
+    else target = target || original;
+    var list = liveAudio(this.video);
+    if (!target || !list || !list.length) return;
+    var tracks = alignedAudio(list, this.manifest);
+    var idx = -1;
+    for (var i = 0; i < list.length; i++) {
+      var track = list[i];
+      var entry = tracks[i];
+      if (!track || (language(track.language) || language(entry && entry.lang)) !== target) continue;
+      if (/commentary|description/i.test([track.kind, track.label, entry && entry.label].join(" "))) continue;
+      if (idx < 0 || track.enabled) idx = i;
+      if (track.enabled) break;
     }
+    if (idx >= 0) this.selectAudio(idx);
+  };
+
+  StarfishPlayer.prototype.selectAudio = function (trackId) {
+    var idx = Number(trackId);
+    var list = liveAudio(this.video);
+    if (trackId == null || !Number.isSafeInteger(idx) || idx < 0 || !list || idx >= list.length) return;
+    // A manual choice wins even if metadata or a caption response arrives
+    // later. Enable first so a read-only implementation cannot mute playback.
+    this._audioChosen = true;
+    var before = [];
+    try {
+      for (var i = 0; i < list.length; i++) before.push(list[i].enabled);
+      if (!before[idx]) list[idx].enabled = true;
+      if (!list[idx].enabled) return;
+      for (var j = 0; j < list.length; j++) {
+        if (j !== idx && list[j].enabled) list[j].enabled = false;
+      }
+    } catch (_) {
+      for (var k = 0; k < before.length; k++) {
+        try { if (list[k].enabled !== before[k]) list[k].enabled = before[k]; } catch (ignored) {}
+      }
+      return;
+    }
+    var previous = this._audioIndex;
+    this._audioIndex = idx;
+    var refresh = previous != null ? previous !== idx :
+      (this.manifest ? this.manifest.audio_index !== idx : !before[idx]);
+    if (refresh && this.playbackId && this.captions && !this.captions.userPinned) {
+      this._loadDirectTracks(this.sessionGen, this.video.currentTime || 0, idx, false);
+    }
+    this._pushTracksToCore();
   };
 
   StarfishPlayer.prototype.play = function () {

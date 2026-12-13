@@ -662,7 +662,7 @@ test("Review fixes: nested sync_timing, no 404 sync probe without sync_id, searc
   // 2. app.js uses translate_foreign (not sub_translate_foreign) and Zig accepts it
   const appSource = fs.readFileSync(path.join(webosDir, "js/app.js"), "utf8");
   assert.ok(appSource.includes("patch.translate_foreign = cmd.translate_foreign"));
-  assert.ok(appSource.includes("pp.translate_foreign = ev.subtitle_translate_foreign"));
+  // The profile GET / POST and socket path are exercised in profiles-radar.test.mjs.
   assert.equal(appSource.includes("patch.sub_translate_foreign"), false);
   assert.equal(appSource.includes("pp.sub_translate_foreign"), false);
   assert.equal(host.feed(ABI.FeedKind.settings, JSON.stringify({ translate_foreign: true }), 0), 0);

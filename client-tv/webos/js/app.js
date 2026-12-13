@@ -179,6 +179,7 @@
     fallbackMeta: null,
     fallbackBestPos: 0,
     lastHomeRaw: "",
+    radarHomeStale: false,
     wrestlingEnabled: false,
     brainSourceManual: false,
     lastWsStateMs: 0,
@@ -194,6 +195,10 @@
     radarWriting: false,
     radarQueued: false,
     playbackPrefs: null,
+    confirmedPrefs: null,
+    prefsRev: -1,
+    prefsWriting: null,
+    prefsQueued: {},
     _drawerKey: "",
     _drawerActiveKey: "",
     _browseTabKey: "",
@@ -467,6 +472,14 @@
   }
 
   // ---------------- Stream Resolve Helpers & Multi-Source Fallback ----------------
+  function audioLanguage(prefs) {
+    if (prefs.audio_lang === "original") return null;
+    if (prefs.audio_lang !== "device_default") return prefs.audio_lang;
+    var lang = root.navigator && root.navigator.language;
+    var code = typeof lang === "string" && lang.toLowerCase().split(/[-_]/)[0];
+    return /^[a-z]{2}$/.test(code) ? code : "en";
+  }
+
   function streamResolveRequest(cmd, partId) {
     var prefs = state.playbackPrefs || loadLocalTvPrefs();
     var req = {
@@ -475,15 +488,28 @@
       episode: cmd.episode,
       season_is_spine: !partId && !!cmd.season_is_spine
     };
-    if (prefs.audio_lang && prefs.audio_lang !== "original" && prefs.audio_lang !== "device_default") {
-      req.preferred_audio_lang = prefs.audio_lang;
-    }
+    var audio = audioLanguage(prefs);
+    if (audio) req.preferred_audio_lang = audio;
     if (prefs.sub_lang && prefs.sub_lang !== "device_default") {
       req.preferred_subtitle_lang = prefs.sub_lang;
     }
     // Audio output is a hardware capability, not a sub/dub preference.
     // Leave audio_mode unset so the work's stored preference can apply.
     return req;
+  }
+
+  // Keep the work's effective choices with this resolve through manual picks
+  // and automatic backups. Older Brains only return original_language.
+  function playbackLanguages(res, meta) {
+    var prefs = state.playbackPrefs || loadLocalTvPrefs();
+    var audio = audioLanguage(prefs);
+    var subtitle = prefs.sub_lang === "device_default" ? null : prefs.sub_lang;
+    return {
+      mode: res.audio_mode,
+      original: res.original_language || (meta && meta.original_language),
+      audio: res.preferred_audio_lang || (res.audio_mode === "sub" ? null : audio),
+      subtitle: res.preferred_subtitle_lang || subtitle
+    };
   }
 
   // An automatic pick can spend an indexer download. Apply the same rule to
@@ -765,12 +791,16 @@
     }), brain.forViewer(function () { historyAction(reply); }));
   }
 
+  function persistentViewer(id) {
+    return id === "household" || /^profile:.+/.test(id);
+  }
+
   // A read started before a write cannot undo the write. Coalesce refreshes
   // arriving during a mutation, but always send its acknowledgement first.
   function syncRadar(cmd) {
     var brain = state.brain;
     var id = brain.viewer.id;
-    if (!brain.connected || (id !== "household" && !/^profile:.+/.test(id))) {
+    if (!brain.connected || !persistentViewer(id)) {
       if (cmd) historyAction({ action: "radar", ok: false, media_id: cmd.media_id, mode: cmd.mode });
       return;
     }
@@ -808,10 +838,32 @@
     return request.then(brain.forViewer(finish), brain.forViewer(function () { finish(null); }));
   }
 
-  function loadHome() {
+  // A Radar event can arrive over Search results, a choice sheet, or live
+  // playback. Refresh the rails only when the browse wall can accept them.
+  function canUpdateRadarHome() {
+    var core = state.core;
+    var zone = core.u32("focus_zone");
+    return !(state.player && state.player.active) && core.u32("screen_mode") === ABI.ScreenMode.browse &&
+      core.u32("section") !== ABI.Section.search &&
+      (zone === ABI.FocusZone.content_grid || zone === ABI.FocusZone.top_tabs || zone === ABI.FocusZone.category_strip);
+  }
+
+  function refreshRadarHome() {
+    if (state.radarHomeStale && state.brain.connected && canUpdateRadarHome()) {
+      loadHome(true).catch(function () {});
+    }
+  }
+
+  function loadHome(radarOnly) {
     var brain = state.brain;
-    syncRadar();
+    state.radarHomeStale = false;
+    if (!radarOnly) syncRadar();
     return brain.getHomeRaw().then(brain.forViewer(function (raw) {
+      if (!raw) return; // Superseded by a newer Home request.
+      if (radarOnly && !canUpdateRadarHome()) {
+        state.radarHomeStale = true;
+        return;
+      }
       state.lastHomeRaw = raw;
       state.core.feed(ABI.FeedKind.home, raw, 0);
       requestFrame();
@@ -847,7 +899,11 @@
     state.activeSeriesTmdb = state.activeWorkId = 0;
     state.workSpines = Object.create(null);
     state.lastHomeRaw = "";
+    state.radarHomeStale = false;
     state.playbackPrefs = null;
+    state.confirmedPrefs = state.prefsWriting = null;
+    state.prefsRev = -1;
+    state.prefsQueued = {};
     state.snapshots = {};
     state._pairingPrefetched = false;
     // A null region can mean "off-screen" to the normal retained renderers.
@@ -1393,7 +1449,7 @@
     if (state.player && state.player.setPreferredSubLang) state.player.setPreferredSubLang("device_default");
     if (state.captions) {
       state.captions.setAppearance({
-        style: "cinema",
+        style: "minimal",
         opacity: "default",
         color: "white",
         size: "default",
@@ -1452,6 +1508,14 @@
       Number.isSafeInteger(plan.work_id) && plan.work_id > 0 ?
       {work: plan.work_id, id: pin.pin_id, revision: pin.revision} : null;
     parsed.can_forget_print = !!active;
+    // Exact matches can promote a later row. An ambiguous source identity
+    // must never borrow another candidate's pin or choice.
+    var auto = parsed.auto_play;
+    var matches = auto && !auto.direct_url ? parsed.candidates.filter(function (c) {
+      return c && !c.direct_url && auto.id === c.id && auto.info_hash === c.info_hash &&
+        auto.debrid_provider === c.debrid_provider && auto.file_idx === c.file_idx &&
+        auto.filename === c.filename && auto.size_bytes === c.size_bytes;
+    }) : [];
     plan.sources.forEach(function (row) {
       var c = parsed.candidates[row.index];
       if (!c || !Number.isSafeInteger(row.index)) return;
@@ -1460,10 +1524,7 @@
       c.season_choice = row.choice;
       if (typeof row.pick_id === "string" && row.pick_id) c.season_pick = row.pick_id;
       if (active && row.remembered) c.season_pin = active;
-      var auto = parsed.auto_play;
-      if (row.index === 0 && auto && auto.id === c.id && auto.info_hash === c.info_hash &&
-          auto.debrid_provider === c.debrid_provider && auto.file_idx === c.file_idx &&
-          auto.filename === c.filename && !auto.direct_url) parsed.auto_play = c;
+      if (matches.length === 1 && matches[0] === c) parsed.auto_play = c;
     });
     return active;
   }
@@ -1504,6 +1565,7 @@
     resolveState.resolvedSources = {
       resolveId: rid,
       remembered: seasonEvidence(parsed),
+      languages: playbackLanguages(parsed, meta),
       mediaId: cmd.media_id,
       season: cmd.season,
       episode: cmd.episode,
@@ -1586,7 +1648,9 @@
         res.season = cmd.season;
         res.episode = cmd.episode;
         res.title = title;
-        var picker = commitStreamResolve(state, token, cmd, res, { title: title, kind: kind });
+        var picker = commitStreamResolve(state, token, cmd, res, {
+          title: title, kind: kind, original_language: meta && meta.original_language
+        });
         picker.resolvedSources.partId = partId;
         picker.resolvedSources.startSecs = resumeInfo.startSecs;
         picker.resolvedSources.protectBookmark = protectBookmark;
@@ -1599,6 +1663,7 @@
       state.fallbackRetried = Object.create(null);
       state.fallbackBestPos = resumeInfo.startSecs;
       state.fallbackMeta = {
+        languages: playbackLanguages(res, meta),
         mediaId: cmd.media_id,
         partId: partId,
         kind: kind,
@@ -1610,6 +1675,7 @@
       return launchStreamCandidate({
         gen: gen,
         candidate: first,
+        languages: state.fallbackMeta.languages,
         manualChoice: !!cmd.stream_id,
         mediaId: cmd.media_id,
         partId: partId,
@@ -1668,6 +1734,7 @@
     launchStreamCandidate({
       gen: gen,
       candidate: cand,
+      languages: (src && src.languages) || playbackLanguages({}, state.brain.getIndexedMedia(mediaId)),
       manualChoice: true,
       streamId: cmd.stream_id,
       directUrl: cmd.url || (cand && cand.direct_url),
@@ -1737,6 +1804,7 @@
         return state.player.start({
           url: url,
           viewer: viewer,
+          languages: opts.languages,
           playbackId: playbackId,
           leaseId: reply && reply.lease_id ? reply.lease_id : null,
           streamId: req.stream_id || "",
@@ -1814,6 +1882,7 @@
       launchStreamCandidate({
         gen: state.playGen,
         candidate: nextCand,
+        languages: fm.languages,
         mediaId: fm.mediaId,
         partId: fm.partId,
         kind: fm.kind,
@@ -1864,11 +1933,18 @@
 
   // ---------------- Retained DOM Reconcilers (Zero innerHTML) ----------------
   function applySnapshots(patch) {
+    var wasChoosing = state.snapshots.overlays && state.snapshots.overlays.choice;
     for (var k in patch) {
       if (Object.prototype.hasOwnProperty.call(patch, k)) {
         state.snapshots[k] = patch[k];
       }
     }
+    // The drawer's only choice sheet is the viewer picker. Editing another
+    // profile on the phone leaves this TV's audience unchanged. Revalidate on
+    // entry, never on focus moves, the stop confirmation, or the reply itself.
+    if (!wasChoosing && patch.overlays && patch.overlays.choice &&
+        state.snapshots.chrome && state.snapshots.chrome.drawer_open &&
+        state.brain.viewer.id && !state.profileBusy) syncProfiles();
     if (patch.chrome !== undefined) renderChrome(patch.chrome);
     if (patch.browse !== undefined) renderBrowse(patch.browse);
     if (patch.grid !== undefined) renderGrid(patch.grid);
@@ -3496,19 +3572,67 @@
     }
   }
 
+  // The wire shares these fields across a viewer's screens. Output hardware,
+  // motion and appearance remain on this TV. Pre-profile Brains use local
+  // preferences throughout, as before.
+  var VIEWER_FIELDS = {
+    audio_lang: "audio_lang", volume_leveling: "volume_leveling", seek_step_secs: "seek_step_secs",
+    auto_play_next: "auto_play_next", skip_segments: "skip_segments", chapters_enabled: "chapters",
+    sub_default: "subtitle_default", sub_lang: "subtitle_lang", translate_foreign: "subtitle_translate_foreign",
+    sub_style: "subtitle_style", sub_opacity: "subtitle_opacity", sub_color: "subtitle_color",
+    sub_size: "subtitle_size", sub_position: "subtitle_position", sub_stream_styling: "subtitle_stream_styling",
+    sub_speaker_sfx: "subtitle_speaker_sfx"
+  };
+  var VIEWER_DEFAULTS = {
+    audio_lang: "original", volume_leveling: false, seek_step_secs: 15, auto_play_next: true,
+    skip_segments: "ask", chapters_enabled: false, sub_default: "on", sub_lang: "device_default",
+    translate_foreign: true, sub_style: "minimal", sub_opacity: "default", sub_color: "white",
+    sub_size: "default", sub_position: "default", sub_stream_styling: "velvet", sub_speaker_sfx: true
+  };
+
+  function editViewerPrefs(patch, reset) {
+    if (!state.playbackPrefs) return;
+    var store = persistentViewer(state.brain.viewer.id);
+    for (var key in patch) {
+      if (!VIEWER_FIELDS[key] || (!reset && state.playbackPrefs[key] === patch[key])) continue;
+      state.playbackPrefs[key] = patch[key];
+      if (store) state.prefsQueued[key] = patch[key];
+    }
+    if (store) sendViewerPrefs();
+  }
+
+  function sendViewerPrefs() {
+    if (state.prefsWriting || !Object.keys(state.prefsQueued).length) return;
+    var brain = state.brain;
+    var patch = state.prefsWriting = state.prefsQueued;
+    state.prefsQueued = {};
+    var body = {};
+    for (var key in patch) body[VIEWER_FIELDS[key]] = patch[key];
+    function finish(reply) {
+      if (state.prefsWriting !== patch) return;
+      state.prefsWriting = null;
+      if (!reply) showToast("Couldn’t save playback settings");
+      applyPlaybackPrefs(reply || {});
+      sendViewerPrefs();
+    }
+    brain.setPlaybackPrefs(body).then(brain.forViewer(finish), brain.forViewer(function () { finish(null); }));
+  }
+
   function saveLocalTvPrefs(patch) {
-    if (state.playbackPrefs) Object.assign(state.playbackPrefs, patch);
+    editViewerPrefs(patch, false);
     if (state.brain && state.brain.viewer.id === "guest") return;
     try {
       var cur = loadLocalTvPrefs();
       var keys = Object.keys(patch || {});
-      for (var i = 0; i < keys.length; i++) cur[keys[i]] = patch[keys[i]];
+      for (var i = 0; i < keys.length; i++) {
+        if (!state.playbackPrefs || !VIEWER_FIELDS[keys[i]]) cur[keys[i]] = patch[keys[i]];
+      }
       localStorage.setItem(LOCAL_TV_PREFS_KEY, JSON.stringify(cur));
     } catch (_) {}
   }
 
   function resetLocalTvPrefs() {
-    state.playbackPrefs = state.brain && state.brain.viewer.id ? {} : null;
+    editViewerPrefs(VIEWER_DEFAULTS, true);
     if (state.brain && state.brain.viewer.id === "guest") return;
     try { localStorage.removeItem(LOCAL_TV_PREFS_KEY); } catch (_) {}
   }
@@ -3535,6 +3659,7 @@
   // ---------------- FrameBlock Fast Path (60 fps Composite-Only Transforms & Focus Sync) ----------------
   function applyFrameBlock(settled) {
     var c = state.core;
+    if (state.radarHomeStale) refreshRadarHome();
     var sm = c.u32("screen_mode");
     var sec = c.u32("section");
     var fz = c.u32("focus_zone");
@@ -4255,24 +4380,18 @@
   // ---------------- Brain Connection & Startup ----------------
   function applyPlaybackPrefs(ev) {
     if (!ev) return;
-    // Match the webOS Settings keys, leaving hardware-only options alone.
-    var pp = {};
-    if (ev.subtitle_default) pp.sub_default = ev.subtitle_default;
-    if (ev.subtitle_lang) pp.sub_lang = ev.subtitle_lang;
-    if (typeof ev.subtitle_translate_foreign === "boolean") pp.translate_foreign = ev.subtitle_translate_foreign;
-    if (ev.subtitle_style) pp.sub_style = ev.subtitle_style;
-    if (ev.subtitle_opacity) pp.sub_opacity = ev.subtitle_opacity;
-    if (ev.subtitle_color) pp.sub_color = ev.subtitle_color;
-    if (ev.subtitle_size) pp.sub_size = ev.subtitle_size;
-    if (ev.subtitle_position) pp.sub_position = ev.subtitle_position;
-    if (ev.subtitle_stream_styling) pp.sub_stream_styling = ev.subtitle_stream_styling;
-    if (typeof ev.subtitle_speaker_sfx === "boolean") pp.sub_speaker_sfx = ev.subtitle_speaker_sfx;
-    if (ev.audio_lang) pp.audio_lang = ev.audio_lang;
-    if (ev.seek_step_secs) pp.seek_step_secs = ev.seek_step_secs;
-    if (typeof ev.auto_play_next === "boolean") pp.auto_play_next = ev.auto_play_next;
-    if (ev.skip_segments) pp.skip_segments = ev.skip_segments;
-    if (typeof ev.chapters === "boolean") pp.chapters_enabled = ev.chapters;
-    state.playbackPrefs = Object.assign(state.playbackPrefs || {}, pp);
+    // A late GET or POST cannot roll back a newer socket revision. Keep local
+    // edits visible until the server has acknowledged the last key repeat.
+    var base = state.confirmedPrefs || (state.confirmedPrefs = Object.assign({}, VIEWER_DEFAULTS));
+    if (ev.rev == null || ev.rev >= state.prefsRev) {
+      if (Number.isSafeInteger(ev.rev)) state.prefsRev = ev.rev;
+      for (var key in VIEWER_FIELDS) {
+        var value = ev[VIEWER_FIELDS[key]];
+        if (typeof value === typeof VIEWER_DEFAULTS[key]) base[key] = value;
+      }
+    }
+    var pp = Object.assign({}, base, state.prefsWriting || {}, state.prefsQueued);
+    if (state.brain.viewer.id) state.playbackPrefs = pp;
     state.core.feed(ABI.FeedKind.settings, JSON.stringify(pp), 0);
     if (pp.sub_lang && state.player && state.player.setPreferredSubLang) state.player.setPreferredSubLang(pp.sub_lang);
     if (state.captions) state.captions.setAppearance({
@@ -4294,7 +4413,7 @@
       state.core.feed(FK.home, cached, 0);
       requestFrame();
     }
-    if (brain.viewer.id) {
+    if (persistentViewer(brain.viewer.id)) {
       brain.getPlaybackPrefs().then(brain.forViewer(applyPlaybackPrefs)).catch(function () {});
     }
     brain.getHouseholdPrefs().then(brain.forViewer(function (hp) {
@@ -4374,14 +4493,22 @@
           clearViewer();
           brain.setViewer(id);
           if (cmd) state.audienceKey = null;
-          if (id) {
-            state.playbackPrefs = {};
-            resetCaptionPreferences();
-          }
         }
       }
       if (reset) reply.reset = true;
       historyAction(reply);
+      if (changed) {
+        // Legacy Brains keep settings on this TV. Switching to one must
+        // also discard the previous Brain's caption and playback defaults.
+        if (!brain.viewer.id) {
+          var local = loadLocalTvPrefs();
+          state.confirmedPrefs = Object.assign({}, VIEWER_DEFAULTS);
+          for (var key in VIEWER_FIELDS) {
+            if (typeof local[key] === typeof VIEWER_DEFAULTS[key]) state.confirmedPrefs[key] = local[key];
+          }
+        }
+        applyPlaybackPrefs({});
+      }
       if (state.profileQueued && brain.viewer.id) syncProfiles();
       if (changed || (initial && resolved)) return loadViewer();
     }
@@ -4553,8 +4680,10 @@
       requestFrame();
     } else if (kind === "playback_prefs") {
       applyPlaybackPrefs(ev);
-    } else if (kind === "radar_changed") {
+    } else if (kind === "radar_changed" && persistentViewer(brain.viewer.id)) {
       syncRadar();
+      state.radarHomeStale = true;
+      refreshRadarHome();
     } else if (kind === "saved_changed" && typeof ev.media_id === "string" && typeof ev.saved === "boolean") {
       historyAction({
         action: "external_saved",
@@ -4593,7 +4722,7 @@
       topEl: $("caption-top"),
       bottomEl: $("caption-bottom"),
       fetcher: function (vttUrl, fromSecs, signal) {
-        return brain.fetchDirectVtt(vttUrl, fromSecs, signal);
+        return brain.fetchDirectVtt(vttUrl, fromSecs, signal, state.player && state.player.viewer);
       }
     });
     state.core = core;
