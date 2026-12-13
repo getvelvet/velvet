@@ -37,6 +37,40 @@ const movie_home =
     \\{"id":"movie:1","kind":"movie","title":"North","overview":""},{"id":"movie:2","kind":"movie","title":"South","overview":""}]}]}
 ;
 
+test "Newly Ready detail names Resume and the requested episode is visibly focused after the season fetch" {
+    var app = core.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(std.testing.allocator, &app);
+    defer cpu.deinit();
+    app.setReducedMotion(true);
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[{"id":"household","name":"Everyone"}]}
+    );
+    try app.setHomeJson(
+        \\{"rails":[{"id":"newly_ready_tv","section":"tv","items":[{"id":"series:30","kind":"series","title":"Field Notes",
+        \\"up_next":{"season":2,"episode":8},"progress":{"season":2,"episode":8,"position_secs":400,"percent":25}}]}]}
+    );
+    for ([_]core.DpadAction{ .left, .down, .select, .right, .down, .long_select }) |key| app.onDpad(key);
+    cpu.driver.stepOne();
+    try expectEqualStrings("Resume", (try node(cpu, "detail.action.play")).label);
+    app.onDpad(.back);
+    app.onDpad(.select);
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:30","kind":"series","title":"Field Notes"},"seasons":[{"season_number":1},{"season_number":2}],
+        \\"active_season":1,"episodes":[{"season":1,"episode":1}]}
+    );
+    cpu.driver.stepOne();
+    try expect(cpu.driver.semantics().publicFocusId() == null);
+    try app.setSeriesJson(
+        \\{"media_id":"series:30","season":2,"episodes":[{"season":2,"episode":1},{"season":2,"episode":2},{"season":2,"episode":3},
+        \\{"season":2,"episode":4},{"season":2,"episode":5},{"season":2,"episode":6},{"season":2,"episode":7},{"season":2,"episode":8}]}
+    );
+    cpu.driver.stepOne();
+    try expectEqualStrings("series.episode.2.8", cpu.driver.semantics().publicFocusId() orelse return error.MissingFocus);
+    const row = try node(cpu, "series.episode.2.8");
+    try expect(row.visible and !row.occluded and row.focused and app.episode_scroll_y.value > 0);
+}
+
 test "Watching is reachable from bare video and Cancel restores the player without a transport command" {
     const alloc = std.testing.allocator;
     var app = core.AppState.init(alloc);

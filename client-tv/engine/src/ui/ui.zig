@@ -4182,7 +4182,7 @@ pub const VelvetUi = struct {
 
     fn detailButton(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem, act: core.types.DetailAction, focused: bool, width: f32) void {
         const label: []const u8 = switch (act) {
-            .play => if (item.up_next) |next| self.fmt("Play S{d} · E{d}", .{ next.season, next.episode }) else if (item.hasResume()) "Resume" else "Play",
+            .play => if (item.resumesOnPlay()) "Resume" else if (item.up_next) |next| self.fmt("Play S{d} · E{d}", .{ next.season, next.episode }) else "Play",
             .choose_source => "Choose Source",
             .play_from_beginning => "From Beginning",
             .episodes => "Episodes",

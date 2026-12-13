@@ -387,6 +387,14 @@ fn rails(r: *Cursor, home: *types.HomeSnapshot) Error![]types.HomeRail {
         try defaultString(r.a, &rail.id, "rail");
         try defaultString(r.a, &rail.section, "movies");
         try defaultString(r.a, &rail.title, "Browse");
+        // Wait for the complete rail. JSON may put the items before the rail ID.
+        if (std.mem.startsWith(u8, rail.id, "newly_ready_")) {
+            for (rail.items) |*item| {
+                if (!item.isEpisodic() or item.up_next == null) continue;
+                item.newly_ready_episode = true;
+                item.setProgress(item.progress);
+            }
+        }
         if (hop_count != 0 and std.mem.eql(u8, rail.id, "search")) {
             @memcpy(home.search_hops[0..hop_count], hops[0..hop_count]);
             home.search_hop_count = hop_count;

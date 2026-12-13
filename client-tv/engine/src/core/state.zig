@@ -289,6 +289,7 @@ pub const SourcePickerState = struct {
     season: ?u16 = null,
     episode: ?u16 = null,
     progress: ?types.WatchProgress = null,
+    newly_ready_episode: bool = false,
     is_playback_switch: bool = false,
     skip_resume_prompt: bool = false,
     /// Inline two-stop cue toggle inside Source Picker (Left = From Beginning, Right = Resume).
@@ -413,6 +414,7 @@ pub const SourcePickerState = struct {
         self.episode = null;
         self.resolve_id = null;
         self.progress = null;
+        self.newly_ready_episode = false;
         self.is_playback_switch = false;
         self.skip_resume_prompt = false;
         self.start_fresh = false;
@@ -735,6 +737,11 @@ pub const SeriesState = struct {
     seasons: []types.SeasonSummary = &.{},
     episodes: []types.EpisodeItem = &.{},
     next_up: ?types.NextUpEpisode = null,
+    /// The card uses work-local coordinates. Only the episode pane uses
+    /// display seasons, resolved once the franchise spine has arrived.
+    arrival: ?types.UpNextRef = null,
+    /// A removal can overtake the initial detail or the following season fetch.
+    arrival_cleared: bool = false,
     active_season: u16 = 1,
     loading: bool = false,
     /// The last series/season request failed or timed out (distinct from a successful empty season).
@@ -760,9 +767,7 @@ pub const SeriesState = struct {
         self.media_id_len = n;
     }
 
-    pub fn clear(self: *SeriesState, allocator: std.mem.Allocator) void {
-        if (self.item) |*it| it.deinit(allocator);
-        self.item = null;
+    fn clearListing(self: *SeriesState, allocator: std.mem.Allocator) void {
         for (self.seasons) |*s| s.deinit(allocator);
         if (self.seasons.len > 0) allocator.free(self.seasons);
         self.seasons = &.{};
@@ -770,6 +775,14 @@ pub const SeriesState = struct {
         self.episodes = &.{};
         if (self.next_up) |*n| n.deinit(allocator);
         self.next_up = null;
+        self.arrival = null;
+    }
+
+    pub fn clear(self: *SeriesState, allocator: std.mem.Allocator) void {
+        if (self.item) |*it| it.deinit(allocator);
+        self.item = null;
+        self.clearListing(allocator);
+        self.arrival_cleared = false;
         self.active_season = 1;
         self.loading = false;
         self.load_failed = false;
@@ -786,6 +799,51 @@ pub const SeriesState = struct {
             if (s.season_number == self.active_season) return i;
         }
         return 0;
+    }
+
+    fn arrivalCard(self: *const SeriesState) ?*const types.MediaItem {
+        if (self.item) |*item| return if (item.newly_ready_episode) item else null;
+        return null;
+    }
+
+    fn arrivalTarget(self: *const SeriesState, card: *const types.MediaItem, seasons: []const types.SeasonSummary) ?types.UpNextRef {
+        const target = card.up_next.?;
+        if (!isNativeWorkId(self.mediaId())) return target;
+        var found: ?types.UpNextRef = null;
+        for (seasons) |part| {
+            // A work: card can be listed under its al: alias. Never match
+            // two conflicting work IDs just because the media IDs agree.
+            const matches = if ((card.work_id orelse 0) > 0 and (part.work_id orelse 0) > 0)
+                card.work_id == part.work_id
+            else
+                std.mem.eql(u8, self.mediaId(), part.media_id orelse "");
+            if (!matches) continue;
+            if (found != null or part.is_movie or part.season_number == 0) return null;
+            found = .{ .season = part.season_number, .episode = target.episode };
+        }
+        return found;
+    }
+
+    fn isArrivalEpisode(self: *const SeriesState, ep: *const types.EpisodeItem) bool {
+        const target = self.arrival orelse return false;
+        return ep.season == target.season and ep.episode == target.episode;
+    }
+
+    fn applyArrivalProgress(self: *SeriesState, ep: *types.EpisodeItem, initial: bool) void {
+        if (self.arrival_cleared) {
+            ep.progress = null;
+            self.arrival_cleared = false;
+            return;
+        }
+        const card = &self.item.?;
+        // Nested progress can omit coordinates. Native adapters may echo
+        // either the work-local season from Home or the display season.
+        if (ep.progress) |p| {
+            if ((p.episode != null and p.episode != ep.episode) or
+                (p.season != null and p.season != ep.season and p.season != card.up_next.?.season))
+                ep.progress = null;
+        }
+        if (initial and ep.progress == null) ep.progress = card.progress;
     }
 };
 
@@ -2181,6 +2239,7 @@ pub const AppState = struct {
             self.onSeriesFailed();
             return err;
         };
+        const previous = if (self.focusedEpisode()) |ep| ep.episode else null;
         switch (payload) {
             .detail => |*d| {
                 if (!self.seriesMatches(d.item.id, d.item.ids.tmdb orelse 0, d.request_media_id)) {
@@ -2190,7 +2249,31 @@ pub const AppState = struct {
                 const keep_id_buf = self.series.media_id_buf;
                 const keep_id_len = self.series.media_id_len;
                 const prev_season = self.series.active_season;
-                const prev_had_eps = self.series.episodes.len > 0;
+                const previous_arrival = self.series.arrival;
+                const arrival_cleared = self.series.arrival_cleared;
+                var arrival: ?types.UpNextRef = null;
+                if (self.series.arrivalCard()) |card| {
+                    arrival = self.series.arrivalTarget(card, d.seasons);
+                    if (arrival == null or (previous_arrival != null and previous_arrival.?.season != arrival.?.season)) {
+                        payload.deinit(self.allocator);
+                        self.rejectArrivalSpine();
+                        return;
+                    }
+                    // A repeated default detail must not undo a pending season
+                    // fetch or the viewer's own choice on the season stack.
+                    if (previous_arrival != null and prev_season != d.active_season) {
+                        payload.deinit(self.allocator);
+                        return;
+                    }
+                    d.item.newly_ready_episode = true;
+                    d.item.up_next = card.up_next;
+                    d.item.progress = card.progress;
+                    d.item.work_id = card.work_id orelse d.item.work_id;
+                }
+                const highlighted = if (arrival != null and self.focus_zone == .series_seasons and self.season_idx < self.series.seasons.len)
+                    self.series.seasons[self.season_idx].season_number
+                else
+                    null;
                 const fallback_tmdb = self.series.fallback_tmdb_id;
                 const requested_id = if (keep_id_len > 0) keep_id_buf[0..keep_id_len] else d.item.id;
                 const requested_native = isNativeWorkId(requested_id);
@@ -2210,6 +2293,8 @@ pub const AppState = struct {
                 self.series.work_native = d.work_native;
                 self.series.episodes = d.episodes;
                 self.series.next_up = d.next_up;
+                self.series.arrival = arrival;
+                self.series.arrival_cleared = arrival_cleared;
                 self.series.active_season = d.active_season;
                 self.series.tmdb_id = tmdb;
                 if (is_native_work) self.series.work_id = d.item.work_id;
@@ -2221,18 +2306,25 @@ pub const AppState = struct {
                 } else {
                     self.series.setMediaId(d.item.id);
                 }
-                self.season_idx = self.series.activeSeasonIndex();
-                self.settleEpisodeFocus(prev_had_eps and prev_season == self.series.active_season);
+                if (previous_arrival == null and arrival != null and arrival.?.season != self.series.active_season) {
+                    self.selectSeason(arrival.?.season);
+                    return;
+                }
+                self.season_idx = if (highlighted) |number|
+                    findSeasonIndex(self.series.seasons, number) orelse self.series.activeSeasonIndex()
+                else
+                    self.series.activeSeasonIndex();
+                self.settleEpisodeFocus(if (prev_season == self.series.active_season) previous else null);
                 self.syncSeriesTargets(true);
             },
             .season => |*s| {
                 const matches = (s.tmdb_id != 0 and s.tmdb_id == self.series.tmdb_id) or
                     (s.media_id.len > 0 and std.mem.eql(u8, s.media_id, self.series.mediaId()));
-                if (!matches or s.season != self.series.active_season) {
+                const awaiting_detail = self.series.arrival == null and self.series.arrivalCard() != null;
+                if (awaiting_detail or !matches or s.season != self.series.active_season) {
                     payload.deinit(self.allocator);
                     return;
                 }
-                const prev_eps_len = self.series.episodes.len;
                 types.freeEpisodes(self.allocator, self.series.episodes);
                 self.series.episodes = s.episodes;
                 s.episodes = &.{};
@@ -2241,18 +2333,57 @@ pub const AppState = struct {
                 self.series.loading_secs = 0.0;
                 self.allocator.free(s.media_id);
                 self.allocator.free(s.name);
-                self.settleEpisodeFocus(prev_eps_len > 0);
+                self.settleEpisodeFocus(previous);
                 self.syncSeriesTargets(true);
             },
         }
     }
 
-    /// Where the episode focus lands after the list is replaced. The shell's re-sync after a
-    /// Mark Watched keeps the viewer on the row (or chip) they marked; anything else picks the
-    /// usual Up Next / in-progress / first-unwatched row.
-    fn settleEpisodeFocus(self: *AppState, same_season_refresh: bool) void {
+    /// A missing or renumbered part invalidates even the old display season
+    /// held by an open prompt. Retry from the card's original work ID.
+    fn rejectArrivalSpine(self: *AppState) void {
+        if (self.source_picker.open and self.source_picker.newly_ready_episode) self.closeSourcePicker();
+        if (self.resume_prompt.open and !self.resume_prompt.resolving and
+            std.mem.eql(u8, self.resume_prompt.mediaId(), self.series.mediaId())) self.closeResumePrompt();
+        self.series.clearListing(self.allocator);
+        self.series.loading = false;
+        self.series.load_failed = true;
+        self.episode_idx = 0;
+        self.season_idx = 0;
+        self.series_ep_focus = .row;
+        if (self.focus_zone == .series_seasons) self.focus_zone = .series_episodes;
+        self.syncSeriesTargets(true);
+    }
+
+    /// Arrivals choose the initial row only. Refreshes preserve the viewer's
+    /// selection by episode number, even when new rows have been inserted.
+    fn settleEpisodeFocus(self: *AppState, previous: ?u16) void {
         const n = self.series.episodes.len;
-        if (self.series_mark_keep_focus and same_season_refresh and n > 0) {
+        if (self.series.arrival) |target| {
+            const season = self.series.active_season;
+            const index = if (season == target.season) findEpisodeIndex(self.series.episodes, season, target.episode) else null;
+            if (index) |i| self.series.applyArrivalProgress(&self.series.episodes[i], previous == null);
+            if (previous) |number| {
+                if (findEpisodeIndex(self.series.episodes, season, number)) |i| {
+                    self.episode_idx = i;
+                    return;
+                }
+            }
+            if (season == target.season) {
+                self.series_ep_focus = .row;
+                self.episode_idx = index orelse {
+                    // Never turn Select on a missing arrival into Play on a
+                    // different episode. Use the existing retryable pane.
+                    types.freeEpisodes(self.allocator, self.series.episodes);
+                    self.series.episodes = &.{};
+                    self.episode_idx = 0;
+                    self.series.load_failed = true;
+                    return;
+                };
+                return;
+            }
+        }
+        if (self.series_mark_keep_focus and previous != null and n > 0) {
             self.episode_idx = @min(self.episode_idx, n - 1);
             return;
         }
@@ -2317,9 +2448,10 @@ pub const AppState = struct {
             self.source_picker.season = resp.season;
             self.source_picker.episode = resp.episode;
             self.source_picker.progress = null;
+            self.source_picker.newly_ready_episode = false;
             self.source_picker.is_playback_switch = false;
             self.source_picker.skip_resume_prompt = (resp.unsolicited == true);
-        } else {
+        } else if (!self.source_picker.newly_ready_episode) {
             // Solicited reply answering our open loading picker: apply authoritative shell metadata when present.
             if (resp.media_id) |mid| self.source_picker.setMediaId(mid);
             if (resp.title) |t| self.source_picker.setTitle(t);
@@ -2329,8 +2461,10 @@ pub const AppState = struct {
             }
             if (resp.unsolicited == true) self.source_picker.skip_resume_prompt = true;
         }
+        // An arrival has an episode-scoped bookmark. A title-level resolve
+        // must not introduce a different episode's position.
         if (resp.resume_secs) |rs| {
-            if (std.math.isFinite(rs) and rs > 30.0) {
+            if (!self.source_picker.newly_ready_episode and std.math.isFinite(rs) and rs > 30.0) {
                 const dur = if (resp.duration_secs) |d| types.sanitizeDurSecs(d) else null;
                 const pct: f32 = if (resp.percent) |p|
                     types.sanitizePercent(p)
@@ -2506,10 +2640,7 @@ pub const AppState = struct {
                 }
             } else {
                 for (f.items) |*it| {
-                    if (mediaIdsMatch(it.id, media_id)) {
-                        it.progress = null;
-                        it.up_next = null;
-                    }
+                    if (mediaIdsMatch(it.id, media_id)) it.clearHistory();
                 }
             }
         }
@@ -2527,10 +2658,7 @@ pub const AppState = struct {
                     if (is_active and rem != null) active_removed_idx = rem;
                 } else {
                     for (r.items) |*it| {
-                        if (mediaIdsMatch(it.id, media_id)) {
-                            it.progress = null;
-                            it.up_next = null;
-                        }
+                        if (mediaIdsMatch(it.id, media_id)) it.clearHistory();
                     }
                 }
             }
@@ -2557,6 +2685,26 @@ pub const AppState = struct {
                 self.card_anims[slot].halo.setTarget(target_halo, true);
             }
             self.syncFocusTargets(false);
+        }
+
+        // These copies can outlive Home, including while the viewer is on a
+        // connection wall or the requested season has not arrived yet.
+        for (self.trail[0..self.trail_len]) |*frame| {
+            if (frame.* == .detail and frame.detail.item.newly_ready_episode and mediaIdsMatch(frame.detail.item.id, media_id))
+                frame.detail.item.clearHistory();
+        }
+        if (self.series.item) |*item| {
+            if (item.newly_ready_episode and mediaIdsMatch(self.series.mediaId(), media_id)) {
+                item.clearHistory();
+                self.series.arrival_cleared = self.series.loading;
+                for (self.series.episodes) |*ep| {
+                    if (self.series.isArrivalEpisode(ep)) ep.progress = null;
+                }
+            }
+        }
+        if (self.source_picker.newly_ready_episode and mediaIdsMatch(self.source_picker.mediaId(), media_id)) {
+            self.source_picker.progress = null;
+            self.source_picker.cue_lamp.snap(0.0);
         }
 
         // Close The Cue atomically on the GL thread only when it targets the removed title;
@@ -2741,9 +2889,8 @@ pub const AppState = struct {
                     if (detail_matches) {
                         const prev_progress = self.detail_item.?.progress;
                         const prev_up_next = self.detail_item.?.up_next;
-                        self.detail_item.?.up_next = null;
+                        self.detail_item.?.clearHistory();
                         const rid = payload.removal_id orelse "";
-                        self.detail_item.?.progress = null;
                         self.detail_history_error = null;
                         self.detail_history_pending_secs = 0.0;
                         if (payload.removed_rows > 0 and rid.len > 0) {
@@ -2792,8 +2939,8 @@ pub const AppState = struct {
                             }
                         }
                         const restored_prog = payload.latest_progress orelse self.detail_history_saved_progress;
-                        self.detail_item.?.progress = restored_prog;
-                        self.detail_item.?.up_next = self.detail_history_saved_up_next;
+                        if (!self.detail_item.?.newly_ready_episode) self.detail_item.?.up_next = self.detail_history_saved_up_next;
+                        self.detail_item.?.setProgress(restored_prog);
                         self.detail_history_state = .idle;
                         self.detail_history_removal_id_len = 0;
                         self.detail_history_removed_rows = 0;
@@ -2812,7 +2959,7 @@ pub const AppState = struct {
                             if (self.home) |*h| {
                                 for (h.rails) |*r| {
                                     for (r.items) |*it| {
-                                        if (mediaIdsMatch(it.id, payload.media_id)) it.progress = rp;
+                                        if (mediaIdsMatch(it.id, payload.media_id)) it.setProgress(rp);
                                     }
                                 }
                             }
@@ -2863,8 +3010,7 @@ pub const AppState = struct {
             .external_remove => {
                 if (payload.ok) {
                     if (detail_matches and self.detail_history_state == .idle) {
-                        self.detail_item.?.up_next = null;
-                        self.detail_item.?.progress = null;
+                        self.detail_item.?.clearHistory();
                         var abuf: types.DetailActions = undefined;
                         const actions = self.detailActions(&abuf);
                         if (actions.len == 0) {
@@ -7355,7 +7501,7 @@ pub const AppState = struct {
         if (self.home) |*h| {
             for (h.rails) |*r| {
                 for (r.items) |*it| {
-                    if (mediaIdsMatch(it.id, media_id)) it.progress = prog;
+                    if (mediaIdsMatch(it.id, media_id)) it.setProgress(prog);
                 }
             }
         }
@@ -7523,10 +7669,10 @@ pub const AppState = struct {
         self.series.item = copy;
         const is_native_work = isNativeWorkId(item.id);
         const legacy_tmdb: u64 = item.ids.tmdb orelse parseTrailingId(item.id);
-        // Every episodic anime (Search, Popular, Trending, warm shelves, Watchlist, History,
-        // Continue Watching) opens on the AniList Franchise Spine first; the shell quietly falls
-        // back to the legacy TMDb series view only when the Brain has no AniList match (404).
-        const route_work = is_native_work or item.kind == .anime;
+        // Anime normally opens on the AniList franchise spine with a TMDb fallback.
+        // A legacy arrival names an exact TMDb season. A franchise position
+        // cannot stand in for that number.
+        const route_work = is_native_work or (item.kind == .anime and !item.newly_ready_episode);
         self.series.tmdb_id = if (route_work) 0 else legacy_tmdb;
         self.series.fallback_tmdb_id = if (route_work and !is_native_work) legacy_tmdb else 0;
         self.series.work_id = item.work_id;
@@ -7793,6 +7939,7 @@ pub const AppState = struct {
             }
         }
         self.openSourcePickerEx(self.series.mediaId(), title, subtitle, ep.season, ep.episode, prog, false);
+        self.source_picker.newly_ready_episode = self.series.isArrivalEpisode(ep);
     }
 
     fn handleSeasonsDpad(self: *AppState, action: types.DpadAction) void {
@@ -7821,6 +7968,7 @@ pub const AppState = struct {
 
     fn selectSeason(self: *AppState, season: u16) void {
         self.series.active_season = season;
+        self.season_idx = self.series.activeSeasonIndex();
         self.series_ep_focus = .row;
         self.series_mark_keep_focus = false;
         types.freeEpisodes(self.allocator, self.series.episodes);
@@ -7903,7 +8051,7 @@ pub const AppState = struct {
                     if (self.source_picker.selected_idx < resp.candidates.len) {
                         const cand = &resp.candidates[self.source_picker.selected_idx];
                         const has_cue = self.source_picker.hasInlineCue();
-                        const from_beginning = has_cue and self.source_picker.start_fresh;
+                        const from_beginning = if (has_cue) self.source_picker.start_fresh else self.source_picker.newly_ready_episode;
                         const resume_confirmed = has_cue and !self.source_picker.start_fresh;
                         self.emitPlayStream(cand, from_beginning, resume_confirmed);
                         self.closeSourcePicker();
@@ -9098,16 +9246,17 @@ pub const AppState = struct {
         var season: ?u16 = null;
         var episode: ?u16 = null;
         var prog = item.progress;
-        if (item.up_next) |next| {
-            season = next.season;
-            episode = next.episode;
-            prog = null;
-        } else if (prog) |*p| {
+        if (prog) |*p| {
             season = p.season;
             episode = p.episode;
             if (p.duration_secs == null) {
                 if (item.runtime_mins) |rm| p.duration_secs = @as(f64, @floatFromInt(rm)) * 60.0;
             }
+        }
+        if (item.up_next) |next| {
+            season = next.season;
+            episode = next.episode;
+            if (!item.resumesOnPlay()) prog = null;
         }
         var tbuf: [160]u8 = undefined;
         const title = formatPickerTitle(item.title, season, episode, &tbuf);
@@ -9117,6 +9266,7 @@ pub const AppState = struct {
         else
             "";
         self.openSourcePickerEx(item.id, title, subtitle, season, episode, prog, false);
+        self.source_picker.newly_ready_episode = item.newly_ready_episode;
     }
 
     pub fn openSourcePicker(self: *AppState, media_id: []const u8, title: []const u8, season: ?u16, episode: ?u16) void {
@@ -9145,6 +9295,7 @@ pub const AppState = struct {
         self.source_picker.season = season;
         self.source_picker.episode = episode;
         self.source_picker.progress = progress;
+        self.source_picker.newly_ready_episode = false;
         self.source_picker.is_playback_switch = is_playback_switch;
         self.source_picker.skip_resume_prompt = false;
         self.source_picker.start_fresh = false;
@@ -9948,7 +10099,7 @@ pub const AppState = struct {
     // =============================================================================
 
     fn requestPlayMedia(self: *AppState, item: *const types.MediaItem) void {
-        if (item.up_next == null and item.hasResume()) {
+        if (item.resumesOnPlay()) {
             self.openResumePromptForMedia(item, item.progress.?);
             return;
         }
@@ -9962,7 +10113,7 @@ pub const AppState = struct {
                 return;
             }
         }
-        self.emitPlayEpisode(ep, false, false);
+        self.emitPlayEpisode(ep, self.series.isArrivalEpisode(ep), false);
     }
 
     fn openResumePromptForMedia(self: *AppState, item: *const types.MediaItem, prog: types.WatchProgress) void {
@@ -10244,7 +10395,8 @@ pub const AppState = struct {
 
     fn emitPlayMedia(self: *AppState, item: *const types.MediaItem, from_beginning: bool, resume_confirmed: bool) void {
         if (item.up_next) |next| {
-            self.emitPlayMediaRaw(item.id, next.season, next.episode, true, false, null);
+            const confirmed = resume_confirmed and item.resumesOnPlay();
+            self.emitPlayMediaRaw(item.id, next.season, next.episode, !confirmed, confirmed, null);
             return;
         }
         var season: ?u16 = null;

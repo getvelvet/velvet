@@ -264,6 +264,9 @@ pub const MediaItem = struct {
     palette: AdaptivePalette = .{},
     progress: ?WatchProgress = null,
     up_next: ?UpNextRef = null,
+    /// On an episodic Newly Ready card, up_next identifies the arrival itself.
+    /// It survives history removal and can have its own resumable bookmark.
+    newly_ready_episode: bool = false,
     work_id: ?i64 = null,
     airing: ?AnimeAiringInfo = null,
     /// False for textless key art (raw AniList `coverImage`): poster walls set a quiet title scrim.
@@ -319,6 +322,7 @@ pub const MediaItem = struct {
             .palette = self.palette,
             .progress = self.progress,
             .up_next = self.up_next,
+            .newly_ready_episode = self.newly_ready_episode,
             .work_id = self.work_id,
             .airing = self.airing,
             .poster_has_title = self.poster_has_title,
@@ -361,6 +365,20 @@ pub const MediaItem = struct {
         return self.kind == .series or self.kind == .anime;
     }
 
+    pub fn setProgress(self: *MediaItem, progress: ?WatchProgress) void {
+        self.progress = progress;
+        if (self.newly_ready_episode) {
+            const target = self.up_next.?;
+            const p = progress orelse return;
+            if (p.season != target.season or p.episode != target.episode) self.progress = null;
+        }
+    }
+
+    pub fn clearHistory(self: *MediaItem) void {
+        self.progress = null;
+        if (!self.newly_ready_episode) self.up_next = null;
+    }
+
     /// Textless poster art that needs the title set over a bottom scrim on the card.
     pub fn needsPosterCaption(self: *const MediaItem) bool {
         return !self.poster_has_title and self.poster_path != null;
@@ -379,6 +397,10 @@ pub const MediaItem = struct {
     pub fn hasResume(self: *const MediaItem) bool {
         if (self.progress) |p| return p.isResumable();
         return false;
+    }
+
+    pub fn resumesOnPlay(self: *const MediaItem) bool {
+        return (self.up_next == null or self.newly_ready_episode) and self.hasResume();
     }
 
     pub fn hasHistory(self: *const MediaItem) bool {
