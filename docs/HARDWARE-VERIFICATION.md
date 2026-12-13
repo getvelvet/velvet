@@ -77,7 +77,9 @@ and both Wasm builds report ABI v3.
    the same show. On **Newly Ready**, try both Play and Select. Verify that
    the episode, source picker and resume time belong to the followed season.
    Repeat with a later anime part. **Continue Watching** should still offer
-   the other bookmark until you start playback.
+   the other bookmark until you start playback. Remove the show from the
+   test profile’s history and choose **Undo**. Try Resume immediately, then
+   again after Home refreshes. Check both episodes keep their own positions.
 6. Use **Exact** with a missing episode and verify the automatic choice
    stops. Try **Balanced** with a matching substitute, then **Flexible** with
    a lower resolution. Check the manual source picker in each case.

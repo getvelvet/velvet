@@ -2399,6 +2399,42 @@ class ShellSeamTest {
     }
 
     @Test
+    fun newlyReadyResumesTheRestoredEpisodeAfterRemoveAndUndo() {
+        // Undo restores the original play times, both older than the intervening Home clear.
+        val latest = """{"season":1,"episode":5,"position_secs":800,"duration_secs":1200,"last_played":"2026-11-01T10:20:00Z"}"""
+        val earlier = """{"season":2,"episode":2,"position_secs":315,"duration_secs":1200,"last_played":"2026-11-01T10:00:00Z"}"""
+        fun home(time: String, removed: Boolean = false): String {
+            val continuing = if (removed) "" else
+                """{"id":"continue-tv","items":[{"id":"series:7","kind":"series","progress":$latest}]},"""
+            val progress = if (removed) "null" else earlier
+            return """{"generated_at":"$time","rails":[$continuing
+                {"id":"newly_ready_tv","items":[{"id":"series:7","kind":"series","title":"The Show",
+                 "up_next":{"season":2,"episode":2},"progress":$progress}]}]}"""
+        }
+        val original = home("2026-11-01T11:00:00Z")
+        activity.onHome(original, JSONObject(original), false)
+        resolveReply = ::playableResolve
+        series7Reply = { json("{}") }
+        val removedAt = "2026-11-01T11:01:00Z"
+        homeReply = { json(home(removedAt, removed = true)) }
+        command("""{"cmd":"remove_history","media_id":"series:7"}""")
+        await("Home without the removed bookmark") { engine.homes.lastOrNull()?.str("generated_at") == removedAt }
+
+        val restoredAt = "2026-11-01T11:02:00Z"
+        homeReply = { json(home(restoredAt)) }
+        historyRestoreReply = {
+            json("""{"removal_id":"rem-1","media_id":"series:7","restored_rows":2,"latest_progress":$latest}""")
+        }
+        command("""{"cmd":"restore_history","media_id":"series:7","removal_id":"rem-1"}""")
+        await("Home after Undo") { engine.homes.lastOrNull()?.str("generated_at") == restoredAt }
+        command("""{"cmd":"play_media","media_id":"series:7","season":2,"episode":2,"resume_confirmed":true}""")
+        await("restored arrival playing") { playback.session != null }
+        assertEquals(315.0, playback.snapshot().positionSecs, 0.5)
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":5}""")
+        assertEquals(800.0, engine.resumePrompts.single().getDouble("position_secs"), 0.0)
+    }
+
+    @Test
     fun newlyReadyHonorsUndoBeforeTheNextHomeArrives() {
         val cleared = """{"generated_at":"2026-11-01T11:01:00Z","rails":[{"id":"newly_ready_tv","items":[
             {"id":"series:7","kind":"series","up_next":{"season":2,"episode":2},"progress":null}]}]}"""
