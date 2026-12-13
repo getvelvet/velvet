@@ -301,7 +301,7 @@ pub(crate) async fn guard_guest_switch(
     };
     state
         .db
-        .guard_guest_unit(&state.identity_fingerprint(), tv, &unit, None)
+        .guard_guest_unit(&state.identity_fingerprint(), tv, &unit, None, None)
         .await
 }
 
@@ -336,7 +336,7 @@ pub(crate) async fn observe_tv_start(
         {
             state
                 .db
-                .guard_guest_unit(&state.identity_fingerprint(), tv, &unit, peer)
+                .guard_guest_unit(&state.identity_fingerprint(), tv, &unit, peer, None)
                 .await?;
         }
         return Ok(());
@@ -388,7 +388,7 @@ async fn guard_guest_report(
         Some(unit) => {
             state
                 .db
-                .guard_guest_unit(&state.identity_fingerprint(), tv, unit, peer)
+                .guard_guest_unit(&state.identity_fingerprint(), tv, unit, peer, None)
                 .await
         }
         None => {
@@ -423,17 +423,39 @@ pub(crate) async fn after_play(
     // both IDs, without persisting anything derived from the title.
     if viewer.is_none() {
         let room = crate::profiles::current_device();
-        let markers = tv
+        let caller_tv = tv
             .as_deref()
             .or(room.as_deref())
-            .filter(|_| !principal.enrolled() || principal.tv.is_some())
-            .map(|tv| guest_markers(state, tv, principal.peer.filter(|_| !principal.enrolled())))
-            .unwrap_or_default();
-        if let Err(error) = state
-            .db
-            .guard_guest_playback(Some(&playback_id), &markers)
-            .await
+            .filter(|_| !principal.enrolled() || principal.tv.is_some());
+        let peer = principal.peer.filter(|_| !principal.enrolled());
+        let guarded = if let Some(tv) = caller_tv
+            && let Some(media) = play.media_id.map(str::trim).filter(|m| !m.is_empty())
         {
+            // An anonymous stop can match an earlier TV on this peer,
+            // even if a Catch temporarily displaced it. Mute those IDs
+            // alongside this start before returning a playable link.
+            let unit =
+                PlayheadKey::for_media(velvet_db::viewer::GUEST, media, play.season, play.episode);
+            state
+                .db
+                .guard_guest_unit(
+                    &state.identity_fingerprint(),
+                    tv,
+                    &unit,
+                    peer,
+                    Some(&playback_id),
+                )
+                .await
+        } else {
+            let markers = caller_tv
+                .map(|tv| guest_markers(state, tv, peer))
+                .unwrap_or_default();
+            state
+                .db
+                .guard_guest_playback(Some(&playback_id), &markers)
+                .await
+        };
+        if let Err(error) = guarded {
             state.preflight.debrid_routes.release_failed_attempt_for(
                 &playback_id,
                 principal.enrolled().then_some(principal.id.as_str()),

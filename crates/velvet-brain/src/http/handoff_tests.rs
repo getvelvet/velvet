@@ -962,6 +962,57 @@ async fn a_direct_guest_report_cannot_replay_the_other_tvs_cached_play() {
 }
 
 #[tokio::test]
+async fn anonymous_guest_stop_cannot_borrow_an_overlapping_play_after_catch_and_undo() {
+    for during_catch in [false, true] {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let _cast = tv(&state, "cast", "Cast");
+        let _fire = tv(&state, "fire", "Fire");
+        let lee = named_profile(&state, "Lee").await;
+        assert!(state.hub.set_audience("cast", lee.audience()));
+        assert!(state.hub.set_audience("fire", Profile::guest().audience()));
+        let id = lan_play(&state, "cast", "movie:35").await;
+        let key = state
+            .db
+            .playhead_by_playback(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .key;
+        let phone = velvet_db::LeaseOwner {
+            device: Some("screen:lan:127.0.0.1".into()),
+            peer: Some("127.0.0.1".into()),
+            name: "Phone".into(),
+        };
+        if !during_catch {
+            lan_play(&state, "fire", "movie:35").await;
+        }
+        state
+            .db
+            .acquire_playhead(&key, &phone, "catch", None)
+            .await
+            .unwrap();
+        if during_catch {
+            lan_play(&state, "fire", "movie:35").await;
+        }
+        let restored = state
+            .db
+            .restore_previous_playhead("catch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.playback_id, id);
+        let state = restart(state).await;
+        let stop = json!({"media_id":"movie:35","playback_stopped":true});
+        let reply = lan_progress(&state, stop).await;
+        assert_eq!(reply["applied"], false, "during={during_catch}: {reply}");
+        assert_eq!(state.db.playhead(&key).await.unwrap().unwrap(), restored);
+        // The other TV's explicit identity still disambiguates the peer.
+        let normal = json!({"media_id":"movie:35","device_id":"cast","playback_id":id});
+        assert_eq!(lan_progress(&state, normal).await["applied"], true);
+    }
+}
+
+#[tokio::test]
 async fn legacy_guest_does_not_become_everyone_or_the_tv_default_after_restart() {
     let (_dir, state) = crate::season::radar::tests::brain().await;
     let _fire = tv(&state, "fire", "Fire");

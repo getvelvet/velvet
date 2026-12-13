@@ -984,14 +984,19 @@ impl VelvetDb {
     /// A legacy TV may supply no playback ID, even in now-playing. Mute
     /// every plausible cached play on this TV and unit, across viewers.
     /// The unit is only a lookup key. Never store it or its digest for Guest.
+    /// On a registered start, retire the new ID in the same transaction.
     pub async fn guard_guest_unit(
         &self,
         brain: &str,
         tv: &str,
         unit: &PlayheadKey,
         lan_peer: Option<std::net::IpAddr>,
+        playback_id: Option<&str>,
     ) -> Result<()> {
         self.write_tx("guarding legacy Guest playback", async |conn| {
+            if let Some(id) = playback_id {
+                retire_guest_id(conn, id).await?;
+            }
             self.guard_guest_unit_conn(conn, brain, tv, unit, lan_peer)
                 .await
         })
