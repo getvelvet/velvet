@@ -586,6 +586,20 @@
     this._cacheKeys = [];
   };
 
+  // Legacy Tonight IDs are names. Encode just the header for Unicode
+  // names and keep the original identity in JSON, caches and socket events.
+  function profileHeader(id) {
+    if (typeof id !== "string" || !id || id.length > 128 || id.trim() !== id ||
+        id === "viewer:" || /[\x00-\x1f\x7f-\x9f]/.test(id)) return null;
+    if (!/[^ -~]/.test(id)) return id;
+    if (id.indexOf("viewer:") !== 0) return null;
+    try {
+      var encoded = encodeURIComponent(id);
+      if (encoded.replace(/%../g, "x").length <= 128) return "utf8:" + encoded;
+    } catch (_) {}
+    return null;
+  }
+
   BrainClient.prototype.setViewer = function (id) {
     this.viewer = {
       id: id,
@@ -1019,8 +1033,10 @@
     };
     if (o.cache) fetchOpts.cache = o.cache;
     if (sameOrigin && o.auth !== false && viewer.id && PERSONAL_API.test(resolved.pathname)) {
+      var profile = profileHeader(viewer.id);
+      if (!profile) return Promise.reject(new Error("Invalid viewer"));
       fetchOpts.headers["X-Velvet-Device"] = viewer.deviceId;
-      fetchOpts.headers["X-Velvet-Profile"] = viewer.id;
+      fetchOpts.headers["X-Velvet-Profile"] = profile;
       // Fetch otherwise forwards custom headers across redirects.
       fetchOpts.redirect = "error";
       fetchOpts.cache = "no-store";
@@ -1656,6 +1672,7 @@
 
   var exported = {
     BrainClient: BrainClient,
+    profileHeader: profileHeader,
     buildStreamResolvePayload: buildStreamResolvePayload,
     mergeDiscoveryPayloads: mergeDiscoveryPayloads,
     composeSearchHomeSnapshot: composeSearchHomeSnapshot,

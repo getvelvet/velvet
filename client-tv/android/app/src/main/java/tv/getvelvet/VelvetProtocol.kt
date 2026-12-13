@@ -768,6 +768,7 @@ sealed interface RemoteCommand {
     data class HouseholdPrefs(val lightsOutMins: Int?, val rev: Long) : RemoteCommand
 
     data class PlaybackPrefs(val prefs: JSONObject, override val viewerId: String?) : Scoped
+    data class RadarChanged(override val viewerId: String) : Scoped
 
     /** `wrestling_prefs` (broadcast): the household turned its Wrestling section on or off. */
     data class WrestlingPrefs(val enabled: Boolean, val rev: Long) : RemoteCommand
@@ -784,6 +785,7 @@ sealed interface RemoteCommand {
                 return DeviceAudience(audience?.str("profile_id"), audience?.str("kind"), audience?.str("name"))
             }
             val viewer = if (o.isNull("viewer_id")) null else ViewerScope.id(o.opt("viewer_id")) ?: return null
+            if (type == "radar_changed") return viewer?.let { RadarChanged(it) }
             if (type == "history_removed") {
                 return o.str("media_id")?.let { HistoryRemoved(it, viewer) }
             }
@@ -1565,9 +1567,10 @@ object StreamPayloads {
         if (indices.length() == 0) return emptyList()
         val allowed = BooleanArray(candidates.length())
         for (i in 0 until indices.length()) {
-            val value = (indices.opt(i) as? Number)?.toDouble() ?: continue
+            val value = (indices.opt(i) as? Number)?.toDouble() ?: return emptyList()
             val index = value.toInt()
-            if (index in allowed.indices && value == index.toDouble()) allowed[index] = true
+            if (index !in allowed.indices || value != index.toDouble()) return emptyList()
+            allowed[index] = true
         }
         val ranked = allowed.indices.mapNotNull { if (allowed[it]) candidates.optJSONObject(it) else null }
         return selectAutoPlayFallbacks(primary, ranked, maxFallbacks)
@@ -1675,6 +1678,8 @@ data class PlayContext(
     val wireWorkId: Long? = null,
     val wireKind: String? = null,
     val wireTitle: String? = null,
+    /** Bound to this resolve, including manual sources and automatic retries. Never a hint for another resolve. */
+    val resolvedLanguages: ResolvedLanguages? = null,
 ) {
     val effectiveWireMediaId: String get() = wireMediaId ?: mediaId
     val effectiveWireKind: String get() = wireKind ?: kind
@@ -1693,6 +1698,11 @@ data class PlayContext(
         val normalized = TrackCatalog.normalizeLanguageTag(lang) ?: return this
         return if (normalized == originalLanguage) this else copy(originalLanguage = normalized)
     }
+
+    fun withResolveResponse(response: JSONObject): PlayContext =
+        withOriginalLanguage(response.opt("original_language") as? String)
+            .copy(resolvedLanguages = ResolvedLanguages.parse(response))
+
     val subtitle: String?
         get() = if (season != null && episode != null) "S$season · E$episode" else null
 

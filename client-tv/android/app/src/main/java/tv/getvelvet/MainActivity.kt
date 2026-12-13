@@ -180,6 +180,7 @@ class MainActivity :
     }
 
     private var homeText: String? = null
+    private var radarHomePending = false
     private var home: JSONObject? = null
     private var searchResults: Pair<String, JSONArray>? = null
     /** Entity Hops from local recall for the query in [searchResults]. */
@@ -1579,6 +1580,7 @@ class MainActivity :
         trackNoteUntil = 0L
         hideNotice.run()
         viewerPlaybackPrefs = null
+        radarHomePending = false
         homeText = null
         home = null
         searchResults = null
@@ -2790,6 +2792,13 @@ class MainActivity :
             is RemoteCommand.SkipSegment -> remoteSkipSegment(command)
             is RemoteCommand.HistoryRemoved -> handleExternalHistoryRemoved(command.mediaId)
             is RemoteCommand.SavedChanged -> handleExternalSavedChanged(command)
+            is RemoteCommand.RadarChanged -> {
+                if (brain.viewer?.canMonitor != true) return
+                // Home includes Radar. During playback keep the detail state current and defer
+                // the larger rail refresh until browsing resumes, coalescing later changes.
+                radarHomePending = playPending || playback.mode == VelvetPlaybackController.Mode.MEDIA
+                if (radarHomePending) brain.refreshRadar() else brain.refreshHome()
+            }
             is RemoteCommand.PlayheadMoved -> onPlayheadMoved(command)
             is RemoteCommand.ProgressUpdated -> onProgressBroadcast(command.progress)
             is RemoteCommand.WatchedChanged -> onWatchedChanged(command)
@@ -3818,6 +3827,17 @@ class MainActivity :
         }
     }
 
+    private fun PlayContext.tvResolveRequest(): JSONObject {
+        // Stored profiles and per-work overrides are authoritative on the Brain. Sending local
+        // settings (including a locale-derived subtitle language) would silently override them.
+        if (brain.viewer?.hasStoredProfile == true) return resolveRequest(profile.deviceId)
+        val locale = java.util.Locale.getDefault().language
+        val audio = loadPlaybackSettings().audioLang.takeUnless { it == AudioLanguagePref.ORIGINAL }
+            ?.preferredLanguages(locale, originalLanguage)?.firstOrNull()
+        val subtitle = captionSettings.language.preferredLanguages(locale).firstOrNull()
+        return resolveRequest(profile.deviceId, audio, subtitle)
+    }
+
     private fun resolveContext(
         context: PlayContext,
         requestId: Int?,
@@ -3829,16 +3849,6 @@ class MainActivity :
         prefetch: Boolean = false,
         onCall: ((Call?) -> Unit)? = null,
     ) {
-        val pbPrefs = loadPlaybackSettings()
-        val localeLang = java.util.Locale.getDefault().language
-        // In Original mode, leave preferred_audio_lang unset so Brain ranks using authoritative
-        // hydrated/catalog original_language rather than a sparse client guess.
-        val prefAudio = if (pbPrefs.audioLang == AudioLanguagePref.ORIGINAL) {
-            null
-        } else {
-            pbPrefs.audioLang.preferredLanguages(localeLang, context.originalLanguage).firstOrNull()
-        }
-        val prefSub = captionSettings.language.preferredLanguages(localeLang).firstOrNull()
         val resolveId = ++nextResolveId
         val resumeSecs = if (!unsolicited && !overVideo) context.resumeSecs().takeIf { it > 0.0 } else null
         val progress = if (resumeSecs != null) context.item?.optJSONObject("progress") else null
@@ -3862,14 +3872,14 @@ class MainActivity :
             percent = percent,
         )
         val call = brain.resolveStreams(
-            context.resolveRequest(profile.deviceId, prefAudio, prefSub),
+            context.tvResolveRequest(),
             engineMeta,
             prefetch = prefetch,
         ) { result ->
             if (!isCurrent()) return@resolveStreams
             result
                 .onSuccess { resolved ->
-                    val enriched = context.withOriginalLanguage(resolved.json.str("original_language"))
+                    val enriched = context.withResolveResponse(resolved.json)
                     done(resolveId, enriched, resolved)
                 }
                 .onFailure { failed(it.message ?: "unknown error") }
@@ -3908,7 +3918,7 @@ class MainActivity :
                     attach(resolveId, ctx, resolved)
                 } else {
                     preparedPlay = PreparedPlay(key, resolveId, ctx, resolved, SystemClock.elapsedRealtime())
-                    resolved.json.optJSONArray("candidates")?.optJSONObject(0)?.let { top ->
+                    resolved.json.optJSONObject("auto_play")?.takeIf(StreamPayloads::isAutoPlayEligible)?.let { top ->
                         playback.prefetchCapsuleAsync(top.str("info_hash"), top.intOrNull("file_idx"), brain.viewer)
                     }
                     Unit
@@ -5421,14 +5431,6 @@ class MainActivity :
         queue.markPreResolveInFlight(nxt.season, nxt.episode)
         val requestedAtMs = SystemClock.elapsedRealtime()
         val ctx = episodeProgress.apply(queue.buildContextFor(nxt.season, nxt.episode))
-        val pbPrefs = loadPlaybackSettings()
-        val localeLang = java.util.Locale.getDefault().language
-        val prefAudio = if (pbPrefs.audioLang == AudioLanguagePref.ORIGINAL) {
-            null
-        } else {
-            pbPrefs.audioLang.preferredLanguages(localeLang, ctx.originalLanguage).firstOrNull()
-        }
-        val prefSub = captionSettings.language.preferredLanguages(localeLang).firstOrNull()
         val resolveId = ++nextResolveId
         val engineMeta = StreamPayloads.EngineMeta(
             mediaId = ctx.mediaId,
@@ -5439,10 +5441,10 @@ class MainActivity :
             resolveId = resolveId,
             unsolicited = true,
         )
-        brain.resolveStreams(ctx.resolveRequest(profile.deviceId, prefAudio, prefSub), engineMeta) { result ->
+        brain.resolveStreams(ctx.tvResolveRequest(), engineMeta) { result ->
             if (gen != playbackQueueGeneration || playbackQueue !== queue || printGen != queue.printGeneration) return@resolveStreams
             result.onSuccess { resolved ->
-                val enriched = ctx.withOriginalLanguage(resolved.json.str("original_language"))
+                val enriched = ctx.withResolveResponse(resolved.json)
                 queue.storePreResolved(nxt.season, nxt.episode, enriched, resolved, resolveId, requestedAtMs)
                 pushPlaybackQueueJson(queue, playback.snapshot().durationSecs.takeIf { it > 0.0 } ?: snapshot.durationSecs)
                 prefetchNextSegments(queue, nxt.season, nxt.episode, resolved, gen)
@@ -5692,7 +5694,7 @@ class MainActivity :
         playback.updateExternalSubtitles(emptyList(), "loading", "Searching online subtitles…")
 
         val localeLang = java.util.Locale.getDefault().language
-        val langs = captionSettings.language.preferredLanguages(localeLang)
+        val langs = context.subtitleLanguages(captionSettings.language, localeLang)
             .mapNotNull { TrackCatalog.baseLanguage(it) }
             .ifEmpty { listOf("en") }
             .distinct()
@@ -6076,6 +6078,10 @@ class MainActivity :
         syncDisplayCadence(snapshot)
         val now = SystemClock.elapsedRealtime()
         val media = snapshot.mode == VelvetPlaybackController.Mode.MEDIA
+        if (radarHomePending && !media && !playPending && resumed) {
+            radarHomePending = false
+            brain.refreshHome()
+        }
         if (media && snapshot.videoVisible && !playbackOutcomeReported) {
             if (playbackFirstFrameTtffMs == null && playbackStartElapsedMs > 0L) {
                 playbackFirstFrameTtffMs = (now - playbackStartElapsedMs).coerceAtLeast(0L)

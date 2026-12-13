@@ -1,5 +1,6 @@
 package tv.getvelvet
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Attach sparse Brain evidence by response position. Keep the opaque choice
@@ -20,34 +21,49 @@ internal object SeasonPlayback {
         return Remembered(work, id, revision)
     }
 
+    // Radar or a remembered choice can promote any ranked row. Supplier IDs may repeat, and
+    // two rows can name the same file, so only an unambiguous full identity can carry a token.
+    private fun primaryIndex(primary: JSONObject, candidates: JSONArray): Int? {
+        if (!primary.isNull("direct_url")) return null
+        val required = listOf("id", "debrid_provider", "info_hash")
+        if (required.any { (primary.opt(it) as? String).isNullOrBlank() }) return null
+        if (primary.isNull("file_idx")) {
+            if ((primary.opt("filename") as? String).isNullOrBlank()) return null
+        } else if (primary.pinInteger("file_idx")?.let { it in 0..0xffff_ffffL } != true) return null
+        val fields = required + listOf("provider", "file_idx", "filename", "size_bytes")
+        return (0 until candidates.length()).singleOrNull { index ->
+            val row = candidates.optJSONObject(index) ?: return@singleOrNull false
+            row.isNull("direct_url") && fields.all { key -> row.opt(key) == primary.opt(key) }
+        }
+    }
+
     fun attach(root: JSONObject) {
         val plan = root.optJSONObject("season_plan") ?: return
         val sources = plan.optJSONArray("sources") ?: return
         val candidates = root.optJSONArray("candidates") ?: return
         val primary = root.optJSONObject("auto_play")
+        val primaryIndex = primary?.let { primaryIndex(it, candidates) }
         val pin = remembered(root)
         for (i in 0 until sources.length()) {
             val source = sources.optJSONObject(i) ?: continue
-            val index = source.intOrNull("index") ?: continue
+            val index = source.pinInteger("index")?.takeIf { it in 0L until candidates.length().toLong() }?.toInt() ?: continue
             val candidate = candidates.optJSONObject(index) ?: continue
-            source.str("line")?.let { candidate.put("season_line", it) }
-            if (!candidate.isNull("direct_url")) continue
-            source.str("choice")?.let { key ->
-                candidate.put("season_choice", key)
-                source.str("pick_id")?.let { candidate.put("season_pick", it) }
-                if (pin != null && source.opt("remembered") == true) {
-                    candidate.put("season_pin", pin.id)
-                        .put("season_revision", pin.revision).put("season_work", pin.work)
-                }
+            attachSource(candidate, source, pin)
+            // Preserve the Brain's eligibility, score and manual order. Only copy season evidence.
+            if (index == primaryIndex) attachSource(primary, source, pin)
+        }
+    }
+
+    private fun attachSource(candidate: JSONObject, source: JSONObject, pin: Remembered?) {
+        source.str("line")?.let { candidate.put("season_line", it) }
+        if (!candidate.isNull("direct_url")) return
+        source.str("choice")?.let { key ->
+            candidate.put("season_choice", key)
+            source.str("pick_id")?.let { candidate.put("season_pick", it) }
+            if (pin != null && source.opt("remembered") == true) {
+                candidate.put("season_pin", pin.id)
+                    .put("season_revision", pin.revision).put("season_work", pin.work)
             }
-            // An automatic pick is always the first scored candidate. Do not
-            // transfer its token to a different item with a similar label.
-            if (index == 0 && primary != null && primary.str("id") == candidate.str("id") &&
-                primary.str("info_hash") == candidate.str("info_hash") &&
-                primary.str("debrid_provider") == candidate.str("debrid_provider") &&
-                primary.intOrNull("file_idx") == candidate.intOrNull("file_idx") &&
-                primary.str("filename") == candidate.str("filename") && primary.isNull("direct_url")
-            ) root.put("auto_play", candidate)
         }
     }
 

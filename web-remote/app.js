@@ -663,6 +663,9 @@
   function addViewerHeaders(headers, { device, id } = profiles) {
     if (device && /^[\x20-\x7e]+$/.test(device)) headers["X-Velvet-Device"] = device;
     if (id && /^[\x20-\x7e]+$/.test(id)) headers["X-Velvet-Profile"] = id;
+    else if (id?.startsWith("viewer:") && !/[\x00-\x1f\x7f-\x9f]/.test(id)) {
+      headers["X-Velvet-Profile"] = "utf8:" + encodeURIComponent(id);
+    }
   }
 
   async function apiJson(path, { method = "GET", body, signal, timeoutMs = 15000, includeSetupToken = true, picker = false, planViewer } = {}) {

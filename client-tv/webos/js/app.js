@@ -4443,12 +4443,9 @@
   // Check the compact payload before changing the shell viewer. Otherwise the
   // engine could reject the new roster while HTTP requests use its active ID.
   function projectProfiles(data) {
-    function validId(id) {
-      return typeof id === "string" && id.length > 0 && id.length <= 128 &&
-        id.trim() === id && !/[^ -~]/.test(id);
-    }
+    var validId = root.VelvetBrain.profileHeader;
     if (!data || data.ok === false || !Array.isArray(data.profiles) || !validId(data.active_id) ||
-        !validId(data.default_id) || data.active_id === "viewer:") throw new Error("Invalid profiles");
+        !validId(data.default_id)) throw new Error("Invalid profiles");
     var active = data.active_id;
     var temporary = active.indexOf("viewer:") === 0;
     var limit = temporary ? 19 : 18; // Everyone, 16 saved, Guest, and the active Tonight viewer.

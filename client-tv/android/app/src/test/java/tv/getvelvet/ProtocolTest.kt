@@ -299,6 +299,45 @@ class ProtocolTest {
     }
 
     @Test
+    fun promotedSeasonPickCarriesOnlyTheUniqueMatchingOfferWithoutRerankingManualSources() {
+        val hash = "a".repeat(40)
+        val chosen = """{"id":"dup","provider":"one","debrid_provider":"p","info_hash":"$hash",
+            "filename":"Pack/B/E02.mkv","size_bytes":991,"file_idx":2,"score":90,"cached":true}"""
+        val other = chosen.replace("Pack/B", "Pack/A")
+        fun resolve(first: String = other, mutate: JSONObject.() -> Unit = {}): JSONObject {
+            val response = JSONObject("""{
+                "auto_play":$chosen,"candidates":[$first,$chosen],
+                "season_plan":{"work_id":71,"remembered":{"pin_id":8,"revision":3},"sources":[
+                    {"index":0,"choice":"token-a","pick_id":"season:first"},
+                    {"index":1,"choice":"token-b","pick_id":"season:second","remembered":true}
+                ]}}""")
+            response.getJSONObject("auto_play").mutate()
+            SeasonPlayback.attach(response)
+            return response
+        }
+        val response = resolve()
+        val pick = response.getJSONObject("auto_play")
+        assertEquals("token-b", pick.getString("season_choice"))
+        assertEquals(8, pick.getInt("season_pin"))
+        assertEquals(3, pick.getInt("season_revision"))
+        assertEquals(71, pick.getInt("season_work"))
+        val picker = JSONObject(StreamPayloads.prepareForEngine(response))
+        assertEquals("season:first", picker.getJSONArray("candidates").getJSONObject(0).getString("id"))
+        assertEquals("season:second", picker.getJSONArray("candidates").getJSONObject(1).getString("id"))
+        assertEquals("season:second", picker.getJSONObject("auto_play").getString("id"))
+        assertFalse(picker.toString().contains("token-b"))
+        val ambiguous = resolve(chosen)
+        assertFalse(ambiguous.getJSONObject("auto_play").has("season_choice"))
+        assertEquals("token-b", ambiguous.getJSONArray("candidates").getJSONObject(1).getString("season_choice"))
+        for ((field, value) in listOf("provider" to "different", "debrid_provider" to "other", "size_bytes" to 990,
+            "file_idx" to 2.1, "info_hash" to "b".repeat(40), "direct_url" to "https://example.invalid/direct")
+        ) {
+            val mismatch = resolve { put(field, value) }
+            assertFalse(field, mismatch.getJSONObject("auto_play").has("season_choice"))
+        }
+    }
+
+    @Test
     fun automaticFallbackRequiresPositiveCachedNonVetoedCandidate() {
         val candidates = listOf(
             """{"id":"cold","score":10,"cached":false}""",
@@ -336,7 +375,12 @@ class ProtocolTest {
         assertFalse(picker.has("auto_fallback_indices"))
         assertEquals("primary", picker.getJSONObject("auto_play").getString("id"))
         assertEquals("manual", picker.getJSONArray("candidates").getJSONObject(1).getString("id"))
-        for (restriction in listOf(JSONArray(), JSONArray("""[-1,1,2.5,"2",true,null,6,4294967296]"""), JSONObject.NULL)) {
+        // One invalid index makes the whole restriction unusable, even after valid entries.
+        for (invalid in listOf("-1", "2.5", "\"2\"", "true", "null", "6", "4294967296", "[]", "{}")) {
+            response.put("auto_fallback_indices", JSONArray("[0,$invalid,5]"))
+            assertTrue("Accepted malformed restriction containing $invalid", retries().isEmpty())
+        }
+        for (restriction in listOf(JSONArray(), "5", JSONObject.NULL)) {
             response.put("auto_fallback_indices", restriction)
             assertTrue(retries().isEmpty())
         }

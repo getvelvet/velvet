@@ -494,6 +494,8 @@ class ShellSeamTest {
         remoteWire("""{"type":"saved_changed","viewer_id":"profile:b","media_id":"movie:1","saved":true}""")
         remoteWire("""{"type":"watch_progress","viewer_id":"profile:b","progress":{"media_id":"movie:1"}}""")
         remoteWire("""{"type":"playback_prefs","viewer_id":"profile:b","rev":7,"audio_lang":"en"}""")
+        remoteWire("""{"type":"radar_changed","viewer_id":"profile:b"}""")
+        assertNull(RemoteCommand.parse("""{"type":"radar_changed"}""", "fixture-tv"))
         remoteWire("""{"type":"history_removed","media_id":"movie:1"}""")
         settle()
         assertTrue(engine.historyActions.isEmpty())
@@ -531,6 +533,76 @@ class ShellSeamTest {
         selectProfile("guest", "profile:a")
         awaitViewer("profile:a")
         assertNull(playback.session)
+    }
+
+    @Test
+    fun radarChangesAreQuietAndDeferHomeDuringPlayback() {
+        val room = withProfiles()
+        fun changed() = remoteWire("""{"type":"radar_changed","viewer_id":"profile:a"}""")
+        fun fetches(path: String) = room.log.count { it.viewer == "profile:a" && it.route == "GET /api/v1/$path" }
+        room.log.clear()
+        changed()
+        await("Radar and Home updated in browse") { fetches("home") == 1 && fetches("radar") == 1 }
+        playEpisode()
+        val session = playback.session
+        room.log.clear()
+        engine.historyActions.clear()
+        changed()
+        await("fresh Radar while playing") {
+            engine.historyActions.lastOrNull()?.optString("action") == "radar" && fetches("radar") == 1
+        }
+        assertEquals(0, fetches("home"))
+        assertTrue(playback.session === session)
+        assertTrue(engine.playback?.playing == true)
+        activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.STOP, null))
+        await("Home catches up after playback") { fetches("home") > 0 }
+    }
+
+    @Test
+    fun profileAndWorkLanguagesStayWithTheAllowedRetryButDoNotSurviveViewerSwitch() {
+        val room = withProfiles()
+        val first = """{"id":"first","cached":true,"score":900}"""
+        val manual = """{"id":"manual","cached":true,"score":800}"""
+        val allowed = """{"id":"allowed","cached":true,"score":700}"""
+        val backup = """{"id":"backup","cached":true,"score":600}"""
+        resolveReply = {
+            json("""{"audio_mode":"dub","original_language":"ja","preferred_audio_lang":"en",
+                "preferred_subtitle_lang":"fr","auto_play":$first,"auto_fallback_indices":[2,3],
+                "candidates":[$first,$manual,$allowed,$backup]}""")
+        }
+        playStreamReply = { body ->
+            if (JSONObject(body).getString("stream_id") == "first") MockResponse().setResponseCode(502)
+            else json("""{"url":"${server.url("/movie.mp4")}"}""")
+        }
+        fun play() = command("""{"cmd":"play_media","media_id":"anime:7","season":1,"episode":1}""")
+        play()
+        await("Ada's permitted fallback") { playback.session != null }
+        val old = requireNotNull(playback.session)
+        val resolve = room.log.single { it.route == "POST /api/v1/streams/resolve" }
+        assertEquals("profile:a", resolve.viewer)
+        val request = JSONObject(resolve.body)
+        for (key in listOf("audio_mode", "preferred_audio_lang", "preferred_subtitle_lang")) {
+            assertFalse("Unexpected override of $key", request.has(key))
+        }
+        assertEquals("dub", old.context?.resolvedLanguages?.mode)
+        assertEquals("en", old.context?.resolvedLanguages?.audio)
+        assertEquals("fr", old.context?.resolvedLanguages?.subtitle)
+        fun attempts() = room.log.filter { it.route == playRequest }.map { it.viewer to JSONObject(it.body).getString("stream_id") }
+        val expected = listOf("profile:a" to "first", "profile:a" to "allowed")
+        assertEquals(expected, attempts())
+        selectProfile("profile:a", "profile:b", stop = true)
+        awaitViewer("profile:b")
+        assertFalse(activity.canFallbackFromMediaError())
+        resolveReply = {
+            val pick = """{"id":"new","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":700}"""
+            json("""{"audio_mode":"sub","original_language":"ja","auto_play":$pick,"candidates":[$pick]}""")
+        }
+        play()
+        await("Bo's own selection") { playback.session?.viewer?.viewerId == "profile:b" }
+        activity.onPlaybackError(VelvetPlaybackController.Mode.MEDIA, "decoder", old, 4001)
+        settle()
+        assertEquals("sub", playback.session?.context?.resolvedLanguages?.mode)
+        assertEquals(expected, attempts())
     }
 
     @Test
@@ -2073,7 +2145,7 @@ class ShellSeamTest {
         assertFalse(saw(playRequest))
     }
 
-    private fun pinQueue(pathOnly: Boolean = false): PlaybackSeriesQueue {
+    private fun pinQueue(pathOnly: Boolean = false, configure: (JSONObject) -> Unit = {}): PlaybackSeriesQueue {
         val home = """{"rails":[{"id":"popular","items":[
             {"id":"work:71","work_id":71,"kind":"anime","title":"Show"}]}]}"""
         activity.onHome(home, JSONObject(home), false)
@@ -2091,12 +2163,47 @@ class ShellSeamTest {
         val response = JSONObject().put("elapsed_ms", 5).put("auto_play", candidate)
             .put("candidates", org.json.JSONArray().put(candidate))
         if (pathOnly) withPlan(response)
+        configure(response)
         requests.clear()
         resolveReply = { json(response.toString()) }
         creditsTick(queue, 1000.0 - queue.creditsWindowSecs(1000.0) - 10.0)
         await("ordinary pre-resolve") { queue.getPreResolved("work:71", 1, 2) != null }
         assertFalse(saw(stageRequest))
         return queue
+    }
+
+    @Test
+    fun playNextUsesThePromotedProfileOfferAndItsResolvedLanguage() {
+        val room = withProfiles()
+        val queue = pinQueue(pathOnly = true) { response ->
+            val rows = response.getJSONArray("candidates")
+            rows.put(rows.getJSONObject(0))
+            rows.put(0, JSONObject("""{"id":"manual","cached":true,"score":110}"""))
+            response.getJSONObject("season_plan").getJSONArray("sources").getJSONObject(0).put("index", 1)
+            response.put("audio_mode", "dual").put("preferred_audio_lang", "en").put("preferred_subtitle_lang", "fr")
+        }
+        val pre = requireNotNull(queue.getPreResolved("work:71", 1, 2))
+        assertTrue(SeasonPlayback.bound(pre.resolved.json.getJSONObject("auto_play")))
+        val hint = room.log.last { it.route == "POST /api/v1/streams/resolve" }
+        assertEquals("profile:a", hint.viewer)
+        val request = JSONObject(hint.body)
+        assertEquals(2, request.getInt("unit"))
+        assertFalse(request.has("audio_mode"))
+        assertFalse(request.has("preferred_audio_lang"))
+        assertFalse(request.has("preferred_subtitle_lang"))
+        val hit = pinStage().getJSONObject("pin_hit")
+        hit.getJSONObject("file").put("path_only", true)
+        playStreamReply = {
+            json(JSONObject().put("direct_url", server.url("/supplier.mp4").toString()).put("lease_id", "next")
+                .put("playback_id", "0102").put("pin_playback_id", "01-02").put("pin_hit", hit).toString())
+        }
+        commitPin()
+        await("promoted successor") { playback.session?.brainPlaybackId == "0102" }
+        assertEquals(1, resolveBodies().size)
+        val body = JSONObject(requests.single { it.first == playRequest }.second)
+        assertEquals("scoped-choice", body.getString("season_choice"))
+        assertEquals("test:1", body.getString("stream_id"))
+        assertEquals(ResolvedLanguages("dual", "en", "fr"), playback.session?.context?.resolvedLanguages)
     }
 
     private fun creditsTick(queue: PlaybackSeriesQueue, position: Double = 990.0) {

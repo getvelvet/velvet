@@ -3205,6 +3205,20 @@ test("Profiles recover from a missed room change without replaying the previous 
   assert.equal(node("room-bar-audience").textContent, "Alex");
 });
 
+test("Profiles send a non-ASCII temporary name as one encoded room guard", async () => {
+  const headers = [];
+  const { connect, remote } = profileFixture({
+    "GET /api/v1/home": (_body, _calls, init) => {
+      headers.push(init.headers);
+      return [200, { rails: [] }];
+    },
+  });
+  await connect({ kind: "viewer", name: "Zoë" });
+  remote.api.setMode("browse");
+  await settle();
+  assert.equal(headers.at(-1)["X-Velvet-Profile"], "utf8:viewer%3Azo%C3%AB");
+});
+
 test("Profiles keep explicit legacy imports when the room learns the new ID before the POST resolves", async () => {
   const legacy = { kind: "viewer", name: "Kim" };
   const imported = { ...EVERYONE, name: "Kim", id: "profile:kim" };

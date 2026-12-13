@@ -85,6 +85,27 @@ class ViewerProfilesTest {
     }
 
     @Test
+    fun legacyViewerKeepsUnicodeExceptOnHttpHeaders() {
+        val id = "viewer:zoë +李"
+        val body = JSONObject("""{"active_id":"$id","default_id":"household","profiles":[{"id":"household","name":"Everyone"}]}""")
+        val profiles = ViewerProfiles.parse(body.toString())
+        val roster = JSONObject(profiles.engineJson(false))
+        assertEquals(id, roster.getString("active_id"))
+        assertEquals("zoë +李", roster.getJSONArray("profiles").getJSONObject(1).getString("name"))
+        val command = EngineCommand.parse("""{"cmd":"select_profile","profile_id":"household",
+            "expected_profile_id":"$id","stop_playback":false}""") as EngineCommand.SelectProfile
+        assertEquals(id, command.requestBody("tv").getString("expected_profile_id"))
+        val base = "https://brain.example"
+        val viewer = ViewerScope(base, "key", "tv", profiles.activeId)
+        val request = viewer.bind(Request.Builder().url("$base/api/v1/home").build())
+        assertEquals("utf8:viewer%3Azo%C3%AB%20%2B%E6%9D%8E", request.header("X-Velvet-Profile"))
+        assertEquals("viewer:pat smith", ViewerScope(base, "key", "tv", "viewer:pat smith").profileHeader)
+        for (bad in listOf("viewer:zoë\nx", "viewer:zoë\u007f", "viewer:x\u0085x", "viewer:${"李".repeat(41)}", "profile:zoë")) {
+            assertNull(ViewerScope.id(bad))
+        }
+    }
+
+    @Test
     fun onlyPersonalRoutesOnTheVerifiedBrainReceiveViewerHeaders() {
         val base = "https://brain.example/tv"
         val scope = ViewerScope(base, "key", "tv1", "profile:a")

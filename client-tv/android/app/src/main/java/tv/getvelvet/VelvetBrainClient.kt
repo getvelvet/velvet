@@ -616,7 +616,7 @@ class VelvetBrainClient(
         val generation = ++profileRequest
         val request = Request.Builder().url(url).header("X-Velvet-Device", profile.deviceId).apply {
             bearer?.let { header("Authorization", "Bearer $it") }
-            viewer?.takeIf { it.fingerprint == fingerprint }?.profileId?.let { header("X-Velvet-Profile", it) }
+            viewer?.takeIf { it.fingerprint == fingerprint }?.profileHeader?.let { header("X-Velvet-Profile", it) }
         }.build()
         executeRequest(api, request, toBrain = false, parse = ViewerProfiles::parse) { result ->
             if (generation != profileRequest) return@executeRequest

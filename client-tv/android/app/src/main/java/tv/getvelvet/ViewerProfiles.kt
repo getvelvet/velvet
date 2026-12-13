@@ -3,6 +3,7 @@ package tv.getvelvet
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.security.MessageDigest
 
 /**
@@ -17,9 +18,14 @@ internal class ViewerScope(
     val profileId: String?,
 ) {
     val guest get() = profileId == "guest"
-    val canMonitor get() = profileId == HOUSEHOLD ||
+    val hasStoredProfile get() = profileId == HOUSEHOLD ||
         (profileId != null && profileId.startsWith("profile:") && profileId.length > "profile:".length)
+    val canMonitor get() = hasStoredProfile
     val viewerId get() = profileId ?: HOUSEHOLD
+    // Temporary viewer ids can contain the viewer's name. Only HTTP headers require ASCII.
+    val profileHeader = profileId?.let { id ->
+        if (id.all { it.code < 128 }) id else "utf8:" + URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+    }
 
     // Neither a 32-bit URL hash nor a profile name is a safe namespace for personal data.
     val cacheKey: String? = if (guest) null else {
@@ -29,7 +35,7 @@ internal class ViewerScope(
 
     /** Only for the private, no-redirect API client. Never install an interceptor on shared HTTP. */
     fun bind(request: Request): Request {
-        val id = profileId ?: return request
+        val id = profileHeader ?: return request
         val prefix = "$baseUrl/api/v1/"
         val url = request.url.toString()
         if (!url.startsWith(prefix)) return request
@@ -54,9 +60,11 @@ internal class ViewerScope(
             "feed/", "media/", "connections/", "series/", "works/", "history/", "pins/",
         )
 
-        /** Preserve opaque id spelling, including legacy names. Refuse unsafe header values. */
+        /** Preserve legacy names within the engine's 128-byte profile id buffer. */
         fun id(raw: Any?): String? = (raw as? String)?.takeIf {
-            it.length in 1..128 && it.trim() == it && it.all { ch -> ch in ' '..'~' }
+            it.length in 1..128 && it.trim() == it && it.none(Char::isISOControl) &&
+                (it.all { ch -> ch.code < 128 } ||
+                    (it.startsWith("viewer:") && it.toByteArray().size <= 128 && Charsets.UTF_8.newEncoder().canEncode(it)))
         }
     }
 }

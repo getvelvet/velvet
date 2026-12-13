@@ -1430,16 +1430,20 @@ class VelvetPlaybackController(
         p.playWhenReady = wasPlaying
     }
 
+    private fun trackDefaults(isTrailer: Boolean = false) = PlaybackTrackDefaults(
+        if (isTrailer) null else session?.context,
+        audioLang,
+        subtitleLang,
+        Locale.getDefault().language,
+    )
+
     private fun applyPreferenceParams(
         builder: androidx.media3.common.TrackSelectionParameters.Builder,
         isTrailer: Boolean = false,
         applySubtitleDefault: Boolean = true,
     ): androidx.media3.common.TrackSelectionParameters.Builder {
-        val localeLang = Locale.getDefault().language
-        val originalLang = if (isTrailer) null else session?.context?.originalLanguage
-        val audioLangs = audioLang.preferredLanguages(localeLang, originalLang)
-        val textLangs = subtitleLang.preferredLanguages(localeLang)
-        if (audioLang == AudioLanguagePref.ORIGINAL && audioLangs.isEmpty()) {
+        val defaults = trackDefaults(isTrailer)
+        if (defaults.preserveContainerDefault) {
             builder.setPreferredAudioMimeTypes()
         } else {
             builder.setPreferredAudioMimeTypes(*audioOutput.preferredAudioMimeTypes.toTypedArray())
@@ -1450,8 +1454,8 @@ class VelvetPlaybackController(
             subtitleDefaultMode == SubtitleDefaultMode.OFF ||
             subtitleDefaultMode == SubtitleDefaultMode.FORCED_ONLY
         builder
-            .setPreferredAudioLanguages(*audioLangs)
-            .setPreferredTextLanguages(*textLangs)
+            .setPreferredAudioLanguages(*defaults.audio.toTypedArray())
+            .setPreferredTextLanguages(*defaults.subtitles.toTypedArray())
         if (applySubtitleDefault) builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, disableText)
         return builder
     }
@@ -1466,39 +1470,7 @@ class VelvetPlaybackController(
         val inputs = supported.mapIndexed { idx, (gIdx, group, tIdx) ->
             toAudioInput(gIdx, group, tIdx, idx + 1)
         }
-        val localeLang = Locale.getDefault().language
-        val originalLang = session?.context?.originalLanguage
-        val preferredLangs = audioLang.preferredLanguages(localeLang, originalLang).toList()
-        val fallbackLangs = AudioLanguagePref.DEVICE_DEFAULT.preferredLanguages(localeLang).toList()
-        val isAnime = session?.context?.let {
-            it.kind == "anime" || it.mediaId.startsWith("anime:") || it.mediaId.startsWith("al:") || it.mediaId.startsWith("work:")
-        } == true
-        val chosenIdx = if (isAnime && (audioLang == AudioLanguagePref.ORIGINAL || audioLang == AudioLanguagePref.DEVICE_DEFAULT)) {
-            val mode = if (audioLang == AudioLanguagePref.ORIGINAL) "sub" else "dub"
-            val prefAudio = fallbackLangs.firstOrNull() ?: "en"
-            TrackCatalog.pickAnimeTracks(
-                mode = mode,
-                originalLang = originalLang ?: "ja",
-                preferredAudioLang = prefAudio,
-                preferredSubLang = prefAudio,
-                audioTracks = inputs,
-                subtitleTracks = emptyList(),
-            ).audioIndex ?: TrackCatalog.pickBestDefaultAudioIndex(
-                tracks = inputs,
-                preferredLangs = preferredLangs,
-                audioOutput = audioOutput,
-                preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
-                fallbackLangs = fallbackLangs,
-            )
-        } else {
-            TrackCatalog.pickBestDefaultAudioIndex(
-                tracks = inputs,
-                preferredLangs = preferredLangs,
-                audioOutput = audioOutput,
-                preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
-                fallbackLangs = fallbackLangs,
-            )
-        } ?: return false
+        val chosenIdx = trackDefaults().pickAudio(inputs, audioOutput) ?: return false
         val (_, group, tIdx) = supported[chosenIdx]
         if (!group.isTrackSelected(tIdx)) {
             val override = TrackSelectionOverride(group.mediaTrackGroup, tIdx)
@@ -1607,54 +1579,16 @@ class VelvetPlaybackController(
         val inputs = supported.mapIndexed { idx, (gIdx, group, tIdx) ->
             toSubtitleInput(gIdx, group, tIdx, idx + 1)
         }
-        val preferredLangs = subtitleLang.preferredLanguages(Locale.getDefault().language).toList()
-        val isAnime = session?.context?.let {
-            it.kind == "anime" || it.mediaId.startsWith("anime:") || it.mediaId.startsWith("al:") || it.mediaId.startsWith("work:")
-        } == true
-
-        val chosenIdx = when (subtitleDefaultMode) {
-            SubtitleDefaultMode.FORCED_ONLY -> TrackCatalog.pickBestForcedSubtitleIndex(inputs, preferredLangs)
-            SubtitleDefaultMode.ON -> {
-                if (isAnime && (audioLang == AudioLanguagePref.ORIGINAL || audioLang == AudioLanguagePref.DEVICE_DEFAULT)) {
-                    val prefSub = preferredLangs.firstOrNull() ?: "en"
-                    val origLang = session?.context?.originalLanguage ?: "ja"
-                    // Only apply dub/signs-only subtitle mode when the selected audio track is
-                    // positively identified as a non-original preferred-language dub. Untagged /
-                    // `und` audio defaults to `"sub"` so full-dialogue subtitles stay enabled.
-                    val selectedAudioLang = tracks.groups
-                        .asSequence()
-                        .filter { it.type == C.TRACK_TYPE_AUDIO }
-                        .flatMap { group ->
-                            (0 until group.length)
-                                .asSequence()
-                                .filter { group.isTrackSelected(it) }
-                                .map { group.getTrackFormat(it) }
-                        }
-                        .mapNotNull { fmt -> TrackCatalog.effectiveLanguage(fmt.language, fmt.label) }
-                        .firstOrNull()
-                    val isPositiveDub = selectedAudioLang != null &&
-                        TrackCatalog.matchesLanguage(selectedAudioLang, prefSub) &&
-                        !TrackCatalog.matchesLanguage(selectedAudioLang, origLang)
-                    val mode = if (isPositiveDub) "dub" else "sub"
-                    val animePick = TrackCatalog.pickAnimeTracks(
-                        mode = mode,
-                        originalLang = origLang,
-                        preferredAudioLang = prefSub,
-                        preferredSubLang = prefSub,
-                        audioTracks = emptyList(),
-                        subtitleTracks = inputs,
-                    ).subtitleIndex
-                    if (animePick != null || mode == "dub") {
-                        animePick
-                    } else {
-                        TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
-                    }
-                } else {
-                    TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
-                }
+        val selectedAudio = tracks.groups.asSequence()
+            .filter { it.type == C.TRACK_TYPE_AUDIO }
+            .flatMap { group ->
+                (0 until group.length).asSequence()
+                    .filter { group.isTrackSelected(it) }
+                    .map { group.getTrackFormat(it) }
             }
-            SubtitleDefaultMode.OFF -> null
-        }
+            .mapNotNull { fmt -> TrackCatalog.effectiveLanguage(fmt.language, fmt.label) }
+            .firstOrNull()
+        val chosenIdx = trackDefaults().pickSubtitle(inputs, subtitleDefaultMode, selectedAudio)
 
         if (chosenIdx == null) {
             activeExternalSubtitleId = null
@@ -1827,9 +1761,7 @@ class VelvetPlaybackController(
     private fun buildTrackCatalog(tracks: Tracks): TrackCatalog.BuiltCatalog {
         val p = player
         val textDisabled = p != null && C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
-        val localeLang = Locale.getDefault().language
-        val prefSubLangs = subtitleLang.preferredLanguages(localeLang).toList()
-        val prefAudioLangs = audioLang.preferredLanguages(localeLang, session?.context?.originalLanguage).toList()
+        val defaults = trackDefaults()
 
         val supportedText = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_TEXT)
         val totalTextCount = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.sumOf { it.length }
@@ -1899,8 +1831,8 @@ class VelvetPlaybackController(
             audioInputs = audioInputs,
             textDisabled = textDisabled,
             unsupportedSubCount = unsupportedSubCount,
-            preferredSubLangs = prefSubLangs,
-            preferredAudioLangs = prefAudioLangs,
+            preferredSubLangs = defaults.subtitles,
+            preferredAudioLangs = defaults.audio,
             audioOutput = audioOutput,
             tracksLoaded = tracksLoaded,
             externalStatus = effectiveExternalStatus,

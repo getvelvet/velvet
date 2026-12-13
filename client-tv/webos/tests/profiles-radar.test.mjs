@@ -166,6 +166,33 @@ test("a temporary viewer keeps the full household list and can use Radar after i
   assert.equal(requests("radar")[0].headers["X-Velvet-Profile"], sam);
 });
 
+test("a legacy Unicode viewer only uses a header-safe ID for HTTP, including late progress", async () => {
+  for (const [id, header] of [
+    ["viewer:zoë", "utf8:viewer%3Azo%C3%AB"],
+    ["viewer:夏 🌙", "utf8:viewer%3A%E5%A4%8F%20%F0%9F%8C%99"],
+    ["viewer:pat%20smith", "viewer:pat%20smith"],
+  ]) {
+    const { start, brain, actions, requests, executeCommand, handleWsEvent } = shell(id);
+    await start();
+    const audience = brain.viewer;
+    assert.equal(audience.id, id);
+    assert.equal(requests("home")[0].headers["X-Velvet-Profile"], header);
+    assert.deepEqual(actions()[0].profiles.at(-1), { id, name: id.slice("viewer:".length) });
+    assert.equal(actions()[0].active_id, id);
+    assert.equal(requests("radar").length, 0);
+    handleWsEvent({ type: "saved_changed", viewer_id: id, media_id: "movie:7", saved: true });
+    assert.equal(actions().at(-1).action, "external_saved");
+    await executeCommand(select(sam, id));
+    const [selection] = requests("profiles/select");
+    assert.equal(selection.headers["X-Velvet-Profile"], header);
+    assert.equal(selection.body.expected_profile_id, id);
+    await brain.postProgress({ media_id: "movie:7", position_secs: 19 }, true, audience);
+    const [progress] = requests("progress");
+    assert.equal(progress.headers["X-Velvet-Profile"], header);
+    assert.equal(progress.body.viewer_id, id);
+  }
+});
+
 test("already listed temporary and unknown viewers stay scoped without gaining Radar", async () => {
   for (const active_id of ["viewer:alex", "other:alex"]) {
     const { start, server, requests, actions } = shell(active_id);
@@ -182,6 +209,9 @@ test("invalid roster data keeps the shell and renderer unbound", async () => {
   const valid = roster(sam);
   for (const invalid of [
     { active_id: "profile:missing" }, { active_id: "viewer:" }, { active_id: "viewer:bad\nID" },
+    { active_id: "viewer:zoë\u0085x" }, { active_id: "viewer:bad\u007f" }, { active_id: "viewer:\ud800" },
+    { active_id: "viewer:" + "🌙".repeat(31) },
+    { active_id: "profile:zoë", profiles: [...profiles, { id: "profile:zoë", name: "Zoë" }] },
     { profiles: [...profiles, profiles[0]] }, { profiles: [...profiles, { id: "x", name: "🎥".repeat(41) }] },
     { profiles: Array.from({ length: 19 }, (_, i) => ({ id: i ? "profile:" + i : sam, name: "X" })) },
   ]) {
