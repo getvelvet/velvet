@@ -7294,15 +7294,30 @@ mod tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
-        let bearer = state
-            .exchange_pairing(
-                IpAddr::from([127, 0, 0, 1]),
-                &state.pairing_info().pair_code,
-                "TV",
-                EnrolledRole::Remote,
-            )
-            .await
-            .unwrap();
+        assert!(matches!(
+            state
+                .exchange_pairing(
+                    IpAddr::from([127, 0, 0, 1]),
+                    &state.pairing_info().pair_code,
+                    "TV",
+                    EnrolledRole::Remote,
+                )
+                .await,
+            Err(crate::PairingError::AuthDisabled)
+        ));
+        let bearer = "b".repeat(64);
+        assert!(
+            state
+                .db
+                .enroll_device(
+                    &crate::sha256_hex(bearer.as_bytes()),
+                    "Phone",
+                    &EnrolledRole::Remote,
+                    &state.pairing_info().pair_code,
+                )
+                .await
+                .unwrap()
+        );
         assert_eq!(
             client
                 .post(format!("{base}/api/v1/setup/token"))
