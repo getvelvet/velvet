@@ -3998,7 +3998,7 @@ async fn playback_outcome(
         let write = write_state
             .prefetch
             .begin_info_hash_write(&report.info_hash);
-        let result = write_state.db.record_release_outcome(&report).await;
+        let result = write_state.record_playback_outcome(&report).await;
         drop(write);
         if result.is_ok()
             && let Some(id) = attempt.as_deref()
@@ -4024,6 +4024,23 @@ async fn playback_outcome(
         "plays_ok": row.plays_ok,
         "decoder_fails": row.decoder_fails,
     })))
+}
+
+#[cfg(test)]
+pub(crate) async fn test_playback_outcome(
+    state: &Arc<BrainState>,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    playback_outcome(
+        State(state.clone()),
+        None,
+        None,
+        HeaderMap::new(),
+        Json(serde_json::from_value(body).unwrap()),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("outcome rejected: {}", err.1.error))
+    .0
 }
 
 async fn trailer(

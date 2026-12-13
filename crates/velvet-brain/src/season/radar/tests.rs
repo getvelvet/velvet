@@ -784,6 +784,85 @@ async fn base32_probes_cannot_hide_the_screens_decoder_veto() {
 }
 
 #[tokio::test]
+async fn episode_outcomes_follow_the_served_file_across_btih_aliases() -> Result<()> {
+    use crate::http::test_playback_outcome;
+    let (_dir, b) = brain().await;
+    assert!(
+        b.hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    let r = request(2);
+    let mut obs = observe(&b, &r, &[2], Mode::Copy).await?;
+    add(&b, &mut obs, &r, HASH, &inventory(&[1, 2])).await;
+    b.db.upsert_release_facts(&facts(HASH, 2, 2)).await?;
+    let (key, _) =
+        b.db.set_saved(&r.media_id, r.kind, &r.title, None, true)
+            .await?;
+    let watch = velvet_proto::radar::Request {
+        media_id: r.media_id.clone(),
+        kind: r.kind,
+        title: r.title.clone(),
+        mode: Mode::Copy,
+        work_id: None,
+        season: r.season,
+        episode: r.episode,
+    };
+    assert!(b.db.monitor_title(&key, &watch).await?);
+    let job = b.db.radar_due(0, 1).await?.remove(0);
+    let assess = async |expected| -> Result<()> {
+        let evaluation = evaluate(&b, &obs, &r, Exact).await?;
+        assert_eq!(evaluation.active.state, expected);
+        assert!(
+            b.db.radar_publish_with_sources(
+                &job,
+                "fire",
+                "en",
+                &evaluation.active,
+                Some(evaluation.policies.map(|p| p.confidence)),
+                evaluation.sources,
+            )
+            .await?
+        );
+        Ok(())
+    };
+    let entries = || b.db.radar_entries("fire", "en");
+    assess(State::Ready).await?;
+    let alias = velvet_db::alternate_btih(HASH)
+        .unwrap()
+        .to_ascii_uppercase();
+    let fail = async |hash: &str, file| {
+        let pid = b.preflight.register_attempt(hash, file, " AFTDCT31 ");
+        // The client's requested index can differ from what was served.
+        let body = json!({"playback_id":pid,"result":"decoder_error","file_idx":1});
+        test_playback_outcome(&b, body).await
+    };
+    for hash in [&alias[..], HASH] {
+        assert_eq!(fail(hash, 1).await["recorded"], true);
+    }
+    assert!(
+        entries().await?[0].newly_ready,
+        "another file in the same pack"
+    );
+
+    // A play without a confirmed index can add a matching episode probe
+    // after the original indexed assessment was already published.
+    let episode = preflight::file_key(r.kind, None, r.season, r.episode);
+    b.db.upsert_release_facts(&facts(HASH, episode, 2)).await?;
+    assert_eq!(fail(HASH, episode).await["decoder_fails"], 1);
+    assert_eq!(fail(&alias, episode).await["decoder_fails"], 2);
+    assert_eq!(entries().await?[0].assessment.checked_at, 0);
+    assert!(b.db.radar_samples("fire", "en").await?.is_empty());
+    assess(State::Waiting).await?;
+    let ok = json!({"result":"ok","info_hash":HASH,"device_id":"fire",
+        "media_id":r.media_id,"season":1,"episode":2,"watched_secs":100});
+    assert_eq!(test_playback_outcome(&b, ok).await["decoder_fails"], 0);
+    assert_eq!(entries().await?[0].assessment.checked_at, 0);
+    assess(State::Ready).await?;
+    assert!(entries().await?[0].newly_ready);
+    Ok(())
+}
+
+#[tokio::test]
 async fn verified_audio_subtitle_and_playback_vetoes_always_win_over_quality() {
     let (_dir, b) = brain().await;
     let mut r = request(0);

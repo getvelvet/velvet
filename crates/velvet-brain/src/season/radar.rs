@@ -322,17 +322,12 @@ impl Hint {
             self.quality = Some(tier);
         }
     }
-}
 
-impl File {
     fn keys(&self, r: &StreamResolveRequest) -> impl Iterator<Item = (String, i64)> + '_ {
-        [
-            self.hint.primary_index().map(i64::from),
-            self.hint.alternate_key(r),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|k| (self.hint.hash.clone(), k))
+        [self.primary_index().map(i64::from), self.alternate_key(r)]
+            .into_iter()
+            .flatten()
+            .map(|k| (self.hash.clone(), k))
     }
 }
 

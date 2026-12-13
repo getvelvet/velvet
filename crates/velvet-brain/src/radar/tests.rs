@@ -1,3 +1,5 @@
+mod outcomes;
+
 use super::*;
 use crate::season::radar::{
     test_hint,

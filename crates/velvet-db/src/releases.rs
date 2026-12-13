@@ -26,6 +26,10 @@ use turso::{Connection, Row, Value};
 
 use super::VelvetDb;
 
+/// Goose's VETO_OUTCOME_FAILED starts at the second consecutive decoder
+/// failure. A network error neither adds to nor breaks the streak.
+const DECODER_VETO: i64 = 2;
+
 /// Keys bound per IN-list statement.
 const IN_CHUNK: usize = 64;
 /// Longest stored `device_model` / `last_error_code`, in characters.
@@ -449,6 +453,17 @@ impl VelvetDb {
         &self,
         report: &OutcomeReport,
     ) -> Result<ReleaseOutcomeRow> {
+        self.record_release_outcome_with_radar(report)
+            .await
+            .map(|(row, _)| row)
+    }
+
+    /// Commit a changed decoder veto and the withdrawal of dependent Radar
+    /// results together. Some(empty) still fences a first scan in flight.
+    pub async fn record_release_outcome_with_radar(
+        &self,
+        report: &OutcomeReport,
+    ) -> Result<(ReleaseOutcomeRow, Option<Vec<crate::radar::Withdrawal>>)> {
         let info_hash = normalize_info_hash(&report.info_hash);
         if info_hash.is_empty() {
             bail!("playback outcome is missing an info hash");
@@ -491,6 +506,14 @@ impl VelvetDb {
                         (base32.as_str(), report.file_idx, model.as_str())).await?;
                 }
             }
+            // Only success discards the old streak. Read it after joining
+            // legacy BTIH spellings and under the same writer transaction.
+            let recovered = is_ok && conn.prepare_cached(
+                "SELECT 1 FROM release_outcome WHERE info_hash=?1 AND file_idx=?2
+                 AND device_model=?3 AND decoder_fails>=?4",
+            ).await?
+                .query((key.as_str(), report.file_idx, model.as_str(), DECODER_VETO))
+                .await?.next().await?.is_some();
             let mut stmt = conn.prepare_cached(RECORD_OUTCOME_SQL.as_str()).await?;
             let mut rows = stmt
                 .query(params)
@@ -502,10 +525,19 @@ impl VelvetDb {
                 .context("failed to record playback outcome")?;
             // Drain so the statement runs to completion and the write commits.
             while rows.next().await?.is_some() {}
+            drop(rows);
             let row = first.ok_or_else(|| anyhow!("playback outcome upsert returned no row"))?;
             let mut result = row_to_outcome(&row).context("stored release_outcome row is malformed")?;
             result.info_hash = info_hash;
-            Ok(result)
+            let vetoed = report.kind == PlaybackOutcomeKind::DecoderError
+                && result.decoder_fails == DECODER_VETO;
+            let changed = if vetoed || recovered {
+                let tag = crate::radar::decoder_tag(&model, &key, report.file_idx);
+                Some(crate::radar::withdraw_decoder(conn, &tag).await?)
+            } else {
+                None
+            };
+            Ok((result, changed))
         }).await
     }
 
@@ -948,12 +980,12 @@ fn placeholders(start: usize, count: usize) -> String {
         .join(", ")
 }
 
-fn normalize_info_hash(raw: &str) -> String {
+pub(crate) fn normalize_info_hash(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
 /// Trimmed, at most 64 characters, `"unknown"` when blank.
-fn normalize_device_model(raw: &str) -> String {
+pub(crate) fn normalize_device_model(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         UNKNOWN_DEVICE_MODEL.to_string()

@@ -229,6 +229,23 @@ impl Worker {
         Ok(ScanGuard(self))
     }
 
+    /// A report may change the decoder veto after the outcome read, even
+    /// before this screen has its first result to withdraw. Reuse discovery
+    /// and repeat only the local assessment if publication lost that race.
+    async fn evaluate_for_publication(
+        &self,
+        evaluate: impl AsyncFn() -> Result<evidence::Evaluation>,
+    ) -> Result<(evidence::Evaluation, tokio::sync::MutexGuard<'_, ()>)> {
+        loop {
+            let before = self.epoch();
+            let decision = evaluate().await?;
+            let guard = self.publication.lock().await;
+            if self.epoch() == before {
+                return Ok((decision, guard));
+            }
+        }
+    }
+
     async fn observe(
         &self,
         state: &Arc<BrainState>,
@@ -506,6 +523,29 @@ impl BrainState {
             self.hub.radar_changed(&viewer);
         }
         self.radar.notify();
+    }
+
+    /// The claimed attempt identifies the file and model. A different
+    /// profile or another TV of that model may rely on the same evidence.
+    pub(crate) async fn record_playback_outcome(
+        &self,
+        report: &velvet_db::OutcomeReport,
+    ) -> Result<velvet_db::ReleaseOutcomeRow> {
+        let _guard = self.radar.publication.lock().await;
+        let (row, changed) = self.db.record_release_outcome_with_radar(report).await?;
+        if let Some(withdrawn) = changed {
+            self.radar.epoch.fetch_add(1, Ordering::AcqRel);
+            if !withdrawn.is_empty() {
+                self.radar.plans.lock().unwrap().retain(|plan| {
+                    !withdrawn.iter().any(|r| {
+                        r.viewer == plan.viewer && r.key == plan.key && r.screen == plan.screen
+                    })
+                });
+            }
+            // Recovery can precede the local sweep queued by the veto.
+            self.radar_invalidated(withdrawn.into_iter().map(|r| r.viewer).collect());
+        }
+        Ok(row)
     }
 
     /// Interactive cache and Play misses can race the worker. Fence every
@@ -854,42 +894,55 @@ async fn check(
                     continue;
                 }
                 let fingerprint = policy(state, &prefs, screen);
-                let (mut result, hints, comparison, tags) = match (&mut stream, &observation) {
-                    (Some(stream), Some(observation)) => {
-                        stream.device_id = Some(screen.clone());
-                        let evidence::Evaluation {
-                            active,
-                            hints,
-                            policies,
-                            mut sources,
-                        } = evidence::evaluate(state, observation, stream, prefs.source_matching)
-                            .await?;
-                        let comparison =
-                            super::measurements::sample(&active, policies, local_only, deferred);
-                        if comparison.is_none() {
-                            sources.comparison.clear();
+                let (mut result, hints, comparison, tags, _guard) =
+                    match (&mut stream, &observation) {
+                        (Some(stream), Some(observation)) => {
+                            stream.device_id = Some(screen.clone());
+                            let (decision, guard) = state
+                                .radar
+                                .evaluate_for_publication(async || {
+                                    evidence::evaluate(
+                                        state,
+                                        observation,
+                                        stream,
+                                        prefs.source_matching,
+                                    )
+                                    .await
+                                })
+                                .await?;
+                            let evidence::Evaluation {
+                                active,
+                                hints,
+                                policies,
+                                mut sources,
+                            } = decision;
+                            let comparison = super::measurements::sample(
+                                &active, policies, local_only, deferred,
+                            );
+                            if comparison.is_none() {
+                                sources.comparison.clear();
+                            }
+                            (active, hints, comparison, sources, guard)
                         }
-                        (active, hints, comparison, sources)
-                    }
-                    _ => (
-                        Assessment {
-                            summary: target
-                                .as_ref()
-                                .err()
-                                .copied()
-                                .unwrap_or("Waiting for a source check")
-                                .into(),
-                            ..Default::default()
-                        },
-                        Vec::new(),
-                        None,
-                        Sources::default(),
-                    ),
-                };
+                        _ => (
+                            Assessment {
+                                summary: target
+                                    .as_ref()
+                                    .err()
+                                    .copied()
+                                    .unwrap_or("Waiting for a source check")
+                                    .into(),
+                                ..Default::default()
+                            },
+                            Vec::new(),
+                            None,
+                            Sources::default(),
+                            state.radar.publication.lock().await,
+                        ),
+                    };
                 if result.checked_at == 0 {
                     result.checked_at = now;
                 }
-                let _guard = state.radar.publication.lock().await;
                 let current = |cache: &Observations| {
                     state.hub.device(screen).is_some()
                         && fingerprint == policy(state, &prefs, screen)
@@ -941,6 +994,50 @@ async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn decoder_changes_fence_in_flight_assessments_in_both_directions() -> Result<()> {
+        use crate::http::test_playback_outcome;
+        use crate::season::radar::tests::{brain, disk, publish, request};
+        use velvet_proto::{profiles::SourceMatching, radar::Mode};
+
+        let (_dir, state) = brain().await;
+        let movie = request(0);
+        let file = disk(0);
+        let report = async |result: &str| {
+            let pid = state
+                .preflight
+                .register_attempt(&file.file.uid, 0, "AFTDCT31");
+            let body = serde_json::json!({"playback_id":pid, "result":result});
+            assert_eq!(test_playback_outcome(&state, body).await["recorded"], true);
+        };
+        publish(&state, std::slice::from_ref(&file)).await;
+        let obs = evidence::observe_local(&state, &movie, &[0], Mode::Copy).await?;
+        report("decoder_error").await;
+        for (result, old, current) in [
+            ("decoder_error", State::Ready, State::Waiting),
+            ("ok", State::Waiting, State::Ready),
+        ] {
+            // Commit after the read and before the publication lock. No
+            // existing result or playback plan can reveal this dependency.
+            let first = AtomicBool::new(true);
+            let (decision, _guard) = state
+                .radar
+                .evaluate_for_publication(async || {
+                    let decision =
+                        evidence::evaluate(&state, &obs, &movie, SourceMatching::Exact).await?;
+                    if first.swap(false, Ordering::Relaxed) {
+                        assert_eq!(decision.active.state, old);
+                        report(result).await;
+                    }
+                    Ok(decision)
+                })
+                .await?;
+            assert_eq!(decision.active.state, current);
+            assert_eq!(decision.hints.len(), usize::from(current == State::Ready));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cancelled_crosswalk_retires_playback_and_finishes_only_its_radar_wake() {
@@ -1167,6 +1264,7 @@ mod tests {
         let sources = Sources {
             active: vec![backup.source_tag().unwrap()],
             comparison: vec![tag],
+            ..Default::default()
         };
         assert!(
             state

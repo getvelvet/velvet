@@ -40,8 +40,12 @@ struct StoredAssessment {
     /// after Brain evicts the corresponding in-memory playback hints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     source_tags: Vec<String>,
-    // The alternatives can use other packs. Losing one of those should
-    // retire the comparison without removing a still-playable selection.
+    /// A decoder decision is per file and TV model, independent of the
+    /// provider. Keep these separate from supplier tags across restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    decoder_tags: Vec<String>,
+    // The alternatives can use other files or packs. Losing one of those
+    // should retire the comparison without removing a playable selection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     comparison_tags: Vec<String>,
 }
@@ -50,6 +54,67 @@ struct StoredAssessment {
 pub struct Sources {
     pub active: Vec<String>,
     pub comparison: Vec<String>,
+    pub decoder: Vec<String>,
+}
+
+/// Match the exact key read by release_outcomes, without putting a hardware
+/// model or a library/torrent identifier in the persisted assessment.
+pub fn decoder_tag(model: &str, hash: &str, file: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let model = crate::releases::normalize_device_model(model);
+    let mut hash = crate::releases::normalize_info_hash(hash);
+    if hash.len() == 32
+        && let Some(hex) = crate::alternate_btih(&hash)
+    {
+        hash = hex;
+    }
+    let key = format!("radar-decoder-v1\0{model}\0{hash}\0{file}");
+    data_encoding::HEXLOWER.encode(&Sha256::digest(key.as_bytes()))
+}
+
+/// The exact plan to evict after a committed withdrawal.
+pub struct Withdrawal {
+    pub viewer: String,
+    pub key: String,
+    pub screen: String,
+}
+
+pub(crate) async fn withdraw_decoder(conn: &Connection, tag: &str) -> Result<Vec<Withdrawal>> {
+    let lost = serde_json::to_string(&[tag])?;
+    withdraw(conn, "$.decoder_tags", &lost).await
+}
+
+/// Missing assessments enter the local queue. Leave the request revision,
+/// acknowledgement, provider deadline and miss count alone.
+async fn withdraw(conn: &Connection, field: &str, lost: &str) -> Result<Vec<Withdrawal>> {
+    let mut rows = conn
+        .query(
+            "DELETE FROM radar_results WHERE rowid IN (
+               SELECT r.rowid FROM radar_results r, json_each(r.result,?2) AS t
+               WHERE t.value IN (SELECT value FROM json_each(?1))
+             ) RETURNING viewer_id,title_key,device_id",
+            (lost, field),
+        )
+        .await?;
+    let mut withdrawn = Vec::new();
+    while let Some(row) = rows.next().await? {
+        withdrawn.push(Withdrawal {
+            viewer: row.get(0)?,
+            key: row.get(1)?,
+            screen: row.get(2)?,
+        });
+    }
+    drop(rows);
+    conn.execute(
+        "UPDATE radar_results SET result=json_remove(result,'$.matching','$.comparison_tags')
+         WHERE rowid IN (
+           SELECT r.rowid FROM radar_results r, json_each(r.result,'$.comparison_tags') AS t
+           WHERE t.value IN (SELECT value FROM json_each(?1))
+         )",
+        (lost,),
+    )
+    .await?;
+    Ok(withdrawn)
 }
 
 pub struct RadarSample {
@@ -387,7 +452,13 @@ impl VelvetDb {
                     watch.revision.as_str(),
                     screen,
                     policy,
-                    serde_json::to_string(&StoredAssessment{result:result.clone(),matching,source_tags:sources.active,comparison_tags:sources.comparison})?,
+                    serde_json::to_string(&StoredAssessment {
+                        result: result.clone(),
+                        matching,
+                        source_tags: sources.active,
+                        comparison_tags: sources.comparison,
+                        decoder_tags: sources.decoder,
+                    })?,
                     watch.generation,
                 ),
             )
@@ -413,27 +484,13 @@ impl VelvetDb {
         // examine each stored decision once instead of once for each miss.
         let lost = serde_json::to_string(tags)?;
         self.write_tx("withdraw Radar sources", async |conn| {
-            let mut rows = conn.query(
-                "DELETE FROM radar_results WHERE rowid IN (
-                   SELECT r.rowid FROM radar_results r, json_each(r.result,'$.source_tags') AS t
-                   WHERE t.value IN (SELECT value FROM json_each(?1))
-                 ) RETURNING viewer_id",
-                (lost.as_str(),),
-            ).await?;
-            let mut viewers = BTreeSet::new();
-            while let Some(row) = rows.next().await? {
-                viewers.insert(row.get::<String>(0)?);
-            }
-            drop(rows);
-            conn.execute(
-                "UPDATE radar_results SET result=json_remove(result,'$.matching','$.comparison_tags')
-                 WHERE rowid IN (
-                   SELECT r.rowid FROM radar_results r, json_each(r.result,'$.comparison_tags') AS t
-                   WHERE t.value IN (SELECT value FROM json_each(?1))
-                 )", (lost.as_str(),)
-            ).await?;
-            Ok(viewers)
-        }).await
+            Ok(withdraw(conn, "$.source_tags", &lost)
+                .await?
+                .into_iter()
+                .map(|row| row.viewer)
+                .collect())
+        })
+        .await
     }
 
     #[cfg(test)]
@@ -808,12 +865,12 @@ mod tests {
                     &result,
                     Some([Confidence::Confirmed; 3]),
                     Sources {
-                        active: Vec::new(),
                         comparison: if n == 1 {
                             vec![lost.clone()]
                         } else {
                             Vec::new()
-                        }
+                        },
+                        ..Default::default()
                     }
                 )
                 .await

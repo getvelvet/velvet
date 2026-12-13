@@ -116,7 +116,7 @@ fn evidence<'a>(
 ) -> Option<([Option<&'a ReleaseFactsRow>; 2], OutcomeSignal)> {
     let mut rows = [None; 2];
     let mut signal = OutcomeSignal::default();
-    for (slot, key) in rows.iter_mut().zip(file.keys(request)) {
+    for (slot, key) in rows.iter_mut().zip(file.hint.keys(request)) {
         let row = facts.get(&key);
         let size = row.and_then(|f| f.size_bytes);
         if key.1 < 0 && size != Some(file.hint.bytes as i64) {
@@ -381,7 +381,11 @@ pub(super) async fn assess(
         ),
         title_tokens: crate::release_tokens(&request.title).collect(),
     };
-    let keys: Vec<_> = obs.files.iter().flat_map(|f| f.keys(request)).collect();
+    let keys: Vec<_> = obs
+        .files
+        .iter()
+        .flat_map(|f| f.hint.keys(request))
+        .collect();
     let facts = state.db.release_facts(&keys).await?;
     let outcomes = if device.model.trim().is_empty() {
         HashMap::new()
@@ -484,11 +488,36 @@ pub(super) async fn assess(
         }
         assessment
     });
+    if !device.model.trim().is_empty() {
+        // A confirmed run stands on its own files. Inferences can depend
+        // on other episodes and an incomplete result needs to hear about
+        // recovery of a file it could not select. Keep both possible file
+        // keys: a play can add a uniquely sized probe after this assessment.
+        let tag = |(hash, index): (String, i64)| {
+            velvet_db::radar::decoder_tag(&device.model, &hash, index)
+        };
+        if policies[selected].confidence == Confidence::Confirmed {
+            sources.decoder = hints
+                .iter()
+                .flat_map(|h| h.keys(request))
+                .map(tag)
+                .collect();
+            // A stricter policy may still depend on another edition. Its
+            // comparison can expire without withdrawing the active plan.
+            if policies[0].confidence != Confidence::Confirmed {
+                sources.comparison.extend(keys.into_iter().map(tag));
+            }
+        } else {
+            sources.decoder = keys.into_iter().map(tag).collect();
+        }
+        sources.decoder.sort_unstable();
+        sources.decoder.dedup();
+    }
     sources.comparison.sort_unstable();
     sources.comparison.dedup();
     sources
         .comparison
-        .retain(|tag| !sources.active.contains(tag));
+        .retain(|tag| !sources.active.contains(tag) && sources.decoder.binary_search(tag).is_err());
     Ok(Evaluation {
         active: policies[selected].clone(),
         hints,
