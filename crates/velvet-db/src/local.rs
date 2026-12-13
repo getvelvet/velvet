@@ -60,7 +60,7 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
             probed_fp INTEGER NOT NULL, media_kind TEXT NOT NULL, title TEXT NOT NULL,
             year INTEGER, tmdb_id INTEGER, imdb_id TEXT, work_id INTEGER,
             match_state INTEGER NOT NULL, missing_since TEXT, indexed_at TEXT NOT NULL,
-            UNIQUE(library_id, rel_path)
+            certification TEXT, UNIQUE(library_id, rel_path)
         );
         CREATE INDEX IF NOT EXISTS local_files_tmdb ON local_files(tmdb_id);
         CREATE INDEX IF NOT EXISTS local_files_imdb ON local_files(imdb_id);
@@ -82,19 +82,8 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
         );",
     )
     .await?;
-    let mut columns = conn.query("PRAGMA table_info(local_libraries)", ()).await?;
-    while let Some(row) = columns.next().await? {
-        if row.get::<String>(1)? == "sentinel_stamp" {
-            return Ok(());
-        }
-    }
-    drop(columns);
-    conn.execute(
-        "ALTER TABLE local_libraries ADD COLUMN sentinel_stamp TEXT",
-        (),
-    )
-    .await?;
-    Ok(())
+    crate::ensure_column(conn, "local_libraries", "sentinel_stamp", "TEXT").await?;
+    crate::ensure_column(conn, "local_files", "certification", "TEXT").await
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -168,6 +157,7 @@ pub struct LocalFile {
     pub work_id: Option<i64>,
     pub match_state: i64,
     pub missing_since: Option<String>,
+    pub certification: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -209,7 +199,7 @@ pub struct LocalLookup<'a> {
 
 const COLS: &str = "f.file_id, f.uid, f.library_id, f.rel_path, f.dev, f.ino, f.size_bytes,
     f.mtime_ns, f.os_hash, f.probed_fp, f.media_kind, f.title, f.year, f.tmdb_id, f.imdb_id,
-    f.work_id, f.match_state, f.missing_since";
+    f.work_id, f.match_state, f.missing_since, f.certification";
 const LIVE: &str = "FROM local_files f JOIN local_libraries l USING(library_id)
     WHERE l.status = 'online' AND f.missing_since IS NULL";
 
@@ -235,6 +225,7 @@ fn file_row(r: &Row) -> Result<LocalFile> {
         work_id: r.get(15)?,
         match_state: r.get(16)?,
         missing_since: r.get(17)?,
+        certification: r.get(18)?,
     })
 }
 
@@ -814,11 +805,14 @@ const VACATE_PATH: &str =
     "UPDATE local_files SET rel_path='/' || file_id, missing_since=COALESCE(missing_since,?4)
      WHERE (file_id=?1 AND (library_id!=?2 OR rel_path!=?3))
         OR (library_id=?2 AND rel_path=?3 AND file_id!=?1)";
-const UPSERT_FILE: &str = "INSERT INTO local_files VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,NULL,?18)
+const UPSERT_FILE: &str = "INSERT INTO local_files
+    (file_id, uid, library_id, rel_path, dev, ino, size_bytes, mtime_ns, os_hash, probed_fp,
+    media_kind, title, year, tmdb_id, imdb_id, work_id, match_state, missing_since, indexed_at, certification)
+    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,NULL,?18,?19)
      ON CONFLICT(file_id) DO UPDATE SET library_id=excluded.library_id, rel_path=excluded.rel_path,
      dev=excluded.dev, ino=excluded.ino, size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns,
      os_hash=excluded.os_hash, probed_fp=excluded.probed_fp, media_kind=excluded.media_kind, title=excluded.title,
-     year=excluded.year,
+     year=excluded.year, certification=excluded.certification,
      tmdb_id=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.tmdb_id ELSE excluded.tmdb_id END,
      imdb_id=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.imdb_id ELSE excluded.imdb_id END,
      work_id=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.work_id ELSE excluded.work_id END,
@@ -903,7 +897,8 @@ async fn write_scan(
                 f.imdb_id.as_deref(),
                 f.work_id,
                 f.match_state,
-                now.as_str()
+                now.as_str(),
+                f.certification.as_deref()
             ])
             .await?;
         conn.prepare_cached(DELETE_FILE_UNITS)
@@ -1000,6 +995,7 @@ mod tests {
                 work_id: None,
                 match_state: 1,
                 missing_since: None,
+                certification: None,
             },
             units: vec![LocalUnit {
                 season: 1,
@@ -1039,6 +1035,56 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[tokio::test]
+    async fn parental_evidence_uses_only_live_matching_files_and_units() -> Result<()> {
+        let (db, _dir) = test_db("local-parental").await;
+        let mut update = file(1, "Show", &[]);
+        update.file.certification = Some("TV-Y7".into());
+        update.file.imdb_id = Some("tt500".into());
+        update.file.work_id = Some(123);
+        db.apply_local_scan(&[library()], &[update], &[]).await?;
+        assert_eq!(
+            db.local_inventory().await?[0].certification.as_deref(),
+            Some("TV-Y7")
+        );
+        assert_eq!(
+            db.local_backing_for_media_or_work("local:f001", None)
+                .await?,
+            (vec!["lib".to_owned()], Some("TV-Y7".into()))
+        );
+        let mut ids = vec![
+            ("movie:5", None),
+            ("series:5:1:2", None),
+            ("series:5:1:1", None),
+            ("anime:5", None),
+            ("imdb:tt500", None),
+            ("local:f001", None),
+            ("local:001", None),
+            ("local:loc:001", None),
+            ("work:123", None),
+            ("unknown", Some(123)),
+        ];
+        ids.extend([("series:5", None); 105]);
+        let evidence = db.resolve_titles_parental_evidence_batch(&ids).await?;
+        assert_eq!(evidence.len(), ids.len());
+        for item in &evidence[..2] {
+            assert_eq!(*item, crate::TitleParentalEvidence::default());
+        }
+        for item in &evidence[2..] {
+            assert_eq!(item.local_libraries, ["lib"]);
+            assert_eq!(item.certification.as_deref(), Some("TV-Y7"));
+        }
+        db.apply_local_scan(&[library()], &[], &["f001".into()])
+            .await?;
+        assert!(
+            db.resolve_title_parental_evidence("series:5", None)
+                .await?
+                .local_libraries
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[tokio::test]

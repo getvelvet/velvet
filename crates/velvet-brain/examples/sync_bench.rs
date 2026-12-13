@@ -824,6 +824,8 @@ fn gate_item(i: usize, label: &str) -> AdapterItemUpdate {
     let vuid = format!("bench-var-{i:04}");
     AdapterItemUpdate {
         item: AdapterItem {
+            certification: None,
+            library_keys: vec![],
             item_uid: uid.clone(),
             adapter_id: "gate".into(),
             upstream_id: format!("up{i}"),
@@ -887,6 +889,7 @@ fn gate_item(i: usize, label: &str) -> AdapterItemUpdate {
 
 fn gate_scope(count: usize) -> AdapterScope {
     AdapterScope {
+        library_entries: vec![],
         adapter_id: "gate".into(),
         kind: "webdav".into(),
         server_id: None,
@@ -907,6 +910,7 @@ fn gate_scope(count: usize) -> AdapterScope {
 fn gate_file(i: usize, label: &str) -> LocalFileUpdate {
     LocalFileUpdate {
         file: LocalFile {
+            certification: None,
             file_id: format!("gatefile{i:04}"),
             uid: format!("loc:gate{i:04}"),
             library_id: "gatelib".into(),

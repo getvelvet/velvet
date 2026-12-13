@@ -31,6 +31,7 @@
 
 mod api;
 mod graph;
+mod parental;
 pub mod playheads;
 mod recall_index;
 pub(crate) mod search;
@@ -58,6 +59,7 @@ use super::{
 };
 pub use graph::{ConnectionMembers, MAX_RECALL_HOPS, RecallHits, RecallVia, RecallWork};
 pub(crate) use graph::{needs_entity_name_backfill, tx_upsert_entity_name};
+pub use parental::TitleParentalEvidence;
 pub(crate) use text::title_tokens;
 pub(crate) use text::{normalize_title, sort_title_for};
 
@@ -92,7 +94,8 @@ CREATE TABLE IF NOT EXISTS works (
     backdrop_url     TEXT,
     overview         TEXT,
     metadata_json    TEXT NOT NULL DEFAULT '{}',
-    updated_at       TEXT NOT NULL
+    updated_at       TEXT NOT NULL,
+    certification    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS work_ratings (
@@ -308,6 +311,7 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)
         .await
         .context("failed to migrate Foundation 1 work schema")?;
+    crate::ensure_column(conn, "works", "certification", "TEXT").await?;
     playheads::migrate(conn).await?;
     let mut rows = conn.query("PRAGMA foreign_keys", ()).await?;
     let enabled = match rows.next().await? {

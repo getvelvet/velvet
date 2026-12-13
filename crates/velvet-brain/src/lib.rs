@@ -20,6 +20,8 @@ pub mod lan_ignition;
 pub mod lenses;
 mod local;
 pub mod mdns;
+pub mod parental;
+pub mod pin_auth;
 mod pins;
 pub(crate) mod plans;
 pub(crate) mod playhead;

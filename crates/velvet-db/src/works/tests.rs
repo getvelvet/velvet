@@ -213,6 +213,61 @@ fn catalog_item(id: &str, kind: MediaKind, genres: &[&str]) -> MediaItem {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn parental_evidence_matches_catalog_show_spellings_and_unambiguous_aliases() -> Result<()> {
+    let (db, path) = open("parental-work").await;
+    let wid = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Example", None).await;
+    assert!(db.set_work_certification(wid, Some(" R ")).await?);
+    assert_eq!(db.work_certification(wid).await?.as_deref(), Some("R"));
+    db.upsert_alias(&EntityAlias::new("tmdb", "movie", "7", wid))
+        .await?;
+    db.upsert_alias(&EntityAlias::new("imdb", "movie", "tt77", wid))
+        .await?;
+    let mut item = catalog_item("anime:7", MediaKind::Anime, &[]);
+    item.certification = Some("TV-PG".into());
+    db.upsert_catalog_item(&item).await?;
+    let page = db
+        .resolve_titles_parental_evidence_batch(&[
+            ("movie:7", None),
+            ("series:7:1:2", None),
+            ("imdb:tt77", None),
+            ("anime:7", None),
+            ("missing", Some(wid)),
+            ("movie:99", None),
+        ])
+        .await?;
+    assert_eq!(
+        page.iter()
+            .map(|p| p.certification.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            Some("R"),
+            Some("TV-PG"),
+            Some("R"),
+            Some("TV-PG"),
+            Some("R"),
+            None
+        ]
+    );
+    assert_eq!(
+        db.resolve_title_parental_evidence("missing", Some(&format!("work:{wid}")))
+            .await?,
+        page[4]
+    );
+    let other = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Other", None).await;
+    db.upsert_alias(&EntityAlias::new("tmdb", "movie", "7", other))
+        .await?;
+    assert_eq!(
+        db.resolve_title_parental_evidence("movie:7", None).await?,
+        TitleParentalEvidence::default()
+    );
+    assert!(db.set_work_certification(wid, None).await?);
+    assert!(db.work_certification(wid).await?.is_none());
+    drop(db);
+    cleanup(&path);
+    Ok(())
+}
+
+#[tokio::test]
 async fn turso_lacks_fts5_so_titles_use_a_token_index_and_foreign_keys_are_enforced() {
     let (db, path) = open("engine").await;
     {

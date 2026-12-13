@@ -28,6 +28,7 @@ fn configure_as(state: &BrainState, kind: AdapterKind) -> (AdapterSecret, Adapte
         .adapters
         .replace_configs(&[(ADAPTER.into(), secret.clone())].into());
     let scope = AdapterScope {
+        library_entries: vec![],
         adapter_id: ADAPTER.into(),
         kind: kind.as_str().into(),
         server_id: None,
@@ -54,6 +55,8 @@ fn item(state: &BrainState, key: &str, unit: u16) -> AdapterItemUpdate {
     let facts_hash = super::super::variant_facts_hash(&variant, "original");
     AdapterItemUpdate {
         item: AdapterItem {
+            certification: None,
+            library_keys: vec![],
             item_uid: uid.clone(),
             adapter_id: ADAPTER.into(),
             upstream_id: key.into(),

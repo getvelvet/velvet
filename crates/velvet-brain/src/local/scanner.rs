@@ -948,6 +948,7 @@ pub async fn prepare_scoped_scan(
             };
             let parsed = parsed.unwrap_or_else(parse);
             let mut file = LocalFile {
+                certification: None,
                 file_id,
                 uid,
                 library_id: cfg.id.clone(),

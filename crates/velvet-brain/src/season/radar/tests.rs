@@ -156,6 +156,7 @@ pub(crate) fn disk(unit: u16) -> LocalFileUpdate {
     let id = u64::from(unit) + 1;
     let mut f = LocalFileUpdate {
         file: LocalFile {
+            certification: None,
             file_id: format!("{id:032x}"),
             uid: format!("loc:{id:016x}"),
             library_id: "library".into(),
@@ -1469,6 +1470,7 @@ async fn adapter_candidates_use_the_variant_revision_not_the_item_or_a_display_n
     let variant = b.adapters.mint_variant_uid(adapter, "video", "movie-file");
     let hash = adapters::variant_facts_hash(&variant, "revision-1");
     let scope = AdapterScope {
+        library_entries: vec![],
         adapter_id: adapter.into(),
         kind: "jellyfin".into(),
         server_id: None,
@@ -1486,6 +1488,8 @@ async fn adapter_candidates_use_the_variant_revision_not_the_item_or_a_display_n
     };
     let update = AdapterItemUpdate {
         item: AdapterItem {
+            certification: None,
+            library_keys: vec![],
             item_uid: item.clone(),
             adapter_id: adapter.into(),
             upstream_id: "item".into(),

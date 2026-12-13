@@ -2227,6 +2227,7 @@ mod tests {
 
     fn test_scope(status: &str, last_error: Option<&str>) -> AdapterScope {
         AdapterScope {
+            library_entries: vec![],
             adapter_id: "home-jf".into(),
             kind: "jellyfin".into(),
             server_id: Some("srv1".into()),

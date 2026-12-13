@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use serde::Serialize;
 use turso::{Connection, Row, params};
+use velvet_proto::profiles::AdapterLibraryEntry;
 
 use crate::{ReleaseFactsRow, VelvetDb, check_failpoint, releases::write_facts};
 
@@ -32,7 +33,8 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
             unmatched_count INTEGER NOT NULL DEFAULT 0,
             libraries_json TEXT NOT NULL DEFAULT '[]',
             last_error TEXT,
-            scope_key TEXT NOT NULL DEFAULT ''
+            scope_key TEXT NOT NULL DEFAULT '',
+            library_entries_json TEXT NOT NULL DEFAULT '[]'
         );
         CREATE TABLE IF NOT EXISTS adapter_items (
             item_uid TEXT PRIMARY KEY,
@@ -60,6 +62,7 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
             date_added TEXT,
             missing_since TEXT,
             indexed_at TEXT NOT NULL,
+            sync_digest TEXT, certification TEXT, library_keys_json TEXT NOT NULL DEFAULT '[]',
             UNIQUE(adapter_id, upstream_id)
         );
         CREATE INDEX IF NOT EXISTS adapter_items_adapter ON adapter_items(adapter_id);
@@ -113,27 +116,29 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
         );",
     )
     .await?;
-    let _ = conn
-        .execute(
-            "ALTER TABLE adapter_scopes ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''",
-            (),
-        )
-        .await;
-    // Digest of the last published item content (unchanged items skip writes).
-    let mut has_digest = false;
-    {
-        let mut columns = conn.query("PRAGMA table_info(adapter_items)", ()).await?;
-        while let Some(row) = columns.next().await? {
-            if row.get::<String>(1)? == "sync_digest" {
-                has_digest = true;
-            }
-        }
-    }
-    if !has_digest {
-        conn.execute("ALTER TABLE adapter_items ADD COLUMN sync_digest TEXT", ())
-            .await?;
-    }
-    Ok(())
+    crate::ensure_column(
+        conn,
+        "adapter_scopes",
+        "scope_key",
+        "TEXT NOT NULL DEFAULT ''",
+    )
+    .await?;
+    crate::ensure_column(
+        conn,
+        "adapter_scopes",
+        "library_entries_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )
+    .await?;
+    crate::ensure_column(conn, "adapter_items", "sync_digest", "TEXT").await?;
+    crate::ensure_column(conn, "adapter_items", "certification", "TEXT").await?;
+    crate::ensure_column(
+        conn,
+        "adapter_items",
+        "library_keys_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )
+    .await
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -150,6 +155,8 @@ pub struct AdapterScope {
     pub matched_count: i64,
     pub unmatched_count: i64,
     pub libraries: Vec<String>,
+    #[serde(default)]
+    pub library_entries: Vec<AdapterLibraryEntry>,
     pub last_error: Option<String>,
     pub scope_key: String,
 }
@@ -180,6 +187,8 @@ pub struct AdapterItem {
     pub art_tag: Option<String>,
     pub date_added: Option<String>,
     pub missing_since: Option<String>,
+    pub certification: Option<String>,
+    pub library_keys: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -337,7 +346,9 @@ fn parse_playback_facts(r: &Row, offset: usize) -> Result<Option<PlaybackFacts>>
 const ITEM_COLS: &str = "i.item_uid, i.adapter_id, i.upstream_id, i.parent_upstream_id,
     i.media_kind, i.title, i.norm_title, i.year, i.overview, i.genres_json, i.runtime_mins,
     i.tmdb_id, i.imdb_id, i.tvdb_id, i.work_id, i.match_state, i.poster_path, i.backdrop_path,
-    i.landscape_path, i.clearlogo_path, i.poster_has_title, i.art_tag, i.date_added, i.missing_since";
+    i.landscape_path, i.clearlogo_path, i.poster_has_title, i.art_tag, i.date_added, i.missing_since,
+    i.certification, i.library_keys_json";
+const ITEM_WIDTH: usize = 26;
 
 const VARIANT_COLS: &str = "v.variant_uid, v.item_uid, v.adapter_id, v.locator_kind,
     v.locator_value, v.filename, v.container, v.size_bytes, v.duration_ms, v.bitrate_bps,
@@ -371,6 +382,8 @@ fn parse_item_row(r: &Row, offset: usize) -> Result<AdapterItem> {
         art_tag: r.get(offset + 21)?,
         date_added: r.get(offset + 22)?,
         missing_since: r.get(offset + 23)?,
+        certification: r.get(offset + 24)?,
+        library_keys: serde_json::from_str(&r.get::<String>(offset + 25)?)?,
     })
 }
 
@@ -399,7 +412,7 @@ impl VelvetDb {
             .query(
                 "SELECT adapter_id, kind, server_id, server_name, server_version, status,
                         last_sync_at, sync_ms, item_count, matched_count, unmatched_count,
-                        libraries_json, last_error, scope_key
+                        libraries_json, last_error, scope_key, library_entries_json
                  FROM adapter_scopes ORDER BY adapter_id",
                 (),
             )
@@ -423,6 +436,7 @@ impl VelvetDb {
                 libraries,
                 last_error: r.get(12)?,
                 scope_key: r.get::<String>(13).unwrap_or_default(),
+                library_entries: serde_json::from_str(&r.get::<String>(14)?)?,
             });
         }
         Ok(scopes)
@@ -698,7 +712,7 @@ impl VelvetDb {
         let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
             let item = parse_item_row(&r, 0)?;
-            let variant = parse_variant_row(&r, 24)?;
+            let variant = parse_variant_row(&r, ITEM_WIDTH)?;
             out.push(AdapterCandidateRow { item, variant });
         }
         Ok(out)
@@ -720,7 +734,7 @@ impl VelvetDb {
         let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
             let item = parse_item_row(&r, 0)?;
-            let variant = parse_variant_row(&r, 24)?;
+            let variant = parse_variant_row(&r, ITEM_WIDTH)?;
             out.push(AdapterCandidateRow { item, variant });
         }
         Ok(out)
@@ -739,7 +753,7 @@ impl VelvetDb {
         if let Some(r) = rows.next().await? {
             return Ok(Some(AdapterCandidateRow {
                 item: parse_item_row(&r, 0)?,
-                variant: parse_variant_row(&r, 24)?,
+                variant: parse_variant_row(&r, ITEM_WIDTH)?,
             }));
         }
         Ok(None)
@@ -990,9 +1004,9 @@ impl VelvetDb {
                 continue;
             }
             let unit = AdapterUnit {
-                season: r.get(24)?,
-                episode: r.get(25)?,
-                abs_episode: r.get(26)?,
+                season: r.get(ITEM_WIDTH)?,
+                episode: r.get(ITEM_WIDTH + 1)?,
+                abs_episode: r.get(ITEM_WIDTH + 2)?,
             };
             out.push((item, unit));
         }
@@ -1003,8 +1017,8 @@ impl VelvetDb {
 const UPSERT_SCOPE: &str = "INSERT INTO adapter_scopes
      (adapter_id, kind, server_id, server_name, server_version, status,
       last_sync_at, sync_ms, item_count, matched_count, unmatched_count,
-      libraries_json, last_error, scope_key)
-     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+      libraries_json, last_error, scope_key, library_entries_json)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
      ON CONFLICT(adapter_id) DO UPDATE SET
        kind=excluded.kind,
        server_id=excluded.server_id,
@@ -1018,7 +1032,7 @@ const UPSERT_SCOPE: &str = "INSERT INTO adapter_scopes
        unmatched_count=excluded.unmatched_count,
        libraries_json=excluded.libraries_json,
        last_error=excluded.last_error,
-       scope_key=excluded.scope_key";
+       scope_key=excluded.scope_key, library_entries_json=excluded.library_entries_json";
 
 // Never `INSERT OR REPLACE`: replacing a row would cascade-delete its
 // variants/units/sidecars. Art paths COALESCE so a skipped fetch keeps the
@@ -1027,8 +1041,8 @@ const UPSERT_ITEM: &str = "INSERT INTO adapter_items
      (item_uid, adapter_id, upstream_id, parent_upstream_id, media_kind, title, norm_title,
       year, overview, genres_json, runtime_mins, tmdb_id, imdb_id, tvdb_id, work_id,
       match_state, poster_path, backdrop_path, landscape_path, clearlogo_path,
-      poster_has_title, art_tag, date_added, missing_since, indexed_at, sync_digest)
-     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,NULL,?24,?25)
+      poster_has_title, art_tag, date_added, missing_since, indexed_at, sync_digest, certification, library_keys_json)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,NULL,?24,?25,?26,?27)
      ON CONFLICT(item_uid) DO UPDATE SET
        upstream_id=excluded.upstream_id,
        parent_upstream_id=excluded.parent_upstream_id,
@@ -1053,7 +1067,8 @@ const UPSERT_ITEM: &str = "INSERT INTO adapter_items
        date_added=excluded.date_added,
        missing_since=NULL,
        indexed_at=excluded.indexed_at,
-       sync_digest=excluded.sync_digest";
+       sync_digest=excluded.sync_digest, certification=excluded.certification,
+       library_keys_json=excluded.library_keys_json";
 
 const DELETE_UNITS: &str = "DELETE FROM adapter_item_units WHERE item_uid = ?1";
 const INSERT_UNIT: &str = "INSERT INTO adapter_item_units (item_uid, season, episode, abs_episode)
@@ -1134,7 +1149,7 @@ pub(crate) fn update_digest(update: &AdapterItemUpdate) -> String {
     }
 
     let mut w = W(Sha256::new());
-    w.s("velvet adapter item v1");
+    w.s("velvet adapter item v2");
     let i = &update.item;
     for v in [
         &i.item_uid,
@@ -1148,6 +1163,11 @@ pub(crate) fn update_digest(update: &AdapterItemUpdate) -> String {
         w.s(v);
     }
     w.os(i.parent_upstream_id.as_deref());
+    w.os(i.certification.as_deref());
+    w.i(i.library_keys.len() as i64);
+    for key in &i.library_keys {
+        w.s(key);
+    }
     w.i(i.genres.len() as i64);
     for g in &i.genres {
         w.s(g);
@@ -1314,6 +1334,7 @@ async fn write_adapter_sync(
             libs_json.as_str(),
             scope.last_error.as_deref(),
             scope.scope_key.as_str(),
+            serde_json::to_string(&scope.library_entries)?,
         ])
         .await?;
 
@@ -1408,6 +1429,8 @@ async fn write_adapter_sync(
                 i.date_added.as_deref(),
                 now.as_str(),
                 digest.as_str(),
+                i.certification.as_deref(),
+                serde_json::to_string(&i.library_keys)?,
             ])
             .await?;
 
@@ -1602,6 +1625,7 @@ mod tests {
             matched_count: count,
             unmatched_count: 0,
             libraries: vec!["Shows".into()],
+            library_entries: vec![],
             last_error: None,
             scope_key: "k".into(),
         }
@@ -1653,6 +1677,8 @@ mod tests {
                 poster_has_title: true,
                 art_tag: Some("t".into()),
                 date_added: None,
+                certification: None,
+                library_keys: vec![],
                 missing_since: None,
             },
             units: units
@@ -1868,6 +1894,72 @@ mod tests {
             db.adapter_item("item1").await.unwrap().unwrap().title,
             "Show One Again"
         );
+    }
+
+    #[tokio::test]
+    async fn parental_evidence_tracks_membership_and_certification_only_changes() -> Result<()> {
+        let (db, _dir) = test_db("adapter-parental").await;
+        let mut item = update(4, "Show", None, &[(1, 2)], &[]);
+        publish(&db, std::slice::from_ref(&item), true).await?;
+        item.item.library_keys = vec!["kids".into(), "shared".into()];
+        item.item.certification = Some("PG".into());
+        let mut adapter = scope(1);
+        adapter.library_entries.push(AdapterLibraryEntry {
+            key: "kids".into(),
+            name: "Family".into(),
+        });
+        db.publish_adapter_sync(
+            &adapter,
+            std::slice::from_ref(&item),
+            &HashSet::from(["item4".to_owned()]),
+            &HashSet::from([item.variants[0].variant.variant_uid.clone()]),
+            true,
+        )
+        .await?;
+        assert_eq!(
+            db.adapter_scopes().await?[0].library_entries,
+            adapter.library_entries
+        );
+        assert_eq!(
+            db.adapter_item("item4").await?.unwrap().library_keys,
+            item.item.library_keys
+        );
+        let (keys, rating) = db
+            .adapter_backing_for_media_or_work("adapter:item4", None)
+            .await?;
+        assert_eq!(keys, ["jf", "jf/kids", "jf/shared"]);
+        assert_eq!(rating.as_deref(), Some("PG"));
+        for id in ["adapter:item4", "series:1004", "anime:1004:1:2"] {
+            let evidence = db.resolve_title_parental_evidence(id, None).await?;
+            assert_eq!(evidence.certification.as_deref(), Some("PG"));
+            assert_eq!(evidence.adapter_libraries, ["jf", "jf/kids", "jf/shared"]);
+        }
+        item.item.certification = Some("TV-MA".into());
+        publish(&db, std::slice::from_ref(&item), true).await?;
+        assert_eq!(
+            db.adapter_item("item4")
+                .await?
+                .unwrap()
+                .certification
+                .as_deref(),
+            Some("TV-MA")
+        );
+        item.item.library_keys.clear();
+        publish(&db, &[item], true).await?;
+        assert_eq!(
+            db.resolve_title_parental_evidence("series:1004", None)
+                .await?
+                .adapter_libraries,
+            ["jf"]
+        );
+        publish(&db, &[], true).await?;
+        assert!(
+            db.resolve_title_parental_evidence("adapter:item4", None)
+                .await?
+                .adapter_libraries
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[tokio::test]

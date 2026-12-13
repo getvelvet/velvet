@@ -8,6 +8,10 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS household_profiles (
             id TEXT PRIMARY KEY NOT NULL, name_key TEXT NOT NULL UNIQUE, data TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS profile_pins (
+            profile_id TEXT PRIMARY KEY NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL,
+            pin_len INTEGER NOT NULL, iterations INTEGER NOT NULL, updated_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS profile_defaults (
             device_id TEXT PRIMARY KEY NOT NULL, viewer_id TEXT NOT NULL
         );",
@@ -29,6 +33,16 @@ pub(crate) async fn retire(conn: &Connection, old: &str, new: Option<&str>) -> R
             conn.execute(format!("DELETE FROM {table} WHERE viewer_id=?1"), [old])
                 .await?;
         }
+    }
+    if let Some(new) = new {
+        conn.execute(
+            "UPDATE profile_pins SET profile_id=?2 WHERE profile_id=?1",
+            (old, new),
+        )
+        .await?;
+    } else {
+        conn.execute("DELETE FROM profile_pins WHERE profile_id=?1", [old])
+            .await?;
     }
     let prefix = viewer_key(old, "");
     if let Some(new) = new {
@@ -90,7 +104,91 @@ pub(crate) async fn insert_import(conn: &Connection, data: &StoredProfile) -> Re
     Ok(())
 }
 
+/// Private brain storage only. Never embed this in a wire response or stored profile JSON.
+#[derive(Clone)]
+pub struct StoredPin {
+    pub profile_id: String,
+    pub salt: String,
+    pub hash: String,
+    pub pin_len: u8,
+    pub iterations: u32,
+    pub updated_at: String,
+}
+
+impl std::fmt::Debug for StoredPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredPin")
+            .field("profile_id", &self.profile_id)
+            .field("salt", &"[REDACTED]")
+            .field("hash", &"[REDACTED]")
+            .field("pin_len", &self.pin_len)
+            .field("iterations", &self.iterations)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
 impl VelvetDb {
+    pub async fn profile_pin(&self, profile_id: &str) -> Result<Option<StoredPin>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn.query("SELECT salt,hash,pin_len,iterations,updated_at FROM profile_pins WHERE profile_id=?1", [profile_id]).await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(StoredPin {
+            profile_id: profile_id.into(),
+            salt: row.get(0)?,
+            hash: row.get(1)?,
+            pin_len: row.get::<i64>(2)?.try_into()?,
+            iterations: row.get::<i64>(3)?.try_into()?,
+            updated_at: row.get(4)?,
+        }))
+    }
+
+    pub async fn set_profile_pin(&self, pin: &StoredPin) -> Result<()> {
+        let conn = self.lock_write_conn().await?;
+        viewer::writable(&conn, &pin.profile_id).await?;
+        conn.execute(
+            "INSERT INTO profile_pins(profile_id,salt,hash,pin_len,iterations,updated_at)
+            VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(profile_id) DO UPDATE SET
+            salt=excluded.salt,hash=excluded.hash,pin_len=excluded.pin_len,
+            iterations=excluded.iterations,updated_at=excluded.updated_at",
+            (
+                pin.profile_id.as_str(),
+                pin.salt.as_str(),
+                pin.hash.as_str(),
+                i64::from(pin.pin_len),
+                i64::from(pin.iterations),
+                pin.updated_at.as_str(),
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn clear_profile_pin(&self, profile_id: &str) -> Result<bool> {
+        let conn = self.lock_write_conn().await?;
+        Ok(conn
+            .execute("DELETE FROM profile_pins WHERE profile_id=?1", [profile_id])
+            .await?
+            != 0)
+    }
+
+    pub async fn profile_pin_summaries(&self) -> Result<Vec<(String, u8)>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT profile_id,pin_len FROM profile_pins ORDER BY profile_id",
+                (),
+            )
+            .await?;
+        let mut summaries = Vec::new();
+        while let Some(row) = rows.next().await? {
+            summaries.push((row.get(0)?, row.get::<i64>(1)?.try_into()?));
+        }
+        Ok(summaries)
+    }
+
     pub async fn stored_profiles(&self) -> Result<Vec<StoredProfile>> {
         let conn = self.lock_conn().await?;
         let mut rows = conn

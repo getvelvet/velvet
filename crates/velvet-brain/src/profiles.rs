@@ -267,6 +267,9 @@ async fn snapshot(state: &BrainState, device: Option<&str>) -> Result<Json<Profi
         .unwrap_or_else(|| EVERYONE.into());
     let room = device.and_then(|d| state.hub.device(d));
     Ok(Json(Profiles {
+        parental_pin_configured: false,
+        parental_pin_length: None,
+        active_restricted: false,
         profiles,
         default_id,
         room_rev: room.as_ref().map(|d| d.room_rev),

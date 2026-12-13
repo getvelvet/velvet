@@ -38,8 +38,8 @@ pub use works::playheads::{
 pub use works::{
     ConnectionMembers, EpisodeHint, FranchiseSpine, IdentityMatch, IdentityQuery, LEGACY_NAMESPACE,
     MAX_RECALL_HOPS, MAX_SPINE_WORKS, MatchTier, NextUnit, NextUnitPolicy, RecallHits, RecallVia,
-    RecallWork, ReconcileReport, Resolution, ResolvedWork, ResumePoint, SpineEntry, WorkSearchHit,
-    choose_alias,
+    RecallWork, ReconcileReport, Resolution, ResolvedWork, ResumePoint, SpineEntry,
+    TitleParentalEvidence, WorkSearchHit, choose_alias,
 };
 
 const CONTINUE_RAIL_LIMIT: usize = 24;
@@ -118,7 +118,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// positive signed 32-bit SQLite `user_version`.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x5608;
+const SCHEMA_EPOCH: i64 = 0x5609;
 const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
 
 /// Number of pre-migration database snapshots (`<db>.pre-<epoch>`) retained
@@ -4122,6 +4122,30 @@ async fn schema_stamp(conn: &Connection) -> Result<Option<i64>> {
     Ok(u16::try_from(cookie)
         .ok()
         .map(|cookie| (SCHEMA_EPOCH << 16) | i64::from(cookie)))
+}
+
+/// DDL identifiers and declarations come only from the schema modules.
+async fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> Result<()> {
+    let mut columns = conn
+        .query(format!("PRAGMA table_info({table})"), ())
+        .await?;
+    while let Some(row) = columns.next().await? {
+        if row.get::<String>(1)? == column {
+            return Ok(());
+        }
+    }
+    drop(columns);
+    conn.execute(
+        format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"),
+        (),
+    )
+    .await?;
+    Ok(())
 }
 
 fn check_schema_epoch(stamp: i64, path: Option<&Path>) -> Result<i64> {
@@ -8254,6 +8278,145 @@ mod tests {
         assert!(db.get_plan("plan-old").await.unwrap().is_none());
         assert!(db.get_plan("plan-new").await.unwrap().is_some());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn upgrade_0x5608_to_0x5609_preserves_profiles_history_saved_radar_and_snapshots()
+    -> Result<()> {
+        use velvet_proto::{
+            PlaybackPrefs,
+            profiles::Profile,
+            radar::{Mode, Request},
+        };
+        let dir = temp_path("profiles-upgrade");
+        let path = dir.join("velvet.db");
+        let db = VelvetDb::open(&path).await?;
+        let id = "profile:sam";
+        let progress = sample_progress(42.0, false);
+        let request = Request {
+            media_id: progress.media_id.clone(),
+            kind: progress.kind,
+            title: progress.title.clone(),
+            mode: Mode::Copy,
+            work_id: None,
+            season: None,
+            episode: None,
+        };
+        let revision = viewer::scope(id.into(), async {
+            db.upsert_watch_progress(&progress).await?;
+            let (key, _) = db
+                .set_saved(&request.media_id, request.kind, &request.title, None, true)
+                .await?;
+            assert!(db.monitor_title(&key, &request).await?);
+            Ok::<_, anyhow::Error>(db.radar_entries("", "").await?[0].revision.clone())
+        })
+        .await?;
+        let playback = PlaybackPrefs {
+            audio_lang: "ja".into(),
+            ..Default::default()
+        };
+        let old = serde_json::json!({
+            "profile": {"id": id, "name":"Sam", "avatar":"moon", "color":"teal",
+                "source_matching":"exact", "audio_mode":"sub", "audio_language":"ja"},
+            "playback": playback
+        });
+        {
+            let conn = db.lock_write_conn().await?;
+            conn.execute(
+                "INSERT INTO household_profiles VALUES (?1, 'sam', ?2)",
+                (id, old.to_string()),
+            )
+            .await?;
+            // Restore the precise previous layout, including a real Phase 1 JSON row.
+            conn.execute_batch(
+                "DROP TABLE profile_pins;
+                ALTER TABLE works DROP COLUMN certification;
+                ALTER TABLE local_files DROP COLUMN certification;
+                ALTER TABLE adapter_items DROP COLUMN certification;
+                ALTER TABLE adapter_items DROP COLUMN library_keys_json;
+                ALTER TABLE adapter_scopes DROP COLUMN library_entries_json;",
+            )
+            .await?;
+            conn.execute(format!("PRAGMA user_version = {}", 0x5608_i64 << 16), ())
+                .await?;
+        }
+        drop(db);
+        let before = std::fs::read(&path)?;
+        for _ in 0..2 {
+            let db = VelvetDb::open(&path).await?;
+            assert_eq!(std::fs::read(dir.join("velvet.db.pre-5608"))?, before);
+            {
+                let conn = db.lock_conn().await?;
+                assert_eq!(
+                    read_integer_pragma(&conn, "PRAGMA user_version").await? >> 16,
+                    SCHEMA_EPOCH
+                );
+                conn.query("SELECT f.certification,i.certification,i.library_keys_json,s.library_entries_json,w.certification
+                    FROM local_files f,adapter_items i,adapter_scopes s,works w LIMIT 0", ()).await?;
+            }
+            assert!(db.profile_pin_summaries().await?.is_empty());
+            let stored = db.stored_profile(id).await?.unwrap();
+            assert_eq!(
+                stored.profile,
+                serde_json::from_value::<Profile>(old["profile"].clone())?
+            );
+            assert!(!stored.profile.is_restricted());
+            assert_eq!(serde_json::to_value(stored.playback)?, old["playback"]);
+            assert!(!db.is_saved(&progress.media_id, None));
+            viewer::scope(id.into(), async {
+                let loaded = db
+                    .watch_progress(&progress.media_id, None, None)
+                    .await?
+                    .unwrap();
+                assert_eq!(loaded.position_secs, progress.position_secs);
+                assert_eq!(loaded.last_played, progress.last_played);
+                assert_eq!(db.recent_watch_receipts(id, 1).await?.len(), 1);
+                assert!(db.is_saved(&request.media_id, None));
+                let entries = db.radar_entries("", "").await?;
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].request, request);
+                assert_eq!(entries[0].revision, revision);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_pin_storage_tracks_viewer_retirement() -> Result<()> {
+        let (db, path) = test_db("pin-retirement").await;
+        let mut pin = profiles::StoredPin {
+            profile_id: "viewer:sam".into(),
+            salt: "private-salt".into(),
+            hash: "private-hash".into(),
+            pin_len: 4,
+            iterations: 310_000,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        db.set_profile_pin(&pin).await?;
+        pin.pin_len = 6;
+        db.set_profile_pin(&pin).await?;
+        db.move_viewer_data("viewer:sam", "profile:sam").await?;
+        assert!(db.profile_pin(&pin.profile_id).await?.is_none());
+        assert_eq!(
+            db.profile_pin_summaries().await?,
+            [("profile:sam".to_owned(), 6)]
+        );
+        let moved = db.profile_pin("profile:sam").await?.unwrap();
+        assert_eq!(moved.iterations, pin.iterations);
+        assert_eq!(moved.hash, pin.hash);
+        db.delete_viewer_data("profile:sam", "brain").await?;
+        assert!(db.profile_pin_summaries().await?.is_empty());
+        assert!(db.set_profile_pin(&moved).await.is_err());
+        pin.profile_id = HOUSEHOLD_VIEWER.into();
+        db.set_profile_pin(&pin).await?;
+        assert!(db.clear_profile_pin(HOUSEHOLD_VIEWER).await?);
+        assert!(!db.clear_profile_pin(HOUSEHOLD_VIEWER).await?);
+        drop(db);
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 
     #[tokio::test]
