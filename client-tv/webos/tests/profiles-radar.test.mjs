@@ -95,7 +95,7 @@ function shell(active = "household", language) {
   context.module = { exports: {} };
   vm.runInContext(read("../js/app.js").replace("module.exports = {", `
     module.exports = { state, connectBrain, handleWsEvent, executeCommand, bindInput, applyFrameBlock, applySnapshots,
-      renderChrome, renderOverlays, renderDetail, renderSeries, renderBrowse, renderHero,
+      renderChrome, renderOverlays, renderPlayback, renderDetail, renderSeries, renderBrowse, renderHero,
   `), context);
   const api = context.module.exports;
   const { state } = api;
@@ -1255,6 +1255,21 @@ test("audience changes during a profile POST wait for the authoritative result",
   await flush();
   assert.equal(requests("profiles").length, 2);
   assert.equal(brain.viewer.id, "viewer:alex");
+});
+
+test("the player exposes Watching between Sources and Stop when profiles are available", () => {
+  const { el, bindInput, pointers, renderPlayback } = shell();
+  bindInput();
+  renderPlayback({ has_profiles: true, has_chapters: true, osd_control: 7 });
+  const pills = el("osd-pills");
+  assert.deepEqual(pills.children.map(row => +row.dataset.i), [1, 2, 3, 6, 4, 7, 5]);
+  const watching = pills.children[5];
+  assert.equal(watching.textContent, "Watching");
+  assert.match(watching.className, /focused/);
+  el("stage").clickHandler({ target: watching });
+  assert.deepEqual(pointers.pop(), [ABI.PointerKind.click, ABI.FocusZone.playback_osd, 7]);
+  renderPlayback({ osd_control: 4 });
+  assert.deepEqual(pills.children.map(row => +row.dataset.i), [1, 2, 3, 4, 5]);
 });
 
 test("the choice window keeps focus, marks selection separately, and points at absolute indices", () => {

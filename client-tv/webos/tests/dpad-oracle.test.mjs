@@ -57,7 +57,7 @@ function focusedId(host, snapshot, zone, section) {
     }
     case "playback_osd": {
       if (!(host.u32("playback_flags") & 4)) return null;
-      return "osd." + ["scrub", "play_pause", "subtitles", "audio", "sources", "stop", "chapters"][host.u32("osd_control")];
+      return "osd." + ["scrub", "play_pause", "subtitles", "audio", "sources", "stop", "chapters", "watching"][host.u32("osd_control")];
     }
     case "playback_rail_list":
       return `rail.${["subtitles", "audio", "style", "picture"][snapshot.playback.rail_tab]}.${snapshot.playback.rail_idx}`;

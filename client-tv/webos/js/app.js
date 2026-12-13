@@ -3047,7 +3047,7 @@
       });
     }
 
-    // All canonical OSD control pills: Pause/Resume(1), Subtitles(2), Audio(3), [Chapters(6)], Sources(4), Stop(5)
+    // All canonical OSD control pills: Pause/Resume(1), Subtitles(2), Audio(3), [Chapters(6)], Sources(4), [Watching(7)], Stop(5)
     var pills = $("osd-pills");
     clearEl(pills);
     var osdItems = [
@@ -3057,6 +3057,7 @@
     ];
     if (pb.has_chapters) osdItems.push({ idx: 6, label: "Chapters" });
     osdItems.push({ idx: 4, label: "Sources" });
+    if (pb.has_profiles) osdItems.push({ idx: 7, label: "Watching" });
     osdItems.push({ idx: 5, label: "Stop" });
 
     var activeCtrl = typeof pb.osd_control === "number" ? pb.osd_control : state.core.u32("osd_control");
