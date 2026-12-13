@@ -993,6 +993,11 @@ pub async fn fetch_series_detail(
         crate::wrestling::tag_genre(&mut item);
     }
     state.db.stamp_saved_item(&mut item);
+    state
+        .db
+        .attach_latest_progress(std::slice::from_mut(&mut item))
+        .await?;
+    stamp_title_watched(state, std::slice::from_mut(&mut item));
     Ok(SeriesDetailResponse {
         item,
         seasons,
@@ -3575,6 +3580,89 @@ mod tests {
         let tv_restored = fetch_feed_page(&state, "history_tv", 1).await.unwrap();
         assert_eq!(tv_restored.items.len(), 1);
         assert_eq!(tv_restored.items[0].id, "series:501");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_series_detail_attaches_progress_and_stamps_watched() {
+        let (state, dir) = test_state("detail-watched", Some("test-key")).await;
+        let show_item: MediaItem = serde_json::from_value(serde_json::json!({
+            "id": "series:9",
+            "ids": {"tmdb": 9},
+            "kind": "series",
+            "title": "Test Show",
+            "year": 2020,
+            "premiered": "2020-01-01",
+            "overview": "",
+            "rating": null,
+            "mdblist_score": null,
+            "runtime_mins": 45,
+            "certification": null,
+            "director": null,
+            "genres": [],
+            "poster_path": null,
+            "landscape_path": null,
+            "backdrop_path": null,
+            "clearlogo_path": null,
+            "trailer_youtube_key": null,
+            "palette": velvet_proto::AdaptivePalette::default(),
+            "progress": null,
+        }))
+        .unwrap();
+        state.db.upsert_catalog_item(&show_item).await.unwrap();
+        let show_json = serde_json::json!({
+            "id": 9,
+            "name": "Test Show",
+            "overview": "",
+            "first_air_date": "2020-01-01",
+            "status": "Ended",
+            "in_production": false,
+            "seasons": [{
+                "season_number": 1,
+                "name": "Season 1",
+                "air_date": "2020-01-01",
+                "episode_count": 2
+            }]
+        });
+        let season_json = serde_json::json!({
+            "name": "Season 1",
+            "air_date": "2020-01-01",
+            "episodes": [
+                {"season_number": 1, "episode_number": 1, "name": "Ep 1", "air_date": "2020-01-01"},
+                {"season_number": 1, "episode_number": 2, "name": "Ep 2", "air_date": "2020-01-08"}
+            ]
+        });
+        state
+            .db
+            .kv_set("tmdb:tv:9", &show_json.to_string())
+            .await
+            .unwrap();
+        state
+            .db
+            .kv_set("tmdb:tv:9:s:1", &season_json.to_string())
+            .await
+            .unwrap();
+
+        // Only ep 1 watched: item.progress is attached and item.watched is false.
+        state
+            .db
+            .upsert_watch_progress(&progress_at(1, 1, true, 100.0))
+            .await
+            .unwrap();
+        let partial = fetch_series_detail(&state, 9).await.unwrap();
+        assert!(partial.item.progress.is_some());
+        assert!(!partial.item.watched);
+
+        // Finale ep 2 watched too: item.progress is attached and item.watched is true.
+        state
+            .db
+            .upsert_watch_progress(&progress_at(1, 2, true, 100.0))
+            .await
+            .unwrap();
+        let caught_up = fetch_series_detail(&state, 9).await.unwrap();
+        assert!(caught_up.item.progress.is_some());
+        assert!(caught_up.item.watched);
 
         let _ = std::fs::remove_dir_all(dir);
     }

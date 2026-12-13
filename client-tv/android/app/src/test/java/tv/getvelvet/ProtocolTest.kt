@@ -830,6 +830,17 @@ class ProtocolTest {
         assertEquals("movie:42", extWatched.getString("media_id"))
         assertEquals("title", extWatched.getString("scope"))
         assertEquals(true, extWatched.getBoolean("watched"))
+        assertEquals(false, extWatched.has("latest_progress"))
+
+        val rewatch = JSONObject(
+            EnginePayloads.externalWatchedChanged(
+                "movie:42",
+                watched = false,
+                latestProgress = JSONObject("""{"percent":25.0,"watched":false}"""),
+            ),
+        )
+        assertEquals(false, rewatch.getBoolean("watched"))
+        assertEquals(25.0, rewatch.getJSONObject("latest_progress").getDouble("percent"), 0.0)
 
         assertEquals(null, ResponseCache.feedCacheKey("saved_all", page = 1, append = false))
         assertEquals(null, ResponseCache.feedCacheKey("saved_movies", page = 1, append = false))

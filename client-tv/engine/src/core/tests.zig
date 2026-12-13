@@ -7549,12 +7549,16 @@ test "Marking a movie watched, unwatched, or removed updates poster check immedi
     try std.testing.expect(app.detail_item.?.watched);
     try std.testing.expect(app.feed.?.items[0].watched);
 
-    // Cross-screen external_watched updates cached movie cards immediately.
+    // Cross-screen external_watched updates cached movie cards immediately, including rewatch progress.
     app.onDpad(.back);
     try app.setHistoryActionJson("{\"action\":\"external_watched\",\"ok\":true,\"media_id\":\"movie:2\",\"scope\":\"title\",\"watched\":true}");
     try std.testing.expect(app.gridItem(1).?.watched);
+    try app.setHistoryActionJson("{\"action\":\"external_watched\",\"ok\":true,\"media_id\":\"movie:2\",\"scope\":\"title\",\"watched\":false,\"latest_progress\":{\"percent\":25.0,\"position_secs\":1500.0,\"duration_secs\":6000.0,\"watched\":false}}");
+    try std.testing.expect(!app.gridItem(1).?.watched);
+    try std.testing.expect(app.gridItem(1).?.hasResume());
     try app.setHistoryActionJson("{\"action\":\"external_watched\",\"ok\":true,\"media_id\":\"movie:2\",\"scope\":\"title\",\"watched\":false}");
     try std.testing.expect(!app.gridItem(1).?.watched);
+    try std.testing.expect(app.gridItem(1).?.progress == null);
 }
 
 test "Marking a show's final season or episode updates poster check and syncs from SeriesDetailResponse" {
@@ -7575,7 +7579,7 @@ test "Marking a show's final season or episode updates poster check and syncs fr
 
     app.openSeries(app.gridItem(0).?, .browse);
     try app.setSeriesJson(
-        \\{"item":{"id":"series:10","ids":{"tmdb":10},"kind":"series","title":"Severance","overview":"","watched":false},
+        \\{"item":{"id":"series:10","ids":{"tmdb":10},"kind":"series","title":"Severance","overview":"","progress":{"season":1,"episode":1,"percent":100.0,"watched":true}},
         \\ "seasons":[{"season_number":1,"name":"Season 1","episode_count":2,"watched_count":1}],
         \\ "active_season":1,
         \\ "episodes":[
@@ -7593,20 +7597,26 @@ test "Marking a show's final season or episode updates poster check and syncs fr
     try expectCmd(&app, "\"cmd\":\"mark_watched\"");
     try std.testing.expect(app.feed.?.items[0].watched);
 
-    // Press Back immediately (chip -> row -> browse): checkmark is already visible on the Shows wall.
+    // Ack clears mark_undo, then a SeriesDetailResponse refetch from a new Brain preserves the check.
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":true,\"media_id\":\"series:10\",\"scope\":\"episode\",\"season\":1,\"episode\":2,\"watched\":true}");
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:10","ids":{"tmdb":10},"kind":"series","title":"Severance","overview":"","watched":true,"progress":{"season":1,"episode":2,"percent":100.0,"watched":true}},
+        \\ "seasons":[{"season_number":1,"name":"Season 1","episode_count":2,"watched_count":2}],
+        \\ "active_season":1,
+        \\ "episodes":[
+        \\   {"season":1,"episode":1,"title":"Ep 1","overview":"","air_date":"2026-01-01","progress":{"season":1,"episode":1,"percent":100.0,"watched":true}},
+        \\   {"season":1,"episode":2,"title":"Ep 2","overview":"","air_date":"2026-01-08","progress":{"season":1,"episode":2,"percent":100.0,"watched":true}}
+        \\ ]}
+    );
     app.onDpad(.back);
     app.onDpad(.back);
     try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
     try std.testing.expect(app.gridItem(0).?.watched);
 
-    // A rejected mark rolls the wall's checkmark back even after closing Series.
-    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":false,\"media_id\":\"series:10\",\"scope\":\"episode\",\"season\":1,\"episode\":2,\"watched\":true}");
-    try std.testing.expect(!app.gridItem(0).?.watched);
-
-    // An authoritative SeriesDetailResponse syncs item.watched back to the Shows wall.
+    // Older Brain omitting item.watched and item.progress on SeriesDetailResponse must NOT wipe the check on open -> Back.
     app.openSeries(app.gridItem(0).?, .browse);
     try app.setSeriesJson(
-        \\{"item":{"id":"series:10","ids":{"tmdb":10},"kind":"series","title":"Severance","overview":"","watched":true},
+        \\{"item":{"id":"series:10","ids":{"tmdb":10},"kind":"series","title":"Severance","overview":""},
         \\ "seasons":[{"season_number":1,"name":"Season 1","episode_count":2,"watched_count":2}],
         \\ "active_season":1,
         \\ "episodes":[
@@ -7616,4 +7626,57 @@ test "Marking a show's final season or episode updates poster check and syncs fr
     );
     app.onDpad(.back);
     try std.testing.expect(app.gridItem(0).?.watched);
+
+    // Rollback after closing Series restores the prior watched state.
+    app.openSeries(app.gridItem(0).?, .browse);
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:10","ids":{"tmdb":10},"kind":"series","title":"Severance","overview":"","watched":true,"progress":{"season":1,"episode":2,"percent":100.0,"watched":true}},
+        \\ "seasons":[{"season_number":1,"name":"Season 1","episode_count":2,"watched_count":2}],
+        \\ "active_season":1,
+        \\ "episodes":[
+        \\   {"season":1,"episode":1,"title":"Ep 1","overview":"","air_date":"2026-01-01","progress":{"season":1,"episode":1,"percent":100.0,"watched":true}},
+        \\   {"season":1,"episode":2,"title":"Ep 2","overview":"","air_date":"2026-01-08","progress":{"season":1,"episode":2,"percent":100.0,"watched":true}}
+        \\ ]}
+    );
+    app.episode_idx = 1;
+    app.onDpad(.right);
+    drainCmds(&app);
+    app.onDpad(.select); // optimistic unmark of finale
+    try std.testing.expect(!app.feed.?.items[0].watched);
+    app.onDpad(.back);
+    app.onDpad(.back);
+    try std.testing.expect(!app.gridItem(0).?.watched);
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":false,\"media_id\":\"series:10\",\"scope\":\"episode\",\"season\":1,\"episode\":2,\"watched\":false}");
+    try std.testing.expect(app.gridItem(0).?.watched);
+
+    // Marking an earlier episode when an aired episode after it is unwatched must NOT set watched,
+    // even if the finale was already watched (matching Brain's pick_up_next anchor rule).
+    app.openSeries(app.gridItem(0).?, .browse);
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:10","ids":{"tmdb":10},"kind":"series","title":"Severance","overview":"","progress":{"season":1,"episode":2,"percent":100.0,"watched":true}},
+        \\ "seasons":[{"season_number":1,"name":"Season 1","episode_count":5,"watched_count":3}],
+        \\ "active_season":1,
+        \\ "episodes":[
+        \\   {"season":1,"episode":1,"title":"Ep 1","overview":"","air_date":"2026-01-01","progress":{"season":1,"episode":1,"percent":100.0,"watched":true}},
+        \\   {"season":1,"episode":2,"title":"Ep 2","overview":"","air_date":"2026-01-08","progress":{"season":1,"episode":2,"percent":100.0,"watched":true}},
+        \\   {"season":1,"episode":3,"title":"Ep 3","overview":"","air_date":"2026-01-15"},
+        \\   {"season":1,"episode":4,"title":"Ep 4","overview":"","air_date":"2026-01-22"},
+        \\   {"season":1,"episode":5,"title":"Ep 5","overview":"","air_date":"2026-01-29","progress":{"season":1,"episode":5,"percent":100.0,"watched":true}}
+        \\ ]}
+    );
+    try std.testing.expect(!app.feed.?.items[0].watched);
+    app.episode_idx = 2; // Ep 3
+    app.onDpad(.right);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.feed.?.items[0].watched); // Ep 4 is aired & unwatched!
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":true,\"media_id\":\"series:10\",\"scope\":\"episode\",\"season\":1,\"episode\":3,\"watched\":true}");
+
+    // Marking Ep 4 now leaves only Ep 5 (already watched) after it -> caught up!
+    app.onDpad(.back); // chip -> row
+    app.episode_idx = 3; // Ep 4
+    app.onDpad(.right);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(app.feed.?.items[0].watched);
 }

@@ -2254,6 +2254,8 @@ pub const AppState = struct {
                 const prev_season = self.series.active_season;
                 const previous_arrival = self.series.arrival;
                 const arrival_cleared = self.series.arrival_cleared;
+                const raw_item_has_progress = d.item.progress != null;
+                const prev_watched = self.currentTitleWatched(if (keep_id_len > 0) keep_id_buf[0..keep_id_len] else d.item.id);
                 var arrival: ?types.UpNextRef = null;
                 if (self.series.arrivalCard()) |card| {
                     arrival = self.series.arrivalTarget(card, d.seasons);
@@ -2309,7 +2311,29 @@ pub const AppState = struct {
                 } else {
                     self.series.setMediaId(d.item.id);
                 }
-                if (!(self.mark_undo.active and mediaIdsMatch(self.mark_undo.media_id.get(), self.series.mediaId()))) {
+                var has_watched_units = false;
+                for (self.series.seasons) |*sn| {
+                    if (sn.watched_count > 0) {
+                        has_watched_units = true;
+                        break;
+                    }
+                }
+                if (!has_watched_units) {
+                    for (self.series.episodes) |*ep| {
+                        if (ep.isWatched()) {
+                            has_watched_units = true;
+                            break;
+                        }
+                    }
+                }
+                // `MediaItem.watched` is omitted on the wire when false. A Brain that stamps
+                // SeriesDetailResponse also attaches `item.progress` whenever the show has any
+                // watched units, so `watched == false` without `item.progress` while seasons or
+                // episodes are watched means an older Brain that did not stamp the detail item.
+                const authoritative_watched = self.series.item.?.watched or raw_item_has_progress or !has_watched_units;
+                if (!authoritative_watched) {
+                    self.series.item.?.watched = prev_watched;
+                } else if (!(self.mark_undo.active and mediaIdsMatch(self.mark_undo.media_id.get(), self.series.mediaId()))) {
                     const series_item_watched = self.series.item.?.watched;
                     const series_item_id = self.series.item.?.id;
                     self.mirrorTitleWatched(self.series.mediaId(), series_item_watched);
@@ -2713,15 +2737,18 @@ pub const AppState = struct {
         // These copies can outlive Home, including while the viewer is on a
         // connection wall or the requested season has not arrived yet.
         for (self.trail[0..self.trail_len]) |*frame| {
-            if (frame.* == .detail and frame.detail.item.newly_ready_episode and mediaIdsMatch(frame.detail.item.id, media_id))
+            if (frame.* == .detail and mediaIdsMatch(frame.detail.item.id, media_id))
                 frame.detail.item.clearHistory();
         }
         if (self.series.item) |*item| {
-            if (item.newly_ready_episode and mediaIdsMatch(self.series.mediaId(), media_id)) {
-                item.clearHistory();
-                self.series.arrival_cleared = self.series.loading;
-                for (self.series.episodes) |*ep| {
-                    if (self.series.isArrivalEpisode(ep)) ep.progress = null;
+            if (mediaIdsMatch(self.series.mediaId(), media_id)) {
+                item.watched = false;
+                if (item.newly_ready_episode) {
+                    item.clearHistory();
+                    self.series.arrival_cleared = self.series.loading;
+                    for (self.series.episodes) |*ep| {
+                        if (self.series.isArrivalEpisode(ep)) ep.progress = null;
+                    }
                 }
             }
         }
@@ -2985,6 +3012,9 @@ pub const AppState = struct {
                         if (restored_prog) |rp| {
                             self.mirrorTitleProgress(payload.media_id, rp, restored_watched);
                         }
+                    } else if (payload.latest_progress) |rp| {
+                        const is_movie = std.mem.startsWith(u8, payload.media_id, "movie:");
+                        self.mirrorTitleProgress(payload.media_id, rp, is_movie and rp.watched);
                     }
                     if (self.tab == .history and self.section.isBrowsable()) {
                         if (self.screen_mode == .detail) {
@@ -3031,7 +3061,9 @@ pub const AppState = struct {
             .external_watched => {
                 if (payload.ok and payload.scope == .title) {
                     if (self.mark_undo.active and mediaIdsMatch(self.mark_undo.media_id.get(), payload.media_id)) return;
-                    const next_prog: ?types.WatchProgress = if (payload.watched)
+                    const next_prog: ?types.WatchProgress = if (payload.latest_progress) |lp|
+                        lp
+                    else if (payload.watched)
                         markedProgress(
                             if (detail_matches) self.detail_item.?.progress else null,
                             if (detail_matches) self.detail_item.?.runtime_mins else null,
@@ -7644,8 +7676,14 @@ pub const AppState = struct {
     }
 
     /// Best-effort title-level `watched` verdict for the loaded regular final season after an
-    /// episode or season toggle, matching Brain's `title_watched` caught-up rule.
-    fn seriesOptimisticTitleWatched(self: *const AppState, want: bool) ?bool {
+    /// episode or season toggle, matching Brain's `title_watched` / `pick_up_next` rule:
+    /// - Marking episode `ep_num` watched makes it the newest watched row; the show is caught up
+    ///   iff every aired episode after `ep_num` in the final regular season is already watched.
+    /// - Marking a whole season watched catches up the show iff the final regular season has aired
+    ///   episodes (all of which were just marked watched).
+    /// - Unmarking clears the checkmark when the last aired episode of the final regular season
+    ///   is now unwatched.
+    fn seriesOptimisticTitleWatched(self: *const AppState, want: bool, marked_episode: ?u16) ?bool {
         if (self.series.work_native or self.series.active_season == 0 or self.series.seasons.len == 0) return null;
         for (self.series.seasons) |*s| {
             if (s.season_number > self.series.active_season) return null;
@@ -7656,8 +7694,16 @@ pub const AppState = struct {
             if (last_aired == null or e.episode >= last_aired.?.episode) last_aired = e;
         }
         const last = last_aired orelse return null;
-        if (want and last.isWatched()) return true;
-        if (!want and !last.isWatched()) return false;
+        if (want) {
+            if (marked_episode) |ep_num| {
+                for (self.series.episodes) |*e| {
+                    if (e.episode > ep_num and self.episodeAired(e) and !e.isWatched()) return false;
+                }
+                return true;
+            }
+            return if (last.isWatched()) true else null;
+        }
+        if (!last.isWatched()) return false;
         return null;
     }
 
@@ -7739,7 +7785,7 @@ pub const AppState = struct {
         self.mark_undo.media_id.set(self.series.mediaId());
         ep.progress = if (want) markedProgress(ep.progress, ep.runtime_mins, ep.season, ep.episode) else null;
         self.syncActiveSeasonWatchedCount();
-        if (self.seriesOptimisticTitleWatched(want)) |next_watched| {
+        if (self.seriesOptimisticTitleWatched(want, ep.episode)) |next_watched| {
             self.mark_undo.prev_title_watched = self.currentTitleWatched(self.series.mediaId());
             self.mirrorTitleWatched(self.series.mediaId(), next_watched);
         }
@@ -7773,7 +7819,7 @@ pub const AppState = struct {
             }
         }
         self.syncActiveSeasonWatchedCount();
-        if (self.seriesOptimisticTitleWatched(want)) |next_watched| {
+        if (self.seriesOptimisticTitleWatched(want, null)) |next_watched| {
             self.mark_undo.prev_title_watched = self.currentTitleWatched(self.series.mediaId());
             self.mirrorTitleWatched(self.series.mediaId(), next_watched);
         }

@@ -2391,6 +2391,11 @@ async fn fetch_work_detail_inner(
         .next()
         .ok_or_else(|| anyhow!("failed to materialize work item"))?;
     state.db.stamp_saved_item(&mut item);
+    state
+        .db
+        .attach_latest_progress(std::slice::from_mut(&mut item))
+        .await?;
+    crate::series::stamp_title_watched(state, std::slice::from_mut(&mut item));
 
     Ok(WorkDetailResponse {
         work_id,

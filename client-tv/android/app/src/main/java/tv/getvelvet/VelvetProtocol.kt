@@ -1358,12 +1358,19 @@ object EnginePayloads {
         .toString()
 
     /** Cross-screen or playback-completed title `watched` update forwarded into the engine. */
-    fun externalWatchedChanged(mediaId: String, watched: Boolean): String = JSONObject()
+    fun externalWatchedChanged(
+        mediaId: String,
+        watched: Boolean,
+        latestProgress: JSONObject? = null,
+    ): String = JSONObject()
         .put("action", "external_watched")
         .put("ok", true)
         .put("media_id", mediaId)
         .put("scope", "title")
         .put("watched", watched)
+        .apply {
+            if (latestProgress != null) put("latest_progress", latestProgress)
+        }
         .toString()
 }
 

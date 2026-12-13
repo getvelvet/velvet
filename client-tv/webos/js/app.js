@@ -4933,9 +4933,19 @@
         }
       } else if (kind === "watch_progress") {
         var progress = ev.progress || ev;
+        var prevLive = progress && progress.media_id ? brain._liveProgress[brain._progressTitle(progress.media_id)] : null;
+        var prevWatched = !!(prevLive && prevLive.progress && prevLive.progress.watched);
         brain.indexProgress(progress);
-        if (progress && (progress.kind === "movie" || /^movie:/.test(progress.media_id || "")) && progress.watched === true) {
-          historyAction({ action: "external_watched", ok: true, media_id: progress.media_id, scope: "title", watched: true });
+        if (progress && (progress.kind === "movie" || /^movie:/.test(progress.media_id || "")) &&
+            typeof progress.watched === "boolean" && progress.watched !== prevWatched) {
+          historyAction({
+            action: "external_watched",
+            ok: true,
+            media_id: progress.media_id,
+            scope: "title",
+            watched: progress.watched,
+            latest_progress: progress
+          });
         }
       }
       if (state.brain.connected && !(state.player && state.player.active)) {

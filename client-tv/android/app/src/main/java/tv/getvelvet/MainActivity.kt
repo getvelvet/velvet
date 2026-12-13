@@ -6181,12 +6181,23 @@ class MainActivity :
         }
         if (context.effectiveWireKind == "movie") {
             val watched = report.optBoolean("watched", false)
+            val prevWatched = (mediaIndex[context.mediaId] ?: browsedItems[context.mediaId])?.let {
+                if (it.opt("watched") is Boolean) it.getBoolean("watched") else null
+            }
             mediaIndex[context.mediaId]?.put("watched", watched)
+            browsedItems[context.mediaId]?.put("watched", watched)
             if (context.effectiveWireMediaId != context.mediaId) {
                 mediaIndex[context.effectiveWireMediaId]?.put("watched", watched)
+                browsedItems[context.effectiveWireMediaId]?.put("watched", watched)
             }
-            if (watched) {
-                engine?.setHistoryActionJson(EnginePayloads.externalWatchedChanged(context.mediaId, true))
+            if (prevWatched != watched && (watched || prevWatched == true)) {
+                engine?.setHistoryActionJson(
+                    EnginePayloads.externalWatchedChanged(
+                        context.mediaId,
+                        watched,
+                        latestProgress = report,
+                    ),
+                )
             }
         }
         if (context.isNativeWork && spineSeason != null && context.episode != null) {
