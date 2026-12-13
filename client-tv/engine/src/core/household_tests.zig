@@ -333,6 +333,69 @@ test "series header targets the displayed season, reopens on the active choice a
     try t.expect(!app.series.item.?.saved and app.household.radarFor("series:4") == null);
 }
 
+test "franchise Radar follows the selected cour or film for actions and status" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(EVERYONE);
+    app.openSeries(&.{
+        .id = @constCast("al:101"),
+        .title = @constCast("Night"),
+        .kind = .anime,
+        .overview = &.{},
+    }, .browse);
+    try app.setSeriesJson(
+        \\{"item":{"id":"al:101","work_id":51,"kind":"anime","title":"Night"},"work_native":true,"active_season":2,
+        \\"seasons":[{"season_number":1,"media_id":"al:101","work_id":51,"name":"Season 1"},
+        \\{"season_number":2,"media_id":"al:102","work_id":52,"name":"Part 2","work_title":"Night Returns","entity_kind":"cour"},
+        \\{"season_number":3,"media_id":"work:53","work_id":53,"name":"Film","work_title":"Night at Noon","entity_kind":"movie"},
+        \\{"season_number":4,"media_id":"work:54","work_id":54,"name":"Recap","is_optional":true}],
+        \\"episodes":[{"season":2,"episode":1,"title":"One"}]}
+    );
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"items":[{"media_id":"al:101","mode":"copy","summary":"First part"}]}
+    );
+    try t.expect(app.radarSummary(&app.series.item.?) == null);
+    try t.expect(pointer.handle(&app, .click, .series_episodes, 65533));
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCommand(&app,
+        \\{"cmd":"set_radar","media_id":"al:102","kind":"anime","title":"Night Returns","work_id":52,"season":1,"mode":"season"}
+    );
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"media_id":"al:102","mode":"season","items":[
+        \\{"media_id":"al:102","mode":"season","season":1,"summary":"Second part","newly_ready":true}]}
+    );
+    try t.expectEqualStrings("Second part", app.radarSummary(&app.series.item.?).?);
+    try t.expect(!app.household.open());
+    try t.expect(pointer.handle(&app, .click, .series_episodes, 65533));
+    try t.expect(app.household.row(1).selected);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCommand(&app,
+        \\{"cmd":"set_radar","media_id":"al:102","kind":"anime","title":"Night Returns","work_id":52,"mode":"dismiss"}
+    );
+    app.onDpad(.back);
+    try t.expect(pointer.handle(&app, .click, .series_episodes, 65533));
+    app.onDpad(.up);
+    app.onDpad(.select);
+    try expectCommand(&app,
+        \\{"cmd":"set_radar","media_id":"al:102","kind":"anime","title":"Night Returns","work_id":52,"season":1,"mode":"copy"}
+    );
+    app.onDpad(.back);
+    try t.expect(pointer.handle(&app, .click, .series_seasons, 2));
+    try t.expectEqualStrings("Radar", app.radarLabel(&app.series.item.?));
+    try t.expect(pointer.handle(&app, .click, .series_episodes, 65533));
+    try t.expectEqual(1, app.household.count());
+    app.onDpad(.select);
+    try expectCommand(&app,
+        \\{"cmd":"set_radar","media_id":"work:53","kind":"movie","title":"Night at Noon","work_id":53,"mode":"copy"}
+    );
+    app.onDpad(.back);
+    try t.expect(pointer.handle(&app, .click, .series_seasons, 3));
+    try t.expect(!app.canMonitorSeries());
+    try t.expect(!pointer.handle(&app, .click, .series_episodes, 65533));
+}
+
 test "Newly Ready is a section-local Home tab and disappears after the last arrival" {
     var app = App.init(t.allocator);
     defer app.deinit();

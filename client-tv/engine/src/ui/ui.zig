@@ -4418,7 +4418,7 @@ pub const VelvetUi = struct {
                 .floating = rootFloat(EP_LIST_X + EP_LIST_W - 660, EP_LIST_TOP - 42, 10),
             });
             if (series.item) |it| {
-                if (app.household.canMonitor()) {
+                if (app.canMonitorSeries()) {
                     const radar_on = app.focus_zone == .series_episodes and app.series_ep_focus == .radar;
                     self.libraryChip(radar_on, app.radarSummary(&it) != null, true, 34);
                 }

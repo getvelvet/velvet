@@ -608,7 +608,7 @@ fn writeSeries(s: *const AppState, w: anytype) !void {
     try w.writeAll(",\"item\":");
     if (s.series.item) |*it| {
         try writeMediaItem(w, it);
-        if (s.household.canMonitor()) {
+        if (s.canMonitorSeries()) {
             try w.writeAll(",\"radar_label\":");
             try jstr(w, s.radarLabel(it));
             try w.writeAll(",\"radar_summary\":");

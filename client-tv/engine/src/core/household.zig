@@ -235,14 +235,14 @@ pub const Household = struct {
         if (self.menu == .radar and types.mediaIdsMatch(self.media_id.get(), id)) self.syncModes();
     }
 
-    pub fn openRadar(self: *Household, item: *const types.MediaItem, sn: ?u16, zone: types.FocusZone) void {
-        if (!self.canMonitor() or item.id.len == 0 or item.id.len > self.media_id.buf.len) return;
+    pub fn openRadar(self: *Household, id: []const u8, episodic: bool, sn: ?u16, zone: types.FocusZone) void {
+        if (!self.canMonitor() or id.len == 0 or id.len > self.media_id.buf.len) return;
         self.close();
         self.return_zone = zone;
         self.menu = .radar;
-        self.media_id.set(item.id);
+        self.media_id.set(id);
         self.season = sn;
-        self.episodic = item.isEpisodic();
+        self.episodic = episodic;
         self.syncModes();
     }
 

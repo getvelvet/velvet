@@ -4878,21 +4878,60 @@ pub const AppState = struct {
         return self.drawerSections().len + @as(usize, @intFromBool(self.household.available()));
     }
 
+    const RadarTarget = struct {
+        id: []const u8,
+        title: []const u8,
+        kind: types.MediaKind,
+        work_id: ?i64,
+        season: ?u16 = null,
+    };
+
+    /// Use the same coordinates for the status, picker and mutation. A native
+    /// cour owns season one of its own work. A film has no season at all.
+    fn radarTarget(self: *const AppState, item: *const types.MediaItem) ?RadarTarget {
+        var target = RadarTarget{ .id = item.id, .title = item.title, .kind = item.kind, .work_id = item.work_id };
+        if (self.screen_mode != .series_detail) return target;
+        const number = self.series.active_season;
+        if (number == 0) return null; // Specials are not a regular season.
+        if (!self.series.work_native and !isNativeWorkId(item.id)) {
+            if (item.isEpisodic()) target.season = number;
+            return target;
+        }
+        const parts = self.series.seasons;
+        const index = findSeasonIndex(parts, number) orelse return null;
+        const part = &parts[index];
+        if (part.is_optional) return null;
+        // Older adapters have no part metadata. Only an unambiguous single
+        // work can safely fall back to the parent card.
+        if (part.media_id) |id| {
+            if (id.len == 0) return null;
+            target.id = id;
+            target.work_id = part.work_id;
+            target.title = part.work_title orelse if (parts.len == 1) item.title else part.name;
+            target.kind = if (part.is_movie) .movie else .anime;
+        } else if (parts.len != 1) return null;
+        if (target.kind != .movie) target.season = 1;
+        return target;
+    }
+
+    pub fn canMonitorSeries(self: *const AppState) bool {
+        const item = if (self.series.item) |*it| it else return false;
+        return self.household.canMonitor() and self.radarTarget(item) != null;
+    }
+
     pub fn radarLabel(self: *const AppState, item: *const types.MediaItem) []const u8 {
-        return if (self.household.radarFor(item.id) != null) "On Radar" else "Radar";
+        return if (self.radarSummary(item) != null) "On Radar" else "Radar";
     }
 
     pub fn radarSummary(self: *const AppState, item: *const types.MediaItem) ?[]const u8 {
-        const row = self.household.radarFor(item.id) orelse return null;
+        const target = self.radarTarget(item) orelse return null;
+        const row = self.household.radarFor(target.id) orelse return null;
         return row.summary.get();
     }
 
     fn openRadar(self: *AppState, item: *const types.MediaItem) void {
-        const season = if (self.screen_mode == .series_detail and self.series.active_season > 0)
-            self.series.active_season
-        else
-            null;
-        self.household.openRadar(item, season, self.focus_zone);
+        const target = self.radarTarget(item) orelse return;
+        self.household.openRadar(target.id, target.kind != .movie, target.season, self.focus_zone);
         if (self.household.open()) self.focus_zone = .household;
     }
 
@@ -4932,8 +4971,9 @@ pub const AppState = struct {
     fn writeHouseholdCommand(self: *const AppState, w: *std.Io.Writer) !void {
         const h = &self.household;
         if (h.menu == .radar) {
-            const item = self.contextItem() orelse return error.StaleTitle;
-            if (!h.canMonitor() or !mediaIdsMatch(item.id, h.media_id.get())) return error.StaleTitle;
+            const item = self.radarTarget(self.contextItem() orelse return error.StaleTitle) orelse return error.StaleTitle;
+            if (!h.canMonitor() or !mediaIdsMatch(item.id, h.media_id.get()) or item.season != h.season)
+                return error.StaleTitle;
             const mode = h.modes[h.index];
             try w.writeAll("{\"cmd\":\"set_radar\",\"media_id\":");
             try std.json.Stringify.encodeJsonString(item.id, .{}, w);
@@ -4942,7 +4982,7 @@ pub const AppState = struct {
             if (item.work_id) |wid| {
                 if (wid > 0) try w.print(",\"work_id\":{d}", .{wid});
             }
-            if (mode == .season) {
+            if (mode == .season or mode == .copy) {
                 if (h.season) |sn| try w.print(",\"season\":{d}", .{sn});
             }
             try w.print(",\"mode\":\"{s}\"}}", .{@tagName(mode)});
@@ -7604,7 +7644,7 @@ pub const AppState = struct {
                         if (n > 0 and self.seasonHasAired()) self.series_ep_focus = .mark_season;
                     },
                     .left => {
-                        if (self.household.canMonitor()) {
+                        if (self.canMonitorSeries()) {
                             self.series_ep_focus = .radar;
                         } else if (self.series.seasons.len > 0) {
                             self.series_ep_focus = .row;

@@ -562,9 +562,18 @@ fn season(r: *Cursor, out: *types.SeasonSummary) Error!void {
     out.* = .{ .name = &.{}, .overview = &.{} };
     var obj = Object{};
     defer obj.deinit(r.a);
-    const Key = enum { season_number, name, overview, episode_count, watched_count, in_progress_episode, rating, poster_path };
+    const Key = enum { season_number, media_id, work_id, work_title, entity_kind, is_optional, name, overview, episode_count, watched_count, in_progress_episode, rating, poster_path };
     while (try r.field(Key, &obj)) |key| switch (key) {
         .season_number => out.season_number = (try r.uint(u16, 65535)) orelse 1,
+        .media_id => out.media_id = try r.optString(),
+        .work_id => out.work_id = try r.signed(i64),
+        .work_title => out.work_title = try r.optString(),
+        .entity_kind => {
+            const kind = try r.text();
+            var buf: [5]u8 = undefined;
+            out.is_movie = kind.len == buf.len and std.mem.eql(u8, try kind.view(&buf), "movie");
+        },
+        .is_optional => out.is_optional = (try r.boolean()) orelse false,
         .name => out.name = try r.string(),
         .overview => out.overview = try r.string(),
         .episode_count => out.episode_count = (try r.uint(u16, 65535)) orelse 0,

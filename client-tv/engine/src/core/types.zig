@@ -1040,6 +1040,13 @@ pub const FeedPage = struct {
 
 pub const SeasonSummary = struct {
     season_number: u16 = 1,
+    // A native anime row is a distinct work. Its number is only its
+    // position in the displayed franchise, not a season of the root title.
+    media_id: ?[]u8 = null,
+    work_id: ?i64 = null,
+    work_title: ?[]u8 = null,
+    is_movie: bool = false,
+    is_optional: bool = false,
     name: []u8,
     overview: []u8,
     episode_count: u16 = 0,
@@ -1050,6 +1057,8 @@ pub const SeasonSummary = struct {
     rating: ?f32 = null,
 
     pub fn deinit(self: *SeasonSummary, allocator: std.mem.Allocator) void {
+        if (self.media_id) |id| allocator.free(id);
+        if (self.work_title) |title| allocator.free(title);
         allocator.free(self.name);
         allocator.free(self.overview);
         if (self.poster_path) |s| allocator.free(s);
