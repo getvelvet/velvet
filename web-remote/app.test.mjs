@@ -8495,3 +8495,195 @@ test("Browse category switcher: each section is discretely selectable and the me
   assert.equal(setStyle.get("--thumb-x"), `${(boxes.movies.left - 17).toFixed(1)}px`);
   assert.equal(setStyle.get("--thumb-w"), "88.0px");
 });
+
+test("Issue #61: fresh unpaired browser on require_auth=true brain detects pairing via WS close without looping", async () => {
+  const sockets = [];
+  let pairingProbes = 0;
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing") {
+        pairingProbes += 1;
+        return jsonReply(200, { brain_name: "Docker Brain", lan_url: "http://192.168.1.50:7420", pair_code: "" });
+      }
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(401, { code: "UNAUTHORIZED", error: "missing or invalid bearer token" });
+    },
+    globals: {
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 0;
+        listeners = new Map();
+        constructor(u) { this.url = String(u); sockets.push(this); }
+        addEventListener(type, fn) { this.listeners.set(type, fn); }
+        close() {}
+      },
+    },
+  });
+
+  await remote.api.connect();
+  assert.equal(sockets.length, 1);
+  // Simulate HTTP 401 upgrade rejection (browser surfaces only `close`).
+  sockets[0].listeners.get("close")?.();
+  await settle();
+
+  assert.ok(pairingProbes >= 1, "unpaired WS close must probe /api/v1/pairing");
+  assert.equal(remote.api.pairingRequired, true);
+  assert.equal(remote.elementById("link-state").dataset.state, "pairing");
+  assert.equal(remote.elementById("link-label").textContent, "Pairing needed");
+  assert.equal(remote.elementById("pairing-sheet").open, true);
+  assert.equal(remote.elementById("pair-manual").open, true);
+  assert.match(remote.elementById("pair-feedback").textContent, /velvet-brain pair-url/);
+
+  // Subsequent connect() calls must stay stopped instead of looping WebSockets.
+  await remote.api.connect();
+  assert.equal(sockets.length, 1, "must not open another WebSocket while pairing is required");
+});
+
+test("Issue #61: #setup?token= on require_auth=true brain keeps Setup unobstructed, shows pairing notice, and stops WS loop", async () => {
+  let wsConstructed = 0;
+  let ticketRequests = 0;
+  const setupPayload = {
+    brain_name: "Unraid Brain",
+    lan_url: "http://192.168.1.50:7420",
+    needs_setup: true,
+    require_auth: true,
+    setup_token_required: true,
+    setup_unlocked: true,
+    slots: [],
+  };
+  const remote = loadRemoteHelpers({
+    dom: true,
+    href: "http://192.168.1.50:7420/remote#setup?token=setup-tok-123",
+    fetchImpl: async (url, init) => {
+      const path = String(url);
+      if (path === "/api/v1/setup/status") return jsonReply(200, setupPayload);
+      if (path === "/api/v1/pairing") {
+        const authed = Boolean(init?.headers?.Authorization);
+        return jsonReply(200, {
+          brain_name: "Unraid Brain",
+          lan_url: "http://192.168.1.50:7420",
+          pair_code: authed ? "654321" : "",
+        });
+      }
+      if (path === "/api/v1/pairing/exchange") {
+        return jsonReply(200, { token: "fresh-bearer-1", token_type: "Bearer" });
+      }
+      if (path === "/api/v1/ws/ticket") {
+        ticketRequests += 1;
+        return jsonReply(200, { ticket: "ws-ticket-1" });
+      }
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, { addons: [], libraries: [], adapters: [], plugins: [] });
+    },
+    globals: {
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 1;
+        listeners = new Map();
+        constructor(u) { this.url = String(u); wsConstructed += 1; }
+        addEventListener(type, fn) { this.listeners.set(type, fn); }
+        close() {}
+      },
+    },
+  });
+
+  await remote.api.applyLocationIntent({ fromHashChange: false });
+  await settle();
+  await remote.api.connect();
+  await settle();
+
+  assert.equal(remote.elementById("setup-sheet").open, true, "Setup sheet stays open");
+  assert.equal(remote.elementById("pairing-sheet").open, false, "must not hijack open Setup sheet with Pairing modal");
+  assert.equal(remote.elementById("link-state").dataset.state, "pairing");
+  assert.equal(remote.elementById("link-label").textContent, "Pairing needed");
+  assert.equal(remote.elementById("setup-pairing-notice").hidden, false, "inline pairing notice is shown inside Setup");
+  assert.equal(wsConstructed, 0, "connect() skips WS when setup/status already reported require_auth=true");
+
+  // Clicking "Pair this browser" switches cleanly from Setup to Pairing focused on manual code entry.
+  remote.elementById("setup-pair-now").dispatch("click");
+  await settle();
+  assert.equal(remote.elementById("setup-sheet").open, false);
+  assert.equal(remote.elementById("pairing-sheet").open, true);
+  assert.equal(remote.elementById("pair-manual").open, true);
+
+  // Entering the 6-digit code pairs, clears pairingRequired, hides the notice, and connects via WS ticket.
+  remote.elementById("pair-input").value = "482 913";
+  remote.elementById("pair-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(remote.api.authToken, "fresh-bearer-1");
+  assert.equal(remote.api.pairingRequired, false);
+  assert.equal(remote.elementById("setup-pairing-notice").hidden, true);
+  assert.equal(ticketRequests, 1);
+  assert.equal(wsConstructed, 1);
+});
+
+test("Issue #61: closing Setup sheet, failed #pair= link, unpaired HTTP 401, and tapping header pill all guide pairing cleanly", async () => {
+  // 1) Closing Setup while unpaired & require_auth=true prompts pairing once; tapping #link-state re-opens it.
+  const remote = loadRemoteHelpers({
+    dom: true,
+    href: "http://192.168.1.50:7420/remote#setup?token=tok",
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/setup/status") {
+        return jsonReply(200, { require_auth: true, setup_token_required: true, setup_unlocked: true, needs_setup: false, slots: [] });
+      }
+      if (path === "/api/v1/pairing") return jsonReply(200, { brain_name: "Brain", pair_code: "" });
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, { addons: [], libraries: [], adapters: [], plugins: [] });
+    },
+  });
+  await remote.api.applyLocationIntent({ fromHashChange: false });
+  await settle();
+  assert.equal(remote.elementById("setup-sheet").open, true);
+  assert.equal(remote.elementById("pairing-sheet").open, false);
+
+  remote.elementById("setup-sheet").close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await settle();
+  assert.equal(remote.elementById("pairing-sheet").open, true, "closing Setup sheet prompts pairing once");
+
+  remote.elementById("pairing-sheet").close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  remote.elementById("link-state").dispatch("click");
+  await settle();
+  assert.equal(remote.elementById("pairing-sheet").open, true, "tapping Pairing needed pill opens pairing sheet");
+  assert.equal(remote.elementById("pair-manual").open, true);
+
+  // 2) Expired/bad #pair= fragment surfaces the exchange error instead of looping silently.
+  const badPair = loadRemoteHelpers({
+    dom: true,
+    href: "http://192.168.1.50:7420/remote#pair=000000",
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing/exchange") return jsonReply(403, { error: "invalid pairing code" });
+      if (path === "/api/v1/pairing") return jsonReply(200, { brain_name: "Brain", pair_code: "" });
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(401, { code: "UNAUTHORIZED", error: "missing or invalid bearer token" });
+    },
+  });
+  await badPair.api.applyLocationIntent({ fromHashChange: false });
+  await settle();
+  assert.equal(badPair.elementById("pairing-sheet").open, true);
+  assert.equal(badPair.elementById("pair-feedback").textContent, "That code is invalid or expired.");
+
+  // 3) Unpaired HTTP 401 on a control route (without stored token) also transitions to Pairing needed.
+  const http401 = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/home") return jsonReply(401, { code: "UNAUTHORIZED", error: "missing or invalid bearer token" });
+      if (path === "/api/v1/pairing") return jsonReply(200, { brain_name: "Brain", pair_code: "" });
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, {});
+    },
+  });
+  await assert.rejects(() => http401.api.getJson("/api/v1/home"));
+  await settle();
+  assert.equal(http401.api.pairingRequired, true);
+  assert.equal(http401.elementById("link-state").dataset.state, "pairing");
+  assert.equal(http401.elementById("pairing-sheet").open, true);
+});

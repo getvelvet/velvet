@@ -45,6 +45,7 @@ Commands:
   plugin list|install|remove  Manage Wasm components in brain.plugins_dir
   auth realdebrid|trakt      Authorize a provider using a device code
   setup-url                 Mint a short-lived browser setup link
+  pair-url                  Print a one-time phone/browser pairing link and code
   service install|status|restart|uninstall  Manage the per-user background service
   update                    Check for or install a verified release
   uninstall                 Stop/remove service & binary (keeps data unless --purge-data)
@@ -112,6 +113,7 @@ pub enum Command {
         session_id: String,
     },
     SetupUrl(Option<Url>),
+    PairUrl(Option<Url>),
     Service {
         action: service::ServiceAction,
         kind: Option<service::Kind>,
@@ -254,6 +256,12 @@ const SPECS: &[Spec] = &[
     Spec {
         name: "setup-url",
         usage: "setup-url [--brain URL]",
+        options: &["--brain"],
+        flags: &[],
+    },
+    Spec {
+        name: "pair-url",
+        usage: "pair-url [--brain URL]",
         options: &["--brain"],
         flags: &[],
     },
@@ -678,6 +686,7 @@ impl Invocation {
                     }
                 }
                 ("setup-url", []) => Command::SetupUrl(take_url(&mut options, "--brain")?),
+                ("pair-url", []) => Command::PairUrl(take_url(&mut options, "--brain")?),
                 ("service", [sub @ ("install" | "status" | "restart" | "uninstall")]) => {
                     let chosen: Vec<service::Kind> = [
                         ("--systemd", service::Kind::Systemd),
@@ -862,6 +871,7 @@ impl Invocation {
                 session_id,
             } => auth::poll(&cli, brain, provider, session_id).await?,
             Command::SetupUrl(brain) => auth::setup_url(&cli, brain).await?,
+            Command::PairUrl(brain) => auth::pair_url(&cli, brain).await?,
             Command::Service { action, kind } => service::run(&cli, action, kind).await?,
             Command::Update(options) => update::run(&cli, options).await?,
             Command::Uninstall {
@@ -1472,6 +1482,10 @@ mod tests {
         assert!(matches!(
             parse_command(&["setup-url"]),
             Command::SetupUrl(None)
+        ));
+        assert!(matches!(
+            parse_command(&["pair-url"]),
+            Command::PairUrl(None)
         ));
         assert!(matches!(
             parse_command(&["service", "install"]),

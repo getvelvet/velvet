@@ -106,6 +106,9 @@ async fn http(
         ("POST", "/api/v1/setup/token") => {
             json!({"token":"PRIVATE","setup_url":"http://localhost/remote#setup?token=short","expires_in_secs":900})
         }
+        ("GET", "/api/v1/pairing") => {
+            json!({"brain_name":"Velvet Brain","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://100.64.0.1:7420","mdns_url":"http://velvet.local:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"})
+        }
         ("GET", "/api/v1/devices") => json!([device()]),
         ("POST", "/api/v1/devices/tv/profile") => {
             json!(velvet_proto::DeviceProfile::fire_tv_aftdct31("tv"))
@@ -223,6 +226,7 @@ fn cases() -> Vec<(&'static str, Value)> {
             json!({"provider":"trakt","session_id":"session"}),
         ),
         ("get_setup_url", json!({})),
+        ("get_pair_url", json!({})),
         ("list_devices", json!({})),
         (
             "set_device_audio_profile",
@@ -271,7 +275,7 @@ async fn all_tools_use_the_brain_wire_contract() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 23);
     assert_eq!(
         names,
         cases().iter().map(|(n, _)| format!("velvet_{n}")).collect()
@@ -304,6 +308,21 @@ async fn all_tools_use_the_brain_wire_contract() {
             "start_device_auth" => assert_eq!(value["session_id"], "session"),
             "poll_device_auth" => assert_eq!(value["retry_after_secs"], 2),
             "get_setup_url" => assert!(value.get("token").is_none()),
+            "get_pair_url" => {
+                assert_eq!(value["pair_code"], "482913");
+                assert_eq!(
+                    value["pair_url"],
+                    "http://192.168.1.50:7420/remote#pair=482913"
+                );
+                assert_eq!(
+                    value["mdns_pair_url"],
+                    "http://velvet.local:7420/remote#pair=482913"
+                );
+                assert_eq!(
+                    value["tailscale_pair_url"],
+                    "http://100.64.0.1:7420/remote#pair=482913"
+                );
+            }
             "list_devices" => assert_eq!(value["items"][0]["telemetry"]["audio_codec"], "ac3"),
             "set_device_audio_profile" => assert_eq!(value["device_id"], "tv"),
             "test_resolve" => {
@@ -817,4 +836,29 @@ async fn import_keeps_confirmed_count_on_incomplete_receipt() {
     assert_eq!(error["code"], "invalid_import_receipt");
     assert_eq!(error["confirmed_imported"], 497, "{error}");
     assert_eq!(error["batch_start"], 500);
+}
+
+#[tokio::test]
+async fn get_pair_url_reports_pairing_auth_required_when_code_redacted() {
+    let app = Router::new().route(
+        "/api/v1/pairing",
+        get(|| async {
+            Json(json!({
+                "brain_name": "Locked Brain",
+                "lan_url": "http://192.168.1.50:7420",
+                "pair_code": "",
+                "remote_url": "http://192.168.1.50:7420/remote",
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s = server(&format!("http://{}", listener.local_addr().unwrap()));
+    let handle = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    let r = call(&s, "get_pair_url", json!({})).await;
+    handle.abort();
+    assert_eq!(r["result"]["isError"], true);
+    assert_eq!(
+        r["result"]["structuredContent"]["code"],
+        "pairing_auth_required"
+    );
 }

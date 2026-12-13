@@ -84,7 +84,7 @@
           </svg>
         </button>
       </h1>
-      <p class="link-state" id="link-state" data-state="connecting" data-tv="none" role="status"><span class="link-label" id="link-label">Connecting…</span></p>
+      <button type="button" class="link-state" id="link-state" data-state="connecting" data-tv="none" aria-haspopup="dialog"><span class="link-label" id="link-label" role="status">Connecting…</span></button>
       <div class="top-actions">
         <button type="button" class="icon-button" id="open-pairing" aria-label="Phone pairing" aria-haspopup="dialog">
           <svg class="icon"><use href="#i-phone"/></svg>
@@ -838,8 +838,8 @@
       </details>
 
       <details class="panel pair-manual" id="pair-manual">
-        <summary class="pair-manual-summary">Enter a TV code</summary>
-        <p class="pair-hint">Open Settings &#8250; Remote &amp; Brain &#8250; Phone Remote &amp; Pairing on your TV and enter the 6-digit code.</p>
+        <summary class="pair-manual-summary">Enter a 6-digit pair code</summary>
+        <p class="pair-hint" id="pair-manual-hint">Run <code class="mono-inline">velvet-brain pair-url</code> on your Brain host (or inside Docker), or copy the 6-digit code from another paired phone or <code class="mono-inline">/api/v1/pairing</code> with <code class="mono-inline">admin.token</code>.</p>
         <form class="pair-form" id="pair-form">
           <input
             id="pair-input"
@@ -1208,6 +1208,14 @@
         </div>
       </section>
 
+      <section class="panel setup-pairing-notice" id="setup-pairing-notice" aria-labelledby="setup-pairing-heading" hidden>
+        <div class="setup-pairing-copy">
+          <h3 id="setup-pairing-heading">Web Remote pairing needed</h3>
+          <p class="pair-hint" id="setup-pairing-detail">This setup link unlocks Brain settings only. Pair this browser with a 6-digit code to control TVs, browse, or watch here.</p>
+        </div>
+        <button type="button" class="btn-secondary btn-compact" id="setup-pair-now">Pair this browser</button>
+      </section>
+
       <section class="panel token-gate" id="setup-token-gate" aria-labelledby="token-gate-heading" hidden>
         <div class="token-gate-head">
           <h3 id="token-gate-heading">Unlock Brain settings</h3>
@@ -1231,7 +1239,7 @@
           >
           <button type="submit" class="btn-primary" id="setup-token-submit">Unlock</button>
         </form>
-        <p class="token-gate-foot">Connecting a TV instead? <button type="button" class="text-button compact-link" id="setup-open-pairing">Use 6-digit Phone Pairing</button></p>
+        <p class="token-gate-foot">Pairing this browser instead? <button type="button" class="text-button compact-link" id="setup-open-pairing">Use 6-digit Phone Pairing</button></p>
       </section>
 
       <section class="tab-panel" id="panel-setup" role="tabpanel" aria-labelledby="tab-setup" hidden>

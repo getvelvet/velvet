@@ -123,6 +123,12 @@ pub fn catalog() -> &'static [Value] {
                 &create,
             ),
             tool(
+                "velvet_get_pair_url",
+                "Get the active one-time 6-digit phone/browser pairing code and #pair= link (for require_auth brains or onboarding another phone).",
+                object(json!({}), &[]),
+                &read,
+            ),
+            tool(
                 "velvet_list_devices",
                 "List registered devices with profile and latest telemetry.",
                 object(json!({}), &[]),

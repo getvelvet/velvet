@@ -1015,6 +1015,66 @@ async fn setup_url_uses_the_lan_url_from_the_brain() {
 }
 
 #[tokio::test]
+async fn pair_url_formats_links_and_rejects_redacted_code() {
+    let dir = Scratch::new();
+    let info = json!({
+        "brain_name": "Living Room Brain",
+        "lan_url": "http://192.168.1.50:7420",
+        "mdns_url": "http://velvet.local:7420",
+        "tailscale_url": "http://100.64.0.9:7420",
+        "pair_code": "482913",
+        "remote_url": "http://192.168.1.50:7420/remote",
+    });
+    let server =
+        Mock::serve(Router::new().route("/api/v1/pairing", get(move || async move { Json(info) })))
+            .await;
+    let json_out = parsed(
+        &dir.run(&["pair-url", "--brain", &server.url, "--json"])
+            .await,
+        0,
+    );
+    assert_eq!(json_out["pair_code"], "482913");
+    assert_eq!(
+        json_out["pair_url"],
+        "http://192.168.1.50:7420/remote#pair=482913"
+    );
+    assert_eq!(
+        json_out["mdns_pair_url"],
+        "http://velvet.local:7420/remote#pair=482913"
+    );
+    assert_eq!(
+        json_out["tailscale_pair_url"],
+        "http://100.64.0.9:7420/remote#pair=482913"
+    );
+
+    let human = dir.run(&["pair-url", "--brain", &server.url]).await;
+    assert_eq!(human.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(human.stdout).unwrap().trim(),
+        "http://192.168.1.50:7420/remote#pair=482913"
+    );
+
+    let redacted = Mock::serve(Router::new().route(
+        "/api/v1/pairing",
+        get(|| async {
+            Json(json!({
+                "brain_name": "Locked Brain",
+                "lan_url": "http://192.168.1.50:7420",
+                "pair_code": "",
+                "remote_url": "http://192.168.1.50:7420/remote",
+            }))
+        }),
+    ))
+    .await;
+    let err = parsed(
+        &dir.run(&["pair-url", "--brain", &redacted.url, "--json"])
+            .await,
+        1,
+    );
+    assert_eq!(err["code"], "pairing_auth_required");
+}
+
+#[tokio::test]
 async fn service_print_only_renders_both_platforms_without_writing_files() {
     let dir = Scratch::new();
     let config = "config & unusual % name.toml";
@@ -1499,8 +1559,9 @@ async fn mcp_subcommand_roundtrips_against_live_brain() {
     let list: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(list["id"], 2);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 23);
     for name in [
+        "velvet_get_pair_url",
         "velvet_plan",
         "velvet_commit",
         "velvet_plan_status",
