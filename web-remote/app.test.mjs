@@ -4256,7 +4256,7 @@ test("Release Radar reconciles an unsave across a reconnect that missed the Save
   }
 });
 
-for (const order of ["Radar first", "Saved first", "ack first"]) {
+for (const order of ["Radar first", "Saved first", "ack first", "disconnected", "before room"]) {
   test(`Reconnect restores Saved after a missed enrollment (${order})`, async () => {
     let finish, releaseRadar, releaseSaved;
     let reconnect = false;
@@ -4280,13 +4280,19 @@ for (const order of ["Radar first", "Saved first", "ack first"]) {
     assert.equal(node("browse-grid").children.length, 0);
     reconnect = true;
     remote.socket.listeners.get("close")();
+    const deliver = async () => {
+      finish();
+      await settle();
+      assert.notEqual(node("toast-text").textContent, "Removed from Saved");
+    };
+    if (order === "disconnected") await deliver();
     await remote.api.connect();
     remote.socket.listeners.get("open")();
+    if (order === "before room") await deliver();
     setRoom(null);
     await settle();
-    finish();
-    await settle();
-    if (order !== "ack first") assert.equal(node("title-saved-label").textContent, "Saved");
+    if (order !== "disconnected" && order !== "before room") await deliver();
+    if (order.endsWith(" first") && order !== "ack first") assert.equal(node("title-saved-label").textContent, "Saved");
     assert.notEqual(node("toast-text").textContent, "Removed from Saved");
     reconnect = false;
     releaseSaved?.();

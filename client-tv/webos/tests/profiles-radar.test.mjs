@@ -703,7 +703,7 @@ test("Undo on another TV broadcasts just the latest episode and a fresh season r
 });
 
 test("a normalized anime completion wins in either event order and across aliases when reclaiming after Catch", async () => {
-  for (const alias of ["series:42", "anime:42", "tv:42"]) for (const socketFirst of [false, true]) {
+  for (const alias of ["series:42", "anime:42", "tv:42"]) for (const order of ["socket first", "tray first", "receipt last"]) {
     const { start, brain, server, handleWsEvent, requests, executeCommand, player } = shell(sam);
     const partial = episodeReceipt(1, { media_id: alias, kind: "anime", duration_secs: 1200,
       position_secs: 1068, percent: 89, watched: false });
@@ -711,18 +711,50 @@ test("a normalized anime completion wins in either event order and across aliase
     server.route = req => req.path === "series/42/season/1" && response(seasonRows(complete));
     await start();
     await player.start({ mediaId: alias, season: 1, episode: 1, playbackId: "tv", url: "https://video.test/anime" });
-    handleWsEvent({ type: "playhead_moved", viewer_id: sam, media_id: alias, season: 1, episode: 1,
-      prev_playback_id: "tv", playback_id: "phone", epoch: 2, position_secs: 1044 });
+    const moved = { type: "playhead_moved", viewer_id: sam, media_id: alias, season: 1, episode: 1,
+      prev_playback_id: "tv", playback_id: "phone", epoch: 2, position_secs: 1044 };
     const receipt = { type: "watch_progress", viewer_id: sam, progress: partial };
-    if (socketFirst) handleWsEvent(receipt);
+    if (order !== "tray first") handleWsEvent(moved);
+    if (order === "socket first") handleWsEvent(receipt);
     assert.equal(JSON.parse(await brain.getSeasonRaw(42, 1)).episodes[0].progress.watched, true);
-    if (!socketFirst) handleWsEvent(receipt);
+    if (order === "tray first") handleWsEvent(moved);
+    if (order !== "socket first") handleWsEvent(receipt);
     executeCommand({ cmd: "playback_play" });
     await flush();
-    assert.equal(requests("streams/play")[0].body.start_secs, 0, alias + " socket first " + socketFirst);
+    assert.equal(requests("streams/play")[0].body.start_secs, 0, alias + " " + order);
     for (const id of ["series:42", "anime:42", "tv:42"]) {
       assert.equal(brain.getIndexedMedia(id).episodes[1][1].watched, true);
     }
+    handleWsEvent({ ...receipt, progress: { ...partial, last_played: "2026-12-02T12:00:00Z",
+      position_secs: 60, percent: 5 } });
+    assert.equal(brain.getIndexedMedia("series:42").episodes[1][1].position_secs, 60);
+  }
+});
+
+test("Undo succeeds when its original removal echo follows the HTTP response", async () => {
+  for (const receiptFirst of [true, false]) {
+    const { start, brain, server, handleWsEvent, executeCommand, actions } = shell(sam);
+    const progress = episodeReceipt(2, { duration_secs: 1200, position_secs: 540, percent: 45, watched: false });
+    const pending = Promise.withResolvers();
+    server.route = req => req.path === "history/restore" ? pending.promise :
+      req.path === "history/remove" && response({ removal_id: "undo", removed_rows: 1 });
+    await start();
+    await executeCommand({ cmd: "remove_history", media_id: "anime:42" });
+    const undo = executeCommand({ cmd: "restore_history", removal_id: "undo" });
+    const removed = { type: "history_removed", viewer_id: sam, media_id: "series:42" };
+    const restored = { type: "watch_progress", viewer_id: sam, progress };
+    handleWsEvent(removed);
+    if (receiptFirst) handleWsEvent(restored);
+    pending.resolve(response({ media_id: progress.media_id, restored_rows: 1, latest_progress: progress }));
+    await undo;
+    await flush();
+    if (!receiptFirst) handleWsEvent(restored);
+    const reply = actions().find(a => a.action === "restore");
+    assert.equal(reply.ok, true);
+    assert.equal(reply.latest_progress.position_secs, 540);
+    assert.equal(brain.getIndexedMedia(progress.media_id).episodes[1][2].position_secs, 540);
+    handleWsEvent(removed);
+    assert.equal(brain.getIndexedMedia(progress.media_id).episodes?.[1]?.[2], undefined);
   }
 });
 

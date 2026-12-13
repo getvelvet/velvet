@@ -771,6 +771,10 @@
     var key = progressUnit(progress.season, progress.episode);
     var live = this._liveProgress[id] || (this._liveProgress[id] = Object.create(null));
     var current = live[key] || indexedPosition(live, progress.season, progress.episode);
+    // Catch supplies only a position. It cannot reopen a completed
+    // episode already confirmed by a timestamped season receipt. A later
+    // dated playback report can still establish a genuine rewatch.
+    if (provisional && current && current.watched && isFinite(Date.parse(current.last_played))) return;
     if (current && supersedesProgress(current, progress)) return;
     var edit = progressEdit(live, progress.season, progress.episode);
     if (edit && edit.awaitingProgress) {
@@ -819,6 +823,18 @@
     if (p && season === p.season && (episode == null || episode === p.episode)) live.progress = null;
     if (season != null && episode == null && live.episodes) delete live.episodes[season];
     if (episode != null) this.indexEpisode(mediaId, season, episode, null);
+    return edits[key];
+  };
+
+  BrainClient.prototype.historyRemoved = function (mediaId) {
+    var edit = progressEdit(this._liveProgress[this._progressTitle(mediaId)]);
+    // A removal acknowledged over HTTP can still be queued on the same
+    // socket when Undo starts. Its echo is the same edit, exactly once.
+    if (edit && edit.echoGeneration === this._wsGen && edit.awaitingProgress) {
+      delete edit.echoGeneration;
+      return;
+    }
+    this.clearProgress(mediaId);
   };
 
   BrainClient.prototype._indexMediaFromRaw = function (rawJson, read) {
@@ -1593,9 +1609,13 @@
   BrainClient.prototype.removeHistory = function (mediaId) {
     var self = this;
     var revision = this._progressRevision;
+    var generation = this._wsGen;
     return this.postJson("/api/v1/history/remove", { media_id: mediaId }).then(this.forViewer(function (result) {
       var edit = progressEdit(self._liveProgress[self._progressTitle(mediaId)]);
-      if (!edit || edit.revision <= revision) self.clearProgress(mediaId);
+      if (!edit || edit.revision <= revision) {
+        var cleared = self.clearProgress(mediaId);
+        if (cleared && result && result.removal_id) cleared.echoGeneration = generation;
+      }
       return result;
     }));
   };

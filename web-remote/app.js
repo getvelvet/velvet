@@ -1115,9 +1115,6 @@
     // A different viewer already cleared the rails and reloaded Browse.
     // In the same room we may have missed a Radar change while disconnected.
     if (reconnected && epoch === profiles.epoch) {
-      // This acknowledgement may describe an action since superseded
-      // on a second phone. Let the refreshed shelves speak for it.
-      if (savedWrite) savedWrite.reconnected = true;
       if (browse.feed?.startsWith("saved_")) loadFeed(browse.feed, { reconnect: true });
       if (radar.supported || radar.pending || radar.error) onRadarChanged();
     }
@@ -4983,7 +4980,9 @@
     const gen = detail.gen;
     const saved = !prev;
     const radarRead = radar.reading;
-    const write = { title, observed: null };
+    // An interrupted socket can miss a later change by another phone,
+    // even when the POST finishes before the new room list arrives.
+    const write = { title, observed: null, channel: rejoiningRoom ? null : socket };
     savedWrite = write;
     haptic();
     detail.savedOverride = saved;
@@ -5018,7 +5017,7 @@
         removeFromSavedFeed(matches);
         removeRadarItem(matches);
       }
-      if (!write.reconnected) toast(saved ? "Saved for later" : "Removed from Saved");
+      if (socket && write.channel === socket) toast(saved ? "Saved for later" : "Removed from Saved");
       if (saved && write.observed === null && browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
     } catch {
       if (epoch !== profiles.epoch || write.observed !== null) return;
