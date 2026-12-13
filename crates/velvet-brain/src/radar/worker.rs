@@ -3,10 +3,10 @@
 //! hints are made separately, and a stale job cannot revive a stopped watch.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -22,9 +22,13 @@ use tokio::{
     sync::Notify,
     time::{sleep, timeout},
 };
-use velvet_db::{radar::Monitor, viewer};
+use velvet_db::{
+    PlayheadKey,
+    radar::{Arrival, Monitor},
+    viewer,
+};
 use velvet_proto::{
-    MediaKind, StreamResolveRequest,
+    MediaKind, StreamResolveRequest, WatchProgress,
     radar::{Assessment, Request, State},
 };
 
@@ -47,9 +51,18 @@ pub(crate) struct Worker {
     /// A changed catalog must hide old judgments even during the scan.
     epoch: AtomicU64,
     config_changed: AtomicBool,
-    observations: Mutex<VecDeque<Arc<evidence::Observation>>>,
+    local_cursor: AtomicI64,
+    /// Serialize only the short publish/invalidate step, never discovery.
+    publication: tokio::sync::Mutex<()>,
+    observations: Mutex<VecDeque<CachedObservation>>,
     plans: Mutex<VecDeque<Plan>>,
     plays: Mutex<HashMap<String, Play>>,
+}
+
+struct CachedObservation {
+    key: String,
+    work_id: Option<i64>,
+    evidence: Arc<evidence::Observation>,
 }
 
 struct Plan {
@@ -65,10 +78,28 @@ struct Plan {
 }
 
 struct Play {
-    viewer: String,
+    key: PlayheadKey,
+    kind: MediaKind,
     started: Instant,
     initial: f64,
-    acknowledged: bool,
+    arrival: Option<Arrival>,
+}
+
+impl Play {
+    /// Never infer a sustained start from a single seek or resume offset.
+    fn sustained(&mut self, viewer: &str, progress: &WatchProgress) -> bool {
+        if self.kind != progress.kind || self.key != PlayheadKey::of_progress(viewer, progress) {
+            return false;
+        }
+        let elapsed = self.started.elapsed();
+        let delta = progress.position_secs - self.initial;
+        if delta < 0. || delta > elapsed.as_secs_f64() * 3. + 10. {
+            self.started = Instant::now();
+            self.initial = progress.position_secs;
+            return false;
+        }
+        elapsed >= MIN_PLAY && delta >= MIN_PLAY.as_secs_f64()
+    }
 }
 
 impl Worker {
@@ -88,29 +119,46 @@ impl Worker {
         state: &Arc<BrainState>,
         target: &schedule::Target,
         mode: velvet_proto::radar::Mode,
+        local_only: bool,
     ) -> Result<Arc<evidence::Observation>> {
+        let guard = self.publication.lock().await;
         let epoch = self.epoch();
         if let Some(hit) = self
             .observations
             .lock()
             .unwrap()
             .iter()
-            .find(|obs| obs.reusable(state, &target.stream, &target.units, mode))
-            .cloned()
+            .find(|obs| {
+                obs.evidence
+                    .reusable(state, &target.stream, &target.units, mode)
+            })
+            .map(|obs| Arc::clone(&obs.evidence))
         {
             return Ok(hit);
+        }
+        drop(guard);
+        // Never satisfy a later provider check from a local-only observation.
+        if local_only {
+            return Ok(Arc::new(
+                evidence::observe_local(state, &target.stream, &target.units, mode).await?,
+            ));
         }
         let observation =
             Arc::new(evidence::observe(state, &target.stream, &target.units, mode).await?);
         let mut entries = self.observations.lock().unwrap();
-        if epoch == self.epoch() && observation.file_count() <= MAX_FILES {
-            entries.push_front(Arc::clone(&observation));
+        if epoch == self.epoch() && !observation.deferred() && observation.file_count() <= MAX_FILES
+        {
+            entries.push_front(CachedObservation {
+                key: velvet_db::canonical_history_key(&target.stream.media_id),
+                work_id: target.stream.work_id,
+                evidence: Arc::clone(&observation),
+            });
             let mut total = 0;
             let keep = entries
                 .iter()
                 .take(MAX_OBSERVATIONS)
                 .take_while(|obs| {
-                    total += obs.file_count();
+                    total += obs.evidence.file_count();
                     total <= MAX_FILES
                 })
                 .count();
@@ -127,20 +175,20 @@ impl Worker {
     }
     pub(crate) fn forget(&self, id: &str) {
         self.plans.lock().unwrap().retain(|p| p.viewer != id);
-        self.plays.lock().unwrap().retain(|_, p| p.viewer != id);
+        self.plays
+            .lock()
+            .unwrap()
+            .retain(|_, p| p.key.viewer_id != id);
     }
 
-    /// Never infer a sustained start from a single seek, resume offset, or
-    /// stopped packet. Accept only progress the playback lease has accepted.
-    pub(crate) fn sustained(&self, pid: &str, viewer: &str, position: f64, stopped: bool) -> bool {
+    fn start_play(
+        &self,
+        pid: &str,
+        viewer: &str,
+        progress: &WatchProgress,
+        arrival: Option<Arrival>,
+    ) {
         let mut plays = self.plays.lock().unwrap();
-        if stopped {
-            plays.remove(pid);
-            return false;
-        }
-        if pid.is_empty() || !position.is_finite() || position < 0. {
-            return false;
-        }
         if plays.len() >= MAX_PENDING_PLAYS
             && !plays.contains_key(pid)
             && let Some(old) = plays
@@ -150,25 +198,13 @@ impl Worker {
         {
             plays.remove(&old);
         }
-        let entry = plays.entry(pid.into()).or_insert_with(|| Play {
-            viewer: viewer.into(),
+        plays.entry(pid.into()).or_insert_with(|| Play {
+            key: PlayheadKey::of_progress(viewer, progress),
+            kind: progress.kind,
             started: Instant::now(),
-            initial: position,
-            acknowledged: false,
+            initial: progress.position_secs,
+            arrival,
         });
-        if entry.viewer != viewer || entry.acknowledged {
-            return false;
-        }
-        let elapsed = entry.started.elapsed();
-        let delta = position - entry.initial;
-        if delta < 0. || delta > elapsed.as_secs_f64() * 3. + 10. {
-            entry.started = Instant::now();
-            entry.initial = position;
-        } else if elapsed >= MIN_PLAY && delta >= MIN_PLAY.as_secs_f64() {
-            entry.acknowledged = true;
-            return true;
-        }
-        false
     }
 
     fn record(
@@ -229,8 +265,111 @@ impl Worker {
 }
 
 impl BrainState {
-    /// Called on actual inventory changes. A removed edition must lose its
-    /// place on Home immediately, including while playback defers discovery.
+    /// Only accepted lease progress enters here, scoped to the original viewer.
+    pub(crate) async fn radar_progress(
+        &self,
+        pid: &str,
+        viewer: &str,
+        progress: &WatchProgress,
+        stopped: bool,
+    ) -> Result<()> {
+        if stopped {
+            self.radar.plays.lock().unwrap().remove(pid);
+            return Ok(());
+        }
+        if pid.is_empty()
+            || pid.len() > 64
+            || !progress.position_secs.is_finite()
+            || progress.position_secs < 0.
+        {
+            return Ok(());
+        }
+        let pending = {
+            let mut plays = self.radar.plays.lock().unwrap();
+            if let Some(play) = plays.get_mut(pid) {
+                if !play.sustained(viewer, progress) {
+                    return Ok(());
+                }
+                let Some(arrival) = play.arrival.clone() else {
+                    return Ok(());
+                };
+                Some(arrival)
+            } else {
+                None
+            }
+        };
+        let Some(arrival) = pending else {
+            let arrival = self
+                .db
+                .radar_play_arrival(progress, Utc::now().timestamp() - FRESH)
+                .await?;
+            self.radar.start_play(pid, viewer, progress, arrival);
+            return Ok(());
+        };
+        // A failed write leaves the play eligible for the next progress packet.
+        if self.db.radar_acknowledge_play(&arrival).await? {
+            if let Some(play) = self.radar.plays.lock().unwrap().get_mut(pid)
+                && play.arrival.as_ref() == Some(&arrival)
+            {
+                play.arrival = None;
+            }
+            self.hub.radar_changed(viewer);
+        }
+        Ok(())
+    }
+
+    fn radar_invalidated(&self, viewers: BTreeSet<String>) {
+        for viewer in viewers {
+            self.hub.radar_changed(&viewer);
+        }
+        self.radar.notify();
+    }
+
+    /// Inventory changes only invalidate matching titles. A removed edition
+    /// loses its place on Home even while playback defers new observations.
+    pub(crate) async fn refresh_radar_inventory(&self, media_ids: &[String]) {
+        if media_ids.is_empty() {
+            return;
+        }
+        let changes = self.db.radar_inventory_changes(media_ids);
+        let _guard = self.radar.publication.lock().await;
+        let affected = match self.db.wake_radar_inventory(&changes).await {
+            Ok(affected) => affected,
+            Err(error) => {
+                tracing::warn!(%error, "could not invalidate changed Radar inventory");
+                return;
+            }
+        };
+        self.radar.epoch.fetch_add(1, Ordering::AcqRel);
+        self.radar.observations.lock().unwrap().retain(|obs| {
+            !affected.contains_key(&obs.key) && !changes.contains(&obs.key, obs.work_id)
+        });
+        if !affected.is_empty() {
+            self.radar.plans.lock().unwrap().retain(|p| {
+                !affected
+                    .get(&p.key)
+                    .is_some_and(|viewers| viewers.contains(&p.viewer))
+            });
+            self.radar_invalidated(affected.into_values().flatten().collect());
+        }
+    }
+
+    pub(crate) async fn reassess_radar_screen(&self, screen: &str) {
+        let _guard = self.radar.publication.lock().await;
+        match self.db.wake_radar_screen(screen).await {
+            Ok(viewers) => {
+                self.radar
+                    .plans
+                    .lock()
+                    .unwrap()
+                    .retain(|p| p.screen != screen);
+                self.radar_invalidated(viewers);
+            }
+            Err(error) => tracing::warn!(%error, "could not reassess this TV for Radar"),
+        }
+    }
+
+    /// Reserve a full recheck for a configuration or viewer policy change.
     pub(crate) async fn refresh_radar(&self, viewer: Option<&str>) {
         if viewer.is_none() {
             self.radar.epoch.fetch_add(1, Ordering::AcqRel);
@@ -239,17 +378,23 @@ impl BrainState {
         self.reassess_radar(viewer).await;
     }
 
-    /// A changed TV or preference invalidates judgments, not file evidence.
+    async fn invalidate_radar(&self, viewer: Option<&str>) -> Result<()> {
+        let _guard = self.radar.publication.lock().await;
+        let viewers = self.db.wake_radar(viewer).await?;
+        self.radar
+            .plans
+            .lock()
+            .unwrap()
+            .retain(|p| !viewers.contains(&p.viewer));
+        self.radar_invalidated(viewers);
+        Ok(())
+    }
+
+    /// A changed preference leaves evidence and in-progress plays intact.
     pub(crate) async fn reassess_radar(&self, viewer: Option<&str>) {
-        if let Some(id) = viewer {
-            self.radar.forget(id)
-        } else {
-            self.radar.plans.lock().unwrap().clear()
-        }
-        if let Err(error) = self.db.wake_radar(viewer).await {
+        if let Err(error) = self.invalidate_radar(viewer).await {
             tracing::warn!(%error,"could not queue a Radar refresh");
         }
-        self.radar.notify();
     }
 
     pub fn spawn_radar(self: &Arc<Self>) {
@@ -282,7 +427,10 @@ fn same_target(a: &Request, b: &Request) -> bool {
         && a.mode == b.mode
 }
 
-fn retry(misses: u32, ready: bool) -> (i64, u32) {
+fn retry(misses: u32, ready: bool, deferred: bool) -> (i64, u32) {
+    if deferred {
+        return (HOUR, misses);
+    }
     if ready {
         return (CHECK, 0);
     }
@@ -292,15 +440,10 @@ fn retry(misses: u32, ready: bool) -> (i64, u32) {
 
 pub(super) async fn tick(state: &Arc<BrainState>) -> Result<bool> {
     if state.radar.config_changed.swap(false, Ordering::AcqRel)
-        && let Err(error) = state.db.wake_radar(None).await
+        && let Err(error) = state.invalidate_radar(None).await
     {
         state.radar.config_changed.store(true, Ordering::Release);
         return Err(error);
-    }
-    let now = Utc::now().timestamp();
-    let mut jobs = state.db.radar_due(now, BATCH).await?;
-    if jobs.is_empty() {
-        return Ok(false);
     }
     let devices = state.hub.list_devices();
     if devices.is_empty()
@@ -309,43 +452,118 @@ pub(super) async fn tick(state: &Arc<BrainState>) -> Result<bool> {
     {
         return Ok(false);
     }
+    let screens: Vec<_> = devices.into_iter().map(|d| d.device_id).collect();
+    let now = Utc::now().timestamp();
+    // A constant stream of library edits must never displace a due provider
+    // check. Unrelated monitors keep their deadlines and queue positions.
+    let mut jobs = state.db.radar_due(now, BATCH).await?;
+    let local_only = jobs.is_empty();
+    if local_only {
+        let after = state.radar.local_cursor.load(Ordering::Relaxed);
+        jobs = state.db.radar_missing(&screens, now, after, BATCH).await?;
+        let Some(first) = jobs.first() else {
+            return Ok(false);
+        };
+        state
+            .radar
+            .local_cursor
+            .store(first.rowid, Ordering::Relaxed);
+    }
     let target = jobs[0].request.clone();
     let full = jobs.len() == BATCH as usize;
     let before = jobs.len();
     jobs.retain(|j| same_target(&j.request, &target));
-    let screens: Vec<_> = devices.into_iter().map(|d| d.device_id).collect();
-    match timeout(JOB_BUDGET, check(state, &jobs, &screens)).await {
-        Ok(Ok(())) => {}
-        outcome => {
-            if let Ok(Err(error)) = outcome {
-                tracing::debug!(%error,"Radar observation deferred")
-            }
-            for job in &jobs {
-                state.db.radar_schedule(job, now + HOUR, job.misses).await?;
+    if !local_only {
+        // Reserve the retry before discovery. An inventory edit during the
+        // gather fences the stale result without causing a second remote call.
+        let mut claimed = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            if state
+                .db
+                .radar_schedule(&job, now + HOUR, job.misses)
+                .await?
+            {
+                claimed.push(job);
             }
         }
+        jobs = claimed;
+        if jobs.is_empty() {
+            return Ok(true);
+        }
+    }
+    if let Ok(Err(error)) = timeout(JOB_BUDGET, check(state, &jobs, &screens, local_only)).await {
+        tracing::debug!(%error,"Radar observation deferred")
     }
     Ok(full || before > jobs.len())
 }
 
-async fn check(state: &Arc<BrainState>, jobs: &[Monitor], screens: &[String]) -> Result<()> {
+/// Inventory wakes never initiate schedule hydration. Require the cached
+/// season page and summary, or resolve a native alias from the local index.
+async fn local_target(
+    state: &Arc<BrainState>,
+    request: &Request,
+) -> Result<schedule::Target, &'static str> {
+    const WAIT: &str = "Waiting for a complete episode schedule";
+    if request.kind != MediaKind::Movie {
+        if crate::parse_anilist_id(&request.media_id).is_some() {
+            let work = state
+                .db
+                .resolve_legacy_media_id(&request.media_id)
+                .await
+                .ok()
+                .flatten()
+                .ok_or(WAIT)?;
+            let mut native = request.clone();
+            native.media_id = format!("work:{work}");
+            let mut target = schedule::target(state, &native).await?;
+            target.stream.media_id.clone_from(&request.media_id);
+            return Ok(target);
+        }
+        if crate::parse_work_id(&request.media_id).is_none() {
+            let id = velvet_db::parse_tmdb_media_id(&request.media_id).ok_or(WAIT)?;
+            let season = request.season.ok_or(WAIT)?;
+            crate::series::cached_season_dates(state, id, season)
+                .await
+                .filter(|(count, _)| *count > 0)
+                .ok_or(WAIT)?;
+        }
+    }
+    schedule::target(state, request).await
+}
+
+async fn check(
+    state: &Arc<BrainState>,
+    jobs: &[Monitor],
+    screens: &[String],
+    local_only: bool,
+) -> Result<()> {
     let first = &jobs[0];
-    let target = schedule::target(state, &first.request).await;
+    let target = if local_only {
+        local_target(state, &first.request).await
+    } else {
+        schedule::target(state, &first.request).await
+    };
     let observation = match &target {
         Ok(target) => Some(
             state
                 .radar
-                .observe(state, target, first.request.mode)
+                .observe(state, target, first.request.mode, local_only)
                 .await?,
         ),
         Err(_) => None,
     };
+    let deferred = observation.as_ref().is_some_and(|obs| obs.deferred());
     let now = Utc::now().timestamp();
     for job in jobs {
         viewer::scope(job.viewer.clone(), async {
             let prefs = preferences(state, &job.viewer).await?;
             let mut ready = false;
             let mut published = false;
+            let checked = if local_only {
+                state.db.radar_checked_screens(job).await?
+            } else {
+                Default::default()
+            };
             let mut stream = target.as_ref().ok().map(|t| t.stream.clone());
             if let Some(stream) = &mut stream {
                 stream.preferred_audio_lang = prefs.audio_language.clone();
@@ -353,6 +571,9 @@ async fn check(state: &Arc<BrainState>, jobs: &[Monitor], screens: &[String]) ->
                 stream.audio_mode = super::audio_mode(state, &prefs, stream).await;
             }
             for screen in screens {
+                if checked.contains(screen) {
+                    continue;
+                }
                 let fingerprint = policy(state, &prefs, screen);
                 let (mut result, hints, comparison) = match (&mut stream, &observation) {
                     (Some(stream), Some(observation)) => {
@@ -360,7 +581,8 @@ async fn check(state: &Arc<BrainState>, jobs: &[Monitor], screens: &[String]) ->
                         let (active, hints, policies) =
                             evidence::compare(state, observation, stream, prefs.source_matching)
                                 .await?;
-                        let comparison = (active.total > 0).then(|| policies.map(|p| p.confidence));
+                        let comparison =
+                            super::measurements::sample(&active, policies, local_only, deferred);
                         (active, hints, comparison)
                     }
                     _ => (
@@ -380,21 +602,28 @@ async fn check(state: &Arc<BrainState>, jobs: &[Monitor], screens: &[String]) ->
                 if result.checked_at == 0 {
                     result.checked_at = now;
                 }
-                ready |= result.state == State::Ready;
+                let _guard = state.radar.publication.lock().await;
+                if fingerprint != policy(state, &prefs, screen) {
+                    continue;
+                }
                 if state
                     .db
                     .radar_publish(job, screen, &fingerprint, &result, comparison)
                     .await?
                 {
                     published = true;
+                    ready |= result.state == State::Ready;
                     state.radar.record(job, screen, fingerprint, &result, hints);
                 }
             }
             if published {
                 state.hub.radar_changed(&job.viewer);
             }
-            let (delay, misses) = retry(job.misses, ready);
-            state.db.radar_schedule(job, now + delay, misses).await
+            if !local_only && published {
+                let (delay, misses) = retry(job.misses, ready, deferred);
+                state.db.radar_schedule(job, now + delay, misses).await?;
+            }
+            Ok::<_, anyhow::Error>(())
         })
         .await?;
     }
@@ -416,7 +645,7 @@ mod tests {
         };
         let first = state
             .radar
-            .observe(&state, &target, Mode::Copy)
+            .observe(&state, &target, Mode::Copy, false)
             .await
             .unwrap();
         assert_eq!(first.file_count(), 1);
@@ -426,39 +655,217 @@ mod tests {
         target.stream.preferred_audio_lang = Some("ja".into());
         let shared = state
             .radar
-            .observe(&state, &target, Mode::Copy)
+            .observe(&state, &target, Mode::Copy, false)
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&first, &shared));
         target.stream.title = "Another title".into();
         assert!(!first.reusable(&state, &target.stream, &[0], Mode::Copy));
         target.stream.title = "Story".into();
-        state.refresh_radar(None).await;
+        state.refresh_radar_inventory(&["series:4321".into()]).await;
+        let untouched = state
+            .radar
+            .observe(&state, &target, Mode::Copy, false)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &untouched));
+        // The Saved alias can carry a work ID the original request lacks.
+        let watch = Request {
+            media_id: target.stream.media_id.clone(),
+            title: "Story".into(),
+            kind: MediaKind::Movie,
+            mode: Mode::Copy,
+            work_id: None,
+            season: None,
+            episode: None,
+        };
+        let (key, _) = state
+            .db
+            .set_saved(&watch.media_id, watch.kind, &watch.title, Some(42), true)
+            .await
+            .unwrap();
+        assert!(state.db.monitor_title(&key, &watch).await.unwrap());
+        state.refresh_radar_inventory(&["work:42".into()]).await;
+        let local = state
+            .radar
+            .observe(&state, &target, Mode::Copy, true)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &local));
         let fresh = state
             .radar
-            .observe(&state, &target, Mode::Copy)
+            .observe(&state, &target, Mode::Copy, false)
             .await
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &fresh));
+        assert!(!Arc::ptr_eq(&local, &fresh));
+        state.refresh_radar(None).await;
+        assert!(state.radar.observations.lock().unwrap().is_empty());
     }
 
     #[test]
     fn retry_slows_down_after_four_misses_and_recovers() {
-        assert_eq!(retry(0, false), (6 * HOUR, 1));
-        assert_eq!(retry(3, false), (24 * HOUR, 4));
-        assert_eq!(retry(19, true), (6 * HOUR, 0));
+        assert_eq!(retry(0, false, false), (6 * HOUR, 1));
+        assert_eq!(retry(3, false, false), (24 * HOUR, 4));
+        assert_eq!(retry(19, true, false), (6 * HOUR, 0));
+        assert_eq!(retry(3, false, true), (HOUR, 3));
+        assert_eq!(retry(19, true, true), (HOUR, 19));
     }
 
-    #[test]
-    fn resume_stop_and_seek_do_not_consume_an_arrival() {
-        let radar = Worker::default();
-        assert!(!radar.sustained("failed", "A", 500., false));
-        assert!(!radar.sustained("failed", "A", 500., true));
-        assert!(!radar.sustained("ok", "A", 500., false));
-        assert!(!radar.sustained("ok", "A", 990., false));
-        radar.plays.lock().unwrap().get_mut("ok").unwrap().started -= Duration::from_secs(31);
-        assert!(!radar.sustained("ok", "B", 1021., false));
-        assert!(radar.sustained("ok", "A", 1021., false));
-        assert!(!radar.sustained("ok", "A", 1022., false));
+    #[tokio::test]
+    async fn sustained_play_keeps_the_original_arrival_across_refreshes_and_consumes_only_on_success()
+     {
+        use crate::season::radar::tests::brain;
+        use velvet_proto::{
+            profiles::EVERYONE,
+            radar::{Confidence, Mode},
+        };
+        let (_dir, state) = brain().await;
+        let request = Request {
+            media_id: "series:42".into(),
+            title: "Story".into(),
+            kind: MediaKind::Series,
+            mode: Mode::Season,
+            work_id: None,
+            season: Some(2),
+            episode: None,
+        };
+        let mut play = WatchProgress {
+            media_id: request.media_id.clone(),
+            kind: request.kind,
+            title: request.title.clone(),
+            season: request.season,
+            episode: Some(2),
+            position_secs: 500.,
+            duration_secs: None,
+            percent: 0.,
+            watched: false,
+            last_played: Utc::now(),
+        };
+        let (key, _) = state
+            .db
+            .set_saved(&request.media_id, request.kind, &request.title, None, true)
+            .await
+            .unwrap();
+        let ready = Assessment {
+            state: State::Ready,
+            confidence: Confidence::Confirmed,
+            total: 3,
+            found: 3,
+            checked_at: Utc::now().timestamp(),
+            summary: "Ready".into(),
+        };
+        let publish = || async {
+            let watch = state.db.radar_due(0, 1).await.unwrap().remove(0);
+            assert!(
+                state
+                    .db
+                    .radar_publish(&watch, "fire", "en", &ready, None)
+                    .await
+                    .unwrap()
+            );
+        };
+        let advance = |pid: &str| {
+            state
+                .radar
+                .plays
+                .lock()
+                .unwrap()
+                .get_mut(pid)
+                .unwrap()
+                .started -= Duration::from_secs(31);
+        };
+        let eligible = |pid: &str| {
+            state
+                .radar
+                .plays
+                .lock()
+                .unwrap()
+                .get(pid)
+                .is_some_and(|p| p.arrival.is_some())
+        };
+        assert!(state.db.monitor_title(&key, &request).await.unwrap());
+        publish().await;
+        for (pid, season, unit) in [
+            ("other", Some(1), Some(2)),
+            ("outside", Some(2), Some(4)),
+            ("special", Some(2), Some(0)),
+            ("missing", Some(2), None),
+        ] {
+            let wrong = WatchProgress {
+                season,
+                episode: unit,
+                ..play.clone()
+            };
+            state
+                .radar_progress(pid, EVERYONE, &wrong, false)
+                .await
+                .unwrap();
+            assert!(!eligible(pid));
+        }
+        state
+            .radar_progress("bail", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        state
+            .radar_progress("bail", EVERYONE, &play, true)
+            .await
+            .unwrap();
+        assert!(!eligible("bail"));
+        state
+            .radar_progress("old", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        assert!(eligible("old"));
+        state.db.stop_monitor(&key).await.unwrap();
+        assert!(state.db.monitor_title(&key, &request).await.unwrap());
+        publish().await;
+        advance("old");
+        play.position_secs += 31.;
+        state
+            .radar_progress("old", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        assert!(
+            eligible("old"),
+            "a zero-row write must not consume the play"
+        );
+        assert!(state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
+
+        state
+            .radar_progress("ok", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        play.position_secs = 990.;
+        state
+            .radar_progress("ok", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        assert!(eligible("ok"), "a seek is not sustained playback");
+        state.refresh_radar_inventory(&["tv:42".into()]).await;
+        state.reassess_radar(Some(EVERYONE)).await;
+        assert!(!state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
+        advance("ok");
+        play.position_secs += 31.;
+        state
+            .radar_progress("ok", "profile:other", &play, false)
+            .await
+            .unwrap();
+        let other = WatchProgress {
+            episode: Some(1),
+            ..play.clone()
+        };
+        state
+            .radar_progress("ok", EVERYONE, &other, false)
+            .await
+            .unwrap();
+        assert!(eligible("ok"));
+        state
+            .radar_progress("ok", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        assert!(!eligible("ok"));
+        publish().await;
+        assert!(!state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
     }
 }

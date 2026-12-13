@@ -57,6 +57,8 @@ pub struct Assessment {
 pub struct Entry {
     #[serde(flatten)]
     pub request: Request,
+    /// Opaque identifier for this opt-in. Echo it when dismissing an arrival.
+    pub revision: String,
     #[serde(flatten)]
     pub assessment: Assessment,
     pub newly_ready: bool,

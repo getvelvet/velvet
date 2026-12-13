@@ -11,6 +11,308 @@ use velvet_proto::{
     season::{SeasonPlan, SeasonSource},
 };
 
+async fn follow(state: &BrainState, media_id: &str, saved_work: Option<i64>) -> String {
+    let series = media_id.starts_with("series:");
+    let request = Request {
+        media_id: media_id.into(),
+        title: "Story".into(),
+        kind: if series {
+            MediaKind::Series
+        } else {
+            MediaKind::Movie
+        },
+        mode: Mode::Copy,
+        season: series.then_some(1),
+        episode: series.then_some(1),
+        work_id: None,
+    };
+    let (key, _) = state
+        .db
+        .set_saved(media_id, request.kind, &request.title, saved_work, true)
+        .await
+        .unwrap();
+    assert!(state.db.monitor_title(&key, &request).await.unwrap());
+    key
+}
+
+#[tokio::test]
+async fn inventory_sweeps_rotate_without_moving_deadlines_or_displacing_provider_jobs() {
+    let (_dir, state) = brain().await;
+    publish(&state, &[disk(0)]).await;
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    let hot = follow(&state, "movie:4321", None).await;
+    let cold = follow(&state, "movie:50", None).await;
+    let due = follow(&state, "movie:51", None).await;
+    let deadline = Utc::now().timestamp() + 1200;
+    for job in state.db.radar_due(0, 3).await.unwrap() {
+        if job.key != due {
+            assert!(state.db.radar_schedule(&job, deadline, 4).await.unwrap());
+        }
+    }
+    state
+        .refresh_radar_inventory(&[hot.clone(), cold.clone()])
+        .await;
+    worker::tick(&state).await.unwrap();
+    let fingerprint = policy(
+        &state,
+        &preferences(&state, EVERYONE).await.unwrap(),
+        "fire",
+    );
+    let checked = |id: &str| {
+        let id = id.to_owned();
+        let db = &state.db;
+        let policy = &fingerprint;
+        async move {
+            db.radar_entries("fire", policy)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.request.media_id == id)
+                .unwrap()
+                .assessment
+                .checked_at
+                > 0
+        }
+    };
+    assert!(checked(&due).await);
+    assert!(!checked(&hot).await && !checked(&cold).await);
+    worker::tick(&state).await.unwrap();
+    assert!(checked(&hot).await && !checked(&cold).await);
+    state
+        .refresh_radar_inventory(std::slice::from_ref(&hot))
+        .await;
+    worker::tick(&state).await.unwrap();
+    assert!(!checked(&hot).await && checked(&cold).await);
+    worker::tick(&state).await.unwrap();
+    assert!(checked(&hot).await && checked(&cold).await);
+    assert!(
+        state
+            .db
+            .radar_due(deadline - 1, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let jobs = state.db.radar_due(deadline, 10).await.unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|job| job.misses == 4));
+    assert!(
+        state
+            .db
+            .radar_missing(&["fire".into()], deadline - 1, 0, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let samples = state.db.radar_samples("fire", &fingerprint).await.unwrap();
+    assert!(
+        samples.len() <= 1,
+        "local-only checks are not full measurements"
+    );
+}
+
+#[tokio::test]
+async fn registering_and_editing_one_tv_keeps_the_other_approval_hint_and_measurement() {
+    use crate::{ClientAccess, DeviceRegistration};
+    let (_dir, state) = brain().await;
+    publish(&state, &[disk(0)]).await;
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    let key = follow(&state, "movie:4321", None).await;
+    worker::tick(&state).await.unwrap();
+    let prefs = preferences(&state, EVERYONE).await.unwrap();
+    let fire = policy(&state, &prefs, "fire");
+    let hint = |screen: &str, fingerprint: &str| {
+        state
+            .radar
+            .hint(EVERYONE, &key, screen, fingerprint, &request(0))
+            .map(|(_, rev, generation)| (rev, generation))
+    };
+    let original = hint("fire", &fire).unwrap();
+    assert!(matches!(
+        state
+            .register_device(
+                DeviceProfile::fire_tv_aftdct31("den"),
+                None,
+                &ClientAccess::OpenLan
+            )
+            .await
+            .unwrap(),
+        DeviceRegistration::Registered(_)
+    ));
+    assert!(state.db.radar_entries("fire", &fire).await.unwrap()[0].newly_ready);
+    assert_eq!(hint("fire", &fire).as_ref(), Some(&original));
+    worker::tick(&state).await.unwrap();
+    let den = policy(&state, &prefs, "den");
+    assert!(hint("den", &den).is_some());
+    state
+        .update_device_profile(
+            "den",
+            velvet_proto::DeviceProfilePatchRequest {
+                name: Some("Upstairs".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(hint("den", &den).is_none());
+    assert!(!state.db.radar_entries("den", &den).await.unwrap()[0].newly_ready);
+    assert_eq!(hint("fire", &fire).as_ref(), Some(&original));
+    assert!(state.db.radar_entries("fire", &fire).await.unwrap()[0].newly_ready);
+    worker::tick(&state).await.unwrap();
+    assert!(hint("den", &policy(&state, &prefs, "den")).is_some());
+    assert_eq!(hint("fire", &fire).as_ref(), Some(&original));
+    assert_eq!(
+        state.db.radar_samples("fire", &fire).await.unwrap().len(),
+        1
+    );
+    assert!(
+        state
+            .db
+            .radar_due(Utc::now().timestamp(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn paused_inventory_invalidation_is_immediate_coalesced_and_scoped_to_affected_viewers() {
+    let (_dir, state) = brain().await;
+    let (tv, _tv_messages) = state.hub.connect().unwrap();
+    assert!(
+        state
+            .hub
+            .register_device(tv, DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    state.hub.handle_event(tv, velvet_proto::RemoteEvent::DeviceState {
+        device_id: "fire".into(), device_name: "Fire TV".into(), screen: "player".into(),
+        now_playing: Some(serde_json::from_value(json!({
+            "media_id":"movie:4321","title":"Story","position_secs":2.0,"duration_secs":90.0,
+            "paused":false,"stream_badge":"HD"
+        })).unwrap()),
+        telemetry: None,
+    });
+    let other = "profile:morgan";
+    let untouched = "profile:pat";
+    let local = "local:00000000000000000000000000000001";
+    let adapter = "adapter:library:one";
+    for viewer in [EVERYONE, other] {
+        viewer::scope(viewer.to_owned(), async {
+            follow(&state, "series:4321", None).await;
+            follow(&state, "movie:21", Some(42)).await;
+            follow(&state, local, None).await;
+            follow(&state, adapter, None).await;
+            follow(&state, "movie:4321", None).await;
+        })
+        .await;
+    }
+    viewer::scope(untouched.to_owned(), follow(&state, "movie:4321", None)).await;
+    let jobs = state.db.radar_due(0, 20).await.unwrap();
+    assert_eq!(jobs.len(), 11);
+    let ready = Assessment {
+        state: Readiness::Ready,
+        confidence: Confidence::Confirmed,
+        found: 1,
+        total: 1,
+        checked_at: Utc::now().timestamp(),
+        summary: "Ready".into(),
+    };
+    let deadline = Utc::now().timestamp() + 3600;
+    for job in &jobs {
+        assert!(
+            state
+                .db
+                .radar_publish(job, "fire", "en", &ready, None)
+                .await
+                .unwrap()
+        );
+        assert!(state.db.radar_schedule(job, deadline, 3).await.unwrap());
+    }
+    let (_phone, mut messages) = state.hub.connect().unwrap();
+    let _devices = messages.try_recv().unwrap();
+    state
+        .refresh_radar_inventory(&[
+            "tv:4321".into(),
+            "anime:4321".into(),
+            "work:42".into(),
+            local.into(),
+            adapter.into(),
+            "work:42".into(),
+        ])
+        .await;
+    let mut notified = Vec::new();
+    while let Ok(raw) = messages.try_recv() {
+        let event: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(event["type"], "radar_changed");
+        notified.push(event["viewer_id"].as_str().unwrap().to_owned());
+    }
+    notified.sort();
+    assert_eq!(notified, [EVERYONE, other]);
+    assert!(
+        !worker::tick(&state).await.unwrap(),
+        "playback pauses discovery"
+    );
+    assert!(
+        state
+            .db
+            .radar_due(deadline - 1, 20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state
+            .db
+            .radar_missing(&["fire".into()], deadline - 1, 0, 20)
+            .await
+            .unwrap()
+            .len(),
+        8
+    );
+    for viewer in [EVERYONE, other, untouched] {
+        let entries = viewer::scope(viewer.to_owned(), state.db.radar_entries("fire", "en"))
+            .await
+            .unwrap();
+        for entry in entries {
+            assert_eq!(entry.newly_ready, entry.request.media_id == "movie:4321");
+        }
+    }
+    for job in &jobs {
+        let unchanged = job.request.media_id == "movie:4321";
+        assert_eq!(
+            state
+                .db
+                .radar_publish(job, "fire", "en", &ready, None)
+                .await
+                .unwrap(),
+            unchanged
+        );
+    }
+    state.reassess_radar(Some(other)).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&messages.try_recv().unwrap()).unwrap(),
+        json!({"type":"radar_changed","viewer_id":other})
+    );
+    assert!(messages.try_recv().is_err());
+    state.radar.configuration_changed();
+    assert!(!worker::tick(&state).await.unwrap());
+    let mut viewers = Vec::new();
+    while let Ok(raw) = messages.try_recv() {
+        let event: Value = serde_json::from_str(&raw).unwrap();
+        viewers.push(event["viewer_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(viewers, [EVERYONE, other, untouched]);
+}
+
 #[tokio::test]
 async fn opt_in_to_one_movie_publish_by_screen_then_dismiss_refresh_and_unsave() {
     let (_dir, state) = brain().await;
@@ -65,6 +367,17 @@ async fn opt_in_to_one_movie_publish_by_screen_then_dismiss_refresh_and_unsave()
         .unwrap();
     assert_eq!(initial.items.len(), 1);
     assert_eq!(initial.items[0].assessment.state, Readiness::Waiting);
+    let revision = &initial.items[0].revision;
+    assert!(!revision.is_empty());
+    let dismiss = json!({"mode":"dismiss","media_id":title,"revision":revision});
+    assert_eq!(
+        post("radar", dismiss.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
     assert!(!worker::tick(&state).await.unwrap());
     let read = |device: &'static str| {
         let req = get("radar", device);
@@ -86,6 +399,7 @@ async fn opt_in_to_one_movie_publish_by_screen_then_dismiss_refresh_and_unsave()
         "{ready:?}"
     );
     assert!(ready.items[0].newly_ready);
+    assert_eq!(&ready.items[0].revision, revision);
     assert!(!read("cast").await.items[0].newly_ready);
     let no_tv = client
         .get(format!("{base}/radar"))
@@ -148,14 +462,41 @@ async fn opt_in_to_one_movie_publish_by_screen_then_dismiss_refresh_and_unsave()
             .iter()
             .all(|r| r["id"] != "newly_ready_movies")
     );
-    let dismiss = json!({"mode":"dismiss","media_id":title});
-    post("radar", dismiss)
+    assert_eq!(
+        post("radar", json!({"mode":"dismiss","media_id":title}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(
+            "radar",
+            json!({"mode":"dismiss","media_id":title,"revision":"stale"})
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(read("fire").await.items[0].newly_ready);
+    post("radar", dismiss.clone())
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
     assert!(!read("fire").await.items[0].newly_ready);
+    assert_eq!(
+        post("radar", dismiss.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
     state.refresh_radar(None).await;
     assert_eq!(
         read("fire").await.items[0].assessment.state,
@@ -168,6 +509,7 @@ async fn opt_in_to_one_movie_publish_by_screen_then_dismiss_refresh_and_unsave()
         Confidence::Confirmed
     );
     assert!(!refresh.items[0].newly_ready);
+    assert_eq!(&refresh.items[0].revision, revision);
     post("radar", json!({"mode":"stop","media_id":title}))
         .send()
         .await
@@ -182,6 +524,14 @@ async fn opt_in_to_one_movie_publish_by_screen_then_dismiss_refresh_and_unsave()
         .unwrap()
         .error_for_status()
         .unwrap();
+    worker::tick(&state).await.unwrap();
+    let restarted = read("fire").await;
+    assert_ne!(&restarted.items[0].revision, revision);
+    assert_eq!(
+        post("radar", dismiss).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert!(read("fire").await.items[0].newly_ready);
     post(
         "saved",
         json!({"saved":false,"kind":"movie","media_id":title}),
@@ -477,7 +827,7 @@ async fn closed_season_requires_every_file_and_recovers_without_reannouncing_aft
     assert!(
         state
             .db
-            .radar_acknowledge(EVERYONE, &key, None, None, true)
+            .radar_dismiss(EVERYONE, &key, &ready.revision)
             .await
             .unwrap()
     );

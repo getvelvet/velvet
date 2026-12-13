@@ -1411,7 +1411,7 @@ impl BrainState {
             self.hub.register_disconnected_device(effective.clone())
         };
         if changed {
-            self.reassess_radar(None).await;
+            self.reassess_radar_screen(id).await;
         }
         Ok(Ok(registered.then_some(effective)))
     }
@@ -1450,7 +1450,7 @@ impl BrainState {
         let changed = self.hub.device(device_id).and_then(|d| d.profile).as_ref() != Some(&profile);
         self.hub.register_disconnected_device(profile.clone());
         if changed {
-            self.reassess_radar(None).await;
+            self.reassess_radar_screen(device_id).await;
         }
         Ok(Some(profile))
     }

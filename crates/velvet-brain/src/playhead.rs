@@ -782,37 +782,16 @@ pub(crate) async fn progress(
             }
             if changed > 0 {
                 state.hub.broadcast_viewer_progress(&progress, &viewer_id);
-                if let Some(pid) = probe_playback.as_deref()
-                    && state.radar.sustained(
-                        pid,
-                        &viewer_id,
-                        progress.position_secs,
-                        report.playback_stopped,
-                    )
-                {
-                    velvet_db::viewer::scope(viewer_id.clone(), async {
-                        if let Some(key) = state.db.saved_key(&progress.media_id, None) {
-                            match state
-                                .db
-                                .radar_acknowledge(
-                                    &viewer_id,
-                                    &key,
-                                    progress.season,
-                                    progress.episode,
-                                    false,
-                                )
-                                .await
-                            {
-                                Ok(true) => state.hub.radar_changed(&viewer_id),
-                                Ok(false) => {}
-                                Err(error) => {
-                                    tracing::debug!(%error, "could not acknowledge Radar arrival")
-                                }
-                            }
-                        }
-                    })
-                    .await;
-                }
+            }
+            if (changed > 0 || report.playback_stopped)
+                && let Some(pid) = probe_playback.as_deref().map(str::trim)
+                && let Err(error) = velvet_db::viewer::scope(
+                    viewer_id.clone(),
+                    state.radar_progress(pid, &viewer_id, &progress, report.playback_stopped),
+                )
+                .await
+            {
+                tracing::debug!(%error, "could not acknowledge Radar arrival");
             }
             if changed > 0 && household {
                 // Non-blocking opt-in outbound scrobble to Jellyfin/Plex adapters.

@@ -5,6 +5,17 @@ use super::*;
 use serde::Serialize;
 use velvet_proto::radar::Confidence;
 
+/// Partial inventory can still supply a playable copy. It cannot establish
+/// what each matching policy would have found in the full set of sources.
+pub(super) fn sample(
+    active: &Assessment,
+    policies: [Assessment; 3],
+    local_only: bool,
+    deferred: bool,
+) -> Option<[Confidence; 3]> {
+    (!local_only && !deferred && active.total > 0).then(|| policies.map(|p| p.confidence))
+}
+
 #[derive(Default, Serialize)]
 struct Bucket {
     confirmed: u32,
@@ -81,6 +92,22 @@ pub(super) async fn report(State(state): State<Arc<BrainState>>) -> Result<Json<
         bucket.record(sample.complete, sample.matching);
     }
     Ok(Json(result))
+}
+
+#[test]
+fn only_conclusive_full_checks_measure_a_miss() {
+    let active = Assessment {
+        total: 1,
+        ..Default::default()
+    };
+    let policies = std::array::from_fn(|_| active.clone());
+    assert!(sample(&active, policies.clone(), false, true).is_none());
+    assert!(sample(&active, policies.clone(), true, false).is_none());
+    assert!(sample(&Assessment::default(), policies.clone(), false, false).is_none());
+    assert_eq!(
+        sample(&active, policies, false, false),
+        Some([Confidence::Unknown; 3])
+    );
 }
 
 #[test]

@@ -1,7 +1,9 @@
 //! Opt-in requests belong to a viewer. Their results and notification state
 //! are also keyed by the target screen. No playback credentials are persisted.
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use anyhow::Result;
-use turso::Connection;
+use turso::{Connection, Row, Value};
 
 pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -20,8 +22,11 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-use crate::{VelvetDb, viewer};
-use velvet_proto::radar::{Assessment, Confidence, Entry, Request, State};
+use crate::{VelvetDb, canonical_history_key, in_clause, read, viewer};
+use velvet_proto::{
+    MediaKind, WatchProgress,
+    radar::{Assessment, Confidence, Entry, Mode, Request, State},
+};
 
 /// This stays in Brain. Capture all three policies against the same facts.
 /// Older result JSON still decodes and never counts as a measured miss.
@@ -48,12 +53,51 @@ pub struct RadarSample {
 pub const MAX_PER_VIEWER: u32 = 256;
 #[derive(Clone, Debug)]
 pub struct Monitor {
+    /// Local sweep cursor only. Revision and generation fence publications.
+    pub rowid: i64,
     pub viewer: String,
     pub key: String,
     pub revision: String,
     pub request: Request,
     pub misses: u32,
     pub generation: i64,
+}
+
+impl Monitor {
+    fn from_row(row: &Row) -> Result<Self> {
+        Ok(Self {
+            rowid: row.get(0)?,
+            viewer: row.get(1)?,
+            key: row.get(2)?,
+            revision: row.get(3)?,
+            request: serde_json::from_str(&row.get::<String>(4)?)?,
+            misses: row.get::<i64>(5)? as u32,
+            generation: row.get(6)?,
+        })
+    }
+}
+
+/// The same identity test applies to the durable requests and the small
+/// in-memory observation cache, including aliases linked after enrollment.
+pub struct InventoryChanges {
+    keys: HashSet<String>,
+    works: HashSet<i64>,
+}
+
+impl InventoryChanges {
+    pub fn contains(&self, media_id: &str, work_id: Option<i64>) -> bool {
+        self.keys.contains(&canonical_history_key(media_id))
+            || work_id.is_some_and(|id| self.works.contains(&id))
+    }
+}
+
+/// A confirmed arrival observed when this play started. Refreshes may hide
+/// or replace the evidence while playback has the worker paused.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Arrival {
+    viewer: String,
+    key: String,
+    revision: String,
 }
 
 pub(crate) async fn stop(conn: &Connection, id: &str, key: &str) -> Result<()> {
@@ -119,7 +163,7 @@ impl VelvetDb {
         let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
-                "SELECT r.request,s.result,r.acknowledged FROM radar_requests r
+                "SELECT r.request,s.result,r.acknowledged,r.revision FROM radar_requests r
              LEFT JOIN radar_results s ON r.viewer_id=s.viewer_id AND r.title_key=s.title_key
                 AND r.revision=s.revision AND r.generation=s.generation AND s.device_id=?2 AND s.policy=?3
              WHERE r.viewer_id=?1 ORDER BY r.rowid DESC",
@@ -146,6 +190,7 @@ impl VelvetDb {
                 && row.get::<Option<i64>>(2)? == Some(0);
             out.push(Entry {
                 request,
+                revision: row.get(3)?,
                 assessment,
                 newly_ready,
             });
@@ -173,38 +218,94 @@ impl VelvetDb {
         let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
-                "SELECT viewer_id,title_key,revision,request,misses,generation FROM radar_requests
+                "SELECT rowid,viewer_id,title_key,revision,request,misses,generation FROM radar_requests
             WHERE next_at<=?1 ORDER BY next_at,rowid LIMIT ?2",
                 (now, i64::from(limit)),
             )
             .await?;
         let mut batch = Vec::new();
         while let Some(row) = rows.next().await? {
-            batch.push(Monitor {
-                viewer: row.get(0)?,
-                key: row.get(1)?,
-                revision: row.get(2)?,
-                request: serde_json::from_str(&row.get::<String>(3)?)?,
-                misses: row.get::<i64>(4)? as u32,
-                generation: row.get(5)?,
-            });
+            batch.push(Monitor::from_row(&row)?);
         }
         Ok(batch)
     }
 
-    pub async fn radar_schedule(&self, watch: &Monitor, next_at: i64, misses: u32) -> Result<()> {
+    /// Missing results are the durable local queue. A changed title lacks a
+    /// current generation on every screen. A new or changed TV lacks just its
+    /// own result. Rotate past the last job even when a scan keeps touching it.
+    pub async fn radar_missing(
+        &self,
+        screens: &[String],
+        now: i64,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<Monitor>> {
+        if screens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn().await?;
+        let n = screens.len();
+        let sql = format!(
+            "SELECT r.rowid,r.viewer_id,r.title_key,r.revision,r.request,r.misses,r.generation
+             FROM radar_requests r WHERE r.next_at > ?{} AND (
+                SELECT count(*) FROM radar_results s
+                WHERE s.viewer_id=r.viewer_id AND s.title_key=r.title_key AND s.revision=r.revision
+                  AND s.generation=r.generation AND s.device_id {}
+             ) < {n}
+             ORDER BY CASE WHEN r.rowid > ?{} THEN 0 ELSE 1 END,r.rowid LIMIT ?{}",
+            n + 1,
+            in_clause(n),
+            n + 2,
+            n + 3
+        );
+        let mut params: Vec<_> = screens.iter().cloned().map(Value::Text).collect();
+        params.extend([now, after, i64::from(limit)].map(Value::Integer));
+        let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
+        let mut batch = Vec::new();
+        while let Some(row) = rows.next().await? {
+            batch.push(Monitor::from_row(&row)?);
+        }
+        Ok(batch)
+    }
+
+    pub async fn radar_checked_screens(&self, watch: &Monitor) -> Result<HashSet<String>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT device_id FROM radar_results
+             WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND generation=?4",
+                (
+                    watch.viewer.as_str(),
+                    watch.key.as_str(),
+                    watch.revision.as_str(),
+                    watch.generation,
+                ),
+            )
+            .await?;
+        let mut checked = HashSet::new();
+        while let Some(row) = rows.next().await? {
+            checked.insert(row.get(0)?);
+        }
+        Ok(checked)
+    }
+
+    pub async fn radar_schedule(&self, watch: &Monitor, next_at: i64, misses: u32) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
-        conn.execute(
-            "UPDATE radar_requests SET next_at=?1,misses=?2 WHERE revision=?3 AND generation=?4",
-            (
-                next_at,
-                i64::from(misses),
-                watch.revision.as_str(),
-                watch.generation,
-            ),
-        )
-        .await?;
-        Ok(())
+        let count = conn
+            .execute(
+                "UPDATE radar_requests SET next_at=?1,misses=?2 WHERE revision=?3 AND generation=?4
+             AND viewer_id=?5 AND title_key=?6",
+                (
+                    next_at,
+                    i64::from(misses),
+                    watch.revision.as_str(),
+                    watch.generation,
+                    watch.viewer.as_str(),
+                    watch.key.as_str(),
+                ),
+            )
+            .await?;
+        Ok(count == 1)
     }
 
     /// Statistics cover one current observation per title for this viewer
@@ -277,56 +378,115 @@ impl VelvetDb {
         Ok(count == 1)
     }
 
-    /// A definitive provider loss is scoped to the requests that selected
-    /// that source. Never reset other titles' discovery deadlines or dismissals.
-    pub async fn radar_withdraw_source(&self, tag: &str) -> Result<Vec<String>> {
+    /// Withdraw only the matching screen decisions. Missing decisions go
+    /// through the local queue without advancing a provider's retry deadline.
+    pub async fn radar_withdraw_source(&self, tag: &str) -> Result<BTreeSet<String>> {
+        anyhow::ensure!(tag.len() == 64 && tag.bytes().all(|c| c.is_ascii_hexdigit()), "invalid Radar source tag");
         let conn = self.lock_write_conn().await?;
         let mut rows = conn.query(
-            "UPDATE radar_requests SET next_at=0,generation=generation+1
-             WHERE EXISTS (SELECT 1 FROM radar_results s
-                WHERE s.viewer_id=radar_requests.viewer_id AND s.title_key=radar_requests.title_key
-                AND s.revision=radar_requests.revision AND s.generation=radar_requests.generation
-                AND instr(json_extract(s.result,'$.source_tags'),?1)>0)
+            "DELETE FROM radar_results WHERE instr(json_extract(result,'$.source_tags'),?1)>0
              RETURNING viewer_id", (tag,),
         ).await?;
-        let mut viewers = Vec::new();
+        let mut viewers = BTreeSet::new();
         while let Some(row) = rows.next().await? {
-            viewers.push(row.get::<String>(0)?);
+            viewers.insert(row.get::<String>(0)?);
         }
-        viewers.sort_unstable();
-        viewers.dedup();
         Ok(viewers)
     }
 
-    pub async fn radar_acknowledge(
-        &self,
-        id: &str,
-        key: &str,
-        season: Option<u16>,
-        episode: Option<u16>,
-        manual: bool,
-    ) -> Result<bool> {
+    /// A dismiss belongs to the exact request the client saw. Do not read
+    /// the latest revision on its behalf, even if its title is unchanged.
+    pub async fn radar_dismiss(&self, id: &str, key: &str, revision: &str) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
+        let changed = conn
+            .execute(
+                "UPDATE radar_requests SET acknowledged=1
+             WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0
+             AND EXISTS (SELECT 1 FROM radar_results s
+                 WHERE s.viewer_id=?1 AND s.title_key=?2 AND s.revision=?3
+                   AND s.generation=radar_requests.generation
+                   AND json_extract(s.result,'$.state')='ready'
+                   AND json_extract(s.result,'$.confidence')='confirmed')",
+                (id, key, revision),
+            )
+            .await?;
+        Ok(changed == 1)
+    }
+
+    /// Capture a play's eligibility on its first accepted progress. A
+    /// concurrent refresh can already have retired the generation, but
+    /// never use evidence from a different opt-in or a different unit.
+    pub async fn radar_play_arrival(
+        &self,
+        progress: &WatchProgress,
+        fresh_after: i64,
+    ) -> Result<Option<Arrival>> {
+        let id = viewer::current();
+        let Some(key) = self.saved_key(&progress.media_id, None) else {
+            return Ok(None);
+        };
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
-                "SELECT revision,request FROM radar_requests WHERE viewer_id=?1 AND title_key=?2",
-                (id, key),
+                "SELECT r.revision,r.request,s.result FROM radar_requests r
+             JOIN radar_results s ON s.viewer_id=r.viewer_id AND s.title_key=r.title_key
+                AND s.revision=r.revision
+             WHERE r.viewer_id=?1 AND r.title_key=?2 AND r.acknowledged=0
+               AND json_extract(s.result,'$.state')='ready'
+               AND json_extract(s.result,'$.confidence')='confirmed'
+               AND json_extract(s.result,'$.checked_at')>=?3
+             ORDER BY s.generation DESC LIMIT 1",
+                (id.as_str(), key.as_str(), fresh_after),
             )
             .await?;
         let Some(row) = rows.next().await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let req: Request = serde_json::from_str(&row.get::<String>(1)?)?;
-        if !manual
-            && (req.season.is_some_and(|s| Some(s) != season)
-                || req.episode.is_some_and(|e| Some(e) != episode))
-        {
-            return Ok(false);
+        let result: Assessment = serde_json::from_str(&row.get::<String>(2)?)?;
+        let matches = match (req.kind, req.mode) {
+            (MediaKind::Movie, Mode::Copy) => {
+                progress.season.is_none() && progress.episode.is_none()
+            }
+            (MediaKind::Movie, Mode::Season) => false,
+            (_, Mode::Copy) => {
+                req.season.is_some()
+                    && req.season == progress.season
+                    && req.episode.is_some()
+                    && req.episode == progress.episode
+            }
+            (_, Mode::Season) => {
+                req.season.is_some()
+                    && req.season == progress.season
+                    && progress
+                        .episode
+                        .is_some_and(|unit| (1..=result.total).contains(&unit))
+            }
+        };
+        if !matches || req.kind != progress.kind {
+            return Ok(None);
         }
-        let revision = row.get::<String>(0)?;
-        drop(rows);
-        let changed = conn.execute("UPDATE radar_requests SET acknowledged=1 WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0 AND EXISTS (SELECT 1 FROM radar_results WHERE revision=?3 AND generation=radar_requests.generation AND json_extract(result,'$.state')='ready')",(id,key,revision)).await?;
-        Ok(changed != 0)
+        Ok(Some(Arrival {
+            viewer: id,
+            key,
+            revision: row.get(0)?,
+        }))
+    }
+
+    pub async fn radar_acknowledge_play(&self, arrival: &Arrival) -> Result<bool> {
+        let conn = self.lock_write_conn().await?;
+        let changed = conn
+            .execute(
+                "UPDATE radar_requests SET acknowledged=1
+             WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0",
+                (
+                    arrival.viewer.as_str(),
+                    arrival.key.as_str(),
+                    arrival.revision.as_str(),
+                ),
+            )
+            .await?;
+        Ok(changed == 1)
     }
 
     /// Private file hints and provider generations do not survive restart.
@@ -346,20 +506,120 @@ impl VelvetDb {
         Ok(())
     }
 
-    pub async fn wake_radar(&self, viewer: Option<&str>) -> Result<()> {
+    pub async fn wake_radar(&self, viewer: Option<&str>) -> Result<BTreeSet<String>> {
         let conn = self.lock_write_conn().await?;
-        conn.execute("UPDATE radar_requests SET next_at=0,generation=generation+1 WHERE (?1 IS NULL OR viewer_id=?1)", (viewer.map(str::to_owned),)).await?;
-        Ok(())
+        let mut rows = conn
+            .query(
+                "UPDATE radar_requests SET next_at=0,generation=generation+1
+             WHERE (?1 IS NULL OR viewer_id=?1) RETURNING viewer_id",
+                (viewer.map(str::to_owned),),
+            )
+            .await?;
+        let mut viewers = BTreeSet::new();
+        while let Some(row) = rows.next().await? {
+            viewers.insert(row.get(0)?);
+        }
+        Ok(viewers)
+    }
+
+    /// A capability update retires just this screen's assessments. Keep
+    /// their evidence available to an already-started play of this revision.
+    pub async fn wake_radar_screen(&self, screen: &str) -> Result<BTreeSet<String>> {
+        let conn = self.lock_write_conn().await?;
+        let mut rows = conn
+            .query(
+                "UPDATE radar_results SET generation=-1 WHERE device_id=?1 AND generation>=0
+             RETURNING viewer_id",
+                [screen],
+            )
+            .await?;
+        let mut viewers = BTreeSet::new();
+        while let Some(row) = rows.next().await? {
+            viewers.insert(row.get(0)?);
+        }
+        Ok(viewers)
+    }
+
+    /// Match both directions of the Saved alias mapping without a database
+    /// lookup for each file in a potentially very large scan.
+    pub fn radar_inventory_changes(&self, media_ids: &[String]) -> InventoryChanges {
+        let index = read(&self.cache.works);
+        let mut keys = HashSet::new();
+        let mut works = HashSet::new();
+        for id in media_ids {
+            let key = canonical_history_key(id.trim());
+            if let Some(work) = key
+                .strip_prefix("work:")
+                .and_then(|raw| raw.parse::<i64>().ok())
+                .filter(|&n| n > 0)
+                .or_else(|| index.get(&key).map(|w| w.work_id))
+            {
+                works.insert(work);
+                if let Some(alias) = index.key_of(work) {
+                    keys.insert(alias.to_owned());
+                }
+            }
+            keys.insert(key);
+        }
+        InventoryChanges { keys, works }
+    }
+
+    /// Invalidate exactly the affected Saved titles for all viewers. Never
+    /// move their provider deadlines or reset misses on an inventory event.
+    /// Return affected viewers grouped by the actual Saved key.
+    pub async fn wake_radar_inventory(
+        &self,
+        changes: &InventoryChanges,
+    ) -> Result<HashMap<String, HashSet<String>>> {
+        self.write_tx("invalidate changed Radar inventory", async |conn| {
+            let mut rows = conn.query(
+                "SELECT r.viewer_id,r.title_key,r.request,s.work_id FROM radar_requests r
+                 JOIN saved_items s ON s.viewer_id=r.viewer_id AND s.canonical_key=r.title_key",
+                (),
+            ).await?;
+            let mut affected = HashMap::<String, HashSet<String>>::new();
+            while let Some(row) = rows.next().await? {
+                let key: String = row.get(1)?;
+                let request: Request = serde_json::from_str(&row.get::<String>(2)?)?;
+                if changes.contains(&key, row.get(3)?)
+                    || changes.contains(&request.media_id, request.work_id)
+                {
+                    affected.entry(key).or_default().insert(row.get(0)?);
+                }
+            }
+            drop(rows);
+            let mut update = conn.prepare_cached(
+                "UPDATE radar_requests SET generation=generation+1 WHERE viewer_id=?1 AND title_key=?2",
+            ).await?;
+            for (key, viewers) in &affected {
+                for viewer in viewers {
+                    update.execute((viewer.as_str(), key.as_str())).await?;
+                }
+            }
+            Ok(affected)
+        }).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use velvet_proto::{
-        MediaKind,
-        radar::{Confidence, Mode},
-    };
+
+    fn play(request: &Request) -> WatchProgress {
+        WatchProgress {
+            media_id: request.media_id.clone(),
+            title: request.title.clone(),
+            kind: request.kind,
+            season: request.season,
+            episode: request.episode,
+            position_secs: 30.,
+            duration_secs: None,
+            percent: 0.,
+            watched: false,
+            last_played: chrono::Utc::now(),
+        }
+    }
+
     #[tokio::test]
     async fn supplier_loss_clears_only_the_monitors_using_that_copy() {
         let dir = std::env::temp_dir().join(format!("velvet-loss-{}", uuid::Uuid::new_v4()));
@@ -377,6 +637,7 @@ mod tests {
             let job = db.radar_due(500,10).await.unwrap().pop().unwrap();
             assert_eq!(job.key, key);
             assert!(db.radar_publish_with_sources(&job, "tv", "en", &result, None, tag.into_iter().collect()).await.unwrap());
+            assert!(db.radar_publish(&job, "other", "en", &result, None).await.unwrap());
             db.radar_schedule(&job, 3600, 0).await.unwrap();
         }
         assert!(db.radar_withdraw_source(&"c".repeat(64)).await.unwrap().is_empty());
@@ -384,9 +645,11 @@ mod tests {
         let entries = db.radar_entries("tv","en").await.unwrap();
         assert!(entries.iter().all(|e| e.newly_ready));
         assert!(!serde_json::to_string(&entries).unwrap().contains(&lost));
-        assert_eq!(db.radar_withdraw_source(&lost).await.unwrap(), vec![viewer::current()]);
+        assert_eq!(db.radar_withdraw_source(&lost).await.unwrap(), BTreeSet::from([viewer::current()]));
         assert!(db.radar_withdraw_source(&lost).await.unwrap().is_empty());
-        let jobs = db.radar_due(500,10).await.unwrap();
+        assert!(db.radar_due(500,10).await.unwrap().is_empty());
+        assert!(db.radar_entries("other","en").await.unwrap().iter().all(|e|e.newly_ready));
+        let jobs = db.radar_missing(&["tv".into()],500,0,10).await.unwrap();
         assert_eq!(jobs.len(),1);
         assert_eq!(jobs[0].request.media_id,"movie:1");
         let entries = db.radar_entries("tv","en").await.unwrap();
@@ -452,13 +715,17 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        db.radar_acknowledge(&job.viewer, &key, Some(2), Some(4), false)
-            .await
-            .unwrap();
+        let mut progress = play(&request);
+        progress.episode = Some(4);
+        assert!(db.radar_play_arrival(&progress, 0).await.unwrap().is_none());
+        progress.episode = Some(3);
+        progress.season = Some(3);
+        assert!(db.radar_play_arrival(&progress, 0).await.unwrap().is_none());
         assert!(db.radar_entries("living", "en").await.unwrap()[0].newly_ready);
-        db.radar_acknowledge(&job.viewer, &key, Some(2), Some(3), false)
-            .await
-            .unwrap();
+        progress.season = Some(2);
+        let arrival = db.radar_play_arrival(&progress, 0).await.unwrap().unwrap();
+        assert!(db.radar_acknowledge_play(&arrival).await.unwrap());
+        assert!(!db.radar_acknowledge_play(&arrival).await.unwrap());
         drop(db);
         let db = VelvetDb::open(&path).await.unwrap();
         db.recheck_ready_after_restart().await.unwrap();
@@ -501,6 +768,50 @@ mod tests {
                 .unwrap()
         );
         let fresh = db.radar_due(0, 1).await.unwrap().remove(0);
+        assert!(
+            db.radar_publish(&fresh, "living", "en", &result, None)
+                .await
+                .unwrap()
+        );
+        assert!(!db.radar_acknowledge_play(&arrival).await.unwrap());
+        assert!(
+            !db.radar_dismiss(&fresh.viewer, &key, &job.revision)
+                .await
+                .unwrap()
+        );
+        assert!(db.radar_entries("living", "en").await.unwrap()[0].newly_ready);
+        let replacement = Request {
+            episode: Some(4),
+            ..request.clone()
+        };
+        assert!(db.monitor_title(&key, &replacement).await.unwrap());
+        let replaced = db.radar_due(0, 1).await.unwrap().remove(0);
+        assert_ne!(replaced.revision, fresh.revision);
+        assert!(
+            db.radar_publish(&replaced, "living", "en", &result, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.radar_dismiss(&fresh.viewer, &key, &fresh.revision)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.radar_dismiss(&replaced.viewer, &key, &replaced.revision)
+                .await
+                .unwrap()
+        );
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        db.recheck_ready_after_restart().await.unwrap();
+        let fresh = db.radar_due(0, 1).await.unwrap().remove(0);
+        assert!(
+            db.radar_publish(&fresh, "living", "en", &result, None)
+                .await
+                .unwrap()
+        );
+        assert!(!db.radar_entries("living", "en").await.unwrap()[0].newly_ready);
         db.set_saved(&request.media_id, request.kind, &request.title, None, false)
             .await
             .unwrap();

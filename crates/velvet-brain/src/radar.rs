@@ -44,6 +44,7 @@ enum Action {
 struct Change {
     mode: Action,
     media_id: String,
+    revision: Option<String>,
     kind: Option<MediaKind>,
     #[serde(default)]
     title: String,
@@ -94,11 +95,22 @@ async fn update(
             state.radar.discard(&viewer::current(), &key);
         }
         Action::Dismiss => {
-            state
+            let revision = change
+                .revision
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| bad("dismiss requires a Radar revision"))?;
+            if !state
                 .db
-                .radar_acknowledge(&actor, &key, None, None, true)
+                .radar_dismiss(&actor, &key, revision)
                 .await
-                .map_err(storage)?;
+                .map_err(storage)?
+            {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "this arrival has changed or was already dismissed",
+                ));
+            }
         }
         Action::Copy | Action::Season => {
             let kind = change
