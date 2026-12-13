@@ -14625,6 +14625,8 @@
   }
 
   function pauseVideo({ report = true } = {}) {
+    // Stop may land between two timeupdate events.
+    if (watchMedia) sampleWatchTime(watchMedia);
     setPlayIntent(false);
     if (watchMedia?.resuming) watchMedia.resuming.autoplay = false;
     // Only a playing video fires "pause"; a stale flag would swallow the next real report.

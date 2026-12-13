@@ -5399,7 +5399,8 @@ class MainActivity :
         if (MediaIds.normalize(context.mediaId) != MediaIds.normalize(mediaId)) return
 
         val snap = playback.snapshot()
-        // A forced mark replaces the usual closing report when Play Next succeeds.
+        // Mark the requested episode now. Its final report will include
+        // any additional viewing while the successor is opening.
         playback.watchedForOutcome(SystemClock.elapsedRealtime(), active)
         forcedWatchedSession = active
         reportProgress(
@@ -5897,8 +5898,11 @@ class MainActivity :
         resetPlaybackInfo()
         val wasForcedWatched = session === forcedWatchedSession
         forcedWatchedSession = null
-        if (session.viewer?.guest == true || ended || (firstFrameRendered && !wasForcedWatched)) {
-            reportProgress(session, positionSecs, durationSecs, ended, refreshAfter = true, forceWatched = ended, playbackStopped = true)
+        if (session.viewer?.guest == true || ended || firstFrameRendered || wasForcedWatched) {
+            reportProgress(
+                session, positionSecs, durationSecs, ended, refreshAfter = true,
+                forceWatched = ended || wasForcedWatched, playbackStopped = true,
+            )
         }
         val queue = playbackQueue
         if (ended && queue != null) {
@@ -6054,7 +6058,7 @@ class MainActivity :
         durationSecs: Double,
         ended: Boolean = false,
         refreshAfter: Boolean = false,
-        forceWatched: Boolean = false,
+        forceWatched: Boolean = session === forcedWatchedSession,
         playbackStopped: Boolean = false,
     ) {
         if (!owns(session)) return

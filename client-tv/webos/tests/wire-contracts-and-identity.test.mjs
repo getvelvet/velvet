@@ -174,9 +174,12 @@ test("Radar sees actual LG playback time rather than the resumed position or a p
   assert.deepEqual(reports.map(r => r.watched_secs), [15, 27, 27]);
   assert.equal(reports.at(-1).position_secs, 757);
   video.paused = false;
-  advance(4);
-  player._reportProgress(true, false);
-  assert.equal(reports.at(-1).watched_secs, 31);
+  advance(2);
+  video.currentTime += 0.875;
+  handlers.timeupdate();
+  video.currentTime += 0.1875;
+  player.stop();
+  assert.equal(reports.at(-1).watched_secs, 30.0625);
 });
 
 // ---------------- D4-04 (WS wire contracts) ----------------

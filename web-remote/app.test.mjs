@@ -923,7 +923,7 @@ async function caught(routes, options) {
 
 test("Watch Here measures active time for Radar across Catch, pause, seek and resume", async () => {
   let now = 0;
-  const { video, sent } = await caught(catchRoutes(), { globals: { performance: { now: () => now } } });
+  const { video, sent, remote } = await caught(catchRoutes(), { globals: { performance: { now: () => now } } });
   const play = seconds => {
     video.paused = false;
     video.dispatch("playing");
@@ -945,9 +945,17 @@ test("Watch Here measures active time for Radar across Catch, pause, seek and re
   video.dispatch("seeking");
   video.dispatch("seeked");
   video.dispatch("timeupdate");
-  play(4);
+  play(2);
+  video.paused = false;
+  video.dispatch("playing");
+  video.currentTime += 0.875;
+  now += 875;
+  video.dispatch("timeupdate");
+  video.currentTime += 0.1875;
+  now += 187.5;
+  remote.elementById("watch-stop").dispatch("click");
   await settle();
-  assert.equal(report().watched_secs, 31);
+  assert.equal(report().watched_secs, 30.0625);
 });
 
 test("Watch here: the row tells the truth, buffers at pos−5s and pauses the TV only after the phone's first frame", async () => {

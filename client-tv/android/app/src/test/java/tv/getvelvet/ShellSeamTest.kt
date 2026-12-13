@@ -574,13 +574,7 @@ class ShellSeamTest {
         assertNull(session.context?.item?.optJSONObject("progress"))
     }
 
-    @Test
-    fun progressKeepsCountingAfterOneSuccessfulOutcomeAndIncludesTheLastPartialTick() {
-        val room = withProfiles()
-        playStreamReply = {
-            json("""{"url":"${server.url("/movie.mp4")}","playback_id":"episode-five","lease_id":"reserve"}""")
-        }
-        playEpisode()
+    private fun withProgressClock(run: ((Long) -> Unit) -> Unit) {
         // Keep the real registered item, but drive its clock without a codec or network video.
         val original = exoPlayer
         var positionMs = 40_000L
@@ -600,6 +594,60 @@ class ShellSeamTest {
                 positionMs += ms
                 org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(ms))
             }
+            run(::advance)
+        } finally {
+            field.set(playback, original)
+        }
+    }
+
+    @Test
+    fun advancingAnEpisodeKeepsTheMarkAndCreditsViewingWhileResolving() {
+        val room = withProfiles()
+        playStreamReply = {
+            json("""{"url":"${server.url("/movie.mp4")}","playback_id":"episode-five","lease_id":"reserve"}""")
+        }
+        knownSuccessor()
+        playEpisode()
+        awaitKnownSuccessor()
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        fun reports() = room.log.filter { it.route == "POST /api/v1/progress" }.map { JSONObject(it.body) }
+            .filter { it.optString("playback_id") == "episode-five" }
+        try {
+            withProgressClock { advance ->
+                repeat(6) { tick ->
+                    if (tick > 0) advance(5_000)
+                    activity.onPlaybackChanged()
+                    shadowOf(Looper.getMainLooper()).idle()
+                }
+                advance(4_000)
+                command(bingeNext(6))
+                await("outgoing episode marked at 29 seconds") { reports().any { it.optBoolean("watched") } }
+                advance(3_000)
+                release.countDown()
+                await("next episode adopted") { playback.session?.context?.episode == 6 }
+                await("terminal progress retained") { reports().any { it.optBoolean("playback_stopped") } }
+            }
+        } finally {
+            release.countDown()
+        }
+        val marked = reports().filter { it.getBoolean("watched") }.sortedBy { it.getLong("event_seq") }
+        assertEquals(29.0, marked.first().getDouble("watched_secs"), 0.01)
+        assertEquals(32.0, marked.last().getDouble("watched_secs"), 0.01)
+        assertTrue(marked.last().getBoolean("playback_stopped"))
+    }
+
+    @Test
+    fun progressKeepsCountingAfterOneSuccessfulOutcomeAndIncludesTheLastPartialTick() {
+        val room = withProfiles()
+        playStreamReply = {
+            json("""{"url":"${server.url("/movie.mp4")}","playback_id":"episode-five","lease_id":"reserve"}""")
+        }
+        playEpisode()
+        withProgressClock { advance ->
             repeat(10) { tick ->
                 if (tick > 0) advance(5_000)
                 activity.onPlaybackChanged()
@@ -607,8 +655,6 @@ class ShellSeamTest {
             }
             advance(500)
             playback.stop()
-        } finally {
-            field.set(playback, original)
         }
 
         fun bodies(route: String) = room.log.filter { it.route == "POST /api/v1/$route" }.map { JSONObject(it.body) }

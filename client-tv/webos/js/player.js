@@ -197,14 +197,8 @@
       if (!self.active) return;
       var t = isFinite(v.currentTime) ? v.currentTime : 0;
       var dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
-      if (!v.paused && !v.seeking && !self.buffering) {
-        var delta = t - self._lastTickPos;
-        if (delta > 0 && delta <= 5.0) {
-          self._sustainedSecs += delta;
-        }
-        self._maybeReportOkOutcome(dur);
-      }
-      self._lastTickPos = t;
+      self._samplePlaybackTime(t);
+      if (!v.paused && !v.seeking && !self.buffering) self._maybeReportOkOutcome(dur);
       self._syncCoreClock();
       if (self.captions) {
         self.captions.renderAt(t);
@@ -258,6 +252,17 @@
       self.onStateChange({ error: "Playback could not start on this TV" });
       self.stop(false);
     });
+  };
+
+  // A Stop or Pause can fall between timeupdate events. Move the
+  // baseline on every sample so a final tick can only be counted once.
+  StarfishPlayer.prototype._samplePlaybackTime = function (position) {
+    var v = this.video;
+    var delta = position - this._lastTickPos;
+    this._lastTickPos = position;
+    if (this.active && !v.paused && !v.seeking && !this.buffering && delta > 0 && delta <= 5) {
+      this._sustainedSecs += delta;
+    }
   };
 
   StarfishPlayer.prototype._maybeReportOkOutcome = function (dur) {
@@ -723,7 +728,10 @@
 
   StarfishPlayer.prototype.pause = function () {
     if (!this.active || !this.video) return;
-    if (!this.video.paused) this.video.pause();
+    if (!this.video.paused) {
+      this._samplePlaybackTime(this.video.currentTime);
+      this.video.pause();
+    }
     this._syncCoreClock();
   };
 
@@ -763,6 +771,7 @@
     if (!this.mediaId || !this.video || this.yielded) return;
     var pos = isFinite(this.video.currentTime) ? this.video.currentTime : 0;
     var dur = isFinite(this.video.duration) && this.video.duration > 0 ? this.video.duration : null;
+    this._samplePlaybackTime(pos);
     // Never clobber an existing bookmark with 0s on error or immediate exit
     var guest = this.viewer && this.viewer.id === "guest";
     if (!guest && !force && pos < 5.0) return;
