@@ -755,6 +755,7 @@ pub(crate) async fn reconcile_links(
                 .preflight
                 .forget_native_numbering(changes.as_ref().ok());
             state.watch.forget_candidates(changes.as_ref().ok());
+            state.seasons.forget_numbering(changes.as_ref().ok());
         }
         Ok(_) => {}
         Err(err) => tracing::debug!(tmdb_id, error = %err, "crosswalk alias write failed"),

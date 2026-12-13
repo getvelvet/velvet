@@ -391,6 +391,7 @@ struct Proof {
 /// response cache, just like a season offer. It cannot bind or learn a pin.
 pub(crate) struct ExactOffer {
     viewer: String,
+    media: String,
     key: String,
     pack: Pack,
     until: Instant,
@@ -428,6 +429,8 @@ impl ExactOffer {
 /// supplier, including when there is no published offer to revoke yet.
 pub(crate) struct ExactCheck {
     viewer: String,
+    media: String,
+    work: Option<i64>,
     packs: Mutex<HashSet<Pack>>,
 }
 
@@ -495,6 +498,7 @@ impl Plays {
 impl Seasons {
     pub(crate) fn begin_exact(
         &self,
+        request: &StreamResolveRequest,
         response: &StreamResolveResponse,
         generation: u64,
     ) -> Arc<ExactCheck> {
@@ -513,10 +517,29 @@ impl Seasons {
             .collect();
         let check = Arc::new(ExactCheck {
             viewer: velvet_db::viewer::current(),
+            media: request.media_id.clone(),
+            work: request.work_id,
             packs: Mutex::new(packs),
         });
         checking.push(Arc::downgrade(&check));
         check
+    }
+
+    /// A reassigned cour can change the meaning of the same episode
+    /// coordinates. A queued selection must be resolved against the new map.
+    pub(crate) fn forget_numbering(&self, changes: Option<&velvet_db::radar::InventoryChanges>) {
+        let unaffected = |media: &str, work| changes.is_some_and(|c| !c.contains(media, work));
+        self.plays.prune_checks(|c, _| unaffected(&c.media, c.work));
+        self.plays
+            .exact
+            .lock()
+            .unwrap()
+            .retain(|o| unaffected(&o.media, o.work));
+        self.plays
+            .offers
+            .lock()
+            .unwrap()
+            .retain(|(_, _, o)| unaffected(&o.target.media, o.target.work));
     }
 
     pub(crate) fn forget_exact(&self, viewer: &str) {
@@ -605,12 +628,17 @@ impl Seasons {
         // Withdrawal prunes pending checks before taking the offer lock.
         // Either it rejects this insertion, or it removes the inserted row.
         let mut offers = self.plays.exact.lock().unwrap();
-        if check.viewer != viewer || !check.packs.lock().unwrap().contains(&pack) {
+        if check.viewer != viewer
+            || check.media != request.media_id
+            || check.work != request.work_id
+            || !check.packs.lock().unwrap().contains(&pack)
+        {
             return;
         }
         offers.retain(|e| e.viewer != viewer || e.key != key);
         offers.push_front(Arc::new(ExactOffer {
             viewer,
+            media: request.media_id.clone(),
             key,
             pack,
             until: Instant::now() + TTL,

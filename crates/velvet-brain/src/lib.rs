@@ -2678,7 +2678,7 @@ impl BrainState {
         let profile = profile.as_ref().filter(|_| planning != season::Mode::Off);
         let exact = profile
             .filter(|p| p.source_matching == velvet_proto::profiles::SourceMatching::Exact)
-            .map(|_| self.seasons.begin_exact(&response, generation));
+            .map(|_| self.seasons.begin_exact(&request, &response, generation));
         let inspected = if planning != season::Mode::Off
             && let Some(context) = &context
         {

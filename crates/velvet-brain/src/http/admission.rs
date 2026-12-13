@@ -508,7 +508,7 @@ mod tests {
     ) {
         let generation = state.plugins.provider_generation();
         let c = response.auto_play.as_ref().unwrap();
-        let begin = || state.seasons.begin_exact(response, generation);
+        let begin = || state.seasons.begin_exact(req, response, generation);
         let remember = |check| {
             state
                 .seasons
@@ -622,6 +622,30 @@ mod tests {
         let fresh = begin();
         remember(&fresh);
         assert!(play().await.is_ok());
+        if path.is_some() {
+            let unrelated = state
+                .db
+                .radar_inventory_changes(&["series:789".into()])
+                .await
+                .unwrap();
+            state.seasons.forget_numbering(Some(&unrelated));
+            assert!(play().await.is_ok());
+            let changed = state
+                .db
+                .radar_inventory_changes(std::slice::from_ref(&req.media_id))
+                .await
+                .unwrap();
+            state.seasons.forget_numbering(Some(&changed));
+            remember(&fresh);
+            assert!(
+                play()
+                    .await
+                    .is_err_and(|e| e.status() == axum::http::StatusCode::CONFLICT)
+            );
+            let corrected = begin();
+            remember(&corrected);
+            assert!(play().await.is_ok());
+        }
         state.seasons.forget_exact(&velvet_db::viewer::current());
         assert!(
             play()
