@@ -232,10 +232,13 @@ impl Worker {
     /// A report may change the decoder veto after the outcome read, even
     /// before this screen has its first result to withdraw. Reuse discovery
     /// and repeat only the local assessment if publication lost that race.
-    async fn evaluate_for_publication(
+    async fn evaluate_for_publication<F>(
         &self,
-        evaluate: impl AsyncFn() -> Result<evidence::Evaluation>,
-    ) -> Result<(evidence::Evaluation, tokio::sync::MutexGuard<'_, ()>)> {
+        evaluate: impl Fn() -> F,
+    ) -> Result<(evidence::Evaluation, tokio::sync::MutexGuard<'_, ()>)>
+    where
+        F: Future<Output = Result<evidence::Evaluation>>,
+    {
         loop {
             let before = self.epoch();
             let decision = evaluate().await?;
@@ -898,16 +901,16 @@ async fn check(
                     match (&mut stream, &observation) {
                         (Some(stream), Some(observation)) => {
                             stream.device_id = Some(screen.clone());
+                            let stream = &*stream;
                             let (decision, guard) = state
                                 .radar
-                                .evaluate_for_publication(async || {
+                                .evaluate_for_publication(|| {
                                     evidence::evaluate(
                                         state,
                                         observation,
                                         stream,
                                         prefs.source_matching,
                                     )
-                                    .await
                                 })
                                 .await?;
                             let evidence::Evaluation {
@@ -1023,7 +1026,7 @@ mod tests {
             let first = AtomicBool::new(true);
             let (decision, _guard) = state
                 .radar
-                .evaluate_for_publication(async || {
+                .evaluate_for_publication(|| async {
                     let decision =
                         evidence::evaluate(&state, &obs, &movie, SourceMatching::Exact).await?;
                     if first.swap(false, Ordering::Relaxed) {
