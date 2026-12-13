@@ -836,7 +836,6 @@ async fn pairing_exchange(
 #[derive(PartialEq, Eq)]
 pub(crate) struct HomeCacheKey {
     radar_epoch: u64,
-    minute: i64,
     provider_generation: u64,
     viewer: String,
     device: Option<String>,
@@ -866,9 +865,9 @@ async fn home(
         .await
         .ok()
         .flatten()
-        .map(|revision| HomeCacheKey {
-            radar_epoch: state.radar.epoch(),
-            minute: chrono::Utc::now().timestamp() / 60,
+        .zip(state.radar.home_epoch(chrono::Utc::now().timestamp()))
+        .map(|(revision, radar_epoch)| HomeCacheKey {
+            radar_epoch,
             provider_generation: state.plugins.provider_generation(),
             viewer: velvet_db::viewer::current(),
             device: crate::profiles::current_device(),
@@ -896,6 +895,7 @@ async fn home(
     if payload.size() <= payload::CACHE_BYTES
         && state.db.committed_revision().await.ok().flatten() == Some(key.revision)
         && air_revision() == key.air_revision
+        && state.radar.home_epoch(chrono::Utc::now().timestamp()) == Some(key.radar_epoch)
     {
         *state.home_payload.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, payload));
     }

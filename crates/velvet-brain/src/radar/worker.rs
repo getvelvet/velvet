@@ -89,6 +89,8 @@ struct Play {
     kind: MediaKind,
     started: Instant,
     initial: f64,
+    last_position: f64,
+    last_elapsed: Duration,
     arrival: Option<Arrival>,
 }
 
@@ -96,13 +98,19 @@ impl Play {
     /// Never infer a sustained start from a single seek or resume offset.
     fn sustained(&mut self, progress: &WatchProgress) -> bool {
         let elapsed = self.started.elapsed();
-        let delta = progress.position_secs - self.initial;
-        if delta < 0. || delta > elapsed.as_secs_f64() * 3. + 10. {
+        // Check each advance, including a final Stop. Pauses since the
+        // baseline must not buy credit for a later seek.
+        let step = progress.position_secs - self.last_position;
+        let interval = elapsed.saturating_sub(self.last_elapsed);
+        self.last_position = progress.position_secs;
+        if step < 0. || step > interval.as_secs_f64() * 3. + 10. {
             self.started = Instant::now();
             self.initial = progress.position_secs;
+            self.last_elapsed = Duration::ZERO;
             return false;
         }
-        elapsed >= MIN_PLAY && delta >= MIN_PLAY.as_secs_f64()
+        self.last_elapsed = elapsed;
+        elapsed >= MIN_PLAY && progress.position_secs - self.initial >= MIN_PLAY.as_secs_f64()
     }
 }
 
@@ -227,8 +235,20 @@ impl Worker {
             kind: progress.kind,
             started: Instant::now(),
             initial: progress.position_secs,
+            last_position: progress.position_secs,
+            last_elapsed: Duration::ZERO,
             arrival,
         });
+    }
+
+    /// A Home read may precede the worker's expiry event while a scan is
+    /// in flight. Never serve (or store) a snapshot past the first deadline.
+    pub(crate) fn home_epoch(&self, now: i64) -> Option<u64> {
+        let expires = self.expires.lock().unwrap();
+        if expires.first_key_value().is_some_and(|(&at, _)| at <= now) {
+            return None;
+        }
+        Some(self.epoch())
     }
 
     fn expired_viewers(&self, now: i64) -> BTreeSet<String> {
@@ -236,6 +256,10 @@ impl Worker {
         let mut changed = BTreeSet::new();
         while expires.first_key_value().is_some_and(|(&at, _)| at <= now) {
             changed.append(&mut expires.pop_first().unwrap().1);
+        }
+        if !changed.is_empty() {
+            // An expired arrival changes Home without a database commit.
+            self.epoch.fetch_add(1, Ordering::AcqRel);
         }
         changed
     }
@@ -708,7 +732,9 @@ async fn check(
         ),
         Err(_) => None,
     };
-    let deferred = observation.as_ref().is_some_and(|obs| obs.deferred());
+    // A schedule that could not be resolved (including a metadata outage)
+    // is not a completed source search and must not advance miss backoff.
+    let deferred = observation.as_ref().is_none_or(|obs| obs.deferred());
     let observed = observation
         .as_ref()
         .map(|obs| obs.source_tags())
@@ -1192,6 +1218,35 @@ mod tests {
         state.db.stop_monitor(&key).await.unwrap();
         assert!(state.db.monitor_title(&key, &request).await.unwrap());
         publish().await;
+        play.position_secs = 15.;
+        state
+            .radar_progress("seek", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        advance("seek");
+        play.position_secs = 25.;
+        state
+            .radar_progress("seek", EVERYONE, &play, false)
+            .await
+            .unwrap();
+        state
+            .radar
+            .plays
+            .lock()
+            .unwrap()
+            .get_mut("seek")
+            .unwrap()
+            .started -= Duration::from_secs(1);
+        play.position_secs = 55.;
+        state
+            .radar_progress("seek", EVERYONE, &play, true)
+            .await
+            .unwrap();
+        assert!(
+            state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready,
+            "a terminal seek after a pause cannot acknowledge a release"
+        );
+
         for position in [15., 30., 40.] {
             play.position_secs = position;
             if let Some(p) = state.radar.plays.lock().unwrap().get_mut("terminal") {

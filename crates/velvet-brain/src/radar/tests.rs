@@ -36,6 +36,27 @@ async fn follow(state: &BrainState, media_id: &str, saved_work: Option<i64>) -> 
 }
 
 #[tokio::test]
+async fn unresolved_episode_metadata_is_not_a_fourth_source_miss() {
+    let (_dir, state) = brain().await;
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    follow(&state, "series:4321", None).await;
+    let job = state.db.radar_due(0, 1).await.unwrap().remove(0);
+    assert!(state.db.radar_schedule(&job, 0, 3).await.unwrap());
+    worker::tick(&state).await.unwrap();
+    let due = state
+        .db
+        .radar_due(Utc::now().timestamp() + 3600, 1)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].misses, 3);
+}
+
+#[tokio::test]
 async fn inventory_sweeps_rotate_without_moving_deadlines_or_displacing_provider_jobs() {
     let (_dir, state) = brain().await;
     publish(&state, &[disk(0)]).await;
@@ -245,12 +266,24 @@ async fn paused_inventory_invalidation_is_immediate_coalesced_and_scoped_to_affe
         checked_at: Utc::now().timestamp() - worker::FRESH - 1,
         ..ready.clone()
     };
+    let expires_at = expired.checked_at + worker::FRESH + 1;
     for screen in ["fire", "den"] {
         state
             .radar
             .record(&jobs[0], screen, "en".into(), &expired, Vec::new());
     }
+    let cached = state.radar.home_epoch(expires_at - 1).unwrap();
+    assert_eq!(
+        state.radar.home_epoch(expires_at),
+        None,
+        "bypass stale Home even before the tick"
+    );
     assert!(!worker::tick(&state).await.unwrap());
+    assert_ne!(
+        state.radar.home_epoch(expires_at).unwrap(),
+        cached,
+        "a same-minute refresh must miss the old Home cache"
+    );
     let event: Value = serde_json::from_str(&messages.try_recv().unwrap()).unwrap();
     assert_eq!(
         event,
