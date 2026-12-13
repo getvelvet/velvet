@@ -121,7 +121,21 @@ pub(crate) struct Hint {
     bytes: u64,
 }
 
+/// Only an equality token goes into a stored assessment. This lets a
+/// definitive loss retire a selection even after the bounded plan cache
+/// evicts it. File paths, provider names and torrent ids stay out of it.
+pub(crate) fn source_tag(provider: &str, hash: &str) -> String {
+    crate::sha256_hex(format!("radar-source-v1\0{provider}\0{hash}").as_bytes())
+}
+
 impl Hint {
+    pub(crate) fn source_tag(&self) -> Option<String> {
+        match &self.origin {
+            Origin::Torrent { provider, .. } => Some(source_tag(provider, &self.hash)),
+            Origin::Owned { .. } => None,
+        }
+    }
+
     /// A cache miss invalidates every file in this supplier's torrent.
     /// The loss path supplies the canonical hash, just like inventory.
     pub(crate) fn uses_source(&self, provider: &str, hash: &str) -> bool {

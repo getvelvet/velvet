@@ -31,6 +31,10 @@ struct StoredAssessment {
     result: Assessment,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     matching: Option<[Confidence; 3]>,
+    /// Private equality tokens used to withdraw vanished provider files even
+    /// after Brain evicts the corresponding in-memory playback hints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_tags: Vec<String>,
 }
 
 pub struct RadarSample {
@@ -239,6 +243,18 @@ impl VelvetDb {
         result: &Assessment,
         matching: Option<[Confidence; 3]>,
     ) -> Result<bool> {
+        self.radar_publish_with_sources(watch, screen, policy, result, matching, Vec::new()).await
+    }
+
+    pub async fn radar_publish_with_sources(
+        &self,
+        watch: &Monitor,
+        screen: &str,
+        policy: &str,
+        result: &Assessment,
+        matching: Option<[Confidence; 3]>,
+        source_tags: Vec<String>,
+    ) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
         let count = conn
             .execute(
@@ -253,12 +269,33 @@ impl VelvetDb {
                     watch.revision.as_str(),
                     screen,
                     policy,
-                    serde_json::to_string(&StoredAssessment{result:result.clone(),matching})?,
+                    serde_json::to_string(&StoredAssessment{result:result.clone(),matching,source_tags})?,
                     watch.generation,
                 ),
             )
             .await?;
         Ok(count == 1)
+    }
+
+    /// A definitive provider loss is scoped to the requests that selected
+    /// that source. Never reset other titles' discovery deadlines or dismissals.
+    pub async fn radar_withdraw_source(&self, tag: &str) -> Result<Vec<String>> {
+        let conn = self.lock_write_conn().await?;
+        let mut rows = conn.query(
+            "UPDATE radar_requests SET next_at=0,generation=generation+1
+             WHERE EXISTS (SELECT 1 FROM radar_results s
+                WHERE s.viewer_id=radar_requests.viewer_id AND s.title_key=radar_requests.title_key
+                AND s.revision=radar_requests.revision AND s.generation=radar_requests.generation
+                AND instr(json_extract(s.result,'$.source_tags'),?1)>0)
+             RETURNING viewer_id", (tag,),
+        ).await?;
+        let mut viewers = Vec::new();
+        while let Some(row) = rows.next().await? {
+            viewers.push(row.get::<String>(0)?);
+        }
+        viewers.sort_unstable();
+        viewers.dedup();
+        Ok(viewers)
     }
 
     pub async fn radar_acknowledge(
@@ -323,6 +360,43 @@ mod tests {
         MediaKind,
         radar::{Confidence, Mode},
     };
+    #[tokio::test]
+    async fn supplier_loss_clears_only_the_monitors_using_that_copy() {
+        let dir = std::env::temp_dir().join(format!("velvet-loss-{}", uuid::Uuid::new_v4()));
+        let db = VelvetDb::open(&dir.join("test.db")).await.unwrap();
+        let result = Assessment {
+            state: State::Ready, confidence: Confidence::Confirmed,
+            summary: "Available".into(), checked_at: 500, ..Default::default()
+        };
+        let lost = "a".repeat(64);
+        for (n, tag) in [(1, Some(lost.clone())), (2, Some("b".repeat(64))), (3, None)] {
+            let request = Request {media_id:format!("movie:{n}"), title:format!("Film {n}"), kind: MediaKind::Movie,
+                season: None, episode:None, mode: Mode::Copy, work_id:None};
+            let (key, _) = db.set_saved(&request.media_id, request.kind, &request.title, None, true).await.unwrap();
+            assert!(db.monitor_title(&key,&request).await.unwrap());
+            let job = db.radar_due(500,10).await.unwrap().pop().unwrap();
+            assert_eq!(job.key, key);
+            assert!(db.radar_publish_with_sources(&job, "tv", "en", &result, None, tag.into_iter().collect()).await.unwrap());
+            db.radar_schedule(&job, 3600, 0).await.unwrap();
+        }
+        assert!(db.radar_withdraw_source(&"c".repeat(64)).await.unwrap().is_empty());
+        assert!(db.radar_due(500, 10).await.unwrap().is_empty());
+        let entries = db.radar_entries("tv","en").await.unwrap();
+        assert!(entries.iter().all(|e| e.newly_ready));
+        assert!(!serde_json::to_string(&entries).unwrap().contains(&lost));
+        assert_eq!(db.radar_withdraw_source(&lost).await.unwrap(), vec![viewer::current()]);
+        assert!(db.radar_withdraw_source(&lost).await.unwrap().is_empty());
+        let jobs = db.radar_due(500,10).await.unwrap();
+        assert_eq!(jobs.len(),1);
+        assert_eq!(jobs[0].request.media_id,"movie:1");
+        let entries = db.radar_entries("tv","en").await.unwrap();
+        for e in entries {
+            assert_eq!(e.newly_ready,e.request.media_id!="movie:1");
+        }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn acknowledgement_is_durable_and_late_checks_cannot_revive_a_stop() {
         let root = std::env::temp_dir().join(format!("velvet-radar-{}", uuid::Uuid::new_v4()));
