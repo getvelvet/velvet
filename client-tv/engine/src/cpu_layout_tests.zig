@@ -406,6 +406,31 @@ fn pickerTextBounds(cpu: *CpuHarness, expected: []const u8) !clay.Clay_BoundingB
     return error.MissingPickerText;
 }
 
+test "a retained library copy shows the refresh warning and only plays on explicit selection" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    try app.setHomeJson(movie_home);
+    try app.setStreamsJson(
+        \\{"unsolicited":true,"media_id":"movie:1","title":"North","auto_fallback_indices":[],
+        \\ "candidates":[{"id":"retained","provider":"Jellyfin","raw_title":"North.mkv",
+        \\ "cached":true,"score":0,"veto":0,"veto_line":"Library refresh failed. Try this copy manually."}]}
+    );
+    try settle(cpu);
+    const row = try node(cpu, "picker.source.0");
+    try expect(row.visible and row.focused);
+    const warning = try pickerTextBounds(cpu, "Library refresh failed. Try this copy manually.");
+    try expect(warning.y >= row.bounds.y and warning.y + warning.height <= row.bounds.y + row.bounds.h);
+    try expect(app.popCommand() == null);
+    app.onDpad(.select);
+    const cmd = app.popCommand() orelse return error.ExpectedPlayStream;
+    defer alloc.free(cmd);
+    try expect(std.mem.find(u8, cmd, "\"cmd\":\"play_stream\"") != null);
+    try expect(std.mem.find(u8, cmd, "\"stream_id\":\"retained\"") != null);
+}
+
 test "season run stays between the scroll viewport and the delayed Print with a resume cue" {
     const alloc = std.testing.allocator;
     var app = core.AppState.init(alloc);
