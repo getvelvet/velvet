@@ -2029,7 +2029,14 @@ object LocalHistoryCleaner {
         val aliases: Set<String>,
         val titleTag: String,
         val canonicalKey: String,
+        val workId: Long?,
     )
+
+    private fun workIdOf(mediaId: String?, item: JSONObject?): Long? {
+        val id = if (mediaId?.startsWith("work:") == true) mediaId.substringAfter(':').toLongOrNull()
+        else item?.longOrNull("work_id")
+        return id?.takeIf { it > 0 }
+    }
 
     fun resolveTarget(
         mediaId: String,
@@ -2042,14 +2049,23 @@ object LocalHistoryCleaner {
         val existing = initialAliases.firstNotNullOfOrNull { mediaIndex[it] ?: browsedItems[it] }
             ?: searchItems.firstOrNull { item -> item.str("id")?.let { it in initialAliases } == true }
         val kind = existing?.str("kind") ?: ref.kind
-        val tmdbId = existing?.optJSONObject("ids")?.longOrNull("tmdb") ?: ref.tmdbId
+        // A native part uses its own episode numbers. Its TMDb ID can describe the entire
+        // franchise, so never use that ID to clear or restore another part's history.
+        val tmdbId = if (MediaIds.isNativeWork(mediaId)) null
+        else existing?.optJSONObject("ids")?.longOrNull("tmdb") ?: ref.tmdbId
         val aliases = MediaIds.aliasKeys(mediaId, tmdbId)
         val titleTag = ResponseCache.titleTag(kind, tmdbId, mediaId)
         val canonicalKey = MediaIds.canonicalTitleKey(mediaId, tmdbId)
-        return ResolvedTarget(kind, tmdbId, aliases, titleTag, canonicalKey)
+        return ResolvedTarget(kind, tmdbId, aliases, titleTag, canonicalKey, workIdOf(mediaId, existing))
     }
 
-    internal fun matchesItem(
+    // Saved can follow a verified work across native and legacy cards. History also needs
+    // matching episode coordinates and can only use aliases within one numbering scheme.
+    internal fun matchesSavedItem(key: String?, item: JSONObject, target: ResolvedTarget): Boolean =
+        matchesItem(key, item, target) ||
+            (target.workId != null && target.workId == workIdOf(item.str("id") ?: key, item))
+
+    private fun matchesItem(
         key: String?,
         item: JSONObject,
         target: ResolvedTarget,
@@ -2057,6 +2073,11 @@ object LocalHistoryCleaner {
         if (key != null && key in target.aliases) return true
         val id = item.str("id")
         if (id != null && (id in target.aliases || MediaIds.normalize(id) in target.aliases)) return true
+        val mediaId = id ?: key
+        if (mediaId != null && MediaIds.isNativeWork(mediaId)) {
+            return MediaIds.isNativeWork(target.canonicalKey) && target.workId != null &&
+                target.workId == workIdOf(mediaId, item)
+        }
         val targetTmdb = target.tmdbId ?: return false
         val itemRef = id?.let { MediaRef.parse(it) }
         val itemKind = item.str("kind") ?: itemRef?.kind ?: return false
@@ -2095,8 +2116,7 @@ object LocalHistoryCleaner {
             }
         }
         if (MediaIds.isNativeWork(mediaId)) {
-            val item = mediaIndex[mediaId] ?: browsedItems[mediaId]
-            episodeProgress.forgetWork(mediaId, item?.longOrNull("work_id"))
+            episodeProgress.forgetWork(mediaId, target.workId)
         } else if (target.kind != "movie") {
             episodeProgress.forget(target.tmdbId)
         }
@@ -2131,10 +2151,9 @@ object LocalHistoryCleaner {
                 if (matchesItem(null, item, target)) item.put("progress", latestProgress)
             }
             if (MediaIds.isNativeWork(mediaId)) {
-                val item = mediaIndex[mediaId] ?: browsedItems[mediaId]
                 val ep = latestProgress.intOrNull("episode")
                 if (target.kind != "movie" && ep != null) {
-                    episodeProgress.rememberWork(mediaId, item?.longOrNull("work_id"), ep, latestProgress)
+                    episodeProgress.rememberWork(mediaId, target.workId, ep, latestProgress)
                 }
             } else if (target.kind != "movie") {
                 episodeProgress.remember(

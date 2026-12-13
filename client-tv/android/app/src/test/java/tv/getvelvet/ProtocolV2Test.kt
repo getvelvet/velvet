@@ -548,6 +548,42 @@ class ProtocolV2Test {
     }
 
     @Test
+    fun nativeHistoryEditsKeepOtherPartsOfTheSameShowIntact() {
+        fun card(id: String, work: Long, position: Int) = JSONObject(
+            """{"id":"$id","kind":"anime","work_id":$work,"ids":{"tmdb":7},
+                "progress":{"season":1,"episode":2,"position_secs":$position,"duration_secs":1200}}""",
+        )
+        val first = card("al:12", 77, 315)
+        val same = card("work:77", 77, 315)
+        val sibling = card("al:13", 78, 500)
+        val legacy = card("anime:7", 77, 240)
+        val media = mutableMapOf("al:12" to first, "al:13" to sibling, "anime:7" to legacy)
+        val browsed = mutableMapOf("work:77" to same)
+        val search = JSONArray().put(JSONObject(sibling.toString()))
+        val progress = EpisodeProgress()
+        val cache = ResponseCache({ 0L })
+        val restored = first.getJSONObject("progress")
+
+        val target = LocalHistoryCleaner.clearLocalProgress("al:12", media, browsed, search, progress, cache)
+        assertTrue(LocalHistoryCleaner.matchesSavedItem(null, legacy, target))
+        assertFalse(LocalHistoryCleaner.matchesSavedItem(null, sibling, target))
+        assertTrue(first.isNull("progress"))
+        assertTrue(same.isNull("progress"))
+        assertEquals(500, sibling.getJSONObject("progress").getInt("position_secs"))
+        assertEquals(240, legacy.getJSONObject("progress").getInt("position_secs"))
+        LocalHistoryCleaner.restoreLocalProgress("work:77", restored, media, browsed, search, progress, cache)
+        assertEquals(315, first.getJSONObject("progress").getInt("position_secs"))
+        assertEquals(500, sibling.getJSONObject("progress").getInt("position_secs"))
+        assertEquals(500, search.getJSONObject(0).getJSONObject("progress").getInt("position_secs"))
+        assertEquals(240, legacy.getJSONObject("progress").getInt("position_secs"))
+
+        LocalHistoryCleaner.clearLocalProgress("tv:7", media, browsed, search, progress, cache)
+        assertTrue(legacy.isNull("progress"))
+        assertEquals(315, first.getJSONObject("progress").getInt("position_secs"))
+        assertEquals(500, sibling.getJSONObject("progress").getInt("position_secs"))
+    }
+
+    @Test
     fun progressRemovalGateSerializesRemovalsBehindInFlightProgressByCanonicalKey() {
         val gate = ProgressRemovalGate()
         val events = mutableListOf<String>()

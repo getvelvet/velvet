@@ -3774,9 +3774,8 @@ class MainActivity :
         val search = searchResults?.second?.objects().orEmpty()
         val target = LocalHistoryCleaner.resolveTarget(mediaId, mediaIndex, browsedItems, search)
         responses.invalidate(target.titleTag)
-        if (MediaIds.isNativeWork(mediaId)) responses.invalidate(MediaIds.normalize(mediaId))
         fun patch(item: JSONObject, key: String? = null) {
-            if (LocalHistoryCleaner.matchesItem(key, item, target)) item.put("saved", saved)
+            if (LocalHistoryCleaner.matchesSavedItem(key, item, target)) item.put("saved", saved)
         }
         mediaIndex.forEach { (key, item) -> patch(item, key) }
         browsedItems.forEach { (key, item) -> patch(item, key) }
