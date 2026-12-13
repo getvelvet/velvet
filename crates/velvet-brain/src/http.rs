@@ -10768,7 +10768,11 @@ mod tests {
                 .hub
                 .set_audience("fire", Profile::everyone().audience())
         );
-        state.db.delete_viewer_data(&profile.id).await.unwrap();
+        state
+            .db
+            .delete_viewer_data(&profile.id, &state.identity_fingerprint())
+            .await
+            .unwrap();
         assert!(state.db.playback_retired(&deleted).await.unwrap());
         let anonymous = report(json!({"playback_id":deleted,"result":"ok"}));
         assert_eq!(send(anonymous).await["recorded"], false);

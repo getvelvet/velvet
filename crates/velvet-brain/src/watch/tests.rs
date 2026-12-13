@@ -2745,7 +2745,7 @@ async fn direct_play_embedded_mkv_subtitles_are_device_bound_and_windowed() {
     assert!(vtt.contains("Domain Expansion"), "{vtt}");
     state
         .db
-        .delete_viewer_data(&named.profile.id)
+        .delete_viewer_data(&named.profile.id, &state.identity_fingerprint())
         .await
         .unwrap();
     assert_eq!(

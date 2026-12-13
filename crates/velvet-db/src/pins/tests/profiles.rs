@@ -310,7 +310,7 @@ async fn guest_cannot_read_change_or_create_personal_print_state() {
             db.forgive_print_file(id, &hit.identity()).await,
             PinFault::Missing,
         );
-        assert!(db.delete_viewer_data(viewer::GUEST).await.is_err());
+        assert!(db.delete_viewer_data(viewer::GUEST, "brain").await.is_err());
     })
     .await;
     assert_eq!(db.print_pin_binding(id, "home").await.unwrap(), hit);
@@ -368,7 +368,7 @@ async fn only_matching_bytes_share_defects_and_forgiveness_across_viewers() {
     })
     .await;
     // Retiring the reporter deletes their archive, but cannot revive bad bytes.
-    db.delete_viewer_data(A).await.unwrap();
+    db.delete_viewer_data(A, "brain").await.unwrap();
     assert_eq!(db.print_pin(id, CUT).await.unwrap(), other);
     scope(B.into(), async {
         let current = db.print_choice(id, CUT).await.unwrap().epoch;
@@ -467,7 +467,7 @@ async fn import_transfers_legacy_pins_and_deletion_fences_late_playback() {
         db.print_choice(id, WatchCut::Extended).await.unwrap().epoch
     })
     .await;
-    scope(viewer::GUEST.into(), db.delete_viewer_data(A))
+    scope(viewer::GUEST.into(), db.delete_viewer_data(A, "brain"))
         .await
         .unwrap();
     assert!(db.stored_profile(A).await.unwrap().is_none());

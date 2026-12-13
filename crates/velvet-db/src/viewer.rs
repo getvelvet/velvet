@@ -282,7 +282,7 @@ pub(crate) async fn writable(conn: &Connection, id: &str) -> Result<()> {
 }
 
 enum Retirement<'a> {
-    Delete,
+    Delete { brain: &'a str },
     Move(&'a str),
     Import(&'a StoredProfile),
 }
@@ -300,8 +300,10 @@ impl VelvetDb {
         Ok(rows.next().await?.is_some())
     }
 
-    pub async fn delete_viewer_data(&self, id: &str) -> Result<()> {
-        self.retire_viewer(id, Retirement::Delete).await
+    /// Use the same Brain fingerprint as legacy reports so an offline TV's
+    /// last update cannot fall through to the next viewer after deletion.
+    pub async fn delete_viewer_data(&self, id: &str, brain: &str) -> Result<()> {
+        self.retire_viewer(id, Retirement::Delete { brain }).await
     }
 
     /// Transfer an imported phone name to a fresh, never reused profile.
@@ -319,7 +321,7 @@ impl VelvetDb {
 
     async fn retire_viewer(&self, id: &str, action: Retirement<'_>) -> Result<()> {
         let replacement = match action {
-            Retirement::Delete => None,
+            Retirement::Delete { .. } => None,
             Retirement::Move(new) => Some(new),
             Retirement::Import(profile) => Some(profile.profile.id.as_str()),
         };
@@ -342,9 +344,9 @@ impl VelvetDb {
                 crate::profiles::insert_import(&conn, profile).await?;
             }
             conn.execute("INSERT OR IGNORE INTO retired_viewers (digest) VALUES (?1)", (digest(id),)).await?;
-            if replacement.is_none() {
-                // Keep only a short-lived rejection marker for untrusted late
-                // packets. Never leave title, viewer, or device data behind.
+            if let Retirement::Delete { brain } = action {
+                self.guard_deleted_viewer(&conn, id, brain).await?;
+                // Retain only the opaque playback IDs for late identified reports.
                 conn.execute("UPDATE playhead_retired SET viewer_id = '', title_key = '', season_num = -1, unit_num = -1,
                       owner_device = NULL, owner_peer = NULL, owner_name = '', last_event_seq = NULL
                       WHERE viewer_id = ?1", (id,)).await?;

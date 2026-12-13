@@ -2845,7 +2845,11 @@ mod tests {
         assert!(state.watch.viewer_active(&profile.id));
         session.report_activity(true);
         assert!(!state.watch.viewer_active(&profile.id));
-        state.db.delete_viewer_data(&profile.id).await.unwrap();
+        state
+            .db
+            .delete_viewer_data(&profile.id, &state.identity_fingerprint())
+            .await
+            .unwrap();
         assert_eq!(
             admit_session(&state, new_session())
                 .await
@@ -2903,7 +2907,11 @@ mod tests {
                 .viewer_id(),
             unicode.viewer_id()
         );
-        state.db.delete_viewer_data("viewer:alex").await.unwrap();
+        state
+            .db
+            .delete_viewer_data("viewer:alex", &state.identity_fingerprint())
+            .await
+            .unwrap();
         assert!(start_audience(&state, Some(legacy), false).await.is_err());
         server.abort();
     }

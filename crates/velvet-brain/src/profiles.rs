@@ -594,7 +594,7 @@ async fn delete(
     }
     state
         .db
-        .delete_viewer_data(&req.profile_id)
+        .delete_viewer_data(&req.profile_id, &state.identity_fingerprint())
         .await
         .map_err(unavailable)?;
     state.watch.end_viewer_sessions(&req.profile_id).await;
@@ -966,7 +966,11 @@ mod tests {
         assert_eq!(legacy_guest["reason"], "guest");
         assert!(state.db.title_watch_progress("movie:35").is_empty());
         assert_eq!(check(report(json!({}))).await["reason"], "profile_changed");
-        state.db.delete_viewer_data(&profile.id).await.unwrap();
+        state
+            .db
+            .delete_viewer_data(&profile.id, &state.identity_fingerprint())
+            .await
+            .unwrap();
         assert_eq!(
             check(report(json!({"media_id":"movie:34"}))).await["applied"],
             false
@@ -985,9 +989,131 @@ mod tests {
         // Standalone legacy phones keep their private name until it is imported.
         let legacy = || report(json!({"viewer_id":"viewer:Old"}));
         assert_eq!(check(legacy()).await["applied"], true);
-        state.db.delete_viewer_data("viewer:old").await.unwrap();
+        state
+            .db
+            .delete_viewer_data("viewer:old", &state.identity_fingerprint())
+            .await
+            .unwrap();
         assert_eq!(check(legacy()).await["reason"], "profile_changed");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn deleting_a_viewer_after_restart_fences_late_progress_from_an_offline_tv() {
+        use axum::{extract::ConnectInfo, http::HeaderMap};
+        use velvet_db::{LeaseOwner, PlayheadKey};
+
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let create = |name: &str| {
+            save(
+                State(state.clone()),
+                Json(serde_json::from_value(json!({"name":name})).unwrap()),
+            )
+        };
+        let Json(sam) = create("Sam").await.map_err(|e| e.status()).unwrap();
+        let Json(lee) = create("Lee").await.map_err(|e| e.status()).unwrap();
+        state.db.set_profile_default("fire", &lee.id).await.unwrap();
+        let owner = LeaseOwner {
+            device: Some("fire".into()),
+            peer: Some("192.168.1.42".into()),
+            name: "Fire TV".into(),
+        };
+        let key = |viewer: &str, media: &str| PlayheadKey::for_media(viewer, media, None, None);
+        for (viewer, media, id) in [
+            (&sam.id, "movie:34", "old"),
+            (&lee.id, "movie:33", "ongoing"),
+        ] {
+            state
+                .db
+                .acquire_playhead(&key(viewer, media), &owner, id, None)
+                .await
+                .unwrap();
+        }
+
+        // No in-memory association remains when the profile is deleted.
+        let config = state.config.clone();
+        drop(state);
+        let state = Arc::new(
+            BrainState::new(config, velvet_plugins::SecretConfig::default())
+                .await
+                .unwrap(),
+        );
+        state.initialize().await.unwrap();
+        assert!(!state.hub.device("fire").unwrap().online);
+        let Json(roster) = delete(
+            State(state.clone()),
+            None,
+            Json(Delete {
+                profile_id: sam.id,
+                confirm: true,
+                device_id: Some("fire".into()),
+            }),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        assert_eq!(roster.active_id, lee.id);
+
+        let report = async |media: &str, device: Option<&str>, playback: Option<&str>| {
+            let peer = device
+                .is_none()
+                .then(|| Extension(ConnectInfo("192.168.1.42:7420".parse().unwrap())));
+            let response = crate::playhead::progress(
+                State(state.clone()),
+                Some(Extension(ClientAccess::OpenLan)),
+                peer,
+                HeaderMap::new(),
+                Json(
+                    serde_json::from_value(json!({
+                        "media_id":media, "kind":"movie", "title":"Story",
+                        "position_secs":32.0, "duration_secs":200.0, "percent":16.0,
+                        "watched":false, "last_played":chrono::Utc::now(),
+                        "device_id":device, "playback_id":playback,
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice::<Value>(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        for media in ["movie:34", "movie:33"] {
+            for device in [Some("fire"), None] {
+                let reply = report(media, device, None).await;
+                assert_eq!(reply["applied"], false, "{reply}");
+            }
+            assert!(state.db.title_watch_progress(media).is_empty());
+            viewer::scope(lee.id.clone(), async {
+                assert!(state.db.title_watch_progress(media).is_empty());
+            })
+            .await;
+        }
+
+        // Lee's older lease still works with its ID. A fresh lease also
+        // authorizes both legacy report shapes on that exact unit.
+        let reply = report("movie:33", Some("fire"), Some("ongoing")).await;
+        assert_eq!(reply["applied"], true, "{reply}");
+        state
+            .db
+            .acquire_playhead(&key(&lee.id, "movie:34"), &owner, "fresh", None)
+            .await
+            .unwrap();
+        for device in [Some("fire"), None] {
+            let reply = report("movie:34", device, None).await;
+            assert_eq!(reply["applied"], true, "{reply}");
+        }
+        for media in ["movie:34", "movie:33"] {
+            assert!(state.db.title_watch_progress(media).is_empty());
+            viewer::scope(lee.id.clone(), async {
+                assert_eq!(state.db.title_watch_progress(media)[0].position_secs, 32.0);
+            })
+            .await;
+        }
     }
 
     #[tokio::test]

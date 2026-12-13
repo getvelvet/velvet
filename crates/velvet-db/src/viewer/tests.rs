@@ -239,15 +239,22 @@ async fn import_delete_and_guest_cannot_resurrect_personal_data() {
     assert_personal(&db, old, 180.0, true).await;
     db.move_viewer_data(old, A).await.unwrap();
     assert!(db.viewer_retired(old).await.unwrap());
+    let marker = GuestMarker::device("brain", &format!("device-{old}"));
+    assert!(!db.legacy_guest_active(&marker).await.unwrap());
     assert!(db.apply_fenced_progress(play(old, 200.0, 2)).await.is_err());
     assert_personal(&db, A, 180.0, true).await;
-    assert!(db.delete_viewer_data(HOUSEHOLD_VIEWER).await.is_err());
+    assert!(
+        db.delete_viewer_data(HOUSEHOLD_VIEWER, "brain")
+            .await
+            .is_err()
+    );
     let key = PlayheadKey::of_progress(A, &episode(0.0));
     assert_eq!(
         db.playhead(&key).await.unwrap().unwrap().position_secs,
         Some(180.0)
     );
-    db.delete_viewer_data(A).await.unwrap();
+    db.delete_viewer_data(A, "brain").await.unwrap();
+    assert!(db.legacy_guest_active(&marker).await.unwrap());
     assert!(db.playhead(&key).await.unwrap().is_none());
     assert!(scope(A.into(), position(&db)).await.is_none());
     assert!(!scope(A.into(), async { db.is_saved(MEDIA, None) }).await);
@@ -290,6 +297,138 @@ fn profile(id: &str, name: &str) -> StoredProfile {
             ..velvet_proto::profiles::Profile::everyone()
         },
         playback: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_viewer_guards_displaced_and_current_owners_in_one_commit() {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    db.store_profile(&profile(A, "Sam")).await.unwrap();
+    let key = PlayheadKey::of_progress(A, &episode(0.0));
+    let den = LeaseOwner {
+        device: Some("den".into()),
+        peer: Some("192.0.2.7".into()),
+        name: "Den TV".into(),
+    };
+    let fire = LeaseOwner {
+        device: Some("fire".into()),
+        peer: Some("192.0.2.8".into()),
+        name: "Fire TV".into(),
+    };
+    db.acquire_playhead(&key, &den, "first", None)
+        .await
+        .unwrap();
+    db.acquire_playhead(&key, &fire, "last", None)
+        .await
+        .unwrap();
+    let markers = [
+        GuestMarker::device("brain", "den"),
+        GuestMarker::peer("brain", "192.0.2.7".parse().unwrap()),
+        GuestMarker::device("brain", "fire"),
+        GuestMarker::peer("brain", "192.0.2.8".parse().unwrap()),
+    ];
+
+    // Force a failure after both claims have been scrubbed. Neither the
+    // retirement nor its refusal markers may leak out of the rollback.
+    db.lock_write_conn()
+        .await
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE keep_profile (id TEXT REFERENCES household_profiles(id));
+             INSERT INTO keep_profile SELECT id FROM household_profiles;",
+        )
+        .await
+        .unwrap();
+    assert!(db.delete_viewer_data(A, "brain").await.is_err());
+    assert!(!db.viewer_retired(A).await.unwrap());
+    assert_eq!(
+        db.legacy_play(&key, &den).await.unwrap(),
+        LegacyPlay::Superseded
+    );
+    assert!(matches!(
+        db.legacy_play(&key, &fire).await.unwrap(),
+        LegacyPlay::Current { .. }
+    ));
+    for marker in &markers {
+        assert!(!db.legacy_guest_active(marker).await.unwrap());
+    }
+    db.lock_write_conn()
+        .await
+        .unwrap()
+        .execute("DROP TABLE keep_profile", ())
+        .await
+        .unwrap();
+    db.delete_viewer_data(A, "brain").await.unwrap();
+    drop(db);
+
+    let db = dir.open().await;
+    for owner in [&den, &fire] {
+        assert_eq!(
+            db.legacy_play(&key, owner).await.unwrap(),
+            LegacyPlay::Unknown
+        );
+    }
+    for marker in &markers {
+        assert!(db.legacy_guest_active(marker).await.unwrap());
+    }
+    for id in ["first", "last"] {
+        assert!(db.playback_retired(id).await.unwrap());
+    }
+    let conn = db.lock_conn().await.unwrap();
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM playhead_retired WHERE viewer_id <> '' OR title_key <> ''
+             OR season_num <> -1 OR unit_num <> -1 OR owner_device IS NOT NULL
+             OR owner_peer IS NOT NULL OR owner_name <> '' OR last_event_seq IS NOT NULL",
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(rows.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn deletion_only_guards_the_viewers_own_anonymous_report_paths() {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let tv = crate::EnrolledRole::Tv("bound".into());
+    db.enroll_device("test-hash", "TV", &tv, "").await.unwrap();
+    let ip = |n| std::net::IpAddr::from([192, 0, 2, n]);
+    for (id, viewer, device, addr) in [
+        ("p1", A, Some("bound"), ip(1)),
+        ("p2", A, Some("screen:remote:example"), ip(2)),
+        ("p3", A, Some("screen:lan:192.0.2.3"), ip(3)),
+        ("p4", A, None, ip(4)),
+        ("p5", B, Some("other-tv"), ip(5)),
+    ] {
+        let key = PlayheadKey::of_progress(viewer, &episode(0.0));
+        let owner = LeaseOwner {
+            device: device.map(str::to_owned),
+            peer: Some(addr.to_string()),
+            ..Default::default()
+        };
+        db.acquire_playhead(&key, &owner, id, None).await.unwrap();
+    }
+    db.delete_viewer_data(A, "brain").await.unwrap();
+    // Enrolled devices never need an IP fallback. An enrolled remote
+    // cannot speak as a TV, and the other viewer's TV is unrelated.
+    for marker in [
+        GuestMarker::device("brain", "bound"),
+        GuestMarker::peer("brain", ip(3)),
+        GuestMarker::peer("brain", ip(4)),
+    ] {
+        assert!(db.legacy_guest_active(&marker).await.unwrap());
+    }
+    for marker in [
+        GuestMarker::peer("brain", ip(1)),
+        GuestMarker::peer("brain", ip(2)),
+        GuestMarker::peer("brain", ip(5)),
+        GuestMarker::device("brain", "screen:remote:example"),
+        GuestMarker::device("brain", "screen:lan:192.0.2.3"),
+        GuestMarker::device("brain", "other-tv"),
+    ] {
+        assert!(!db.legacy_guest_active(&marker).await.unwrap());
     }
 }
 
@@ -409,6 +548,8 @@ async fn profile_import_is_create_only_and_atomic_even_during_guest_night() {
             .await
             .unwrap();
         assert!(db.viewer_retired(old).await.unwrap());
+        let marker = GuestMarker::device("brain", &format!("device-{old}"));
+        assert!(!db.legacy_guest_active(&marker).await.unwrap());
         assert!(
             db.import_viewer_profile(&profile("profile:extra", "Alex"), old)
                 .await
@@ -430,7 +571,9 @@ async fn profile_import_is_create_only_and_atomic_even_during_guest_night() {
             .as_deref(),
         Some("dub")
     );
-    scope(GUEST.into(), db.delete_viewer_data(A)).await.unwrap();
+    scope(GUEST.into(), db.delete_viewer_data(A, "brain"))
+        .await
+        .unwrap();
     assert!(db.stored_profile(A).await.unwrap().is_none());
     assert!(db.stored_profile(B).await.unwrap().is_some());
     assert!(scope(A.into(), position(&db)).await.is_none());

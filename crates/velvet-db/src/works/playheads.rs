@@ -255,7 +255,7 @@ pub enum FenceOutcome {
     Superseded { current: Option<Playhead> },
     /// `event_seq` was not newer than the last accepted one.
     OutOfOrder,
-    /// A replay without proof of a personal play after Guest night.
+    /// A replay without proof of a personal play after Guest night or viewer deletion.
     Guest,
 }
 
@@ -808,6 +808,45 @@ impl VelvetDb {
         .await
     }
 
+    /// Run inside viewer retirement, before either table loses its owners.
+    /// A displaced TV can still send its last stop without a playback ID.
+    pub(crate) async fn guard_deleted_viewer(
+        &self,
+        conn: &Connection,
+        viewer: &str,
+        brain: &str,
+    ) -> Result<()> {
+        let mut rows = conn
+            .query(
+                "SELECT owner_device, owner_peer FROM playheads WHERE viewer_id = ?1
+                 UNION
+                 SELECT owner_device, owner_peer FROM playhead_retired WHERE viewer_id = ?1",
+                [viewer],
+            )
+            .await?;
+        let mut markers = Vec::new();
+        while let Some(row) = rows.next().await? {
+            // Brain uses synthetic screen IDs for phones. Only open LAN
+            // writers can fall back to their network address alone.
+            if let Some(device) = nullable_text(row.get_value(0)?) {
+                if device.starts_with("screen:remote:") {
+                    continue;
+                }
+                if !device.starts_with("screen:") {
+                    markers.push(GuestMarker::device(brain, &device));
+                    if self.tv_enrolled(&device).await? {
+                        continue;
+                    }
+                }
+            }
+            if let Some(ip) = nullable_text(row.get_value(1)?).and_then(|p| p.parse().ok()) {
+                markers.push(GuestMarker::peer(brain, ip));
+            }
+        }
+        drop(rows);
+        guard_markers(conn, &markers).await
+    }
+
     /// Reject delayed Guest reports even across restarts. Retain the same
     /// opaque marker and expiry as a deleted viewer, without a playhead.
     pub async fn retire_guest_playback(&self, playback_id: &str) -> Result<()> {
@@ -939,9 +978,9 @@ impl VelvetDb {
             p.owner()
                 .same_as(writer.device.as_deref(), writer.peer.as_deref())
         };
-        // A pre-Guest personal lease is not proof that an anonymous packet
-        // belongs to that viewer. Only a fresh lease on this very unit can
-        // resume writes. Still enforce ownership and sequence floors below.
+        // After Guest night or deletion only a fresh lease on this very
+        // unit can resume anonymous writes. Still enforce ownership and
+        // sequence floors below.
         if let ProgressFence::UnscopedLegacy {
             marker,
             recovered_id,

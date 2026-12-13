@@ -2589,7 +2589,11 @@ mod tests {
             .unwrap();
         assert_eq!(get_work_audio_mode(&state, work + 1).await, "dub");
         assert_eq!(get_work_audio_mode(&state, work).await, "original");
-        state.db.delete_viewer_data(user).await.unwrap();
+        state
+            .db
+            .delete_viewer_data(user, &state.identity_fingerprint())
+            .await
+            .unwrap();
         assert!(
             viewer::scope(user.into(), get_work_audio_mode_opt(&state, work))
                 .await
