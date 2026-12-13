@@ -263,46 +263,37 @@ fn corroborate(
     };
     // A likely result never serves as a witness. Require independently
     // identified units with a consistent picture and known codec.
-    let mut witnesses = HashMap::<_, Vec<_>>::new();
+    let mut witnesses = HashMap::new();
     for row in rows
         .iter()
         .filter(|r| r.corroborates && !disputed.contains(&r.file.edition))
     {
-        witnesses.entry(&row.file.edition).or_default().push((
-            row.file.hint.unit,
-            row.quality,
-            row.codec,
-        ));
+        let picture = Some((row.quality, row.codec));
+        let (agreed, units) = witnesses
+            .entry(&row.file.edition)
+            .or_insert_with(|| (picture, HashSet::new()));
+        if *agreed != picture {
+            *agreed = None;
+        }
+        units.insert(row.file.hint.unit);
     }
     for row in rows
         .iter_mut()
         .filter(|r| r.can_infer && r.codec.is_some() && r.quality.height > 0)
     {
-        let Some(peers) = witnesses.get(&row.file.edition) else {
+        let Some((Some((quality, codec)), units)) = witnesses.get(&row.file.edition) else {
             continue;
         };
-        let Some(&(_, quality, codec)) = peers.first() else {
-            continue;
-        };
-        if row.codec != codec
-            || row.quality.height != quality.height
-            || row.quality.hdr != quality.hdr
-            || row
+        if units.len() >= required + usize::from(units.contains(&row.file.hint.unit))
+            && row.codec == *codec
+            && row.quality.height == quality.height
+            && row.quality.hdr == quality.hdr
+            && row
                 .quality
                 .channels
-                .is_some_and(|c| Some(c) != quality.channels)
-            || peers.iter().any(|&(_, q, c)| q != quality || c != codec)
+                .is_none_or(|c| Some(c) == quality.channels)
         {
-            continue;
-        }
-        let n = peers
-            .iter()
-            .map(|&(u, _, _)| u)
-            .filter(|&u| u != row.file.hint.unit)
-            .collect::<HashSet<_>>()
-            .len();
-        if n >= required {
-            row.quality = quality;
+            row.quality = *quality;
             row.confidence = Confidence::Likely;
         }
     }

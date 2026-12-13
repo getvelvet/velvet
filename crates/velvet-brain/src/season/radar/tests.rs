@@ -474,6 +474,7 @@ fn fresh_hints_require_a_playable_matching_file_never_only_the_pack() {
         |c| c.debrid_provider = Some("different".into()),
         |c| c.direct_url = Some("https://invalid.example/stream".into()),
         |c| c.raw_title = "Story.S01E02.HDCAM.mkv".into(),
+        |c| c.raw_title = name(3),
         |c| c.size_bytes += 1,
     ] {
         let mut changed = c.clone();
@@ -789,6 +790,8 @@ async fn approved_wasm_only_reads_the_anchor_cache_and_inventory_once_for_twelve
         *recorder.0.lock().unwrap(),
         ["anchor", "cache", "inspect", "anchor"]
     );
+    b.plugins.update_secrets(SecretConfig::default());
+    assert!(plan(&b, &o, &r, Exact).await.is_err());
 }
 
 #[tokio::test]
@@ -1032,4 +1035,53 @@ async fn indexed_and_episode_facts_cannot_cancel_each_others_vetoes() {
     let (_, hints) = check(&b, &o, &r, Balanced, State::Ready).await;
     assert!(hints[2].matches(&torrent(3, OTHER)));
     assert!(!hints[2].matches(&torrent(3, HASH)));
+}
+
+#[tokio::test]
+async fn every_three_episode_coverage_pattern_respects_the_policy_and_the_exact_unit() {
+    let (_dir, b) = brain().await;
+    let r = request(1);
+    let units = [1, 2, 3];
+    let mut o = observe(&b, &r, &units, Mode::Season).await.unwrap();
+    for hash in [HASH, OTHER] {
+        add(&b, &mut o, &r, hash, &inventory(&units)).await;
+    }
+    for equal in [false, true] {
+        for file in &o.files {
+            let hint = &file.hint;
+            let mut row = facts(&hint.hash, i64::from(hint.unit), hint.unit);
+            if !equal && hint.hash == OTHER {
+                row.width = Some(1280);
+                row.height = Some(720);
+            }
+            b.db.upsert_release_facts(&row).await.unwrap();
+        }
+        // Two independent bit masks enumerate every subset of each pack.
+        for a in 0..8_u8 {
+            for b_mask in 0..8_u8 {
+                let present = |hint: &Hint| {
+                    let mask = if hint.hash == HASH { a } else { b_mask };
+                    mask & (1 << (hint.unit - 1)) != 0
+                };
+                let removed: Vec<_> = o.files.extract_if(.., |f| !present(&f.hint)).collect();
+                for policy in [Exact, Balanced, Flexible] {
+                    let whole = a == 7 || b_mask == 7;
+                    let may_mix = policy == Flexible || (policy == Balanced && equal);
+                    let expected = if whole || (may_mix && a | b_mask == 7) {
+                        State::Ready
+                    } else if a | b_mask == 0 {
+                        State::Waiting
+                    } else {
+                        State::Found
+                    };
+                    let (_, hints) = check(&b, &o, &r, policy, expected).await;
+                    assert!(hints.iter().all(present));
+                    if whole {
+                        assert!(hints.iter().all(|h| h.hash == hints[0].hash));
+                    }
+                }
+                o.files.extend(removed);
+            }
+        }
+    }
 }

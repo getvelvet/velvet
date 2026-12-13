@@ -97,6 +97,7 @@ impl Hint {
             || c.direct_url.is_some()
             || PluginHost::is_playback_stream(&c.id)
             || c.parsed.is_cam
+            || crate::is_legacy_release(&c.raw_title, c.filename.as_deref())
             || velvet_ranker::parse_release(&c.raw_title, c.filename.as_deref()).is_cam
         {
             return false;
@@ -121,6 +122,14 @@ impl Hint {
                     || (c.size_bytes != 0 && self.bytes != 0 && c.size_bytes != self.bytes)
                 {
                     return false;
+                }
+                let claims = crate::episode_markers(c.raw_title.lines().next().unwrap_or_default());
+                if !claims.is_empty() {
+                    let expected =
+                        crate::episode_markers(self.path.rsplit('/').next().unwrap_or_default());
+                    if self.unit == 0 || !expected.iter().any(|m| claims.contains(m)) {
+                        return false;
+                    }
                 }
                 let indexed = c.file_idx.is_some();
                 let Some(name) = c.filename.as_deref() else {

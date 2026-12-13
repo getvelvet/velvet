@@ -463,7 +463,8 @@ pub(super) async fn gather(
         state.plugins.credential_generation() == obs.generation,
         "source configuration changed"
     );
-    let mut candidates = HashMap::new();
+    let mut candidates = HashMap::<String, &StreamCandidate>::new();
+    let mut disputed = HashSet::new();
     let mut hashes = Vec::new();
     obs.unknown |= result.candidates.len() > CANDIDATES;
     for c in result.candidates.iter().take(CANDIDATES) {
@@ -480,11 +481,27 @@ pub(super) async fn gather(
             obs.unknown = true;
             continue;
         }
-        if !candidates.contains_key(&hash) {
-            hashes.push(hash.clone());
-            candidates.insert(hash, c);
+        // Multiple scrapers can return the same hash. Prefer the explicit
+        // file selection, but don't pick an arbitrary one if two disagree.
+        match candidates.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                hashes.push(e.key().clone());
+                e.insert(c);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                match (e.get().file_idx, c.file_idx) {
+                    (Some(i), Some(j)) if i != j => {
+                        disputed.insert(e.key().clone());
+                    }
+                    (None, Some(_)) => {
+                        e.insert(c);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
+    hashes.retain(|hash| !disputed.contains(hash));
     if hashes.is_empty() {
         return Ok(());
     }
