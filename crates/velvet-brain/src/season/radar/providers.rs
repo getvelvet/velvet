@@ -263,7 +263,18 @@ fn source_hash(c: &StreamCandidate, target: &ScrapeTarget) -> Option<String> {
     }
     let markers = crate::episode_markers(c.raw_title.lines().next().unwrap_or_default());
     if target.kind == MediaKind::Movie {
-        if !markers.is_empty() || !matches_title(target, &c.raw_title, c.filename.as_deref()) {
+        // Scraper labels can contain separators such as "EN / FR". Only
+        // the inspected inventory below supplies an actual path.
+        if !markers.is_empty()
+            || !title_matches(target, |wanted| {
+                crate::movie_candidate_matches_tokens(
+                    wanted,
+                    target.year,
+                    &c.raw_title,
+                    c.filename.as_deref(),
+                )
+            })
+        {
             return None;
         }
     } else if !markers.is_empty()
@@ -277,20 +288,12 @@ fn source_hash(c: &StreamCandidate, target: &ScrapeTarget) -> Option<String> {
     canonical_info_hash(c.info_hash.as_deref()?)
 }
 
-fn matches_title(target: &ScrapeTarget, label: &str, filename: Option<&str>) -> bool {
-    let year = (target.kind == MediaKind::Movie)
-        .then_some(target.year)
-        .flatten();
+fn title_matches(target: &ScrapeTarget, matches: impl Fn(&[String]) -> bool) -> bool {
     std::iter::once(&target.title)
         .chain(target.titles.iter())
         .any(|name| {
             let wanted = crate::significant_title_tokens(name);
-            if target.kind == MediaKind::Movie && filename.is_none() {
-                super::movie_file_matches(&wanted, year, label)
-            } else {
-                !wanted.is_empty()
-                    && crate::movie_candidate_matches_tokens(&wanted, year, label, filename)
-            }
+            !wanted.is_empty() && matches(&wanted)
         })
 }
 
@@ -408,7 +411,13 @@ pub(super) fn add_inventory(
         let Some(f) = mapping.files.remove(&unit) else {
             continue;
         };
-        if !matches_title(query, &f.file_path, None) {
+        if !title_matches(query, |wanted| {
+            if query.kind == MediaKind::Movie {
+                super::movie_file_matches(wanted, query.year, &f.file_path)
+            } else {
+                crate::movie_candidate_matches_tokens(wanted, None, &f.file_path, None)
+            }
+        }) {
             continue;
         }
         let index = f.torrent_index();
@@ -549,4 +558,17 @@ pub(super) async fn gather(
         );
     }
     Ok(())
+}
+
+#[test]
+fn language_slashes_in_scraper_labels_are_not_file_separators() {
+    let r = super::tests::request(0);
+    let q = ScrapeTarget::new(&r.ids, r.kind, &r.title, r.year, r.season, r.episode);
+    let hash = "b".repeat(40);
+    let mut release = super::tests::torrent(0, &hash);
+    release.filename = None;
+    release.raw_title = "Story.2024.1080p.WEB-DL\nEN / FR".into();
+    assert_eq!(source_hash(&release, &q), Some(hash));
+    release.raw_title = "Different.2024.1080p.WEB-DL\nEN / FR".into();
+    assert!(source_hash(&release, &q).is_none());
 }
