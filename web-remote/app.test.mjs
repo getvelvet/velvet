@@ -4256,40 +4256,52 @@ test("Release Radar reconciles an unsave across a reconnect that missed the Save
   }
 });
 
-test("Reconnect restores Saved when a phone saw its own removal but missed the new enrollment", async () => {
-  let finish;
-  const enrolled = { media_id: MATRIX.id, kind: "movie", mode: "copy", state: "ready", confidence: "confirmed" };
-  const { remote, node, connect, setRoom, sent } = profileFixture({
-    "GET /api/v1/media/movie%3A603": () => [200, { ...MATRIX, saved: true }],
-    "GET /api/v1/radar": () => [200, { items: [enrolled] }],
-    "GET /api/v1/feed/saved_all": () => [200, { items: [MATRIX] }],
-    "POST /api/v1/saved": () => new Promise((resolve) => {
-      finish = () => resolve([200, { saved: false, canonical_key: MATRIX.id }]);
-    }),
+for (const order of ["Radar first", "Saved first", "ack first"]) {
+  test(`Reconnect restores Saved after a missed enrollment (${order})`, async () => {
+    let finish, releaseRadar, releaseSaved;
+    let reconnect = false;
+    const enrolled = { media_id: MATRIX.id, kind: "movie", mode: "copy", state: "ready", confidence: "confirmed" };
+    const { remote, node, connect, setRoom, sent } = profileFixture({
+      "GET /api/v1/media/movie%3A603": () => [200, { ...MATRIX, saved: true }],
+      "GET /api/v1/radar": () => !reconnect || order === "Radar first" ? [200, { items: [enrolled] }]
+        : new Promise((resolve) => { releaseRadar = () => resolve([200, { items: [enrolled] }]); }),
+      "GET /api/v1/feed/saved_all": () => !reconnect || order === "Saved first" ? [200, { items: [MATRIX] }]
+        : new Promise((resolve) => { releaseSaved = () => resolve([200, { items: [MATRIX] }]); }),
+      "POST /api/v1/saved": () => new Promise((resolve) => {
+        finish = () => resolve([200, { saved: false, canonical_key: MATRIX.id }]);
+      }),
+    });
+    await connect();
+    await remote.api.loadFeed("saved_all");
+    remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+    await settle();
+    node("title-saved").dispatch("click");
+    remote.socket.receive({ type: "saved_changed", media_id: MATRIX.id, saved: false });
+    assert.equal(node("browse-grid").children.length, 0);
+    reconnect = true;
+    remote.socket.listeners.get("close")();
+    await remote.api.connect();
+    remote.socket.listeners.get("open")();
+    setRoom(null);
+    await settle();
+    finish();
+    await settle();
+    if (order !== "ack first") assert.equal(node("title-saved-label").textContent, "Saved");
+    assert.notEqual(node("toast-text").textContent, "Removed from Saved");
+    reconnect = false;
+    releaseSaved?.();
+    releaseRadar?.();
+    await settle();
+    assert.equal(node("radar-summary").textContent, "Confirmed");
+    assert.equal(node("title-saved-label").textContent, "Saved");
+    assert.equal(node("browse-grid").children.length, 1);
+    assert.notEqual(node("toast-text").textContent, "Removed from Saved");
+    node("title-saved").dispatch("click");
+    assert.equal(sent("/saved").at(-1).body.saved, false);
+    finish();
+    await settle();
   });
-  await connect();
-  await remote.api.loadFeed("saved_all");
-  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
-  await settle();
-  node("title-saved").dispatch("click");
-  remote.socket.receive({ type: "saved_changed", media_id: MATRIX.id, saved: false });
-  assert.equal(node("browse-grid").children.length, 0);
-  remote.socket.listeners.get("close")();
-  await remote.api.connect();
-  remote.socket.listeners.get("open")();
-  setRoom(null);
-  await settle();
-  finish();
-  await settle();
-  assert.equal(node("radar-summary").textContent, "Confirmed");
-  assert.equal(node("title-saved-label").textContent, "Saved");
-  assert.equal(node("browse-grid").children.length, 1);
-  assert.notEqual(node("toast-text").textContent, "Removed from Saved");
-  node("title-saved").dispatch("click");
-  assert.equal(sent("/saved").at(-1).body.saved, false);
-  finish();
-  await settle();
-});
+}
 
 test("Saved ignores removed works in delayed first and appended pages while keeping siblings", async () => {
   for (const append of [false, true]) {

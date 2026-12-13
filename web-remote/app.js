@@ -1115,7 +1115,10 @@
     // A different viewer already cleared the rails and reloaded Browse.
     // In the same room we may have missed a Radar change while disconnected.
     if (reconnected && epoch === profiles.epoch) {
-      if (browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
+      // This acknowledgement may describe an action since superseded
+      // on a second phone. Let the refreshed shelves speak for it.
+      if (savedWrite) savedWrite.reconnected = true;
+      if (browse.feed?.startsWith("saved_")) loadFeed(browse.feed, { reconnect: true });
       if (radar.supported || radar.pending || radar.error) onRadarChanged();
     }
     if (!profiles.device && !profiles.list && profiles.supported !== false && !profiles.failed) refreshProfiles();
@@ -4792,17 +4795,7 @@
       if (!applyRadar(data)) radar.supported = false;
       // Every monitored work is Saved. An intervening disconnect can hide
       // its re-enrollment even if our own removal was acknowledged on WS.
-      if (radar.supported && savedWrite?.observed === false
-          && radarEntry(savedWrite.title.mediaId, savedWrite.title.workId)) {
-        savedWrite.observed = true;
-      }
-      const title = detail.title;
-      if (radar.supported && title && !title.saved && (!savedWrite || savedWrite.observed !== null)
-          && radarEntry(title.mediaId, title.workId)) {
-        detail.savedOverride = true;
-        title.saved = true;
-        renderTitleSaved();
-      }
+      if (radar.supported) confirmSavedMembership((t) => radarEntry(t.mediaId, t.workId));
     }).catch((err) => {
       if (serial !== radar.reading) return;
       if (isUnsupportedError(err)) radar.supported = false;
@@ -4935,6 +4928,18 @@
 
   let savedWrite = null;
 
+  // A refreshed Radar entry or Saved tile proves membership. Absence
+  // proves nothing on a paginated shelf. An unresolved optimistic removal
+  // is still authoritative until Brain has acknowledged it.
+  function confirmSavedMembership(contains) {
+    if (savedWrite?.observed === false && contains(savedWrite.title)) savedWrite.observed = true;
+    const title = detail.title;
+    if (!title || title.saved || savedWrite?.observed === null || !contains(title)) return;
+    detail.savedOverride = true;
+    title.saved = true;
+    renderTitleSaved();
+  }
+
   function removeFromSavedFeed(matches) {
     if (!browse.feed?.startsWith("saved_")) return;
     // The page being fetched may still contain this work, including under
@@ -5013,7 +5018,7 @@
         removeFromSavedFeed(matches);
         removeRadarItem(matches);
       }
-      toast(saved ? "Saved for later" : "Removed from Saved");
+      if (!write.reconnected) toast(saved ? "Saved for later" : "Removed from Saved");
       if (saved && write.observed === null && browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
     } catch {
       if (epoch !== profiles.epoch || write.observed !== null) return;
@@ -6544,7 +6549,7 @@
     browseView: () => ({ section: browse.section, loaded: browse.loaded, sections: [...new Set(browse.categories.map((c) => c.section))] }),
   };
 
-  async function loadFeed(feed, { append = false } = {}) {
+  async function loadFeed(feed, { append = false, reconnect = false } = {}) {
     browse.abort?.abort();
     const abort = new AbortController();
     browse.abort = abort;
@@ -6585,6 +6590,12 @@
         .map((item) => ({ item, title: titleFromItem(item) }))
         .filter(({ title }) => title && !removed?.some((matches) => matches(title.mediaId, title.workId))
           && !seen.has(title.mediaId) && seen.add(title.mediaId));
+      if (reconnect && removed && tiles.length && (detail.title || savedWrite)) {
+        confirmSavedMembership((t) => {
+          const matches = savedMatcher({ media_id: t.mediaId, work_id: t.workId });
+          return tiles.some(({ title }) => matches(title.mediaId, title.workId));
+        });
+      }
       const nodes = tiles.map(({ item, title }) => gridTile(title, tonightReason(feed, item, nowMins), null, feed.startsWith("saved_")));
       if (append) grid.append(...nodes);
       else grid.replaceChildren(...nodes);
