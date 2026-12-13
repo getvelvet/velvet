@@ -26,6 +26,7 @@ pub mod egress;
 mod evidence;
 mod load_stats;
 mod policy;
+mod radar;
 mod relay;
 mod target;
 mod transport;
@@ -301,6 +302,9 @@ struct PluginState {
     ctx: Arc<HostContext>,
     limits: StoreLimits,
     fetches: u32,
+    /// A single target-bound public lookup. Set before guest instantiation
+    /// and never removed from the store, even after spending the permit.
+    radar: Option<radar::Permit>,
     /// ABI, network mode, prepaid allowance and meter of this call.
     call: CallContext,
 }
@@ -312,6 +316,9 @@ impl wit_http::Host for PluginState {
             return Err(format!(
                 "fetch budget of {MAX_FETCHES_PER_CALL} requests per call exhausted"
             ));
+        }
+        if self.radar.is_some() {
+            return radar::fetch_v1(self, req).await;
         }
         let mut url = policy::authorize_url(&req.url, &self.allowed_hosts)?;
         let method = req.method.to_ascii_uppercase();
@@ -845,6 +852,7 @@ impl Inner {
             ctx: self.context(),
             limits: plugin_store_limits(),
             fetches: 0,
+            radar: None,
             call,
         };
         let mut store = Store::new(&self.engine, state);
@@ -2024,23 +2032,40 @@ impl PluginHost {
     /// file at TMDb's numbering.
     pub async fn scrape_all_target_numbered(&self, target: &ScrapeTarget) -> ScrapeResult {
         let request_ctx = self.inner.context();
+        let wasm = self.scrape_builtins(target, None);
+        let custom = self.scrape_addons(target);
+        let (mut outcomes, (custom, addon_ctx)) = tokio::join!(wasm, custom);
+        outcomes.extend(custom);
+        // Client-visible text is scrubbed against the credentials in force
+        // when the scrape began and now: an addon can echo its own config
+        // into a stream title or filename.
+        let current = self.inner.context();
+        merge_scrape_outcomes(outcomes, &[&request_ctx, &addon_ctx, &current])
+    }
+
+    async fn scrape_builtins(
+        &self,
+        target: &ScrapeTarget,
+        radar: Option<Arc<radar::Plan>>,
+    ) -> Vec<ScrapeOutcome> {
         let query = Arc::new(v1_scrape_query(target));
         let query_v2 = Arc::new(v2::scrape_query(target));
         let query_tmdb = Arc::new(v2::scrape_query_tmdb(target));
         let episode = target.provider_episode().is_some()
             || target.relative_episode.is_some()
             || target.absolute_episode.is_some();
-        let is_anime_target = target.kind == MediaKind::Anime
-            || target.anime.anilist.is_some()
-            || target.anime.mal.is_some()
-            || target.anime.kitsu.is_some()
-            || target.anime.anidb.is_some();
+        let is_anime_target = target.is_anime_target();
         let builtin: Vec<Arc<LoadedPlugin>> = if self.builtin_scrapers_enabled() {
             self.inner
                 .routes()
                 .scrapers
                 .iter()
                 .filter(|p| {
+                    if let Some(plan) = &radar
+                        && plan.permit(&p.info).is_none()
+                    {
+                        return false;
+                    }
                     // Built-in anime-only scrapers never run on ordinary western Movies/TV.
                     if (p.info.id == "nyaa" || p.info.id == "seadex") && !is_anime_target {
                         return false;
@@ -2063,7 +2088,7 @@ impl PluginHost {
         } else {
             Vec::new()
         };
-        let wasm = self.fan_out(
+        self.fan_out(
             &builtin,
             SCRAPE_TIMEOUT,
             (CallMode::Standard, None),
@@ -2071,21 +2096,28 @@ impl PluginHost {
                 let query = query.clone();
                 let query_v2 = query_v2.clone();
                 let query_tmdb = query_tmdb.clone();
+                let radar = radar.clone();
                 async move {
-                    match &plugin.kind {
+                    if let Some(plan) = radar {
+                        let Some(permit) = plan.permit(&plugin.info) else {
+                            return Ok(Ok(Vec::new()));
+                        };
+                        store.data_mut().radar = Some(permit);
+                    }
+                    let answer = match &plugin.kind {
                         PluginKind::Scraper(pre) => {
                             let inst = pre.instantiate_async(&mut store).await?;
                             let res = inst
                                 .velvet_provider_scraper_provider()
                                 .call_scrape(&mut store, &query)
                                 .await?;
-                            Ok(res.map(|mut streams| {
+                            res.map(|mut streams| {
                                 streams.truncate(MAX_GUEST_LIST_ITEMS);
                                 streams
                                     .into_iter()
                                     .map(Scraped::torrent)
                                     .collect::<Vec<_>>()
-                            }))
+                            })
                         }
                         PluginKind::ScraperV2(pre, accepted) => {
                             let (query, tmdb_numbered) = match query_tmdb.as_ref() {
@@ -2100,7 +2132,7 @@ impl PluginHost {
                                 .call_scrape(&mut store, query)
                                 .await?;
                             let trusted_curation = plugin.trusted_curation;
-                            Ok(res.map(|streams| {
+                            res.map(|streams| {
                                 streams
                                     .into_iter()
                                     .take(MAX_GUEST_LIST_ITEMS)
@@ -2114,25 +2146,21 @@ impl PluginHost {
                                         }
                                     })
                                     .collect::<Vec<_>>()
-                            }))
+                            })
                         }
                         _ => unreachable!("only scrapers are fanned out"),
+                    };
+                    if let Some(permit) = &store.data().radar {
+                        return Ok(Ok(permit.results(answer)));
                     }
+                    Ok(answer)
                 }
             },
-        );
-        let custom = self.scrape_addons(target);
-        let (outcomes, (custom, addon_ctx)) = tokio::join!(wasm, custom);
-        let mut outcomes: Vec<ScrapeOutcome> = outcomes
-            .into_iter()
-            .map(|o| (o.id, o.elapsed_ms, o.result))
-            .collect();
-        outcomes.extend(custom);
-        // Client-visible text is scrubbed against the credentials in force
-        // when the scrape began and now: an addon can echo its own config
-        // into a stream title or filename.
-        let current = self.inner.context();
-        merge_scrape_outcomes(outcomes, &[&request_ctx, &addon_ctx, &current])
+        )
+        .await
+        .into_iter()
+        .map(|o| (o.id, o.elapsed_ms, o.result))
+        .collect()
     }
 
     /// Scrape every configured custom addon concurrently, each under its own
@@ -5763,6 +5791,7 @@ mod tests {
             }),
             limits: plugin_store_limits(),
             fetches: 0,
+            radar: None,
             call: CallContext::v1(),
         };
         // Credentialed v1 request must dispatch via send_no_redirect so a 302 to

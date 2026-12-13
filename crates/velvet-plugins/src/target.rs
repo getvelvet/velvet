@@ -88,6 +88,15 @@ impl ScrapeTarget {
         }
     }
 
+    /// Includes anime films and shows with a confirmed anime alias.
+    pub(crate) fn is_anime_target(&self) -> bool {
+        self.kind == MediaKind::Anime
+            || self.anime.anilist.is_some()
+            || self.anime.mal.is_some()
+            || self.anime.kitsu.is_some()
+            || self.anime.anidb.is_some()
+    }
+
     /// The coordinates a TMDb id goes with: TMDb's own when the provider
     /// ones were remapped for IMDb.
     pub fn tmdb_coordinates(&self) -> Option<(u16, u16)> {

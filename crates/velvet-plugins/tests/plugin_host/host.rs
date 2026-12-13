@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use velvet_plugins::{
     AddonSecret, HttpTransport, OutboundRequest, OutboundResponse, PluginHost, SCRAPE_TIMEOUT,
-    SecretConfig,
+    ScrapeTarget, SecretConfig,
 };
 use velvet_proto::{ExternalIds, MediaKind, ProviderStatus, StreamCandidate};
 
@@ -838,6 +838,178 @@ fn matrix_ids() -> ExternalIds {
         imdb: Some("tt0133093".into()),
         trakt: None,
     }
+}
+
+#[tokio::test]
+async fn radar_never_opens_addons_or_unrecognized_guests_and_playback_still_does() {
+    let staged = staged!(
+        "dist-test" / "scraper-v1-fixture",
+        "dist-test" / "scraper-v2"
+    );
+    let mut aio = addon(&format!("https://aio.example.com/stremio/{ADDON_SECRET}"));
+    aio.playback_links = true;
+    let mock = MockTransport::new(|_| Reply::raw(fixture("torrentio_movie.json")));
+    let host = load(&staged, with_addons(secrets(), &[("aio", aio)]), &mock).await;
+    assert_eq!(host.active_addon_count(), 1);
+    assert_eq!(host.builtin_scraper_count(), 2);
+    let target = ScrapeTarget::new(
+        &matrix_ids(),
+        MediaKind::Movie,
+        "The Matrix",
+        None,
+        None,
+        None,
+    );
+    assert!(
+        host.scrape_radar_target(&target)
+            .await
+            .candidates
+            .is_empty()
+    );
+    assert!(
+        mock.requests().is_empty(),
+        "even a manifest lookup is out of scope"
+    );
+
+    let playback = host.scrape_all_target_numbered(&target).await;
+    assert!(!playback.candidates.is_empty());
+    let requests = mock.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.url.host_str() == Some("streams.velvet.test"))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.url.host_str() == Some("aio.example.com")
+                && r.url.path().ends_with("/stream/movie/tt0133093.json"))
+    );
+}
+
+#[tokio::test]
+async fn radar_uses_one_keyless_lookup_per_approved_route_and_merges_only_hashes() {
+    let staged = staged!(
+        "pack" / "torrentio",
+        "pack" / "comet",
+        "pack" / "torz",
+        "pack" / "nyaa",
+        "pack" / "seadex",
+        "pack" / "realdebrid",
+    );
+    let mock = MockTransport::new(|req| match req.url.host_str() {
+        Some("torrentio.strem.fun") => Reply::json(json!({"streams": [
+            {"infoHash": ADDON_HASH_A, "name":"[RD+] Torrentio", "title":"Example",
+                "url":"https://cdn.example.com/stream"},
+            {"infoHash":"invalid", "url":"https://cdn.example.com/invalid-hash"},
+            {"url":"https://cdn.example.com/only-a-link"}
+        ]})),
+        Some("comet.elfhosted.com") => Reply::raw(fixture("comet_movie.json")),
+        Some("stremthru.13377001.xyz") => Reply::raw(fixture("torz_movie.json")),
+        Some("nyaa.si") => Reply::raw(
+            format!(
+                "<rss><channel><item><title>[Group] Example - 08 (1080p).mkv</title>\
+             <nyaa:infoHash>{ADDON_HASH_B}</nyaa:infoHash><nyaa:seeders>123</nyaa:seeders>\
+             </item></channel></rss>"
+            )
+            .into_bytes(),
+        ),
+        Some("seadex.moe") => Reply::json(json!({"items": [{
+            "alID":154587, "expand":{"trs":[{"infoHash": ADDON_HASH_B, "tracker":"Nyaa",
+            "isBest": true, "releaseGroup":"Group", "dualAudio":true}]}
+        }]})),
+        _ => Reply::status(404, "{}"),
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    let mut target =
+        ScrapeTarget::new(&matrix_ids(), MediaKind::Movie, "Example", None, None, None);
+    host.set_builtin_scrapers(false);
+    assert!(
+        host.scrape_radar_target(&target)
+            .await
+            .candidates
+            .is_empty()
+    );
+    assert!(mock.requests().is_empty());
+    host.set_builtin_scrapers(true);
+    let movie = host.scrape_radar_target(&target).await;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.url.path().ends_with("/stream/movie/tt0133093.json"))
+    );
+    assert!(movie.candidates.iter().all(|c| c.info_hash.is_some()
+        && c.direct_url.is_none()
+        && !c.cached
+        && c.debrid_provider.is_none()));
+    for id in ["torrentio", "comet", "torz"] {
+        assert!(movie.candidates.iter().any(|c| c.provider == id), "{id}");
+    }
+
+    // Remapped IMDb coordinates, an anime-relative episode and a sparse RSS
+    // response that would normally trigger a second title search.
+    target.kind = MediaKind::Anime;
+    target.title = "Example & 続".into();
+    target.titles = vec!["Another name".into()];
+    target.anime.anilist = Some(154587);
+    target.season = Some(2);
+    target.episode = Some(5);
+    target.tmdb_episode = Some((1, 30));
+    target.relative_episode = Some(8);
+    let found = host.scrape_radar_target(&target).await;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3 + 5);
+    for r in &requests {
+        assert_eq!(r.method, "GET");
+        assert!(r.body.is_none());
+        assert_eq!(r.headers.len(), 1);
+        assert!(header(r, "accept").is_some());
+        assert_no_secrets("radar", &format!("{} {:?}", r.url, r.headers));
+    }
+    let episode = &requests[3..];
+    assert_eq!(
+        episode
+            .iter()
+            .filter(|r| r.url.path().ends_with("/stream/series/tt0133093:2:5.json"))
+            .count(),
+        3
+    );
+    assert!(
+        episode
+            .iter()
+            .any(|r| query(r, "q").as_deref() == Some("Example & 続 08"))
+    );
+    assert!(
+        episode
+            .iter()
+            .any(|r| query(r, "filter").as_deref() == Some("alID=154587"))
+    );
+    assert!(found.tmdb_numbered.is_empty());
+    let shared = found
+        .candidates
+        .iter()
+        .filter(|c| c.info_hash.as_deref() == Some(ADDON_HASH_B))
+        .collect::<Vec<_>>();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].seeders, 123);
+    assert_eq!(found.hints[ADDON_HASH_B].curation.as_deref(), Some("best"));
+
+    let playback = host.scrape_all_target_numbered(&target).await;
+    assert!(
+        playback
+            .candidates
+            .iter()
+            .any(|c| c.provider == "torrentio" && c.direct_url.is_some() && c.cached)
+    );
+    assert_eq!(
+        mock.requests()[requests.len()..]
+            .iter()
+            .filter(|r| r.url.host_str() == Some("nyaa.si"))
+            .count(),
+        2
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

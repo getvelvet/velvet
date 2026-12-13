@@ -246,6 +246,23 @@ pub trait HttpTransport: Send + Sync + 'static {
         self.send(req)
     }
 
+    /// One redirect-free dispatch with a smaller body budget. Production
+    /// enforces the cap while reading. Mocks check the buffered response.
+    fn send_no_redirect_capped(
+        &self,
+        req: OutboundRequest,
+        max_bytes: usize,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let sent = self.send_no_redirect(req);
+        Box::pin(async move {
+            let response = sent.await?;
+            if response.body.len() > max_bytes {
+                return Err(format!("response exceeds {max_bytes} bytes"));
+            }
+            Ok(response)
+        })
+    }
+
     /// One request, no redirect followed, no body read: only the status and
     /// headers come back, with automatic content decoding off so
     /// `Content-Encoding` and `Content-Length` are seen as the server sent
@@ -828,9 +845,17 @@ impl HttpTransport for ReqwestTransport {
         &self,
         req: OutboundRequest,
     ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        self.send_no_redirect_capped(req, MAX_RESPONSE_BYTES)
+    }
+
+    fn send_no_redirect_capped(
+        &self,
+        req: OutboundRequest,
+        max_bytes: usize,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
         read_capped(
             Self::start_on(self.no_redirect.clone(), req),
-            MAX_RESPONSE_BYTES,
+            max_bytes.min(MAX_RESPONSE_BYTES),
         )
     }
 
@@ -1142,6 +1167,19 @@ mod tests {
             raw.headers
                 .iter()
                 .any(|(n, v)| n == "location" && v.ends_with("/stream/movie/tt1.json"))
+        );
+        // A smaller body budget must not re-enable redirects.
+        let hop = transport
+            .send_no_redirect_capped(get(port, "/hop"), 1024)
+            .await
+            .unwrap();
+        assert_eq!(hop.status, 302);
+        assert_eq!(
+            transport
+                .send_no_redirect_capped(get(port, "/huge"), 1024)
+                .await
+                .unwrap_err(),
+            "response exceeds 1024 bytes"
         );
         // A body declared over the cap fails before it is read.
         let err = transport

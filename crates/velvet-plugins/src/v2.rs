@@ -177,11 +177,15 @@ impl CallMeter {
         self.dispatched(OP_NAMES.len() - 1);
     }
 
-    fn refuse(&self) {
+    pub(crate) fn dispatched_search(&self) {
+        self.dispatched(op_index(h2::OpTag::Search));
+    }
+
+    pub(crate) fn refuse(&self) {
         self.refused.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn requests(&self) -> u32 {
+    pub(crate) fn requests(&self) -> u32 {
         self.requests.load(Ordering::Relaxed)
     }
 
@@ -491,6 +495,9 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     if state.call.mode == CallMode::Init {
         return refuse("network access is not available while a plugin initializes".into());
     }
+    if state.radar.is_some() {
+        return crate::radar::fetch_v2(state, req).await;
+    }
     let op = op_index(req.op);
     let mut url = match policy::authorize_url(&req.url, &state.allowed_hosts) {
         Ok(url) => url,
@@ -779,7 +786,7 @@ pub(crate) fn scrub_body(
 /// Keys sent per scrape, and titles per title query.
 const MAX_SCRAPE_KEYS: usize = 8;
 const MAX_QUERY_TITLES: usize = 8;
-const MAX_QUERY_TITLE_BYTES: usize = 512;
+pub(crate) const MAX_QUERY_TITLE_BYTES: usize = 512;
 /// Tracker/source entries kept per stream.
 const MAX_STREAM_SOURCES: usize = 16;
 
