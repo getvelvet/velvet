@@ -4284,6 +4284,7 @@ test("Reconnect restores Saved when a phone saw its own removal but missed the n
   assert.equal(node("radar-summary").textContent, "Confirmed");
   assert.equal(node("title-saved-label").textContent, "Saved");
   assert.equal(node("browse-grid").children.length, 1);
+  assert.notEqual(node("toast-text").textContent, "Removed from Saved");
   node("title-saved").dispatch("click");
   assert.equal(sent("/saved").at(-1).body.saved, false);
   finish();

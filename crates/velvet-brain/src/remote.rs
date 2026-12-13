@@ -102,6 +102,16 @@ pub(crate) struct PlaybackSample {
 }
 
 impl DeviceEntry {
+    /// A temporary Everyone override is stored as a timestamp with no
+    /// audience object. Sleeping still changes rooms with a named default.
+    fn reset_audience(&mut self) {
+        if self.audience_set.take().is_some() {
+            self.summary.room_rev = self.summary.room_rev.wrapping_add(1).max(1);
+        }
+        self.summary.audience = None;
+        self.guest_muted = None;
+    }
+
     /// Allow a little slack around Android's one-second playback tick
     /// and ten-second paused heartbeat. Use the same freshness rule for
     /// diagnostics and read-ahead, independent of the device clock.
@@ -156,9 +166,7 @@ impl DeviceEntry {
                             a.kind == velvet_proto::AudienceKind::Viewer && a.profile_id.is_none()
                         })) =>
             {
-                self.audience_set = None;
-                self.summary.audience = None;
-                self.summary.room_rev = self.summary.room_rev.wrapping_add(1).max(1);
+                self.reset_audience();
                 true
             }
             _ => false,
@@ -262,12 +270,7 @@ impl RemoteHub {
                 if let Some(t) = &mut device.summary.telemetry {
                     t.buffer = None;
                 }
-                // A TV that sleeps ends Guest night (and any named audience).
-                if device.summary.audience.take().is_some() {
-                    device.summary.room_rev = device.summary.room_rev.wrapping_add(1).max(1);
-                }
-                device.audience_set = None;
-                device.guest_muted = None;
+                device.reset_audience();
             }
             device_id
         };
@@ -750,6 +753,7 @@ impl RemoteHub {
                 device.summary.online = false;
                 device.summary.now_playing = None;
                 device.summary.screen = None;
+                device.reset_audience();
                 device.connection_id.take().is_some()
             })
         };
@@ -1483,6 +1487,34 @@ mod tests {
         match reparsed {
             RemoteEvent::Dpad { repeat, .. } => assert!(repeat),
             other => panic!("expected Dpad, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ending_a_temporary_everyone_selection_advances_the_named_rooms_revision() {
+        for reserve in [false, true] {
+            let hub = RemoteHub::default();
+            let (tv, _rx) = hub.connect().unwrap();
+            assert!(hub.register_device(tv, DeviceProfile::fire_tv_aftdct31("tv-1")));
+            let alex = velvet_proto::profiles::Profile {
+                id: format!("profile:{}", uuid::Uuid::new_v4()),
+                name: "Alex".into(),
+                ..velvet_proto::profiles::Profile::everyone()
+            };
+            hub.set_default_audience("tv-1", alex.audience());
+            let before = hub.device("tv-1").unwrap();
+            assert!(
+                before.audience.is_none(),
+                "a new default preserves Everyone until sleep"
+            );
+            if reserve {
+                hub.reserve_device("tv-1");
+            } else {
+                hub.disconnect(tv);
+            }
+            let after = hub.device("tv-1").unwrap();
+            assert!(after.room_rev > before.room_rev);
+            assert_eq!(after.audience, Some(alex.audience()));
         }
     }
 

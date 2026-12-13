@@ -4792,8 +4792,12 @@
       if (!applyRadar(data)) radar.supported = false;
       // Every monitored work is Saved. An intervening disconnect can hide
       // its re-enrollment even if our own removal was acknowledged on WS.
+      if (radar.supported && savedWrite?.observed === false
+          && radarEntry(savedWrite.title.mediaId, savedWrite.title.workId)) {
+        savedWrite.observed = true;
+      }
       const title = detail.title;
-      if (radar.supported && title && !title.saved && savedWrite?.observed !== null
+      if (radar.supported && title && !title.saved && (!savedWrite || savedWrite.observed !== null)
           && radarEntry(title.mediaId, title.workId)) {
         detail.savedOverride = true;
         title.saved = true;

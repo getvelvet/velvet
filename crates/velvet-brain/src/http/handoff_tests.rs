@@ -703,7 +703,7 @@ async fn check_legacy_guest_switch(reports_playback_id: bool, via_lee: bool) {
     if via_lee {
         // Everyone still owns the play. A temporary name changes the
         // audience but has no lease from which to recover this TV's peer.
-        super::set_audience(
+        let _ = super::set_audience(
             super::State(state.clone()),
             None,
             super::AxumPath("fire".to_owned()),
