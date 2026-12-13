@@ -73,7 +73,12 @@ and both Wasm builds report ABI v3.
    decoder and audio output. Verify the episode, audio and captions at
    playback and at the next episode. Take the only eligible file for one
    episode out of the test library and rescan. The confirmation should clear.
-5. Use **Exact** with a missing episode and verify the automatic choice
+5. Leave a bookmark in the followed season, then watch another season of
+   the same show. On **Newly Ready**, try both Play and Select. Verify that
+   the episode, source picker and resume time belong to the followed season.
+   Repeat with a later anime part. **Continue Watching** should still offer
+   the other bookmark until you start playback.
+6. Use **Exact** with a missing episode and verify the automatic choice
    stops. Try **Balanced** with a matching substitute, then **Flexible** with
    a lower resolution. Check the manual source picker in each case.
 
