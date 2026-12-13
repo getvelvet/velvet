@@ -59,7 +59,9 @@ pub struct Sources {
 
 /// Match the exact key read by release_outcomes, without putting a hardware
 /// model or a library/torrent identifier in the persisted assessment.
-pub fn decoder_tag(model: &str, hash: &str, file: i64) -> String {
+/// Index-free probes identify a file only by a unique measured length.
+/// Include that length so a late probe for a sibling can't withdraw this file.
+pub fn decoder_tag(model: &str, hash: &str, file: i64, bytes: u64) -> String {
     use sha2::{Digest, Sha256};
     let model = crate::releases::normalize_device_model(model);
     let mut hash = crate::releases::normalize_info_hash(hash);
@@ -68,7 +70,11 @@ pub fn decoder_tag(model: &str, hash: &str, file: i64) -> String {
     {
         hash = hex;
     }
-    let key = format!("radar-decoder-v1\0{model}\0{hash}\0{file}");
+    let mut key = format!("radar-decoder-v1\0{model}\0{hash}\0{file}");
+    if file < 0 {
+        key.push('\0');
+        key.push_str(&bytes.to_string());
+    }
     data_encoding::HEXLOWER.encode(&Sha256::digest(key.as_bytes()))
 }
 

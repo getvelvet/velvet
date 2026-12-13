@@ -323,11 +323,23 @@ impl Hint {
         }
     }
 
+    fn decoder_tags<'a>(
+        &'a self,
+        request: &StreamResolveRequest,
+        model: &'a str,
+    ) -> impl Iterator<Item = String> + 'a {
+        self.indices(request)
+            .map(move |index| velvet_db::radar::decoder_tag(model, &self.hash, index, self.bytes))
+    }
+
     fn keys(&self, r: &StreamResolveRequest) -> impl Iterator<Item = (String, i64)> + '_ {
+        self.indices(r).map(|k| (self.hash.clone(), k))
+    }
+
+    fn indices(&self, r: &StreamResolveRequest) -> impl Iterator<Item = i64> + use<> {
         [self.primary_index().map(i64::from), self.alternate_key(r)]
             .into_iter()
             .flatten()
-            .map(|k| (self.hash.clone(), k))
     }
 }
 

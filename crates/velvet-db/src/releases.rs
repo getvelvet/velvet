@@ -373,6 +373,30 @@ pub struct CacheStateRow {
     pub expires_at: DateTime<Utc>,
 }
 
+/// Read the same proof as release_facts within the outcome transaction.
+/// Prefer canonical hex when the two spellings have equal probe times.
+async fn synthetic_file_size(
+    conn: &Connection,
+    hash: &str,
+    alias: Option<&str>,
+    file: i64,
+) -> Result<Option<u64>> {
+    let mut rows = conn
+        .prepare_cached(
+            "SELECT size_bytes FROM release_facts WHERE file_idx=?1 AND info_hash IN (?2,?3)
+             ORDER BY probed_at DESC, length(info_hash) DESC LIMIT 1",
+        )
+        .await?
+        .query((file, hash, alias.unwrap_or(hash)))
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    Ok(row
+        .get::<Option<i64>>(0)?
+        .and_then(|n| u64::try_from(n).ok()))
+}
+
 /// Create the byte-truth tables. Idempotent; called at the end of `VelvetDb::migrate`.
 pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)
@@ -498,7 +522,7 @@ impl VelvetDb {
             Value::Text(fmt_ts(report.at)),
         ];
         self.write_tx("combining playback outcomes", async move |conn| {
-            if let Some(base32) = legacy {
+            if let Some(ref base32) = legacy {
                 let changed = conn.prepare_cached(JOIN_LEGACY_OUTCOMES).await?
                     .execute((key.as_str(), base32.as_str(), report.file_idx, model.as_str())).await?;
                 if changed != 0 {
@@ -532,8 +556,18 @@ impl VelvetDb {
             let vetoed = report.kind == PlaybackOutcomeKind::DecoderError
                 && result.decoder_fails == DECODER_VETO;
             let changed = if vetoed || recovered {
-                let tag = crate::radar::decoder_tag(&model, &key, report.file_idx);
-                Some(crate::radar::withdraw_decoder(conn, &tag).await?)
+                let bytes = if report.file_idx >= 0 {
+                    // An explicit index already identifies the file.
+                    Some(0)
+                } else {
+                    synthetic_file_size(conn, &key, legacy.as_deref(), report.file_idx).await?
+                };
+                Some(if let Some(bytes) = bytes {
+                    let tag = crate::radar::decoder_tag(&model, &key, report.file_idx, bytes);
+                    crate::radar::withdraw_decoder(conn, &tag).await?
+                } else {
+                    Vec::new()
+                })
             } else {
                 None
             };

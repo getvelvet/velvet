@@ -280,6 +280,45 @@ fn score<'a>(
     }))
 }
 
+/// Rate one file under each key that may describe it. A veto from either
+/// key, or two measured pictures which disagree, rejects the file.
+fn rate<'a>(
+    file: &'a File,
+    request: &StreamResolveRequest,
+    viewer: &Viewer,
+    [direct, alternate]: [Option<&ReleaseFactsRow>; 2],
+    outcome: OutcomeSignal,
+    blocked: &mut Blocked,
+) -> Option<[Fit<'a>; 3]> {
+    let row = direct.or(alternate);
+    let mut fit = score(file, request, viewer, row, outcome, blocked)?;
+    if direct.is_some() && alternate.is_some() {
+        let other = score(file, request, viewer, alternate, outcome, blocked)?;
+        // A partial track scan is still hard evidence about a measured
+        // picture. Neither file key can overrule a conflicting probe.
+        let (a, b) = (&fit[0], &other[0]);
+        if a.measured_picture
+            && b.measured_picture
+            && (a.codec != b.codec
+                || a.quality.height != b.quality.height
+                || (a.confidence == Confidence::Confirmed
+                    && b.confidence == Confidence::Confirmed
+                    && a.quality != b.quality))
+        {
+            blocked.playback = true;
+            return None;
+        }
+        for (fit, other) in fit.iter_mut().zip(other) {
+            if other.confidence > fit.confidence {
+                *fit = other;
+            } else {
+                fit.can_infer &= other.can_infer;
+            }
+        }
+    }
+    Some(fit)
+}
+
 fn corroborate(
     rows: &mut [Fit<'_>],
     matching: SourceMatching,
@@ -396,6 +435,10 @@ pub(super) async fn assess(
     let mut disputed = HashSet::new();
     let mut rows = POLICIES.map(|_| Vec::with_capacity(obs.files.len()));
     let mut blocked = Blocked::default();
+    // Files which a decoder veto or recovery on this TV could change:
+    // every admitted file, since it counts or can witness an inference,
+    // and every file rejected only by its decoder streak.
+    let mut depends = Vec::new();
     for f in &obs.files {
         if let Some(work) = obs.work
             && (matches!(f.hint.origin, Origin::Torrent { .. })
@@ -423,48 +466,31 @@ pub(super) async fn assess(
                 continue;
             }
         }
-        let Some(([direct, alternate], outcome)) = evidence(f, request, &facts, &outcomes) else {
+        let Some((probes, outcome)) = evidence(f, request, &facts, &outcomes) else {
             blocked.playback = true;
             disputed.insert(&f.edition);
             continue;
         };
-        // An explicitly indexed probe and a uniquely sized episode probe
-        // can both refer to this file. A veto from either must survive.
-        let mut rate = |row| score(f, request, &viewer, row, outcome, &mut blocked);
-        let Some(mut fit) = rate(direct.or(alternate)) else {
-            disputed.insert(&f.edition);
+        if let Some(fit) = rate(f, request, &viewer, probes, outcome, &mut blocked) {
+            depends.push(&f.hint);
+            for (rows, fit) in rows.iter_mut().zip(fit) {
+                rows.push(fit);
+            }
             continue;
-        };
-        if direct.is_some() && alternate.is_some() {
-            let Some(other) = rate(alternate) else {
-                disputed.insert(&f.edition);
-                continue;
-            };
-            // A partial track scan is still hard evidence about a measured
-            // picture. Neither file key can overrule a conflicting probe.
-            let (a, b) = (&fit[0], &other[0]);
-            if a.measured_picture
-                && b.measured_picture
-                && (a.codec != b.codec
-                    || a.quality.height != b.quality.height
-                    || (a.confidence == Confidence::Confirmed
-                        && b.confidence == Confidence::Confirmed
-                        && a.quality != b.quality))
-            {
-                blocked.playback = true;
-                disputed.insert(&f.edition);
-                continue;
-            }
-            for (fit, other) in fit.iter_mut().zip(other) {
-                if other.confidence > fit.confidence {
-                    *fit = other;
-                } else {
-                    fit.can_infer &= other.can_infer;
-                }
-            }
         }
-        for (rows, fit) in rows.iter_mut().zip(fit) {
-            rows.push(fit);
+        disputed.insert(&f.edition);
+        // A rejected file matters only when its decoder streak alone keeps
+        // it out. Recovery could then add coverage or settle its edition.
+        // Another veto, such as a wrong language, survives either report.
+        let cleared = OutcomeSignal {
+            decoder_fails: 0,
+            ..outcome
+        };
+        let mut scratch = Blocked::default();
+        if outcome.decoder_fails > 0
+            && rate(f, request, &viewer, probes, cleared, &mut scratch).is_some()
+        {
+            depends.push(&f.hint);
         }
     }
     let mut hints = Vec::new();
@@ -491,24 +517,24 @@ pub(super) async fn assess(
     if !device.model.trim().is_empty() {
         // A confirmed run stands on its own files. Inferences can depend
         // on other episodes and an incomplete result needs to hear about
-        // recovery of a file it could not select. Keep both possible file
+        // recovery of a file it could not select. A file rejected for
+        // another reason can't change either. Keep both possible file
         // keys: a play can add a uniquely sized probe after this assessment.
-        let tag = |(hash, index): (String, i64)| {
-            velvet_db::radar::decoder_tag(&device.model, &hash, index)
-        };
+        let relevant = depends
+            .into_iter()
+            .flat_map(|hint| hint.decoder_tags(request, &device.model));
         if policies[selected].confidence == Confidence::Confirmed {
             sources.decoder = hints
                 .iter()
-                .flat_map(|h| h.keys(request))
-                .map(tag)
+                .flat_map(|hint| hint.decoder_tags(request, &device.model))
                 .collect();
             // A stricter policy may still depend on another edition. Its
             // comparison can expire without withdrawing the active plan.
             if policies[0].confidence != Confidence::Confirmed {
-                sources.comparison.extend(keys.into_iter().map(tag));
+                sources.comparison.extend(relevant);
             }
         } else {
-            sources.decoder = keys.into_iter().map(tag).collect();
+            sources.decoder = relevant.collect();
         }
         sources.decoder.sort_unstable();
         sources.decoder.dedup();

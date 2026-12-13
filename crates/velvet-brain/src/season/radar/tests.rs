@@ -847,14 +847,43 @@ async fn episode_outcomes_follow_the_served_file_across_btih_aliases() -> Result
     // A play without a confirmed index can add a matching episode probe
     // after the original indexed assessment was already published.
     let episode = preflight::file_key(r.kind, None, r.season, r.episode);
-    b.db.upsert_release_facts(&facts(HASH, episode, 2)).await?;
+    let ok = json!({"result":"ok","info_hash":HASH,"device_id":"fire",
+        "media_id":r.media_id,"season":1,"episode":2,"watched_secs":100});
+    // An index-free episode report alone doesn't identify the opened file.
+    // Require the same length proof as a fresh assessment, even if the newer
+    // probe is stored under the other spelling of the hash.
+    let mut matching = facts(HASH, episode, 2);
+    let mut unknown = matching.clone();
+    unknown.size_bytes = None;
+    let mut sibling = facts(&alias, episode, 1);
+    sibling.probed_at = matching.probed_at + chrono::Duration::seconds(1);
+    for probes in [&[][..], &[&unknown], &[&matching, &sibling]] {
+        for probe in probes {
+            b.db.upsert_release_facts(probe).await?;
+        }
+        assert_eq!(fail(HASH, episode).await["decoder_fails"], 1);
+        assert_eq!(fail(&alias, episode).await["decoder_fails"], 2);
+        assert!(entries().await?[0].newly_ready, "no proof for this file");
+        assert_eq!(b.db.radar_samples("fire", "en").await?.len(), 1);
+        assert_eq!(
+            evaluate(&b, &obs, &r, Exact).await?.active.state,
+            State::Ready
+        );
+        assert_eq!(
+            test_playback_outcome(&b, ok.clone()).await["decoder_fails"],
+            0
+        );
+        assert!(entries().await?[0].newly_ready);
+    }
+
+    // The canonical hex row wins ties on both the read and write paths.
+    matching.probed_at = sibling.probed_at;
+    b.db.upsert_release_facts(&matching).await?;
     assert_eq!(fail(HASH, episode).await["decoder_fails"], 1);
     assert_eq!(fail(&alias, episode).await["decoder_fails"], 2);
     assert_eq!(entries().await?[0].assessment.checked_at, 0);
     assert!(b.db.radar_samples("fire", "en").await?.is_empty());
     assess(State::Waiting).await?;
-    let ok = json!({"result":"ok","info_hash":HASH,"device_id":"fire",
-        "media_id":r.media_id,"season":1,"episode":2,"watched_secs":100});
     assert_eq!(test_playback_outcome(&b, ok).await["decoder_fails"], 0);
     assert_eq!(entries().await?[0].assessment.checked_at, 0);
     assess(State::Ready).await?;
@@ -1583,28 +1612,107 @@ async fn a_partial_track_scan_cannot_hide_a_disputed_measured_codec() {
     );
 }
 
+/// Record one playback outcome for the Fire TV and count the published
+/// screen decisions it withdrew.
+async fn outcome(b: &BrainState, hash: &str, index: i64, kind: PlaybackOutcomeKind) -> usize {
+    let report = OutcomeReport {
+        info_hash: hash.into(),
+        file_idx: index,
+        device_model: "AFTDCT31".into(),
+        kind,
+        ttff_ms: None,
+        drops_per_min: None,
+        error_code: None,
+        at: Utc::now(),
+    };
+    let (_, withdrawn) =
+        b.db.record_release_outcome_with_radar(&report)
+            .await
+            .unwrap();
+    withdrawn.map_or(0, |w| w.len())
+}
+
 #[tokio::test]
-async fn rejected_packs_cannot_withdraw_another_packs_partial_coverage() {
+async fn rejected_packs_cannot_withdraw_another_packs_partial_coverage() -> Result<()> {
+    use PlaybackOutcomeKind::{DecoderError, Ok as Played};
     let (_dir, b) = brain().await;
     let mut r = request(1);
     r.preferred_audio_lang = Some("en".into());
-    let mut o = observe(&b, &r, &[1, 2], Mode::Season).await.unwrap();
+    let mut o = observe(&b, &r, &[1, 2], Mode::Season).await?;
     add(&b, &mut o, &r, HASH, &inventory(&[1])).await;
     add(&b, &mut o, &r, OTHER, &inventory(&[2])).await;
-    b.db.upsert_release_facts(&facts(HASH, 1, 1)).await.unwrap();
+    b.db.upsert_release_facts(&facts(HASH, 1, 1)).await?;
     let mut other = facts(OTHER, 2, 2);
     other.audio_tracks_json = r#"[{"track_idx":1,"codec":"aac","lang":"ita","channels":2}]"#.into();
-    b.db.upsert_release_facts(&other).await.unwrap();
-    let decision = evaluate(&b, &o, &r, Exact).await.unwrap();
+    b.db.upsert_release_facts(&other).await?;
+
+    let (key, _) =
+        b.db.set_saved(&r.media_id, r.kind, &r.title, None, true)
+            .await?;
+    let watch = velvet_proto::radar::Request {
+        media_id: r.media_id.clone(),
+        kind: r.kind,
+        title: r.title.clone(),
+        mode: Mode::Season,
+        work_id: None,
+        season: r.season,
+        episode: None,
+    };
+    assert!(b.db.monitor_title(&key, &watch).await?);
+    let job = b.db.radar_due(0, 1).await?.remove(0);
+    let published = async || -> Result<i64> {
+        Ok(b.db.radar_entries("fire", "en").await?[0]
+            .assessment
+            .checked_at)
+    };
+    let publish = async |decision: Evaluation| -> Result<()> {
+        assert!(
+            b.db.radar_publish_with_sources(
+                &job,
+                "fire",
+                "en",
+                &decision.active,
+                Some(decision.policies.map(|p| p.confidence)),
+                decision.sources,
+            )
+            .await?
+        );
+        assert_eq!(published().await?, o.checked_at);
+        Ok(())
+    };
+    let tag = |hash, index| velvet_db::radar::decoder_tag("AFTDCT31", hash, index, 0);
+
+    let decision = evaluate(&b, &o, &r, Exact).await?;
     assert_eq!(decision.active.found, 1);
     assert!(decision.hints.is_empty());
     assert_eq!(decision.sources.active, [source_tag("torbox", HASH)]);
     assert!(decision.sources.comparison.is_empty());
+    assert!(decision.sources.decoder.contains(&tag(HASH, 1)));
+    assert!(!decision.sources.decoder.contains(&tag(OTHER, 2)));
+    let counted = decision.sources.decoder.clone();
+    publish(decision).await?;
 
-    b.db.upsert_release_facts(&facts(OTHER, 2, 2))
-        .await
-        .unwrap();
-    let decision = evaluate(&b, &o, &r, Exact).await.unwrap();
+    // The Italian edition is already out for its language. A decoder veto
+    // on it changes nothing, so the other pack's coverage stays published.
+    for _ in 0..2 {
+        assert_eq!(outcome(&b, OTHER, 2, DecoderError).await, 0);
+    }
+    assert_eq!(published().await?, o.checked_at);
+    let decision = evaluate(&b, &o, &r, Exact).await?;
+    assert_eq!(decision.active.found, 1);
+    assert_eq!(decision.sources.decoder, counted);
+
+    // Corrected tracks leave only the decoder streak in the way, so its
+    // recovery is now a real dependency of the incomplete result.
+    b.db.upsert_release_facts(&facts(OTHER, 2, 2)).await?;
+    let decision = evaluate(&b, &o, &r, Exact).await?;
+    assert_eq!(decision.active.found, 1);
+    assert!(decision.sources.decoder.contains(&tag(OTHER, 2)));
+    publish(decision).await?;
+    assert_eq!(outcome(&b, OTHER, 2, Played).await, 1);
+    assert_eq!(published().await?, 0);
+
+    let decision = evaluate(&b, &o, &r, Exact).await?;
     assert_eq!(decision.active.found, 2);
     assert_eq!(decision.active.state, State::Found);
     assert_eq!(decision.policies[1].confidence, Confidence::Confirmed);
@@ -1615,6 +1723,52 @@ async fn rejected_packs_cannot_withdraw_another_packs_partial_coverage() {
             .active
             .contains(&source_tag("torbox", OTHER))
     );
+    publish(decision).await?;
+    // The pack which actually supplies an episode still withdraws it.
+    assert_eq!(outcome(&b, HASH, 1, DecoderError).await, 0);
+    assert_eq!(outcome(&b, HASH, 1, DecoderError).await, 1);
+    assert_eq!(published().await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_confirmed_plans_comparison_ignores_files_no_policy_can_admit() -> Result<()> {
+    const ITALIAN: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    let (_dir, b) = brain().await;
+    let mut r = request(1);
+    r.preferred_audio_lang = Some("en".into());
+    let mut o = observe(&b, &r, &[1, 2], Mode::Season).await?;
+    for (hash, unit) in [(HASH, 1), (OTHER, 2), (ITALIAN, 2)] {
+        add(&b, &mut o, &r, hash, &inventory(&[unit])).await;
+        let mut row = facts(hash, i64::from(unit), unit);
+        if hash == ITALIAN {
+            row.audio_tracks_json =
+                r#"[{"track_idx":1,"codec":"aac","lang":"ita","channels":2}]"#.into();
+        }
+        b.db.upsert_release_facts(&row).await?;
+    }
+    let tag = |hash, index| velvet_db::radar::decoder_tag("AFTDCT31", hash, index, 0);
+    let decision = evaluate(&b, &o, &r, Balanced).await?;
+    assert_eq!(decision.active.confidence, Confidence::Confirmed);
+    assert_eq!(decision.policies[0].state, State::Found);
+    for (hash, unit) in [(HASH, 1), (OTHER, 2)] {
+        assert!(decision.sources.decoder.contains(&tag(hash, unit)));
+    }
+    let italian = tag(ITALIAN, 2);
+    assert!(!decision.sources.decoder.contains(&italian));
+    assert!(!decision.sources.comparison.contains(&italian));
+
+    // Once only a decoder streak rejects it, the stricter comparison must
+    // hear about its recovery without risking the confirmed selection.
+    for _ in 0..2 {
+        outcome(&b, ITALIAN, 2, PlaybackOutcomeKind::DecoderError).await;
+    }
+    b.db.upsert_release_facts(&facts(ITALIAN, 2, 2)).await?;
+    let decision = evaluate(&b, &o, &r, Balanced).await?;
+    assert_eq!(decision.active.confidence, Confidence::Confirmed);
+    assert!(!decision.sources.decoder.contains(&italian));
+    assert!(decision.sources.comparison.contains(&italian));
+    Ok(())
 }
 
 #[tokio::test]
