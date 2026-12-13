@@ -68,16 +68,23 @@ Velvet checks a remembered print first and skips copies with known playback
 defects. When you use **Watch Here**, your browser still has to be able to
 play the file.
 
+If a library refresh fails because the catalog response was too large or the
+server returned a temporary error, **Choose Source** may still offer the last
+known copy when there’s nothing else to try. Velvet waits for a successful
+refresh before using that server for automatic playback or Radar again.
+
 Check the title or **Saved** for progress. **Likely** means Velvet inferred
 some details, for example from other episodes in the same release.
 **Confirmed** requires measured picture and track evidence for every file.
 When two plans meet your matching setting, Velvet favors a confirmed plan
 over one with inferred details. Among equally reliable plans it favors a
-single release. Only confirmed matches for this viewer and TV appear in **Newly Ready** on
-Home. To clear an arrival, dismiss it or let Velvet observe at least 30 seconds
-of playback across progress updates. Seeking ahead or leaving the player
-paused can delay that check. Stopping monitoring keeps the title in Saved.
-Removing it from Saved stops monitoring.
+single release.
+
+Only confirmed matches for this viewer and TV appear in **Newly Ready** on
+Home. To clear an arrival, dismiss it or watch for at least 30 seconds
+across progress updates. Pausing or seeking ahead doesn’t count toward
+that time. Older TV apps can take longer to clear an arrival. Stopping
+monitoring keeps the title in Saved. Removing it from Saved stops monitoring.
 
 <details>
 <summary>Following a season on the phone</summary>

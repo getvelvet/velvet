@@ -35,6 +35,10 @@ which `playback_id`.
   is taken at its `device_id`.
 - **Progress is fenced.** `POST /api/v1/progress` takes the usual `WatchProgress` plus
   `playback_id`, `event_seq` and `device_id`:
+  - Current players include `watched_secs` on non-Guest reports. This is cumulative active
+    viewing time for the current playback ID. Pauses, buffering and seeks add no time.
+    Release Radar uses it only after ownership and sequence checks pass. Older clients
+    omit it, so Brain estimates viewing time from consecutive progress reports.
   - A report under the current lease, from the screen that owns it, with a rising `event_seq` is
     applied: `200 {"ok":true,"applied":true}`.
   - A report under a superseded `playback_id`, or from a screen that doesn't own the lease, changes
