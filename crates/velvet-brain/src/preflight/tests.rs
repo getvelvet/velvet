@@ -900,6 +900,19 @@ fn typed_unavailable_answers_are_stored_as_short_lived_misses() {
     );
     let ttl = rows[1].expires_at - now;
     assert!(ttl <= chrono::Duration::minutes(30) && ttl >= chrono::Duration::minutes(29));
+    let mut limited = check;
+    limited.meters.push((
+        "premiumize".into(),
+        velvet_plugins::MeterSnapshot {
+            rate_limited: true,
+            ..Default::default()
+        },
+    ));
+    let (found, rows) = oracle::absorb(&limited, now);
+    assert!(
+        found.is_empty() && rows.is_empty(),
+        "a limited response is not authoritative"
+    );
 }
 
 #[test]
@@ -1024,6 +1037,62 @@ fn playback(url: &str) -> velvet_plugins::ResolvedPlayback {
         expires_at_epoch: None,
         account_scoped: false,
     }
+}
+
+#[tokio::test]
+async fn a_loss_forgets_all_matching_selectors_but_not_other_suppliers_or_active_callers() {
+    let (_dir, state) = crate::season::radar::tests::brain().await;
+    let generation = state.plugins.provider_generation();
+    let memo = &state.preflight.memo;
+    let key = |provider: &str, selector| {
+        (
+            Some(provider.to_owned()),
+            "a".repeat(32),
+            selector,
+            true,
+            generation,
+        )
+    };
+    let exact = key(
+        "torbox",
+        velvet_plugins::FileSelector::Exact {
+            file_idx: Some(2),
+            provider_file_id: None,
+            file_path: None,
+            byte_length: Some(42),
+        },
+    );
+    let usual = key("torbox", velvet_plugins::FileSelector::Best(None));
+    let backup = key("other", velvet_plugins::FileSelector::Best(None));
+    memo.publish(exact.clone(), playback("old"));
+    memo.publish(backup.clone(), playback("backup"));
+    let (start, started) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    let mut active = std::pin::pin!(memo.resolve(usual.clone(), move || async move {
+        start.send(()).unwrap();
+        wait.await.unwrap();
+        Ok(playback("active"))
+    }));
+    tokio::select! {
+        _ = &mut active => panic!("the provider is still running"),
+        result = started => result.unwrap(),
+    }
+    let lost = [("torbox".to_owned(), "0".repeat(40))].into();
+    oracle::forget_sources(&state, generation.wrapping_add(1), &lost);
+    let next = || async { Ok(playback("new")) };
+    assert_eq!(
+        memo.resolve(exact.clone(), next).await.unwrap().direct_url,
+        "old"
+    );
+    oracle::forget_sources(&state, generation, &lost);
+    resume.send(()).unwrap();
+    assert_eq!(active.await.unwrap().direct_url, "active");
+    assert_eq!(memo.resolve(usual, next).await.unwrap().direct_url, "new");
+    assert_eq!(memo.resolve(exact, next).await.unwrap().direct_url, "new");
+    assert_eq!(
+        memo.resolve(backup, next).await.unwrap().direct_url,
+        "backup"
+    );
 }
 
 #[tokio::test]
@@ -1379,7 +1448,9 @@ async fn a_failed_play_marks_cache_truth_unknown_and_rejects_older_positives() {
         .await
         .unwrap();
     let started = now - chrono::Duration::minutes(1);
-    oracle::invalidate_ready(&db, &["realdebrid".to_string()], &hash, started).await;
+    db.upsert_debrid_cache_states(&[oracle::play_row("realdebrid", &hash, Some(started))])
+        .await
+        .unwrap();
     let state = |rows: Vec<CacheStateRow>| rows.into_iter().map(|r| r.state).collect::<Vec<_>>();
     let fresh = db
         .fresh_debrid_cache_states(std::slice::from_ref(&hash), now)

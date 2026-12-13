@@ -292,6 +292,19 @@ mod tests {
         }
         publish(Some(served));
         assert!(play().await.is_ok());
+        crate::preflight::oracle::forget_sources(
+            &state,
+            generation,
+            &[("torbox".into(), HASH.into())].into(),
+        );
+        assert!(
+            play()
+                .await
+                .is_err_and(|e| e.status() == axum::http::StatusCode::CONFLICT)
+        );
+        state
+            .seasons
+            .remember_exact(&req, &response, &[], generation);
         state.seasons.forget_exact(&profile.id);
         assert!(
             play()

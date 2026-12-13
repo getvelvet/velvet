@@ -148,6 +148,7 @@ pub struct BrainState {
     air_ledger_write: tokio::sync::Mutex<()>,
     home_payload: Mutex<Option<(http::HomeCacheKey, http::payload::Payload)>>,
     pub plugins: PluginHost,
+    pub(crate) debrid_cache: preflight::oracle::CacheStore,
     pub hub: RemoteHub,
     pub http: reqwest::Client,
     /// Public-IP-only client with per-hop redirect validation for artwork.
@@ -565,6 +566,7 @@ impl BrainState {
             device_auth: setup::DeviceAuth::default(),
             provider_http,
             device_updates: tokio::sync::Mutex::new(()),
+            debrid_cache: preflight::oracle::CacheStore::open(&db, &plugins).await,
             db,
             local,
             adapters,

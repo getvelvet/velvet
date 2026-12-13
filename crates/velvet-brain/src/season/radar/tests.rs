@@ -1,5 +1,7 @@
 //! Per-test databases and synthetic inventory only. Even the optional Wasm
 //! test dispatches every request through a recording transport.
+mod losses;
+
 use std::collections::HashSet;
 use std::sync::Mutex;
 

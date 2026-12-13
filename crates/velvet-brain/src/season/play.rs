@@ -4,7 +4,7 @@
 use super::{ChoiceEpoch, Context, Mapping, Pack, Seasons, Target, evidence};
 use crate::{BrainState, pins};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -588,15 +588,26 @@ impl Seasons {
             .cloned()
     }
 
-    pub(crate) fn lost(&self, provider: &str, hash: &str, generation: u64) {
-        self.cache.forget(provider, hash, generation);
-        self.plays.offers.lock().unwrap().retain(|(_, _, o)| {
-            o.pack.provider != provider || o.pack.hash != hash || o.pack.generation != generation
-        });
-        self.plays.exact.lock().unwrap().retain(|o| {
-            o.pack.provider != provider || o.pack.hash != hash || o.pack.generation != generation
-        });
-        self.recent.lock().unwrap().clear();
+    pub(crate) fn lost(&self, generation: u64, lost: &HashSet<(&str, &str)>) {
+        let affected = |pack: &Pack| {
+            pack.generation == generation
+                && lost.contains(&(pack.provider.as_str(), pack.hash.as_str()))
+        };
+        self.cache.forget(generation, lost);
+        self.plays
+            .offers
+            .lock()
+            .unwrap()
+            .retain(|(_, _, o)| !affected(&o.pack));
+        self.plays
+            .exact
+            .lock()
+            .unwrap()
+            .retain(|o| !affected(&o.pack));
+        self.recent
+            .lock()
+            .unwrap()
+            .retain(|r| !r.sources.iter().any(affected));
     }
 
     /// Called once, before a resolver can finish out of order. Even legacy,

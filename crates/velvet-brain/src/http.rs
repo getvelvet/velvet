@@ -1933,6 +1933,7 @@ struct DebridPlay<'a> {
 
 const TORBOX_MONTHLY_LIMIT: &str = "TorBox has reached its monthly download limit.";
 const EXACT_FILE_CHANGED: &str = "provider did not confirm the exact file";
+const PROVIDER_CHANGED: &str = "provider configuration changed during playback resolution";
 
 pub(crate) fn torbox_monthly_limit() -> ApiError {
     coded_error(
@@ -1973,6 +1974,7 @@ impl DebridPlay<'_> {
     ) -> Result<PlayResolveResult, String> {
         use crate::config::DebridIpPolicy;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let generation = state.plugins.provider_generation();
         let mut errors = Vec::new();
         for provider in &self.providers {
             if tokio::time::Instant::now() >= deadline {
@@ -1996,40 +1998,39 @@ impl DebridPlay<'_> {
                 crate::preflight::normalize_hash(self.hash),
                 selector.clone(),
                 origin.is_lan(),
-                state.plugins.provider_generation(),
+                generation,
             );
-            let selector = selector.clone();
+            let start = || {
+                let state = state.clone();
+                let id = provider.clone();
+                let hash = self.hash.to_owned();
+                let selector = selector.clone();
+                let flight_reservation = reservation.clone();
+                async move {
+                    // A caller disconnect must not release a route mid-flight.
+                    let _flight_route = flight_reservation;
+                    resolve_debrid_budgeted(&state, &id, &hash, &selector, deadline, generation)
+                        .await
+                }
+            };
             // Remote single-IP resolves bypass the shared memo so distinct remote IPs
             // or unknown forwarded peers can never inherit another peer's URL, while
             // still running on a detached task so caller disconnect preserves provider
             // cleanup and keeps the single-IP route reservation alive until completion.
             let result = if single_ip && !origin.is_lan() {
-                let state_for_call = state.clone();
-                let id = provider.clone();
-                let hash = self.hash.to_owned();
-                let flight_reservation = reservation.clone();
-                tokio::spawn(async move {
-                    let _flight_route = flight_reservation;
-                    resolve_debrid_budgeted(&state_for_call, &id, &hash, &selector, deadline).await
-                })
-                .await
-                .unwrap_or_else(|err| Err(format!("resolve task failed: {err}")))
+                tokio::spawn(start())
+                    .await
+                    .unwrap_or_else(|err| Err(format!("resolve task failed: {err}")))
             } else {
-                let state_for_call = state.clone();
-                let id = provider.clone();
-                let hash = self.hash.to_owned();
-                let flight_reservation = reservation.clone();
                 state
                     .preflight
                     .memo
-                    .resolve_guarded(key.clone(), move || async move {
-                        // Keep the caller's single-IP reservation alive even if the caller disconnects.
-                        let _flight_route = flight_reservation;
-                        resolve_debrid_budgeted(&state_for_call, &id, &hash, &selector, deadline)
-                            .await
-                    })
+                    .resolve_guarded(key.clone(), start)
                     .await
             };
+            if state.plugins.provider_generation() != generation {
+                return Err(PROVIDER_CHANGED.into());
+            }
             match result {
                 Ok((playback, cleanup)) => {
                     return Ok((
@@ -2094,6 +2095,7 @@ async fn resolve_debrid_budgeted(
     info_hash: &str,
     selector: &velvet_plugins::FileSelector,
     deadline: tokio::time::Instant,
+    generation: u64,
 ) -> Result<
     (
         ResolvedPlayback,
@@ -2114,12 +2116,20 @@ async fn resolve_debrid_budgeted(
         )
         .await
         .map_err(|err| format!("{provider}: {BUDGET_ERROR_PREFIX}{err}"))?;
+    if state.plugins.provider_generation() != generation {
+        permit.settle(0.);
+        return Err(PROVIDER_CHANGED.into());
+    }
     let mut outcome = state
         .plugins
         .resolve_debrid_on(provider, info_hash, selector)
         .await;
     let cleanup = outcome.take_cleanup();
     let meter = &outcome.meter;
+    if outcome.generation != generation || state.plugins.provider_generation() != generation {
+        permit.settle(f64::from(meter.requests));
+        return Err(PROVIDER_CHANGED.into());
+    }
     let failure = outcome.result.as_ref().err();
     let typed_wait = match failure {
         Some(DebridFailure::RateLimited { retry_after }) => *retry_after,
@@ -2169,13 +2179,11 @@ pub(crate) async fn note_debrid_availability(
     if outcome.generation != state.plugins.provider_generation() {
         return;
     }
-    let db = state.db.clone();
     match &outcome.result {
         Ok(playback) if !playback.account_scoped => {
-            let (provider, hash) = (provider.to_owned(), info_hash.to_owned());
-            tokio::spawn(async move {
-                crate::preflight::oracle::mark_ready(&db, &provider, &hash).await
-            });
+            state
+                .debrid_cache
+                .note_play(outcome.generation, provider, info_hash, None);
         }
         Err(err)
             if !outcome.meter.rate_limited
@@ -2185,10 +2193,9 @@ pub(crate) async fn note_debrid_availability(
                 && (*err == velvet_plugins::DebridFailure::NotCached
                     || is_definitive_miss(provider, &err.legacy_text(false))) =>
         {
-            let (providers, hash) = ([provider.to_owned()], info_hash.to_owned());
-            tokio::spawn(async move {
-                crate::preflight::oracle::invalidate_ready(&db, &providers, &hash, started).await;
-            });
+            state
+                .debrid_cache
+                .note_play(outcome.generation, provider, info_hash, Some(started));
             forget_failed_play(state, provider, info_hash, outcome.generation).await;
         }
         _ => {}
@@ -2200,19 +2207,9 @@ pub(crate) async fn note_debrid_availability(
 /// back while the cache tombstone is being written.
 async fn forget_failed_play(state: &BrainState, provider: &str, info_hash: &str, generation: u64) {
     if let Some(hash) = velvet_plugins::canonical_info_hash(info_hash) {
-        state.seasons.lost(provider, &hash, generation);
         state
-            .preflight
-            .accounts
-            .invalidate(provider, &hash, generation, chrono::Utc::now());
-        state
-            .plugins
-            .forget_account_ref(provider, &hash, generation);
-        // A late failure from a replaced supplier must not withdraw a
-        // current plan. Invalidate before another playback can use it.
-        if generation == state.plugins.provider_generation() {
-            state.radar_source_lost(provider, &hash).await;
-        }
+            .radar_sources_lost(generation, [(provider.to_owned(), hash)].into())
+            .await;
     }
 }
 
@@ -3072,8 +3069,7 @@ async fn finish_debrid_play(
     )
     .await?;
     if let Some((memo_key, guard)) = pending_created {
-        guard.keep();
-        state.preflight.memo.publish(memo_key, playback.clone());
+        state.preflight.memo.accept_created(memo_key, guard);
     }
     let lease_id = reservation.map(|reservation| {
         reservation.commit_owned(
@@ -3484,8 +3480,7 @@ pub(crate) async fn resolve_candidate_for_watch(
     ))
     .await?;
     if let Some((memo_key, guard)) = pending_created {
-        guard.keep();
-        state.preflight.memo.publish(memo_key, playback.clone());
+        state.preflight.memo.accept_created(memo_key, guard);
     }
     let kind = kind_for_media(Some(media_id), season, episode);
     let file_key = Some(crate::preflight::file_key(

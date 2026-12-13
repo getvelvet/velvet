@@ -11,16 +11,18 @@
 //! in-memory account snapshot ([`super::accounts`]): they answer "cached on
 //! that provider" for this check but are never written here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use velvet_db::{CacheState, CacheStateRow, VelvetDb};
-use velvet_plugins::{CacheAnswer, DebridCacheCheck, DebridFailure, ResolvedPlayback};
+use velvet_plugins::{
+    CacheAnswer, DebridCacheCheck, DebridFailure, PluginHost, ResolvedPlayback, canonical_info_hash,
+};
 
 use super::budget::Priority;
 use crate::BrainState;
@@ -29,6 +31,96 @@ pub const READY_TTL: Duration = Duration::from_secs(6 * 3600);
 pub const UNAVAILABLE_TTL: Duration = Duration::from_secs(30 * 60);
 /// How long a cache check may wait for the debrid budget.
 const CHECK_BUDGET_WAIT: Duration = Duration::from_secs(4);
+
+/// Rows have no account identity. Give the whole table one owner and
+/// serialize its handoff with every read and detached write. The provider
+/// counter is process-local, so even generation zero starts cold. Never
+/// hold this gate while asking a provider or waiting for Radar publication.
+#[derive(Clone)]
+pub(crate) struct CacheStore {
+    db: VelvetDb,
+    plugins: PluginHost,
+    owner: Arc<tokio::sync::Mutex<Option<u64>>>,
+}
+
+impl CacheStore {
+    pub(crate) async fn open(db: &VelvetDb, plugins: &PluginHost) -> Self {
+        let store = Self {
+            db: db.clone(),
+            plugins: plugins.clone(),
+            owner: Arc::default(),
+        };
+        if let Err(err) = store.enter(plugins.provider_generation()).await {
+            tracing::warn!(error = %err, "debrid cache reset deferred");
+        }
+        store
+    }
+
+    async fn enter(
+        &self,
+        generation: u64,
+    ) -> anyhow::Result<tokio::sync::MutexGuard<'_, Option<u64>>> {
+        let mut owner = self.owner.lock().await;
+        anyhow::ensure!(
+            generation == self.plugins.provider_generation(),
+            "supplier set changed"
+        );
+        if *owner != Some(generation) {
+            self.db.clear_debrid_cache_states().await?;
+            *owner = Some(generation);
+            anyhow::ensure!(
+                generation == self.plugins.provider_generation(),
+                "supplier set changed"
+            );
+        }
+        Ok(owner)
+    }
+
+    pub(crate) async fn fresh(
+        &self,
+        generation: u64,
+        hashes: &[String],
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<CacheStateRow>> {
+        let _owner = self.enter(generation).await?;
+        let fresh = self.db.fresh_debrid_cache_states(hashes, now).await?;
+        anyhow::ensure!(
+            generation == self.plugins.provider_generation(),
+            "supplier set changed"
+        );
+        Ok(fresh)
+    }
+
+    fn store(&self, generation: u64, rows: Vec<CacheStateRow>, prune: bool) {
+        if rows.is_empty() && !prune {
+            return;
+        }
+        let cache = self.clone();
+        tokio::spawn(async move {
+            let Ok(_owner) = cache.enter(generation).await else {
+                return;
+            };
+            if !rows.is_empty()
+                && let Err(err) = cache.db.upsert_debrid_cache_states(&rows).await
+            {
+                tracing::warn!(error = %err, "failed to store debrid cache state");
+            }
+            if prune && let Err(err) = cache.db.prune_debrid_cache_states(Utc::now()).await {
+                tracing::debug!(error = %err, "failed to prune debrid cache state");
+            }
+        });
+    }
+
+    pub(crate) fn note_play(
+        &self,
+        generation: u64,
+        provider: &str,
+        hash: &str,
+        failed_at: Option<DateTime<Utc>>,
+    ) {
+        self.store(generation, vec![play_row(provider, hash, failed_at)], false);
+    }
+}
 
 /// What fresh rows already settle, and which hashes still need asking.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -160,6 +252,17 @@ pub fn absorb(
     let unavailable_until = now + chrono::Duration::from_std(UNAVAILABLE_TTL).unwrap_or_default();
     for (provider, outcome) in &check.outcomes {
         let Ok(answers) = outcome else { continue };
+        if answers.len() != check.hashes.len()
+            || check.meters.iter().any(|(id, meter)| {
+                id == provider
+                    && (meter.rate_limited
+                        || meter.monthly_limit
+                        || meter.mutation_blocked
+                        || meter.refused != 0)
+            })
+        {
+            continue;
+        }
         for (hash, answer) in check.hashes.iter().zip(answers) {
             let (state, expires_at) = match answer {
                 CacheAnswer::Ready => {
@@ -253,6 +356,7 @@ pub(crate) async fn check_cached_for(
     hashes: &[String],
     priority: Priority,
 ) -> Result<HashMap<String, String>, SpeculativeDebridDenied> {
+    let generation = state.plugins.provider_generation();
     let providers = state.plugins.debrid_provider_ids();
     let mut originals: HashMap<String, String> = HashMap::new();
     let mut normalized = Vec::new();
@@ -268,17 +372,19 @@ pub(crate) async fn check_cached_for(
     }
     let now = Utc::now();
     let fresh = state
-        .db
-        .fresh_debrid_cache_states(&normalized, now)
+        .debrid_cache
+        .fresh(generation, &normalized, now)
         .await
         .unwrap_or_else(|err| {
             tracing::warn!(error = %err, "debrid cache state lookup failed; asking providers");
             Vec::new()
         });
+    if generation != state.plugins.provider_generation() {
+        return Ok(HashMap::new());
+    }
     let mut plan = plan(&normalized, &providers, &fresh);
     // Hashes already in the user's own clouds (fresh, generation-fenced,
     // positive-only snapshots) are cached on that provider for this check.
-    let generation = state.plugins.provider_generation();
     let accounts = &state.preflight.accounts;
     let tombstones = tombstones(&fresh);
     plan.ask.retain(|hash| {
@@ -308,7 +414,7 @@ pub(crate) async fn check_cached_for(
         // provider only delays its own answers.
         let checks = providers.iter().map(|provider| {
             let ask = asks_for(provider, &plan.ask, &fresh);
-            async move { check_provider(state, provider, &ask, now, priority).await }
+            async move { check_provider(state, provider, &ask, now, priority, generation).await }
         });
         let mut rows = Vec::new();
         // `try_join_all` keeps provider (load) order, so the first provider wins.
@@ -318,20 +424,19 @@ pub(crate) async fn check_cached_for(
                 cached.entry(hash).or_insert(provider);
             }
         }
-        let prune = state.preflight.take_prune_slot();
-        if !rows.is_empty() || prune {
-            let db = state.db.clone();
-            tokio::spawn(async move {
-                if !rows.is_empty()
-                    && let Err(err) = db.upsert_debrid_cache_states(&rows).await
-                {
-                    tracing::warn!(error = %err, "failed to store debrid cache state");
-                }
-                if prune && let Err(err) = db.prune_debrid_cache_states(Utc::now()).await {
-                    tracing::debug!(error = %err, "failed to prune debrid cache state");
-                }
-            });
+        if generation != state.plugins.provider_generation() {
+            return Ok(HashMap::new());
         }
+        let losses = unavailable_sources(&rows);
+        if !losses.is_empty() {
+            state.radar_sources_lost(generation, losses).await;
+        }
+        state
+            .debrid_cache
+            .store(generation, rows, state.preflight.take_prune_slot());
+    }
+    if generation != state.plugins.provider_generation() {
+        return Ok(HashMap::new());
     }
     Ok(cached
         .into_iter()
@@ -375,6 +480,7 @@ async fn check_provider(
     hashes: &[String],
     now: DateTime<Utc>,
     priority: Priority,
+    generation: u64,
 ) -> Result<(HashMap<String, String>, Vec<CacheStateRow>), SpeculativeDebridDenied> {
     let mut found = HashMap::new();
     let mut rows = Vec::new();
@@ -405,10 +511,19 @@ async fn check_provider(
                 };
             }
         };
+        if generation != state.plugins.provider_generation() {
+            permit.settle(0.);
+            break;
+        }
         let check = state
             .plugins
             .check_debrid_cache_with(Some(&scope), batch)
             .await;
+        let used = check.meters.iter().map(|(_, m)| m.requests).sum::<u32>();
+        if generation != state.plugins.provider_generation() {
+            permit.settle(f64::from(used));
+            break;
+        }
         // One cooldown per provider, installed before the permit refunds and
         // wakes waiters: the upstream's own Retry-After (a 429, or a 503 with
         // a wait), else the plugin's typed delay, else the default; a v1
@@ -447,8 +562,7 @@ async fn check_provider(
             }
         }
         // Unused prepaid requests go back to this provider's bucket.
-        let used = check.meters.iter().map(|(_, m)| m.requests).sum::<u32>();
-        permit.settle(used as f64);
+        permit.settle(f64::from(used));
         let (batch_found, batch_rows) = absorb(&check, now);
         found.extend(batch_found);
         rows.extend(batch_rows);
@@ -456,48 +570,72 @@ async fn check_provider(
     Ok((found, rows))
 }
 
-/// A successful resolve proves the hash is cached on that provider.
-pub async fn mark_ready(db: &VelvetDb, provider: &str, info_hash: &str) {
-    let now = Utc::now();
-    let row = CacheStateRow {
-        provider_id: provider.to_string(),
-        info_hash: super::normalize_hash(info_hash),
-        state: CacheState::Ready,
-        observed_at: now,
-        expires_at: now + chrono::Duration::from_std(READY_TTL).unwrap_or_default(),
-    };
-    if let Err(err) = db
-        .upsert_debrid_cache_states(std::slice::from_ref(&row))
-        .await
-    {
-        tracing::debug!(error = %err, "failed to refresh debrid cache state");
-    }
+/// Cache-state keys retain the caller's spelling. Source identities, account
+/// references and file selections use one canonical hash across all spellings.
+pub(crate) fn unavailable_sources(rows: &[CacheStateRow]) -> BTreeSet<(String, String)> {
+    rows.iter()
+        .filter(|row| row.state == CacheState::Unavailable)
+        .filter_map(|row| {
+            Some((
+                row.provider_id.clone(),
+                canonical_info_hash(&row.info_hash)?,
+            ))
+        })
+        .collect()
 }
 
-/// A failed resolve drops `ready` rows observed before the attempt started, so
-/// the next resolve asks the provider again. Newer observations survive.
-pub async fn invalidate_ready(
-    db: &VelvetDb,
-    providers: &[String],
-    info_hash: &str,
-    started: DateTime<Utc>,
+/// Retire only the affected evidence. Both the worker and concurrent playback
+/// call this before their single batched Radar withdrawal. Keep manual pins,
+/// active plays and other suppliers of the same hash intact.
+pub(crate) fn forget_sources(
+    state: &BrainState,
+    generation: u64,
+    losses: &BTreeSet<(String, String)>,
 ) {
-    // An `unknown` marker observed at the failed play's start replaces any
-    // older `ready` row and, because writes are newest-wins, also rejects a
-    // slower check's positive observed before it; a newer observation stays.
-    let hash = super::normalize_hash(info_hash);
-    let rows: Vec<CacheStateRow> = providers
+    if losses.is_empty() || generation != state.plugins.provider_generation() {
+        return;
+    }
+    let now = Utc::now();
+    let lost: HashSet<_> = losses
         .iter()
-        .map(|provider| CacheStateRow {
-            provider_id: provider.clone(),
-            info_hash: hash.clone(),
-            state: CacheState::Unknown,
-            observed_at: started,
-            expires_at: started + chrono::Duration::from_std(READY_TTL).unwrap_or_default(),
-        })
+        .map(|(p, h)| (p.as_str(), h.as_str()))
         .collect();
-    if let Err(err) = db.upsert_debrid_cache_states(&rows).await {
-        tracing::debug!(error = %err, "failed to mark debrid cache state unknown");
+    for &(provider, hash) in &lost {
+        state
+            .preflight
+            .accounts
+            .invalidate(provider, hash, generation, now);
+        state.plugins.forget_account_ref(provider, hash, generation);
+    }
+    state.seasons.lost(generation, &lost);
+    let matches = |provider: &str, hash: &str| {
+        lost.contains(&(provider, hash))
+            || ((hash.len() != 40 || hash.bytes().any(|b| b.is_ascii_uppercase()))
+                && canonical_info_hash(hash)
+                    .is_some_and(|h| lost.contains(&(provider, h.as_str()))))
+    };
+    state.preflight.memo.forget_sources(generation, matches);
+    state.prefetch.forget_sources(matches);
+}
+
+/// A failed play writes an unknown marker at the start of the attempt. It
+/// rejects a late, older positive but allows a newer observation to survive.
+pub(super) fn play_row(
+    provider: &str,
+    info_hash: &str,
+    failed_at: Option<DateTime<Utc>>,
+) -> CacheStateRow {
+    let observed_at = failed_at.unwrap_or_else(Utc::now);
+    CacheStateRow {
+        provider_id: provider.to_owned(),
+        info_hash: super::normalize_hash(info_hash),
+        state: if failed_at.is_some() {
+            CacheState::Unknown
+        } else {
+            CacheState::Ready
+        },
+        observed_at,
+        expires_at: observed_at + chrono::Duration::from_std(READY_TTL).unwrap_or_default(),
     }
 }
 
@@ -732,8 +870,25 @@ impl ResolveMemo {
         .map(|(playback, _)| playback)
     }
 
-    /// Publish a resolved playback into the memo once the caller has accepted it
-    /// for delivery (e.g. after keeping a newly created TorBox torrent).
+    /// A delivery may finish after withdrawal or a new flight for this key.
+    /// Keep the caller's torrent, but only promote its own live memo slot.
+    pub(crate) fn accept_created(
+        &self,
+        key: ResolveKey,
+        guard: velvet_plugins::CreatedTorrentGuard,
+    ) {
+        let receipt = guard.settled_rx();
+        guard.keep();
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Slot::Pending(playback, _, _, settled)) = slots.get(&key)
+            && settled.same_channel(&receipt)
+        {
+            let playback = playback.clone();
+            slots.insert(key, Slot::Done(playback, std::time::Instant::now()));
+        }
+    }
+
+    /// Seed a settled link for offline playback tests.
     pub fn publish(&self, key: ResolveKey, playback: ResolvedPlayback) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(slots.get(&key), Some(Slot::InFlight(..))) {
@@ -845,8 +1000,67 @@ impl ResolveMemo {
         result
     }
 
+    fn forget_sources(&self, generation: u64, lost: impl Fn(&str, &str) -> bool) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|(provider, hash, _, _, g), slot| {
+            if *g != generation || !provider.as_deref().is_some_and(|p| lost(p, hash)) {
+                return true;
+            }
+            // Current callers keep their handles. A superseded flight cannot
+            // install its result, and a guarded delivery still gates cleanup.
+            if let Slot::Pending(_, _, _, settled) = slot {
+                *slot = Slot::Cleaning(settled.clone());
+            }
+            matches!(slot, Slot::Cleaning(_))
+        });
+    }
+
     /// Forget every memoized resolve (credentials changed).
     pub fn clear(&self) {
         self.slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+}
+
+#[tokio::test]
+async fn a_cache_handoff_waits_for_the_old_write_and_rejects_queued_stale_writers() {
+    let (_dir, state) = crate::season::radar::tests::brain().await;
+    let old = state.plugins.provider_generation();
+    let cache = &state.debrid_cache;
+    let hashes = ["a".repeat(40)];
+    let row = play_row("torbox", &hashes[0], None);
+    let owner = cache.enter(old).await.unwrap();
+    state.plugins.update_secrets(Default::default());
+    let current = state.plugins.provider_generation();
+    let mut reading = std::pin::pin!(cache.fresh(current, &hashes, Utc::now()));
+    tokio::select! {
+        biased;
+        _ = &mut reading => panic!("the old writer still owns the table"),
+        _ = std::future::ready(()) => {}
+    }
+    state
+        .db
+        .upsert_debrid_cache_states(std::slice::from_ref(&row))
+        .await
+        .unwrap();
+    drop(owner);
+    assert!(reading.await.unwrap().is_empty());
+    state.db.upsert_debrid_cache_states(&[row]).await.unwrap();
+    assert!(cache.enter(old).await.is_err());
+    assert_eq!(
+        cache
+            .fresh(current, &hashes, Utc::now())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // After restarting, even an equal process-local generation proves nothing.
+    let reopened = CacheStore::open(&state.db, &state.plugins).await;
+    assert!(
+        reopened
+            .fresh(current, &hashes, Utc::now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

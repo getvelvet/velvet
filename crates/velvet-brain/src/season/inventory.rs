@@ -1,7 +1,7 @@
 //! A small, independent cache of read-only WIT observations. No account
 //! listing, link resolution, probing, or writes to the debrid cache here.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,6 +19,11 @@ const PERMIT_WAIT: Duration = Duration::from_millis(600);
 const POSITIVE_TTL: Duration = Duration::from_secs(5 * 60);
 const RETRY: Duration = Duration::from_secs(20);
 pub(super) const MAX_FILES: usize = 256;
+
+pub(super) enum Caller {
+    Interactive,
+    Discovery,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Pack {
@@ -55,7 +60,9 @@ struct Entry {
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        self.task.abort();
+        if self.read.borrow().is_none() {
+            self.task.abort();
+        }
     }
 }
 
@@ -87,15 +94,20 @@ impl Cache {
         self.entries.lock().unwrap().clear();
     }
 
-    pub fn forget(&self, provider: &str, hash: &str, generation: u64) {
+    pub fn forget(&self, generation: u64, lost: &HashSet<(&str, &str)>) {
         self.entries.lock().unwrap().retain(|e| {
-            e.pack.provider != provider || e.pack.hash != hash || e.pack.generation != generation
+            e.pack.generation != generation
+                || !lost.contains(&(e.pack.provider.as_str(), e.pack.hash.as_str()))
+                // Keep the short-lived rejection so a saved mapping cannot
+                // fill the gap as if inspection had merely timed out.
+                || e.read.borrow().as_ref().and_then(|o| o.inventory.as_ref())
+                    .is_some_and(|i| i.cache == CacheAnswer::Unavailable)
         });
     }
 
     /// Exactly one flight per supplier/hash/generation. Busy callers never
     /// enqueue an unbounded backlog behind interactive plays.
-    pub fn request(&self, state: &BrainState, pack: &Pack) -> Option<Read> {
+    pub fn request(&self, state: &Arc<BrainState>, pack: &Pack, caller: Caller) -> Option<Read> {
         if !state.plugins.debrid_capabilities(&pack.provider)?.inspect {
             return None;
         }
@@ -111,14 +123,26 @@ impl Cache {
         let budget = state.preflight.budget.clone();
         let host = state.plugins.clone();
         let key = pack.clone();
+        let interactive = matches!(caller, Caller::Interactive).then(|| Arc::downgrade(state));
         let (publish, read) = watch::channel(None);
         let task = tokio::spawn(async move {
-            let _slot = slot;
             let answer = timeout(DEADLINE, inspect(&host, &budget, &key))
                 .await
                 .ok()
                 .flatten();
+            drop(slot);
+            let lost = answer
+                .as_ref()
+                .is_some_and(|i| i.cache == CacheAnswer::Unavailable);
             let _ = publish.send(Some(Observation::new(answer)));
+            // A picker can stop waiting long before this flight finishes.
+            // The worker instead collects its own losses in the scan, so
+            // they don't cancel the rest of that observation.
+            if lost && let Some(state) = interactive.and_then(|weak| weak.upgrade()) {
+                state
+                    .radar_sources_lost(key.generation, [(key.provider, key.hash)].into())
+                    .await;
+            }
         });
         if entries.len() == MAX_ENTRIES {
             entries.pop_front();
@@ -138,7 +162,10 @@ impl Cache {
         let entries = self.entries.lock().unwrap();
         let entry = entries.iter().find(|e| &e.pack == pack && e.valid())?;
         if let Some(observed) = entry.read.borrow().as_ref()
-            && observed.inventory.is_none()
+            && observed
+                .inventory
+                .as_ref()
+                .is_none_or(|i| i.cache == CacheAnswer::Unavailable)
         {
             return None;
         }
@@ -173,6 +200,9 @@ async fn inspect(
     // The host also enforces ReadOnly mode and the per-call allowance.
     let (result, meter) = host.inspect_debrid(provider, &pack.hash).await;
     permit.settle(f64::from(meter.requests));
+    if host.provider_generation() != pack.generation {
+        return None;
+    }
     let limited = match result.as_ref() {
         Err(DebridFailure::RateLimited { retry_after }) => Some(*retry_after),
         _ => None,
@@ -187,10 +217,18 @@ async fn inspect(
         );
         return None;
     }
-    if meter.monthly_limit || meter.refused != 0 || host.provider_generation() != pack.generation {
+    if meter.monthly_limit || meter.mutation_blocked || meter.refused != 0 {
         return None;
     }
-    let inv = result.ok()?;
+    let inv = match result {
+        Ok(inv) => inv,
+        Err(DebridFailure::NotCached) => TorrentInventory {
+            cache: CacheAnswer::Unavailable,
+            files: Vec::new(),
+            complete: true,
+        },
+        Err(_) => return None,
+    };
     // Reject, don't truncate. A duplicate outside a truncated view could
     // invalidate the one file we would otherwise have learned.
     (inv.files.len() <= MAX_FILES && inv.files.iter().all(|f| f.file_path.len() <= 1024))

@@ -257,6 +257,7 @@ struct Recent {
     ctx: Arc<Context>,
     epoch: ChoiceEpoch,
     plan: SeasonPlan,
+    sources: Vec<Pack>,
 }
 
 struct Evaluation {
@@ -332,6 +333,7 @@ struct Decision {
     epoch: ChoiceEpoch,
     rows: Vec<Row>,
     generation: u64,
+    sources: Vec<Pack>,
 }
 
 struct Row {
@@ -474,6 +476,7 @@ impl Decision {
             ctx: self.ctx,
             epoch: self.epoch,
             plan: diagnostic,
+            sources: self.sources,
         });
         recent.truncate(8);
         response.season_plan = Some(self.plan);
@@ -482,12 +485,6 @@ impl Decision {
 }
 
 impl Seasons {
-    /// An absent file invalidates this cached inventory. A background miss
-    /// never clears unrelated playback diagnostics or an active play.
-    pub(crate) fn forget_inventory(&self, provider: &str, hash: &str, generation: u64) {
-        self.cache.forget(provider, hash, generation);
-    }
-
     pub(crate) fn forget_report(&self, work: i64) {
         self.recent
             .lock()
@@ -503,7 +500,7 @@ impl Seasons {
 
     pub(super) async fn apply(
         &self,
-        state: &BrainState,
+        state: &Arc<BrainState>,
         request: &StreamResolveRequest,
         context: Arc<Context>,
         detailed: bool,
@@ -533,7 +530,7 @@ impl Seasons {
 
     async fn decide(
         &self,
-        state: &BrainState,
+        state: &Arc<BrainState>,
         request: &StreamResolveRequest,
         ctx: Arc<Context>,
         wait: Duration,
@@ -578,7 +575,7 @@ impl Seasons {
         }
         let flights = packs
             .iter()
-            .filter_map(|p| self.cache.request(state, p))
+            .filter_map(|p| self.cache.request(state, p, inventory::Caller::Interactive))
             .map(|mut rx| async move {
                 let _ = rx.wait_for(Option::is_some).await;
             });
@@ -646,6 +643,7 @@ impl Seasons {
             epoch,
             rows: Vec::new(),
             generation,
+            sources: evaluated.iter().map(|e| e.pack.clone()).collect(),
         };
         for (index, pack) in plausible {
             let Some(e) = evaluated.iter().find(|e| e.pack == pack) else {

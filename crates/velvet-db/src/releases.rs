@@ -631,6 +631,16 @@ impl VelvetDb {
         Ok(())
     }
 
+    /// A supplier or account changed. Only these short-lived observations
+    /// are account-dependent, never the file facts or playback history.
+    pub async fn clear_debrid_cache_states(&self) -> Result<()> {
+        let conn = self.lock_write_conn().await?;
+        conn.execute("DELETE FROM debrid_cache_state", ())
+            .await
+            .context("failed to clear debrid cache states")?;
+        Ok(())
+    }
+
     /// Delete every expired row (`expires_at <= now`, exactly the rows
     /// [`Self::fresh_debrid_cache_states`] treats as stale) and return how many went.
     pub async fn prune_debrid_cache_states(&self, now: DateTime<Utc>) -> Result<u64> {

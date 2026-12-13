@@ -325,15 +325,21 @@ pub(crate) async fn provider_order(
     candidate: Option<&str>,
     lan: bool,
 ) -> Vec<String> {
-    let mut providers = state.plugins.debrid_provider_ids();
-    let now = chrono::Utc::now();
-    let fresh = state
-        .db
-        .fresh_debrid_cache_states(&[normalize_hash(hash)], now)
-        .await
-        .unwrap_or_default();
+    let hashes = [normalize_hash(hash)];
+    let (generation, mut providers, fresh, now) = loop {
+        let generation = state.plugins.provider_generation();
+        let providers = state.plugins.debrid_provider_ids();
+        let now = chrono::Utc::now();
+        let fresh = state
+            .debrid_cache
+            .fresh(generation, &hashes, now)
+            .await
+            .unwrap_or_default();
+        if generation == state.plugins.provider_generation() {
+            break (generation, providers, fresh, now);
+        }
+    };
     let canonical = canonical_info_hash(hash);
-    let generation = state.plugins.provider_generation();
     let truth = |provider: &str| {
         let row = fresh.iter().find(|row| row.provider_id == provider);
         if canonical.as_ref().is_some_and(|hash| {

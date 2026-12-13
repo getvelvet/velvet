@@ -136,6 +136,10 @@ async fn cache(
     let [(supplier, outcome)] = check.outcomes.as_slice() else {
         return None;
     };
+    if state.plugins.provider_generation() != generation {
+        permit.settle(f64::from(meter.requests));
+        return None;
+    }
     let limited = match outcome {
         Err(DebridFailure::RateLimited { retry_after }) => Some(*retry_after),
         _ => None,
@@ -168,16 +172,23 @@ async fn cache(
         .cloned()
 }
 
-async fn available(
+pub(super) async fn available(
     state: &BrainState,
     obs: &mut Observation,
     suppliers: &[String],
     hashes: &[String],
 ) -> Result<Vec<Pack>> {
     let fresh = state
-        .db
-        .fresh_debrid_cache_states(hashes, Utc::now())
+        .debrid_cache
+        .fresh(obs.generation, hashes, Utc::now())
         .await?;
+    // A fresh negative skips the live check below. It must still revoke
+    // matching decisions, including those made on a different screen.
+    obs.lost.extend(
+        oracle::unavailable_sources(&fresh)
+            .into_iter()
+            .filter(|(provider, _)| suppliers.contains(provider)),
+    );
     // A fresh hit on a supplier without file inspection cannot settle a
     // different supplier's answer about the file we can actually verify.
     let inspectable = suppliers
@@ -449,7 +460,7 @@ pub(super) fn add_inventory(
 }
 
 pub(super) async fn gather(
-    state: &BrainState,
+    state: &Arc<BrainState>,
     obs: &mut Observation,
     target: Option<&Target>,
 ) -> Result<()> {
@@ -536,7 +547,12 @@ pub(super) async fn gather(
     let packs = available(state, obs, &suppliers, &hashes).await?;
     let flights = packs
         .iter()
-        .filter_map(|p| state.seasons.cache.request(state, p))
+        .filter_map(|p| {
+            state
+                .seasons
+                .cache
+                .request(state, p, inventory::Caller::Discovery)
+        })
         .map(|mut rx| async move {
             let _ = rx.wait_for(Option::is_some).await;
         });

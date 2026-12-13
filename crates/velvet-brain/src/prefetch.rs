@@ -287,6 +287,20 @@ impl PrefetchCoordinator {
         });
     }
 
+    /// Invalidate rankings that actually rely on the lost supplier. A gather
+    /// can itself report hundreds of misses, so never restart every flight.
+    pub(crate) fn forget_sources(&self, lost: impl Fn(&str, &str) -> bool) {
+        let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
+        state.cache.retain(|_, entry| {
+            !entry.response.0.candidates.iter().any(|c| {
+                c.debrid_provider
+                    .as_deref()
+                    .zip(c.info_hash.as_deref())
+                    .is_some_and(|(p, h)| lost(p, h))
+            })
+        });
+    }
+
     // These inputs are inherited during gather, outside the request key.
     // Expire the previous ranking and any in-flight gather that read it.
     pub(crate) fn clear_screen(&self, device: &str) {
@@ -653,6 +667,20 @@ mod tests {
             elapsed_ms: 420,
             original_language: Some("en".to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn a_supplier_loss_evicts_only_rankings_that_used_that_supplier() {
+        let coordinator = PrefetchCoordinator::new();
+        let key = ResolveKey::from_request(&sample_request("movie:1"), None);
+        let gather = || std::future::ready(Ok(sample_response(1)));
+        let resolve = || coordinator.resolve_single_flight(key.clone(), gather);
+        let hash = "0".repeat(40);
+        assert_ne!(resolve().await.unwrap().elapsed_ms, 0);
+        coordinator.forget_sources(|p, h| p == "another" && h == hash);
+        assert_eq!(resolve().await.unwrap().elapsed_ms, 0);
+        coordinator.forget_sources(|p, h| p == "realdebrid" && h == hash);
+        assert_ne!(resolve().await.unwrap().elapsed_ms, 0);
     }
 
     #[tokio::test]
