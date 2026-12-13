@@ -1,6 +1,6 @@
 //! Choose a complete run as a whole. Greedily taking the best row for
 //! each episode can miss a coherent release or a common quality tier.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use velvet_proto::{
     profiles::SourceMatching,
@@ -12,9 +12,29 @@ use super::{
     fit::{Blocked, Fit},
 };
 
-type Plan = (Assessment, Vec<Hint>);
+type Plan = (Assessment, Vec<Hint>, Vec<String>);
 
-fn incomplete(obs: &Observation, found: usize, reason: &str) -> Plan {
+/// Record only the files which establish the count or win the plan. A
+/// rejected pack sharing the same title cannot revoke a usable local copy.
+fn sources<'a>(files: impl Iterator<Item = &'a Hint>) -> Vec<String> {
+    let mut units = BTreeMap::new();
+    for hint in files {
+        let source = hint.supplier();
+        units
+            .entry(hint.unit)
+            .and_modify(|existing| *existing = source.min(*existing))
+            .or_insert(source);
+    }
+    units
+        .into_values()
+        .flatten()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(provider, hash)| super::source_tag(provider, hash))
+        .collect()
+}
+
+fn incomplete(obs: &Observation, found: usize, reason: &str, tags: Vec<String>) -> Plan {
     let total = obs.units.len();
     let summary = if obs.mode == Mode::Season && found > 0 && found < total {
         format!("{found} of {total} episodes found · {reason}")
@@ -35,6 +55,7 @@ fn incomplete(obs: &Observation, found: usize, reason: &str) -> Plan {
             checked_at: obs.checked_at,
         },
         Vec::new(),
+        tags,
     )
 }
 
@@ -45,7 +66,12 @@ pub(super) fn no_tv(obs: &Observation) -> Plan {
         .map(|f| f.hint.unit)
         .collect::<HashSet<_>>()
         .len();
-    incomplete(obs, found, "Choose a TV to check compatibility.")
+    incomplete(
+        obs,
+        found,
+        "Choose a TV to check compatibility.",
+        sources(obs.files.iter().map(|f| &f.hint)),
+    )
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
@@ -151,7 +177,12 @@ pub(super) fn choose(
         } else {
             "Waiting for matching quality across episodes."
         };
-        return incomplete(obs, found, reason);
+        return incomplete(
+            obs,
+            found,
+            reason,
+            sources(rows.iter().map(|r| &r.file.hint)),
+        );
     };
     let first = run.first_key_value().unwrap().1;
     let picture = format!("{}p", first.quality.height);
@@ -189,5 +220,6 @@ pub(super) fn choose(
             checked_at: obs.checked_at,
         },
         hints,
+        sources(run.values().map(|r| &r.file.hint)),
     )
 }

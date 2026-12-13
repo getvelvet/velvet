@@ -599,33 +599,6 @@ impl BrainState {
     }
 }
 
-/// The selected plan uses exact file hints. A partial result may have no
-/// hints and still report coverage. Measurements can depend on other packs
-/// even when this viewer's selected plan is entirely local.
-fn dependencies(result: &Assessment, hints: &[Hint], measured: bool, mapped: &[String]) -> Sources {
-    let active = if hints.is_empty() && result.found > 0 {
-        mapped.to_vec()
-    } else {
-        hints
-            .iter()
-            .filter_map(Hint::supplier)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|(p, h)| evidence::source_tag(p, h))
-            .collect()
-    };
-    let comparison = if measured {
-        mapped
-            .iter()
-            .filter(|tag| !active.contains(tag))
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Sources { active, comparison }
-}
-
 fn same_target(a: &Request, b: &Request) -> bool {
     a.media_id == b.media_id
         && a.work_id == b.work_id
@@ -735,10 +708,6 @@ async fn check(
     // A schedule that could not be resolved (including a metadata outage)
     // is not a completed source search and must not advance miss backoff.
     let deferred = observation.as_ref().is_none_or(|obs| obs.deferred());
-    let observed = observation
-        .as_ref()
-        .map(|obs| obs.source_tags())
-        .unwrap_or_default();
     let now = Utc::now().timestamp();
     for job in jobs {
         viewer::scope(job.viewer.clone(), async {
@@ -761,15 +730,22 @@ async fn check(
                     continue;
                 }
                 let fingerprint = policy(state, &prefs, screen);
-                let (mut result, hints, comparison) = match (&mut stream, &observation) {
+                let (mut result, hints, comparison, tags) = match (&mut stream, &observation) {
                     (Some(stream), Some(observation)) => {
                         stream.device_id = Some(screen.clone());
-                        let (active, hints, policies) =
-                            evidence::compare(state, observation, stream, prefs.source_matching)
-                                .await?;
+                        let evidence::Evaluation {
+                            active,
+                            hints,
+                            policies,
+                            mut sources,
+                        } = evidence::evaluate(state, observation, stream, prefs.source_matching)
+                            .await?;
                         let comparison =
                             super::measurements::sample(&active, policies, local_only, deferred);
-                        (active, hints, comparison)
+                        if comparison.is_none() {
+                            sources.comparison.clear();
+                        }
+                        (active, hints, comparison, sources)
                     }
                     _ => (
                         Assessment {
@@ -783,6 +759,7 @@ async fn check(
                         },
                         Vec::new(),
                         None,
+                        Sources::default(),
                     ),
                 };
                 if result.checked_at == 0 {
@@ -795,7 +772,6 @@ async fn check(
                 {
                     continue;
                 }
-                let tags = dependencies(&result, &hints, comparison.is_some(), &observed);
                 if state
                     .db
                     .radar_publish_with_sources(
@@ -925,8 +901,10 @@ mod tests {
             Confidence::Confirmed,
             Confidence::Confirmed,
         ]);
-        let sources = dependencies(&partial, &[], true, std::slice::from_ref(&tag));
-        assert_eq!(sources.active, std::slice::from_ref(&tag));
+        let sources = Sources {
+            active: vec![tag.clone()],
+            ..Default::default()
+        };
         assert!(
             state
                 .db
@@ -936,8 +914,10 @@ mod tests {
         );
 
         let backup = test_hint(0, &torrent(0, &"d".repeat(40)));
-        let mapped = [tag, backup.source_tag().unwrap()];
-        let sources = dependencies(&result, &[backup], true, &mapped);
+        let sources = Sources {
+            active: vec![backup.source_tag().unwrap()],
+            comparison: vec![tag],
+        };
         assert!(
             state
                 .db

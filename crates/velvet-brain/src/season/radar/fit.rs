@@ -3,18 +3,16 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use velvet_db::{ReleaseFactsRow, ReleaseOutcomeRow};
-use velvet_proto::{
-    MediaKind, StreamResolveRequest,
-    profiles::SourceMatching,
-    radar::{Assessment, Confidence},
-};
+use velvet_db::{ReleaseFactsRow, ReleaseOutcomeRow, radar::Sources};
+use velvet_proto::{MediaKind, StreamResolveRequest, profiles::SourceMatching, radar::Confidence};
 use velvet_ranker::{
     AudioMode, CandidateSignals, ContainerTruth, CurationTier, DeviceCaps, IdentityTier,
     OutcomeSignal, RoomPrefs, TruthCodec, Why,
 };
 
-use super::{BrainState, File, Hint, Observation, Origin, inventory, preflight, select};
+use super::{
+    BrainState, Evaluation, File, Hint, Observation, Origin, inventory, preflight, select,
+};
 use crate::{season::Quality, subtitles::normalize_lang_code};
 
 const POLICIES: [SourceMatching; 3] = [
@@ -334,18 +332,22 @@ pub(super) async fn assess(
     obs: &Observation,
     request: &StreamResolveRequest,
     matching: SourceMatching,
-) -> Result<(Assessment, Vec<Hint>, [Assessment; 3])> {
+) -> Result<Evaluation> {
     let device = match request.device_id.as_deref().filter(|s| !s.is_empty()) {
         Some(id) => state.db.get_device(id).await?,
         None => None,
     };
     let Some(device) = device.filter(|d| d.device_class.is_tv()) else {
-        let (assessment, hints) = select::no_tv(obs);
-        return Ok((
-            assessment.clone(),
+        let (active, hints, tags) = select::no_tv(obs);
+        return Ok(Evaluation {
+            policies: POLICIES.map(|_| active.clone()),
+            active,
             hints,
-            POLICIES.map(|_| assessment.clone()),
-        ));
+            sources: Sources {
+                active: tags,
+                ..Default::default()
+            },
+        });
     };
     let device = state.effective_device_profile(device).await?;
     let duration = if request.kind == MediaKind::Movie {
@@ -466,15 +468,30 @@ pub(super) async fn assess(
         SourceMatching::Balanced => 1,
         SourceMatching::Flexible => 2,
     };
-    let comparison = std::array::from_fn(|i| {
+    let mut sources = Sources::default();
+    let policies = std::array::from_fn(|i| {
         // Corroboration mutates its own rows. Inferences from Flexible must
         // never be mistaken for independent observations by Balanced.
         corroborate(&mut rows[i], POLICIES[i], &disputed);
-        let (assessment, plan) = select::choose(obs, &rows[i], POLICIES[i], blocked, i == selected);
+        let (assessment, plan, tags) =
+            select::choose(obs, &rows[i], POLICIES[i], blocked, i == selected);
         if i == selected {
             hints = plan;
+            sources.active = tags;
+        } else {
+            sources.comparison.extend(tags);
         }
         assessment
     });
-    Ok((comparison[selected].clone(), hints, comparison))
+    sources.comparison.sort_unstable();
+    sources.comparison.dedup();
+    sources
+        .comparison
+        .retain(|tag| !sources.active.contains(tag));
+    Ok(Evaluation {
+        active: policies[selected].clone(),
+        hints,
+        policies,
+        sources,
+    })
 }

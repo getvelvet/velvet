@@ -1374,6 +1374,40 @@ async fn a_partial_track_scan_cannot_hide_a_disputed_measured_codec() {
 }
 
 #[tokio::test]
+async fn rejected_packs_cannot_withdraw_another_packs_partial_coverage() {
+    let (_dir, b) = brain().await;
+    let mut r = request(1);
+    r.preferred_audio_lang = Some("en".into());
+    let mut o = observe(&b, &r, &[1, 2], Mode::Season).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[1])).await;
+    add(&b, &mut o, &r, OTHER, &inventory(&[2])).await;
+    b.db.upsert_release_facts(&facts(HASH, 1, 1)).await.unwrap();
+    let mut other = facts(OTHER, 2, 2);
+    other.audio_tracks_json = r#"[{"track_idx":1,"codec":"aac","lang":"ita","channels":2}]"#.into();
+    b.db.upsert_release_facts(&other).await.unwrap();
+    let decision = evaluate(&b, &o, &r, Exact).await.unwrap();
+    assert_eq!(decision.active.found, 1);
+    assert!(decision.hints.is_empty());
+    assert_eq!(decision.sources.active, [source_tag("torbox", HASH)]);
+    assert!(decision.sources.comparison.is_empty());
+
+    b.db.upsert_release_facts(&facts(OTHER, 2, 2))
+        .await
+        .unwrap();
+    let decision = evaluate(&b, &o, &r, Exact).await.unwrap();
+    assert_eq!(decision.active.found, 2);
+    assert_eq!(decision.active.state, State::Found);
+    assert_eq!(decision.policies[1].confidence, Confidence::Confirmed);
+    assert_eq!(decision.sources.active.len(), 2);
+    assert!(
+        decision
+            .sources
+            .active
+            .contains(&source_tag("torbox", OTHER))
+    );
+}
+
+#[tokio::test]
 async fn indexed_and_episode_facts_cannot_cancel_each_others_vetoes() {
     let (_dir, b) = brain().await;
     let r = request(1);

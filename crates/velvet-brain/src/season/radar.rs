@@ -449,12 +449,19 @@ async fn collect(
 /// viewer's TV, measured facts, outcomes and defects. No provider I/O.
 /// Only the selected policy can issue playback hints. The comparison is
 /// always ordered Exact, Balanced, Flexible, independent of that choice.
-pub(crate) async fn compare(
+pub(crate) struct Evaluation {
+    pub(crate) active: Assessment,
+    pub(crate) hints: Vec<Hint>,
+    pub(crate) policies: [Assessment; 3],
+    pub(crate) sources: velvet_db::radar::Sources,
+}
+
+pub(crate) async fn evaluate(
     state: &BrainState,
     observation: &Observation,
     request: &StreamResolveRequest,
     matching: SourceMatching,
-) -> Result<(Assessment, Vec<Hint>, [Assessment; 3])> {
+) -> Result<Evaluation> {
     ensure!(
         observation.request == RequestKey::from(request),
         "Radar target changed"
@@ -465,6 +472,22 @@ pub(crate) async fn compare(
         "source configuration changed"
     );
     Ok(result)
+}
+
+#[cfg(test)]
+async fn compare(
+    state: &BrainState,
+    observation: &Observation,
+    request: &StreamResolveRequest,
+    matching: SourceMatching,
+) -> Result<(Assessment, Vec<Hint>, [Assessment; 3])> {
+    let Evaluation {
+        active,
+        hints,
+        policies,
+        ..
+    } = evaluate(state, observation, request, matching).await?;
+    Ok((active, hints, policies))
 }
 
 #[cfg(test)]
