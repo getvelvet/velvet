@@ -1539,6 +1539,7 @@ object StreamPayloads {
         if (startSecs != null && startSecs.isFinite() && startSecs >= 0.0) {
             body.put("start_secs", startSecs)
         }
+        if (manualChoice) body.put("manual_choice", true)
         // Register a generic direct link without forwarding optional scraper metadata. A hash
         // in either the request or the nested candidate would request a new debrid resolution.
         // The Brain must still validate local file identities, adapters and addon tickets.
@@ -1559,10 +1560,7 @@ object StreamPayloads {
         for (key in listOf("info_hash", "file_idx", "provider")) {
             if (!candidate.isNull(key)) body.put(key, candidate.get(key))
         }
-        candidate.str("season_choice")?.let {
-            body.put("season_choice", it)
-            if (manualChoice) body.put("manual_choice", true)
-        }
+        candidate.str("season_choice")?.let { body.put("season_choice", it) }
         return body.put("candidate", candidate)
     }
 

@@ -598,6 +598,48 @@ class ShellSeamTest {
     }
 
     @Test
+    fun savedChangeFencesPendingHomeAndPersistsThroughAnotherViewer() {
+        val room = withProfiles()
+        val reading = CountDownLatch(1)
+        val gate = CountDownLatch(1)
+        engine.homes.clear()
+        fun item(home: JSONObject) = home.getJSONArray("rails").getJSONObject(0).getJSONArray("items").getJSONObject(0)
+        room.intercept = { call ->
+            if (call.route == "GET /api/v1/home") {
+                val saved = reading.count == 0L
+                reading.countDown()
+                gate.await(15, TimeUnit.SECONDS)
+                json("""{"owner":"profile:a","rails":[{"id":"popular","section":"movies","title":"Popular",
+                    "items":[{"id":"movie:1","kind":"movie","title":"Movie","saved":$saved}]}]}""")
+            } else null
+        }
+        try {
+            remoteWire("""{"type":"radar_changed","viewer_id":"profile:a"}""")
+            await("an older Home snapshot") { reading.count == 0L }
+            remoteWire("""{"type":"saved_changed","viewer_id":"profile:a","media_id":"movie:1","saved":true}""")
+        } finally {
+            gate.countDown()
+        }
+        await("Home fetched after the new Save") { engine.homes.isNotEmpty() }
+        assertTrue(item(engine.homes.single()).getBoolean("saved"))
+        remoteWire("""{"type":"saved_changed","viewer_id":"profile:a","media_id":"movie:1","saved":false}""")
+        val live = CountDownLatch(1)
+        room.intercept = { call ->
+            if (call.route == "GET /api/v1/home" && call.viewer == "profile:a") live.await(15, TimeUnit.SECONDS)
+            null
+        }
+        try {
+            selectProfile("profile:a", "profile:b")
+            awaitViewer("profile:b")
+            selectProfile("profile:b", "profile:a")
+            awaitViewer("profile:a")
+            assertFalse(item(engine.homes.last()).getBoolean("saved"))
+        } finally {
+            live.countDown()
+        }
+    }
+
+    @Test
     fun savedEventsAndRadarEnrollmentExpireRawFeedsAndDetailsIncludingPendingReads() {
         val room = withProfiles()
         val gate = CountDownLatch(1)
@@ -642,6 +684,35 @@ class ShellSeamTest {
         await("dismiss") { room.log.count { it.route == "POST /api/v1/radar" } == 2 }
         val dismiss = JSONObject(room.log.last { it.route == "POST /api/v1/radar" }.body)
         assertEquals("00091", dismiss.getString("revision"))
+    }
+
+    @Test
+    fun queuedPhonePlayIsCancelledByPhysicalStopWhileRosterIsPending() {
+        val room = withProfiles("household")
+        val reading = CountDownLatch(1)
+        val gate = CountDownLatch(1)
+        room.intercept = { call ->
+            if (call.route == "GET /api/v1/profiles") {
+                reading.countDown()
+                gate.await(15, TimeUnit.SECONDS)
+            }
+            null
+        }
+        room.active = "profile:a"
+        try {
+            remoteWire("""{"type":"device_list","devices":[{"device_id":"fixture-tv",
+                "audience":{"kind":"viewer","profile_id":"profile:a"}}]}""")
+            await("announced viewer's roster") { reading.count == 0L }
+            remoteWire("""{"type":"play_media","target_device_id":"fixture-tv","media_id":"series:1",
+                "season":3,"episode":5,"start_secs":23,"viewer_id":"profile:a"}""")
+            assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_STOP)))
+        } finally {
+            gate.countDown()
+        }
+        awaitViewer("profile:a")
+        settle()
+        assertTrue(room.log.none { it.route.endsWith("/streams/resolve") || it.route == playRequest })
+        assertNull(playback.session)
     }
 
     @Test
@@ -857,11 +928,11 @@ class ShellSeamTest {
         val reading = CountDownLatch(1)
         room.intercept = { call ->
             when (call.route) {
-                "GET /api/v1/radar" -> {
+                "GET /api/v1/radar" -> if (reading.count > 0) {
                     reading.countDown()
                     gate.await(10, TimeUnit.SECONDS)
                     json("""{"items":[{"media_id":"movie:9","mode":"copy","summary":"stale"}]}""")
-                }
+                } else null
                 "POST /api/v1/radar" -> if (JSONObject(call.body).getString("mode") == "stop") {
                     MockResponse().setResponseCode(503)
                 } else null
@@ -874,18 +945,64 @@ class ShellSeamTest {
             await("Saved Radar read started") { reading.count == 0L }
             command("""{"cmd":"set_radar","media_id":"series:7","mode":"season","kind":"series","season":2,"title":"Show"}""")
             command("""{"cmd":"set_radar","media_id":"movie:9","mode":"stop","kind":"movie","title":"Movie"}""")
-            await("both Radar acknowledgements") { engine.historyActions.size == 2 }
+            await("both Radar acknowledgements and a fresh read") { engine.historyActions.size >= 3 }
         } finally {
             gate.countDown()
         }
         settle()
-        assertEquals(listOf("season", "stop"), engine.historyActions.map { it.getString("mode") })
-        assertEquals(listOf("series:7", "movie:9"), engine.historyActions.map { it.getString("media_id") })
-        assertEquals(listOf(true, false), engine.historyActions.map { it.getBoolean("ok") })
+        assertEquals(3, engine.historyActions.size)
+        val acknowledgements = engine.historyActions.take(2)
+        assertEquals(listOf("season", "stop"), acknowledgements.map { it.getString("mode") })
+        assertEquals(listOf("series:7", "movie:9"), acknowledgements.map { it.getString("media_id") })
+        assertEquals(listOf(true, false), acknowledgements.map { it.getBoolean("ok") })
+        val refresh = engine.historyActions.last()
+        assertFalse(refresh.has("mode"))
+        assertEquals("profile:a", refresh.getJSONArray("items").getJSONObject(0).getString("summary"))
         val writes = room.log.filter { it.route == "POST /api/v1/radar" }
         assertEquals(2, writes.size)
         assertTrue(writes.all { it.viewer == "profile:a" && !JSONObject(it.body).has("cmd") })
         assertEquals(2, JSONObject(writes.first().body).getInt("season"))
+    }
+
+    @Test
+    fun householdStaleDismissalReconcilesOnceAfterQueuedWritesAndDropsLateResponseAcrossSwitches() {
+        val room = withProfiles()
+        room.log.clear()
+        engine.historyActions.clear()
+        val reading = CountDownLatch(1)
+        val gate = CountDownLatch(1)
+        room.intercept = { call ->
+            when {
+                call.route == "POST /api/v1/radar" && JSONObject(call.body).getString("mode") == "dismiss" ->
+                    json("""{"error":"this arrival has changed or was already dismissed"}""").setResponseCode(409)
+                call.route == "GET /api/v1/radar" && reading.count > 0 -> {
+                    reading.countDown()
+                    gate.await(15, TimeUnit.SECONDS)
+                    json("""{"items":[{"media_id":"movie:9","mode":"copy","summary":"stale"}]}""")
+                }
+                else -> null
+            }
+        }
+        try {
+            command("""{"cmd":"set_radar","media_id":"movie:9","mode":"dismiss","revision":"old","kind":"movie","title":"Movie"}""")
+            command("""{"cmd":"set_radar","media_id":"movie:2","mode":"stop","kind":"movie","title":"Other movie"}""")
+            await("reconciliation GET after stale dismissal and stop") { reading.count == 0L }
+            val radar = room.log.filter { it.route.endsWith("/radar") }
+            assertEquals(listOf("POST", "POST", "GET"), radar.map { it.route.substringBefore(' ') })
+            assertTrue(radar.all { it.viewer == "profile:a" })
+            assertEquals(listOf(false, true), engine.historyActions.map { it.getBoolean("ok") })
+            selectProfile("profile:a", "profile:b")
+            awaitViewer("profile:b")
+            selectProfile("profile:b", "profile:a")
+            awaitViewer("profile:a")
+        } finally {
+            gate.countDown()
+        }
+        settle()
+        val snapshots = engine.historyActions.filter { it.optString("action") == "radar" && !it.has("mode") }
+        assertEquals(listOf("profile:b", "profile:a"), snapshots.map {
+            it.getJSONArray("items").getJSONObject(0).getString("summary")
+        })
     }
 
     @Test

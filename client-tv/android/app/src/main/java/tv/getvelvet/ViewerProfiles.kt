@@ -212,6 +212,8 @@ internal object ReleaseRadar {
     fun result(mutation: EngineCommand.SetRadar?, items: JSONArray? = null): String =
         JSONObject().put("action", "radar").put("ok", items != null).apply {
             if (items != null) put("items", items)
-            if (mutation != null) put("media_id", mutation.mediaId).put("mode", mutation.mode)
+            if (mutation != null) {
+                put("media_id", mutation.mediaId).put("mode", mutation.mode).putOpt("season", mutation.season)
+            }
         }.toString()
 }

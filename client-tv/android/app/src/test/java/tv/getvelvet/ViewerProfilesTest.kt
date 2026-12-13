@@ -171,6 +171,7 @@ class ViewerProfilesTest {
                 assertEquals("radar", reply.getString("action"))
                 assertEquals("work:91", reply.getString("media_id"))
                 assertEquals(mode, reply.getString("mode"))
+                assertEquals(2, reply.getInt("season"))
             }
             assertTrue(success.getBoolean("ok"))
             assertEquals(0, success.getJSONArray("items").length())
@@ -231,6 +232,20 @@ class ViewerProfilesTest {
         val newer = play.copy(startSecs = 48.0)
         pending.hold(newer)
         assertEquals(newer, pending.confirm(next))
+    }
+
+    @Test
+    fun manualChoiceIdentifiesOnlyExplicitPicksIncludingUntokenedMoviesAndDirectLinks() {
+        val context = PlayContext.of("movie:42", null, null, null)
+        for (candidate in listOf(
+            JSONObject("""{"id":"offer","info_hash":"opaque"}"""),
+            JSONObject("""{"id":"link","direct_url":"https://example.org/movie.mp4"}"""),
+        )) {
+            val selected = StreamPayloads.playRequest(candidate, context, "tv", manualChoice = true)
+            assertTrue(selected.getBoolean("manual_choice"))
+            assertFalse(selected.has("season_choice"))
+            assertFalse(StreamPayloads.playRequest(candidate, context, "tv").has("manual_choice"))
+        }
     }
 
     @Test

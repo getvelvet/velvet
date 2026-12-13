@@ -46,11 +46,15 @@ internal class PlaybackTrackDefaults(
             (resolved != null || preferOriginal || audioPref == AudioLanguagePref.DEVICE_DEFAULT)
     }?.let { it.originalLanguage ?: "ja" }
     private val fallback = AudioLanguagePref.DEVICE_DEFAULT.preferredLanguages(locale).toList()
+    private val original = AudioLanguagePref.ORIGINAL.preferredLanguages(locale, context?.originalLanguage ?: animeOriginal)
     val audio = when {
         resolved == null -> audioPref.preferredLanguages(locale, context?.originalLanguage).toList()
+        // Dual can qualify on original audio with the requested subtitles alone. Give Media3
+        // and the supported-track picker the same fallback ahead of any container default.
+        resolved.mode == "dual" -> (listOfNotNull(resolved.audio) + original).distinct()
         resolved.audio != null && !TrackCatalog.matchesLanguage(context?.originalLanguage, resolved.audio) ->
             listOf(resolved.audio)
-        else -> AudioLanguagePref.ORIGINAL.preferredLanguages(locale, context?.originalLanguage ?: animeOriginal).toList()
+        else -> original.toList()
     }
     val subtitles = context.subtitleLanguages(subtitlePref, locale)
     val preserveContainerDefault = preferOriginal && audio.isEmpty()

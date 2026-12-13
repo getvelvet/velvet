@@ -181,7 +181,6 @@ class MainActivity :
 
     private var homeText: String? = null
     private var radarHomePending = false
-    private var savedRevision = 0L
     private var home: JSONObject? = null
     private var searchResults: Pair<String, JSONArray>? = null
     /** Entity Hops from local recall for the query in [searchResults]. */
@@ -1856,7 +1855,7 @@ class MainActivity :
                 fallbackSeek.commit()
                 playback.pause()
             }
-            RemoteKey.STOP -> if (firstDown) stopEverything()
+            RemoteKey.STOP -> if (firstDown) stopRequested()
             // Taps climb the progressive skip ladder; holding scrubs steadily (throttled by SCRUB_REPEAT_STRIDE).
             RemoteKey.FAST_FORWARD -> if (down) {
                 if (event.repeatCount == 0 || event.repeatCount % SCRUB_REPEAT_STRIDE == 0) {
@@ -2011,6 +2010,12 @@ class MainActivity :
 
     private fun touchOsd() {
         lastInputAt = SystemClock.elapsedRealtime()
+    }
+
+    private fun stopRequested() {
+        // Unlike leaving the old viewer, an explicit Stop cancels the incoming Play too.
+        brain.pendingRoomPlay.cancel()
+        stopEverything()
     }
 
     private fun stopEverything() {
@@ -2329,10 +2334,7 @@ class MainActivity :
             is EngineCommand.SetLightsOut -> setLightsOutFromTv(command.mins)
             is EngineCommand.SetWrestlingEnabled -> setWrestlingEnabledFromTv(command.enabled)
             is EngineCommand.SetVideoFit -> setVideoFitFromTv(command.fill)
-            EngineCommand.StopPlayback -> {
-                brain.pendingRoomPlay.cancel()
-                stopEverything()
-            }
+            EngineCommand.StopPlayback -> stopRequested()
             EngineCommand.Exit -> moveTaskToBack(true)
         }
     }
@@ -3090,12 +3092,12 @@ class MainActivity :
         val owner = brain.viewer
         fun read() {
             val asked = responses.revision
-            val saved = savedRevision
+            val saved = brain.savedRevision
             fetch { result ->
                 if (owner !== brain.viewer) return@fetch
                 // A stale raw page would undo a Saved change in Zig even if the cache refused
                 // to keep it. Re-read once per change, including uncached Saved pages.
-                if (saved != savedRevision) {
+                if (saved != brain.savedRevision) {
                     read()
                     return@fetch
                 }
@@ -3744,7 +3746,6 @@ class MainActivity :
     override fun onRadarSaved(mediaId: String) = updateSaved(mediaId, true)
 
     private fun updateSaved(mediaId: String, saved: Boolean) {
-        savedRevision++
         seriesRefreshGeneration++
         cancelFocusPrefetch()
         val search = searchResults?.second?.objects().orEmpty()
@@ -3764,6 +3765,7 @@ class MainActivity :
             }
             homeText = catalog.toString()
         }
+        brain.onSavedChanged(homeText)
     }
 
     /** Local indexes follow a confirmed mark so a later Play / Resume never sees stale progress. */

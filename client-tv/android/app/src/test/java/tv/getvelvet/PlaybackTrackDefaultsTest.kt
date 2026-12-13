@@ -50,6 +50,19 @@ class PlaybackTrackDefaultsTest {
     }
 
     @Test
+    fun dualUsesOriginalAndFullSubtitlesBeforeAnUnrelatedDefaultWhenTheDubIsMissing() {
+        val reply = """{"audio_mode":"dual","original_language":"jpn","preferred_audio_lang":"fr","preferred_subtitle_lang":"es"}"""
+        val noFrench = listOf(tracks[1].copy(defaultFlag = true), tracks[0].copy(defaultFlag = false))
+        for (context in listOf(anime, PlayContext.of("series:11", null, 1, 1), PlayContext.of("movie:2", null, null, null))) {
+            val dual = defaults(reply, AudioLanguagePref.EN, context)
+            assertEquals(listOf("fr", "ja"), dual.audio)
+            assertEquals(1, dual.pickAudio(noFrench, AudioOutput.STEREO_PCM))
+            assertEquals(3, dual.pickSubtitle(subtitles, SubtitleDefaultMode.ON, "ja"))
+            assertEquals(2, dual.pickAudio(noFrench + tracks[2], AudioOutput.STEREO_PCM))
+        }
+    }
+
+    @Test
     fun onlyVerifiedSameLanguageDubUsesSignsAndManualCaptionDefaultsStillApply() {
         val dual = defaults("""{"audio_mode":"dual"}""")
         assertEquals(listOf("en"), dual.subtitles)
@@ -82,7 +95,7 @@ class PlaybackTrackDefaultsTest {
             assertEquals(2, defaults(reply, AudioLanguagePref.DEVICE_DEFAULT, previous).pickAudio(tracks, AudioOutput.STEREO_PCM))
         }
         val malformed = defaults("""{"audio_mode":"dual","preferred_audio_lang":42,"preferred_subtitle_lang":"x?"}""")
-        assertEquals(listOf("en"), malformed.audio)
+        assertEquals(listOf("en", "ja"), malformed.audio)
         assertEquals(listOf("en"), malformed.subtitles)
     }
 }

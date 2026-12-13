@@ -27,6 +27,31 @@ class EngineHardeningTest {
     }
 
     @Test
+    fun rapidViewerSwitchEndsTheOldPlayerBeforeTheNewPlayheadAndQueueReachZig() {
+        val view = VelvetEngineView(RuntimeEnvironment.getApplication(), RecordingListener())
+        val calls = mutableListOf<String>()
+        view.renderRequester = {}
+        view.historyActionSetter = { calls += it }
+        view.playbackSetter = { calls += if (it.playing) "play ${it.title}" else "stopped" }
+        view.playbackQueueSetter = { calls += it }
+        fun playing(title: String) = VelvetEngineView.PlaybackState(true, false, 0f, 100f, title, "")
+        view.setHistoryActionJson("Ada", viewerChanged = true)
+        view.setPlaybackState(playing("first"))
+        view.applyViewerAndPlayback()
+        assertEquals(listOf("Ada", "play first"), calls)
+        calls.clear()
+
+        view.setHistoryActionJson("Ada saved")
+        view.setPlaybackState(VelvetEngineView.PlaybackState(false, false, 0f, 0f, "", ""))
+        view.setHistoryActionJson("Bo", viewerChanged = true)
+        view.setPlaybackQueueJson("Bo queue")
+        view.setPlaybackState(playing("second"))
+        view.applyViewerAndPlayback()
+        assertEquals(listOf("Ada saved", "stopped", "Bo", "play second", "Bo queue"), calls)
+        assertFalse(view.hasPendingOpsOrState())
+    }
+
+    @Test
     fun nativeInitFailureTriggersFallbackOnInitialInitAndDoesNotRender() {
         val listener = RecordingListener()
         val view = VelvetEngineView(RuntimeEnvironment.getApplication(), listener)

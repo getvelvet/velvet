@@ -267,6 +267,8 @@ class VelvetBrainClient(
     private var socketRetry = Backoff()
     private var homeGeneration = 0
     private var liveHomeShown = false
+    internal var savedRevision = 0L
+        private set
     @Volatile internal var viewer: ViewerScope? = null
         private set
     private var resetProfiles = false
@@ -763,6 +765,9 @@ class VelvetBrainClient(
         post(api, "/api/v1/radar", command.requestBody(), parse = { ReleaseRadar.parse(it, command) }) { result ->
             if (radarChanges.firstOrNull() !== command) return@post
             radarChanges.removeFirst()
+            // A stale dismissal (409) or a lost reply invalidated the previous GET without
+            // supplying its replacement. Reconcile once after all queued writes, never replay.
+            if (result.isFailure) refreshAfterRadar = true
             if (result.isSuccess && (command.mode == "copy" || command.mode == "season")) {
                 listener.onRadarSaved(command.mediaId)
             }
@@ -774,9 +779,14 @@ class VelvetBrainClient(
     // ---- Home ---------------------------------------------------------------------------
 
     fun refreshHome() {
+        refreshRadar()
+        requestHome()
+    }
+
+    private fun requestHome() {
         val scope = viewer ?: return
         if (!verified) return
-        refreshRadar()
+        val saved = savedRevision
         main.removeCallbacks(retryHome)
         val generation = ++homeGeneration
         val url = BrainUrls.resolve(baseUrl, "/api/v1/home") ?: return
@@ -789,6 +799,7 @@ class VelvetBrainClient(
             },
         ) { result ->
             if (generation != homeGeneration) return@execute // a newer refresh superseded this
+            if (saved != savedRevision) return@execute requestHome()
             result
                 .onSuccess { payload ->
                     homeRetry.reset()
@@ -803,26 +814,52 @@ class VelvetBrainClient(
     private fun homeCacheFile(scope: ViewerScope): File? =
         scope.cacheKey?.let { File(stateDir, "home-$it.json") }
 
+    /** Home and raw catalog requests share the same Saved revision. Writes on the single
+     * disk worker remain ordered, so a patched catalog always supersedes any earlier write. */
+    internal fun onSavedChanged(patchedHome: String?) {
+        savedRevision++
+        val scope = viewer ?: return
+        if (patchedHome != null) return saveCachedHome(scope, patchedHome)
+        val file = homeCacheFile(scope) ?: return
+        disk.execute { file.delete() }
+    }
+
+    // Arrivals depend on current availability and the viewer's dismissal revision. Strip
+    // them on read too, since older caches included them. Keep raw engine JSON in sync
+    // with the parsed catalog and artwork plan without modifying a live Home response.
+    private fun cachedHome(text: String): Pair<String, JSONObject> {
+        val home = JSONObject(text)
+        val rails = home.optJSONArray("rails") ?: return text to home
+        val count = rails.length()
+        for (i in count - 1 downTo 0) {
+            if (rails.optJSONObject(i)?.optString("id")?.startsWith("newly_ready_") == true) {
+                rails.remove(i)
+            }
+        }
+        return (if (count == rails.length()) text else home.toString()) to home
+    }
+
     /** Only a verified Brain and a resolved viewer may supply the cache key. */
     private fun loadCachedHome() {
         val scope = viewer ?: return
         val file = homeCacheFile(scope) ?: return
         val expected = epoch
+        val saved = savedRevision
         disk.execute {
             val text = try {
                 if (file.isFile) file.readText() else return@execute
             } catch (_: IOException) {
                 return@execute
             }
-            val home = try {
-                JSONObject(text)
+            val (cached, home) = try {
+                cachedHome(text)
             } catch (_: JSONException) {
                 return@execute
             }
             val plan = ArtworkPlan.forHome(home)
             main.post {
-                if (expected == epoch && scope === viewer && !liveHomeShown) {
-                    listener.onHome(text, home, plan, true)
+                if (expected == epoch && scope === viewer && saved == savedRevision && !liveHomeShown) {
+                    listener.onHome(cached, home, plan, true)
                 }
             }
         }
@@ -833,7 +870,7 @@ class VelvetBrainClient(
         disk.execute {
             try {
                 val temp = File(file.path + ".tmp")
-                temp.writeText(text)
+                temp.writeText(if ("newly_ready_" in text) cachedHome(text).first else text)
                 if (!temp.renameTo(file)) temp.delete()
             } catch (e: IOException) {
                 Log.w(TAG, "Could not cache home: ${e.message}")

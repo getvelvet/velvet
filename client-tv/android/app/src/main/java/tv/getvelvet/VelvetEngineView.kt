@@ -179,6 +179,7 @@ class VelvetEngineView(
     private val textures = PendingTextureQueue()
     @Volatile private var requestedViewer = 0L
     private var renderedViewer = 0L // GL thread only
+    private var renderedPlaying = false
     @Volatile private var homeRevision = 0L
     @Volatile private var destroyed = false
     @Volatile private var failed = false
@@ -187,10 +188,15 @@ class VelvetEngineView(
     /** Overridable hook for unit tests to observe dirty-mode `requestRender()` calls. */
     internal var renderRequester: () -> Unit = ::requestRender
 
-    /** Overridable JNI hooks for unit tests covering nativeInit failure & EGL recreate. */
+    /** Overridable JNI hooks for unit tests covering initialization and frame ordering. */
     internal var shaderCacheDirSetter: (String) -> Unit = VelvetNativeBridge::nativeSetShaderCacheDir
     internal var nativeInitializer: (Int, Int) -> Int = VelvetNativeBridge::nativeInit
     internal var compressedArtFormatsQuerier: () -> Int = VelvetNativeBridge::compressedArtFormats
+    internal var historyActionSetter: (String) -> Unit = VelvetNativeBridge::nativeSetHistoryActionJson
+    internal var playbackSetter: (PlaybackState) -> Unit = {
+        VelvetNativeBridge.nativeSetPlaybackState(it.playing, it.paused, it.posSecs, it.durSecs, it.title, it.badge)
+    }
+    internal var playbackQueueSetter: (String) -> Unit = VelvetNativeBridge::nativeSetPlaybackQueueJson
 
     // Sticky state: only the latest value matters, and it is replayed after a context loss.
     @Volatile private var discoveryJson: String? = null
@@ -402,7 +408,7 @@ class VelvetEngineView(
 
     /** Queued, not sticky: one-shot history action results must not replay on surface recreate. */
     override fun setHistoryActionJson(json: String) {
-        ops.add { VelvetNativeBridge.nativeSetHistoryActionJson(json) }
+        ops.add { historyActionSetter(json) }
         scheduleRender()
     }
 
@@ -410,7 +416,13 @@ class VelvetEngineView(
         if (!viewerChanged) return setHistoryActionJson(json)
         val next = ++requestedViewer
         ops.add {
-            VelvetNativeBridge.nativeSetHistoryActionJson(json)
+            // A fast stop/start may have coalesced to just the new session. End the old
+            // viewer's active state before Zig resets it and emits a Stop for the new one.
+            if (renderedPlaying) {
+                playbackSetter(PlaybackState(false, false, 0f, 0f, "", ""))
+                renderedPlaying = false
+            }
+            historyActionSetter(json)
             renderedViewer = next
         }
         scheduleRender()
@@ -555,6 +567,34 @@ class VelvetEngineView(
         }
     }
 
+    /** GL thread. Keep earlier operations ordered through the viewer change, then apply
+     * that viewer's playhead before skip markers. Leave ordinary input until after both. */
+    internal fun applyViewerAndPlayback() {
+        val viewer = requestedViewer
+        while (renderedViewer != viewer) (ops.poll() ?: return).invoke()
+        if (playbackDirty) {
+            playbackDirty = false
+            val state = playback
+            if (viewer != requestedViewer) {
+                playbackDirty = true
+                return
+            }
+            if (state != null) {
+                playbackSetter(state)
+                renderedPlaying = state.playing
+            }
+        }
+        if (playbackQueueDirty) {
+            playbackQueueDirty = false
+            val queue = playbackQueueJson
+            if (viewer != requestedViewer) {
+                playbackQueueDirty = true
+                return
+            }
+            queue?.let(playbackQueueSetter)
+        }
+    }
+
     override fun onDrawFrame(gl: GL10?) {
         if (failed || destroyed || !initialised) return
         guard("frame") {
@@ -567,20 +607,7 @@ class VelvetEngineView(
                 pairingDirty = false
                 pairingJson?.let { VelvetNativeBridge.nativeSetPairingJson(it) }
             }
-            // Apply playback state BEFORE queue JSON so newly arrived skip markers always
-            // evaluate against the live playhead rather than a stale hidden-OSD position.
-            if (playbackDirty) {
-                playbackDirty = false
-                playback?.let {
-                    VelvetNativeBridge.nativeSetPlaybackState(
-                        it.playing, it.paused, it.posSecs, it.durSecs, it.title, it.badge,
-                    )
-                }
-            }
-            if (playbackQueueDirty) {
-                playbackQueueDirty = false
-                playbackQueueJson?.let { VelvetNativeBridge.nativeSetPlaybackQueueJson(it) }
-            }
+            applyViewerAndPlayback()
             if (subtitleSettingsDirty) {
                 subtitleSettingsDirty = false
                 subtitleSettings?.let { (style, size, styling) ->
