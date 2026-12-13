@@ -27,7 +27,7 @@ use velvet_proto::season::{InventoryStatus, SeasonPlan, SeasonSource};
 use velvet_proto::{
     MediaKind, StreamCandidate, StreamResolveRequest, StreamResolveResponse, WatchCut,
 };
-use velvet_ranker::{DeviceCaps, RoomPrefs};
+use velvet_ranker::{DeviceCaps, RoomPrefs, Why};
 
 use crate::{BrainState, GatheredResolve, prefetch::ResolveKey, preflight};
 use evidence::Report;
@@ -47,6 +47,32 @@ const PROVIDER_READS: usize = 3;
 const INTERACTIVE_WAIT: Duration = Duration::from_millis(25);
 const PICKER_WAIT: Duration = Duration::from_millis(650);
 
+/// The same picture and audio tier on Radar and on a fresh resolve. The
+/// sortable score also contains history, language, codec and seeder signals.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Quality {
+    pub height: u16,
+    hdr: u32,
+    channels: Option<&'static str>,
+}
+
+impl From<Why> for Quality {
+    fn from(why: Why) -> Self {
+        Self {
+            height: why.height(),
+            hdr: why.hdr_class(),
+            channels: why.channels(),
+        }
+    }
+}
+
+pub(crate) fn measured_picture(truth: &velvet_ranker::ContainerTruth) -> bool {
+    use velvet_ranker::TruthContainer;
+    truth.height > 0
+        && truth.vcodec.is_some()
+        && matches!(truth.container, TruthContainer::Mkv | TruthContainer::Mp4)
+}
+
 #[derive(Debug)]
 pub(crate) struct Context {
     viewer: String,
@@ -59,17 +85,22 @@ pub(crate) struct Context {
     langs: preflight::TrackLanguages,
     required: (bool, bool),
     scrape_coords: (Option<u16>, Option<u16>),
+    title: String,
+    alternate_titles: Vec<String>,
+    year: Option<u16>,
+    /// Positions in the ranked movie list, which the season planner never
+    /// permutes. Kept off the wire and scoped to this ranking's cache key.
+    pub(crate) confirmed_movies: Vec<usize>,
 }
 
 impl Context {
     pub(super) fn for_rank(
         gathered: &GatheredResolve,
         required: (bool, bool),
+        confirmed_movies: Vec<usize>,
     ) -> Option<Arc<Self>> {
         let req = &gathered.request;
-        // Watch Here has its own resolver. A remembered-file claim is only
-        // appropriate on TVs that can confirm the exact selection.
-        if req.kind == MediaKind::Movie || req.screen.is_some() || gathered.candidates.is_empty() {
+        if gathered.candidates.is_empty() {
             return None;
         }
         let (room, langs) = BrainState::room_preferences(
@@ -90,7 +121,77 @@ impl Context {
             langs,
             required,
             scrape_coords: gathered.scrape_coords,
+            title: req.title.clone(),
+            alternate_titles: gathered.anime_titles.clone(),
+            year: req.year,
+            confirmed_movies,
         }))
+    }
+
+    fn matches_title(&self, path: &str) -> bool {
+        std::iter::once(&self.title)
+            .chain(&self.alternate_titles)
+            .any(|title| {
+                let wanted = crate::significant_title_tokens(title);
+                !wanted.is_empty()
+                    && crate::movie_candidate_matches_tokens(&wanted, None, path, None)
+            })
+    }
+
+    /// Read a saved edition's tier even when the requested unit is a gap.
+    /// The synthetic episode key is usable only for a unique measured length.
+    pub(crate) async fn file_quality(
+        &self,
+        state: &BrainState,
+        hash: &str,
+        index: Option<u32>,
+        path: &str,
+        bytes: u64,
+        alternate: Option<i64>,
+    ) -> Option<Quality> {
+        let keys: Vec<_> = [index.map(i64::from), alternate]
+            .into_iter()
+            .flatten()
+            .map(|idx| (hash.to_owned(), idx))
+            .collect();
+        let facts = state.db.release_facts(&keys).await.ok()?;
+        let fact = keys.iter().find_map(|key| {
+            facts
+                .get(key)
+                .filter(|f| f.size_bytes == i64::try_from(bytes).ok())
+        });
+        let signals = velvet_ranker::CandidateSignals {
+            truth: fact.map(|f| preflight::truth_from_facts(f, &self.langs, self.kind, true)),
+            ..Default::default()
+        };
+        let scored = velvet_ranker::score_release_v2(
+            "",
+            Some(path),
+            bytes,
+            0,
+            true,
+            &self.caps,
+            &self.room,
+            &signals,
+        );
+        let quality = Quality::from(Why(scored.why));
+        (quality.height != 0).then_some(quality)
+    }
+
+    pub(crate) async fn valid_for_exact(
+        &self,
+        state: &BrainState,
+        request: &StreamResolveRequest,
+        required: (bool, bool),
+    ) -> bool {
+        // A generic profile used for ordinary ranking cannot certify a TV.
+        // Browser caps are part of the resolve key and must have been the
+        // actual input to the ranker (a supplied device ID takes precedence).
+        self.title == request.title
+            && request.year.is_none_or(|y| self.year == Some(y))
+            && self.required == required
+            && (request.screen.is_some() != self.device.is_some())
+            && self.current(state).await
     }
 
     async fn current(&self, state: &BrainState) -> bool {
@@ -104,7 +205,10 @@ impl Context {
             let Ok(device) = state.effective_device_profile(profile).await else {
                 return false;
             };
-            if self.model != device.model || self.caps != DeviceCaps::from(&device) {
+            if !device.device_class.is_tv()
+                || self.model != device.model
+                || self.caps != DeviceCaps::from(&device)
+            {
                 return false;
             }
         }
@@ -173,6 +277,25 @@ impl Evaluation {
             && (self.mapping.status == InventoryStatus::Inspected || self.hit.is_some())
             && mapping::candidate_agrees(c.filename.as_deref(), c.file_idx, f, self.hit.is_some())
     }
+
+    fn inspected(
+        &self,
+        target: &Target,
+        c: &StreamCandidate,
+        index: usize,
+    ) -> Option<InspectedFile> {
+        if self.mapping.status != InventoryStatus::Inspected || !self.accepts(target, c) {
+            return None;
+        }
+        let file = self.mapping.requested(target)?;
+        Some(InspectedFile {
+            index,
+            path: file.file_path.clone(),
+            bytes: file.byte_length,
+            consistent: self.report.consistent
+                && radar::Hint::inspected(target.episode, &self.pack, file, c),
+        })
+    }
 }
 
 fn candidate_pack(state: &BrainState, c: &StreamCandidate) -> Option<Pack> {
@@ -218,6 +341,16 @@ struct Row {
     // preference between equivalent runs, never a file binding.
     preference: Option<(u16, u16, bool)>,
     offer: Option<play::Offer>,
+    file: Option<InspectedFile>,
+}
+
+/// File identity and whole-run evidence in the *published* candidate order.
+/// Neither the picker counts nor the existence of a learning offer proves it.
+pub(crate) struct InspectedFile {
+    pub index: usize,
+    pub path: String,
+    pub bytes: u64,
+    pub consistent: bool,
 }
 
 // The caller passes the non-empty, veto-partitioned Goose order.
@@ -258,7 +391,12 @@ fn preferred_source(
 }
 
 impl Decision {
-    fn publish(mut self, seasons: &Seasons, response: &mut StreamResolveResponse) {
+    fn publish(
+        mut self,
+        seasons: &Seasons,
+        response: &mut StreamResolveResponse,
+    ) -> Vec<InspectedFile> {
+        let mut inspected = Vec::new();
         for row in &self.rows {
             if row.veto != 0 {
                 let c = &mut response.candidates[row.source.index];
@@ -286,7 +424,10 @@ impl Decision {
             let best = preferred_source(&order, &self.rows, owned_top, |i| {
                 response.candidates[i].score
             });
-            if best != first {
+            if best != first
+                && Quality::from(Why(response.candidates[first].why))
+                    == Quality::from(Why(response.candidates[best].why))
+            {
                 let at = order.iter().position(|&i| i == best).unwrap();
                 order[..=at].rotate_right(1);
             }
@@ -299,6 +440,10 @@ impl Decision {
                 row.source.choice = Some(seasons.plays.offer(offer, candidate));
             }
             row.source.index = order.iter().position(|&i| i == row.source.index).unwrap();
+            if let Some(mut file) = row.file {
+                file.index = row.source.index;
+                inspected.push(file);
+            }
             self.plan.sources.push(row.source);
         }
         self.plan.sources.sort_by_key(|r| r.index);
@@ -332,6 +477,7 @@ impl Decision {
         });
         recent.truncate(8);
         response.season_plan = Some(self.plan);
+        inspected
     }
 }
 
@@ -356,9 +502,9 @@ impl Seasons {
         context: Arc<Context>,
         detailed: bool,
         response: &mut StreamResolveResponse,
-    ) {
-        if request.screen.is_some() {
-            return;
+    ) -> Vec<InspectedFile> {
+        if request.screen.is_some() || request.kind == MediaKind::Movie {
+            return Vec::new();
         }
         let wait = if detailed {
             PICKER_WAIT
@@ -374,8 +520,9 @@ impl Seasons {
         if let Ok(Some(plan)) = result
             && plan.generation == state.plugins.credential_generation()
         {
-            plan.publish(self, response);
+            return plan.publish(self, response);
         }
+        Vec::new()
     }
 
     async fn decide(
@@ -506,6 +653,7 @@ impl Seasons {
                     veto: 0,
                     preference: None,
                     offer: None,
+                    file: None,
                 });
                 continue;
             };
@@ -513,6 +661,7 @@ impl Seasons {
             let mut source = e.report.row.clone();
             source.index = index;
             let eligible = e.accepts(&target, c);
+            let file = e.inspected(&target, c, index);
             let group = pin
                 .as_ref()
                 .and_then(|p| p.spec.release_group.as_deref())
@@ -560,6 +709,7 @@ impl Seasons {
                 veto,
                 preference,
                 offer,
+                file,
             });
         }
         ctx.current(state).await.then_some(decision)
@@ -569,6 +719,77 @@ impl Seasons {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn exact_run_requires_consistent_measurements_and_an_accepted_file_selector() {
+        use radar::tests::{brain, disk, request, torrent};
+        use velvet_plugins::{CacheAnswer, InventoryFile, TorrentInventory};
+        let (_dir, state) = brain().await;
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let req = request(2);
+        let mut target = Target::load(&state, &req).await.unwrap();
+        target.aired.extend([1, 2]);
+        target.uncertain = false;
+        let candidate = torrent(2, hash);
+        let (_, ctx) = crate::radar::play::tests::rank(&state, &req, vec![candidate.clone()]).await;
+        let ctx = ctx.unwrap();
+        let inventory = TorrentInventory {
+            cache: CacheAnswer::Ready,
+            complete: true,
+            files: (1..=2)
+                .map(|n| {
+                    let c = torrent(n, hash);
+                    InventoryFile {
+                        file_idx: c.file_idx,
+                        file_path: c.filename.unwrap(),
+                        byte_length: c.size_bytes,
+                        provider_file_id: None,
+                    }
+                })
+                .collect(),
+        };
+        let pack = Pack {
+            hash: hash.into(),
+            provider: "torbox".into(),
+            generation: state.plugins.credential_generation(),
+        };
+        for unit in [1, 2] {
+            let mut facts = disk(unit).facts.unwrap();
+            facts.info_hash = hash.into();
+            facts.file_idx = unit.into();
+            state.db.upsert_release_facts(&facts).await.unwrap();
+        }
+        let mapping = Mapping::from_inspect(&target, &inventory);
+        let report = evidence::assess(&state, &target, &ctx, &pack, &mapping, false)
+            .await
+            .unwrap();
+        let mut e = Evaluation {
+            pack,
+            mapping,
+            report,
+            hit: None,
+        };
+        assert!(e.inspected(&target, &candidate, 0).unwrap().consistent);
+        let mut rejected = candidate.clone();
+        rejected.file_idx = Some(1);
+        assert!(e.inspected(&target, &rejected, 0).is_none());
+        let mut pack_only = candidate.clone();
+        pack_only.file_idx = None;
+        pack_only.filename = None;
+        assert!(!e.inspected(&target, &pack_only, 0).unwrap().consistent);
+
+        let mut changed = disk(1).facts.unwrap();
+        changed.info_hash = hash.into();
+        changed.file_idx = 1;
+        changed.width = Some(1280);
+        changed.height = Some(720);
+        state.db.upsert_release_facts(&changed).await.unwrap();
+        e.report = evidence::assess(&state, &target, &ctx, &e.pack, &e.mapping, false)
+            .await
+            .unwrap();
+        assert_eq!(e.report.row.likely, 2);
+        assert!(!e.inspected(&target, &candidate, 0).unwrap().consistent);
+    }
 
     #[test]
     fn only_an_exact_print_can_cross_an_intervening_unplanned_source() {
@@ -581,6 +802,7 @@ mod tests {
             preference: Some((run, 0, false)),
             veto: 0,
             offer: None,
+            file: None,
         };
         // Row 1 is an opaque addon. Rows 0 and 2 are comparable packs.
         let mut rows = [row(0, 1, false), row(2, 5, false)];

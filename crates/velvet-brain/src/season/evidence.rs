@@ -6,17 +6,16 @@ use velvet_db::{ReleaseFactsRow, ReleaseOutcomeRow};
 use velvet_proto::pins::{PinFile, PinFileState};
 use velvet_proto::season::{InventoryStatus, SeasonSource};
 use velvet_ranker::{
-    CandidateSignals, OutcomeSignal, TruthContainer, VETO_NO_TARGET_SUB_OR_AUDIO,
-    VETO_OUTCOME_FAILED,
+    CandidateSignals, OutcomeSignal, VETO_NO_TARGET_SUB_OR_AUDIO, VETO_OUTCOME_FAILED, Why,
 };
 
-use super::{Context, inventory::Pack, mapping::Mapping, scope::Target};
+use super::{Context, Quality, inventory::Pack, mapping::Mapping, scope::Target};
 use crate::{BrainState, preflight};
 
 #[derive(Default, Debug)]
 struct Fit {
     veto: u32,
-    likely: bool,
+    quality: Option<Quality>,
     reported: bool,
 }
 
@@ -39,7 +38,7 @@ fn fit(
     };
     let mut likely = false;
     if let Some(row) = facts {
-        let (truth, tracks) =
+        let (mut truth, tracks) =
             preflight::truth_and_language_from_facts(row, &ctx.langs, ctx.kind, true);
         let suitable = tracks.satisfies(&ctx.langs, ctx.room.audio_mode, &truth, ctx.required);
         signals.lang_unfit = tracks.conflicts(
@@ -51,29 +50,30 @@ fn fit(
         );
         likely = suitable
             && tracks.complete
-            && truth.vcodec.is_some()
-            && truth.height > 0
             && truth.audio_codec_mask != 0
-            && matches!(truth.container, TruthContainer::Mkv | TruthContainer::Mp4);
+            && super::measured_picture(&truth);
+        if truth.verified_duration_secs != 0 {
+            truth.verified_size_bytes = file.byte_length;
+        }
         signals.truth = Some(truth);
     }
-    let mut veto = velvet_ranker::score_release_v2(
+    let scored = velvet_ranker::score_release_v2(
         "",
-        None,
+        facts.map(|_| file.file_path.as_str()),
         file.byte_length,
         0,
         true,
         &ctx.caps,
         &ctx.room,
         &signals,
-    )
-    .veto;
+    );
+    let mut veto = scored.veto;
     if signals.lang_unfit {
         veto |= VETO_NO_TARGET_SUB_OR_AUDIO;
     }
     Fit {
         veto,
-        likely: likely && veto == 0,
+        quality: (likely && veto == 0).then(|| Quality::from(Why(scored.why))),
         reported: signals.outcome.plays_ok > 0,
     }
 }
@@ -82,6 +82,8 @@ fn fit(
 pub(super) struct Report {
     pub row: SeasonSource,
     pub veto: u32,
+    // Private evidence, never reconstructed from the picker's coverage counts.
+    pub consistent: bool,
 }
 
 pub(super) async fn assess(
@@ -127,7 +129,19 @@ pub(super) async fn assess(
     } else {
         state.db.release_outcomes(&ctx.model, &all).await?
     };
-    let mut report = Report::default();
+    let mut report = Report {
+        consistent: mapping.status == InventoryStatus::Inspected
+            && !target.uncertain
+            && target.future == 0
+            && target.aired.contains(&target.episode)
+            && target
+                .aired
+                .iter()
+                .copied()
+                .eq(1..=target.aired.len() as u16),
+        ..Default::default()
+    };
+    let mut quality = None;
     let row = &mut report.row;
     row.inventory = mapping.status;
     let aired = target
@@ -136,6 +150,7 @@ pub(super) async fn assess(
         .map(|&unit| (unit, mapping.files.get(&unit)));
     for (unit, file) in aired.chain(extra.map(|file| (target.episode, Some(file)))) {
         let Some(file) = file else {
+            report.consistent = false;
             if mapping.status == InventoryStatus::Inspected {
                 row.gaps.push(unit);
             } else {
@@ -145,7 +160,17 @@ pub(super) async fn assess(
         };
         let counted = unit != target.episode || extra.is_none();
         row.files += u16::from(counted);
-        let fact = keys(unit, file).find_map(|key| {
+        if let Some(index) = file.torrent_index()
+            && let Some(direct) = facts.get(&(pack.hash.clone(), i64::from(index)))
+            && direct
+                .size_bytes
+                .is_some_and(|n| u64::try_from(n).ok() != Some(file.byte_length))
+        {
+            // A matching synthetic episode key cannot repair an indexed
+            // probe that identifies different bytes.
+            report.consistent = false;
+        }
+        let mut matching = keys(unit, file).filter_map(|key| {
             let f = facts.get(&key)?;
             let length = f.size_bytes.and_then(|n| u64::try_from(n).ok());
             if preflight::is_episode_key(key.1) {
@@ -160,6 +185,7 @@ pub(super) async fn assess(
             }
             Some(f)
         });
+        let fact = matching.next();
         let outcome = keys(unit, file).find_map(|key| {
             if preflight::is_episode_key(key.1) && fact.is_none_or(|f| f.file_idx != key.1) {
                 return None;
@@ -171,6 +197,27 @@ pub(super) async fn assess(
             || defects.contains(&(file.file_path.clone(), file.byte_length))
         {
             fit.veto |= VETO_OUTCOME_FAILED;
+        }
+        // Exact requires an identifiable, measured file for every unit.
+        // A second, uniquely attributed probe must not contradict the first.
+        if report.consistent {
+            report.consistent = fit.veto == 0
+                && fit.quality.is_some_and(|q| {
+                    q.height != 0 && quality.replace(q).is_none_or(|prev| prev == q)
+                })
+                && ctx.matches_title(&file.file_path)
+                && !crate::is_legacy_release("", Some(&file.file_path))
+                && matching.all(|other| {
+                    let also = self::fit(
+                        ctx,
+                        file,
+                        Some(other),
+                        outcomes.get(&(pack.hash.clone(), other.file_idx)),
+                    );
+                    also.veto == 0
+                        && also.quality == fit.quality
+                        && fact.is_some_and(|f| f.vcodec == other.vcodec)
+                });
         }
         if counted && fit.reported {
             row.played += 1;
@@ -184,7 +231,7 @@ pub(super) async fn assess(
                 report.veto = fit.veto;
             }
         } else if counted {
-            if fit.likely {
+            if fit.quality.is_some() {
                 row.likely += 1;
             }
             if unit.checked_sub(target.episode) == Some(row.run) {

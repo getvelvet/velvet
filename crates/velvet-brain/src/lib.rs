@@ -2646,34 +2646,39 @@ impl BrainState {
                 },
                 |gathered| {
                     let brain = self.clone();
-                    Box::pin(async move {
-                        let response = brain.rank_gathered(gathered, required).await;
-                        let context = season::Context::for_rank(gathered, required);
-                        Ok((response, context))
-                    })
+                    Box::pin(async move { Ok(brain.rank_gathered(gathered, required).await) })
                 },
                 after_rank,
             )
             .await?;
-        if planning != season::Mode::Off
-            && let Some(context) = context
+        let inspected = if planning != season::Mode::Off
+            && let Some(context) = &context
         {
             self.seasons
                 .apply(
                     self,
                     &request,
-                    context,
+                    context.clone(),
                     planning == season::Mode::Picker
                         || priority == preflight::budget::Priority::Background,
                     &mut response,
                 )
-                .await;
-        }
-        if planning != season::Mode::Off
-            && let Some(profile) = profile
-        {
-            radar::play::apply(self, &profile, &request, &mut response, required).await;
-        }
+                .await
+        } else {
+            Vec::new()
+        };
+        // Defects belong to the bytes, including for guests, non-default
+        // cuts and browser resolves where the TV planner isn't available.
+        radar::play::apply(
+            self,
+            profile.as_ref().filter(|_| planning != season::Mode::Off),
+            &request,
+            &mut response,
+            context.as_deref(),
+            &inspected,
+            required,
+        )
+        .await;
         Ok(response)
     }
 
@@ -3196,9 +3201,9 @@ impl BrainState {
         &self,
         gathered: &GatheredResolve,
         required: (bool, bool),
-    ) -> StreamResolveResponse {
-        let candidates = if gathered.candidates.is_empty() {
-            Vec::new()
+    ) -> prefetch::Ranked {
+        let (candidates, confirmed_movies) = if gathered.candidates.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             self.rank_with_goose_v2_signals(
                 gathered.candidates.clone(),
@@ -3222,7 +3227,7 @@ impl BrainState {
             .cloned();
         let (audio_mode, preferred_audio_lang, preferred_subtitle_lang) =
             Self::playback_languages(&gathered.request, gathered.original_language.as_deref());
-        StreamResolveResponse {
+        let response = StreamResolveResponse {
             audio_mode: Some(audio_mode.to_owned()),
             preferred_audio_lang,
             preferred_subtitle_lang,
@@ -3232,7 +3237,11 @@ impl BrainState {
             auto_play,
             candidates,
             original_language: gathered.original_language.clone(),
-        }
+        };
+        (
+            response,
+            season::Context::for_rank(gathered, required, confirmed_movies),
+        )
     }
 
     /// Goose v2 ranking with every pre-rank signal in place: work and episode
@@ -3263,6 +3272,7 @@ impl BrainState {
             (false, false),
         )
         .await
+        .0
     }
 
     /// Carry the ranking decision into both TV players. In particular a
@@ -3347,7 +3357,7 @@ impl BrainState {
         active_pin: Option<&(String, Option<String>)>,
         anime_titles: &[String],
         (require_audio, require_subtitles): (bool, bool),
-    ) -> Vec<StreamCandidate> {
+    ) -> (Vec<StreamCandidate>, Vec<usize>) {
         use velvet_ranker::{
             CandidateSignals, CurationTier, DeviceCaps, IdentityTier, OutcomeSignal,
         };
@@ -3502,6 +3512,7 @@ impl BrainState {
             _ => None,
         })
         .collect();
+        let mut confirmed = HashSet::new();
         let signals: Vec<CandidateSignals> = candidates
             .iter()
             .zip(&keys)
@@ -3571,6 +3582,31 @@ impl BrainState {
                     }
                     None => (None, None, false),
                 };
+                // Retain the per-file proof before sorting, including the
+                // sidecar the ranker just verified. The legacy movie filter
+                // keeps plausible rows when no title matched, and a generic
+                // -1 probe cannot certify any particular indexed file.
+                if kind == MediaKind::Movie
+                    && identity == IdentityTier::Exact
+                    && let Some((idx, row)) = fact
+                    && idx >= 0
+                    && Some(idx) == c.file_idx.map(i64::from)
+                    && c.size_bytes != 0
+                    && row.size_bytes == i64::try_from(c.size_bytes).ok()
+                    && let (Some(truth), Some(tracks)) = (&truth, verified_lang)
+                    && season::measured_picture(truth)
+                    && truth.audio_codec_mask != 0
+                    && tracks.complete
+                    && tracks.satisfies(
+                        &langs,
+                        room.audio_mode,
+                        truth,
+                        (require_audio, require_subtitles),
+                    )
+                    && radar::play::movie_identity(request, c, anime_titles)
+                {
+                    confirmed.insert(c.id.clone());
+                }
                 // The Print's bitrate: the container's own size over its own duration.
                 let measured_kbps = fact.and_then(|(_, row)| {
                     let bytes = u64::try_from(row.size_bytes?).ok()?;
@@ -3718,7 +3754,21 @@ impl BrainState {
                 }
             }
         }
-        candidates
+        // A duplicated stream ID cannot transfer a proof between files.
+        let mut seen = HashSet::new();
+        if !confirmed.is_empty() {
+            for c in &candidates {
+                if !seen.insert(c.id.as_str()) {
+                    confirmed.remove(&c.id);
+                }
+            }
+        }
+        let confirmed_movies = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| confirmed.contains(&c.id).then_some(i))
+            .collect();
+        (candidates, confirmed_movies)
     }
 
     /// Search external online subtitles for a playing title: OpenSubtitles
@@ -6763,7 +6813,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let ranked = brain
+        let (ranked, _) = brain
             .rank_with_goose_v2_signals(
                 vec![
                     v2_candidate(

@@ -11,11 +11,11 @@ use velvet_proto::{
 };
 use velvet_ranker::{
     AudioMode, CandidateSignals, ContainerTruth, CurationTier, DeviceCaps, IdentityTier,
-    OutcomeSignal, RoomPrefs, TruthCodec, TruthContainer, Why,
+    OutcomeSignal, RoomPrefs, TruthCodec, Why,
 };
 
 use super::{BrainState, File, Hint, Observation, Origin, inventory, preflight, select};
-use crate::subtitles::normalize_lang_code;
+use crate::{season::Quality, subtitles::normalize_lang_code};
 
 const POLICIES: [SourceMatching; 3] = [
     SourceMatching::Exact,
@@ -23,11 +23,71 @@ const POLICIES: [SourceMatching; 3] = [
     SourceMatching::Flexible,
 ];
 
-#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(super) struct Quality {
-    pub height: u16,
-    pub hdr: u32,
-    pub channels: Option<&'static str>,
+impl Hint {
+    /// Revalidate owned movies against the same active roots, scoped adapter
+    /// revisions and nonconflicting work/IMDb/TMDb IDs as a Radar scan.
+    /// The index lookup is local and cannot issue playback tickets.
+    pub(crate) async fn owned_movies(
+        state: &BrainState,
+        request: &StreamResolveRequest,
+        work: Option<i64>,
+    ) -> Result<Vec<Self>> {
+        let mut obs = Observation {
+            request: request.into(),
+            mode: velvet_proto::radar::Mode::Copy,
+            units: vec![0],
+            work,
+            generation: state.plugins.credential_generation(),
+            checked_at: 0,
+            files: Vec::new(),
+            unknown: false,
+        };
+        super::library::gather(state, &mut obs, None).await?;
+        Ok(obs.files.into_iter().map(|f| f.hint).collect())
+    }
+
+    pub(crate) async fn quality(
+        &self,
+        state: &BrainState,
+        ctx: &crate::season::Context,
+        request: &StreamResolveRequest,
+    ) -> Option<Quality> {
+        let index = match self.origin {
+            Origin::Owned { .. } => Some(0),
+            Origin::Torrent { index, .. } => index,
+        };
+        let alternate = index.is_none().then(|| {
+            preflight::file_key(
+                request.kind,
+                None,
+                request.season.or(Some(1)),
+                Some(self.unit),
+            )
+        });
+        ctx.file_quality(state, &self.hash, index, &self.path, self.bytes, alternate)
+            .await
+    }
+
+    /// An interactive inspection must prove the same selector that a Radar
+    /// result would require. A bare hash or plausible basename can't do that.
+    pub(in crate::season) fn inspected(
+        unit: u16,
+        pack: &inventory::Pack,
+        file: &velvet_proto::pins::PinFile,
+        candidate: &velvet_proto::StreamCandidate,
+    ) -> bool {
+        Self {
+            unit,
+            origin: Origin::Torrent {
+                provider: pack.provider.clone(),
+                index: file.torrent_index(),
+            },
+            hash: pack.hash.clone(),
+            path: file.file_path.clone(),
+            bytes: file.byte_length,
+        }
+        .matches(candidate)
+    }
 }
 
 pub(super) struct Fit<'a> {
@@ -140,9 +200,7 @@ fn score<'a>(
         tracks_fit = viewer.accepts(&truth, tracks) && truth.audio_codec_mask != 0;
         confirmed_tracks = tracks.complete && tracks_fit;
         corroborates = confirmed_tracks && !has_sidecar;
-        measured = truth.height > 0
-            && truth.vcodec.is_some()
-            && matches!(truth.container, TruthContainer::Mkv | TruthContainer::Mp4);
+        measured = crate::season::measured_picture(&truth);
         signals.lang_unfit = tracks.conflicts(
             &viewer.langs,
             viewer.room.audio_mode,
@@ -191,12 +249,7 @@ fn score<'a>(
         }
         return None;
     }
-    let why = Why(scored.why);
-    let quality = Quality {
-        height: why.height(),
-        hdr: why.hdr_class(),
-        channels: why.channels(),
-    };
+    let quality = Quality::from(Why(scored.why));
     let codec =
         signals.truth.as_ref().and_then(|t| t.vcodec).or_else(
             || match velvet_ranker::parse_release(&file.label, Some(name))
@@ -357,7 +410,8 @@ pub(super) async fn assess(
     let mut blocked = Blocked::default();
     for f in &obs.files {
         if let Some(work) = obs.work
-            && matches!(f.hint.origin, Origin::Torrent { .. })
+            && (matches!(f.hint.origin, Origin::Torrent { .. })
+                || crate::local::is_local_identity(&f.hint.hash))
         {
             let hash = &f.hint.hash;
             if !defects.contains_key(hash) {
@@ -369,7 +423,13 @@ pub(super) async fn assess(
                         .await?,
                 );
             }
-            if defects[hash].contains(&(f.hint.path.clone(), f.hint.bytes)) {
+            if defects[hash].contains(&(f.hint.path.clone(), f.hint.bytes))
+                || (crate::local::is_local_identity(hash)
+                    && defects[hash].iter().any(|(path, bytes)| {
+                        *bytes == f.hint.bytes
+                            && path.rsplit('/').next() == Some(f.hint.path.as_str())
+                    }))
+            {
                 blocked.playback = true;
                 disputed.insert(&f.edition);
                 continue;

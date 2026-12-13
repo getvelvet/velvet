@@ -234,7 +234,7 @@ async fn quarantine(
         .quarantine_print_file(work, report, req.reason)
         .await
         .map_err(pin_error)?;
-    state.seasons.forget_report(work);
+    defect_changed(&state, work).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -250,8 +250,48 @@ async fn forgive(
         .forgive_print_file(work, &identity)
         .await
         .map_err(pin_error)?;
-    state.seasons.forget_report(work);
+    defect_changed(&state, work).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// Defects survive switching prints and are shared by every viewer. A monitor
+// may use the native ID, a legacy title or a confirmed external alias.
+async fn defect_changed(state: &BrainState, work: i64) {
+    state.seasons.forget_report(work);
+    let Ok(aliases) = state.db.get_aliases_for_work(work).await else {
+        // The write already committed. Don't leave stale ready claims live
+        // if the narrower alias lookup failed.
+        state.refresh_radar(None).await;
+        return;
+    };
+    state
+        .refresh_radar_inventory(&defect_media_ids(work, aliases))
+        .await;
+}
+
+fn defect_media_ids(work: i64, aliases: Vec<velvet_proto::EntityAlias>) -> Vec<String> {
+    let mut ids = vec![format!("work:{work}")];
+    for a in aliases
+        .into_iter()
+        .filter(|a| a.state == velvet_proto::AliasState::Confirmed)
+    {
+        let id = a.external_id;
+        if a.namespace == "imdb" {
+            ids.push(id.clone());
+        }
+        match (a.namespace.as_str(), a.entity_kind.as_str()) {
+            ("legacy", _) => ids.push(id),
+            ("tmdb" | "imdb", "movie") => ids.push(format!("movie:{id}")),
+            ("tmdb" | "imdb", "tv") => {
+                ids.extend(["series", "anime", "tv", "show"].map(|kind| format!("{kind}:{id}")));
+            }
+            ("anilist", "anime") => ids.push(format!("al:{id}")),
+            _ => {}
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 #[derive(Deserialize)]
@@ -1927,6 +1967,34 @@ mod tests {
 
     const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
     const BINDING: &str = "6f4b5f7a-d88d-417b-8b74-78d81b65b5b5";
+
+    #[test]
+    fn a_defect_invalidates_the_native_id_and_confirmed_aliases_once() {
+        use velvet_proto::{AliasState, EntityAlias};
+        let ids = defect_media_ids(
+            7,
+            vec![
+                EntityAlias::new("legacy", "work", "series:4321", 7),
+                EntityAlias::new("tmdb", "tv", "4321", 7),
+                EntityAlias::new("anilist", "anime", "123", 7),
+                EntityAlias {
+                    state: AliasState::Contested,
+                    ..EntityAlias::new("tmdb", "tv", "999", 7)
+                },
+            ],
+        );
+        assert_eq!(
+            ids,
+            [
+                "al:123",
+                "anime:4321",
+                "series:4321",
+                "show:4321",
+                "tv:4321",
+                "work:7"
+            ]
+        );
+    }
 
     fn candidate_span(
         path: &str,

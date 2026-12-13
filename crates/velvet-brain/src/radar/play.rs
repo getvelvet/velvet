@@ -1,13 +1,22 @@
 //! Radar never supplies a playable URL or bypasses a fresh interactive
 //! resolve. Reuse its choice only when that exact file is eligible again.
 //! Manual choices remain in the ordinary list, in the ordinary order.
-use crate::{BrainState, preflight, season::radar::Hint};
+use std::collections::{HashMap, HashSet};
+
+use crate::{
+    BrainState, pins, preflight,
+    season::{Context, InspectedFile, Quality, radar::Hint},
+};
 use velvet_db::viewer;
 use velvet_proto::{
-    MediaKind, StreamCandidate, StreamResolveRequest, StreamResolveResponse,
+    MediaKind, StreamCandidate, StreamResolveRequest, StreamResolveResponse, UnitKind, WatchCut,
+    pins::{PinFile, PinFileState, PinInventory},
     profiles::{GUEST, Profile, SourceMatching},
 };
-use velvet_ranker::TruthContainer;
+use velvet_ranker::Why;
+
+#[cfg(test)]
+pub(crate) mod tests;
 
 /// Resolve before looking in the prefetch cache. This also applies when a
 /// player omits its preferences, for example while queuing Play Next.
@@ -35,155 +44,408 @@ fn eligible(c: &StreamCandidate) -> bool {
     c.cached && c.score > 0 && c.veto == 0 && !c.parsed.is_cam && c.veto_line.is_none()
 }
 
-fn remembered(r: &StreamResolveResponse) -> Option<&StreamCandidate> {
+fn owned(c: &StreamCandidate) -> bool {
+    crate::local::is_candidate(c) || crate::adapters::is_candidate(c)
+}
+
+/// The ordinary movie filter deliberately retains plausible results if no
+/// name matches. Exact requires a positive match for this particular file.
+pub(crate) fn movie_identity(
+    request: &StreamResolveRequest,
+    c: &StreamCandidate,
+    alternate_titles: &[String],
+) -> bool {
+    if request.season.is_some()
+        || request.episode.is_some()
+        || request.unit.is_some()
+        || crate::parse_tmdb_id(&request.media_id).is_some_and(|id| {
+            !request.media_id.starts_with("movie:") || request.ids.tmdb.is_some_and(|t| t != id)
+        })
+        || c.direct_url.is_some()
+        || velvet_plugins::PluginHost::is_playback_stream(&c.id)
+        || crate::is_legacy_release(&c.raw_title, c.filename.as_deref())
+        || !crate::episode_markers(c.raw_title.lines().next().unwrap_or_default()).is_empty()
+    {
+        return false;
+    }
+    let Some(path) = c.filename.as_deref().and_then(pins::normalize_path) else {
+        return false;
+    };
+    if pins::is_noise(&path)
+        || pins::episode_span(&path).is_some()
+        || !crate::episode_markers(&path).is_empty()
+    {
+        return false;
+    }
+    if owned(c) {
+        // The library index identifies the movie even for unlabelled files.
+        return c.debrid_provider.is_none();
+    }
+    c.debrid_provider.is_some()
+        && c.info_hash
+            .as_deref()
+            .and_then(velvet_plugins::canonical_info_hash)
+            .is_some()
+        && std::iter::once(&request.title)
+            .chain(alternate_titles)
+            .any(|name| {
+                let wanted = crate::significant_title_tokens(name);
+                !wanted.is_empty()
+                    && crate::movie_candidate_matches_tokens(&wanted, request.year, &path, None)
+                    && crate::movie_candidate_matches_tokens(
+                        &wanted,
+                        request.year,
+                        &c.raw_title,
+                        Some(&path),
+                    )
+            })
+}
+
+/// A scope containing every *aired* unit can still be a weekly publication.
+/// Require independent evidence of closure without hydrating any metadata.
+async fn closed(
+    state: &BrainState,
+    request: &StreamResolveRequest,
+    r: &StreamResolveResponse,
+) -> bool {
+    let Some(plan) = &r.season_plan else {
+        return false;
+    };
+    let Some(count) = plan.aired.filter(|&n| n > 0) else {
+        return false;
+    };
+    if plan.schedule_unknown || plan.future != 0 || !(1..=count).contains(&plan.episode) {
+        return false;
+    }
+    let Some(season) = plan.season else {
+        // Target::load only admits a complete native run for a finished cour.
+        let Some(work) = plan.work_id else {
+            return false;
+        };
+        return state.db.work_schedule(work).await.is_ok_and(|s| {
+            s.and_then(|s| s.next_airing_at)
+                .is_none_or(|t| t <= chrono::Utc::now().timestamp())
+        });
+    };
+    let Some(id) = crate::parse_tmdb_id(&request.media_id) else {
+        return false;
+    };
+    let Ok(Some(raw)) = state.db.kv_get(&format!("tmdb:tv:{id}")).await else {
+        return false;
+    };
+    let Ok(show) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let last = &show["last_episode_to_air"];
+    let this = |ep: &serde_json::Value| ep["season_number"].as_u64() == Some(u64::from(season));
+    if this(&show["next_episode_to_air"])
+        || (this(last)
+            && (last["episode_number"].as_u64() != Some(u64::from(count))
+                || last["air_date"].as_str().is_some_and(|day| {
+                    !chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                        .is_ok_and(|d| d <= chrono::Utc::now().date_naive())
+                })))
+    {
+        return false;
+    }
+    (show["status"].as_str() == Some("Ended")
+        && show["in_production"].as_bool() != Some(true)
+        && show["next_episode_to_air"].is_null())
+        || (this(last) && last["episode_type"].as_str() == Some("finale"))
+}
+
+fn remembered(r: &StreamResolveResponse) -> Option<usize> {
     r.season_plan
         .as_ref()?
         .sources
         .iter()
-        .filter(|s| s.remembered)
-        .filter_map(|s| r.candidates.get(s.index))
-        .find(|c| eligible(c))
+        .find(|s| s.remembered && r.candidates.get(s.index).is_some_and(eligible))
+        .map(|s| s.index)
 }
 
-/// A non-monitored Exact resolve may use the ordinary season planner's
-/// own verified run, or a measured movie file. It never launches a scan.
-async fn confirmed(
+fn tier(c: &StreamCandidate) -> Option<Quality> {
+    let q = Quality::from(Why(c.why));
+    (q.height != 0).then_some(q)
+}
+
+async fn confirmed_movies(
     state: &BrainState,
     request: &StreamResolveRequest,
-    response: &StreamResolveResponse,
-    required: (bool, bool),
-) -> Option<StreamCandidate> {
-    if request.kind != MediaKind::Movie {
-        let plan = response.season_plan.as_ref()?;
-        let aired = plan.aired.filter(|n| *n > 0)?;
-        return plan
-            .sources
-            .iter()
-            .filter(|s| {
-                !plan.schedule_unknown
-                    && s.files == aired
-                    && s.likely == aired
-                    && s.gaps.is_empty()
-                    && s.blocked.is_empty()
-                    && s.unknown.is_empty()
-                    && s.missing_tracks.is_empty()
-                    && (plan.remembered.is_none() || s.remembered)
+    work: Option<i64>,
+    ctx: &Context,
+    candidates: &[StreamCandidate],
+    hint: Option<&Hint>,
+) -> Vec<usize> {
+    if let Some(work) = work
+        && !state.db.get_work(work).await.is_ok_and(|row| {
+            row.is_some_and(|w| {
+                w.entity_kind == velvet_proto::EntityKind::Movie && w.domain.is_core()
             })
-            .filter_map(|s| response.candidates.get(s.index))
-            .find(|c| eligible(c))
-            .cloned();
-    }
-    let top = response.candidates.iter().filter(|c| eligible(c)).take(32);
-    let keys = |c: &StreamCandidate| {
-        let hash = c.info_hash.as_deref().map(preflight::normalize_hash);
-        let index = if crate::local::is_candidate(c) || crate::adapters::is_candidate(c) {
-            Some(0)
-        } else {
-            c.file_idx.map(i64::from)
-        };
-        [index, Some(-1)]
-            .into_iter()
-            .flatten()
-            .filter_map(move |idx| Some((hash.clone()?, idx)))
-    };
-    let facts = state
-        .db
-        .release_facts(&top.clone().flat_map(keys).collect::<Vec<_>>())
-        .await
-        .ok()?;
-    let (room, langs) =
-        BrainState::room_preferences(request, response.original_language.as_deref(), (0, false));
-    top.filter(|c| c.direct_url.is_none() && c.size_bytes > 0)
-        .find(|c| {
-            let Some(row) = keys(c).find_map(|k| facts.get(&k)) else {
-                return false;
-            };
-            if row.size_bytes != i64::try_from(c.size_bytes).ok() {
-                return false;
-            }
-            let (truth, tracks) =
-                preflight::truth_and_language_from_facts(row, &langs, request.kind, true);
-            let language = tracks.satisfies(&langs, room.audio_mode, &truth, required);
-            tracks.complete
-                && language
-                && truth.audio_codec_mask != 0
-                && truth.height > 0
-                && truth.vcodec.is_some()
-                && matches!(truth.container, TruthContainer::Mkv | TruthContainer::Mp4)
         })
-        .cloned()
+    {
+        return Vec::new();
+    }
+    let mut indices = ctx.confirmed_movies.clone();
+    if let Some(hint) = hint {
+        // A TV hint alone cannot certify this browser's decoder or required
+        // tracks. Keep the proof attached to the exact ranked candidate.
+        indices.retain(|&i| candidates.get(i).is_some_and(|c| hint.matches(c)));
+    }
+    if indices
+        .iter()
+        .any(|&i| candidates.get(i).is_some_and(owned))
+    {
+        let current = Hint::owned_movies(state, request, work)
+            .await
+            .unwrap_or_default();
+        indices.retain(|&i| {
+            candidates
+                .get(i)
+                .is_some_and(|c| !owned(c) || current.iter().any(|h| h.matches(c)))
+        });
+    }
+    indices
+}
+
+/// If the current offer is gone, anchor gap filling to the nearest verified
+/// unit of this season/cour. A pin for a different season carries no tier.
+fn saved_file<'a>(
+    request: &StreamResolveRequest,
+    saved: &'a PinInventory,
+) -> Option<(&'a PinFile, Option<i64>)> {
+    let unit = request.episode.map(u32::from).or(request.unit)?;
+    let season = if velvet_db::is_native_media_id(&request.media_id) {
+        None
+    } else {
+        request.season
+    };
+    let (file, episode) = saved
+        .files
+        .iter()
+        .filter_map(|file| {
+            let span = file.span?;
+            (file.state == PinFileState::Verified
+                && span.unit_kind == UnitKind::Episode
+                && span.season_num == season)
+                .then_some((file, span.unit_start))
+        })
+        .min_by_key(|(_, n)| (n.abs_diff(unit), *n))?;
+    let unique = saved
+        .files
+        .iter()
+        .filter(|f| f.byte_length == file.byte_length)
+        .count()
+        == 1;
+    let alternate = unique
+        .then(|| {
+            preflight::file_key(
+                request.kind,
+                None,
+                season.or(Some(1)),
+                u16::try_from(episode).ok(),
+            )
+        })
+        .filter(|&k| preflight::is_episode_key(k));
+    Some((file, alternate))
+}
+
+#[derive(Default)]
+pub(super) struct Proof {
+    active: bool,
+    gap: Option<Quality>,
+    confirmed: Vec<usize>,
+    blocked: HashSet<usize>,
+}
+
+fn manual(response: &mut StreamResolveResponse) {
+    response.auto_play = None;
+    // None means the legacy browser/TV may build its own queue.
+    response.auto_fallback_indices = Some(Vec::new());
 }
 
 pub(super) fn choose(
     response: &mut StreamResolveResponse,
     mode: SourceMatching,
     hint: Option<&Hint>,
-    verified: Option<StreamCandidate>,
+    proof: Option<&Proof>,
 ) {
-    // A manual picker or a failed rank cannot be promoted into an autoplay.
+    let empty = Proof::default();
+    let proof = proof.unwrap_or(&empty);
     if response.auto_play.is_none() {
+        if mode == SourceMatching::Exact
+            || !proof.blocked.is_empty()
+            || proof.gap.is_some()
+            || (mode == SourceMatching::Balanced && hint.is_some())
+        {
+            manual(response);
+        }
         return;
     }
-    let pinned = remembered(response);
-    let existing = response
-        .season_plan
-        .as_ref()
-        .is_some_and(|s| s.remembered.is_some());
-    let matched = hint.and_then(|h| response.candidates.iter().find(|c| h.matches(c)));
-    let primary = if let Some(pin) = pinned {
-        Some(pin.clone())
-    } else if mode == SourceMatching::Exact {
-        if existing {
-            None
-        } else if hint.is_some() {
-            matched.cloned()
-        } else {
-            verified
+    let candidates = &response.candidates;
+    let allowed = |i: usize| !proof.blocked.contains(&i) && candidates.get(i).is_some_and(eligible);
+    let first = (0..candidates.len()).find(|&i| allowed(i));
+    let pinned = remembered(response).filter(|&i| allowed(i));
+    // The planner already moved a proven pin to the front when the quality
+    // floor and owned-source ordering allowed it. A remembered flag alone
+    // must never promote a learned release that lost that comparison.
+    let preferred = pinned.filter(|&i| first == Some(i));
+    if mode == SourceMatching::Balanced
+        && let Some(q) = pinned.and_then(|i| tier(&candidates[i]))
+        && first
+            .and_then(|i| tier(&candidates[i]))
+            .is_none_or(|top| top.height < q.height)
+    {
+        // The ordinary floor can also favor a lower-resolution owned copy.
+        // Neither silently demote the edition nor override that ordering.
+        return manual(response);
+    }
+    let matched =
+        hint.and_then(|h| (0..candidates.len()).find(|&i| allowed(i) && h.matches(&candidates[i])));
+    let active = proof.active
+        || response
+            .season_plan
+            .as_ref()
+            .is_some_and(|s| s.remembered.is_some());
+    let selected = match mode {
+        SourceMatching::Exact if active || pinned.is_some() => preferred,
+        SourceMatching::Exact if hint.is_some() => matched,
+        SourceMatching::Exact => proof.confirmed.iter().copied().find(|&i| allowed(i)),
+        _ if preferred.is_some() => preferred,
+        // A present pin below the floor yields to the higher-ranked source.
+        _ if pinned.is_some() => first,
+        SourceMatching::Balanced if proof.gap.is_some() => {
+            let fits = |&i: &usize| tier(&candidates[i]) == proof.gap;
+            matched
+                .filter(fits)
+                .or_else(|| (0..candidates.len()).filter(|&i| allowed(i)).find(fits))
         }
-    } else {
-        matched.cloned().or_else(|| response.auto_play.clone())
+        SourceMatching::Balanced if hint.is_some() => matched,
+        _ => matched.or(first),
     };
-    response.auto_play = primary.filter(eligible);
+    let Some(index) = selected else {
+        manual(response);
+        return;
+    };
+    let primary = &candidates[index];
+    let quality = tier(primary);
+    response.auto_play = Some(primary.clone());
     response.auto_fallback_indices = match mode {
         SourceMatching::Exact => Some(Vec::new()),
-        SourceMatching::Balanced => response.auto_play.as_ref().map(|p| {
-            response
-                .candidates
+        SourceMatching::Flexible if proof.blocked.is_empty() => None,
+        _ => Some(
+            candidates
                 .iter()
                 .enumerate()
                 .filter_map(|(i, c)| {
-                    (eligible(c) && c.id != p.id && velvet_ranker::same_quality(p.score, c.score))
+                    (allowed(i)
+                        && c.id != primary.id
+                        && (mode == SourceMatching::Flexible
+                            || (quality.is_some() && tier(c) == quality)))
                         .then_some(i)
                 })
-                .collect()
-        }),
-        SourceMatching::Flexible => None,
+                .collect(),
+        ),
     };
+}
+
+/// The ledger is shared across cuts, viewers and suppliers. Never let a
+/// cached rank, a stale Radar hint or a missing planner bypass it. For a pack
+/// with a known defect, an unidentified file isn't safe to choose silently.
+async fn blocked_files(
+    state: &BrainState,
+    work: i64,
+    candidates: &[StreamCandidate],
+    inspected: &[InspectedFile],
+) -> HashSet<usize> {
+    let mut ledger = HashMap::new();
+    let mut blocked = HashSet::new();
+    for (i, c) in candidates.iter().enumerate().filter(|(_, c)| c.cached) {
+        let Some(hash) = c.info_hash.as_deref().and_then(pins::normalize_hash) else {
+            continue;
+        };
+        let entry = match ledger.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let defects = state
+                    .db
+                    .print_defects(work, entry.key(), velvet_db::pins::MAX_PIN_FILES)
+                    .await
+                    .ok();
+                entry.insert(defects)
+            }
+        };
+        let Some(defects) = entry else {
+            blocked.insert(i);
+            continue;
+        };
+        if defects.is_empty() {
+            continue;
+        }
+        let affected = if let Some(file) = inspected.iter().find(|f| f.index == i) {
+            defects.contains(&(file.path.clone(), file.bytes))
+        } else if let Some(name) = c.filename.as_deref().and_then(pins::normalize_path) {
+            defects.iter().any(|(path, size)| {
+                (path == &name || (!name.contains('/') && path.rsplit('/').next() == Some(&name)))
+                    && (c.size_bytes == 0 || c.file_idx.is_none() || c.size_bytes == *size)
+            })
+        } else {
+            true
+        };
+        if affected {
+            blocked.insert(i);
+        }
+    }
+    blocked
 }
 
 pub(crate) async fn apply(
     state: &BrainState,
-    p: &Profile,
+    profile: Option<&Profile>,
     request: &StreamResolveRequest,
     response: &mut StreamResolveResponse,
+    context: Option<&Context>,
+    inspected: &[InspectedFile],
     required: (bool, bool),
 ) {
-    let browser = request.screen.is_some();
-    let room = browser.then(crate::profiles::current_device).flatten();
-    let screen = request.device_id.as_deref().or(room.as_deref());
-    // A phone can use its selected room's edition as a preference only.
-    // Each file must still rank as playable on the requesting browser.
-    if p.source_matching == SourceMatching::Exact {
+    let mode = profile.map_or(SourceMatching::Flexible, |p| p.source_matching);
+    if mode == SourceMatching::Exact {
         response.auto_fallback_indices = Some(Vec::new());
-        if !browser
-            && !matches!(screen, Some(id) if state.db.get_device(id).await.ok().flatten().is_some())
-        {
-            response.auto_play = None;
+        let Some(ctx) = context else {
+            return manual(response);
+        };
+        if response.auto_play.is_none() || !ctx.valid_for_exact(state, request, required).await {
+            return manual(response);
         }
     }
-    if response.auto_play.is_none() {
+    if response.candidates.is_empty() {
         return;
     }
+    let mut proof = Proof::default();
+    let work = if let Some(work) = response.season_plan.as_ref().and_then(|s| s.work_id) {
+        Some(work)
+    } else {
+        let Ok(work) = state.db.resolve_legacy_media_id(&request.media_id).await else {
+            return manual(response);
+        };
+        if mode == SourceMatching::Exact && request.work_id.is_some() && request.work_id != work {
+            return manual(response);
+        }
+        work.or(request.work_id)
+    };
+    if let Some(work) = work {
+        proof.blocked = blocked_files(state, work, &response.candidates, inspected).await;
+    }
+    let Some(p) = profile else {
+        if !proof.blocked.is_empty() {
+            choose(response, mode, None, Some(&proof));
+        }
+        return;
+    };
+    let room = request
+        .screen
+        .as_ref()
+        .and_then(|_| crate::profiles::current_device());
+    let screen = request.device_id.as_deref().or(room.as_deref());
     let key = state.db.saved_key(&request.media_id, request.work_id);
     let hint = if let Some(screen) = screen
         && let Some(key) = key.as_deref()
@@ -204,21 +466,93 @@ pub(crate) async fn apply(
     } else {
         None
     };
-    // Preserve the normal standalone movie queue without a planned edition.
-    if p.source_matching != SourceMatching::Exact
-        && hint.is_none()
-        && response.season_plan.is_none()
-        && request.kind == MediaKind::Movie
-    {
+    if request.kind == MediaKind::Movie && mode != SourceMatching::Exact && hint.is_none() {
+        // A standalone movie without a planned edition keeps the ordinary
+        // retry queue, except for known defective files.
+        if !proof.blocked.is_empty() {
+            choose(response, SourceMatching::Flexible, None, Some(&proof));
+        }
         return;
     }
-    let proof = if p.source_matching == SourceMatching::Exact
-        && hint.is_none()
-        && remembered(response).is_none()
-    {
-        confirmed(state, request, response, required).await
-    } else {
-        None
-    };
-    choose(response, p.source_matching, hint.as_ref(), proof);
+    if let Some(ctx) = context {
+        if request.kind != MediaKind::Movie
+            && let Some(work) = work
+            && mode != SourceMatching::Flexible
+        {
+            let Ok(choice) = state.db.print_choice(work, WatchCut::Default).await else {
+                return manual(response);
+            };
+            proof.active = choice.pin.is_some();
+            if response
+                .season_plan
+                .as_ref()
+                .is_some_and(|s| s.remembered != choice.epoch.active)
+            {
+                return manual(response);
+            }
+            if mode == SourceMatching::Balanced
+                && proof.active
+                && remembered(response).is_none_or(|i| proof.blocked.contains(&i))
+            {
+                let Ok(saved) = state.db.print_pin(work, WatchCut::Default).await else {
+                    return manual(response);
+                };
+                if Some(saved.pin.revision) != choice.epoch.active {
+                    return manual(response);
+                }
+                if let Some((file, alternate)) = saved_file(request, &saved) {
+                    proof.gap = ctx
+                        .file_quality(
+                            state,
+                            &saved.pin.spec.info_hash,
+                            file.torrent_index(),
+                            &file.file_path,
+                            file.byte_length,
+                            alternate,
+                        )
+                        .await;
+                    if proof.gap.is_none() {
+                        return manual(response);
+                    }
+                }
+            }
+        }
+        if mode == SourceMatching::Balanced
+            && proof.gap.is_none()
+            && let Some(h) = &hint
+            && !response
+                .candidates
+                .iter()
+                .enumerate()
+                .any(|(i, c)| !proof.blocked.contains(&i) && h.matches(c))
+        {
+            proof.gap = h.quality(state, ctx, request).await;
+        }
+        if mode == SourceMatching::Exact {
+            if request.kind == MediaKind::Movie {
+                proof.confirmed = confirmed_movies(
+                    state,
+                    request,
+                    work,
+                    ctx,
+                    &response.candidates,
+                    hint.as_ref(),
+                )
+                .await;
+                return choose(response, mode, None, Some(&proof));
+            } else if hint.is_none()
+                && !proof.active
+                && inspected.iter().any(|f| f.consistent)
+                && closed(state, request, response).await
+            {
+                proof.confirmed = inspected
+                    .iter()
+                    .filter(|f| f.consistent)
+                    .map(|f| f.index)
+                    .collect();
+                proof.confirmed.sort_unstable();
+            }
+        }
+    }
+    choose(response, mode, hint.as_ref(), Some(&proof));
 }
