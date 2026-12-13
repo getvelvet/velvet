@@ -122,6 +122,12 @@
   // The audience a catch handed this phone outlives the page, like the session's own.
   watch.audience = readStoredAudience();
   let audienceRendered = ""; // the audience sheet's last render key
+  const profiles = {
+    device: "", id: "household", epoch: 0,
+    list: null, load: 0, pending: null, unavailable: false, failed: false,
+    editing: null, confirm: null, busy: false,
+  };
+  const radar = { items: [], home: [], supported: null, error: false, reading: 0, pending: null, writing: false };
 
   /* ---------- Small helpers ---------- */
 
@@ -650,15 +656,31 @@
     return cleanString(error?.codedMessage) || null;
   }
 
-  async function apiJson(path, { method = "GET", body, signal, timeoutMs = 15000, includeSetupToken = true, picker = false } = {}) {
+  // Only attach a viewer to personal Brain routes. Setup, artwork, provider URLs
+  // and an already-issued Watch Here lease must never inherit a new room.
+  const PERSONAL_PATH = /^\/api\/v1\/(?:home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
+
+  function addViewerHeaders(headers, { device, id } = profiles) {
+    if (device && /^[\x20-\x7e]+$/.test(device)) headers["X-Velvet-Device"] = device;
+    if (id && /^[\x20-\x7e]+$/.test(id)) headers["X-Velvet-Profile"] = id;
+  }
+
+  async function apiJson(path, { method = "GET", body, signal, timeoutMs = 15000, includeSetupToken = true, picker = false, planViewer } = {}) {
     const timeout = AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : null;
     const signals = [signal, timeout].filter(Boolean);
     const combined = signals.length > 1 && AbortSignal.any ? AbortSignal.any(signals) : signals[0];
     const extra = body !== undefined ? { "Content-Type": "application/json" } : {};
     if (picker) extra["X-Velvet-Picker"] = "1";
+    const epoch = profiles.epoch;
+    const scoped = PERSONAL_PATH.test(path);
+    const managing = /^\/api\/v1\/profiles(?:\/|\?|$)/.test(path);
+    const plan = /^\/api\/v1\/plans(?:\/[^/]+\/commit)?$/.test(path);
+    if (plan) addViewerHeaders(extra, planViewer);
+    if (scoped || (managing && method !== "GET") || path === "/api/v1/watch") addViewerHeaders(extra);
     const headers = includeSetupToken ? setupHeaders(extra) : authHeaders({ Accept: "application/json", ...extra });
     const sentToken = headers.Authorization ? authToken : null;
     const init = { method, signal: combined, headers };
+    if (scoped || managing) init.cache = "no-store";
     if (body !== undefined) init.body = JSON.stringify(body);
     const response = await fetch(path, init);
     let data = null;
@@ -666,7 +688,15 @@
     if (!contentType || contentType.includes("json")) {
       try { data = await response.json(); } catch { data = null; }
     }
+    if (scoped && profiles.epoch !== epoch) {
+      const stale = new Error("Viewer changed");
+      stale.name = "AbortError";
+      throw stale;
+    }
     if (!response.ok) {
+      if (response.status === 409 && data?.error === "profile_changed" && (scoped || managing || plan || path === "/api/v1/watch")) {
+        refreshProfiles();
+      }
       const monthlyLimit = data?.code === "TORBOX_MONTHLY_LIMIT" || data?.error === "MONTHLY_LIMIT";
       const detail = monthlyLimit ? TORBOX_MONTHLY_LIMIT_MESSAGE
         : typeof data?.error === "string" && data.error.trim()
@@ -971,6 +1001,10 @@
 
   function handleEvent(event) {
     if (!event || typeof event !== "object") return;
+    // Pre-profile events describe Everyone. A late household event cannot
+    // update the open detail sheet or playback settings of a named viewer.
+    if (["watch_progress", "progress_updated", "watched_changed", "saved_changed", "playback_prefs", "playback_prefs_changed"].includes(event.type)
+        && (event.viewer_id ?? event.progress?.viewer_id ?? "household") !== profiles.id) return;
     if (event.type === "playhead_moved") {
       onPlayheadMoved(event);
       return;
@@ -985,6 +1019,8 @@
     }
     if (event.type === "saved_changed") {
       applySavedChanged(event);
+      if (event.saved === false) removeRadarItem(event.media_id);
+      else if (titleSheet.open) loadRadar();
       return;
     }
     if (event.type === "wrestling_prefs") {
@@ -997,7 +1033,7 @@
       applyHousehold(householdPrefsFrom(event), { fromEvent: true });
       return;
     }
-    if (event.type === "playback_prefs") {
+    if (event.type === "playback_prefs" || event.type === "playback_prefs_changed") {
       applyPlaybackPrefs(event);
       return;
     }
@@ -1047,6 +1083,7 @@
       diagnosticsData.devices = diagnosticsData.devices.filter((d) => !d?.device_id || listed.has(d.device_id));
     }
     render();
+    if (!profiles.device && !profiles.list && !profiles.unavailable && !profiles.failed) refreshProfiles();
     if (setupSheet?.open) {
       if (activeSetupTab === "prefs") renderPreferences();
       else if (activeSetupTab === "diagnostics" && diagnosticsData) renderDiagnostics();
@@ -1226,7 +1263,7 @@
   };
 
   function currentSeekStepSecs() {
-    const n = Number(playbackPrefs?.seek_step_secs);
+    const n = Number(sessionPrefs()?.seek_step_secs);
     return n === 10 || n === 15 || n === 30 ? n : 15;
   }
 
@@ -1797,6 +1834,7 @@
 
   function render() {
     chooseSelection();
+    syncViewer();
     app.dataset.ready = String(isLive() && Boolean(activeDevice()?.online));
     const linkNode = $("link-state");
     if (linkNode.dataset.state) setLinkState(linkNode.dataset.state);
@@ -3663,9 +3701,9 @@
       ...(Object.hasOwn(item, "progress")
         ? { progressPct: fresh.progressPct, progressSecs: fresh.progressSecs, progressDurationSecs: fresh.progressDurationSecs, watched: fresh.watched }
         : {}),
-      // `MediaItem.saved` omits `false` on the wire (`skip_serializing_if = "Not::not"`),
-      // so the authoritative detail payload always carries the current saved boolean.
-      saved: fresh.saved,
+      // Details omit false. A save or Radar enrollment since the request
+      // started wins over that earlier snapshot.
+      saved: detail.savedOverride ?? fresh.saved,
     };
   }
 
@@ -3689,6 +3727,11 @@
       episodes: [],
       selectedKey: null,
       unitsNext: null,
+      pinnedPack: null,
+      workAudioMode: null,
+      activeWorkId: null,
+      radarEpisode: null,
+      savedOverride: null,
       printsKey: null,
       hint: { season: Number.isInteger(hint.season) ? hint.season : null, episode: Number.isInteger(hint.episode) ? hint.episode : null },
     });
@@ -3709,6 +3752,9 @@
     updatePrintsTarget();
     renderTitleConnections([]);
     renderTitleWorkControls();
+    $("title-radar").open = false;
+    renderTitleRadar();
+    loadRadar();
     openSheet(titleSheet);
     const body = titleSheet.querySelector(".sheet-body");
     body.scrollTop = 0;
@@ -3733,7 +3779,7 @@
           || (Number.isFinite(title.progressSecs) && title.progressSecs > 0)
         ),
       );
-      removeHistBtn.hidden = !hasHistory;
+      removeHistBtn.hidden = !hasHistory || profiles.id === "guest";
       removeHistBtn.disabled = false;
     }
   }
@@ -3743,8 +3789,8 @@
     const audioRow = $("title-audio-pref-row");
     const pinRow = $("title-pin-row");
     if (!wrap || !audioRow || !pinRow) return;
-    const hasAudio = Boolean(detail.workAudioMode && detail.activeWorkId);
-    const hasPin = Boolean(detail.pinnedPack && detail.activeWorkId);
+    const hasAudio = profiles.id !== "guest" && Boolean(detail.workAudioMode && detail.activeWorkId);
+    const hasPin = profiles.id !== "guest" && Boolean(detail.pinnedPack && detail.activeWorkId);
     audioRow.hidden = !hasAudio;
     pinRow.hidden = !hasPin;
     wrap.hidden = !hasAudio && !hasPin;
@@ -3795,7 +3841,8 @@
 
   async function setWorkAudioMode(mode) {
     const workId = detail.activeWorkId;
-    if (!workId || detail.workAudioMode === mode) return;
+    if (!workId || detail.workAudioMode === mode || profiles.id === "guest") return;
+    const gen = detail.gen;
     const prev = detail.workAudioMode;
     detail.workAudioMode = mode;
     renderTitleWorkControls();
@@ -3808,6 +3855,7 @@
       });
       toast(`Audio preference: ${mode}`);
     } catch {
+      if (gen !== detail.gen || workId !== detail.activeWorkId) return;
       detail.workAudioMode = prev;
       renderTitleWorkControls();
       toast("Couldn’t save audio preference");
@@ -3822,7 +3870,8 @@
   }
 
   async function forgetPrint(btn, pin, failed = toast) {
-    if (!pin || btn.disabled) return false;
+    if (!pin || btn.disabled || profiles.id === "guest") return false;
+    const epoch = profiles.epoch;
     btn.disabled = true;
     try {
       await apiJson(`/api/v1/pins/${pin.workId}/clear`, {
@@ -3839,7 +3888,7 @@
       toast("Print forgotten");
       return true;
     } catch (err) {
-      failed(err.status === 409 ? "This print changed. Open Sources again." : "Couldn’t forget this print");
+      if (epoch === profiles.epoch) failed(err.status === 409 ? "This print changed. Open Sources again." : "Couldn’t forget this print");
       return false;
     } finally {
       btn.disabled = false;
@@ -3852,7 +3901,9 @@
 
   async function removeTitleFromHistory() {
     const title = detail.title;
-    if (!title?.mediaId) return;
+    if (!title?.mediaId || profiles.id === "guest") return;
+    const gen = detail.gen;
+    const epoch = profiles.epoch;
     const btn = $("title-remove-history");
     if (btn) btn.disabled = true;
     try {
@@ -3863,13 +3914,15 @@
         timeoutMs: 12000,
       });
       const removalId = cleanString(res?.removal_id);
+      if (gen !== detail.gen) return;
       detail.title = { ...detail.title, watched: false, progressPct: null, progressSecs: null };
       renderTitleHeader(detail.title);
-      loadContinueWatching();
+      loadContinue();
       if (browse.feed?.startsWith("history_")) loadFeed(browse.feed);
       toast("Removed from history", removalId ? {
         action: "Undo",
         onAction: async () => {
+          if (epoch !== profiles.epoch) return;
           try {
             await apiJson("/api/v1/history/restore", {
               method: "POST",
@@ -3877,16 +3930,16 @@
               includeSetupToken: false,
               timeoutMs: 12000,
             });
-            loadContinueWatching();
+            loadContinue();
             if (browse.feed?.startsWith("history_")) loadFeed(browse.feed);
             toast("Restored to history");
           } catch {
-            toast("Couldn’t restore history");
+            if (epoch === profiles.epoch) toast("Couldn’t restore history");
           }
         },
       } : {});
     } catch {
-      toast("Couldn’t remove from history");
+      if (epoch === profiles.epoch) toast("Couldn’t remove from history");
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -4108,6 +4161,8 @@
     if (!season) return;
     detail.seasonKey = key;
     detail.episodes = [];
+    detail.radarEpisode = null;
+    renderTitleRadar();
     detail.unitsNext = null;
     markSeasonPills();
     $("season-watched").hidden = true;
@@ -4187,6 +4242,7 @@
 
   function appendEpisodes(episodes) {
     detail.episodes.push(...episodes);
+    renderTitleRadar();
     const list = $("episode-list");
     if (detail.replaceEpisodes) {
       list.replaceChildren(...episodes.map(episodeRow));
@@ -4389,7 +4445,7 @@
     row.append(play, prints);
     let check = null;
     // Only an episode that has aired can have been watched.
-    if (ep.aired) {
+    if (ep.aired && profiles.id !== "guest") {
       check = element("button", "icon-button quiet episode-watched");
       check.type = "button";
       check.append(svgIcon("i-check"));
@@ -4436,7 +4492,7 @@
   function renderTitleWatched() {
     const button = $("title-watched");
     const title = detail.title;
-    const shown = Boolean(title) && detail.mode === "movie";
+    const shown = Boolean(title) && detail.mode === "movie" && profiles.id !== "guest";
     button.hidden = !shown;
     if (!shown) return;
     const watched = title.watched === true;
@@ -4447,8 +4503,9 @@
 
   async function toggleTitleWatched() {
     const title = detail.title;
-    if (!title || detail.mode !== "movie") return;
+    if (!title || detail.mode !== "movie" || profiles.id === "guest") return;
     const watched = title.watched !== true;
+    const epoch = profiles.epoch;
     const before = snapshotWatch(title);
     haptic();
     setWatchedState(title, watched);
@@ -4470,9 +4527,212 @@
         Object.assign(title, before);
         renderTitleHeader(title);
       }
-      toast("Couldn’t update watched");
+      if (epoch === profiles.epoch) toast("Couldn’t update watched");
     }
   }
+
+  /* ---------- Release Radar: opt in on a title, independent of ordinary Save ---------- */
+
+  function canUseRadar() {
+    return profiles.id !== "guest" && !profiles.id.startsWith("viewer:");
+  }
+
+  function radarEntry(mediaId, workId = null) {
+    return radar.items.find((row) => row.media_id === mediaId || (workId && row.work_id === workId))
+      || radar.items.find((row) => canonicalTitleKey(row.media_id) === canonicalTitleKey(mediaId));
+  }
+
+  function radarLabel(row) {
+    if (!row) return "";
+    if (row.state === "ready") {
+      if (row.confidence === "confirmed") return "Confirmed";
+      if (row.confidence === "likely") return "Likely match";
+    }
+    if (row.mode === "season" && row.total > 0) return `${row.found} of ${row.total} found`;
+    return row.state === "found" ? "Source found" : "Waiting";
+  }
+
+  function radarTarget() {
+    const title = detail.title;
+    if (!title) return null;
+    const part = detail.seasons.find((s) => s.key === detail.seasonKey);
+    const work = detail.mode === "work" ? part : null;
+    const kind = work?.kind || title.kind;
+    const season = kind === "movie" ? null : work ? 1 : part?.season ?? detail.hint.season;
+    const workId = work?.workId || title.workId;
+    return {
+      media_id: work?.mediaId || title.mediaId,
+      kind, title: work?.title || title.title,
+      ...(workId ? { work_id: workId } : {}),
+      ...(positiveInt(season) ? { season } : {}),
+    };
+  }
+
+  function renderTitleRadar() {
+    const panel = $("title-radar");
+    const target = radarTarget();
+    panel.hidden = !target || !canUseRadar() || (!radar.supported && !radar.error);
+    if (panel.hidden) return;
+    const row = radarEntry(target.media_id, target.work_id);
+    const part = detail.seasons.find((s) => s.key === detail.seasonKey);
+    const movie = target.kind === "movie";
+    const special = part?.season === 0 || part?.optional;
+    const tag = row?.episode ? formatEpisodeTag(row.season, row.episode) : row?.season ? `Season ${row.season}` : "";
+    panel.dataset.state = row?.state || "idle";
+    setText($("radar-summary"), radar.error ? "Check again" : radarLabel(row) || "Off");
+    let explanation = row ? [tag, row.summary || radarLabel(row)].filter(Boolean).join(" · ")
+      : "Velvet saves this title and checks for a match in the background.";
+    if (row?.confidence === "likely" && row.state === "ready") {
+      explanation += /[.!?]$/.test(explanation) ? " Some details are inferred." : ". Some details are inferred.";
+    }
+    let checkedText = "";
+    if (!radar.error && row?.checked_at > 0) {
+      const checked = new Date(row.checked_at * 1000);
+      if (Number.isFinite(checked.getTime())) checkedText = `Last checked ${checked.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`;
+    }
+    $("radar-checked").hidden = !checkedText;
+    setText($("radar-checked"), checkedText);
+    if (!row && !movie && !part) explanation = "Season details are needed to check for a release.";
+    if (!row && special) explanation = "Choose a regular season for Release Radar.";
+    setText($("radar-status"), radar.error ? "Couldn’t refresh Release Radar." : explanation);
+    const select = $("radar-episode");
+    const showEpisodes = !movie && !row && !radar.error && !special && detail.episodes.length > 0;
+    $("radar-target").hidden = !showEpisodes;
+    if (showEpisodes) {
+      const next = element("option", "", "Next unwatched episode");
+      next.value = "";
+      select.replaceChildren(next, ...detail.episodes.map((ep) => {
+        const option = element("option", "", `${ep.tag} · ${ep.title}`);
+        option.value = ep.key;
+        return option;
+      }));
+      select.value = detail.radarEpisode || "";
+    }
+    $("radar-copy").hidden = Boolean(row || special || radar.error || (!movie && !part));
+    $("radar-season").hidden = Boolean(row || movie || special || radar.error || !part || !target.season);
+    setText($("radar-season"), target.kind === "anime" ? `Wait for full season · ${part?.label || "This cour"}` : `Wait for full season · Season ${target.season}`);
+    $("radar-stop").hidden = !row || radar.error;
+    $("radar-dismiss").hidden = !row?.newly_ready || row.confidence !== "confirmed" || radar.error;
+    $("radar-retry").hidden = !radar.error;
+    for (const id of ["radar-copy", "radar-season", "radar-stop", "radar-dismiss", "radar-episode"]) $(id).disabled = radar.writing;
+  }
+
+  function renderReadyRail() {
+    const nodes = [];
+    const seen = new Set();
+    for (const item of radar.home) {
+      const title = titleFromItem(item);
+      if (!title || seen.has(title.mediaId)) continue;
+      const row = radarEntry(title.mediaId, title.workId);
+      if (row ? !row.newly_ready || row.confidence !== "confirmed" : radar.supported && !radar.error) continue;
+      seen.add(title.mediaId);
+      const node = gridTile(title, radarLabel(row) || null, row);
+      node.className = "rail-item";
+      nodes.push(node);
+    }
+    $("ready-rail").hidden = !nodes.length;
+    $("ready-track").replaceChildren(...nodes);
+  }
+
+  function renderRadar() {
+    if (titleSheet.open) renderTitleRadar();
+    renderReadyRail();
+    if (browse.feed?.startsWith("saved_")) {
+      for (const node of $("browse-grid").children) {
+        const tag = node.querySelector?.(".saved-radar");
+        if (tag) {
+          const label = radarLabel(radarEntry(node.dataset.id));
+          tag.hidden = !label;
+          setText(tag, label);
+        }
+      }
+    }
+  }
+
+  function applyRadar(data) {
+    if (!Array.isArray(data?.items)) return false;
+    radar.items = data.items.filter((row) => cleanString(row?.media_id));
+    radar.supported = true;
+    radar.error = false;
+    renderRadar();
+    return true;
+  }
+
+  function loadRadar() {
+    if (radar.supported === false || !canUseRadar() || radar.writing) return;
+    if (radar.pending) return radar.pending;
+    const serial = ++radar.reading;
+    radar.pending = getJson("/api/v1/radar").then((data) => {
+      if (serial !== radar.reading) return;
+      if (!applyRadar(data)) radar.supported = false;
+    }).catch((err) => {
+      if (serial !== radar.reading) return;
+      if (isUnsupportedError(err)) radar.supported = false;
+      else radar.error = true;
+      renderTitleRadar();
+    }).finally(() => {
+      if (serial === radar.reading) radar.pending = null;
+    });
+    return radar.pending;
+  }
+
+  function removeRadarItem(mediaId) {
+    if (!mediaId) return;
+    const key = canonicalTitleKey(mediaId);
+    // An older GET must not put an unsaved title back on the arrival rail.
+    const reading = Boolean(radar.pending);
+    radar.reading++;
+    radar.pending = null;
+    radar.items = radar.items.filter((row) => canonicalTitleKey(row.media_id) !== key);
+    radar.home = radar.home.filter((item) => canonicalTitleKey(item.id || item.media_id) !== key);
+    renderRadar();
+    if (reading) loadRadar();
+  }
+
+  async function changeRadar(mode) {
+    if (radar.writing || !radar.supported || !canUseRadar() || $("title-saved").disabled) return;
+    const target = radarTarget();
+    if (!target || $(`radar-${mode}`).hidden) return;
+    const existing = radarEntry(target.media_id, target.work_id);
+    const start = mode === "copy" || mode === "season";
+    const chosen = detail.episodes.find((ep) => ep.key === detail.radarEpisode);
+    const body = start ? { ...target, mode } : { media_id: existing.media_id, kind: existing.kind, title: existing.title, mode };
+    if (mode === "copy" && chosen?.target.episode) body.episode = chosen.target.episode;
+    if (!start && existing.work_id) body.work_id = existing.work_id;
+    const epoch = profiles.epoch;
+    radar.reading++;
+    radar.pending = null;
+    radar.writing = true;
+    $("title-saved").disabled = true;
+    renderTitleRadar();
+    haptic();
+    try {
+      const data = await apiJson("/api/v1/radar", { method: "POST", body, includeSetupToken: false });
+      if (!applyRadar(data)) throw new Error("Missing Radar list");
+      if (start) applySavedChanged({ media_id: body.media_id, saved: true });
+      if (mode === "stop" || mode === "dismiss") {
+        radar.home = radar.home.filter((item) => canonicalTitleKey(item.id || item.media_id) !== canonicalTitleKey(body.media_id));
+        toast(mode === "stop" ? "Radar stopped. Still in Saved." : "Dismissed. Still in Saved.");
+      }
+      if (app.dataset.mode === "browse") loadContinue({ refreshRadar: false });
+    } catch (err) {
+      if (epoch === profiles.epoch) toast(err.status === 400 ? "Choose a regular episode or season." : "Couldn’t update Release Radar.");
+    } finally {
+      if (epoch === profiles.epoch) {
+        radar.writing = false;
+        $("title-saved").disabled = false;
+        renderRadar();
+      }
+    }
+  }
+
+  $("radar-episode").addEventListener("change", () => {
+    detail.radarEpisode = $("radar-episode").value || null;
+  });
+  for (const mode of ["copy", "season", "dismiss", "stop"]) {
+    $(`radar-${mode}`).addEventListener("click", () => changeRadar(mode));
+  }
+  $("radar-retry").addEventListener("click", loadRadar);
 
   /* ---------- Saved ("save for later"): add or remove any title from the phone ---------- */
 
@@ -4490,7 +4750,7 @@
     const button = $("title-saved");
     if (!button) return;
     const title = detail.title;
-    const shown = Boolean(title);
+    const shown = Boolean(title) && profiles.id !== "guest";
     button.hidden = !shown;
     if (!shown) return;
     const saved = title.saved === true;
@@ -4505,6 +4765,7 @@
     const key = cleanString(event.canonical_key) || canonicalTitleKey(mediaId);
     const saved = event.saved;
     if (detail.title && (detail.title.mediaId === mediaId || canonicalTitleKey(detail.title.mediaId) === key)) {
+      detail.savedOverride = saved;
       detail.title.saved = saved;
       renderTitleSaved();
     }
@@ -4529,10 +4790,14 @@
 
   async function toggleTitleSaved() {
     const title = detail.title;
-    if (!title) return;
+    if (!title || profiles.id === "guest" || radar.writing || $("title-saved").disabled) return;
+    const epoch = profiles.epoch;
+    $("title-saved").disabled = true;
     const prev = title.saved === true;
+    const gen = detail.gen;
     const saved = !prev;
     haptic();
+    detail.savedOverride = saved;
     title.saved = saved;
     renderTitleSaved();
     if (!saved && browse.feed?.startsWith("saved_")) {
@@ -4546,15 +4811,20 @@
         saved,
         ...(title.workId ? { work_id: title.workId } : {}),
       });
+      if (!saved) removeRadarItem(title.mediaId);
       toast(saved ? "Saved for later" : "Removed from Saved");
       if (saved && browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
     } catch {
-      if (detail.title === title && title.saved === saved) {
-        title.saved = prev;
+      if (epoch !== profiles.epoch) return;
+      if (gen === detail.gen && detail.title?.saved === saved) {
+        detail.savedOverride = prev;
+        detail.title.saved = prev;
         renderTitleSaved();
       }
       if (browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
       toast("Couldn’t update Saved");
+    } finally {
+      if (epoch === profiles.epoch) $("title-saved").disabled = false;
     }
   }
 
@@ -4579,7 +4849,7 @@
     const button = $("season-watched");
     const season = markableSeason();
     const aired = airedEpisodes();
-    if (!season || !aired.length) {
+    if (!season || !aired.length || profiles.id === "guest") {
       button.hidden = true;
       return;
     }
@@ -4608,6 +4878,7 @@
   }
 
   async function toggleEpisodeWatched(ep) {
+    if (profiles.id === "guest") return;
     const watched = !ep.watched;
     const before = snapshotWatch(ep);
     const gen = detail.gen;
@@ -4626,14 +4897,14 @@
         refreshEpisodeRow(ep);
         renderSeasonWatched();
       }
-      toast("Couldn’t update watched");
+      if (gen === detail.gen) toast("Couldn’t update watched");
     }
   }
 
   async function toggleSeasonWatched() {
     const season = markableSeason();
     const aired = airedEpisodes();
-    if (!season || !aired.length) return;
+    if (!season || !aired.length || profiles.id === "guest") return;
     const watched = !aired.every((ep) => ep.watched);
     const work = detail.mode === "work";
     // When an anime cour has unloaded pages beyond what is on screen, omit the
@@ -4671,7 +4942,7 @@
         }
         renderSeasonWatched();
       }
-      toast("Couldn’t update watched");
+      if (gen === detail.gen) toast("Couldn’t update watched");
     }
   }
 
@@ -4790,6 +5061,8 @@
 
   function selectEpisode(ep) {
     detail.selectedKey = ep.key;
+    detail.radarEpisode = ep.key;
+    renderTitleRadar();
     for (const row of $("episode-list").children) {
       if (row.dataset.key === ep.key) {
         row.dataset.selected = "true";
@@ -5623,6 +5896,7 @@
     $("browse").hidden = next !== "browse";
     $("panel-remote").hidden = next !== "remote" || herePreview;
     $("now").hidden = next !== "remote";
+    renderRoomBar();
     syncModebar();
     if (next === "browse") {
       // A hop to the remote to pause shouldn't lose your place in the grid.
@@ -5680,6 +5954,7 @@
   async function loadBrowse() {
     // Set now so a tab hop can't start a second load; reset below on failure.
     browse.loaded = true;
+    const epoch = profiles.epoch;
     loadContinue();
     setText($("browse-status"), "Gathering titles…");
     try {
@@ -5690,6 +5965,7 @@
         // Never asked for while the household has Wrestling off.
         wrestling.enabled ? getJson(WRESTLING_DISCOVERY_PATH).catch(() => null) : null,
       ]);
+      if (epoch !== profiles.epoch) return;
       const categories = [
         ...(Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section !== "anime" && c?.section !== "wrestling") : []),
         ...(Array.isArray(anime?.categories) ? anime.categories : []),
@@ -5702,6 +5978,7 @@
       }
       browse.categories = categories;
     } catch {
+      if (epoch !== profiles.epoch) return;
       browse.categories = [];
     }
     if (!browse.categories.length) {
@@ -5721,15 +5998,20 @@
   let continueGen = 0;
   let continueAbort = null;
 
-  async function loadContinue() {
+  async function loadContinue({ refreshRadar = true } = {}) {
     const rail = $("continue-rail");
     continueAbort?.abort();
     const abort = new AbortController();
     continueAbort = abort;
     const gen = ++continueGen;
+    if (refreshRadar) loadRadar();
     try {
       const home = await getJson("/api/v1/home", abort.signal);
       if (gen !== continueGen) return;
+      radar.home = !canUseRadar() ? [] : (Array.isArray(home?.rails) ? home.rails : [])
+        .filter((rail) => typeof rail?.id === "string" && rail.id.startsWith("newly_ready_"))
+        .flatMap((rail) => Array.isArray(rail.items) ? rail.items : []);
+      renderReadyRail();
       const seen = new Set();
       const items = (Array.isArray(home?.rails) ? home.rails : [])
         .filter((rail) => typeof rail?.id === "string" && rail.id.startsWith("continue-"))
@@ -5743,6 +6025,8 @@
     } catch {
       if (gen !== continueGen || abort.signal.aborted) return;
       rail.hidden = true;
+      radar.home = [];
+      renderReadyRail();
     }
   }
 
@@ -6111,7 +6395,7 @@
       const tiles = (Array.isArray(res?.items) ? res.items : [])
         .map((item) => ({ item, title: titleFromItem(item) }))
         .filter(({ title }) => title && !seen.has(title.mediaId) && seen.add(title.mediaId));
-      const nodes = tiles.map(({ item, title }) => gridTile(title, tonightReason(feed, item, nowMins)));
+      const nodes = tiles.map(({ item, title }) => gridTile(title, tonightReason(feed, item, nowMins), null, feed.startsWith("saved_")));
       if (append) grid.append(...nodes);
       else grid.replaceChildren(...nodes);
       browse.page = page;
@@ -6144,7 +6428,7 @@
   }
 
   /** A poster tile; on Tonight shelves its one meta line is the reason it fits tonight. */
-  function gridTile(title, reason = null) {
+  function gridTile(title, reason = null, hint = null, saved = false) {
     const li = element("li", "grid-item");
     li.dataset.id = title.mediaId;
     const open = element("button", "tile");
@@ -6154,9 +6438,15 @@
     open.append(art, element("span", "tile-title", title.title));
     if (reason) open.append(element("span", "tile-meta tile-reason", reason));
     else if (title.year) open.append(element("span", "tile-meta", String(title.year)));
+    if (saved) {
+      const label = radarLabel(radarEntry(title.mediaId, title.workId));
+      const tag = element("span", "tile-meta saved-radar", label);
+      tag.hidden = !label;
+      open.append(tag);
+    }
     open.addEventListener("click", () => {
       haptic();
-      openTitle(title);
+      openTitle(title, hint || {});
     });
     li.append(open);
     return li;
@@ -12580,6 +12870,16 @@
 
   let playbackPrefs = readCachedPlaybackPrefs();
 
+  function sessionPrefs() {
+    return watch.session && viewerIdFor(watch.session.audience) !== profiles.id
+      ? watch.prefs || DEFAULT_PLAYBACK_PREFS : playbackPrefs;
+  }
+
+  function cachePlaybackPrefs() {
+    if (profiles.id === "household") writePreference(PLAYBACK_PREFS_CACHE_KEY, JSON.stringify(playbackPrefs));
+    if (watch.session && viewerIdFor(watch.session.audience) === profiles.id) watch.prefs = playbackPrefs;
+  }
+
   function applySkipStepUi() {
     const step = currentSeekStepSecs();
     for (const button of document.querySelectorAll("[data-skip]")) {
@@ -12601,13 +12901,14 @@
     const preview = $("pref-sub-preview");
     for (const node of [stage, preview]) {
       if (!node?.dataset) continue;
-      node.dataset.subStyle = playbackPrefs.subtitle_style || "minimal";
-      node.dataset.subOpacity = playbackPrefs.subtitle_opacity || "default";
-      node.dataset.subColor = playbackPrefs.subtitle_color || "white";
-      node.dataset.subSize = playbackPrefs.subtitle_size || "default";
-      node.dataset.subPosition = playbackPrefs.subtitle_position || "default";
-      node.dataset.subStream = playbackPrefs.subtitle_stream_styling || "velvet";
-      node.dataset.subSfx = String(playbackPrefs.subtitle_speaker_sfx !== false);
+      const prefs = node === stage ? sessionPrefs() : playbackPrefs;
+      node.dataset.subStyle = prefs.subtitle_style || "minimal";
+      node.dataset.subOpacity = prefs.subtitle_opacity || "default";
+      node.dataset.subColor = prefs.subtitle_color || "white";
+      node.dataset.subSize = prefs.subtitle_size || "default";
+      node.dataset.subPosition = prefs.subtitle_position || "default";
+      node.dataset.subStream = prefs.subtitle_stream_styling || "velvet";
+      node.dataset.subSfx = String(prefs.subtitle_speaker_sfx !== false);
     }
   }
 
@@ -12619,13 +12920,14 @@
       ...incoming,
       rev: Number.isInteger(incoming.rev) ? incoming.rev : playbackPrefs.rev,
     };
-    writePreference(PLAYBACK_PREFS_CACHE_KEY, JSON.stringify(playbackPrefs));
+    cachePlaybackPrefs();
     applySkipStepUi();
     applySubtitleAppearanceToStage();
     renderPreferences();
   }
 
   async function loadPlaybackPrefs() {
+    if (profiles.id === "guest") return;
     try {
       const data = await getJson(PLAYBACK_PREFS_PATH);
       if (data && typeof data === "object") applyPlaybackPrefs(data);
@@ -12633,9 +12935,11 @@
   }
 
   async function patchPlaybackPrefs(patch) {
+    if (profiles.id === "guest") return;
+    const epoch = profiles.epoch;
     const prev = { ...playbackPrefs };
     playbackPrefs = { ...playbackPrefs, ...patch };
-    writePreference(PLAYBACK_PREFS_CACHE_KEY, JSON.stringify(playbackPrefs));
+    cachePlaybackPrefs();
     applySkipStepUi();
     applySubtitleAppearanceToStage();
     renderPreferences();
@@ -12648,9 +12952,9 @@
       });
       if (updated && typeof updated === "object") applyPlaybackPrefs(updated);
     } catch (err) {
-      if (!isUnsupportedError(err)) {
+      if (epoch === profiles.epoch && !isUnsupportedError(err)) {
         playbackPrefs = prev;
-        writePreference(PLAYBACK_PREFS_CACHE_KEY, JSON.stringify(playbackPrefs));
+        cachePlaybackPrefs();
         applySkipStepUi();
         applySubtitleAppearanceToStage();
         renderPreferences();
@@ -12662,6 +12966,10 @@
   function renderPreferences() {
     const panel = $("panel-prefs");
     if (!panel) return;
+    renderProfilePreferences();
+    for (const input of panel.querySelectorAll("[data-pref], [data-pref-num], [data-pref-bool]")) {
+      input.disabled = profiles.id === "guest";
+    }
     for (const btn of panel.querySelectorAll("[data-pref]")) {
       const key = btn.dataset.pref;
       const checked = String(playbackPrefs[key]) === btn.dataset.value;
@@ -13089,7 +13397,8 @@
     if (raw.kind === "guest") return { kind: "guest" };
     if (raw.kind === "viewer" && typeof raw.name === "string") {
       const name = raw.name.trim().replace(/\s+/g, " ").slice(0, 32);
-      if (name) return { kind: "viewer", name };
+      const id = typeof raw.profile_id === "string" ? raw.profile_id.trim() : "";
+      if (name) return { kind: "viewer", name, ...(id ? { profile_id: id } : {}) };
     }
     return { kind: "everyone" };
   }
@@ -13104,7 +13413,7 @@
   function viewerIdFor(raw) {
     const audience = normalizeAudience(raw);
     if (audience.kind === "guest") return "guest";
-    return audience.kind === "viewer" ? `viewer:${audience.name.toLowerCase()}` : "household";
+    return audience.kind === "viewer" ? audience.profile_id || `viewer:${audience.name.toLowerCase()}` : "household";
   }
 
   function sameAudience(a, b) {
@@ -14648,14 +14957,15 @@
    */
   function autoPickSubtitle(session) {
     if (watch.subTouched || !session) return false;
-    const defaultMode = playbackPrefs?.subtitle_default || "on";
+    const defaultMode = sessionPrefs().subtitle_default || "on";
     if (defaultMode === "off") {
       if (watch.subId === -1) return false;
       watch.subId = -1;
       return true;
     }
-    const prefLang = playbackPrefs?.subtitle_lang && playbackPrefs.subtitle_lang !== "device_default"
-      ? playbackPrefs.subtitle_lang
+    const preferred = sessionPrefs().subtitle_lang;
+    const prefLang = preferred && preferred !== "device_default"
+      ? preferred
       : session.preferred_subtitle_lang;
     if (defaultMode === "forced_only") {
       const forced = (session.subtitles || []).filter((t) => t && t.forced === true);
@@ -14667,7 +14977,7 @@
     }
     if ("auto_subtitle" in session) {
       let nextId = Number.isInteger(session.auto_subtitle) ? session.auto_subtitle : -1;
-      if (nextId < 0 && playbackPrefs?.subtitle_lang && playbackPrefs.subtitle_lang !== "device_default" && session.subtitles?.length) {
+      if (nextId < 0 && preferred && preferred !== "device_default" && session.subtitles?.length) {
         const pick = preferredSubtitle(session.subtitles, prefLang);
         if (pick) nextId = pick.id;
       }
@@ -14792,7 +15102,7 @@
   /* The catch. */
 
   function catchKey(device, playing) {
-    return `${device.id}|${playing.playback_id || ""}|${playing.media_id}`;
+    return `${profiles.epoch}|${device.id}|${playing.playback_id || ""}|${playing.media_id}`;
   }
 
   /** Plan once per playback so the row can tell the truth before anyone taps it. */
@@ -14808,8 +15118,8 @@
       includeSetupToken: false,
       timeoutMs: CATCH_PLAN_TIMEOUT_MS,
     })
-      .then((plan) => { watch.catchPlan = { ...plan, key, at: Date.now() }; })
-      .catch(() => { watch.catchPlan = { key, at: Date.now(), failed: true }; })
+      .then((plan) => { if (watch.planning === key) watch.catchPlan = { ...plan, key, at: Date.now() }; })
+      .catch(() => { if (watch.planning === key) watch.catchPlan = { key, at: Date.now(), failed: true }; })
       .finally(() => {
         if (watch.planning === key) watch.planning = null;
         renderNowPlaying();
@@ -14861,6 +15171,7 @@
       title: playing.title || "",
       subtitle: playing.subtitle || "",
       art: art && !art.hidden && art.src ? art.src : null,
+      audience: normalizeAudience(device.audience),
     };
     watch.lane = null;
     setHold("Getting it ready…");
@@ -14910,9 +15221,14 @@
     if (!fields.media_id || watch.busy) return false;
     watch.busy = true;
     const startGen = ++watch.startGen;
+    const epoch = profiles.epoch;
     cancelReturnToRemote();
     if (watchActive()) await stopWatching({ keepGen: true });
     if (watch.startGen !== startGen) return false;
+    if (profiles.epoch !== epoch) {
+      watch.busy = false;
+      return false;
+    }
     haptic();
     primeVideo();
     recordWatchDiag("tap", { mode: "direct_watch" });
@@ -14928,7 +15244,7 @@
       if (dialog?.open) dialog.close();
     }
     setMode("remote");
-    watch.opening = { title: titleName, subtitle: epTag, art: art || null };
+    watch.opening = { title: titleName, subtitle: epTag, art: art || null, audience: normalizeAudience(activeDevice()?.audience) };
     watch.lane = null;
     setHold("Getting it ready…");
     render();
@@ -14955,7 +15271,9 @@
           },
           screen: screenCaps(),
           ...(Number.isFinite(fields.start_secs) ? { start_secs: fields.start_secs } : {}),
-          audience: watch.audience,
+          // A new session belongs to the selected viewer, not the last
+          // person who happened to catch a stream on this phone.
+          audience: watch.opening.audience,
           idempotency_key: key,
         },
         includeSetupToken: false,
@@ -15018,8 +15336,10 @@
     watch.sleep = { step: "off", until: 0, bookmark: null, timer: 0 };
     watch.pausedAt = 0;
     // The phone keeps the audience it inherited, even past 4 AM and after the TV sleeps.
-    watch.audience = normalizeAudience(session.audience ?? watch.audience);
+    watch.audience = normalizeAudience(session.audience ?? opening?.audience);
     watch.session.audience = watch.audience;
+    watch.prefs = viewerIdFor(watch.audience) === profiles.id ? playbackPrefs : DEFAULT_PLAYBACK_PREFS;
+    applySubtitleAppearanceToStage();
     writePreference("velvet.audience", JSON.stringify(watch.audience));
     autoPickSubtitle(watch.session);
     attachSession(watch.session);
@@ -15162,6 +15482,7 @@
   function onPlayheadMoved(event) {
     const session = watch.session;
     if (!session || (!watch.claimed && !watch.claiming) || !event || event.playback_id === session.playback_id) return;
+    if ((event.viewer_id ?? "household") !== viewerIdFor(session.audience)) return;
     // When the brain names the lease that was replaced, trust prev_playback_id directly
     // even if media_id spelling differs (e.g. tv: vs series:).
     const matches = event.prev_playback_id
@@ -15219,6 +15540,9 @@
     releaseWakeLock();
     clearMediaSession();
     watch.session = null;
+    watch.prefs = null;
+    applySubtitleAppearanceToStage();
+    applySkipStepUi();
     watch.opening = null;
     watch.lane = null;
     watch.claimed = false;
@@ -15246,6 +15570,8 @@
     const session = watch.session;
     if (!session || watch.sending) return;
     const to = session.from_device || selectedId;
+    // A room change must not relabel the existing play as the new viewer's.
+    const planViewer = { device: to, id: viewerIdFor(session.audience) };
     const tv = devices.get(to);
     const name = tv?.name || session.from_name || "the TV";
     if (!tv?.online) {
@@ -15260,9 +15586,11 @@
       const plan = await apiJson("/api/v1/plans", {
         method: "POST",
         body: { intent: "throw", to, session: session.sid, start_secs: sendBackStart(titleTime()), idempotency_key: key },
+        planViewer,
         includeSetupToken: false,
         timeoutMs: 8000,
       });
+      if (watch.session !== session) return;
       if (plan?.preconditions?.online === false) {
         toast(`${name} is off`);
         return;
@@ -15270,6 +15598,7 @@
       const commit = await apiJson(`/api/v1/plans/${encodeURIComponent(plan.plan_id)}/commit`, {
         method: "POST",
         body: { idempotency_key: key },
+        planViewer,
         includeSetupToken: false,
         timeoutMs: 15000,
       });
@@ -15292,7 +15621,10 @@
         toast(`${name} is off`);
       }
     } catch (err) {
-      toast(err?.code === "STALE" ? `${name} changed what it’s showing — try again` : `Couldn’t reach ${name}`);
+      if (watch.session !== session) return;
+      if (err?.body?.error === "profile_changed") {
+        toast(`Choose ${audienceLabel(session.audience)} on ${name} to send this back.`);
+      } else toast(err?.code === "STALE" ? `${name} changed what it’s showing — try again` : `Couldn’t reach ${name}`);
     } finally {
       watch.sending = false;
       renderWatch();
@@ -15650,8 +15982,9 @@
     const status = $("watch-subs-search-status");
     if (btn) btn.disabled = true;
     if (status) { status.hidden = false; setText(status, "Searching online subtitles…"); }
-    const prefLang = playbackPrefs?.subtitle_lang && playbackPrefs.subtitle_lang !== "device_default"
-      ? playbackPrefs.subtitle_lang
+    const preferred = sessionPrefs().subtitle_lang;
+    const prefLang = preferred && preferred !== "device_default"
+      ? preferred
       : (session.preferred_subtitle_lang || "en");
     try {
       let body = subtitleSearchRequestFor(session, prefLang);
@@ -16104,7 +16437,412 @@
     syncModebar();
   }
 
-  /* Tonight's audience: the room bar and its sheet. */
+  /* Household profiles. The selected TV owns the current profile. A phone
+   * already playing a title keeps its own session, audience and lease. */
+
+  function profileAudience(profile) {
+    if (profile.id === "guest") return { kind: "guest" };
+    if (profile.id === "household") return { kind: "everyone" };
+    return { kind: "viewer", name: profile.name, profile_id: profile.id };
+  }
+
+  function profileById(id) {
+    return profiles.list?.profiles.find((p) => p.id === id);
+  }
+
+  function clearPersonalViews() {
+    cancelReturnToRemote();
+    hideToast();
+    resumeAsk = null;
+    invalidateSearch();
+    hideThrow();
+    searchInput.value = "";
+    Object.assign(searchView, { query: "", items: [], hops: [], painted: false });
+    clearResults(SEARCH_HINT);
+    wall.abort?.abort();
+    wall.gen++;
+    wall.items = [];
+    wall.tiles.clear();
+    wall.conn = null;
+    wall.strip = [];
+    wall.origin = { title: null, keys: new Set() };
+    detail.abort?.abort();
+    detail.seasonAbort?.abort();
+    detail.gen++;
+    detail.seasonGen++;
+    Object.assign(detail, { title: null, item: null, episodes: [], seasons: [], primaryTarget: null, pinnedPack: null, workAudioMode: null, activeWorkId: null });
+    invalidatePrints();
+    profiles.editing = null;
+    profiles.confirm = null;
+    for (const id of ["profile-confirm", "profile-editor", "prints-sheet", "resume-sheet", "title-sheet", "connection-sheet", "search-sheet"]) {
+      if ($(id).open) $(id).close();
+    }
+    watch.catchPlan = null;
+    watch.planning = null;
+    if (watch.opening && !watch.session) {
+      watch.startGen++;
+      watch.busy = false;
+      watch.opening = null;
+      setHold("");
+    }
+    mediaCache.clear();
+    artworkFor = null;
+    continueAbort?.abort();
+    continueGen++;
+    for (const type of ["continue", "ready"]) {
+      $(`${type}-rail`).hidden = true;
+      $(`${type}-track`).replaceChildren();
+    }
+    radar.items = [];
+    radar.home = [];
+    radar.pending = null;
+    $("title-saved").disabled = false;
+    radar.error = false;
+    radar.reading++;
+    radar.writing = false;
+    browse.abort?.abort();
+    browse.gen++;
+    browse.loaded = false;
+    browse.categories = [];
+    browse.feed = null;
+    browse.groupKey = null;
+    browse.selection.clear();
+    browse.scrollY = 0;
+    $("browse-grid").replaceChildren();
+    $("browse-more").hidden = true;
+    $("browse-retry").hidden = true;
+    $("browse-alt").hidden = true;
+    setText($("browse-status"), "");
+    seasonData = null;
+    if (setupSheet.open && activeSetupTab === "diagnostics") {
+      renderDiagnostics();
+      loadDiagnostics();
+    }
+    playbackPrefs = profiles.id === "household" ? readCachedPlaybackPrefs() : { ...DEFAULT_PLAYBACK_PREFS };
+    applySkipStepUi();
+    applySubtitleAppearanceToStage();
+    renderPreferences();
+    if (profiles.id !== "guest") loadPlaybackPrefs();
+    if (app.dataset.mode === "browse") loadBrowse();
+  }
+
+  function syncViewer(roster = null) {
+    const device = activeDevice();
+    const id = viewerIdFor(device?.audience);
+    const room = device?.id || "";
+    if (profiles.id === id && profiles.device === room) return;
+    profiles.epoch++;
+    profiles.load++;
+    profiles.pending = null;
+    profiles.failed = false;
+    if (profiles.device !== room) profiles.list = null;
+    profiles.device = room;
+    profiles.id = id;
+    clearPersonalViews();
+    if (!roster && !profiles.unavailable) refreshProfiles();
+  }
+
+  // The HTTP response may arrive before or after the WS room update.
+  // Never replay an old selection over a more recent room event.
+  function acceptProfiles(data) {
+    if (!Array.isArray(data?.profiles) || !data.profiles.some((p) => p?.id === "household")) return false;
+    profiles.list = data;
+    profiles.failed = false;
+    profiles.unavailable = false;
+    const device = activeDevice();
+    const selected = profileById(data.active_id);
+    if (device && selected) device.audience = profileAudience(selected);
+    syncViewer(data);
+    renderRoomBar();
+    renderProfilePreferences();
+    return true;
+  }
+
+  function refreshProfiles() {
+    if (profiles.pending) return profiles.pending;
+    const serial = ++profiles.load;
+    const query = profiles.device ? `?device_id=${encodeURIComponent(profiles.device)}` : "";
+    profiles.failed = false;
+    profiles.pending = getJson(`/api/v1/profiles${query}`)
+      .then((data) => {
+        if (serial !== profiles.load) return;
+        if (!acceptProfiles(data)) profiles.failed = true;
+      })
+      .catch((err) => {
+        if (serial !== profiles.load) return;
+        if (!profiles.list && isUnsupportedError(err)) profiles.unavailable = true;
+        else profiles.failed = true;
+      })
+      .finally(() => {
+        if (serial !== profiles.load) return;
+        profiles.pending = null;
+        renderRoomBar();
+        renderProfilePreferences();
+      });
+    return profiles.pending;
+  }
+
+  function renderProfilePreferences() {
+    $("pref-profiles-row").hidden = !profiles.list;
+    const current = profileById(profiles.id);
+    setText($("pref-profile-name"), current?.id === "guest" ? "Guest night doesn’t save playback preferences."
+      : current ? `Playback settings apply to ${current.name}.` : "");
+  }
+
+  function profileAvatar(profile) {
+    const badge = element("span", "profile-avatar");
+    badge.setAttribute("aria-hidden", "true");
+    if (profile.id !== "guest") {
+      const dye = SWATCH_BOOK[normalizeDye(profile.color)];
+      badge.style.backgroundColor = dye.with;
+      badge.style.color = dye.ink;
+    }
+    const symbol = profile.id === "guest" ? "moon" : profile.avatar;
+    if (["star", "moon", "sun", "leaf"].includes(symbol)) badge.append(svgIcon(`i-${symbol}`));
+    else badge.textContent = profile.name.trim().split(/\s+/).slice(0, 2).map((part) => Array.from(part)[0]).join("").toUpperCase();
+    return badge;
+  }
+
+  function renderProfileList(device) {
+    const list = $("audience-list");
+    const defaultId = profiles.list.default_id || "household";
+    const fallback = profileById(defaultId)?.name || "Everyone";
+    const local = profiles.id.startsWith("viewer:") ? device?.audience?.name : null;
+    const names = readViewers();
+    if (local && !names.some((name) => name.toLowerCase() === local.toLowerCase())) names.unshift(local);
+    const imports = names.filter((name) => !profiles.list.profiles.some((p) => p.name.toLowerCase() === name.toLowerCase()));
+    setText($("audience-note"), profiles.failed ? "Couldn’t refresh profiles. Try again before switching."
+      : device ? `${device.name} returns to ${fallback} when it sleeps or at 4 AM.` : "Select a TV to switch profiles.");
+    const key = JSON.stringify([profiles.device, profiles.id, defaultId, device?.online, profiles.list.profiles, imports]);
+    if (key === audienceRendered) return;
+    audienceRendered = key;
+    const focused = document.activeElement;
+    const restore = focused && list.contains?.(focused);
+    list.replaceChildren(...profiles.list.profiles.map((profile) => {
+      const selected = profiles.id === profile.id;
+      const row = element("div", "profile-row");
+      const button = element("button", "audience-option");
+      button.type = "button";
+      button.setAttribute("role", "radio");
+      button.setAttribute("aria-checked", String(selected));
+      button.tabIndex = selected || (local && profile.id === "household") ? 0 : -1;
+      button.disabled = !device?.online;
+      const copy = element("span", "audience-option-copy");
+      copy.append(element("span", "audience-option-title", profile.name));
+      const note = profile.id === "guest" ? GUEST_DETAIL : device && defaultId === profile.id ? "Default on this TV" : "";
+      if (note) copy.append(element("span", "audience-option-detail", note));
+      button.append(profileAvatar(profile), copy, svgIcon("i-check", "audience-check"));
+      button.addEventListener("click", () => selectProfile(profile));
+      row.append(button);
+      if (profile.id !== "guest") {
+        const edit = element("button", "text-button", "Edit");
+        edit.type = "button";
+        edit.setAttribute("aria-label", `Edit ${profile.name}`);
+        edit.setAttribute("aria-haspopup", "dialog");
+        edit.addEventListener("click", () => openProfileEditor(profile));
+        row.append(edit);
+      }
+      return row;
+    }));
+    if (restore) list.querySelector?.('[aria-checked="true"]')?.focus?.();
+    $("profile-imports").hidden = !imports.length;
+    $("profile-import-list").replaceChildren(...imports.map((name) => {
+      const button = element("button", "text-button", `Import ${name}`);
+      button.type = "button";
+      button.addEventListener("click", () => openProfileEditor(null, name));
+      return button;
+    }));
+  }
+
+  function confirmProfileChange(heading, message, label, action) {
+    profiles.confirm = action;
+    setText($("profile-confirm-heading"), heading);
+    setText($("profile-confirm-message"), message);
+    setText($("profile-proceed"), label);
+    openSheet($("profile-confirm"));
+    $("profile-cancel").focus();
+  }
+
+  async function profileWrite(path, body, done, failed) {
+    if (profiles.busy) return;
+    const epoch = profiles.epoch;
+    profiles.busy = true;
+    profiles.load++;
+    profiles.pending = null;
+    for (const id of ["profile-save", "profile-default", "profile-delete", "profile-proceed"]) $(id).disabled = true;
+    try {
+      const data = await apiJson(`/api/v1/profiles${path}`, { method: "POST", body, includeSetupToken: false, timeoutMs: 10000 });
+      // The selection or legacy import can produce a device_list before
+      // the HTTP ack. Never accept an older ack after switching away and back.
+      const selected = path === "/select" && profiles.device === body.device_id
+        && profiles.id === body.profile_id && data?.active_id === body.profile_id;
+      const imported = body.import_legacy && profiles.id === data?.id;
+      if (epoch === profiles.epoch || (profiles.epoch === epoch + 1 && (selected || imported))) await done(data);
+    } catch (err) {
+      if (epoch === profiles.epoch) failed(err);
+    } finally {
+      profiles.busy = false;
+      for (const id of ["profile-save", "profile-default", "profile-delete", "profile-proceed"]) $(id).disabled = false;
+    }
+  }
+
+  function selectProfile(profile, confirmed = false) {
+    const device = activeDevice();
+    if (!device?.online || profiles.busy || profiles.failed) return;
+    const id = profile.id;
+    if (id === profiles.id) {
+      $("audience-sheet").close();
+      return;
+    }
+    const ask = () => confirmProfileChange(
+      `Switch to ${profile.name}?`,
+      `Playback will stop on ${watchActive() ? "this phone" + (device.nowPlaying ? ` and ${device.name}` : "") : device.name}. Progress stays with the current viewer.`,
+      "Stop and switch", () => selectProfile(profile, true),
+    );
+    if (!confirmed && (device.nowPlaying || watchActive())) return ask();
+    const session = watch.session;
+    haptic();
+    return profileWrite("/select", {
+      device_id: device.id,
+      profile_id: id,
+      expected_profile_id: profiles.id,
+      stop_playback: confirmed,
+    }, async (data) => {
+      if (!acceptProfiles(data)) throw new Error("Invalid profile selection");
+      $("audience-sheet").close();
+      if (confirmed && session && watch.session === session) await stopWatching();
+    }, (err) => {
+      if (err.status === 409 && err.body?.error === "playback_active" && !confirmed) return ask();
+      if (err.body?.error === "stop_unconfirmed") return toast(`${device.name} hasn’t confirmed the stop. Try again.`);
+      toast(err.body?.error === "profile_changed" ? "The viewer changed. Choose again." : `Couldn’t switch on ${device.name}`);
+    });
+  }
+
+  const matchingHelp = {
+    exact: "Wait for a single release with confirmed compatibility throughout.",
+    balanced: "Prefer one release. Fill gaps with compatible copies of similar quality.",
+    flexible: "Allow changes in quality and likely matches. Known conflicts still stay out.",
+  };
+
+  function setMatching(value) {
+    const mode = Object.hasOwn(matchingHelp, value) ? value : "balanced";
+    $("profile-matching").dataset.value = mode;
+    for (const button of $("profile-matching").children) {
+      const active = button.dataset.matching === mode;
+      button.setAttribute("aria-checked", String(active));
+      button.tabIndex = active ? 0 : -1;
+    }
+    setText($("profile-matching-help"), matchingHelp[mode]);
+  }
+
+  function previewProfile() {
+    $("profile-preview").replaceChildren(profileAvatar({
+      name: $("profile-name").value.trim() || "?",
+      avatar: $("profile-avatar").value,
+      color: $("profile-color").value,
+    }));
+  }
+
+  function profileError(message = "") {
+    $("profile-error").hidden = !message;
+    setText($("profile-error"), message);
+    if (message) $("profile-error").scrollIntoView?.({ block: "nearest" });
+  }
+
+  function openProfileEditor(profile, legacy = "") {
+    if (profiles.busy || profile?.id === "guest") return;
+    profiles.editing = { id: profile?.id, legacy };
+    const shared = profile?.id === "household";
+    setText($("profile-heading"), shared ? "Everyone" : profile ? "Edit profile" : legacy ? "Import viewer" : "Add profile");
+    $("profile-identity").hidden = shared;
+    $("profile-appearance").hidden = shared;
+    $("profile-name").value = profile?.name || legacy;
+    $("profile-name").readOnly = shared || Boolean(legacy);
+    $("profile-avatar").value = profile?.avatar || "initials";
+    $("profile-color").value = normalizeDye(profile?.color);
+    $("profile-audio-mode").value = profile?.audio_mode || "original";
+    $("profile-audio-language").value = profile?.audio_language || "";
+    $("profile-subtitle-language").value = profile?.subtitle_language || "";
+    setMatching(profile?.source_matching);
+    previewProfile();
+    const device = activeDevice();
+    $("profile-default").hidden = !device || !profile || profiles.list.default_id === profile.id;
+    if (device) setText($("profile-default"), `Make default on ${device.name}`);
+    $("profile-delete").hidden = !profile || shared;
+    setText($("profile-save"), profile ? "Save changes" : legacy ? "Import profile" : "Create profile");
+    profileError();
+    openSheet($("profile-editor"));
+    $("profile-form").scrollTop = 0;
+    if (!shared && !legacy) $("profile-name").focus();
+  }
+
+  function submitProfile() {
+    const edit = profiles.editing;
+    if (!edit || profiles.busy) return;
+    const name = $("profile-name").value.trim().replace(/\s+/g, " ");
+    if (edit.legacy && watch.session && viewerIdFor(watch.session.audience) === `viewer:${name.toLowerCase()}`) {
+      return profileError("Stop playback before importing this viewer.");
+    }
+    if (!name || name.length > 32) {
+      profileError("Choose a name up to 32 characters.");
+      $("profile-name").focus();
+      return;
+    }
+    profileError();
+    return profileWrite("", {
+      ...(edit.id ? { id: edit.id } : {}),
+      ...(edit.legacy ? { import_legacy: true } : {}),
+      name,
+      avatar: $("profile-avatar").value,
+      color: $("profile-color").value,
+      source_matching: $("profile-matching").dataset.value,
+      audio_mode: $("profile-audio-mode").value,
+      audio_language: $("profile-audio-language").value || null,
+      subtitle_language: $("profile-subtitle-language").value || null,
+    }, async (profile) => {
+      if (!profile?.id) throw new Error("No profile");
+      if (edit.legacy) removeViewer(edit.legacy);
+      if (profiles.editing === edit) $("profile-editor").close();
+      // Creating or importing a viewer never switches the TV implicitly.
+      await refreshProfiles();
+      if (profiles.id === profile.id) {
+        loadPlaybackPrefs();
+        if (app.dataset.mode === "browse") loadContinue();
+      }
+    }, (err) => {
+      if (profiles.editing !== edit) return;
+      if (err.body?.error === "name_in_use") return profileError("That name is already in use. Choose a different name.");
+      if (err.body?.error === "stop playback before importing this viewer") return profileError("Stop playback before importing this viewer.");
+      if (!edit.id && profiles.list?.profiles.length >= 18) return profileError("This household already has 16 named profiles.");
+      profileError(err.status === 409 ? "That profile changed or the name is already taken. Check the list and try again." : "Couldn’t save this profile. Check the name and try again.");
+    });
+  }
+
+  function deleteProfile() {
+    const profile = profileById(profiles.editing?.id);
+    if (!profile || ["household", "guest"].includes(profile.id)) return;
+    if (watch.session && viewerIdFor(watch.session.audience) === profile.id) {
+      return profileError("Stop playback on this phone before deleting this profile.");
+    }
+    confirmProfileChange(`Delete ${profile.name}?`,
+      "This removes their history, progress, Saved titles, Radar, preferences and remembered prints from this household. Media files stay untouched.",
+      "Delete profile", () => profileWrite("/delete", { profile_id: profile.id, confirm: true }, (data) => {
+        $("profile-editor").close();
+        if (!acceptProfiles(data)) refreshProfiles();
+      }, (err) => profileError(err.status === 409 ? "Stop playback and switch away from this profile before deleting it." : "Couldn’t delete this profile.")));
+  }
+
+  function makeProfileDefault() {
+    const id = profiles.editing?.id;
+    if (!profiles.device || !id || id === "guest") return;
+    return profileWrite("/default", { device_id: profiles.device, profile_id: id }, (data) => {
+      if (!acceptProfiles(data)) refreshProfiles();
+      $("profile-default").hidden = true;
+      toast(`${profileById(id)?.name || "Profile"} is now the default on ${activeDevice()?.name || "this TV"}`);
+    }, () => profileError("Couldn’t change the TV default."));
+  }
+
+  /* Tonight's audience on older Brains. Local names are only imported on request. */
 
   function readViewers() {
     try {
@@ -16142,25 +16880,39 @@
   function renderRoomBar() {
     const bar = $("room-bar");
     const device = activeDevice();
-    const session = watch.session;
-    bar.hidden = !device && !session;
+    // Browse follows the selected room, even while Watch Here keeps the
+    // original session's viewer on the playback screen.
+    const session = app.dataset.mode === "browse" ? null : watch.session;
+    bar.hidden = !device && !session && !profiles.list;
     if (bar.hidden) return;
     // Watching here, the bar names what this phone saves under: the audience it inherited,
     // which it keeps when the TV sleeps (and decays), so it always agrees with the truth line.
-    const audience = normalizeAudience(session ? session.audience ?? watch.audience : device.audience);
+    const audience = normalizeAudience(session ? session.audience ?? watch.audience : device?.audience);
     const label = audienceLabel(audience);
-    const room = device?.name || session?.from_name || "the TV";
+    const room = device?.name || session?.from_name || "This phone";
     setText($("room-bar-room"), room);
     setText($("room-bar-audience"), label);
     if (bar.dataset.audience !== audience.kind) bar.dataset.audience = audience.kind;
-    setAttr(bar, "aria-label", `Tonight’s audience on ${room}: ${label}`);
+    setAttr(bar, "aria-label", profiles.list ? `Profiles on ${room}: ${label}` : `Tonight’s audience on ${room}: ${label}`);
     if ($("audience-sheet").open) renderAudienceSheet();
   }
 
   function renderAudienceSheet() {
     const device = activeDevice();
     const current = normalizeAudience(device?.audience);
-    setText($("audience-room"), device ? device.name : "");
+    setText($("audience-room"), profiles.list && device && profiles.id.startsWith("viewer:")
+      ? `${device.name} · ${current.name}` : device?.name || "This phone");
+    setText($("audience-heading"), profiles.list ? "Who’s watching?" : "Tonight’s audience");
+    $("profile-add").hidden = !profiles.list;
+    $("audience-add").hidden = Boolean(profiles.list) || profiles.failed;
+    $("profile-retry").hidden = !profiles.failed;
+    if (profiles.list) return renderProfileList(device);
+    if (profiles.failed) {
+      $("audience-list").replaceChildren();
+      audienceRendered = "";
+      setText($("audience-note"), "Couldn’t load profiles.");
+      return;
+    }
     setText($("audience-note"), device ? `${device.name} goes back to Everyone at 4 AM or when it sleeps.` : "");
     const list = $("audience-list");
     const viewers = readViewers();
@@ -16188,14 +16940,16 @@
   }
 
   function openAudienceSheet() {
-    const device = activeDevice();
-    if (!device) return;
+    if (!activeDevice() && !profiles.list) return;
+    if (!profiles.unavailable) refreshProfiles();
     renderAudienceSheet();
     openSheet($("audience-sheet"));
   }
 
   async function chooseAudience(option) {
     const device = activeDevice();
+    if (profiles.pending) await profiles.pending;
+    if (activeDevice()?.id !== device?.id || profiles.list || profiles.failed) return;
     if (!device?.online) {
       toast(device ? `${device.name} is asleep` : "No TV connected");
       return;
@@ -16220,6 +16974,7 @@
       device.audience = previous;
       toast(`Couldn’t reach ${device.name}`);
     }
+    syncViewer();
     renderRoomBar();
   }
 
@@ -16229,10 +16984,46 @@
     haptic();
     openAudienceSheet();
   });
+  $("pref-open-profiles").addEventListener("click", openAudienceSheet);
+  $("profile-retry").addEventListener("click", refreshProfiles);
+  $("profile-add").addEventListener("click", () => openProfileEditor(null));
+  $("profile-delete").addEventListener("click", deleteProfile);
+  $("profile-default").addEventListener("click", makeProfileDefault);
+  $("profile-proceed").addEventListener("click", () => {
+    const action = profiles.confirm;
+    profiles.confirm = null;
+    $("profile-confirm").close();
+    action?.();
+  });
+  $("profile-confirm").addEventListener("close", () => {
+    if (!$("profile-confirm").open) profiles.confirm = null;
+  });
+  $("profile-editor").addEventListener("close", () => {
+    if (!$("profile-editor").open) profiles.editing = null;
+  });
+  $("profile-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitProfile();
+  });
+  $("profile-color").replaceChildren(...Object.entries(SWATCH_BOOK).map(([id, swatch]) => {
+    const option = element("option", "", swatch.label.split(" ").at(-1));
+    option.title = swatch.label;
+    option.value = id;
+    return option;
+  }));
+  $("profile-name").addEventListener("input", previewProfile);
+  $("profile-avatar").addEventListener("change", previewProfile);
+  $("profile-color").addEventListener("change", previewProfile);
+  radioKeys($("profile-matching"));
+  for (const btn of $("profile-matching").children) {
+    btn.addEventListener("click", () => setMatching(btn.dataset.matching));
+  }
   // Arrows only move focus here: choosing an audience changes the TV, so it takes Enter, Space or a tap.
   radioKeys($("audience-list"), { select: false });
-  $("audience-add").addEventListener("submit", (event) => {
+  $("audience-add").addEventListener("submit", async (event) => {
     event.preventDefault?.();
+    if (profiles.pending) await profiles.pending;
+    if (profiles.list || profiles.failed) return;
     const input = $("audience-name");
     const name = rememberViewer(input.value);
     if (!name) return;

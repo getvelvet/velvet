@@ -865,7 +865,7 @@ function watchRemote(routes = {}, options = {}) {
     calls.push({ path, method, body });
     const handler = routes[`${method} ${path.split("?")[0]}`];
     if (!handler) return jsonReply(404, { error: "not found" });
-    const [status, reply] = await handler(body, calls);
+    const [status, reply] = await handler(body, calls, init);
     return typeof reply === "string" ? textReply(status, reply) : jsonReply(status, reply);
   };
   const remote = loadRemoteHelpers({
@@ -3024,6 +3024,524 @@ const GOT_DETAIL = {
     { season: 1, episode: 3, title: "Lord Snow", overview: "", runtime_mins: 58, rating: 0 },
   ],
 };
+
+const EVERYONE = { id: "household", name: "Everyone", color: "oxblood", avatar: "initials", source_matching: "balanced", audio_mode: "original" };
+const ALEX = { ...EVERYONE, id: "profile:1", name: "Alex", avatar: "leaf", color: "bottle" };
+const GUEST = { ...EVERYONE, id: "guest", name: "Guest night" };
+const ALEX_AUDIENCE = { kind: "viewer", name: "Alex", profile_id: ALEX.id };
+
+function profileFixture(extra = {}, options = {}) {
+  const list = { profiles: [EVERYONE, ALEX, GUEST], active_id: "household", default_id: "household" };
+  const harness = watchRemote({
+    "GET /api/v1/profiles": () => [200, structuredClone(list)],
+    "POST /api/v1/profiles": (body) => {
+      const updated = { ...body, id: body.id || "profile:new" };
+      list.profiles = [...list.profiles.filter((p) => p.id !== updated.id), updated];
+      return [200, updated];
+    },
+    "POST /api/v1/profiles/select": ({ profile_id }) => {
+      list.active_id = profile_id;
+      return [200, structuredClone(list)];
+    },
+    "POST /api/v1/profiles/default": ({ profile_id }) => {
+      list.default_id = profile_id;
+      return [200, structuredClone(list)];
+    },
+    "POST /api/v1/profiles/delete": ({ profile_id, confirm }) => {
+      if (!confirm) return [400, { error: "confirm required" }];
+      list.profiles = list.profiles.filter((p) => p.id !== profile_id);
+      if (profile_id === list.default_id) list.default_id = "household";
+      if (profile_id === list.active_id) list.active_id = "household";
+      return [200, structuredClone(list)];
+    },
+    "GET /api/v1/media/movie%3A603": () => [200, MATRIX],
+    "GET /api/v1/series/1399": () => [200, GOT_DETAIL],
+    "GET /api/v1/radar": () => [200, { items: [] }],
+    ...extra,
+  }, { dom: true, ...options });
+  const { remote } = harness;
+  const setRoom = (audience, playing = null) => {
+    list.active_id = remote.api.viewerIdFor(audience);
+    remote.socket.receive({ type: "device_list", devices: [{ ...TV, audience, now_playing: playing }] });
+  };
+  const connect = async (audience = null, playing) => {
+    await remote.api.connect();
+    setRoom(audience, playing);
+    await settle();
+  };
+  return { ...harness, roster: list, setRoom, connect, node: remote.elementById };
+}
+
+test("Profiles preserve stable identity through rename and handoff, with per-TV defaults and explicit deletion", async () => {
+  const { remote, node, sent, connect, roster } = profileFixture();
+  await connect(ALEX_AUDIENCE);
+  node("room-bar").dispatch("click");
+  await settle();
+  const rows = () => node("audience-list").children;
+  assert.equal(rows()[1].children[0].getAttribute("aria-checked"), "true");
+  assert.equal(rows()[2].children.length, 1, "Guest night has no editor");
+  rows()[1].children[1].dispatch("click");
+  assert.equal(node("profile-editor").open, true);
+  assert.equal(node("profile-matching").dataset.value, "balanced");
+  node("profile-default").dispatch("click");
+  await settle();
+  assert.deepEqual(sent("/profiles/default")[0].body, { device_id: TV.device_id, profile_id: ALEX.id });
+  assert.match(node("audience-note").textContent, /returns to Alex/);
+  node("profile-name").value = "Alexa";
+  node("profile-matching").dataset.value = "exact";
+  node("profile-audio-mode").value = "dub";
+  node("profile-audio-language").value = "en";
+  node("profile-subtitle-language").value = "fr";
+  node("profile-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  const saved = roster.profiles.find((p) => p.id === ALEX.id);
+  assert.deepEqual(saved, { ...ALEX, name: "Alexa", audio_mode: "dub", audio_language: "en", subtitle_language: "fr", source_matching: "exact" });
+  assert.equal(node("room-bar-audience").textContent, "Alexa");
+  assert.equal(remote.api.viewerIdFor({ ...ALEX_AUDIENCE, name: "Alexa" }), ALEX.id);
+  assert.equal(remote.api.viewerIdFor({ kind: "viewer", name: "Alexa" }), "viewer:alexa");
+  rows().at(-1).children[1].dispatch("click");
+  node("profile-delete").dispatch("click");
+  assert.match(node("profile-confirm-message").textContent, /Media files stay untouched/);
+  node("profile-confirm").close();
+  await settle();
+  assert.equal(sent("/profiles/delete").length, 0);
+  node("profile-delete").dispatch("click");
+  node("profile-proceed").dispatch("click");
+  await settle();
+  assert.deepEqual(sent("/profiles/delete")[0].body, { profile_id: ALEX.id, confirm: true });
+  assert.equal(node("room-bar-audience").textContent, "Everyone");
+  assert.equal(roster.default_id, "household");
+});
+
+test("Profiles import phone names explicitly, never auto-select a newly created viewer and support management without a TV", async () => {
+  const { remote, node, sent, storage } = profileFixture({}, { preset: { "velvet.viewers": JSON.stringify(["Kim"]) } });
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [] });
+  await settle();
+  node("room-bar").dispatch("click");
+  await settle();
+  assert.equal(node("audience-list").children[0].children[0].disabled, true);
+  assert.equal(node("profile-imports").hidden, false);
+  node("profile-import-list").children[0].dispatch("click");
+  assert.equal(node("profile-name").value, "Kim");
+  assert.equal(node("profile-default").hidden, true);
+  assert.equal(sent("/profiles").filter((c) => c.method === "POST").length, 0);
+  node("profile-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  const imported = sent("/profiles").find((c) => c.method === "POST").body;
+  assert.equal(imported.name, "Kim");
+  assert.equal(imported.import_legacy, true);
+  assert.equal(imported.source_matching, "balanced");
+  assert.equal(storage.get("velvet.viewers"), "[]");
+  assert.equal(sent("/profiles/select").length, 0);
+  node("profile-add").dispatch("click");
+  node("profile-name").value = "Robin";
+  node("profile-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(sent("/profiles").filter((c) => c.method === "POST").at(-1).body.import_legacy, undefined);
+});
+
+test("Profiles stop and switch requires consent and a matching room, including a device_list before the HTTP ack", async () => {
+  const harness = profileFixture({
+    "POST /api/v1/profiles/select": async () => {
+      harness.setRoom(ALEX_AUDIENCE);
+      await settle();
+      return [200, structuredClone(harness.roster)];
+    },
+  });
+  const { connect, node, sent } = harness;
+  await connect(null, PLAYING);
+  node("room-bar").dispatch("click");
+  await settle();
+  const selectAlex = () => node("audience-list").children[1].children[0].dispatch("click");
+  selectAlex();
+  assert.equal(node("profile-proceed").textContent, "Stop and switch");
+  node("profile-confirm").close();
+  await settle();
+  assert.equal(sent("/profiles/select").length, 0);
+  selectAlex();
+  node("profile-proceed").dispatch("click");
+  await settle(32);
+  assert.deepEqual(sent("/profiles/select")[0].body, {
+    device_id: TV.device_id, expected_profile_id: "household", profile_id: ALEX.id, stop_playback: true,
+  });
+  assert.equal(node("room-bar-audience").textContent, "Alex");
+  assert.equal(node("audience-sheet").open, false);
+});
+
+test("Profiles prompt on a late playback conflict and never switch after an unconfirmed stop", async () => {
+  const { connect, node, sent } = profileFixture({
+    "POST /api/v1/profiles/select": (body) => [409, { error: body.stop_playback ? "stop_unconfirmed" : "playback_active" }],
+  });
+  await connect();
+  node("room-bar").dispatch("click");
+  await settle();
+  node("audience-list").children[1].children[0].dispatch("click");
+  await settle();
+  assert.equal(node("profile-confirm").open, true);
+  assert.equal(node("room-bar-audience").textContent, "Everyone");
+  node("profile-proceed").dispatch("click");
+  await settle();
+  assert.deepEqual(sent("/profiles/select").map((c) => c.body.stop_playback), [false, true]);
+  assert.equal(node("room-bar-audience").textContent, "Everyone");
+  assert.equal(node("audience-sheet").open, true);
+  assert.match(node("toast-text").textContent, /confirmed the stop/);
+});
+
+test("Profiles recover from a missed room change without replaying the previous viewer’s write", async () => {
+  const { remote, node, connect, sent, roster } = profileFixture({
+    "POST /api/v1/saved": () => {
+      roster.active_id = ALEX.id;
+      return [409, { error: "profile_changed" }];
+    },
+  });
+  await connect();
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle();
+  node("title-saved").dispatch("click");
+  await settle();
+  assert.equal(sent("/saved").length, 1);
+  assert.equal(node("title-sheet").open, false);
+  assert.equal(node("room-bar-audience").textContent, "Alex");
+});
+
+test("Profiles keep explicit legacy imports when the room learns the new ID before the POST resolves", async () => {
+  const legacy = { kind: "viewer", name: "Kim" };
+  const imported = { ...EVERYONE, name: "Kim", id: "profile:kim" };
+  const { node, storage, setRoom, roster, connect, sent } = profileFixture({
+    "POST /api/v1/profiles": async () => {
+      roster.profiles.push(imported);
+      setRoom({ ...legacy, profile_id: imported.id });
+      await settle();
+      return [200, imported];
+    },
+  }, { preset: { "velvet.viewers": JSON.stringify(["Kim"]) } });
+  await connect(legacy);
+  node("room-bar").dispatch("click");
+  await settle();
+  assert.match(node("audience-room").textContent, /Kim/);
+  node("profile-import-list").children[0].dispatch("click");
+  node("profile-form").dispatch("submit", { preventDefault() {} });
+  await settle(48);
+  assert.equal(storage.get("velvet.viewers"), "[]");
+  assert.equal(node("profile-imports").hidden, true);
+  assert.equal(node("audience-list").children.at(-1).children[0].getAttribute("aria-checked"), "true");
+  assert.equal(sent("/profiles/select").length, 0);
+});
+
+test("Profiles reject old Saved, Radar and preference responses even after a switch back, and filter live events by viewer", async () => {
+  const pending = [];
+  const captured = [];
+  const blocked = (result) => async (_body, _calls, init) => {
+    captured.push(init.headers);
+    await new Promise((resolve) => pending.push(resolve));
+    return [200, result];
+  };
+  const { remote, node, connect, setRoom, storage } = profileFixture({
+    "GET /api/v1/feed/saved_all": blocked({ items: [MATRIX], page: 1 }),
+    "GET /api/v1/radar": blocked({ items: [{ media_id: MATRIX.id, mode: "copy", state: "ready", confidence: "confirmed", newly_ready: true }] }),
+    "POST /api/v1/playback/prefs": blocked({ subtitle_lang: "ja", rev: 999 }),
+  });
+  await connect(ALEX_AUDIENCE);
+  const saving = remote.api.patchPlaybackPrefs({ subtitle_lang: "ja" });
+  const feed = remote.api.loadFeed("saved_all");
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle();
+  assert.equal(pending.length, 3);
+  for (const headers of captured) {
+    assert.equal(headers["X-Velvet-Device"], TV.device_id);
+    assert.equal(headers["X-Velvet-Profile"], ALEX.id);
+    assert.equal(headers["X-Velvet-Setup-Token"], undefined);
+  }
+  assert.equal(storage.has("velvet.playback_prefs"), false);
+  setRoom(null);
+  assert.equal(node("title-sheet").open, false);
+  setRoom(ALEX_AUDIENCE);
+  for (const resolve of pending) resolve();
+  await Promise.all([saving, feed]);
+  await settle();
+  assert.equal(node("browse-grid").children.length, 0);
+  assert.equal(remote.api.playbackPrefsView.subtitle_lang, "device_default");
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle();
+  assert.equal(node("radar-dismiss").hidden !== false || node("title-radar").hidden, true);
+  const save = { type: "saved_changed", media_id: MATRIX.id, saved: true };
+  remote.socket.receive(save);
+  remote.socket.receive({ ...save, viewer_id: "profile:2" });
+  assert.equal(node("title-saved").dataset.saved, "false");
+  remote.socket.receive({ ...save, viewer_id: ALEX.id });
+  assert.equal(node("title-saved").dataset.saved, "true");
+  pending.at(-1)();
+  await settle();
+});
+
+test("Watch Here keeps its lease after an external profile switch and ignores unrelated movement on the same episode", async () => {
+  const session = { ...SESSION, audience: ALEX_AUDIENCE };
+  const headers = [];
+  const plans = [];
+  const capture = (handler) => (body, calls, init) => {
+    plans.push([init.headers["X-Velvet-Device"], init.headers["X-Velvet-Profile"]]);
+    return handler(body, calls, init);
+  };
+  const { connect, node, setRoom, video, remote, sent } = profileFixture(catchRoutes({
+    "POST /api/v1/plans": capture(catchRoutes()["POST /api/v1/plans"]),
+    "POST /api/v1/plans/p-catch/commit": capture(() => [200, { state: "confirmed", watch: session }]),
+    "POST /api/v1/plans/p-throw/commit": capture(() => [409, { error: "profile_changed" }]),
+    "GET /api/v1/watch/s1": () => [200, session],
+    "POST /api/v1/progress": (_body, _calls, init) => {
+      headers.push(init.headers);
+      return [200, { ok: true, applied: true }];
+    },
+  }));
+  await connect(ALEX_AUDIENCE, PLAYING);
+  node("catch-here").dispatch("click");
+  await settle();
+  video.dispatch("loadedmetadata");
+  video.dispatch("playing");
+  await settle();
+  setRoom(null);
+  remote.socket.receive({ type: "playhead_moved", media_id: session.media_id, season: session.season, episode: session.episode, viewer_id: "household", playback_id: "other" });
+  remote.socket.receive({ type: "playhead_moved", media_id: session.media_id, season: session.season, episode: session.episode, playback_id: "other" });
+  assert.equal(remote.api.watchState.claimed, true);
+  assert.equal(node("room-bar-audience").textContent, "Alex");
+  remote.api.setMode("browse");
+  assert.equal(node("room-bar-audience").textContent, "Everyone");
+  remote.api.setMode("remote");
+  assert.equal(node("room-bar-audience").textContent, "Alex");
+  video.dispatch("pause");
+  await settle();
+  assert.equal(sent("/progress").at(-1).body.viewer_id, ALEX.id);
+  assert.equal(headers.at(-1)["X-Velvet-Profile"], undefined);
+  assert.equal(headers.at(-1)["X-Velvet-Device"], undefined);
+  node("watch-send").dispatch("click");
+  await settle();
+  assert.deepEqual(plans, Array.from({ length: 5 }, () => [TV.device_id, ALEX.id]));
+  assert.equal(sent("/release").length, 0);
+  assert.equal(remote.api.watchState.claimed, true);
+  assert.match(node("toast-text").textContent, /Choose Alex on Living Room/);
+});
+
+test("Watch Here starts under the named room or Everyone without a TV, never the last cached audience", async () => {
+  for (const audience of [ALEX_AUDIENCE, null]) {
+    let request;
+    const { connect, remote, node } = profileFixture({
+      "POST /api/v1/watch": (body, _calls, init) => {
+        request = { body, headers: init.headers };
+        return [200, { ...SESSION, audience: undefined, from_device: null }];
+      },
+    }, { preset: { "velvet.audience": JSON.stringify({ kind: "guest" }) } });
+    if (audience) await connect(audience);
+    else {
+      await remote.api.connect();
+      remote.socket.receive({ type: "device_list", devices: [] });
+      await settle();
+    }
+    await remote.api.watchHereTitle({ mediaId: MATRIX.id, title: MATRIX.title, kind: "movie" });
+    assert.deepEqual(request.body.audience, audience ?? { kind: "everyone" });
+    assert.equal(request.headers["X-Velvet-Device"], audience ? TV.device_id : undefined);
+    assert.equal(request.headers["X-Velvet-Profile"], audience ? ALEX.id : EVERYONE.id);
+    assert.equal(remote.api.viewerIdFor(remote.api.watchState.session.audience), audience ? ALEX.id : EVERYONE.id);
+    node("watch-stop").dispatch("click");
+    await settle();
+  }
+});
+
+test("Guest night offers playback without personal writes or Radar enrollments", async () => {
+  const { remote, node, connect, sent } = profileFixture();
+  await connect({ kind: "guest" });
+  remote.api.openTitle(remote.api.titleFromItem({ ...MATRIX, saved: true }));
+  await settle();
+  for (const id of ["title-watched", "title-saved", "title-radar"]) assert.equal(node(id).hidden, true, id);
+  node("title-saved").dispatch("click");
+  node("title-watched").dispatch("click");
+  node("radar-copy").dispatch("click");
+  remote.api.openTitle(remote.api.titleFromItem(GOT));
+  await settle();
+  assert.equal(node("season-watched").hidden, true);
+  node("season-watched").dispatch("click");
+  await remote.api.patchPlaybackPrefs({ audio_lang: "fr" });
+  assert.equal(sent("/saved").length + sent("/watched").length + sent("/radar").length + sent("/playback/prefs").length, 0);
+});
+
+test("Release Radar stays opt-in, qualifies likely arrivals, and separates dismiss, stop and unsave", async () => {
+  let matches = [];
+  const posted = [];
+  const fixture = profileFixture({
+    "POST /api/v1/saved": (body) => [200, { ...body, ok: true }],
+    "GET /api/v1/radar": () => [200, { items: matches }],
+    "POST /api/v1/radar": (body, calls, init) => {
+      posted.push({ body, viewer: init.headers["X-Velvet-Profile"] });
+      if (body.mode === "stop") matches = [];
+      else if (body.mode === "dismiss") matches = matches.map((row) => ({ ...row, newly_ready: false }));
+      else matches = [{ ...body, newly_ready: true, state: "ready", confidence: "likely", summary: "English audio", checked_at: 1796918400 }];
+      return [200, { items: matches }];
+    },
+    "GET /api/v1/home": () => [200, { rails: [
+      { id: "continue-movies", items: [MATRIX] },
+      { id: "newly_ready_movies", items: matches.some((m) => m.newly_ready) ? [MATRIX] : [] },
+    ] }],
+  });
+  const { connect, remote, node, sent } = fixture;
+  await connect(ALEX_AUDIENCE);
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle();
+  assert.equal(node("title-radar").hidden, false);
+  assert.equal(node("radar-season").hidden, true);
+  node("title-saved").dispatch("click");
+  await settle();
+  assert.equal(posted.length, 0);
+  assert.equal(sent("/saved").length, 1);
+  node("radar-copy").dispatch("click");
+  node("radar-copy").dispatch("click");
+  await settle();
+  assert.deepEqual(posted, [{ viewer: ALEX.id, body: { mode: "copy", media_id: MATRIX.id, kind: "movie", title: MATRIX.title } }]);
+  assert.equal(node("radar-summary").textContent, "Likely match");
+  assert.match(node("radar-status").textContent, /English audio\. Some details are inferred/);
+  assert.match(node("radar-checked").textContent, /Last checked/);
+  assert.equal(node("radar-dismiss").hidden, true);
+  remote.api.setMode("browse");
+  await settle();
+  assert.equal(node("continue-rail").hidden, false);
+  assert.equal(node("ready-rail").hidden, true, "a likely match is not a confirmed Home arrival");
+  matches = matches.map((row) => ({ ...row, confidence: "confirmed" }));
+  remote.api.setMode("remote");
+  remote.api.setMode("browse");
+  await settle();
+  assert.equal(node("radar-dismiss").hidden, false);
+  assert.equal(node("ready-track").children.length, 1);
+  assert.equal(node("ready-track").children[0].children[0].children.at(-1).textContent, "Confirmed");
+  node("radar-dismiss").dispatch("click");
+  await settle();
+  assert.equal(node("ready-rail").hidden, true);
+  assert.equal(node("radar-stop").hidden, false);
+  assert.equal(node("radar-dismiss").hidden, true);
+  assert.equal(node("title-saved").dataset.saved, "true");
+  node("radar-stop").dispatch("click");
+  await settle();
+  assert.equal(node("radar-summary").textContent, "Off");
+  assert.equal(node("title-saved").dataset.saved, "true");
+  assert.deepEqual(posted.map(({ body }) => body.mode), ["copy", "dismiss", "stop"]);
+  node("radar-copy").dispatch("click");
+  await settle();
+  remote.socket.receive({ type: "saved_changed", viewer_id: ALEX.id, media_id: MATRIX.id, saved: false });
+  assert.equal(node("radar-summary").textContent, "Off");
+  assert.equal(node("title-saved").dataset.saved, "false");
+  assert.equal(node("ready-rail").hidden, true);
+});
+
+test("Release Radar waits for a series target and preserves an enrollment across a late movie detail response", async () => {
+  let series, film;
+  const { connect, remote, node, sent } = profileFixture({
+    "GET /api/v1/series/1399": () => new Promise((resolve) => { series = () => resolve([200, GOT_DETAIL]); }),
+    "GET /api/v1/media/movie%3A603": () => new Promise((resolve) => { film = () => resolve([200, MATRIX]); }),
+    "POST /api/v1/radar": (body) => [200, { items: [{ ...body, state: "waiting", confidence: "unknown" }] }],
+  });
+  await connect();
+  remote.api.openTitle(remote.api.titleFromItem(GOT));
+  await settle();
+  assert.equal(node("radar-copy").hidden, true);
+  node("radar-copy").dispatch("click");
+  assert.equal(sent("/radar").filter((r) => r.method === "POST").length, 0);
+  series();
+  await settle();
+  assert.equal(node("radar-copy").hidden, false);
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle();
+  node("radar-copy").dispatch("click");
+  await settle();
+  assert.equal(node("title-saved").dataset.saved, "true");
+  film();
+  await settle();
+  assert.equal(node("title-saved").dataset.saved, "true");
+  assert.equal(node("radar-summary").textContent, "Waiting");
+});
+
+test("Release Radar targets the selected series season, defaults to next unwatched, and only sends an explicit episode on request", async () => {
+  const posted = [];
+  const { remote, node, connect } = profileFixture({
+    "GET /api/v1/series/1399": () => [200, {
+      ...GOT_DETAIL, seasons: [...GOT_DETAIL.seasons, { season_number: 2, episode_count: 8 }, { season_number: 0, episode_count: 1 }],
+    }],
+    "GET /api/v1/series/1399/season/2": () => [200, { episodes: [{ season: 2, episode: 1, title: "Pilot" }] }],
+    "GET /api/v1/series/1399/season/0": () => [200, { episodes: [] }],
+    "POST /api/v1/radar": (body) => {
+      posted.push(body);
+      return [200, { items: body.mode === "stop" ? [] : [{ ...body, state: "found", summary: "Audio unconfirmed", found: 7, total: 8 }] }];
+    },
+  });
+  await connect();
+  remote.api.openTitle(remote.api.titleFromItem(GOT));
+  await settle();
+  node("radar-copy").dispatch("click");
+  await settle();
+  assert.deepEqual(posted[0], { mode: "copy", title: GOT.title, kind: GOT.kind, media_id: GOT.id, season: 1 });
+  assert.equal(node("title-saved").dataset.saved, "true");
+  node("radar-stop").dispatch("click");
+  await settle();
+  node("radar-episode").value = node("radar-episode").children[3].value;
+  node("radar-episode").dispatch("change");
+  node("radar-copy").dispatch("click");
+  await settle();
+  assert.equal(posted[2].episode, 3);
+  node("radar-stop").dispatch("click");
+  await settle();
+  node("season-pills").children[1].dispatch("click");
+  await settle();
+  assert.equal(node("radar-episode").value, "");
+  node("radar-season").dispatch("click");
+  await settle();
+  assert.deepEqual(posted.at(-1), { mode: "season", season: 2, kind: GOT.kind, title: GOT.title, media_id: GOT.id });
+  assert.equal(node("radar-summary").textContent, "7 of 8 found");
+  assert.match(node("radar-status").textContent, /Season 2.*Audio unconfirmed/);
+  node("radar-stop").dispatch("click");
+  await settle();
+  node("season-pills").children[2].dispatch("click");
+  await settle();
+  assert.equal(node("radar-season").hidden, true);
+  assert.equal(node("radar-copy").hidden, true);
+});
+
+test("Release Radar preserves the selected anime cour and never labels a sibling release as confirmed", async () => {
+  const anime = { id: "al:10", kind: "anime", title: "River" };
+  const { remote, node, connect, sent } = profileFixture({
+    "GET /api/v1/works/by-media/al%3A10": () => [200, {
+      item: anime, active_work_id: 11, work_id: 10,
+      spine: [
+        { work_id: 10, media_id: "al:10", label: "Part 1", title: "River", entity_kind: "cour", episode_count: 3 },
+        { work_id: 11, media_id: "al:11", label: "Part 2", title: "River II", entity_kind: "cour", episode_count: 4 },
+      ],
+      units: [{ unit: 1, title: "Over the falls" }],
+    }],
+    "GET /api/v1/radar": () => [200, { items: [{ media_id: "al:10", work_id: 10, mode: "season", state: "ready", confidence: "confirmed", newly_ready: true }] }],
+    "POST /api/v1/radar": (body) => [200, { items: [{ ...body, state: "ready", confidence: "confirmed", summary: "All four episodes" }] }],
+  });
+  await connect();
+  remote.api.openTitle(remote.api.titleFromItem(anime));
+  await settle();
+  assert.equal(node("radar-summary").textContent, "Off");
+  node("radar-season").dispatch("click");
+  await settle();
+  assert.deepEqual(sent("/radar").at(-1).body, { media_id: "al:11", work_id: 11, kind: "anime", mode: "season", title: "River II", season: 1 });
+  assert.equal(node("radar-summary").textContent, "Confirmed");
+});
+
+test("Release Radar keeps failed writes retryable and old Brains free of inactive controls", async () => {
+  const { remote, node, connect, sent } = profileFixture({
+    "POST /api/v1/radar": () => [503, { error: "unavailable" }],
+  });
+  await connect();
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle();
+  node("radar-copy").dispatch("click");
+  await settle();
+  assert.equal(node("radar-copy").disabled, false);
+  assert.equal(node("title-saved").dataset.saved, "false");
+  assert.equal(sent("/saved").length, 0);
+  const older = watchRemote({}, { dom: true });
+  older.remote.api.openTitle(older.remote.api.titleFromItem(MATRIX));
+  await settle();
+  assert.equal(older.remote.elementById("title-radar").hidden, true);
+});
 
 const episodeMeta = (row) => row.children[0].children[1].children.find((n) => n.className === "episode-meta")?.textContent ?? null;
 

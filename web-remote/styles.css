@@ -3422,7 +3422,7 @@ button {
 .room-bar[hidden] { display: none; }
 .room-bar-text { display: inline-flex; gap: 6px; min-width: 0; white-space: nowrap; }
 .room-bar-room { overflow: hidden; text-overflow: ellipsis; color: var(--text); }
-.room-bar-audience { flex: none; }
+.room-bar-audience { flex: 0 1 auto; max-width: 60%; overflow: hidden; text-overflow: ellipsis; }
 .room-bar[data-audience="guest"] .room-bar-audience,
 .room-bar[data-audience="viewer"] .room-bar-audience { color: var(--accent-text); }
 .room-bar-chevron { width: 16px; height: 16px; flex: none; }
@@ -3466,6 +3466,73 @@ button {
 .audience-add input::placeholder { color: var(--muted); }
 .audience-add-button { min-height: 48px; }
 .audience-note { margin-top: 14px; color: var(--muted); font-size: 13px; line-height: 1.4; }
+
+/* The selected viewer is a room control. Editing a profile is a separate action. */
+.profile-row { display: flex; align-items: center; gap: 8px; }
+.profile-row .audience-option { min-width: 0; flex: 1; }
+.profile-row .text-button { min-width: 48px; min-height: 48px; }
+.profile-row .audience-check { color: var(--lamp); }
+.profile-avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--divider);
+  font: 600 14px/1 var(--font-body);
+  color: var(--text);
+  background: var(--plate);
+}
+.profile-avatar .icon { width: 20px; height: 20px; }
+#profile-add { margin-top: 12px; width: 100%; }
+#profile-imports { border-top: 1px solid var(--divider); margin-top: 16px; padding-top: 12px; }
+#profile-import-list .text-button { min-height: 44px; display: block; text-align: left; overflow-wrap: anywhere; }
+.profile-form, .profile-field, .radar-body { display: flex; flex-direction: column; }
+.profile-form { gap: 16px; }
+.profile-identity { display: flex; gap: 14px; align-items: flex-end; }
+.profile-identity .profile-field { flex: 1; }
+.profile-identity .profile-avatar { width: 48px; height: 48px; font-size: 18px; }
+.profile-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.profile-field { gap: 7px; min-width: 0; font: 500 13px/1.45 var(--font-body); }
+.profile-field input, .profile-field select {
+  width: 100%;
+  min-width: 0;
+  min-height: 48px;
+  padding: 0 10px;
+  border: 1px solid var(--divider);
+  border-radius: 12px;
+  background: var(--canvas);
+  color: var(--text);
+  font: 400 16px/1.3 var(--font-body);
+  text-overflow: ellipsis;
+}
+.profile-help { font: 400 13px/1.5 var(--font-body); color: var(--muted); overflow-wrap: anywhere; }
+#profile-matching [role="radio"] { min-height: 44px; padding: 0 2px; }
+#profile-matching-help { min-height: 3em; }
+.profile-form .profile-delete { color: var(--error); min-height: 44px; }
+.profile-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+.profile-actions button { flex: 1 1 128px; }
+#profile-default, #profile-confirm-heading, #radar-season { overflow-wrap: anywhere; }
+#profile-confirm-message { color: var(--body); line-height: 1.5; overflow-wrap: anywhere; }
+
+.title-radar { border-block: 1px solid var(--divider); }
+.title-radar summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  list-style: none;
+  cursor: pointer;
+  font: 500 16px/1.3 var(--font-display);
+}
+.title-radar summary::-webkit-details-marker { display: none; }
+.title-radar summary .icon { flex: none; width: 18px; height: 18px; color: var(--muted); }
+.title-radar[open] summary .icon { transform: rotate(180deg); }
+.radar-summary { margin-left: auto; text-align: right; color: var(--muted); font: 500 13px/1.4 var(--font-body); }
+.title-radar[data-state="ready"] .radar-summary { color: var(--accent-text); }
+.radar-body { gap: 10px; padding-bottom: 12px; }
+.radar-body button { min-height: 44px; white-space: normal; }
 
 /* The catch row adds one truthful line under its title. */
 .now-next-detail {
@@ -3992,6 +4059,12 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   text-overflow: ellipsis;
 }
 .title-actions .title-sources { margin-top: 0; }
+/* Radar enrollment also saves the title. Reserve the wider label so the
+   controls under the user's thumb stay in place. */
+.title-actions .title-saved > span { min-width: 3.1em; }
+@media (max-width: 480px) {
+  .title-actions > button { padding-inline: 12px; }
+}
 .title-watch-here .icon,
 .title-trailer .icon,
 .title-watched .icon,
