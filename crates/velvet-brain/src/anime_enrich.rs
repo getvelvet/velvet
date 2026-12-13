@@ -531,7 +531,8 @@ pub(crate) async fn unify_anime_cards_for_cache(
             }
         }
     }
-    clear_uncovered_legacy_work_ids(state, items).await;
+    // Keep the shared work link intact. Whether a legacy bookmark can
+    // open this work depends on the viewer and is resolved on read.
     latinize_anime_titles(state, items, bg).await;
 }
 

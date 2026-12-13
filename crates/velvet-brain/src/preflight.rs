@@ -958,6 +958,20 @@ pub struct TrackLanguages {
     pub original: Option<String>,
 }
 
+impl TrackLanguages {
+    /// A language equal to the original is never itself an anime dub.
+    pub(crate) fn target_audio(&self, kind: MediaKind) -> &str {
+        if kind == MediaKind::Anime {
+            self.audio
+                .as_deref()
+                .filter(|&a| Some(a) != self.original.as_deref())
+        } else {
+            self.audio.as_deref().or(self.original.as_deref())
+        }
+        .unwrap_or(&self.subtitle)
+    }
+}
+
 /// Resolution tier from both pixel dimensions, so a `3840x1600` scope crop
 /// stays 2160p and `1920x1088` macroblock padding stays 1080p.
 pub fn resolution_tier(width: Option<i64>, height: Option<i64>) -> u16 {
@@ -1265,6 +1279,41 @@ pub struct VerifiedLanguage {
     pub has_target_sub: bool,
 }
 
+impl VerifiedLanguage {
+    /// Use the same track requirements for a release check, a season plan
+    /// and an automatic movie choice. Dub needs its target audio. Sub and
+    /// Dual allow the original soundtrack with the requested subtitles.
+    pub(crate) fn satisfies(
+        self,
+        langs: &TrackLanguages,
+        mode: velvet_ranker::AudioMode,
+        truth: &ContainerTruth,
+        (audio, subtitles): (bool, bool),
+    ) -> bool {
+        use velvet_ranker::AudioMode;
+        if (audio && mode == AudioMode::Original && !self.has_preferred_audio)
+            || (subtitles && !self.has_target_sub)
+        {
+            return false;
+        }
+        let original = langs.original.is_none() || self.has_original_audio;
+        match mode {
+            AudioMode::Dub => truth.has_target_audio,
+            AudioMode::Sub => original && self.has_target_sub,
+            AudioMode::DualPreferred => {
+                truth.has_target_audio || (self.has_original_audio && self.has_target_sub)
+            }
+            AudioMode::Original if langs.audio.is_some() => self.has_preferred_audio,
+            AudioMode::Original if langs.original.is_some() => {
+                original
+                    && (langs.original.as_deref() == Some(langs.subtitle.as_str())
+                        || self.has_target_sub)
+            }
+            AudioMode::Original => self.has_understood_audio || self.has_target_sub,
+        }
+    }
+}
+
 /// Reduce stored facts to what the kernel needs for this viewer. Only tracks
 /// the viewer would hear or read count: the requested or original language (or
 /// undetermined), never commentary. `size_trusted` is false when the row could
@@ -1289,12 +1338,7 @@ pub fn truth_and_language_from_facts(
     let original = langs.original.as_deref();
     let chosen = langs.audio.as_deref();
     // The dub language may differ from the language the TV actually plays.
-    let target_audio = if kind == MediaKind::Anime {
-        chosen.filter(|a| Some(*a) != original)
-    } else {
-        chosen.or(original)
-    }
-    .unwrap_or(&langs.subtitle);
+    let target_audio = langs.target_audio(kind);
     let primary = chosen.or(original);
     let english_fallback = chosen.is_some_and(|lang| lang != "en");
 

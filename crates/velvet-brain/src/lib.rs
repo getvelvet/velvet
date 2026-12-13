@@ -27,7 +27,9 @@ pub mod plugin_install;
 pub mod prefetch;
 pub mod preflight;
 pub(crate) mod process;
+pub(crate) mod profiles;
 pub mod providers;
+pub(crate) mod radar;
 pub mod readahead;
 mod relay;
 pub mod remote;
@@ -142,6 +144,7 @@ pub struct BrainState {
     pub(crate) addon_sources: Arc<addon_source::AddonSources>,
     air_ledgers: RwLock<HashMap<u64, Arc<series::AirLedger>>>,
     air_ledger_revision: AtomicU64,
+    pub(crate) radar: radar::Worker,
     air_ledger_write: tokio::sync::Mutex<()>,
     home_payload: Mutex<Option<(http::HomeCacheKey, http::payload::Payload)>>,
     pub plugins: PluginHost,
@@ -586,6 +589,7 @@ impl BrainState {
             pairing_attempts: Mutex::new(HashMap::new()),
             air_ledgers: RwLock::new(HashMap::new()),
             air_ledger_revision: AtomicU64::new(0),
+            radar: radar::Worker::default(),
             air_ledger_write: tokio::sync::Mutex::new(()),
             home_payload: Mutex::new(None),
             catalog_lock: tokio::sync::Mutex::new(()),
@@ -976,6 +980,7 @@ impl BrainState {
             };
             self.hub.register_disconnected_device(profile);
         }
+        profiles::restore_defaults(self).await?;
         Ok(())
     }
 
@@ -1291,6 +1296,7 @@ impl BrainState {
         self.preflight.memo.clear();
         self.prefetch.clear_resolve_cache();
         self.seasons.invalidate();
+        self.radar.configuration_changed();
         if current.tmdb_api_key != secrets.tmdb_api_key {
             self.local.clear_tmdb_cache();
         }
@@ -1404,6 +1410,9 @@ impl BrainState {
         } else {
             self.hub.register_disconnected_device(effective.clone())
         };
+        if changed {
+            self.reassess_radar(None).await;
+        }
         Ok(Ok(registered.then_some(effective)))
     }
 
@@ -1438,7 +1447,11 @@ impl BrainState {
             .kv_set(&key, &serde_json::to_string(&overrides)?)
             .await?;
         self.prefetch.clear_screen(device_id);
+        let changed = self.hub.device(device_id).and_then(|d| d.profile).as_ref() != Some(&profile);
         self.hub.register_disconnected_device(profile.clone());
+        if changed {
+            self.reassess_radar(None).await;
+        }
         Ok(Some(profile))
     }
 
@@ -1730,6 +1743,9 @@ impl BrainState {
             .db
             .build_home_snapshot_with(&self.config.name, |s| self.resolve_up_next(s, today))
             .await?;
+        if let Err(error) = radar::add_rails(self, &mut snapshot.rails).await {
+            tracing::debug!(%error,"omitting unavailable Radar rail");
+        }
         partition_wrestling_rails(&mut snapshot.rails, self.wrestling_enabled());
         for rail in &mut snapshot.rails {
             series::stamp_title_watched(self, &mut rail.items);
@@ -1973,7 +1989,10 @@ impl BrainState {
     /// Hydrate metadata and artwork for up to 48 of the most recently played
     /// unhydrated history titles, deduplicated via `"hydrate:history"`.
     pub async fn hydrate_history_metadata(&self) {
-        let Some(_job) = self.try_begin_job("hydrate:history") else {
+        let Some(_job) = self.try_begin_job(&velvet_db::profiles::viewer_key(
+            &velvet_db::viewer::current(),
+            "hydrate:history",
+        )) else {
             return;
         };
         self.run_history_hydration().await;
@@ -2521,10 +2540,14 @@ impl BrainState {
         });
         // "4K ready" speaks for one (TV, film): only the film this resolve actually scrapes.
         let print_claim = connections::PrintClaim::for_request(&request);
-        let result = self
-            .resolve_ranked(request, screen_bitrate_mbps, priority, planning, || {
-                std::future::ready(())
-            })
+        // Resolution can run inside a Watch Here task and the DB parser has
+        // its own deep call tree. Bound the stack used by enclosing futures.
+        let result =
+            Box::pin(
+                self.resolve_ranked(request, screen_bitrate_mbps, priority, planning, || {
+                    std::future::ready(())
+                }),
+            )
             .await;
         // Browser picks come from their own resolve. A TV's scoped file
         // description must never overwrite a Watch Here cache entry.
@@ -2591,6 +2614,20 @@ impl BrainState {
         H: FnMut() -> Hook,
         Hook: std::future::Future<Output = ()>,
     {
+        let mut request = request;
+        let profile = radar::play::prepare(self, &mut request).await?;
+        // Legacy clients send default language hints even if no viewer
+        // chose a language. Only saved, explicit choices are mandatory.
+        let required = profile
+            .as_ref()
+            .map(|p| {
+                (
+                    p.audio_language.is_some() && request.preferred_audio_lang == p.audio_language,
+                    p.subtitle_language.is_some()
+                        && request.preferred_subtitle_lang == p.subtitle_language,
+                )
+            })
+            .unwrap_or_default();
         let key = prefetch::ResolveKey::from_request(&request, screen_bitrate_mbps);
         let started = Instant::now();
         let gather_key = key.clone();
@@ -2610,8 +2647,8 @@ impl BrainState {
                 |gathered| {
                     let brain = self.clone();
                     Box::pin(async move {
-                        let response = brain.rank_gathered(gathered).await;
-                        let context = season::Context::for_rank(gathered);
+                        let response = brain.rank_gathered(gathered, required).await;
+                        let context = season::Context::for_rank(gathered, required);
                         Ok((response, context))
                     })
                 },
@@ -2631,6 +2668,11 @@ impl BrainState {
                     &mut response,
                 )
                 .await;
+        }
+        if planning != season::Mode::Off
+            && let Some(profile) = profile
+        {
+            radar::play::apply(self, &profile, &request, &mut response, required).await;
         }
         Ok(response)
     }
@@ -2912,6 +2954,16 @@ impl BrainState {
                 request.audio_mode = Some(stored_mode);
             }
         }
+        if request.kind == MediaKind::Anime
+            && anime.work_id.is_none()
+            && request.audio_mode.is_none()
+            && let Some(stored) = self
+                .db
+                .stored_profile(&velvet_db::viewer::current())
+                .await?
+        {
+            request.audio_mode = Some(stored.profile.audio_mode);
+        }
         // Episodic continuity needs the actual unit, inventory and current
         // revision. A hash alone must not grant a pin boost here.
         let active_pin =
@@ -3158,7 +3210,11 @@ impl BrainState {
         })
     }
 
-    async fn rank_gathered(&self, gathered: &GatheredResolve) -> StreamResolveResponse {
+    async fn rank_gathered(
+        &self,
+        gathered: &GatheredResolve,
+        required: (bool, bool),
+    ) -> StreamResolveResponse {
         let candidates = if gathered.candidates.is_empty() {
             Vec::new()
         } else {
@@ -3172,6 +3228,7 @@ impl BrainState {
                 &gathered.scrape_hints,
                 gathered.active_pin.as_ref(),
                 &gathered.anime_titles,
+                required,
             )
             .await
         };
@@ -3181,8 +3238,14 @@ impl BrainState {
             .first()
             .filter(|c| c.cached && c.score > 0)
             .cloned();
+        let (audio_mode, preferred_audio_lang, preferred_subtitle_lang) =
+            Self::playback_languages(&gathered.request, gathered.original_language.as_deref());
         StreamResolveResponse {
+            audio_mode: Some(audio_mode.to_owned()),
+            preferred_audio_lang,
+            preferred_subtitle_lang,
             season_plan: None,
+            auto_fallback_indices: None,
             elapsed_ms: gathered.started.elapsed().as_millis() as u64,
             auto_play,
             candidates,
@@ -3215,8 +3278,29 @@ impl BrainState {
             &empty,
             None,
             &[],
+            (false, false),
         )
         .await
+    }
+
+    /// Carry the ranking decision into both TV players. In particular a
+    /// dual-audio release alone cannot tell the player which track to start.
+    fn playback_languages(
+        request: &StreamResolveRequest,
+        original_language: Option<&str>,
+    ) -> (&'static str, Option<String>, Option<String>) {
+        use velvet_ranker::AudioMode;
+        let (room, langs) = Self::room_preferences(request, original_language, (0, false));
+        let (mode, audio) = match room.audio_mode {
+            AudioMode::Sub => ("sub", langs.original.clone()),
+            AudioMode::Dub => ("dub", Some(langs.target_audio(request.kind).to_owned())),
+            AudioMode::DualPreferred => ("dual", Some(langs.target_audio(request.kind).to_owned())),
+            AudioMode::Original => ("original", langs.audio.clone().or(langs.original.clone())),
+        };
+        let subtitle = (request.preferred_subtitle_lang.is_some()
+            || matches!(room.audio_mode, AudioMode::Sub | AudioMode::DualPreferred))
+        .then_some(langs.subtitle);
+        (mode, audio, subtitle)
     }
 
     fn room_preferences(
@@ -3280,6 +3364,7 @@ impl BrainState {
         scrape_hints: &HashMap<String, velvet_plugins::ScrapeHints>,
         active_pin: Option<&(String, Option<String>)>,
         anime_titles: &[String],
+        (require_audio, require_subtitles): (bool, bool),
     ) -> Vec<StreamCandidate> {
         use velvet_ranker::{
             CandidateSignals, CurationTier, DeviceCaps, IdentityTier, OutcomeSignal,
@@ -3577,6 +3662,25 @@ impl BrainState {
                     },
                     None => (if foreign { 0 } else { 2 }, false),
                 };
+                let lang_unfit = lang_unfit
+                    || (fact_is_specific
+                        && verified_lang.is_some_and(|vl| {
+                            vl.complete
+                                && ((require_subtitles && !vl.has_target_sub)
+                                    || (require_audio
+                                        && room.audio_mode == velvet_ranker::AudioMode::Original
+                                        && !vl.has_preferred_audio)
+                                    || (kind == MediaKind::Anime
+                                        && request.audio_mode.is_some()
+                                        && truth.as_ref().is_some_and(|facts| {
+                                            !vl.satisfies(
+                                                &langs,
+                                                room.audio_mode,
+                                                facts,
+                                                (require_audio, require_subtitles),
+                                            )
+                                        })))
+                        }));
                 let curation = match hint.and_then(|h| h.curation.as_deref()) {
                     Some("best") => CurationTier::Best,
                     Some("alt") => CurationTier::Alt,
@@ -5944,7 +6048,11 @@ mod tests {
                     )
                     .await;
                 velvet_proto::StreamResolveResponse {
+                    audio_mode: None,
+                    preferred_audio_lang: None,
+                    preferred_subtitle_lang: None,
                     season_plan: None,
+                    auto_fallback_indices: None,
                     elapsed_ms: 0,
                     auto_play: ranked.first().cloned(),
                     candidates: ranked,
@@ -6715,6 +6823,7 @@ mod tests {
                 &hints,
                 None,
                 &["Hauru no Ugoku Shiro".to_string()],
+                (false, false),
             )
             .await;
 

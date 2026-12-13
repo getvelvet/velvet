@@ -13,7 +13,7 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
         );
         CREATE TABLE IF NOT EXISTS radar_results (
             viewer_id TEXT NOT NULL, title_key TEXT NOT NULL, device_id TEXT NOT NULL, revision TEXT NOT NULL,
-            result TEXT NOT NULL, policy TEXT NOT NULL,
+            result TEXT NOT NULL, policy TEXT NOT NULL, generation INTEGER NOT NULL,
             PRIMARY KEY(viewer_id, title_key, device_id)
         );"
     ).await?;
@@ -21,7 +21,25 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
 }
 
 use crate::{VelvetDb, viewer};
-use velvet_proto::radar::{Assessment, Entry, Request, State};
+use velvet_proto::radar::{Assessment, Confidence, Entry, Request, State};
+
+/// This stays in Brain. Capture all three policies against the same facts.
+/// Older result JSON still decodes and never counts as a measured miss.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredAssessment {
+    #[serde(flatten)]
+    result: Assessment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    matching: Option<[Confidence; 3]>,
+}
+
+pub struct RadarSample {
+    pub whole_season: bool,
+    pub movie: bool,
+    pub checked_at: i64,
+    pub matching: [Confidence; 3],
+    pub complete: bool,
+}
 
 pub const MAX_PER_VIEWER: u32 = 256;
 #[derive(Clone, Debug)]
@@ -99,7 +117,7 @@ impl VelvetDb {
             .query(
                 "SELECT r.request,s.result,r.acknowledged FROM radar_requests r
              LEFT JOIN radar_results s ON r.viewer_id=s.viewer_id AND r.title_key=s.title_key
-                AND r.revision=s.revision AND s.device_id=?2 AND s.policy=?3
+                AND r.revision=s.revision AND r.generation=s.generation AND s.device_id=?2 AND s.policy=?3
              WHERE r.viewer_id=?1 ORDER BY r.rowid DESC",
                 (viewer::current(), screen, policy),
             )
@@ -119,8 +137,9 @@ impl VelvetDb {
                 },
                 Some(s) => serde_json::from_str(&s)?,
             };
-            let newly_ready =
-                assessment.state == State::Ready && row.get::<Option<i64>>(2)? == Some(0);
+            let newly_ready = assessment.state == State::Ready
+                && assessment.confidence == Confidence::Confirmed
+                && row.get::<Option<i64>>(2)? == Some(0);
             out.push(Entry {
                 request,
                 assessment,
@@ -128,6 +147,22 @@ impl VelvetDb {
             });
         }
         Ok(out)
+    }
+
+    /// Validate the private playback hint at the point of use. A publication
+    /// can race with stop, un-save, retargeting or a capability change.
+    pub async fn radar_plan_current(
+        &self,
+        key: &str,
+        revision: &str,
+        generation: i64,
+    ) -> Result<bool> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn.query(
+            "SELECT 1 FROM radar_requests WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND generation=?4",
+            (viewer::current(), key, revision, generation),
+        ).await?;
+        Ok(rows.next().await?.is_some())
     }
 
     pub async fn radar_due(&self, now: i64, limit: u32) -> Result<Vec<Monitor>> {
@@ -168,6 +203,33 @@ impl VelvetDb {
         Ok(())
     }
 
+    /// Statistics cover one current observation per title for this viewer
+    /// and TV. Neither file IDs nor viewing history enter the comparison.
+    pub async fn radar_samples(&self, screen: &str, policy: &str) -> Result<Vec<RadarSample>> {
+        let conn = self.lock_conn().await?;
+        let mut rows=conn.query(
+            "SELECT r.request,s.result FROM radar_requests r
+             JOIN radar_results s ON r.viewer_id=s.viewer_id AND r.title_key=s.title_key
+                AND r.revision=s.revision AND r.generation=s.generation AND s.device_id=?2 AND s.policy=?3
+             WHERE r.viewer_id=?1",(viewer::current(),screen,policy)).await?;
+        let mut samples = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let req: Request = serde_json::from_str(&row.get::<String>(0)?)?;
+            let stored: StoredAssessment = serde_json::from_str(&row.get::<String>(1)?)?;
+            let Some(matching) = stored.matching else {
+                continue;
+            };
+            samples.push(RadarSample {
+                whole_season: req.mode == velvet_proto::radar::Mode::Season,
+                movie: req.kind == velvet_proto::MediaKind::Movie,
+                checked_at: stored.result.checked_at,
+                matching,
+                complete: stored.result.total > 0 && stored.result.total == stored.result.found,
+            });
+        }
+        Ok(samples)
+    }
+
     /// Keep acknowledgements on refresh, even if a provider briefly goes away.
     pub async fn radar_publish(
         &self,
@@ -175,22 +237,23 @@ impl VelvetDb {
         screen: &str,
         policy: &str,
         result: &Assessment,
+        matching: Option<[Confidence; 3]>,
     ) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
         let count = conn
             .execute(
-                "INSERT INTO radar_results(viewer_id,title_key,revision,device_id,policy,result)
-            SELECT viewer_id,title_key,revision,?4,?5,?6 FROM radar_requests
+                "INSERT INTO radar_results(viewer_id,title_key,revision,device_id,policy,result,generation)
+            SELECT viewer_id,title_key,revision,?4,?5,?6,generation FROM radar_requests
             WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND generation=?7
             ON CONFLICT(viewer_id,title_key,device_id) DO UPDATE SET
-                revision=excluded.revision,policy=excluded.policy,result=excluded.result",
+                revision=excluded.revision,policy=excluded.policy,result=excluded.result,generation=excluded.generation",
                 (
                     watch.viewer.as_str(),
                     watch.key.as_str(),
                     watch.revision.as_str(),
                     screen,
                     policy,
-                    serde_json::to_string(result)?,
+                    serde_json::to_string(&StoredAssessment{result:result.clone(),matching})?,
                     watch.generation,
                 ),
             )
@@ -205,7 +268,7 @@ impl VelvetDb {
         season: Option<u16>,
         episode: Option<u16>,
         manual: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
         let mut rows = conn
             .query(
@@ -214,18 +277,35 @@ impl VelvetDb {
             )
             .await?;
         let Some(row) = rows.next().await? else {
-            return Ok(());
+            return Ok(false);
         };
         let req: Request = serde_json::from_str(&row.get::<String>(1)?)?;
         if !manual
             && (req.season.is_some_and(|s| Some(s) != season)
                 || req.episode.is_some_and(|e| Some(e) != episode))
         {
-            return Ok(());
+            return Ok(false);
         }
         let revision = row.get::<String>(0)?;
         drop(rows);
-        conn.execute("UPDATE radar_requests SET acknowledged=1 WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0 AND EXISTS (SELECT 1 FROM radar_results WHERE revision=?3 AND json_extract(result,'$.state')='ready')",(id,key,revision)).await?;
+        let changed = conn.execute("UPDATE radar_requests SET acknowledged=1 WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0 AND EXISTS (SELECT 1 FROM radar_results WHERE revision=?3 AND generation=radar_requests.generation AND json_extract(result,'$.state')='ready')",(id,key,revision)).await?;
+        Ok(changed != 0)
+    }
+
+    /// Private file hints and provider generations do not survive restart.
+    /// Check only titles that had an actionable result. Preserve backoff
+    /// for misses and preserve dismissals even when an edition changes.
+    pub async fn recheck_ready_after_restart(&self) -> Result<()> {
+        let conn = self.lock_write_conn().await?;
+        conn.execute(
+            "UPDATE radar_requests SET next_at=0, generation=generation+1
+             WHERE EXISTS (SELECT 1 FROM radar_results s
+                 WHERE s.viewer_id=radar_requests.viewer_id AND s.title_key=radar_requests.title_key
+                 AND s.revision=radar_requests.revision AND s.generation=radar_requests.generation
+                 AND json_extract(s.result,'$.state')='ready')",
+            (),
+        )
+        .await?;
         Ok(())
     }
 
@@ -272,7 +352,21 @@ mod tests {
             summary: "Ready".into(),
         };
         assert!(
-            db.radar_publish(&job, "living", "en", &result)
+            db.radar_publish(&job, "living", "en", &result, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.radar_plan_current(&key, &job.revision, job.generation)
+                .await
+                .unwrap()
+        );
+        let likely = Assessment {
+            confidence: Confidence::Likely,
+            ..result.clone()
+        };
+        assert!(
+            db.radar_publish(&job, "other", "en", &likely, None)
                 .await
                 .unwrap()
         );
@@ -293,22 +387,32 @@ mod tests {
             .unwrap();
         drop(db);
         let db = VelvetDb::open(&path).await.unwrap();
+        db.recheck_ready_after_restart().await.unwrap();
+        let renewed = db.radar_due(0, 1).await.unwrap().remove(0);
+        assert_eq!(renewed.revision, job.revision);
+        assert_eq!(renewed.generation, job.generation + 1);
+        let job = renewed;
         assert!(db.monitor_title(&key, &request).await.unwrap());
         assert!(
-            db.radar_publish(&job, "living", "en", &result)
+            db.radar_publish(&job, "living", "en", &result, None)
                 .await
                 .unwrap()
         );
         assert!(!db.radar_entries("living", "en").await.unwrap()[0].newly_ready);
         assert!(
-            db.radar_publish(&job, "bedroom", "en", &result)
+            db.radar_publish(&job, "bedroom", "en", &result, None)
                 .await
                 .unwrap()
         );
         assert!(!db.radar_entries("bedroom", "en").await.unwrap()[0].newly_ready);
         db.wake_radar(None).await.unwrap();
         assert!(
-            !db.radar_publish(&job, "bedroom", "en", &result)
+            !db.radar_plan_current(&key, &job.revision, job.generation)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.radar_publish(&job, "bedroom", "en", &result, None)
                 .await
                 .unwrap()
         );
@@ -318,7 +422,7 @@ mod tests {
         assert!(db.is_saved(&request.media_id, None));
         assert!(db.monitor_title(&key, &request).await.unwrap());
         assert!(
-            !db.radar_publish(&job, "living", "en", &result)
+            !db.radar_publish(&job, "living", "en", &result, None)
                 .await
                 .unwrap()
         );
@@ -327,7 +431,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !db.radar_publish(&fresh, "living", "en", &result)
+            !db.radar_publish(&fresh, "living", "en", &result, None)
                 .await
                 .unwrap()
         );

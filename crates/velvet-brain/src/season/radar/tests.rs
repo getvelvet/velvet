@@ -60,7 +60,7 @@ fn config(dir: &std::path::Path) -> BrainConfig {
     }
 }
 
-async fn brain() -> (tempfile::TempDir, Arc<BrainState>) {
+pub(crate) async fn brain() -> (tempfile::TempDir, Arc<BrainState>) {
     let dir = tempfile::tempdir().unwrap();
     let b = Arc::new(
         BrainState::new_with_plugin_transport(
@@ -80,7 +80,7 @@ async fn brain() -> (tempfile::TempDir, Arc<BrainState>) {
     (dir, b)
 }
 
-fn request(unit: u16) -> StreamResolveRequest {
+pub(crate) fn request(unit: u16) -> StreamResolveRequest {
     let series = unit != 0;
     StreamResolveRequest {
         media_id: if series { "series:4321" } else { "movie:4321" }.into(),
@@ -150,7 +150,7 @@ fn name(unit: u16) -> String {
     }
 }
 
-fn disk(unit: u16) -> LocalFileUpdate {
+pub(crate) fn disk(unit: u16) -> LocalFileUpdate {
     let id = u64::from(unit) + 1;
     let mut f = LocalFileUpdate {
         file: LocalFile {
@@ -190,7 +190,7 @@ fn disk(unit: u16) -> LocalFileUpdate {
     f
 }
 
-async fn publish(b: &BrainState, files: &[LocalFileUpdate]) {
+pub(crate) async fn publish(b: &BrainState, files: &[LocalFileUpdate]) {
     let library = LocalLibrary {
         library_id: "library".into(),
         root_path: b.config.local_libraries[0]
@@ -207,7 +207,7 @@ async fn publish(b: &BrainState, files: &[LocalFileUpdate]) {
     b.db.apply_local_scan(&[library], files, &[]).await.unwrap();
 }
 
-fn torrent(unit: u16, hash: &str) -> StreamCandidate {
+pub(crate) fn torrent(unit: u16, hash: &str) -> StreamCandidate {
     let filename = name(unit);
     StreamCandidate {
         id: format!("torrentio:{hash}:{unit}"),
@@ -379,6 +379,49 @@ async fn incomplete_and_contradictory_indexes_do_not_skip_the_requested_episode(
 }
 
 #[tokio::test]
+async fn comparison_freezes_the_same_evidence_and_only_issues_the_selected_hints() {
+    let (_dir, b) = brain().await;
+    let mut r = request(1);
+    let mut obs = observe(&b, &r, &[1, 2, 3], Mode::Season).await.unwrap();
+    add(&b, &mut obs, &r, HASH, &inventory(&[1, 2, 3])).await;
+    b.db.upsert_release_facts(&facts(HASH, 1, 1)).await.unwrap();
+    let (active, hints, before) = compare(&b, &obs, &r, Balanced).await.unwrap();
+    assert_eq!(active, before[1]);
+    assert!(hints.is_empty());
+    assert_eq!(
+        before.each_ref().map(|a| a.state),
+        [State::Found, State::Found, State::Ready]
+    );
+    assert_eq!(before[2].confidence, Confidence::Likely);
+    assert!(before.iter().all(|a| a.checked_at == obs.checked_at));
+    let (active, hints, same) = compare(&b, &obs, &r, Flexible).await.unwrap();
+    assert_eq!(same, before);
+    assert_eq!(active, same[2]);
+    assert!(hints.iter().map(|h| h.unit).eq([1, 2, 3]));
+
+    // One more measured sibling changes Balanced on the next check. The
+    // previously returned assessments still describe the earlier evidence.
+    b.db.upsert_release_facts(&facts(HASH, 2, 2)).await.unwrap();
+    let (active, hints, after) = compare(&b, &obs, &r, Exact).await.unwrap();
+    assert_eq!(active, after[0]);
+    assert!(hints.is_empty());
+    assert_eq!(
+        after.each_ref().map(|a| a.state),
+        [State::Found, State::Ready, State::Ready]
+    );
+    assert_eq!(before[1].state, State::Found);
+    assert_eq!(after[1].confidence, Confidence::Likely);
+    r.device_id = None;
+    let (active, hints, unassigned) = compare(&b, &obs, &r, Flexible).await.unwrap();
+    assert!(hints.is_empty());
+    assert!(
+        unassigned
+            .iter()
+            .all(|a| a == &active && a.state == State::Found)
+    );
+}
+
+#[tokio::test]
 async fn exact_needs_one_edition_balanced_can_fill_a_gap_flexible_can_change_quality() {
     let (_dir, b) = brain().await;
     let r = request(1);
@@ -396,6 +439,11 @@ async fn exact_needs_one_edition_balanced_can_fill_a_gap_flexible_can_change_qua
     check(&b, &obs, &r, Balanced, State::Found).await;
     let (a, _) = check(&b, &obs, &r, Flexible, State::Ready).await;
     assert!(a.summary.contains("varies"));
+    let (active, hints, alternatives) = compare(&b, &obs, &r, Balanced).await.unwrap();
+    assert_eq!(alternatives[2], a);
+    assert_eq!(active.state, State::Found);
+    assert!(hints.is_empty());
+    assert_eq!(alternatives[2].confidence, Confidence::Confirmed);
 }
 
 #[tokio::test]
@@ -1005,6 +1053,32 @@ async fn future_and_conflicting_episode_coordinates_never_start_discovery() {
     wrong.media_id = "series:4321".into();
     assert!(observe(&b, &wrong, &[0], Mode::Copy).await.is_err());
     assert!(observe(&b, &request(0), &[0], Mode::Season).await.is_err());
+}
+
+#[tokio::test]
+async fn a_partial_track_scan_cannot_hide_a_disputed_measured_codec() {
+    let (_dir, b) = brain().await;
+    let r = request(1);
+    let mut o = observe(&b, &r, &[1], Mode::Copy).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[1])).await;
+    b.db.upsert_release_facts(&facts(HASH, 1, 1)).await.unwrap();
+    let key = preflight::file_key(r.kind, None, Some(1), Some(1));
+    let mut partial = facts(HASH, key, 1);
+    partial.evidence = 0;
+    partial.vcodec = Some("hevc".into());
+    b.db.upsert_release_facts(&partial).await.unwrap();
+    let (_, hints, comparison) = compare(&b, &o, &r, Flexible).await.unwrap();
+    assert!(hints.is_empty());
+    assert!(comparison.iter().all(|a| a.state == State::Waiting));
+    partial.vcodec = Some("avc".into());
+    b.db.upsert_release_facts(&partial).await.unwrap();
+    let (_, hints, comparison) = compare(&b, &o, &r, Exact).await.unwrap();
+    assert_eq!(hints.len(), 1);
+    assert!(
+        comparison
+            .iter()
+            .all(|a| a.confidence == Confidence::Confirmed)
+    );
 }
 
 #[tokio::test]

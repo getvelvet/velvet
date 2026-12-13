@@ -59,6 +59,16 @@ pub struct Audience {
 }
 
 impl Audience {
+    /// Temporary name-based IDs have to fit the TV's 128-byte viewer buffer.
+    /// A permanent profile's display name is independent of its opaque ID.
+    pub fn legacy_viewer_id(name: &str) -> Option<String> {
+        if name.trim().is_empty() || name.chars().any(char::is_control) {
+            return None;
+        }
+        let id = format!("viewer:{}", name.trim().to_lowercase());
+        (id.len() <= 128).then_some(id)
+    }
+
     /// The playhead/receipt viewer id this audience writes under (`None`: nothing is saved).
     pub fn viewer_id(&self) -> Option<String> {
         match self.kind {
@@ -67,12 +77,7 @@ impl Audience {
                 if let Some(id) = self.profile_id.as_ref() {
                     return id.starts_with("profile:").then(|| id.clone());
                 }
-                let name = self
-                    .name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|n| !n.is_empty())?;
-                Some(format!("viewer:{}", name.to_lowercase()))
+                Self::legacy_viewer_id(self.name.as_deref()?)
             }
             AudienceKind::Guest => None,
         }

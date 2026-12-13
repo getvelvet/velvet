@@ -490,15 +490,18 @@ async fn fetch_history_feed_page(
             }
             Err(_) => true,
         };
+        let id = velvet_db::viewer::current();
         if (has_remainder || timed_out)
-            && let Some(job_guard) = state.try_begin_job("hydrate:history")
+            && let Some(job_guard) =
+                state.try_begin_job(&velvet_db::profiles::viewer_key(&id, "hydrate:history"))
         {
             let bg_state = state.clone();
-            tokio::spawn(async move {
+            tokio::spawn(velvet_db::viewer::scope(id, async move {
                 let _job_guard = job_guard;
                 bg_state.run_history_hydration().await;
-            });
+            }));
         }
+        state.db.stamp_saved_items(&mut items);
     }
 
     if section == "anime" {
@@ -534,6 +537,9 @@ async fn build_feed_page(
     for item in &mut items {
         item.up_next = None;
         item.progress = None;
+        item.watched = false;
+        item.print_ready = None;
+        item.saved = false;
     }
     if feed_meta(feed).1 == "anime" {
         // Popular / Trending anime open the same AniList Franchise Spine as
@@ -553,9 +559,6 @@ async fn build_feed_page(
         items = merged;
         for item in &mut items {
             item.progress = None;
-        }
-        if feed_meta(feed).1 == "anime" {
-            crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
         }
     }
     if keeps_anime_off_shelf(feed) {
@@ -641,7 +644,7 @@ fn season_activity<'a>(
 ) -> (u16, Option<u16>) {
     let watched = progress.clone().filter(|p| p.watched).count();
     let in_progress = progress
-        .filter(|p| !p.watched && p.percent > 1.0)
+        .filter(|p| velvet_db::has_resume_point(p))
         .max_by_key(|p| p.last_played)
         .and_then(|p| p.episode);
     (u16::try_from(watched).unwrap_or(u16::MAX), in_progress)
@@ -788,7 +791,7 @@ pub async fn fetch_series_detail(
     let predicted_progress = || all_progress.iter().filter(|p| p.season == Some(predicted));
     let predicted_next = predicted.checked_add(1).filter(|_| {
         predicted_progress().any(|p| p.watched)
-            && !predicted_progress().any(|p| !p.watched && p.percent > 1.0)
+            && !predicted_progress().any(velvet_db::has_resume_point)
     });
     struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
     impl<T> AbortOnDrop<T> {
@@ -1189,7 +1192,7 @@ pub(crate) fn eager_still_window(
     let last_touched = episodes.iter().rposition(|key| {
         progress
             .get(key)
-            .is_some_and(|p| p.watched || p.percent > 1.0)
+            .is_some_and(|p| p.watched || velvet_db::has_resume_point(p))
     });
     let anchor = match last_touched {
         Some(idx) => {
@@ -1239,7 +1242,7 @@ fn next_season_needed(
     let in_progress = active_episodes.iter().any(|ep| {
         ep.progress
             .as_ref()
-            .is_some_and(|p| !p.watched && p.percent > 1.0)
+            .is_some_and(velvet_db::has_resume_point)
     });
     if in_progress {
         return None;
@@ -1302,7 +1305,7 @@ fn compute_next_up(
     if let Some(ep) = active_episodes.iter().find(|ep| {
         ep.progress
             .as_ref()
-            .is_some_and(|p| !p.watched && p.percent > 1.0)
+            .is_some_and(velvet_db::has_resume_point)
     }) {
         let secs = ep.progress.as_ref().map(|p| p.position_secs).unwrap_or(0.0);
         return Some(NextUpEpisode {
@@ -1345,7 +1348,7 @@ fn compute_next_up(
             let resume = ep
                 .progress
                 .as_ref()
-                .filter(|p| !p.watched && p.percent > 1.0)
+                .filter(|p| velvet_db::has_resume_point(p))
                 .map(|p| p.position_secs);
             return Some(NextUpEpisode {
                 season: ep.season,
@@ -1360,7 +1363,7 @@ fn compute_next_up(
             .iter()
             .find(|p| p.season == Some(next_season) && p.episode == Some(1));
         let resume = progress
-            .filter(|p| !p.watched && p.percent > 1.0)
+            .filter(|p| velvet_db::has_resume_point(p))
             .map(|p| p.position_secs);
         return Some(NextUpEpisode {
             season: next_season,
@@ -2379,6 +2382,17 @@ mod tests {
         let next = compute_next_up(&eps, &[], &seasons, &[]).unwrap();
         assert_eq!((next.season, next.episode, next.is_resume), (1, 2, true));
 
+        // A named viewer imported from a pre-profile lease only has seconds.
+        let mut imported = eps;
+        let bookmark = imported[1].progress.as_mut().unwrap();
+        bookmark.duration_secs = None;
+        bookmark.percent = 0.0;
+        let next = compute_next_up(&imported, &[], &seasons, &[]).unwrap();
+        assert_eq!(
+            (next.episode, next.is_resume, next.resume_secs),
+            (2, true, 1080.0)
+        );
+
         // Watched 1 & 2 -> Next Up is episode 3
         let eps2 = vec![
             ep(1, 1, true, 100.0, 2400.0),
@@ -3019,6 +3033,14 @@ mod tests {
             resp.items[1].progress.as_ref().and_then(|p| p.episode),
             Some(3)
         );
+        let other = velvet_db::viewer::scope(
+            "profile:other".into(),
+            fetch_feed_page(&state, "trending_anime", 1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(other.items.len(), resp.items.len());
+        assert!(other.items.iter().all(|item| item.progress.is_none()));
         assert!(fetch_feed_page(&state, "trending_movies", 1).await.is_err());
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -33,6 +33,7 @@ const MAX_RANK_RETRIES: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolveKey {
+    viewer: String,
     media_id: String,
     kind: MediaKind,
     season: Option<u16>,
@@ -57,6 +58,7 @@ impl ResolveKey {
             .as_ref()
             .and_then(|s| serde_json::to_string(s).ok());
         Self {
+            viewer: velvet_db::viewer::current(),
             media_id: req.media_id.trim().to_ascii_lowercase(),
             kind: req.kind,
             season: req.season,
@@ -621,7 +623,11 @@ mod tests {
             })
             .collect::<Vec<_>>();
         StreamResolveResponse {
+            audio_mode: None,
+            preferred_audio_lang: None,
+            preferred_subtitle_lang: None,
             season_plan: None,
+            auto_fallback_indices: None,
             auto_play: candidates.first().cloned(),
             candidates,
             elapsed_ms: 420,

@@ -651,6 +651,13 @@ impl VelvetDb {
         select_by_playback(&conn, playback_id).await
     }
 
+    /// For late playback outcomes without a live lease. A deleted viewer
+    /// leaves only an opaque id, never a viewer that could be credited again.
+    pub async fn playback_retired(&self, playback_id: &str) -> Result<bool> {
+        let conn = self.lock_conn().await?;
+        Ok(retired_viewer(&conn, playback_id).await?.is_some())
+    }
+
     /// Forget retired ids past their TTL (a report that late follows the legacy rule).
     pub async fn prune_retired_playheads(&self) -> Result<u64> {
         let conn = self.lock_write_conn().await?;

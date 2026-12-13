@@ -6,7 +6,7 @@
 //! `NOTE velvet` WebVTT contract, authenticated with the TV's bearer token and
 //! bound to the owning device's active playback attempt.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,8 +41,17 @@ pub(crate) struct DirectSubEntry {
     audio_index: Option<usize>,
     duration_secs: Option<f64>,
     preferred_subtitle_lang: Option<String>,
-    subs: Mutex<SessionSubs>,
+    subtitles_off: bool,
+    inventory: Mutex<SubInventory>,
     externals_gate: tokio::sync::Mutex<()>,
+}
+
+struct SubInventory {
+    tracks: SessionSubs,
+    // Keep track ids stable when another language is requested. Reuse a
+    // completed search for the same language and never cache a timeout.
+    loaded: HashSet<String>,
+    auto_language: Option<String>,
 }
 
 #[derive(Default)]
@@ -83,6 +92,22 @@ impl DirectSubCache {
     }
 }
 
+/// Only these two endpoints can use the originating playback's viewer
+/// instead of the screen's current profile.
+pub(crate) fn is_direct_route(path: &str) -> bool {
+    let Some((id, route)) = path
+        .strip_prefix("/api/v1/streams/")
+        .and_then(|p| p.split_once('/'))
+    else {
+        return false;
+    };
+    !id.is_empty()
+        && (route == "tracks"
+            || route
+                .strip_prefix("subs/")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')))
+}
+
 pub(crate) fn routes() -> Router<Arc<BrainState>> {
     Router::new()
         .route("/api/v1/streams/{playback_id}/tracks", get(direct_tracks))
@@ -100,6 +125,8 @@ struct TracksQuery {
     start: Option<f64>,
     #[serde(default)]
     audio_index: Option<usize>,
+    #[serde(default)]
+    preferred_subtitle_lang: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,9 +149,12 @@ struct DirectTracksResponse {
 }
 
 fn authorize_source(access: Option<&ClientAccess>, source: &SourceRecord) -> Result<(), ApiError> {
-    if let Some(ClientAccess::Enrolled(EnrolledRole::Tv(device_id))) = access
-        && source.owner_device.as_deref() != Some(device_id.as_str())
-    {
+    let wrong_tv = matches!(access, Some(ClientAccess::Enrolled(EnrolledRole::Tv(device)))
+        if source.owner_device.as_ref() != Some(device));
+    let wrong_room = crate::profiles::current_device()
+        .zip(source.owner_device.as_ref())
+        .is_some_and(|(room, device)| &room != device);
+    if wrong_tv || wrong_room {
         return Err(api_error(
             StatusCode::FORBIDDEN,
             "playback does not belong to this device",
@@ -137,8 +167,10 @@ async fn get_or_init_entry(
     state: &Arc<BrainState>,
     pid: &str,
     access: Option<&ClientAccess>,
-) -> Result<Arc<DirectSubEntry>, ApiError> {
-    let source = state.watch.source(pid).ok_or_else(|| {
+    headers: &HeaderMap,
+    requested: Option<&str>,
+) -> Result<(Arc<DirectSubEntry>, Option<String>), ApiError> {
+    let mut source = state.watch.source(pid).ok_or_else(|| {
         api_error(
             StatusCode::NOT_FOUND,
             "playback source not found or expired",
@@ -156,16 +188,71 @@ async fn get_or_init_entry(
         return Err(crate::http::playback_error(ended.for_remote()));
     }
 
-    if let Some(existing) = state
+    let existing = state
         .watch
         .direct_subs()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(pid)
+        .get(pid);
+    let unavailable = |_| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "playback storage unavailable",
+        )
+    };
+    if let Some(entry) = &existing {
+        source.viewer.clone_from(&entry.source.viewer);
+    } else if let Some(lease) = state
+        .db
+        .playhead_by_playback(pid)
+        .await
+        .map_err(unavailable)?
     {
-        return Ok(existing);
+        if source.owner_device.is_some() && source.owner_device != lease.owner_device {
+            return Err(api_error(StatusCode::FORBIDDEN, "playback changed devices"));
+        }
+        source.viewer = lease.key.viewer_id;
     }
+    let current = velvet_db::viewer::current();
+    let expected = crate::profiles::profile_header(headers)?;
+    if expected
+        .as_deref()
+        .is_some_and(|id| id != source.viewer && id != current)
+        || (current != source.viewer
+            && source.viewer != velvet_db::HOUSEHOLD_VIEWER
+            && source.viewer != velvet_db::viewer::GUEST
+            && state
+                .db
+                .viewer_retired(&source.viewer)
+                .await
+                .map_err(unavailable)?)
+    {
+        return Err(api_error(StatusCode::CONFLICT, "profile_changed"));
+    }
+    // A screen that switched to another viewer must not apply that viewer's
+    // language to the old play. Original headers and legacy requests work.
+    let original = expected.map_or_else(
+        || current == source.viewer || crate::profiles::current_device().is_none(),
+        |id| id == source.viewer,
+    );
+    let preferred = requested
+        .filter(|_| original)
+        .and_then(crate::subtitles::normalize_lang_code);
+    let entry = match existing {
+        Some(entry) => entry,
+        None => {
+            velvet_db::viewer::scope(source.viewer.clone(), init_entry(state, pid, source)).await?
+        }
+    };
+    let preferred = preferred.or_else(|| entry.preferred_subtitle_lang.clone());
+    Ok((entry, preferred))
+}
 
+async fn init_entry(
+    state: &Arc<BrainState>,
+    pid: &str,
+    source: SourceRecord,
+) -> Result<Arc<DirectSubEntry>, ApiError> {
     // Refuse private/loopback upstream URLs unless private sources are explicitly permitted.
     if !state.watch.upstream_allowed(&source).await {
         return Err(api_error(
@@ -210,35 +297,23 @@ async fn get_or_init_entry(
         .and_then(|f| f.main_audio.map(|m| m.index))
         .or(source.audio_index);
     let preferred_subtitle_lang =
-        resolve_preferred_subtitle_lang(state, source.media_id.as_deref(), None, facts).await;
-
-    let mut subs = seed_embedded_subtitles(cue_index.as_deref());
-    // Local and adapter sidecars are fast and locally indexed; seed them up front.
-    // (A relayed addon stream has none.)
-    let seed_sidecars = match source.origin() {
-        SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => true,
-        SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => false,
+        match crate::subtitles::normalize_lang_code(&playback_prefs.subtitle_lang) {
+            Some(lang) => Some(lang),
+            None => {
+                resolve_preferred_subtitle_lang(
+                    state,
+                    source.media_id.as_deref(),
+                    source.media_id.as_deref().and_then(crate::parse_work_id),
+                    facts,
+                )
+                .await
+            }
+        };
+    let inventory = SubInventory {
+        tracks: seed_embedded_subtitles(cue_index.as_deref()),
+        loaded: HashSet::new(),
+        auto_language: None,
     };
-    if seed_sidecars
-        && let Some(media_id) = source.media_id.as_deref()
-        && let Some(local_subs) = crate::playhead::source_subtitles(
-            state,
-            &source,
-            media_id,
-            source.season,
-            source.episode,
-            preferred_subtitle_lang.as_deref(),
-            None,
-        )
-        .await
-    {
-        for sub in local_subs {
-            let id = subs.next_id();
-            subs.entries.push(make_external_sub_entry(id, sub, true));
-        }
-        subs.externals_loaded = true;
-    }
-
     let entry = Arc::new(DirectSubEntry {
         source,
         cue_index,
@@ -246,7 +321,8 @@ async fn get_or_init_entry(
         audio_index,
         duration_secs,
         preferred_subtitle_lang,
-        subs: Mutex::new(subs),
+        subtitles_off: playback_prefs.subtitle_default == "off",
+        inventory: Mutex::new(inventory),
         externals_gate: tokio::sync::Mutex::new(()),
     });
 
@@ -266,57 +342,58 @@ async fn ensure_externals(
     state: &Arc<BrainState>,
     entry: &Arc<DirectSubEntry>,
     peer: Option<std::net::IpAddr>,
+    pref: Option<&str>,
+    sidecars: bool,
 ) {
-    if entry
-        .subs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .externals_loaded
-    {
-        return;
-    }
     let _guard = entry.externals_gate.lock().await;
+    let lang = pref.unwrap_or("en");
     if entry
-        .subs
+        .inventory
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .externals_loaded
+        .loaded
+        .contains(lang)
     {
         return;
     }
-    let Some(media_id) = entry.source.media_id.as_deref().filter(|m| !m.is_empty()) else {
-        entry
-            .subs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .externals_loaded = true;
-        return;
+    let found = match entry.source.media_id.as_deref().filter(|m| !m.is_empty()) {
+        None => Vec::new(),
+        Some(media_id) => {
+            let res = tokio::time::timeout(
+                EXTERNALS_TIMEOUT,
+                velvet_db::viewer::scope(
+                    entry.source.viewer.clone(),
+                    crate::playhead::source_subtitles(
+                        state,
+                        &entry.source,
+                        media_id,
+                        entry.source.season,
+                        entry.source.episode,
+                        pref,
+                        peer,
+                    ),
+                ),
+            )
+            .await;
+            let Ok(Some(mut found)) = res else {
+                return;
+            };
+            sort_subtitles(&mut found, pref);
+            found
+        }
     };
-    let pref = entry.preferred_subtitle_lang.as_deref();
-    let res = tokio::time::timeout(
-        EXTERNALS_TIMEOUT,
-        crate::playhead::source_subtitles(
-            state,
-            &entry.source,
-            media_id,
-            entry.source.season,
-            entry.source.episode,
-            pref,
-            peer,
-        ),
-    )
-    .await;
-    // Never cache a transient error or timeout as permanently empty.
-    let Ok(Some(mut found)) = res else {
-        return;
-    };
-    sort_subtitles(&mut found, pref);
-    let mut subs = entry.subs.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inventory = entry.inventory.lock().unwrap_or_else(|e| e.into_inner());
+    let subs = &mut inventory.tracks;
     for sub in found {
+        if subs.entries.iter().any(|e| matches!(&e.kind, SessionSubKind::External(other)
+            if other.provider == sub.provider && other.id == sub.id && other.language == sub.language)) {
+            continue;
+        }
         let id = subs.next_id();
-        subs.entries.push(make_external_sub_entry(id, sub, false));
+        subs.entries
+            .push(make_external_sub_entry(id, sub, sidecars));
     }
-    subs.externals_loaded = true;
+    inventory.loaded.insert(lang.to_owned());
 }
 
 async fn direct_tracks(
@@ -331,38 +408,48 @@ async fn direct_tracks(
     if pid.is_empty() || pid.len() > 128 {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid playback_id"));
     }
-    let entry = get_or_init_entry(&state, pid, access.as_ref().map(|Extension(a)| a)).await?;
-    if query.externals == Some(1) {
+    let (entry, preferred) = get_or_init_entry(
+        &state,
+        pid,
+        access.as_ref().map(|Extension(a)| a),
+        &headers,
+        query.preferred_subtitle_lang.as_deref(),
+    )
+    .await?;
+    // Local and adapter sidecars are indexed and can be offered immediately.
+    let sidecars = matches!(
+        entry.source.origin(),
+        SourceOrigin::Local(_) | SourceOrigin::Adapter { .. }
+    );
+    if sidecars || query.externals == Some(1) {
         let peer = crate::http::direct_lan_sync_peer(&state, connect.as_ref(), &headers);
-        ensure_externals(&state, &entry, peer).await;
+        ensure_externals(&state, &entry, peer, preferred.as_deref(), sidecars).await;
     }
 
     let selected_audio_idx = query.audio_index.or(entry.audio_index);
-    let selected_audio_lang = selected_audio_idx
-        .and_then(|idx| entry.audio_tracks.iter().find(|t| t.index == idx))
-        .and_then(|t| t.lang.as_deref())
-        .and_then(crate::subtitles::normalize_lang_code);
-
     let (subtitles, auto_subtitle, externals_pending, auto_embedded_slot) = {
-        let mut subs = entry.subs.lock().unwrap_or_else(|e| e.into_inner());
-        let effective_pref = match selected_audio_lang.as_deref() {
-            Some("en") => None,
-            Some(_) => Some("en"),
-            None => entry.preferred_subtitle_lang.as_deref(),
-        };
-        let computed = compute_auto_subtitle(
-            &subs.entries,
-            &entry.audio_tracks,
-            selected_audio_idx,
-            effective_pref,
-        );
+        let mut inventory = entry.inventory.lock().unwrap_or_else(|e| e.into_inner());
+        let effective_pref = preferred.as_deref();
+        let pending = !inventory.loaded.contains(effective_pref.unwrap_or("en"));
+        if inventory.auto_language != preferred {
+            inventory.auto_language.clone_from(&preferred);
+            inventory.tracks.last_auto = None;
+        }
+        let subs = &mut inventory.tracks;
         let picked = match subs.last_auto {
+            _ if entry.subtitles_off => None,
             Some((prev_audio, Some(prev_id)))
                 if prev_audio == selected_audio_idx && subs.by_id(prev_id).is_some() =>
             {
                 Some(prev_id)
             }
             _ => {
+                let computed = compute_auto_subtitle(
+                    &subs.entries,
+                    &entry.audio_tracks,
+                    selected_audio_idx,
+                    effective_pref,
+                );
                 subs.last_auto = Some((selected_audio_idx, computed));
                 computed
             }
@@ -377,7 +464,7 @@ async fn direct_tracks(
             Some(SessionSubKind::Embedded { track_slot, .. }) => Some(*track_slot),
             _ => None,
         });
-        (ordered, picked, !subs.externals_loaded, auto_slot)
+        (ordered, picked, pending, auto_slot)
     };
 
     // Prewarm the first 60 s window around `start` for an auto-selected embedded track.
@@ -409,7 +496,7 @@ async fn direct_tracks(
         auto_subtitle,
         audio_tracks: entry.audio_tracks.clone(),
         audio_index: selected_audio_idx,
-        preferred_subtitle_lang: entry.preferred_subtitle_lang.clone(),
+        preferred_subtitle_lang: preferred,
         externals_pending,
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
@@ -438,10 +525,33 @@ async fn direct_subtitle_vtt(
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid from timestamp"));
     }
 
-    let entry = get_or_init_entry(&state, pid, access.as_ref().map(|Extension(a)| a)).await?;
+    let (entry, preferred) = get_or_init_entry(
+        &state,
+        pid,
+        access.as_ref().map(|Extension(a)| a),
+        &headers,
+        None,
+    )
+    .await?;
+
+    // A player may reload an existing sidecar URL after the track cache
+    // was evicted, without first requesting a fresh manifest.
+    if matches!(
+        entry.source.origin(),
+        SourceOrigin::Local(_) | SourceOrigin::Adapter { .. }
+    ) && entry
+        .inventory
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .loaded
+        .is_empty()
+    {
+        ensure_externals(&state, &entry, None, preferred.as_deref(), true).await;
+    }
 
     let (picked, siblings) = {
-        let subs = entry.subs.lock().unwrap_or_else(|e| e.into_inner());
+        let inventory = entry.inventory.lock().unwrap_or_else(|e| e.into_inner());
+        let subs = &inventory.tracks;
         let Some(picked) = subs.by_id(id).cloned() else {
             return Err(api_error(StatusCode::NOT_FOUND, "subtitle track not found"));
         };

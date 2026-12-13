@@ -906,6 +906,7 @@ impl BrainState {
                 // A newly matched file can also change a cached remote-only
                 // result. Retire hits and make overlapping flights gather again.
                 self.prefetch.clear_resolve_cache();
+                self.refresh_radar(None).await;
             }
             phases.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
             for (id, entry) in prepared.scanned_caches {
@@ -995,6 +996,7 @@ impl BrainState {
             .publish(next, &plan.revoke);
         if !plan.revoke.is_empty() {
             self.prefetch.clear_resolve_cache();
+            self.refresh_radar(None).await;
         }
         {
             let mut issues = self.local.root_issues.lock().expect("local root issues");

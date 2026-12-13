@@ -133,6 +133,8 @@ pub(crate) struct HttpSource<'a> {
 /// A source the brain resolved itself for playback.
 #[derive(Clone)]
 pub struct SourceRecord {
+    /// Captured at resolution. Older TVs can omit a playback id on Catch.
+    pub(crate) viewer: String,
     /// The `playback_id` of the play that resolved it.
     pub source_id: String,
     origin: SourceOrigin,
@@ -211,6 +213,7 @@ impl SourceRecord {
         media: (Option<String>, Option<u16>, Option<u16>),
     ) -> Self {
         Self {
+            viewer: velvet_db::viewer::current(),
             source_id,
             origin,
             filename,
@@ -331,6 +334,8 @@ pub struct SessionMeta {
     pub from_playback_id: Option<String>,
     pub duration_secs: Option<f64>,
     pub preferred_subtitle_lang: Option<String>,
+    /// A deliberate Off survives a catch, even with foreign audio.
+    pub subtitles_off: bool,
     /// The lease the catch was planned (and committed) against: the first claim takes the
     /// playhead only while it is still that one.
     pub expected_lease: Option<velvet_db::LeaseExpectation>,
@@ -1182,6 +1187,7 @@ impl Session {
                 &q,
             );
             let auto = match subs.last_auto {
+                _ if self.meta.subtitles_off => None,
                 Some((prev_audio, Some(prev_id)))
                     if prev_audio == audio_index && subs.by_id(prev_id).is_some() =>
                 {
@@ -1333,6 +1339,7 @@ impl SubWindowCache {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CandidateCacheKey {
+    viewer: String,
     stream_id: String,
     title_key: String,
     season: Option<u16>,
@@ -1411,6 +1418,15 @@ impl Drop for StartKeyGuard {
     }
 }
 
+// A Guest has no durable playhead. For an old TV that omits *both* ids on
+// progress we can also locate a recent play by a peer + title-unit digest.
+// No profile name, media id or Guest history is retained here.
+struct RecentPlay {
+    at: Instant,
+    guest: bool,
+    legacy_tv: Option<(String, String)>, // (digest, device)
+}
+
 pub struct WatchService {
     root: PathBuf,
     /// [`STARTUP_DEADLINE`], and [`ADDON_STARTUP_DEADLINE`] for a relayed
@@ -1419,6 +1435,7 @@ pub struct WatchService {
     /// Flipped once at shutdown: relays end, idle reaping stops.
     stopping: tokio::sync::watch::Sender<bool>,
     sources: Mutex<HashMap<String, SourceRecord>>,
+    recent_plays: Mutex<HashMap<String, RecentPlay>>,
     probed: Mutex<HashMap<String, Arc<ProbedSource>>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     candidates: Mutex<HashMap<CandidateCacheKey, ResolvedCandidateEntry>>,
@@ -1450,6 +1467,7 @@ impl WatchService {
             startup_deadline: Mutex::new((STARTUP_DEADLINE, ADDON_STARTUP_DEADLINE)),
             stopping: tokio::sync::watch::channel(false).0,
             sources: Mutex::new(HashMap::new()),
+            recent_plays: Mutex::new(HashMap::new()),
             probed: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
@@ -1712,9 +1730,66 @@ impl WatchService {
         let _ = self.ffmpeg.set(info);
     }
 
-    pub fn remember_source(&self, record: SourceRecord) {
+    pub(crate) fn remember_play(&self, id: &str, guest: bool, legacy_tv: Option<(String, String)>) {
+        if !guest && legacy_tv.is_none() {
+            return;
+        }
+        let mut plays = self.recent_plays.lock().unwrap();
+        plays.retain(|_, play| play.at.elapsed() < SOURCE_TTL);
+        if plays.len() >= MAX_SOURCES
+            && let Some(oldest) = plays
+                .iter()
+                .min_by_key(|(_, play)| play.at)
+                .map(|(id, _)| id.clone())
+        {
+            plays.remove(&oldest);
+        }
+        plays.insert(
+            id.to_owned(),
+            RecentPlay {
+                at: Instant::now(),
+                guest,
+                legacy_tv,
+            },
+        );
+    }
+
+    pub(crate) fn guest_play(&self, id: &str) -> bool {
+        self.recent_plays
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|play| play.guest && play.at.elapsed() < SOURCE_TTL)
+    }
+
+    /// The digest alone never confers ownership. The caller still validates
+    /// the recovered playback id and device against the live lease.
+    pub(crate) fn legacy_tv_play(
+        &self,
+        digest: &str,
+    ) -> Result<Option<(String, String)>, &'static str> {
+        let plays = self.recent_plays.lock().unwrap();
+        let mut matching = plays.iter().filter_map(|(id, play)| {
+            let (key, device) = play.legacy_tv.as_ref()?;
+            (key == digest && play.at.elapsed() < SOURCE_TTL).then_some((id, device))
+        });
+        let first = matching.next();
+        if matching.next().is_some() {
+            // Multiple plays of this unit from the same peer. Choosing the
+            // latest would credit a late packet to the wrong viewer.
+            return Err("profile_changed");
+        }
+        Ok(first.map(|(id, tv)| (id.clone(), tv.clone())))
+    }
+
+    pub fn remember_source(&self, mut record: SourceRecord) {
         let mut sources = self.sources.lock().unwrap();
         sources.retain(|_, s| s.registered.elapsed() < SOURCE_TTL);
+        // Enriching a play's source details must not change who started it.
+        if let Some(existing) = sources.get(&record.source_id) {
+            record.viewer.clone_from(&existing.viewer);
+            record.owner_device.clone_from(&existing.owner_device);
+        }
         if sources.len() >= MAX_SOURCES
             && let Some(oldest) = sources
                 .iter()
@@ -1753,8 +1828,10 @@ impl WatchService {
 
     /// The newest remembered source for a title unit (an older TV that reports no
     /// `playback_id` in its state).
-    pub fn source_for_media(
+    pub(crate) fn source_for_media(
         &self,
+        viewer: &str,
+        device: &str,
         title_key: &str,
         season: Option<u16>,
         episode: Option<u16>,
@@ -1764,6 +1841,7 @@ impl WatchService {
             .unwrap()
             .values()
             .filter(|s| s.registered.elapsed() < SOURCE_TTL)
+            .filter(|s| s.viewer == viewer && s.owner_device.as_deref().is_none_or(|d| d == device))
             .filter(|s| {
                 s.media_id
                     .as_deref()
@@ -1780,6 +1858,7 @@ impl WatchService {
     /// Other remembered prints of the same title unit (sibling candidates).
     pub fn sources_for_unit(
         &self,
+        viewer: &str,
         title_key: &str,
         season: Option<u16>,
         episode: Option<u16>,
@@ -1788,6 +1867,7 @@ impl WatchService {
             .lock()
             .unwrap()
             .values()
+            .filter(|s| s.viewer == viewer && s.registered.elapsed() < SOURCE_TTL)
             .filter(|s| {
                 s.media_id
                     .as_deref()
@@ -1843,6 +1923,7 @@ impl WatchService {
                 continue;
             }
             let key = CandidateCacheKey {
+                viewer: velvet_db::viewer::current(),
                 stream_id: candidate.id.clone(),
                 title_key: title_key.clone(),
                 season,
@@ -1884,13 +1965,26 @@ impl WatchService {
         let cache = self.candidates.lock().unwrap();
         for &(media_id, season, episode) in targets {
             let key = CandidateCacheKey {
+                viewer: velvet_db::viewer::current(),
                 stream_id: stream_id.to_string(),
                 title_key: velvet_db::canonical_history_key(media_id),
                 season,
                 episode,
             };
-            if let Some(entry) = cache.get(&key)
-                && now.duration_since(entry.recorded) < CANDIDATE_TTL
+            // Before room contexts, standalone phones resolved a public
+            // candidate as Everyone and chose Guest only when starting it.
+            // Never borrow a named profile's queue or a TV's session here.
+            let legacy = key.viewer == velvet_proto::profiles::GUEST
+                && crate::profiles::current_device().is_none();
+            if let Some(entry) = cache.get(&key).or_else(|| {
+                if !legacy {
+                    return None;
+                }
+                cache.get(&CandidateCacheKey {
+                    viewer: velvet_db::HOUSEHOLD_VIEWER.into(),
+                    ..key
+                })
+            }) && now.duration_since(entry.recorded) < CANDIDATE_TTL
             {
                 return Some(entry.clone());
             }
@@ -2046,6 +2140,9 @@ impl WatchService {
             debrid_lease: Mutex::new(new.debrid_lease.map(Arc::new)),
             addon_hold: Mutex::new(new.addon_hold),
         });
+        if session.meta.audience.viewer_id().is_none() {
+            self.remember_play(&session.playback_id, true, None);
+        }
         let evicted = {
             let mut sessions = self.sessions.lock().unwrap();
             let evict = if sessions.len() >= MAX_SESSIONS {

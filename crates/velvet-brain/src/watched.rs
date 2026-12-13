@@ -13,14 +13,15 @@
 //!   `tv:` ids, an anime work's aired units for `al:` / `work:` ids (or any id
 //!   carrying `work_id`). A season unmark without a list clears every stored
 //!   row of that season.
-//! * Every change is broadcast as `watch_progress` to every connected screen
-//!   (TVs and phones); unmarking a whole title also sends `history_removed`
+//! * Changes go to the viewer's TVs and connected phones as `watch_progress`.
+//!   Unmarking a whole title also sends `history_removed`
 //!   so a TV drops its local Continue Watching copy.
 
 use std::sync::Arc;
 
 use chrono::{NaiveDate, Utc};
 use serde_json::json;
+use velvet_db::viewer;
 use velvet_proto::works::{EntityKind, WorkStatus};
 use velvet_proto::{
     MarkWatchedRequest, MarkWatchedResponse, MediaKind, WatchProgress, WatchedScope,
@@ -57,6 +58,9 @@ pub(crate) async fn mark(
     state: &Arc<BrainState>,
     request: MarkWatchedRequest,
 ) -> Result<MarkWatchedResponse, WatchedError> {
+    if viewer::current() == viewer::GUEST {
+        return Err(bad("Guest doesn't save watched status"));
+    }
     let media_id = request.media_id.trim().to_string();
     if media_id.is_empty() {
         return Err(bad("media_id must not be empty"));
@@ -108,9 +112,9 @@ pub(crate) async fn mark(
         )
         .await?
     };
-    // Non-blocking opt-in outbound watched-state sync to Jellyfin/Plex adapters.
+    // The linked Jellyfin/Plex account belongs to Everyone.
     // Enqueue as one batch job so a full-season mark never overflows the scrobble queue.
-    if !units.is_empty() {
+    if !units.is_empty() && viewer::current() == velvet_db::HOUSEHOLD_VIEWER {
         let items = units
             .iter()
             .map(|&(season, episode)| (media_id.clone(), request.kind, season, episode))
@@ -394,11 +398,13 @@ async fn unmark_units(
     })
 }
 
-/// `watch_progress` to every connected screen (TVs and phones alike).
+/// Keep phones in sync as well as TVs showing this viewer.
 fn broadcast_progress(state: &BrainState, progress: &WatchProgress) {
-    state
-        .hub
-        .broadcast_raw(json!({ "type": "watch_progress", "progress": progress }).to_string());
+    state.hub.send_personal(
+        json!({ "type": "watch_progress", "progress": progress }),
+        true,
+        &viewer::current(),
+    );
 }
 
 /// Scoped invalidation so other phones and TVs refresh season lists, Up Next,
@@ -415,7 +421,7 @@ fn broadcast_watched_changed(
     episode: Option<u16>,
     updated: usize,
 ) {
-    state.hub.broadcast_raw(
+    state.hub.send_personal(
         json!({
             "type": "watched_changed",
             "media_id": media_id,
@@ -426,8 +432,9 @@ fn broadcast_watched_changed(
             "season": season,
             "episode": episode,
             "updated": updated,
-        })
-        .to_string(),
+        }),
+        true,
+        &viewer::current(),
     );
 }
 
@@ -445,15 +452,17 @@ async fn after_write(state: &Arc<BrainState>, newest: &WatchProgress) {
             });
         }
     }
+    let id = viewer::current();
     if state.has_secret("tmdb")
-        && let Some(job_guard) = state.try_begin_job("watched:hydrate")
+        && let Some(job_guard) =
+            state.try_begin_job(&velvet_db::profiles::viewer_key(&id, "watched:hydrate"))
     {
         let state = state.clone();
-        tokio::spawn(async move {
+        tokio::spawn(viewer::scope(id, async move {
             let _job_guard = job_guard;
             state.hydrate_continue_watching_metadata().await;
             state.hydrate_history_metadata().await;
-        });
+        }));
     }
 }
 
@@ -550,6 +559,60 @@ mod tests {
             .collect();
         rows.sort_unstable();
         rows
+    }
+
+    #[tokio::test]
+    async fn manual_marks_and_work_units_belong_to_one_viewer() {
+        let (_base, state, _root) = server(false, false).await;
+        let (_, mut phone) = state.hub.connect().unwrap();
+        let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "One Cour");
+        cour.episode_count = Some(2);
+        cour.status = Some(WorkStatus::Finished);
+        let work = state.db.create_work(&cour).await.unwrap();
+        let media = format!("work:{work}");
+        let request = || {
+            serde_json::from_value(json!({
+            "media_id": media, "kind": "anime", "watched": true, "scope": "season", "work_id": work
+        })).unwrap()
+        };
+        let viewer_id = "profile:sam";
+        viewer::scope(viewer_id.into(), async {
+            assert_eq!(mark(&state, request()).await.unwrap().updated, 2);
+            let page = crate::anime::fetch_work_units(&state, work, 1, 10)
+                .await
+                .unwrap();
+            assert_eq!(page.units.len(), 2);
+            assert!(
+                page.units
+                    .iter()
+                    .all(|u| u.progress.as_ref().is_some_and(|p| p.watched))
+            );
+        })
+        .await;
+        for kind in ["watch_progress", "watched_changed"] {
+            loop {
+                let message = tokio::time::timeout(std::time::Duration::from_secs(2), phone.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let event: Value = serde_json::from_str(&message).unwrap();
+                if event["type"] == "device_list" {
+                    continue;
+                }
+                assert_eq!(event["type"], kind);
+                assert_eq!(event["viewer_id"], viewer_id);
+                break;
+            }
+        }
+        assert!(matches!(
+            viewer::scope(viewer::GUEST.into(), mark(&state, request())).await,
+            Err(WatchedError::BadRequest(_))
+        ));
+        assert!(state.db.title_watch_progress(&media).is_empty());
+        let page = crate::anime::fetch_work_units(&state, work, 1, 10)
+            .await
+            .unwrap();
+        assert!(page.units.iter().all(|u| u.progress.is_none()));
     }
 
     #[tokio::test]

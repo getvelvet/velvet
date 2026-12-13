@@ -17,6 +17,12 @@ use velvet_ranker::{
 use super::{BrainState, File, Hint, Observation, Origin, inventory, preflight, select};
 use crate::subtitles::normalize_lang_code;
 
+const POLICIES: [SourceMatching; 3] = [
+    SourceMatching::Exact,
+    SourceMatching::Balanced,
+    SourceMatching::Flexible,
+];
+
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) struct Quality {
     pub height: u16,
@@ -30,13 +36,14 @@ pub(super) struct Fit<'a> {
     pub quality: Quality,
     pub confidence: Confidence,
     codec: Option<TruthCodec>,
+    measured_picture: bool,
     // Only measured, complete tracks can corroborate other files in the
     // same edition. A sidecar is local to its own unit.
     corroborates: bool,
     can_infer: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub(super) struct Blocked {
     pub tracks: bool,
     pub playback: bool,
@@ -46,29 +53,13 @@ struct Viewer {
     caps: DeviceCaps,
     room: RoomPrefs,
     langs: preflight::TrackLanguages,
-    explicit_sub: bool,
+    required: (bool, bool),
     title_tokens: HashSet<String>,
 }
 
 impl Viewer {
     fn accepts(&self, truth: &ContainerTruth, tracks: preflight::VerifiedLanguage) -> bool {
-        let native = self.langs.original.as_deref();
-        let original = native.is_none() || tracks.has_original_audio;
-        if self.explicit_sub && !tracks.has_target_sub {
-            return false;
-        }
-        match self.room.audio_mode {
-            AudioMode::Dub => truth.has_target_audio,
-            AudioMode::Sub => original && tracks.has_target_sub,
-            AudioMode::DualPreferred => {
-                truth.has_target_audio || (tracks.has_original_audio && tracks.has_target_sub)
-            }
-            AudioMode::Original if self.langs.audio.is_some() => tracks.has_preferred_audio,
-            AudioMode::Original if native.is_some() => {
-                original && (native == Some(&self.langs.subtitle) || tracks.has_target_sub)
-            }
-            AudioMode::Original => tracks.has_understood_audio || tracks.has_target_sub,
-        }
+        tracks.satisfies(&self.langs, self.room.audio_mode, truth, self.required)
     }
 }
 
@@ -112,9 +103,8 @@ fn score<'a>(
     viewer: &Viewer,
     fact: Option<&ReleaseFactsRow>,
     outcome: OutcomeSignal,
-    matching: SourceMatching,
     blocked: &mut Blocked,
-) -> Option<Fit<'a>> {
+) -> Option<[Fit<'a>; 3]> {
     let name = &file.hint.path;
     let hint = file.hints.as_deref();
     let mut signals = CandidateSignals {
@@ -224,31 +214,31 @@ fn score<'a>(
             viewer.langs.original.as_deref(),
             &viewer.title_tokens,
         );
-    let confidence = if confirmed_tracks && measured {
-        Confidence::Confirmed
-    } else if !foreign
-        && matching != SourceMatching::Exact
-        && ((measured
-            && tracks_fit
-            && fact.is_some_and(|f| f.evidence & preflight::EVIDENCE_TRACKS_COMPLETE == 0))
-            || (matching == SourceMatching::Flexible
-                && codec.is_some()
-                && quality.height != 0
-                && (confirmed_tracks || (measured && hinted_sub))))
-    {
-        Confidence::Likely
-    } else {
-        Confidence::Unknown
-    };
-    Some(Fit {
+    // Rank and decode each measured row once. Only the confidence permitted
+    // by each policy varies. No later play or other policy is evidence.
+    let partial_tracks = measured
+        && tracks_fit
+        && fact.is_some_and(|f| f.evidence & preflight::EVIDENCE_TRACKS_COMPLETE == 0);
+    let partial_picture_or_sub =
+        codec.is_some() && quality.height != 0 && (confirmed_tracks || (measured && hinted_sub));
+    Some(POLICIES.map(|policy| Fit {
         file,
         score: scored.key,
         quality,
-        confidence,
+        confidence: if confirmed_tracks && measured {
+            Confidence::Confirmed
+        } else if foreign || policy == SourceMatching::Exact {
+            Confidence::Unknown
+        } else if partial_tracks || (policy == SourceMatching::Flexible && partial_picture_or_sub) {
+            Confidence::Likely
+        } else {
+            Confidence::Unknown
+        },
         codec,
+        measured_picture: measured,
         corroborates: corroborates && measured,
         can_infer: can_infer && !foreign,
-    })
+    }))
 }
 
 fn corroborate(
@@ -304,13 +294,18 @@ pub(super) async fn assess(
     obs: &Observation,
     request: &StreamResolveRequest,
     matching: SourceMatching,
-) -> Result<(Assessment, Vec<Hint>)> {
+) -> Result<(Assessment, Vec<Hint>, [Assessment; 3])> {
     let device = match request.device_id.as_deref().filter(|s| !s.is_empty()) {
         Some(id) => state.db.get_device(id).await?,
         None => None,
     };
     let Some(device) = device.filter(|d| d.device_class.is_tv()) else {
-        return Ok(select::no_tv(obs));
+        let (assessment, hints) = select::no_tv(obs);
+        return Ok((
+            assessment.clone(),
+            hints,
+            POLICIES.map(|_| assessment.clone()),
+        ));
     };
     let device = state.effective_device_profile(device).await?;
     let duration = if request.kind == MediaKind::Movie {
@@ -337,7 +332,10 @@ pub(super) async fn assess(
         caps: DeviceCaps::from(&device),
         room,
         langs,
-        explicit_sub: request.preferred_subtitle_lang.is_some(),
+        required: (
+            request.preferred_audio_lang.is_some(),
+            request.preferred_subtitle_lang.is_some(),
+        ),
         title_tokens: crate::release_tokens(&request.title).collect(),
     };
     let keys: Vec<_> = obs.files.iter().flat_map(|f| f.keys(request)).collect();
@@ -349,7 +347,7 @@ pub(super) async fn assess(
     };
     let mut defects = HashMap::new();
     let mut disputed = HashSet::new();
-    let mut rows = Vec::new();
+    let mut rows = POLICIES.map(|_| Vec::with_capacity(obs.files.len()));
     let mut blocked = Blocked::default();
     for f in &obs.files {
         if let Some(work) = obs.work
@@ -378,7 +376,7 @@ pub(super) async fn assess(
         };
         // An explicitly indexed probe and a uniquely sized episode probe
         // can both refer to this file. A veto from either must survive.
-        let mut rate = |row| score(f, request, &viewer, row, outcome, matching, &mut blocked);
+        let mut rate = |row| score(f, request, &viewer, row, outcome, &mut blocked);
         let Some(mut fit) = rate(direct.or(alternate)) else {
             disputed.insert(&f.edition);
             continue;
@@ -388,22 +386,48 @@ pub(super) async fn assess(
                 disputed.insert(&f.edition);
                 continue;
             };
-            if fit.confidence == Confidence::Confirmed
-                && other.confidence == Confidence::Confirmed
-                && (fit.codec != other.codec || fit.quality != other.quality)
+            // A partial track scan is still hard evidence about a measured
+            // picture. Neither file key can overrule a conflicting probe.
+            let (a, b) = (&fit[0], &other[0]);
+            if a.measured_picture
+                && b.measured_picture
+                && (a.codec != b.codec
+                    || a.quality.height != b.quality.height
+                    || (a.confidence == Confidence::Confirmed
+                        && b.confidence == Confidence::Confirmed
+                        && a.quality != b.quality))
             {
                 blocked.playback = true;
                 disputed.insert(&f.edition);
                 continue;
             }
-            if other.confidence > fit.confidence {
-                fit = other;
-            } else {
-                fit.can_infer &= other.can_infer;
+            for (fit, other) in fit.iter_mut().zip(other) {
+                if other.confidence > fit.confidence {
+                    *fit = other;
+                } else {
+                    fit.can_infer &= other.can_infer;
+                }
             }
         }
-        rows.push(fit);
+        for (rows, fit) in rows.iter_mut().zip(fit) {
+            rows.push(fit);
+        }
     }
-    corroborate(&mut rows, matching, &disputed);
-    Ok(select::choose(obs, &rows, matching, blocked))
+    let mut hints = Vec::new();
+    let selected = match matching {
+        SourceMatching::Exact => 0,
+        SourceMatching::Balanced => 1,
+        SourceMatching::Flexible => 2,
+    };
+    let comparison = std::array::from_fn(|i| {
+        // Corroboration mutates its own rows. Inferences from Flexible must
+        // never be mistaken for independent observations by Balanced.
+        corroborate(&mut rows[i], POLICIES[i], &disputed);
+        let (assessment, plan) = select::choose(obs, &rows[i], POLICIES[i], blocked, i == selected);
+        if i == selected {
+            hints = plan;
+        }
+        assessment
+    });
+    Ok((comparison[selected].clone(), hints, comparison))
 }

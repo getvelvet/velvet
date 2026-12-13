@@ -49,6 +49,7 @@ const PICKER_WAIT: Duration = Duration::from_millis(650);
 
 #[derive(Debug)]
 pub(crate) struct Context {
+    viewer: String,
     kind: MediaKind,
     device: Option<String>,
     caps: DeviceCaps,
@@ -56,11 +57,15 @@ pub(crate) struct Context {
     inherited_mode: Option<(i64, Option<String>)>,
     room: RoomPrefs,
     langs: preflight::TrackLanguages,
+    required: (bool, bool),
     scrape_coords: (Option<u16>, Option<u16>),
 }
 
 impl Context {
-    pub(super) fn for_rank(gathered: &GatheredResolve) -> Option<Arc<Self>> {
+    pub(super) fn for_rank(
+        gathered: &GatheredResolve,
+        required: (bool, bool),
+    ) -> Option<Arc<Self>> {
         let req = &gathered.request;
         // Watch Here has its own resolver. A remembered-file claim is only
         // appropriate on TVs that can confirm the exact selection.
@@ -73,6 +78,7 @@ impl Context {
             gathered.duration,
         );
         Some(Arc::new(Self {
+            viewer: velvet_db::viewer::current(),
             kind: req.kind,
             device: req.device_id.clone(),
             caps: DeviceCaps::from(&gathered.device),
@@ -82,11 +88,15 @@ impl Context {
                 .map(|id| (id, req.audio_mode.clone())),
             room,
             langs,
+            required,
             scrape_coords: gathered.scrape_coords,
         }))
     }
 
     async fn current(&self, state: &BrainState) -> bool {
+        if self.viewer != velvet_db::viewer::current() {
+            return false;
+        }
         if let Some(id) = &self.device {
             let Ok(Some(profile)) = state.db.get_device(id).await else {
                 return false;

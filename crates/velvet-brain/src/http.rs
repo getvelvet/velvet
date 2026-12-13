@@ -139,6 +139,8 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             admin::SETUP_HEADER,
+            header::HeaderName::from_static("x-velvet-device"),
+            header::HeaderName::from_static("x-velvet-profile"),
         ]);
     // The phone remote shell is public static content (auth-exempt): served
     // outside CORS, compressed, from an in-memory cache with ETags.
@@ -233,8 +235,10 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/system/update", get(system_update))
         .merge(crate::plans::routes())
         .merge(crate::household::routes())
+        .merge(crate::profiles::routes())
+        .merge(crate::radar::routes())
         .merge(crate::wrestling::routes())
-        .merge(crate::watch::routes::control_routes())
+        .merge(crate::watch::routes::control_routes(state.clone()))
         .merge(crate::watch::direct_subs::routes())
         .merge(crate::local::stream::control_routes())
         .merge(crate::pins::routes())
@@ -247,6 +251,10 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .method_not_allowed_fallback(|| async {
             api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         })
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::profiles::scoped,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(cors)
         .merge(remote)
@@ -827,6 +835,11 @@ async fn pairing_exchange(
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct HomeCacheKey {
+    radar_epoch: u64,
+    minute: i64,
+    provider_generation: u64,
+    viewer: String,
+    device: Option<String>,
     revision: velvet_db::CommittedRevision,
     air_revision: u64,
     date: chrono::NaiveDate,
@@ -854,6 +867,11 @@ async fn home(
         .ok()
         .flatten()
         .map(|revision| HomeCacheKey {
+            radar_epoch: state.radar.epoch(),
+            minute: chrono::Utc::now().timestamp() / 60,
+            provider_generation: state.plugins.credential_generation(),
+            viewer: velvet_db::viewer::current(),
+            device: crate::profiles::current_device(),
             revision,
             air_revision: air_revision(),
             date,
@@ -945,6 +963,7 @@ async fn recall(
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct WallCacheKey {
+    viewer: String,
     revision: velvet_db::CommittedRevision,
     print: crate::connections::PrintStamp,
     kind: velvet_proto::EdgeNodeKind,
@@ -1012,6 +1031,7 @@ async fn connection_wall(
             .ok()
             .flatten()
             .map(|revision| WallCacheKey {
+                viewer: velvet_db::viewer::current(),
                 revision,
                 print: state.prints.stamp(device.as_deref()),
                 kind,
@@ -1536,25 +1556,34 @@ async fn resolve_stream(
     } else {
         crate::preflight::budget::Priority::Interactive
     };
-    match state
-        .resolve_streams_with_priority(
-            request,
-            screen_bitrate,
-            priority,
-            season_play::mode(input.cut.as_deref(), &headers),
-        )
-        .await
-    {
-        Ok(resp) => Ok(Json(resp).into_response()),
-        Err(err) if err.is::<crate::preflight::oracle::SpeculativeDebridDenied>() => {
-            Ok(StatusCode::NO_CONTENT.into_response())
-        }
-        Err(_) if prefetch => {
-            state.prefetch.record_prefetch_failure();
-            Ok(StatusCode::NO_CONTENT.into_response())
-        }
-        Err(err) => Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err)),
-    }
+    let room = request.device_id.clone();
+    crate::profiles::with_room(
+        &state,
+        room.as_deref(),
+        crate::profiles::profile_header(&headers)?,
+        async {
+            match state
+                .resolve_streams_with_priority(
+                    request,
+                    screen_bitrate,
+                    priority,
+                    season_play::mode(input.cut.as_deref(), &headers),
+                )
+                .await
+            {
+                Ok(resp) => Ok(Json(resp).into_response()),
+                Err(err) if err.is::<crate::preflight::oracle::SpeculativeDebridDenied>() => {
+                    Ok(StatusCode::NO_CONTENT.into_response())
+                }
+                Err(_) if prefetch => {
+                    state.prefetch.record_prefetch_failure();
+                    Ok(StatusCode::NO_CONTENT.into_response())
+                }
+                Err(err) => Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err)),
+            }
+        },
+    )
+    .await
 }
 
 async fn search_subtitles(
@@ -2385,66 +2414,75 @@ async fn play_stream(
         &headers,
         peer_ip(connect.as_ref()),
     );
-    let media_id = request.media_id.clone();
-    let season = request.season;
-    let episode = request.episode.or_else(|| {
-        request
-            .unit
-            .filter(|&u| u > 0)
-            .and_then(|u| u16::try_from(u).ok())
-    });
-    let claimed = request.device_id.clone();
-    let outcome =
-        play_stream_inner(state.clone(), access, connect, headers, &principal, request).await?;
-    let addon_lease = outcome.addon_lease;
-    let mut body = outcome.body;
-    let attempt_id = body
-        .get("playback_id")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-    let local_media_id = outcome
-        .source
-        .as_ref()
-        .and_then(|source| match &source.origin {
-            crate::watch::SourceOrigin::Local(local) => {
-                Some(format!("local:{}", local.file.file_id))
-            }
-            crate::watch::SourceOrigin::Adapter { source, .. } => {
-                Some(format!("adapter:{}", source.item_uid))
-            }
-            crate::watch::SourceOrigin::Http { .. } | crate::watch::SourceOrigin::Addon { .. } => {
-                None
-            }
-        });
-    let playback_id = crate::playhead::after_play(
+    let room = requesting_device(access.as_deref(), request.device_id.as_deref());
+    crate::profiles::with_room(
         &state,
-        &principal,
-        crate::playhead::PlayStarted {
-            media_id: media_id.as_deref().or(local_media_id.as_deref()),
-            season,
-            episode,
-            claimed_device: claimed.as_deref(),
-            attempt_id,
-            source: outcome.source,
+        room.as_deref(),
+        crate::profiles::profile_header(&headers)?,
+        async {
+            let media_id = request.media_id.clone();
+            let season = request.season;
+            let episode = request.episode.or_else(|| {
+                request
+                    .unit
+                    .filter(|&u| u > 0)
+                    .and_then(|u| u16::try_from(u).ok())
+            });
+            let claimed = request.device_id.clone();
+            let outcome =
+                play_stream_inner(state.clone(), access, connect, headers, &principal, request)
+                    .await?;
+            let addon_lease = outcome.addon_lease;
+            let mut body = outcome.body;
+            let attempt_id = body
+                .get("playback_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            let local_media_id = outcome
+                .source
+                .as_ref()
+                .and_then(|source| match &source.origin {
+                    crate::watch::SourceOrigin::Local(local) => {
+                        Some(format!("local:{}", local.file.file_id))
+                    }
+                    crate::watch::SourceOrigin::Adapter { source, .. } => {
+                        Some(format!("adapter:{}", source.item_uid))
+                    }
+                    crate::watch::SourceOrigin::Http { .. }
+                    | crate::watch::SourceOrigin::Addon { .. } => None,
+                });
+            let playback_id = crate::playhead::after_play(
+                &state,
+                &principal,
+                crate::playhead::PlayStarted {
+                    media_id: media_id.as_deref().or(local_media_id.as_deref()),
+                    season,
+                    episode,
+                    claimed_device: claimed.as_deref(),
+                    attempt_id,
+                    source: outcome.source,
+                },
+            )
+            .await;
+            // A report about this playback can end the relayed play behind it, as
+            // it can release a debrid lease.
+            if let Some(lease) = addon_lease {
+                lease.commit(&playback_id);
+            }
+            body["playback_id"] = json!(playback_id);
+            // Bind only the Brain-minted LAN capability, using the same identity as
+            // the playhead lease (including plays without a preflight attempt).
+            if let Some(url) = body.get("lan_stream_url").and_then(|v| v.as_str())
+                && let Some(device) = crate::playhead::speaking_tv(&principal, claimed.as_deref())
+            {
+                state
+                    .lan_ignition
+                    .bind_playback(url, &state.hub, device, playback_id);
+            }
+            Ok(Json(body))
         },
     )
-    .await;
-    // A report about this playback can end the relayed play behind it, as
-    // it can release a debrid lease.
-    if let Some(lease) = addon_lease {
-        lease.commit(&playback_id);
-    }
-    body["playback_id"] = json!(playback_id);
-    // Bind only the Brain-minted LAN capability, using the same identity as
-    // the playhead lease (including plays without a preflight attempt).
-    if let Some(url) = body.get("lan_stream_url").and_then(|v| v.as_str())
-        && let Some(device) = crate::playhead::speaking_tv(&principal, claimed.as_deref())
-    {
-        state
-            .lan_ignition
-            .bind_playback(url, &state.hub, device, playback_id);
-    }
-    Ok(Json(body))
+    .await
 }
 
 async fn play_stream_inner(
@@ -3640,6 +3678,8 @@ struct PlaybackOutcomeRequest {
     episode: Option<u16>,
     #[serde(default)]
     device_id: Option<String>,
+    #[serde(default)]
+    viewer_id: Option<String>,
     /// `ok`, `decoder_error` or `network_error`.
     result: String,
     #[serde(default)]
@@ -3677,6 +3717,7 @@ pub(crate) fn is_sustained_ok_play(watched_secs: Option<f64>, duration_secs: Opt
 async fn playback_outcome(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(request): Json<PlaybackOutcomeRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -3724,7 +3765,7 @@ async fn playback_outcome(
         &state,
         access.as_ref().map(|Extension(a)| a),
         &headers,
-        None,
+        peer_ip(connect.as_ref()),
     );
     let caller_owner = principal.enrolled().then_some(principal.id.as_str());
     let attempt_id = request
@@ -3732,6 +3773,18 @@ async fn playback_outcome(
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty());
+    // Resolve before claiming so cancelling this request during a database
+    // read cannot consume the one outcome. Ownership and failure cleanup
+    // below still apply even when the report cannot be saved.
+    let viewer = crate::playhead::report_viewer(
+        &state,
+        &principal,
+        &headers,
+        request.device_id.as_deref(),
+        request.viewer_id.as_deref(),
+        attempt_id,
+    )
+    .await;
     let (info_hash, file_idx, device_model, adapter) = match attempt_id {
         Some(id) => match state.preflight.claim_attempt_for(id, caller_owner) {
             crate::preflight::ClaimAttempt::Claimed(attempt) => (
@@ -3825,6 +3878,19 @@ async fn playback_outcome(
     {
         state.preflight.playback_probe_signal(id, true);
     }
+    if !matches!(viewer, Ok(crate::playhead::ReportViewer::Save(_)))
+        && let Some(id) = attempt_id
+    {
+        state.preflight.release_attempt(id);
+    }
+    let viewer = match viewer? {
+        crate::playhead::ReportViewer::Save(id) => id,
+        crate::playhead::ReportViewer::Ignore(reason) => {
+            return Ok(Json(
+                json!({ "ok": true, "recorded": false, "reason": reason }),
+            ));
+        }
+    };
     if kind == velvet_db::PlaybackOutcomeKind::DecoderError
         && let Some(key) = adapter.as_ref()
     {
@@ -3850,7 +3916,7 @@ async fn playback_outcome(
     // never loses the report, and a failed write frees the attempt for retry.
     let write_state = state.clone();
     let attempt = attempt_id.map(str::to_owned);
-    let written = tokio::spawn(async move {
+    let written = tokio::spawn(velvet_db::viewer::scope(viewer, async move {
         let write = write_state
             .prefetch
             .begin_info_hash_write(&report.info_hash);
@@ -3870,7 +3936,7 @@ async fn playback_outcome(
             write_state.preflight.release_attempt(id);
         }
         result
-    })
+    }))
     .await
     .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
     let row = written.map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
@@ -3944,11 +4010,14 @@ async fn progress_batch(
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
     if upserted > 0 && state.has_secret("tmdb") {
         let hydrate_state = state.clone();
-        tokio::spawn(async move {
-            crate::series::refresh_up_next_index(&hydrate_state).await;
-            hydrate_state.hydrate_continue_watching_metadata().await;
-            hydrate_state.hydrate_history_metadata().await;
-        });
+        tokio::spawn(velvet_db::viewer::scope(
+            velvet_db::viewer::current(),
+            async move {
+                crate::series::refresh_up_next_index(&hydrate_state).await;
+                hydrate_state.hydrate_continue_watching_metadata().await;
+                hydrate_state.hydrate_history_metadata().await;
+            },
+        ));
     }
     Ok(Json(json!({
         "ok": true,
@@ -4883,6 +4952,7 @@ async fn set_audience(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
     AxumPath(device_id): AxumPath<String>,
+    headers: HeaderMap,
     Json(request): Json<velvet_proto::AudienceRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // A device-bound TV credential sets only its own room's audience.
@@ -4894,10 +4964,56 @@ async fn set_audience(
             "a TV credential can only act on its own room",
         ));
     }
-    let audience = crate::playhead::audience_or_everyone(Some(request.audience));
-    if !state.hub.set_audience(&device_id, audience.clone()) {
-        return Err(api_error(StatusCode::CONFLICT, "that TV is asleep"));
+    // A legacy phone may select temporary names, never a forged stable id.
+    if request.audience.profile_id.is_some() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "select a saved profile using profiles/select",
+        ));
     }
+    let audience = request.audience;
+    if audience.kind == velvet_proto::AudienceKind::Viewer && audience.viewer_id().is_none() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid temporary viewer",
+        ));
+    }
+    let lock = state.hub.commit_lock(&device_id);
+    let _commit = lock.lock().await;
+    let _guard = state.household_write.lock().await;
+    let before = crate::profiles::viewer_for(&state.hub.audience(&device_id));
+    if crate::profiles::current_device().is_some_and(|id| id != device_id)
+        || crate::profiles::profile_header(&headers)?.is_some_and(|id| id != before)
+    {
+        return Err(api_error(StatusCode::CONFLICT, "profile_changed"));
+    }
+    if let Some(id) = audience.viewer_id()
+        && id.starts_with("viewer:")
+        && state.db.viewer_retired(&id).await.unwrap_or(true)
+    {
+        return Err(api_error(StatusCode::CONFLICT, "profile_changed"));
+    }
+    // Pre-profile clients used this operation to change the audience of an
+    // active session. Once a household saves a profile, even an old phone
+    // must wait for idle. Only profiles/select can confirm a stop.
+    let legacy = !headers.contains_key("x-velvet-profile")
+        && !before.starts_with("profile:")
+        && state
+            .db
+            .stored_profiles()
+            .await
+            .is_ok_and(|profiles| profiles.is_empty());
+    if legacy {
+        if !state.hub.set_audience(&device_id, audience.clone()) {
+            return Err(api_error(StatusCode::CONFLICT, "that TV is asleep"));
+        }
+    } else if !state
+        .hub
+        .switch_if_idle(&device_id, &before, audience.clone())
+    {
+        return Err(api_error(StatusCode::CONFLICT, "playback_active"));
+    }
+    state.prefetch.clear_screen(&device_id);
     Ok(Json(json!({"ok": true, "audience": audience})))
 }
 
@@ -10481,6 +10597,137 @@ mod tests {
         assert_eq!(disk_only.text().await.unwrap(), "disk-marker-ok");
         let _ = std::fs::remove_dir_all(hidden_parent);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn playback_outcome_follows_the_lease_and_releases_ignored_failed_plays() {
+        use serde_json::Value;
+        use velvet_proto::profiles::{EVERYONE, Profile};
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(serve(listener, state.clone()));
+        let (conn, _rx) = state.hub.connect().unwrap();
+        assert!(
+            state
+                .hub
+                .register_device(conn, DeviceProfile::fire_tv_aftdct31("fire"))
+        );
+        let client = reqwest::Client::new();
+        let profile = client
+            .post(format!("{base}/profiles"))
+            .json(&json!({"name":"Kai"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Profile>()
+            .await
+            .unwrap();
+        let hash = "a".repeat(40);
+        let principal = crate::playhead::principal(
+            &state,
+            None,
+            &HeaderMap::new(),
+            Some("127.0.0.1".parse().unwrap()),
+        );
+        let play = || {
+            crate::playhead::after_play(
+                &state,
+                &principal,
+                crate::playhead::PlayStarted {
+                    media_id: Some("movie:42"),
+                    season: None,
+                    episode: None,
+                    claimed_device: Some("fire"),
+                    attempt_id: Some(
+                        state
+                            .preflight
+                            .register_attempt_for(&hash, 0, "AFTDCT31", None),
+                    ),
+                    source: None,
+                },
+            )
+        };
+        let report = |body: Value| client.post(format!("{base}/playback/outcome")).json(&body);
+        let send = |request: reqwest::RequestBuilder| async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+
+        assert!(state.hub.set_audience("fire", profile.audience()));
+        let original = play().await;
+        let stale = report(
+            json!({"device_id":"fire", "playback_id":original,"viewer_id":EVERYONE, "result":"ok"}),
+        );
+        assert_eq!(send(stale).await["recorded"], false);
+        assert!(
+            state
+                .hub
+                .set_audience("fire", Profile::everyone().audience())
+        );
+        let valid = report(json!({"device_id":"fire", "playback_id":original, "result":"ok"}))
+            .header("x-velvet-device", "fire")
+            .header("x-velvet-profile", &profile.id);
+        let reply = send(valid).await;
+        assert_eq!(reply["plays_ok"], 1, "{reply}");
+
+        assert!(state.hub.set_audience("fire", profile.audience()));
+        let deleted = play().await;
+        assert!(
+            state
+                .hub
+                .set_audience("fire", Profile::everyone().audience())
+        );
+        state.db.delete_viewer_data(&profile.id).await.unwrap();
+        assert!(state.db.playback_retired(&deleted).await.unwrap());
+        let anonymous = report(json!({"playback_id":deleted,"result":"ok"}));
+        assert_eq!(send(anonymous).await["recorded"], false);
+
+        assert!(state.hub.set_audience("fire", Profile::guest().audience()));
+        let guest = play().await;
+        assert!(
+            state
+                .hub
+                .set_audience("fire", Profile::everyone().audience())
+        );
+        let lease = state
+            .preflight
+            .debrid_routes
+            .reserve("realdebrid", crate::debrid_play::RouteOrigin::Lan)
+            .unwrap()
+            .commit_owned(
+                &crate::debrid_play::Viewer {
+                    peer: None,
+                    media_id: Some("movie:42"),
+                    season: None,
+                    episode: None,
+                },
+                Some(&guest),
+                false,
+                None,
+            );
+        let late = report(json!({"playback_id":guest,"lease_id":lease,"result":"decoder_error"}));
+        let reply = send(late).await;
+        assert_eq!(reply["recorded"], false, "{reply}");
+        assert_eq!(reply["reason"], "guest");
+        assert!(
+            state
+                .preflight
+                .debrid_routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Remote(None))
+                .is_ok(),
+            "a Guest failure must still release its stream"
+        );
+        server.abort();
     }
 
     #[tokio::test]

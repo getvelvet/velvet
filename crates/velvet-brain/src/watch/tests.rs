@@ -774,7 +774,7 @@ async fn catch_and_audio_routes_preserve_track_choices_and_restart_remuxes() {
     subtitles.push(json!({"id": "it-forced", "lang": "ita", "url": format!("{base}/captions/italian-forced.srt")}));
     let app = Router::new()
         .merge(crate::plans::routes())
-        .merge(routes::control_routes())
+        .merge(routes::control_routes(state.clone()))
         .merge(routes::media_routes())
         .route(
             "/subtitles/movie/tt1160419.json",
@@ -2207,7 +2207,7 @@ async fn embedded_mkv_subtitles_serve_windowed_vtt_hls_segments_and_keep_idle_cl
     );
 
     let app = Router::new()
-        .merge(routes::control_routes())
+        .merge(routes::control_routes(state.clone()))
         .merge(routes::media_routes())
         .with_state(state.clone());
     let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2647,6 +2647,116 @@ async fn direct_play_embedded_mkv_subtitles_are_device_bound_and_windowed() {
         .unwrap();
     assert_eq!(bad_from.status(), reqwest::StatusCode::BAD_REQUEST);
 
+    // The LG can change its preferred language without changing audio or
+    // replacing the play. An existing auto-pick must not survive that change.
+    for (language, normalized, automatic) in [("fra", "fr", None), ("eng", "en", Some(0))] {
+        let manifest = client
+            .get(format!(
+                "{b_base}/api/v1/streams/pid-jjk/tracks?preferred_subtitle_lang={language}"
+            ))
+            .bearer_auth(&tv1_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(manifest["preferred_subtitle_lang"], normalized);
+        assert_eq!(manifest["auto_subtitle"].as_u64(), automatic);
+    }
+
+    // The TV is now on Everyone. A delayed request with the original
+    // profile's header follows the lease even on a cold subtitle cache.
+    let mut named = crate::profiles::everyone(&state).await.unwrap();
+    named.profile.id = format!("profile:{}", uuid::Uuid::new_v4());
+    named.profile.name = "Kai".into();
+    named.playback.subtitle_lang = "fr".into();
+    named.playback.subtitle_default = "off".into();
+    named.profile.subtitle_language = Some("fr".into());
+    state.db.store_profile(&named).await.unwrap();
+    let mut source = state.watch.source("pid-jjk").unwrap();
+    source.source_id = "pid-kai".into();
+    state.watch.remember_source(source);
+    state
+        .watch
+        .remember_probe("pid-kai", (*state.watch.probed("pid-jjk").unwrap()).clone());
+    let key =
+        velvet_db::PlayheadKey::for_media(&named.profile.id, "anilist:113415", Some(1), Some(1));
+    let owner = velvet_db::LeaseOwner {
+        device: Some("lg-1".into()),
+        peer: None,
+        name: "LG".into(),
+    };
+    state
+        .db
+        .acquire_playhead(&key, &owner, "pid-kai", None)
+        .await
+        .unwrap();
+    let get = |suffix: &str, viewer: &str| {
+        client
+            .get(format!("{b_base}/api/v1/streams/pid-kai/{suffix}"))
+            .bearer_auth(&tv1_token)
+            .header("x-velvet-profile", viewer)
+    };
+    for (suffix, viewer, language) in [
+        ("tracks", named.profile.id.as_str(), "fr"),
+        ("tracks?preferred_subtitle_lang=de", "household", "fr"),
+        (
+            "tracks?preferred_subtitle_lang=eng",
+            named.profile.id.as_str(),
+            "en",
+        ),
+        (
+            "tracks?preferred_subtitle_lang=device_default",
+            named.profile.id.as_str(),
+            "fr",
+        ),
+    ] {
+        let manifest = get(suffix, viewer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(manifest["preferred_subtitle_lang"], language);
+        assert!(
+            manifest["auto_subtitle"].is_null(),
+            "explicit Off wins even when the requested language is available"
+        );
+    }
+    assert_eq!(
+        get("tracks", "guest").send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let vtt = get("subs/0.vtt?from=0", &named.profile.id)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(vtt.contains("Domain Expansion"), "{vtt}");
+    state
+        .db
+        .delete_viewer_data(&named.profile.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        get("tracks", &named.profile.id)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
     b_srv.abort();
     u_srv.abort();
     state.watch.shutdown().await;
@@ -3028,7 +3138,7 @@ async fn issue_25_mkv_without_ffmpeg_reports_ffmpeg_missing_in_plan_and_session(
     let base = format!("http://{}", brain_listener.local_addr().unwrap());
     let brain_app = Router::new()
         .merge(crate::plans::routes())
-        .merge(routes::control_routes())
+        .merge(routes::control_routes(state.clone()))
         .merge(routes::media_routes())
         .with_state(state.clone());
     let brain_task = tokio::spawn(async move {

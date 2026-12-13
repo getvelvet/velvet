@@ -14,16 +14,18 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
 
 use axum::Router;
-use axum::extract::{ConnectInfo, Path, RawQuery, State};
+use axum::extract::{ConnectInfo, Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json};
 use serde_json::json;
+use velvet_db::viewer;
 use velvet_proto::{
-    ExternalSubtitle, HandoffTicket, IDEMPOTENCY_KEY_MAX, MediaKind, ScreenCaps, StreamCandidate,
-    StreamResolveRequest, WatchClaimRequest, WatchLeaseState, WatchReleaseRequest, WatchSession,
-    WatchStartRequest,
+    Audience, AudienceKind, ExternalSubtitle, HandoffTicket, IDEMPOTENCY_KEY_MAX, MediaKind,
+    ScreenCaps, StreamCandidate, StreamResolveRequest, WatchClaimRequest, WatchLeaseState,
+    WatchReleaseRequest, WatchSession, WatchStartRequest,
 };
 
 use super::lanes::{self, DirectVia, Env, Lane, LanePlan, Locality, PlaylistKind};
@@ -59,9 +61,8 @@ pub(crate) fn media_routes() -> Router<Arc<BrainState>> {
 }
 
 /// Control routes: inside the bearer layer.
-pub(crate) fn control_routes() -> Router<Arc<BrainState>> {
+pub(crate) fn control_routes(state: Arc<BrainState>) -> Router<Arc<BrainState>> {
     Router::new()
-        .route("/api/v1/watch", post(start_watch))
         .route("/api/v1/watch/{sid}", get(session_info))
         .route("/api/v1/watch/{sid}/lease", post(lease_cookie))
         .route("/api/v1/watch/{sid}/claim", post(claim))
@@ -71,7 +72,39 @@ pub(crate) fn control_routes() -> Router<Arc<BrainState>> {
         .route("/api/v1/watch/{sid}/audio", post(audio))
         .route("/api/v1/watch/{sid}/resume", post(resume))
         .route("/api/v1/watch/{sid}/end", post(end))
+        .route_layer(middleware::from_fn_with_state(state, session_context))
+        .route("/api/v1/watch", post(start_watch))
         .layer(axum::middleware::map_response(capability_headers))
+}
+
+impl WatchService {
+    /// An active session owns its playback id, even after a room switch.
+    pub(crate) fn session_by_playback_id(&self, id: &str) -> Option<Arc<Session>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .find(|s| s.playback_id == id && !s.is_closed())
+            .cloned()
+    }
+
+    /// Yield background work while a browser plays. Abandoned sessions
+    /// remain resumable for hours after actual media traffic stops.
+    pub(crate) fn has_active(&self) -> bool {
+        self.playing(None)
+    }
+
+    pub(crate) fn viewer_active(&self, id: &str) -> bool {
+        self.playing(Some(id))
+    }
+
+    fn playing(&self, viewer: Option<&str>) -> bool {
+        self.sessions.lock().unwrap().values().any(|s| {
+            !s.is_closed()
+                && s.media_idle() <= super::IDLE_TEARDOWN
+                && viewer.is_none_or(|id| id == crate::profiles::viewer_for(&s.meta.audience))
+        })
+    }
 }
 
 /// Replies that carry (or act on) a capability: never cached anywhere, and no Referer
@@ -478,18 +511,49 @@ async fn subtitle_file(
 
 // ---------------------------------------------------------------- control
 
-/// The control caller: same principal as the session's creator.
-#[allow(clippy::result_large_err)]
-fn control_session(
-    state: &BrainState,
-    sid: &str,
-    principal: &crate::playhead::Principal,
-) -> Result<Arc<Session>, Response> {
-    let session = state.watch.session(sid).ok_or_else(not_found)?;
+/// Check ownership once for every control operation. From now on all
+/// personal data belongs to the session, whatever the room shows today.
+async fn session_context(
+    State(state): State<Arc<BrainState>>,
+    access: Option<Extension<ClientAccess>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(sid): Path<String>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let principal = caller(&state, access.as_ref(), connect.as_ref(), request.headers());
+    let Some(session) = state.watch.session(&sid) else {
+        return not_found();
+    };
     if session.owner_principal != principal.id {
-        return Err(not_found());
+        return not_found();
     }
-    Ok(session)
+    let id = crate::profiles::viewer_for(&session.meta.audience);
+    // An idle session can outlive profile deletion. Never return its
+    // manifest, restart a relay or mint a ticket for a retired viewer.
+    // Ending the session and revoking its outstanding tickets still work.
+    let cleanup = ["/end", "/release", "/handoff/revoke"]
+        .into_iter()
+        .any(|path| request.uri().path().ends_with(path));
+    if !cleanup && id != viewer::GUEST && id != velvet_db::HOUSEHOLD_VIEWER {
+        match state.db.viewer_retired(&id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return crate::http::api_error(StatusCode::CONFLICT, "profile_changed")
+                    .into_response();
+            }
+            Err(_) => {
+                return crate::http::api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "profile storage unavailable",
+                )
+                .into_response();
+            }
+        }
+    }
+    request.extensions_mut().insert(principal);
+    request.extensions_mut().insert(session);
+    viewer::scope(id, next.run(request)).await
 }
 
 fn caller(
@@ -505,6 +569,12 @@ fn caller(
 fn start_payload_hash(request: &WatchStartRequest) -> String {
     let mut canonical = request.clone();
     canonical.idempotency_key = None;
+    if let Some(audience) = canonical.audience.as_mut()
+        && audience.profile_id.is_some()
+    {
+        // A display name can change during a retry. Ownership cannot.
+        audience.name = None;
+    }
     velvet_artwork::sha256_hex(
         serde_json::to_string(&canonical)
             .unwrap_or_default()
@@ -664,6 +734,35 @@ impl SourceQueue {
     }
 }
 
+/// Apply the same automatic selection constraints as on TV before choosing
+/// browser probe candidates. Manual picks never come through this path.
+fn automatic_shortlist(
+    resolved: &velvet_proto::StreamResolveResponse,
+    screen: &ScreenCaps,
+    ffmpeg: bool,
+) -> Vec<StreamCandidate> {
+    let Some(indices) = &resolved.auto_fallback_indices else {
+        if let Some(pick) = resolved.auto_play.as_ref()
+            && resolved.candidates.first().is_some_and(|c| c.id != pick.id)
+        {
+            let reordered = std::iter::once(pick)
+                .chain(resolved.candidates.iter().filter(|c| c.id != pick.id))
+                .cloned()
+                .collect::<Vec<_>>();
+            return browser_shortlist(&reordered, screen, ffmpeg);
+        }
+        return browser_shortlist(&resolved.candidates, screen, ffmpeg);
+    };
+    let Some(primary) = resolved.auto_play.as_ref() else {
+        return Vec::new();
+    };
+    let constrained = std::iter::once(primary)
+        .chain(indices.iter().filter_map(|&i| resolved.candidates.get(i)))
+        .cloned()
+        .collect::<Vec<_>>();
+    browser_shortlist(&constrained, screen, ffmpeg)
+}
+
 pub(super) fn browser_shortlist(
     candidates: &[StreamCandidate],
     screen: &ScreenCaps,
@@ -767,6 +866,68 @@ pub(super) fn browser_shortlist(
     picked
 }
 
+/// The body can confirm the selected room. It cannot select a persistent
+/// profile. Old standalone clients may still send a temporary name or Guest.
+async fn start_audience(
+    state: &BrainState,
+    requested: Option<Audience>,
+    has_profile_header: bool,
+) -> Result<Audience, crate::http::ApiError> {
+    let conflict = || crate::http::api_error(StatusCode::CONFLICT, "profile_changed");
+    let invalid = || crate::http::api_error(StatusCode::BAD_REQUEST, "invalid audience");
+    let unavailable = |_| {
+        crate::http::api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "profile storage unavailable",
+        )
+    };
+    if let Some(a) = &requested
+        && ((a.profile_id.is_some() && a.kind != AudienceKind::Viewer)
+            || (a.kind == AudienceKind::Viewer && a.viewer_id().is_none()))
+    {
+        return Err(invalid());
+    }
+    let active = viewer::current();
+    let audience = if let Some(room) = crate::profiles::current_device() {
+        let selected = state.hub.audience(&room);
+        if crate::profiles::viewer_for(&selected) != active
+            || requested
+                .as_ref()
+                .is_some_and(|a| crate::profiles::viewer_for(a) != active)
+        {
+            return Err(conflict());
+        }
+        selected
+    } else {
+        let a = requested.unwrap_or_default();
+        if a.profile_id.is_some()
+            || (has_profile_header && crate::profiles::viewer_for(&a) != active)
+        {
+            return Err(conflict());
+        }
+        a
+    };
+    if let Some(id) = &audience.profile_id {
+        return state
+            .db
+            .stored_profile(id)
+            .await
+            .map_err(unavailable)?
+            .map(|s| s.profile.audience())
+            .ok_or_else(conflict);
+    }
+    if audience.kind == AudienceKind::Viewer {
+        let id = audience.viewer_id().ok_or_else(invalid)?;
+        if id.len() > "viewer:".len() + 48 || id.chars().any(char::is_control) {
+            return Err(invalid());
+        }
+        if state.db.viewer_retired(&id).await.map_err(unavailable)? {
+            return Err(conflict());
+        }
+    }
+    Ok(audience)
+}
+
 /// Start a Watch Here session directly on a phone or desktop browser without an active TV
 /// (Issue #76). Resolves server-owned sources only, pins the current playhead lease
 /// without acquiring it (claiming waits for the browser's first frame), and never spawns
@@ -776,7 +937,7 @@ async fn start_watch(
     access: Option<Extension<ClientAccess>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    Json(request): Json<WatchStartRequest>,
+    Json(mut request): Json<WatchStartRequest>,
 ) -> Response {
     let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
     if principal.tv.is_some() {
@@ -786,6 +947,38 @@ async fn start_watch(
         )
         .into_response();
     }
+    let audience = match start_audience(
+        &state,
+        request.audience.take(),
+        headers.contains_key("x-velvet-profile"),
+    )
+    .await
+    {
+        Ok(audience) => audience,
+        Err(err) => return err.into_response(),
+    };
+    let id = crate::profiles::viewer_for(&audience);
+    // Resolve ownership before the idempotency lookup. A retry under a
+    // different viewer must never replay the first viewer's session.
+    request.audience = Some(audience);
+    viewer::scope(
+        id,
+        // Keep the large player/resolver future off the task-local wrapper's
+        // stack. The database parser also needs headroom during local lookup.
+        Box::pin(start_for_viewer(
+            state, principal, connect, headers, request,
+        )),
+    )
+    .await
+}
+
+async fn start_for_viewer(
+    state: Arc<BrainState>,
+    principal: crate::playhead::Principal,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    request: WatchStartRequest,
+) -> Response {
     let raw_media_id = request.media.media_id.trim();
     if raw_media_id.is_empty() {
         return crate::http::api_error(StatusCode::BAD_REQUEST, "watch requires media.media_id")
@@ -836,6 +1029,11 @@ async fn start_watch(
     let mut idem_guard = None;
     if let Some(key) = idem_key.as_deref() {
         let hash = start_payload_hash(&request);
+        let viewer = viewer::current();
+        let owned = |session: &Session| {
+            session.owner_principal == principal.id
+                && crate::profiles::viewer_for(&session.meta.audience) == viewer
+        };
         loop {
             match state
                 .watch
@@ -852,9 +1050,10 @@ async fn start_watch(
                         .into_response();
                 }
                 StartIdempotency::Replay(sid) => {
-                    if let Some(session) = state.watch.session(&sid)
-                        && session.owner_principal == principal.id
-                    {
+                    if let Some(session) = state.watch.session(&sid) {
+                        if !owned(&session) {
+                            return not_found();
+                        }
                         return Json(session.wire()).into_response();
                     }
                     // The replayed session ended between admission and lookup; clear the stale record and re-enter admission.
@@ -864,7 +1063,7 @@ async fn start_watch(
                     if rx.wait_for(|v| v.is_some()).await.is_ok()
                         && let Some(Ok(sid)) = rx.borrow().as_ref()
                         && let Some(session) = state.watch.session(sid)
-                        && session.owner_principal == principal.id
+                        && owned(&session)
                     {
                         return Json(session.wire()).into_response();
                     }
@@ -910,7 +1109,7 @@ async fn start_watch(
         ),
     };
 
-    let audience = crate::playhead::audience_or_everyone(request.audience.clone());
+    let audience = request.audience.clone().unwrap_or_default();
     let viewer_id = audience.viewer_id();
 
     // Snapshot the unit's current playhead lease BEFORE any slow scraping or debrid I/O.
@@ -1041,7 +1240,7 @@ async fn start_watch(
     };
 
     let mut skipped_heavy_for_form = false;
-    let mut resolved_original_language: Option<String> = None;
+    let mut resolved_audio = None;
     let choices: Vec<CandidateChoice> = if let Some(stream_id) = explicit_stream_id {
         let mut targets = vec![(wire_media_id.as_str(), wire_season, wire_episode)];
         if rewritten_part {
@@ -1107,7 +1306,7 @@ async fn start_watch(
             episode: wire_episode,
             device_id: None,
             preferred_audio_lang: resolve_pref_audio,
-            preferred_subtitle_lang: resolve_pref_sub,
+            preferred_subtitle_lang: resolve_pref_sub.clone(),
             original_language: None,
             work_id: wire_work_id,
             unit: wire_episode.map(u32::from),
@@ -1123,7 +1322,7 @@ async fn start_watch(
                 return crate::http::api_error(StatusCode::BAD_GATEWAY, err).into_response();
             }
         };
-        resolved_original_language = resolved.original_language.clone();
+        resolved_audio = resolved.preferred_audio_lang.clone();
         skipped_heavy_for_form = matches!(
             request.screen.form,
             Some(velvet_proto::ScreenForm::Phone | velvet_proto::ScreenForm::Tablet)
@@ -1131,7 +1330,16 @@ async fn start_watch(
             .candidates
             .iter()
             .any(|c| c.cached && (c.veto & velvet_ranker::VETO_OVER_LINK) != 0);
-        browser_shortlist(&resolved.candidates, &request.screen, env.ffmpeg)
+        if resolved.auto_play.is_none() && resolved.auto_fallback_indices.is_some() {
+            return crate::http::coded_error(
+                StatusCode::NOT_FOUND,
+                "NO_SOURCE",
+                "No confirmed source matches your profile.",
+                Some("Open Choose Source to pick a copy manually."),
+            )
+            .into_response();
+        }
+        automatic_shortlist(&resolved, &request.screen, env.ffmpeg)
             .into_iter()
             .map(|c| {
                 let over_cap = (c.veto & velvet_ranker::VETO_OVER_LINK) != 0;
@@ -1158,19 +1366,24 @@ async fn start_watch(
     }
 
     let is_anime = kind == MediaKind::Anime || crate::plans::is_anime_media(&wire_media_id);
-    let preferred_audio_lang = crate::plans::resolve_preferred_audio_lang(
-        &state,
-        Some(&wire_media_id),
-        wire_work_id,
-        is_anime,
-        request.media.audio_mode.as_deref(),
-        resolved_original_language.as_deref(),
-        &playback_prefs,
-    )
-    .await;
+    let preferred_audio_lang = if resolved_audio.is_some() {
+        resolved_audio
+    } else {
+        crate::plans::resolve_preferred_audio_lang(
+            &state,
+            Some(&wire_media_id),
+            wire_work_id,
+            is_anime,
+            request.media.audio_mode.as_deref(),
+            None,
+            &playback_prefs,
+        )
+        .await
+    };
     let track_hints = crate::plans::CatchTrackHints {
         tv_audio_track: None,
         preferred_subtitle_lang: None,
+        subtitles_off: playback_prefs.subtitle_default == "off",
         is_anime,
         preferred_audio_lang,
     };
@@ -1399,13 +1612,18 @@ async fn start_watch(
     // Auto-prefer English subtitles on direct playback when the selected audio
     // track is non-English (e.g., Japanese anime), falling back to the title's original
     // language when the audio track is untagged. Keeps subs off by default for English audio.
-    let preferred_subtitle_lang = resolve_preferred_subtitle_lang(
-        &state,
-        Some(&wire_media_id),
-        wire_work_id,
-        chosen.facts.as_ref(),
-    )
-    .await;
+    let preferred_subtitle_lang = match resolve_pref_sub {
+        Some(lang) => Some(lang),
+        None => {
+            resolve_preferred_subtitle_lang(
+                &state,
+                Some(&wire_media_id),
+                wire_work_id,
+                chosen.facts.as_ref(),
+            )
+            .await
+        }
+    };
     let direct_peer =
         crate::http::peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers));
     let sync_peer = crate::http::direct_lan_sync_peer(&state, connect.as_ref(), &headers);
@@ -1444,6 +1662,7 @@ async fn start_watch(
             from_playback_id: None,
             duration_secs,
             preferred_subtitle_lang,
+            subtitles_off: track_hints.subtitles_off,
             expected_lease,
         },
         owner_principal: principal.id.clone(),
@@ -1468,20 +1687,11 @@ async fn start_watch(
 
 async fn session_info(
     State(state): State<Arc<BrainState>>,
-    access: Option<Extension<ClientAccess>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Path(sid): Path<String>,
+    Extension(session): Extension<Arc<Session>>,
 ) -> Response {
-    let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
-    match control_session(&state, &sid, &principal) {
-        Ok(session) => {
-            // Subtitles are looked up once, on the first ask (never on the catch path).
-            session.ensure_subtitles(&state).await;
-            Json(full_wire(&session).await).into_response()
-        }
-        Err(reply) => reply,
-    }
+    // Subtitles are looked up once, on the first ask (never on the catch path).
+    session.ensure_subtitles(&state).await;
+    Json(full_wire(&session).await).into_response()
 }
 
 /// The wire session with whatever subtitle list it already has.
@@ -1490,18 +1700,7 @@ pub(crate) async fn full_wire(session: &Arc<Session>) -> WatchSession {
 }
 
 /// Mint the path-scoped `HttpOnly; SameSite=Strict` cookie for this session's media.
-async fn lease_cookie(
-    State(state): State<Arc<BrainState>>,
-    access: Option<Extension<ClientAccess>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Path(sid): Path<String>,
-) -> Response {
-    let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
-    let session = match control_session(&state, &sid, &principal) {
-        Ok(session) => session,
-        Err(reply) => return reply,
-    };
+async fn lease_cookie(Extension(session): Extension<Arc<Session>>, headers: HeaderMap) -> Response {
     let secure = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -1527,17 +1726,10 @@ async fn lease_cookie(
 /// The phone's first frame is up: it takes the playhead (the TV pauses on the broadcast).
 async fn claim(
     State(state): State<Arc<BrainState>>,
-    access: Option<Extension<ClientAccess>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Path(sid): Path<String>,
+    Extension(session): Extension<Arc<Session>>,
+    Extension(principal): Extension<crate::playhead::Principal>,
     body: Option<Json<WatchClaimRequest>>,
 ) -> Response {
-    let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
-    let session = match control_session(&state, &sid, &principal) {
-        Ok(session) => session,
-        Err(reply) => return reply,
-    };
     let position = body
         .and_then(|Json(b)| b.position_secs)
         .filter(|p| p.is_finite() && *p >= 0.0)
@@ -1550,17 +1742,9 @@ async fn claim(
 
 async fn release(
     State(state): State<Arc<BrainState>>,
-    access: Option<Extension<ClientAccess>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Path(sid): Path<String>,
+    Extension(session): Extension<Arc<Session>>,
     body: Option<Json<WatchReleaseRequest>>,
 ) -> Response {
-    let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
-    let session = match control_session(&state, &sid, &principal) {
-        Ok(session) => session,
-        Err(reply) => return reply,
-    };
     let request = body.map(|Json(b)| b).unwrap_or_default();
     let lease: Option<WatchLeaseState> = if request.undo && session.meta.from_device.is_some() {
         match crate::playhead::undo_catch(&state, &session).await {
@@ -1582,18 +1766,7 @@ const PLAYERS: [&str; 3] = [
 
 /// A revocable ranged ticket for Infuse / VLC / IINA / an Android chooser. The ticket
 /// opens `/file` only and carries no control or receipt access.
-async fn handoff(
-    State(state): State<Arc<BrainState>>,
-    access: Option<Extension<ClientAccess>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Path(sid): Path<String>,
-) -> Response {
-    let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
-    let session = match control_session(&state, &sid, &principal) {
-        Ok(session) => session,
-        Err(reply) => return reply,
-    };
+async fn handoff(Extension(session): Extension<Arc<Session>>) -> Response {
     let ticket = session.mint_ticket();
     Json(HandoffTicket {
         url: format!("/api/v1/watch/{}/file?c={ticket}", session.sid),
@@ -1603,21 +1776,9 @@ async fn handoff(
     .into_response()
 }
 
-async fn handoff_revoke(
-    State(state): State<Arc<BrainState>>,
-    access: Option<Extension<ClientAccess>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Path(sid): Path<String>,
-) -> Response {
-    let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
-    match control_session(&state, &sid, &principal) {
-        Ok(session) => {
-            session.revoke_tickets();
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(reply) => reply,
-    }
+async fn handoff_revoke(Extension(session): Extension<Arc<Session>>) -> Response {
+    session.revoke_tickets();
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -1639,17 +1800,9 @@ struct ResumeRequest {
 
 async fn audio(
     State(state): State<Arc<BrainState>>,
-    access: Option<Extension<ClientAccess>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Path(sid): Path<String>,
+    Extension(session): Extension<Arc<Session>>,
     Json(request): Json<AudioRequest>,
 ) -> Response {
-    let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
-    let session = match control_session(&state, &sid, &principal) {
-        Ok(session) => session,
-        Err(reply) => return reply,
-    };
     match state
         .watch
         .set_audio(
@@ -1670,17 +1823,9 @@ async fn audio(
 /// revision and `offset_secs` maps the fresh playlist's zero to that title time.
 async fn resume(
     State(state): State<Arc<BrainState>>,
-    access: Option<Extension<ClientAccess>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Path(sid): Path<String>,
+    Extension(session): Extension<Arc<Session>>,
     body: Option<Json<ResumeRequest>>,
 ) -> Response {
-    let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
-    let session = match control_session(&state, &sid, &principal) {
-        Ok(session) => session,
-        Err(reply) => return reply,
-    };
     let request = body.map(|Json(b)| b).unwrap_or_default();
     session.touch_seen();
     state
@@ -1692,19 +1837,10 @@ async fn resume(
 
 async fn end(
     State(state): State<Arc<BrainState>>,
-    access: Option<Extension<ClientAccess>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Path(sid): Path<String>,
+    Extension(session): Extension<Arc<Session>>,
 ) -> Response {
-    let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
-    match control_session(&state, &sid, &principal) {
-        Ok(session) => {
-            state.watch.end_session(&session.sid).await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(reply) => reply,
-    }
+    state.watch.end_session(&session.sid).await;
+    StatusCode::NO_CONTENT.into_response()
 }
 
 // ---------------------------------------------------------------- loopback
@@ -2277,6 +2413,253 @@ pub(crate) fn sort_subtitles(subtitles: &mut [ExternalSubtitle], preferred: Opti
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_session_keeps_its_own_viewer_after_the_tv_switches() {
+        use velvet_db::profiles::StoredProfile;
+        use velvet_proto::{DeviceProfile, profiles::Profile};
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            BrainState::new(
+                crate::config::BrainConfig {
+                    bind_addr: "127.0.0.1:0".into(),
+                    data_dir: root.path().join("db"),
+                    plugins_dir: root.path().join("plugins"),
+                    secrets_path: root.path().join("unused.toml"),
+                    tmdb_api_base: Some("http://127.0.0.1:9".into()),
+                    require_auth: false,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        state.initialize().await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        let base = format!("{api}/watch");
+        let server = tokio::spawn(crate::http::serve(listener, state.clone()));
+        let (connection, _rx) = state.hub.connect().unwrap();
+        assert!(
+            state
+                .hub
+                .register_device(connection, DeviceProfile::fire_tv_aftdct31("tv"))
+        );
+        let profile = Profile {
+            id: format!("profile:{}", uuid::Uuid::new_v4()),
+            name: "Sam".into(),
+            ..Profile::everyone()
+        };
+        state
+            .db
+            .store_profile(&StoredProfile {
+                profile: profile.clone(),
+                playback: Default::default(),
+            })
+            .await
+            .unwrap();
+
+        // No upstream is contacted. Seed a completed single-flight start,
+        // then exercise the real HTTP request, owner and session boundaries.
+        let mut request = WatchStartRequest {
+            media: velvet_proto::PlanMedia {
+                media_id: "movie:42".into(),
+                ..Default::default()
+            },
+            audience: Some(profile.audience()),
+            idempotency_key: Some("repeat".into()),
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+        let post = |url: &str| {
+            client
+                .post(url)
+                .header("x-velvet-device", "tv")
+                .header("x-velvet-profile", &profile.id)
+        };
+        assert_eq!(
+            client
+                .post(&base)
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert!(state.hub.set_audience("tv", profile.audience()));
+        let session = state
+            .watch
+            .create_session(NewSession {
+                source: SourceRecord::new(
+                    "session".into(),
+                    "http://127.0.0.1:9/unused".into(),
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                    (Some("movie:42".into()), None, None),
+                ),
+                plan: LanePlan {
+                    lane: Lane::Direct {
+                        via: DirectVia::Brain,
+                    },
+                    handoff_reason: None,
+                    truth: String::new(),
+                    print: String::new(),
+                    mime: None,
+                },
+                keyframes_ms: None,
+                cue_index: None,
+                start_secs: 37.0,
+                meta: SessionMeta {
+                    media_id: "movie:42".into(),
+                    audience: profile.audience(),
+                    ..Default::default()
+                },
+                owner_principal: "lan:127.0.0.1".into(),
+                playback_id: "phone-session".into(),
+                audio_channels: None,
+                debrid_lease: None,
+                addon_hold: None,
+            })
+            .unwrap();
+        let StartIdempotency::Leader(guard) = state.watch.begin_start_idempotency(
+            &session.owner_principal,
+            "repeat",
+            &start_payload_hash(&request),
+        ) else {
+            panic!("unexpected prior start")
+        };
+        guard.finish(session.sid.clone());
+        assert!(state.watch.has_active());
+        assert!(state.watch.viewer_active(&profile.id));
+        assert!(!state.watch.viewer_active(velvet_db::HOUSEHOLD_VIEWER));
+        request.audience = Some(Audience::default());
+        assert_eq!(
+            post(&base).json(&request).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        request.audience = None;
+        let replay = post(&base)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<WatchSession>()
+            .await
+            .unwrap();
+        assert_eq!(replay.audience, profile.audience());
+        assert_eq!(
+            state
+                .watch
+                .session_by_playback_id("phone-session")
+                .unwrap()
+                .sid,
+            session.sid
+        );
+        assert!(state.hub.set_audience("tv", Audience::default()));
+        // Identical body after a switch cannot reuse a previous viewer's session.
+        assert_eq!(
+            client
+                .post(&base)
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let sid = format!("{base}/{}", session.sid);
+        let resumed = post(&format!("{sid}/resume"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<WatchSession>()
+            .await
+            .unwrap();
+        assert_eq!(resumed.audience, profile.audience());
+        let claim = || post(&format!("{sid}/claim"));
+        claim().send().await.unwrap().error_for_status().unwrap();
+        let lease = state
+            .db
+            .playhead_by_playback("phone-session")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.key.viewer_id, profile.id);
+        assert_eq!(lease.position_secs, Some(37.0));
+        // A browser does not resend room headers on playback reports.
+        client
+            .post(format!("{api}/progress"))
+            .json(&json!({
+                "media_id": "movie:42", "kind": "movie", "title": "Example",
+                "position_secs": 42.0, "duration_secs": 100.0, "percent": 42.0,
+                "watched": false, "last_played": chrono::Utc::now(),
+                "playback_id": session.playback_id, "event_seq": 1,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(state.db.title_watch_progress("movie:42").is_empty());
+        let progress = viewer::scope(
+            profile.id.clone(),
+            state.db.watch_progress("movie:42", None, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(progress.position_secs, 42.0);
+        state.db.delete_viewer_data(&profile.id).await.unwrap();
+        for path in ["resume", "handoff", "claim"] {
+            assert_eq!(
+                post(&format!("{sid}/{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
+        post(&format!("{sid}/end"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(!state.watch.has_active());
+        assert!(
+            state
+                .watch
+                .session_by_playback_id("phone-session")
+                .is_none()
+        );
+        let legacy = Audience {
+            kind: AudienceKind::Viewer,
+            name: Some("Alex".into()),
+            profile_id: None,
+        };
+        assert_eq!(
+            start_audience(&state, Some(legacy.clone()), false)
+                .await
+                .map_err(|err| err.status())
+                .unwrap()
+                .viewer_id()
+                .as_deref(),
+            Some("viewer:alex")
+        );
+        state.db.delete_viewer_data("viewer:alex").await.unwrap();
+        assert!(start_audience(&state, Some(legacy), false).await.is_err());
+        server.abort();
+    }
+
     #[test]
     fn capability_comes_from_query_then_cookie() {
         let mut headers = HeaderMap::new();
@@ -2457,6 +2840,42 @@ mod tests {
             assert!(!queue.failed(None, Continue));
         }
         assert!(queue.admit(aio));
+    }
+
+    #[test]
+    fn browser_automatic_retries_respect_the_profile_and_leave_manual_choices_intact() {
+        let screen = ScreenCaps {
+            mse: true,
+            ..Default::default()
+        };
+        let candidate = |id| test_candidate(id, "Movie.2025.1080p.WEB-DL", "AVC", "SDR", 0, 20);
+        let mut resolved = velvet_proto::StreamResolveResponse {
+            audio_mode: None,
+            preferred_audio_lang: None,
+            preferred_subtitle_lang: None,
+            auto_play: Some(candidate("chosen")),
+            auto_fallback_indices: Some(vec![]),
+            candidates: vec![
+                candidate("other"),
+                candidate("chosen"),
+                candidate("similar"),
+            ],
+            original_language: None,
+            season_plan: None,
+            elapsed_ms: 1,
+        };
+        let picks = |r: &velvet_proto::StreamResolveResponse| {
+            automatic_shortlist(r, &screen, true)
+                .into_iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(picks(&resolved), ["chosen"]);
+        resolved.auto_fallback_indices = Some(vec![2]);
+        assert_eq!(picks(&resolved), ["chosen", "similar"]);
+        resolved.auto_play = None;
+        assert!(picks(&resolved).is_empty());
+        assert_eq!(resolved.candidates.len(), 3);
     }
 
     #[test]

@@ -702,6 +702,17 @@ pub(crate) async fn sync_adapter_timed(
         .await
         .map_err(|_| AdapterError::InvalidResponse)?;
 
+    // Watch-state and artwork changes are common. They don't change the
+    // playable inventory and must not cause a fresh round of source queries.
+    if existing_revs.len() != seen_variants.len()
+        || updates.iter().flat_map(|item| &item.variants).any(|entry| {
+            let v = &entry.variant;
+            existing_revs.get(&(v.locator_kind.clone(), v.locator_value.clone()))
+                != Some(&v.revision)
+        })
+    {
+        state.refresh_radar(None).await;
+    }
     // The complete crawl contains every live revision: changed and missing
     // variants are invalidated while the inventory publication lock is held.
     let tracked = state.adapters.byte_truth.tracked_variants(adapter_id);

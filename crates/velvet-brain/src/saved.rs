@@ -55,6 +55,11 @@ pub(crate) async fn set_saved(
         .hub
         .broadcast_saved_changed(&media_id, &canonical_key, request.saved);
 
+    if !request.saved {
+        state
+            .radar
+            .discard(&velvet_db::viewer::current(), &canonical_key);
+    }
     if request.saved {
         // If this title has no warm art in `catalog_items` yet, hydrate it quietly in the background
         // so opening Saved immediately shows its poster, clearlogo, and palette.
@@ -71,9 +76,12 @@ pub(crate) async fn set_saved(
             } else {
                 velvet_db::parse_tmdb_media_id(&id)
             };
-            tokio::spawn(async move {
-                let _ = bg.hydrate_history_item(&id, kind, tmdb_id).await;
-            });
+            tokio::spawn(velvet_db::viewer::scope(
+                velvet_db::viewer::current(),
+                async move {
+                    let _ = bg.hydrate_history_item(&id, kind, tmdb_id).await;
+                },
+            ));
         }
     }
 

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use chrono::{Datelike, Utc};
 use tokio::sync::Notify;
-use velvet_db::{NextUnitPolicy, Resolution};
+use velvet_db::{NextUnitPolicy, Resolution, viewer};
 use velvet_proto::anime::{
     AnimeAiringInfo, AnimeDiscoveryCatalog, FranchiseSpineEntry, WorkDetailResponse, WorkNextUp,
     WorkPrefsResponse, WorkUnitItem, WorkUnitsResponse,
@@ -41,7 +41,6 @@ const ANILIST_INTERACTIVE_RESERVE: usize = 8;
 const LENS_WARM_TTL_SECS: u64 = 3 * 3600;
 const AIRING_WARM_TTL_SECS: u64 = 45 * 60;
 const WORK_HYDRATE_TTL_SECS: u64 = 12 * 3600;
-const HOUSEHOLD_VIEWER: &str = "household";
 /// Longest a Work detail open waits for a first-time AniList → TMDb link.
 const REVERSE_LINK_BUDGET: Duration = Duration::from_secs(3);
 
@@ -1381,13 +1380,20 @@ fn work_pref_key(root_work_id: i64) -> String {
 }
 
 pub async fn get_work_audio_mode_opt(state: &BrainState, root_work_id: i64) -> Option<String> {
-    state
+    let id = viewer::current();
+    let key = velvet_db::profiles::viewer_key(&id, &work_pref_key(root_work_id));
+    let mode = state
         .db
-        .kv_get(&work_pref_key(root_work_id))
+        .kv_get(&key)
         .await
         .ok()
         .flatten()
-        .and_then(|v| normalize_audio_mode(&v).map(str::to_string))
+        .and_then(|v| normalize_audio_mode(&v).map(str::to_string));
+    if mode.is_some() || (id != velvet_proto::profiles::EVERYONE && !id.starts_with("profile:")) {
+        return mode;
+    }
+    let profile = state.db.stored_profile(&id).await.ok().flatten()?.profile;
+    normalize_audio_mode(&profile.audio_mode).map(str::to_string)
 }
 
 pub async fn get_work_audio_mode(state: &BrainState, root_work_id: i64) -> String {
@@ -1410,8 +1416,12 @@ pub async fn set_work_audio_mode(
         .first()
         .map(|e| e.work.work_id)
         .unwrap_or(work_id);
-    state.db.kv_set(&work_pref_key(root_id), mode).await?;
+    state
+        .db
+        .set_viewer_preference(&work_pref_key(root_id), mode)
+        .await?;
     state.prefetch.clear_inherited_audio();
+    state.refresh_radar(Some(&viewer::current())).await;
     Ok(WorkPrefsResponse {
         work_id,
         audio_mode: mode.to_string(),
@@ -1878,7 +1888,7 @@ fn legacy_frontier(
             speculative: false,
         }
     };
-    if !row.watched && row.percent > 1.0 {
+    if velvet_db::has_resume_point(row) {
         return Some(next_unit(work, unit, true));
     }
     if work.episode_count.is_none_or(|n| unit < n) {
@@ -2002,6 +2012,7 @@ async fn fetch_work_detail_inner(
         .map(|e| e.work.work_id)
         .unwrap_or(work_id);
     let audio_mode = get_work_audio_mode(state, root_id).await;
+    let viewer_id = viewer::current();
 
     // Identify optional/recap works via incoming/outgoing relation edges.
     let mut optional_ids: HashSet<i64> = HashSet::new();
@@ -2060,7 +2071,7 @@ async fn fetch_work_detail_inner(
 
         let receipts = state
             .db
-            .watch_receipts_for_work(HOUSEHOLD_VIEWER, wid)
+            .watch_receipts_for_work(&viewer_id, wid)
             .await
             .unwrap_or_default();
         if let Some(latest) = receipts.iter().map(|r| r.last_played).max() {
@@ -2158,7 +2169,7 @@ async fn fetch_work_detail_inner(
         state
             .db
             .next_unwatched_unit_with(
-                HOUSEHOLD_VIEWER,
+                &viewer_id,
                 work_id,
                 NextUnitPolicy::Frontier,
                 &legacy_watched,
@@ -2216,7 +2227,7 @@ async fn fetch_work_detail_inner(
         .unwrap_or_else(|| format!("work:{active_work_id}"));
     let active_receipts = state
         .db
-        .watch_receipts_for_work(HOUSEHOLD_VIEWER, active_work_id)
+        .watch_receipts_for_work(&viewer_id, active_work_id)
         .await
         .unwrap_or_default();
     let (mut units, total_units) = build_units_slice(
@@ -2380,7 +2391,7 @@ pub async fn fetch_work_units(
         .unwrap_or_else(|| format!("work:{work_id}"));
     let receipts = state
         .db
-        .watch_receipts_for_work(HOUSEHOLD_VIEWER, work_id)
+        .watch_receipts_for_work(&viewer::current(), work_id)
         .await
         .unwrap_or_default();
     if crate::anime_crosswalk::tmdb_link_for_work(state, work_id)
@@ -2449,6 +2460,74 @@ pub(crate) async fn fetch_work_unit_timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn audio_uses_only_this_viewers_work_override_then_profile_default() {
+        use velvet_db::profiles::StoredProfile;
+        use velvet_proto::profiles::Profile;
+        let root = tempfile::tempdir().unwrap();
+        let state = BrainState::new(
+            crate::config::BrainConfig {
+                data_dir: root.path().join("db"),
+                plugins_dir: root.path().join("plugins"),
+                ..Default::default()
+            },
+            velvet_plugins::SecretConfig::default(),
+        )
+        .await
+        .unwrap();
+        let cour = WorkRecord::new(EntityKind::Cour, velvet_proto::WorkDomain::Anime, "Example");
+        let work = state.db.create_work(&cour).await.unwrap();
+        let user = "profile:sam";
+        state
+            .db
+            .store_profile(&StoredProfile {
+                profile: Profile {
+                    id: user.into(),
+                    name: "Sam".into(),
+                    audio_mode: "dub".into(),
+                    ..Profile::everyone()
+                },
+                playback: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(get_work_audio_mode_opt(&state, work).await, None);
+        assert_eq!(get_work_audio_mode(&state, work).await, "sub");
+        set_work_audio_mode(&state, work, "original").await.unwrap();
+        viewer::scope(user.into(), async {
+            assert_eq!(get_work_audio_mode(&state, work).await, "dub");
+            set_work_audio_mode(&state, work, "dual").await.unwrap();
+            assert_eq!(get_work_audio_mode(&state, work).await, "dual");
+            assert_eq!(get_work_audio_mode(&state, work + 1).await, "dub");
+        })
+        .await;
+        viewer::scope(viewer::GUEST.into(), async {
+            assert!(set_work_audio_mode(&state, work, "dub").await.is_err());
+            assert!(get_work_audio_mode_opt(&state, work).await.is_none());
+        })
+        .await;
+        assert_eq!(get_work_audio_mode(&state, work).await, "original");
+        state
+            .db
+            .store_profile(&StoredProfile {
+                profile: Profile {
+                    audio_mode: "dub".into(),
+                    ..Profile::everyone()
+                },
+                playback: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(get_work_audio_mode(&state, work + 1).await, "dub");
+        assert_eq!(get_work_audio_mode(&state, work).await, "original");
+        state.db.delete_viewer_data(user).await.unwrap();
+        assert!(
+            viewer::scope(user.into(), get_work_audio_mode_opt(&state, work))
+                .await
+                .is_none()
+        );
+    }
 
     #[test]
     fn background_anilist_slots_leave_eight_for_interactive_requests() {

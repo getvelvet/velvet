@@ -60,6 +60,7 @@ pub(super) fn choose(
     rows: &[Fit<'_>],
     matching: SourceMatching,
     blocked: Blocked,
+    include_hints: bool,
 ) -> Plan {
     let total = obs.units.len();
     let found = rows
@@ -165,7 +166,11 @@ pub(super) fn choose(
     } else {
         format!("{subject} · Likely compatible. Some details are inferred.")
     };
-    let hints = run.values().map(|r| r.file.hint.clone()).collect();
+    let hints = if include_hints {
+        run.values().map(|r| r.file.hint.clone()).collect()
+    } else {
+        Vec::new()
+    };
     (
         Assessment {
             state: State::Ready,

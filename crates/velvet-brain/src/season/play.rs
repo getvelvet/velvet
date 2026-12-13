@@ -87,6 +87,7 @@ impl Offer {
     pub(super) fn pick_id(&self, c: &StreamCandidate) -> String {
         let identity = serde_json::json!([
             self.device,
+            self.ctx.viewer,
             self.target.media,
             self.target.work,
             self.target.season,
@@ -110,7 +111,8 @@ impl Offer {
     }
 
     fn matches(&self, req: &Selection<'_>, c: &StreamCandidate) -> bool {
-        req.media == Some(self.target.media.as_str())
+        self.ctx.viewer == velvet_db::viewer::current()
+            && req.media == Some(self.target.media.as_str())
             && req.device == Some(self.device.as_str())
             && req.season == Some(self.target.season.unwrap_or(1))
             && req.episode == Some(self.target.episode)
@@ -461,7 +463,11 @@ impl Seasons {
         } else {
             media.to_string()
         };
-        let serial = self.plays.start(key).await;
+        let viewer = velvet_db::viewer::current();
+        let serial = self
+            .plays
+            .start(format!("{}:{viewer}:{key}", viewer.len()))
+            .await;
         let Some(offer) = offer else {
             return Ok(None);
         };
@@ -561,6 +567,20 @@ impl Seasons {
             let pos = proofs.iter().position(|p| p.id == id)?;
             proofs.remove(pos)?
         };
+        let id = proof.intent.offer.ctx.viewer.clone();
+        if id == velvet_proto::profiles::GUEST {
+            return None;
+        }
+        velvet_db::viewer::scope(id, self.record_proof(state, report, m, proof)).await
+    }
+
+    async fn record_proof(
+        &self,
+        state: &BrainState,
+        report: &velvet_db::OutcomeReport,
+        m: Measurement,
+        proof: Proof,
+    ) -> Option<()> {
         let offer = &proof.intent.offer;
         let episode_key = crate::preflight::file_key(
             offer.ctx.kind,

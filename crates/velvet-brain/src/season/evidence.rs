@@ -6,7 +6,8 @@ use velvet_db::{ReleaseFactsRow, ReleaseOutcomeRow};
 use velvet_proto::pins::{PinFile, PinFileState};
 use velvet_proto::season::{InventoryStatus, SeasonSource};
 use velvet_ranker::{
-    AudioMode, CandidateSignals, OutcomeSignal, VETO_NO_TARGET_SUB_OR_AUDIO, VETO_OUTCOME_FAILED,
+    CandidateSignals, OutcomeSignal, TruthContainer, VETO_NO_TARGET_SUB_OR_AUDIO,
+    VETO_OUTCOME_FAILED,
 };
 
 use super::{Context, inventory::Pack, mapping::Mapping, scope::Target};
@@ -40,26 +41,14 @@ fn fit(
     if let Some(row) = facts {
         let (truth, tracks) =
             preflight::truth_and_language_from_facts(row, &ctx.langs, ctx.kind, true);
-        let original = ctx.langs.original.is_some();
-        let needs_sub = ctx
-            .langs
-            .original
-            .as_deref()
-            .is_some_and(|s| s != ctx.langs.subtitle);
-        let suitable = match ctx.room.audio_mode {
-            AudioMode::Dub => truth.has_target_audio,
-            AudioMode::Sub => tracks.has_target_sub && (!original || tracks.has_original_audio),
-            AudioMode::DualPreferred => {
-                truth.has_target_audio || (tracks.has_original_audio && tracks.has_target_sub)
-            }
-            AudioMode::Original if ctx.langs.audio.is_some() => tracks.has_preferred_audio,
-            AudioMode::Original if original => {
-                tracks.has_original_audio && (!needs_sub || tracks.has_target_sub)
-            }
-            AudioMode::Original => tracks.has_understood_audio || tracks.has_target_sub,
-        };
+        let suitable = tracks.satisfies(&ctx.langs, ctx.room.audio_mode, &truth, ctx.required);
         signals.lang_unfit = tracks.complete && !suitable;
-        likely = suitable && tracks.complete && truth.vcodec.is_some() && truth.height > 0;
+        likely = suitable
+            && tracks.complete
+            && truth.vcodec.is_some()
+            && truth.height > 0
+            && truth.audio_codec_mask != 0
+            && matches!(truth.container, TruthContainer::Mkv | TruthContainer::Mp4);
         signals.truth = Some(truth);
     }
     let mut veto = velvet_ranker::score_release_v2(

@@ -31,8 +31,8 @@ pub fn current() -> String {
         .unwrap_or_else(|_| HOUSEHOLD_VIEWER.into())
 }
 
-pub async fn scope<F: Future>(id: String, future: F) -> F::Output {
-    VIEWER.scope(id, future).await
+pub fn scope<F: Future>(id: String, future: F) -> impl Future<Output = F::Output> {
+    VIEWER.scope(id, future)
 }
 
 /// Partition private caches at the same boundary as the SQL primary key.

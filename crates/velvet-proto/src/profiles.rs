@@ -36,7 +36,8 @@ impl Profile {
             avatar: "initials".into(),
             color: "oxblood".into(),
             source_matching: SourceMatching::Balanced,
-            audio_mode: "original".into(),
+            // Anime historically defaults to original audio with subtitles.
+            audio_mode: "sub".into(),
             audio_language: None,
             subtitle_language: None,
         }

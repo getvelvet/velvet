@@ -61,10 +61,10 @@ fn graph_ttl(_: &str) -> u64 {
 // Verified-print ledger ("4K ready")
 // ---------------------------------------------------------------------------
 
-/// Which (TV, film) pairs last resolved to a verified, cached 2160p print.
+/// Which (viewer, TV, film) last resolved to a verified, cached 2160p print.
 #[derive(Default)]
 struct LedgerState {
-    devices: HashMap<String, HashMap<String, PrintVerdict>>,
+    devices: HashMap<(String, String), HashMap<String, PrintVerdict>>,
     revision: u64,
     len: usize,
     /// Highest `started_at` among live entries evicted at capacity; any late
@@ -73,7 +73,7 @@ struct LedgerState {
     eviction_floor: Option<Instant>,
 }
 
-/// In memory and per device: a restart forgets (the label is conservative),
+/// In memory per viewer and device: a restart forgets (the label is conservative),
 /// and a later resolve without one clears it. Every verdict carries the
 /// moment its resolve *started*, so a slow older resolve that finishes late
 /// can never undo a newer one (a stale "ready" over a fresh clear).
@@ -96,10 +96,18 @@ struct PrintVerdict {
 }
 
 impl PrintLedger {
+    fn display(device: &str) -> (String, String) {
+        (velvet_db::viewer::current(), device.to_owned())
+    }
+
     /// Record one resolve's verdict. `started_at` is taken before the resolve
     /// runs; an answer from a resolve that started before the stored one (or
     /// before the oldest evicted live verdict) is dropped.
     pub fn record(&self, device_id: &str, media_id: &str, ready: bool, started_at: Instant) {
+        let display = Self::display(device_id);
+        if display.0 == velvet_db::viewer::GUEST {
+            return;
+        }
         let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if inner
             .eviction_floor
@@ -111,7 +119,7 @@ impl PrintLedger {
         let verdict = PrintVerdict { started_at, ready };
         if let Some(previous) = inner
             .devices
-            .get_mut(device_id)
+            .get_mut(&display)
             .and_then(|films| films.get_mut(media_id))
         {
             if started_at >= previous.started_at {
@@ -156,13 +164,12 @@ impl PrintLedger {
                 );
             }
         }
-        if let Some(films) = inner.devices.get_mut(device_id) {
+        if let Some(films) = inner.devices.get_mut(&display) {
             films.insert(media_id.to_string(), verdict);
         } else {
-            inner.devices.insert(
-                device_id.to_string(),
-                HashMap::from([(media_id.to_string(), verdict)]),
-            );
+            inner
+                .devices
+                .insert(display, HashMap::from([(media_id.to_string(), verdict)]));
         }
         inner.len += 1;
     }
@@ -173,7 +180,7 @@ impl PrintLedger {
             return PrintStamp::default();
         };
         let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(films) = inner.devices.get(device) else {
+        let Some(films) = inner.devices.get(&Self::display(device)) else {
             return PrintStamp::default();
         };
         let now = Instant::now();
@@ -193,7 +200,7 @@ impl PrintLedger {
         let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .devices
-            .get(device_id)
+            .get(&Self::display(device_id))
             .and_then(|films| films.get(media_id))
             .is_some_and(|v| v.ready && v.started_at.elapsed() < PRINT_READY_TTL)
     }
@@ -203,7 +210,7 @@ impl PrintLedger {
     pub fn apply(&self, device_id: Option<&str>, items: &mut [MediaItem]) {
         if let Some(device) = device_id.filter(|_| !items.is_empty()) {
             let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(films) = inner.devices.get(device) {
+            if let Some(films) = inner.devices.get(&Self::display(device)) {
                 let now = Instant::now();
                 for item in items {
                     let ready = item.kind == MediaKind::Movie
@@ -2357,6 +2364,7 @@ async fn similar_wall(
     }
     items.truncate(WALL_LIMIT);
     crate::anime_enrich::refresh_crosswalk_ratings(state, &mut items, Some(state)).await;
+    crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
     let _ = state.db.attach_latest_progress(&mut items).await;
     crate::series::stamp_title_watched(state, &mut items);
     state.prints.apply(device, &mut items);
@@ -2510,6 +2518,28 @@ mod tests {
         ledger.record("tv-1", "movie:1", false, Instant::now());
         ledger.apply(Some("tv-1"), &mut items);
         assert_eq!(items[0].print_ready, None);
+    }
+
+    #[tokio::test]
+    async fn print_ledger_for_a_shared_tv_tracks_only_the_current_viewer() {
+        use velvet_db::viewer;
+        let ledger = PrintLedger::default();
+        let mut items = vec![bare_item("movie:1".into(), MediaKind::Movie, "A".into())];
+        ledger.record("tv-1", "movie:1", true, Instant::now());
+        ledger.apply(Some("tv-1"), &mut items);
+        assert!(items[0].print_ready.is_some());
+        for id in ["profile:sam", viewer::GUEST] {
+            viewer::scope(id.into(), async {
+                ledger.apply(Some("tv-1"), &mut items);
+                assert!(items[0].print_ready.is_none());
+                assert_eq!(ledger.stamp(Some("tv-1")), PrintStamp::default());
+                ledger.record("tv-1", "movie:2", true, Instant::now());
+                assert_eq!(ledger.is_ready("tv-1", "movie:2"), id != viewer::GUEST);
+            })
+            .await;
+        }
+        assert!(ledger.is_ready("tv-1", "movie:1"));
+        assert!(!ledger.is_ready("tv-1", "movie:2"));
     }
 
     #[test]

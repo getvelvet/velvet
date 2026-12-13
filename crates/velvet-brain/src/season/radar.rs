@@ -7,7 +7,7 @@ mod providers;
 mod select;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::sync::Arc;
 
@@ -65,6 +65,26 @@ pub(crate) struct Observation {
     // A plausible result was found, but availability or file identity could
     // not be established. This is different from a definitive cache miss.
     unknown: bool,
+}
+
+impl Observation {
+    pub(crate) fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(crate) fn reusable(
+        &self,
+        state: &BrainState,
+        stream: &StreamResolveRequest,
+        units: &[u16],
+        mode: Mode,
+    ) -> bool {
+        self.generation == state.plugins.credential_generation()
+            && self.mode == mode
+            && self.units == units
+            && self.request == RequestKey::from(stream)
+            && (0..300).contains(&Utc::now().timestamp().saturating_sub(self.checked_at))
+    }
 }
 
 #[derive(Clone)]
@@ -328,14 +348,16 @@ pub(crate) async fn observe(
     Ok(observation)
 }
 
-/// No provider I/O. Re-read the effective TV profile, Byte Truth and defects
-/// for this viewer. Only a complete plan has hints, in the requested order.
-pub(crate) async fn plan(
+/// The public result and its two alternatives share one snapshot of the
+/// viewer's TV, measured facts, outcomes and defects. No provider I/O.
+/// Only the selected policy can issue playback hints. The comparison is
+/// always ordered Exact, Balanced, Flexible, independent of that choice.
+pub(crate) async fn compare(
     state: &BrainState,
     observation: &Observation,
     request: &StreamResolveRequest,
     matching: SourceMatching,
-) -> Result<(Assessment, Vec<Hint>)> {
+) -> Result<(Assessment, Vec<Hint>, [Assessment; 3])> {
     ensure!(
         observation.request == RequestKey::from(request),
         "Radar target changed"
@@ -346,4 +368,15 @@ pub(crate) async fn plan(
         "source configuration changed"
     );
     Ok(result)
+}
+
+#[cfg(test)]
+async fn plan(
+    state: &BrainState,
+    observation: &Observation,
+    request: &StreamResolveRequest,
+    matching: SourceMatching,
+) -> Result<(Assessment, Vec<Hint>)> {
+    let (assessment, hints, _) = compare(state, observation, request, matching).await?;
+    Ok((assessment, hints))
 }
