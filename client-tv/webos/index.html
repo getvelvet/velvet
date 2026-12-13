@@ -92,6 +92,7 @@
           </div>
           <p id="detail-overview" class="detail-overview"></p>
           <div id="detail-actions" class="detail-actions"></div>
+          <div id="detail-radar-summary" class="radar-summary" hidden></div>
           <div id="detail-history-note" class="detail-history-note" hidden></div>
           <div id="detail-genres" class="detail-genres" hidden></div>
         </div>
@@ -114,6 +115,7 @@
           <h1 id="series-title" class="series-title"></h1>
           <div id="series-meta" class="series-meta"></div>
           <p id="series-overview" class="series-overview" hidden></p>
+          <div id="series-radar-summary" class="radar-summary" hidden></div>
           <div class="series-seasons-eyebrow">SEASONS</div>
           <div id="series-seasons" class="series-seasons"></div>
         </div>
@@ -121,6 +123,7 @@
           <div class="series-ep-header">
             <div id="series-ep-heading" class="series-ep-heading"></div>
             <div class="series-ep-header-chips">
+              <div id="series-radar-chip" class="series-header-chip" hidden></div>
               <div id="series-save-chip" class="series-header-chip" hidden>Save</div>
               <div id="series-mark-season-chip" class="series-header-chip" hidden>Mark season watched</div>
             </div>
@@ -277,6 +280,16 @@
         <div id="picker-season" class="picker-season" hidden></div>
         <div id="picker-print" class="picker-print"></div>
         <div id="picker-hints" class="picker-hints">Up/Down Choose · Left/Right Starting point · OK Play · Back Close</div>
+      </div>
+    </div>
+
+    <!-- Profile, stop confirmation and Radar share the engine's choice list. -->
+    <div id="modal-choice" class="modal-scrim" role="dialog" aria-modal="true" aria-labelledby="choice-title" aria-describedby="choice-subtitle" hidden>
+      <div class="modal-panel choice-panel">
+        <h2 id="choice-title" class="modal-title"></h2>
+        <div id="choice-subtitle" class="modal-subtitle" hidden></div>
+        <div id="choice-rows"></div>
+        <div id="choice-hints" class="picker-hints" role="status"></div>
       </div>
     </div>
 

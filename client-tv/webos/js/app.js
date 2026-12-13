@@ -185,6 +185,15 @@
     wsStateTimer: 0,
     playbackQueueCtx: null,
     playbackSeasonGen: 0,
+    connectionSeq: 0,
+    profileSeq: 0,
+    profileBusy: false,
+    profileQueued: false,
+    audienceKey: null,
+    radarSeq: 0,
+    radarWriting: false,
+    radarQueued: false,
+    playbackPrefs: null,
     _drawerKey: "",
     _drawerActiveKey: "",
     _browseTabKey: "",
@@ -459,7 +468,7 @@
 
   // ---------------- Stream Resolve Helpers & Multi-Source Fallback ----------------
   function streamResolveRequest(cmd, partId) {
-    var prefs = loadLocalTvPrefs();
+    var prefs = state.playbackPrefs || loadLocalTvPrefs();
     var req = {
       media_id: partId || cmd.media_id,
       season: partId ? 1 : cmd.season,
@@ -680,7 +689,8 @@
     var m = /^(movie|series|tv|anime):(\d+)$/.exec(String(mediaId));
     if (!m) return;
     var muted = cmd.muted !== false;
-    state.brain.getTrailer(m[1], m[2]).then(function (info) {
+    var brain = state.brain;
+    brain.getTrailer(m[1], m[2]).then(brain.forViewer(function (info) {
       if (!info || !info.stream_url || !root.VelvetBrain.isSafeHttpUrl(info.stream_url)) return;
       if (state.core.u32("screen_mode") !== ABI.ScreenMode.detail) return;
       vid.muted = muted;
@@ -689,8 +699,158 @@
       setText("detail-trailer-caption", muted ? "Official trailer · Muted" : "Official trailer");
       setHidden("detail-trailer-caption", false);
       var p = vid.play();
-      if (p && p.catch) p.catch(function () { stopDetailTrailer(); });
-    });
+      if (p && p.catch) p.catch(brain.forViewer(stopDetailTrailer));
+    }));
+  }
+
+  function historyAction(payload) {
+    state.core.feed(ABI.FeedKind.history_action, JSON.stringify(payload), 0);
+    requestFrame();
+  }
+
+  function changeHistory(cmd) {
+    var brain = state.brain;
+    var reply = { action: cmd.cmd, ok: false, media_id: cmd.media_id || "" };
+    var writable = brain.connected && brain.viewer.id !== "guest";
+    var request;
+    if (cmd.cmd === "set_saved") {
+      if (!cmd.media_id || typeof cmd.saved !== "boolean") return;
+      reply.saved = cmd.saved;
+      if (writable) request = brain.setSaved(cmd.media_id, cmd.kind, cmd.title, cmd.saved, cmd.work_id);
+    } else if (cmd.cmd === "mark_watched") {
+      if (!cmd.media_id) return;
+      reply.season = cmd.season;
+      reply.episode = cmd.episode;
+      reply.watched = !!cmd.watched;
+      reply.scope = cmd.episode != null ? "episode" : (cmd.season != null ? "season" : "title");
+      if (writable) request = brain.markWatched(cmd);
+    } else if (cmd.cmd === "remove_history") {
+      if (!cmd.media_id) return;
+      reply.action = "remove";
+      if (writable) request = brain.removeHistory(cmd.media_id);
+    } else {
+      if (!cmd.removal_id) return;
+      reply.action = "restore";
+      reply.removal_id = cmd.removal_id;
+      if (writable) request = brain.restoreHistory(cmd.removal_id);
+    }
+    if (!request) return historyAction(reply);
+    return request.then(brain.forViewer(function (res) {
+      if (res && res.ok === false) return historyAction(reply);
+      reply.ok = true;
+      if (reply.action === "remove") {
+        reply.removal_id = (res && res.removal_id) || "";
+        reply.removed_rows = (res && res.removed_rows) || 0;
+      } else if (reply.action === "restore") {
+        reply.media_id = reply.media_id || (res && res.media_id) || "";
+        reply.restored_rows = (res && res.restored_rows) || 0;
+        reply.latest_progress = (res && res.latest_progress) || null;
+      }
+      brain.clearResponseCache();
+      historyAction(reply);
+      syncRadar();
+    }), brain.forViewer(function () { historyAction(reply); }));
+  }
+
+  // A read started before a write cannot undo the write. Coalesce refreshes
+  // arriving during a mutation, but always send its acknowledgement first.
+  function syncRadar(cmd) {
+    var brain = state.brain;
+    if (!brain.viewer.id || (cmd && brain.viewer.id === "guest") || !brain.connected) {
+      if (cmd) historyAction({ action: "radar", ok: false, media_id: cmd.media_id, mode: cmd.mode });
+      return;
+    }
+    if (!cmd && state.radarWriting) {
+      state.radarQueued = true;
+      return;
+    }
+    var seq = ++state.radarSeq;
+    state.radarWriting = !!cmd;
+    function finish(data) {
+      if (seq !== state.radarSeq) return;
+      state.radarWriting = false;
+      var items = Array.isArray(data) ? data : data && data.items;
+      var reply = { action: "radar", ok: Array.isArray(items) && data.ok !== false && items.every(function (item) {
+        return item && typeof item.media_id === "string" && typeof item.mode === "string";
+      }) };
+      if (reply.ok) {
+        reply.items = items.map(function (item) {
+          var row = { media_id: item.media_id, mode: item.mode, summary: item.summary, newly_ready: !!item.newly_ready };
+          if (item.season != null) row.season = item.season;
+          return row;
+        });
+      }
+      if (cmd) {
+        reply.media_id = cmd.media_id;
+        reply.mode = cmd.mode;
+      }
+      if (cmd || reply.ok) historyAction(reply);
+      if (state.radarQueued) {
+        state.radarQueued = false;
+        syncRadar();
+      }
+    }
+    var request = cmd ? brain.setRadar(cmd) : brain.getRadar();
+    return request.then(brain.forViewer(finish), brain.forViewer(function () { finish(null); }));
+  }
+
+  function loadHome() {
+    var brain = state.brain;
+    syncRadar();
+    return brain.getHomeRaw().then(brain.forViewer(function (raw) {
+      state.lastHomeRaw = raw;
+      state.core.feed(ABI.FeedKind.home, raw, 0);
+      requestFrame();
+    }));
+  }
+
+  function cancelPlayback() {
+    state.playGen += 1;
+    state.playbackSeasonGen += 1;
+    beginStreamResolve(state, null);
+    state.fallbackQueue = [];
+    state.fallbackMeta = null;
+    state.fallbackRetried = Object.create(null);
+    state.fallbackBestPos = 0;
+    state.playbackQueueCtx = null;
+    if (state.player && state.player.active) state.player.stop(false);
+    hideToast();
+  }
+
+  function clearViewer() {
+    cancelPlayback();
+    stopDetailTrailer();
+    cancelSearch();
+    cancelPendingOkHold();
+    if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = 0; }
+    if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = 0; }
+    var input = $("search-input");
+    if (input) {
+      input.value = "";
+      if (document.activeElement === input) input.blur();
+    }
+    state.seriesGen += 1;
+    state.activeSeriesTmdb = state.activeWorkId = 0;
+    state.workSpines = Object.create(null);
+    state.lastHomeRaw = "";
+    state.playbackPrefs = null;
+    state.snapshots = {};
+    state._pairingPrefetched = false;
+    // A null region can mean "off-screen" to the normal retained renderers.
+    // Erase visible titles now, even if Home is slow or the new Brain is offline.
+    if (state.gridCards.length) renderGrid({ items: [] });
+    if (heroMetaSlots) renderHero({});
+    art.bdWant = null;
+    art.bdGen += 1;
+    if (art.bdSlots) commitBackdrop("", art.bdGen);
+    art.seen = {};
+    art.seenCount = 0;
+    state.focusCard = null;
+    setHidden("wall-focus-lamp", true);
+    clearEl($("search-grid"));
+    state._searchResKey = state._hintsKey = "";
+    state.radarSeq += 1;
+    state.radarWriting = state.radarQueued = false;
   }
 
   // ---------------- Command Executor (Complete Zig Command Parity) ----------------
@@ -706,25 +866,35 @@
     var brain = state.brain;
     var core = state.core;
     var FK = ABI.FeedKind;
+    // Only a profiles 404 enables legacy household access. A failed lookup
+    // leaves the viewer unresolved until a new connection or device update.
+    if (brain.viewer.id == null && cmd.cmd !== "reconnect_brain" && cmd.cmd !== "edit_brain_url") return;
 
     switch (cmd.cmd) {
+      case "select_profile":
+        return syncProfiles(cmd);
+
+      case "set_radar":
+        return syncRadar(cmd);
+
       case "load_feed":
         if (!brain.connected) return;
+        if (/^saved(_|$)/.test(cmd.feed) && !cmd.append) syncRadar();
         brain.getFeedRaw(cmd.feed, cmd.page || 0)
-          .then(function (raw) {
+          .then(brain.forViewer(function (raw) {
             core.feed(FK.feed, raw, cmd.append ? 1 : 0);
             requestFrame();
-          })
-          .catch(function () {
+          }))
+          .catch(brain.forViewer(function () {
             core.feedFailed(FK.feed);
             requestFrame();
-          });
+          }));
         break;
 
       case "load_discovery":
         if (!brain.connected) return;
         brain.getMergedDiscoveryRaw(state.wrestlingEnabled)
-          .then(function (raw) { core.feed(FK.discovery, raw, 0); requestFrame(); })
+          .then(brain.forViewer(function (raw) { core.feed(FK.discovery, raw, 0); requestFrame(); }))
           .catch(function () {});
         break;
 
@@ -734,14 +904,14 @@
         if (!brain.connected) return;
         brain.clearResponseCache();
         Promise.all([
-          brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(function (r) { core.feed(FK.discovery, r, 0); }).catch(function () {}),
-          brain.getHomeRaw().then(function (raw) { state.lastHomeRaw = raw; core.feed(FK.home, raw, 0); })
-        ]).then(function () {
+          brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (r) { core.feed(FK.discovery, r, 0); })).catch(function () {}),
+          loadHome()
+        ]).then(brain.forViewer(function () {
           showToast("Library refreshed");
           requestFrame();
-        }).catch(function () {
+        })).catch(brain.forViewer(function () {
           showToast("Could not refresh library");
-        });
+        }));
         break;
 
       case "load_series":
@@ -883,14 +1053,14 @@
         if (!brain.connected || !cmd.media_id) return;
         (function (mid) {
           brain.getConnectionsRaw(mid)
-            .then(function (raw) {
+            .then(brain.forViewer(function (raw) {
               var parsed = JSON.parse(raw);
               var wrapped = Array.isArray(parsed)
                 ? JSON.stringify({ media_id: mid, connections: parsed })
                 : (parsed && !parsed.media_id ? JSON.stringify({ media_id: mid, connections: parsed.connections || [] }) : raw);
               core.feed(FK.connections, wrapped, 0);
               requestFrame();
-            })
+            }))
             .catch(function () {});
         })(cmd.media_id);
         break;
@@ -901,16 +1071,16 @@
         (function (kind, id, role) {
           // Two-stage fetch matching Android: fast local catalog first, then enriched full wall.
           brain.getConnectionWallRaw(kind, id, role, true)
-            .then(function (localRaw) {
+            .then(brain.forViewer(function (localRaw) {
               core.feed(FK.connection_wall, localRaw, 0);
               requestFrame();
-            })
+            }))
             .catch(function () {});
           brain.getConnectionWallRaw(kind, id, role, false)
-            .then(function (fullRaw) {
+            .then(brain.forViewer(function (fullRaw) {
               core.feed(FK.connection_wall, fullRaw, 0);
               requestFrame();
-            })
+            }))
             .catch(function () {});
         })(cmd.kind, cmd.id, cmd.role);
         break;
@@ -943,17 +1113,23 @@
       case "play_media":
       case "play_next_episode":
         if (!brain.connected) return;
+        if (cmd.cmd === "play_next_episode") {
+          if (cmd.playback_id && cmd.playback_id !== state.player.playbackId) return;
+          if (brain.viewer.id && (!state.playbackQueueCtx || state.playbackQueueCtx.series_id !== cmd.media_id ||
+              state.player.viewer !== brain.viewer)) return;
+        }
         stopDetailTrailer();
         startMediaPlayback(cmd);
         break;
 
       case "forget_print":
+        if (brain.viewer.id === "guest") return;
         var chosen = state.resolvedSources;
         if (chosen && chosen.resolveId === cmd.resolve_id && chosen.remembered) {
           state.resolvedSources = null;
-          brain.forgetPrint(chosen.remembered).then(function () {
+          brain.forgetPrint(chosen.remembered).then(brain.forViewer(function () {
             showToast("Print forgotten");
-          }).catch(function () { showToast("Couldn’t forget this print. Open Sources again."); });
+          })).catch(brain.forViewer(function () { showToast("Couldn’t forget this print. Open Sources again."); }));
         }
         break;
 
@@ -987,17 +1163,8 @@
 
       case "stop_playback":
       case "stop":
-        state.playGen += 1;
-        beginStreamResolve(state, null);
-        state.fallbackQueue = [];
-        state.fallbackMeta = null;
-        state.fallbackRetried = Object.create(null);
-        state.playbackQueueCtx = null;
-        state.player.stop(false);
-        hideToast();
-        if (brain.connected) {
-          brain.getHomeRaw().then(function (r) { state.lastHomeRaw = r; core.feed(FK.home, r, 0); requestFrame(); }).catch(function () {});
-        }
+        cancelPlayback();
+        if (brain.connected) loadHome().catch(function () {});
         requestFrame();
         break;
 
@@ -1038,11 +1205,11 @@
       case "refresh_pairing":
         if (!brain.connected) return;
         brain.getPairingRaw()
-          .then(function (raw) { core.feed(FK.pairing, raw, 0); requestFrame(); })
-          .catch(function () {
+          .then(brain.forViewer(function (raw) { core.feed(FK.pairing, raw, 0); requestFrame(); }))
+          .catch(brain.forViewer(function () {
             core.feed(FK.pairing, JSON.stringify({ error: "unavailable" }), 0);
             requestFrame();
-          });
+          }));
         break;
 
       case "set_nav_sound":
@@ -1067,150 +1234,39 @@
         break;
 
       case "set_lights_out":
-        if (brain.connected) {
+        if (brain.connected && brain.viewer.id !== "guest") {
           brain.setLightsOut(cmd.mode === "off" ? null : cmd.mins).catch(function () {});
         }
         break;
 
       case "set_wrestling_enabled":
+        if (brain.viewer.id === "guest") return;
         state.wrestlingEnabled = !!cmd.enabled;
         saveLocalTvPrefs({ wrestling_enabled: state.wrestlingEnabled });
         if (brain.connected) {
           brain.setWrestlingEnabled(state.wrestlingEnabled)
-            .then(function () {
+            .then(brain.forViewer(function () {
               return Promise.all([
-                brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(function (r) { core.feed(FK.discovery, r, 0); }).catch(function () {}),
-                brain.getHomeRaw().then(function (r) { state.lastHomeRaw = r; core.feed(FK.home, r, 0); }).catch(function () {})
+                brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (r) { core.feed(FK.discovery, r, 0); })).catch(function () {}),
+                loadHome().catch(function () {})
               ]);
-            })
+            }))
             .then(requestFrame, function () {});
         }
         break;
 
       case "set_saved":
-        if (cmd.media_id && typeof cmd.saved === "boolean" && brain.setSaved) {
-          (function (c) {
-            brain.setSaved(c.media_id, c.kind, c.title, c.saved, c.work_id)
-              .then(function (res) {
-                var ok = !!(res && res.ok !== false);
-                core.feed(FK.history_action, JSON.stringify({
-                  action: "set_saved",
-                  ok: ok,
-                  media_id: c.media_id,
-                  saved: c.saved
-                }), 0);
-                requestFrame();
-              })
-              .catch(function () {
-                core.feed(FK.history_action, JSON.stringify({
-                  action: "set_saved",
-                  ok: false,
-                  media_id: c.media_id,
-                  saved: c.saved
-                }), 0);
-                requestFrame();
-              });
-          })(cmd);
-        }
-        break;
-
       case "mark_watched":
-        if (cmd.media_id && brain.connected) {
-          (function (c) {
-            brain.markWatched(c)
-              .then(function () {
-                brain.clearResponseCache();
-                core.feed(FK.history_action, JSON.stringify({
-                  action: "mark_watched",
-                  ok: true,
-                  media_id: c.media_id,
-                  season: c.season,
-                  episode: c.episode,
-                  watched: !!c.watched,
-                  scope: c.episode != null ? "episode" : (c.season != null ? "season" : "title")
-                }), 0);
-                requestFrame();
-              })
-              .catch(function () {
-                core.feed(FK.history_action, JSON.stringify({
-                  action: "mark_watched",
-                  ok: false,
-                  media_id: c.media_id,
-                  season: c.season,
-                  episode: c.episode,
-                  watched: !!c.watched,
-                  scope: c.episode != null ? "episode" : (c.season != null ? "season" : "title")
-                }), 0);
-                requestFrame();
-              });
-          })(cmd);
-        }
-        break;
-
       case "remove_history":
-        if (cmd.media_id && brain.connected) {
-          (function (mid) {
-            brain.removeHistory(mid)
-              .then(function (res) {
-                brain.clearResponseCache();
-                core.feed(FK.history_action, JSON.stringify({
-                  action: "remove",
-                  ok: true,
-                  media_id: mid,
-                  removal_id: (res && res.removal_id) || "",
-                  removed_rows: (res && typeof res.removed_rows === "number") ? res.removed_rows : 0
-                }), 0);
-                requestFrame();
-              })
-              .catch(function () {
-                core.feed(FK.history_action, JSON.stringify({
-                  action: "remove",
-                  ok: false,
-                  media_id: mid
-                }), 0);
-                requestFrame();
-              });
-          })(cmd.media_id);
-        }
-        break;
-
       case "restore_history":
-        if (cmd.removal_id && brain.connected) {
-          (function (rid, mid) {
-            brain.restoreHistory(rid)
-              .then(function (res) {
-                brain.clearResponseCache();
-                core.feed(FK.history_action, JSON.stringify({
-                  action: "restore",
-                  ok: true,
-                  media_id: mid || (res && res.media_id) || "",
-                  removal_id: rid,
-                  restored_rows: (res && typeof res.restored_rows === "number") ? res.restored_rows : 0,
-                  latest_progress: (res && res.latest_progress) || null
-                }), 0);
-                requestFrame();
-              })
-              .catch(function () {
-                core.feed(FK.history_action, JSON.stringify({
-                  action: "restore",
-                  ok: false,
-                  media_id: mid || "",
-                  removal_id: rid
-                }), 0);
-                requestFrame();
-              });
-          })(cmd.removal_id, cmd.media_id || "");
-        }
-        break;
+        return changeHistory(cmd);
 
       case "clear_cache":
         brain.clearCachedHome();
         art.seen = {};
         art.seenCount = 0;
         showToast("Local cache cleared");
-        if (brain.connected) {
-          brain.getHomeRaw().then(function (r) { state.lastHomeRaw = r; core.feed(FK.home, r, 0); requestFrame(); }).catch(function () {});
-        }
+        if (brain.connected) loadHome().catch(function () {});
         break;
 
       case "edit_brain_url":
@@ -1267,6 +1323,7 @@
       reduced_motion: !!cmd.reduced_motion
     };
     saveLocalTvPrefs(patch);
+    if (state.brain.viewer.id === "guest") return;
     if (root.VelvetLuna && root.VelvetLuna.setAudioOverride) {
       root.VelvetLuna.setAudioOverride(patch.audio_output);
     }
@@ -1315,11 +1372,8 @@
     }
   }
 
-  function resetAllLocalSettings() {
-    resetLocalTvPrefs();
-    if (root.VelvetLuna && root.VelvetLuna.setAudioOverride) {
-      root.VelvetLuna.setAudioOverride("auto");
-    }
+  function resetCaptionPreferences() {
+    if (state.player && state.player.setPreferredSubLang) state.player.setPreferredSubLang("device_default");
     if (state.captions) {
       state.captions.setAppearance({
         style: "cinema",
@@ -1332,13 +1386,22 @@
         default_mode: "on"
       });
     }
+  }
+
+  function resetAllLocalSettings() {
+    resetLocalTvPrefs();
+    resetCaptionPreferences();
+    if (state.brain.viewer.id === "guest") return;
+    if (root.VelvetLuna && root.VelvetLuna.setAudioOverride) {
+      root.VelvetLuna.setAudioOverride("auto");
+    }
     if (state.brain && state.brain.connected) {
-      state.brain.getHouseholdPrefs().then(function (hp) {
+      state.brain.getHouseholdPrefs().then(state.brain.forViewer(function (hp) {
         if (hp && Object.prototype.hasOwnProperty.call(hp, "lights_out_mins")) {
           state.core.feed(ABI.FeedKind.settings, JSON.stringify({ lights_out_mins: hp.lights_out_mins }), 0);
           requestFrame();
         }
-      }).catch(function () {});
+      })).catch(function () {});
     }
     showToast("Settings restored to defaults");
   }
@@ -1605,6 +1668,7 @@
 
   function launchStreamCandidate(opts) {
     var brain = state.brain;
+    var viewer = brain.viewer;
     var gen = opts.gen || state.playGen;
     var cand = opts.candidate || null;
     var req = {
@@ -1633,7 +1697,7 @@
       .then(function (reply) {
         // Stale or cancelled play: release minted lease immediately and abort
         if (gen !== state.playGen) {
-          if (reply && reply.lease_id) brain.releaseStream(reply.lease_id);
+          if (reply && reply.lease_id) brain.releaseStream(reply.lease_id, false, viewer);
           return;
         }
         hideToast();
@@ -1655,6 +1719,7 @@
         state.playbackQueueCtx = null;
         return state.player.start({
           url: url,
+          viewer: viewer,
           playbackId: playbackId,
           leaseId: reply && reply.lease_id ? reply.lease_id : null,
           streamId: req.stream_id || "",
@@ -1673,7 +1738,7 @@
           pushWsDeviceState();
         }, function (err) {
           // start() rejects an unusable URL before the player takes the lease.
-          if (reply && reply.lease_id) brain.releaseStream(reply.lease_id);
+          if (reply && reply.lease_id) brain.releaseStream(reply.lease_id, false, viewer);
           throw err;
         });
       })
@@ -2099,12 +2164,15 @@
       var sepInserted = false;
       for (i = 0; i < items.length; i++) {
         var d = items[i];
-        var minor = d.id === ABI.Section.search || d.id === ABI.Section.settings;
+        var profile = d.id === 7;
+        var minor = profile || d.id === ABI.Section.search || d.id === ABI.Section.settings;
         if (minor && !sepInserted) {
           sepInserted = true;
           nav.appendChild(makeEl("div", "drawer-sep"));
         }
-        var el = makeEl("div", "drawer-item" + (minor ? " minor" : "") + (d.active ? " active" : ""), d.label);
+        var el = makeEl("div", "drawer-item" + (minor ? " minor" : "") + (profile ? " drawer-profile" : "") + (d.active ? " active" : ""));
+        if (profile) el.appendChild(makeEl("span", "drawer-profile-label", d.label));
+        else el.textContent = d.label;
         el.dataset.z = String(FZ.drawer);
         el.dataset.i = String(i);
         nav.appendChild(el);
@@ -2270,12 +2338,22 @@
     }
     var title;
     var body;
+    var saved = state.core.u32("section") === ABI.Section.saved;
+    // The snapshot carries positions. Newly Ready shifts History one place.
+    var current = b.tabs && b.tabs[b.tab];
+    var history = current ? current.label === "History" : b.tab === ABI.FilterTab.history;
     if (b.loading || !b.initial_loaded) {
       title = "Loading…";
       body = "Fetching titles from your Velvet Brain.";
     } else if (b.failed) {
       title = "Nothing came back";
       body = "Press OK to try again or check your Brain connection in Settings.";
+    } else if (b.guest && (saved || history || b.tab === ABI.FilterTab.continue_watching)) {
+      title = "Watching as Guest";
+      body = saved ? "Switch profiles to save titles for later." : "Switch profiles to keep your place and watch history.";
+    } else if (saved) {
+      title = "Nothing saved here yet";
+      body = "Choose Save on a film or series to find it here.";
     } else if (b.tonight_lens === "ends_before" && b.lights_out_empty) {
       title = b.lights_out_empty;
       body = "Adjust Lights out in Settings › Playback for later screenings.";
@@ -2414,6 +2492,8 @@
     }
 
     $("detail-overview").textContent = it.overview || "";
+    setText("detail-radar-summary", d.radar_summary || "");
+    setHidden("detail-radar-summary", !d.radar_summary);
 
     var stageArt = d.stage_art || it.backdrop || it.landscape || it.poster;
     var stageImg = $("detail-stage-img");
@@ -2422,6 +2502,8 @@
     var actsEl = $("detail-actions");
     clearEl(actsEl);
     var acts = d.actions || [];
+    $("view-detail").classList.toggle("with-radar", !!d.radar_summary);
+    $("view-detail").classList.toggle("many-actions", acts.length > 6);
     for (var i = 0; i < acts.length; i++) {
       var fullRow = acts[i].id === "remove_history";
       var btn = makeEl("div", "action-btn" + (fullRow ? " full-row" : ""), acts[i].label);
@@ -2443,6 +2525,7 @@
     } else {
       noteEl.hidden = true;
     }
+    $("detail-overview").classList.toggle("with-history-note", !noteEl.hidden);
 
     var genresEl = $("detail-genres");
     if (it.genres && it.genres.length) {
@@ -2490,6 +2573,8 @@
     if (it && it.rating) smeta.push(it.rating.toFixed(1));
     if (s.seasons && s.seasons.length) smeta.push(s.seasons.length + (s.seasons.length === 1 ? " Season" : " Seasons"));
     $("series-meta").textContent = smeta.join(" · ");
+    setText("series-radar-summary", s.radar_summary || "");
+    setHidden("series-radar-summary", !s.radar_summary);
     var ovEl = $("series-overview");
     if (it && it.overview) {
       ovEl.textContent = it.overview;
@@ -2527,24 +2612,18 @@
       ? ((activeSn.name || ("Season " + activeSn.number)) + " · " + eps.length + " EPISODES")
       : (eps.length + " EPISODES");
 
-    var saveChip = $("series-save-chip");
-    var markSnChip = $("series-mark-season-chip");
-    if (it) {
-      saveChip.textContent = it.saved ? "Saved" : "Save";
-      saveChip.hidden = false;
-    } else {
-      saveChip.hidden = true;
+    // The last three u16 episode indices address header actions in the pointer ABI.
+    function headerChip(id, index, label) {
+      var chip = $(id);
+      chip.hidden = !label;
+      chip.textContent = label || "";
+      chip.dataset.z = String(FZ.series_episodes);
+      chip.dataset.i = String(index);
     }
-    if (eps.length > 0) {
-      var allWatched = true;
-      for (var w = 0; w < eps.length; w++) {
-        if (!eps[w].watched) { allWatched = false; break; }
-      }
-      markSnChip.textContent = allWatched ? "Season watched" : "Mark season watched";
-      markSnChip.hidden = false;
-    } else {
-      markSnChip.hidden = true;
-    }
+    headerChip("series-radar-chip", 65533, s.radar_label);
+    headerChip("series-save-chip", 65534, !s.guest && it && (it.saved ? "Saved" : "Save"));
+    var allWatched = eps.every(function (ep) { return ep.watched; });
+    headerChip("series-mark-season-chip", 65535, !s.guest && eps.length && (allWatched ? "Season watched" : "Mark season watched"));
 
     var statusEl = $("series-ep-status");
     if (s.loading) {
@@ -2593,11 +2672,13 @@
       if (ep.overview) info.appendChild(makeEl("div", "ep-overview", ep.overview));
       er.appendChild(info);
 
-      var markChip = makeEl("div", "ep-mark-chip", ep.watched ? "Watched" : "Mark watched");
-      markChip.dataset.z = er.dataset.z;
-      markChip.dataset.i = er.dataset.i;
-      markChip.dataset.markEpisode = "1";
-      er.appendChild(markChip);
+      if (!s.guest) {
+        var markChip = makeEl("div", "ep-mark-chip", ep.watched ? "Watched" : "Mark watched");
+        markChip.dataset.z = er.dataset.z;
+        markChip.dataset.i = er.dataset.i;
+        markChip.dataset.markEpisode = "1";
+        er.appendChild(markChip);
+      }
       epsEl.appendChild(er);
     }
   }
@@ -2671,7 +2752,41 @@
   }
 
   // ---------------- Resume Cue & Pairing Overlays ----------------
+  function renderChoice(choice) {
+    setHidden("modal-choice", !choice);
+    var list = $("choice-rows");
+    clearEl(list);
+    if (!choice) return;
+    setText("choice-title", choice.title || "");
+    setText("choice-subtitle", choice.subtitle || "");
+    setHidden("choice-subtitle", !choice.subtitle);
+    list.setAttribute("aria-busy", String(!!choice.pending));
+    var rows = choice.rows || [];
+    var focused = 0;
+    var i;
+    for (i = 0; i < rows.length; i++) {
+      if (rows[i].focused) focused = i;
+    }
+    // Fit the 1080p panel without reading layout. The engine can also supply a
+    // window of its own, so a row's display position is never its pointer ID.
+    var first = Math.max(0, Math.min(rows.length - 7, focused - 3));
+    for (i = first; i < Math.min(first + 7, rows.length); i++) {
+      var row = rows[i];
+      var el = makeEl("div", "option-item" + (row.focused ? " focused" : ""));
+      el.appendChild(makeEl("span", "option-label", row.label));
+      if (row.selected) el.appendChild(makeEl("span", "option-detail", "Selected"));
+      if (!choice.pending) {
+        el.dataset.z = String(ABI.FocusZone.household);
+        el.dataset.i = String(row.index);
+      }
+      list.appendChild(el);
+    }
+    var count = rows.length > 7 ? (focused + 1) + " of " + rows.length + " · " : "";
+    setText("choice-hints", choice.pending ? "Working…" : count + "Up/Down Choose · OK Select · Back Cancel");
+  }
+
   function renderOverlays(o) {
+    renderChoice(o && o.choice);
     if (!o) return;
     var FZ = ABI.FocusZone;
     var rModal = $("modal-resume");
@@ -3069,10 +3184,10 @@
     if (insp.show_pairing_qr) {
       if (!insp.pairing_qr && !state._pairingPrefetched && state.brain.connected) {
         state._pairingPrefetched = true;
-        state.brain.getPairingRaw().then(function (raw) {
+        state.brain.getPairingRaw().then(state.brain.forViewer(function (raw) {
           state.core.feed(ABI.FeedKind.pairing, raw, 0);
           requestFrame();
-        }).catch(function () {});
+        })).catch(function () {});
       }
       if (insp.pairing_qr && drawQrCanvas($("inspector-qr-canvas"), insp.pairing_qr)) {
         qrWrap.hidden = false;
@@ -3286,7 +3401,10 @@
     var FZ = ABI.FocusZone;
     var SEC = ABI.Section;
     var SM = ABI.ScreenMode;
-    var modeKey = sm + ":" + sec + ":" + fz;
+    var series = state.snapshots.series;
+    var guest = series && series.guest;
+    var header = series && fz === FZ.series_episodes && /^(radar|mark_season|save_title)$/.test(series.ep_focus);
+    var modeKey = sm + ":" + sec + ":" + fz + ":" + !!guest + ":" + !!header;
     if (modeKey === state._hintsKey) return;
     state._hintsKey = modeKey;
 
@@ -3294,7 +3412,7 @@
     clearEl(bar);
     var hints;
     if (fz === FZ.drawer) {
-      hints = [["OK", "Open Section"], ["Right / Back", "Close Drawer"]];
+      hints = [["OK", "Select"], ["Right / Back", "Close Drawer"]];
     } else if (sec === SEC.settings) {
       if (fz === FZ.settings_tabs) hints = [["Up / Down", "Category"], ["Right / OK", "Settings"], ["Left / Back", "Sections"]];
       else if (fz === FZ.settings_options) hints = [["Up / Down", "Choose Option"], ["Left / OK", "Done"]];
@@ -3304,7 +3422,9 @@
     } else if (sm === SM.detail) {
       hints = [["OK", "Select"], ["Right", "Connections"], ["Back", "Return"]];
     } else if (sm === SM.series_detail) {
-      hints = [["OK", "Play Episode"], ["Right", "Mark Watched"], ["Left", "Seasons"], ["Back", "Return"]];
+      if (header) hints = [["OK", "Select"], ["Left / Right", "Actions"], ["Down", "Episodes"], ["Back", "Return"]];
+      else if (guest) hints = [["OK", "Play Episode"], ["Left", "Seasons"], ["Back", "Return"]];
+      else hints = [["OK", "Play Episode"], ["Right", "Mark Watched"], ["Left", "Seasons"], ["Back", "Return"]];
     } else if (sm === SM.connection_wall) {
       hints = [["OK", "Open Title"], ["Up", "Other Connections"], ["Back", "Return"]];
     } else if (fz === FZ.content_grid) {
@@ -3353,6 +3473,8 @@
   }
 
   function saveLocalTvPrefs(patch) {
+    if (state.playbackPrefs) Object.assign(state.playbackPrefs, patch);
+    if (state.brain && state.brain.viewer.id === "guest") return;
     try {
       var cur = loadLocalTvPrefs();
       var keys = Object.keys(patch || {});
@@ -3362,6 +3484,8 @@
   }
 
   function resetLocalTvPrefs() {
+    state.playbackPrefs = state.brain && state.brain.viewer.id ? {} : null;
+    if (state.brain && state.brain.viewer.id === "guest") return;
     try { localStorage.removeItem(LOCAL_TV_PREFS_KEY); } catch (_) {}
   }
 
@@ -3543,6 +3667,7 @@
       var epFocusMode = snaps.series.ep_focus || "row";
       var epZone = fz === FZ.series_episodes;
       syncZoneFocus("series-episodes", epZone && epFocusMode === "row", snaps.series.episode_idx);
+      $("series-radar-chip").classList.toggle("focused", epZone && epFocusMode === "radar");
       $("series-save-chip").classList.toggle("focused", epZone && epFocusMode === "save_title");
       $("series-mark-season-chip").classList.toggle("focused", epZone && epFocusMode === "mark_season");
       var epRows = $("series-episodes").children;
@@ -4088,27 +4213,166 @@
   var brainUpdateTimer = null;
   function scheduleBrainUpdateCheck() {
     var kind = ABI.FeedKind.brain_update;
+    var connection = state.connectionSeq;
     if (kind === undefined || typeof state.brain.getUpdateStatusRaw !== "function") return;
     if (brainUpdateTimer) clearTimeout(brainUpdateTimer);
     brainUpdateTimer = setTimeout(function () {
       brainUpdateTimer = null;
+      if (connection !== state.connectionSeq) return;
       state.brain.getUpdateStatusRaw(BRAIN_UPDATE_TIMEOUT_MS)
-        .then(function (raw) { state.core.feed(kind, raw, 0); },
-          function () { state.core.feed(kind, "", 0); })
-        .then(requestFrame, function () {});
+        .catch(function () { return ""; }).then(function (raw) {
+          if (connection !== state.connectionSeq) return;
+          state.core.feed(kind, raw, 0);
+          requestFrame();
+        });
     }, BRAIN_UPDATE_DELAY_MS);
   }
 
   // ---------------- Brain Connection & Startup ----------------
+  function applyPlaybackPrefs(ev) {
+    if (!ev) return;
+    // Match the webOS Settings keys, leaving hardware-only options alone.
+    var pp = {};
+    if (ev.subtitle_default) pp.sub_default = ev.subtitle_default;
+    if (ev.subtitle_lang) pp.sub_lang = ev.subtitle_lang;
+    if (typeof ev.subtitle_translate_foreign === "boolean") pp.translate_foreign = ev.subtitle_translate_foreign;
+    if (ev.subtitle_style) pp.sub_style = ev.subtitle_style;
+    if (ev.subtitle_opacity) pp.sub_opacity = ev.subtitle_opacity;
+    if (ev.subtitle_color) pp.sub_color = ev.subtitle_color;
+    if (ev.subtitle_size) pp.sub_size = ev.subtitle_size;
+    if (ev.subtitle_position) pp.sub_position = ev.subtitle_position;
+    if (ev.subtitle_stream_styling) pp.sub_stream_styling = ev.subtitle_stream_styling;
+    if (typeof ev.subtitle_speaker_sfx === "boolean") pp.sub_speaker_sfx = ev.subtitle_speaker_sfx;
+    if (ev.audio_lang) pp.audio_lang = ev.audio_lang;
+    if (ev.seek_step_secs) pp.seek_step_secs = ev.seek_step_secs;
+    if (typeof ev.auto_play_next === "boolean") pp.auto_play_next = ev.auto_play_next;
+    if (ev.skip_segments) pp.skip_segments = ev.skip_segments;
+    if (typeof ev.chapters === "boolean") pp.chapters_enabled = ev.chapters;
+    state.playbackPrefs = Object.assign(state.playbackPrefs || {}, pp);
+    state.core.feed(ABI.FeedKind.settings, JSON.stringify(pp), 0);
+    if (pp.sub_lang && state.player && state.player.setPreferredSubLang) state.player.setPreferredSubLang(pp.sub_lang);
+    if (state.captions) state.captions.setAppearance({
+      style: pp.sub_style, opacity: pp.sub_opacity, color: pp.sub_color,
+      size: pp.sub_size, position: pp.sub_position, stream_styling: pp.sub_stream_styling,
+      speaker_sfx: pp.sub_speaker_sfx, default_mode: pp.sub_default
+    });
+    requestFrame();
+  }
+
+  function loadViewer() {
+    var brain = state.brain;
+    var FK = ABI.FeedKind;
+    // An offline Home belongs to a verified Brain and the viewer selected on
+    // this TV. Do not flash the last viewer's progress during profile lookup.
+    var cached = brain.getCachedHome();
+    if (cached) {
+      state.lastHomeRaw = cached;
+      state.core.feed(FK.home, cached, 0);
+      requestFrame();
+    }
+    if (brain.viewer.id) {
+      brain.getPlaybackPrefs().then(brain.forViewer(applyPlaybackPrefs)).catch(function () {});
+    }
+    brain.getHouseholdPrefs().then(brain.forViewer(function (hp) {
+      if (hp && Object.prototype.hasOwnProperty.call(hp, "lights_out_mins")) {
+        state.core.feed(FK.settings, JSON.stringify({ lights_out_mins: hp.lights_out_mins }), 0);
+        requestFrame();
+      }
+    })).catch(function () {});
+    brain.getWrestlingSettings().catch(function () { return null; }).then(brain.forViewer(function (ws) {
+      if (ws && typeof ws.enabled === "boolean") {
+        state.wrestlingEnabled = ws.enabled;
+        state.core.feed(FK.settings, JSON.stringify({ wrestling_enabled: ws.enabled }), 0);
+        requestFrame();
+      }
+      return brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (raw) {
+        state.core.feed(FK.discovery, raw, 0);
+        requestFrame();
+      }));
+    })).catch(function () {});
+    return loadHome().catch(brain.forViewer(function () {
+      if (!cached) state.core.feedFailed(FK.home);
+      showToast("Couldn’t refresh Home");
+      requestFrame();
+    }));
+  }
+
+  // The server owns the active audience. A device-list change during a switch
+  // queues one authoritative read rather than racing the selection response.
+  function syncProfiles(cmd, reset, initial) {
+    var brain = state.brain;
+    if (!brain.connected) {
+      if (cmd) historyAction({ action: "profiles", ok: false });
+      return;
+    }
+    var seq = ++state.profileSeq;
+    state.profileBusy = true;
+    state.profileQueued = false;
+    function finish(reply) {
+      if (seq !== state.profileSeq) return;
+      state.profileBusy = false;
+      var changed = false;
+      var resolved = reply.ok || reply.reset;
+      if (resolved) {
+        var id = reply.ok ? reply.active_id : "";
+        changed = brain.viewer.id !== id || !!reset;
+        if (changed) {
+          clearViewer();
+          brain.setViewer(id);
+          if (cmd) state.audienceKey = null;
+          if (id) {
+            state.playbackPrefs = {};
+            resetCaptionPreferences();
+          }
+        }
+      }
+      if (reset) reply.reset = true;
+      historyAction(reply);
+      if (state.profileQueued && brain.viewer.id) syncProfiles();
+      if (changed || (initial && resolved)) return loadViewer();
+    }
+    var request = cmd ? brain.selectProfile(cmd) : brain.getProfiles();
+    return request.then(function (data) {
+      if (!data || !Array.isArray(data.profiles) || !data.active_id) throw new Error("Invalid profiles");
+      return {
+        action: "profiles", ok: true,
+        profiles: data.profiles.map(function (p) { return { id: p.id, name: p.name }; }),
+        active_id: data.active_id, default_id: data.default_id
+      };
+    }).then(finish, function (err) {
+      if (seq !== state.profileSeq) return;
+      if (!cmd && err.status === 404) {
+        // Legacy Brain: keep all existing routes usable, with no profile headers.
+        return finish({ action: "profiles", ok: false, reset: true });
+      }
+      if (cmd && err.status === 409 && err.serverMessage === "profile_changed") return syncProfiles();
+      var failed = { action: "profiles", ok: false };
+      if (cmd && err.status === 409 && err.serverMessage === "playback_active") failed.confirm_stop = true;
+      finish(failed);
+      if (initial) throw err;
+    });
+  }
+
   function connectBrain(url) {
     var msgEl = $("setup-message");
     if (msgEl) msgEl.textContent = "Connecting to Velvet Brain…";
-    return state.brain.connect(url, state.deviceProfile)
+    var brain = state.brain;
+    var connection = ++state.connectionSeq;
+    var targetChanged = !!url && root.VelvetBrain.normalizeBaseUrl(url) !== brain.baseUrl;
+    var previousBrain = brain.brainId;
+    state.profileSeq += 1;
+    state.profileBusy = true;
+    state.profileQueued = false;
+    state.audienceKey = null;
+    if (targetChanged && previousBrain) clearViewer();
+    return brain.connect(url, state.deviceProfile)
       .then(function (res) {
+        if (connection !== state.connectionSeq) return;
+        if (!targetChanged && previousBrain && previousBrain !== brain.brainId) clearViewer();
         syncRuntimeToCore();
         if (res.needsPairing) {
           $("setup-overlay").hidden = false;
-          $("setup-url").value = state.brain.baseUrl;
+          $("setup-url").value = brain.baseUrl;
           $("setup-pair-row").hidden = false;
           if (msgEl) msgEl.textContent = "Enter the 8-digit TV enrollment code shown on your Velvet Brain.";
           $("setup-code").focus();
@@ -4116,31 +4380,17 @@
         }
         $("setup-overlay").hidden = true;
         $("setup-pair-row").hidden = true;
-        return Promise.all([
-          state.brain.getHouseholdPrefs().then(function (hp) {
-            if (hp && Object.prototype.hasOwnProperty.call(hp, "lights_out_mins")) {
-              state.core.feed(ABI.FeedKind.settings, JSON.stringify({ lights_out_mins: hp.lights_out_mins }), 0);
-            }
-          }).catch(function () {}),
-          state.brain.getWrestlingSettings().then(function (ws) {
-            if (ws && typeof ws.enabled === "boolean") {
-              state.wrestlingEnabled = ws.enabled;
-              state.core.feed(ABI.FeedKind.settings, JSON.stringify({ wrestling_enabled: ws.enabled }), 0);
-            }
-          }).catch(function () {})
-        ]).then(function () {
-          return Promise.all([
-            state.brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(function (r) { state.core.feed(ABI.FeedKind.discovery, r, 0); }).catch(function () {}),
-            state.brain.getHomeRaw().then(function (r) { state.lastHomeRaw = r; state.core.feed(ABI.FeedKind.home, r, 0); })
-          ]);
-        }).then(function () {
-          requestFrame();
-          scheduleBrainUpdateCheck();
-          pushWsDeviceState();
-        });
+        return syncProfiles(null, targetChanged || previousBrain !== brain.brainId || brain.viewer.id == null, true)
+          .then(function () {
+            if (connection !== state.connectionSeq) return;
+            requestFrame();
+            scheduleBrainUpdateCheck();
+            pushWsDeviceState();
+          });
       })
       .catch(function (err) {
-        if (err && err.code === "CONNECT_SUPERSEDED") return;
+        if (connection !== state.connectionSeq || (err && err.code === "CONNECT_SUPERSEDED")) return;
+        state.profileBusy = false;
         syncRuntimeToCore();
         $("setup-overlay").hidden = false;
         if (msgEl) {
@@ -4185,6 +4435,22 @@
   }
 
   // ---------------- Inbound WebSocket Events (Canonical `ev.type` Parity) ----------------
+  function syncDeviceAudience(devices) {
+    if (!state.deviceProfile || !Array.isArray(devices) || state.brain.viewer.id === "") return;
+    for (var i = 0; i < devices.length; i++) {
+      if (devices[i].device_id !== state.deviceProfile.device_id) continue;
+      var audience = devices[i].audience || {};
+      // A playing TV also receives device_list on telemetry changes. Compare
+      // only the audience on this screen, including legacy names and Guest.
+      var key = JSON.stringify([audience.profile_id, audience.kind, audience.name]);
+      if (key === state.audienceKey) return;
+      state.audienceKey = key;
+      if (state.profileBusy) state.profileQueued = true;
+      else syncProfiles();
+      return;
+    }
+  }
+
   function handleWsEvent(ev) {
     var kind = ev && (ev.type || ev.event);
     if (!kind) return;
@@ -4192,6 +4458,11 @@
       return;
     }
     var FK = ABI.FeedKind;
+    var brain = state.brain;
+    if (kind === "device_list") return syncDeviceAudience(ev.devices);
+    var personal = /^(saved_changed|playhead_moved|watch_progress|watched_changed|history_removed|home_updated|playback_prefs|radar_changed)$/.test(kind);
+    if ((personal || ev.viewer_id) && (ev.viewer_id || "household") !== (brain.viewer.id || "household")) return;
+    if (brain.viewer.id == null && (personal || kind === "play_media" || kind === "search_text")) return;
 
     if (kind === "dpad" && typeof ev.action === "string") {
       var code = ABI.DpadAction[ev.action];
@@ -4225,7 +4496,7 @@
       state.wrestlingEnabled = ev.enabled;
       state.core.feed(FK.settings, JSON.stringify({ wrestling_enabled: ev.enabled }), 0);
       if (state.brain.connected) {
-        state.brain.getMergedDiscoveryRaw(ev.enabled).then(function (r) { state.core.feed(FK.discovery, r, 0); requestFrame(); }).catch(function () {});
+        brain.getMergedDiscoveryRaw(ev.enabled).then(brain.forViewer(function (r) { state.core.feed(FK.discovery, r, 0); requestFrame(); })).catch(function () {});
       }
       requestFrame();
     } else if (kind === "household_prefs") {
@@ -4234,33 +4505,17 @@
       state.core.feed(FK.settings, JSON.stringify(hp), 0);
       requestFrame();
     } else if (kind === "playback_prefs") {
-      // Adopt household subtitle/audio/playback prefs without exposing hidden webOS toggles
-      var pp = {};
-      if (ev.subtitle_default) pp.sub_default = ev.subtitle_default;
-      if (ev.subtitle_lang) pp.sub_lang = ev.subtitle_lang;
-      if (typeof ev.subtitle_translate_foreign === "boolean") pp.translate_foreign = ev.subtitle_translate_foreign;
-      if (ev.subtitle_style) pp.sub_style = ev.subtitle_style;
-      if (ev.subtitle_opacity) pp.sub_opacity = ev.subtitle_opacity;
-      if (ev.subtitle_color) pp.sub_color = ev.subtitle_color;
-      if (ev.subtitle_size) pp.sub_size = ev.subtitle_size;
-      if (ev.subtitle_position) pp.sub_position = ev.subtitle_position;
-      if (ev.subtitle_stream_styling) pp.sub_stream_styling = ev.subtitle_stream_styling;
-      if (typeof ev.subtitle_speaker_sfx === "boolean") pp.sub_speaker_sfx = ev.subtitle_speaker_sfx;
-      if (ev.audio_lang) pp.audio_lang = ev.audio_lang;
-      if (ev.seek_step_secs) pp.seek_step_secs = ev.seek_step_secs;
-      if (typeof ev.auto_play_next === "boolean") pp.auto_play_next = ev.auto_play_next;
-      if (ev.skip_segments) pp.skip_segments = ev.skip_segments;
-      if (typeof ev.chapters === "boolean") pp.chapters_enabled = ev.chapters;
-      state.core.feed(FK.settings, JSON.stringify(pp), 0);
-      requestFrame();
+      applyPlaybackPrefs(ev);
+    } else if (kind === "radar_changed") {
+      syncRadar();
     } else if (kind === "saved_changed" && typeof ev.media_id === "string" && typeof ev.saved === "boolean") {
-      state.core.feed(FK.history_action, JSON.stringify({
+      historyAction({
         action: "external_saved",
         ok: true,
         media_id: ev.media_id,
         saved: ev.saved
-      }), 0);
-      requestFrame();
+      });
+      syncRadar();
     } else if (kind === "playhead_moved") {
       var myId = state.deviceProfile ? state.deviceProfile.device_id : "";
       if (shouldYieldPlayhead(ev, myId, state.player)) {
@@ -4276,7 +4531,7 @@
         state.brain.indexEpisode(progress.media_id, progress.season, progress.episode, progress);
       }
       if (state.brain.connected && !(state.player && state.player.active)) {
-        state.brain.getHomeRaw().then(function (r) { state.lastHomeRaw = r; state.core.feed(FK.home, r, 0); requestFrame(); }).catch(function () {});
+        loadHome().catch(function () {});
       }
     }
   }
@@ -4398,12 +4653,6 @@
         if (soundId > 0) NavSounds.preload(soundId);
       }
 
-      // Instant boot paint from cached Home snapshot if available
-      var cached = brain.getCachedHome();
-      if (cached) {
-        state.lastHomeRaw = cached;
-        core.feed(ABI.FeedKind.home, cached, 0);
-      }
       requestFrame();
 
       if (brain.baseUrl) {

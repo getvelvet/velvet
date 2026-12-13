@@ -30,6 +30,7 @@ function shell(globals = {}) {
   const brain = new context.VelvetBrain.BrainClient();
   const started = [], feeds = [];
   brain.connected = true;
+  brain.setViewer(""); // These playback fixtures use the legacy household Brain.
   brain.getHomeRaw = async () => "{}";
   brain.resolveStreamsRaw = async () => JSON.stringify({ auto_play: top, candidates: [top, manual] });
   brain.playStream = async () => ({ direct_url: "fixture.mp4" });

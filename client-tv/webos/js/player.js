@@ -35,6 +35,12 @@
     return map[String(mediaId)] || null;
   }
 
+  function fitKey(player) {
+    var viewer = player.viewer;
+    if (!player.mediaId || (viewer && viewer.id === "guest")) return null;
+    return viewer && viewer.id ? JSON.stringify([viewer.brainId, viewer.id, player.mediaId]) : player.mediaId;
+  }
+
   function langLabelForCode(code) {
     switch (code) {
       case "en": return "English";
@@ -57,6 +63,7 @@
     this.active = false;
     this.buffering = false;
     this.sessionGen = 0;
+    this.viewer = null;
     this.playbackId = "";
     this.leaseId = null;
     this.streamId = "";
@@ -225,7 +232,7 @@
     };
     if (this.season != null) payload.season = this.season;
     if (this.episode != null) payload.episode = this.episode;
-    this.brain.postPlaybackOutcome(payload);
+    this.brain.postPlaybackOutcome(payload, this.viewer);
   };
 
   StarfishPlayer.prototype._reportVideoGeometry = function () {
@@ -233,7 +240,7 @@
     var w = this.video.videoWidth || 0;
     var h = this.video.videoHeight || 0;
     if (w <= 0 || h <= 0) return;
-    var savedFit = getFitMemory(this.mediaId) || "fit";
+    var savedFit = getFitMemory(fitKey(this)) || "fit";
     this.setVideoFit(savedFit, false);
     var aspect = Math.round((w / h) * 1000) / 1000;
     this.core.feed(this.core.abi.FeedKind.video_geometry, JSON.stringify({
@@ -249,7 +256,7 @@
       this.video.style.objectFit = next === "fill" ? "cover" : "contain";
     }
     if (persist !== false && this.mediaId) {
-      saveFitMemory(this.mediaId, next);
+      saveFitMemory(fitKey(this), next);
     }
   };
 
@@ -276,6 +283,7 @@
 
     this.sessionGen += 1;
     var gen = this.sessionGen;
+    this.viewer = opts.viewer || (this.brain && this.brain.viewer);
     this.active = true;
     this.buffering = true;
     this.playbackId = String(opts.playbackId || "");
@@ -300,7 +308,7 @@
     this._protectBookmarkUntil = opts.protectBookmark ? (Date.now() + BOOKMARK_PROTECT_SECS * 1000) : 0;
 
     if (this.captions) this.captions.resetForPlayback();
-    var savedFit = getFitMemory(this.mediaId) || "fit";
+    var savedFit = getFitMemory(fitKey(this)) || "fit";
     this.setVideoFit(savedFit, false);
 
     if (this.core) {
@@ -327,7 +335,7 @@
     }
 
     this._progressTimer = setInterval(function () {
-      if (self.active && !self.video.paused) self._reportProgress(false, false);
+      if (gen === self.sessionGen && self.active && !self.video.paused) self._reportProgress(false, false);
     }, 15000);
 
     if (this.playbackId) {
@@ -379,12 +387,14 @@
 
   StarfishPlayer.prototype.setSubtitleTiming = function (originalOrAction) {
     var self = this;
+    var gen = this.sessionGen;
     if (!this.captions) return;
     var nextOrig = typeof originalOrAction === "boolean"
       ? originalOrAction
       : (originalOrAction === "original" ? true : (originalOrAction === "synced" ? false : !this.captions.useOriginalTiming));
     var cur = this.video ? (this.video.currentTime || 0) : 0;
     this.captions.setOriginalTiming(nextOrig, cur).then(function () {
+      if (gen !== self.sessionGen) return;
       self._pushTracksToCore();
     });
     this._pushTracksToCore();
@@ -542,10 +552,12 @@
 
   StarfishPlayer.prototype.selectSubtitle = function (trackId) {
     var self = this;
+    var gen = this.sessionGen;
     if (!this.captions) return;
     var cur = this.video ? (this.video.currentTime || 0) : 0;
     this.captions.selectTrack(trackId, cur, true).then(function () {
-      self._checkSubtitleSync(self.sessionGen, self._activeSyncId());
+      if (gen !== self.sessionGen || !self.active) return;
+      self._checkSubtitleSync(gen, self._activeSyncId());
       self._pushTracksToCore();
     });
     this._checkSubtitleSync(this.sessionGen, this._activeSyncId());
@@ -643,7 +655,7 @@
       playback_id: this.playbackId || undefined,
       playback_stopped: !!stopped,
       lease_id: this.leaseId || undefined
-    }, !!keepalive);
+    }, !!keepalive, this.viewer);
   };
 
   StarfishPlayer.prototype.stop = function (alreadyReported, keepOverlay, keepalive) {
@@ -666,7 +678,7 @@
     this.manifest = null;
 
     if (lease) {
-      this.brain.releaseStream(lease, !!keepalive);
+      this.brain.releaseStream(lease, !!keepalive, this.viewer);
     }
     if (this.captions) this.captions.resetForPlayback();
     if (this.video) {

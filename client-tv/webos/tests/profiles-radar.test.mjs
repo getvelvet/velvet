@@ -1,0 +1,662 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+import ABI from "../js/abi_layout.js";
+
+const read = file => fs.readFileSync(new URL(file, import.meta.url), "utf8");
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const device = "LG / TV";
+const address = "http://brain.test:7420";
+const sam = "profile:9afcc002-d992-429c-a53c-ff3052520738";
+const profiles = [
+  { id: "household", name: "Everyone" }, { id: sam, name: "Sam" },
+  { id: "viewer:alex", name: "Alex" }, { id: "guest", name: "Guest" },
+];
+const roster = active_id => ({
+  active_id, default_id: "household",
+  profiles: profiles.map(p => ({ ...p, avatar: "lamp", color: "blue", source_matching: {} })),
+});
+const radar = { media_id: "series:42", mode: "season", season: 0, summary: "New episode ready", newly_ready: true };
+const select = (profile_id, expected_profile_id = "household", stop_playback = false) =>
+  ({ cmd: "select_profile", profile_id, expected_profile_id, stop_playback });
+const deviceList = (profile_id, device_id = device) => ({
+  type: "device_list", devices: [{ device_id, audience: profile_id ? { profile_id, kind: "viewer", name: "Sam" } : null }],
+});
+const response = (body, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
+
+function element() {
+  return {
+    dataset: {}, style: {}, children: [], hidden: true, className: "", attributes: {},
+    get firstChild() { return this.children[0]; },
+    get classList() {
+      const set = new Set(this.className.split(" "));
+      const toggle = (key, on) => {
+        if (on) set.add(key); else set.delete(key);
+        this.className = [...set].join(" ");
+      };
+      return { toggle, add: k => toggle(k, true), remove: k => toggle(k, false) };
+    },
+    querySelectorAll(cls) { return this.children.filter(child => child.className.split(" ").includes(cls.slice(1))); },
+    querySelector(cls) { return this.querySelectorAll(cls)[0] ?? null; },
+    setAttribute(k, v) { this.attributes[k] = v; },
+    removeAttribute(k) { delete this.attributes[k]; },
+    appendChild(child) { child.parentElement = this; this.children.push(child); },
+    removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
+    addEventListener(name, cb) { this[name + "Handler"] = cb; },
+    play() {}, pause() {}, load() {}, focus() {},
+  };
+}
+
+// No Wasm or network. Use the actual adapters, a deterministic Brain, and only
+// elements present in the shipped shell. The ABI integration check lives in core-and-captions.
+function shell(active = "household") {
+  const elements = new Map([...read("../index.html").matchAll(/\bid="([^"]+)"/g)].map(m => [m[1], element()]));
+  const el = id => elements.get(id);
+  const document = {
+    ...element(), body: element(), documentElement: element(), createElement: element, getElementById: el,
+  };
+  const storage = new Map(), calls = [], feeds = [], pointers = [], intervals = [];
+  const server = { active, id: "brain-one", route: () => null };
+  const context = vm.createContext({
+    VELVET_ABI: { ...ABI, FocusZone: { ...ABI.FocusZone, household: ABI.FocusZone.post_episode_actions + 1 } },
+    URL, document, window: element(), AbortController,
+    requestAnimationFrame: () => 1, setTimeout: () => 1, clearTimeout() {},
+    setInterval(fn) { intervals.push(fn); return intervals.length; }, clearInterval() {},
+    VelvetLuna: { setAudioOverride(value) { storage.set("audio_override", value); } },
+    localStorage: {
+      getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key),
+    },
+    async fetch(url, opts) {
+      const { pathname, search, origin } = new URL(url);
+      const path = pathname.replace(/^\/api\/v1\//, "");
+      const req = { ...opts, path, search, origin, body: opts.body && JSON.parse(opts.body) };
+      calls.push(req);
+      const override = server.route(req);
+      if (override) return override;
+      switch (path) {
+        case "profiles/select": server.active = req.body.profile_id; return response(roster(server.active));
+        case "profiles": return response(roster(server.active));
+        case "home": return response({ rails: [], owner: server.active });
+        case "radar": return response({ items: server.active === "guest" ? [] : [{ ...radar, private_data: "omit" }] });
+        case "playback/prefs": return response({ subtitle_lang: server.active === sam ? "ja" : "en" });
+        case "discovery": return response({ categories: [] });
+        case "streams/resolve": return response({ candidates: [], auto_play: { id: "s", cached: true, score: 9 } });
+        default: return response({ ok: true });
+      }
+    },
+  });
+  for (const file of ["brain", "player"]) vm.runInContext(read("../js/" + file + ".js"), context);
+  context.module = { exports: {} };
+  vm.runInContext(read("../js/app.js").replace("module.exports = {", `
+    module.exports = { state, connectBrain, handleWsEvent, executeCommand, bindInput, applyFrameBlock,
+      renderChrome, renderOverlays, renderDetail, renderSeries, renderBrowse, renderHero,
+  `), context);
+  const api = context.module.exports;
+  const { state } = api;
+  const brain = state.brain = new context.VelvetBrain.BrainClient();
+  brain.probeHealth = async () => ({ info: { brain_id: server.id } });
+  brain.verifyIdentity = async () => ({ fingerprint: "mock-identity" });
+  brain.connectWs = () => {};
+  state.deviceProfile = { device_id: device };
+  const frame = {};
+  state.core = {
+    abi: ABI, u32: k => frame[k] || 0, f32: () => 0,
+    setPlaybackMeta() {}, setPlaybackClock() {},
+    pointer(...args) { pointers.push(args); return true; },
+    feed(kind, raw) { feeds.push({ kind, data: kind === ABI.FeedKind.search_query ? raw : JSON.parse(raw) }); },
+    feedFailed(kind) { feeds.push({ kind, failed: true }); },
+  };
+  const video = Object.assign(el("starfish-video"), { currentTime: 95, duration: 200, paused: false });
+  const player = state.player = new context.VelvetStarfishPlayer({ brain, video, core: state.core });
+  const actions = () => feeds.filter(f => f.kind === ABI.FeedKind.history_action).map(f => f.data);
+  const start = async () => { await api.connectBrain(address); await flush(); };
+  const requests = path => calls.filter(c => c.path === path);
+  return { ...api, el, server, brain, frame, player, storage, calls, feeds, pointers, intervals, actions, requests, start };
+}
+
+test("resolve this TV's viewer before loading personal data, and project only the engine fields", async () => {
+  const { start, calls, server, requests, actions, player, state, executeCommand, handleWsEvent } = shell(sam);
+  const pending = Promise.withResolvers();
+  server.route = req => req.path === "profiles" && pending.promise;
+  const connecting = start();
+  await flush();
+  executeCommand({ cmd: "load_home" });
+  handleWsEvent({ type: "search_text", query: "film" });
+  handleWsEvent({ type: "saved_changed", media_id: "movie:1", saved: true });
+  await flush();
+  assert.deepEqual(calls.map(c => c.path), ["devices/register", "profiles"]);
+  assert.equal(requests("profiles")[0].search, "?device_id=LG%20%2F%20TV");
+  pending.resolve(response(roster(sam)));
+  await connecting;
+  assert.deepEqual(actions(), [
+    { action: "profiles", ok: true, profiles, active_id: sam, default_id: "household", reset: true },
+    { action: "radar", ok: true, items: [radar] },
+  ]);
+  for (const path of ["home", "playback/prefs", "radar"]) {
+    const [req] = requests(path);
+    assert.equal(req.headers["X-Velvet-Device"], device);
+    assert.equal(req.headers["X-Velvet-Profile"], sam);
+    assert.equal(req.redirect, "error");
+    assert.equal(req.cache, "no-store");
+  }
+  assert.equal(player.preferredSubLang, "ja");
+  assert.equal(JSON.parse(state.lastHomeRaw).owner, sam);
+});
+
+test("a failed initial lookup never grants anonymous household access, and a retry can recover", async () => {
+  const { start, calls, server, brain, requests, actions, executeCommand, handleWsEvent } = shell(sam);
+  server.route = req => req.path === "profiles" && response({ error: "offline" }, 503);
+  await start();
+  assert.equal(brain.viewer.id, null);
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, reset: true });
+  executeCommand({ cmd: "load_home" });
+  handleWsEvent({ type: "search_text", query: "film" });
+  handleWsEvent({ type: "saved_changed", media_id: "movie:1", saved: true });
+  handleWsEvent({ type: "watch_progress", media_id: "movie:1", position_secs: 10 });
+  await flush();
+  assert.deepEqual(calls.map(c => c.path), ["devices/register", "profiles"]);
+  assert.equal(brain.getIndexedMedia("movie:1"), null);
+  assert.equal(actions().length, 1);
+  server.route = () => null;
+  await start();
+  assert.equal(requests("home")[0].headers["X-Velvet-Profile"], sam);
+});
+
+test("only personal Brain API calls carry the viewer, even with caller-supplied headers", async () => {
+  const { start, brain, calls } = shell(sam);
+  await start();
+  for (const route of ["discovery", "devices/register", "household/prefs", "wrestling/settings", "pairing", "ws/ticket", "artwork/poster/1", "subtitles/sync"]) {
+    await brain.requestRaw("/api/v1/" + route);
+    assert.equal(calls.at(-1).headers["X-Velvet-Profile"], undefined, route);
+  }
+  for (const url of ["https://outside.test/api/v1/home", "http://brain.test:8123/api/v1/radar", "//outside.test/subs"]) {
+    await brain.requestRaw(url, { headers: { "x-Velvet-DEVICE": device, "X-velvet-profile": sam, "X-Test": "kept" } });
+    assert.deepEqual({ ...calls.at(-1).headers }, { "X-Test": "kept" });
+  }
+  for (const route of ["saved", "progress", "history/remove", "watched", "series/9", "feed/saved_tv", "works/1/units",
+    "search", "recall", "media/movie:1", "connections/actor/2", "pins/1/clear", "streams/resolve", "streams/play", "playback/outcome"]) {
+    await brain.requestRaw("/api/v1/" + route);
+    assert.equal(calls.at(-1).headers["X-Velvet-Profile"], sam, route);
+  }
+});
+
+test("playback conflict leaves the original viewer playing until Stop & switch succeeds", async () => {
+  const { start, server, player, requests, brain, state, actions, executeCommand } = shell();
+  await start();
+  await player.start({ url: "https://video.test/fixture", mediaId: "series:42", season: 1, episode: 2, leaseId: "lease" });
+  state.playbackQueueCtx = { series_id: "series:42" };
+  state.workSpines["work:9"] = { 1: { media_id: "work:9" } };
+  server.route = req => req.path === "profiles/select" && !req.body.stop_playback && response({ error: "playback_active" }, 409);
+  await executeCommand(select(sam));
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, confirm_stop: true });
+  assert.equal(player.active, true);
+  assert.equal(brain.viewer.id, "household");
+  await executeCommand(select(sam, "household", true));
+  assert.deepEqual(requests("profiles/select").map(c => c.body), [false, true].map(stop_playback =>
+    ({ profile_id: sam, expected_profile_id: "household", device_id: device, stop_playback })));
+  assert.equal(player.active, false);
+  assert.equal(requests("progress")[0].headers["X-Velvet-Profile"], "household");
+  assert.equal(requests("streams/release")[0].headers["X-Velvet-Profile"], "household");
+  assert.equal(brain.getIndexedMedia("series:42"), null);
+  assert.equal(state.playbackQueueCtx, null);
+  assert.deepEqual(Object.keys(state.workSpines), []);
+  assert.equal(player.preferredSubLang, "ja");
+  assert.equal(brain.viewer.id, sam);
+  assert.equal(requests("home").length, 2);
+  assert.deepEqual(actions().at(-2), { action: "profiles", ok: true, profiles, active_id: sam, default_id: "household" });
+  assert.deepEqual(actions().at(-1), { action: "radar", ok: true, items: [radar] });
+});
+
+test("profile_changed re-reads the TV, other failures never commit an optimistic selection", async () => {
+  const { start, server, brain, actions, requests, executeCommand } = shell();
+  await start();
+  server.active = "viewer:alex";
+  server.route = req => req.path === "profiles/select" && response({ error: "profile_changed" }, 409);
+  await executeCommand(select(sam));
+  assert.equal(requests("profiles").length, 2);
+  assert.equal(brain.viewer.id, "viewer:alex");
+  server.route = req => req.path === "profiles/select" && response({ error: "offline" }, 503);
+  await executeCommand(select(sam, "viewer:alex"));
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false });
+  assert.equal(brain.viewer.id, "viewer:alex");
+  assert.equal(requests("home").length, 2);
+});
+
+test("a legacy Brain clears profile features and still loads Home without preflight-only headers", async () => {
+  const { start, connectBrain, brain, server, requests, actions, handleWsEvent } = shell(sam);
+  await start();
+  server.id = "brain-two";
+  server.route = req => req.path === "profiles" && response({ error: "not_found" }, 404);
+  await connectBrain("http://other.test:7420");
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, reset: true });
+  assert.equal(requests("radar").length, 1);
+  assert.equal(requests("home").length, 2);
+  assert.equal(brain.viewer.id, "");
+  for (const path of ["profiles", "home"]) {
+    const req = requests(path).at(-1);
+    assert.equal(req.origin, "http://other.test:7420");
+    assert.equal(req.headers["X-Velvet-Profile"], undefined);
+    assert.equal(req.headers["X-Velvet-Device"], undefined);
+  }
+  handleWsEvent(deviceList(null));
+  assert.equal(requests("profiles").length, 2);
+  await connectBrain("http://other.test:7420");
+  assert.equal(requests("home").length, 3);
+});
+
+test("device-list changes refresh this TV's audience and ignore telemetry and other TVs", async () => {
+  const { start, server, brain, requests, handleWsEvent, actions } = shell();
+  await start();
+  server.active = sam;
+  handleWsEvent(deviceList(sam, "another-tv"));
+  assert.equal(requests("profiles").length, 1);
+  handleWsEvent(deviceList(sam));
+  await flush();
+  assert.equal(brain.viewer.id, sam);
+  const heartbeat = deviceList(sam);
+  heartbeat.devices[0].now_playing = { position_secs: 12 };
+  handleWsEvent(heartbeat);
+  assert.equal(requests("profiles").length, 2);
+  const renamed = deviceList(sam);
+  renamed.devices[0].audience.name = "New name";
+  handleWsEvent(renamed);
+  await flush();
+  assert.equal(requests("profiles").length, 3);
+  assert.equal(actions().at(-1).action, "profiles");
+  assert.equal(requests("home").length, 2, "same viewer keeps their Home");
+  server.active = "household";
+  handleWsEvent(deviceList(null));
+  await flush();
+  assert.equal(brain.viewer.id, "household");
+});
+
+test("Saved, playback preferences, playhead and progress events use the top-level viewer_id", async () => {
+  const { start, brain, player, requests, actions, handleWsEvent, executeCommand } = shell(sam);
+  await start();
+  const media_id = radar.media_id;
+  const progress = { media_id, season: 1, episode: 3, position_secs: 57, viewer_id: sam };
+  brain.indexEpisode(media_id, 1, 3, { position_secs: 5 });
+  const events = [
+    { type: "watch_progress", progress }, { type: "history_removed", media_id },
+    { type: "watched_changed", media_id }, { type: "home_updated" },
+    { type: "saved_changed", media_id, saved: true }, { type: "playback_prefs", subtitle_lang: "es" },
+  ];
+  for (const ev of events) {
+    for (const viewer_id of ["viewer:alex", undefined]) handleWsEvent({ ...ev, viewer_id });
+  }
+  assert.equal(requests("home").length, 1);
+  assert.equal(actions().length, 2);
+  assert.equal(brain.getIndexedMedia(media_id).episodes[1][3].position_secs, 5);
+  assert.equal(player.preferredSubLang, "ja");
+  handleWsEvent({ ...events[0], viewer_id: sam });
+  handleWsEvent({ ...events[4], viewer_id: sam });
+  assert.equal(brain.getIndexedMedia(media_id).episodes[1][3].position_secs, 57);
+  assert.deepEqual(actions().at(-1), { action: "external_saved", ok: true, media_id, saved: true });
+  assert.equal(requests("home").length, 2);
+  let paused = 0;
+  Object.assign(player, { active: true, playbackId: "ours", mediaId: media_id, pause() { paused++; } });
+  const moved = { type: "playhead_moved", prev_playback_id: "ours", playback_id: "theirs", media_id };
+  handleWsEvent(moved);
+  handleWsEvent({ ...moved, viewer_id: sam });
+  assert.equal(paused, 1);
+  await executeCommand(select("household", sam));
+  handleWsEvent(events[4]);
+  assert.equal(actions().at(-1).action, "external_saved");
+});
+
+test("Guest never stores Home, fit, preferences, outcomes, progress, Saved or Radar", async () => {
+  const { start, player, storage, calls, brain, requests, executeCommand } = shell();
+  await start();
+  const stored = [...storage];
+  await executeCommand(select("guest"));
+  assert.equal(brain.getCachedHome(), null);
+  assert.equal(requests("home").at(-1).headers["X-Velvet-Profile"], "guest");
+  assert.equal(requests("radar").at(-1).headers["X-Velvet-Profile"], "guest");
+  const after = calls.length;
+  await player.start({ url: "https://video.test/guest", mediaId: "series:42", season: 1, episode: 1, leaseId: "guest-lease" });
+  player.setVideoFit("fill", true);
+  player._sendOutcome("ok");
+  player.stop(false);
+  await executeCommand({ cmd: "set_saved", media_id: "series:42", saved: true });
+  await executeCommand({ cmd: "set_radar", media_id: "series:42", mode: "copy" });
+  await executeCommand({ cmd: "set_nav_sound", sound: "amber_chime" });
+  await executeCommand({ cmd: "set_playback_settings", audio_output: "external" });
+  await executeCommand({ cmd: "set_lights_out", mins: 80 });
+  await executeCommand({ cmd: "set_wrestling_enabled", enabled: true });
+  await executeCommand({ cmd: "reset_settings" });
+  assert.deepEqual(calls.slice(after).map(req => req.path), ["streams/release"]);
+  assert.equal(brain.getIndexedMedia("series:42"), null);
+  assert.deepEqual([...storage], stored);
+});
+
+test("Radar preserves requested mutation identity and ignores older refreshes", async () => {
+  const { start, server, requests, actions, executeCommand } = shell();
+  await start();
+  const old = Promise.withResolvers();
+  const cmd = { cmd: "set_radar", media_id: radar.media_id, title: "S", kind: "series", work_id: 7, season: 0, mode: "season" };
+  server.route = req => req.path === "radar" && req.method === "GET" && old.promise;
+  executeCommand({ cmd: "load_feed", feed: "saved_tv", page: 1 });
+  for (const mode of ["season", "copy", "stop", "dismiss"]) {
+    await executeCommand({ ...cmd, mode });
+    const posted = requests("radar").at(-1);
+    const { cmd: _, ...expected } = cmd;
+    assert.equal(posted.method, "POST");
+    assert.deepEqual(posted.body, { ...expected, mode });
+    assert.deepEqual(actions().at(-1), { action: "radar", ok: true, items: [radar], media_id: radar.media_id, mode });
+  }
+  old.resolve(response({ items: [] }));
+  await flush();
+  assert.equal(actions().at(-1).mode, "dismiss");
+  server.route = req => req.path === "radar" && response({ error: "unavailable" }, 503);
+  await executeCommand(cmd);
+  assert.deepEqual(actions().at(-1), { action: "radar", ok: false, media_id: radar.media_id, mode: cmd.mode });
+  server.route = () => null;
+  await executeCommand({ cmd: "set_saved", media_id: "movie:1", saved: true });
+  await flush();
+  assert.equal(actions().at(-2).action, "set_saved");
+  assert.deepEqual(actions().at(-1), { action: "radar", ok: true, items: [radar] });
+});
+
+test("refreshes during a Radar mutation coalesce after its acknowledgement", async () => {
+  const { start, server, actions, requests, executeCommand, handleWsEvent } = shell();
+  await start();
+  const post = Promise.withResolvers();
+  server.route = req => req.path === "radar" && req.method === "POST" && post.promise;
+  const writing = executeCommand({ cmd: "set_radar", media_id: "movie:77", mode: "stop" });
+  handleWsEvent({ type: "home_updated" });
+  handleWsEvent({ type: "saved_changed", media_id: "movie:77", saved: false });
+  assert.equal(requests("radar").length, 2);
+  post.resolve(response({ items: [] }));
+  await writing;
+  await flush();
+  assert.equal(requests("radar").length, 3);
+  assert.deepEqual(actions().slice(-2), [
+    { action: "radar", ok: true, items: [], media_id: "movie:77", mode: "stop" },
+    { action: "radar", ok: true, items: [radar] },
+  ]);
+});
+
+test("late reads, writes and failures cannot repopulate a viewer after A → B → A", async () => {
+  const { start, server, brain, state, feeds, executeCommand, requests } = shell();
+  await start();
+  const late = Promise.withResolvers(), failed = Promise.withResolvers();
+  const paths = new Set(["home", "radar", "feed/trending", "series/7", "search", "recall",
+    "media/series%3A7/connections", "connections/person/1", "saved", "history/remove", "works/9"]);
+  server.route = req => paths.has(req.path) ? late.promise : req.path === "feed/saved_tv" && failed.promise;
+  for (const cmd of [
+    { cmd: "load_home" }, { cmd: "load_feed", feed: "trending" }, { cmd: "load_feed", feed: "saved_tv" },
+    { cmd: "load_series", tmdb_id: 7 }, { cmd: "search", query: "old" },
+    { cmd: "load_connections", media_id: "series:7" }, { cmd: "open_connection", kind: "person", id: "1" },
+    { cmd: "set_saved", media_id: "series:7", saved: true }, { cmd: "remove_history", media_id: "series:7" },
+    { cmd: "load_work", work_id: 9 },
+  ]) executeCommand(cmd);
+  await flush();
+  for (const path of paths) assert.ok(requests(path).length, path);
+  server.route = () => null;
+  await executeCommand(select(sam));
+  await executeCommand(select("household", sam));
+  await flush();
+  const count = feeds.length;
+  const progress = { position_secs: 99 };
+  brain.indexEpisode("series:7", 1, 2, progress);
+  late.resolve(response({ items: [{ id: "movie:old", title: "Old" }], work_id: 9, total_units: 100 }));
+  failed.resolve(response({ error: "unauthorized" }, 401));
+  await flush();
+  assert.equal(feeds.length, count);
+  assert.equal(brain.requireAuth, false);
+  assert.equal(requests("works/9/units").length, 0, "a stale Work cannot request more pages");
+  assert.equal(brain.getIndexedMedia("movie:old"), null);
+  assert.equal(brain.getIndexedMedia("series:7").episodes[1][2], progress);
+  assert.equal(JSON.parse(state.lastHomeRaw).owner, "household");
+  assert.equal(brain.getCachedHome(), state.lastHomeRaw);
+  await brain.getFeedRaw("trending", 0);
+  assert.equal(requests("feed/trending").length, 2);
+});
+
+test("a switch while resolving or launching never starts the old episode or strands its lease", async () => {
+  for (const stage of ["media/series%3A42", "streams/resolve", "streams/play"]) {
+    const { start, server, requests, player, executeCommand, state } = shell();
+    await start();
+    const pending = Promise.withResolvers();
+    server.route = req => req.path === stage && pending.promise;
+    executeCommand({ cmd: "play_media", media_id: radar.media_id, season: 2, episode: 3 });
+    await flush();
+    assert.equal(requests(stage).length, 1, stage);
+    await executeCommand(select(sam));
+    pending.resolve(response({ id: radar.media_id, title: "Old show", auto_play: { id: "old", cached: true, score: 1 },
+      lease_id: "late", url: "https://video.test/old" }));
+    await flush();
+    executeCommand({ cmd: "play_next_episode", media_id: radar.media_id, season: 2, episode: 4, playback_id: "old" });
+    await flush();
+    assert.equal(requests("streams/resolve").length, stage === "media/series%3A42" ? 0 : 1);
+    assert.equal(requests("streams/play").length, stage === "streams/play" ? 1 : 0);
+    assert.equal(player.active, false);
+    assert.equal(state.playbackQueueCtx, null);
+    assert.deepEqual(requests("streams/release").map(r => [r.body.lease_id, r.headers["X-Velvet-Profile"]]),
+      stage === "streams/play" ? [["late", "household"]] : []);
+  }
+});
+
+test("late progress and outcomes keep their originating viewer and never cross Brain targets", async () => {
+  const { start, brain, player, requests, intervals, executeCommand, connectBrain } = shell();
+  await start();
+  const playback = { mediaId: "series:42", season: 2, episode: 5, url: "https://video.test/episode" };
+  await player.start(playback);
+  const origin = player.viewer;
+  const firstTimer = intervals[0];
+  await executeCommand(select(sam));
+  const payload = { media_id: playback.mediaId, season: 2, episode: 5, position_secs: 153 };
+  await brain.postProgress(payload, true, origin);
+  await brain.postPlaybackOutcome({ media_id: playback.mediaId, result: "ok" }, origin);
+  assert.equal(brain.getIndexedMedia(playback.mediaId), null);
+  assert.deepEqual(requests("progress").map(r => r.headers["X-Velvet-Profile"]), ["household", "household"]);
+  assert.equal(requests("playback/outcome")[0].headers["X-Velvet-Profile"], "household");
+  await player.start(playback);
+  firstTimer();
+  assert.equal(requests("progress").length, 2);
+  intervals[1]();
+  assert.equal(requests("progress").at(-1).headers["X-Velvet-Profile"], sam);
+  await connectBrain("http://elsewhere.test:7420");
+  const count = requests("progress").length;
+  await brain.postProgress(payload, true, origin);
+  await brain.postPlaybackOutcome({ result: "ok" }, origin);
+  assert.equal(requests("progress").length, count);
+  assert.equal(requests("playback/outcome").length, 1);
+});
+
+test("audience changes during a profile POST wait for the authoritative result", async () => {
+  const { start, server, brain, requests, handleWsEvent, executeCommand } = shell();
+  await start();
+  const pending = Promise.withResolvers();
+  server.route = req => req.path === "profiles/select" && pending.promise;
+  const selecting = executeCommand(select(sam));
+  server.active = "viewer:alex";
+  handleWsEvent(deviceList(sam));
+  handleWsEvent(deviceList(server.active));
+  assert.equal(requests("profiles").length, 1);
+  pending.resolve(response(roster(sam)));
+  await selecting;
+  await flush();
+  assert.equal(requests("profiles").length, 2);
+  assert.equal(brain.viewer.id, "viewer:alex");
+});
+
+test("the choice window keeps focus, marks selection separately, and points at absolute indices", () => {
+  const { el, bindInput, pointers, renderOverlays } = shell();
+  bindInput();
+  const click = target => el("stage").clickHandler({ target });
+  const rows = Array.from({ length: 18 }, (_, index) => ({
+    index, label: "Viewer " + index, focused: index === 16, selected: index === 13,
+  }));
+  const choice = { title: "Watching", subtitle: "Choose a profile", rows, pending: false };
+  renderOverlays({ choice });
+  assert.equal(el("modal-choice").hidden, false);
+  assert.equal(el("choice-title").textContent, "Watching");
+  const list = el("choice-rows");
+  assert.deepEqual(list.children.map(r => +r.dataset.i), [11, 12, 13, 14, 15, 16, 17]);
+  assert.equal(list.children[2].children[1].textContent, "Selected");
+  assert.match(list.children[5].className, /focused/);
+  assert.doesNotMatch(list.children[2].className, /focused/);
+  click(list.children[5].children[0]);
+  assert.deepEqual(pointers.pop(), [ABI.PointerKind.click, ABI.FocusZone.post_episode_actions + 1, 16]);
+  renderOverlays({ choice: { title: "Radar", rows: [{ index: 6, label: "Stop", focused: true }] } });
+  assert.ok(el("choice-subtitle").hidden);
+  click(list.children[0]);
+  assert.deepEqual(pointers.pop(), [ABI.PointerKind.click, ABI.FocusZone.post_episode_actions + 1, 6]);
+  renderOverlays({ choice: { ...choice, pending: true } });
+  assert.equal(list.attributes["aria-busy"], "true");
+  click(list.children[5]);
+  assert.equal(pointers.length, 0);
+  renderOverlays({ choice: null });
+  assert.ok(el("modal-choice").hidden);
+  assert.equal(list.children.length, 0);
+});
+
+test("the drawer, dynamic Newly Ready tab and detail Radar action use supplied labels and positions", () => {
+  const { el, renderChrome, renderBrowse, renderDetail } = shell();
+  renderChrome({ drawer_items: [
+    { id: ABI.Section.movies, label: "Movies", active: true },
+    { id: ABI.Section.settings, label: "Settings" }, { id: 7, label: "Watching · <Sam>" },
+  ] });
+  const profile = el("drawer-nav").children.at(-1);
+  assert.match(profile.className, /minor/);
+  assert.equal(profile.firstChild.textContent, "Watching · <Sam>");
+  assert.deepEqual(profile.dataset, { z: String(ABI.FocusZone.drawer), i: "2" });
+  const tabs = ["Continue Watching", "Newly Ready", "Trending"].map((label, id) => ({ label, id }));
+  renderBrowse({ tabs, tab: 1 });
+  const ready = el("tab-bar").children[1];
+  assert.equal(ready.textContent, "Newly Ready");
+  assert.match(ready.className, /active/);
+  assert.deepEqual(ready.dataset, { z: String(ABI.FocusZone.top_tabs), i: "1" });
+  const detail = { item: { title: "A film" }, actions: [{ id: "play", label: "Play" }, { id: "radar", label: "Radar" }] };
+  renderDetail({ ...detail, radar_summary: "Looking for a copy" });
+  assert.deepEqual(el("detail-actions").children[1].dataset, { z: String(ABI.FocusZone.detail_actions), i: "1" });
+  assert.equal(el("detail-radar-summary").textContent, "Looking for a copy");
+  renderDetail(detail);
+  assert.ok(el("detail-radar-summary").hidden);
+});
+
+test("Guest empty states explain that progress, history and saved titles need a profile", () => {
+  const { state, frame, el, renderBrowse } = shell();
+  function empty(section, tab, guest = true, options = {}) {
+    frame.section = section;
+    const labels = section === ABI.Section.saved ? ["All", "Movies", "TV Shows", "Anime"]
+      : ["Continue Watching", "Newly Ready", "Trending", "Popular", "Genres", "Lists", "History"];
+    const tabs = labels.map((label, id) => ({ id, label }));
+    state.snapshots.browse = { guest, tab, tabs, initial_loaded: true, ...options };
+    renderBrowse(state.snapshots.browse);
+    return [el("empty-title").textContent, el("empty-body").textContent].join(" ");
+  }
+  for (const tab of [0, 6]) {
+    assert.match(empty(ABI.Section.movies, tab), /Guest.*Switch profiles.*keep your place and watch history/);
+  }
+  for (const tab of [0, 2]) {
+    assert.match(empty(ABI.Section.saved, tab), /Guest.*Switch profiles.*save titles/);
+  }
+  assert.doesNotMatch(empty(ABI.Section.movies, 5), /Guest|wait for you/);
+  assert.match(empty(ABI.Section.movies, 0, false), /wait for you/);
+  assert.match(empty(ABI.Section.saved, 0, false), /Choose Save/);
+  assert.match(empty(ABI.Section.saved, 0, true, { loading: true }), /Loading/);
+  assert.match(empty(ABI.Section.movies, 6, true, { failed: true }), /try again/);
+});
+
+test("episode header chips send reserved pointer indices, follow focus, and Guest has no mark actions", () => {
+  const { state, frame, el, bindInput, pointers, renderSeries, applyFrameBlock } = shell();
+  bindInput();
+  const series = {
+    item: { title: "Our show", saved: true }, episodes: [{ episode: 1, title: "Opening" }],
+    ep_focus: "radar", episode_idx: 0, radar_label: "Radar", radar_summary: "Watching for new episodes",
+  };
+  state.snapshots.series = series;
+  frame.screen_mode = ABI.ScreenMode.series_detail;
+  frame.focus_zone = ABI.FocusZone.series_episodes;
+  renderSeries(series);
+  applyFrameBlock(true);
+  assert.match(el("series-radar-chip").className, /focused/);
+  assert.equal(el("series-radar-summary").textContent, series.radar_summary);
+  for (const name of ["radar", "save", "mark-season"]) {
+    const chip = el("series-" + name + "-chip");
+    assert.equal(chip.hidden, false);
+    el("stage").clickHandler({ target: chip });
+  }
+  assert.deepEqual(pointers, [65533, 65534, 65535].map(i => [ABI.PointerKind.click, ABI.FocusZone.series_episodes, i]));
+  assert.ok(el("series-episodes").firstChild.querySelector(".ep-mark-chip"));
+  renderSeries({ ...series, guest: true, radar_label: null, radar_summary: null });
+  for (const id of ["series-save-chip", "series-mark-season-chip", "series-radar-chip", "series-radar-summary"]) assert.ok(el(id).hidden, id);
+  assert.equal(el("series-episodes").firstChild.querySelector(".ep-mark-chip"), null);
+});
+
+test("while a new Home is pending the wall, hero, search and old preferences are empty", async () => {
+  const { start, brain, state, el, player, server, renderHero, executeCommand } = shell(sam);
+  await start();
+  const pending = Promise.withResolvers();
+  const old = element();
+  state.gridCards = [old];
+  state.gridSigs = ["old"];
+  state.gridArt = [{}];
+  el("wall-grid").appendChild(old);
+  el("search-grid").appendChild(element());
+  el("search-input").value = "old query";
+  renderHero({ item: { title: "Old title" } });
+  const appearance = { default_mode: "off", style: "old" };
+  state.captions = { setAppearance(patch) { Object.assign(appearance, patch); } };
+  server.route = req => req.path === "home" ? pending.promise : req.path === "playback/prefs" && response({}, 503);
+  const switching = executeCommand(select("household", sam));
+  await flush();
+  assert.equal(brain.viewer.id, "household");
+  assert.equal(brain.getCachedHome(), null);
+  assert.equal(state.lastHomeRaw, "");
+  assert.equal(el("hero-title").textContent, "");
+  assert.equal(el("wall-grid").children.length, 0);
+  assert.equal(el("search-grid").children.length, 0);
+  assert.equal(el("search-input").value, "");
+  assert.equal(player.preferredSubLang, "device_default");
+  assert.equal(appearance.default_mode, "on");
+  assert.equal(appearance.style, "cinema");
+  pending.resolve(response({ rails: [] }));
+  await switching;
+});
+
+test("a changed Brain at the same address resets the viewer and rejects late work for the old Brain", async () => {
+  const { start, server, player, connectBrain, brain, requests, actions, state } = shell(sam);
+  await start();
+  const previous = brain.viewer;
+  const pending = Promise.withResolvers();
+  await player.start({ mediaId: "movie:32", url: "https://video.test/1", leaseId: "old-brain-lease" });
+  server.id = "brain-two";
+  server.route = req => req.path === "profiles" && pending.promise;
+  const connecting = connectBrain(address);
+  // The health and identity proofs have not yet returned.
+  await brain.postProgress({ media_id: "movie:32", position_secs: 31 }, true, previous);
+  await brain.postPlaybackOutcome({ media_id: "movie:32", result: "ok" }, previous);
+  assert.equal(requests("playback/outcome").length, 0);
+  await flush();
+  assert.equal(player.active, false);
+  assert.equal(requests("profiles").at(-1).headers["X-Velvet-Profile"], undefined);
+  assert.equal(requests("progress").length, 0);
+  assert.equal(requests("streams/release").length, 0);
+  assert.equal(state.lastHomeRaw, "");
+  pending.resolve(response(roster(sam)));
+  await connecting;
+  assert.equal(actions().at(-2).reset, true);
+  assert.notEqual(brain.viewer, previous);
+  assert.equal(brain.viewer.brainId, server.id);
+  assert.equal(requests("home").length, 2);
+});
+
+test("a delayed Up Next command can't replace a new session of the same show", async () => {
+  const { start, player, state, requests, executeCommand } = shell(sam);
+  await start();
+  await player.start({ mediaId: radar.media_id, url: "https://video.test/1", playbackId: "new", season: 1, episode: 7 });
+  state.playbackQueueCtx = { series_id: radar.media_id, playback_id: "new" };
+  const next = { cmd: "play_next_episode", media_id: radar.media_id, season: 1, episode: 8 };
+  executeCommand({ ...next, playback_id: "old" });
+  await flush();
+  assert.equal(requests("streams/resolve").length, 0);
+  executeCommand({ ...next, playback_id: "new" });
+  await flush();
+  assert.equal(requests("streams/resolve").length, 1);
+  assert.equal(requests("streams/resolve")[0].headers["X-Velvet-Profile"], sam);
+});

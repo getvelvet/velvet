@@ -299,8 +299,9 @@ function snapshotBytes(host, mask) {
   return new Uint32Array(host.memory.buffer)[ptr >>> 2];
 }
 
-test("ABI v2 appends the hero and grid regions without renumbering the original ten", () => {
-  assert.equal(ABI.ABI_VERSION, 2);
+test("ABI v3 appends household focus and preserves all twelve snapshot regions", () => {
+  assert.equal(ABI.ABI_VERSION, 3);
+  assert.equal(ABI.FocusZone.household, ABI.FocusZone.post_episode_actions + 1);
   assert.equal(ABI.REGION_COUNT, 12);
   assert.deepEqual(
     Object.keys(ABI.Region).sort((a, b) => ABI.Region[a] - ABI.Region[b]),
@@ -315,7 +316,7 @@ test("ABI v2 appends the hero and grid regions without renumbering the original 
 for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
   test(`Wasm32 core (${wasmName}) wall focus move dirties only hero + chrome, with a small hero payload`, async () => {
     const host = await wallHost(wasmName, 120, false);
-    assert.equal(host.exports.velvet_abi_version() >>> 0, 2);
+    assert.equal(host.exports.velvet_abi_version() >>> 0, ABI.ABI_VERSION);
 
     host.dpad(ABI.DpadAction.right, false);
     host.tick(0.016);

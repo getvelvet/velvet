@@ -448,7 +448,7 @@ body.playing .app {
   overflow: hidden;
 }
 
-/* 6-Tab Filter Bar at y=432 (no pill fill — text + dyed active / ivory focus underline) */
+/* Filter Bar at y=432 (no pill fill — text + dyed active / ivory focus underline) */
 .tab-bar {
   position: absolute;
   top: 432px;
@@ -822,6 +822,22 @@ body.playing .app {
   height: 62px;
 }
 
+.drawer-item.drawer-profile {
+  height: auto;
+  min-height: 62px;
+  padding-top: 11px;
+  padding-bottom: 11px;
+}
+
+.drawer-profile-label {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: break-word;
+  overflow: hidden;
+}
+
 .drawer-item.active {
   color: var(--ink);
 }
@@ -988,6 +1004,43 @@ body.playing .app {
   margin-top: 8px;
   font-size: 21px;
   color: var(--warn);
+}
+
+.radar-summary {
+  flex-shrink: 0;
+  font-size: 21px;
+  line-height: 1.4;
+  color: var(--body);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Leave complete lines for the summary, even with five rows of actions. */
+.view-detail.with-radar .detail-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.view-detail.with-radar.many-actions .detail-overview {
+  -webkit-line-clamp: 3;
+}
+
+.view-detail.with-radar .detail-overview.with-history-note {
+  -webkit-line-clamp: 2;
+}
+
+.view-detail.with-radar .detail-genres {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.series-left .radar-summary {
+  margin-bottom: 20px;
 }
 
 .detail-genres {
@@ -1206,6 +1259,9 @@ body.playing .app {
 }
 
 .series-ep-heading {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 20px;
   font-weight: 700;
   letter-spacing: 0.12em;
@@ -1216,9 +1272,12 @@ body.playing .app {
 .series-ep-header-chips {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
 }
 
 .series-header-chip {
+  cursor: pointer;
+  white-space: nowrap;
   height: 46px;
   padding: 0 20px;
   margin-left: 12px;
@@ -2214,8 +2273,27 @@ body.playing .app {
   flex-direction: column;
 }
 
-.resume-panel, .setup-panel {
+.resume-panel, .setup-panel, .choice-panel {
   width: 820px;
+}
+
+.choice-panel .option-item {
+  min-height: 70px;
+  margin-bottom: 10px;
+}
+
+.choice-panel .option-label {
+  font-size: 25px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.choice-panel .option-detail {
+  flex-shrink: 0;
+}
+
+.choice-panel [aria-busy="true"] .option-item {
+  cursor: default;
 }
 
 .pairing-panel {

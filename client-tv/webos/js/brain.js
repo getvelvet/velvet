@@ -261,6 +261,9 @@
     this.verifiedFingerprint = "";
     this._connectGen = 0;
     this.deviceProfile = null;
+    // A fresh object for every switch, even when A → B → A returns to the same ID.
+    // null is unresolved. The empty ID is a Brain without the profiles API.
+    this.viewer = { id: null };
     this.ws = null;
     this._wsGen = 0;
     this._wsTimer = null;
@@ -581,6 +584,26 @@
     this._cacheKeys = [];
   };
 
+  BrainClient.prototype.setViewer = function (id) {
+    this.viewer = {
+      id: id,
+      deviceId: this.deviceProfile && this.deviceProfile.device_id,
+      brainId: this.verifiedBrainId,
+      baseUrl: this.baseUrl
+    };
+    this._mediaIndex = Object.create(null);
+    this.clearResponseCache();
+  };
+
+  // Guard the side effect itself, including callbacks on cache hits or failed requests.
+  BrainClient.prototype.forViewer = function (callback) {
+    var self = this;
+    var viewer = this.viewer;
+    return function (value) {
+      if (viewer === self.viewer) return callback(value);
+    };
+  };
+
   BrainClient.prototype._indexMediaItem = function (item) {
     if (!item || typeof item !== "object" || !item.id) return;
     var existing = this._mediaIndex[String(item.id)];
@@ -711,16 +734,16 @@
   };
 
   BrainClient.prototype.getCachedHome = function () {
-    if (!this.brainId) return null;
+    if (!this.verifiedBrainId || this.viewer.id == null || this.viewer.id === "guest") return null;
     var cache = readJson(KEY_HOME_CACHE, null);
-    if (!cache || cache.brainId !== this.brainId || !cache.raw) return null;
+    if (!cache || cache.brainId !== this.verifiedBrainId || cache.viewerId !== this.viewer.id || !cache.raw) return null;
     this._indexMediaFromRaw(cache.raw);
     return cache.raw;
   };
 
   BrainClient.prototype.saveCachedHome = function (rawJson) {
-    if (!this.verifiedBrainId || !rawJson) return;
-    writeJson(KEY_HOME_CACHE, { brainId: this.verifiedBrainId, raw: rawJson, ts: Date.now() });
+    if (!this.verifiedBrainId || this.viewer.id == null || this.viewer.id === "guest" || !rawJson) return;
+    writeJson(KEY_HOME_CACHE, { brainId: this.verifiedBrainId, viewerId: this.viewer.id, raw: rawJson, ts: Date.now() });
   };
 
   BrainClient.prototype.clearCachedHome = function () {
@@ -730,13 +753,15 @@
 
   BrainClient.prototype.setBaseUrl = function (rawUrl) {
     var norm = normalizeBaseUrl(rawUrl);
+    var changed = this.baseUrl !== norm;
     this._connectGen += 1;
     this.disconnectWs();
     this.connected = false;
     this.verifiedBrainId = "";
     this.verifiedFingerprint = "";
     this.baseUrl = norm;
-    this.clearResponseCache();
+    if (changed) this.setViewer(null);
+    else this.clearResponseCache();
     try {
       if (norm) localStorage.setItem(KEY_URL, norm);
       else localStorage.removeItem(KEY_URL);
@@ -856,6 +881,7 @@
         }
         self.verifiedBrainId = brainId;
         self.verifiedFingerprint = proof.fingerprint;
+        if (self.brainId !== brainId) self.setViewer(null);
         self.brainId = brainId;
         self.brainName = String(res.info.brain_name || "Velvet Brain");
         self.connected = true;
@@ -944,6 +970,10 @@
     });
   }
 
+  // Only Brain endpoints that read or mutate a viewer's data. Artwork, subtitles,
+  // discovery, pairing, device registration and external URLs stay untagged.
+  var PERSONAL_API = /^\/api\/v1\/(?:home|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release))(?:\/|$)/;
+
   BrainClient.prototype.requestRaw = function (path, opts) {
     var self = this;
     if (!this.baseUrl) return Promise.reject(new Error("Brain not connected"));
@@ -960,11 +990,19 @@
       return Promise.reject(new Error("Unsafe request URL"));
     }
     var sameOrigin = resolved.origin === baseOrigin;
+    var viewer = o.viewer || this.viewer;
+    // Reconnecting to the same address also suspends writes until we know
+    // it is still the same Brain, even if playback hasn't stopped yet.
+    if ((viewer.id != null || viewer !== this.viewer) &&
+        (viewer.baseUrl !== this.baseUrl || viewer.brainId !== this.verifiedBrainId)) {
+      return Promise.reject(new Error("Brain changed"));
+    }
     var extraHeaders = o.headers;
-    if (!sameOrigin && extraHeaders) {
+    if (extraHeaders) {
       var filtered = {};
       for (var hk in extraHeaders) {
-        if (Object.prototype.hasOwnProperty.call(extraHeaders, hk) && hk.toLowerCase() !== "authorization") {
+        if (Object.prototype.hasOwnProperty.call(extraHeaders, hk) && !/^x-velvet-(device|profile)$/i.test(hk) &&
+            (sameOrigin || hk.toLowerCase() !== "authorization")) {
           filtered[hk] = extraHeaders[hk];
         }
       }
@@ -976,12 +1014,20 @@
       body: o.body,
       signal: o.signal
     };
+    if (o.cache) fetchOpts.cache = o.cache;
+    if (sameOrigin && o.auth !== false && viewer.id && PERSONAL_API.test(resolved.pathname)) {
+      fetchOpts.headers["X-Velvet-Device"] = viewer.deviceId;
+      fetchOpts.headers["X-Velvet-Profile"] = viewer.id;
+      // Fetch otherwise forwards custom headers across redirects.
+      fetchOpts.redirect = "error";
+      fetchOpts.cache = "no-store";
+    }
     if (o.keepalive) fetchOpts.keepalive = true;
     var timeoutMs = o.timeoutMs > 0 ? o.timeoutMs : 0;
     var ctrl = timeoutMs && !o.signal && typeof AbortController !== "undefined" ? new AbortController() : null;
     if (ctrl) fetchOpts.signal = ctrl.signal;
     var pending = fetch(resolved.href, fetchOpts).then(function (r) {
-      if (r.status === 401 && sameOrigin) {
+      if (r.status === 401 && sameOrigin && viewer === self.viewer) {
         self.requireAuth = true;
         self._emitStatus();
       }
@@ -1019,6 +1065,34 @@
     return this.postJson("/api/v1/devices/register", this.deviceProfile);
   };
 
+  BrainClient.prototype.getProfiles = function () {
+    return this.requestJson("/api/v1/profiles?device_id=" + encodeURIComponent(this.deviceProfile.device_id),
+      { timeoutMs: 10000, cache: "no-store" });
+  };
+
+  BrainClient.prototype.selectProfile = function (cmd) {
+    return this.postJson("/api/v1/profiles/select", {
+      device_id: this.deviceProfile.device_id,
+      profile_id: cmd.profile_id,
+      expected_profile_id: cmd.expected_profile_id,
+      stop_playback: !!cmd.stop_playback
+    }, { timeoutMs: 10000 });
+  };
+
+  BrainClient.prototype.getRadar = function () {
+    return this.requestJson("/api/v1/radar", { timeoutMs: 10000 });
+  };
+
+  BrainClient.prototype.setRadar = function (cmd) {
+    var body = extend(cmd);
+    delete body.cmd;
+    return this.postJson("/api/v1/radar", body, { timeoutMs: 10000 });
+  };
+
+  BrainClient.prototype.getPlaybackPrefs = function () {
+    return this.requestJson("/api/v1/playback/prefs");
+  };
+
   BrainClient.prototype.enrollWithCode = function (pairCode, deviceProfile) {
     var self = this;
     var prof = deviceProfile || this.deviceProfile;
@@ -1047,27 +1121,27 @@
 
   BrainClient.prototype.getHomeRaw = function () {
     var self = this;
-    return this.requestRaw("/api/v1/home").then(function (txt) {
+    return this.requestRaw("/api/v1/home").then(this.forViewer(function (txt) {
       self._indexMediaFromRaw(txt);
       self.saveCachedHome(txt);
       return txt;
-    });
+    }));
   };
 
   BrainClient.prototype.getFeedRaw = function (feedKey, page) {
     var self = this;
     var q = page > 0 ? ("?page=" + encodeURIComponent(String(page))) : "";
     var cacheKey = "feed:" + feedKey + ":" + String(page || 0);
-    var cacheable = !/^(history|saved)(_|$)/.test(feedKey);
+    var cacheable = !/^(history|saved|newly_ready)(_|$)/.test(feedKey);
     if (cacheable) {
       var hit = this._cacheGet(cacheKey);
       if (hit) return Promise.resolve(hit);
     }
-    return this.requestRaw("/api/v1/feed/" + encodeURIComponent(feedKey) + q).then(function (txt) {
+    return this.requestRaw("/api/v1/feed/" + encodeURIComponent(feedKey) + q).then(this.forViewer(function (txt) {
       self._indexMediaFromRaw(txt);
       if (cacheable) self._cacheSet(cacheKey, txt);
       return txt;
-    });
+    }));
   };
 
   BrainClient.prototype.getDiscoveryRaw = function () {
@@ -1111,18 +1185,18 @@
 
   BrainClient.prototype.getSeriesRaw = function (tmdbId) {
     var self = this;
-    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId))).then(function (txt) {
+    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId))).then(this.forViewer(function (txt) {
       self._indexMediaFromRaw(txt);
       return txt;
-    });
+    }));
   };
 
   BrainClient.prototype.getSeasonRaw = function (tmdbId, season) {
     var self = this;
-    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId)) + "/season/" + encodeURIComponent(String(season))).then(function (txt) {
+    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId)) + "/season/" + encodeURIComponent(String(season))).then(this.forViewer(function (txt) {
       self._indexMediaFromRaw(txt);
       return txt;
-    });
+    }));
   };
 
   BrainClient.prototype._fetchAllWorkUnits = function (workId, expectedTotal) {
@@ -1137,7 +1211,7 @@
       var url = "/api/v1/works/" + encodeURIComponent(String(workId)) +
         "/units?from=" + encodeURIComponent(String(from)) +
         "&limit=" + encodeURIComponent(String(pageLimit));
-      return self.requestJson(url).then(function (pageJson) {
+      return self.requestJson(url).then(self.forViewer(function (pageJson) {
         var units = pageJson && Array.isArray(pageJson.units) ? pageJson.units : [];
         for (var i = 0; i < units.length; i++) all.push(units[i]);
         if (pageJson && typeof pageJson.total === "number" && pageJson.total > total) {
@@ -1147,7 +1221,7 @@
           return all;
         }
         return fetchPage(from + units.length, pageNum + 1);
-      });
+      }));
     }
 
     return fetchPage(1, 0);
@@ -1172,7 +1246,7 @@
     } else {
       return Promise.reject(new Error("Missing work_id and media_id"));
     }
-    return this.requestRaw(path).then(function (workTxt) {
+    return this.requestRaw(path).then(this.forViewer(function (workTxt) {
       self._indexMediaFromRaw(workTxt);
       var parsed = null;
       try { parsed = JSON.parse(workTxt); } catch (_) { parsed = null; }
@@ -1182,12 +1256,12 @@
       var unitsPromise = (activeWorkId > 0 && totalUnits > inlineCount)
         ? self._fetchAllWorkUnits(activeWorkId, totalUnits).catch(function () { return null; })
         : Promise.resolve(null);
-      return unitsPromise.then(function (fullUnits) {
+      return unitsPromise.then(self.forViewer(function (fullUnits) {
         var adapted = adaptWorkDetailToSeries(parsed || workTxt, fullUnits, mediaId || undefined);
         if (adapted) self._indexMediaFromRaw(adapted);
         return adapted || workTxt;
-      });
-    });
+      }));
+    }));
   };
 
   BrainClient.prototype.getWorkSeasonRaw = function (workId, seasonNumber, rootMediaId, partName) {
@@ -1195,20 +1269,20 @@
     var wid = Number(workId || 0);
     if (wid <= 0) return Promise.reject(new Error("Invalid work_id"));
     var sn = Number(seasonNumber) > 0 ? Number(seasonNumber) : 1;
-    return this._fetchAllWorkUnits(wid, 0).then(function (allUnits) {
+    return this._fetchAllWorkUnits(wid, 0).then(this.forViewer(function (allUnits) {
       var adapted = adaptWorkUnitsToSeason(allUnits, sn, rootMediaId || ("work:" + wid), partName);
       self._indexMediaFromRaw(adapted);
       return adapted;
-    });
+    }));
   };
 
   // `signal` (optional AbortSignal) lets the caller drop a superseded query mid-flight.
   BrainClient.prototype.searchRaw = function (query, signal) {
     var self = this;
-    return this.requestRaw("/api/v1/search?q=" + encodeURIComponent(query), { signal: signal }).then(function (txt) {
+    return this.requestRaw("/api/v1/search?q=" + encodeURIComponent(query), { signal: signal }).then(this.forViewer(function (txt) {
       self._indexMediaFromRaw(txt);
       return txt;
-    });
+    }));
   };
 
   BrainClient.prototype.recallRaw = function (query, signal) {
@@ -1217,11 +1291,11 @@
 
   BrainClient.prototype.getMedia = function (mediaId) {
     var self = this;
-    return this.requestJson("/api/v1/media/" + encodeURIComponent(mediaId)).then(function (data) {
+    return this.requestJson("/api/v1/media/" + encodeURIComponent(mediaId)).then(this.forViewer(function (data) {
       var item = (data && (data.item || data.media)) || data;
       self._indexMediaItem(item);
       return item;
-    });
+    }));
   };
 
   BrainClient.prototype.getConnectionsRaw = function (mediaId) {
@@ -1266,18 +1340,18 @@
     if (r.episode != null) body.episode = r.episode;
     if (r.work_id != null && r.work_id > 0) body.work_id = r.work_id;
     var self = this;
-    return this.postJson("/api/v1/watched", body).then(function (result) {
+    return this.postJson("/api/v1/watched", body).then(this.forViewer(function (result) {
       self.clearProgress(body.media_id, body.season, body.episode);
       return result;
-    });
+    }));
   };
 
   BrainClient.prototype.removeHistory = function (mediaId) {
     var self = this;
-    return this.postJson("/api/v1/history/remove", { media_id: mediaId }).then(function (result) {
+    return this.postJson("/api/v1/history/remove", { media_id: mediaId }).then(this.forViewer(function (result) {
       self.clearProgress(mediaId);
       return result;
-    });
+    }));
   };
 
   BrainClient.prototype.restoreHistory = function (removalId) {
@@ -1309,15 +1383,17 @@
       .catch(function () { return null; });
   };
 
-  BrainClient.prototype.postPlaybackOutcome = function (payload) {
+  BrainClient.prototype.postPlaybackOutcome = function (payload, viewer) {
+    viewer = viewer || this.viewer;
+    if (viewer.id === "guest") return Promise.resolve();
     var body = extend(payload, {
-      device_id: this.deviceProfile ? this.deviceProfile.device_id : undefined
+      device_id: viewer.deviceId || (this.deviceProfile && this.deviceProfile.device_id)
     });
     if (!body.result && body.status) {
       body.result = body.status;
     }
     delete body.status;
-    return this.postJson("/api/v1/playback/outcome", body).catch(function () {});
+    return this.postJson("/api/v1/playback/outcome", body, { viewer: viewer }).catch(function () {});
   };
 
   BrainClient.prototype.getSubtitleSync = function (syncId) {
@@ -1348,7 +1424,7 @@
       ? Promise.resolve(cached)
       : this.getMedia(mediaId).catch(function () { return cached; });
 
-    return metaPromise.then(function (meta) {
+    return metaPromise.then(this.forViewer(function (meta) {
       var payload = buildStreamResolvePayload(req || {}, meta, deviceId);
       var headers = { "Content-Type": "application/json" };
       if (picker) headers["X-Velvet-Picker"] = "1";
@@ -1357,7 +1433,7 @@
         headers: headers,
         body: JSON.stringify(payload)
       });
-    });
+    }));
   };
 
   BrainClient.prototype.forgetPrint = function (pin) {
@@ -1373,9 +1449,10 @@
     return this.postJson("/api/v1/streams/play", payload, { timeoutMs: PLAY_TIMEOUT_MS });
   };
 
-  BrainClient.prototype.releaseStream = function (leaseId, keepalive) {
+  BrainClient.prototype.releaseStream = function (leaseId, keepalive, viewer) {
     if (!leaseId) return Promise.resolve();
     return this.requestRaw("/api/v1/streams/release", {
+      viewer: viewer,
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ lease_id: leaseId }),
@@ -1383,14 +1460,17 @@
     }).catch(function () {});
   };
 
-  BrainClient.prototype.postProgress = function (payload, keepalive) {
+  BrainClient.prototype.postProgress = function (payload, keepalive, viewer) {
+    viewer = viewer || this.viewer;
+    if (viewer.id === "guest") return Promise.resolve(null);
     var body = extend(payload, {
-      device_id: this.deviceProfile ? this.deviceProfile.device_id : undefined
+      device_id: viewer.deviceId || (this.deviceProfile && this.deviceProfile.device_id)
     });
-    this.indexEpisode(body.media_id, body.season, body.episode, {
+    if (viewer === this.viewer) this.indexEpisode(body.media_id, body.season, body.episode, {
       position_secs: body.position_secs, percent: body.percent, watched: body.watched
     });
     return this.requestJson("/api/v1/progress", {
+      viewer: viewer,
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
