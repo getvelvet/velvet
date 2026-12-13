@@ -23,7 +23,6 @@ use velvet_plugins::{AdapterSecret, adapter_timeout_ms, sanitize_label};
 use velvet_proto::{AdapterKind, MediaKind};
 
 use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl};
-use super::sync::CatalogIdentity;
 use super::{
     AdapterProbeResult, AdaptivePageSizer, MAX_PAGE_REQUESTS, RawAdapterItem, RawAdapterVariant,
     RawWatchObservation, clamp_str, normalize_audio_codec, normalize_container,
@@ -385,6 +384,15 @@ pub async fn probe(
     secret: &AdapterSecret,
     device_id: &str,
 ) -> Result<AdapterProbeResult, AdapterError> {
+    probe_observed(http, secret, device_id, |_, _| {}).await
+}
+
+pub(super) async fn probe_observed(
+    http: &AdapterHttp,
+    secret: &AdapterSecret,
+    device_id: &str,
+    observe: impl Fn(Option<&str>, Option<&str>),
+) -> Result<AdapterProbeResult, AdapterError> {
     let base = AdapterUrl::parse(&secret.url, secret.scope())?;
     let timeout = Duration::from_millis(adapter_timeout_ms(secret.timeout_ms));
     let headers = auth_headers(secret, device_id)?;
@@ -436,6 +444,7 @@ pub async fn probe(
             .map_err(|_| AdapterError::NotAServer(AdapterKind::Jellyfin))?
     };
 
+    observe(info.id.as_deref(), None);
     if let Some(pinned) = secret.server_id.as_deref().filter(|s| !s.is_empty())
         && info.id.as_deref() != Some(pinned)
     {
@@ -444,6 +453,7 @@ pub async fn probe(
 
     // 2. Verify authenticated user access & enumerate views/libraries.
     let user_id = resolve_user_id(http, &base, secret, &headers, timeout).await?;
+    observe(info.id.as_deref(), Some(&user_id));
     let views = fetch_views(http, &base, secret, &user_id, &headers, timeout)
         .await
         .unwrap_or_default();
@@ -510,7 +520,8 @@ pub async fn sync_inventory(
     device_id: &str,
     slots: &tokio::sync::Semaphore,
 ) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
-    crawl(http, secret, device_id, slots, &mut None).await
+    let probe_res = probe(http, secret, device_id).await?;
+    crawl(http, secret, device_id, slots, probe_res).await
 }
 
 pub(super) async fn crawl(
@@ -518,10 +529,8 @@ pub(super) async fn crawl(
     secret: &AdapterSecret,
     device_id: &str,
     slots: &tokio::sync::Semaphore,
-    catalog: &mut Option<CatalogIdentity>,
+    probe_res: AdapterProbeResult,
 ) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
-    let probe_res = probe(http, secret, device_id).await?;
-    *catalog = CatalogIdentity::from_probe(secret.kind, &probe_res);
     let base = AdapterUrl::parse(&secret.url, secret.scope())?;
     let timeout = Duration::from_millis(adapter_timeout_ms(secret.timeout_ms));
     let headers = auth_headers(secret, device_id)?;

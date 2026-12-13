@@ -336,6 +336,30 @@ impl AdapterRuntime {
         self.retry().available
     }
 
+    /// The server ID precedes the Jellyfin user, views and catalog pages.
+    /// Withdraw a mismatched copy as soon as each fact arrives, even if the
+    /// caller is cancelled while waiting for the very next response.
+    async fn probe_current(
+        &self,
+        http: &AdapterHttp,
+        device_id: &str,
+        generation: u64,
+    ) -> Result<AdapterProbeResult, AdapterError> {
+        let observe = |server: Option<&str>, user: Option<&str>| {
+            let mut retry = self.retry();
+            if self.generation.load(Ordering::Acquire) == generation {
+                retry.observe(server, user);
+            }
+        };
+        match self.secret.kind {
+            AdapterKind::Jellyfin => {
+                jellyfin::probe_observed(http, &self.secret, device_id, observe).await
+            }
+            AdapterKind::Plex => plex::probe_observed(http, &self.secret, device_id, observe).await,
+            AdapterKind::Webdav => webdav::probe(http, &self.secret).await,
+        }
+    }
+
     fn verify_retry(&self, generation: u64, identity: Option<&sync::CatalogIdentity>) {
         let mut retry = self.retry();
         if self.generation.load(Ordering::Acquire) == generation {
@@ -779,8 +803,8 @@ impl AdaptersService {
             let url_valid = AdapterUrl::parse(&secret.url, secret.scope()).is_ok();
             if probe && secret.enabled && secret.problem.is_none() && url_valid {
                 let device_id = self.device_id_for(&id);
-                let probe = adapter_impl(secret.kind)
-                    .probe(&self.http, secret, &device_id)
+                let probe = runtime
+                    .probe_current(&self.http, &device_id, generation)
                     .await;
                 let identity = probe
                     .as_ref()

@@ -310,6 +310,95 @@ async fn failed_identity_probes_revoke_manual_retry_until_a_successful_sync() {
 }
 
 #[tokio::test]
+async fn changed_identity_retires_manual_retry_before_a_stalled_catalog_or_cancellation() {
+    use axum::Json;
+    use serde_json::json;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    for (kind, id, user, expected) in [
+        (AdapterKind::Jellyfin, "other", "viewer", false),
+        (AdapterKind::Jellyfin, "fixture", "other", false),
+        (AdapterKind::Plex, "other", "", false),
+        (AdapterKind::Jellyfin, "fixture", "viewer", true),
+        (AdapterKind::Plex, "fixture", "", true),
+    ] {
+        let page = Arc::new(Notify::new());
+        let signal = Arc::clone(&page);
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let signal = Arc::clone(&signal);
+            async move {
+                match uri.path() {
+                    "/" => Json(json!({"MediaContainer":{"machineIdentifier":id}})),
+                    "/library/sections" => Json(json!({"MediaContainer":{"Directory":[
+                        {"key":"1","type":"movie","title":"Film"}
+                    ]}})),
+                    "/System/Info" => Json(json!({"Id":id})),
+                    "/Users/Me" => Json(json!({"Id":user})),
+                    path if path.ends_with("/Views") => Json(json!({"Items":[]})),
+                    path if path.ends_with("/Items") || path.ends_with("/all") => {
+                        signal.notify_one();
+                        std::future::pending().await
+                    }
+                    path => panic!("unexpected catalog route {path}"),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_dir, state) = brain().await;
+        let (mut config, mut scope) = configure_as(&state, kind);
+        config.url = format!("http://{addr}/");
+        config.allow_private_network = true;
+        config.token = Some("fixture".into());
+        scope.scope_key = crate::adapters::compute_scope_key(&config);
+        state
+            .adapters
+            .replace_configs(&[(ADAPTER.into(), config)].into());
+        let rows = [item(&state, "film", 0)];
+        let uid = &rows[0].variants[0].variant.variant_uid;
+        let selectable = || async {
+            state
+                .adapters
+                .load_selection(&state.db, uid, true)
+                .await
+                .unwrap()
+                .is_some()
+        };
+        index(&state, &scope, &rows).await.unwrap();
+        fail_catalog(&state).await;
+        assert!(selectable().await);
+        {
+            let crawl = sync_adapter(&state, ADAPTER);
+            tokio::pin!(crawl);
+            tokio::select! {
+                res = &mut crawl => panic!("crawl unexpectedly completed: {res:?}"),
+                _ = page.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no catalog page for {kind:?}"),
+            }
+            assert_eq!(
+                selectable().await,
+                expected,
+                "{kind:?} {id} {user} while waiting"
+            );
+        }
+        assert_eq!(
+            selectable().await,
+            expected,
+            "{kind:?} {id} {user} after cancellation"
+        );
+        fail_catalog(&state).await;
+        assert_eq!(
+            selectable().await,
+            expected,
+            "another failure cannot revive a revoked copy"
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn changed_credentials_or_server_require_a_fresh_publication_before_retry() {
     let (_dir, state) = brain().await;
     let (mut config, scope) = configure(&state);

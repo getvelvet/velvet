@@ -69,6 +69,15 @@ pub(super) struct ManualRetry {
 }
 
 impl ManualRetry {
+    pub(super) fn observe(&mut self, server: Option<&str>, resolved_user: Option<&str>) {
+        if let Some(CatalogIdentity::Server { id, user }) = &self.published
+            && (server != Some(id.as_str())
+                || (resolved_user.is_some() && resolved_user != user.as_deref()))
+        {
+            *self = Self::default();
+        }
+    }
+
     /// A probe can revoke an earlier publication. Only a successful sync
     /// can establish a new one, even if a later probe succeeds.
     pub(super) fn verify(&mut self, identity: Option<&CatalogIdentity>) {
@@ -455,36 +464,26 @@ pub(crate) async fn sync_adapter_timed(
     let device_id = state.adapters.device_id_for(adapter_id);
     let slots = state.adapters.sync_slots(adapter_id);
     let crawl_started = Instant::now();
+    let http = &state.adapters.http;
     let crawled = match secret.kind {
-        AdapterKind::Jellyfin => {
-            jellyfin::crawl(
-                &state.adapters.http,
-                &secret,
-                &device_id,
-                &slots,
-                &mut publication.catalog,
-            )
-            .await
-        }
-        AdapterKind::Plex => {
-            plex::crawl(
-                &state.adapters.http,
-                &secret,
-                &device_id,
-                &slots,
-                &mut publication.catalog,
-            )
-            .await
-        }
         AdapterKind::Webdav => {
             webdav::crawl(
-                &state.adapters.http,
+                http,
                 &secret,
                 &slots,
                 &publication.revisions,
                 &mut publication.catalog,
             )
             .await
+        }
+        AdapterKind::Jellyfin | AdapterKind::Plex => {
+            match publication.probe_server(&device_id).await {
+                Ok(probe) if secret.kind == AdapterKind::Jellyfin => {
+                    jellyfin::crawl(http, &secret, &device_id, &slots, probe).await
+                }
+                Ok(probe) => plex::crawl(http, &secret, &device_id, &slots, probe).await,
+                Err(error) => Err(error),
+            }
         }
     };
 

@@ -104,6 +104,18 @@ impl<'a> Publication<'a> {
         })
     }
 
+    pub(super) async fn probe_server(
+        &mut self,
+        device_id: &str,
+    ) -> Result<AdapterProbeResult, AdapterError> {
+        let probe = self
+            .runtime
+            .probe_current(&self.state.adapters.http, device_id, self.generation)
+            .await?;
+        self.catalog = CatalogIdentity::from_probe(self.runtime.secret.kind, &probe);
+        Ok(probe)
+    }
+
     pub(super) fn live(&self) -> bool {
         self.state
             .adapters
