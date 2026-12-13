@@ -17,6 +17,20 @@ use crate::{HOUSEHOLD_VIEWER, VelvetDb, profiles::StoredProfile, saved, write};
 
 pub const GUEST: &str = "guest";
 
+/// Evidence for a report with no playback or viewer ID. Only a current,
+/// unambiguous lease can identify a viewer. A retired owner must not fall
+/// through to a new room default.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LegacyPlay {
+    Unknown,
+    Current {
+        playback_id: String,
+        device: Option<String>,
+    },
+    Ambiguous,
+    Superseded,
+}
+
 /// A temporary rejection key, never a source of viewer identity. Domain
 /// separation keeps device names distinct from LAN addresses. The prefix
 /// puts these outside the wire format's 64-byte playback ID limit.

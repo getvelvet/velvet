@@ -20,7 +20,9 @@ use turso::{Connection, Value as TursoValue};
 use velvet_proto::WatchProgress;
 
 use super::super::{
-    VelvetDb, canonical_history_key, nullable_text, parse_timestamp, read, viewer, works,
+    VelvetDb, canonical_history_key, nullable_text, parse_timestamp, read,
+    viewer::{self, GuestMarker, LegacyPlay},
+    works,
 };
 
 /// The shared household audience.
@@ -221,8 +223,8 @@ pub enum ProgressFence {
     },
     /// An older writer that sends no `playback_id`.
     Legacy,
-    /// The client supplied neither ID. An ID recovered from the Brain's
-    /// live play cache may validate an existing lease, never create one.
+    /// The client supplied neither ID. A recovered ID may validate an
+    /// existing lease, never create one or move it to another unit.
     UnscopedLegacy {
         marker: viewer::GuestMarker,
         recovered_id: Option<String>,
@@ -370,12 +372,88 @@ async fn retired_viewer(conn: &Connection, playback_id: &str) -> Result<Option<S
     }
 }
 
+struct LegacyClaim {
+    viewer: String,
+    device: Option<String>,
+    peer: Option<String>,
+    playback_id: String,
+    retired: bool,
+}
+
+/// The room's current viewer is deliberately absent from this lookup.
+/// Read existing lease evidence only, including owners displaced by a
+/// handoff. The title-free Guest and deletion markers have neither owner.
+async fn legacy_claims(
+    conn: &Connection,
+    unit: &PlayheadKey,
+    device: Option<&str>,
+    peer: Option<&str>,
+) -> Result<Vec<LegacyClaim>> {
+    let mut rows = conn
+        .prepare_cached(
+            "SELECT viewer_id, owner_device, owner_peer, playback_id, 0 FROM playheads
+             WHERE title_key = ?1 AND season_num = ?2 AND unit_num = ?3
+               AND (owner_device = ?4 OR owner_peer = ?5)
+             UNION ALL
+             SELECT viewer_id, owner_device, owner_peer, playback_id, 1 FROM playhead_retired
+             WHERE title_key = ?1 AND season_num = ?2 AND unit_num = ?3
+               AND (owner_device = ?4 OR owner_peer = ?5)",
+        )
+        .await?
+        .query((
+            unit.title_key.as_str(),
+            unit.season_num,
+            unit.unit_num,
+            opt_text(device),
+            opt_text(peer),
+        ))
+        .await?;
+    let mut claims = Vec::new();
+    while let Some(row) = rows.next().await? {
+        claims.push(LegacyClaim {
+            viewer: row.get(0)?,
+            device: nullable_text(row.get_value(1)?),
+            peer: nullable_text(row.get_value(2)?),
+            playback_id: row.get(3)?,
+            retired: row.get::<i64>(4)? != 0,
+        });
+    }
+    Ok(claims)
+}
+
+async fn legacy_play(
+    conn: &Connection,
+    unit: &PlayheadKey,
+    writer: &LeaseOwner,
+) -> Result<LegacyPlay> {
+    // A named device distinguishes TVs behind one address. Only an
+    // anonymous writer may use a peer to identify a potential lease.
+    let device = writer.device.as_deref();
+    let peer = writer.peer.as_deref().filter(|_| device.is_none());
+    let claims = legacy_claims(conn, unit, device, peer).await?;
+    let Some(first) = claims.first() else {
+        return Ok(LegacyPlay::Unknown);
+    };
+    // Replays by the same TV for the same person are harmless. Choosing
+    // the newest of two distinct owners would misattribute a delayed stop.
+    if claims
+        .iter()
+        .any(|c| c.viewer != first.viewer || c.device != first.device)
+    {
+        return Ok(LegacyPlay::Ambiguous);
+    }
+    Ok(match claims.into_iter().find(|c| !c.retired) {
+        Some(c) => LegacyPlay::Current {
+            playback_id: c.playback_id,
+            device: c.device,
+        },
+        None => LegacyPlay::Superseded,
+    })
+}
+
 /// Match the Brain's 12-hour legacy play window. The normal retired-ID
 /// sweep collects the opaque rows even if this TV never connects again.
-async fn guest_since(
-    conn: &Connection,
-    marker: &viewer::GuestMarker,
-) -> Result<Option<DateTime<Utc>>> {
+async fn guest_since(conn: &Connection, marker: &GuestMarker) -> Result<Option<DateTime<Utc>>> {
     let mut rows = conn
         .prepare_cached("SELECT retired_at FROM playhead_retired WHERE playback_id = ?1")
         .await?
@@ -386,6 +464,20 @@ async fn guest_since(
     };
     let at = parse_timestamp(&row.get::<String>(0)?);
     Ok((at > Utc::now() - Duration::hours(12)).then_some(at))
+}
+
+async fn guard_markers(conn: &Connection, markers: &[GuestMarker]) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    for marker in markers {
+        conn.execute(
+            "INSERT OR REPLACE INTO playhead_retired
+             (playback_id, viewer_id, title_key, season_num, unit_num, retired_at)
+             VALUES (?1, '', '', -1, -1, ?2)",
+            (marker.0.as_str(), now.as_str()),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn retire(conn: &Connection, old: &Playhead, now: DateTime<Utc>) -> Result<()> {
@@ -677,6 +769,13 @@ impl VelvetDb {
         select_by_playback(&conn, playback_id).await
     }
 
+    /// Resolve the original lease, if any, before entering the viewer's
+    /// scope. Fenced progress repeats the check under the writer gate.
+    pub async fn legacy_play(&self, unit: &PlayheadKey, writer: &LeaseOwner) -> Result<LegacyPlay> {
+        let conn = self.lock_conn().await?;
+        legacy_play(&conn, unit, writer).await
+    }
+
     /// For late playback outcomes without a live lease. A deleted viewer
     /// leaves only an opaque id, never a viewer that could be credited again.
     pub async fn playback_retired(&self, playback_id: &str) -> Result<bool> {
@@ -696,10 +795,9 @@ impl VelvetDb {
     pub async fn guard_guest_playback(
         &self,
         playback_id: Option<&str>,
-        markers: &[viewer::GuestMarker],
+        markers: &[GuestMarker],
     ) -> Result<()> {
         self.write_tx("guarding Guest playback", async |conn| {
-            let now = Utc::now().to_rfc3339();
             if let Some(id) = playback_id {
                 anyhow::ensure!(!id.trim().is_empty(), "missing playback id");
                 conn.execute(
@@ -707,25 +805,52 @@ impl VelvetDb {
                      (playback_id, viewer_id, title_key, season_num, unit_num, retired_at)
                      SELECT ?1, '', '', -1, -1, ?2
                      WHERE NOT EXISTS (SELECT 1 FROM playheads WHERE playback_id = ?1)",
-                    (id, now.as_str()),
+                    (id, Utc::now().to_rfc3339()),
                 )
                 .await?;
             }
-            for marker in markers {
-                conn.execute(
-                    "INSERT OR REPLACE INTO playhead_retired
-                     (playback_id, viewer_id, title_key, season_num, unit_num, retired_at)
-                     VALUES (?1, '', '', -1, -1, ?2)",
-                    (marker.0.as_str(), now.as_str()),
-                )
-                .await?;
-            }
-            Ok(())
+            guard_markers(conn, markers).await
         })
         .await
     }
 
-    pub async fn legacy_guest_active(&self, marker: &viewer::GuestMarker) -> Result<bool> {
+    /// A legacy TV may supply no playback ID, even in now-playing. Mute
+    /// every plausible cached play on this TV and unit, across viewers.
+    /// The unit is only a lookup key. Never store it or its digest for Guest.
+    pub async fn guard_guest_unit(
+        &self,
+        brain: &str,
+        tv: &str,
+        unit: &PlayheadKey,
+        lan_peer: Option<std::net::IpAddr>,
+    ) -> Result<()> {
+        let enrolled = self.tv_enrolled(tv).await?;
+        self.write_tx("guarding legacy Guest playback", async |conn| {
+            let mut markers = vec![GuestMarker::device(brain, tv)];
+            if let Some(peer) = lan_peer {
+                markers.push(GuestMarker::peer(brain, peer));
+            }
+            // For rejection only, both identities matter. An anonymous
+            // retry could also hit another TV's cached play on this peer.
+            let peer = lan_peer.map(|ip| ip.to_string());
+            for claim in legacy_claims(conn, unit, Some(tv), peer.as_deref()).await? {
+                if claim.retired {
+                    continue;
+                }
+                if !enrolled
+                    && let Some(ip) = claim.peer.and_then(|p| p.parse().ok())
+                    && Some(ip) != lan_peer
+                {
+                    markers.push(GuestMarker::peer(brain, ip));
+                }
+                markers.push(GuestMarker::muted_play(brain, &claim.playback_id));
+            }
+            guard_markers(conn, &markers).await
+        })
+        .await
+    }
+
+    pub async fn legacy_guest_active(&self, marker: &GuestMarker) -> Result<bool> {
         let conn = self.lock_conn().await?;
         Ok(guest_since(&conn, marker).await?.is_some())
     }
@@ -797,15 +922,19 @@ impl VelvetDb {
             recovered_id,
         } = &write.fence
         {
-            if let Some(id) = recovered_id
-                && current.as_ref().is_none_or(|p| p.playback_id != *id)
-            {
-                return Ok((FenceOutcome::Superseded { current: None }, None));
-            }
             if let Some(at) = guest_since(conn, marker).await?
                 && current.as_ref().is_none_or(|p| p.acquired_at <= at)
             {
                 return Ok((FenceOutcome::Guest, None));
+            }
+            // The lookup before viewer selection is only a snapshot. A
+            // replay, handoff or second viewer can intervene before BEGIN.
+            match (legacy_play(conn, &key, writer).await?, recovered_id) {
+                (LegacyPlay::Unknown, None) => {}
+                (LegacyPlay::Current { playback_id, .. }, Some(id))
+                    if playback_id == *id
+                        && current.as_ref().is_some_and(|p| p.playback_id == *id) => {}
+                _ => return Ok((FenceOutcome::Superseded { current: None }, None)),
             }
         }
         // Decide ownership first; nothing is written for a superseded writer.
@@ -879,7 +1008,7 @@ impl VelvetDb {
                 // late or replayed write from before it sequenced (or a downgraded build)
                 // never lands over sequenced progress. Stale, not superseded: the lease is
                 // still this writer's.
-                if current.last_event_seq.is_some_and(|floor| floor > 0) {
+                if current.last_event_seq.is_some() {
                     return Ok((FenceOutcome::OutOfOrder, None));
                 }
                 Some(current)
@@ -1436,6 +1565,85 @@ mod tests {
             FenceOutcome::OutOfOrder
         ));
         assert_eq!(stored(&db).await, 600.0);
+    }
+
+    #[tokio::test]
+    async fn an_unscoped_write_rechecks_the_unit_across_viewers_before_commit() {
+        let db = db("legacy-viewer").await;
+        let sam = PlayheadKey::for_media("viewer:sam", "tv:1399", Some(2), Some(5));
+        let lee = PlayheadKey::for_media("viewer:lee", "anime:1399", Some(2), Some(5));
+        let peer = LeaseOwner {
+            peer: tv().peer,
+            ..Default::default()
+        };
+        let mut late = write(
+            episode(300.0, Utc::now()),
+            ProgressFence::UnscopedLegacy {
+                marker: GuestMarker::device("brain", "tv-1"),
+                recovered_id: None,
+            },
+            tv(),
+        );
+        assert_eq!(
+            db.legacy_play(&lee, &tv()).await.unwrap(),
+            LegacyPlay::Unknown
+        );
+        // Another viewer acquired this unit between lookup and commit.
+        db.acquire_playhead(&sam, &tv(), "sam", None).await.unwrap();
+        assert!(matches!(
+            db.apply_fenced_progress(late.clone()).await.unwrap(),
+            FenceOutcome::Superseded { current: None }
+        ));
+        assert!(db.title_watch_progress("series:1399").is_empty());
+
+        // Even a valid recovery becomes ambiguous if a second TV on
+        // this peer starts the same unit before the anonymous write.
+        late.viewer_id = sam.viewer_id.clone();
+        late.writer = peer.clone();
+        late.fence = ProgressFence::UnscopedLegacy {
+            marker: GuestMarker::peer("brain", "192.168.1.20".parse().unwrap()),
+            recovered_id: Some("sam".into()),
+        };
+        let other_tv = LeaseOwner {
+            device: Some("tv-2".into()),
+            ..tv()
+        };
+        db.acquire_playhead(&lee, &other_tv, "lee", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.legacy_play(&sam, &peer).await.unwrap(),
+            LegacyPlay::Ambiguous
+        );
+        assert!(matches!(
+            db.apply_fenced_progress(late).await.unwrap(),
+            FenceOutcome::Superseded { current: None }
+        ));
+        assert!(
+            db.playhead(&sam)
+                .await
+                .unwrap()
+                .unwrap()
+                .position_secs
+                .is_none()
+        );
+        assert!(matches!(db.legacy_play(&lee, &tv()).await.unwrap(),
+            LegacyPlay::Current { playback_id, .. } if playback_id == "sam"));
+
+        // A displaced TV is stale, even when the room now has no lease
+        // of its own. A different episode remains available to legacy TVs.
+        db.acquire_playhead(&sam, &phone(), "catch", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.legacy_play(&lee, &tv()).await.unwrap(),
+            LegacyPlay::Superseded
+        );
+        let next = PlayheadKey { unit_num: 6, ..sam };
+        assert_eq!(
+            db.legacy_play(&next, &tv()).await.unwrap(),
+            LegacyPlay::Unknown
+        );
     }
 
     #[tokio::test]

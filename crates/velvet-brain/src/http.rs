@@ -3786,13 +3786,6 @@ async fn playback_outcome(
             "duration_secs must be a finite, non-negative number",
         ));
     }
-    if kind == velvet_db::PlaybackOutcomeKind::Ok
-        && !is_sustained_ok_play(request.watched_secs, request.duration_secs)
-    {
-        return Ok(Json(
-            json!({ "ok": true, "recorded": false, "reason": "short_play" }),
-        ));
-    }
     let principal = crate::playhead::principal(
         &state,
         access.as_ref().map(|Extension(a)| a),
@@ -3805,6 +3798,14 @@ async fn playback_outcome(
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty());
+    let unit = request.media_id.as_deref().map(|media| {
+        velvet_db::PlayheadKey::for_media(
+            velvet_db::HOUSEHOLD_VIEWER,
+            media,
+            request.season,
+            request.episode,
+        )
+    });
     // Resolve before claiming so cancelling this request during a database
     // read cannot consume the one outcome. Ownership and failure cleanup
     // below still apply even when the report cannot be saved.
@@ -3815,11 +3816,18 @@ async fn playback_outcome(
         request.device_id.as_deref(),
         request.viewer_id.as_deref(),
         attempt_id,
-        attempt_id
-            .filter(|id| id.len() <= 64)
-            .and_then(|id| state.preflight.attempt_origin(id)),
+        unit.as_ref(),
     )
     .await;
+    // Even a quick bail can be the only report of a direct Guest play.
+    if kind == velvet_db::PlaybackOutcomeKind::Ok
+        && !is_sustained_ok_play(request.watched_secs, request.duration_secs)
+    {
+        viewer?;
+        return Ok(Json(
+            json!({ "ok": true, "recorded": false, "reason": "short_play" }),
+        ));
+    }
     let (info_hash, file_idx, device_model, adapter) = match attempt_id {
         Some(id) => match state.preflight.claim_attempt_for(id, caller_owner) {
             crate::preflight::ClaimAttempt::Claimed(attempt) => (
@@ -5047,7 +5055,7 @@ async fn set_audience(
         if audience.kind == velvet_proto::AudienceKind::Guest
             && let Some(playing) = state.hub.device(&device_id).and_then(|d| d.now_playing)
         {
-            crate::playhead::guard_guest_switch(&state, &device_id, &before, &playing)
+            crate::playhead::guard_guest_switch(&state, &device_id, &playing)
                 .await
                 .map_err(|_| {
                     api_error(
