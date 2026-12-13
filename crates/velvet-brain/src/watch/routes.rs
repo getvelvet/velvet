@@ -882,6 +882,24 @@ impl AutomaticTracks {
     }
 }
 
+/// A Dual pick can qualify on original audio plus dialogue subtitles even
+/// when the target dub is absent. Play that track before the file default.
+fn select_browser_audio(
+    probe: &ProbedSource,
+    hints: &crate::plans::CatchTrackHints,
+    automatic: Option<&AutomaticTracks>,
+) -> lanes::SourceFacts {
+    let Some(dual) = automatic.filter(|a| a.mode == velvet_ranker::AudioMode::DualPreferred) else {
+        return hints.select_audio(probe);
+    };
+    probe.facts.clone().with_audio_fallback(
+        hints.tv_audio_track.as_deref(),
+        hints.is_anime,
+        Some(dual.langs.target_audio(dual.kind)),
+        dual.langs.original.as_deref(),
+    )
+}
+
 fn no_matching_source() -> crate::http::ApiError {
     crate::http::coded_error(
         StatusCode::NOT_FOUND,
@@ -1687,7 +1705,7 @@ async fn start_for_viewer(
         state.watch.remember_source(source.clone());
         let facts = probed
             .as_deref()
-            .map(|probe| track_hints.select_audio(probe));
+            .map(|probe| select_browser_audio(probe, &track_hints, automatic_tracks.as_ref()));
         let plan = match &facts {
             Some(facts) => {
                 let mut plan = lanes::plan_lane(facts, &request.screen, &env, request.night_mix);
@@ -3056,6 +3074,99 @@ mod tests {
             assert!(!queue.failed(None, Continue));
         }
         assert!(queue.admit(aio));
+    }
+
+    #[tokio::test]
+    async fn browser_dual_plays_the_qualifying_original_until_the_requested_dub_is_available() {
+        use crate::preflight::{
+            AudioCodec, ContainerFacts, SubCodec,
+            model::{AudioTrack, SubTrack},
+        };
+        use crate::season::radar::tests::{brain, request};
+
+        let (_dir, state) = brain().await;
+        let mut req = request(1);
+        req.kind = MediaKind::Anime;
+        req.audio_mode = Some("dual".into());
+        req.preferred_audio_lang = Some("fr".into());
+        req.preferred_subtitle_lang = Some("es".into());
+        let audio = |index, lang: &str| AudioTrack {
+            track_idx: index as u32 + 1,
+            stream_index: Some(index),
+            codec: AudioCodec::Aac,
+            channels: Some(2),
+            lang: Some(lang.into()),
+            title: None,
+            is_default: index == 0,
+            is_commentary: false,
+        };
+        let source = SourceRecord::new(
+            "dual".into(),
+            "https://example.invalid/dual.mkv".into(),
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            Default::default(),
+        );
+        for (original, tag) in [("ja", "jpn"), ("ko", "kor")] {
+            let resolved = serde_json::from_value(json!({
+                "audio_mode":"dual", "original_language":original,
+                "preferred_audio_lang":"fr", "preferred_subtitle_lang":"es",
+                "elapsed_ms":1, "candidates":[]
+            }))
+            .unwrap();
+            let dual = AutomaticTracks::for_resolve(&state, req.clone(), &resolved)
+                .await
+                .unwrap();
+            let hints = crate::plans::CatchTrackHints {
+                is_anime: true,
+                preferred_audio_lang: resolved.preferred_audio_lang.clone(),
+                ..Default::default()
+            };
+            let mut probe = ProbedSource {
+                facts: lanes::SourceFacts::from_container(
+                    &ContainerFacts {
+                        tracks_complete: true,
+                        audio_tracks: vec![audio(0, "eng"), audio(3, tag)],
+                        sub_tracks: vec![SubTrack {
+                            track_idx: 5,
+                            codec: SubCodec::Srt,
+                            lang: Some("spa".into()),
+                            title: None,
+                            is_default: false,
+                            is_forced: false,
+                            is_sdh: false,
+                        }],
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                keyframes_ms: None,
+                cue_index: None,
+            };
+            assert!(!dual.conflicts(&state, &source, &probe.facts).await);
+            let selected = |probe: &ProbedSource,
+                            hints: &crate::plans::CatchTrackHints,
+                            automatic: Option<&AutomaticTracks>| {
+                let facts = select_browser_audio(probe, hints, automatic);
+                source.clone().with_facts(&facts).audio_index
+            };
+            assert_eq!(selected(&probe, &hints, Some(&dual)), Some(3));
+            assert_eq!(selected(&probe, &hints, None), Some(0), "manual source");
+            let mut french = audio(5, "fra");
+            french.is_commentary = true;
+            probe.facts.audio_tracks.push(french);
+            assert_eq!(selected(&probe, &hints, Some(&dual)), Some(3));
+            probe.facts.audio_tracks[2].is_commentary = false;
+            assert_eq!(selected(&probe, &hints, Some(&dual)), Some(5));
+            let caught = crate::plans::CatchTrackHints {
+                tv_audio_track: Some("English · AAC".into()),
+                ..hints
+            };
+            assert_eq!(selected(&probe, &caught, Some(&dual)), Some(0));
+        }
     }
 
     #[tokio::test]

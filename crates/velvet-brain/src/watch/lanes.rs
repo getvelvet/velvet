@@ -101,13 +101,24 @@ impl SourceFacts {
     }
 
     pub(crate) fn with_audio_hints(
-        mut self,
+        self,
         tv_audio_track: Option<&str>,
         is_anime: bool,
         preferred_audio_lang: Option<&str>,
     ) -> Self {
+        self.with_audio_fallback(tv_audio_track, is_anime, preferred_audio_lang, None)
+    }
+
+    pub(super) fn with_audio_fallback(
+        mut self,
+        tv_audio_track: Option<&str>,
+        is_anime: bool,
+        preferred_audio_lang: Option<&str>,
+        fallback_audio_lang: Option<&str>,
+    ) -> Self {
         let tv_lang = tv_audio_track.and_then(audio_track_label_lang);
         let pref_lang = preferred_audio_lang.and_then(audio_lang_key);
+        let fallback = fallback_audio_lang.and_then(audio_lang_key);
         let tv_label = tv_audio_track.unwrap_or_default().to_ascii_lowercase();
         let tokens = || tv_label.split(|c: char| c.is_whitespace() || c == '·');
         let tv_codec = tokens().find_map(label_codec);
@@ -125,9 +136,10 @@ impl SourceFacts {
                 let priority = match lang.as_deref() {
                     _ if matches_tv => 0,
                     _ if matches_pref => 1,
-                    Some("ja") if is_anime && pref_lang.is_none() => 1,
-                    Some("en") => 2,
-                    _ => 3,
+                    _ if fallback.is_some() && lang == fallback => 2,
+                    Some("ja") if is_anime && pref_lang.is_none() && fallback.is_none() => 2,
+                    Some("en") => 3,
+                    _ => 4,
                 };
                 let mismatches = if matches_tv {
                     u8::from(tv_codec.is_some_and(|codec| codec != track.codec))
