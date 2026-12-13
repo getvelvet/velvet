@@ -108,6 +108,38 @@ test "profile switch is opt-in, preserves the target by ID, and confirms stoppin
     try t.expectEqual(.top_tabs, app.focus_zone);
 }
 
+test "player confirmation tracks the chosen viewer across roster changes and expires with playback" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(EVERYONE);
+    try app.setHomeJson(HOME);
+    app.setPlaybackState(true, false, 40, 1600, "Night", "HD");
+    app.onDpad(.down);
+    for (0..4) |_| app.onDpad(.right);
+    app.onDpad(.select);
+    app.onDpad(.select); // Same viewer.
+    try t.expect(!app.household.open() and app.playback.active);
+    app.onDpad(.select);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try app.setHistoryActionJson(REORDERED);
+    app.onDpad(.down);
+    app.onDpadRepeat(.select, true);
+    try expectCommand(&app, null);
+    app.onDpad(.select);
+    try expectCommand(&app,
+        \\{"cmd":"select_profile","profile_id":"person:1","expected_profile_id":"household","stop_playback":true}
+    );
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":false}
+    );
+    try t.expect(app.household.failed and app.playback.active);
+    app.setPlaybackState(false, false, 0, 0, "", "");
+    try t.expect(!app.household.open());
+    try t.expectEqual(.content_grid, app.focus_zone);
+    try expectCommand(&app, null);
+}
+
 test "a temporary viewer is row nineteen, can reach every saved profile and gets no Radar before import" {
     var app = App.init(t.allocator);
     defer app.deinit();
@@ -333,6 +365,66 @@ test "series header targets the displayed season, reopens on the active choice a
     try t.expect(!app.series.item.?.saved and app.household.radarFor("series:4") == null);
 }
 
+test "both Radar modes can move a regular show from one season to another" {
+    inline for (.{ "copy", "season" }, 0..) |mode, index| {
+        var app = App.init(t.allocator);
+        defer app.deinit();
+        try app.setHistoryActionJson(EVERYONE);
+        try openShow(&app); // Season 2 on screen, Season 1 monitored.
+        const before = "{\"action\":\"radar\",\"ok\":true,\"items\":[{\"media_id\":\"tv:4\",\"mode\":\"" ++ mode ++ "\",\"season\":1}]}";
+        try app.setHistoryActionJson(before);
+        try t.expect(pointer.handle(&app, .click, .series_episodes, 65533));
+        try t.expect(!app.household.row(index).selected);
+        if (index == 1) app.onDpad(.down);
+        app.onDpad(.select);
+        try expectCommand(&app,
+            \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","season":2,"mode":"
+        ++ mode ++ "\"}");
+        try app.setHistoryActionJson("{\"action\":\"radar\",\"ok\":true,\"media_id\":\"series:4\",\"mode\":\"" ++ mode ++
+            "\",\"items\":[{\"media_id\":\"tv:4\",\"mode\":\"" ++ mode ++ "\",\"season\":2}]}");
+        app.onDpad(.select);
+        try t.expect(app.household.row(index).selected);
+        try t.expectEqual(index, app.household.index);
+        app.onDpad(.select);
+        try t.expect(!app.household.open());
+        try expectCommand(&app, null);
+    }
+}
+
+test "dismiss sends the matching arrival revision from a refresh or a mutation reply" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(EVERYONE);
+    try openShow(&app);
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"items":[
+        \\{"media_id":"movie:4","mode":"copy","revision":"another-title","newly_ready":true},
+        \\{"media_id":"tv:4","mode":"copy","season":2,"revision":"CaFE0134-3fc6-4be5-a054-057ed7177Be0","newly_ready":true}]}
+    );
+    try t.expect(pointer.handle(&app, .click, .series_episodes, 65533));
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCommand(&app,
+        \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","revision":"CaFE0134-3fc6-4be5-a054-057ed7177Be0","mode":"dismiss"}
+    );
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"media_id":"series:4","mode":"dismiss","items":[
+        \\{"media_id":"series:4","mode":"copy","season":2,"newly_ready":true,"revision":"next-arrival"}]}
+    );
+    app.onDpad(.select);
+    try t.expect(pointer.handle(&app, .click, .household, 2));
+    try expectCommand(&app,
+        \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","revision":"next-arrival","mode":"dismiss"}
+    );
+    app.onDpad(.back);
+    app.onDpad(.select);
+    try t.expect(pointer.handle(&app, .click, .household, 3));
+    try expectCommand(&app,
+        \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","mode":"stop"}
+    );
+}
+
 test "franchise Radar follows the selected cour or film for actions and status" {
     var app = App.init(t.allocator);
     defer app.deinit();
@@ -449,6 +541,13 @@ test "a Radar refresh keeps the same arrival focused, then dismissal or unsave r
     app.openDetail(app.focusedItem().?);
     try app.setHistoryActionJson(
         \\{"action":"radar","ok":false,"media_id":"movie:8","mode":"dismiss"}
+    );
+    try t.expectEqual(.newly_ready, app.tab);
+    // The mutation may acknowledge an earlier revision while the returned list
+    // already reports a different arrival for the same title.
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"media_id":"movie:8","mode":"dismiss","items":[
+        \\{"media_id":"movie:8","mode":"copy","newly_ready":true,"revision":"replacement"}]}
     );
     try t.expectEqual(.newly_ready, app.tab);
     try app.setHistoryActionJson(

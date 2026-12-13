@@ -1198,8 +1198,10 @@ pub const OsdControl = enum(usize) {
     /// "Chapters 7 of 24": shown between Audio and Sources only on chaptered files
     /// (visual order comes from `AppState.osdControlOrder`, not from these values).
     chapters = 6,
+    /// Appended so existing shell pointer IDs stay stable.
+    watching = 7,
 
-    pub const count: usize = 7;
+    pub const count: usize = 8;
 };
 
 pub const PlaybackRailTab = enum(usize) {

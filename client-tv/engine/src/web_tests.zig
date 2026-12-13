@@ -168,6 +168,49 @@ test "webOS personal snapshots expose the active controls and invalidate every o
     try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.playback))), "Old ") == null);
 }
 
+test "LG pointer switches viewers during paused playback only after explicit confirmation" {
+    const core = try abi.WasmCore.init(t.allocator, 3);
+    defer core.deinit();
+    const osd = @backingInt(types.FocusZone.playback_osd);
+    const choice = @backingInt(types.FocusZone.household);
+    const watching = 7;
+    core.setPlaybackClock(3, 120, 1800);
+    try t.expectEqual(0, core.onPointer(1, osd, watching)); // Legacy Brain without a roster.
+    try feed(core, .history_action,
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[
+        \\{"id":"household","name":"Everyone"},{"id":"guest","name":"Guest night"}]}
+    , 0);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.playback))), "\"has_profiles\":true") != null);
+    try t.expectEqual(1, core.onPointer(0, osd, watching));
+    try t.expectEqual(1, core.onPointer(1, osd, watching));
+    try t.expectEqual(0, core.onPointer(1, osd, 5)); // No click-through to Stop.
+    try t.expectEqual(1, core.onPointer(1, choice, 1));
+    for (0..110) |_| _ = core.tick(0.25); // Past the paused player's House Lights timeout.
+    try t.expect(!core.state.houseLightsLit());
+    try t.expectEqual(choice, core.frame.focus_zone);
+    const prompt = payload(core.snapshot(bit(.overlays)));
+    try t.expect(std.mem.find(u8, prompt, "\"label\":\"Cancel\",\"selected\":false,\"focused\":true") != null);
+    try t.expect(std.mem.find(u8, prompt, "\"label\":\"Stop and switch\"") != null);
+    try t.expectEqual(1, core.onPointer(1, choice, 0));
+    _ = core.tick(0.016);
+    try t.expectEqual(osd, core.frame.focus_zone);
+    try t.expectEqual(watching, core.frame.osd_control);
+    try t.expectEqual(3, core.frame.playback_flags & 3);
+    try t.expect(std.mem.find(u8, payload(core.drainCommands()), "select_profile") == null);
+    try t.expectEqual(1, core.onPointer(1, osd, watching));
+    try t.expectEqual(1, core.onPointer(1, choice, 1));
+    try t.expectEqual(1, core.onPointer(1, choice, 1));
+    try t.expectEqual(0, core.onPointer(1, choice, 1)); // A pending switch is single-shot.
+    try t.expect(std.mem.find(u8, payload(core.drainCommands()),
+        \\{"cmd":"select_profile","profile_id":"guest","expected_profile_id":"household","stop_playback":true}
+    ) != null);
+    try t.expect(core.state.playback.active);
+    try feed(core, .history_action,
+        \\{"action":"profiles","ok":true,"active_id":"guest","profiles":[{"id":"guest","name":"Guest night"}]}
+    , 0);
+    try t.expect(core.state.household.guest() and !core.state.playback.active and !core.state.household.open());
+}
+
 test "a wall focus move dirties only hero and chrome, and the hero payload stays small" {
     const core = try wallCore(120, false);
     defer core.deinit();

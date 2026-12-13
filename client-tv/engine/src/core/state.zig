@@ -1839,7 +1839,7 @@ pub const AppState = struct {
             !self.playback.skip_active and self.playback.skip_linger_secs <= 0.0 and
             self.playback.seek_settle_secs <= 0.0 and
             !self.playback_rail.open and !self.episode_tray.open and
-            !self.source_picker.open and !self.resume_prompt.open and !self.pairing.open and
+            !self.household.open() and !self.source_picker.open and !self.resume_prompt.open and !self.pairing.open and
             !self.post_episode.active and !self.osd_resume_pending and !self.playback_stop_pending;
     }
 
@@ -2631,10 +2631,7 @@ pub const AppState = struct {
             if (data.reset) return self.resetViewer();
             if (h.pending and (h.menu == .profiles or h.menu == .confirm)) {
                 h.pending = false;
-                if (data.confirm_stop) {
-                    h.menu = .confirm;
-                    h.focus(0); // Cancel is deliberately first.
-                } else h.failed = true;
+                if (data.confirm_stop) h.confirmSwitch() else h.failed = true;
             }
             return;
         }
@@ -2705,11 +2702,11 @@ pub const AppState = struct {
             h.items = items;
             data.items = null;
             for (old_items) |*old| {
-                if (!old.newly_ready) continue;
-                const current = h.radarFor(old.id.get());
-                if (current == null or !current.?.newly_ready) self.removeArrival(old.id.get());
+                if (old.newly_ready and h.arrivalFor(old.id.get()) == null) self.removeArrival(old.id.get());
             }
-            if (mutation and (data.mode == .stop or data.mode == .dismiss)) self.removeArrival(id);
+            // Home may precede the first Radar list, or a new arrival may already
+            // have replaced the one just dismissed. Trust the returned snapshot.
+            if (mutation and (data.mode == .stop or data.mode == .dismiss) and h.arrivalFor(id) == null) self.removeArrival(id);
             if (mutation and (data.mode == .copy or data.mode == .season)) self.applyLocalSavedChange(id, true);
             if (h.menu == .radar) h.syncModes();
         }
@@ -3887,7 +3884,7 @@ pub const AppState = struct {
             if (!self.episode_tray.open and !self.playback_rail.open and !self.resume_prompt.open and (!was_active or (!suppress_wake and self.playback.paused != was_paused))) {
                 self.wakeOsd();
             }
-            if (!self.source_picker.open and !self.episode_tray.open and !self.playback_rail.open and !self.resume_prompt.open and self.focus_zone != .playback_up_next and self.focus_zone != .playback_skip_segment) {
+            if (!self.household.open() and !self.source_picker.open and !self.episode_tray.open and !self.playback_rail.open and !self.resume_prompt.open and self.focus_zone != .playback_up_next and self.focus_zone != .playback_skip_segment) {
                 self.focus_zone = .playback_osd;
             }
             self.syncUpNextVisibility(false);
@@ -3977,6 +3974,7 @@ pub const AppState = struct {
     /// Shared playback teardown used by shell-stopped playback, `stopPlayback`, and `goHome`.
     /// `full_teardown` also dismisses Post-Episode / Up Next / queue state (kept on natural end).
     fn teardownPlaybackState(self: *AppState, full_teardown: bool) void {
+        if (self.household.return_zone == .playback_osd) self.household.close();
         self.playback.clearSkip();
         self.playback.osd_timer = 0.0;
         self.playback.osd_control = .scrub;
@@ -4935,9 +4933,25 @@ pub const AppState = struct {
         if (self.household.open()) self.focus_zone = .household;
     }
 
+    fn openProfiles(self: *AppState) void {
+        const h = &self.household;
+        if (!h.available()) return;
+        h.close();
+        h.return_zone = self.focus_zone;
+        h.menu = .profiles;
+        h.focus(h.active);
+        self.focus_zone = .household;
+    }
+
     fn closeHousehold(self: *AppState) void {
         if (!self.household.open()) return;
         self.household.close();
+        if (self.playback.active) {
+            self.focus_zone = .playback_osd;
+            self.wakeOsd();
+            self.syncCaptionSafeRect();
+            return;
+        }
         self.restoreScreenFocus(self.household.return_zone);
     }
 
@@ -4951,7 +4965,11 @@ pub const AppState = struct {
             .down => h.focus(@min(h.index + 1, h.count() - 1)),
             .select => {
                 if (h.row(h.index).selected or (h.menu == .confirm and h.index == 0)) return self.closeHousehold();
-                if (h.menu == .profiles) h.target = h.profiles[h.index].id;
+                if (h.menu == .profiles) {
+                    h.target = h.profiles[h.index].id;
+                    // A local player is authoritative even before the Brain has seen its first progress update.
+                    if (self.playback.active) return h.confirmSwitch();
+                }
                 h.failed = false;
                 h.elapsed = 0;
                 var buf: [4096]u8 = undefined;
@@ -4984,6 +5002,12 @@ pub const AppState = struct {
             }
             if (mode == .season or mode == .copy) {
                 if (h.season) |sn| try w.print(",\"season\":{d}", .{sn});
+            } else if (mode == .dismiss) {
+                const arrival = h.arrivalFor(item.id) orelse return error.StaleTitle;
+                if (arrival.revision.len != 0) {
+                    try w.writeAll(",\"revision\":");
+                    try std.json.Stringify.encodeJsonString(arrival.revision.get(), .{}, w);
+                }
             }
             try w.print(",\"mode\":\"{s}\"}}", .{@tagName(mode)});
         } else {
@@ -5090,14 +5114,7 @@ pub const AppState = struct {
             },
             .select => {
                 const sections = self.drawerSections();
-                if (self.household.available() and self.drawer_idx == sections.len) {
-                    self.household.close();
-                    self.household.return_zone = .drawer;
-                    self.household.menu = .profiles;
-                    self.household.focus(self.household.active);
-                    self.focus_zone = .household;
-                    return;
-                }
+                if (self.household.available() and self.drawer_idx == sections.len) return self.openProfiles();
                 const next = sections[@min(self.drawer_idx, sections.len - 1)];
                 if (next != self.section) self.changeSection(next);
                 self.closeDrawer();
@@ -8008,11 +8025,19 @@ pub const AppState = struct {
         self.pushCommand(cmd);
     }
 
-    /// Control-row pills in visual order: Pause | Subtitles | Audio | [Chapters 7 of 24] | Sources | Stop.
+    pub fn osdControlAvailable(self: *const AppState, control: types.OsdControl) bool {
+        return switch (control) {
+            .chapters => self.chaptersUsable(),
+            .watching => self.household.available(),
+            else => true,
+        };
+    }
+
+    /// Control-row pills in visual order, independent of the stable shell pointer IDs.
     pub fn osdControlOrder(self: *const AppState, buf: *[types.OsdControl.count - 1]types.OsdControl) []const types.OsdControl {
         var n: usize = 0;
-        for ([_]types.OsdControl{ .play_pause, .subtitles, .audio, .chapters, .sources, .stop }) |c| {
-            if (c == .chapters and !self.chaptersUsable()) continue;
+        for ([_]types.OsdControl{ .play_pause, .subtitles, .audio, .chapters, .sources, .watching, .stop }) |c| {
+            if (!self.osdControlAvailable(c)) continue;
             buf[n] = c;
             n += 1;
         }
@@ -8115,6 +8140,7 @@ pub const AppState = struct {
                     .audio => self.openPlaybackRail(.audio),
                     .chapters => self.openChapterRail(),
                     .sources => self.openSourcePickerForPlayback(),
+                    .watching => if (!is_repeat) self.openProfiles(),
                     .stop => self.stopPlayback(),
                 }
             },
@@ -9681,7 +9707,7 @@ pub const AppState = struct {
             if (self.playback.seek_settle_secs > 0.0) {
                 self.playback.seek_settle_secs = @max(0.0, self.playback.seek_settle_secs - dt);
             }
-            if (!self.playback_rail.open and !self.episode_tray.open) {
+            if (!self.household.open() and !self.playback_rail.open and !self.episode_tray.open) {
                 if (!self.playback.paused and self.playback.osd_timer > 0.0) {
                     self.playback.osd_timer -= dt_wall;
                     if (self.playback.osd_timer <= 0.0) {
@@ -9785,7 +9811,7 @@ pub const AppState = struct {
     }
 
     pub fn transparentPlayback(self: *const AppState) bool {
-        return self.playback.active and self.osd_alpha.value <= OVERLAY_VISIBLE_EPS and
+        return self.playback.active and !self.household.open() and self.osd_alpha.value <= OVERLAY_VISIBLE_EPS and
             !self.house_veil.visible() and !self.credit_dark.visible() and
             !self.playback.skip_active and self.playback.skip_linger_secs <= 0.0 and
             !self.playback_rail.open and self.playback_rail.slide.progress <= OVERLAY_VISIBLE_EPS and
@@ -9848,7 +9874,7 @@ pub const AppState = struct {
     }
 
     fn osdAutoHideRunning(self: *const AppState) bool {
-        return self.playback.active and !self.playback_rail.open and !self.episode_tray.open and
+        return self.playback.active and !self.household.open() and !self.playback_rail.open and !self.episode_tray.open and
             !self.playback.paused and self.playback.osd_timer > 0.0;
     }
 

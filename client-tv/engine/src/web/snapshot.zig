@@ -889,6 +889,8 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
     try jstr(w, s.playback.subtitleLabel());
     try w.writeAll(",\"has_chapters\":");
     try jbool(w, has_chapters);
+    try w.writeAll(",\"has_profiles\":");
+    try jbool(w, s.osdControlAvailable(.watching));
     try w.writeAll(",\"has_video_fit\":");
     try jbool(w, has_fit);
     try w.writeAll(",\"video_fit\":");

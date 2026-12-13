@@ -279,7 +279,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
         .playback_osd => {
             if (index >= types.OsdControl.count) return false;
             const ctrl: types.OsdControl = @fromBackingInt(@intCast(index));
-            if (ctrl == .chapters and !s.chaptersUsable()) return false;
+            if (!s.osdControlAvailable(ctrl)) return false;
             s.wakeOsd();
             s.focus_zone = .playback_osd;
             s.playback.osd_control = ctrl;

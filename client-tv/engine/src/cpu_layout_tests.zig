@@ -37,6 +37,56 @@ const movie_home =
     \\{"id":"movie:1","kind":"movie","title":"North","overview":""},{"id":"movie:2","kind":"movie","title":"South","overview":""}]}]}
 ;
 
+test "Watching is reachable from bare video and Cancel restores the player without a transport command" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    app.setReducedMotion(true);
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[
+        \\{"id":"household","name":"Everyone"},{"id":"profile:alex","name":"Alex"}]}
+    );
+    app.setPlaybackState(true, false, 400, 7200, "North", "4K");
+    app.onDpad(.back);
+    try expect(app.transparentPlayback());
+    app.onDpad(.down); // Wake the scrub bar.
+    app.onDpad(.down); // Pause
+    for (0..4) |_| app.onDpad(.right); // Subtitles, Audio, Sources, Watching
+    try settle(cpu);
+    try expect((try node(cpu, "osd.watching")).focused);
+    app.onDpad(.select);
+    app.onDpad(.down);
+    try settle(cpu);
+    try expectModal(cpu, "household.menu", "osd.watching", "household.profiles.1");
+    app.onDpad(.select);
+    for (1..8) |i| {
+        app.setPlaybackState(true, false, @floatFromInt(400 + i), 7200, "North", "4K");
+        app.update(1); // Outlive the OSD timeout while the video continues.
+    }
+    try settle(cpu);
+    try expectEqual(.household, app.focus_zone);
+    try expect(!app.transparentPlayback());
+    try expectModal(cpu, "household.menu", "osd.watching", "household.confirm.0");
+    try expectEqualStrings("Cancel", (try node(cpu, "household.confirm.0")).label);
+    try expectEqualStrings("Stop and switch", (try node(cpu, "household.confirm.1")).label);
+    app.onDpad(.select);
+    try settle(cpu);
+    try expect(!app.household.open() and app.playback.active and !app.playback.paused);
+    try expectEqual(407, app.playback.pos_secs);
+    try expect((try node(cpu, "osd.watching")).focused);
+    while (app.popCommand()) |cmd| {
+        defer alloc.free(cmd);
+        try expect(std.mem.startsWith(u8, cmd, "{\"cmd\":\"caption_safe_rect\""));
+    }
+    app.onDpad(.select);
+    app.onDpad(.back);
+    try expectEqual(.playback_osd, app.focus_zone);
+    app.onDpad(.right);
+    try expectEqual(.stop, app.playback.osd_control);
+}
+
 test "layoutInto uses the caller's frame arena and preserves the production context" {
     const alloc = std.testing.allocator;
     var app = core.AppState.init(alloc);

@@ -89,6 +89,8 @@ pub const Mode = enum {
 
 pub const RadarItem = struct {
     id: MediaId = .{},
+    // Opaque arrival identity. Older Brains supply no revision.
+    revision: Text(64) = .{},
     mode: Mode = .copy,
     summary: Text(320) = .{},
     newly_ready: bool = false,
@@ -98,8 +100,9 @@ pub const RadarItem = struct {
         var row = RadarItem{};
         var obj = wire.Object{};
         defer obj.deinit(r.a);
-        while (try r.field(enum { media_id, mode, summary, newly_ready, season }, &obj)) |key| switch (key) {
+        while (try r.field(enum { media_id, revision, mode, summary, newly_ready, season }, &obj)) |key| switch (key) {
             .media_id => try row.id.read(r),
+            .revision => try row.revision.read(r),
             .mode => row.mode = try Mode.read(r) orelse return error.InvalidHouseholdValue,
             .summary => try row.summary.read(r),
             .newly_ready => row.newly_ready = try r.boolean() orelse false,
@@ -208,6 +211,11 @@ pub const Household = struct {
         return self.menu != .closed;
     }
 
+    pub fn confirmSwitch(self: *Household) void {
+        self.menu = .confirm;
+        self.focus(0); // Cancel is deliberately first.
+    }
+
     pub fn close(self: *Household) void {
         self.menu = .closed;
         self.pending = false;
@@ -224,6 +232,11 @@ pub const Household = struct {
         if (id.len == 0) return null;
         for (self.items) |*item| if (types.mediaIdsMatch(item.id.get(), id)) return item;
         return null;
+    }
+
+    pub fn arrivalFor(self: *const Household, id: []const u8) ?*const RadarItem {
+        const item = self.radarFor(id) orelse return null;
+        return if (item.newly_ready) item else null;
     }
 
     /// Only a confirmed unsave removes monitoring. The next full refresh replaces
@@ -335,7 +348,7 @@ pub const Household = struct {
             .radar => blk: {
                 const mode = self.modes[i];
                 const selected = if (self.radarFor(self.media_id.get())) |item|
-                    mode == item.mode and (mode != .season or self.season == null or self.season == item.season)
+                    mode == item.mode and (self.season == null or self.season == item.season)
                 else
                     false;
                 break :blk .{ .label = mode.label(), .selected = selected };

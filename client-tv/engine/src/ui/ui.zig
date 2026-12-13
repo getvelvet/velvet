@@ -5434,7 +5434,7 @@ pub const VelvetUi = struct {
             self.buildChapterPill(app, pos_str, dur_str, skip_badge_right, a);
         }
 
-        // Bottom: scrub row + clean 5-pill controls
+        // Bottom: scrub row and playback controls.
         open(.{
             .layout = .{
                 .sizing = fixed(CONTENT_W, 40),
@@ -5486,17 +5486,9 @@ pub const VelvetUi = struct {
         close();
 
         openAbs(PAD_X, 956, CONTENT_W, 56, 22, clay.CLAY_LEFT_TO_RIGHT, 12);
-        self.osdButton(app, if (app.playback.paused) "Resume" else "Pause", "", if (app.playback.paused) .play else .pause, app.playback.osd_control == .play_pause, a);
-        // A sixth pill (Chapters) narrows the track values so the row never overruns its hints.
-        const value_w: f32 = if (app.chaptersUsable()) 170.0 else 220.0;
-        self.osdButtonW(app, "Subtitles", app.playback.subtitleLabel(), .subtitles, app.playback.osd_control == .subtitles, a, value_w);
-        self.osdButtonW(app, "Audio", app.playback.audioLabel(), .audio, app.playback.osd_control == .audio, a, value_w);
-        if (app.chaptersUsable()) {
-            const value = self.fmt("{d} of {d}", .{ app.currentChapterIndex() + 1, app.chapters().len });
-            self.osdButton(app, "Chapters", value, .chapters, app.playback.osd_control == .chapters, a);
-        }
-        self.osdButton(app, "Sources", "", .sources, app.playback.osd_control == .sources, a);
-        self.osdButton(app, "Stop", "", .stop, app.playback.osd_control == .stop, a);
+        var buf: [core.types.OsdControl.count - 1]core.types.OsdControl = undefined;
+        const controls = app.osdControlOrder(&buf);
+        for (controls) |control| self.osdButton(app, control, controls.len, a);
         growX();
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(56) }, .childGap = 10, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
         // Self-retiring signifier: teach "Down Episodes" on the control bar for the first 2 opens,
@@ -6462,25 +6454,39 @@ pub const VelvetUi = struct {
     }
 
     /// OSD pill: dyed With-Nap velvet + 2px Quiet Champagne lamplight rim when focused, quiet translucent plate when resting.
-    fn osdButton(self: *VelvetUi, app: *const core.AppState, label: []const u8, value: []const u8, ic: custom.IconKind, focused: bool, a: f32) void {
-        self.osdButtonW(app, label, value, ic, focused, a, 220.0);
-    }
-
-    fn osdButtonW(self: *VelvetUi, app: *const core.AppState, label: []const u8, value: []const u8, ic: custom.IconKind, focused: bool, a: f32, value_max_w: f32) void {
+    fn osdButton(self: *VelvetUi, app: *const core.AppState, control: core.types.OsdControl, count: usize, a: f32) void {
+        const Button = struct { label: []const u8, icon: custom.IconKind, value: []const u8 = "" };
+        const button: Button = switch (control) {
+            .scrub => unreachable,
+            .play_pause => if (app.playback.paused) .{ .label = "Resume", .icon = .play } else .{ .label = "Pause", .icon = .pause },
+            .subtitles => .{ .label = "Subtitles", .icon = .subtitles, .value = app.playback.subtitleLabel() },
+            .audio => .{ .label = "Audio", .icon = .audio, .value = app.playback.audioLabel() },
+            .chapters => .{ .label = "Chapters", .icon = .chapters, .value = self.fmt("{d} of {d}", .{ app.currentChapterIndex() + 1, app.chapters().len }) },
+            .sources => .{ .label = "Sources", .icon = .sources },
+            .watching => .{ .label = "Watching", .icon = .menu },
+            .stop => .{ .label = "Stop", .icon = .stop },
+        };
+        const label = button.label;
+        const value = button.value;
+        const ic = button.icon;
+        const focused = app.focus_zone == .playback_osd and app.playback.osd_control == control;
+        // Leave the episode and Back hints readable even with both optional controls.
+        const compact = count == 7;
+        const value_max_w: f32 = if (compact) 120 else if (count == 6) 170 else 220;
         const glow: ?*anyopaque = if (focused) self.focusedButtonPill(12.0, 20.0, a) else null;
         open(.{
             .id = if (self.observing()) self.semanticId(.{
-                .id = self.fmt("osd.{s}", .{if (ic == .play or ic == .pause) "play_pause" else @tagName(ic)}),
+                .id = self.fmt("osd.{s}", .{@tagName(control)}),
                 .role = .button,
                 .label = label,
                 .value = if (containsSourceUrl(value)) "" else value,
-                .focused = focused and app.focus_zone == .playback_osd,
+                .focused = focused,
                 .actions = activate,
             }) else .{},
             .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(56) },
-                .padding = .{ .left = 20, .right = 22 },
-                .childGap = 10,
+                .padding = if (compact) .{ .left = 12, .right = 12 } else .{ .left = 20, .right = 22 },
+                .childGap = if (compact) 8 else 10,
                 .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
