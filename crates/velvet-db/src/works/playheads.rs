@@ -431,21 +431,33 @@ async fn legacy_play(
     let device = writer.device.as_deref();
     let peer = writer.peer.as_deref().filter(|_| device.is_none());
     let claims = legacy_claims(conn, unit, device, peer).await?;
-    let Some(first) = claims.first() else {
+    let current = claims.iter().find(|c| !c.retired);
+    let Some(first) = current.or_else(|| claims.first()) else {
         return Ok(LegacyPlay::Unknown);
     };
-    // Replays by the same TV for the same person are harmless. Choosing
-    // the newest of two distinct owners would misattribute a delayed stop.
-    if claims
-        .iter()
-        .any(|c| c.viewer != first.viewer || c.device != first.device)
-    {
+    // An open-LAN play with no device uses the peer itself as a synthetic
+    // screen. A replay naming a TV on that peer can refine that identity,
+    // but never collapse two TVs, two viewers or an enrolled remote.
+    let named_tv = current
+        .and_then(|c| c.device.as_deref())
+        .is_some_and(|d| !d.starts_with("screen:"));
+    if claims.iter().any(|c| {
+        let prior_lan = named_tv
+            && c.retired
+            && peer.is_some_and(|ip| {
+                c.device
+                    .as_deref()
+                    .and_then(|d| d.strip_prefix("screen:lan:"))
+                    == Some(ip)
+            });
+        c.viewer != first.viewer || (c.device != first.device && !prior_lan)
+    }) {
         return Ok(LegacyPlay::Ambiguous);
     }
-    Ok(match claims.into_iter().find(|c| !c.retired) {
+    Ok(match current {
         Some(c) => LegacyPlay::Current {
-            playback_id: c.playback_id,
-            device: c.device,
+            playback_id: c.playback_id.clone(),
+            device: c.device.clone(),
         },
         None => LegacyPlay::Superseded,
     })

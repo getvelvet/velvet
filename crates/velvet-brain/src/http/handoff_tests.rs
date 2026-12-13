@@ -475,6 +475,40 @@ async fn lan_progress(state: &Arc<BrainState>, extra: Value) -> Value {
     .unwrap()
 }
 
+#[tokio::test]
+async fn legacy_stop_accepts_a_lan_play_replayed_by_one_tv_for_the_same_viewer() {
+    let (_dir, state) = crate::season::radar::tests::brain().await;
+    let _fire = tv(&state, "fire", "Fire");
+    let lee = named_profile(&state, "Lee").await;
+    for (media, prior_tv, viewer, accepted) in [
+        ("movie:100", "", Profile::everyone(), true),
+        ("movie:101", "cast", Profile::everyone(), false),
+        ("movie:102", "", lee, false),
+    ] {
+        // Auto play can precede a named TV play on the same LAN peer.
+        // An empty device resolves to the peer's synthetic screen.
+        lan_play(&state, prior_tv, media).await;
+        assert!(state.hub.set_audience("fire", viewer.audience()));
+        let id = lan_play(&state, "fire", media).await;
+        let stop = json!({"media_id":media, "playback_stopped":true});
+        let reply = lan_progress(&state, stop).await;
+        assert_eq!(reply["applied"], accepted, "{media}: {reply}");
+        let head = state.db.playhead_by_playback(&id).await.unwrap().unwrap();
+        assert_eq!(head.receipt_at.is_some(), accepted, "{media}");
+    }
+    // Check the same decisions without help from the recent-play cache.
+    let state = restart(state).await;
+    for (media, accepted) in [
+        ("movie:100", true),
+        ("movie:101", false),
+        ("movie:102", false),
+    ] {
+        let stop = json!({"media_id":media, "playback_stopped":true});
+        let reply = lan_progress(&state, stop).await;
+        assert_eq!(reply["applied"], accepted, "{media}: {reply}");
+    }
+}
+
 async fn restart(state: Arc<BrainState>) -> Arc<BrainState> {
     let config = state.config.clone();
     drop(state);
