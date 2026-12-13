@@ -1358,6 +1358,7 @@ async fn a_throw_confirms_only_on_the_tvs_new_play_not_on_its_own_audience_chang
     assert!(state.hub.set_audience(
         "tv-lr",
         velvet_proto::Audience {
+            profile_id: None,
             kind: velvet_proto::AudienceKind::Guest,
             name: None
         }
@@ -2557,6 +2558,7 @@ async fn a_named_viewers_playhead_moved_never_reaches_the_households_tvs() {
     assert!(state.hub.set_audience(
         "tv-lr",
         velvet_proto::Audience {
+            profile_id: None,
             kind: velvet_proto::AudienceKind::Viewer,
             name: Some("Sam".into())
         }

@@ -1,5 +1,7 @@
 pub mod anime;
 pub mod pins;
+pub mod profiles;
+pub mod radar;
 pub mod season;
 pub mod timeline;
 

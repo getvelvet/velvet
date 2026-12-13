@@ -49,6 +49,9 @@ pub enum AudienceKind {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Audience {
+    /// Omitted by pre-profile clients, which key temporary viewers by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     #[serde(default)]
     pub kind: AudienceKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,6 +64,9 @@ impl Audience {
         match self.kind {
             AudienceKind::Everyone => Some("household".into()),
             AudienceKind::Viewer => {
+                if let Some(id) = self.profile_id.as_ref() {
+                    return id.starts_with("profile:").then(|| id.clone());
+                }
                 let name = self
                     .name
                     .as_deref()
@@ -695,6 +701,7 @@ mod tests {
             }),
             start_secs: Some(4313.0),
             audience: Some(Audience {
+                profile_id: None,
                 kind: AudienceKind::Guest,
                 name: None,
             }),
@@ -713,12 +720,14 @@ mod tests {
             Some("household")
         );
         let sam = Audience {
+            profile_id: None,
             kind: AudienceKind::Viewer,
             name: Some(" Sam ".into()),
         };
         assert_eq!(sam.viewer_id().as_deref(), Some("viewer:sam"));
         assert_eq!(
             Audience {
+                profile_id: None,
                 kind: AudienceKind::Guest,
                 name: None
             }
@@ -727,6 +736,7 @@ mod tests {
         );
         assert_eq!(
             Audience {
+                profile_id: None,
                 kind: AudienceKind::Viewer,
                 name: None
             }

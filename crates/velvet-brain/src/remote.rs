@@ -1018,6 +1018,7 @@ mod tests {
         assert!(hub.set_audience(
             "tv",
             Audience {
+                profile_id: None,
                 kind: AudienceKind::Viewer,
                 name: Some("Sam".into())
             }
@@ -1046,6 +1047,7 @@ mod tests {
         assert!(hub.set_audience(
             "tv",
             Audience {
+                profile_id: None,
                 kind: AudienceKind::Guest,
                 name: None
             }
