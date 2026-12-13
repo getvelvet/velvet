@@ -122,6 +122,9 @@ class VelvetPlaybackController(
 
         /** Captured before handing this item to Media3, including seamless Play Next. */
         internal var viewer: ViewerScope? = null
+
+        /** Belongs to this play, including its closing report after the player detaches. */
+        internal val watch = OutcomeWatch()
     }
 
     data class Snapshot(
@@ -204,7 +207,6 @@ class VelvetPlaybackController(
     private var fallbackTitle = ""
     private var fallbackBadge = ""
     private var videoVisible = false
-    private val outcomeWatch = OutcomeWatch()
 
     /** [SystemClock.elapsedRealtime] when the current item began (see [onFirstFrame]). */
     private var itemStartedAtMs = 0L
@@ -389,7 +391,7 @@ class VelvetPlaybackController(
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (!isPlaying) outcomeWatch.interrupt()
+            if (!isPlaying) session?.watch?.interrupt()
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -425,7 +427,7 @@ class VelvetPlaybackController(
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            outcomeWatch.interrupt()
+            session?.watch?.interrupt()
             val id = mediaItem?.mediaId ?: return
             if (isHoldingMediaForFallback || id != expectedMediaId) return
             if (player?.playbackState == Player.STATE_READY) markMediaReadyIfCurrent()
@@ -489,7 +491,7 @@ class VelvetPlaybackController(
             ) {
                 overlayMerger.reset()
             }
-            outcomeWatch.interrupt()
+            session?.watch?.interrupt()
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -1056,11 +1058,12 @@ class VelvetPlaybackController(
     /** playWhenReady drives the pause UI. Media3 isPlaying also excludes
      * buffering and suppression, including waits after the first frame. */
     internal fun watchedForOutcome(nowMs: Long, current: Session?): Double? {
+        if (current == null || current !== session || current.viewer?.guest == true) return null
         val p = player
-        return outcomeWatch.sample(
+        return current.watch.sample(
             nowMs, p?.currentPosition ?: 0L,
             playing = p?.isPlaying == true && mode == Mode.MEDIA && videoVisible && !isHoldingMediaForFallback,
-            expected = current != null && current === session && expectedMediaId != null && isExpectedItem(),
+            expected = expectedMediaId != null && isExpectedItem(),
         )
     }
 
@@ -1309,7 +1312,7 @@ class VelvetPlaybackController(
         bufferTracker = PlaybackBufferTracker()
         itemStartedAtMs = SystemClock.elapsedRealtime()
         mediaReadyAtMs = 0L
-        outcomeWatch.reset()
+        session?.watch?.reset()
         firstFrameNotifiedForItem = false
         firstLoadStartAtMs = 0L
         tracksReadyAtMs = 0L
@@ -2121,6 +2124,8 @@ class VelvetPlaybackController(
     private fun closeCurrentMedia(ended: Boolean = false) {
         val closing = session ?: return
         val snapshot = snapshot()
+        // Stop or Play Next can land between two ticks. Sample before detaching the item.
+        watchedForOutcome(SystemClock.elapsedRealtime(), closing)
         session = null
         listener.onMediaClosing(closing, snapshot.positionSecs, snapshot.durationSecs, ended, snapshot.videoVisible)
     }

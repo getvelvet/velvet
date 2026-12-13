@@ -7,6 +7,29 @@ import org.junit.Test
 
 class PlaybackOutcomePolicyTest {
     @Test
+    fun progressKeepsFractionalWatchTimeAcrossInterruptionsAndPastTheOutcome() {
+        val watch = OutcomeWatch()
+        fun tick(time: Long, position: Long, playing: Boolean = true) =
+            watch.sample(time, position, playing, expected = true)
+        tick(0, 40_000) // resumed playback
+        assertEquals(0.0, watch.watchedSecs, 0.0)
+        for (i in 1L..5L) tick(i * 5_000, 40_000 + i * 5_000)
+        assertTrue(PlaybackOutcomePolicy.isSustainedOkPlay(watch.watchedSecs, 100.0))
+
+        tick(30_000, 65_000) // stalled
+        tick(60_000, 90_000, playing = false) // paused seek
+        assertEquals(25.0, watch.watchedSecs, 0.0)
+        tick(61_000, 90_000)
+        tick(65_999, 94_999)
+        assertEquals(29.999, watch.watchedSecs, 0.0)
+        watch.interrupt() // skip back
+        tick(75_000, 10_000)
+        tick(75_001, 10_001)
+        assertEquals(null, tick(90_000, 10_001, playing = false))
+        assertEquals(30.0, watch.watchedSecs, 0.0)
+    }
+
+    @Test
     fun longStallSuppressionSeekAndWrongItemEarnNoTime() {
         val watch = OutcomeWatch()
         fun tick(sec: Long, pos: Long, playing: Boolean = true, expected: Boolean = true) =

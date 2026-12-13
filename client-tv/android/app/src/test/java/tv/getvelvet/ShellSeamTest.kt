@@ -539,6 +539,7 @@ class ShellSeamTest {
         assertEquals("guest-session", stop.getString("playback_id"))
         assertTrue(stop.getBoolean("playback_stopped"))
         assertFalse(stop.getBoolean("watched"))
+        assertFalse(stop.has("watched_secs"))
         assertNull(guestSession.context?.item?.optJSONObject("progress"))
         assertTrue(room.log.none {
             it.route in setOf("POST /api/v1/watched", "POST /api/v1/saved", "POST /api/v1/radar",
@@ -568,8 +569,60 @@ class ShellSeamTest {
         activity.onMediaClosing(session, 0.0, 0.0, ended = false, firstFrameRendered = false)
         await("lease-only stop") { progress().any { it.optBoolean("playback_stopped") } }
         assertTrue(progress().none { it.getBoolean("watched") })
+        assertTrue(progress().none { it.has("watched_secs") })
         assertTrue(room.log.none { it.route.endsWith("/home") || it.route.endsWith("/outcome") })
         assertNull(session.context?.item?.optJSONObject("progress"))
+    }
+
+    @Test
+    fun progressKeepsCountingAfterOneSuccessfulOutcomeAndIncludesTheLastPartialTick() {
+        val room = withProfiles()
+        playStreamReply = {
+            json("""{"url":"${server.url("/movie.mp4")}","playback_id":"episode-five","lease_id":"reserve"}""")
+        }
+        playEpisode()
+        // Keep the real registered item, but drive its clock without a codec or network video.
+        val original = exoPlayer
+        var positionMs = 40_000L
+        val player = object : androidx.media3.exoplayer.ExoPlayer by original {
+            override fun getCurrentPosition() = positionMs
+            override fun getDuration() = 120_000L
+            override fun getPlaybackState() = Player.STATE_READY
+            override fun getPlayWhenReady() = true
+            override fun isPlaying() = true
+        }
+        val field = VelvetPlaybackController::class.java.getDeclaredField("player").apply { isAccessible = true }
+        field.set(playback, player)
+        try {
+            VelvetPlaybackController::class.java.getDeclaredField("videoVisible")
+                .apply { isAccessible = true }.setBoolean(playback, true)
+            fun advance(ms: Long) {
+                positionMs += ms
+                org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(ms))
+            }
+            repeat(10) { tick ->
+                if (tick > 0) advance(5_000)
+                activity.onPlaybackChanged()
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            advance(500)
+            playback.stop()
+        } finally {
+            field.set(playback, original)
+        }
+
+        fun bodies(route: String) = room.log.filter { it.route == "POST /api/v1/$route" }.map { JSONObject(it.body) }
+        await("three heartbeats, stop, and outcome") {
+            bodies("progress").size >= 4 && bodies("playback/outcome").isNotEmpty()
+        }
+        val outcome = bodies("playback/outcome").single()
+        assertEquals("ok", outcome.getString("result"))
+        assertEquals(30.0, outcome.getDouble("watched_secs"), 0.0)
+        val reports = bodies("progress").sortedBy { it.getLong("event_seq") }
+        assertTrue(reports.all { it.getString("playback_id") == "episode-five" && it.getString("lease_id") == "reserve" })
+        assertEquals(listOf(15.0, 30.0, 45.0, 45.5), reports.map { it.getDouble("watched_secs") })
+        assertTrue(reports.last().getBoolean("playback_stopped"))
+        assertEquals(85.5, reports.last().getDouble("position_secs"), 0.0)
     }
 
     @Test
@@ -758,6 +811,7 @@ class ShellSeamTest {
         val report = JSONObject(room.log.first { it.route.endsWith("/progress") }.body)
         assertEquals("registered", report.getString("playback_id"))
         assertEquals("profile:a", report.getString("viewer_id"))
+        assertEquals(0.0, report.getDouble("watched_secs"), 0.0)
     }
 
     private fun renameOtherViewer(room: Household, name: String) {
@@ -2297,6 +2351,9 @@ class ShellSeamTest {
         await("progress reported past protection window") { saw("POST /api/v1/progress") }
         val reportedBody = JSONObject(requests.last { it.first == "POST /api/v1/progress" }.second)
         assertEquals(130.0, reportedBody.getDouble("position_secs"), 0.001)
+        assertEquals(0.0, reportedBody.getDouble("watched_secs"), 0.0)
+        assertFalse(reportedBody.has("playback_id"))
+        assertFalse(reportedBody.has("event_seq"))
     }
 
     @Test
@@ -3059,6 +3116,9 @@ class ShellSeamTest {
         awaitKnownSuccessor()
         val player = exoPlayer
         val outgoingItem = player.currentMediaItem!!.mediaId
+        val outgoing = requireNotNull(playback.session)
+        outgoing.watch.sample(0, 75_000, playing = true, expected = true)
+        outgoing.watch.sample(3_000, 78_000, playing = true, expected = true)
         engine.playbackStates.clear()
         engine.playbackInfos.clear()
         resolveReply = ::playableResolve
@@ -3071,6 +3131,8 @@ class ShellSeamTest {
         assertTrue("same ExoPlayer instance", player === exoPlayer)
         assertEquals("predecessor pruned by id", 1, player.mediaItemCount)
         assertTrue(player.currentMediaItem!!.mediaId != outgoingItem)
+        assertEquals(3.0, outgoing.watch.watchedSecs, 0.0)
+        assertEquals(0.0, requireNotNull(playback.session).watch.watchedSecs, 0.0)
         assertEquals(VelvetPlaybackController.Mode.MEDIA, playback.mode)
         assertTrue("the engine never left playback", engine.playbackStates.none { !it.playing })
         // Item boundary: the engine forgot the previous episode's chapters and Print.

@@ -27,12 +27,15 @@ object PlaybackOutcomePolicy {
     fun clampTickDeltaMs(deltaMs: Long): Long = deltaMs.coerceIn(0L, MAX_TICK_DELTA_MS)
 }
 
-/** Only continuous progress of the expected feature counts toward an outcome.
+/** Only continuous progress of the expected feature counts toward watch time.
  * Interruptions keep earned time, but neither a wait nor a seek bridges ticks. */
 internal class OutcomeWatch {
     private var totalMs = 0L
     private var previousMs: Long? = null
     private var previousPosition = 0L
+
+    /** Remains available for progress reports while paused and after playback stops. */
+    val watchedSecs: Double get() = totalMs / 1000.0
 
     fun reset() {
         totalMs = 0L
@@ -54,6 +57,6 @@ internal class OutcomeWatch {
         }
         previousMs = nowMs
         previousPosition = positionMs
-        return totalMs / 1000.0
+        return watchedSecs
     }
 }

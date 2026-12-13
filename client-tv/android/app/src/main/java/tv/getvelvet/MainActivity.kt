@@ -5399,6 +5399,8 @@ class MainActivity :
         if (MediaIds.normalize(context.mediaId) != MediaIds.normalize(mediaId)) return
 
         val snap = playback.snapshot()
+        // A forced mark replaces the usual closing report when Play Next succeeds.
+        playback.watchedForOutcome(SystemClock.elapsedRealtime(), active)
         forcedWatchedSession = active
         reportProgress(
             active,
@@ -6084,6 +6086,8 @@ class MainActivity :
             brain.postProgress(fenced)
             return
         }
+        // Only the outgoing report carries this play's measured time, even when it is zero.
+        fenced.put("watched_secs", session.watch.watchedSecs)
         val tmdbId = EpisodeProgress.tmdbIdOf(context)
         // Now, and again once the brain has it: an answer fetched in between may predate it.
         val title = ResponseCache.titleTag(context.effectiveWireKind, tmdbId, context.effectiveWireMediaId)
@@ -6169,12 +6173,14 @@ class MainActivity :
             radarHomePending = false
             brain.refreshHome()
         }
-        if (media && snapshot.videoVisible && !playbackOutcomeReported) {
+        if (media && snapshot.videoVisible) {
             if (playbackFirstFrameTtffMs == null && playbackStartElapsedMs > 0L) {
                 playbackFirstFrameTtffMs = (now - playbackStartElapsedMs).coerceAtLeast(0L)
             }
             val watchedSecs = playback.watchedForOutcome(now, snapshot.session)
-            if (watchedSecs != null && PlaybackOutcomePolicy.isSustainedOkPlay(watchedSecs, snapshot.durationSecs)) {
+            if (!playbackOutcomeReported && watchedSecs != null &&
+                PlaybackOutcomePolicy.isSustainedOkPlay(watchedSecs, snapshot.durationSecs)
+            ) {
                 reportPlaybackOutcome(
                     snapshot.session,
                     result = "ok",
