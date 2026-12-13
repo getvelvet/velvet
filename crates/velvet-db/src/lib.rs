@@ -2033,17 +2033,42 @@ impl VelvetDb {
         Ok(out)
     }
 
+    /// Forget just this screen. A TV can register again under the same ID,
+    /// so its viewer default and capability judgments must go with it.
     pub async fn delete_device(&self, device_id: &str) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
-        let deleted = conn
-            .execute(
-                "DELETE FROM devices WHERE device_id = ?1",
-                (device_id.to_string(),),
+        conn.execute("BEGIN IMMEDIATE", ()).await?;
+        let result = async {
+            conn.execute(
+                "DELETE FROM profile_defaults WHERE device_id=?1",
+                [device_id],
             )
-            .await
-            .context("failed to delete device")?;
-        write(&self.cache.devices).remove(device_id);
-        Ok(deleted > 0)
+            .await?;
+            conn.execute("DELETE FROM radar_results WHERE device_id=?1", [device_id])
+                .await?;
+            conn.execute(
+                "DELETE FROM brain_kv WHERE key=?1",
+                [device_override_key(device_id)],
+            )
+            .await?;
+            conn.execute("DELETE FROM devices WHERE device_id=?1", [device_id])
+                .await
+                .context("failed to delete device")
+        }
+        .await;
+        match result {
+            Ok(deleted) => {
+                self.commit_and_publish(&conn, "failed to commit device deletion", || {
+                    write(&self.cache.devices).remove(device_id);
+                })
+                .await?;
+                Ok(deleted > 0)
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn cache_trailer(&self, cache_key: &str, response: &TrailerResponse) -> Result<()> {
@@ -3940,6 +3965,11 @@ fn show_alias_raw(media_id: &str) -> Option<&str> {
         Some(_) => None,
         None => Some(media_id),
     }
+}
+
+/// Persisted overrides are independent of the TV's hardware defaults.
+pub fn device_override_key(id: &str) -> String {
+    format!("device_profile_override:{id}")
 }
 
 /// Canonical per-title key used for Watch History collapsing and tombstones.

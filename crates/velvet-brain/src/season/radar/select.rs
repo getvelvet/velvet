@@ -167,7 +167,12 @@ pub(super) fn choose(
         format!("{subject} · Likely compatible. Some details are inferred.")
     };
     let hints = if include_hints {
-        run.values().map(|r| r.file.hint.clone()).collect()
+        run.values()
+            .map(|r| Hint {
+                quality: Some(r.quality),
+                ..r.file.hint.clone()
+            })
+            .collect()
     } else {
         Vec::new()
     };

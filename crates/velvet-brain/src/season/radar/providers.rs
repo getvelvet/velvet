@@ -214,7 +214,9 @@ async fn available(
                 Some(CacheAnswer::Ready) => {
                     plan.cached.entry(hash).or_insert_with(|| provider.clone());
                 }
-                Some(CacheAnswer::Unavailable) => {}
+                Some(CacheAnswer::Unavailable) => {
+                    obs.lost.insert((provider.clone(), hash));
+                }
                 Some(CacheAnswer::Pending) => obs.deferred = true,
                 Some(CacheAnswer::Unknown) | None => {
                     obs.deferred = true;
@@ -283,8 +285,12 @@ fn matches_title(target: &ScrapeTarget, label: &str, filename: Option<&str>) -> 
         .chain(target.titles.iter())
         .any(|name| {
             let wanted = crate::significant_title_tokens(name);
-            !wanted.is_empty()
-                && crate::movie_candidate_matches_tokens(&wanted, year, label, filename)
+            if target.kind == MediaKind::Movie && filename.is_none() {
+                super::movie_file_matches(&wanted, year, label)
+            } else {
+                !wanted.is_empty()
+                    && crate::movie_candidate_matches_tokens(&wanted, year, label, filename)
+            }
         })
 }
 
@@ -342,7 +348,10 @@ pub(super) fn add_inventory(
     inv: &TorrentInventory,
 ) {
     match inv.cache {
-        CacheAnswer::Unavailable => return,
+        CacheAnswer::Unavailable => {
+            obs.lost.insert((pack.provider.clone(), pack.hash.clone()));
+            return;
+        }
         CacheAnswer::Pending => {
             obs.deferred = true;
             return;
@@ -407,6 +416,7 @@ pub(super) fn add_inventory(
             edition: Edition::Pack(pack.provider.clone(), pack.hash.clone()),
             hint: Hint {
                 unit,
+                quality: None,
                 origin: Origin::Torrent {
                     provider: pack.provider.clone(),
                     index,

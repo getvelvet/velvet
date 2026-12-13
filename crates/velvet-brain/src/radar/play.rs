@@ -90,8 +90,7 @@ pub(crate) fn movie_identity(
             .chain(alternate_titles)
             .any(|name| {
                 let wanted = crate::significant_title_tokens(name);
-                !wanted.is_empty()
-                    && crate::movie_candidate_matches_tokens(&wanted, request.year, &path, None)
+                crate::season::radar::movie_file_matches(&wanted, request.year, &path)
                     && crate::movie_candidate_matches_tokens(
                         &wanted,
                         request.year,
@@ -526,7 +525,7 @@ pub(crate) async fn apply(
                 .enumerate()
                 .any(|(i, c)| !proof.blocked.contains(&i) && h.matches(c))
         {
-            proof.gap = h.quality(state, ctx, request).await;
+            proof.gap = h.quality;
         }
         if mode == SourceMatching::Exact {
             if request.kind == MediaKind::Movie {

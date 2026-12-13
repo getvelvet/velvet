@@ -42,31 +42,10 @@ impl Hint {
             files: Vec::new(),
             unknown: false,
             deferred: false,
+            lost: Default::default(),
         };
         super::library::gather(state, &mut obs, None).await?;
         Ok(obs.files.into_iter().map(|f| f.hint).collect())
-    }
-
-    pub(crate) async fn quality(
-        &self,
-        state: &BrainState,
-        ctx: &crate::season::Context,
-        request: &StreamResolveRequest,
-    ) -> Option<Quality> {
-        let index = match self.origin {
-            Origin::Owned { .. } => Some(0),
-            Origin::Torrent { index, .. } => index,
-        };
-        let alternate = index.is_none().then(|| {
-            preflight::file_key(
-                request.kind,
-                None,
-                request.season.or(Some(1)),
-                Some(self.unit),
-            )
-        });
-        ctx.file_quality(state, &self.hash, index, &self.path, self.bytes, alternate)
-            .await
     }
 
     /// An interactive inspection must prove the same selector that a Radar
@@ -79,6 +58,7 @@ impl Hint {
     ) -> bool {
         Self {
             unit,
+            quality: None,
             origin: Origin::Torrent {
                 provider: pack.provider.clone(),
                 index: file.torrent_index(),

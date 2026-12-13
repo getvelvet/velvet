@@ -704,6 +704,22 @@ async fn partial_video_or_track_evidence_is_distinct_from_a_confirmed_match() {
 }
 
 #[tokio::test]
+async fn balanced_hint_keeps_the_measured_tier_when_indexed_filename_disagrees() {
+    let (_dir, b) = brain().await;
+    let r = request(2);
+    let key = preflight::file_key(r.kind, None, Some(1), Some(2));
+    let mut measured = facts(HASH, key, 2);
+    measured.height = Some(2160);
+    measured.width = Some(3840);
+    b.db.upsert_release_facts(&measured).await.unwrap();
+    let mut obs = observe(&b, &r, &[2], Mode::Copy).await.unwrap();
+    add(&b, &mut obs, &r, HASH, &inventory(&[1, 2])).await;
+    let (_, hints) = check(&b, &obs, &r, Balanced, State::Ready).await;
+    assert_eq!(hints[0].quality.unwrap().height, 2160);
+    assert!(hints[0].path.contains("1080p"));
+}
+
+#[tokio::test]
 async fn synthetic_keys_require_a_unique_matching_length_and_a_complete_inventory() {
     let (_dir, b) = brain().await;
     let r = request(2);
@@ -745,6 +761,12 @@ async fn synthetic_keys_require_a_unique_matching_length_and_a_complete_inventor
         let mut o = observe(&b, &r, &[2], Mode::Copy).await.unwrap();
         add(&b, &mut o, &r, HASH, &inv).await;
         assert_eq!(o.deferred(), deferred);
+        let losses = o.take_losses();
+        assert_eq!(
+            losses.contains(&("torbox".into(), HASH.into())),
+            inv.cache == CacheAnswer::Unavailable
+        );
+        assert!(o.take_losses().is_empty());
         assert_eq!(o.reusable(&b, &r, &[2], Mode::Copy), !deferred);
         check(&b, &o, &r, Exact, expected).await;
     }
@@ -758,6 +780,7 @@ async fn movies_reject_another_year_or_episode_collections_samples_and_camera_co
     for wrong in [
         "Different.2024.1080p.mkv",
         "Story.1999.1080p.mkv",
+        "Story.2024/Story.1994.1080p.mkv",
         "Story.S01E02.mkv",
         "Story.2024.1080p.HDCAM.mkv",
         "Story.2024.1080p.TS.x264.mkv",
@@ -895,7 +918,7 @@ async fn removing_a_configured_supplier_invalidates_its_previously_playable_pack
 }
 
 #[derive(Default)]
-struct RecordReads(Mutex<Vec<&'static str>>);
+struct RecordReads(Mutex<Vec<&'static str>>, std::sync::atomic::AtomicBool);
 
 impl HttpTransport for RecordReads {
     fn send(
@@ -922,7 +945,12 @@ impl HttpTransport for RecordReads {
             let files: Vec<_> = (1..=12)
                 .map(|n| json!({"name":name(n), "size": size(n)}))
                 .collect();
-            json!({"success":true,"data":{(HASH):{"files":files,"complete":true}}})
+            if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(!list, "definitive misses must not trigger inspection");
+                json!({"success":true, "data":{}})
+            } else {
+                json!({"success":true,"data":{(HASH):{"files":files,"complete":true}}})
+            }
         } else {
             calls.push("unexpected");
             panic!("no account, link, mutation or unrelated search is allowed");
@@ -1000,6 +1028,14 @@ async fn approved_wasm_only_reads_the_anchor_cache_and_inventory_once_for_twelve
         b.preflight.budget.available(),
         b.preflight.budget.config().permits
     );
+    recorder.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut missing = observe(&b, &r, &units, Mode::Season).await.unwrap();
+    assert!(!missing.deferred());
+    assert_eq!(
+        missing.take_losses().into_iter().collect::<Vec<_>>(),
+        [("torbox".to_owned(), HASH.to_owned())]
+    );
+    assert!(missing.take_losses().is_empty(), "misses are consumed once");
     // Background work may not consume a reserved slot or a provider in cooldown.
     b.preflight
         .budget
@@ -1010,7 +1046,7 @@ async fn approved_wasm_only_reads_the_anchor_cache_and_inventory_once_for_twelve
     check(&b, &waiting, &r, Flexible, State::Found).await;
     assert_eq!(
         *recorder.0.lock().unwrap(),
-        ["anchor", "cache", "inspect", "anchor"]
+        ["anchor", "cache", "inspect", "anchor", "cache", "anchor"]
     );
     b.plugins.update_secrets(SecretConfig::default());
     assert!(plan(&b, &o, &r, Exact).await.is_err());

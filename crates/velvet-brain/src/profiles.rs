@@ -544,6 +544,8 @@ async fn set_default(
     Json(req): Json<Select>,
 ) -> Result<Json<Profiles>, ApiError> {
     validate_room(access.as_ref().map(|e| &e.0), Some(&req.device_id))?;
+    // Do not race removal or re-registration between the DB write and the hub update.
+    let _update = state.device_updates.lock().await;
     let _guard = state.household_write.lock().await;
     if req.profile_id == GUEST || state.hub.device(&req.device_id).is_none() {
         return Err(bad("choose a registered TV and a permanent profile"));
@@ -625,6 +627,82 @@ mod tests {
             assert!(decode(raw).is_err(), "{raw}");
         }
         assert!(decode(&format!("utf8:viewer%3A{}", "%C3%AB".repeat(61))).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_tv_cannot_restore_its_viewer_on_same_id_registration_or_restart() {
+        use crate::RemoveDeviceOutcome;
+        use velvet_proto::DeviceProfile;
+
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let stale = "duckie-11111111";
+        state
+            .db
+            .register_device(&DeviceProfile::fire_tv_aftdct31(stale))
+            .await
+            .unwrap();
+        state.initialize().await.unwrap();
+        let Json(profile) = save(
+            State(state.clone()),
+            Json(serde_json::from_value(json!({"name":"Sam"})).unwrap()),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        for device in ["fire", "cast", stale] {
+            let Json(snapshot) = set_default(
+                State(state.clone()),
+                None,
+                Json(Select {
+                    device_id: device.into(),
+                    profile_id: profile.id.clone(),
+                    stop_playback: false,
+                    expected_profile_id: None,
+                }),
+            )
+            .await
+            .map_err(|e| e.status())
+            .unwrap();
+            assert_eq!(snapshot.default_id, profile.id);
+        }
+        assert_eq!(
+            state.remove_offline_device("fire").await.unwrap(),
+            RemoveDeviceOutcome::Removed
+        );
+        // A live reinstall also forgets the old offline registration.
+        let (connection, _rx) = state.hub.connect().unwrap();
+        state
+            .register_device(
+                DeviceProfile::fire_tv_aftdct31("duckie-22222222"),
+                Some(connection),
+                &ClientAccess::OpenLan,
+            )
+            .await
+            .unwrap();
+        for device in ["fire", stale] {
+            assert!(state.hub.device(device).is_none());
+            state
+                .register_device(
+                    DeviceProfile::fire_tv_aftdct31(device),
+                    None,
+                    &ClientAccess::OpenLan,
+                )
+                .await
+                .unwrap();
+            assert!(state.hub.device(device).is_some());
+            assert_eq!(active(&state, Some(device)), EVERYONE);
+        }
+        let config = state.config.clone();
+        drop(state);
+        let fresh = BrainState::new(config, velvet_plugins::SecretConfig::default())
+            .await
+            .unwrap();
+        fresh.initialize().await.unwrap();
+        for device in ["fire", stale] {
+            assert!(fresh.hub.device(device).is_some());
+            assert_eq!(active(&fresh, Some(device)), EVERYONE);
+        }
+        assert_eq!(active(&fresh, Some("cast")), profile.id);
     }
 
     #[tokio::test]

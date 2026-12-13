@@ -149,12 +149,13 @@ impl VelvetDb {
                 conn.execute(
                     "INSERT INTO profile_defaults(device_id,viewer_id)
                 SELECT ?1,id FROM household_profiles WHERE id=?2
+                    AND EXISTS (SELECT 1 FROM devices WHERE device_id=?1)
                 ON CONFLICT(device_id) DO UPDATE SET viewer_id=excluded.viewer_id",
                     (device, id)
                 )
                 .await?
                     == 1,
-                "profile not available"
+                "profile or TV not available"
             );
         }
         Ok(())

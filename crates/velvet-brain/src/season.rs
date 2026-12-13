@@ -482,6 +482,12 @@ impl Decision {
 }
 
 impl Seasons {
+    /// An absent file invalidates this cached inventory. A background miss
+    /// never clears unrelated playback diagnostics or an active play.
+    pub(crate) fn forget_inventory(&self, provider: &str, hash: &str, generation: u64) {
+        self.cache.forget(provider, hash, generation);
+    }
+
     pub(crate) fn forget_report(&self, work: i64) {
         self.recent
             .lock()

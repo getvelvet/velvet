@@ -40,6 +40,16 @@ struct StoredAssessment {
     /// after Brain evicts the corresponding in-memory playback hints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     source_tags: Vec<String>,
+    // The alternatives can use other packs. Losing one of those should
+    // retire the comparison without removing a still-playable selection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    comparison_tags: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Sources {
+    pub active: Vec<String>,
+    pub comparison: Vec<String>,
 }
 
 pub struct RadarSample {
@@ -51,6 +61,8 @@ pub struct RadarSample {
 }
 
 pub const MAX_PER_VIEWER: u32 = 256;
+/// Ready results get one hour of grace beyond the normal six-hour check.
+pub const FRESH_SECS: i64 = 7 * 3600;
 #[derive(Clone, Debug)]
 pub struct Monitor {
     /// Local sweep cursor only. Revision and generation fence publications.
@@ -348,7 +360,7 @@ impl VelvetDb {
         result: &Assessment,
         matching: Option<[Confidence; 3]>,
     ) -> Result<bool> {
-        self.radar_publish_with_sources(watch, screen, policy, result, matching, Vec::new())
+        self.radar_publish_with_sources(watch, screen, policy, result, matching, Sources::default())
             .await
     }
 
@@ -359,7 +371,7 @@ impl VelvetDb {
         policy: &str,
         result: &Assessment,
         matching: Option<[Confidence; 3]>,
-        source_tags: Vec<String>,
+        sources: Sources,
     ) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
         let count = conn
@@ -375,7 +387,7 @@ impl VelvetDb {
                     watch.revision.as_str(),
                     screen,
                     policy,
-                    serde_json::to_string(&StoredAssessment{result:result.clone(),matching,source_tags})?,
+                    serde_json::to_string(&StoredAssessment{result:result.clone(),matching,source_tags:sources.active,comparison_tags:sources.comparison})?,
                     watch.generation,
                 ),
             )
@@ -385,30 +397,63 @@ impl VelvetDb {
 
     /// Withdraw only the matching screen decisions. Missing decisions go
     /// through the local queue without advancing a provider's retry deadline.
-    pub async fn radar_withdraw_source(&self, tag: &str) -> Result<BTreeSet<String>> {
+    pub async fn radar_withdraw_sources(
+        &self,
+        tags: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        if tags.is_empty() {
+            return Ok(BTreeSet::new());
+        }
         anyhow::ensure!(
-            tag.len() == 64 && tag.bytes().all(|c| c.is_ascii_hexdigit()),
+            tags.iter()
+                .all(|tag| tag.len() == 64 && tag.bytes().all(|c| c.is_ascii_hexdigit())),
             "invalid Radar source tag"
         );
-        let conn = self.lock_write_conn().await?;
-        let mut rows = conn
-            .query(
-                "DELETE FROM radar_results WHERE instr(json_extract(result,'$.source_tags'),?1)>0
-             RETURNING viewer_id",
-                (tag,),
-            )
-            .await?;
-        let mut viewers = BTreeSet::new();
-        while let Some(row) = rows.next().await? {
-            viewers.insert(row.get::<String>(0)?);
-        }
-        Ok(viewers)
+        // A single cache check may reject dozens of hashes. Batch them, and
+        // examine each stored decision once instead of once for each miss.
+        let lost = serde_json::to_string(tags)?;
+        self.write_tx("withdraw Radar sources", async |conn| {
+            let mut rows = conn.query(
+                "DELETE FROM radar_results WHERE rowid IN (
+                   SELECT r.rowid FROM radar_results r, json_each(r.result,'$.source_tags') AS t
+                   WHERE t.value IN (SELECT value FROM json_each(?1))
+                 ) RETURNING viewer_id",
+                (lost.as_str(),),
+            ).await?;
+            let mut viewers = BTreeSet::new();
+            while let Some(row) = rows.next().await? {
+                viewers.insert(row.get::<String>(0)?);
+            }
+            drop(rows);
+            conn.execute(
+                "UPDATE radar_results SET result=json_remove(result,'$.matching','$.comparison_tags')
+                 WHERE rowid IN (
+                   SELECT r.rowid FROM radar_results r, json_each(r.result,'$.comparison_tags') AS t
+                   WHERE t.value IN (SELECT value FROM json_each(?1))
+                 )", (lost.as_str(),)
+            ).await?;
+            Ok(viewers)
+        }).await
+    }
+
+    #[cfg(test)]
+    async fn radar_withdraw_source(&self, tag: &str) -> Result<BTreeSet<String>> {
+        self.radar_withdraw_sources(&BTreeSet::from([tag.to_owned()]))
+            .await
     }
 
     /// A dismiss belongs to the exact request the client saw. Do not read
     /// the latest revision on its behalf, even if its title is unchanged.
-    pub async fn radar_dismiss(&self, id: &str, key: &str, revision: &str) -> Result<bool> {
+    pub async fn radar_dismiss(
+        &self,
+        id: &str,
+        key: &str,
+        revision: &str,
+        screen: &str,
+        policy: &str,
+    ) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
+        let now = chrono::Utc::now().timestamp();
         let changed = conn
             .execute(
                 "UPDATE radar_requests SET acknowledged=1
@@ -416,9 +461,11 @@ impl VelvetDb {
              AND EXISTS (SELECT 1 FROM radar_results s
                  WHERE s.viewer_id=?1 AND s.title_key=?2 AND s.revision=?3
                    AND s.generation=radar_requests.generation
+                   AND s.device_id=?4 AND s.policy=?5
+                   AND json_extract(s.result,'$.checked_at') BETWEEN ?6 AND ?7
                    AND json_extract(s.result,'$.state')='ready'
                    AND json_extract(s.result,'$.confidence')='confirmed')",
-                (id, key, revision),
+                (id, key, revision, screen, policy, now - FRESH_SECS, now),
             )
             .await?;
         Ok(changed == 1)
@@ -671,15 +718,32 @@ mod tests {
                     "en",
                     &result,
                     None,
-                    tag.into_iter().collect()
+                    Sources {
+                        active: tag.into_iter().collect(),
+                        ..Default::default()
+                    }
                 )
                 .await
                 .unwrap()
             );
             assert!(
-                db.radar_publish(&job, "other", "en", &result, None)
-                    .await
-                    .unwrap()
+                db.radar_publish_with_sources(
+                    &job,
+                    "other",
+                    "en",
+                    &result,
+                    Some([Confidence::Confirmed; 3]),
+                    Sources {
+                        active: Vec::new(),
+                        comparison: if n == 1 {
+                            vec![lost.clone()]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                )
+                .await
+                .unwrap()
             );
             db.radar_schedule(&job, 3600, 0).await.unwrap();
         }
@@ -693,11 +757,15 @@ mod tests {
         let entries = db.radar_entries("tv", "en").await.unwrap();
         assert!(entries.iter().all(|e| e.newly_ready));
         assert!(!serde_json::to_string(&entries).unwrap().contains(&lost));
+        assert_eq!(db.radar_samples("other", "en").await.unwrap().len(), 3);
         assert_eq!(
-            db.radar_withdraw_source(&lost).await.unwrap(),
+            db.radar_withdraw_sources(&BTreeSet::from([lost.clone(), "c".repeat(64)]))
+                .await
+                .unwrap(),
             BTreeSet::from([viewer::current()])
         );
         assert!(db.radar_withdraw_source(&lost).await.unwrap().is_empty());
+        assert_eq!(db.radar_samples("other", "en").await.unwrap().len(), 2);
         assert!(db.radar_due(500, 10).await.unwrap().is_empty());
         assert!(
             db.radar_entries("other", "en")
@@ -843,7 +911,7 @@ mod tests {
         );
         assert!(!db.radar_acknowledge_play(&arrival).await.unwrap());
         assert!(
-            !db.radar_dismiss(&fresh.viewer, &key, &job.revision)
+            !db.radar_dismiss(&fresh.viewer, &key, &job.revision, "living", "en")
                 .await
                 .unwrap()
         );
@@ -861,15 +929,34 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            !db.radar_dismiss(&fresh.viewer, &key, &fresh.revision)
+            !db.radar_dismiss(&fresh.viewer, &key, &fresh.revision, "living", "en")
+                .await
+                .unwrap()
+        );
+        let dismiss = |screen: &'static str, policy: &'static str| {
+            db.radar_dismiss(&replaced.viewer, &key, &replaced.revision, screen, policy)
+        };
+        assert!(!dismiss("living", "en").await.unwrap(), "expired result");
+        let current = Assessment {
+            checked_at: chrono::Utc::now().timestamp(),
+            ..result.clone()
+        };
+        assert!(
+            db.radar_publish(&replaced, "bedroom", "en", &current, None)
                 .await
                 .unwrap()
         );
         assert!(
-            db.radar_dismiss(&replaced.viewer, &key, &replaced.revision)
+            !dismiss("living", "en").await.unwrap(),
+            "another room's fresh result"
+        );
+        assert!(
+            db.radar_publish(&replaced, "living", "en", &current, None)
                 .await
                 .unwrap()
         );
+        assert!(!dismiss("living", "ja").await.unwrap(), "changed policy");
+        assert!(dismiss("living", "en").await.unwrap());
         drop(db);
         let db = VelvetDb::open(&path).await.unwrap();
         db.recheck_ready_after_restart().await.unwrap();

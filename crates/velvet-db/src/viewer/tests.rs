@@ -282,18 +282,104 @@ async fn import_delete_and_guest_cannot_resurrect_personal_data() {
     assert!(position(&db).await.is_none());
 }
 
-#[tokio::test]
-async fn profile_import_is_create_only_and_atomic_even_during_guest_night() {
-    let dir = TestDir::new();
-    let db = dir.open().await;
-    let profile = |id: &str, name: &str| StoredProfile {
+fn profile(id: &str, name: &str) -> StoredProfile {
+    StoredProfile {
         profile: velvet_proto::profiles::Profile {
             id: id.into(),
             name: name.into(),
             ..velvet_proto::profiles::Profile::everyone()
         },
         playback: Default::default(),
-    };
+    }
+}
+
+#[tokio::test]
+async fn forgetting_a_tv_is_atomic_and_preserves_the_viewer_and_other_screens() {
+    use crate::device_override_key;
+    use std::collections::HashSet;
+    use velvet_proto::{DeviceProfile, radar::Request};
+
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    db.store_profile(&profile(A, "Sam")).await.unwrap();
+    let tv = device_override_key("tv");
+    let office = device_override_key("tv-office");
+    for screen in ["tv", "tv-office"] {
+        db.register_device(&DeviceProfile::fire_tv_aftdct31(screen))
+            .await
+            .unwrap();
+        db.set_profile_default(screen, A).await.unwrap();
+        db.kv_set(&device_override_key(screen), "{}").await.unwrap();
+    }
+    let job = scope(A.into(), async {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "mode":"copy","kind":"movie","media_id":"movie:33","title":"Story"
+        }))
+        .unwrap();
+        let (key, _) = db
+            .set_saved(&request.media_id, request.kind, &request.title, None, true)
+            .await
+            .unwrap();
+        assert!(db.monitor_title(&key, &request).await.unwrap());
+        db.radar_due(0, 1).await.unwrap().remove(0)
+    })
+    .await;
+    for screen in ["tv", "tv-office"] {
+        assert!(
+            db.radar_publish(&job, screen, "en", &Default::default(), None)
+                .await
+                .unwrap()
+        );
+    }
+
+    // Force the last delete to fail after the screen-specific rows were cleared.
+    db.lock_write_conn()
+        .await
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE keep_tv (id TEXT REFERENCES devices(device_id));
+             INSERT INTO keep_tv VALUES ('tv');",
+        )
+        .await
+        .unwrap();
+    assert!(db.delete_device("tv").await.is_err());
+    assert!(db.get_device("tv").await.unwrap().is_some());
+    assert_eq!(db.profile_defaults().await.unwrap().len(), 2);
+    assert_eq!(db.radar_checked_screens(&job).await.unwrap().len(), 2);
+    assert!(db.kv_get(&tv).await.unwrap().is_some());
+    db.lock_write_conn()
+        .await
+        .unwrap()
+        .execute("DROP TABLE keep_tv", ())
+        .await
+        .unwrap();
+
+    assert!(db.delete_device("tv").await.unwrap());
+    assert!(!db.delete_device("tv").await.unwrap());
+    assert!(db.get_device("tv").await.unwrap().is_none());
+    assert!(db.set_profile_default("tv", A).await.is_err());
+    assert!(db.kv_get(&tv).await.unwrap().is_none());
+    assert!(db.kv_get(&office).await.unwrap().is_some());
+    assert_eq!(
+        db.profile_defaults().await.unwrap(),
+        [("tv-office".to_owned(), A.to_owned())]
+    );
+    assert_eq!(
+        db.radar_checked_screens(&job).await.unwrap(),
+        HashSet::from(["tv-office".to_owned()])
+    );
+    assert!(db.stored_profile(A).await.unwrap().is_some());
+    scope(A.into(), async {
+        assert!(db.is_saved("movie:33", None));
+        assert_eq!(db.radar_entries("tv-office", "en").await.unwrap().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn profile_import_is_create_only_and_atomic_even_during_guest_night() {
+    let dir = TestDir::new();
+    let db = dir.open().await;
     let old = "viewer:lee";
     db.apply_fenced_progress(play(old, 130.0, 1)).await.unwrap();
     scope(old.into(), save(&db, true)).await.unwrap();

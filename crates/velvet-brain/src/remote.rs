@@ -572,7 +572,11 @@ impl RemoteHub {
                 };
             let choice =
                 (audience.kind != velvet_proto::AudienceKind::Everyone).then_some(audience);
-            device.audience_set = (choice != device.default_audience).then(chrono::Local::now);
+            // A Throw back to the same viewer continues the original session.
+            // A paused TV can still owe its 4 AM reset when that play ends.
+            if choice != before {
+                device.audience_set = (choice != device.default_audience).then(chrono::Local::now);
+            }
             device.summary.audience = choice;
             // Whose history a play lands in is part of the room: a plan made before the
             // audience changed is stale.
@@ -1314,7 +1318,10 @@ mod tests {
         ));
         hub.backdate_audience_for_tests("tv-1", 26);
         assert_eq!(hub.expire_audiences(), 0);
-        assert_eq!(hub.audience("tv-1").profile_id, Some(sam.id));
+        assert_eq!(hub.audience("tv-1").profile_id, Some(sam.id.clone()));
+        // Send Back reasserts the caught session's viewer while still paused.
+        assert!(hub.set_audience("tv-1", sam.audience()));
+        assert_eq!(hub.expire_audiences(), 0);
         report(None);
         hub.expire_audiences();
         assert_eq!(

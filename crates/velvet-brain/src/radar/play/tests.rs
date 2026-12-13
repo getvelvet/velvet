@@ -272,7 +272,11 @@ async fn exact_movie_needs_a_matching_title_direct_file_probe_and_real_screen() 
     let r = resolve(&state, &req, vec![c.clone()], Exact).await;
     assert_eq!(r.auto_play.unwrap().file_idx, Some(7));
     assert_eq!(r.auto_fallback_indices, Some(Vec::new()));
-    for name in ["Unrelated.2024.1080p.mkv", "Story.1994.1080p.mkv"] {
+    for name in [
+        "Unrelated.2024.1080p.mkv",
+        "Story.1994.1080p.mkv",
+        "Story.2024/Story.1994.1080p.mkv",
+    ] {
         let mut unrelated = c.clone();
         unrelated.filename = Some(name.into());
         unrelated.raw_title = name.into();

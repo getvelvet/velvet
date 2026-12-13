@@ -959,7 +959,7 @@ pub fn present_episodes(show: &WeeklyShow, episodes: &mut Vec<EpisodeItem>, toda
 fn in_progress(ep: &EpisodeItem) -> bool {
     ep.progress
         .as_ref()
-        .is_some_and(|p| !p.watched && p.percent > 1.0 && p.percent < 95.0)
+        .is_some_and(|p| velvet_db::has_resume_point(p) && p.percent < 95.0)
 }
 
 /// Up Next for a weekly show over newest-first `episodes`: resume the most

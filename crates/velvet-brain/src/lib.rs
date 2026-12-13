@@ -76,7 +76,7 @@ use velvet_artwork::{
     ArtworkCache, ArtworkVariant, CachedArtwork, extract_adaptive_palette_from_path,
     public_artwork_client, sha256_hex,
 };
-use velvet_db::{EnrolledRole, ShowWatchState, UpNextPick, VelvetDb};
+use velvet_db::{EnrolledRole, ShowWatchState, UpNextPick, VelvetDb, device_override_key};
 use velvet_plugins::{
     AddonSecret, KNOWN_SLOTS, MAX_ADDONS, PluginHost, SecretConfig, secret_for_slot,
 };
@@ -1401,8 +1401,8 @@ impl BrainState {
             } else {
                 // Prune stale offline duplicates left behind by app reinstalls with a new random ID.
                 for stale_id in self.hub.stale_offline_duplicates(&effective) {
-                    if self.hub.remove_offline_device(&stale_id) {
-                        let _ = self.db.delete_device(&stale_id).await;
+                    if let Err(error) = self.remove_offline_device_locked(&stale_id).await {
+                        tracing::warn!(%error, "could not prune an offline TV after reinstall");
                     }
                 }
             }
@@ -1457,14 +1457,23 @@ impl BrainState {
 
     pub async fn remove_offline_device(&self, device_id: &str) -> Result<RemoveDeviceOutcome> {
         let _update = self.device_updates.lock().await;
+        self.remove_offline_device_locked(device_id).await
+    }
+
+    async fn remove_offline_device_locked(&self, device_id: &str) -> Result<RemoveDeviceOutcome> {
         if self.hub.device_is_online(device_id) {
             return Ok(RemoveDeviceOutcome::Online);
         }
-        let existed_in_db = self.db.delete_device(device_id).await?;
-        self.prefetch.clear_screen(device_id);
-        let existed_in_hub = self.hub.remove_offline_device(device_id);
-        let _ = self.db.kv_delete(&device_override_key(device_id)).await;
-        if existed_in_db || existed_in_hub {
+        let removed = self
+            .radar
+            .forget_screen(device_id, async {
+                let existed_in_db = self.db.delete_device(device_id).await?;
+                self.prefetch.clear_screen(device_id);
+                let existed_in_hub = self.hub.remove_offline_device(device_id);
+                Ok(existed_in_db || existed_in_hub)
+            })
+            .await?;
+        if removed {
             Ok(RemoveDeviceOutcome::Removed)
         } else {
             Ok(RemoveDeviceOutcome::NotFound)
@@ -4658,10 +4667,6 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
         }
     }
     Ok(())
-}
-
-fn device_override_key(id: &str) -> String {
-    format!("device_profile_override:{id}")
 }
 
 // Keep persisted overrides independent of the hardware defaults reported by a TV.

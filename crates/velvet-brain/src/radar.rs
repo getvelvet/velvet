@@ -100,9 +100,12 @@ async fn update(
                 .as_deref()
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| bad("dismiss requires a Radar revision"))?;
+            let screen = current_device().unwrap_or_default();
+            let prefs = preferences(&state, &actor).await.map_err(storage)?;
+            let fingerprint = policy(&state, &prefs, &screen);
             if !state
                 .db
-                .radar_dismiss(&actor, &key, revision)
+                .radar_dismiss(&actor, &key, revision, &screen, &fingerprint)
                 .await
                 .map_err(storage)?
             {

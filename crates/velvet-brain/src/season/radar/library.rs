@@ -170,6 +170,7 @@ pub(super) async fn gather(
                     ),
                     hint: Hint {
                         unit,
+                        quality: None,
                         origin: Origin::Owned { id },
                         hash: f.uid.clone(),
                         path: name.into(),
@@ -236,6 +237,7 @@ pub(super) async fn gather(
                     ),
                     hint: Hint {
                         unit,
+                        quality: None,
                         origin: Origin::Owned { id },
                         hash: v.facts_hash.clone(),
                         path: name.into(),

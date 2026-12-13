@@ -3,7 +3,7 @@
 //! hints are made separately, and a stale job cannot revive a stopped watch.
 
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
@@ -24,7 +24,7 @@ use tokio::{
 };
 use velvet_db::{
     PlayheadKey,
-    radar::{Arrival, Monitor},
+    radar::{Arrival, Monitor, Sources},
     viewer,
 };
 use velvet_proto::{
@@ -34,7 +34,7 @@ use velvet_proto::{
 
 const HOUR: i64 = 3600;
 const CHECK: i64 = 6 * HOUR;
-pub(super) const FRESH: i64 = CHECK + HOUR;
+pub(super) const FRESH: i64 = velvet_db::radar::FRESH_SECS;
 const MAX_PLANS: usize = 128;
 // Briefly share overlapping opt-ins, room joins, and profile edits. Large
 // libraries must not turn a small title cache into an unbounded file index.
@@ -54,6 +54,10 @@ pub(crate) struct Worker {
     // has no persisted result to invalidate yet.
     loss_revision: AtomicU64,
     config_changed: AtomicBool,
+    // Coalesce all screens published for a viewer at the same time. These
+    // deadlines are independent of the small playback-hint cache and survive
+    // playback deferring the next discovery pass.
+    expires: Mutex<BTreeMap<i64, BTreeSet<String>>>,
     local_cursor: AtomicI64,
     /// Serialize only the short publish/invalidate step, never discovery.
     publication: tokio::sync::Mutex<()>,
@@ -90,10 +94,7 @@ struct Play {
 
 impl Play {
     /// Never infer a sustained start from a single seek or resume offset.
-    fn sustained(&mut self, viewer: &str, progress: &WatchProgress) -> bool {
-        if self.kind != progress.kind || self.key != PlayheadKey::of_progress(viewer, progress) {
-            return false;
-        }
+    fn sustained(&mut self, progress: &WatchProgress) -> bool {
         let elapsed = self.started.elapsed();
         let delta = progress.position_secs - self.initial;
         if delta < 0. || delta > elapsed.as_secs_f64() * 3. + 10. {
@@ -146,8 +147,12 @@ impl Worker {
                 evidence::observe_local(state, &target.stream, &target.units, mode).await?,
             ));
         }
-        let observation =
-            Arc::new(evidence::observe(state, &target.stream, &target.units, mode).await?);
+        let generation = state.plugins.provider_generation();
+        let mut scan = evidence::observe(state, &target.stream, &target.units, mode).await?;
+        state
+            .withdraw_discovery_losses(generation, scan.take_losses())
+            .await?;
+        let observation = Arc::new(scan);
         let mut entries = self.observations.lock().unwrap();
         if epoch == self.epoch() && !observation.deferred() && observation.file_count() <= MAX_FILES
         {
@@ -176,7 +181,23 @@ impl Worker {
             .unwrap()
             .retain(|p| p.viewer != id || p.key != key);
     }
+    /// Serialize TV removal with publication. Keep shared observations and
+    /// pending viewer playbacks, which can outlive a particular screen.
+    pub(crate) async fn forget_screen(
+        &self,
+        screen: &str,
+        remove: impl Future<Output = Result<bool>>,
+    ) -> Result<bool> {
+        let _guard = self.publication.lock().await;
+        let removed = remove.await?;
+        self.plans.lock().unwrap().retain(|p| p.screen != screen);
+        Ok(removed)
+    }
     pub(crate) fn forget(&self, id: &str) {
+        self.expires.lock().unwrap().retain(|_, viewers| {
+            viewers.remove(id);
+            !viewers.is_empty()
+        });
         self.plans.lock().unwrap().retain(|p| p.viewer != id);
         self.plays
             .lock()
@@ -210,7 +231,16 @@ impl Worker {
         });
     }
 
-    fn record(
+    fn expired_viewers(&self, now: i64) -> BTreeSet<String> {
+        let mut expires = self.expires.lock().unwrap();
+        let mut changed = BTreeSet::new();
+        while expires.first_key_value().is_some_and(|(&at, _)| at <= now) {
+            changed.append(&mut expires.pop_first().unwrap().1);
+        }
+        changed
+    }
+
+    pub(super) fn record(
         &self,
         watch: &Monitor,
         screen: &str,
@@ -218,6 +248,14 @@ impl Worker {
         assessment: &Assessment,
         hints: Vec<Hint>,
     ) {
+        if assessment.state == State::Ready {
+            self.expires
+                .lock()
+                .unwrap()
+                .entry(assessment.checked_at.saturating_add(FRESH + 1))
+                .or_default()
+                .insert(watch.viewer.clone());
+        }
         let mut plans = self.plans.lock().unwrap();
         plans.retain(|p| p.viewer != watch.viewer || p.key != watch.key || p.screen != screen);
         if assessment.state != State::Ready || hints.is_empty() {
@@ -276,10 +314,6 @@ impl BrainState {
         progress: &WatchProgress,
         stopped: bool,
     ) -> Result<()> {
-        if stopped {
-            self.radar.plays.lock().unwrap().remove(pid);
-            return Ok(());
-        }
         if pid.is_empty()
             || pid.len() > 64
             || !progress.position_secs.is_finite()
@@ -290,13 +324,27 @@ impl BrainState {
         let pending = {
             let mut plays = self.radar.plays.lock().unwrap();
             if let Some(play) = plays.get_mut(pid) {
-                if !play.sustained(viewer, progress) {
+                if play.kind != progress.kind
+                    || play.key != PlayheadKey::of_progress(viewer, progress)
+                {
                     return Ok(());
                 }
-                let Some(arrival) = play.arrival.clone() else {
+                // A stop can be the first report to cross both thresholds.
+                // A lone terminal report, or a seek followed by a stop, cannot.
+                let pending = if play.sustained(progress) {
+                    play.arrival.clone()
+                } else {
+                    None
+                };
+                if stopped {
+                    plays.remove(pid);
+                }
+                let Some(arrival) = pending else {
                     return Ok(());
                 };
                 Some(arrival)
+            } else if stopped {
+                return Ok(());
             } else {
                 None
             }
@@ -349,7 +397,7 @@ impl BrainState {
         // A publish already holding the lock might have recorded a plan.
         drop_plans();
         let tag = evidence::source_tag(provider, hash);
-        match self.db.radar_withdraw_source(&tag).await {
+        match self.db.radar_withdraw_sources(&BTreeSet::from([tag])).await {
             Ok(viewers) if !viewers.is_empty() => self.radar_invalidated(viewers),
             Ok(_) => {}
             Err(error) => {
@@ -357,6 +405,62 @@ impl BrainState {
                 self.radar.configuration_changed();
             }
         }
+    }
+
+    /// Called once per fresh background scan, before it can be reused. The
+    /// one Radar worker serializes discoveries. Unlike a concurrent Play loss,
+    /// its own negative answers must not cancel the rest of this scan.
+    async fn withdraw_discovery_losses(
+        &self,
+        generation: u64,
+        losses: BTreeSet<(String, String)>,
+    ) -> Result<()> {
+        if losses.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.radar.publication.lock().await;
+        anyhow::ensure!(
+            generation == self.plugins.provider_generation(),
+            "supplier set changed"
+        );
+        let tags = losses
+            .iter()
+            .map(|(p, h)| evidence::source_tag(p, h))
+            .collect::<BTreeSet<_>>();
+        self.radar.observations.lock().unwrap().retain(|entry| {
+            !entry
+                .evidence
+                .source_tags()
+                .iter()
+                .any(|tag| tags.contains(tag))
+        });
+        let lost = losses
+            .iter()
+            .map(|(p, h)| (p.as_str(), h.as_str()))
+            .collect::<BTreeSet<_>>();
+        self.radar.plans.lock().unwrap().retain(|plan| {
+            !plan
+                .hints
+                .iter()
+                .filter_map(Hint::supplier)
+                .any(|k| lost.contains(&k))
+        });
+        // Drop a positive inventory as well as the selected Radar plans.
+        for (provider, hash) in &losses {
+            self.seasons.forget_inventory(provider, hash, generation);
+        }
+        let viewers = self
+            .db
+            .radar_withdraw_sources(&tags)
+            .await
+            .inspect_err(|_| {
+                // A failed withdrawal must not leave its persisted decisions live.
+                self.radar.configuration_changed();
+            })?;
+        if !viewers.is_empty() {
+            self.radar_invalidated(viewers);
+        }
+        Ok(())
     }
 
     /// Inventory changes only invalidate matching titles. A removed edition
@@ -445,11 +549,48 @@ impl BrainState {
                         Duration::from_secs(60)
                     }
                 };
+                let next = state
+                    .radar
+                    .expires
+                    .lock()
+                    .unwrap()
+                    .first_key_value()
+                    .map(|(&at, _)| {
+                        Duration::from_secs(at.saturating_sub(Utc::now().timestamp()).max(0) as u64)
+                    });
+                let delay = next.map_or(delay, |until| delay.min(until));
                 drop(state);
                 tokio::select! {_ = sleep(delay)=>{},_ = signal.notified()=>{}}
             }
         });
     }
+}
+
+/// The selected plan uses exact file hints. A partial result may have no
+/// hints and still report coverage. Measurements can depend on other packs
+/// even when this viewer's selected plan is entirely local.
+fn dependencies(result: &Assessment, hints: &[Hint], measured: bool, mapped: &[String]) -> Sources {
+    let active = if hints.is_empty() && result.found > 0 {
+        mapped.to_vec()
+    } else {
+        hints
+            .iter()
+            .filter_map(Hint::supplier)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|(p, h)| evidence::source_tag(p, h))
+            .collect()
+    };
+    let comparison = if measured {
+        mapped
+            .iter()
+            .filter(|tag| !active.contains(tag))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Sources { active, comparison }
 }
 
 fn same_target(a: &Request, b: &Request) -> bool {
@@ -473,6 +614,11 @@ fn retry(misses: u32, ready: bool, deferred: bool) -> (i64, u32) {
 }
 
 pub(super) async fn tick(state: &Arc<BrainState>) -> Result<bool> {
+    // Let screens re-read the time-sensitive assessment even if a movie
+    // is playing elsewhere. No DB scan, provider call or retry is required.
+    for viewer in state.radar.expired_viewers(Utc::now().timestamp()) {
+        state.hub.radar_changed(&viewer);
+    }
     if state.radar.config_changed.swap(false, Ordering::AcqRel)
         && let Err(error) = state.invalidate_radar(None).await
     {
@@ -554,6 +700,10 @@ async fn check(
         Err(_) => None,
     };
     let deferred = observation.as_ref().is_some_and(|obs| obs.deferred());
+    let observed = observation
+        .as_ref()
+        .map(|obs| obs.source_tags())
+        .unwrap_or_default();
     let now = Utc::now().timestamp();
     for job in jobs {
         viewer::scope(job.viewer.clone(), async {
@@ -604,17 +754,13 @@ async fn check(
                     result.checked_at = now;
                 }
                 let _guard = state.radar.publication.lock().await;
-                if fingerprint != policy(state, &prefs, screen)
+                if state.hub.device(screen).is_none()
+                    || fingerprint != policy(state, &prefs, screen)
                     || state.radar.loss_revision.load(Ordering::Acquire) != loss_revision
                 {
                     continue;
                 }
-                let tags = hints
-                    .iter()
-                    .filter_map(Hint::source_tag)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
+                let tags = dependencies(&result, &hints, comparison.is_some(), &observed);
                 if state
                     .db
                     .radar_publish_with_sources(
@@ -691,7 +837,10 @@ mod tests {
                     "en",
                     &result,
                     None,
-                    vec![hint.source_tag().unwrap()]
+                    Sources {
+                        active: vec![hint.source_tag().unwrap()],
+                        ..Default::default()
+                    }
                 )
                 .await
                 .unwrap()
@@ -724,6 +873,74 @@ mod tests {
         drop(publication);
         loss.await;
         assert!(!state.db.radar_entries("tv", "en").await.unwrap()[0].newly_ready);
+
+        // A fresh cache miss on another screen can invalidate a partial
+        // assessment or just one of the alternatives behind a comparison.
+        let generation = state.plugins.provider_generation();
+        let tag = evidence::source_tag("torbox", &hash);
+        let partial = Assessment {
+            state: State::Found,
+            confidence: Confidence::Unknown,
+            found: 1,
+            total: 1,
+            ..result.clone()
+        };
+        let sample = Some([
+            Confidence::Unknown,
+            Confidence::Confirmed,
+            Confidence::Confirmed,
+        ]);
+        let sources = dependencies(&partial, &[], true, std::slice::from_ref(&tag));
+        assert_eq!(sources.active, std::slice::from_ref(&tag));
+        assert!(
+            state
+                .db
+                .radar_publish_with_sources(&job, "tv", "en", &partial, sample, sources)
+                .await
+                .unwrap()
+        );
+
+        let backup = test_hint(0, &torrent(0, &"d".repeat(40)));
+        let mapped = [tag, backup.source_tag().unwrap()];
+        let sources = dependencies(&result, &[backup], true, &mapped);
+        assert!(
+            state
+                .db
+                .radar_publish_with_sources(&job, "other", "en", &result, sample, sources)
+                .await
+                .unwrap()
+        );
+        let losses = BTreeSet::from([("torbox".to_owned(), hash.clone())]);
+        assert!(
+            state
+                .withdraw_discovery_losses(generation.wrapping_add(1), losses.clone())
+                .await
+                .is_err()
+        );
+        for screen in ["tv", "other"] {
+            assert_eq!(state.db.radar_samples(screen, "en").await.unwrap().len(), 1);
+        }
+        state
+            .withdraw_discovery_losses(generation, losses)
+            .await
+            .unwrap();
+        for screen in ["tv", "other"] {
+            assert!(
+                state
+                    .db
+                    .radar_samples(screen, "en")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            state.db.radar_entries("tv", "en").await.unwrap()[0]
+                .assessment
+                .found,
+            0
+        );
+        assert!(state.db.radar_entries("other", "en").await.unwrap()[0].newly_ready);
     }
 
     #[tokio::test]
@@ -959,6 +1176,43 @@ mod tests {
             .unwrap();
         assert!(!eligible("ok"));
         publish().await;
+        assert!(!state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
+
+        // On a TV the first periodic callback can be at 15 s. Only the
+        // final callback advances enough to acknowledge this new arrival.
+        state.db.stop_monitor(&key).await.unwrap();
+        assert!(state.db.monitor_title(&key, &request).await.unwrap());
+        publish().await;
+        for position in [15., 30., 40.] {
+            play.position_secs = position;
+            if let Some(p) = state.radar.plays.lock().unwrap().get_mut("terminal") {
+                p.started = Instant::now() - Duration::from_secs_f64(position - 15.);
+            }
+            state
+                .radar_progress("terminal", EVERYONE, &play, false)
+                .await
+                .unwrap();
+        }
+        state
+            .radar
+            .plays
+            .lock()
+            .unwrap()
+            .get_mut("terminal")
+            .unwrap()
+            .started = Instant::now() - Duration::from_secs(35);
+        play.position_secs = 50.;
+        state
+            .radar_progress("terminal", "another", &play, true)
+            .await
+            .unwrap();
+        assert!(eligible("terminal"));
+        assert!(state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
+        state
+            .radar_progress("terminal", EVERYONE, &play, true)
+            .await
+            .unwrap();
+        assert!(!eligible("terminal"));
         assert!(!state.db.radar_entries("fire", "en").await.unwrap()[0].newly_ready);
     }
 }

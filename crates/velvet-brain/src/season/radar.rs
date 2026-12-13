@@ -68,9 +68,29 @@ pub(crate) struct Observation {
     // Discovery was skipped or a provider check did not complete. This is
     // independent of whether we found any plausible or even playable files.
     deferred: bool,
+    // A definitive cache reply can revoke another viewer's earlier result.
+    // Drained once by the worker, never replayed from a shared observation.
+    lost: std::collections::BTreeSet<(String, String)>,
 }
 
 impl Observation {
+    pub(crate) fn take_losses(&mut self) -> std::collections::BTreeSet<(String, String)> {
+        std::mem::take(&mut self.lost)
+    }
+
+    pub(crate) fn source_tags(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .filter_map(|f| match &f.edition {
+                Edition::Pack(provider, hash) => Some((provider, hash)),
+                Edition::Library(..) => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|(p, h)| source_tag(p, h))
+            .collect()
+    }
+
     pub(crate) fn file_count(&self) -> usize {
         self.files.len()
     }
@@ -115,10 +135,20 @@ enum Origin {
 #[derive(Clone)]
 pub(crate) struct Hint {
     pub(crate) unit: u16,
+    /// The chosen tier includes measured alternate episode evidence. It
+    /// cannot be reconstructed safely from an indexed filename at Play.
+    pub(crate) quality: Option<super::Quality>,
     origin: Origin,
     hash: String,
     path: String,
     bytes: u64,
+}
+
+/// A directory belonging to the requested film cannot vouch for a different
+/// feature inside it. Check the actual provider filename independently.
+pub(crate) fn movie_file_matches(wanted: &[String], year: Option<u16>, path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    !wanted.is_empty() && crate::movie_candidate_matches_tokens(wanted, year, name, None)
 }
 
 /// Only an equality token goes into a stored assessment. This lets a
@@ -129,9 +159,15 @@ pub(crate) fn source_tag(provider: &str, hash: &str) -> String {
 }
 
 impl Hint {
+    #[cfg(test)]
     pub(crate) fn source_tag(&self) -> Option<String> {
+        self.supplier()
+            .map(|(provider, hash)| source_tag(provider, hash))
+    }
+
+    pub(crate) fn supplier(&self) -> Option<(&str, &str)> {
         match &self.origin {
-            Origin::Torrent { provider, .. } => Some(source_tag(provider, &self.hash)),
+            Origin::Torrent { provider, .. } => Some((provider, &self.hash)),
             Origin::Owned { .. } => None,
         }
     }
@@ -210,6 +246,7 @@ pub(crate) fn test_hint(unit: u16, c: &StreamCandidate) -> Hint {
         .expect("fixture needs a file identity");
     Hint {
         unit,
+        quality: None,
         origin: if owned {
             Origin::Owned { id: c.id.clone() }
         } else {
@@ -394,6 +431,7 @@ async fn collect(
         files: Vec::new(),
         unknown: false,
         deferred: !include_providers,
+        lost: Default::default(),
     };
     library::gather(state, &mut observation, target.as_ref()).await?;
     if include_providers {

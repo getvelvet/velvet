@@ -239,6 +239,25 @@ async fn paused_inventory_invalidation_is_immediate_coalesced_and_scoped_to_affe
     }
     let (_phone, mut messages) = state.hub.connect().unwrap();
     let _devices = messages.try_recv().unwrap();
+    // The last discovery may be seven hours old while another TV is playing.
+    // Both screens expire together without making another provider request.
+    let expired = Assessment {
+        checked_at: Utc::now().timestamp() - worker::FRESH - 1,
+        ..ready.clone()
+    };
+    for screen in ["fire", "den"] {
+        state
+            .radar
+            .record(&jobs[0], screen, "en".into(), &expired, Vec::new());
+    }
+    assert!(!worker::tick(&state).await.unwrap());
+    let event: Value = serde_json::from_str(&messages.try_recv().unwrap()).unwrap();
+    assert_eq!(
+        event,
+        json!({"type":"radar_changed","viewer_id":jobs[0].viewer})
+    );
+    assert!(!worker::tick(&state).await.unwrap());
+    assert!(messages.try_recv().is_err());
     state
         .refresh_radar_inventory(&[
             "tv:4321".into(),
@@ -827,7 +846,7 @@ async fn closed_season_requires_every_file_and_recovers_without_reannouncing_aft
     assert!(
         state
             .db
-            .radar_dismiss(EVERYONE, &key, &ready.revision)
+            .radar_dismiss(EVERYONE, &key, &ready.revision, screen, &fingerprint)
             .await
             .unwrap()
     );

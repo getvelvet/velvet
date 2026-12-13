@@ -599,6 +599,24 @@ fn next_up_resumes_or_takes_the_newest_unwatched_never_the_first_ever_episode() 
 }
 
 #[test]
+fn weekly_resume_keeps_imported_positions_without_a_runtime() {
+    let mut episodes = vec![ep(34, 9, None), ep(34, 8, None)];
+    episodes[1].progress = Some(WatchProgress {
+        position_secs: 600.0,
+        duration_secs: None,
+        ..progress(0.0, false, 5)
+    });
+    let pick = next_up(&episodes).unwrap();
+    assert_eq!(
+        (pick.episode, pick.resume_secs, pick.is_resume),
+        (8, 600.0, true)
+    );
+    episodes[1].progress = Some(progress(95.0, false, 9));
+    let pick = next_up(&episodes).unwrap();
+    assert_eq!((pick.episode, pick.is_resume), (9, false));
+}
+
+#[test]
 fn wrestling_timelines_always_suppress_up_next() {
     let plain = velvet_proto::EpisodeSegmentsResponse {
         outro_start_ms: Some(10_000_000),
