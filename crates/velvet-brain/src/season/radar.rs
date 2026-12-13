@@ -162,6 +162,15 @@ impl Hint {
         }
     }
 
+    /// The inspected file behind a matched row. Its scraper may supply
+    /// only an index and a basename, with the size scoped to the pack.
+    pub(in crate::season) fn torrent_file(&self) -> Option<(Option<u32>, &str, u64)> {
+        let Origin::Torrent { index, .. } = &self.origin else {
+            return None;
+        };
+        Some((*index, &self.path, self.bytes))
+    }
+
     /// A cache miss invalidates every file in this supplier's torrent.
     /// The loss path supplies the canonical hash, just like inventory.
     #[cfg(test)]

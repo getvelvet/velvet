@@ -1,5 +1,5 @@
-//! Automatic debrid plays are checked against the current shared defect
-//! ledger. The provider flight may be shared, but its admission never is.
+//! Automatic plays are checked against the current shared defect ledger.
+//! The provider flight may be shared, but its admission never is.
 use super::{ApiError, BrainState, ResolvedPlayback, season_play::changed};
 use crate::{
     pins,
@@ -16,6 +16,47 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
+    async fn ledger(
+        state: &BrainState,
+        media: Option<&str>,
+        known: Option<i64>,
+        hash: &str,
+    ) -> Result<Option<(i64, String)>, ApiError> {
+        let current = match media {
+            Some(media) => state
+                .db
+                .resolve_legacy_media_id(media)
+                .await
+                .map_err(|_| changed())?,
+            None => None,
+        };
+        if matches!((known, current), (Some(a), Some(b)) if a != b) {
+            return Err(changed());
+        }
+        Ok(current.or(known).zip(pins::normalize_hash(hash)))
+    }
+
+    /// The library can keep a UID across a rename or an in-place rewrite.
+    /// Use the file we opened, even when the queued row only carried an ID.
+    pub(super) async fn local(
+        state: &BrainState,
+        file: &velvet_db::local::LocalFile,
+        media: Option<&str>,
+        work: Option<i64>,
+    ) -> Result<Self, ApiError> {
+        if matches!((file.work_id, work), (Some(a), Some(b)) if a != b) {
+            return Err(changed());
+        }
+        let admission = Self {
+            exact: None,
+            ledger: Self::ledger(state, media, file.work_id.or(work), &file.uid).await?,
+            file: pins::normalize_path(crate::local::filename(file))
+                .map(|name| (name, file.revision.size_bytes as u64)),
+        };
+        admission.check(state).await?;
+        Ok(admission)
+    }
+
     pub(super) async fn prepare(
         state: &BrainState,
         request: &Selection<'_>,
@@ -50,32 +91,30 @@ impl Admission {
             .and_then(Intent::work)
             .or_else(|| exact.as_ref()?.work)
             .or(work);
-        let current = match request.media {
-            Some(media) => state
-                .db
-                .resolve_legacy_media_id(media)
-                .await
-                .map_err(|_| changed())?,
-            None => None,
-        };
-        if matches!((known, current), (Some(a), Some(b)) if a != b) {
-            return Err(changed());
-        }
-        let ledger = current.or(known).zip(pins::normalize_hash(hash));
-        let inspected = intent.and_then(Intent::inspected);
-        let file = inspected
+        let ledger = Self::ledger(state, request.media, known, hash).await?;
+        let inspected = intent
+            .and_then(Intent::inspected)
             .map(|f| (f.file_path.clone(), f.byte_length))
-            .or_else(|| {
-                let c = request.candidate?;
-                Some((
-                    pins::normalize_path(c.filename.as_deref()?)?,
-                    if c.file_idx.is_some() {
-                        c.size_bytes
-                    } else {
-                        0
-                    },
-                ))
+            .or_else(|| match &exact.as_ref()?.selector {
+                velvet_plugins::FileSelector::Exact {
+                    file_path: Some(path),
+                    byte_length: Some(bytes),
+                    ..
+                } => Some((path.clone(), *bytes)),
+                _ => None,
             });
+        let hint = inspected.is_none();
+        let file = inspected.or_else(|| {
+            let c = request.candidate?;
+            Some((
+                pins::normalize_path(c.filename.as_deref()?)?,
+                if c.file_idx.is_some() {
+                    c.size_bytes
+                } else {
+                    0
+                },
+            ))
+        });
         let admission = Self {
             exact,
             ledger,
@@ -83,7 +122,7 @@ impl Admission {
         };
         // A queued Play Next may already be known bad. Do not mint a
         // provider link just to reject that same file.
-        admission.check_file(state, inspected.is_none()).await?;
+        admission.check_file(state, hint).await?;
         Ok(admission)
     }
 
@@ -130,14 +169,15 @@ impl Admission {
         self.check(state).await
     }
 
-    /// Recheck after the provider returns and, on Watch Here, after the
-    /// browser probe. No lock is held across upstream work.
+    /// Recheck the opened file or provider result and, on Watch Here,
+    /// the winner after the browser probe. No lock spans upstream work.
     pub(crate) async fn check(&self, state: &BrainState) -> Result<(), ApiError> {
         self.check_file(state, false).await
     }
 
     async fn check_file(&self, state: &BrainState, hint: bool) -> Result<(), ApiError> {
         if let Some((work, hash)) = &self.ledger {
+            let basename = hint || crate::local::local_uid(hash).is_some();
             let defects = state
                 .db
                 .print_defects(*work, hash, velvet_db::pins::MAX_PIN_FILES)
@@ -147,7 +187,7 @@ impl Admission {
                 && self.file.as_ref().is_none_or(|(name, bytes)| {
                     defects.iter().any(|(path, size)| {
                         (path == name
-                            || (hint
+                            || (basename
                                 && !name.contains('/')
                                 && path.rsplit('/').next() == Some(name.as_str())))
                             && (*bytes == 0 || bytes == size)
@@ -174,16 +214,178 @@ mod tests {
     use crate::{
         debrid_play::RouteOrigin,
         http::resolve_debrid_choice,
-        radar::play::tests::rank,
+        radar::play::tests::{publish_episode, rank},
         season::radar::tests::{brain, disk, request, torrent},
     };
     use velvet_plugins::{FileSelector, SelectedFile};
-    use velvet_proto::profiles::Profile;
+    use velvet_proto::{StreamCandidate, StreamResolveRequest, profiles::Profile};
 
+    const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[tokio::test]
-    async fn exact_memo_hits_require_the_served_file_and_a_current_offer() {
-        const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    async fn queued_local_plays_check_the_opened_revision_again_after_a_report() {
+        use crate::http::{WatchChoice, play_stream, resolve_candidate_for_watch};
+        use axum::{Json, extract::State, http::StatusCode};
+        use serde_json::json;
+        use std::fs;
+        use velvet_db::{pins::PinFileReport, viewer};
+        use velvet_proto::{
+            EntityAlias, EntityKind, UnitKind, WatchCut, WorkDomain, WorkRecord,
+            pins::{FileDefect, PinFile, PinFileState, PinSpec, UnitSpan},
+        };
+
         let (_dir, state) = brain().await;
+        let work = state
+            .db
+            .create_work(&WorkRecord::new(
+                EntityKind::Movie,
+                WorkDomain::Movie,
+                "Story",
+            ))
+            .await
+            .unwrap();
+        state
+            .db
+            .upsert_alias(&EntityAlias::new("tmdb", "movie", "4321", work))
+            .await
+            .unwrap();
+        let root = &state.config.local_libraries[0].path;
+        fs::create_dir_all(root).unwrap();
+        let name = "Story (2024) {tmdb-4321}.mp4";
+        let video = root.join(name);
+        let mut bytes = crate::preflight::mp4::local_fixture();
+        fs::write(&video, &bytes).unwrap();
+        state.scan_local_libraries().await.unwrap();
+        let mut queued = state
+            .local_candidates(&request(0))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let uid = queued.info_hash.clone().unwrap();
+        // Neither a bare TV stream ID nor stale browser metadata can replace
+        // the library's work, name or size in the shared ledger.
+        queued.filename = Some("old.mp4".into());
+        queued.size_bytes += 1;
+        let watch = |choice| {
+            resolve_candidate_for_watch(&state, Some(&queued), None, &queued.id, None, None, choice)
+        };
+        let tv = |id: &str, manual: bool| {
+            let request = serde_json::from_value(json!({
+                "stream_id": id, "manual_choice": manual,
+            }))
+            .unwrap();
+            Box::pin(play_stream(
+                State(state.clone()),
+                None,
+                None,
+                Default::default(),
+                Json(request),
+            ))
+        };
+        let auto = WatchChoice::Automatic(None);
+        let probing = watch(auto).await.map_err(|e| e.error.status()).unwrap();
+        assert!(probing.admission.check(&state).await.is_ok());
+        viewer::scope("profile:reporter".into(), async {
+            let saved = state
+                .db
+                .install_print_pin(
+                    work,
+                    None,
+                    PinSpec {
+                        cut: WatchCut::Default,
+                        scope: Default::default(),
+                        info_hash: uid,
+                        provider_id: "local".into(),
+                        release_group: None,
+                        curation_tier: Default::default(),
+                        numbering_scheme: Default::default(),
+                    },
+                    vec![PinFile {
+                        file_idx: 0,
+                        path_only: false,
+                        file_path: name.into(),
+                        byte_length: bytes.len() as u64,
+                        provider_file_id: None,
+                        span: Some(UnitSpan {
+                            unit_kind: UnitKind::Film,
+                            season_num: None,
+                            unit_start: 1,
+                            unit_end: 1,
+                        }),
+                        confidence: 1.,
+                        state: PinFileState::Verified,
+                    }],
+                )
+                .await
+                .unwrap();
+            state
+                .db
+                .quarantine_print_file(
+                    work,
+                    PinFileReport::Active {
+                        cut: WatchCut::Default,
+                        expected: saved.pin.revision,
+                        file_idx: 0,
+                    },
+                    FileDefect::WrongContent,
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(
+            probing
+                .admission
+                .check(&state)
+                .await
+                .is_err_and(|e| e.status() == StatusCode::CONFLICT)
+        );
+        assert!(
+            watch(auto)
+                .await
+                .is_err_and(|e| e.error.status() == StatusCode::CONFLICT)
+        );
+        assert!(
+            tv(&queued.id, false)
+                .await
+                .is_err_and(|e| e.status() == StatusCode::CONFLICT)
+        );
+        assert!(tv(&queued.id, true).await.is_ok());
+        let manual = watch(WatchChoice::Manual)
+            .await
+            .map_err(|e| e.error.status())
+            .unwrap();
+        assert!(manual.admission.check(&state).await.is_ok());
+
+        // A rename can keep both the UID and length.
+        let renamed = root.join("Renamed (2024) {tmdb-4321}.mp4");
+        fs::rename(&video, &renamed).unwrap();
+        state.request_local_rescan().await.unwrap();
+        assert!(watch(auto).await.is_ok());
+
+        // A second copy with the same name and size, and a new length on
+        // the original UID, must both remain available for automatic play.
+        fs::rename(&renamed, &video).unwrap();
+        fs::create_dir(root.join("other")).unwrap();
+        fs::copy(&video, root.join("other").join(name)).unwrap();
+        bytes.extend_from_slice(b"\0\0\0\x08free");
+        fs::write(&video, &bytes).unwrap();
+        state.request_local_rescan().await.unwrap();
+        let other = state
+            .local_candidates(&request(0))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id != queued.id)
+            .unwrap();
+        assert!(tv(&other.id, false).await.is_ok());
+        assert!(tv(&queued.id, false).await.is_ok());
+        assert!(watch(auto).await.is_ok());
+    }
+
+    async fn exact_profile(state: &BrainState) -> Profile {
         let profile = Profile {
             source_matching: SourceMatching::Exact,
             ..Profile::everyone()
@@ -196,6 +398,88 @@ mod tests {
             })
             .await
             .unwrap();
+        profile
+    }
+
+    #[tokio::test]
+    async fn exact_watch_here_uses_the_matched_radar_episode_when_the_scraper_size_is_unknown() {
+        let (_dir, state) = brain().await;
+        let profile = exact_profile(&state).await;
+        let mut req = request(2);
+        req.device_id = None;
+        req.screen = Some(Default::default());
+        let mut indexed = torrent(2, HASH);
+        indexed.file_idx = Some(7);
+        let path = format!("Season 1/{}", indexed.filename.as_deref().unwrap());
+        let mut inspected = indexed.clone();
+        inspected.filename = Some(path.clone());
+        publish_episode(&state, "fire", &profile, &req, &inspected).await;
+
+        indexed.size_bytes = 0;
+        let (ranked, ctx) = rank(&state, &req, vec![indexed]).await;
+        assert!(ranked.season_plan.is_none());
+        let generation = state.plugins.provider_generation();
+        crate::profiles::with_room(&state, Some("fire"), None, async {
+            let mut response = ranked.clone();
+            let hint = crate::radar::play::apply(
+                &state,
+                Some(&profile),
+                &req,
+                &mut response,
+                ctx.as_deref(),
+                &[],
+                (false, false),
+            )
+            .await;
+            let selected = response.auto_play.as_ref().expect("confirmed episode");
+            assert_eq!(selected.size_bytes, 0);
+            assert_eq!(response.auto_fallback_indices, Some(Vec::new()));
+            check_exact_memo(
+                &state,
+                &req,
+                selected,
+                Some(&path),
+                inspected.size_bytes,
+                || {
+                    state
+                        .seasons
+                        .remember_exact(&req, &response, &[], hint.as_ref(), generation);
+                },
+            )
+            .await;
+
+            let name = selected.filename.as_deref().unwrap();
+            for (index, filename) in [(8, name.to_owned()), (7, format!("Other/{name}"))] {
+                let mut changed = selected.clone();
+                changed.file_idx = Some(index);
+                changed.filename = Some(filename);
+                let (mut conflict, ctx) = rank(&state, &req, vec![changed]).await;
+                assert!(conflict.auto_play.is_some());
+                let hint = crate::radar::play::apply(
+                    &state,
+                    Some(&profile),
+                    &req,
+                    &mut conflict,
+                    ctx.as_deref(),
+                    &[],
+                    (false, false),
+                )
+                .await;
+                assert!(hint.is_none());
+                assert!(conflict.auto_play.is_none());
+                assert_eq!(conflict.auto_fallback_indices, Some(Vec::new()));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_memo_hits_require_the_served_file_and_a_current_offer() {
+        let (_dir, state) = brain().await;
+        let profile = exact_profile(&state).await;
         let req = request(0);
         let mut c = torrent(0, HASH);
         c.file_idx = Some(7);
@@ -204,7 +488,7 @@ mod tests {
         row.file_idx = 7;
         state.db.upsert_release_facts(&row).await.unwrap();
         let (mut response, ctx) = rank(&state, &req, vec![c]).await;
-        crate::radar::play::apply(
+        let selected_hint = crate::radar::play::apply(
             &state,
             Some(&profile),
             &req,
@@ -216,15 +500,32 @@ mod tests {
         .await;
         let c = response.auto_play.as_ref().unwrap();
         let generation = state.plugins.provider_generation();
-        state
-            .seasons
-            .remember_exact(&req, &response, &[], generation);
+        check_exact_memo(&state, &req, c, None, c.size_bytes, || {
+            state
+                .seasons
+                .remember_exact(&req, &response, &[], selected_hint.as_ref(), generation);
+        })
+        .await;
+    }
+
+    async fn check_exact_memo(
+        state: &Arc<BrainState>,
+        req: &StreamResolveRequest,
+        c: &StreamCandidate,
+        path: Option<&str>,
+        bytes: u64,
+        remember: impl Fn(),
+    ) {
+        remember();
+        let generation = state.plugins.provider_generation();
         let play = || {
             resolve_debrid_choice(
-                &state,
+                state,
                 Selection {
                     device: req.device_id.as_deref(),
                     media: Some(&req.media_id),
+                    season: req.season,
+                    episode: req.episode,
                     candidate: Some(c),
                     ..Default::default()
                 },
@@ -239,20 +540,23 @@ mod tests {
             c.debrid_provider.clone(),
             HASH.into(),
             FileSelector::Exact {
-                file_idx: Some(7),
+                file_idx: c.file_idx,
                 provider_file_id: None,
-                file_path: None,
-                byte_length: Some(c.size_bytes),
+                file_path: path.map(str::to_owned),
+                byte_length: Some(bytes),
             },
             true,
             generation,
         );
         let served = SelectedFile {
-            file_idx: Some(7),
+            file_idx: c.file_idx,
             provider_file_id: None,
-            file_path: Some(format!("Movies/{}", c.filename.as_deref().unwrap())),
+            file_path: Some(
+                path.map(str::to_owned)
+                    .unwrap_or_else(|| format!("Movies/{}", c.filename.as_deref().unwrap())),
+            ),
             filename: c.filename.clone().unwrap(),
-            byte_length: c.size_bytes,
+            byte_length: bytes,
         };
         let publish = |selected| {
             state.preflight.memo.publish(
@@ -260,7 +564,7 @@ mod tests {
                 ResolvedPlayback {
                     direct_url: "https://fixture.invalid/movie".into(),
                     filename: c.filename.clone(),
-                    size_bytes: Some(c.size_bytes),
+                    size_bytes: Some(bytes),
                     headers: vec![],
                     selected,
                     expires_at_epoch: None,
@@ -271,15 +575,19 @@ mod tests {
         for selected in [
             None,
             Some(SelectedFile {
-                file_idx: Some(8),
+                file_idx: Some(c.file_idx.unwrap() + 1),
                 ..served.clone()
             }),
             Some(SelectedFile {
-                byte_length: c.size_bytes + 1,
+                byte_length: bytes + 1,
                 ..served.clone()
             }),
             Some(SelectedFile {
-                file_path: Some("Movies/Other.mkv".into()),
+                file_path: Some(if path.is_some() {
+                    format!("Other/{}", served.filename)
+                } else {
+                    "Movies/Other.mkv".into()
+                }),
                 ..served.clone()
             }),
         ] {
@@ -290,10 +598,10 @@ mod tests {
                     .is_err_and(|e| e.status() == axum::http::StatusCode::CONFLICT)
             );
         }
-        publish(Some(served));
+        publish(Some(served.clone()));
         assert!(play().await.is_ok());
         crate::preflight::oracle::forget_sources(
-            &state,
+            state,
             generation,
             &[("torbox".into(), HASH.into())].into(),
         );
@@ -302,10 +610,10 @@ mod tests {
                 .await
                 .is_err_and(|e| e.status() == axum::http::StatusCode::CONFLICT)
         );
-        state
-            .seasons
-            .remember_exact(&req, &response, &[], generation);
-        state.seasons.forget_exact(&profile.id);
+        remember();
+        publish(Some(served));
+        assert!(play().await.is_ok());
+        state.seasons.forget_exact(&velvet_db::viewer::current());
         assert!(
             play()
                 .await

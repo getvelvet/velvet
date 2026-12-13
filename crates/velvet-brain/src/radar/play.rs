@@ -408,6 +408,8 @@ async fn blocked_files(
     blocked
 }
 
+/// Return the private Radar identity only for the Exact primary it corroborated.
+/// The plan can change between resolve and play, so never look it up a second time.
 pub(crate) async fn apply(
     state: &BrainState,
     profile: Option<&Profile>,
@@ -416,29 +418,33 @@ pub(crate) async fn apply(
     context: Option<&Context>,
     inspected: &[InspectedFile],
     required: (bool, bool),
-) {
+) -> Option<Hint> {
     let mode = profile.map_or(SourceMatching::Flexible, |p| p.source_matching);
     if mode == SourceMatching::Exact {
         response.auto_fallback_indices = Some(Vec::new());
         let Some(ctx) = context else {
-            return manual(response);
+            manual(response);
+            return None;
         };
         if response.auto_play.is_none() || !ctx.valid_for_exact(state, request, required).await {
-            return manual(response);
+            manual(response);
+            return None;
         }
     }
     if response.candidates.is_empty() {
-        return;
+        return None;
     }
     let mut proof = Proof::default();
     let work = if let Some(work) = response.season_plan.as_ref().and_then(|s| s.work_id) {
         Some(work)
     } else {
         let Ok(work) = state.db.resolve_legacy_media_id(&request.media_id).await else {
-            return manual(response);
+            manual(response);
+            return None;
         };
         if mode == SourceMatching::Exact && request.work_id.is_some() && request.work_id != work {
-            return manual(response);
+            manual(response);
+            return None;
         }
         work.or(request.work_id)
     };
@@ -449,7 +455,7 @@ pub(crate) async fn apply(
         if !proof.blocked.is_empty() {
             choose(response, mode, None, Some(&proof));
         }
-        return;
+        return None;
     };
     let room = request
         .screen
@@ -482,7 +488,7 @@ pub(crate) async fn apply(
         if !proof.blocked.is_empty() {
             choose(response, SourceMatching::Flexible, None, Some(&proof));
         }
-        return;
+        return None;
     }
     if let Some(ctx) = context {
         if request.kind != MediaKind::Movie
@@ -490,7 +496,8 @@ pub(crate) async fn apply(
             && mode != SourceMatching::Flexible
         {
             let Ok(choice) = state.db.print_choice(work, WatchCut::Default).await else {
-                return manual(response);
+                manual(response);
+                return None;
             };
             proof.active = choice.pin.is_some();
             if response
@@ -498,17 +505,20 @@ pub(crate) async fn apply(
                 .as_ref()
                 .is_some_and(|s| s.remembered != choice.epoch.active)
             {
-                return manual(response);
+                manual(response);
+                return None;
             }
             if mode == SourceMatching::Balanced
                 && proof.active
                 && remembered(response).is_none_or(|i| proof.blocked.contains(&i))
             {
                 let Ok(saved) = state.db.print_pin(work, WatchCut::Default).await else {
-                    return manual(response);
+                    manual(response);
+                    return None;
                 };
                 if Some(saved.pin.revision) != choice.epoch.active {
-                    return manual(response);
+                    manual(response);
+                    return None;
                 }
                 if let Some((file, alternate)) = saved_file(request, &saved) {
                     proof.gap = ctx
@@ -522,7 +532,8 @@ pub(crate) async fn apply(
                         )
                         .await;
                     if proof.gap.is_none() {
-                        return manual(response);
+                        manual(response);
+                        return None;
                     }
                 }
             }
@@ -549,7 +560,6 @@ pub(crate) async fn apply(
                     hint.as_ref(),
                 )
                 .await;
-                return choose(response, mode, None, Some(&proof));
             } else if hint.is_none()
                 && !proof.active
                 && inspected.iter().any(|f| f.consistent)
@@ -564,5 +574,11 @@ pub(crate) async fn apply(
             }
         }
     }
-    choose(response, mode, hint.as_ref(), Some(&proof));
+    // Exact movies still require the browser's own confirmation above.
+    let for_choice = hint
+        .as_ref()
+        .filter(|_| mode != SourceMatching::Exact || request.kind != MediaKind::Movie);
+    choose(response, mode, for_choice, Some(&proof));
+    let selected = response.auto_play.as_ref()?;
+    hint.filter(|h| mode == SourceMatching::Exact && h.matches(selected))
 }

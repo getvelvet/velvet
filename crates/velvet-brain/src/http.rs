@@ -2643,10 +2643,6 @@ async fn play_stream_inner(
     )
     .await?
     {
-        let name = crate::local::filename(&local.file);
-        let size = local.file.revision.size_bytes;
-        let base = local_media_origin(&state, &headers);
-        let url = format!("{base}{}", local.media_path(&state.local.tickets));
         let model = match device_id.as_deref() {
             Some(id) => state
                 .db
@@ -2657,6 +2653,13 @@ async fn play_stream_inner(
                 .map(|d| d.model),
             None => None,
         };
+        if !request.manual_choice {
+            Admission::local(&state, &local.file, request.media_id.as_deref(), None).await?;
+        }
+        let name = crate::local::filename(&local.file);
+        let size = local.file.revision.size_bytes;
+        let base = local_media_origin(&state, &headers);
+        let url = format!("{base}{}", local.media_path(&state.local.tickets));
         let attempt = model.map(|model| {
             state
                 .preflight
@@ -3308,8 +3311,14 @@ pub(crate) async fn resolve_candidate_for_watch(
     choice: WatchChoice,
 ) -> Result<WatchResolvedSource, WatchResolveError> {
     if let Some(local) = resolve_local_play(state, stream_id, candidate, None).await? {
+        let admission = match choice {
+            WatchChoice::Manual => Admission::default(),
+            WatchChoice::Automatic(work) => {
+                Admission::local(state, &local.file, Some(media_id), work).await?
+            }
+        };
         return Ok(WatchResolvedSource {
-            admission: Admission::default(),
+            admission,
             source: local_resolved_source(local),
             reservation: None,
             addon_hold: None,

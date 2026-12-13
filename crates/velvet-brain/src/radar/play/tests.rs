@@ -477,3 +477,47 @@ async fn exact_does_not_infer_a_closed_season_from_coverage_counts() {
         assert_eq!(r.auto_fallback_indices, Some(Vec::new()));
     }
 }
+
+/// Publish a real, current room plan from a synthetic provider inventory.
+pub(crate) async fn publish_episode(
+    state: &BrainState,
+    room: &str,
+    profile: &Profile,
+    req: &StreamResolveRequest,
+    file: &StreamCandidate,
+) {
+    use velvet_proto::radar::{Assessment, Confidence, Mode, Request, State};
+
+    let (key, _) = state
+        .db
+        .set_saved(&req.media_id, req.kind, &req.title, req.work_id, true)
+        .await
+        .unwrap();
+    let watch = Request {
+        media_id: req.media_id.clone(),
+        title: req.title.clone(),
+        kind: req.kind,
+        mode: Mode::Season,
+        season: req.season,
+        episode: None,
+        work_id: req.work_id,
+    };
+    assert!(state.db.monitor_title(&key, &watch).await.unwrap());
+    let job = state.db.radar_due(0, 1).await.unwrap().remove(0);
+    let policy = crate::radar::policy(state, profile, room);
+    let ready = Assessment {
+        state: State::Ready,
+        confidence: Confidence::Confirmed,
+        checked_at: chrono::Utc::now().timestamp(),
+        ..Default::default()
+    };
+    let hint = crate::season::radar::test_hint(req.episode.unwrap(), file);
+    assert!(
+        state
+            .db
+            .radar_publish(&job, room, &policy, &ready, None)
+            .await
+            .unwrap()
+    );
+    state.radar.record(&job, room, policy, &ready, vec![hint]);
+}

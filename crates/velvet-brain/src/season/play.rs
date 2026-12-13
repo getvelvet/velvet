@@ -482,6 +482,7 @@ impl Seasons {
         request: &StreamResolveRequest,
         response: &StreamResolveResponse,
         inspected: &[super::InspectedFile],
+        radar: Option<&super::radar::Hint>,
         generation: u64,
     ) {
         let Some(c) = &response.auto_play else { return };
@@ -510,11 +511,26 @@ impl Seasons {
             return;
         }
         let file = inspected.iter().find(|file| file.index == index);
-        let path = file
-            .map(|f| f.path.clone())
-            .or_else(|| c.filename.as_deref().and_then(pins::normalize_path));
-        let bytes = file.map_or(c.size_bytes, |f| f.bytes);
-        if bytes == 0 || (c.file_idx.is_none() && path.is_none()) {
+        let (file_idx, path, bytes) = if let Some(hint) = radar {
+            let Some((idx, path, bytes)) = hint.torrent_file() else {
+                return;
+            };
+            if file.is_some_and(|f| f.path != path || f.bytes != bytes) {
+                return;
+            }
+            (idx, Some(path.to_owned()), bytes)
+        } else {
+            let path = file.map(|f| f.path.clone()).or_else(|| {
+                // An indexed scraper may know only a basename. Verify it
+                // against the selected file without pretending it is a path.
+                c.filename
+                    .as_deref()
+                    .and_then(pins::normalize_path)
+                    .filter(|p| c.file_idx.is_none() || p.contains('/'))
+            });
+            (c.file_idx, path, file.map_or(c.size_bytes, |f| f.bytes))
+        };
+        if bytes == 0 || (file_idx.is_none() && path.is_none()) {
             return;
         }
         let key = Selection {
@@ -542,12 +558,9 @@ impl Seasons {
             until: Instant::now() + TTL,
             work: plan.and_then(|p| p.work_id).or(request.work_id),
             selector: FileSelector::Exact {
-                file_idx: c.file_idx,
+                file_idx,
                 provider_file_id: None,
-                // An indexed scraper may know only a basename. Verify it
-                // against the selected file without pretending it is a path.
-                file_path: path
-                    .filter(|p| file.is_some() || c.file_idx.is_none() || p.contains('/')),
+                file_path: path,
                 byte_length: Some(bytes),
             },
         }));
