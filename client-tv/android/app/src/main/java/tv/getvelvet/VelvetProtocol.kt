@@ -328,6 +328,33 @@ sealed interface EngineCommand {
                 workId?.takeIf { it > 0 }?.let { put("work_id", it) }
             }
     }
+    data class SelectProfile(
+        val profileId: String,
+        val expectedProfileId: String,
+        val stopPlayback: Boolean,
+    ) : EngineCommand {
+        fun requestBody(deviceId: String): JSONObject = JSONObject()
+            .put("device_id", deviceId)
+            .put("profile_id", profileId)
+            .put("expected_profile_id", expectedProfileId)
+            .put("stop_playback", stopPlayback)
+    }
+
+    data class SetRadar(
+        val mediaId: String,
+        val kind: String,
+        val title: String,
+        val mode: String,
+        val workId: Long? = null,
+        val season: Int? = null,
+    ) : EngineCommand {
+        fun requestBody(): JSONObject = JSONObject()
+            .put("media_id", mediaId).put("kind", kind).put("title", title).put("mode", mode)
+            .apply {
+                workId?.let { put("work_id", it) }
+                season?.let { put("season", it) }
+            }
+    }
     /** Detail opened: fetch its Connection Strip. */
     data class LoadConnections(val mediaId: String) : EngineCommand
     /** A strip slot, wall sibling or Entity Hop was chosen: fetch that Connection Wall. */
@@ -598,6 +625,19 @@ sealed interface EngineCommand {
                 "remove_history" -> o.str("media_id")?.let { RemoveHistory(it) }
                 "mark_watched" -> parseMarkWatched(o)
                 "set_saved" -> parseSetSaved(o)
+                "select_profile" -> SelectProfile(
+                    ViewerScope.id(o.opt("profile_id")) ?: return null,
+                    ViewerScope.id(o.opt("expected_profile_id")) ?: return null,
+                    o.opt("stop_playback") as? Boolean ?: return null,
+                )
+                "set_radar" -> SetRadar(
+                    mediaId = o.str("media_id") ?: return null,
+                    kind = o.str("kind") ?: return null,
+                    title = o.opt("title") as? String ?: return null,
+                    mode = o.str("mode")?.takeIf { it in ReleaseRadar.modes } ?: return null,
+                    workId = o.optLong("work_id", 0L).takeIf { it > 0L },
+                    season = season?.takeIf { it >= 0 },
+                )
                 "load_connections" -> o.str("media_id")?.takeIf { it.isNotEmpty() }?.let { LoadConnections(it) }
                 "open_connection" -> {
                     val kind = o.str("kind")?.takeIf { it in CONNECTION_KINDS }
@@ -650,7 +690,22 @@ enum class PlaybackAction(val wire: String) {
 
 /** The subset of `velvet_proto::RemoteEvent` a TV acts on. */
 sealed interface RemoteCommand {
-    data class Dpad(val action: DpadAction, val repeat: Boolean = false) : RemoteCommand
+    /** Device controls normally address the room. Honor an explicit viewer fence if present. */
+    val viewerId: String? get() = null
+
+    fun matches(activeId: String): Boolean = viewerId == null || viewerId == activeId
+
+    /** Older personal broadcasts without a viewer id only describe the household. */
+    sealed interface Scoped : RemoteCommand {
+        override val viewerId: String?
+
+        override fun matches(activeId: String): Boolean = (viewerId ?: ViewerScope.HOUSEHOLD) == activeId
+    }
+
+    /** A hint to re-read this device's authoritative selection, never an assignment by name. */
+    data class DeviceAudience(val profileId: String?, val kind: String?, val name: String?) : RemoteCommand
+
+    data class Dpad(val action: DpadAction, val repeat: Boolean = false, override val viewerId: String? = null) : RemoteCommand
     data class PlayMedia(
         val mediaId: String,
         val season: Int?,
@@ -658,9 +713,10 @@ sealed interface RemoteCommand {
         val streamId: String?,
         /** Start here instead of the bookmark (a phone sending its playhead back). */
         val startSecs: Double? = null,
+        override val viewerId: String? = null,
     ) : RemoteCommand
 
-    data class Control(val action: PlaybackAction, val seekSecs: Double?) : RemoteCommand
+    data class Control(val action: PlaybackAction, val seekSecs: Double?, override val viewerId: String? = null) : RemoteCommand
 
     /**
      * `velvet_proto::RemoteEvent::PlayheadMoved`: the playhead for one unit changed hands (the
@@ -678,33 +734,40 @@ sealed interface RemoteCommand {
         val ownerDevice: String?,
         /** The lease this one replaced (older brains: null). */
         val prevPlaybackId: String? = null,
-        /** `household` or `viewer:<name>` (older brains: null). */
-        val viewerId: String? = null,
-    ) : RemoteCommand
+        override val viewerId: String? = null,
+    ) : Scoped
 
     /** `watch_progress` (broadcast): another screen saved progress; refresh the shelf's copy. */
-    data class ProgressUpdated(val progress: JSONObject) : RemoteCommand
+    data class ProgressUpdated(val progress: JSONObject, override val viewerId: String? = null) : Scoped
     /** `watched_changed` (broadcast): another screen marked or unmarked a title, episode, or season. */
     data class WatchedChanged(
         val mediaId: String,
         val kind: String?,
         val scope: String?,
         val workId: Long?,
-    ) : RemoteCommand
-    data class SearchText(val query: String) : RemoteCommand
-    data class HistoryRemoved(val mediaId: String) : RemoteCommand
+        override val viewerId: String? = null,
+    ) : Scoped
+    data class SearchText(val query: String, override val viewerId: String? = null) : RemoteCommand
+    data class HistoryRemoved(val mediaId: String, override val viewerId: String? = null) : Scoped
 
     /** `saved_changed` (broadcast): another screen saved or unsaved a title. */
-    data class SavedChanged(val mediaId: String, val canonicalKey: String, val saved: Boolean) : RemoteCommand
+    data class SavedChanged(
+        val mediaId: String,
+        val canonicalKey: String,
+        val saved: Boolean,
+        override val viewerId: String? = null,
+    ) : Scoped
 
     /** `velvet_proto::RemoteEvent::SkipSegment`: accept the TV's current [SkipOffer]. */
-    data class SkipSegment(val playbackId: String, val offerId: String) : RemoteCommand
+    data class SkipSegment(val playbackId: String, val offerId: String, override val viewerId: String? = null) : RemoteCommand
 
     /**
      * `household_prefs` (broadcast): the household's shared preferences changed on the Brain
      * (`lights_out_mins` null = Off). [rev] orders updates so a stale echo never wins.
      */
     data class HouseholdPrefs(val lightsOutMins: Int?, val rev: Long) : RemoteCommand
+
+    data class PlaybackPrefs(val prefs: JSONObject, override val viewerId: String?) : Scoped
 
     /** `wrestling_prefs` (broadcast): the household turned its Wrestling section on or off. */
     data class WrestlingPrefs(val enabled: Boolean, val rev: Long) : RemoteCommand
@@ -714,15 +777,21 @@ sealed interface RemoteCommand {
         fun parse(json: String, deviceId: String): RemoteCommand? {
             val o = parseObject(json) ?: return null
             val type = o.str("type")
-            // Broadcast event from the brain: applies to every connected TV, no target_device_id.
+            if (type == "device_list") {
+                val device = o.optJSONArray("devices")?.objects()?.firstOrNull { it.str("device_id") == deviceId }
+                    ?: return null
+                val audience = device.optJSONObject("audience")
+                return DeviceAudience(audience?.str("profile_id"), audience?.str("kind"), audience?.str("name"))
+            }
+            val viewer = if (o.isNull("viewer_id")) null else ViewerScope.id(o.opt("viewer_id")) ?: return null
             if (type == "history_removed") {
-                return o.str("media_id")?.let { HistoryRemoved(it) }
+                return o.str("media_id")?.let { HistoryRemoved(it, viewer) }
             }
             if (type == "saved_changed") {
                 val mediaId = o.str("media_id") ?: return null
                 val saved = o.opt("saved") as? Boolean ?: return null
                 val key = o.str("canonical_key") ?: mediaId
-                return SavedChanged(mediaId = mediaId, canonicalKey = key, saved = saved)
+                return SavedChanged(mediaId = mediaId, canonicalKey = key, saved = saved, viewerId = viewer)
             }
             if (type == "playhead_moved") {
                 val mediaId = o.str("media_id") ?: return null
@@ -737,7 +806,7 @@ sealed interface RemoteCommand {
                     epoch = o.optLong("epoch", 0L),
                     ownerDevice = o.str("owner_device"),
                     prevPlaybackId = o.str("prev_playback_id"),
-                    viewerId = o.str("viewer_id"),
+                    viewerId = viewer,
                 )
             }
             if (type == "household_prefs") {
@@ -749,12 +818,13 @@ sealed interface RemoteCommand {
                 }
                 return HouseholdPrefs(mins, o.optLong("rev", 0L))
             }
+            if (type == "playback_prefs") return PlaybackPrefs(o, viewer)
             if (type == "wrestling_prefs") {
                 val enabled = o.opt("enabled") as? Boolean ?: return null
                 return WrestlingPrefs(enabled, o.optLong("rev", 0L))
             }
             if (type == "watch_progress") {
-                return o.optJSONObject("progress")?.takeIf { it.str("media_id") != null }?.let { ProgressUpdated(it) }
+                return o.optJSONObject("progress")?.takeIf { it.str("media_id") != null }?.let { ProgressUpdated(it, viewer) }
             }
             if (type == "watched_changed") {
                 val mediaId = o.str("media_id") ?: return null
@@ -763,11 +833,12 @@ sealed interface RemoteCommand {
                     kind = o.str("kind"),
                     scope = o.str("scope"),
                     workId = o.longOrNull("work_id")?.takeIf { it > 0L },
+                    viewerId = viewer,
                 )
             }
             if (o.str("target_device_id") != deviceId) return null
             return when (type) {
-                "dpad" -> DpadAction.fromWire(o.str("action"))?.let { Dpad(it, o.optBoolean("repeat", false)) }
+                "dpad" -> DpadAction.fromWire(o.str("action"))?.let { Dpad(it, o.optBoolean("repeat", false), viewer) }
                 "play_media" -> o.str("media_id")?.let {
                     PlayMedia(
                         it,
@@ -775,16 +846,17 @@ sealed interface RemoteCommand {
                         o.intOrNull("episode"),
                         o.str("season_pick") ?: o.str("stream_id"),
                         o.doubleOrNull("start_secs")?.takeIf { s -> s.isFinite() && s >= 0 },
+                        viewer,
                     )
                 }
                 "playback_control" -> PlaybackAction.fromWire(o.str("action"))?.let {
-                    Control(it, o.doubleOrNull("seek_secs"))
+                    Control(it, o.doubleOrNull("seek_secs"), viewer)
                 }
-                "search_text" -> if (o.isNull("query")) null else SearchText(o.optString("query"))
+                "search_text" -> if (o.isNull("query")) null else SearchText(o.optString("query"), viewer)
                 "skip_segment" -> {
                     val playbackId = o.str("playback_id")
                     val offerId = o.str("offer_id")
-                    if (playbackId == null || offerId == null) null else SkipSegment(playbackId, offerId)
+                    if (playbackId == null || offerId == null) null else SkipSegment(playbackId, offerId, viewer)
                 }
                 else -> null
             }
@@ -1346,7 +1418,7 @@ object StreamPayloads {
         val keys = root.keys()
         while (keys.hasNext()) {
             val k = keys.next()
-            if (k != "season_plan") out.put(k, root.get(k))
+            if (k != "season_plan" && k != "auto_fallback_indices") out.put(k, root.get(k))
         }
         if (SeasonPlayback.remembered(root) != null) out.put("can_forget_print", true)
         if (meta != null) {
@@ -1474,6 +1546,32 @@ object StreamPayloads {
     fun isAutoPlayEligible(candidate: JSONObject): Boolean =
         candidate.opt("cached") == true && candidate.optInt("score", 0) > 0 &&
             candidate.optInt("veto", 0) == 0 && candidate.str("veto_line").isNullOrBlank()
+
+    /**
+     * The Brain's optional fallback restriction indexes the original ranked array, before
+     * dropping malformed entries or trimming the picker. It cannot promote a manual-only
+     * source or change the primary. Only an absent field permits the legacy retry pool.
+     */
+    fun selectAutoPlayFallbacks(
+        primary: JSONObject?,
+        response: JSONObject,
+        maxFallbacks: Int,
+    ): List<JSONObject> {
+        val candidates = response.optJSONArray("candidates") ?: return emptyList()
+        if (!response.has("auto_fallback_indices")) {
+            return selectAutoPlayFallbacks(primary, candidates.objects(), maxFallbacks)
+        }
+        val indices = response.optJSONArray("auto_fallback_indices") ?: return emptyList()
+        if (indices.length() == 0) return emptyList()
+        val allowed = BooleanArray(candidates.length())
+        for (i in 0 until indices.length()) {
+            val value = (indices.opt(i) as? Number)?.toDouble() ?: continue
+            val index = value.toInt()
+            if (index in allowed.indices && value == index.toDouble()) allowed[index] = true
+        }
+        val ranked = allowed.indices.mapNotNull { if (allowed[it]) candidates.optJSONObject(it) else null }
+        return selectAutoPlayFallbacks(primary, ranked, maxFallbacks)
+    }
 
     /**
      * Picks up to [maxFallbacks] ranked fallback candidates after [primary], skipping duplicates

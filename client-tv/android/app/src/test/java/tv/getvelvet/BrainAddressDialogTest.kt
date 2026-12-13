@@ -83,8 +83,9 @@ class BrainAddressDialogTest {
         ShadowLog.clear()
         File(app.filesDir, "brain-trust.json").delete()
         brain.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl?.encodedPath) {
                 "/api/v1/identity/challenge" -> identity.challenge(request.body.readUtf8(), requireAuth = false)
+                "/api/v1/profiles" -> MockResponse().setResponseCode(404)
                 "/ws/remote" -> MockResponse().setResponseCode(404)
                 "/health" -> json("""{"status":"ok","brain_id":"brain-a"}""")
                 "/api/v1/home" -> json("""{"generated_at":"2026-11-28T00:00:00Z","brain_name":"Den","rails":[]}""")
@@ -95,7 +96,7 @@ class BrainAddressDialogTest {
         lanBrain.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 lanPaths += request.path.orEmpty()
-                return when (request.path) {
+                return when (request.requestUrl?.encodedPath) {
                     "/health" -> {
                         lanHealthGate?.await(10, TimeUnit.SECONDS)
                         json("""{"status":"ok","brain_id":"$lanBrainId"}""")
@@ -104,6 +105,7 @@ class BrainAddressDialogTest {
                         val live = lanLiveIdentity?.takeIf { lanChallenges.getAndIncrement() > 0 }
                         (live ?: lanIdentity).challenge(request.body.readUtf8(), requireAuth = false)
                     }
+                    "/api/v1/profiles" -> MockResponse().setResponseCode(404)
                     "/ws/remote" -> MockResponse().setResponseCode(404)
                     "/api/v1/home" -> json("""{"generated_at":"2026-11-28T00:00:00Z","brain_name":"Den","rails":[]}""")
                     else -> json("{}")

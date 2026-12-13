@@ -117,6 +117,9 @@ interface EngineLink {
 
     fun setHistoryActionJson(json: String) = Unit
 
+    /** A switch also retires commands already posted by the old GL frame. Same JNI entry point. */
+    fun setHistoryActionJson(json: String, viewerChanged: Boolean) = setHistoryActionJson(json)
+
     /** `{"media_id":...,"connections":[...]}` for the open Detail's Connection Strip. */
     fun setConnectionsJson(json: String) = Unit
 
@@ -174,6 +177,9 @@ class VelvetEngineView(
     private val main = Handler(Looper.getMainLooper())
     private val ops = ConcurrentLinkedQueue<() -> Unit>()
     private val textures = PendingTextureQueue()
+    @Volatile private var requestedViewer = 0L
+    private var renderedViewer = 0L // GL thread only
+    @Volatile private var homeRevision = 0L
     @Volatile private var destroyed = false
     @Volatile private var failed = false
     @Volatile private var transparentIdle = false
@@ -187,8 +193,6 @@ class VelvetEngineView(
     internal var compressedArtFormatsQuerier: () -> Int = VelvetNativeBridge::compressedArtFormats
 
     // Sticky state: only the latest value matters, and it is replayed after a context loss.
-    @Volatile private var homeJson: String? = null
-    @Volatile private var homeDirty = false
     @Volatile private var discoveryJson: String? = null
     @Volatile private var discoveryDirty = false
     @Volatile private var pairingJson: String? = null
@@ -263,8 +267,10 @@ class VelvetEngineView(
     }
 
     override fun setHomeJson(json: String) {
-        homeJson = json
-        homeDirty = true
+        // Still coalesce Home, but keep its order relative to profile changes. A fast
+        // replacement Home must never land just before the engine clears the old one.
+        val revision = ++homeRevision
+        ops.add { if (revision == homeRevision) VelvetNativeBridge.nativeSetHomeJson(json) }
         scheduleRender()
     }
 
@@ -397,6 +403,16 @@ class VelvetEngineView(
     /** Queued, not sticky: one-shot history action results must not replay on surface recreate. */
     override fun setHistoryActionJson(json: String) {
         ops.add { VelvetNativeBridge.nativeSetHistoryActionJson(json) }
+        scheduleRender()
+    }
+
+    override fun setHistoryActionJson(json: String, viewerChanged: Boolean) {
+        if (!viewerChanged) return setHistoryActionJson(json)
+        val next = ++requestedViewer
+        ops.add {
+            VelvetNativeBridge.nativeSetHistoryActionJson(json)
+            renderedViewer = next
+        }
         scheduleRender()
     }
 
@@ -551,10 +567,6 @@ class VelvetEngineView(
                 pairingDirty = false
                 pairingJson?.let { VelvetNativeBridge.nativeSetPairingJson(it) }
             }
-            if (homeDirty) {
-                homeDirty = false
-                homeJson?.let { VelvetNativeBridge.nativeSetHomeJson(it) }
-            }
             // Apply playback state BEFORE queue JSON so newly arrived skip markers always
             // evaluate against the live playhead rather than a stale hidden-OSD position.
             if (playbackDirty) {
@@ -626,9 +638,10 @@ class VelvetEngineView(
             transparentIdle = EngineRenderPolicy.isTransparentIdle(status)
 
             if (EngineRenderPolicy.shouldPollCommands(status)) {
+                val viewer = renderedViewer
                 for (i in 0 until MAX_COMMANDS_PER_FRAME) {
                     val command = VelvetNativeBridge.nativePollCommand() ?: break
-                    main.post { listener.onEngineCommand(command) }
+                    main.post { if (viewer == requestedViewer) listener.onEngineCommand(command) }
                 }
             }
 
@@ -651,7 +664,7 @@ class VelvetEngineView(
     }
 
     internal fun hasPendingOpsOrState(): Boolean =
-        !ops.isEmpty() || homeDirty || discoveryDirty || pairingDirty || playbackQueueDirty ||
+        !ops.isEmpty() || discoveryDirty || pairingDirty || playbackQueueDirty ||
             playbackDirty || subtitleSettingsDirty || navSoundDirty || settingsDirty ||
             brainUpdateDirty || playbackTracksDirty || playbackInfoDirty || videoGeometryDirty
 

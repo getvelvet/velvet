@@ -436,8 +436,9 @@ class ProvisionedActivityTest {
 
         override fun dispatch(request: RecordedRequest): MockResponse {
             requests += "$tag ${request.method} ${request.path}"
-            return when (request.path) {
+            return when (request.requestUrl?.encodedPath) {
                 "/api/v1/identity/challenge" -> identity.challenge(request.body.readUtf8(), requireAuth = false)
+                "/api/v1/profiles" -> MockResponse().setResponseCode(404)
                 "/ws/remote" -> MockResponse().setResponseCode(404)
                 "/health" -> json("""{"status":"ok"}""")
                 "/api/v1/home" -> json("""{"generated_at":"2026-11-28T00:00:00Z","brain_name":"$tag","rails":[]}""")

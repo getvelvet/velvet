@@ -596,9 +596,12 @@ internal class MkvIgnitionController(
         const val MAX_DRAIN_BYTES: Long = 512L * 1024L
         const val MAX_DRAIN_MS: Long = 150L
 
-        fun buildCapsuleKey(infoHash: String?, fileIdx: Int?): String? {
+        fun buildCapsuleKey(infoHash: String?, fileIdx: Int?, viewer: ViewerScope? = null): String? {
             val hash = infoHash?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
-            return "$hash:${fileIdx ?: -1}"
+            val file = "$hash:${fileIdx ?: -1}"
+            // The cache holds actual container bytes. Guests must neither read nor write it.
+            if (viewer == null) return file
+            return viewer.cacheKey?.let { "$it:$file" }
         }
 
         fun inferContainerMimeType(url: String?, filename: String?): String? {

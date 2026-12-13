@@ -47,6 +47,7 @@ class PerformanceOptimizationTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
+                if (path.startsWith("/api/v1/profiles?")) return MockResponse().setResponseCode(404)
                 // PR #11: every session (cold start and reconnect) first verifies the P-256 key.
                 if (path == "/api/v1/identity/challenge") {
                     return identity.challenge(request.body.readUtf8(), requireAuth = false)
@@ -239,11 +240,29 @@ class PerformanceOptimizationTest {
     }
 
     @Test
-    fun preloadCachedHomeDeliversPreParsedHomeImmediatelyOnStart() {
+    fun cachedHomeWaitsForTheVerifiedBrainAndItsSelectedViewer() {
         val app = RuntimeEnvironment.getApplication()
         val stateDir = java.io.File(app.filesDir, "preload-home-test-${System.nanoTime()}").apply { mkdirs() }
-        val url = "http://192.168.1.99:7420"
-        val cacheFile = java.io.File(stateDir, "home-${url.hashCode().toUInt()}.json")
+        val identity = TestBrainIdentity()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl?.encodedPath) {
+                "/api/v1/identity/challenge" -> identity.challenge(request.body.readUtf8(), requireAuth = false)
+                "/api/v1/profiles" -> MockResponse().setBody(
+                    """{"active_id":"viewer:sam","default_id":"household","profiles":[{"id":"viewer:sam","name":"Sam"}]}""",
+                )
+                "/api/v1/home" -> MockResponse().setResponseCode(503)
+                "/ws/remote" -> websocketResponse()
+                else -> MockResponse().setBody("{}")
+            }
+        }
+        server.start()
+        val url = server.url("/").toString().trimEnd('/')
+        val nonce = BrainIdentity.nonce()
+        val key = BrainIdentity.verify(nonce, identity.proof(nonce, false)).fingerprint
+        val scope = ViewerScope(url, key, "tv-1", "viewer:sam")
+        java.io.File(stateDir, "home-${url.hashCode().toUInt()}.json").writeText("""{"brain_name":"Unscoped","rails":[]}""")
+        val cacheFile = java.io.File(stateDir, "home-${scope.cacheKey}.json")
         cacheFile.writeText("""{"brain_name":"Warm","rails":[{"id":"r1","title":"Popular","items":[]}]}""")
 
         val delivered = CopyOnWriteArrayList<Pair<String, Boolean>>()
@@ -263,16 +282,18 @@ class PerformanceOptimizationTest {
             },
         )
         try {
-            client.preloadCachedHome(url)
-            // Wait for the background disk preload to finish, then delete the file to prove start()
-            // consumes the preloaded in-memory object without re-reading disk.
-            Thread.sleep(100)
-            assertTrue(cacheFile.delete())
-
             client.start(url)
+            assertTrue(delivered.isEmpty())
+            val deadline = System.currentTimeMillis() + 10_000
+            while (delivered.isEmpty()) {
+                check(System.currentTimeMillis() < deadline) { "Timed out waiting for the selected viewer's Home" }
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(10)
+            }
             assertEquals(listOf("Warm" to true), delivered.toList())
         } finally {
             client.shutdown()
+            runCatching { server.shutdown() }
             stateDir.deleteRecursively()
         }
     }

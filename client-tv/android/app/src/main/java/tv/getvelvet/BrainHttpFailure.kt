@@ -11,23 +11,29 @@ internal class BrainHttpFailure private constructor(
     val hint: String?,
     val serverMessage: String?,
     fallback: String,
+    val profileConflict: String? = null,
 ) : IOException(serverMessage ?: fallback) {
     companion object {
         private const val MAX_ERROR_BYTES = 4096L
 
         fun read(status: Int, path: String, body: ResponseBody?): BrainHttpFailure {
             val playback = path == "/api/v1/streams/play" || path.startsWith("/api/v1/pins/")
-            val error = if (playback && body != null) {
+            val error = if ((playback || status == 409) && body != null) {
                 runCatching { JSONObject(BoundedBody.text(body, MAX_ERROR_BYTES)) }.getOrNull()
             } else {
                 null
             }
-            val code = (error?.opt("code") as? String)?.takeIf {
+            val conflict = (error?.opt("error") as? String)?.takeIf {
+                status == 409 && (it == "profile_changed" || it == "playback_active")
+            }
+            val detail = error.takeIf { playback && conflict == null }
+            val code = (detail?.opt("code") as? String)?.takeIf {
                 it.length in 1..64 && it.all { ch -> ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' }
             }
             return BrainHttpFailure(
-                status, code, cleanText(error?.opt("hint")), cleanText(error?.opt("error")),
+                status, code, cleanText(detail?.opt("hint")), cleanText(detail?.opt("error")),
                 if (playback) "HTTP $status" else "HTTP $status $path",
+                profileConflict = conflict,
             )
         }
 

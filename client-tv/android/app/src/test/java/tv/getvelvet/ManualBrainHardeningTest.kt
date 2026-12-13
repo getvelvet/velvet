@@ -175,8 +175,9 @@ class ManualBrainHardeningTest {
             dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     paths += request.path.orEmpty()
-                    return when (request.path) {
+                    return when (request.requestUrl?.encodedPath) {
                         "/api/v1/identity/challenge" -> identity.challenge(request.body.readUtf8(), requireAuth = false)
+                        "/api/v1/profiles" -> MockResponse().setResponseCode(404)
                         "/ws/remote" -> MockResponse().setResponseCode(404)
                         else -> MockResponse().setBody("{}")
                     }

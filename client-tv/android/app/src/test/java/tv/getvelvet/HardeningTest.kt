@@ -193,6 +193,7 @@ class HardeningTest {
                     }
                     request.getHeader("Authorization") != "Bearer $token" ->
                         MockResponse().setResponseCode(401)
+                    path.startsWith("/api/v1/profiles?") -> MockResponse().setResponseCode(404)
                     path == "/ws/remote" -> websocketResponse()
                     else -> MockResponse().setBody("{}")
                 }

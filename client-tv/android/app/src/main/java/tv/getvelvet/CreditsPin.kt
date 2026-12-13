@@ -124,6 +124,8 @@ internal class CreditsPin private constructor(
                     val pair = pairs.getJSONArray(i)
                     require(pair.length() == 2)
                     val name = pair.get(0) as String
+                    // A supplier URL is never a destination for the Brain's viewer context.
+                    if (name.equals("X-Velvet-Device", true) || name.equals("X-Velvet-Profile", true)) continue
                     require(name.lowercase() !in setOf("host", "content-length", "transfer-encoding", "range", "connection"))
                     result.add(name, pair.get(1) as String)
                 }

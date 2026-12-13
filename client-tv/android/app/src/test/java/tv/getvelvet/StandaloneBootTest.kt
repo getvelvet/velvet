@@ -49,6 +49,7 @@ class StandaloneBootTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
+                if (path.startsWith("/api/v1/profiles?")) return MockResponse().setResponseCode(404)
                 if (path == "/ws/remote") {
                     return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {

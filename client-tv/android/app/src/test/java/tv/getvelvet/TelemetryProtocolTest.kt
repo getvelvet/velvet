@@ -355,6 +355,7 @@ class DeviceStateTelemetryTest {
 
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
+                if (path.startsWith("/api/v1/profiles?")) return MockResponse().setResponseCode(404)
                 if (path == "/api/v1/identity/challenge") {
                     return identity.challenge(request.body.readUtf8(), requireAuth = false)
                 }

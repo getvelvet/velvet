@@ -40,6 +40,7 @@ class ShellV2Test {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
+                if (path.substringBefore('?').endsWith("/api/v1/profiles")) return MockResponse().setResponseCode(404)
                 if (path.endsWith("/ws/remote")) return websocketResponse()
                 if (path.endsWith("/api/v1/identity/challenge")) {
                     return identity.challenge(request.body.readUtf8(), requireAuth = false)

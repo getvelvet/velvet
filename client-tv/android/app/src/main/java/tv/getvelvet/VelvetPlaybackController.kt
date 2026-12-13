@@ -119,6 +119,9 @@ class VelvetPlaybackController(
 
         // Outside the data-class constructor so credentials never enter diagnostics.
         internal var supplierHeaders: okhttp3.Headers? = null
+
+        /** Captured before handing this item to Media3, including seamless Play Next. */
+        internal var viewer: ViewerScope? = null
     }
 
     data class Snapshot(
@@ -339,8 +342,8 @@ class VelvetPlaybackController(
     }
 
     /** Starts loading a disk MKV capsule off the main thread in parallel with `/api/v1/streams/play`. */
-    fun prefetchCapsuleAsync(infoHash: String?, fileIdx: Int?) {
-        mkvIgnition.prefetchCapsuleAsync(MkvIgnitionController.buildCapsuleKey(infoHash, fileIdx))
+    internal fun prefetchCapsuleAsync(infoHash: String?, fileIdx: Int?, viewer: ViewerScope?) {
+        mkvIgnition.prefetchCapsuleAsync(MkvIgnitionController.buildCapsuleKey(infoHash, fileIdx, viewer))
     }
 
     /** Peeks cached capsule hints (`skip_head_bytes`, `resume_byte_offset`) for `/api/v1/streams/play`. */
@@ -348,8 +351,9 @@ class VelvetPlaybackController(
         infoHash: String?,
         fileIdx: Int?,
         startPositionSecs: Double,
+        viewer: ViewerScope?,
     ): MkvIgnitionController.PlayIgnitionHints =
-        mkvIgnition.peekPlayHints(MkvIgnitionController.buildCapsuleKey(infoHash, fileIdx), startPositionSecs)
+        mkvIgnition.peekPlayHints(MkvIgnitionController.buildCapsuleKey(infoHash, fileIdx, viewer), startPositionSecs)
 
     private val playerListener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
@@ -670,7 +674,7 @@ class VelvetPlaybackController(
         val requestedStartMs = (startPositionSecs * 1000).toLong().coerceAtLeast(0L)
         val effectiveStartMs = mkvIgnition.armSession(
             url = url,
-            capsuleKey = MkvIgnitionController.buildCapsuleKey(next.infoHash, next.fileIdx),
+            capsuleKey = MkvIgnitionController.buildCapsuleKey(next.infoHash, next.fileIdx, next.viewer),
             isMkv = inferredMime == MimeTypes.VIDEO_MATROSKA,
             startPositionMs = requestedStartMs,
             enableFastStart = true,
@@ -725,7 +729,7 @@ class VelvetPlaybackController(
         val inferredMime = MkvIgnitionController.inferContainerMimeType(url, next.releaseFilename)
         mkvIgnition.armSession(
             url = url,
-            capsuleKey = MkvIgnitionController.buildCapsuleKey(next.infoHash, next.fileIdx),
+            capsuleKey = MkvIgnitionController.buildCapsuleKey(next.infoHash, next.fileIdx, next.viewer),
             isMkv = inferredMime == MimeTypes.VIDEO_MATROSKA,
         )
         resetItemTracking(url, mimeType = inferredMime, isTrailer = false)

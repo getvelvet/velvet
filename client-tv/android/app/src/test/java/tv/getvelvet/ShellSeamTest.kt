@@ -185,6 +185,79 @@ class ShellSeamTest {
     @Volatile private var feedReply: ((String) -> MockResponse?)? = null
     @Volatile private var searchReply: () -> MockResponse = { json("[]") }
     @Volatile private var recallReply: () -> MockResponse = { json("{}") }
+    @Volatile private var household: Household? = null
+
+    private data class ScopedRequest(val route: String, val device: String?, val viewer: String?, val body: String)
+
+    /** Opt in after the legacy boot so the recording engine observes the entire handshake. */
+    private inner class Household(@Volatile var active: String) {
+        @Volatile var selectError: String? = null
+        @Volatile var intercept: ((ScopedRequest) -> MockResponse?)? = null
+        val log = CopyOnWriteArrayList<ScopedRequest>()
+        val roster = listOf("household" to "Everyone", "profile:a" to "Ada", "profile:b" to "Bo", "guest" to "Guest")
+
+        fun profiles(): MockResponse {
+            val rows = roster.joinToString(",") { (id, name) -> """{"id":"$id","name":"$name","avatar":"moon"}""" }
+            return json("""{"profiles":[$rows],"active_id":"$active","default_id":"household"}""")
+        }
+
+        fun respond(request: RecordedRequest): MockResponse? {
+            val call = ScopedRequest(
+                "${request.method} ${request.path.orEmpty().substringBefore('?')}",
+                request.getHeader("X-Velvet-Device"), request.getHeader("X-Velvet-Profile"),
+                request.body.clone().readUtf8(),
+            )
+            log += call
+            intercept?.invoke(call)?.let { return it }
+            return when (call.route) {
+                "GET /api/v1/profiles" -> {
+                    if (request.requestUrl?.queryParameter("device_id") != activity.currentProfile.deviceId) {
+                        return MockResponse().setResponseCode(400)
+                    }
+                    profiles()
+                }
+                "POST /api/v1/profiles/select" -> {
+                    selectError?.let { return json("""{"error":"$it"}""").setResponseCode(409) }
+                    active = JSONObject(call.body).getString("profile_id")
+                    profiles()
+                }
+                "GET /api/v1/home" -> json(JSONObject(HOME).put("owner", call.viewer).toString())
+                "GET /api/v1/playback/prefs" -> {
+                    val lang = if (call.viewer == "profile:a") "ja" else "fr"
+                    json("""{"rev":1,"audio_lang":"$lang","subtitle_lang":"es"}""")
+                }
+                "POST /api/v1/playback/prefs" -> json(JSONObject(call.body).put("rev", 2).toString())
+                "GET /api/v1/radar" -> json("""{"items":[{"media_id":"movie:1","mode":"copy","summary":"${call.viewer}","newly_ready":false}]}""")
+                "POST /api/v1/radar" -> json("""{"items":[]}""")
+                else -> null
+            }
+        }
+    }
+
+    private fun withProfiles(active: String = "profile:a"): Household {
+        val room = Household(active)
+        household = room
+        command("""{"cmd":"reconnect_brain"}""")
+        awaitViewer(active)
+        await("connected room socket") { engine.settingsJsons.lastOrNull()?.optBoolean("brain_socket_open") == true }
+        return room
+    }
+
+    private fun awaitViewer(id: String) {
+        await("profile $id with scoped Home, playback preferences and Radar") {
+            val actions = engine.historyActions
+            val expectedAudio = if (id == "profile:a") "ja" else "fr"
+            actions.lastOrNull { it.optString("action") == "profiles" }?.optString("active_id") == id &&
+                engine.homes.lastOrNull()?.optString("owner") == id &&
+                engine.settingsJsons.lastOrNull()?.optString("audio_lang") == expectedAudio &&
+                actions.lastOrNull { it.optString("action") == "radar" }
+                    ?.optJSONArray("items")?.optJSONObject(0)?.optString("summary") == id
+        }
+    }
+
+    private fun selectProfile(from: String, to: String, stop: Boolean = false) {
+        command("""{"cmd":"select_profile","expected_profile_id":"$from","profile_id":"$to","stop_playback":$stop}""")
+    }
 
     private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
 
@@ -193,6 +266,8 @@ class ShellSeamTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
+                household?.respond(request)?.let { return it }
+                if (path.startsWith("/api/v1/profiles?")) return MockResponse().setResponseCode(404)
                 if (path == "/ws/remote") {
                     return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -329,6 +404,284 @@ class ShellSeamTest {
         await("playback") { engine.playback?.playing == true }
         requests.clear()
         resolveReply = { json("""{"candidates":[]}""") }
+    }
+
+    // ---- Household viewers and Release Radar -----------------------------------------------
+
+    @Test
+    fun householdLookupMustSucceedBeforeHomeAndOnly404EnablesTheLegacyPath() {
+        val room = Household("profile:a")
+        household = room
+        room.intercept = { call ->
+            if (call.route == "GET /api/v1/profiles") json("""{"profiles":[],"active_id":"profile:a","default_id":"household"}""")
+            else null
+        }
+        command("""{"cmd":"reconnect_brain"}""")
+        await("bad roster rejected") {
+            engine.settingsJsons.lastOrNull()?.optString("brain_error") == "Could not load TV profiles"
+        }
+        assertTrue(room.log.none { it.route.endsWith("/home") || it.route.endsWith("/radar") })
+        assertTrue(engine.homes.isEmpty())
+        room.intercept = null
+        command("""{"cmd":"reconnect_brain"}""")
+        awaitViewer("profile:a")
+        room.log.clear()
+        engine.historyActions.clear()
+        room.intercept = { call ->
+            when (call.route) {
+                "GET /api/v1/profiles" -> MockResponse().setResponseCode(404)
+                "GET /api/v1/home" -> json("""{"rails":[],"owner":"legacy"}""")
+                else -> null
+            }
+        }
+        command("""{"cmd":"reconnect_brain"}""")
+        await("legacy Home") { engine.homes.lastOrNull()?.optString("owner") == "legacy" }
+        val reset = engine.historyActions.single()
+        assertEquals("profiles", reset.getString("action"))
+        assertTrue(reset.getBoolean("reset"))
+        assertFalse(reset.getBoolean("ok"))
+        assertNull(room.log.single { it.route == "GET /api/v1/home" }.viewer)
+        assertTrue(room.log.none { it.route.endsWith("/radar") || it.route.endsWith("/playback/prefs") })
+    }
+
+    @Test
+    fun householdSelectionRequiresConfirmationAndReconcilesStaleRoomWithoutRetrying() {
+        val room = withProfiles()
+        val device = activity.currentProfile.deviceId
+        val roster = engine.historyActions.first { it.optString("action") == "profiles" }
+        assertEquals("profile:a", roster.getString("active_id"))
+        assertFalse(roster.getJSONArray("profiles").getJSONObject(1).has("avatar"))
+        assertEquals("es", engine.settingsJsons.last().getString("sub_lang"))
+        for (route in listOf("GET /api/v1/home", "GET /api/v1/playback/prefs", "GET /api/v1/radar")) {
+            val request = room.log.first { it.route == route }
+            assertEquals(device, request.device)
+            assertEquals("profile:a", request.viewer)
+        }
+        assertTrue(room.log.filter { it.route == "GET /api/v1/household/prefs" || it.route == "GET /api/v1/pairing" }
+            .all { it.device == null && it.viewer == null })
+
+        room.selectError = "playback_active"
+        selectProfile("profile:a", "profile:b")
+        await("stop confirmation") { engine.historyActions.any { it.optBoolean("confirm_stop") } }
+        assertEquals("profile:a", room.active)
+        val first = room.log.single { it.route == "POST /api/v1/profiles/select" }
+        assertEquals(device, first.device)
+        assertEquals("profile:a", first.viewer)
+        val body = JSONObject(first.body)
+        assertFalse(body.getBoolean("stop_playback"))
+        assertEquals(device, body.getString("device_id"))
+        assertEquals("profile:a", body.getString("expected_profile_id"))
+        assertFalse(body.has("cmd"))
+        room.selectError = null
+        selectProfile("profile:a", "profile:b", stop = true)
+        awaitViewer("profile:b")
+        val second = room.log.last { it.route == "POST /api/v1/profiles/select" }
+        assertTrue(JSONObject(second.body).getBoolean("stop_playback"))
+        room.active = "household"
+        room.selectError = "profile_changed"
+        selectProfile("profile:b", "profile:a")
+        awaitViewer("household")
+        assertEquals(3, room.log.count { it.route == "POST /api/v1/profiles/select" })
+    }
+
+    @Test
+    fun householdBroadcastsAffectOnlyTheirViewerAndGuestDoesNotWrite() {
+        val room = withProfiles()
+        room.log.clear()
+        engine.historyActions.clear()
+        remoteWire("""{"type":"saved_changed","media_id":"movie:1","saved":true}""")
+        remoteWire("""{"type":"saved_changed","viewer_id":"profile:b","media_id":"movie:1","saved":true}""")
+        remoteWire("""{"type":"watch_progress","viewer_id":"profile:b","progress":{"media_id":"movie:1"}}""")
+        remoteWire("""{"type":"playback_prefs","viewer_id":"profile:b","rev":7,"audio_lang":"en"}""")
+        remoteWire("""{"type":"history_removed","media_id":"movie:1"}""")
+        settle()
+        assertTrue(engine.historyActions.isEmpty())
+        assertTrue(room.log.none { it.route.endsWith("/home") || it.route.endsWith("/radar") })
+        assertEquals("ja", engine.settingsJsons.last().getString("audio_lang"))
+        remoteWire("""{"type":"playback_prefs","viewer_id":"profile:a","rev":3,"audio_lang":"es"}""")
+        assertEquals("es", engine.settingsJsons.last().getString("audio_lang"))
+        remoteWire("""{"type":"saved_changed","viewer_id":"profile:a","media_id":"movie:1","saved":true}""")
+        await("Saved event and fresh Radar") { engine.historyActions.size == 2 }
+        assertEquals("external_saved", engine.historyActions.first().getString("action"))
+        assertEquals("radar", engine.historyActions.last().getString("action"))
+
+        room.active = "guest"
+        remoteWire("""{"type":"device_list","devices":[{"device_id":"fixture-tv","audience":{"kind":"guest"}}]}""")
+        awaitViewer("guest")
+        room.log.clear()
+        engine.historyActions.clear()
+        command("""{"cmd":"set_saved","media_id":"movie:1","saved":true}""")
+        command("""{"cmd":"set_radar","media_id":"movie:1","mode":"copy","kind":"movie","title":"Movie"}""")
+        command("""{"cmd":"set_playback_settings","audio_lang":"en"}""")
+        assertEquals("en", engine.settingsJsons.last().getString("audio_lang"))
+        assertEquals(listOf("set_saved", "radar"), engine.historyActions.map { it.getString("action") })
+        assertTrue(engine.historyActions.none { it.getBoolean("ok") })
+        playEpisode()
+        val guestSession = requireNotNull(playback.session)
+        activity.onMediaClosing(guestSession, 120.0, 360.0, ended = false)
+        activity.onPlaybackError(VelvetPlaybackController.Mode.MEDIA, "decoder", guestSession, 4001)
+        settle()
+        assertTrue(room.log.none {
+            it.route in setOf("POST /api/v1/progress", "POST /api/v1/saved", "POST /api/v1/radar",
+                "POST /api/v1/playback/outcome", "POST /api/v1/playback/prefs")
+        })
+        assertEquals("guest", room.log.first { it.route == "POST /api/v1/streams/resolve" }.viewer)
+        selectProfile("guest", "profile:a")
+        awaitViewer("profile:a")
+        assertNull(playback.session)
+    }
+
+    @Test
+    fun householdRadarDiscardsEarlierReadsAndReturnsTargetedMutationResults() {
+        val room = withProfiles()
+        val gate = CountDownLatch(1)
+        val reading = CountDownLatch(1)
+        room.intercept = { call ->
+            when (call.route) {
+                "GET /api/v1/radar" -> {
+                    reading.countDown()
+                    gate.await(10, TimeUnit.SECONDS)
+                    json("""{"items":[{"media_id":"movie:9","mode":"copy","summary":"stale"}]}""")
+                }
+                "POST /api/v1/radar" -> if (JSONObject(call.body).getString("mode") == "stop") {
+                    MockResponse().setResponseCode(503)
+                } else null
+                else -> null
+            }
+        }
+        engine.historyActions.clear()
+        try {
+            command("""{"cmd":"load_feed","feed":"saved_movies","page":1,"append":false}""")
+            await("Saved Radar read started") { reading.count == 0L }
+            command("""{"cmd":"set_radar","media_id":"series:7","mode":"season","kind":"series","season":2,"title":"Show"}""")
+            command("""{"cmd":"set_radar","media_id":"movie:9","mode":"stop","kind":"movie","title":"Movie"}""")
+            await("both Radar acknowledgements") { engine.historyActions.size == 2 }
+        } finally {
+            gate.countDown()
+        }
+        settle()
+        assertEquals(listOf("season", "stop"), engine.historyActions.map { it.getString("mode") })
+        assertEquals(listOf("series:7", "movie:9"), engine.historyActions.map { it.getString("media_id") })
+        assertEquals(listOf(true, false), engine.historyActions.map { it.getBoolean("ok") })
+        val writes = room.log.filter { it.route == "POST /api/v1/radar" }
+        assertEquals(2, writes.size)
+        assertTrue(writes.all { it.viewer == "profile:a" && !JSONObject(it.body).has("cmd") })
+        assertEquals(2, JSONObject(writes.first().body).getInt("season"))
+    }
+
+    @Test
+    fun householdSavedRefreshDuringRadarWriteFollowsItsAcknowledgement() {
+        val room = withProfiles()
+        val gate = CountDownLatch(1)
+        room.intercept = { call ->
+            if (call.route == "POST /api/v1/radar") gate.await(10, TimeUnit.SECONDS)
+            null
+        }
+        room.log.clear()
+        engine.historyActions.clear()
+        try {
+            command("""{"cmd":"set_radar","media_id":"movie:1","mode":"dismiss","kind":"movie","title":"Movie"}""")
+            await("Radar write started") { room.log.any { it.route == "POST /api/v1/radar" } }
+            remoteWire("""{"type":"saved_changed","media_id":"movie:1","viewer_id":"profile:a","saved":false}""")
+            remoteWire("""{"type":"saved_changed","media_id":"movie:2","viewer_id":"profile:a","saved":true}""")
+        } finally {
+            gate.countDown()
+        }
+        await("a fresh Radar snapshot") { engine.historyActions.count { it.optString("action") == "radar" } == 2 }
+        val answers = engine.historyActions.filter { it.optString("action") == "radar" }
+        assertEquals("dismiss", answers.first().getString("mode"))
+        assertFalse(answers.last().has("mode"))
+        assertEquals(1, room.log.count { it.route == "GET /api/v1/radar" })
+    }
+
+    @Test
+    fun householdSwitchStopsPlaybackAndLateReportsCannotCrossEvenAfterReturning() {
+        val room = withProfiles()
+        resolveReply = {
+            val pick = """{"id":"one","direct_url":"${server.url("/movie.mp4")}","cached":true,"info_hash":"test","score":900}"""
+            json("""{"auto_play":$pick,"candidates":[$pick]}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5}""")
+        await("Ada's playback") { playback.session?.context?.episode == 5 }
+        val old = requireNotNull(playback.session)
+        assertEquals("profile:a", old.viewer?.viewerId)
+        val gate = CountDownLatch(1)
+        room.intercept = { call ->
+            if (call.route == "POST /api/v1/progress") {
+                gate.await(15, TimeUnit.SECONDS)
+                json("""{"applied":true}""")
+            } else null
+        }
+        try {
+            activity.onMediaClosing(old, 120.0, 360.0, ended = false)
+            activity.onPlaybackError(VelvetPlaybackController.Mode.MEDIA, "decoder", old, 4001)
+            val reports = setOf("POST /api/v1/progress", "POST /api/v1/playback/outcome")
+            await("fenced reports") { room.log.count { it.route in reports } == 2 }
+            room.log.filter { it.route in reports }.forEach {
+                assertEquals("profile:a", it.viewer)
+                assertEquals("profile:a", JSONObject(it.body).getString("viewer_id"))
+                assertEquals(activity.currentProfile.deviceId, it.device)
+            }
+            room.active = "profile:b"
+            remoteWire("""{"type":"device_list","devices":[{"device_id":"fixture-tv","audience":{"kind":"viewer","profile_id":"profile:b"}}]}""")
+            awaitViewer("profile:b")
+            assertNull(playback.session)
+            assertFalse(engine.playback!!.playing)
+            assertFalse(engine.playbackQueues.last().optBoolean("active", false))
+            room.log.clear()
+            command("""{"cmd":"play_next_episode","media_id":"series:1","season":3,"episode":6,"mark_current_watched":true}""")
+            activity.onMediaClosing(old, 360.0, 360.0, ended = true)
+            settle()
+            assertTrue(room.log.none { it.route in reports || it.route == "POST /api/v1/streams/resolve" })
+            selectProfile("profile:b", "profile:a")
+            awaitViewer("profile:a")
+            room.log.clear()
+            activity.onMediaClosing(old, 355.0, 360.0, ended = false)
+            activity.onPlaybackError(VelvetPlaybackController.Mode.MEDIA, "decoder", old, 4001)
+        } finally {
+            gate.countDown()
+        }
+        settle()
+        assertTrue(room.log.none { it.route.endsWith("/progress") || it.route.endsWith("/outcome") || it.route.endsWith("/home") })
+    }
+
+    @Test
+    fun householdSwitchDropsDelayedHomeSettingsAndPlayButReleasesTheStaleLease() {
+        val room = withProfiles()
+        val pending = CountDownLatch(3)
+        val gate = CountDownLatch(1)
+        room.intercept = { call ->
+            if (call.viewer == "profile:a" && call.route in setOf("GET /api/v1/home", "POST /api/v1/playback/prefs", "POST /api/v1/streams/play")) {
+                pending.countDown()
+                gate.await(15, TimeUnit.SECONDS)
+                when (call.route) {
+                    "GET /api/v1/home" -> json("""{"owner":"stale","rails":[]}""")
+                    "POST /api/v1/playback/prefs" -> json("""{"rev":99,"audio_lang":"en"}""")
+                    else -> json("""{"direct_url":"${server.url("/movie.mp4")}","lease_id":"late-viewer"}""")
+                }
+            } else null
+        }
+        resolveReply = { json("""{"auto_play":{"id":"chosen","cached":true,"score":400},"candidates":[]}""") }
+        try {
+            command("""{"cmd":"set_playback_settings","audio_lang":"en"}""")
+            command("""{"cmd":"refresh_home"}""")
+            command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5}""")
+            await("Home, preferences and Play in flight") { pending.count == 0L }
+            val patch = JSONObject(room.log.first { it.route == "POST /api/v1/playback/prefs" }.body)
+            assertEquals("en", patch.getString("audio_lang"))
+            assertFalse(patch.has("audio_output"))
+            selectProfile("profile:a", "profile:b")
+            awaitViewer("profile:b")
+        } finally {
+            gate.countDown()
+        }
+        await("discarded lease release") { released("late-viewer") == 1 }
+        settle()
+        assertNull(playback.session)
+        assertTrue(engine.homes.none { it.optString("owner") == "stale" })
+        assertEquals("profile:b", engine.homes.last().getString("owner"))
+        assertEquals("fr", engine.settingsJsons.last().getString("audio_lang"))
+        assertEquals(1, released("late-viewer"))
     }
 
     // ---- Source picker --------------------------------------------------------------------
@@ -2456,6 +2809,46 @@ class ShellSeamTest {
         val queueIdx = engine.playbackEvents.indexOf("queue")
         val stateIdx = engine.playbackEvents.indexOf("state")
         assertTrue("setPlaybackState must precede setPlaybackQueueJson on buffering push", stateIdx in 0 until queueIdx)
+    }
+
+    @Test
+    fun profileFallbackRestrictionSkipsManualOnlyRowsButKeepsThemInSources() {
+        val primary = """{"id":"first","cached":true,"score":900}"""
+        resolveReply = {
+            json("""{"auto_play":$primary,"auto_fallback_indices":[2],"candidates":[
+                $primary,{"id":"manual","cached":true,"score":800},{"id":"allowed","cached":true,"score":700}
+            ]}""")
+        }
+        playStreamReply = { body ->
+            when (JSONObject(body).getString("stream_id")) {
+                "first" -> MockResponse().setResponseCode(502)
+                else -> json("""{"url":"${server.url("/movie.mp4")}"}""")
+            }
+        }
+        command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5}""")
+        await("eligible retry") { playback.session != null }
+        fun attempts() = requests.filter { it.first == playRequest }.map { JSONObject(it.second).getString("stream_id") }
+        assertEquals(listOf("first", "allowed"), attempts())
+        command("""{"cmd":"fetch_streams","media_id":"series:1","request_id":1}""")
+        await("manual Sources") { engine.streams.isNotEmpty() }
+        val picker = engine.streams.last()
+        assertEquals(3, picker.getJSONArray("candidates").length())
+        command("""{"cmd":"play_stream","stream_id":"manual","resolve_id":${picker.getLong("resolve_id")}}""")
+        await("explicit manual pick") { attempts().last() == "manual" }
+    }
+
+    @Test
+    fun emptyFallbackRestrictionStillStartsPrimaryAndDisablesMediaErrorRetry() {
+        val primary = """{"id":"first","cached":true,"score":900,"direct_url":"${server.url("/movie.mp4")}"}"""
+        resolveReply = {
+            json("""{"auto_play":$primary,"auto_fallback_indices":[],"candidates":[
+                $primary,{"id":"manual","cached":true,"score":800}
+            ]}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5}""")
+        await("primary play") { playback.session != null }
+        assertFalse(activity.canFallbackFromMediaError())
+        assertFalse(saw(playRequest))
     }
 
     @Test

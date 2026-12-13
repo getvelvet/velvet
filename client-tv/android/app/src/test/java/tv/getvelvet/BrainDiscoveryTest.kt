@@ -592,9 +592,10 @@ class BrainAutoConnectTest {
         override fun dispatch(request: RecordedRequest): MockResponse {
             val path = request.path.orEmpty()
             requests += "$tag ${request.method} $path"
-            return when (path) {
+            return when (request.requestUrl?.encodedPath) {
                 "/api/v1/identity/challenge" -> identity.challenge(request.body.readUtf8(), requireAuth = false)
                 "/health" -> healthReply()
+                "/api/v1/profiles" -> MockResponse().setResponseCode(404)
                 "/ws/remote" -> MockResponse().setResponseCode(404)
                 "/api/v1/home" -> json(HOME)
                 "/movie.mp4" -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
@@ -754,9 +755,10 @@ class BrainAutoConnectTest {
             dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     requests += "socket-only ${request.method} ${request.path}"
-                    return when (request.path) {
+                    return when (request.requestUrl?.encodedPath) {
                         "/api/v1/identity/challenge" -> identity.challenge(request.body.readUtf8(), requireAuth = false)
                         "/api/v1/devices/register" -> json("{}")
+                        "/api/v1/profiles" -> MockResponse().setResponseCode(404)
                         "/ws/remote" -> MockResponse().setResponseCode(404)
                         else -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                     }

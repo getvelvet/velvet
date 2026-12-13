@@ -314,6 +314,35 @@ class ProtocolTest {
     }
 
     @Test
+    fun automaticFallbackUsesOriginalResponseIndicesWithoutChangingRankEligibilityOrManualChoices() {
+        val response = JSONObject("""{
+            "auto_play":{"id":"primary","cached":true,"score":100},
+            "candidates":[
+                {"id":"first","cached":true,"score":95},
+                null,
+                {"id":"manual","cached":true,"score":90},
+                {"id":"veto","cached":true,"score":80,"veto":1},
+                {"id":"primary","cached":true,"score":75},
+                {"id":"second","cached":true,"score":70}
+            ]
+        }""")
+        val primary = response.getJSONObject("auto_play")
+        fun retries() = StreamPayloads.selectAutoPlayFallbacks(primary, response, 4).map { it.getString("id") }
+        assertEquals(listOf("first", "manual", "second"), retries())
+        response.put("auto_fallback_indices", JSONArray("[5,3,4,0,5]"))
+        assertEquals(listOf("first", "second"), retries())
+        assertEquals("manual", StreamPayloads.findCandidate(response, null, "manual")?.getString("id"))
+        val picker = JSONObject(StreamPayloads.prepareForEngine(response))
+        assertFalse(picker.has("auto_fallback_indices"))
+        assertEquals("primary", picker.getJSONObject("auto_play").getString("id"))
+        assertEquals("manual", picker.getJSONArray("candidates").getJSONObject(1).getString("id"))
+        for (restriction in listOf(JSONArray(), JSONArray("""[-1,1,2.5,"2",true,null,6,4294967296]"""), JSONObject.NULL)) {
+            response.put("auto_fallback_indices", restriction)
+            assertTrue(retries().isEmpty())
+        }
+    }
+
+    @Test
     fun selectAutoPlayFallbacksDeduplicatesByContentHashAndDirectUrl() {
         val primary = JSONObject(
             """{"cached":true,"score":100,"id":"torz:aaaa","info_hash":"aaaa","debrid_provider":"premiumize"}""",
