@@ -172,6 +172,48 @@ async fn balanced_retries_keep_radar_quality_when_the_scraper_drops_the_file_ind
 }
 
 #[tokio::test]
+async fn balanced_retries_replace_an_inference_with_a_file_bound_probe() {
+    let (_dir, state) = brain().await;
+    let req = request(2);
+    let primary = source(2, A, "1080p");
+    let mut hint = crate::season::radar::test_hint(2, &primary);
+    let (before, _) = rank(&state, &req, vec![primary.clone()]).await;
+    hint.quality = tier(&before.candidates[0]);
+    assert_eq!(hint.quality.unwrap().height, 1080);
+
+    // Radar inferred 1080p from the same release. A later interactive
+    // probe bound to the indexed file found a 2160p picture instead.
+    for (hash, height) in [(A, 2160), (B, 1080), (C, 2160)] {
+        let mut facts = disk(2).facts.unwrap();
+        facts.info_hash = hash.to_owned();
+        facts.file_idx = 2;
+        facts.height = Some(height);
+        facts.width = Some(if height == 2160 { 3840 } else { 1920 });
+        state.db.upsert_release_facts(&facts).await.unwrap();
+    }
+    for index in [Some(2), None] {
+        let mut row = primary.clone();
+        row.file_idx = index;
+        let (mut r, ctx) = rank(
+            &state,
+            &req,
+            vec![row, source(2, B, "1080p"), source(2, C, "2160p")],
+        )
+        .await;
+        r.candidates.sort_by_key(|c| c.id.clone());
+        let mut checked = hint.clone();
+        checked
+            .refresh_quality(&state, ctx.as_deref().unwrap(), &req)
+            .await;
+        assert_eq!(checked.quality.unwrap().height, 2160);
+        r.auto_play = Some(r.candidates[0].clone());
+        choose(&mut r, Balanced, Some(&checked), None);
+        assert_eq!(r.auto_play.unwrap().info_hash.as_deref(), Some(A));
+        assert_eq!(r.auto_fallback_indices, Some(vec![2]));
+    }
+}
+
+#[tokio::test]
 async fn retries_use_the_actual_anime_tier_and_never_promote_a_lower_remembered_row() {
     let (_dir, state) = brain().await;
     let mut req = request(2);

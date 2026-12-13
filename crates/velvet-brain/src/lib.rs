@@ -2674,6 +2674,10 @@ impl BrainState {
                 after_rank,
             )
             .await?;
+        let profile = profile.as_ref().filter(|_| planning != season::Mode::Off);
+        let exact = profile
+            .filter(|p| p.source_matching == velvet_proto::profiles::SourceMatching::Exact)
+            .map(|_| self.seasons.begin_exact(&response, generation));
         let inspected = if planning != season::Mode::Off
             && let Some(context) = &context
         {
@@ -2692,7 +2696,6 @@ impl BrainState {
         };
         // Defects belong to the bytes, including for guests, non-default
         // cuts and browser resolves where the TV planner isn't available.
-        let profile = profile.as_ref().filter(|_| planning != season::Mode::Off);
         let selected_hint = radar::play::apply(
             self,
             profile,
@@ -2703,8 +2706,7 @@ impl BrainState {
             required,
         )
         .await;
-        if profile
-            .is_some_and(|p| p.source_matching == velvet_proto::profiles::SourceMatching::Exact)
+        if let Some(check) = exact
             && generation == self.plugins.provider_generation()
         {
             self.seasons.remember_exact(
@@ -2713,6 +2715,7 @@ impl BrainState {
                 &inspected,
                 selected_hint.as_ref(),
                 generation,
+                &check,
             );
         }
         Ok(response)

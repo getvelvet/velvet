@@ -128,6 +128,8 @@ pub(crate) struct Hint {
     /// The chosen tier includes measured alternate episode evidence. It
     /// cannot be reconstructed safely from an indexed filename at Play.
     pub(crate) quality: Option<super::Quality>,
+    // Only a unique measured length can bind a synthetic episode key.
+    unique_length: bool,
     origin: Origin,
     hash: String,
     path: String,
@@ -246,6 +248,7 @@ pub(crate) fn test_hint(unit: u16, c: &StreamCandidate) -> Hint {
     Hint {
         unit,
         quality: None,
+        unique_length: true,
         origin: if owned {
             Origin::Owned { id: c.id.clone() }
         } else {
@@ -277,28 +280,59 @@ enum Edition {
 struct File {
     hint: Hint,
     edition: Edition,
-    // Also look under a synthetic episode (or whole movie) key only when
-    // inspection established a unique file length for that fallback.
-    unique_length: bool,
     label: String,
     seeders: u32,
     hints: Option<Arc<ScrapeHints>>,
     sidecars: Vec<String>,
 }
 
+impl Hint {
+    fn primary_index(&self) -> Option<u32> {
+        match self.origin {
+            Origin::Owned { .. } => Some(0),
+            Origin::Torrent { index, .. } => index,
+        }
+    }
+
+    fn alternate_key(&self, r: &StreamResolveRequest) -> Option<i64> {
+        self.unique_length
+            .then(|| preflight::file_key(r.kind, None, r.season.or(Some(1)), Some(self.unit)))
+    }
+
+    /// A fresh probe of this file outranks a previous inference. Resolve
+    /// using the inspected identity even when the new scraper dropped its
+    /// index. A filename alone must never erase measured Radar evidence.
+    pub(crate) async fn refresh_quality(
+        &mut self,
+        state: &BrainState,
+        ctx: &super::Context,
+        r: &StreamResolveRequest,
+    ) {
+        if let Some((tier, true)) = ctx
+            .file_quality(
+                state,
+                &self.hash,
+                self.primary_index(),
+                &self.path,
+                self.bytes,
+                self.alternate_key(r),
+            )
+            .await
+        {
+            self.quality = Some(tier);
+        }
+    }
+}
+
 impl File {
     fn keys(&self, r: &StreamResolveRequest) -> impl Iterator<Item = (String, i64)> + '_ {
-        let primary = match self.hint.origin {
-            Origin::Owned { .. } => Some(0),
-            Origin::Torrent { index, .. } => index.map(i64::from),
-        };
-        let alternate = self
-            .unique_length
-            .then(|| preflight::file_key(r.kind, None, r.season.or(Some(1)), Some(self.hint.unit)));
-        [primary, alternate]
-            .into_iter()
-            .flatten()
-            .map(|k| (self.hint.hash.clone(), k))
+        [
+            self.hint.primary_index().map(i64::from),
+            self.hint.alternate_key(r),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|k| (self.hint.hash.clone(), k))
     }
 }
 

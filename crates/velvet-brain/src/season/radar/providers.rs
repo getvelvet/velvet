@@ -437,6 +437,7 @@ pub(super) fn add_inventory(
             hint: Hint {
                 unit,
                 quality: None,
+                unique_length: !mapping.repeated_lengths.contains(&f.byte_length),
                 origin: Origin::Torrent {
                     provider: pack.provider.clone(),
                     index,
@@ -445,7 +446,6 @@ pub(super) fn add_inventory(
                 path: f.file_path,
                 bytes: f.byte_length,
             },
-            unique_length: !mapping.repeated_lengths.contains(&f.byte_length),
             // Never lend an anchor's technical labels to a different file.
             label: if unit == anchor {
                 c.raw_title.clone()

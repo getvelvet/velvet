@@ -218,7 +218,7 @@ mod tests {
         season::radar::tests::{brain, disk, request, torrent},
     };
     use velvet_plugins::{FileSelector, SelectedFile};
-    use velvet_proto::{StreamCandidate, StreamResolveRequest, profiles::Profile};
+    use velvet_proto::{StreamResolveRequest, profiles::Profile};
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -419,7 +419,6 @@ mod tests {
         indexed.size_bytes = 0;
         let (ranked, ctx) = rank(&state, &req, vec![indexed]).await;
         assert!(ranked.season_plan.is_none());
-        let generation = state.plugins.provider_generation();
         crate::profiles::with_room(&state, Some("fire"), None, async {
             let mut response = ranked.clone();
             let hint = crate::radar::play::apply(
@@ -438,14 +437,10 @@ mod tests {
             check_exact_memo(
                 &state,
                 &req,
-                selected,
+                &response,
+                hint.as_ref(),
                 Some(&path),
                 inspected.size_bytes,
-                || {
-                    state
-                        .seasons
-                        .remember_exact(&req, &response, &[], hint.as_ref(), generation);
-                },
             )
             .await;
 
@@ -499,26 +494,30 @@ mod tests {
             (false, false),
         )
         .await;
-        let c = response.auto_play.as_ref().unwrap();
-        let generation = state.plugins.provider_generation();
-        check_exact_memo(&state, &req, c, None, c.size_bytes, || {
-            state
-                .seasons
-                .remember_exact(&req, &response, &[], selected_hint.as_ref(), generation);
-        })
-        .await;
+        let bytes = response.auto_play.as_ref().unwrap().size_bytes;
+        check_exact_memo(&state, &req, &response, selected_hint.as_ref(), None, bytes).await;
     }
 
     async fn check_exact_memo(
         state: &Arc<BrainState>,
         req: &StreamResolveRequest,
-        c: &StreamCandidate,
+        response: &velvet_proto::StreamResolveResponse,
+        hint: Option<&crate::season::radar::Hint>,
         path: Option<&str>,
         bytes: u64,
-        remember: impl Fn(),
     ) {
-        remember();
         let generation = state.plugins.provider_generation();
+        let c = response.auto_play.as_ref().unwrap();
+        let begin = || state.seasons.begin_exact(response, generation);
+        let remember = |check| {
+            state
+                .seasons
+                .remember_exact(req, response, &[], hint, generation, check)
+        };
+        let pending = begin();
+        // A loss for another provider must leave this selection usable.
+        state.seasons.lost(generation, &[("other", HASH)].into());
+        remember(&pending);
         let play = || {
             resolve_debrid_choice(
                 state,
@@ -611,8 +610,17 @@ mod tests {
                 .await
                 .is_err_and(|e| e.status() == axum::http::StatusCode::CONFLICT)
         );
-        remember();
+        // A delayed policy lookup still has the captured hint. Even with
+        // a fresh memo hit it cannot resurrect a withdrawn Exact offer.
+        remember(&pending);
         publish(Some(served));
+        assert!(
+            play()
+                .await
+                .is_err_and(|e| e.status() == axum::http::StatusCode::CONFLICT)
+        );
+        let fresh = begin();
+        remember(&fresh);
         assert!(play().await.is_ok());
         state.seasons.forget_exact(&velvet_db::viewer::current());
         assert!(

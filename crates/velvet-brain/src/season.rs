@@ -148,18 +148,18 @@ impl Context {
         path: &str,
         bytes: u64,
         alternate: Option<i64>,
-    ) -> Option<Quality> {
+    ) -> Option<(Quality, bool)> {
         let keys: Vec<_> = [index.map(i64::from), alternate]
             .into_iter()
             .flatten()
             .map(|idx| (hash.to_owned(), idx))
             .collect();
         let facts = state.db.release_facts(&keys).await.ok()?;
-        let fact = keys.iter().find_map(|key| {
-            facts
-                .get(key)
-                .filter(|f| f.size_bytes == i64::try_from(bytes).ok())
-        });
+        let fact = keys
+            .iter()
+            .filter_map(|key| facts.get(key))
+            .filter(|f| f.size_bytes == i64::try_from(bytes).ok())
+            .max_by_key(|f| (f.height.unwrap_or(0) > 0, f.probed_at));
         let signals = velvet_ranker::CandidateSignals {
             truth: fact.map(|f| preflight::truth_from_facts(f, &self.langs, self.kind, true)),
             ..Default::default()
@@ -175,7 +175,8 @@ impl Context {
             &signals,
         );
         let quality = Quality::from(Why(scored.why));
-        (quality.height != 0).then_some(quality)
+        let measured = signals.truth.as_ref().is_some_and(measured_picture);
+        (quality.height != 0).then_some((quality, measured))
     }
 
     pub(crate) async fn valid_for_exact(

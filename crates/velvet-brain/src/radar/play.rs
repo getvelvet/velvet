@@ -463,7 +463,7 @@ pub(crate) async fn apply(
         .and_then(|_| crate::profiles::current_device());
     let screen = request.device_id.as_deref().or(room.as_deref());
     let key = state.db.saved_key(&request.media_id, request.work_id);
-    let hint = if let Some(screen) = screen
+    let mut hint = if let Some(screen) = screen
         && let Some(key) = key.as_deref()
         && let Some((hint, revision, generation)) = state.radar.hint(
             &p.id,
@@ -530,13 +530,19 @@ pub(crate) async fn apply(
                             file.byte_length,
                             alternate,
                         )
-                        .await;
+                        .await
+                        .map(|(tier, _)| tier);
                     if proof.gap.is_none() {
                         manual(response);
                         return None;
                     }
                 }
             }
+        }
+        if mode == SourceMatching::Balanced
+            && let Some(h) = &mut hint
+        {
+            h.refresh_quality(state, ctx, request).await;
         }
         if mode == SourceMatching::Balanced
             && proof.gap.is_none()

@@ -5,7 +5,7 @@ use super::{ChoiceEpoch, Context, Mapping, Pack, Seasons, Target, evidence};
 use crate::{BrainState, pins};
 use std::{
     collections::{HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -420,8 +420,17 @@ impl ExactOffer {
     }
 }
 
+/// Only the suppliers in this ranking can become an Exact offer. A
+/// withdrawal while we await file, policy or pin checks removes that
+/// supplier, including when there is no published offer to revoke yet.
+pub(crate) struct ExactCheck {
+    viewer: String,
+    packs: Mutex<HashSet<Pack>>,
+}
+
 #[derive(Default)]
 pub(super) struct Plays {
+    checking: Mutex<Vec<Weak<ExactCheck>>>,
     offers: Mutex<VecDeque<(String, Instant, Arc<Offer>)>>,
     exact: Mutex<VecDeque<Arc<ExactOffer>>>,
     proofs: Mutex<VecDeque<Proof>>,
@@ -452,7 +461,19 @@ impl Plays {
         key
     }
 
+    fn prune_checks(&self, keep: impl Fn(&ExactCheck, &Pack) -> bool) {
+        self.checking.lock().unwrap().retain(|item| {
+            let Some(check) = item.upgrade() else {
+                return false;
+            };
+            let mut packs = check.packs.lock().unwrap();
+            packs.retain(|pack| keep(&check, pack));
+            !packs.is_empty()
+        });
+    }
+
     pub(super) fn invalidate(&self) {
+        self.prune_checks(|_, _| false);
         self.offers.lock().unwrap().clear();
         self.exact.lock().unwrap().clear();
         self.proofs.lock().unwrap().clear();
@@ -469,7 +490,34 @@ impl Plays {
 }
 
 impl Seasons {
+    pub(crate) fn begin_exact(
+        &self,
+        response: &StreamResolveResponse,
+        generation: u64,
+    ) -> Arc<ExactCheck> {
+        let mut checking = self.plays.checking.lock().unwrap();
+        checking.retain(|c| c.strong_count() > 0);
+        let packs = response
+            .candidates
+            .iter()
+            .filter_map(|c| {
+                Some(Pack {
+                    provider: c.debrid_provider.clone()?,
+                    hash: canonical_info_hash(c.info_hash.as_deref()?)?,
+                    generation,
+                })
+            })
+            .collect();
+        let check = Arc::new(ExactCheck {
+            viewer: velvet_db::viewer::current(),
+            packs: Mutex::new(packs),
+        });
+        checking.push(Arc::downgrade(&check));
+        check
+    }
+
     pub(crate) fn forget_exact(&self, viewer: &str) {
+        self.plays.prune_checks(|check, _| check.viewer != viewer);
         self.plays
             .exact
             .lock()
@@ -484,6 +532,7 @@ impl Seasons {
         inspected: &[super::InspectedFile],
         radar: Option<&super::radar::Hint>,
         generation: u64,
+        check: &ExactCheck,
     ) {
         let Some(c) = &response.auto_play else { return };
         let (Some(provider), Some(hash)) = (
@@ -545,16 +594,22 @@ impl Seasons {
         }
         .exact_key(c);
         let viewer = velvet_db::viewer::current();
+        let pack = Pack {
+            provider: provider.clone(),
+            hash,
+            generation,
+        };
+        // Withdrawal prunes pending checks before taking the offer lock.
+        // Either it rejects this insertion, or it removes the inserted row.
         let mut offers = self.plays.exact.lock().unwrap();
+        if check.viewer != viewer || !check.packs.lock().unwrap().contains(&pack) {
+            return;
+        }
         offers.retain(|e| e.viewer != viewer || e.key != key);
         offers.push_front(Arc::new(ExactOffer {
             viewer,
             key,
-            pack: Pack {
-                provider: provider.clone(),
-                hash,
-                generation,
-            },
+            pack,
             until: Instant::now() + TTL,
             work: plan.and_then(|p| p.work_id).or(request.work_id),
             selector: FileSelector::Exact {
@@ -606,6 +661,7 @@ impl Seasons {
             pack.generation == generation
                 && lost.contains(&(pack.provider.as_str(), pack.hash.as_str()))
         };
+        self.plays.prune_checks(|_, pack| !affected(pack));
         self.cache.forget(generation, lost);
         self.plays
             .offers

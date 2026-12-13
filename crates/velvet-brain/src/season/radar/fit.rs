@@ -57,6 +57,7 @@ impl Hint {
         Self {
             unit,
             quality: None,
+            unique_length: false,
             origin: Origin::Torrent {
                 provider: pack.provider.clone(),
                 index: file.torrent_index(),
