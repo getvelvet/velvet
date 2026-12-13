@@ -155,11 +155,16 @@ impl Context {
             .flatten()
             .map(|idx| (hash.to_owned(), idx))
             .collect();
-        let facts = state.db.release_facts(&keys).await.ok()?;
+        let facts = evidence::file_facts(state, &keys).await.ok()?;
         let fact = keys
             .iter()
             .filter_map(|key| facts.get(key))
-            .filter(|f| f.size_bytes == i64::try_from(bytes).ok())
+            // A torrent index identifies the file without a reported
+            // length. Synthetic episode and whole-torrent keys never do.
+            .filter(|f| match f.size_bytes {
+                Some(n) => u64::try_from(n).ok() == Some(bytes),
+                None => f.file_idx >= 0,
+            })
             .max_by_key(|f| (f.height.unwrap_or(0) > 0, f.probed_at));
         let signals = velvet_ranker::CandidateSignals {
             truth: fact.map(|f| preflight::truth_from_facts(f, &self.langs, self.kind, true)),

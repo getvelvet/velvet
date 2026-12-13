@@ -3652,6 +3652,7 @@ dependencies = [
  "axum",
  "chrono",
  "crc32fast",
+ "data-encoding",
  "flate2",
  "futures",
  "getrandom 0.4.3",

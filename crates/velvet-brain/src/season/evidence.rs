@@ -1,6 +1,6 @@
 //! Assess the inventory on this screen with the same track reducer and
 //! feasibility kernel as ordinary playback. A network failure is not a veto.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use velvet_db::{ReleaseFactsRow, ReleaseOutcomeRow};
 use velvet_proto::pins::{PinFile, PinFileState};
@@ -11,6 +11,52 @@ use velvet_ranker::{
 
 use super::{Context, Quality, inventory::Pack, mapping::Mapping, scope::Target};
 use crate::{BrainState, preflight};
+
+/// Inventories use hexadecimal BTIHs. Historical probes keep the scraper's
+/// spelling, including lowercase base32. Fetch both spellings in one batch,
+/// resolving duplicates by the same timestamp as the database upsert.
+pub(super) async fn file_facts(
+    state: &BrainState,
+    keys: &[(String, i64)],
+) -> anyhow::Result<HashMap<(String, i64), ReleaseFactsRow>> {
+    let mut aliases = HashMap::new();
+    let mut expanded = Vec::new();
+    for (hash, index) in keys {
+        if hash.len() != 40 {
+            continue;
+        }
+        let alias = aliases.entry(hash.as_str()).or_insert_with(|| {
+            let mut bytes = [0; 20];
+            hex::decode_to_slice(hash, &mut bytes).ok()?;
+            Some(
+                data_encoding::BASE32_NOPAD
+                    .encode(&bytes)
+                    .to_ascii_lowercase(),
+            )
+        });
+        if let Some(alias) = alias {
+            expanded.push((alias.clone(), *index));
+        }
+    }
+    if expanded.is_empty() {
+        return state.db.release_facts(keys).await;
+    }
+    expanded.extend_from_slice(keys);
+    let mut facts = state.db.release_facts(&expanded).await?;
+    for key in keys {
+        let Some(Some(alias)) = aliases.get(key.0.as_str()) else {
+            continue;
+        };
+        if let Some(row) = facts.remove(&(alias.clone(), key.1))
+            && facts
+                .get(key)
+                .is_none_or(|prev| row.probed_at > prev.probed_at)
+        {
+            facts.insert(key.clone(), row);
+        }
+    }
+    Ok(facts)
+}
 
 #[derive(Default, Debug)]
 struct Fit {
@@ -123,7 +169,7 @@ pub(super) async fn assess(
     } else {
         HashSet::new()
     };
-    let facts = state.db.release_facts(&all).await?;
+    let facts = file_facts(state, &all).await?;
     let outcomes = if ctx.model.is_empty() {
         Default::default()
     } else {

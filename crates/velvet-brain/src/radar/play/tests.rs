@@ -173,43 +173,58 @@ async fn balanced_retries_keep_radar_quality_when_the_scraper_drops_the_file_ind
 
 #[tokio::test]
 async fn balanced_retries_replace_an_inference_with_a_file_bound_probe() {
-    let (_dir, state) = brain().await;
+    const BASE32: &str = "aeaqcaibaeaqcaibaeaqcaibaeaqcaib";
     let req = request(2);
-    let primary = source(2, A, "1080p");
-    let mut hint = crate::season::radar::test_hint(2, &primary);
-    let (before, _) = rank(&state, &req, vec![primary.clone()]).await;
-    hint.quality = tier(&before.candidates[0]);
-    assert_eq!(hint.quality.unwrap().height, 1080);
+    for (hash, known_size) in [(A, true), (A, false), (BASE32, true), (BASE32, false)] {
+        let (_dir, state) = brain().await;
+        let primary = source(2, hash, "1080p");
+        let mut hint = crate::season::radar::test_hint(2, &primary);
+        let (before, _) = rank(&state, &req, vec![primary.clone()]).await;
+        hint.quality = tier(&before.candidates[0]);
+        assert_eq!(hint.quality.unwrap().height, 1080);
 
-    // Radar inferred 1080p from the same release. A later interactive
-    // probe bound to the indexed file found a 2160p picture instead.
-    for (hash, height) in [(A, 2160), (B, 1080), (C, 2160)] {
-        let mut facts = disk(2).facts.unwrap();
-        facts.info_hash = hash.to_owned();
-        facts.file_idx = 2;
-        facts.height = Some(height);
-        facts.width = Some(if height == 2160 { 3840 } else { 1920 });
-        state.db.upsert_release_facts(&facts).await.unwrap();
-    }
-    for index in [Some(2), None] {
-        let mut row = primary.clone();
-        row.file_idx = index;
-        let (mut r, ctx) = rank(
-            &state,
-            &req,
-            vec![row, source(2, B, "1080p"), source(2, C, "2160p")],
-        )
-        .await;
-        r.candidates.sort_by_key(|c| c.id.clone());
-        let mut checked = hint.clone();
-        checked
-            .refresh_quality(&state, ctx.as_deref().unwrap(), &req)
+        publish_hint(&state, "fire", &Profile::everyone(), &req, hint).await;
+        // Radar inferred 1080p from the same release. A later interactive
+        // probe bound to the indexed file found a 2160p picture instead.
+        for (source_hash, height) in [(hash, 2160), (B, 1080), (C, 2160)] {
+            let mut facts = disk(2).facts.unwrap();
+            facts.info_hash = source_hash.to_owned();
+            if !known_size && source_hash == hash {
+                facts.size_bytes = None;
+            }
+            facts.file_idx = 2;
+            facts.height = Some(height);
+            facts.width = Some(if height == 2160 { 3840 } else { 1920 });
+            state.db.upsert_release_facts(&facts).await.unwrap();
+        }
+        for index in [Some(2), None] {
+            let mut row = primary.clone();
+            row.file_idx = index;
+            let (mut r, ctx) = rank(
+                &state,
+                &req,
+                vec![row, source(2, B, "1080p"), source(2, C, "2160p")],
+            )
             .await;
-        assert_eq!(checked.quality.unwrap().height, 2160);
-        r.auto_play = Some(r.candidates[0].clone());
-        choose(&mut r, Balanced, Some(&checked), None);
-        assert_eq!(r.auto_play.unwrap().info_hash.as_deref(), Some(A));
-        assert_eq!(r.auto_fallback_indices, Some(vec![2]));
+            r.candidates.sort_by_key(|c| c.id.clone());
+            r.auto_play = Some(r.candidates[0].clone());
+            apply(
+                &state,
+                Some(&Profile::everyone()),
+                &req,
+                &mut r,
+                ctx.as_deref(),
+                &[],
+                (false, false),
+            )
+            .await;
+            assert_eq!(r.auto_play.unwrap().info_hash.as_deref(), Some(hash));
+            assert_eq!(
+                r.auto_fallback_indices,
+                Some(vec![2]),
+                "{hash}, size={known_size}, index={index:?}"
+            );
+        }
     }
 }
 
@@ -528,6 +543,17 @@ pub(crate) async fn publish_episode(
     req: &StreamResolveRequest,
     file: &StreamCandidate,
 ) {
+    let hint = crate::season::radar::test_hint(req.episode.unwrap(), file);
+    publish_hint(state, room, profile, req, hint).await;
+}
+
+async fn publish_hint(
+    state: &BrainState,
+    room: &str,
+    profile: &Profile,
+    req: &StreamResolveRequest,
+    hint: crate::season::radar::Hint,
+) {
     use velvet_proto::radar::{Assessment, Confidence, Mode, Request, State};
 
     let (key, _) = state
@@ -553,7 +579,6 @@ pub(crate) async fn publish_episode(
         checked_at: chrono::Utc::now().timestamp(),
         ..Default::default()
     };
-    let hint = crate::season::radar::test_hint(req.episode.unwrap(), file);
     assert!(
         state
             .db
