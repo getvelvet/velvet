@@ -3057,6 +3057,28 @@ impl VelvetDb {
         Ok(out)
     }
 
+    /// Shared TMDb metadata needs the union of personal Up Next windows.
+    /// Resolve each viewer separately so another viewer's resume point, timer
+    /// stop or later completion can't change which season wins for this one.
+    pub async fn air_ledger_anchors(&self) -> Result<Vec<(u64, u16)>> {
+        // Reconcile a cancelled commit before enumerating personal histories.
+        if self.cache.publishing.load(AtomicOrdering::Acquire) {
+            let _conn = self.lock_conn().await?;
+        }
+        let viewers: Vec<_> = read(&self.cache.progress).viewers().cloned().collect();
+        let mut candidates = Vec::new();
+        for id in viewers {
+            candidates.extend(viewer::scope(id, self.watched_series_candidates()).await?);
+        }
+        candidates.sort_unstable_by_key(|&(id, season, at)| (std::cmp::Reverse(at), id, season));
+        let mut seen = HashSet::new();
+        Ok(candidates
+            .into_iter()
+            .map(|(id, season, _)| (id, season))
+            .filter(|anchor| seen.insert(*anchor))
+            .collect())
+    }
+
     pub async fn watched_series_candidates(&self) -> Result<Vec<(u64, u16, DateTime<Utc>)>> {
         let raw_groups = self.raw_continue_groups();
         let mut candidates = Vec::new();
@@ -5255,6 +5277,46 @@ mod tests {
             air_date: Some(format!("2026-10-{air_day:02}")),
             air_timestamp: Some(Utc.with_ymd_and_hms(2026, 10, air_day, 0, 0, 0).unwrap()),
         }
+    }
+
+    #[tokio::test]
+    async fn air_ledger_anchors_union_only_current_personal_winners() {
+        let (db, path) = test_db("cw-viewer-anchors").await;
+        for (id, media, season, day, watched) in [
+            (HOUSEHOLD_VIEWER, "series:42", 2, 1, true),
+            ("profile:sam", "series:42", 3, 2, true),
+            ("profile:sam", "anime:42", 1, 3, true),
+            ("viewer:alex", "tv:42", 4, 4, true),
+            ("profile:lee", "series:42", 1, 5, true),
+            ("profile:lee", "series:42", 5, 6, false),
+            ("profile:kim", "tv:42", 2, 7, true),
+        ] {
+            let row = episode_progress(
+                media,
+                MediaKind::Series,
+                season,
+                1,
+                if watched { 100.0 } else { 20.0 },
+                watched,
+                day,
+            );
+            viewer::scope(id.into(), db.upsert_watch_progress(&row))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.air_ledger_anchors().await.unwrap(),
+            [(42, 2), (42, 4), (42, 1)]
+        );
+        viewer::scope("profile:sam".into(), async {
+            assert_eq!(db.watched_series_candidates().await.unwrap().len(), 1);
+            db.remove_history("series:42").await.unwrap();
+            assert_eq!(db.air_ledger_anchors().await.unwrap(), [(42, 2), (42, 4)]);
+            assert!(db.watched_series_candidates().await.unwrap().is_empty());
+        })
+        .await;
+        assert_eq!(db.watched_series_candidates().await.unwrap()[0].1, 2);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

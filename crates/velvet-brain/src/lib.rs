@@ -1826,7 +1826,7 @@ impl BrainState {
             .clone();
         let season = state.anchor.season?;
         // A partially built ledger can still advance within the anchor season.
-        if !ledger.loaded.iter().any(|(s, _)| *s == season) {
+        if !ledger.has_episodes(season) {
             return None;
         }
         let watched = state

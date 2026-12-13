@@ -237,11 +237,13 @@ async fn hydrate_saved_items(state: &Arc<BrainState>, items: &mut [MediaItem]) {
         Err(_) => true,
     };
 
+    let viewer = velvet_db::viewer::current();
     if (has_remainder || timed_out)
-        && let Some(job_guard) = state.try_begin_job("hydrate:saved")
+        && let Some(job_guard) =
+            state.try_begin_job(&velvet_db::profiles::viewer_key(&viewer, "hydrate:saved"))
     {
         let bg_state = state.clone();
-        tokio::spawn(async move {
+        tokio::spawn(velvet_db::viewer::scope(viewer, async move {
             let _job_guard = job_guard;
             if let Ok(candidates) = bg_state.db.unhydrated_saved_candidates(48).await {
                 let wrestling = bg_state.wrestling_enabled();
@@ -252,7 +254,7 @@ async fn hydrate_saved_items(state: &Arc<BrainState>, items: &mut [MediaItem]) {
                     let _ = bg_state.hydrate_history_item(&id, kind, tmdb_id).await;
                 }
             }
-        });
+        }));
     }
 }
 
@@ -303,6 +305,70 @@ mod tests {
                 return event;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn saved_background_hydration_keeps_the_requesting_viewer_and_job_key() {
+        use velvet_db::viewer;
+        use velvet_proto::works::{EntityKind, WorkDomain, WorkRecord};
+
+        // Local works hydrate entirely from the database. Only the background
+        // pass can materialize the title beyond the synchronous page budget.
+        async fn save_work(state: &BrainState, title: &str) -> String {
+            let work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, title);
+            let id = state.db.create_work(&work).await.unwrap();
+            let media = format!("work:{id}");
+            state
+                .db
+                .set_saved(&media, MediaKind::Anime, title, Some(id), true)
+                .await
+                .unwrap();
+            media
+        }
+
+        let (_base, state, _root) = server(false).await;
+        let everyone = save_work(&state, "Everyone").await;
+        let _busy = state.try_begin_job("hydrate:saved").unwrap();
+        let key = velvet_db::profiles::viewer_key("profile:sam", "hydrate:saved");
+        let deferred = viewer::scope("profile:sam".into(), async {
+            for i in 0..=SAVED_SYNC_HYDRATE_LIMIT {
+                save_work(&state, &format!("Sam {i}")).await;
+            }
+            let (mut items, _) = state
+                .db
+                .saved_items("all", 1, SAVED_PAGE_SIZE)
+                .await
+                .unwrap();
+            let deferred = items[SAVED_SYNC_HYDRATE_LIMIT].id.clone();
+            hydrate_saved_items(&state, &mut items).await;
+            assert!(state.try_begin_job(&key).is_none());
+            deferred
+        })
+        .await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.try_begin_job(&key).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            state
+                .db
+                .get_catalog_item(&deferred)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            state
+                .db
+                .get_catalog_item(&everyone)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

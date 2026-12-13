@@ -1566,15 +1566,10 @@ async fn load_season_raw_dated(
         state,
         &season_cache_key(tmdb_id, season),
         season_ttl_secs,
-        |raw| episode_count == 0 || season_has_episode_count(raw, episode_count),
+        |raw| episode_count == 0 || air_episodes(raw, season, episode_count).is_ok(),
         state.tmdb_get_text(&path, &[("language", "en-US")]),
     )
     .await
-}
-
-fn season_has_episode_count(raw: &str, expected: u16) -> bool {
-    serde_json::from_str::<TmdbSeasonDetail>(raw)
-        .is_ok_and(|detail| detail.episodes.len() >= usize::from(expected))
 }
 
 pub(crate) const AIR_LEDGER_PREFIX: &str = "upnext:v1:";
@@ -1582,44 +1577,138 @@ pub const UP_NEXT_REFRESH_SECS: u64 = TMDB_TTL_LIVE_SECS;
 
 type AirEpisodes = Vec<(u16, Option<String>)>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// An updated summary can add or remove episodes. Count only distinct regular
+// episodes with the same numbering used by the detail screen.
+fn air_episodes(raw: &str, season: u16, count: u16) -> Result<AirEpisodes> {
+    let detail: TmdbSeasonDetail = serde_json::from_str(raw)?;
+    let mut episodes: Vec<_> = detail
+        .episodes
+        .into_iter()
+        .filter(|e| e.episode_number > 0 && e.season_number.unwrap_or(season) == season)
+        .map(|e| (e.episode_number, e.air_date))
+        .collect();
+    episodes.sort_unstable_by_key(|e| e.0);
+    if episodes.len() != usize::from(count) || episodes.windows(2).any(|w| w[0].0 == w[1].0) {
+        bail!("episode list disagrees with show summary for season {season}");
+    }
+    Ok(episodes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct SeasonSource {
+    count: u16,
+    updated_at: DateTime<Utc>,
+    live: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AirLedger {
     pub seasons: Vec<u16>,
     pub loaded: Vec<(u16, AirEpisodes)>,
+    // The show summary and each season have independent cache lifetimes.
+    // Older v1 entries only have the conservative minimum of those dates.
     pub live: bool,
     pub built_at: DateTime<Utc>,
+    #[serde(default)]
+    sources: BTreeMap<u16, SeasonSource>,
 }
 
 impl AirLedger {
     fn new(show: &TmdbShowSummary, raw: &str, built_at: DateTime<Utc>) -> Self {
-        let mut seasons: Vec<_> = show
+        let sources: BTreeMap<_, _> = show
             .seasons
             .iter()
-            .filter(|s| s.episode_count.unwrap_or(0) > 0)
-            .filter_map(|s| u16::try_from(s.season_number).ok().filter(|&s| s > 0))
+            .filter_map(|s| {
+                let season = u16::try_from(s.season_number).ok().filter(|&s| s > 0)?;
+                let count = s.episode_count.filter(|&n| n > 0)?;
+                Some((
+                    season,
+                    SeasonSource {
+                        count,
+                        updated_at: built_at,
+                        live: false,
+                    },
+                ))
+            })
             .collect();
-        seasons.sort_unstable();
-        seasons.dedup();
         Self {
-            seasons,
+            seasons: sources.keys().copied().collect(),
+            sources,
             loaded: Vec::new(),
             live: show_ttl_secs(raw) == TMDB_TTL_LIVE_SECS,
             built_at,
         }
     }
 
-    fn load(&mut self, season: u16, raw: &str) -> Result<()> {
-        let detail: TmdbSeasonDetail = serde_json::from_str(raw)?;
-        let mut episodes: Vec<_> = detail
-            .episodes
-            .into_iter()
-            .filter(|e| e.episode_number > 0)
-            .map(|e| (e.episode_number, e.air_date))
-            .collect();
-        episodes.sort_unstable_by_key(|e| e.0);
+    fn load(&mut self, season: u16, raw: &str, updated_at: DateTime<Utc>) -> Result<()> {
+        let source = self.sources.get_mut(&season).context("unknown season")?;
+        let episodes = air_episodes(raw, season, source.count)?;
+        source.updated_at = updated_at;
+        source.live = season_ttl_secs(raw) == TMDB_TTL_LIVE_SECS;
         self.loaded.push((season, episodes));
-        self.live |= season_ttl_secs(raw) == TMDB_TTL_LIVE_SECS;
         Ok(())
+    }
+
+    pub(crate) fn has_episodes(&self, season: u16) -> bool {
+        self.loaded
+            .iter()
+            .any(|(s, episodes)| *s == season && !episodes.is_empty())
+    }
+
+    /// Keep the newest complete page for each season still present in the
+    /// latest summary. Replace pages whole so corrections and removals stick.
+    fn merge(&mut self, other: &Self) {
+        if other.built_at > self.built_at {
+            let older = std::mem::replace(self, other.clone());
+            self.merge(&older);
+            return;
+        }
+        let mut pages: BTreeMap<_, _> = self.loaded.drain(..).collect();
+        for (season, episodes) in &other.loaded {
+            let Some(source) = self.sources.get_mut(season) else {
+                continue;
+            };
+            let previous = other.sources.get(season).copied().unwrap_or(SeasonSource {
+                count: u16::try_from(episodes.len()).unwrap_or_default(),
+                updated_at: other.built_at,
+                live: other.live,
+            });
+            if previous.count != source.count {
+                continue;
+            }
+            // A failed fetch's empty placeholder never beats a real page.
+            if let Some(page) = pages.get(season)
+                && (!page.is_empty(), source.updated_at)
+                    >= (!episodes.is_empty(), previous.updated_at)
+            {
+                continue;
+            }
+            pages.insert(*season, episodes.clone());
+            *source = previous;
+        }
+        self.loaded = pages.into_iter().collect();
+    }
+
+    fn fresh_at(&self, anchor: u16, now: DateTime<Utc>) -> bool {
+        let fresh = |updated_at, live| {
+            let ttl = if live {
+                TMDB_TTL_LIVE_SECS
+            } else {
+                TMDB_TTL_SETTLED_SECS
+            };
+            velvet_db::is_fresh(updated_at, now, ttl)
+        };
+        ledger_covers_at(self, anchor, now)
+            && fresh(self.built_at, self.live)
+            && self
+                .seasons_to_load(anchor)
+                .into_iter()
+                .flatten()
+                .all(|season| {
+                    self.sources
+                        .get(&season)
+                        .is_none_or(|s| fresh(s.updated_at, s.live))
+                })
     }
 
     fn seasons_to_load(&self, anchor: u16) -> [Option<u16>; 2] {
@@ -1652,10 +1741,13 @@ pub fn pick_up_next(
     watched_set: &HashSet<(u16, u16)>,
     today: NaiveDate,
 ) -> Option<UpNextPick> {
+    // Other viewers may have loaded distant seasons. They cannot bridge an
+    // uncached season or supply evidence that an undated episode has aired.
+    let window = ledger.seasons_to_load(anchor_season);
     let mut episodes = ledger
         .loaded
         .iter()
-        .filter(|(s, _)| *s > 0)
+        .filter(|(s, _)| window.contains(&Some(*s)))
         .flat_map(|(s, episodes)| {
             episodes
                 .iter()
@@ -1734,7 +1826,7 @@ fn title_watched(state: &BrainState, item: &MediaItem, today: NaiveDate) -> bool
     let Some(ledger) = ledgers.get(&tmdb_id) else {
         return false;
     };
-    if !ledger_covers(ledger, season) {
+    if !ledger.has_episodes(season) || !ledger_covers(ledger, season) {
         return false;
     }
     let watched: HashSet<(u16, u16)> = rows
@@ -1759,7 +1851,14 @@ pub(crate) fn ledger_covers_at(ledger: &AirLedger, anchor_season: u16, now: Date
         // otherwise watching a newly aired season triggers an immediate refresh once.
         return velvet_db::is_fresh(ledger.built_at, now, TMDB_TTL_LIVE_SECS);
     }
-    let has = |season| ledger.loaded.iter().any(|(s, _)| *s == season);
+    // An empty placeholder suppresses retries for the successor only. It
+    // cannot stand in for another viewer's actual anchor season.
+    let has = |season| {
+        ledger
+            .loaded
+            .iter()
+            .any(|(s, episodes)| *s == season && (season != anchor_season || !episodes.is_empty()))
+    };
     ledger
         .seasons_to_load(anchor_season)
         .into_iter()
@@ -1767,34 +1866,25 @@ pub(crate) fn ledger_covers_at(ledger: &AirLedger, anchor_season: u16, now: Date
         .all(has)
 }
 
-async fn store_air_ledger(
-    state: &BrainState,
-    tmdb_id: u64,
-    anchor: u16,
-    ledger: AirLedger,
-) -> Result<()> {
+async fn store_air_ledger(state: &BrainState, tmdb_id: u64, mut ledger: AirLedger) -> Result<()> {
     let _guard = state.air_ledger_write.lock().await;
-    let covered = state
-        .air_ledgers
-        .read()
-        .unwrap()
-        .get(&tmdb_id)
-        .is_some_and(|current| {
-            ledger_covers(current, anchor)
-                && (!ledger_covers(&ledger, anchor) || current.built_at > ledger.built_at)
-        });
-    if !covered {
-        state
-            .db
-            .kv_set(
-                &format!("{AIR_LEDGER_PREFIX}{tmdb_id}"),
-                &serde_json::to_string(&ledger)?,
-            )
-            .await?;
-        state.update_air_ledgers(|entries| {
-            entries.insert(tmdb_id, Arc::new(ledger));
-        });
+    let current = state.air_ledgers.read().unwrap().get(&tmdb_id).cloned();
+    if let Some(current) = current {
+        ledger.merge(&current);
+        if ledger == *current {
+            return Ok(());
+        }
     }
+    state
+        .db
+        .kv_set(
+            &format!("{AIR_LEDGER_PREFIX}{tmdb_id}"),
+            &serde_json::to_string(&ledger)?,
+        )
+        .await?;
+    state.update_air_ledgers(|entries| {
+        entries.insert(tmdb_id, Arc::new(ledger));
+    });
     Ok(())
 }
 
@@ -1820,26 +1910,18 @@ pub(crate) async fn ensure_air_ledger_from_cache(
     for season in ledger.seasons_to_load(anchor).into_iter().flatten() {
         let Ok(Some((raw, updated_at))) = state
             .db
-            .kv_get_with_updated_at(&format!("tmdb:tv:{tmdb_id}:s:{season}"))
+            .kv_get_with_updated_at(&season_cache_key(tmdb_id, season))
             .await
         else {
             break;
         };
-        // A newly announced cour makes the old season payload incomplete.
-        if !season_has_episode_count(&raw, show.episode_count(season))
-            || ledger.load(season, &raw).is_err()
-        {
+        if ledger.load(season, &raw, updated_at).is_err() {
             break;
         }
-        // A cache-only build cannot extend the freshness of its source data.
-        ledger.built_at = ledger.built_at.min(updated_at);
     }
-    if ledger.loaded.is_empty() && !ledger_covers(&ledger, anchor) {
-        return false;
-    }
-    store_air_ledger(state, tmdb_id, anchor, ledger)
-        .await
-        .is_ok()
+    let usable = !ledger.loaded.is_empty() || ledger_covers(&ledger, anchor);
+    // Even an incomplete window can retire seasons from an older summary.
+    store_air_ledger(state, tmdb_id, ledger).await.is_ok() && usable
 }
 
 pub(crate) fn progress_series_season(progress: &WatchProgress) -> Option<(u64, u16)> {
@@ -1852,7 +1934,7 @@ pub(crate) fn progress_series_season(progress: &WatchProgress) -> Option<(u64, u
 }
 
 pub async fn rebuild_air_ledger(state: &BrainState, tmdb_id: u64, anchor: u16) {
-    let job = format!("upnext:{tmdb_id}");
+    let job = format!("upnext:{tmdb_id}:{anchor}");
     // A disabled wrestling section never reaches TMDb, saved progress or not.
     if crate::wrestling::show_fetch_blocked(state.wrestling_enabled(), tmdb_id)
         || !state.has_secret("tmdb")
@@ -1868,7 +1950,7 @@ pub async fn rebuild_air_ledger(state: &BrainState, tmdb_id: u64, anchor: u16) {
 }
 
 async fn rebuild_air_ledger_inner(state: &BrainState, tmdb_id: u64, anchor: u16) -> Result<()> {
-    let (raw, mut built_at) = fetch_tmdb_cached_dated(
+    let (raw, built_at) = fetch_tmdb_cached_dated(
         state,
         &format!("tmdb:tv:{tmdb_id}"),
         &format!("/tv/{tmdb_id}"),
@@ -1881,25 +1963,22 @@ async fn rebuild_air_ledger_inner(state: &BrainState, tmdb_id: u64, anchor: u16)
     let [anchor_season, next_season] = ledger.seasons_to_load(anchor);
     if let Some(season) = anchor_season {
         let count = show.episode_count(season);
-        let (season_raw, season_updated_at) =
-            load_season_raw_dated(state, tmdb_id, season, count).await?;
-        built_at = built_at.min(season_updated_at);
-        if !season_has_episode_count(&season_raw, count) {
-            ledger.live = true;
+        if let Err(err) = load_season_raw_dated(state, tmdb_id, season, count)
+            .await
+            .and_then(|(raw, at)| ledger.load(season, &raw, at))
+        {
+            // A new summary still invalidates removed or resized seasons
+            // even when the replacement page isn't available yet.
+            store_air_ledger(state, tmdb_id, ledger).await?;
+            return Err(err);
         }
-        ledger.load(season, &season_raw)?;
     }
     if let Some(season) = next_season {
         let count = show.episode_count(season);
         match load_season_raw_dated(state, tmdb_id, season, count).await {
             Ok((season_raw, season_updated_at)) => {
-                built_at = built_at.min(season_updated_at);
-                if !season_has_episode_count(&season_raw, count) {
-                    ledger.live = true;
-                }
-                if let Err(err) = ledger.load(season, &season_raw) {
+                if let Err(err) = ledger.load(season, &season_raw, season_updated_at) {
                     tracing::debug!(tmdb_id, season, error = %err, "next season JSON parse failed");
-                    ledger.live = true;
                 }
             }
             Err(err) => {
@@ -1907,47 +1986,36 @@ async fn rebuild_air_ledger_inner(state: &BrainState, tmdb_id: u64, anchor: u16)
                 // and record an empty live placeholder so progress heartbeats don't retry-storm TMDb.
                 tracing::debug!(tmdb_id, season, error = %err, "next season fetch failed; keeping anchor season");
                 ledger.loaded.push((season, Vec::new()));
-                ledger.live = true;
+                if let Some(source) = ledger.sources.get_mut(&season) {
+                    source.live = true;
+                }
             }
         }
     }
-    ledger.built_at = built_at;
-    store_air_ledger(state, tmdb_id, anchor, ledger).await
+    store_air_ledger(state, tmdb_id, ledger).await
 }
 
 pub async fn refresh_up_next_index(state: &BrainState) {
     let Some(_job_guard) = state.try_begin_job("upnext:index") else {
         return;
     };
-    match state.db.watched_series_candidates().await {
+    match state.db.air_ledger_anchors().await {
         Ok(mut candidates) => {
             let now = Utc::now();
             // Saved wrestling progress is never indexed while the section is off.
             let wrestling = state.wrestling_enabled();
-            candidates.retain(|(tmdb_id, _, _)| {
-                !crate::wrestling::show_fetch_blocked(wrestling, *tmdb_id)
-            });
+            candidates
+                .retain(|(tmdb_id, _)| !crate::wrestling::show_fetch_blocked(wrestling, *tmdb_id));
             futures::stream::iter(candidates)
-                .for_each_concurrent(4, |(tmdb_id, anchor, _)| async move {
-                    let stale =
-                        state
-                            .air_ledgers
-                            .read()
-                            .unwrap()
-                            .get(&tmdb_id)
-                            .is_none_or(|ledger| {
-                                let ttl = if ledger.live {
-                                    TMDB_TTL_LIVE_SECS
-                                } else {
-                                    TMDB_TTL_SETTLED_SECS
-                                };
-                                !ledger_covers(ledger, anchor)
-                                    || !velvet_db::is_fresh(ledger.built_at, now, ttl)
-                            });
+                .for_each_concurrent(4, |(tmdb_id, anchor)| async move {
+                    let stale = state
+                        .air_ledgers
+                        .read()
+                        .unwrap()
+                        .get(&tmdb_id)
+                        .is_none_or(|ledger| !ledger.fresh_at(anchor, now));
                     if stale {
-                        if !state.air_ledger_covers(tmdb_id, anchor) {
-                            ensure_air_ledger_from_cache(state, tmdb_id, anchor).await;
-                        }
+                        ensure_air_ledger_from_cache(state, tmdb_id, anchor).await;
                         rebuild_air_ledger(state, tmdb_id, anchor).await;
                     }
                 })
@@ -2147,6 +2215,7 @@ mod tests {
                 loaded,
                 live: true,
                 built_at: Utc::now(),
+                sources: BTreeMap::new(),
             };
             let picked = pick_up_next(
                 &ledger,
@@ -2273,6 +2342,208 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn up_next_survives_another_viewers_season_open_restart_and_refresh() {
+        use velvet_db::viewer;
+
+        async fn next(state: &BrainState, id: &str) -> Option<(u16, u16)> {
+            let cards = viewer::scope(
+                id.into(),
+                state.db.continue_watching_items_with(|show| {
+                    state.resolve_up_next(show, Utc::now().date_naive())
+                }),
+            )
+            .await
+            .unwrap();
+            let card = cards.first()?;
+            let pick = card.up_next.as_ref().unwrap();
+            Some((pick.season, pick.episode))
+        }
+
+        let (state, dir) = test_state("cw-viewer-windows", None).await;
+        state
+            .db
+            .kv_set(
+                "tmdb:tv:9",
+                r#"{"status":"Ended","seasons":[
+            {"season_number":1,"episode_count":2},{"season_number":2,"episode_count":2},
+            {"season_number":3,"episode_count":2},{"season_number":4,"episode_count":2},
+            {"season_number":5,"episode_count":2}
+        ]}"#,
+            )
+            .await
+            .unwrap();
+        for season in [1, 2, 4, 5] {
+            state
+                .db
+                .kv_set(
+                    &season_cache_key(9, season),
+                    r#"{"episodes":[
+                {"episode_number":1,"air_date":"2020-01-01"},
+                {"episode_number":2,"air_date":"2020-01-02"}
+            ]}"#,
+                )
+                .await
+                .unwrap();
+        }
+        let sam = "profile:sam";
+        let alex = "profile:alex";
+        viewer::scope(
+            sam.into(),
+            state.upsert_progress(progress_at(1, 1, true, 100.0)),
+        )
+        .await
+        .unwrap();
+        assert!(viewer::scope(alex.into(), ensure_air_ledger_from_cache(&state, 9, 4)).await);
+        assert_eq!(next(&state, sam).await, Some((1, 2)));
+        assert_eq!(next(&state, alex).await, None);
+        viewer::scope(
+            alex.into(),
+            state.upsert_progress(progress_at(4, 1, true, 100.0)),
+        )
+        .await
+        .unwrap();
+
+        state.update_air_ledgers(|entries| entries.clear());
+        state.initialize().await.unwrap();
+        assert_eq!(next(&state, sam).await, Some((1, 2)));
+        assert_eq!(next(&state, alex).await, Some((4, 2)));
+
+        // The periodic worker runs outside a personal scope. Neither viewer
+        // is Everyone, and only metadata is shared after a cold refresh.
+        state.update_air_ledgers(|entries| entries.clear());
+        refresh_up_next_index(&state).await;
+        assert_eq!(next(&state, sam).await, Some((1, 2)));
+        assert_eq!(next(&state, alex).await, Some((4, 2)));
+        assert!(state.db.series_watch_progress(9).await.unwrap().is_empty());
+        viewer::scope(sam.into(), state.db.remove_history("series:9"))
+            .await
+            .unwrap();
+        refresh_up_next_index(&state).await;
+        assert_eq!(next(&state, sam).await, None);
+        assert_eq!(next(&state, alex).await, Some((4, 2)));
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn merging_windows_keeps_page_ages_and_cannot_jump_over_a_missing_season() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(2);
+        let show = r#"{"status":"Ended","seasons":[
+            {"season_number":1,"episode_count":2},{"season_number":2,"episode_count":1},
+            {"season_number":4,"episode_count":1}
+        ]}"#;
+        let mut first = AirLedger::new(&serde_json::from_str(show).unwrap(), show, old);
+        first
+            .load(
+                1,
+                r#"{"episodes":[{"episode_number":1},{"episode_number":2}]}"#,
+                old,
+            )
+            .unwrap();
+        let mut fourth = AirLedger::new(&serde_json::from_str(show).unwrap(), show, now);
+        fourth
+            .load(
+                4,
+                r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"}]}"#,
+                now,
+            )
+            .unwrap();
+        fourth.merge(&first);
+        for episode in [1, 2] {
+            assert_eq!(
+                pick_up_next(&fourth, 1, episode, &HashSet::new(), now.date_naive()),
+                None,
+                "season four cannot imply a missing date or become the successor"
+            );
+        }
+        first
+            .load(
+                2,
+                r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"}]}"#,
+                old,
+            )
+            .unwrap();
+        fourth.merge(&first);
+        assert!(ledger_covers(&fourth, 1));
+        assert!(!fourth.fresh_at(1, now));
+        assert!(fourth.fresh_at(4, now));
+        assert_eq!(
+            pick_up_next(&fourth, 1, 2, &HashSet::new(), now.date_naive())
+                .unwrap()
+                .season,
+            2
+        );
+    }
+
+    #[test]
+    fn late_ledger_writes_cannot_restore_superseded_dates_or_removed_episodes() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::hours(1);
+        let original = r#"{"seasons":[{"season_number":1,"episode_count":1},
+            {"season_number":2,"episode_count":1},{"season_number":3,"episode_count":2}]}"#;
+        let mut before = AirLedger::new(&serde_json::from_str(original).unwrap(), original, old);
+        let aired = r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"}]}"#;
+        before.load(1, aired, old).unwrap();
+        before.load(2, aired, old).unwrap();
+        let two = r#"{"episodes":[{"episode_number":1},{"episode_number":2}]}"#;
+        before.load(3, two, old).unwrap();
+        let updated = r#"{"seasons":[{"season_number":1,"episode_count":1},
+            {"season_number":3,"episode_count":1}]}"#;
+        let mut after = AirLedger::new(&serde_json::from_str(updated).unwrap(), updated, now);
+        after
+            .load(
+                1,
+                r#"{"episodes":[{"episode_number":1,"air_date":"2999-01-01"}]}"#,
+                now,
+            )
+            .unwrap();
+        assert!(after.load(3, two, old).is_err());
+        let expected = after.clone();
+        after.merge(&before);
+        assert_eq!(after, expected);
+        before.merge(&after);
+        assert_eq!(before, expected);
+        assert!(
+            air_episodes(
+                r#"{"episodes":[{"season_number":1,"episode_number":2}]}"#,
+                3,
+                1
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_failed_successor_fetch_keeps_real_episodes_from_a_legacy_ledger() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(2);
+        let legacy: AirLedger = serde_json::from_value(serde_json::json!({
+            "seasons":[1,2], "loaded":[[2,[[1,"2020-01-01"]]]],
+            "live":true, "built_at":old
+        }))
+        .unwrap();
+        let show = r#"{"seasons":[{"season_number":1,"episode_count":1},
+            {"season_number":2,"episode_count":1}]}"#;
+        let mut ledger = AirLedger::new(&serde_json::from_str(show).unwrap(), show, now);
+        ledger
+            .load(1, r#"{"episodes":[{"episode_number":1}]}"#, now)
+            .unwrap();
+        ledger.loaded.push((2, Vec::new()));
+        assert!(ledger_covers_at(&ledger, 1, now));
+        assert!(!ledger_covers_at(&ledger, 2, now));
+        ledger.merge(&legacy);
+        assert!(ledger.has_episodes(2));
+        assert!(!ledger.fresh_at(1, now));
+        assert_eq!(
+            pick_up_next(&ledger, 1, 1, &HashSet::new(), now.date_naive())
+                .unwrap()
+                .season,
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn a_larger_show_episode_count_refetches_even_a_fresh_settled_season() {
         let (state, dir) = test_state("cw-up-next-cour", None).await;
         let key = "tmdb:tv:9:s:1";
@@ -2295,7 +2566,7 @@ mod tests {
             &state,
             key,
             season_ttl_secs,
-            |raw| season_has_episode_count(raw, 2),
+            |raw| air_episodes(raw, 1, 2).is_ok(),
             async { Ok(refreshed.to_string()) },
         )
         .await
@@ -2309,7 +2580,7 @@ mod tests {
             &state,
             key,
             season_ttl_secs,
-            |raw| season_has_episode_count(raw, 2),
+            |raw| air_episodes(raw, 1, 2).is_ok(),
             async { panic!("complete cached season should be reused") },
         )
         .await
@@ -2928,6 +3199,7 @@ mod tests {
                 loaded: vec![(1, episodes)],
                 live: false,
                 built_at: Utc::now(),
+                sources: BTreeMap::new(),
             })
         };
         let aired = |e: u16| (e, Some("2020-01-01".to_string()));
