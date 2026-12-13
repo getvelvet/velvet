@@ -119,6 +119,94 @@ class ProtocolV2Test {
     }
 
     @Test
+    fun arrivalClearSupersedesAPreparedBookmarkButRespectsNewerWrites() {
+        val cache = EpisodeProgress()
+        val writes = ProgressRemovalGate()
+        val item = JSONObject("""{"id":"series:7","kind":"series","up_next":{"season":2,"episode":2}}""")
+        val rail = JSONObject().put("id", "newly_ready_tv").put("items", JSONArray().put(item))
+        val latest = JSONObject("""{"kind":"series","progress":{"season":1,"episode":5,"position_secs":800}}""")
+        val target = PlayContext.of("series:7", latest, 2, 2)
+        fun home(at: String) = cache.rememberArrivals(listOf(rail), at, writes)
+        fun position() = cache.apply(target).resumeSecs()
+
+        item.put("progress", JSONObject("""{"season":2,"episode":2,"position_secs":315,"last_played":"2026-11-01T10:00:00Z"}"""))
+        home("2026-11-01T11:00:00Z")
+        val prepared = cache.apply(target)
+        assertEquals(315.0, prepared.resumeSecs(), 0.0)
+        assertEquals(0.0, cache.apply(target.copy(episode = 3)).resumeSecs(), 0.0)
+        assertEquals(800.0, cache.apply(PlayContext.of("series:7", latest, null, null)).resumeSecs(), 0.0)
+
+        val local = JSONObject("""{"season":2,"episode":2,"position_secs":450,"last_played":"2026-11-01T12:00:00Z"}""")
+        cache.remember(target, local)
+        home("2026-11-01T11:00:00Z")
+        assertEquals(450.0, position(), 0.0)
+        item.put("progress", JSONObject.NULL)
+        home("2026-11-01T11:00:00Z")
+        assertEquals(450.0, position(), 0.0)
+        writes.onProgressStarted("show:7", local)
+        home("2026-11-01T13:00:00Z")
+        assertEquals(450.0, position(), 0.0)
+        writes.onProgressFinished("show:7", local)
+        writes.onProgressStarted("show:7", latest.getJSONObject("progress"))
+        home("2026-11-01T14:00:00Z")
+        assertEquals(0.0, cache.apply(prepared).resumeSecs(), 0.0)
+        cache.remember(7, 2, 2, local)
+        assertEquals(0.0, position(), 0.0)
+        assertEquals(800.0, cache.apply(PlayContext.of("series:7", latest, null, null)).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun arrivalFollowsTheBoundWorkNotTheSpineIndexOrTmdbAlias() {
+        val cache = EpisodeProgress()
+        val rail = JSONObject(
+            """{"id":"newly_ready_anime","items":[
+               {"id":"al:70001","work_id":72,"ids":{"tmdb":7},"kind":"anime","up_next":{"season":1,"episode":2},
+                "progress":{"season":1,"episode":2,"position_secs":315}},
+               {"id":"work:71","work_id":71,"ids":{"tmdb":7},"kind":"anime","up_next":{"season":1,"episode":2},
+                "progress":{"season":1,"episode":2,"position_secs":510}}]}""",
+        )
+        cache.rememberArrivals(listOf(rail), null, ProgressRemovalGate())
+        val detail = WorkDetailAdapter.toSeriesDetailJson(
+            JSONObject("""{"work_id":71,"spine":[{"work_id":71},{"work_id":72,"media_id":"al:70001"}]}"""),
+        )
+        val card = JSONObject("""{"id":"al:70001","work_id":72,"ids":{"tmdb":7},"kind":"anime"}""")
+        val base = PlayContext.of("al:70001", card, 1, 2)
+        assertEquals(0.0, cache.apply(base.copy(season = 2)).resumeSecs(), 0.0)
+        val part = cache.apply(WorkDetailAdapter.bindSpinePart(base, detail))
+        assertEquals(2, part.season)
+        assertEquals(315.0, part.resumeSecs(), 0.0)
+        assertEquals(1, part.resolveRequest("tv").getInt("season"))
+        val first = WorkDetailAdapter.bindSpinePart(base, detail, seasonIsSpineIndex = true)
+        assertEquals(510.0, cache.apply(first).resumeSecs(), 0.0)
+        assertEquals(0.0, cache.apply(PlayContext.of("anime:7", null, 1, 2)).resumeSecs(), 0.0)
+        val sequel = cache.apply(base)
+        cache.forgetWork("work:71", 71L)
+        val other = WorkDetailAdapter.bindSpinePart(sequel, detail, seasonIsSpineIndex = true)
+        assertEquals(0.0, cache.apply(other).resumeSecs(), 0.0)
+        assertEquals(315.0, cache.apply(base).resumeSecs(), 0.0)
+        // A native arrival without work_id still binds after spine resolution and clears once work_id is known.
+        val unlinked = EpisodeProgress()
+        val pendingRail = JSONObject(
+            """{"id":"newly_ready_anime","items":[
+               {"id":"al:70001","ids":{"tmdb":7},"kind":"anime","up_next":{"season":1,"episode":2},
+                "progress":{"season":1,"episode":2,"position_secs":315,"last_played":"2026-11-01T10:00:00Z"}}]}""",
+        )
+        unlinked.rememberArrivals(listOf(pendingRail), "2026-11-01T10:05:00Z", ProgressRemovalGate())
+        val boundPart = unlinked.apply(WorkDetailAdapter.bindSpinePart(base, detail))
+        assertEquals(315.0, boundPart.resumeSecs(), 0.0)
+        val clearedRail = JSONObject(
+            """{"id":"newly_ready_anime","items":[
+               {"id":"al:70001","work_id":72,"ids":{"tmdb":7},"kind":"anime","up_next":{"season":1,"episode":2},
+                "progress":null}]}""",
+        )
+        unlinked.rememberArrivals(listOf(clearedRail), "2026-11-01T11:00:00Z", ProgressRemovalGate())
+        assertEquals(0.0, unlinked.apply(boundPart).resumeSecs(), 0.0)
+        assertEquals(0.0, unlinked.apply(PlayContext.of("al:70001", null, 1, 2)).resumeSecs(), 0.0)
+        cache.clear()
+        assertEquals(0.0, cache.apply(base).resumeSecs(), 0.0)
+    }
+
+    @Test
     fun parsesPlaybackPlay() {
         assertEquals(EngineCommand.PlaybackPlay, parse("""{"cmd":"playback_play"}"""))
     }

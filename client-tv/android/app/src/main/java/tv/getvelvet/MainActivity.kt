@@ -2468,12 +2468,21 @@ class MainActivity :
         this.home = home
         val rails = home.optJSONArray("rails")?.objects().orEmpty()
         val items = rails.flatMap { it.optJSONArray("items")?.objects().orEmpty() }
+        if (!cached) episodeProgress.rememberArrivals(rails, home.str("generated_at"), progressGate)
         // Continue Watching comes first and carries progress; later duplicates must not erase it.
         mediaIndex.clear()
         for (item in items + searchResults?.second?.objects().orEmpty() + browsedItems.values) {
             val id = item.str("id") ?: continue
             val known = mediaIndex[id]
-            if (known == null || (known.isNull("progress") && !item.isNull("progress"))) mediaIndex[id] = item
+            if (known == null || (known.isNull("progress") && !item.isNull("progress"))) {
+                mediaIndex[id] = item
+            } else if (known.longOrNull("work_id")?.takeIf { it > 0L } == null &&
+                item.longOrNull("work_id")?.takeIf { it > 0L } != null &&
+                MediaIds.isNativeWork(id)
+            ) {
+                // A duplicate arrival can supply the part's identity without replacing Continue Watching.
+                known.put("work_id", item.get("work_id"))
+            }
         }
         // Retry discovery when the home catalog refreshes.
         if (!cached && !discoveryLoaded) loadDiscovery()
@@ -2944,7 +2953,14 @@ class MainActivity :
         val tmdbId = if (MediaIds.isNativeWork(event.mediaId)) null else MediaRef.parse(event.mediaId).tmdbId
         val kind = event.kind ?: if (MediaIds.isNativeWork(event.mediaId)) "anime" else "series"
         responses.invalidate(ResponseCache.titleTag(kind, tmdbId, event.mediaId))
-        if (event.scope == "season") episodeProgress.forget(tmdbId)
+        if (event.scope == "season") {
+            if (MediaIds.isNativeWork(event.mediaId)) {
+                val workId = event.workId ?: MediaIds.lookup(mediaIndex, event.mediaId)?.longOrNull("work_id")
+                episodeProgress.forgetWork(event.mediaId, workId)
+            } else {
+                episodeProgress.forget(tmdbId)
+            }
+        }
         val snapshot = playback.snapshot()
         if (snapshot.mode == VelvetPlaybackController.Mode.MEDIA) return
         brain.refreshHome()
@@ -3299,11 +3315,11 @@ class MainActivity :
                             .put("season", targetSeason)
                             .put("episode", targetEpisode),
                     )
-                    return bound.copy(item = updated)
+                    return episodeProgress.apply(bound.copy(item = updated))
                 }
             }
         }
-        return bound
+        return episodeProgress.apply(bound)
     }
 
     private fun workTitles(requestedId: String, body: JSONObject): Set<String>? {
@@ -3708,7 +3724,7 @@ class MainActivity :
         brain.postMarkWatched(wireCommand, wireCommand.workId) { result ->
             if (generation != historyGeneration) return@postMarkWatched
             result.onSuccess {
-                applyLocalMark(command)
+                applyLocalMark(command, wireCommand)
                 engine?.setHistoryActionJson(EnginePayloads.markWatchedResult(command, ok = true))
             }.onFailure { err ->
                 Log.w(TAG, "Mark watched (${command.scope}) failed for ${command.mediaId}: ${err.message}")
@@ -3776,7 +3792,7 @@ class MainActivity :
     }
 
     /** Local indexes follow a confirmed mark so a later Play / Resume never sees stale progress. */
-    private fun applyLocalMark(command: EngineCommand.MarkWatched) {
+    private fun applyLocalMark(command: EngineCommand.MarkWatched, wire: EngineCommand.MarkWatched) {
         val echo = JSONObject()
             .put("percent", if (command.watched) 100.0 else 0.0)
             .put("position_secs", 0.0)
@@ -3789,6 +3805,10 @@ class MainActivity :
                 echo.put("season", command.season).put("episode", command.episode)
                 episodeProgress.remember(tmdbId, command.season, command.episode, echo)
                 if (MediaIds.isNativeWork(command.mediaId) && command.season != null) {
+                    if (wire.episode != null) {
+                        val report = JSONObject(echo.toString()).put("season", 1)
+                        episodeProgress.rememberWork(wire.mediaId, wire.workId, wire.episode, report)
+                    }
                     workSeasonEpisodesCache[command.mediaId to command.season]
                         ?.objects()
                         ?.firstOrNull { it.optInt("episode", -1) == command.episode }
@@ -3796,7 +3816,8 @@ class MainActivity :
                 }
             }
             // The Brain just rewrote the whole season; its next answer is the truth.
-            else -> episodeProgress.forget(tmdbId)
+            else -> if (MediaIds.isNativeWork(wire.mediaId)) episodeProgress.forgetWork(wire.mediaId, wire.workId)
+                else episodeProgress.forget(tmdbId)
         }
         responses.invalidate(ResponseCache.titleTag(command.kind, tmdbId, command.mediaId))
     }
@@ -4388,7 +4409,8 @@ class MainActivity :
             showNotice("That source is no longer available")
             return
         }
-        val context = resolved?.context?.takeIf { candidate != null } ?: playback.session?.context
+        val context = resolved?.context?.takeIf { candidate != null }?.let(episodeProgress::apply)
+            ?: playback.session?.context
         val initialStart = resolved?.initialStartSecs?.takeIf { candidate != null }
         if (initialStart != null) sources = resolved.copy(initialStartSecs = null)
         cancelPending(closeEnginePicker = false)
@@ -6096,10 +6118,10 @@ class MainActivity :
         // Now, and again once the brain has it: an answer fetched in between may predate it.
         val title = ResponseCache.titleTag(context.effectiveWireKind, tmdbId, context.effectiveWireMediaId)
         val canonicalKey = MediaIds.canonicalTitleKey(context.effectiveWireMediaId, tmdbId)
-        progressGate.onProgressStarted(canonicalKey)
+        progressGate.onProgressStarted(canonicalKey, report)
         brain.postProgress(
             fenced,
-            onFinally = { progressGate.onProgressFinished(canonicalKey) },
+            onFinally = { progressGate.onProgressFinished(canonicalKey, report) },
         ) { ack ->
             responses.invalidate(title)
             if (ack.superseded) {
@@ -6162,7 +6184,7 @@ class MainActivity :
                 ?.put("progress", localEcho)
         }
         val tmdbId = EpisodeProgress.tmdbIdOf(context)
-        episodeProgress.remember(tmdbId, context.season, context.episode, report)
+        episodeProgress.remember(context, report)
         responses.invalidate(ResponseCache.titleTag(context.effectiveWireKind, tmdbId, context.effectiveWireMediaId))
     }
 

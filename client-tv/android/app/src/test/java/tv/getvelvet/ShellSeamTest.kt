@@ -2367,6 +2367,99 @@ class ShellSeamTest {
         assertTrue(engine.resumePrompts.isEmpty())
     }
 
+    private fun showArrivals(cleared: Boolean = false) {
+        val bookmark = if (cleared) "null" else """{"season":2,"episode":2,"position_secs":315,"duration_secs":1200}"""
+        val home = """{"rails":[
+            {"id":"continue-tv","items":[{"id":"series:7","kind":"series","title":"The Show",
+             "progress":{"season":1,"episode":5,"position_secs":800,"duration_secs":1200}}]},
+            {"id":"newly_ready_tv","items":[
+             {"id":"series:7","kind":"series","title":"The Show","up_next":{"season":2,"episode":2},"progress":$bookmark},
+             {"id":"series:7","kind":"series","title":"The Show","up_next":{"season":2,"episode":3},"progress":null}]}
+        ]}"""
+        activity.onHome(home, JSONObject(home), false)
+        resolveReply = ::playableResolve
+        series7Reply = { json("{}") }
+    }
+
+    @Test
+    fun newlyReadyResumesItsOwnEpisodeBeforeAnySeriesRead() {
+        showArrivals()
+        command("""{"cmd":"play_media","media_id":"series:7","season":2,"episode":2}""")
+        val cue = engine.resumePrompts.single()
+        assertEquals(315.0, cue.getDouble("position_secs"), 0.0)
+        assertEquals(2, cue.getInt("season"))
+        assertEquals(2, cue.getInt("episode"))
+        assertFalse(saw("GET /api/v1/series/7"))
+        command("""{"cmd":"play_media","media_id":"series:7","season":2,"episode":2,"resume_confirmed":true}""")
+        await("arrival playing") { playback.session != null }
+        val resolve = resolveBodies().single()
+        assertEquals(2, resolve.getInt("season"))
+        assertEquals(2, resolve.getInt("episode"))
+        assertEquals(315.0, playback.snapshot().positionSecs, 0.5)
+    }
+
+    @Test
+    fun refreshedArrivalClearWinsOverAPreparedResolveAndLeavesContinueWatchingAlone() {
+        showArrivals()
+        command("""{"cmd":"prepare_play","media_id":"series:7","season":2,"episode":2}""")
+        await("arrival prepared") { activity.hasPreparedPlay }
+        showArrivals(cleared = true)
+        command("""{"cmd":"play_media","media_id":"series:7","season":2,"episode":2}""")
+        await("cleared episode playing") { playback.session != null }
+        assertTrue(engine.resumePrompts.isEmpty())
+        assertEquals(0.0, playback.snapshot().positionSecs, 0.0)
+        assertEquals(1, resolveBodies().size)
+
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":5}""")
+        assertEquals(800.0, engine.resumePrompts.single().getDouble("position_secs"), 0.0)
+    }
+
+    @Test
+    fun unstartedArrivalDoesNotBorrowAnotherEpisodesBookmark() {
+        showArrivals()
+        command("""{"cmd":"play_media","media_id":"series:7","season":2,"episode":3}""")
+        await("unstarted arrival playing") { playback.session != null }
+        assertEquals(3, resolveBodies().single().getInt("episode"))
+        assertTrue(engine.resumePrompts.isEmpty())
+        assertEquals(0.0, playback.snapshot().positionSecs, 0.0)
+    }
+
+    @Test
+    fun newlyReadyAnimeUsesTheMonitoredWorkEvenWithTheSameTmdbAlias() {
+        val home = """{"rails":[
+            {"id":"continue-anime","items":[
+             {"id":"al:70001","kind":"anime","work_id":72,"ids":{"tmdb":7},"progress":{"season":1,"episode":5,"position_secs":800}},
+             {"id":"work:71","kind":"anime","work_id":71,"ids":{"tmdb":7},"progress":{"season":1,"episode":2,"position_secs":510}}]},
+            {"id":"newly_ready_anime","items":[
+             {"id":"al:70001","kind":"anime","work_id":72,"ids":{"tmdb":7},"up_next":{"season":1,"episode":2},
+              "progress":{"season":1,"episode":2,"position_secs":315}}]}
+        ]}"""
+        activity.onHome(home, JSONObject(home), false)
+        resolveReply = ::playableResolve
+        command("""{"cmd":"play_media","media_id":"al:70001","season":1,"episode":2,"resume_confirmed":true}""")
+        await("arrival work playing") { playback.session != null }
+        val resolve = resolveBodies().single()
+        assertEquals("al:70001", resolve.getString("media_id"))
+        assertEquals(72L, resolve.getLong("work_id"))
+        assertEquals(1, resolve.getInt("season"))
+        assertEquals(2, resolve.getInt("unit"))
+        assertEquals(315.0, playback.snapshot().positionSecs, 0.5)
+        command("""{"cmd":"play_media","media_id":"work:71","season":1,"episode":2}""")
+        assertEquals(510.0, engine.resumePrompts.single().getDouble("position_secs"), 0.0)
+    }
+
+    @Test
+    fun switchingViewersDropsNewlyReadyBookmarks() {
+        withProfiles()
+        showArrivals()
+        selectProfile("profile:a", "profile:b")
+        awaitViewer("profile:b")
+        command("""{"cmd":"play_media","media_id":"series:7","season":2,"episode":2}""")
+        await("other viewer starts fresh") { playback.session != null }
+        assertTrue(engine.resumePrompts.none { it.has("position_secs") })
+        assertEquals(0.0, playback.snapshot().positionSecs, 0.0)
+    }
+
     @Test
     fun startFromBeginningProtectsPriorBookmarkForTwoMinutes() {
         val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[

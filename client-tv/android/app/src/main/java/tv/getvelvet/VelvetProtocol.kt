@@ -8,6 +8,8 @@ import java.net.InetAddress
 import java.time.Instant
 import java.time.format.DateTimeParseException
 import java.time.temporal.ChronoUnit
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -1851,11 +1853,87 @@ data class PlayContext(
 }
 
 /**
- * Per-episode progress from series and season responses. A `MediaItem` only carries the show's
- * latest episode, so resuming any other part-watched episode needs this. Main thread only.
+ * A title can have several bookmarks even though the shell indexes just one MediaItem.
+ * Main thread only. Native works use the part's own wire identity and season 1.
  */
 class EpisodeProgress {
-    private val byEpisode = HashMap<Triple<Long, Int, Int>, JSONObject>()
+    private data class Key(val title: String, val season: Int, val episode: Int)
+    private data class Bookmark(val progress: JSONObject?, val at: Instant)
+    private val byEpisode = HashMap<Key, Bookmark>()
+    // Links a native media_id (e.g. "al:70001") to its canonical "work:<id>" once known.
+    private val nativeWorkByMedia = HashMap<String, String>()
+
+    private fun workTitles(mediaId: String, workId: Long?, recordAlias: Boolean = false): List<String> {
+        val canonical = workId?.takeIf { it > 0L }?.let { "work:$it" } ?: nativeWorkByMedia[mediaId]
+        if (canonical == null) return listOf(mediaId)
+        if (recordAlias && mediaId != canonical) nativeWorkByMedia[mediaId] = canonical
+        val titles = LinkedHashSet<String>(3)
+        titles += canonical
+        titles += mediaId
+        for ((alias, mapped) in nativeWorkByMedia) {
+            if (mapped == canonical) titles += alias
+        }
+        return titles.toList()
+    }
+
+    private fun keys(context: PlayContext, recordAlias: Boolean = false): List<Key> {
+        if (context.effectiveWireKind == "movie") return emptyList()
+        val (season, episode) = ProgressReports.wireUnit(context)
+        if (season == null || episode == null) return emptyList()
+        val titles = if (context.isNativeWork) {
+            // An unbound spine index cannot identify a different work.
+            if (context.season != 1 && context.wireMediaId == null && context.wireWorkId == null) return emptyList()
+            workTitles(context.effectiveWireMediaId, context.effectiveWireWorkId, recordAlias)
+        } else {
+            listOf(ResponseCache.showTag(tmdbIdOf(context) ?: return emptyList()))
+        }
+        return titles.map { Key(it, season, episode) }
+    }
+
+    private fun latest(keys: List<Key>): Bookmark? {
+        var best: Bookmark? = null
+        for (key in keys) {
+            val candidate = byEpisode[key] ?: continue
+            if (best == null ||
+                candidate.at.isAfter(best.at) ||
+                (candidate.at == best.at && candidate.progress == null && best.progress != null)
+            ) {
+                best = candidate
+            }
+        }
+        return best
+    }
+
+    /** Only a live arrival answers the exact unit in up_next, including an explicit clear. */
+    fun rememberArrivals(rails: List<JSONObject>, generatedAt: String?, writes: ProgressRemovalGate) {
+        val snapshot = parseTime(generatedAt)
+        for (rail in rails) {
+            val railId = rail.str("id")
+            if (railId != "newly_ready_tv" && railId != "newly_ready_anime") continue
+            for (item in rail.optJSONArray("items")?.objects().orEmpty()) {
+                val id = item.str("id") ?: continue
+                val next = item.optJSONObject("up_next") ?: continue
+                val season = next.intOrNull("season")?.takeIf { it >= 0 } ?: continue
+                val episode = next.intOrNull("episode")?.takeIf { it > 0 } ?: continue
+                val keys = keys(PlayContext.of(id, item, season, episode), recordAlias = true)
+                if (keys.isEmpty() || keys.first().season != season || !item.has("progress")) continue
+                if (keys.any { byEpisode[it]?.progress?.let(writes::isPending) == true }) continue
+                val known = latest(keys)
+                val progress = item.optJSONObject("progress")
+                if (progress != null) {
+                    if (progress.intOrNull("season") != season || progress.intOrNull("episode") != episode) continue
+                    remember(keys, progress)
+                } else if (item.isNull("progress")) {
+                    // Retain the clear so a prepared resolve or cached season can't put it back.
+                    val previous = known?.at ?: Instant.EPOCH
+                    if (snapshot == null || !snapshot.isBefore(previous)) {
+                        val cleared = Bookmark(null, snapshot ?: previous)
+                        for (key in keys) byEpisode[key] = cleared
+                    }
+                }
+            }
+        }
+    }
 
     /** Takes a `SeriesDetailResponse.episodes` or `SeasonEpisodesResponse.episodes` array. */
     fun rememberAll(tmdbId: Long, episodes: JSONArray?) {
@@ -1868,38 +1946,66 @@ class EpisodeProgress {
     /** A report this TV just made may be newer than what the brain has answered with. */
     fun remember(tmdbId: Long?, season: Int?, episode: Int?, progress: JSONObject) {
         if (tmdbId == null || season == null || episode == null) return
-        val key = Triple(tmdbId, season, episode)
-        val known = byEpisode[key]
-        if (known == null || !playedAt(progress).isBefore(playedAt(known))) byEpisode[key] = progress
+        remember(listOf(Key(ResponseCache.showTag(tmdbId), season, episode)), progress)
+    }
+
+    fun remember(context: PlayContext, progress: JSONObject) {
+        val keys = keys(context, recordAlias = true)
+        if (keys.isNotEmpty()) remember(keys, progress)
+    }
+
+    fun rememberWork(mediaId: String, workId: Long?, episode: Int, progress: JSONObject) {
+        remember(workTitles(mediaId, workId, recordAlias = true).map { Key(it, 1, episode) }, progress)
+    }
+
+    private fun remember(keys: List<Key>, progress: JSONObject) {
+        val at = playedAt(progress)
+        val known = latest(keys)
+        if (known == null || !at.isBefore(known.at)) {
+            val entry = Bookmark(progress, at)
+            for (key in keys) byEpisode[key] = entry
+        }
     }
 
     /** The context with this episode's own progress, so [PlayContext.resumeSecs] can see it. */
     fun apply(context: PlayContext): PlayContext {
-        if (context.kind == "movie") return context
-        val tmdbId = tmdbIdOf(context) ?: return context
+        val known = latest(keys(context)) ?: return context
         val season = context.season ?: return context
-        val episode = context.episode ?: return context
-        val known = byEpisode[Triple(tmdbId, season, episode)] ?: return context
         val current = context.item?.optJSONObject("progress")?.takeIf {
-            it.intOrNull("season") == season && it.intOrNull("episode") == episode
+            it.intOrNull("season") == season && it.intOrNull("episode") == context.episode
         }
-        if (current != null && playedAt(current).isAfter(playedAt(known))) return context
+        if (current === known.progress || (current != null && playedAt(current).isAfter(known.at))) return context
+        val progress = known.progress?.let {
+            if (context.isNativeWork && season != 1) JSONObject(it.toString()).put("season", season) else it
+        }
         val item = context.item?.let { JSONObject(it.toString()) } ?: JSONObject()
-        return context.copy(item = item.put("progress", known))
+        if (progress != null) item.put("progress", progress) else item.remove("progress")
+        return context.copy(item = item)
     }
 
     /** Purges all cached per-episode progress for a show. */
     fun forget(tmdbId: Long?) {
         if (tmdbId == null) return
-        byEpisode.keys.removeAll { it.first == tmdbId }
+        val title = ResponseCache.showTag(tmdbId)
+        byEpisode.keys.removeAll { it.title == title }
     }
 
-    fun clear() = byEpisode.clear()
+    fun forgetWork(mediaId: String, workId: Long?) {
+        val titles = workTitles(mediaId, workId).toSet()
+        byEpisode.keys.removeAll { it.title in titles }
+    }
 
-    private fun playedAt(progress: JSONObject): Instant = try {
-        progress.str("last_played")?.let { Instant.parse(it) } ?: Instant.EPOCH
+    fun clear() {
+        byEpisode.clear()
+        nativeWorkByMedia.clear()
+    }
+
+    private fun playedAt(progress: JSONObject): Instant = parseTime(progress.str("last_played")) ?: Instant.EPOCH
+
+    private fun parseTime(value: String?): Instant? = try {
+        value?.let { Instant.parse(it) }
     } catch (_: DateTimeParseException) {
-        Instant.EPOCH
+        null
     }
 
     companion object {
@@ -1988,7 +2094,10 @@ object LocalHistoryCleaner {
                 item.remove("up_next")
             }
         }
-        if (target.kind != "movie") {
+        if (MediaIds.isNativeWork(mediaId)) {
+            val item = mediaIndex[mediaId] ?: browsedItems[mediaId]
+            episodeProgress.forgetWork(mediaId, item?.longOrNull("work_id"))
+        } else if (target.kind != "movie") {
             episodeProgress.forget(target.tmdbId)
         }
         responses.invalidate(target.titleTag)
@@ -2021,7 +2130,13 @@ object LocalHistoryCleaner {
             for (item in searchItems) {
                 if (matchesItem(null, item, target)) item.put("progress", latestProgress)
             }
-            if (target.kind != "movie") {
+            if (MediaIds.isNativeWork(mediaId)) {
+                val item = mediaIndex[mediaId] ?: browsedItems[mediaId]
+                val ep = latestProgress.intOrNull("episode")
+                if (target.kind != "movie" && ep != null) {
+                    episodeProgress.rememberWork(mediaId, item?.longOrNull("work_id"), ep, latestProgress)
+                }
+            } else if (target.kind != "movie") {
                 episodeProgress.remember(
                     target.tmdbId,
                     latestProgress.intOrNull("season"),
@@ -2047,14 +2162,21 @@ object LocalHistoryCleaner {
  */
 class ProgressRemovalGate {
     private val inFlightCounts = HashMap<String, Int>()
+    // The same report object is echoed into EpisodeProgress before it is posted. A write to
+    // one episode must not hide a fresh clear for a different episode of the same show.
+    private val pendingReports = Collections.newSetFromMap(IdentityHashMap<JSONObject, Boolean>())
     private val pendingRemovals = HashMap<String, ArrayDeque<() -> Unit>>()
     private val pendingAllWaiters = ArrayDeque<() -> Unit>()
 
-    fun onProgressStarted(canonicalKey: String) {
+    fun isPending(report: JSONObject): Boolean = report in pendingReports
+
+    fun onProgressStarted(canonicalKey: String, report: JSONObject? = null) {
+        if (report != null) pendingReports.add(report)
         inFlightCounts[canonicalKey] = (inFlightCounts[canonicalKey] ?: 0) + 1
     }
 
-    fun onProgressFinished(canonicalKey: String) {
+    fun onProgressFinished(canonicalKey: String, report: JSONObject? = null) {
+        if (report != null) pendingReports.remove(report)
         val current = inFlightCounts[canonicalKey] ?: return
         if (current <= 1) {
             inFlightCounts.remove(canonicalKey)
@@ -2103,6 +2225,7 @@ class ProgressRemovalGate {
 
     fun clear() {
         inFlightCounts.clear()
+        pendingReports.clear()
         pendingRemovals.clear()
         pendingAllWaiters.clear()
     }
@@ -2784,6 +2907,10 @@ object WorkDetailAdapter {
         if (switchedEntry) {
             // Never inherit the root card's TMDb/IMDb IDs when rebinding to a different spine entry.
             updatedItem.put("ids", JSONObject())
+            // A sequel card's wire S1E2 is not Part 1's S1E2 on the detail screen.
+            if (seasonIsSpineIndex && partMediaId != base.mediaId &&
+                (partWorkId == null || partWorkId != base.effectiveWireWorkId)
+            ) updatedItem.remove("progress")
         }
         if (base.episode != null) {
             val epProgress = adaptedDetail?.optJSONArray("episodes")
