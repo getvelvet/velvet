@@ -393,6 +393,16 @@ async fn indexed_season_supplies_missing_context_but_cannot_rescue_contradictory
         ("Story/Season 01/E03.mkv", false, false),
         ("Story/Season 01/Chapter.mkv", true, true),
         ("Story.1x02.S01E02.mkv", true, true),
+        ("Story [S01E02].mkv", true, true),
+        ("Story (1x02) [1920x1080] [E0F12345].mkv", true, true),
+        ("Story [E02v2] [1080p].mkv", true, true),
+        ("Story [1x02] (S01E02).mkv", true, true),
+        ("Story.S01E02 [1x03].mkv", false, false),
+        ("Story.1x02 (S02E02).mkv", false, false),
+        ("Story [1x02] [E03].mkv", false, false),
+        ("Story - 02 [1x03].mkv", false, false),
+        ("Story [S01E01-E03].mkv", true, false),
+        ("Story [S01E01-E03] [E04].mkv", false, false),
         ("Story.1x01.1x03.mkv", false, false),
         ("Story.E01.E03.mkv", false, false),
         ("Story.S01E01.1x03.mkv", false, false),
@@ -409,6 +419,58 @@ async fn indexed_season_supplies_missing_context_but_cannot_rescue_contradictory
             b.local_candidates(&r).await.unwrap().len(),
             usize::from(possible),
             "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_finished_split_cour_uses_the_index_even_when_show_numbers_overlap_its_local_run() {
+    let (_dir, b) = brain().await;
+    b.plugins.set_builtin_scrapers(false);
+    let mut req = request(2);
+    req.kind = MediaKind::Anime;
+    req.unit = Some(2);
+    for (start, end) in [(1, 12), (13, 26)] {
+        let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+        cour.episode_count = Some(end - start + 1);
+        cour.status = Some(WorkStatus::Finished);
+        let work = b.db.create_work(&cour).await.unwrap();
+        let mut link = EntityAlias::new("tmdb", "tv", "4321", work);
+        link.span = Some(AliasSpan {
+            season: Some(1),
+            ep_start: Some(start),
+            ep_end: Some(end),
+            work_ep_start: Some(1),
+        });
+        b.db.upsert_alias(&link).await.unwrap();
+        req.media_id = format!("work:{work}");
+    }
+    let files: Vec<_> = (13..=26).map(disk).collect();
+    publish(&b, &files).await;
+    let units: Vec<_> = (1..=14).collect();
+    let obs = observe_local(&b, &req, &units, Mode::Season).await.unwrap();
+    let (_, hints) = check(&b, &obs, &req, Exact, State::Ready).await;
+    let playback = b.resolve_streams(req.clone()).await.unwrap().candidates;
+    assert_eq!(playback.len(), 1);
+    assert!(hints[1].matches(&playback[0]));
+    assert_eq!(playback[0].filename.as_deref(), Some(name(14).as_str()));
+
+    // Unindexed pack names lack the independent coordinate evidence.
+    let target = Target::load(&b, &req).await.unwrap();
+    assert!(
+        target
+            .map_span(pins::episode_span(&name(14)).unwrap().0)
+            .is_none()
+    );
+    for label in ["S01E02", "1x15", "S02E14", "E14", "S01E14 [1x02]"] {
+        let mut file = disk(14);
+        file.file.rel_path = format!("Story.{label}.mkv");
+        publish(&b, &[file]).await;
+        let obs = observe_local(&b, &req, &[2], Mode::Copy).await.unwrap();
+        assert_eq!(obs.file_count(), 0, "{label}");
+        assert!(
+            b.local_candidates(&req).await.unwrap().is_empty(),
+            "{label}"
         );
     }
 }

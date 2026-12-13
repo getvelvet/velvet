@@ -334,12 +334,13 @@ async fn save_binding(
         playback_id, work_id, pin_id, revision, cut, scope, info_hash, provider_id,
         release_group, curation_tier, numbering_scheme, pinned_at, last_used_at,
         file_idx, file_path, byte_length, provider_file_id, unit_kind, season_num,
-        unit_start, unit_end, confidence, path_only, requested_unit, viewer_id)
+        unit_start, unit_end, confidence, path_only, requested_unit, viewer_id, learned)
         SELECT ?1, p.work_id, p.pin_id, p.revision, p.cut, p.scope, p.info_hash, p.provider_id,
             p.release_group, p.curation_tier, p.numbering_scheme, p.pinned_at, ?2,
             f.file_idx, f.file_path, f.byte_length, f.provider_file_id, f.unit_kind, f.season_num,
-            f.unit_start, f.unit_end, f.confidence, f.path_only, ?3, p.viewer_id
+            f.unit_start, f.unit_end, f.confidence, f.path_only, ?3, p.viewer_id, COALESCE(c.learned, 0)
         FROM print_pins AS p CROSS JOIN print_pin_files AS f INDEXED BY print_pin_files_key
+        LEFT JOIN print_choices AS c ON c.work_id = p.work_id AND c.cut = p.cut AND c.viewer_id = p.viewer_id
         WHERE p.pin_id = ?4 AND f.pin_id = ?4 AND f.file_idx = ?5 AND p.viewer_id = ?6
         ON CONFLICT (playback_id) DO NOTHING",
         )
@@ -815,6 +816,21 @@ impl VelvetDb {
         Ok(hit)
     }
 
+    /// A pin ID belongs to one installation for its entire lifetime. An
+    /// old binding must keep its own provenance after a replacement or clear.
+    pub async fn print_was_learned(&self, pin_id: i64) -> Result<bool> {
+        let viewer = pin_viewer()?;
+        let conn = self.lock_conn().await?;
+        let mut rows = conn.prepare_cached(
+            "SELECT COALESCE(c.learned, 0) FROM print_pins p
+             LEFT JOIN print_choices c ON c.work_id = p.work_id AND c.cut = p.cut AND c.viewer_id = p.viewer_id
+             WHERE p.pin_id = ?1 AND p.viewer_id = ?2
+             UNION ALL
+             SELECT learned FROM print_pin_bindings WHERE pin_id = ?1 AND viewer_id = ?2 LIMIT 1"
+        ).await?.query(params![pin_id, viewer]).await?;
+        Ok(rows.next().await?.ok_or(PinFault::Missing)?.get::<i64>(0)? != 0)
+    }
+
     pub async fn finish_print_pin_play(&self, work_id: i64, playback_id: &str) -> Result<()> {
         self.pin_tx(async |conn, viewer| {
             let hit = binding(conn, viewer, playback_id)
@@ -1106,6 +1122,7 @@ mod tests {
             conn.execute_batch(
                 "DROP TABLE print_choices;
                  ALTER TABLE print_pin_files DROP COLUMN path_only;
+                 ALTER TABLE print_pin_bindings DROP COLUMN learned;
                  ALTER TABLE print_pin_bindings DROP COLUMN path_only;",
             )
             .await
@@ -1216,6 +1233,7 @@ mod tests {
         let cleared = db.print_choice(id, cut).await.unwrap().epoch;
         assert!(cleared.active.is_none() && cleared.disabled);
         assert!(cleared.generation > empty.generation);
+        assert!(db.print_was_learned(winner.revision.pin_id).await.unwrap());
         assert_eq!(
             db.print_pin_binding(id, "archive").await.unwrap().file,
             hit.file

@@ -32,25 +32,25 @@ fn edition(scope: String, parent: String, name: &str, id: &str) -> Edition {
     Edition::Library(scope, parent, signature)
 }
 
-fn eligible(name: &str, bytes: u64, target: Option<&Target>, unit: u16) -> bool {
+fn eligible(name: &str, bytes: u64, coords: Option<(u16, u16)>, unit: u16) -> bool {
     if !(1..=MAX_FILE_BYTES).contains(&bytes)
         || pins::normalize_path(name).is_none()
         || pins::is_noise(name)
     {
         return false;
     }
-    match pins::indexed_episode(name) {
-        pins::IndexedEpisode::Labeled(mut span) => target.is_some_and(|t| {
-            // The index already checked the season, even when only the
-            // basename of Season 01/E02.mkv survives. A cour's unqualified
-            // numbers remain work-relative (its target has no season).
-            span.season_num = span.season_num.or(t.season);
-            t.map_span(span)
-                .is_some_and(|s| s.unit_start == u32::from(unit) && s.unit_start == s.unit_end)
-        }),
-        pins::IndexedEpisode::Unnumbered => true,
-        pins::IndexedEpisode::Invalid => false,
-    }
+    let Some((season, episode)) = coords else {
+        return matches!(
+            pins::indexed_episode(name),
+            pins::IndexedEpisode::Unnumbered
+        );
+    };
+    local::OwnedLookup::matches_episode(
+        name,
+        Some(i64::from(season)),
+        i64::from(episode),
+        Some(u32::from(unit)),
+    )
 }
 
 pub(super) async fn gather(
@@ -129,7 +129,7 @@ pub(super) async fn gather(
                     || !agrees(obs.work, f.work_id)
                     || !agrees(tmdb, f.tmdb_id)
                     || !agrees(imdb, f.imdb_id.as_deref())
-                    || !eligible(name, bytes, target, unit)
+                    || !eligible(name, bytes, coords, unit)
                 {
                     continue;
                 }
@@ -202,7 +202,7 @@ pub(super) async fn gather(
                     || !agrees(obs.work, item.work_id)
                     || !agrees(tmdb, item.tmdb_id)
                     || !agrees(imdb, item.imdb_id.as_deref())
-                    || !eligible(name, bytes, target, unit)
+                    || !eligible(name, bytes, coords, unit)
                 {
                     continue;
                 }

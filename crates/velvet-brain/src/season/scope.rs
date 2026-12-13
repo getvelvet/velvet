@@ -3,7 +3,7 @@
 use chrono::Utc;
 use std::collections::BTreeSet;
 use velvet_db::{EpisodeHint, Resolution};
-use velvet_proto::pins::{PinUnit, UnitSpan};
+use velvet_proto::pins::{PinFile, PinHit, PinUnit, UnitSpan};
 use velvet_proto::season::SeasonPlan;
 use velvet_proto::{
     AliasSpan, AliasState, EntityKind, MediaKind, StreamResolveRequest, UnitKind, WorkDomain,
@@ -228,15 +228,20 @@ impl Target {
         Some(target)
     }
 
-    pub async fn reload(&self, state: &BrainState, kind: MediaKind) -> Option<Self> {
-        // The first progress write can establish the canonical work between
-        // source selection and the accepted outcome. Recheck its full scope.
+    async fn from_identity(
+        state: &BrainState,
+        media_id: String,
+        kind: MediaKind,
+        season: Option<u16>,
+        episode: u16,
+        work_id: Option<i64>,
+    ) -> Option<Self> {
         let request = StreamResolveRequest {
-            media_id: self.media.clone(),
+            media_id,
             kind,
-            season: self.season.or(Some(1)),
-            episode: Some(self.episode),
-            work_id: self.work,
+            season: season.or(Some(1)),
+            episode: Some(episode),
+            work_id,
             unit: None,
             ids: Default::default(),
             title: String::new(),
@@ -248,12 +253,35 @@ impl Target {
             audio_mode: None,
             screen: None,
         };
-        let current = Self::load(state, &request).await?;
+        Self::load(state, &request).await
+    }
+
+    pub async fn reload(&self, state: &BrainState, kind: MediaKind) -> Option<Self> {
+        // The first progress write can establish the canonical work between
+        // source selection and the accepted outcome. Recheck its full scope.
+        let current = Self::from_identity(
+            state,
+            self.media.clone(),
+            kind,
+            self.season,
+            self.episode,
+            self.work,
+        )
+        .await?;
         let mut expected = self.clone();
         if expected.work.is_none() {
             expected.work = current.work;
         }
         (expected == current).then_some(current)
+    }
+
+    /// A learned file's stored span is already work-relative. Re-derive it
+    /// from the original label before trusting it as current evidence.
+    pub fn matches_learned_file(&self, file: &PinFile) -> bool {
+        self.season.is_some()
+            || crate::pins::episode_span(&file.file_path)
+                .and_then(|(raw, _)| self.map_span(raw))
+                .is_some_and(|span| Some(span) == file.span)
     }
 
     pub fn unit(&self) -> PinUnit {
@@ -328,6 +356,23 @@ impl Target {
             },
         )
     }
+}
+
+pub(crate) async fn learned_cour_hit_current(state: &BrainState, hit: &PinHit) -> bool {
+    let Ok(episode) = u16::try_from(hit.unit.unit) else {
+        return false;
+    };
+    let work = hit.pin.work_id;
+    Target::from_identity(
+        state,
+        format!("work:{work}"),
+        MediaKind::Anime,
+        None,
+        episode,
+        Some(work),
+    )
+    .await
+    .is_some_and(|target| target.matches_learned_file(&hit.file))
 }
 
 /// A show unit has one owner. The reverse mapping must also be unique so

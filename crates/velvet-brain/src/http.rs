@@ -3536,7 +3536,10 @@ fn native_file_plan(
             plan.push(c);
         }
     };
-    match recorded {
+    // A resolve started under an earlier crosswalk can finish late. Its
+    // hint may order the current alternatives, never add an obsolete file.
+    match recorded.filter(|(coords, _)| Some(*coords) == primary_show || Some(*coords) == tmdb_span)
+    {
         Some((coords, true)) => {
             push(coords);
             if let Some(show) = primary_show {
@@ -5094,6 +5097,23 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use velvet_plugins::SecretConfig;
     use velvet_proto::{MediaKind, WatchProgress};
+
+    #[test]
+    fn native_file_order_only_uses_current_show_coordinates() {
+        let local = (Some(1), Some(2));
+        let old = (Some(1), Some(14));
+        let span = (Some(1), Some(15));
+        let primary = (Some(2), Some(3));
+        let order = |recorded| native_file_plan(local, Some(recorded), Some(primary), Some(span));
+        assert_eq!(order((old, true)), [primary, span, local]);
+        assert_eq!(order((old, false)), [primary, span, local]);
+        assert_eq!(order((span, true)), [span, primary, local]);
+        assert_eq!(order((primary, false)), [local, primary, span]);
+        assert_eq!(
+            native_file_plan(local, Some((old, true)), None, None),
+            [local]
+        );
+    }
 
     async fn test_server() -> (String, Arc<BrainState>, std::path::PathBuf) {
         test_server_with(|_| {}).await

@@ -9,6 +9,7 @@ mod play;
 pub(crate) mod radar;
 mod scope;
 pub(crate) use diagnostics::routes;
+pub(crate) use scope::learned_cour_hit_current;
 
 pub(crate) use play::{ExactOffer, Intent, Measurement, Selection};
 
@@ -601,7 +602,7 @@ impl Seasons {
                 if mapping.status == InventoryStatus::Unknown
                     && saved.files.len() <= inventory::MAX_FILES
                 {
-                    mapping = Mapping::from_saved(&target, &saved);
+                    mapping = Mapping::from_saved(&target, &saved, epoch.learned);
                 }
                 if let Ok(found) = state
                     .db

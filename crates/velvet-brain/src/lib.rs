@@ -2562,6 +2562,7 @@ impl BrainState {
         });
         // "4K ready" speaks for one (TV, film): only the film this resolve actually scrapes.
         let print_claim = connections::PrintClaim::for_request(&request);
+        let watch_write = self.watch.begin_candidates(&media_id);
         // Resolution can run inside a Watch Here task and the DB parser has
         // its own deep call tree. Bound the stack used by enclosing futures.
         let result =
@@ -2576,8 +2577,8 @@ impl BrainState {
         if let Ok(response) = result.as_ref()
             && (device_id.is_none() || response.season_plan.is_none())
         {
-            self.watch.remember_candidates(
-                &media_id,
+            self.watch.publish_candidates(
+                watch_write,
                 req_season,
                 req_episode,
                 &title,

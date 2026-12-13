@@ -494,6 +494,11 @@ impl VelvetDb {
     /// id, work, span). A `user` alias is sticky: automated provenance never
     /// overwrites it. Returns the alias id.
     pub async fn upsert_alias(&self, alias: &EntityAlias) -> Result<i64> {
+        let conn = self.lock_write_conn().await?;
+        Self::upsert_alias_conn(&conn, alias).await
+    }
+
+    async fn upsert_alias_conn(conn: &Connection, alias: &EntityAlias) -> Result<i64> {
         validate_vocab("namespace", &alias.namespace)?;
         ensure!(
             alias.namespace != LEGACY_NAMESPACE,
@@ -521,9 +526,8 @@ impl VelvetDb {
             validate_span(span)?;
         }
         let span_key = span.as_ref().map(span_json).unwrap_or_default();
-        let conn = self.lock_write_conn().await?;
         ensure!(
-            fetch_work(&conn, alias.work_id).await?.is_some(),
+            fetch_work(conn, alias.work_id).await?.is_some(),
             "work {} does not exist",
             alias.work_id
         );
@@ -583,6 +587,82 @@ impl VelvetDb {
                 col_i64(&row, 0)
             }
         }
+    }
+
+    /// Publish a show's replacement spans in one transaction. Return both
+    /// sides of actual changes to confirmed mappings, including works whose
+    /// last link was removed. A user-owned alias may block an automated write.
+    pub async fn reconcile_anime_crosswalk(
+        &self,
+        show: u64,
+        desired: &[EntityAlias],
+    ) -> Result<HashSet<i64>> {
+        let id = show.to_string();
+        ensure!(
+            !desired.is_empty()
+                && desired.iter().all(|a| {
+                    a.namespace == "tmdb"
+                        && a.entity_kind == "tv"
+                        && a.external_id == id
+                        && a.provenance == "crosswalk"
+                        && a.state == AliasState::Confirmed
+                }),
+            "invalid anime crosswalk"
+        );
+        self.write_tx("reconcile anime crosswalk", async |conn| {
+            let existing = aliases_for_external_conn(conn, "tmdb", "tv", &id).await?;
+            if desired.iter().all(|a| a.span.is_none())
+                && existing.iter().any(|a| {
+                    a.provenance == "crosswalk"
+                        && a.state == AliasState::Confirmed
+                        && a.span.is_some()
+                })
+            {
+                // An unavailable season listing cannot erase known spans.
+                return Ok(HashSet::new());
+            }
+            let key = |a: &EntityAlias| (a.work_id, canonical_span(a.span));
+            let wanted: HashSet<_> = desired.iter().map(key).collect();
+            let confirmed = |aliases: &[EntityAlias]| {
+                aliases
+                    .iter()
+                    .filter(|a| a.state == AliasState::Confirmed)
+                    .map(key)
+                    .collect::<HashSet<_>>()
+            };
+            let before = confirmed(&existing);
+            for alias in desired {
+                let mut next = alias.clone();
+                if let Some(prior) = existing.iter().find(|a| key(a) == key(alias)) {
+                    if prior.provenance == USER_PROVENANCE
+                        || (prior.provenance == alias.provenance
+                            && prior.state == alias.state
+                            && prior.confidence == alias.confidence)
+                    {
+                        continue;
+                    }
+                    // Older imports may omit the default work episode offset.
+                    // Keep their stored key when refreshing the same mapping.
+                    next.span = prior.span;
+                }
+                Self::upsert_alias_conn(conn, &next).await?;
+            }
+            for alias in existing.iter().filter(|a| a.provenance == "crosswalk") {
+                if !wanted.contains(&key(alias)) {
+                    conn.execute(
+                        "DELETE FROM entity_aliases WHERE alias_id = ?1",
+                        (alias.alias_id,),
+                    )
+                    .await?;
+                }
+            }
+            let after = confirmed(&aliases_for_external_conn(conn, "tmdb", "tv", &id).await?);
+            Ok(before
+                .symmetric_difference(&after)
+                .map(|&(work, _)| work)
+                .collect())
+        })
+        .await
     }
 
     pub async fn delete_alias(&self, alias_id: i64) -> Result<bool> {

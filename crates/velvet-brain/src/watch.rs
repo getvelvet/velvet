@@ -1353,6 +1353,18 @@ struct CandidateCacheKey {
     episode: Option<u16>,
 }
 
+#[derive(Default)]
+struct CandidateCache {
+    entries: HashMap<CandidateCacheKey, ResolvedCandidateEntry>,
+    pending: HashMap<String, std::sync::Weak<()>>,
+}
+
+pub(crate) struct CandidateWrite<'a> {
+    media_id: &'a str,
+    key: String,
+    generation: Arc<()>,
+}
+
 /// A server-owned candidate remembered from `resolve_streams` so `POST /api/v1/watch`
 /// with an explicit `stream_id` never accepts client URLs or re-scrapes providers.
 #[derive(Clone)]
@@ -1445,7 +1457,7 @@ pub struct WatchService {
     recent_plays: Mutex<HashMap<String, RecentPlay>>,
     probed: Mutex<HashMap<String, Arc<ProbedSource>>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
-    candidates: Mutex<HashMap<CandidateCacheKey, ResolvedCandidateEntry>>,
+    candidates: Mutex<CandidateCache>,
     start_keys: StartKeysMap,
     next_start_key_id: AtomicU64,
     ffmpeg: tokio::sync::OnceCell<Option<FfmpegInfo>>,
@@ -1477,7 +1489,7 @@ impl WatchService {
             recent_plays: Mutex::new(HashMap::new()),
             probed: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
-            candidates: Mutex::new(HashMap::new()),
+            candidates: Mutex::default(),
             start_keys: Arc::new(Mutex::new(HashMap::new())),
             next_start_key_id: AtomicU64::new(1),
             ffmpeg: tokio::sync::OnceCell::new(),
@@ -1921,6 +1933,32 @@ impl WatchService {
         self.sessions.lock().unwrap().len()
     }
 
+    // Hold a marker only for the duration of a resolve. A mapping correction
+    // can then retire slow writers without interrupting other titles or plays.
+    pub(crate) fn begin_candidates<'a>(&self, media_id: &'a str) -> CandidateWrite<'a> {
+        let key = velvet_db::canonical_history_key(media_id);
+        let mut cache = self.candidates.lock().unwrap();
+        cache.pending.retain(|_, entry| entry.strong_count() > 0);
+        let entry = cache.pending.entry(key.clone()).or_default();
+        let generation = entry.upgrade().unwrap_or_else(|| {
+            let token = Arc::new(());
+            *entry = Arc::downgrade(&token);
+            token
+        });
+        CandidateWrite {
+            media_id,
+            key,
+            generation,
+        }
+    }
+
+    pub(crate) fn forget_candidates(&self, changes: Option<&velvet_db::radar::InventoryChanges>) {
+        let mut cache = self.candidates.lock().unwrap();
+        let keep = |id: &str| changes.is_some_and(|c| !c.contains(id, None));
+        cache.pending.retain(|key, _| keep(key));
+        cache.entries.retain(|key, _| keep(&key.title_key));
+    }
+
     /// Remember server-owned candidates produced by `resolve_streams` so Choose Source →
     /// Play Here can resolve an explicit `stream_id` without re-scraping or trusting client URLs.
     /// Keyed by `(stream_id, canonical_title_key, season, episode)` so distinct episodes from
@@ -1934,12 +1972,43 @@ impl WatchService {
         kind: velvet_proto::MediaKind,
         candidates: &[velvet_proto::StreamCandidate],
     ) {
+        self.publish_candidates(
+            self.begin_candidates(media_id),
+            season,
+            episode,
+            title,
+            kind,
+            candidates,
+        );
+    }
+
+    pub(crate) fn publish_candidates(
+        &self,
+        write: CandidateWrite<'_>,
+        season: Option<u16>,
+        episode: Option<u16>,
+        title: &str,
+        kind: velvet_proto::MediaKind,
+        candidates: &[velvet_proto::StreamCandidate],
+    ) {
         if candidates.is_empty() {
             return;
         }
         let now = Instant::now();
-        let title_key = velvet_db::canonical_history_key(media_id);
+        let CandidateWrite {
+            media_id,
+            key: title_key,
+            generation,
+        } = write;
         let mut cache = self.candidates.lock().unwrap();
+        if !cache
+            .pending
+            .get(&title_key)
+            .is_some_and(|entry| entry.ptr_eq(&Arc::downgrade(&generation)))
+        {
+            return;
+        }
+        let cache = &mut cache.entries;
         cache.retain(|_, entry| now.duration_since(entry.recorded) < CANDIDATE_TTL);
         for candidate in candidates {
             if candidate.id.trim().is_empty() {
@@ -1986,6 +2055,7 @@ impl WatchService {
     ) -> Option<ResolvedCandidateEntry> {
         let now = Instant::now();
         let cache = self.candidates.lock().unwrap();
+        let cache = &cache.entries;
         for &(media_id, season, episode) in targets {
             let key = CandidateCacheKey {
                 viewer: velvet_db::viewer::current(),

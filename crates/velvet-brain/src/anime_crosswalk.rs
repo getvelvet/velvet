@@ -716,10 +716,8 @@ fn crosswalk_alias(tmdb_id: u64, work_id: i64, span: Option<AliasSpan>) -> Entit
 
 /// Write (or refresh) the crosswalk aliases of one TMDb show onto the spine
 /// that starts at `root_work`: the laid spans when TMDb's seasons are known,
-/// else a whole-show alias on the root cour. Stale crosswalk aliases of this
-/// show are removed only after the desired ones are written (a reader never
-/// sees the show unlinked mid-reconcile), and known-good spans are never
-/// downgraded to a whole-show guess because TMDb was unreachable this time.
+/// else a whole-show alias on the root cour. The database swaps the mappings
+/// atomically and keeps known-good spans when TMDb is unreachable.
 ///
 /// The spans stamp is marked fresh only when real spans exist; a whole-show
 /// fallback is stamped `:whole` and retried after [`XWALK_SPANS_RETRY_SECS`].
@@ -733,53 +731,35 @@ pub(crate) async fn reconcile_links(
     let cours = main_cours_from(state, root_work).await;
     let seasons = show.map(TmdbShowLite::regular_seasons).unwrap_or_default();
     let laid = lay_spans(&seasons, &cours);
-    let existing: Vec<EntityAlias> = state
-        .db
-        .aliases_for_external("tmdb", "tv", &tmdb_id.to_string())
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|a| a.provenance == CROSSWALK_PROVENANCE)
-        .collect();
     let whole_only = laid.is_empty();
-    let desired: Vec<(i64, Option<AliasSpan>)> = if !laid.is_empty() {
-        laid.into_iter().map(|(w, s)| (w, Some(s))).collect()
-    } else if existing.iter().any(|a| a.span.is_some()) {
-        // TMDb seasons unknown right now: keep the spans we have, and retry
-        // soon rather than calling them fresh.
-        let _ = state
-            .db
-            .kv_set(
-                &spans_key(tmdb_id),
-                &format!("{root_work}{SPANS_WHOLE_SUFFIX}"),
-            )
-            .await;
-        return;
+    let desired = if whole_only {
+        vec![crosswalk_alias(tmdb_id, root_work, None)]
     } else {
-        vec![(root_work, None)]
+        laid.into_iter()
+            .map(|(w, s)| crosswalk_alias(tmdb_id, w, Some(s)))
+            .collect()
     };
-    let mut all_written = true;
-    for &(work_id, span) in &desired {
-        if let Err(err) = state
-            .db
-            .upsert_alias(&crosswalk_alias(tmdb_id, work_id, span))
-            .await
-        {
-            all_written = false;
-            tracing::debug!(tmdb_id, work_id, error = %err, "crosswalk alias write failed");
-        }
-    }
-    if all_written {
-        for alias in &existing {
-            if !desired
-                .iter()
-                .any(|(w, s)| *w == alias.work_id && *s == alias.span)
-            {
-                let _ = state.db.delete_alias(alias.alias_id).await;
+    let result = state.db.reconcile_anime_crosswalk(tmdb_id, &desired).await;
+    match &result {
+        Ok(changed) if !changed.is_empty() => {
+            // A removed owner can no longer be discovered from the show.
+            // Include it explicitly so its work and AniList cards both expire.
+            let mut ids = vec![format!("anime:{tmdb_id}")];
+            for &work in changed {
+                state.seasons.forget_report(work);
+                ids.push(format!("work:{work}"));
             }
+            state.refresh_radar_inventory(&ids).await;
+            let changes = state.db.radar_inventory_changes(&ids).await;
+            state
+                .preflight
+                .forget_native_numbering(changes.as_ref().ok());
+            state.watch.forget_candidates(changes.as_ref().ok());
         }
+        Ok(_) => {}
+        Err(err) => tracing::debug!(tmdb_id, error = %err, "crosswalk alias write failed"),
     }
-    let stamp = if whole_only || !all_written {
+    let stamp = if whole_only || result.is_err() {
         format!("{root_work}{SPANS_WHOLE_SUFFIX}")
     } else {
         root_work.to_string()
@@ -1995,6 +1975,169 @@ mod tests {
             ep_end: end,
             work_ep_start: Some(work_ep_start),
         }
+    }
+
+    #[tokio::test]
+    async fn a_corrected_split_retires_warm_and_pending_resolves_and_wakes_both_cours() {
+        use crate::local::inventory_tests::{generations, monitor};
+        use crate::season::radar::tests::{brain, disk, publish, request};
+        use velvet_proto::radar::{Mode, Request};
+        use velvet_proto::{EdgeKind, EntityEdge, WorkRecord};
+
+        let (_dir, state) = brain().await;
+        state.plugins.set_builtin_scrapers(false);
+        let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+        cour.episode_count = Some(12);
+        cour.status = Some(WorkStatus::Finished);
+        let root = state.db.create_work(&cour).await.unwrap();
+        cour.episode_count = Some(3);
+        let next = state.db.create_work(&cour).await.unwrap();
+        state
+            .db
+            .upsert_edge(&EntityEdge::between_works(next, EdgeKind::SequelTo, root))
+            .await
+            .unwrap();
+        state
+            .db
+            .upsert_alias(&EntityAlias::new("anilist", "anime", "70001", next))
+            .await
+            .unwrap();
+        let show = |count| TmdbShowLite {
+            seasons: vec![TmdbSeasonLite {
+                season_number: 1,
+                episode_count: Some(count),
+            }],
+            ..Default::default()
+        };
+        reconcile_links(&state, 4321, Some(&show(16)), root).await;
+        publish(&state, &[disk(14), disk(15), disk(0)]).await;
+        let root_key = format!("work:{root}");
+        let next_key = format!("work:{next}");
+        let ids = [
+            "series:4321",
+            &root_key,
+            &next_key,
+            "al:70001",
+            "movie:4321",
+        ];
+        for (i, id) in ids[..4].iter().enumerate() {
+            velvet_db::viewer::scope(format!("profile:viewer{i}"), async {
+                let req = Request {
+                    media_id: (*id).into(),
+                    title: "Story".into(),
+                    kind: MediaKind::Anime,
+                    mode: Mode::Copy,
+                    season: Some(1),
+                    episode: Some(2),
+                    work_id: None,
+                };
+                let (key, _) = state
+                    .db
+                    .set_saved(id, req.kind, &req.title, None, true)
+                    .await
+                    .unwrap();
+                assert!(state.db.monitor_title(&key, &req).await.unwrap());
+            })
+            .await;
+        }
+        monitor(&state, ids[4], None).await;
+        let mut req = request(2);
+        req.kind = MediaKind::Anime;
+        req.media_id = ids[3].into();
+        req.unit = Some(2);
+        req.ids = Default::default();
+        req.device_id = None;
+        let resolve = async || {
+            let response = state.resolve_streams(req.clone()).await.unwrap();
+            assert_eq!(response.candidates.len(), 1);
+            response.candidates.into_iter().next().unwrap()
+        };
+        let prior = resolve().await;
+        assert!(prior.filename.as_deref().unwrap().contains("S01E14"));
+        let numbering = crate::preflight::NativeNumbering {
+            season: 1,
+            episode: 14,
+            show_first: true,
+        };
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        for id in [ids[3], "al:70002"] {
+            state
+                .preflight
+                .note_native_numbering(id, 2, hash, numbering);
+        }
+        let remembered = |stream: &str| {
+            state
+                .watch
+                .lookup_candidate(stream, &[(ids[3], Some(1), Some(2))])
+                .is_some()
+        };
+        assert!(remembered(&prior.id));
+        let delayed = state.watch.begin_candidates(ids[3]);
+        let unrelated = state.watch.begin_candidates(ids[4]);
+        let movie = state.resolve_streams(request(0)).await.unwrap().candidates;
+        assert_eq!(movie.len(), 1);
+        let hits = state.prefetch.stats().cache_hits;
+
+        // Identical data and a temporary loss of season metadata preserve
+        // both the warm answer and the last confirmed mapping.
+        reconcile_links(&state, 4321, Some(&show(16)), root).await;
+        reconcile_links(&state, 4321, None, root).await;
+        assert_eq!(generations(&state, ids).await, [0; 5]);
+        assert_eq!(
+            state.preflight.native_numbering(ids[3], 2, hash),
+            Some(numbering)
+        );
+        assert!(remembered(&prior.id));
+        assert_eq!(resolve().await.id, prior.id);
+        assert_eq!(state.prefetch.stats().cache_hits, hits + 1);
+
+        let mut first = state.db.get_work(root).await.unwrap().unwrap();
+        first.episode_count = Some(13);
+        assert!(state.db.update_work(&first).await.unwrap());
+        reconcile_links(&state, 4321, Some(&show(16)), root).await;
+        assert_eq!(generations(&state, ids).await, [1, 1, 1, 1, 0]);
+        assert_eq!(state.preflight.native_numbering(ids[3], 2, hash), None);
+        assert_eq!(
+            state.preflight.native_numbering("al:70002", 2, hash),
+            Some(numbering)
+        );
+        assert!(!remembered(&prior.id));
+        state.watch.publish_candidates(
+            delayed,
+            Some(1),
+            Some(2),
+            "Story",
+            MediaKind::Anime,
+            std::slice::from_ref(&prior),
+        );
+        assert!(!remembered(&prior.id));
+        state
+            .watch
+            .publish_candidates(unrelated, None, None, "Story", MediaKind::Movie, &movie);
+        assert!(
+            state
+                .watch
+                .lookup_candidate(&movie[0].id, &[(ids[4], None, None)])
+                .is_some()
+        );
+        let current = resolve().await;
+        assert!(current.filename.as_deref().unwrap().contains("S01E15"));
+        assert!(remembered(&current.id));
+        assert_eq!(state.prefetch.stats().cache_hits, hits + 1);
+
+        // Once its last TMDb span disappears, a former owner's AniList card
+        // can only be found by following that removed work explicitly.
+        reconcile_links(&state, 4321, Some(&show(13)), root).await;
+        assert!(!remembered(&current.id));
+        assert_eq!(generations(&state, ids).await, [2, 2, 2, 2, 0]);
+        assert!(
+            state
+                .resolve_streams(req)
+                .await
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
     }
 
     #[test]

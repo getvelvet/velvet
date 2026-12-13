@@ -328,6 +328,9 @@ impl Intent {
             .any(|p| p.1 == self.serial)
             || offer.pack.generation != state.plugins.provider_generation()
             || !offer.current_flight(state)
+            || (offer.epoch.learned
+                && offer.target.season.is_none()
+                && !super::learned_cour_hit_current(state, hit).await)
         {
             return None;
         }
@@ -761,7 +764,7 @@ impl Seasons {
                 {
                     return Err(());
                 }
-                map = Mapping::from_saved(&target, &saved);
+                map = Mapping::from_saved(&target, &saved, offer.epoch.learned);
             }
             if !map.confirms(&target, &hit.file, &offer.pack.provider)
                 || state

@@ -159,7 +159,7 @@ impl Mapping {
 
     /// Existing pins can also carry manually validated mappings. These give
     /// useful historical coverage even when inspect is unsupported or down.
-    pub fn from_saved(target: &Target, saved: &PinInventory) -> Self {
+    pub fn from_saved(target: &Target, saved: &PinInventory, learned: bool) -> Self {
         let mut result = Self {
             status: InventoryStatus::Saved,
             ..Default::default()
@@ -170,6 +170,9 @@ impl Mapping {
                 result.repeated_lengths.insert(f.byte_length);
             }
             let Some(span) = f.span else { continue };
+            if learned && !target.matches_learned_file(f) {
+                continue;
+            }
             if span.contains(target.unit())
                 && (span.unit_start != span.unit_end || !target.aired.contains(&target.episode))
                 && result.outside_run.replace(f.clone()).is_some()

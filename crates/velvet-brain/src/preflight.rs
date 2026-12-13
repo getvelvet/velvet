@@ -1865,6 +1865,24 @@ impl PreflightService {
         format!("{media_id}|{unit}|{hash}")
     }
 
+    /// An old show-first hint would otherwise outrank a newly discovered
+    /// cour-local file from the same pack after an episode correction.
+    pub(crate) fn forget_native_numbering(
+        &self,
+        changes: Option<&velvet_db::radar::InventoryChanges>,
+    ) {
+        let mut cache = self
+            .native_numbering
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Bounded { map, order, .. } = &mut *cache;
+        map.retain(|key, _| {
+            key.split_once('|')
+                .is_some_and(|(media, _)| changes.is_some_and(|c| !c.contains(media, None)))
+        });
+        order.retain(|key| map.contains_key(key));
+    }
+
     /// A resolve of native `media_id` unit `unit` found `info_hash`, whose files
     /// follow `numbering` in the linked TMDb show. If the same hash was already
     /// seen from an IMDb/TMDb-numbered scraper (`show_first = true`), a later

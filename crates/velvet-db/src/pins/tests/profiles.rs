@@ -30,6 +30,98 @@ async fn bind(db: &VelvetDb, id: i64, revision: PinRevision, playback: &str) -> 
 }
 
 #[tokio::test]
+async fn upgrade_5607_backfills_only_proven_learned_bindings_and_preserves_other_choices() {
+    let dir = std::env::temp_dir().join(format!("velvet-5607-pins-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("velvet.db");
+    let db = VelvetDb::open(&path).await.unwrap();
+    let id = work(&db).await;
+    let epoch = db.print_choice(id, CUT).await.unwrap().epoch;
+    let learned = db
+        .learn_print_pin(id, epoch, spec(HASH_A), pack())
+        .await
+        .unwrap()
+        .pin
+        .revision;
+    let original = bind(&db, id, learned, "learned").await.unwrap();
+    let manual = scope(A.into(), async {
+        let revision = install(&db, id, HASH_A).await;
+        bind(&db, id, revision, "manual").await.unwrap()
+    })
+    .await;
+    let archived = scope(B.into(), async {
+        let revision = install(&db, id, HASH_B).await;
+        let hit = bind(&db, id, revision, "archive").await.unwrap();
+        db.clear_print_pin(id, CUT, revision).await.unwrap();
+        hit
+    })
+    .await;
+    {
+        let conn = db.lock_write_conn().await.unwrap();
+        conn.execute("ALTER TABLE print_pin_bindings DROP COLUMN learned", ())
+            .await
+            .unwrap();
+        let cookie = crate::read_integer_pragma(&conn, "PRAGMA schema_version")
+            .await
+            .unwrap();
+        let stamp = (0x5607_i64 << 16) | i64::from(u16::try_from(cookie).unwrap());
+        conn.execute(format!("PRAGMA user_version = {stamp}"), ())
+            .await
+            .unwrap();
+    }
+    drop(db);
+    let db = VelvetDb::open(&path).await.unwrap();
+    assert!(dir.join("velvet.db.pre-5607").exists());
+    assert!(db.print_choice(id, CUT).await.unwrap().epoch.learned);
+    let replacement = db
+        .install_print_pin(id, Some(learned), spec(HASH_B), pack())
+        .await
+        .unwrap();
+    assert!(
+        !db.print_was_learned(replacement.pin.revision.pin_id)
+            .await
+            .unwrap()
+    );
+    assert!(db.print_was_learned(learned.pin_id).await.unwrap());
+    assert_eq!(db.print_pin_binding(id, "learned").await.unwrap(), original);
+    scope(A.into(), async {
+        assert_fault(
+            db.print_was_learned(learned.pin_id).await,
+            PinFault::Missing,
+        );
+        assert_eq!(
+            db.lookup_print_pin(id, CUT, unit(1))
+                .await
+                .unwrap()
+                .selection(),
+            manual.selection()
+        );
+        db.clear_print_pin(id, CUT, manual.pin.revision)
+            .await
+            .unwrap();
+        assert!(
+            !db.print_was_learned(manual.pin.revision.pin_id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.print_pin_binding(id, "manual").await.unwrap(), manual);
+    })
+    .await;
+    scope(B.into(), async {
+        assert!(db.print_choice(id, CUT).await.unwrap().epoch.disabled);
+        assert!(
+            !db.print_was_learned(archived.pin.revision.pin_id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.print_pin_binding(id, "archive").await.unwrap(), archived);
+    })
+    .await;
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn pre_profile_inventory_archived_binding_and_opt_out_upgrade_once_for_everyone() {
     let dir = std::env::temp_dir().join(format!("velvet-5606-pins-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
@@ -50,6 +142,7 @@ async fn pre_profile_inventory_archived_binding_and_opt_out_upgrade_once_for_eve
              );
              DROP INDEX print_pin_bindings_viewer;
              DROP INDEX print_pin_bindings_work;
+             ALTER TABLE print_pin_bindings DROP COLUMN learned;
              ALTER TABLE print_pin_bindings DROP COLUMN viewer_id;
              CREATE INDEX print_pin_bindings_work ON print_pin_bindings(work_id, last_used_at);
              DROP TABLE print_pins;
@@ -118,6 +211,7 @@ async fn pre_profile_inventory_archived_binding_and_opt_out_upgrade_once_for_eve
     assert!(cleared.disabled && cleared.active.is_none() && cleared.generation == 9);
     let bound = db.print_pin_binding(id, "archive").await.unwrap();
     assert_eq!(bound.pin.revision.pin_id, 39);
+    assert!(!db.print_was_learned(39).await.unwrap());
     assert_eq!(bound.pin.spec.cut, WatchCut::Bd);
     assert!(bound.file.path_only);
     assert_eq!(bound.unit.unit, 2);

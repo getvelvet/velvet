@@ -17,6 +17,7 @@ pub(crate) struct OwnedLookup {
     pub episode: Option<i64>,
     pub abs_episode: Option<i64>,
     native_unit: Option<u32>,
+    work_only_hints: Option<(Option<i64>, Option<String>)>,
 }
 
 fn agrees<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
@@ -74,6 +75,7 @@ impl OwnedLookup {
             episode: req.episode.map(i64::from),
             abs_episode: None,
             native_unit: None,
+            work_only_hints: None,
         };
         if native {
             let Some(id) = work_id else {
@@ -85,8 +87,7 @@ impl OwnedLookup {
             let valid = match req.kind {
                 MediaKind::Anime => {
                     record.domain == WorkDomain::Anime
-                        && anime_crosswalk::is_episodic(record.entity_kind)
-                        && lookup.map_cour(state, req, &record).await?
+                        && lookup.map_anime(state, req, &record).await?
                 }
                 // A cour requested with the wrong kind must never bypass
                 // its mapping and match an unrelated episode by show ID.
@@ -102,7 +103,7 @@ impl OwnedLookup {
         Ok(Some(lookup))
     }
 
-    async fn map_cour(
+    async fn map_anime(
         &mut self,
         state: &BrainState,
         req: &StreamResolveRequest,
@@ -119,6 +120,20 @@ impl OwnedLookup {
             || (work.status == Some(WorkStatus::Finished)
                 && work.episode_count.is_some_and(|n| unit > n))
         {
+            return Ok(false);
+        }
+        if matches!(work.entity_kind, EntityKind::Ova | EntityKind::Special) {
+            // These have their own work-relative units. Never use a parent
+            // show's IDs or season spans as an alternative index key. Keep
+            // supplied hints only to reject a contradictory direct match.
+            self.work_only_hints = Some((self.tmdb_id.take(), self.imdb_id.take()));
+            self.season = Some(1);
+            self.episode = Some(i64::from(unit));
+            self.abs_episode = self.episode;
+            self.native_unit = Some(unit);
+            return Ok(true);
+        }
+        if !anime_crosswalk::is_episodic(work.entity_kind) {
             return Ok(false);
         }
         let Some(aliases) = state.db.scrape_aliases_for_work(id).await? else {
@@ -213,29 +228,45 @@ impl OwnedLookup {
         imdb: Option<&str>,
         name: &str,
     ) -> bool {
+        let (expected_tmdb, expected_imdb) = match &self.work_only_hints {
+            Some(_) if self.work_id != work => return false,
+            Some((id, external)) => (*id, external.as_deref()),
+            None => (self.tmdb_id, self.imdb_id.as_deref()),
+        };
         if !agrees(self.work_id, work)
-            || !agrees(self.tmdb_id, tmdb)
-            || !agrees(self.imdb_id.as_deref(), imdb)
+            || !agrees(expected_tmdb, tmdb)
+            || !agrees(expected_imdb, imdb)
         {
             return false;
         }
         let Some(episode) = self.episode else {
             return true;
         };
+        Self::matches_episode(name, self.season, episode, self.native_unit)
+    }
+
+    /// The index already established the show coordinates. A qualified
+    /// label must agree with them, even if that number would also be a
+    /// plausible episode within the cour. Unqualified labels stay relative.
+    /// Supplying an exact unit (native playback or Radar) excludes ranges.
+    pub(crate) fn matches_episode(
+        name: &str,
+        season: Option<i64>,
+        episode: i64,
+        exact_unit: Option<u32>,
+    ) -> bool {
         match pins::indexed_episode(name) {
             pins::IndexedEpisode::Unnumbered => true,
             pins::IndexedEpisode::Invalid => false,
             pins::IndexedEpisode::Labeled(span) => {
-                if !agrees(self.season, span.season_num.map(i64::from)) {
+                if !agrees(season, span.season_num.map(i64::from)) {
                     return false;
                 }
-                // Ordinary playback can offer a real multi-episode file.
-                // A native cour needs an exact, single-unit mapping.
-                let wanted = match (self.native_unit, span.season_num) {
+                let wanted = match (exact_unit, span.season_num) {
                     (Some(unit), None) => i64::from(unit),
                     _ => episode,
                 };
-                (self.native_unit.is_none() || span.unit_start == span.unit_end)
+                (exact_unit.is_none() || span.unit_start == span.unit_end)
                     && (i64::from(span.unit_start)..=i64::from(span.unit_end)).contains(&wanted)
             }
         }

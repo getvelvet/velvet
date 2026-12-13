@@ -377,14 +377,14 @@ async fn native_cour_resolves_the_same_owned_episode_as_radar_without_scrapers()
     state.plugins.set_builtin_scrapers(false);
     let (_, scope) = configure(&state);
     let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
-    cour.episode_count = Some(3);
+    cour.episode_count = Some(14);
     cour.status = Some(WorkStatus::Finished);
     let work = state.db.create_work(&cour).await.unwrap();
     let mut link = EntityAlias::new("tmdb", "tv", "4321", work);
     link.span = Some(AliasSpan {
         season: Some(1),
         ep_start: Some(13),
-        ep_end: Some(15),
+        ep_end: Some(26),
         work_ep_start: Some(1),
     });
     state.db.upsert_alias(&link).await.unwrap();
@@ -461,8 +461,8 @@ async fn native_cour_resolves_the_same_owned_episode_as_radar_without_scrapers()
             }
             5 => bad.season = Some(2),
             _ => {
-                bad.unit = Some(4);
-                bad.episode = Some(4);
+                bad.unit = Some(15);
+                bad.episode = Some(15);
             }
         }
         assert!(state.local_candidates(&bad).await.unwrap().is_empty());
@@ -473,6 +473,69 @@ async fn native_cour_resolves_the_same_owned_episode_as_radar_without_scrapers()
     state.db.upsert_alias(&link).await.unwrap();
     assert!(state.local_candidates(&req).await.unwrap().is_empty());
     assert!(state.adapter_candidates(&req).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn side_stories_resolve_only_directly_indexed_work_units_on_disk_and_server() {
+    let (_dir, state) = brain().await;
+    state.plugins.set_builtin_scrapers(false);
+    let (_, scope) = configure(&state);
+    for kind in [EntityKind::Ova, EntityKind::Special] {
+        let mut record = WorkRecord::new(kind, WorkDomain::Anime, "Story");
+        record.episode_count = Some(2);
+        record.status = Some(WorkStatus::Finished);
+        let work = state.db.create_work(&record).await.unwrap();
+        let al = (70000 + work).to_string();
+        for alias in [
+            EntityAlias::new("anilist", "anime", &al, work),
+            EntityAlias::new("tmdb", "tv", "4321", work),
+            EntityAlias::new("imdb", "tv", "tt1004321", work),
+        ] {
+            state.db.upsert_alias(&alias).await.unwrap();
+        }
+        let mut own = disk(2);
+        own.file.work_id = Some(work);
+        own.file.tmdb_id = None;
+        own.file.imdb_id = None;
+        let mut main = disk(3);
+        main.units[0].episode = 2;
+        main.file.rel_path = "Main.S01E02.mkv".into();
+        let mut conflict = disk(4);
+        conflict.units[0].episode = 2;
+        conflict.file.rel_path = "Other.S01E02.mkv".into();
+        conflict.file.work_id = Some(work);
+        conflict.file.tmdb_id = Some(9999);
+        publish(&state, &[own, main, conflict]).await;
+        let mut own = item(&state, "side", 2);
+        own.item.work_id = Some(work);
+        own.item.tmdb_id = None;
+        own.item.imdb_id = None;
+        let mut conflict = item(&state, "other", 2);
+        conflict.item.work_id = Some(work);
+        conflict.item.imdb_id = Some("tt9999999".into());
+        index(&state, &scope, &[own, item(&state, "main", 2), conflict])
+            .await
+            .unwrap();
+
+        let mut req = request(2);
+        req.kind = MediaKind::Anime;
+        req.unit = Some(2);
+        for media in [format!("work:{work}"), format!("al:{al}")] {
+            req.media_id = media;
+            let playable = state.resolve_streams(req.clone()).await.unwrap().candidates;
+            assert_eq!(playable.len(), 2);
+            assert!(playable.iter().any(crate::local::is_candidate));
+            assert!(playable.iter().any(crate::adapters::is_candidate));
+            assert!(
+                evidence::observe_local(&state, &req, &[1, 2], Mode::Season)
+                    .await
+                    .is_err()
+            );
+        }
+        req.work_id = Some(work + 1);
+        assert!(state.local_candidates(&req).await.unwrap().is_empty());
+        assert!(state.adapter_candidates(&req).await.unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

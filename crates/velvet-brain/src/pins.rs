@@ -78,6 +78,24 @@ fn valid_unit(unit: PinUnit) -> Result<(), ApiError> {
         .ok_or_else(|| bad_request("invalid pin unit"))
 }
 
+// Manual mappings are explicit overrides. A learned show's coordinates
+// must still describe the requested cour unit, including on archived resume.
+async fn check_learned_mapping(state: &BrainState, hit: &PinHit) -> Result<(), ApiError> {
+    if hit.pin.spec.numbering_scheme == NumberingScheme::CourRelative
+        && hit.unit.unit_kind == UnitKind::Episode
+        && hit.unit.season_num.is_none()
+        && state
+            .db
+            .print_was_learned(hit.pin.revision.pin_id)
+            .await
+            .map_err(pin_error)?
+        && !crate::season::learned_cour_hit_current(state, hit).await
+    {
+        return Err(pin_error(PinFault::Conflict.into()));
+    }
+    Ok(())
+}
+
 fn playback_id(raw: &str) -> Result<String, ApiError> {
     let id = Uuid::parse_str(raw).map_err(|_| bad_request("invalid pin playback id"))?;
     let canonical = id.to_string();
@@ -178,12 +196,13 @@ async fn lookup(
 ) -> Result<Json<PinHit>, ApiError> {
     valid_work(work)?;
     valid_unit(req.unit)?;
-    state
+    let hit = state
         .db
         .lookup_print_pin(work, req.cut, req.unit)
         .await
-        .map(Json)
-        .map_err(pin_error)
+        .map_err(pin_error)?;
+    check_learned_mapping(&state, &hit).await?;
+    Ok(Json(hit))
 }
 
 async fn next(
@@ -199,12 +218,13 @@ async fn next(
             *pin_playback_id = playback_id(pin_playback_id)?;
         }
     }
-    state
+    let hit = state
         .db
         .next_print_pin(work, req.cut, req.from)
         .await
-        .map(Json)
-        .map_err(pin_error)
+        .map_err(pin_error)?;
+    check_learned_mapping(&state, &hit).await?;
+    Ok(Json(hit))
 }
 
 async fn quarantine(
@@ -529,6 +549,7 @@ impl Stage {
         if !self.current(state) || bound.pin.spec.provider_id != spec.provider_id {
             return Err(conflict());
         }
+        check_learned_mapping(state, &bound).await?;
         state
             .db
             .finish_print_pin_play(confirm.work_id, &binding)
@@ -685,6 +706,7 @@ async fn resolve_pin_with(
             )
         }
     };
+    check_learned_mapping(state, &hit).await?;
     let credits_window = binding.is_none();
     let provider = &hit.pin.spec.provider_id;
     let origin = crate::debrid_play::RouteOrigin::from_peer(lan, peer);
@@ -744,6 +766,8 @@ async fn resolve_pin_with(
         let (main, fallback, guards) = hedged_exact(&hit, credits_window, &adapter, None).await?;
         (Some(main), fallback, guards)
     };
+    // The crosswalk can change while an exact resolve is in flight.
+    check_learned_mapping(state, &hit).await?;
     if let Some(id) = binding {
         state
             .db
@@ -1221,20 +1245,53 @@ fn has_fraction(tail: &str) -> bool {
         && !has_channel_component
 }
 
-fn untagged_stem(raw: &str) -> Option<String> {
+// Keep explicit labels inside release tags. Bare numbers, resolutions and
+// checksum-like strings (including E1234567 and S1E23456) aren't labels.
+fn labeled_tag(tag: &str) -> bool {
+    let tag = tag.trim();
+    if tag.len() == 8
+        && (tag.bytes().all(|b| b.is_ascii_hexdigit())
+            || tag.strip_prefix('s').is_some_and(|tail| {
+                tail.split_once('e').is_some_and(|(s, e)| {
+                    s.len() == 1 && s.bytes().chain(e.bytes()).all(|b| b.is_ascii_digit())
+                })
+            }))
+    {
+        return false;
+    }
+    let episode = |tail: &str| {
+        number(tail).is_some_and(|(_, rest)| {
+            rest.chars()
+                .next()
+                .is_none_or(|ch| boundary(ch) || matches!(ch, 'e' | 'v'))
+        })
+    };
+    season_episode_tokens(tag).any(|(_, tail)| episode(tail))
+        || token_offsets(tag, 'e').any(episode)
+        || anchored_tokens(tag)
+            .any(|tail| number(tail).is_some_and(|(n, _)| !(1900..=2099).contains(&n)))
+}
+
+fn episode_stem(raw: &str) -> Option<String> {
     let mut stem = String::with_capacity(raw.len());
     let mut closers = Vec::new();
-    for ch in raw.chars() {
+    let mut tag_start = 0;
+    for (i, ch) in raw.char_indices() {
         match ch {
             '[' | '(' => {
                 if closers.is_empty() {
                     stem.push(' ');
+                    tag_start = i + 1;
                 }
                 closers.push(if ch == '[' { ']' } else { ')' });
             }
             ']' | ')' if !closers.is_empty() => {
                 if closers.pop() != Some(ch) {
                     return None;
+                }
+                if closers.is_empty() && labeled_tag(&raw[tag_start..i]) {
+                    stem.push_str(&raw[tag_start..i]);
+                    stem.push(' ');
                 }
             }
             ch if closers.is_empty() => stem.push(ch),
@@ -1346,6 +1403,7 @@ pub(crate) fn indexed_episode(name: &str) -> IndexedEpisode {
         .rsplit_once('.')
         .map_or(name, |(s, _)| s)
         .to_ascii_lowercase();
+    let stem = episode_stem(&stem).unwrap_or(stem);
     if season_episode_tokens(&stem).next().is_some()
         || token_offsets(&stem, 'e').any(|s| s.starts_with(|ch: char| ch.is_ascii_digit()))
         || anchored_tokens(&stem).next().is_some()
@@ -1391,11 +1449,6 @@ pub(crate) fn episode_span(path: &str) -> Option<(UnitSpan, f64)> {
     if confidence < 0.9 {
         return None;
     }
-    // Let the caller exclude every unit covered by a combined file,
-    // including ranges whose second E-number starts at a token boundary.
-    if span.unit_start != span.unit_end {
-        return Some((span, confidence));
-    }
     // Explicit season labels normally win over secondary title fields in
     // the manual curator. For automatic learning an independent E-number
     // or absolute field must not point at different bytes.
@@ -1405,24 +1458,25 @@ pub(crate) fn episode_span(path: &str) -> Option<(UnitSpan, f64)> {
         .rsplit_once('.')?
         .0
         .to_ascii_lowercase();
-    let stem = untagged_stem(&name)?;
+    let stem = episode_stem(&name)?;
     let range = (span.unit_start, span.unit_end);
-    let disagrees = token_offsets(&name, 'e')
+    let disagrees = token_offsets(&stem, 'e')
         .filter(|s| s.starts_with(|ch: char| ch.is_ascii_digit()))
-        .any(|s| range_with_tail(s).is_none_or(|(other, _)| other != range))
+        .any(|s| {
+            // In S01E01-E03 the second E is a range endpoint, while
+            // an independent [E04] is still contradictory evidence.
+            let endpoint =
+                span.unit_start != span.unit_end && stem[..stem.len() - s.len()].ends_with("-e");
+            let expected = if endpoint {
+                (span.unit_end, span.unit_end)
+            } else {
+                range
+            };
+            range_with_tail(s).is_none_or(|(other, _)| other != expected)
+        })
         || anchored_tokens(&stem).any(|s| anchored_range(s) != Some(range));
     if disagrees {
         return None;
-    }
-    for suffix in token_offsets(&name, 's') {
-        let Some((season, suffix)) = number(suffix) else {
-            continue;
-        };
-        if let Some(ep) = suffix.strip_prefix('e')
-            && (u16::try_from(season).ok() != span.season_num || range_with_tail(ep)?.0 != range)
-        {
-            return None;
-        }
     }
     Some((span, confidence))
 }
@@ -1434,7 +1488,7 @@ fn infer_placement(
 ) -> Option<Placement> {
     let lower = path.to_ascii_lowercase();
     let (dirs, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
-    let stem = untagged_stem(file.rsplit_once('.')?.0)?;
+    let stem = episode_stem(file.rsplit_once('.')?.0)?;
     let stem = stem.trim();
     let folder = only_one(dirs.split('/').filter_map(|part| {
         let rest = part
@@ -2000,6 +2054,142 @@ mod tests {
     const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
     const BINDING: &str = "6f4b5f7a-d88d-417b-8b74-78d81b65b5b5";
 
+    #[tokio::test]
+    async fn only_superseded_learned_units_are_blocked_including_archived_resume() {
+        use velvet_proto::{AliasSpan, EntityAlias, WorkStatus};
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        state.plugins.set_builtin_scrapers(false);
+        let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+        cour.status = Some(WorkStatus::Finished);
+        cour.episode_count = Some(3);
+        let work = state.db.create_work(&cour).await.unwrap();
+        let remap = async |start| {
+            let mut link = EntityAlias::new("tmdb", "tv", "4321", work);
+            link.provenance = crate::anime_crosswalk::CROSSWALK_PROVENANCE.into();
+            link.span = Some(AliasSpan {
+                season: Some(1),
+                ep_start: Some(start),
+                ep_end: Some(start + 2),
+                work_ep_start: Some(1),
+            });
+            state
+                .db
+                .reconcile_anime_crosswalk(4321, &[link])
+                .await
+                .unwrap();
+        };
+        remap(13).await;
+        let cut = WatchCut::Default;
+        let spec = velvet_proto::pins::PinSpec {
+            cut,
+            scope: Default::default(),
+            provider_id: "premiumize".into(),
+            info_hash: HASH.into(),
+            release_group: None,
+            curation_tier: Default::default(),
+            numbering_scheme: NumberingScheme::CourRelative,
+        };
+        let files = [(1, "Story.E01.mkv"), (2, "Story.S01E14.mkv")].map(|(unit, path)| PinFile {
+            file_idx: unit,
+            path_only: false,
+            file_path: path.into(),
+            byte_length: u64::from(unit) * 100,
+            provider_file_id: None,
+            confidence: 1.0,
+            state: PinFileState::Verified,
+            span: Some(UnitSpan {
+                unit_kind: UnitKind::Episode,
+                season_num: None,
+                unit_start: unit,
+                unit_end: unit,
+            }),
+        });
+        let unit = |unit| PinUnit {
+            unit_kind: UnitKind::Episode,
+            season_num: None,
+            unit,
+        };
+        let epoch = state.db.print_choice(work, cut).await.unwrap().epoch;
+        let learned = state
+            .db
+            .learn_print_pin(work, epoch, spec.clone(), files.to_vec())
+            .await
+            .unwrap();
+        let revision = learned.pin.revision;
+        let bound = state
+            .db
+            .bind_print_pin(
+                work,
+                cut,
+                unit(2),
+                revision,
+                BINDING,
+                PinBindMode::Provider("premiumize"),
+            )
+            .await
+            .unwrap();
+        let get = async |n| {
+            lookup(
+                State(state.clone()),
+                Path(work),
+                Json(PinLookupRequest { cut, unit: unit(n) }),
+            )
+            .await
+        };
+        assert!(get(2).await.is_ok());
+        remap(14).await;
+        assert!(get(1).await.is_ok());
+        assert_eq!(get(2).await.unwrap_err().status(), StatusCode::CONFLICT);
+        let after_one = PinNextRequest {
+            cut,
+            from: PinNextFrom::Unit { current: unit(1) },
+        };
+        assert_eq!(
+            next(State(state.clone()), Path(work), Json(after_one))
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // An explicit user choice can override the same file. It cannot
+        // retroactively make a different, automated resume binding manual.
+        let manual = state
+            .db
+            .install_print_pin(work, Some(revision), spec, files.to_vec())
+            .await
+            .unwrap();
+        assert!(get(2).await.is_ok());
+        let resume = PinResolveRequest::Resume {
+            pin_playback_id: BINDING.to_owned(),
+        };
+        assert_eq!(
+            resolve_pin_with(&state, work, resume, false, None, None, "", None)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        state
+            .db
+            .clear_print_pin(work, cut, manual.pin.revision)
+            .await
+            .unwrap();
+        remap(13).await;
+        let original = state.db.print_pin_binding(work, BINDING).await.unwrap();
+        assert_eq!(original, bound);
+        assert!(check_learned_mapping(&state, &original).await.is_ok());
+        assert!(
+            state
+                .db
+                .print_choice(work, cut)
+                .await
+                .unwrap()
+                .epoch
+                .disabled
+        );
+    }
+
     #[test]
     fn a_defect_invalidates_the_native_id_and_confirmed_aliases_once() {
         use velvet_proto::{AliasState, EntityAlias};
@@ -2128,6 +2318,51 @@ mod tests {
                 "{ambiguous}"
             );
         }
+    }
+
+    #[test]
+    fn bracketed_episode_labels_are_evidence_but_release_metadata_is_not() {
+        for (name, season) in [
+            ("Story [S01E02].mkv", Some(1)),
+            ("Story (1x02) [1920x1080].mkv", Some(1)),
+            ("Story.[s01e02] (1X02) [E02].mkv", Some(1)),
+            ("Story [E02v2] [12345678].mkv", None),
+            ("Story [E00002] [E1E12345].mkv", None),
+            ("Story [Part - 02] [WEB - 1080p].mkv", None),
+            ("Story - 02 [1080p] (2024) [S1E23456].mkv", None),
+        ] {
+            let IndexedEpisode::Labeled(span) = indexed_episode(name) else {
+                panic!("{name}")
+            };
+            assert_eq!(
+                (span.season_num, span.unit_start, span.unit_end),
+                (season, 2, 2),
+                "{name}"
+            );
+        }
+        for name in [
+            "Story.S01E02 [1x03].mkv",
+            "Story [1x02] (S01E03).mkv",
+            "Story [S01E02] [S02E02].mkv",
+            "Story [E03] [1x02].mkv",
+            "Story - 02 [1x03].mkv",
+            "Story [E02] (E03).mkv",
+            "Story.S01E02 [S01E02-E03].mkv",
+            "Story.S01E01-E03 [E04].mkv",
+            "Story.S01E02 [Part - 03].mkv",
+        ] {
+            assert!(
+                matches!(indexed_episode(name), IndexedEpisode::Invalid),
+                "{name}"
+            );
+            assert!(episode_span(name).is_none(), "{name}");
+        }
+        assert!(matches!(
+            indexed_episode(
+                "Story [1080p] [3840x2160] [2024] [E0F12345] [E1234567] [S1E23456].mkv"
+            ),
+            IndexedEpisode::Unnumbered
+        ));
     }
 
     #[test]

@@ -81,7 +81,8 @@ CREATE TABLE IF NOT EXISTS print_pin_bindings (
     confidence REAL NOT NULL,
     requested_unit INTEGER NOT NULL,
     path_only INTEGER NOT NULL DEFAULT 0,
-    viewer_id TEXT NOT NULL DEFAULT 'household'
+    viewer_id TEXT NOT NULL DEFAULT 'household',
+    learned INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS print_pin_failures (
     work_id INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
@@ -192,6 +193,20 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
         )
         .await
         .context("preserve household print choices and opt-outs")?;
+    }
+    if !has_column(conn, "print_pin_bindings", "learned").await? {
+        // An archived binding has no reliable provenance once its choice
+        // was replaced. Never infer automation from a curated filename.
+        conn.execute_batch(
+            "ALTER TABLE print_pin_bindings ADD COLUMN learned INTEGER NOT NULL DEFAULT 0;
+             UPDATE print_pin_bindings SET learned = 1 WHERE pin_id IN (
+                SELECT p.pin_id FROM print_pins p JOIN print_choices c
+                ON p.work_id = c.work_id AND p.cut = c.cut AND p.viewer_id = c.viewer_id
+                WHERE c.learned = 1
+             );",
+        )
+        .await
+        .context("preserve learned print binding provenance")?;
     }
     // The old inventory retained its index names until DROP TABLE.
     conn.execute_batch(INDEXES_AND_SEQUENCE).await?;
