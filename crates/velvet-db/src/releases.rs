@@ -131,8 +131,9 @@ static SELECT_FACTS_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// Consolidate an old base32 outcome into its hex row on the first new report.
-/// The historical counters are disjoint. Subsequent reports share one streak,
-/// so an Ok resets all failures, regardless of the spelling used to play.
+/// Lifetime counters are disjoint. An unambiguously newer success ends the
+/// other spelling's streak. Ties and mixed histories that might have ended
+/// with a network error cannot prove a reset. Match release_outcomes below.
 const JOIN_LEGACY_OUTCOMES: &str = "
     INSERT INTO release_outcome
         (info_hash,file_idx,device_model,plays_ok,decoder_fails,network_fails,
@@ -142,7 +143,14 @@ const JOIN_LEGACY_OUTCOMES: &str = "
     FROM release_outcome WHERE info_hash=?2 AND file_idx=?3 AND device_model=?4
     ON CONFLICT(info_hash,file_idx,device_model) DO UPDATE SET
         plays_ok = release_outcome.plays_ok + excluded.plays_ok,
-        decoder_fails = release_outcome.decoder_fails + excluded.decoder_fails,
+        decoder_fails = CASE
+            WHEN excluded.updated_at > release_outcome.updated_at
+                AND excluded.plays_ok > 0 AND excluded.decoder_fails = 0
+                AND excluded.network_fails = 0 THEN 0
+            WHEN release_outcome.updated_at > excluded.updated_at
+                AND release_outcome.plays_ok > 0 AND release_outcome.decoder_fails = 0
+                AND release_outcome.network_fails = 0 THEN 0
+            ELSE release_outcome.decoder_fails + excluded.decoder_fails END,
         network_fails = release_outcome.network_fails + excluded.network_fails,
         last_ttff_ms = CASE WHEN excluded.updated_at > release_outcome.updated_at
             THEN excluded.last_ttff_ms ELSE release_outcome.last_ttff_ms END,
@@ -538,8 +546,16 @@ impl VelvetDb {
                     {
                         std::mem::swap(&mut next, old);
                     }
+                    // After the swap, old is the newest row. As in
+                    // JOIN_LEGACY_OUTCOMES, check it before adding lifetime totals.
+                    let reset = old.updated_at > next.updated_at
+                        && old.plays_ok > 0
+                        && old.decoder_fails == 0
+                        && old.network_fails == 0;
+                    if !reset {
+                        old.decoder_fails = old.decoder_fails.saturating_add(next.decoder_fails);
+                    }
                     old.plays_ok = old.plays_ok.saturating_add(next.plays_ok);
-                    old.decoder_fails = old.decoder_fails.saturating_add(next.decoder_fails);
                     old.network_fails = old.network_fails.saturating_add(next.network_fails);
                 } else {
                     out.insert(key, next);
@@ -1682,6 +1698,54 @@ mod tests {
                 assert_eq!(outcomes[key].decoder_fails, 2);
                 assert_eq!(outcomes[key].info_hash, key.0);
                 assert_eq!(facts[key].info_hash, key.0);
+            }
+        }
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn newer_legacy_success_retires_the_other_spelling_streak_on_read_and_upgrade() {
+        let (db, path) = test_db("btih-upgrade-success").await;
+        let hex = "abcdef0123456789abcdef0123456789abcdef01";
+        let base32 = "vpg66ajdivtytk6n54asgrlhrgv433yb";
+        let keys = [(hex.to_owned(), 0), (base32.to_owned(), 0)];
+        for (stale, recent) in [(hex, base32), (base32, hex)] {
+            for (ok, network, seconds, expected) in [
+                (1, 0, 10, 0), // a later success ends the streak
+                (0, 1, 10, 1), // network errors do not
+                (1, 0, -1, 1), // an earlier success cannot reset a later failure
+                (1, 0, 0, 1),  // legacy timestamps cannot break a tie
+            ] {
+                let model = format!("TV-{}-{ok}-{seconds}", stale.len());
+                for (hash, plays, decoder, net, time) in [
+                    (stale, 0, 1, 0, t0()),
+                    (recent, ok, 0, network, t0() + Duration::seconds(seconds)),
+                ] {
+                    db.lock_write_conn().await.unwrap().execute(
+                        "INSERT INTO release_outcome
+                         (info_hash,file_idx,device_model,plays_ok,decoder_fails,network_fails,updated_at)
+                         VALUES (?1,0,?2,?3,?4,?5,?6)",
+                        (hash, model.as_str(), plays, decoder, net, fmt_ts(time)),
+                    ).await.unwrap();
+                }
+                let old = db.release_outcomes(&model, &keys).await.unwrap();
+                let first = db
+                    .record_release_outcome(&report(
+                        recent,
+                        &model,
+                        PlaybackOutcomeKind::DecoderError,
+                        t0() + Duration::seconds(20),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(first.decoder_fails, expected + 1, "{model}");
+                let new = db.release_outcomes(&model, &keys).await.unwrap();
+                for key in &keys {
+                    assert_eq!(old[key].decoder_fails, expected, "{model}");
+                    assert_eq!(new[key].decoder_fails, expected + 1, "{model}");
+                    assert_eq!((new[key].plays_ok, new[key].network_fails), (ok, network));
+                }
             }
         }
         drop(db);
