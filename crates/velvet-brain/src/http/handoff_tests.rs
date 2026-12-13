@@ -1405,6 +1405,16 @@ async fn a_throw_confirms_only_on_the_tvs_new_play_not_on_its_own_audience_chang
         "the TV took the session's audience"
     );
     responder.await.unwrap();
+    assert!(state.watch.end_session(&session.sid).await);
+    let (status, replay) = post(
+        &client,
+        format!("{base}/api/v1/plans/{plan_id}/commit"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["command_id"], committed["command_id"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 

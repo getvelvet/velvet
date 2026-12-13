@@ -13,13 +13,16 @@ one TV may still be waiting for a match on another.
    with the original viewer.
 3. Use **Edit** on the phone to set languages, anime audio and source matching.
    **Make default** sets the viewer this TV returns to after sleep or at 4 AM
-   on Brain’s clock. Each TV starts with **Everyone**.
+   on Brain’s clock. If a title is playing or paused at 4 AM, the TV waits
+   until playback ends. Each TV starts with **Everyone**.
 
 **Everyone** keeps the household history. The phone uses Everyone without a
 selected TV. Each named profile keeps its own progress, Saved titles, Radar,
 preferences and remembered prints across renames and restarts. Deleting it
 removes that data and leaves media intact. **Guest night** leaves history
-unchanged and turns off Saved and Radar.
+unchanged and turns off Saved and Radar. Brain keeps a temporary, random
+playback ID with no title or viewer attached. This keeps an older TV from
+adding Guest progress to the next viewer’s history after a restart.
 
 Profiles have no PIN, parental controls or access restrictions. Anyone with
 access to the remote can switch viewers. Libraries and provider accounts are
@@ -30,7 +33,8 @@ shared. Optional watch-state sync with Jellyfin or Plex applies to Everyone only
 
 In this example, Alex and Morgan have already moved to Brain. Robin is
 still saved on the phone. Tap **Import Robin** to keep Robin’s progress
-when you switch between screens.
+when you switch between screens. If that name is already in use, choose a
+new profile name during import.
 
 | Earlier remote | Who’s watching? |
 | --- | --- |

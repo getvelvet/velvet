@@ -258,11 +258,16 @@ pub async fn apply_playback_prefs_patch(
             "select a permanent profile to change these preferences".into(),
         ));
     }
-    if next.audio_lang != current.audio_lang || next.subtitle_lang != current.subtitle_lang {
+    let changed_language =
+        next.audio_lang != current.audio_lang || next.subtitle_lang != current.subtitle_lang;
+    if changed_language {
         state.prefetch.clear_resolve_cache();
-        state.reassess_radar(Some(&id)).await;
     }
     state.hub.broadcast_playback_prefs(&next);
+    if changed_language {
+        state.hub.profiles_changed();
+        state.reassess_radar(Some(&id)).await;
+    }
     Ok(Ok(next))
 }
 

@@ -260,12 +260,12 @@ fn legacy_unit(peer: IpAddr, media: &str, season: Option<u16>, episode: Option<u
     velvet_artwork::sha256_hex(format!("{peer}/{season:?}/{episode:?}/{title}").as_bytes())
 }
 
-/// Mint the play's `playback_id` and take the lease for its unit. Always returns an id.
+/// Mint the play's `playback_id` and bind ownership before returning it.
 pub(crate) async fn after_play(
     state: &Arc<BrainState>,
     principal: &Principal,
     play: PlayStarted<'_>,
-) -> String {
+) -> anyhow::Result<String> {
     let playback_id = play
         .attempt_id
         .clone()
@@ -277,6 +277,18 @@ pub(crate) async fn after_play(
     } else {
         tv_viewer(state, tv.as_deref())
     };
+    // A TV can continue a direct stream across a Brain restart. Persist only
+    // the random id so an old client without viewer_id cannot turn that
+    // Guest session into the next viewer's first bookmark.
+    if viewer.is_none()
+        && let Err(error) = state.db.retire_guest_playback(&playback_id).await
+    {
+        state.preflight.debrid_routes.release_failed_attempt_for(
+            &playback_id,
+            principal.enrolled().then_some(principal.id.as_str()),
+        );
+        return Err(error);
+    }
     if play.attempt_id.is_some() {
         state.preflight.bind_attempt_origin(
             &playback_id,
@@ -297,6 +309,7 @@ pub(crate) async fn after_play(
         (Some(device), Some(peer), Some(media)) if !principal.enrolled() => Some((
             legacy_unit(peer, media, play.season, play.episode),
             device.clone(),
+            velvet_artwork::sha256_hex(viewer.as_deref().unwrap_or("guest").as_bytes()),
         )),
         _ => None,
     };
@@ -320,10 +333,10 @@ pub(crate) async fn after_play(
         state.watch.remember_source(record);
     }
     let Some(media_id) = play.media_id.map(str::trim).filter(|m| !m.is_empty()) else {
-        return playback_id;
+        return Ok(playback_id);
     };
     let Some(viewer) = viewer else {
-        return playback_id;
+        return Ok(playback_id);
     };
     let key = PlayheadKey::for_media(&viewer, media_id, play.season, play.episode);
     let mut owner = principal.owner();
@@ -352,7 +365,7 @@ pub(crate) async fn after_play(
         Ok(_) => {}
         Err(err) => tracing::warn!(error = %err, "failed to take the playhead lease"),
     }
-    playback_id
+    Ok(playback_id)
 }
 
 /// `POST /api/v1/progress` body: the legacy report plus optional fence fields.
@@ -455,8 +468,12 @@ pub(crate) async fn report_viewer(
         return Ok(stale());
     }
     let unavailable = |err| crate::http::api_error(StatusCode::SERVICE_UNAVAILABLE, err);
-    let mut original = attempt.map(|origin| origin.viewer.clone());
-    if original.is_some() && active == GUEST && body.is_none() && header.is_none() {
+    let mut original = attempt.as_ref().map(|origin| origin.viewer.clone());
+    if active == GUEST
+        && body.is_none()
+        && header.is_none()
+        && matches!((screen,pid), (Some(tv),Some(id)) if state.hub.muted_by_guest(tv,id))
+    {
         return Ok(Ignore("guest"));
     }
     if original.is_none()
@@ -485,10 +502,6 @@ pub(crate) async fn report_viewer(
                 .same_as(writer.device.as_deref(), writer.peer.as_deref())
             {
                 return Ok(Ignore("superseded"));
-            }
-            // The legacy Guest night control could be turned on mid-play.
-            if active == GUEST && body.is_none() && header.is_none() {
-                return Ok(Ignore("guest"));
             }
             original = Some(lease.key.viewer_id);
         } else if let Some(source) = state.watch.source(id)
@@ -755,6 +768,9 @@ pub(crate) async fn progress(
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
             {
+                if let Some(session) = state.watch.session_by_playback_id(id) {
+                    session.report_activity(report.playback_stopped);
+                }
                 if report.playback_stopped {
                     state.watch.release_direct_playback(id);
                 }
@@ -1159,6 +1175,76 @@ pub(crate) async fn source_subtitles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_restarted_brain_wont_adopt_headerless_guest_progress_into_the_default() {
+        use velvet_proto::profiles::Profile;
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let profile = Profile {
+            id: format!("profile:{}", uuid::Uuid::new_v4()),
+            name: "Sam".into(),
+            ..Profile::everyone()
+        };
+        state
+            .db
+            .store_profile(&velvet_db::profiles::StoredProfile {
+                profile: profile.clone(),
+                playback: Default::default(),
+            })
+            .await
+            .unwrap();
+        state
+            .db
+            .set_profile_default("fire", &profile.id)
+            .await
+            .unwrap();
+        let (conn, _rx) = state.hub.connect().unwrap();
+        state
+            .hub
+            .register_device(conn, velvet_proto::DeviceProfile::fire_tv_aftdct31("fire"));
+        assert!(state.hub.set_audience("fire", Profile::guest().audience()));
+        let principal = Principal {
+            id: "lan:127.0.0.1".into(),
+            tv: None,
+            peer: Some("127.0.0.1".parse().unwrap()),
+            name: "TV".into(),
+        };
+        let pid = after_play(
+            &state,
+            &principal,
+            PlayStarted {
+                media_id: Some("movie:42"),
+                season: None,
+                episode: None,
+                claimed_device: Some("fire"),
+                attempt_id: None,
+                source: None,
+            },
+        )
+        .await
+        .unwrap();
+        let config = state.config.clone();
+        drop(state);
+        let fresh = BrainState::new(config, velvet_plugins::SecretConfig::default())
+            .await
+            .unwrap();
+        fresh.initialize().await.unwrap();
+        assert!(!fresh.watch.guest_play(&pid));
+        assert_eq!(tv_viewer(&fresh, Some("fire")), Some(profile.id));
+        assert!(matches!(
+            report_viewer(
+                &fresh,
+                &principal,
+                &HeaderMap::new(),
+                Some("fire"),
+                None,
+                Some(&pid),
+                None
+            )
+            .await,
+            Ok(ReportViewer::Ignore("superseded"))
+        ));
+    }
 
     #[test]
     fn viewers_parse_strictly() {

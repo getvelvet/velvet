@@ -2936,33 +2936,15 @@ impl BrainState {
                 .await;
             }
         }
-        // If the client didn't pass an explicit audio_mode, inherit any per-work/franchise
-        // preference stored in Turso (`POST /api/v1/works/{work_id}/prefs`).
         let mut inherited_audio_root = None;
-        if request.audio_mode.is_none()
-            && let Some(wid) = anime.work_id
-        {
-            let root_id = self
-                .db
-                .franchise_spine(wid)
-                .await
-                .ok()
-                .and_then(|sp| sp.entries.first().map(|e| e.work.work_id))
-                .unwrap_or(wid);
-            inherited_audio_root = Some(root_id);
-            if let Some(stored_mode) = crate::anime::get_work_audio_mode_opt(self, root_id).await {
-                request.audio_mode = Some(stored_mode);
-            }
-        }
-        if request.kind == MediaKind::Anime
-            && anime.work_id.is_none()
-            && request.audio_mode.is_none()
-            && let Some(stored) = self
-                .db
-                .stored_profile(&velvet_db::viewer::current())
-                .await?
-        {
-            request.audio_mode = Some(stored.profile.audio_mode);
+        if request.audio_mode.is_none() {
+            (inherited_audio_root, request.audio_mode) = crate::anime::inherited_audio_mode(
+                self,
+                request.kind,
+                &request.media_id,
+                request.work_id.or(anime.work_id),
+            )
+            .await;
         }
         // Episodic continuity needs the actual unit, inventory and current
         // revision. A hash alone must not grant a pin boost here.

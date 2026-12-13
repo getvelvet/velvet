@@ -205,7 +205,34 @@ pub(crate) async fn resolve_preferred_audio_lang(
             .as_deref()
             .and_then(crate::subtitles::normalize_lang_code);
     }
-    preferred_audio_lang_for(audio_mode, &prefs.audio_lang, original.as_deref(), is_anime)
+    let inherited;
+    let mode = if is_anime && audio_mode.is_none() {
+        inherited = crate::anime::inherited_audio_mode(
+            state,
+            velvet_proto::MediaKind::Anime,
+            media_id.unwrap_or_default(),
+            work_id,
+        )
+        .await
+        .1;
+        inherited.as_deref()
+    } else {
+        audio_mode
+    };
+    if is_anime && matches!(mode, Some("dub" | "dual" | "dual_preferred")) {
+        let languages = crate::preflight::TrackLanguages {
+            audio: crate::subtitles::normalize_lang_code(&prefs.audio_lang),
+            original: original.or_else(|| Some("ja".into())),
+            subtitle: crate::subtitles::normalize_lang_code(&prefs.subtitle_lang)
+                .unwrap_or_else(|| "en".into()),
+        };
+        return Some(
+            languages
+                .target_audio(velvet_proto::MediaKind::Anime)
+                .to_owned(),
+        );
+    }
+    preferred_audio_lang_for(mode, &prefs.audio_lang, original.as_deref(), is_anime)
 }
 
 pub(crate) fn is_anime_media(media_id: &str) -> bool {
@@ -807,14 +834,17 @@ async fn build_plan(
             .unwrap_or_default();
             let mut catch_tracks =
                 CatchTrackHints::from_now_playing(&media_id, &np, &playback_prefs);
-            catch_tracks.preferred_audio_lang = resolve_preferred_audio_lang(
-                state,
-                Some(&media_id),
-                crate::parse_work_id(&media_id),
-                catch_tracks.is_anime,
-                None,
-                None,
-                &playback_prefs,
+            catch_tracks.preferred_audio_lang = velvet_db::viewer::scope(
+                crate::profiles::viewer_for(&audience),
+                resolve_preferred_audio_lang(
+                    state,
+                    Some(&media_id),
+                    crate::parse_work_id(&media_id),
+                    catch_tracks.is_anime,
+                    None,
+                    None,
+                    &playback_prefs,
+                ),
             )
             .await;
             let (lane, handoff_reason, truth, print, source_id) = match &source {
@@ -1163,24 +1193,12 @@ async fn commit_and_dispatch(
         Some(device) => Some(state.hub.commit_lock(device).lock_owned().await),
         None => None,
     };
-    if let Some(id) = &record.audience.profile_id
-        && (state.db.stored_profile(id).await.ok().flatten().is_none()
-            || record
-                .device
-                .as_deref()
-                .is_some_and(|device| state.hub.audience(device).profile_id.as_ref() != Some(id)))
-    {
-        return conflict("profile_changed", vec!["The viewer changed".into()]);
-    }
-    if let Some(sid) = record.request.session.as_deref()
-        && state.watch.session(sid).is_none_or(|s| {
-            s.owner_principal != principal.id
-                || crate::profiles::viewer_for(&s.meta.audience)
-                    != crate::profiles::viewer_for(&record.audience)
-        })
-    {
-        return conflict("session_changed", vec!["The session changed".into()]);
-    }
+    // A completed Throw releases the phone session. Validate liveness only
+    // for a new commit, after the database has had a chance to replay it.
+    let missing_profile = match &record.audience.profile_id {
+        Some(id) => state.db.stored_profile(id).await.ok().flatten().is_none(),
+        None => false,
+    };
     let key = match (&record.viewer_id, &record.media_id) {
         (Some(viewer), Some(media)) => Some(PlayheadKey::for_media(
             viewer,
@@ -1202,7 +1220,26 @@ async fn commit_and_dispatch(
             key.as_ref(),
             |_, epoch| {
                 let live = record.device.as_deref().and_then(|d| state.hub.device(d));
-                precondition_diff(&record, live.as_ref(), epoch)
+                let mut diff = precondition_diff(&record, live.as_ref(), epoch);
+                if missing_profile
+                    || record.audience.profile_id.as_ref().is_some_and(|id| {
+                        record.device.as_deref().is_some_and(|device| {
+                            state.hub.audience(device).profile_id.as_ref() != Some(id)
+                        })
+                    })
+                {
+                    diff.push("The viewer changed".into());
+                }
+                if let Some(sid) = record.request.session.as_deref()
+                    && state.watch.session(sid).is_none_or(|s| {
+                        s.owner_principal != principal.id
+                            || crate::profiles::viewer_for(&s.meta.audience)
+                                != crate::profiles::viewer_for(&record.audience)
+                    })
+                {
+                    diff.push("The session changed".into());
+                }
+                diff
             },
         )
         .await;
@@ -1329,6 +1366,7 @@ async fn dispatch(
                 &to,
                 &RemoteEvent::PlayMedia {
                     target_device_id: to.clone(),
+                    viewer_id: Some(crate::profiles::viewer_for(&record.audience)),
                     media_id: play_media_id,
                     season: play_season,
                     episode: play_episode,
@@ -1514,9 +1552,9 @@ async fn start_catch(
         Some(facts) => source.with_facts(facts),
         None => source,
     };
-    let session = state
-        .watch
-        .create_session(NewSession {
+    let session = crate::watch::routes::admit_session(
+        state,
+        NewSession {
             source,
             plan,
             keyframes_ms: probed.as_ref().and_then(|p| p.keyframes_ms.clone()),
@@ -1554,8 +1592,10 @@ async fn start_catch(
             audio_channels: facts.as_ref().and_then(|facts| facts.main_audio?.channels),
             debrid_lease: None,
             addon_hold,
-        })
-        .ok()?;
+        },
+    )
+    .await
+    .ok()?;
     session.set_sync_peer(sync_peer);
     state.watch.spawn_reaper();
     state.watch.prewarm_auto_embedded_subtitle(&session);

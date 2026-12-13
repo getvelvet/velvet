@@ -2463,7 +2463,13 @@ async fn play_stream(
                     source: outcome.source,
                 },
             )
-            .await;
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unable to register playback",
+                )
+            })?;
             // A report about this playback can end the relayed play behind it, as
             // it can release a debrid lease.
             if let Some(lease) = addon_lease {
@@ -10263,6 +10269,8 @@ mod tests {
         assert_eq!(pushed["subtitle_default"], "forced_only");
         assert_eq!(pushed["seek_step_secs"], 30);
         assert_eq!(pushed["rev"], 1);
+        let roster: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(roster["type"], "profiles_changed");
 
         // Reload matches stored prefs.
         let reloaded: velvet_proto::PlaybackPrefs = client
@@ -10667,8 +10675,8 @@ mod tests {
         };
 
         assert!(state.hub.set_audience("fire", profile.audience()));
-        let older = play().await;
-        let original = play().await;
+        let older = play().await.unwrap();
+        let original = play().await.unwrap();
         let crossed = report(json!({"device_id":"other","playback_id":older,"result":"ok"}));
         assert_eq!(send(crossed).await["recorded"], false);
         let stale = report(
@@ -10695,7 +10703,7 @@ mod tests {
         assert_eq!(send(again).await["recorded"], false);
 
         assert!(state.hub.set_audience("fire", profile.audience()));
-        let deleted = play().await;
+        let deleted = play().await.unwrap();
         assert!(
             state
                 .hub
@@ -10707,7 +10715,7 @@ mod tests {
         assert_eq!(send(anonymous).await["recorded"], false);
 
         assert!(state.hub.set_audience("fire", Profile::guest().audience()));
-        let guest = play().await;
+        let guest = play().await.unwrap();
         assert!(
             state
                 .hub

@@ -101,7 +101,11 @@ impl WatchService {
     fn playing(&self, viewer: Option<&str>) -> bool {
         self.sessions.lock().unwrap().values().any(|s| {
             !s.is_closed()
-                && s.media_idle() <= super::IDLE_TEARDOWN
+                && (s.media_idle() <= super::IDLE_TEARDOWN
+                    || s.last_progress
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|at| at.elapsed() <= super::IDLE_TEARDOWN))
                 && viewer.is_none_or(|id| id == crate::profiles::viewer_for(&s.meta.audience))
         })
     }
@@ -918,14 +922,58 @@ async fn start_audience(
     }
     if audience.kind == AudienceKind::Viewer {
         let id = audience.viewer_id().ok_or_else(invalid)?;
-        if id.len() > "viewer:".len() + 48 || id.chars().any(char::is_control) {
-            return Err(invalid());
-        }
         if state.db.viewer_retired(&id).await.map_err(unavailable)? {
             return Err(conflict());
         }
     }
     Ok(audience)
+}
+
+/// Commit only after slow source selection and probing. A delete or import
+/// that won the race must not leave a new session behind under the old ID.
+pub(crate) async fn admit_session(
+    state: &BrainState,
+    new: NewSession,
+) -> Result<Arc<Session>, crate::http::ApiError> {
+    let _guard = state.household_write.lock().await;
+    let conflict = || crate::http::api_error(StatusCode::CONFLICT, "profile_changed");
+    let unavailable = |_| {
+        crate::http::api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "profile storage unavailable",
+        )
+    };
+    let id = crate::profiles::viewer_for(&new.meta.audience);
+    let room = new
+        .meta
+        .from_device
+        .clone()
+        .or_else(crate::profiles::current_device);
+    if room
+        .as_deref()
+        .is_some_and(|room| crate::profiles::viewer_for(&state.hub.audience(room)) != id)
+        || id.starts_with("profile:")
+            && state
+                .db
+                .stored_profile(&id)
+                .await
+                .map_err(unavailable)?
+                .is_none()
+        || id.starts_with("viewer:") && state.db.viewer_retired(&id).await.map_err(unavailable)?
+    {
+        return Err(conflict());
+    }
+    if id == velvet_proto::profiles::GUEST {
+        state
+            .db
+            .retire_guest_playback(&new.playback_id)
+            .await
+            .map_err(unavailable)?;
+    }
+    state
+        .watch
+        .create_session(new)
+        .map_err(|error| crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, error))
 }
 
 /// Start a Watch Here session directly on a phone or desktop browser without an active TV
@@ -1643,38 +1691,41 @@ async fn start_for_viewer(
         );
         super::DebridLease::new(state.preflight.debrid_routes.clone(), lease_id)
     });
-    let session = match state.watch.create_session(NewSession {
-        source,
-        plan: chosen.plan,
-        keyframes_ms: chosen.probed.as_ref().and_then(|p| p.keyframes_ms.clone()),
-        cue_index: chosen.probed.as_ref().and_then(|p| p.cue_index.clone()),
-        start_secs,
-        meta: SessionMeta {
-            title: title.unwrap_or_else(|| wire_media_id.clone()),
-            subtitle: subtitle_line,
-            artwork: None,
-            media_id: wire_media_id.clone(),
-            season: wire_season,
-            episode: wire_episode,
-            audience,
-            from_device: None,
-            from_name: None,
-            from_playback_id: None,
-            duration_secs,
-            preferred_subtitle_lang,
-            subtitles_off: track_hints.subtitles_off,
-            expected_lease,
+    let session = match admit_session(
+        &state,
+        NewSession {
+            source,
+            plan: chosen.plan,
+            keyframes_ms: chosen.probed.as_ref().and_then(|p| p.keyframes_ms.clone()),
+            cue_index: chosen.probed.as_ref().and_then(|p| p.cue_index.clone()),
+            start_secs,
+            meta: SessionMeta {
+                title: title.unwrap_or_else(|| wire_media_id.clone()),
+                subtitle: subtitle_line,
+                artwork: None,
+                media_id: wire_media_id.clone(),
+                season: wire_season,
+                episode: wire_episode,
+                audience,
+                from_device: None,
+                from_name: None,
+                from_playback_id: None,
+                duration_secs,
+                preferred_subtitle_lang,
+                subtitles_off: track_hints.subtitles_off,
+                expected_lease,
+            },
+            owner_principal: principal.id.clone(),
+            playback_id: playback_id.clone(),
+            audio_channels,
+            debrid_lease,
+            addon_hold: chosen.addon_hold,
         },
-        owner_principal: principal.id.clone(),
-        playback_id: playback_id.clone(),
-        audio_channels,
-        debrid_lease,
-        addon_hold: chosen.addon_hold,
-    }) {
+    )
+    .await
+    {
         Ok(session) => session,
-        Err(err) => {
-            return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
-        }
+        Err(err) => return err.into_response(),
     };
     session.set_sync_peer(sync_peer);
     state.watch.spawn_reaper();
@@ -2488,42 +2539,43 @@ mod tests {
             StatusCode::CONFLICT
         );
         assert!(state.hub.set_audience("tv", profile.audience()));
-        let session = state
-            .watch
-            .create_session(NewSession {
-                source: SourceRecord::new(
-                    "session".into(),
-                    "http://127.0.0.1:9/unused".into(),
-                    vec![],
-                    None,
-                    None,
-                    None,
-                    None,
-                    (Some("movie:42".into()), None, None),
-                ),
-                plan: LanePlan {
-                    lane: Lane::Direct {
-                        via: DirectVia::Brain,
-                    },
-                    handoff_reason: None,
-                    truth: String::new(),
-                    print: String::new(),
-                    mime: None,
+        let new_session = || NewSession {
+            source: SourceRecord::new(
+                "session".into(),
+                "http://127.0.0.1:9/unused".into(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                (Some("movie:42".into()), None, None),
+            ),
+            plan: LanePlan {
+                lane: Lane::Direct {
+                    via: DirectVia::Brain,
                 },
-                keyframes_ms: None,
-                cue_index: None,
-                start_secs: 37.0,
-                meta: SessionMeta {
-                    media_id: "movie:42".into(),
-                    audience: profile.audience(),
-                    ..Default::default()
-                },
-                owner_principal: "lan:127.0.0.1".into(),
-                playback_id: "phone-session".into(),
-                audio_channels: None,
-                debrid_lease: None,
-                addon_hold: None,
-            })
+                handoff_reason: None,
+                truth: String::new(),
+                print: String::new(),
+                mime: None,
+            },
+            keyframes_ms: None,
+            cue_index: None,
+            start_secs: 37.0,
+            meta: SessionMeta {
+                media_id: "movie:42".into(),
+                audience: profile.audience(),
+                ..Default::default()
+            },
+            owner_principal: "lan:127.0.0.1".into(),
+            playback_id: "phone-session".into(),
+            audio_channels: None,
+            debrid_lease: None,
+            addon_hold: None,
+        };
+        let session = admit_session(&state, new_session())
+            .await
+            .map_err(|e| e.status())
             .unwrap();
         let StartIdempotency::Leader(guard) = state.watch.begin_start_idempotency(
             &session.owner_principal,
@@ -2617,7 +2669,21 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(progress.position_secs, 42.0);
+        session
+            .age_media_for_tests(super::super::IDLE_TEARDOWN + std::time::Duration::from_secs(2));
+        session.report_activity(false);
+        assert!(state.watch.viewer_active(&profile.id));
+        session.report_activity(true);
+        assert!(!state.watch.viewer_active(&profile.id));
         state.db.delete_viewer_data(&profile.id).await.unwrap();
+        assert_eq!(
+            admit_session(&state, new_session())
+                .await
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
         for path in ["resume", "handoff", "claim"] {
             assert_eq!(
                 post(&format!("{sid}/{path}"))
@@ -2654,6 +2720,18 @@ mod tests {
                 .viewer_id()
                 .as_deref(),
             Some("viewer:alex")
+        );
+        let unicode = Audience {
+            name: Some("夏".repeat(17)),
+            ..legacy.clone()
+        };
+        assert_eq!(
+            start_audience(&state, Some(unicode.clone()), false)
+                .await
+                .map_err(|e| e.status())
+                .unwrap()
+                .viewer_id(),
+            unicode.viewer_id()
         );
         state.db.delete_viewer_data("viewer:alex").await.unwrap();
         assert!(start_audience(&state, Some(legacy), false).await.is_err());

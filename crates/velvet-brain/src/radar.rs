@@ -207,38 +207,12 @@ pub(super) async fn preferences(state: &BrainState, id: &str) -> anyhow::Result<
 /// explicit franchise preference, then the viewer’s preferred mode.
 async fn audio_mode(
     state: &BrainState,
-    p: &Profile,
+    _p: &Profile,
     req: &velvet_proto::StreamResolveRequest,
 ) -> Option<String> {
-    if req.kind != MediaKind::Anime {
-        return None;
-    }
-    if let Some(id) = req.work_id {
-        let root = state
-            .db
-            .franchise_spine(id)
-            .await
-            .ok()
-            .and_then(|s| s.entries.first().map(|e| e.work.work_id))
-            .unwrap_or(id);
-        if let Some(mode) = crate::anime::get_work_audio_mode_opt(state, root).await {
-            return Some(mode);
-        }
-    }
-    // Before Everyone's first profile edit, preserve the original ranker's
-    // language-based default. A saved Original or Dub choice is explicit.
-    if p.id == EVERYONE
-        && state
-            .db
-            .stored_profile(EVERYONE)
-            .await
-            .ok()
-            .flatten()
-            .is_none()
-    {
-        return None;
-    }
-    Some(p.audio_mode.clone())
+    crate::anime::inherited_audio_mode(state, req.kind, &req.media_id, req.work_id)
+        .await
+        .1
 }
 
 /// Match a result against the screen's actual capabilities, preferences

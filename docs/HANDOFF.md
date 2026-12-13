@@ -72,12 +72,18 @@ The room can use **Everyone**, a named profile with a stable `profile_id`, or **
   `POST /api/v1/profiles/select` checks the expected viewer and requires an idle TV.
   A confirmed switch can request a stop first. A TV credential can select only its own room.
 - `device_list` carries the room's `audience`. A temporary selection returns to the TV's
-  default on disconnect or at the next local 4 AM. The legacy `POST /api/v1/devices/{device_id}/audience`
+  default on disconnect or at the next local 4 AM. A saved profile or Guest night stays
+  active until the TV is idle if playback crosses 4 AM, including a TV paused by Catch.
+  The legacy `POST /api/v1/devices/{device_id}/audience`
   still accepts temporary names (`viewer:<name>`). Import one explicitly to keep its progress.
 - **A handoff inherits the audience.** A catch takes the TV's viewer. The phone keeps it for
   that session even past 4 AM. Browse follows the selected room. If the TV has switched viewers,
   select the session's viewer there before sending playback back.
-- Guest progress is answered `{"ok":true,"applied":false,"reason":"guest"}` and nothing is written.
+- Guest progress can renew or end a stream reservation. It never creates a bookmark or
+  history entry. Brain retains a temporary, title-free playback ID so a late report from
+  an older TV cannot enter the default viewer's history after a restart.
+- A phone sends the expected `viewer_id` with `play_media`. Brain checks the room before
+  forwarding, and the TV checks it again after any pending profile switch.
 - A named viewer's progress moves only their own playhead. Personal `watch_progress` events
   carry `viewer_id`. An absent viewer ID means Everyone.
 - Changing the viewer advances `room_rev` and makes earlier plans stale. The first read after

@@ -173,6 +173,7 @@ async fn run_scoped(state: &BrainState, req: Request, next: Next) -> Result<Resp
     // can outlive a room switch.
     let playback = path == "/api/v1/progress"
         || path == "/api/v1/playback/outcome"
+        || path == "/api/v1/streams/release"
         || crate::watch::direct_subs::is_direct_route(path)
         || path.starts_with("/api/v1/watch/");
     if !bootstrap
@@ -298,6 +299,8 @@ struct Edit {
     subtitle_language: Option<Option<String>>,
     #[serde(default)]
     import_legacy: bool,
+    /// A colliding or reserved phone name may need a different display name.
+    legacy_name: Option<String>,
 }
 
 fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
@@ -310,6 +313,15 @@ fn check_language(language: Option<String>, default: &str) -> Result<String, Api
         Some(v) if matches!(v, "en" | "ja" | "es" | "fr") => Ok(v.into()),
         _ => Err(bad("unsupported playback language")),
     }
+}
+
+fn viewer_active(state: &BrainState, id: &str) -> bool {
+    state.watch.viewer_active(id)
+        || state.hub.list_devices().iter().any(|s| {
+            s.online
+                && s.now_playing.is_some()
+                && s.audience.as_ref().is_some_and(|a| viewer_for(a) == id)
+        })
 }
 
 async fn save(
@@ -395,34 +407,39 @@ async fn save(
     }
     let stored = stored.with_playback(prefs);
     let p = stored.profile;
-    let legacy = format!("viewer:{name_key}");
-    if edit.import_legacy
-        && (!creating
-            || state.watch.viewer_active(&legacy)
-            || state.hub.list_devices().iter().any(|s| {
-                s.audience.as_ref().is_some_and(|a| viewer_for(a) == legacy)
-                    && s.now_playing.is_some()
-            }))
-    {
-        return Err(bad("stop playback before importing this viewer"));
-    }
     let stored = StoredProfile {
         profile: p.clone(),
         playback: stored.playback,
     };
-    state.db.store_profile(&stored).await.map_err(unavailable)?;
     if edit.import_legacy {
-        if let Err(err) = state.db.move_viewer_data(&legacy, &p.id).await {
-            state
-                .db
-                .delete_viewer_data(&p.id)
-                .await
-                .map_err(unavailable)?;
-            return Err(unavailable(err));
+        let legacy = Audience::legacy_viewer_id(edit.legacy_name.as_deref().unwrap_or(name))
+            .ok_or_else(|| bad("invalid temporary viewer"))?;
+        if !creating || viewer_active(&state, &legacy) {
+            return Err(bad("stop playback before importing this viewer"));
         }
+        if state
+            .db
+            .viewer_retired(&legacy)
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(conflict());
+        }
+        state
+            .db
+            .import_viewer_profile(&stored, &legacy)
+            .await
+            .map_err(unavailable)?;
+        state.watch.end_viewer_sessions(&legacy).await;
         state.hub.replace_profile(&legacy, Some(&p));
+    } else {
+        if edit.legacy_name.is_some() {
+            return Err(bad("choose a viewer to import"));
+        }
+        state.db.store_profile(&stored).await.map_err(unavailable)?;
     }
     state.hub.replace_profile(&p.id, Some(&p));
+    state.hub.profiles_changed();
     // Keep already checked arrivals on Home across a rename or avatar edit.
     // Only the preferences used by Radar's matching policy change a judgement.
     if !creating
@@ -538,6 +555,7 @@ async fn set_default(
         .await
         .map_err(unavailable)?;
     state.hub.set_default_audience(&req.device_id, audience);
+    state.hub.profiles_changed();
     snapshot(&state, Some(&req.device_id)).await
 }
 
@@ -562,14 +580,7 @@ async fn delete(
         return Err(bad("confirm deletion of a named profile"));
     }
     lookup(&state, &req.profile_id).await?;
-    if state.watch.viewer_active(&req.profile_id)
-        || state.hub.list_devices().iter().any(|s| {
-            s.now_playing.is_some()
-                && s.audience
-                    .as_ref()
-                    .is_some_and(|a| viewer_for(a) == req.profile_id)
-        })
-    {
+    if viewer_active(&state, &req.profile_id) {
         return Err(api_error(StatusCode::CONFLICT, "playback_active"));
     }
     state
@@ -577,8 +588,10 @@ async fn delete(
         .delete_viewer_data(&req.profile_id)
         .await
         .map_err(unavailable)?;
+    state.watch.end_viewer_sessions(&req.profile_id).await;
     state.radar.forget(&req.profile_id);
     state.hub.replace_profile(&req.profile_id, None);
+    state.hub.profiles_changed();
     state.prefetch.clear_resolve_cache();
     snapshot(&state, room.as_deref()).await
 }
@@ -646,6 +659,33 @@ mod tests {
         })
         .await;
         assert_eq!(stale.unwrap_err().status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn a_reserved_phone_name_can_be_imported_once_from_guest_under_a_new_name() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let import = |name: &str| {
+            save(
+                State(state.clone()),
+                Json(
+                    serde_json::from_value(json!({
+                        "name":name, "legacy_name":"Everyone", "import_legacy":true
+                    }))
+                    .unwrap(),
+                ),
+            )
+        };
+        let Json(profile) = viewer::scope(GUEST.into(), import("Alex"))
+            .await
+            .map_err(|e| e.status())
+            .unwrap();
+        assert_eq!(profile.name, "Alex");
+        assert!(state.db.viewer_retired("viewer:everyone").await.unwrap());
+        assert_eq!(
+            import("Again").await.err().unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(state.db.stored_profiles().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -791,6 +831,8 @@ mod tests {
         };
         let named = check(play()).await;
         check(old_tv_play("movie:34")).await;
+        // A replay in the same room by the same viewer is still unambiguous.
+        check(old_tv_play("movie:34")).await;
         assert!(state.hub.set_audience("fire", Profile::guest().audience()));
         let guest = check(play()).await;
         check(old_tv_play("movie:35")).await;
@@ -847,6 +889,11 @@ mod tests {
 
     #[tokio::test]
     async fn switching_waits_for_idle_and_preserves_the_last_position_for_the_original_viewer() {
+        check_switch(EVERYONE, true).await;
+        check_switch(GUEST, false).await;
+    }
+
+    async fn check_switch(destination: &str, send_header: bool) {
         let (_dir, state) = crate::season::radar::tests::brain().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
@@ -898,7 +945,7 @@ mod tests {
         report(Some(serde_json::from_value(json!({"title":"Feature","media_id":"movie:33",
             "playback_id":pid,"position_secs":32.0,"duration_secs":200.0,"paused":false,"stream_badge":"HD"})).unwrap()));
         let mut change =
-            json!({"device_id":"fire","expected_profile_id":p.id,"profile_id":EVERYONE});
+            json!({"device_id":"fire","expected_profile_id":p.id,"profile_id":destination});
         assert_eq!(
             post("profiles/select", change.clone())
                 .send()
@@ -943,12 +990,15 @@ mod tests {
         };
         let (response, ()) = tokio::join!(request.send(), confirm);
         assert_eq!(response.unwrap().status(), StatusCode::OK);
-        assert_eq!(active(&state, Some("fire")), EVERYONE);
+        assert_eq!(active(&state, Some("fire")), destination);
         let progress = json!({"media_id":"movie:33","title":"Feature","kind":"movie","playback_id":pid,
             "device_id":"fire","event_seq":1,"position_secs":34.0,"duration_secs":200.0,"percent":17.0,
             "watched":false,"playback_stopped":true,"last_played":chrono::Utc::now()});
-        let applied = post("progress", progress)
-            .header(PROFILE, p.id.as_str())
+        let mut request = post("progress", progress);
+        if send_header {
+            request = request.header(PROFILE, p.id.as_str());
+        }
+        let applied = request
             .send()
             .await
             .unwrap()

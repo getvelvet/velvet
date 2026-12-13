@@ -1379,6 +1379,46 @@ fn work_pref_key(root_work_id: i64) -> String {
     format!("anime:pref:work:{root_work_id}")
 }
 
+/// A work id alone is not proof of anime. TMDb films and live action shows
+/// also have work ids. Use the local spine even with all scrapers disabled.
+pub(crate) async fn inherited_audio_mode(
+    state: &BrainState,
+    kind: velvet_proto::MediaKind,
+    media_id: &str,
+    work_id: Option<i64>,
+) -> (Option<i64>, Option<String>) {
+    if kind != velvet_proto::MediaKind::Anime {
+        return (None, None);
+    }
+    let work = match work_id {
+        Some(id) => Some(id),
+        None => state
+            .db
+            .resolve_legacy_media_id(media_id)
+            .await
+            .ok()
+            .flatten(),
+    };
+    if let Some(id) = work {
+        let root = state
+            .db
+            .franchise_spine(id)
+            .await
+            .ok()
+            .and_then(|sp| sp.entries.first().map(|e| e.work.work_id))
+            .unwrap_or(id);
+        return (Some(root), get_work_audio_mode_opt(state, root).await);
+    }
+    let mode = state
+        .db
+        .stored_profile(&viewer::current())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|p| normalize_audio_mode(&p.profile.audio_mode).map(str::to_owned));
+    (None, mode)
+}
+
 pub async fn get_work_audio_mode_opt(state: &BrainState, root_work_id: i64) -> Option<String> {
     let id = viewer::current();
     let key = velvet_db::profiles::viewer_key(&id, &work_pref_key(root_work_id));
@@ -1421,6 +1461,7 @@ pub async fn set_work_audio_mode(
         .set_viewer_preference(&work_pref_key(root_id), mode)
         .await?;
     state.prefetch.clear_inherited_audio();
+    state.hub.profiles_changed();
     state.refresh_radar(Some(&viewer::current())).await;
     Ok(WorkPrefsResponse {
         work_id,
@@ -2499,6 +2540,33 @@ mod tests {
             assert_eq!(get_work_audio_mode(&state, work).await, "dub");
             set_work_audio_mode(&state, work, "dual").await.unwrap();
             assert_eq!(get_work_audio_mode(&state, work).await, "dual");
+            let id = format!("work:{work}");
+            assert_eq!(
+                inherited_audio_mode(&state, velvet_proto::MediaKind::Movie, &id, Some(work)).await,
+                (None, None)
+            );
+            assert_eq!(
+                inherited_audio_mode(&state, velvet_proto::MediaKind::Anime, &id, Some(work)).await,
+                (Some(work), Some("dual".to_owned()))
+            );
+            let prefs = velvet_proto::PlaybackPrefs {
+                subtitle_lang: "fr".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                crate::plans::resolve_preferred_audio_lang(
+                    &state,
+                    Some(&id),
+                    Some(work),
+                    true,
+                    None,
+                    Some("ja"),
+                    &prefs
+                )
+                .await
+                .as_deref(),
+                Some("fr")
+            );
             assert_eq!(get_work_audio_mode(&state, work + 1).await, "dub");
         })
         .await;

@@ -881,6 +881,9 @@ pub struct Session {
     dir: PathBuf,
     slot: tokio::sync::Mutex<GenSlot>,
     last_media: Mutex<Instant>,
+    // A browser may already have buffered several minutes of media. Its
+    // accepted playhead updates prove activity without keeping a remux alive.
+    last_progress: Mutex<Option<Instant>>,
     last_seen: Mutex<Instant>,
     /// The event playlist's media time zero (seconds into the title).
     offset_secs: Mutex<f64>,
@@ -1124,6 +1127,10 @@ impl Session {
 
     pub fn touch_seen(&self) {
         *self.last_seen.lock().unwrap() = Instant::now();
+    }
+
+    pub(crate) fn report_activity(&self, stopped: bool) {
+        *self.last_progress.lock().unwrap() = (!stopped).then(Instant::now);
     }
 
     pub fn media_idle(&self) -> Duration {
@@ -1424,7 +1431,7 @@ impl Drop for StartKeyGuard {
 struct RecentPlay {
     at: Instant,
     guest: bool,
-    legacy_tv: Option<(String, String)>, // (digest, device)
+    legacy_tv: Option<(String, String, String)>, // (unit digest, device, viewer digest)
 }
 
 pub struct WatchService {
@@ -1730,7 +1737,12 @@ impl WatchService {
         let _ = self.ffmpeg.set(info);
     }
 
-    pub(crate) fn remember_play(&self, id: &str, guest: bool, legacy_tv: Option<(String, String)>) {
+    pub(crate) fn remember_play(
+        &self,
+        id: &str,
+        guest: bool,
+        legacy_tv: Option<(String, String, String)>,
+    ) {
         if !guest && legacy_tv.is_none() {
             return;
         }
@@ -1743,6 +1755,17 @@ impl WatchService {
                 .map(|(id, _)| id.clone())
         {
             plays.remove(&oldest);
+        }
+        // Replaying the same unit under the same viewer and device renews
+        // the lease. Retain ambiguity only across distinct owners. Keep an
+        // older Guest marker by id even after its legacy lookup is retired.
+        if let Some(identity) = &legacy_tv {
+            for play in plays.values_mut() {
+                if play.legacy_tv.as_ref() == Some(identity) {
+                    play.legacy_tv = None;
+                }
+            }
+            plays.retain(|_, play| play.guest || play.legacy_tv.is_some());
         }
         plays.insert(
             id.to_owned(),
@@ -1770,7 +1793,7 @@ impl WatchService {
     ) -> Result<Option<(String, String)>, &'static str> {
         let plays = self.recent_plays.lock().unwrap();
         let mut matching = plays.iter().filter_map(|(id, play)| {
-            let (key, device) = play.legacy_tv.as_ref()?;
+            let (key, device, _) = play.legacy_tv.as_ref()?;
             (key == digest && play.at.elapsed() < SOURCE_TTL).then_some((id, device))
         });
         let first = matching.next();
@@ -2123,6 +2146,7 @@ impl WatchService {
             dir: self.root.join(&sid),
             slot: tokio::sync::Mutex::new(GenSlot::default()),
             last_media: Mutex::new(Instant::now()),
+            last_progress: Mutex::new(None),
             last_seen: Mutex::new(Instant::now()),
             offset_secs: Mutex::new(offset),
             subtitles: Mutex::new(seeded_subs),
@@ -2292,6 +2316,20 @@ impl WatchService {
         self.set_audio(session, Some(night), None, position_secs)
             .await
             .unwrap_or(false)
+    }
+
+    pub(crate) async fn end_viewer_sessions(&self, viewer: &str) {
+        let ids = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| crate::profiles::viewer_for(&s.meta.audience) == viewer)
+            .map(|s| s.sid.clone())
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.end_session(&id).await;
+        }
     }
 
     /// End a session now: relays cancelled, claim gate closed, child reaped, debrid lease released, scratch removed, capability dead.

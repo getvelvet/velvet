@@ -918,6 +918,10 @@ pub enum RemoteEvent {
     },
     PlayMedia {
         target_device_id: String,
+        /// Viewer for whom the phone selected this episode and resume point.
+        /// Brain also stamps this on requests from pre-profile remotes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewer_id: Option<String>,
         media_id: String,
         season: Option<u16>,
         episode: Option<u16>,
