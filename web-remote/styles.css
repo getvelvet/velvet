@@ -327,12 +327,17 @@ button {
 .link-state[data-state="reconnecting"]::before { background: var(--accent); animation: breathe 2.4s ease-in-out infinite; }
 .link-state[data-state="reconnecting"] { color: var(--text); }
 .link-state[data-state="pairing"] {
-  min-height: 44px;
+  position: relative;
   color: var(--text);
   background: color-mix(in srgb, var(--dye-with) 30%, var(--surface));
   border-color: color-mix(in srgb, var(--accent) 42%, transparent);
   padding: 0 12px;
   cursor: pointer;
+}
+.link-state[data-state="pairing"]::after {
+  content: "";
+  position: absolute;
+  inset: -5px 0;
 }
 .link-state[data-state="pairing"]:active { transform: scale(var(--press-md)); }
 .link-state[data-state="pairing"]::before { background: var(--accent); }

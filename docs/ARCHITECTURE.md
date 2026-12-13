@@ -74,8 +74,9 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
 | `/health` | `GET` | Health, brain uptime, loaded Wasm plugins, custom addon count, and Goose kernel status (auth-exempt) |
-| `/api/v1/pairing` | `GET` | `PairingInfo`: `lan_url`, `tailscale_url`, `pair_code`, `remote_url` (redacts `pair_code` for all unauthenticated callers, including loopback, when `require_auth = true`) |
-| `/api/v1/pairing/exchange` | `POST` | Exchange a one-time 6-digit code for a durable bearer with role `remote` or `tv` (TV enrollment also requires `device_id`); rate-limited per IP |
+| `/api/v1/pairing` | `GET` | `PairingInfo`: `lan_url`, `tailscale_url`, `pair_code`, `remote_url` (redacts `pair_code` for all unauthenticated callers, including loopback, and for enrolled TVs when `require_auth = true`) |
+| `/api/v1/pairing/link` | `POST` | Mint a short-lived (5-minute), single-use, 256-bit browser pairing link (`PairingLinkResponse`, admin/Remote-gated; returns `409 AUTH_NOT_REQUIRED` on open-LAN brains) |
+| `/api/v1/pairing/exchange` | `POST` | Exchange a one-time 6-digit code or single-use pairing link token for a durable bearer with role `remote` or `tv` (TV enrollment also requires `device_id`; refuses `remote` when `require_auth = false` with `409`); rate-limited per IPv4 / IPv6 `/64` bucket plus a global per-minute cap for short codes |
 | `/api/v1/identity/challenge` | `POST` | Sign a client-provided 32-byte hex nonce and the current `require_auth` setting with the persisted Brain P-256 identity key |
 | `/api/v1/ws/ticket` | `POST` | Exchange a `remote` bearer for a single-use WebSocket ticket that expires after 30 seconds |
 | `/api/v1/home` | `GET` | `HomeSnapshot` with the viewer’s Continue Watching, confirmed Newly Ready titles for this TV and Movies/TV/Anime rails |

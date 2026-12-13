@@ -8535,7 +8535,8 @@ test("Issue #61: fresh unpaired browser on require_auth=true brain detects pairi
   assert.equal(remote.elementById("link-label").textContent, "Pairing needed");
   assert.equal(remote.elementById("pairing-sheet").open, true);
   assert.equal(remote.elementById("pair-manual").open, true);
-  assert.match(remote.elementById("pair-feedback").textContent, /velvet-brain pair-url/);
+  assert.equal(remote.elementById("pair-feedback").dataset.state, "", "initial pairing prompt uses neutral tone, not error");
+  assert.equal(remote.elementById("pair-feedback").textContent, "This Brain requires pairing.");
 
   // Subsequent connect() calls must stay stopped instead of looping WebSockets.
   await remote.api.connect();
@@ -8848,5 +8849,63 @@ test("Issue #61 adversarial hardening: single-use 64-hex link, overlapping probe
   await new Promise((resolve) => setTimeout(resolve, 10));
   await settle();
   assert.equal(combined.elementById("pairing-sheet").open, true, "closing Setup shows deferred pairing prompt");
+  assert.equal(combined.elementById("pair-feedback").dataset.state, "error");
   assert.match(combined.elementById("pair-feedback").textContent, /expired|revoked/i);
+
+  // 5) Astra P1 #1 + Opus P1 #1: #pair= hash change returning 409 AUTH_NOT_REQUIRED silently transitions to open LAN and reconnects!
+  const openLanSockets = [];
+  const openLanTransition = loadRemoteHelpers({
+    dom: true,
+    href: "http://192.168.1.50:7420/remote#pair=482913",
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing/exchange") return jsonReply(409, { code: "AUTH_NOT_REQUIRED", error: "pairing disabled" });
+      if (path === "/api/v1/pairing") return jsonReply(200, { brain_name: "Open Brain", lan_url: "http://192.168.1.50:7420", pair_code: "654321" });
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, {});
+    },
+    globals: {
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 1;
+        listeners = new Map();
+        constructor() { openLanSockets.push(this); }
+        addEventListener(t, fn) { this.listeners.set(t, fn); }
+        close() {}
+      },
+    },
+  });
+  await openLanTransition.api.applyLocationIntent({ fromHashChange: true });
+  await settle();
+  assert.equal(openLanTransition.api.pairingRequired, false);
+  assert.equal(openLanTransition.elementById("pairing-sheet").open, false, "409 AUTH_NOT_REQUIRED must not pop an error modal");
+  assert.equal(openLanSockets.length, 1, "409 AUTH_NOT_REQUIRED must reconnect after clearing pairingExchangeInFlight");
+  await openLanTransition.api.loadPairing();
+  assert.equal(openLanTransition.elementById("pair-manual").hidden, true, "open-LAN pairing sheet hides dead-end manual entry");
+
+  // 6) Astra P2 #3 + Opus nit: failed #pair= hash change while Setup is ALREADY open does not stack Pairing above Setup,
+  // and truncated link tokens get a clear incomplete-link message.
+  const hashWhileSetup = loadRemoteHelpers({
+    dom: true,
+    href: "http://192.168.1.50:7420/remote",
+    fetchImpl: async (url) => {
+      if (String(url) === "/api/v1/setup/status") {
+        return jsonReply(200, { require_auth: true, setup_token_required: true, setup_unlocked: true, needs_setup: false, slots: [] });
+      }
+      return jsonReply(200, { addons: [], libraries: [], adapters: [], plugins: [] });
+    },
+  });
+  hashWhileSetup.api.openSetupSheet("setup");
+  await settle();
+  hashWhileSetup.sandbox.location.hash = `#pair=${"a".repeat(63)}`;
+  await hashWhileSetup.api.applyLocationIntent({ fromHashChange: true });
+  await settle();
+  assert.equal(hashWhileSetup.elementById("setup-sheet").open, true);
+  assert.equal(hashWhileSetup.elementById("pairing-sheet").open, false, "hashchange #pair= failure must not stack above open Setup");
+  hashWhileSetup.elementById("setup-sheet").close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await settle();
+  assert.equal(hashWhileSetup.elementById("pairing-sheet").open, true);
+  assert.match(hashWhileSetup.elementById("pair-feedback").textContent, /incomplete/i);
 });

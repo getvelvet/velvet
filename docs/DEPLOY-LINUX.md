@@ -123,4 +123,4 @@ See [`client-tv/android/README.md`](../client-tv/android/README.md#point-it-at-a
 Once the TV is running:
 
 - When `require_auth = true`, mint a 5-minute single-use browser pairing link from the host: `velvet-brain pair-url` (or `velvet-brain pair-url --json`; automatically reads `admin.token`). You can also inspect raw pairing metadata with `curl -s http://127.0.0.1:7420/api/v1/pairing | jq`.
-- Open **Settings → Remote & Brain → Phone Remote & Pairing** on the TV to display the QR code and 6-digit pair code, or visit `http://<brain-lan-or-tailscale>:7420/remote` directly on your phone.
+- On open-LAN brains (`require_auth = false`), open **Settings → Remote & Brain → Phone Remote & Pairing** on the TV to display the QR code and 6-digit pair code, or visit `http://<brain-lan-or-tailscale>:7420/remote` directly on your phone.

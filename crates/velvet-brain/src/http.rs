@@ -8773,6 +8773,18 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
+
+        // An enrolled Remote bearer can also mint a fresh single-use pairing link (200 OK).
+        let remote_mint = client
+            .post(format!("{base}/api/v1/pairing/link"))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remote_mint.status(), StatusCode::OK);
+        let remote_body: serde_json::Value = remote_mint.json().await.unwrap();
+        assert_eq!(remote_body["expires_in_secs"], 300);
+        assert_eq!(remote_body["single_use"], true);
         let _ = std::fs::remove_dir_all(dir);
 
         // 2. require_auth = false: both /api/v1/pairing/link and Remote /api/v1/pairing/exchange are refused (409)

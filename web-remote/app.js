@@ -440,9 +440,9 @@
 
   /* ---------- Optional pairing (brains started with VELVET_REQUIRE_AUTH=1) ---------- */
 
-  const PAIR_INITIAL_NOTICE = "This Brain requires pairing. Run velvet-brain pair-url on your Brain host (Docker: docker compose exec velvet velvet pair-url), or enter the 6-digit code from another paired phone.";
-  const PAIR_AUTH_ENABLED_NOTICE = "This Brain now requires pairing. Run velvet-brain pair-url on your Brain host (Docker: docker compose exec velvet velvet pair-url), or enter the 6-digit code from another paired phone.";
-  const PAIR_REVOKED_NOTICE = "This browser’s pairing was revoked or expired. Run velvet-brain pair-url on your Brain host, or enter a fresh 6-digit code from another paired phone.";
+  const PAIR_INITIAL_NOTICE = "This Brain requires pairing.";
+  const PAIR_AUTH_ENABLED_NOTICE = "This Brain now requires pairing.";
+  const PAIR_REVOKED_NOTICE = "This browser’s pairing was revoked or expired.";
 
   /** Bearer token from the one-time pairing exchange; absent on open LAN brains. */
   let authToken = readPreference("velvet.token");
@@ -451,6 +451,7 @@
   let pairingOpenedAutomatically = false;
   let pairingExchangeInFlight = false;
   let pendingPairingNotice = "";
+  let pendingPairingTone = "info";
   let unpairedProbeSeq = 0;
   let activeUnpairedProbe = null;
   let pendingUnpairedReconnect = false;
@@ -496,13 +497,17 @@
         const detail = $("setup-pairing-detail");
         if (detail) {
           if (pendingPairingNotice && pendingPairingNotice !== PAIR_INITIAL_NOTICE && pendingPairingNotice !== PAIR_AUTH_ENABLED_NOTICE) {
-            detail.replaceChildren(
-              document.createTextNode(`${pendingPairingNotice} Run `),
-              element("code", "mono-inline", "velvet-brain pair-url"),
-              document.createTextNode(" on your Brain host (Docker: "),
-              element("code", "mono-inline", "docker compose exec velvet velvet pair-url"),
-              document.createTextNode(") or use a 6-digit code from another paired phone."),
-            );
+            if (pendingPairingNotice.includes("pair-url")) {
+              detail.replaceChildren(document.createTextNode(pendingPairingNotice));
+            } else {
+              detail.replaceChildren(
+                document.createTextNode(`${pendingPairingNotice} Run `),
+                element("code", "mono-inline", "velvet-brain pair-url"),
+                document.createTextNode(" on your Brain host (Docker: "),
+                element("code", "mono-inline", "docker compose exec velvet velvet pair-url"),
+                document.createTextNode(") or use a 6-digit code from another paired phone."),
+              );
+            }
           } else if (setupSessionUnlocked()) {
             detail.replaceChildren(
               document.createTextNode("This setup link unlocks Brain settings only. Run "),
@@ -534,6 +539,7 @@
     pairingRequired = false;
     pairingAutoPrompted = false;
     pendingPairingNotice = "";
+    pendingPairingTone = "info";
     if (setupStatus && !authToken) setupStatus.require_auth = false;
     updateSetupPairingNotice();
     if (pairingOpenedAutomatically && $("pairing-sheet")?.open) {
@@ -547,7 +553,7 @@
     }
   }
 
-  function enterPairingRequired({ notice = PAIR_INITIAL_NOTICE, openSheetIfIdle = true, forceOpen = false } = {}) {
+  function enterPairingRequired({ notice = PAIR_INITIAL_NOTICE, tone = "info", openSheetIfIdle = true, forceOpen = false } = {}) {
     if (authToken) return;
     pairingRequired = true;
     unpairedProbeSeq += 1;
@@ -555,6 +561,7 @@
     pendingUnpairedReconnect = false;
     if (notice && (!pendingPairingNotice || forceOpen || pendingPairingNotice === PAIR_INITIAL_NOTICE || pendingPairingNotice === PAIR_AUTH_ENABLED_NOTICE)) {
       pendingPairingNotice = notice;
+      pendingPairingTone = tone;
     }
     abortPendingConnect();
     clearTimeout(retryTimer);
@@ -577,12 +584,12 @@
     if (forceOpen || (openSheetIfIdle && !pairingOpen && !pairingAutoPrompted)) {
       pairingAutoPrompted = true;
       pairingOpenedAutomatically = true;
-      openPairing({ focusManual: true, notice: pendingPairingNotice || notice, automatic: true });
+      openPairing({ focusManual: true, notice: pendingPairingNotice || notice, tone: pendingPairingTone, automatic: true });
     }
   }
 
   function promptRepairing(notice = PAIR_REVOKED_NOTICE) {
-    enterPairingRequired({ notice, forceOpen: true });
+    enterPairingRequired({ notice, tone: "error", forceOpen: true });
   }
 
   function probeAndEnforceUnpairedAuth({ reason = "initial", fallbackReconnect = false, revalidate = false } = {}) {
@@ -781,16 +788,24 @@
     const isLinkToken = /^[0-9a-f]{64}$/i.test(trimmed);
     const digits = trimmed.replace(/\D+/g, "");
     if (!isLinkToken && !/^\d{6}$/.test(digits)) {
-      return { ok: false, error: "Enter a 6-digit pairing code." };
+      const looksLikeBrokenLink = trimmed.length > 7 || /[a-z]/i.test(trimmed);
+      return {
+        ok: false,
+        error: looksLikeBrokenLink
+          ? "This pairing link is incomplete — mint a fresh one with velvet-brain pair-url."
+          : "Enter a 6-digit pairing code.",
+      };
     }
     const payload = isLinkToken
       ? { token: trimmed, role: "remote", device_name: "Web Remote" }
       : { code: digits, role: "remote", device_name: "Web Remote" };
     try {
+      const signal = AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined;
       const response = await fetch("/api/v1/pairing/exchange", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify(payload),
+        signal,
       });
       if (!response.ok) {
         if (response.status === 403) {
@@ -802,8 +817,7 @@
           };
         }
         if (response.status === 409) {
-          clearPairingRequired({ shouldReconnect: true });
-          return { ok: false, error: "Pairing is only needed when authentication is enabled on your Brain." };
+          return { ok: true, openLan: true };
         }
         if (response.status === 429) return { ok: false, error: "Too many attempts. Wait a moment and try again." };
         return { ok: false, error: `Pairing failed (HTTP ${response.status}).` };
@@ -816,6 +830,7 @@
       pairingRequired = false;
       pairingAutoPrompted = false;
       pendingPairingNotice = "";
+      pendingPairingTone = "info";
       unpairedProbeSeq += 1;
       activeUnpairedProbe = null;
       pendingUnpairedReconnect = false;
@@ -1012,6 +1027,7 @@
           clearAuthToken(sentToken);
           if (!pendingPairingNotice || pendingPairingNotice === PAIR_INITIAL_NOTICE || pendingPairingNotice === PAIR_AUTH_ENABLED_NOTICE) {
             pendingPairingNotice = PAIR_REVOKED_NOTICE;
+            pendingPairingTone = "error";
           }
           const requiresPairing = await probeAuthRequired(attempt.signal);
           if (connecting !== attempt || !networkUsable()) return;
@@ -1023,6 +1039,7 @@
             throw new Error("Could not verify Brain authentication mode");
           }
           pendingPairingNotice = "";
+          pendingPairingTone = "info";
           // Open-LAN brain rejected a stale bearer; fall through without a ticket.
         } else {
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -1121,6 +1138,9 @@
     const label = $("link-label");
     node.dataset.state = state;
     const isPairing = state === "pairing";
+    if (!isPairing && document.activeElement === node) {
+      $("open-pairing")?.focus?.({ preventScroll: true });
+    }
     node.disabled = !isPairing;
     if (isPairing) {
       node.setAttribute("aria-label", "Pairing needed — pair this browser");
@@ -7389,7 +7409,7 @@
     refreshPairQr(share.target);
   }
 
-  function renderPairManualHint({ redacted }) {
+  function renderPairManualHint({ redacted, paired = Boolean(authToken) }) {
     const hint = $("pair-manual-hint");
     if (!hint) return;
     if (redacted) {
@@ -7400,11 +7420,13 @@
         element("code", "mono-inline", "docker compose exec velvet velvet pair-url"),
         document.createTextNode(") for a single-use link, or open Phone Pairing › Pair another device on an already-paired phone for a 6-digit code."),
       );
+    } else if (paired) {
+      hint.replaceChildren(
+        document.createTextNode("This browser is already paired. Share the link above or open Pair another device to add another phone."),
+      );
     } else {
       hint.replaceChildren(
-        document.createTextNode("Open Settings › Remote & Brain › Phone Remote & Pairing on your TV, or run "),
-        element("code", "mono-inline", "velvet-brain pair-url"),
-        document.createTextNode(" on your Brain host."),
+        document.createTextNode("This Brain is in open LAN mode — pairing isn’t required."),
       );
     }
   }
@@ -7445,8 +7467,9 @@
         );
         pairShare.hidden = false;
         pairShare.open = false;
+        pairManual.hidden = !authToken && !keepManualOpen;
         pairManual.open = Boolean(keepManualOpen);
-        renderPairManualHint({ redacted: false });
+        renderPairManualHint({ redacted: false, paired: Boolean(authToken) });
         renderPairAddPhone(info);
         renderPairAway(info);
         if (!authToken && (pairingRequired || setupStatus?.require_auth === true)) {
@@ -7457,8 +7480,9 @@
         pairStatus.hidden = true;
         pairShare.hidden = true;
         pairShare.open = false;
+        pairManual.hidden = false;
         pairManual.open = true;
-        renderPairManualHint({ redacted: true });
+        renderPairManualHint({ redacted: true, paired: false });
         renderPairAddPhone(null);
         renderPairAway(info);
         if (!authToken) {
@@ -7502,18 +7526,20 @@
   }
   $("pair-input").addEventListener("input", updatePairSubmit);
 
-  function openPairing({ focusManual = false, notice = "", automatic = false } = {}) {
+  function openPairing({ focusManual = false, notice = "", tone = "info", automatic = false } = {}) {
     if (!automatic) pairingOpenedAutomatically = false;
     const feedback = $("pair-feedback");
     if (notice) {
       feedback.hidden = false;
-      feedback.dataset.state = "error";
+      feedback.dataset.state = tone === "error" ? "error" : "";
       setText(feedback, notice);
     } else {
       feedback.hidden = true;
     }
-    $("pair-manual").open = focusManual || !isLive();
-    renderPairManualHint({ redacted: Boolean((pairingRequired || setupStatus?.require_auth) && !authToken) });
+    const needsPair = Boolean((pairingRequired || setupStatus?.require_auth) && !authToken);
+    $("pair-manual").hidden = !focusManual && !needsPair && !authToken && setupStatus?.require_auth === false;
+    $("pair-manual").open = focusManual || needsPair;
+    renderPairManualHint({ redacted: needsPair, paired: Boolean(authToken) });
     $("pair-share").open = false;
     if ($("pair-away")) $("pair-away").open = false;
     $("brain-diagnostics").open = false;
@@ -7528,6 +7554,7 @@
     openPairing({
       focusManual: Boolean(pairingRequired && !authToken),
       notice: pairingRequired && !authToken ? (pendingPairingNotice || PAIR_INITIAL_NOTICE) : "",
+      tone: pairingRequired && !authToken ? pendingPairingTone : "info",
     });
   });
 
@@ -7537,6 +7564,7 @@
     openPairing({
       focusManual: true,
       notice: pendingPairingNotice || PAIR_INITIAL_NOTICE,
+      tone: pendingPairingTone,
     });
   });
 
@@ -7545,6 +7573,7 @@
     openPairing({
       focusManual: true,
       notice: pendingPairingNotice || PAIR_INITIAL_NOTICE,
+      tone: pendingPairingTone,
     });
   });
 
@@ -7628,6 +7657,12 @@
       }
       input.value = "";
       feedback.dataset.state = "ok";
+      if (result.openLan) {
+        setText(feedback, "Connected — this Brain doesn’t require pairing.");
+        clearPairingRequired({ shouldReconnect: true });
+        loadPairing();
+        return;
+      }
       setText(feedback, "Paired with brain");
       haptic(14);
       toast("Paired");
@@ -13705,7 +13740,7 @@
     haptic();
     pairingAutoPrompted = true;
     setupSheet.close?.();
-    openPairing({ focusManual: true, notice: pendingPairingNotice || PAIR_INITIAL_NOTICE });
+    openPairing({ focusManual: true, notice: pendingPairingNotice || PAIR_INITIAL_NOTICE, tone: pendingPairingTone });
   });
 
   $("setup-banner-open").addEventListener("click", () => {
@@ -13872,7 +13907,7 @@
     if (pairingRequired && !authToken && !pairingAutoPrompted && !$("pairing-sheet")?.open) {
       pairingAutoPrompted = true;
       pairingOpenedAutomatically = true;
-      openPairing({ focusManual: true, notice: pendingPairingNotice || PAIR_INITIAL_NOTICE, automatic: true });
+      openPairing({ focusManual: true, notice: pendingPairingNotice || PAIR_INITIAL_NOTICE, tone: pendingPairingTone, automatic: true });
     }
   });
 
@@ -13897,17 +13932,24 @@
       } finally {
         pairingExchangeInFlight = false;
       }
-      if (result.ok) {
+      if (result.openLan) {
+        clearPairingRequired({ shouldReconnect: true });
+        if (fromHashChange) loadPairing();
+      } else if (result.ok) {
         if (fromHashChange) {
           reconnect();
           loadPairing();
         }
       } else {
         pendingPairingNotice = result.error;
-        if (!authToken && !intent.openSetup) {
+        pendingPairingTone = "error";
+        const setupOpen = Boolean(intent.openSetup || setupSheet?.open);
+        if (setupOpen) {
+          updateSetupPairingNotice();
+        } else if (!authToken) {
           pairingAutoPrompted = true;
           pairingOpenedAutomatically = true;
-          openPairing({ focusManual: true, notice: result.error, automatic: true });
+          openPairing({ focusManual: true, notice: result.error, tone: "error", automatic: true });
         }
       }
     }

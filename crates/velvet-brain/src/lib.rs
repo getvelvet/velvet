@@ -423,17 +423,19 @@ struct PairingRateLimiter {
 }
 
 impl PairingRateLimiter {
-    fn note_attempt(&mut self, ip: IpAddr, now: Instant) -> bool {
+    fn note_attempt(&mut self, ip: IpAddr, now: Instant, charge_global: bool) -> bool {
         let window = Duration::from_secs(60);
-        while self
-            .global
-            .front()
-            .is_some_and(|t| now.duration_since(*t) >= window)
-        {
-            self.global.pop_front();
-        }
-        if self.global.len() >= PAIRING_GLOBAL_ATTEMPTS_PER_MINUTE {
-            return false;
+        if charge_global {
+            while self
+                .global
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= window)
+            {
+                self.global.pop_front();
+            }
+            if self.global.len() >= PAIRING_GLOBAL_ATTEMPTS_PER_MINUTE {
+                return false;
+            }
         }
 
         let bucket = PairingAttemptBucket::from_ip(ip);
@@ -466,7 +468,9 @@ impl PairingRateLimiter {
             return false;
         }
         queue.push_back(now);
-        self.global.push_back(now);
+        if charge_global {
+            self.global.push_back(now);
+        }
         true
     }
 }
@@ -1806,15 +1810,17 @@ impl BrainState {
         if !self.config.require_auth && matches!(role, EnrolledRole::Remote) {
             return Err(PairingError::AuthDisabled);
         }
-        if !self.note_pairing_attempt(client_ip, Instant::now()) {
-            return Err(PairingError::RateLimited);
-        }
-        let _guard = self.pairing_lock.lock().await;
-        let storage_error = |err: anyhow::Error| PairingError::Storage(err.to_string());
         let trimmed = code.trim();
         let used_link_token = matches!(role, EnrolledRole::Remote)
             && trimmed.len() == 64
             && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+        // High-entropy 256-bit single-use link tokens still enforce per-bucket rate limits,
+        // but bypass the global 6-digit brute-force ceiling so noisy LAN peers cannot DoS `pair-url`.
+        if !self.note_pairing_attempt(client_ip, Instant::now(), !used_link_token) {
+            return Err(PairingError::RateLimited);
+        }
+        let _guard = self.pairing_lock.lock().await;
+        let storage_error = |err: anyhow::Error| PairingError::Storage(err.to_string());
         let current_pair_code = self
             .pair_code
             .read()
@@ -1886,12 +1892,12 @@ impl BrainState {
         Ok(token)
     }
 
-    /// Sliding one-minute window per IPv4 / IPv6 /64 bucket plus global ceiling.
-    fn note_pairing_attempt(&self, ip: IpAddr, now: Instant) -> bool {
+    /// Sliding one-minute window per IPv4 / IPv6 /64 bucket plus global ceiling for short codes.
+    fn note_pairing_attempt(&self, ip: IpAddr, now: Instant, charge_global: bool) -> bool {
         self.pairing_attempts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .note_attempt(ip, now)
+            .note_attempt(ip, now, charge_global)
     }
 
     pub(crate) fn token_hash(token: &str) -> Option<String> {
@@ -7956,26 +7962,32 @@ mod tests {
         // Rotating IIDs inside the same IPv6 /64 share the 5/min bucket.
         for i in 1u16..=5 {
             let ip: IpAddr = format!("2001:db8:abcd:1234::{i}").parse().unwrap();
-            assert!(limiter.note_attempt(ip, t0));
+            assert!(limiter.note_attempt(ip, t0, true));
         }
         let sixth: IpAddr = "2001:db8:abcd:1234::ffff".parse().unwrap();
         assert!(
-            !limiter.note_attempt(sixth, t0),
+            !limiter.note_attempt(sixth, t0, true),
             "6th attempt in same IPv6 /64 must be rate limited"
         );
         // Distinct IPv6 /64 still gets its own budget until the global cap hits.
         let other_prefix: IpAddr = "2001:db8:abcd:5678::1".parse().unwrap();
-        assert!(limiter.note_attempt(other_prefix, t0));
+        assert!(limiter.note_attempt(other_prefix, t0, true));
 
         // Distributed spray across distinct IPv4s stops at the global 60/min ceiling.
         for i in 1u32..=(PAIRING_GLOBAL_ATTEMPTS_PER_MINUTE as u32 - 6) {
             let ip = IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xff) as u8));
-            assert!(limiter.note_attempt(ip, t0));
+            assert!(limiter.note_attempt(ip, t0, true));
         }
         let over_global = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
         assert!(
-            !limiter.note_attempt(over_global, t0),
-            "global ceiling must halt distributed brute force"
+            !limiter.note_attempt(over_global, t0, true),
+            "global ceiling must halt distributed short-code brute force"
+        );
+        // High-entropy 256-bit link token exchanges bypass the global short-code cap
+        // (while still enforcing per-bucket limits) so noisy LAN peers cannot DoS `pair-url`.
+        assert!(
+            limiter.note_attempt(over_global, t0, false),
+            "256-bit pairing link exchange must not be blocked by short-code global spray"
         );
         assert!(limiter.buckets.len() <= MAX_PAIRING_BUCKETS);
     }
