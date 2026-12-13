@@ -1858,7 +1858,14 @@ data class PlayContext(
  */
 class EpisodeProgress {
     private data class Key(val title: String, val season: Int, val episode: Int)
-    private data class Bookmark(val progress: JSONObject?, val at: Instant)
+    private data class Bookmark(
+        val progress: JSONObject?,
+        val playedAt: Instant,
+        val snapshotAt: Instant? = null,
+        val fromArrival: Boolean = false,
+        val clearedAt: Instant? = null,
+        val retired: Set<Instant> = emptySet(),
+    )
     private val byEpisode = HashMap<Key, Bookmark>()
     // Links a native media_id (e.g. "al:70001") to its canonical "work:<id>" once known.
     private val nativeWorkByMedia = HashMap<String, String>()
@@ -1890,18 +1897,64 @@ class EpisodeProgress {
         return titles.map { Key(it, season, episode) }
     }
 
-    private fun latest(keys: List<Key>): Bookmark? {
+    private fun outranks(candidate: Bookmark, best: Bookmark): Boolean {
+        if (candidate.progress != null && candidate.playedAt in best.retired) return false
+        if (best.progress != null && best.playedAt in candidate.retired) return true
+        val candidateSnap = if (candidate.fromArrival) candidate.snapshotAt else null
+        val bestSnap = if (best.fromArrival) best.snapshotAt else null
+        if (candidateSnap != null && bestSnap != null) {
+            if (candidateSnap != bestSnap) return candidateSnap.isAfter(bestSnap)
+            if (candidate.progress == null && best.progress != null) return true
+            if (candidate.progress != null && best.progress == null) return false
+            return candidate.playedAt.isAfter(best.playedAt)
+        }
+        val candidateTime = candidateSnap ?: candidate.playedAt
+        val bestTime = bestSnap ?: best.playedAt
+        if (candidateTime != bestTime) return candidateTime.isAfter(bestTime)
+        return candidate.progress == null && best.progress != null
+    }
+
+    private fun resolve(keys: List<Key>): Bookmark? {
         var best: Bookmark? = null
+        var maxSnapshot: Instant? = null
+        var maxCleared: Instant? = null
+        var retired: MutableSet<Instant>? = null
+        var count = 0
         for (key in keys) {
             val candidate = byEpisode[key] ?: continue
-            if (best == null ||
-                candidate.at.isAfter(best.at) ||
-                (candidate.at == best.at && candidate.progress == null && best.progress != null)
-            ) {
+            count++
+            maxSnapshot = maxInstant(maxSnapshot, candidate.snapshotAt)
+            maxCleared = maxInstant(maxCleared, candidate.clearedAt)
+            if (candidate.retired.isNotEmpty()) {
+                (retired ?: LinkedHashSet<Instant>().also { retired = it }).addAll(candidate.retired)
+            }
+            if (best == null || outranks(candidate, best)) {
                 best = candidate
             }
         }
-        return best
+        val winner = best ?: return null
+        if (count == 1) return winner
+        if (winner.fromArrival && winner.snapshotAt != null) {
+            for (key in keys) {
+                val other = byEpisode[key] ?: continue
+                if (other === winner || other.progress == null || other.playedAt == Instant.EPOCH) continue
+                if (other.fromArrival && other.snapshotAt != null && winner.snapshotAt.isAfter(other.snapshotAt)) {
+                    val dominated = if (winner.progress == null) {
+                        maxCleared == null || !other.playedAt.isBefore(maxCleared)
+                    } else {
+                        other.playedAt.isAfter(winner.playedAt)
+                    }
+                    if (dominated) {
+                        (retired ?: LinkedHashSet<Instant>().also { retired = it }).add(other.playedAt)
+                    }
+                }
+            }
+        }
+        return winner.copy(
+            snapshotAt = maxSnapshot,
+            clearedAt = maxCleared,
+            retired = retired ?: emptySet(),
+        )
     }
 
     /** Only a live arrival answers the exact unit in up_next, including an explicit clear. */
@@ -1918,21 +1971,90 @@ class EpisodeProgress {
                 val keys = keys(PlayContext.of(id, item, season, episode), recordAlias = true)
                 if (keys.isEmpty() || keys.first().season != season || !item.has("progress")) continue
                 if (keys.any { byEpisode[it]?.progress?.let(writes::isPending) == true }) continue
-                val known = latest(keys)
+                val known = resolve(keys)
+                if (snapshot != null && known?.snapshotAt != null && snapshot.isBefore(known.snapshotAt)) continue
                 val progress = item.optJSONObject("progress")
                 if (progress != null) {
                     if (progress.intOrNull("season") != season || progress.intOrNull("episode") != episode) continue
-                    remember(keys, progress)
+                    rememberArrivalBookmark(keys, progress, snapshot, known)
                 } else if (item.isNull("progress")) {
-                    // Retain the clear so a prepared resolve or cached season can't put it back.
-                    val previous = known?.at ?: Instant.EPOCH
-                    if (snapshot == null || !snapshot.isBefore(previous)) {
-                        val cleared = Bookmark(null, snapshot ?: previous)
-                        for (key in keys) byEpisode[key] = cleared
-                    }
+                    rememberArrivalClear(keys, snapshot, known)
                 }
             }
         }
+    }
+
+    private fun rememberArrivalBookmark(
+        keys: List<Key>,
+        progress: JSONObject,
+        snapshot: Instant?,
+        known: Bookmark?,
+    ) {
+        val at = playedAt(progress)
+        if (known != null) {
+            val strictlyNewerSnapshot = snapshot != null && known.snapshotAt != null && snapshot.isAfter(known.snapshotAt)
+            if (!known.fromArrival && known.progress != null) {
+                // Keep a local/season write that postdates this Home snapshot unless Home
+                // already carries at least the same non-retired receipt.
+                if (snapshot != null && snapshot.isBefore(known.playedAt)) {
+                    if (at in known.retired || at.isBefore(known.playedAt)) return
+                } else if (snapshot == null || (known.snapshotAt != null && !strictlyNewerSnapshot)) {
+                    if (at in known.retired || at.isBefore(known.playedAt)) return
+                }
+            } else if (!strictlyNewerSnapshot) {
+                if (at in known.retired) return
+                if (known.progress == null) {
+                    if (snapshot != null && known.snapshotAt != null) return
+                    if (known.clearedAt != null && at.isBefore(known.clearedAt)) return
+                } else if (at.isBefore(known.playedAt)) {
+                    return
+                }
+            }
+        }
+        val retired = LinkedHashSet(known?.retired.orEmpty())
+        retired.remove(at)
+        if (known?.progress != null && known.playedAt != Instant.EPOCH && known.playedAt.isAfter(at)) {
+            retired.add(known.playedAt)
+        }
+        val entry = Bookmark(
+            progress = progress,
+            playedAt = at,
+            snapshotAt = maxInstant(known?.snapshotAt, snapshot),
+            fromArrival = true,
+            clearedAt = known?.clearedAt,
+            retired = retired,
+        )
+        for (key in keys) byEpisode[key] = entry
+    }
+
+    private fun rememberArrivalClear(
+        keys: List<Key>,
+        snapshot: Instant?,
+        known: Bookmark?,
+    ) {
+        if (known != null && !known.fromArrival && known.progress != null &&
+            snapshot != null && snapshot.isBefore(known.playedAt)
+        ) {
+            return
+        }
+        val clearedAt = maxInstant(known?.clearedAt, snapshot)
+        val retired = LinkedHashSet(known?.retired.orEmpty())
+        if (known?.progress != null && known.playedAt != Instant.EPOCH &&
+            (clearedAt == null || !known.playedAt.isBefore(clearedAt))
+        ) {
+            retired.add(known.playedAt)
+        }
+        // Retain the clear and any retired future-dated receipt so a prepared resolve or cached
+        // season can't put it back, while still permitting genuinely new rewatches at today's clock.
+        val entry = Bookmark(
+            progress = null,
+            playedAt = clearedAt ?: Instant.EPOCH,
+            snapshotAt = maxInstant(known?.snapshotAt, snapshot),
+            fromArrival = true,
+            clearedAt = clearedAt,
+            retired = retired,
+        )
+        for (key in keys) byEpisode[key] = entry
     }
 
     /** Takes a `SeriesDetailResponse.episodes` or `SeasonEpisodesResponse.episodes` array. */
@@ -1960,21 +2082,41 @@ class EpisodeProgress {
 
     private fun remember(keys: List<Key>, progress: JSONObject) {
         val at = playedAt(progress)
-        val known = latest(keys)
-        if (known == null || !at.isBefore(known.at)) {
-            val entry = Bookmark(progress, at)
-            for (key in keys) byEpisode[key] = entry
+        val known = resolve(keys)
+        if (known != null) {
+            if (at in known.retired) return
+            if (known.clearedAt != null && at.isBefore(known.clearedAt)) return
+            if (known.progress != null && at.isBefore(known.playedAt)) return
         }
+        val keepArrival = known != null && known.fromArrival && known.progress != null && at == known.playedAt
+        val entry = Bookmark(
+            progress = progress,
+            playedAt = at,
+            snapshotAt = known?.snapshotAt,
+            fromArrival = keepArrival,
+            clearedAt = known?.clearedAt,
+            retired = known?.retired.orEmpty(),
+        )
+        for (key in keys) byEpisode[key] = entry
     }
 
     /** The context with this episode's own progress, so [PlayContext.resumeSecs] can see it. */
     fun apply(context: PlayContext): PlayContext {
-        val known = latest(keys(context)) ?: return context
+        val known = resolve(keys(context)) ?: return context
         val season = context.season ?: return context
         val current = context.item?.optJSONObject("progress")?.takeIf {
             it.intOrNull("season") == season && it.intOrNull("episode") == context.episode
         }
-        if (current === known.progress || (current != null && playedAt(current).isAfter(known.at))) return context
+        if (current === known.progress) return context
+        if (current != null) {
+            val currentAt = playedAt(current)
+            if (currentAt !in known.retired &&
+                (known.clearedAt == null || currentAt.isAfter(known.clearedAt)) &&
+                currentAt.isAfter(known.playedAt)
+            ) {
+                return context
+            }
+        }
         val progress = known.progress?.let {
             if (context.isNativeWork && season != 1) JSONObject(it.toString()).put("season", season) else it
         }
@@ -2012,6 +2154,13 @@ class EpisodeProgress {
     fun clear() {
         byEpisode.clear()
         nativeWorkByMedia.clear()
+    }
+
+    private fun maxInstant(a: Instant?, b: Instant?): Instant? = when {
+        a == null -> b
+        b == null -> a
+        b.isAfter(a) -> b
+        else -> a
     }
 
     private fun playedAt(progress: JSONObject): Instant = parseTime(progress.str("last_played")) ?: Instant.EPOCH
