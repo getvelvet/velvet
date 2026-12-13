@@ -194,7 +194,7 @@ class ShellSeamTest {
         @Volatile var selectError: String? = null
         @Volatile var intercept: ((ScopedRequest) -> MockResponse?)? = null
         val log = CopyOnWriteArrayList<ScopedRequest>()
-        val roster = listOf("household" to "Everyone", "profile:a" to "Ada", "profile:b" to "Bo", "guest" to "Guest")
+        @Volatile var roster = listOf("household" to "Everyone", "profile:a" to "Ada", "profile:b" to "Bo", "guest" to "Guest")
 
         fun profiles(): MockResponse {
             val rows = roster.joinToString(",") { (id, name) -> """{"id":"$id","name":"$name","avatar":"moon"}""" }
@@ -758,6 +758,112 @@ class ShellSeamTest {
         val report = JSONObject(room.log.first { it.route.endsWith("/progress") }.body)
         assertEquals("registered", report.getString("playback_id"))
         assertEquals("profile:a", report.getString("viewer_id"))
+    }
+
+    private fun renameOtherViewer(room: Household, name: String) {
+        room.roster = room.roster.map { if (it.first == "profile:b") it.first to name else it }
+        remoteWire("""{"type":"profiles_changed"}""")
+        await("updated roster with $name") {
+            engine.historyActions.lastOrNull { it.optString("action") == "profiles" }?.getJSONArray("profiles")
+                ?.objects()?.any { it.getString("name") == name } == true
+        }
+    }
+
+    private fun namedPick() = remoteWire("""{"type":"play_media","target_device_id":"fixture-tv","viewer_id":"profile:a",
+        "media_id":"series:1","season":3,"episode":5,"stream_id":"chosen","start_secs":23}""")
+
+    private fun explicitPick() {
+        command("""{"cmd":"fetch_streams","media_id":"series:1","season":3,"episode":5,"request_id":1}""")
+        await("manual picker") { engine.streams.isNotEmpty() }
+        val id = engine.streams.last().getLong("resolve_id")
+        command("""{"cmd":"play_stream","stream_id":"chosen","resolve_id":$id}""")
+    }
+
+    private fun duringPlayRegistration(start: (Household) -> Unit, change: (Household) -> Unit): JSONObject {
+        val room = withProfiles()
+        val gate = CountDownLatch(1)
+        resolveReply = {
+            val auto = """{"id":"automatic","cached":true,"score":900}"""
+            json("""{"auto_play":$auto,"candidates":[$auto,{"id":"chosen","cached":true,"score":700}]}""")
+        }
+        playStreamReply = {
+            gate.await(15, TimeUnit.SECONDS)
+            json("""{"url":"${server.url("/movie.mp4")}","playback_id":"registered","lease_id":"launch"}""")
+        }
+        try {
+            start(room)
+            await("pending source registration") { room.log.any { it.route == playRequest } }
+            change(room)
+        } finally {
+            gate.countDown()
+        }
+        val request = room.log.single { it.route == playRequest }
+        assertEquals("profile:a", request.viewer)
+        return JSONObject(request.body)
+    }
+
+    @Test
+    fun sameViewerRenamePreservesNamedPickThroughAttachedPrepareAndRegistration() {
+        val body = duringPlayRegistration({ room ->
+            val gate = CountDownLatch(1)
+            room.intercept = { call ->
+                if (call.route == "POST /api/v1/streams/resolve") gate.await(15, TimeUnit.SECONDS)
+                null
+            }
+            try {
+                command("""{"cmd":"prepare_play","media_id":"series:1","season":3,"episode":5}""")
+                await("Prepare Play in flight") { room.log.any { it.route.endsWith("/streams/resolve") } }
+                namedPick()
+                renameOtherViewer(room, "Robin")
+            } finally {
+                gate.countDown()
+            }
+        }) { renameOtherViewer(it, "Bob") }
+        await("phone selection starts") { playback.session?.brainPlaybackId == "registered" }
+        assertEquals(1, resolveBodies().size)
+        assertEquals("chosen", body.getString("stream_id"))
+        assertTrue(body.getBoolean("manual_choice"))
+        assertEquals(23.0, playback.snapshot().positionSecs, 0.5)
+        assertEquals(0, released("launch"))
+    }
+
+    @Test
+    fun sameViewerRenamePreservesExplicitPickerLaunch() {
+        val body = duringPlayRegistration({ explicitPick() }) { renameOtherViewer(it, "Robin") }
+        await("TV selection starts") { playback.session?.brainPlaybackId == "registered" }
+        assertEquals("chosen", body.getString("stream_id"))
+        assertTrue(body.getBoolean("manual_choice"))
+        assertEquals(0, released("launch"))
+    }
+
+    @Test
+    fun sameViewerPolicyChangeStillCancelsAutomaticRegistration() {
+        val body = duringPlayRegistration({
+            command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5}""")
+        }) { remoteWire("""{"type":"profiles_changed"}""") }
+        assertFalse(body.has("manual_choice"))
+        await("abandoned automatic lease") { released("launch") == 1 }
+        assertNull(playback.session)
+    }
+
+    @Test
+    fun householdSwitchStillCancelsPendingNamedPick() {
+        duringPlayRegistration({ namedPick() }) { room ->
+            room.active = "profile:b"
+            remoteWire("""{"type":"profiles_changed"}""")
+            awaitViewer("profile:b")
+        }
+        await("previous viewer's lease released") { released("launch") == 1 }
+        assertNull(playback.session)
+    }
+
+    @Test
+    fun householdPhysicalStopStillCancelsExplicitPick() {
+        duringPlayRegistration({ explicitPick() }) {
+            assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_STOP)))
+        }
+        await("stopped source lease released") { released("launch") == 1 }
+        assertNull(playback.session)
     }
 
     @Test

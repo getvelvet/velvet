@@ -287,7 +287,9 @@ class MainActivity :
     private var detailNavGeneration = 0
     private var discoveryCheckGeneration = 0
     private var catalogDiscoveryGeneration = 0
-    private var playPending = false
+    private enum class PendingPlay { AUTOMATIC, MANUAL }
+    private var pendingPlay: PendingPlay? = null
+    private val playPending get() = pendingPlay != null
     private val workSpineByMediaId = HashMap<String, Map<Int, Long>>()
     private val workDetailCache = HashMap<String, JSONObject>()
     private val workSeasonEpisodesCache = HashMap<Pair<String, Int>, JSONArray>()
@@ -2086,7 +2088,7 @@ class MainActivity :
     }
 
     private fun finishPendingPlay() {
-        playPending = false
+        pendingPlay = null
         episodeAdvanceTarget = null
         replacingEpisodePlayback = false
         forcedWatchedSession = null
@@ -2539,12 +2541,17 @@ class MainActivity :
     }
 
     override fun onPlaybackPolicyChanged() {
-        // Keep the current player and manual picker intact. Re-resolve any future automatic
-        // selection, including an attached Prepare Play and a staged Play Next confirmation.
+        playbackQueue?.forgetPreResolved()
+        // An unrelated rename also broadcasts profiles_changed. A named source or explicit
+        // picker choice already retired automatic fallbacks and pins when it started. Keep
+        // its request (including an adopted Prepare Play) until a real switch or cancellation.
+        if (pendingPlay == PendingPlay.MANUAL) {
+            cancelPreparePlay()
+            return
+        }
         clearPreparedPlay()
         val pending = playPending
         cancelPendingPlay()
-        playbackQueue?.forgetPreResolved()
         if (pending) closeResumePromptOverlay()
     }
 
@@ -4059,7 +4066,7 @@ class MainActivity :
         cancelPending(closeEnginePicker = !fromEngine, preservePrepared = preservePrepared)
         val generation = playGeneration
         val isCurrent = { generation == playGeneration }
-        playPending = true
+        pendingPlay = if (streamId == null) PendingPlay.AUTOMATIC else PendingPlay.MANUAL
         if (markPreviousEpisodeWatched != null) {
             episodeAdvanceTarget = key
             replacingEpisodePlayback = playback.mode == VelvetPlaybackController.Mode.MEDIA
@@ -4200,7 +4207,6 @@ class MainActivity :
                 generation,
                 startSecs,
                 pin = confirmingPin,
-                manualChoice = streamId != null,
                 pickerJson = resolved.engineJson,
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 suppressAutoSkip = startSecs > 0.0,
@@ -4417,14 +4423,13 @@ class MainActivity :
             brain.viewer?.profileId != null && BrainUrls.isHttp(it)
         }?.let { JSONObject().put("direct_url", it) }
         if (launch != null && context != null) {
-            playPending = true
+            pendingPlay = PendingPlay.MANUAL
             playCandidate(
                 launch,
                 context,
                 generation,
                 startAt,
                 badge = command.badge,
-                manualChoice = true,
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 protectedSkipOffsetSecs = protectedSkipOffsetSecs,
             )
@@ -4454,7 +4459,6 @@ class MainActivity :
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
         pin: CreditsPin? = null,
         pickerJson: String = "",
-        manualChoice: Boolean = false,
     ) {
         fun start(
             url: String,
@@ -4520,7 +4524,7 @@ class MainActivity :
                 startSecs = startAtSecs,
                 skipHeadBytes = ignitionHints.skipHeadBytes,
                 resumeByteOffset = ignitionHints.resumeByteOffset,
-                manualChoice = manualChoice,
+                manualChoice = pendingPlay == PendingPlay.MANUAL,
             ).apply {
                 if (confirming != null) {
                     if (!SeasonPlayback.bound(candidate)) remove("season_choice")
@@ -4626,7 +4630,7 @@ class MainActivity :
         val next = autoPlayFallbacks.removeFirstOrNull() ?: return false
         val startSecs = autoFallbackPosition.startSecs
         Log.i(TAG, "Auto-falling back to next ranked stream ${next.str("id")} for ${context.title}")
-        playPending = true
+        pendingPlay = PendingPlay.AUTOMATIC
         if (!resumePromptOpen) showNotice("Trying next source…", persist = true)
         playCandidate(
             next,
