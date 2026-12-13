@@ -30,18 +30,25 @@ impl PluginHost {
     /// source (three IMDb sources plus two anime sources), no retries,
     /// configured addons, playback tickets, cache checks or acquisition.
     /// Each request gets 2.5 seconds, 1 MiB and up to 64 results. Results
-    /// are unverified hashes, never direct links or cache claims.
+    /// are unverified hashes, never direct links or cache claims. An approved
+    /// source missing its required identity makes the search incomplete,
+    /// even if other sources can still run.
     pub async fn scrape_radar_target(&self, target: &ScrapeTarget) -> ScrapeResult {
         if !self.builtin_scrapers_enabled() {
             return ScrapeResult::default();
         }
-        let Some(plan) = Plan::new(target) else {
-            return ScrapeResult::default();
+        let (plan, missing_identity) =
+            Plan::for_scrapers(target, self.inner.routes().scrapers.iter().map(|p| &p.info));
+        let Some(plan) = plan else {
+            return ScrapeResult {
+                incomplete: missing_identity,
+                ..Default::default()
+            };
         };
         let started = self.inner.context();
         let (outcomes, skipped) = self.scrape_builtins(target, Some(Arc::new(plan))).await;
         let mut result = merge_scrape_outcomes(outcomes, &[&started, &self.inner.context()]);
-        result.incomplete |= skipped;
+        result.incomplete |= skipped || missing_identity;
         result
     }
 }
@@ -85,6 +92,27 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    /// An empty fan-out can mean no approved sources, or that an installed
+    /// source could not be queried. Only the latter must retry.
+    fn for_scrapers<'a>(
+        target: &ScrapeTarget,
+        scrapers: impl Iterator<Item = &'a LoadedPluginInfo>,
+    ) -> (Option<Self>, bool) {
+        // A title alone cannot identify the work for Radar discovery.
+        let plan =
+            if target.ids.imdb.is_none() && target.ids.tmdb.is_none() && target.anime.is_empty() {
+                None
+            } else {
+                Self::new(target)
+            };
+        let anime = target.is_anime_target();
+        let missing_identity = scrapers
+            .filter_map(Source::approved)
+            .filter(|source| anime || matches!(source, Source::Stream(_)))
+            .any(|source| plan.as_ref().is_none_or(|p| p.route(source).is_none()));
+        (plan, missing_identity)
+    }
+
     fn new(target: &ScrapeTarget) -> Option<Self> {
         let episode = target
             .relative_episode
@@ -163,6 +191,29 @@ impl Plan {
     }
 
     pub(super) fn permit(&self, info: &LoadedPluginInfo) -> Option<Permit> {
+        Some(Permit {
+            route: self.route(Source::approved(info)?)?,
+            answered: false,
+        })
+    }
+
+    fn route(&self, source: Source) -> Option<Route> {
+        Some(match source {
+            Source::Nyaa => Route::Exact(self.nyaa.clone()?),
+            Source::Seadex => Route::Exact(self.seadex.clone()?),
+            Source::Stream(digest) => Route::Stream(digest, self.stream.clone()?),
+        })
+    }
+}
+
+enum Source {
+    Nyaa,
+    Seadex,
+    Stream(&'static str),
+}
+
+impl Source {
+    fn approved(info: &LoadedPluginInfo) -> Option<Self> {
         // The loader checks the implemented world and keeps one entry per ID.
         // Require the canonical filename, scraper ABI and sole exact host too.
         // These can be imitated, so the HTTP boundary independently pins the
@@ -180,31 +231,24 @@ impl Plan {
         let [host] = info.allowed_hosts.as_slice() else {
             return None;
         };
-        let route = match (info.id.as_str(), info.abi.as_str(), host.as_str()) {
-            ("nyaa", "0.2", "nyaa.si") => Route::Exact(self.nyaa.clone()?),
-            ("seadex", "0.2", "seadex.moe") => Route::Exact(self.seadex.clone()?),
+        Some(match (info.id.as_str(), info.abi.as_str(), host.as_str()) {
+            ("nyaa", "0.2", "nyaa.si") => Self::Nyaa,
+            ("seadex", "0.2", "seadex.moe") => Self::Seadex,
             // SHA-256 of each reviewed provider-pack `base_url` (no trailing
             // slash). Pin the exact public options, even across nondeterministic
             // Wasm rebuilds. Torrentio excludes SCR/CAM, Comet uses torrent
             // mode with empty key and proxy password, Torz only the P2P store
             // with empty token. Changes fail closed.
-            ("torrentio", "0.1", "torrentio.strem.fun") => Route::Stream(
-                "c6560f724a96364512b35e22f836f81ed1365a1ae5e2eefb23f607ac61849690",
-                self.stream.clone()?,
-            ),
-            ("comet", "0.1", "comet.elfhosted.com") => Route::Stream(
-                "8dfd33fa03f18e0b72269a196956e37078616d6d6aba8b929e99f1b03dde51a7",
-                self.stream.clone()?,
-            ),
-            ("torz", "0.1", "stremthru.13377001.xyz") => Route::Stream(
-                "c9811977cad7fe32faf4e46714ed78815d327b638c5f8584e467d3d2f3f9e069",
-                self.stream.clone()?,
-            ),
+            ("torrentio", "0.1", "torrentio.strem.fun") => {
+                Self::Stream("c6560f724a96364512b35e22f836f81ed1365a1ae5e2eefb23f607ac61849690")
+            }
+            ("comet", "0.1", "comet.elfhosted.com") => {
+                Self::Stream("8dfd33fa03f18e0b72269a196956e37078616d6d6aba8b929e99f1b03dde51a7")
+            }
+            ("torz", "0.1", "stremthru.13377001.xyz") => {
+                Self::Stream("c9811977cad7fe32faf4e46714ed78815d327b638c5f8584e467d3d2f3f9e069")
+            }
             _ => return None,
-        };
-        Some(Permit {
-            route,
-            answered: false,
         })
     }
 }

@@ -492,10 +492,8 @@ pub(super) async fn gather(
     if suppliers.is_empty() {
         return Ok(());
     }
+    // Only the host knows which installed routes can use these identities.
     let q = query(state, obs, target).await?;
-    if q.ids.imdb.is_none() && q.ids.tmdb.is_none() && q.anime.is_empty() {
-        return Ok(());
-    }
     let result = state.plugins.scrape_radar_target(&q).await;
     ensure!(
         state.plugins.provider_generation() == obs.generation,

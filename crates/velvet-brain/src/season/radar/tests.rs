@@ -1075,7 +1075,10 @@ impl HttpTransport for RecordReads {
         let mut calls = self.0.lock().unwrap();
         assert_eq!(req.method, "GET");
         assert!(req.body.is_none());
-        let body = if path.ends_with("/stream/series/tt1004321:1:2.json") {
+        let body = if path.ends_with("/stream/movie/tt1004321.json") {
+            calls.push("movie");
+            json!({"streams":[]})
+        } else if path.ends_with("/stream/series/tt1004321:1:2.json") {
             calls.push("anchor");
             assert!(
                 req.headers
@@ -1111,14 +1114,9 @@ impl HttpTransport for RecordReads {
     }
 }
 
-#[tokio::test]
-async fn approved_wasm_only_reads_the_anchor_cache_and_inventory_once_for_twelve_episodes() {
-    let Some(scraper) = plugin_components::component("pack", "torrentio") else {
-        return;
-    };
-    let Some(debrid) = plugin_components::component("dist-test", "debrid-v2-fixture") else {
-        return;
-    };
+async fn approved_sources() -> Option<(tempfile::TempDir, Arc<BrainState>, Arc<RecordReads>)> {
+    let scraper = plugin_components::component("pack", "torrentio")?;
+    let debrid = plugin_components::component("dist-test", "debrid-v2-fixture")?;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path());
     std::fs::create_dir(&cfg.plugins_dir).unwrap();
@@ -1144,6 +1142,43 @@ async fn approved_wasm_only_reads_the_anchor_cache_and_inventory_once_for_twelve
     b.db.register_device(&DeviceProfile::fire_tv_aftdct31("fire"))
         .await
         .unwrap();
+    Some((dir, b, recorder))
+}
+
+#[tokio::test]
+async fn a_tmdb_movie_without_imdb_defers_discovery_but_keeps_a_local_copy() {
+    let Some((_dir, b, recorder)) = approved_sources().await else {
+        return;
+    };
+    let mut movie = request(0);
+    movie.ids.imdb = None;
+    let skipped = observe(&b, &movie, &[0], Mode::Copy).await.unwrap();
+    assert!(skipped.deferred());
+    assert!(!skipped.reusable(&b, &movie, &[0], Mode::Copy));
+    check(&b, &skipped, &movie, Exact, State::Waiting).await;
+    assert!(recorder.0.lock().unwrap().is_empty());
+
+    let identified = request(0);
+    let empty = observe(&b, &identified, &[0], Mode::Copy).await.unwrap();
+    assert!(!empty.deferred(), "a successful empty lookup is a miss");
+    check(&b, &empty, &identified, Exact, State::Waiting).await;
+
+    publish(&b, &[disk(0)]).await;
+    let local = observe(&b, &movie, &[0], Mode::Copy).await.unwrap();
+    assert!(local.deferred());
+    check(&b, &local, &movie, Exact, State::Ready).await;
+
+    b.plugins.update_secrets(SecretConfig::default());
+    let unconfigured = observe(&b, &movie, &[0], Mode::Copy).await.unwrap();
+    assert!(!unconfigured.deferred());
+    assert_eq!(*recorder.0.lock().unwrap(), ["movie"]);
+}
+
+#[tokio::test]
+async fn approved_wasm_only_reads_the_anchor_cache_and_inventory_once_for_twelve_episodes() {
+    let Some((_dir, b, recorder)) = approved_sources().await else {
+        return;
+    };
     let r = request(2);
     let units: Vec<_> = (1..=12).collect();
     for &n in &units {

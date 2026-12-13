@@ -241,7 +241,8 @@ fn plan_many_providers(
 
 /// Fold one live check into found hashes and the rows worth persisting:
 /// `ready` answers (6 h) and typed `unavailable` answers (30 min). `pending`
-/// and `unknown` prove nothing and are not stored.
+/// and `unknown` prove nothing and are not stored. After a partial rate
+/// limit only positives can be trusted, never a loss.
 pub fn absorb(
     check: &DebridCacheCheck,
     now: DateTime<Utc>,
@@ -252,14 +253,20 @@ pub fn absorb(
     let unavailable_until = now + chrono::Duration::from_std(UNAVAILABLE_TTL).unwrap_or_default();
     for (provider, outcome) in &check.outcomes {
         let Ok(answers) = outcome else { continue };
+        let meter = check
+            .meters
+            .iter()
+            .find(|(id, _)| id == provider)
+            .map(|(_, meter)| *meter)
+            .unwrap_or_default();
+        // A later 429/503 can leave earlier chunks answered. The host also
+        // counts any subsequent attempts it blocks as refusals. A limit on
+        // the first request leaves no earlier answers to keep.
         if answers.len() != check.hashes.len()
-            || check.meters.iter().any(|(id, meter)| {
-                id == provider
-                    && (meter.rate_limited
-                        || meter.monthly_limit
-                        || meter.mutation_blocked
-                        || meter.refused != 0)
-            })
+            || meter.monthly_limit
+            || meter.mutation_blocked
+            || (meter.rate_limited && meter.requests < 2)
+            || (!meter.rate_limited && meter.refused != 0)
         {
             continue;
         }
@@ -269,8 +276,10 @@ pub fn absorb(
                     found.entry(hash).or_insert(provider);
                     (CacheState::Ready, ready_until)
                 }
-                CacheAnswer::Unavailable => (CacheState::Unavailable, unavailable_until),
-                CacheAnswer::Pending | CacheAnswer::Unknown => continue,
+                CacheAnswer::Unavailable if !meter.rate_limited => {
+                    (CacheState::Unavailable, unavailable_until)
+                }
+                CacheAnswer::Unavailable | CacheAnswer::Pending | CacheAnswer::Unknown => continue,
             };
             rows.push(CacheStateRow {
                 provider_id: provider.clone(),

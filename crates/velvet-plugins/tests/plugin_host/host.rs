@@ -852,7 +852,7 @@ async fn radar_never_opens_addons_or_unrecognized_guests_and_playback_still_does
     let host = load(&staged, with_addons(secrets(), &[("aio", aio)]), &mock).await;
     assert_eq!(host.active_addon_count(), 1);
     assert_eq!(host.builtin_scraper_count(), 2);
-    let target = ScrapeTarget::new(
+    let mut target = ScrapeTarget::new(
         &matrix_ids(),
         MediaKind::Movie,
         "The Matrix",
@@ -860,6 +860,11 @@ async fn radar_never_opens_addons_or_unrecognized_guests_and_playback_still_does
         None,
         None,
     );
+    let imdb = target.ids.imdb.take();
+    let unsupported = host.scrape_radar_target(&target).await;
+    assert!(unsupported.candidates.is_empty());
+    assert!(!unsupported.incomplete, "no approved scrapers to retry");
+    target.ids.imdb = imdb;
     assert!(
         host.scrape_radar_target(&target)
             .await
@@ -958,6 +963,10 @@ async fn radar_uses_one_keyless_lookup_per_approved_route_and_merges_only_hashes
     assert!(mock.requests().is_empty());
     host.set_builtin_scrapers(true);
     let movie = host.scrape_radar_target(&target).await;
+    assert!(
+        !movie.incomplete,
+        "anime-only routes do not apply to this film"
+    );
     let requests = mock.requests();
     assert_eq!(requests.len(), 3);
     assert!(
@@ -1021,6 +1030,23 @@ async fn radar_uses_one_keyless_lookup_per_approved_route_and_merges_only_hashes
     assert_eq!(shared[0].seeders, 123);
     assert_eq!(found.hints[ADDON_HASH_B].curation.as_deref(), Some("best"));
 
+    let mut native = target.clone();
+    native.ids.imdb = None;
+    let partial = host.scrape_radar_target(&native).await;
+    assert!(partial.incomplete, "the IMDb routes had no usable key");
+    assert!(
+        partial
+            .candidates
+            .iter()
+            .any(|c| c.info_hash.as_deref() == Some(ADDON_HASH_B))
+    );
+    assert_eq!(
+        partial.hints[ADDON_HASH_B].curation.as_deref(),
+        Some("best")
+    );
+    assert_eq!(mock.requests().len(), requests.len() + 2);
+
+    let before_playback = mock.requests().len();
     let playback = host.scrape_all_target_numbered(&target).await;
     assert!(
         playback
@@ -1029,7 +1055,7 @@ async fn radar_uses_one_keyless_lookup_per_approved_route_and_merges_only_hashes
             .any(|c| c.provider == "torrentio" && c.direct_url.is_some() && c.cached)
     );
     assert_eq!(
-        mock.requests()[requests.len()..]
+        mock.requests()[before_playback..]
             .iter()
             .filter(|r| r.url.host_str() == Some("nyaa.si"))
             .count(),

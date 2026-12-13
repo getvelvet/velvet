@@ -56,6 +56,34 @@ fn torrentio() -> LoadedPluginInfo {
 }
 
 #[test]
+fn only_approved_applicable_scrapers_need_an_identity() {
+    let mut film = movie();
+    film.ids.tmdb = Some(603);
+    film.ids.imdb = None;
+    let unrelated = [
+        info("torrentio", "other.example", "0.1"),
+        info("nyaa", "nyaa.si", "0.2"),
+        info("seadex", "seadex.moe", "0.2"),
+    ];
+    let (_, missing) = Plan::for_scrapers(&film, unrelated.iter());
+    assert!(!missing);
+    let (plan, missing) = Plan::for_scrapers(&anime(), unrelated.iter());
+    assert!(missing && plan.is_none(), "no title-only searches");
+    for scraper in [
+        torrentio(),
+        info("comet", "comet.elfhosted.com", "0.1"),
+        info("torz", "stremthru.13377001.xyz", "0.1"),
+    ] {
+        let (plan, missing) = Plan::for_scrapers(&film, std::iter::once(&scraper));
+        assert!(missing);
+        assert!(plan.unwrap().permit(&scraper).is_none());
+        let (plan, missing) = Plan::for_scrapers(&movie(), std::iter::once(&scraper));
+        assert!(!missing);
+        assert!(plan.unwrap().permit(&scraper).is_some());
+    }
+}
+
+#[test]
 fn a_claimed_scraper_id_is_insufficient() {
     let plan = Plan::new(&movie()).unwrap();
     let mut renamed = torrentio();

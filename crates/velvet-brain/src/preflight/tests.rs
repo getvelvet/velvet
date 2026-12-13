@@ -904,6 +904,7 @@ fn typed_unavailable_answers_are_stored_as_short_lived_misses() {
     limited.meters.push((
         "premiumize".into(),
         velvet_plugins::MeterSnapshot {
+            requests: 1,
             rate_limited: true,
             ..Default::default()
         },
@@ -911,8 +912,51 @@ fn typed_unavailable_answers_are_stored_as_short_lived_misses() {
     let (found, rows) = oracle::absorb(&limited, now);
     assert!(
         found.is_empty() && rows.is_empty(),
-        "a limited response is not authoritative"
+        "a limit on the first request leaves no answered chunks"
     );
+}
+
+#[test]
+fn a_late_cache_limit_keeps_hits_but_only_clean_providers_can_report_losses() {
+    use velvet_plugins::{CacheAnswer, MeterSnapshot};
+    // Match the plugin_host fixtures: the guest stops at a 429, or the
+    // host refuses its third chunk after a 503 with Retry-After.
+    for (count, refused, wait) in [(50, 0, 20), (120, 1, 600)] {
+        let hashes: Vec<_> = (1..=count).map(|i| format!("{i:040x}")).collect();
+        let mut partial = vec![CacheAnswer::Unknown; count];
+        partial[..40].fill(CacheAnswer::Ready);
+        // Even a guest claiming a miss cannot withdraw a source in this batch.
+        partial[40] = CacheAnswer::Unavailable;
+        let mut clean = vec![CacheAnswer::Unknown; count];
+        clean[41] = CacheAnswer::Unavailable;
+        let meter = MeterSnapshot {
+            requests: 2,
+            rate_limited: true,
+            retry_after: Some(Duration::from_secs(wait)),
+            refused,
+            ..Default::default()
+        };
+        let check = DebridCacheCheck {
+            hashes: hashes.clone(),
+            outcomes: vec![
+                ("realdebrid".into(), Ok(partial)),
+                ("torbox".into(), Ok(clean)),
+            ],
+            meters: vec![("realdebrid".into(), meter)],
+            ..Default::default()
+        };
+        let (found, rows) = oracle::absorb(&check, Utc::now());
+        assert_eq!(found.len(), 40);
+        assert!(hashes[..40].iter().all(|h| found[h] == "realdebrid"));
+        assert_eq!(rows.len(), 41);
+        assert_eq!(
+            oracle::unavailable_sources(&rows),
+            [("torbox".into(), hashes[41].clone())].into()
+        );
+        let plan = oracle::plan(&hashes, &["realdebrid".into()], &rows);
+        assert_eq!(plan.cached, found);
+        assert_eq!(plan.ask, hashes[40..]);
+    }
 }
 
 #[test]
