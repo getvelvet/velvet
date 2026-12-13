@@ -267,6 +267,26 @@ impl PrefetchCoordinator {
         self.clear_where(|_| true);
     }
 
+    /// Owned files participate in gathering, including on a miss that
+    /// returned only other sources. Re-gather those flights on recovery too.
+    pub(crate) fn clear_inventory(&self, changes: &velvet_db::radar::InventoryChanges) {
+        self.clear_where(|key| {
+            changes.contains(&key.media_id, key.work_id)
+                || key
+                    .imdb
+                    .as_deref()
+                    .is_some_and(|id| changes.contains(id, None))
+                || key.tmdb.is_some_and(|id| {
+                    let kind = if key.kind == MediaKind::Movie {
+                        "movie"
+                    } else {
+                        "show"
+                    };
+                    changes.contains(&format!("{kind}:{id}"), None)
+                })
+        });
+    }
+
     // These inputs are inherited during gather, outside the request key.
     // Expire the previous ranking and any in-flight gather that read it.
     pub(crate) fn clear_screen(&self, device: &str) {

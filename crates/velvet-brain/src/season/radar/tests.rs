@@ -383,6 +383,35 @@ async fn one_movie_observation_is_reduced_per_tv_and_viewer_with_real_disk_ids()
 }
 
 #[tokio::test]
+async fn indexed_season_supplies_missing_context_but_cannot_rescue_contradictory_labels() {
+    let (_dir, b) = brain().await;
+    let r = request(2);
+    for (path, possible, exact) in [
+        ("Story/Season 01/E02.mkv", true, true),
+        ("Story/Season 01/E03.mkv", false, false),
+        ("Story/Season 01/Chapter.mkv", true, true),
+        ("Story.1x02.S01E02.mkv", true, true),
+        ("Story.1x01.1x03.mkv", false, false),
+        ("Story.E01.E03.mkv", false, false),
+        ("Story.S01E01.1x03.mkv", false, false),
+        ("Story.S01E01-E03.mkv", true, false),
+        ("Story.1x01-03.mkv", true, false),
+        ("Story.S01E01E02.mkv", true, false),
+    ] {
+        let mut file = disk(2);
+        file.file.rel_path = path.into();
+        publish(&b, &[file]).await;
+        let o = observe_local(&b, &r, &[2], Mode::Copy).await.unwrap();
+        assert_eq!(o.file_count(), usize::from(exact), "{path}");
+        assert_eq!(
+            b.local_candidates(&r).await.unwrap().len(),
+            usize::from(possible),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn incomplete_and_contradictory_indexes_do_not_skip_the_requested_episode() {
     let (_dir, b) = brain().await;
     let mut multi = disk(2);
@@ -871,6 +900,25 @@ async fn native_cour_is_not_the_first_episodes_of_its_parent_show() {
     let (_, hints) = check(&b, &o, &r, Exact, State::Ready).await;
     assert!(hints[1].matches(&torrent(14, HASH)));
     assert!(!hints[1].matches(&torrent(2, HASH)));
+    for (name, matches) in [
+        ("Story.1x13.1x15.mkv", false),
+        ("Story.E13.E15.mkv", false),
+        ("Story.1x13-15.mkv", false),
+        ("Story.1x14.mkv", true),
+        ("Story - 02.mkv", true),
+        ("Chapter.mkv", true),
+    ] {
+        let mut file = disk(14);
+        file.file.rel_path = name.into();
+        publish(&b, &[file]).await;
+        let observed = observe_local(&b, &r, &[2], Mode::Copy).await.unwrap();
+        assert_eq!(observed.file_count(), usize::from(matches), "{name}");
+        assert_eq!(
+            b.local_candidates(&r).await.unwrap().len(),
+            usize::from(matches),
+            "{name}"
+        );
+    }
     r.unit = Some(1);
     assert!(observe(&b, &r, &[2], Mode::Copy).await.is_err());
 }

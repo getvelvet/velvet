@@ -1238,11 +1238,8 @@ fn seed_alias_target(
     key: &str,
     domain: WorkDomain,
 ) -> Option<(&'static str, &'static str, String)> {
-    if let Some(raw) = key.strip_prefix("al:") {
-        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(("anilist", "anime", raw.to_string()));
-        }
-        return None;
+    if let Some(raw) = crate::anilist_raw(key) {
+        return Some(("anilist", "anime", raw.to_string()));
     }
     let (kind, raw) = if let Some(raw) = key.strip_prefix("movie:") {
         ("movie", raw)
@@ -1502,7 +1499,7 @@ async fn create_legacy_works(
             .get(&key)
             .copied()
             .unwrap_or(shaped);
-        let is_anilist_key = key.starts_with("al:");
+        let is_anilist_key = crate::anilist_raw(&key).is_some();
         let compatible = |kind: EntityKind| match entity_kind {
             EntityKind::Movie => kind == EntityKind::Movie,
             _ if is_anilist_key => matches!(

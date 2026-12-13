@@ -39,14 +39,17 @@ fn eligible(name: &str, bytes: u64, target: Option<&Target>, unit: u16) -> bool 
     {
         return false;
     }
-    match pins::episode_span(name) {
-        Some((span, _)) => target.is_some_and(|t| {
+    match pins::indexed_episode(name) {
+        pins::IndexedEpisode::Labeled(mut span) => target.is_some_and(|t| {
+            // The index already checked the season, even when only the
+            // basename of Season 01/E02.mkv survives. A cour's unqualified
+            // numbers remain work-relative (its target has no season).
+            span.season_num = span.season_num.or(t.season);
             t.map_span(span)
                 .is_some_and(|s| s.unit_start == u32::from(unit) && s.unit_start == s.unit_end)
         }),
-        // The index can establish the coordinates of an unnumbered library
-        // file. A conflicting or malformed explicit episode cannot be ignored.
-        None => crate::episode_markers(name).is_empty(),
+        pins::IndexedEpisode::Unnumbered => true,
+        pins::IndexedEpisode::Invalid => false,
     }
 }
 
@@ -72,8 +75,8 @@ pub(super) async fn gather(
     } else {
         HashSet::new()
     };
-    let adapters_enabled = state.adapters.enabled_adapter_ids();
-    if local_roots.is_empty() && adapters_enabled.is_empty() {
+    let active = state.adapters.available_inventory(&state.db).await?;
+    if local_roots.is_empty() && active.is_empty() {
         return Ok(());
     }
     let r = &obs.request;
@@ -86,23 +89,6 @@ pub(super) async fn gather(
     let imdb = r.ids.imdb.as_deref();
     let direct_local = local::file_id(&r.media);
     let direct_adapter = adapters::parse_adapter_media_id(&r.media);
-    let active: HashSet<_> = if adapters_enabled.is_empty() {
-        HashSet::new()
-    } else {
-        let keys = state.adapters.expected_scope_keys();
-        state
-            .db
-            .adapter_scopes()
-            .await?
-            .into_iter()
-            .filter(|s| {
-                adapters_enabled.contains(&s.adapter_id)
-                    && s.status == "ok"
-                    && keys.get(&s.adapter_id) == Some(&s.scope_key)
-            })
-            .map(|s| s.adapter_id)
-            .collect()
-    };
     let mut owned = Vec::new();
     for &unit in &obs.units {
         let coords = target.and_then(|t| super::coordinates(t, unit));
@@ -185,7 +171,7 @@ pub(super) async fn gather(
             }
         }
         if !active.is_empty() && direct_local.is_none() {
-            let rows = if let Some(id) = direct_adapter {
+            let mut rows = if let Some(id) = direct_adapter {
                 state.db.adapter_candidates_for_item(id).await?
             } else {
                 state
@@ -201,13 +187,15 @@ pub(super) async fn gather(
                     })
                     .await?
             };
+            // Rows kept for recovery must not crowd out a different,
+            // available server before the per-origin cap is applied.
+            rows.retain(|row| active.contains_key(&row.item.adapter_id));
             obs.unknown |= rows.len() > PER_ORIGIN;
             for row in rows.iter().take(PER_ORIGIN) {
                 let (item, v) = (&row.item, &row.variant);
                 let name = v.filename.as_str();
                 let bytes = u64::try_from(v.size_bytes).unwrap_or_default();
-                if !active.contains(&item.adapter_id)
-                    || item.adapter_id != v.adapter_id
+                if item.adapter_id != v.adapter_id
                     || adapters::adapter_id_from_uid(&v.variant_uid) != Some(&v.adapter_id)
                     || adapters::variant_facts_hash(&v.variant_uid, &v.revision) != v.facts_hash
                     || ((unit == 0) != (item.media_kind == "movie"))

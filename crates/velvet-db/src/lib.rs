@@ -2480,10 +2480,7 @@ impl VelvetDb {
             if out.contains_key(media_id) {
                 continue;
             }
-            let found = if let Some(raw) = media_id
-                .strip_prefix("al:")
-                .filter(|_| is_native_media_id(media_id))
-            {
+            let found = if let Some(raw) = anilist_raw(media_id) {
                 let mut rows = conn
                     .query(
                         "SELECT work_id FROM entity_aliases WHERE namespace = 'anilist' \
@@ -3949,12 +3946,19 @@ pub fn parse_tmdb_media_id(media_id: &str) -> Option<u64> {
     raw.parse::<u64>().ok().filter(|&id| id > 0)
 }
 
-/// Native work-graph ids: `al:<anilist id>` and `work:<velvet work id>`.
-pub fn is_native_media_id(media_id: &str) -> bool {
-    let raw = media_id
+fn anilist_raw(media_id: &str) -> Option<&str> {
+    media_id
         .strip_prefix("al:")
-        .or_else(|| media_id.strip_prefix("work:"));
-    raw.is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        .or_else(|| media_id.strip_prefix("anilist:"))
+        .filter(|raw| !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Native work-graph ids: `al:` (also `anilist:`) and `work:`.
+pub fn is_native_media_id(media_id: &str) -> bool {
+    anilist_raw(media_id).is_some()
+        || media_id
+            .strip_prefix("work:")
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Raw id shared by the `series:` / `anime:` / `tv:` spellings of one show
@@ -7038,6 +7042,7 @@ mod tests {
             assert_eq!(parse_tmdb_media_id(id), want, "{id}");
         }
         assert!(is_native_media_id("al:206814") && is_native_media_id("work:9"));
+        assert!(is_native_media_id("anilist:206814") && !is_native_media_id("anilist:"));
         assert!(
             !is_native_media_id("anime:9")
                 && !is_native_media_id("al:")
@@ -7368,6 +7373,7 @@ mod tests {
 
         let ids = [
             "al:182255",
+            "anilist:182255",
             "anime:209867",
             "series:209867",
             "work:1",
@@ -7377,11 +7383,33 @@ mod tests {
         ];
         let found = db.native_work_ids_for_media(&ids).await.unwrap();
         assert_eq!(found.get("al:182255"), Some(&cour2));
+        assert_eq!(found.get("anilist:182255"), Some(&cour2));
+        assert_eq!(
+            db.resolve_legacy_media_id("anilist:182255").await.unwrap(),
+            Some(cour2)
+        );
         assert_eq!(found.get("anime:209867"), Some(&cour1), "root cour wins");
         assert_eq!(found.get("series:209867"), Some(&cour1));
         assert!(!found.contains_key("anime:555"));
         assert!(!found.contains_key("al:206814"));
         assert!(!found.contains_key("movie:209867"));
+        // First play under the longer spelling must not create a second
+        // legacy-backed work which would shadow the confirmed AniList link.
+        db.upsert_watch_progress(&episode_progress(
+            "anilist:182255",
+            MediaKind::Anime,
+            1,
+            2,
+            40.0,
+            false,
+            12,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            db.resolve_legacy_media_id("anilist:182255").await.unwrap(),
+            Some(cour2)
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -7419,6 +7447,36 @@ mod tests {
             db.upsert_alias(&a).await.unwrap();
         }
         (c1, c2)
+    }
+
+    #[tokio::test]
+    async fn radar_inventory_follows_confirmed_spans_without_equating_sibling_cours() {
+        use velvet_proto::{AliasState, EntityAlias};
+        let (db, path) = test_db("radar-cour-inventory").await;
+        let (first, second) = two_cour_franchise(&db, "900").await;
+        let mut pending = EntityAlias::new("tmdb", "tv", "901", second);
+        pending.state = AliasState::Proposed;
+        db.upsert_alias(&pending).await.unwrap();
+        // A parent ID alone cannot select one cour, but a change to its
+        // inventory can invalidate both, including pre-link requests.
+        let show = db
+            .radar_inventory_changes(&["series:900".into()])
+            .await
+            .unwrap();
+        assert!(show.contains("al:600", None));
+        assert!(show.contains("anilist:601", None));
+        assert!(show.contains(&format!("work:{first}"), None));
+        assert!(show.contains(&format!("work:{second}"), None));
+        assert!(!show.contains("movie:900", None));
+        assert!(!show.contains("tv:901", None));
+        let cour = db
+            .radar_inventory_changes(&[format!("work:{second}")])
+            .await
+            .unwrap();
+        assert!(cour.contains("al:601", None));
+        assert!(cour.contains("tv:900", None));
+        assert!(!cour.contains("al:600", Some(first)));
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

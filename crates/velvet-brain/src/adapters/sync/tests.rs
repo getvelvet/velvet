@@ -474,3 +474,221 @@ async fn native_cour_resolves_the_same_owned_episode_as_radar_without_scrapers()
     assert!(state.local_candidates(&req).await.unwrap().is_empty());
     assert!(state.adapter_candidates(&req).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn tmdb_only_rematch_and_removal_wake_native_monitors_and_retire_the_cached_cour() {
+    use velvet_proto::radar::Request;
+    let (_dir, state) = brain().await;
+    state.plugins.set_builtin_scrapers(false);
+    let (_, scope) = configure(&state);
+    let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+    cour.episode_count = Some(3);
+    cour.status = Some(WorkStatus::Finished);
+    let work = state.db.create_work(&cour).await.unwrap();
+    let work_key = format!("work:{work}");
+    let ids = ["al:70001", work_key.as_str(), "movie:4321"];
+    // Enroll before linking the cour. The AniList request has no work ID,
+    // and a different viewer follows the same cour through its work card.
+    for (viewer, id, work_id) in [
+        (velvet_proto::profiles::EVERYONE, ids[0], None),
+        ("profile:morgan", ids[1], Some(work)),
+    ] {
+        velvet_db::viewer::scope(viewer.to_owned(), async {
+            let watch = Request {
+                media_id: id.into(),
+                title: "Story".into(),
+                kind: MediaKind::Anime,
+                mode: Mode::Copy,
+                season: Some(1),
+                episode: Some(2),
+                work_id,
+            };
+            let (key, _) = state
+                .db
+                .set_saved(id, watch.kind, &watch.title, work_id, true)
+                .await
+                .unwrap();
+            assert!(state.db.monitor_title(&key, &watch).await.unwrap());
+        })
+        .await;
+    }
+    monitor(&state, ids[2], None).await;
+    state
+        .db
+        .upsert_alias(&EntityAlias::new("anilist", "anime", "70001", work))
+        .await
+        .unwrap();
+    let mut link = EntityAlias::new("tmdb", "tv", "4321", work);
+    link.span = Some(AliasSpan {
+        season: Some(1),
+        ep_start: Some(13),
+        ep_end: Some(15),
+        work_ep_start: Some(1),
+    });
+    state.db.upsert_alias(&link).await.unwrap();
+    let mut row = item(&state, "parent", 14);
+    row.item.imdb_id = None;
+    index(&state, &scope, std::slice::from_ref(&row))
+        .await
+        .unwrap();
+    assert_eq!(generations(&state, ids).await, [1, 1, 0]);
+    let mut req = request(2);
+    req.kind = MediaKind::Anime;
+    req.unit = Some(2);
+    req.ids = Default::default();
+    for id in &ids[..2] {
+        req.media_id = (*id).into();
+        assert_eq!(
+            evidence::observe_local(&state, &req, &[2], Mode::Copy)
+                .await
+                .unwrap()
+                .file_count(),
+            1
+        );
+        assert_eq!(
+            state
+                .resolve_streams(req.clone())
+                .await
+                .unwrap()
+                .candidates
+                .len(),
+            1
+        );
+    }
+    row.item.tmdb_id = Some(9000);
+    index(&state, &scope, std::slice::from_ref(&row))
+        .await
+        .unwrap();
+    assert_eq!(generations(&state, ids).await, [2, 2, 0]);
+    for id in &ids[..2] {
+        req.media_id = (*id).into();
+        assert!(
+            state
+                .resolve_streams(req.clone())
+                .await
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+    }
+    row.item.tmdb_id = Some(4321);
+    index(&state, &scope, &[row]).await.unwrap();
+    index(&state, &scope, &[]).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [4, 4, 0]);
+}
+
+#[tokio::test]
+async fn retained_files_leave_cached_and_in_flight_resolves_until_the_server_recovers() {
+    let (_dir, state) = brain().await;
+    state.plugins.set_builtin_scrapers(false);
+    let (mut config, scope) = configure(&state);
+    let rows = [item(&state, "film", 0)];
+    let variant = &rows[0].variants[0].variant.variant_uid;
+    index(&state, &scope, &rows).await.unwrap();
+    publish(&state, &[disk(0)]).await;
+    let req = request(0);
+    let mut direct = req.clone();
+    direct.media_id = format!("adapter:{}", rows[0].item.item_uid);
+    let has_server = |response: &velvet_proto::StreamResolveResponse| {
+        response
+            .candidates
+            .iter()
+            .any(crate::adapters::is_candidate)
+    };
+    for _ in 0..2 {
+        assert!(has_server(
+            &state.resolve_streams(req.clone()).await.unwrap()
+        ));
+    }
+    assert_eq!(state.prefetch.stats().cache_hits, 1);
+    assert_eq!(state.adapter_candidates(&direct).await.unwrap().len(), 1);
+    let mut other = req.clone();
+    other.device_id = Some("cast".into());
+    let mut failure = Some(async {
+        Publication::begin(&state, ADAPTER)
+            .await
+            .unwrap()
+            .failure("unreachable", "offline")
+            .await;
+    });
+    let response = state
+        .resolve_ranked(
+            other,
+            None,
+            crate::preflight::budget::Priority::Interactive,
+            crate::season::Mode::Interactive,
+            || {
+                let once = failure.take();
+                async move {
+                    if let Some(failure) = once {
+                        failure.await;
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!has_server(&response));
+    assert!(response.candidates.iter().any(crate::local::is_candidate));
+    assert!(
+        !state
+            .db
+            .adapter_candidates_for_item(&rows[0].item.item_uid)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(state.adapter_candidates(&direct).await.unwrap().is_empty());
+    assert!(state.adapter_candidates(&req).await.unwrap().is_empty());
+    assert!(
+        state
+            .adapters
+            .load_source(&state.db, variant)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!has_server(
+        &state.resolve_streams(req.clone()).await.unwrap()
+    ));
+    assert_eq!(
+        evidence::observe_local(&state, &req, &[0], Mode::Copy)
+            .await
+            .unwrap()
+            .file_count(),
+        1
+    );
+    index(&state, &scope, &rows).await.unwrap();
+    assert!(
+        state
+            .adapters
+            .load_source(&state.db, variant)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(has_server(
+        &state.resolve_streams(req.clone()).await.unwrap()
+    ));
+    assert_eq!(
+        evidence::observe_local(&state, &req, &[0], Mode::Copy)
+            .await
+            .unwrap()
+            .file_count(),
+        2
+    );
+    // Repointing a live adapter can briefly leave its old rows on disk.
+    config.url = "https://replacement.invalid".into();
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), config)].into());
+    assert!(state.adapter_candidates(&direct).await.unwrap().is_empty());
+    assert!(
+        state
+            .adapters
+            .load_source(&state.db, variant)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

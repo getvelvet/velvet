@@ -24,7 +24,7 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
 
 use crate::{VelvetDb, canonical_history_key, in_clause, read, viewer};
 use velvet_proto::{
-    MediaKind, WatchProgress,
+    AliasState, MediaKind, WatchProgress,
     radar::{Assessment, Confidence, Entry, Mode, Request, State},
 };
 
@@ -598,28 +598,75 @@ impl VelvetDb {
         Ok(viewers)
     }
 
-    /// Match both directions of the Saved alias mapping without a database
-    /// lookup for each file in a potentially very large scan.
-    pub fn radar_inventory_changes(&self, media_ids: &[String]) -> InventoryChanges {
-        let index = read(&self.cache.works);
-        let mut keys = HashSet::new();
+    /// A show can supply several cours. Invalidation needs every confirmed
+    /// owner, even when resolving that show without an episode is ambiguous.
+    /// Probe distinct IDs in batches, never once per file in a large scan.
+    pub async fn radar_inventory_changes(&self, media_ids: &[String]) -> Result<InventoryChanges> {
+        let mut keys: HashSet<_> = media_ids
+            .iter()
+            .map(|id| canonical_history_key(id.trim()))
+            .collect();
         let mut works = HashSet::new();
-        for id in media_ids {
-            let key = canonical_history_key(id.trim());
-            if let Some(work) = key
-                .strip_prefix("work:")
-                .and_then(|raw| raw.parse::<i64>().ok())
-                .filter(|&n| n > 0)
-                .or_else(|| index.get(&key).map(|w| w.work_id))
-            {
-                works.insert(work);
-                if let Some(alias) = index.key_of(work) {
-                    keys.insert(alias.to_owned());
+        let mut probes = HashMap::<_, Vec<&str>>::new();
+        {
+            let index = read(&self.cache.works);
+            for key in &keys {
+                if let Some(work) = index.get(key) {
+                    works.insert(work.work_id);
+                }
+                match key.split_once(':') {
+                    Some(("work", raw)) => works.extend(raw.parse::<i64>().ok().filter(|&n| n > 0)),
+                    Some(("show", raw)) => probes.entry(("tmdb", "tv")).or_default().push(raw),
+                    Some(("movie", raw)) => probes.entry(("tmdb", "movie")).or_default().push(raw),
+                    Some(("al" | "anilist", raw)) => {
+                        probes.entry(("anilist", "anime")).or_default().push(raw)
+                    }
+                    None if key.starts_with("tt") => {
+                        for kind in ["movie", "tv"] {
+                            probes.entry(("imdb", kind)).or_default().push(key);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            keys.insert(key);
         }
-        InventoryChanges { keys, works }
+        for ((namespace, kind), ids) in probes {
+            for chunk in ids.chunks(256) {
+                let links = self.aliases_for_externals(namespace, kind, chunk).await?;
+                works.extend(
+                    links
+                        .into_values()
+                        .flatten()
+                        .filter(|a| a.state == AliasState::Confirmed)
+                        .map(|a| a.work_id),
+                );
+            }
+        }
+        // The request (and the in-memory cache) may predate the alias and
+        // have no work ID. Include the actual spellings in both directions.
+        for chunk in works.iter().copied().collect::<Vec<_>>().chunks(256) {
+            keys.extend(chunk.iter().map(|id| format!("work:{id}")));
+            let aliases = self.get_aliases_for_works(chunk).await?;
+            for a in aliases
+                .into_values()
+                .flatten()
+                .filter(|a| a.state == AliasState::Confirmed)
+            {
+                let id = a.external_id;
+                match (a.namespace.as_str(), a.entity_kind.as_str()) {
+                    ("legacy", "work") => keys.insert(canonical_history_key(&id)),
+                    ("tmdb", "movie") => keys.insert(format!("movie:{id}")),
+                    ("tmdb", "tv") => keys.insert(format!("show:{id}")),
+                    ("imdb", "movie" | "tv") => keys.insert(id),
+                    ("anilist", "anime") => {
+                        keys.insert(format!("anilist:{id}"));
+                        keys.insert(format!("al:{id}"))
+                    }
+                    _ => continue,
+                };
+            }
+        }
+        Ok(InventoryChanges { keys, works })
     }
 
     /// Invalidate exactly the affected Saved titles for all viewers. Never

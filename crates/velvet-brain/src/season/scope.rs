@@ -77,7 +77,7 @@ impl Target {
             };
             let work = state.db.get_work(work_id).await.ok()??;
             if work.domain != WorkDomain::Anime
-                || !matches!(work.entity_kind, EntityKind::Cour | EntityKind::Series)
+                || !crate::anime_crosswalk::is_episodic(work.entity_kind)
             {
                 return None;
             }

@@ -219,19 +219,25 @@ impl OwnedLookup {
         {
             return false;
         }
-        let Some(unit) = self.native_unit else {
+        let Some(episode) = self.episode else {
             return true;
         };
-        match pins::episode_span(name) {
-            Some((span, _)) if span.unit_start == span.unit_end => match span.season_num {
-                Some(s) => {
-                    Some(i64::from(s)) == self.season
-                        && Some(i64::from(span.unit_start)) == self.episode
+        match pins::indexed_episode(name) {
+            pins::IndexedEpisode::Unnumbered => true,
+            pins::IndexedEpisode::Invalid => false,
+            pins::IndexedEpisode::Labeled(span) => {
+                if !agrees(self.season, span.season_num.map(i64::from)) {
+                    return false;
                 }
-                None => span.unit_start == unit,
-            },
-            Some(_) => false,
-            None => crate::episode_markers(name).is_empty(),
+                // Ordinary playback can offer a real multi-episode file.
+                // A native cour needs an exact, single-unit mapping.
+                let wanted = match (self.native_unit, span.season_num) {
+                    (Some(unit), None) => i64::from(unit),
+                    _ => episode,
+                };
+                (self.native_unit.is_none() || span.unit_start == span.unit_end)
+                    && (i64::from(span.unit_start)..=i64::from(span.unit_end)).contains(&wanted)
+            }
         }
     }
 }

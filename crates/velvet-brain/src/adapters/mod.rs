@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use velvet_db::VelvetDb;
 use velvet_db::adapters::{
-    AdapterCandidateRow, AdapterItem, AdapterLookup, AdapterSidecar, AdapterUnit,
+    AdapterCandidateRow, AdapterItem, AdapterLookup, AdapterScope, AdapterSidecar, AdapterUnit,
 };
 use velvet_plugins::{
     AdapterSecret, MAX_ADAPTER_TIMEOUT_MS, MAX_ADAPTERS, MIN_ADAPTER_TIMEOUT_MS, NetworkScope,
@@ -499,6 +499,31 @@ impl AdaptersService {
             .collect()
     }
 
+    /// A failed sync retains the catalog for recovery. Only an available
+    /// scope belonging to the current server/account can offer a file.
+    fn available_runtime(&self, scope: &AdapterScope) -> Option<Arc<AdapterRuntime>> {
+        let runtime = self.enabled_runtime(&scope.adapter_id)?;
+        (scope.status == "ok" && scope.scope_key == runtime.scope_key).then_some(runtime)
+    }
+
+    pub(crate) async fn available_inventory(
+        &self,
+        db: &VelvetDb,
+    ) -> Result<HashMap<String, AdapterKind>> {
+        if !self.has_enabled_adapters() {
+            return Ok(HashMap::new());
+        }
+        Ok(db
+            .adapter_scopes()
+            .await?
+            .into_iter()
+            .filter_map(|scope| {
+                let runtime = self.available_runtime(&scope)?;
+                Some((scope.adapter_id, runtime.secret.kind))
+            })
+            .collect())
+    }
+
     pub fn has_enabled_adapters(&self) -> bool {
         self.runtimes
             .read()
@@ -647,20 +672,20 @@ impl AdaptersService {
         let Some(row) = db.adapter_variant(variant_uid).await? else {
             return Ok(None);
         };
-        let Some((secret, generation)) = self.active_runtime(&row.variant.adapter_id) else {
+        // A remembered candidate can outlive the resolve cache.
+        let Some(runtime) = db
+            .adapter_scope(&row.variant.adapter_id)
+            .await?
+            .and_then(|scope| self.available_runtime(&scope))
+        else {
             return Ok(None);
         };
-        let expected_scope = compute_scope_key(&secret);
-        if let Ok(Some(scope)) = db.adapter_scope(&row.variant.adapter_id).await
-            && !scope.scope_key.is_empty()
-            && scope.scope_key != expected_scope
-        {
-            // Stale inventory from a previous server/account bound to this adapter slug.
+        if row.item.adapter_id != row.variant.adapter_id {
             return Ok(None);
         }
         Ok(Some(Arc::new(AdapterSource {
             adapter_id: row.variant.adapter_id,
-            kind: secret.kind,
+            kind: runtime.secret.kind,
             variant_uid: row.variant.variant_uid,
             item_uid: row.item.item_uid,
             upstream_id: row.item.upstream_id,
@@ -671,7 +696,7 @@ impl AdaptersService {
             size_bytes: row.variant.size_bytes.max(0) as u64,
             revision: row.variant.revision,
             facts_hash: row.variant.facts_hash,
-            generation,
+            generation: runtime.generation.load(Ordering::Acquire),
         })))
     }
 
@@ -1133,13 +1158,16 @@ impl BrainState {
             });
             rows
         };
-        let mut out = Vec::new();
-        for row in rows {
-            if let Some((secret, _)) = self.adapters.active_runtime(&row.variant.adapter_id) {
-                out.push(candidate_from_row(&row, secret.kind));
-            }
-        }
-        Ok(out)
+        let active = self.adapters.available_inventory(&self.db).await?;
+        Ok(rows
+            .iter()
+            .filter(|row| row.item.adapter_id == row.variant.adapter_id)
+            .filter_map(|row| {
+                active
+                    .get(&row.variant.adapter_id)
+                    .map(|&kind| candidate_from_row(row, kind))
+            })
+            .collect())
     }
 
     /// Search adapter inventory (index-only) and return normalized `MediaItem`s.

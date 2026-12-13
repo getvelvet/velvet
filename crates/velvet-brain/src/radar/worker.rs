@@ -469,7 +469,16 @@ impl BrainState {
         if media_ids.is_empty() {
             return;
         }
-        let changes = self.db.radar_inventory_changes(media_ids);
+        let changes = match self.db.radar_inventory_changes(media_ids).await {
+            Ok(changes) => changes,
+            Err(error) => {
+                tracing::warn!(%error, "could not expand changed inventory aliases");
+                self.prefetch.clear_resolve_cache();
+                self.radar.configuration_changed();
+                return;
+            }
+        };
+        self.prefetch.clear_inventory(&changes);
         let _guard = self.radar.publication.lock().await;
         let affected = match self.db.wake_radar_inventory(&changes).await {
             Ok(affected) => affected,

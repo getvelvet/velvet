@@ -718,10 +718,7 @@ impl VelvetDb {
             let conn = self.lock_conn().await?;
             return Ok(work_shape(&conn, wid).await?.map(|_| wid));
         }
-        if let Some(raw) = id.strip_prefix("al:")
-            && !raw.is_empty()
-            && raw.bytes().all(|b| b.is_ascii_digit())
-        {
+        if let Some(raw) = crate::anilist_raw(id) {
             let conn = self.lock_conn().await?;
             let candidates = aliases_for_external_conn(&conn, "anilist", "anime", raw).await?;
             return Ok(match choose_alias(candidates, None) {

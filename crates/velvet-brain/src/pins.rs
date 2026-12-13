@@ -1330,6 +1330,56 @@ fn only_one<T: Copy + PartialEq>(
         .ok_or(())
 }
 
+/// The index can supply coordinates when a file has no episode label. A
+/// failed parse of explicit labels must never get that same fallback.
+pub(crate) enum IndexedEpisode {
+    Unnumbered,
+    Labeled(UnitSpan),
+    Invalid,
+}
+
+pub(crate) fn indexed_episode(name: &str) -> IndexedEpisode {
+    if let Some((span, _)) = episode_span(name) {
+        return IndexedEpisode::Labeled(span);
+    }
+    let stem = name
+        .rsplit_once('.')
+        .map_or(name, |(s, _)| s)
+        .to_ascii_lowercase();
+    if season_episode_tokens(&stem).next().is_some()
+        || token_offsets(&stem, 'e').any(|s| s.starts_with(|ch: char| ch.is_ascii_digit()))
+        || anchored_tokens(&stem).next().is_some()
+    {
+        IndexedEpisode::Invalid
+    } else {
+        IndexedEpisode::Unnumbered
+    }
+}
+
+/// Share token recognition with the index fallback, including the 1x02
+/// spelling. Two independent labels are not the endpoints of a range.
+fn season_episode_tokens(stem: &str) -> impl Iterator<Item = (u32, &str)> {
+    let season_episodes = token_offsets(stem, 's').filter_map(|tail| {
+        let (season, tail) = number(tail)?;
+        Some((season, tail.strip_prefix('e')?))
+    });
+    let x_episodes = stem.char_indices().filter_map(|(index, ch)| {
+        if !ch.is_ascii_digit()
+            || stem[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !boundary(ch))
+        {
+            return None;
+        }
+        let (season, tail) = number(&stem[index..])?;
+        let episodes = tail.strip_prefix('x')?;
+        (season <= 99 && episodes.starts_with(|ch: char| ch.is_ascii_digit()))
+            .then_some((season, episodes))
+    });
+    season_episodes.chain(x_episodes)
+}
+
 /// Preserve explicit season labels for the planner. It applies the
 /// canonical crosswalk before admitting any episode to a learned pin.
 pub(crate) fn episode_span(path: &str) -> Option<(UnitSpan, f64)> {
@@ -1394,28 +1444,10 @@ fn infer_placement(
         tail.is_empty().then_some(u16::try_from(season).ok())
     }))
     .ok()?;
-    let season_episodes = token_offsets(stem, 's').filter_map(|tail| {
-        let (season, tail) = number(tail)?;
-        let episodes = tail.strip_prefix('e')?;
-        Some(u16::try_from(season).ok().zip(range_with_tail(episodes)))
-    });
-    let x_episodes = stem.char_indices().filter_map(|(index, ch)| {
-        if !ch.is_ascii_digit()
-            || stem[..index]
-                .chars()
-                .next_back()
-                .is_some_and(|ch| !boundary(ch))
-        {
-            return None;
-        }
-        let (season, tail) = number(&stem[index..])?;
-        let episodes = tail.strip_prefix('x')?;
-        (season <= 99 && episodes.starts_with(|ch: char| ch.is_ascii_digit()))
-            .then(|| range_with_tail(episodes).map(|range| (season as u16, range)))
-    });
     let mut explicit: Option<(u16, (u32, u32), &str)> = None;
-    for candidate in season_episodes.chain(x_episodes) {
-        let (season, (episodes, after_label)) = candidate?;
+    for (season, tail) in season_episode_tokens(stem) {
+        let season = u16::try_from(season).ok()?;
+        let (episodes, after_label) = range_with_tail(tail)?;
         if let Some((seen_season, seen_episodes, _)) = explicit
             && (seen_season, seen_episodes) != (season, episodes)
         {

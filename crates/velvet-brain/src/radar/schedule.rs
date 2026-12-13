@@ -254,6 +254,51 @@ pub(super) async fn cached_target(
     resolve_target(state, req, true).await
 }
 
+/// Follow the same schedule for a work and its AniList card. Hydration may
+/// return an old work after a failed refresh, so verify the confirmed owner
+/// again before consulting its status or freshness stamp.
+async fn native_identity(
+    state: &BrainState,
+    req: &Request,
+    local_only: bool,
+) -> Option<(i64, Option<u64>)> {
+    let work = crate::parse_work_id(&req.media_id);
+    let al = if let Some(id) = work {
+        if req.work_id.is_some_and(|expected| expected != id) {
+            return None;
+        }
+        let aliases = state.db.scrape_aliases_for_work(id).await.ok()??;
+        let mut ids = aliases.iter().filter(|a| {
+            a.namespace == "anilist" && a.entity_kind == "anime" && a.state == AliasState::Confirmed
+        });
+        let Some(first) = ids.next() else {
+            return Some((id, None));
+        };
+        if ids.any(|a| a.external_id != first.external_id) {
+            return None;
+        }
+        first.external_id.parse::<u64>().ok().filter(|&n| n > 0)?
+    } else {
+        crate::parse_anilist_id(&req.media_id)?
+    };
+    if !local_only {
+        crate::anime::hydrate_anilist_work_for(state, al, true).await?;
+    }
+    let velvet_db::Resolution::Resolved(link) = state
+        .db
+        .scrape_resolve_work("anilist", "anime", &al.to_string(), None)
+        .await
+        .ok()??
+    else {
+        return None;
+    };
+    (link.alias.state == AliasState::Confirmed
+        && work
+            .or(req.work_id)
+            .is_none_or(|expected| expected == link.work_id))
+    .then_some((link.work_id, Some(al)))
+}
+
 async fn resolve_target(
     state: &Arc<BrainState>,
     req: &Request,
@@ -295,32 +340,10 @@ async fn resolve_target(
     };
     if req.kind == MediaKind::Movie {
         if native {
-            let id = req.work_id.ok_or(WAIT_DATE)?;
-            let anilist = if let Some(al) = crate::parse_anilist_id(&req.media_id) {
-                Some(al)
-            } else if crate::parse_work_id(&req.media_id) == Some(id) {
-                crate::anime_crosswalk::anilist_id_of(state, id).await
-            } else {
-                return Err(WAIT_DATE);
-            };
-            // The background hydrator checks the AniList freshness stamp and
-            // may return the old work after a failed refresh. Read its status
-            // *after* that attempt, and never follow a reassigned alias.
-            if let Some(al) = anilist {
-                let resolved = if local_only {
-                    state
-                        .db
-                        .resolve_legacy_media_id(&format!("al:{al}"))
-                        .await
-                        .ok()
-                        .flatten()
-                } else {
-                    crate::anime::hydrate_anilist_work_for(state, al, true).await
-                };
-                if resolved != Some(id) {
-                    return Err(WAIT_DATE);
-                }
-            }
+            req.work_id.ok_or(WAIT_DATE)?;
+            let (id, _) = native_identity(state, req, local_only)
+                .await
+                .ok_or(WAIT_DATE)?;
             let work = state
                 .db
                 .get_work(id)
@@ -356,23 +379,12 @@ async fn resolve_target(
     };
     stream.episode = Some(ep);
     if native {
-        let anilist = crate::parse_anilist_id(&req.media_id);
-        let id = if local_only && anilist.is_some() {
-            state
-                .db
-                .resolve_legacy_media_id(&req.media_id)
-                .await
-                .ok()
-                .flatten()
-        } else if let Some(anilist) = anilist {
-            crate::anime::hydrate_anilist_work_for(state, anilist, true).await
-        } else {
-            crate::parse_work_id(&req.media_id)
-        }
-        .ok_or(WAIT_SCHEDULE)?;
-        if req.work_id.is_some_and(|w| w != id) || season != 1 {
+        if req.kind != MediaKind::Anime || season != 1 || ep == 0 {
             return Err(WAIT_SCHEDULE);
         }
+        let (id, anilist) = native_identity(state, req, local_only)
+            .await
+            .ok_or(WAIT_SCHEDULE)?;
         let work = state
             .db
             .get_work(id)
@@ -381,7 +393,7 @@ async fn resolve_target(
             .flatten()
             .ok_or(WAIT_SCHEDULE)?;
         if work.domain != WorkDomain::Anime
-            || !matches!(work.entity_kind, EntityKind::Cour | EntityKind::Series)
+            || !crate::anime_crosswalk::is_episodic(work.entity_kind)
         {
             return Err(WAIT_SCHEDULE);
         }
@@ -576,21 +588,26 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn native_movie_refreshes_upcoming_anilist_status_before_the_release_check() {
+    async fn released_fixture(
+        format: &'static str,
+        episodes: u32,
+    ) -> Option<(tempfile::TempDir, Arc<BrainState>)> {
         use velvet_plugins::{HttpTransport, OutboundRequest, OutboundResponse};
 
-        struct ReleasedFilm;
-        impl HttpTransport for ReleasedFilm {
+        struct Released {
+            format: &'static str,
+            episodes: u32,
+        }
+        impl HttpTransport for Released {
             fn send(
                 &self,
                 req: OutboundRequest,
             ) -> futures::future::BoxFuture<'static, Result<OutboundResponse, String>> {
                 assert_eq!(req.url.host_str(), Some("graphql.anilist.co"));
                 let data = json!({"data":{"Media":{
-                    "id":70001, "format":"MOVIE", "status":"FINISHED", "type":"ANIME",
+                    "id":70001, "format":self.format, "status":"FINISHED", "type":"ANIME",
                     "title":{"english":"Signal","romaji":"Signal","native":"Signal"},
-                    "isAdult":false, "episodes":1, "duration":90, "startDate":{"year":2020},
+                    "isAdult":false, "episodes":self.episodes, "duration":90, "startDate":{"year":2020},
                     "genres":[], "tags":[], "synonyms":[], "relations":{"edges":[]},
                     "studios":{"edges":[],"nodes":[]}, "staff":{"edges":[]}
                 }}});
@@ -604,9 +621,7 @@ mod tests {
             }
         }
 
-        let Some(component) = plugin_components::component("dist", "anilist") else {
-            return;
-        };
+        let component = plugin_components::component("dist", "anilist")?;
         let dir = tempfile::tempdir().unwrap();
         let config = crate::config::BrainConfig {
             data_dir: dir.path().join("data"),
@@ -620,11 +635,19 @@ mod tests {
             BrainState::new_with_plugin_transport(
                 config,
                 Default::default(),
-                Arc::new(ReleasedFilm),
+                Arc::new(Released { format, episodes }),
             )
             .await
             .unwrap(),
         );
+        Some((dir, state))
+    }
+
+    #[tokio::test]
+    async fn native_movie_refreshes_upcoming_anilist_status_before_the_release_check() {
+        let Some((_dir, state)) = released_fixture("MOVIE", 1).await else {
+            return;
+        };
         let mut request = upcoming_film(&state).await;
         request.media_id = format!("work:{}", request.work_id.unwrap());
         assert_eq!(cached_target(&state, &request).await.err(), Some(WAIT_DATE));
@@ -634,6 +657,100 @@ mod tests {
         request.media_id = "al:70001".into();
         assert_eq!(target(&state, &request).await.unwrap().units, [0]);
         assert_eq!(cached_target(&state, &request).await.unwrap().units, [0]);
+    }
+
+    #[tokio::test]
+    async fn only_a_full_check_refreshes_a_releasing_work_through_its_anilist_alias() {
+        let Some((_dir, state)) = released_fixture("ONA", 3).await else {
+            return;
+        };
+        let mut work = WorkRecord::new(EntityKind::Ona, WorkDomain::Anime, "Signal");
+        work.status = Some(WorkStatus::Releasing);
+        work.episode_count = Some(3);
+        let id = state.db.create_work(&work).await.unwrap();
+        state
+            .db
+            .upsert_alias(&velvet_proto::EntityAlias::new(
+                "anilist", "anime", "70001", id,
+            ))
+            .await
+            .unwrap();
+        let mut req = Request {
+            media_id: format!("work:{id}"),
+            kind: MediaKind::Anime,
+            mode: Mode::Season,
+            work_id: Some(id),
+            ..copy()
+        };
+        assert_eq!(cached_target(&state, &req).await.err(), Some(WAIT_COUR));
+        assert_eq!(target(&state, &req).await.unwrap().units, [1, 2, 3]);
+        req.media_id = "al:70001".into();
+        assert_eq!(cached_target(&state, &req).await.unwrap().units, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn native_episodic_aliases_share_the_same_closed_run_and_local_evidence() {
+        let (_dir, state) = fixture().await;
+        for (n, kind) in [
+            EntityKind::Ona,
+            EntityKind::Short,
+            EntityKind::Cour,
+            EntityKind::Series,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut work = WorkRecord::new(kind, WorkDomain::Anime, "Signal");
+            work.status = Some(WorkStatus::Finished);
+            work.episode_count = Some(3);
+            let id = state.db.create_work(&work).await.unwrap();
+            let al = 70001 + n;
+            let mut alias = velvet_proto::EntityAlias::new("anilist", "anime", al.to_string(), id);
+            state.db.upsert_alias(&alias).await.unwrap();
+            for media_id in [
+                format!("work:{id}"),
+                format!("al:{al}"),
+                format!("anilist:{al}"),
+            ] {
+                let mut req = Request {
+                    media_id,
+                    kind: MediaKind::Anime,
+                    mode: Mode::Season,
+                    work_id: Some(id),
+                    ..copy()
+                };
+                let closed = cached_target(&state, &req).await.unwrap();
+                assert_eq!(closed.stream.work_id, Some(id));
+                assert_eq!(closed.units, [1, 2, 3]);
+                crate::season::radar::observe_local(
+                    &state,
+                    &closed.stream,
+                    &closed.units,
+                    req.mode,
+                )
+                .await
+                .unwrap();
+                req.mode = Mode::Copy;
+                req.episode = Some(2);
+                assert_eq!(cached_target(&state, &req).await.unwrap().units, [2]);
+                req.episode = Some(4);
+                assert!(cached_target(&state, &req).await.is_err());
+                req.episode = Some(2);
+                req.work_id = Some(id + 1);
+                assert_eq!(cached_target(&state, &req).await.err(), Some(WAIT_SCHEDULE));
+            }
+            let other = state.db.create_work(&work).await.unwrap();
+            alias.work_id = other;
+            state.db.upsert_alias(&alias).await.unwrap();
+            let req = Request {
+                media_id: format!("work:{id}"),
+                kind: MediaKind::Anime,
+                mode: Mode::Season,
+                work_id: Some(id),
+                ..copy()
+            };
+            assert_eq!(cached_target(&state, &req).await.err(), Some(WAIT_SCHEDULE));
+        }
     }
 
     #[tokio::test]
