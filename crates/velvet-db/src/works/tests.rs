@@ -1867,7 +1867,7 @@ async fn dual_write_keeps_the_projection_in_lockstep_with_legacy_history() {
     // Native receipts (another viewer, another cut, a merged range) live beside the projection.
     let mut guest = receipt(w, UnitKind::Episode, Some((1, 1)), 20.0, 70);
     guest.season = Some(1);
-    guest.viewer_id = "guest".into();
+    guest.viewer_id = "native-viewer".into();
     db.upsert_watch_receipt(&guest).await.unwrap();
     let mut bd = guest.clone();
     bd.viewer_id = HOUSEHOLD_VIEWER.into();
@@ -1888,7 +1888,10 @@ async fn dual_write_keeps_the_projection_in_lockstep_with_legacy_history() {
     assert_eq!(removed.removed_rows as i64, progress_rows_before);
     assert!(projection(&db, w).await.is_empty());
     assert_eq!(
-        db.watch_receipts_for_work("guest", w).await.unwrap().len(),
+        db.watch_receipts_for_work("native-viewer", w)
+            .await
+            .unwrap()
+            .len(),
         1
     );
     assert_eq!(
@@ -2560,7 +2563,7 @@ async fn only_legacy_readable_shapes_route_into_watch_history() {
     assert!(db.upsert_watch_receipt(&seasonal_film).await.is_err());
     // The same coordinates for another viewer are native and fine.
     let mut guest = seasonless.clone();
-    guest.viewer_id = "guest".into();
+    guest.viewer_id = "native-viewer".into();
     assert_eq!(db.upsert_watch_receipt(&guest).await.unwrap(), 1);
     // Specials route as season 0.
     let mut special = receipt(w, UnitKind::Special, Some((1, 1)), 100.0, 3);
@@ -2577,7 +2580,7 @@ async fn only_legacy_readable_shapes_route_into_watch_history() {
         let conn = db.conn.lock().await;
         let mut rows = conn
             .query(
-                "SELECT last_played FROM watch_receipts WHERE viewer_id = 'guest'",
+                "SELECT last_played FROM watch_receipts WHERE viewer_id = 'native-viewer'",
                 (),
             )
             .await

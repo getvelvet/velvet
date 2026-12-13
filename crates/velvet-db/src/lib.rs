@@ -19,8 +19,12 @@ use velvet_proto::{
 
 pub mod pins;
 pub mod plans;
+pub mod profiles;
+pub mod radar;
 mod releases;
 pub mod saved;
+pub mod viewer;
+use viewer::ByViewer;
 mod works;
 
 pub use releases::{
@@ -114,7 +118,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// positive signed 32-bit SQLite `user_version`.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x5606;
+const SCHEMA_EPOCH: i64 = 0x5607;
 const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
 
 /// Number of pre-migration database snapshots (`<db>.pre-<epoch>`) retained
@@ -162,10 +166,10 @@ struct DbCache {
     /// Every `watch_progress` row as stored (not normalized), grouped by
     /// `media_id`. Loaded once at open; maintained on every upsert, so
     /// progress lookups for home/feeds/search/detail never touch SQL.
-    progress: RwLock<HashMap<String, Vec<WatchProgress>>>,
+    progress: RwLock<ByViewer<HashMap<String, Vec<WatchProgress>>>>,
     // A timer decision belongs to a specific receipt, independent of the
     // disposable playback lease. Acquire after progress when both are held.
-    timer_stops: RwLock<HashSet<TimerStop>>,
+    timer_stops: RwLock<ByViewer<HashSet<TimerStop>>>,
     /// `catalog_rails` payloads in `position, id` order.
     rails: RwLock<Option<Arc<Vec<HomeRail>>>>,
     rail_count: RwLock<Option<u64>>,
@@ -178,9 +182,9 @@ struct DbCache {
     enrolled_tvs: RwLock<HashSet<String>>,
     /// Per-title history removal tombstones (`canonical_history_key -> cleared_through`).
     /// Loaded once at open; maintained on remove, restore, and newer-play upserts.
-    tombstones: RwLock<HashMap<String, DateTime<Utc>>>,
-    /// Household Saved ("save for later") titles, loaded once at open and maintained on write.
-    saved: RwLock<saved::SavedCache>,
+    tombstones: RwLock<ByViewer<HashMap<String, DateTime<Utc>>>>,
+    /// Per-viewer Saved ("save for later") titles, loaded once at open and maintained on write.
+    saved: RwLock<ByViewer<saved::SavedCache>>,
     /// Legacy title key ↔ canonical work (Foundation 1), updated after COMMIT.
     works: RwLock<works::WorkIndex>,
     /// Legacy title keys (`show:<tmdb>`, `movie:<tmdb>`, `tt…`) whose new
@@ -661,20 +665,25 @@ impl VelvetDb {
     async fn load_caches_from(&self, conn: &Connection) -> Result<()> {
         let mut rows = conn
             .query(
-                &format!("SELECT {PROGRESS_COLS}, timer_stopped FROM watch_progress"),
+                &format!("SELECT {PROGRESS_COLS}, timer_stopped, viewer_id FROM watch_progress"),
                 (),
             )
             .await
             .context("failed to load watch progress")?;
-        let mut timers = HashSet::new();
-        let mut progress: HashMap<String, Vec<WatchProgress>> = HashMap::new();
+        let mut timers = ByViewer::<HashSet<TimerStop>>::default();
+        let mut progress = ByViewer::<HashMap<String, Vec<WatchProgress>>>::default();
         while let Some(row) = rows.next().await? {
             match raw_row_to_progress(&row) {
                 Ok(p) => {
+                    let id: String = row.get(11)?;
                     if row.get::<i64>(10)? != 0 {
-                        timers.insert(TimerStop::from(&p));
+                        timers.for_id(id.clone()).insert(TimerStop::from(&p));
                     }
-                    progress.entry(p.media_id.clone()).or_default().push(p);
+                    progress
+                        .for_id(id)
+                        .entry(p.media_id.clone())
+                        .or_default()
+                        .push(p);
                 }
                 Err(err) => tracing::warn!(error = %err, "skipping malformed watch_progress row"),
             }
@@ -709,18 +718,20 @@ impl VelvetDb {
         drop(rows);
         let mut rows = conn
             .query(
-                "SELECT title_key, cleared_through FROM history_tombstones",
+                "SELECT title_key, cleared_through, viewer_id FROM history_tombstones",
                 (),
             )
             .await
             .context("failed to load history tombstones")?;
-        let mut tombstones = HashMap::new();
+        let mut tombstones = ByViewer::<HashMap<String, DateTime<Utc>>>::default();
         while let Some(row) = rows.next().await? {
             let title_key = row.get::<String>(0)?;
             let raw_ts = row.get::<String>(1)?;
             match DateTime::parse_from_rfc3339(&raw_ts) {
                 Ok(dt) => {
-                    tombstones.insert(title_key, dt.with_timezone(&Utc));
+                    tombstones
+                        .for_id(row.get(2)?)
+                        .insert(title_key, dt.with_timezone(&Utc));
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -775,26 +786,10 @@ impl VelvetDb {
     }
 
     async fn migrate_schema(conn: &Connection) -> Result<()> {
+        conn.execute_batch(viewer::PROGRESS).await?;
+        conn.execute_batch(viewer::TOMBSTONES).await?;
         conn.execute_batch(
             r#"
-                CREATE TABLE IF NOT EXISTS watch_progress (
-                    media_id TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    season INTEGER NOT NULL DEFAULT -1,
-                    episode INTEGER NOT NULL DEFAULT -1,
-                    position_secs REAL NOT NULL DEFAULT 0,
-                    duration_secs REAL,
-                    percent REAL NOT NULL DEFAULT 0,
-                    watched INTEGER NOT NULL DEFAULT 0,
-                    timer_stopped INTEGER NOT NULL DEFAULT 0,
-                    last_played TEXT NOT NULL,
-                    PRIMARY KEY (media_id, season, episode)
-                );
-                DROP INDEX IF EXISTS idx_watch_progress_continue;
-                CREATE INDEX IF NOT EXISTS idx_watch_progress_media_played
-                    ON watch_progress(media_id, last_played DESC);
-
                 CREATE TABLE IF NOT EXISTS catalog_items (
                     id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
@@ -840,13 +835,8 @@ impl VelvetDb {
                     device_id TEXT
                 );
 
-                CREATE TABLE IF NOT EXISTS history_tombstones (
-                    title_key TEXT PRIMARY KEY,
-                    cleared_through TEXT NOT NULL,
-                    removal_id TEXT
-                );
-
                 CREATE TABLE IF NOT EXISTS history_removals (
+                    viewer_id TEXT NOT NULL DEFAULT 'household',
                     removal_id TEXT PRIMARY KEY,
                     title_key TEXT NOT NULL,
                     media_id TEXT NOT NULL,
@@ -928,6 +918,9 @@ impl VelvetDb {
         }
         pins::migrate(conn).await?;
         saved::migrate(conn).await?;
+        viewer::migrate(conn).await?;
+        profiles::migrate(conn).await?;
+        radar::migrate(conn).await?;
         conn.execute_batch(plans::SCHEMA)
             .await
             .context("failed to migrate the plan schema")?;
@@ -954,8 +947,11 @@ impl VelvetDb {
         dated: bool,
     ) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
-        self.import_adapter_watch_state_locked(&conn, progress, dated)
-            .await
+        viewer::scope(
+            HOUSEHOLD_VIEWER.to_owned(),
+            self.import_adapter_watch_state_locked(&conn, progress, dated),
+        )
+        .await
     }
 
     /// [`Self::import_adapter_watch_state`] for many observations, holding the
@@ -966,6 +962,14 @@ impl VelvetDb {
         &self,
         observations: &[(WatchProgress, bool)],
     ) -> usize {
+        viewer::scope(
+            HOUSEHOLD_VIEWER.to_owned(),
+            self.import_household_observations(observations),
+        )
+        .await
+    }
+
+    async fn import_household_observations(&self, observations: &[(WatchProgress, bool)]) -> usize {
         let mut changed = 0;
         for chunk in observations.chunks(256) {
             let Ok(conn) = self.lock_write_conn().await else {
@@ -991,22 +995,23 @@ impl VelvetDb {
     ) -> Result<bool> {
         let season = progress.season.map(i64::from).unwrap_or(-1);
         let episode = progress.episode.map(i64::from).unwrap_or(-1);
-        let existing = {
-            let mut rows = conn
+        let existing =
+            {
+                let mut rows = conn
                 .prepare_cached(
                     "SELECT media_id, kind, title, season, episode, position_secs, duration_secs,
                             percent, watched, last_played
                      FROM watch_progress
-                     WHERE media_id = ?1 AND season = ?2 AND episode = ?3",
+                     WHERE media_id = ?1 AND season = ?2 AND episode = ?3 AND viewer_id = ?4",
                 )
                 .await?
-                .query((progress.media_id.as_str(), season, episode))
+                .query((progress.media_id.as_str(), season, episode, viewer::current()))
                 .await?;
-            match rows.next().await? {
-                Some(row) => Some(raw_row_to_progress(&row)?),
-                None => None,
-            }
-        };
+                match rows.next().await? {
+                    Some(row) => Some(raw_row_to_progress(&row)?),
+                    None => None,
+                }
+            };
         let Some(local) = existing else {
             return Ok(self.upsert_watch_progress_locked(conn, progress).await? > 0);
         };
@@ -1048,6 +1053,7 @@ impl VelvetDb {
         conn: &WriteConn<'_>,
         progress: &WatchProgress,
     ) -> Result<u64> {
+        viewer::writable(conn, &viewer::current()).await?;
         let title_key = canonical_history_key(&progress.media_id);
         if let Some(&cleared_through) = read(&self.cache.tombstones).get(&title_key)
             && progress.last_played <= cleared_through
@@ -1097,7 +1103,7 @@ impl VelvetDb {
 
     /// Atomically upsert a batch of watch progress entries inside a single
     /// write transaction, returning how many rows were inserted or updated.
-    /// A unit whose household playhead holds a newer fenced receipt is skipped;
+    /// A unit whose viewer playhead holds a newer fenced receipt is skipped;
     /// that check runs inside the same `BEGIN IMMEDIATE` transaction as the
     /// upserts, so no live write can slip between them.
     pub async fn upsert_watch_progress_batch(&self, items: &[WatchProgress]) -> Result<u64> {
@@ -1105,6 +1111,7 @@ impl VelvetDb {
             return Ok(0);
         }
         let conn = self.lock_write_conn().await?;
+        viewer::writable(&conn, &viewer::current()).await?;
         let eligible: Vec<&WatchProgress> = {
             let map = read(&self.cache.tombstones);
             if map.is_empty() {
@@ -1373,6 +1380,7 @@ impl VelvetDb {
         }
 
         let conn = self.lock_write_conn().await?;
+        viewer::writable(&conn, &viewer::current()).await?;
         // Group spellings by their canonical history key so each touched title
         // clears and re-projects all of its own survivors together.
         let mut spellings_by_title: HashMap<String, Vec<String>> = HashMap::new();
@@ -1421,7 +1429,7 @@ impl VelvetDb {
         let result: Result<()> = async {
             for row in &deleted {
                 conn.prepare_cached(
-                    "DELETE FROM watch_progress WHERE media_id = ?1 AND season = ?2 AND episode = ?3",
+                    "DELETE FROM watch_progress WHERE media_id = ?1 AND season = ?2 AND episode = ?3 AND viewer_id = ?4",
                 )
                 .await
                 .context("failed to prepare watch progress delete")?
@@ -1429,6 +1437,7 @@ impl VelvetDb {
                     row.media_id.clone(),
                     row.season.map_or(-1, i64::from),
                     row.episode.map_or(-1, i64::from),
+                    viewer::current(),
                 ))
                 .await
                 .context("failed to delete watch progress row")?;
@@ -1564,6 +1573,9 @@ impl VelvetDb {
 
     /// Synchronous core of [`Self::attach_latest_progress`] (memory only).
     fn attach_latest_progress_now(&self, items: &mut [MediaItem]) {
+        // The same warm catalog card can be served to several viewers. A
+        // miss for this viewer must also remove every previous projection.
+        items.iter_mut().for_each(clear_catalog_progress);
         self.stamp_saved_items(items);
         let map = read(&self.cache.progress);
         if map.is_empty() {
@@ -2680,7 +2692,7 @@ impl VelvetDb {
     where
         F: Fn(&ShowWatchState<'_>) -> Option<UpNextPick>,
     {
-        let in_progress = |r: &WatchProgress| !r.watched && r.percent > 1.0;
+        let in_progress = has_resume_point;
         let mut raw_groups = self.raw_continue_groups();
         // A legacy `anime:<tmdb>` bookmark whose AniList franchise has newer native
         // progress (even a finished franchise) is history, never a card to replay.
@@ -2849,7 +2861,7 @@ impl VelvetDb {
         let mut seen_ids = HashSet::new();
         cards.retain(|(_, item)| seen_ids.insert(item.id.clone()));
         let mut counts = [0; 3];
-        Ok(cards
+        let mut items: Vec<_> = cards
             .into_iter()
             .filter_map(|(_, item)| {
                 let bucket = if item.kind == MediaKind::Movie {
@@ -2862,7 +2874,9 @@ impl VelvetDb {
                 counts[bucket] += 1;
                 (counts[bucket] <= CONTINUE_RAIL_LIMIT).then_some(item)
             })
-            .collect())
+            .collect();
+        self.stamp_saved_items(&mut items);
+        Ok(items)
     }
 
     /// Canonical work behind a native `al:` / `work:` progress key (legacy bridge).
@@ -2901,7 +2915,7 @@ impl VelvetDb {
         let extra = overlay_watched_receipts(&overlay);
         let Some(next) = self
             .next_unwatched_unit_with(
-                velvet_proto::works::HOUSEHOLD_VIEWER,
+                &viewer::current(),
                 work_id,
                 NextUnitPolicy::Frontier,
                 &extra,
@@ -3160,7 +3174,7 @@ impl VelvetDb {
                 let (winning, _) = rows
                     .iter()
                     .enumerate()
-                    .filter(|(_, row)| row.watched || row.percent > 1.0)
+                    .filter(|(_, row)| row.watched || row.percent > 1.0 || position_only(row))
                     .max_by(|(_, a), (_, b)| progress_recency_cmp(a, b))?;
                 let any_anime = rows
                     .iter()
@@ -3199,7 +3213,7 @@ impl VelvetDb {
                     row.kind == MediaKind::Anime || row.media_id.starts_with("anime:");
                 let entry = groups.entry(key).or_insert((None, false));
                 entry.1 |= is_anime_row;
-                if row.watched || row.percent >= 1.0 {
+                if row.watched || row.percent >= 1.0 || position_only(row) {
                     let replace = entry
                         .0
                         .as_ref()
@@ -3518,16 +3532,19 @@ impl VelvetDb {
     /// and write a per-title tombstone so stale heartbeats or imports cannot resurrect it.
     pub async fn remove_history(&self, media_id: &str) -> Result<HistoryRemoveResponse> {
         let conn = self.lock_write_conn().await?;
+        viewer::writable(&conn, &viewer::current()).await?;
         let title_key = canonical_history_key(media_id);
         let aliases = progress_alias_ids(media_id);
 
         let sql = format!(
-            "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id {} ORDER BY media_id ASC, season ASC, episode ASC",
-            in_clause(aliases.len())
+            "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id {} AND viewer_id = ?{} ORDER BY media_id ASC, season ASC, episode ASC",
+            in_clause(aliases.len()),
+            aliases.len() + 1
         );
-        let params: Vec<TursoValue> = aliases.iter().cloned().map(TursoValue::Text).collect();
+        let mut params: Vec<TursoValue> = aliases.iter().cloned().map(TursoValue::Text).collect();
+        params.push(TursoValue::Text(viewer::current()));
         let mut db_rows = conn
-            .query(&sql, params)
+            .query(&sql, params.clone())
             .await
             .context("failed to read watch progress rows for removal")?;
         let mut rows = Vec::new();
@@ -3559,12 +3576,10 @@ impl VelvetDb {
         let mut bridge = works::LegacyBridge::new();
         let result: Result<()> = async {
             let del_sql = format!(
-                "DELETE FROM watch_progress WHERE media_id {}",
-                in_clause(aliases.len())
+                "DELETE FROM watch_progress WHERE media_id {} AND viewer_id = ?{}",
+                in_clause(aliases.len()), aliases.len() + 1
             );
-            let del_params: Vec<TursoValue> =
-                aliases.iter().cloned().map(TursoValue::Text).collect();
-            conn.execute(&del_sql, del_params)
+            conn.execute(&del_sql, params)
                 .await
                 .context("failed to delete watch progress rows")?;
             if !rows.is_empty() {
@@ -3577,8 +3592,8 @@ impl VelvetDb {
                 conn.execute(
                     r#"
                     INSERT INTO history_removals(
-                        removal_id, title_key, media_id, rows_json, cleared_through, removed_at, restored
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+                        removal_id, title_key, media_id, rows_json, cleared_through, removed_at, restored, viewer_id
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
                     "#,
                     (
                         removal_id.clone(),
@@ -3587,6 +3602,7 @@ impl VelvetDb {
                         rows_json,
                         effective_str.clone(),
                         removed_at,
+                        viewer::current(),
                     ),
                 )
                 .await
@@ -3604,13 +3620,13 @@ impl VelvetDb {
             let tombstone_removal_id: Option<String> = (!rows.is_empty()).then(|| removal_id.clone());
             conn.execute(
                 r#"
-                INSERT INTO history_tombstones(title_key, cleared_through, removal_id)
-                VALUES (?1, ?2, ?3)
-                ON CONFLICT(title_key) DO UPDATE SET
+                INSERT INTO history_tombstones(title_key, cleared_through, removal_id, viewer_id)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(viewer_id, title_key) DO UPDATE SET
                     cleared_through = excluded.cleared_through,
                     removal_id = COALESCE(excluded.removal_id, history_tombstones.removal_id)
                 "#,
-                (title_key.clone(), effective_str, tombstone_removal_id),
+                (title_key.clone(), effective_str, tombstone_removal_id, viewer::current()),
             )
             .await
             .context("failed to upsert history tombstone")?;
@@ -3674,12 +3690,13 @@ impl VelvetDb {
         removal_id: &str,
     ) -> Result<Option<(HistoryRestoreResponse, bool)>> {
         let conn = self.lock_write_conn().await?;
+        viewer::writable(&conn, &viewer::current()).await?;
         let now = Utc::now();
         let cutoff = now - chrono::Duration::hours(24);
         let mut query_rows = conn
             .query(
-                "SELECT rowid, title_key, media_id, rows_json, restored, removed_at FROM history_removals WHERE removal_id = ?1",
-                (removal_id.to_string(),),
+                "SELECT rowid, title_key, media_id, rows_json, restored, removed_at FROM history_removals WHERE removal_id = ?1 AND viewer_id = ?2",
+                (removal_id.to_string(),viewer::current()),
             )
             .await
             .context("failed to read history removal snapshot")?;
@@ -3710,8 +3727,8 @@ impl VelvetDb {
         // replay stale progress.
         let mut tomb_rows = conn
             .query(
-                "SELECT removal_id FROM history_tombstones WHERE title_key = ?1",
-                (title_key.clone(),),
+                "SELECT removal_id FROM history_tombstones WHERE title_key = ?1 AND viewer_id = ?2",
+                (title_key.clone(), viewer::current()),
             )
             .await
             .context("failed to check active history tombstone")?;
@@ -3727,12 +3744,13 @@ impl VelvetDb {
         }
         let mut newer_rows = conn
             .query(
-                "SELECT 1 FROM history_removals WHERE title_key = ?1 AND removal_id != ?2 AND (removed_at > ?3 OR (removed_at = ?3 AND rowid > ?4)) LIMIT 1",
+                "SELECT 1 FROM history_removals WHERE title_key = ?1 AND removal_id != ?2 AND (removed_at > ?3 OR (removed_at = ?3 AND rowid > ?4)) AND viewer_id = ?5 LIMIT 1",
                 (
                     title_key.clone(),
                     removal_id.to_string(),
                     removed_at_str.clone(),
                     this_rowid,
+                    viewer::current(),
                 ),
             )
             .await
@@ -3803,8 +3821,8 @@ impl VelvetDb {
         let mut bridge = works::LegacyBridge::new();
         let result: Result<Vec<WatchProgress>> = async {
             conn.execute(
-                "DELETE FROM history_tombstones WHERE title_key = ?1",
-                (title_key.clone(),),
+                "DELETE FROM history_tombstones WHERE title_key = ?1 AND viewer_id = ?2",
+                (title_key.clone(), viewer::current()),
             )
             .await
             .context("failed to delete history tombstone")?;
@@ -3819,8 +3837,8 @@ impl VelvetDb {
                 }
             }
             conn.execute(
-                "UPDATE history_removals SET restored = 1 WHERE removal_id = ?1",
-                (removal_id.to_string(),),
+                "UPDATE history_removals SET restored = 1 WHERE removal_id = ?1 AND viewer_id = ?2",
+                (removal_id.to_string(), viewer::current()),
             )
             .await
             .context("failed to mark history removal restored")?;
@@ -3941,6 +3959,18 @@ fn title_spellings(media_id: &str) -> Vec<String> {
         spellings.push(title_key);
     }
     spellings
+}
+
+/// Continue Watching and episode details must select the same bookmark,
+/// including an imported lease with a position but no duration.
+pub fn has_resume_point(row: &WatchProgress) -> bool {
+    !row.watched && (row.percent > 1.0 || position_only(row))
+}
+
+// Older named leases kept a real position but neither a runtime nor a
+// percentage. A missing duration must not bury an imported resume point.
+fn position_only(row: &WatchProgress) -> bool {
+    row.duration_secs.is_none() && row.position_secs > 0.0 && row.percent == 0.0
 }
 
 fn progress_recency_cmp(a: &WatchProgress, b: &WatchProgress) -> std::cmp::Ordering {
@@ -4193,9 +4223,9 @@ async fn upsert_watch_progress_conn(
         r#"
         INSERT INTO watch_progress (
             media_id, kind, title, season, episode, position_secs, duration_secs,
-            percent, watched, last_played, timer_stopped
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-        ON CONFLICT (media_id, season, episode) DO UPDATE SET
+            percent, watched, last_played, timer_stopped, viewer_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        ON CONFLICT (viewer_id, media_id, season, episode) DO UPDATE SET
             kind = excluded.kind,
             title = excluded.title,
             position_secs = excluded.position_secs,
@@ -4229,6 +4259,7 @@ async fn upsert_watch_progress_conn(
         if progress.watched { 1i64 } else { 0i64 },
         progress.last_played.to_rfc3339(),
         i64::from(timer_stopped),
+        viewer::current(),
     ))
     .await
     .context("failed to upsert watch progress")
@@ -4442,7 +4473,7 @@ pub fn unit_has_aired(
     }
 }
 
-/// Watched rows of a [`Database::legacy_overlay`] as synthetic household
+/// Watched rows of a [`Database::legacy_overlay`] as synthetic viewer
 /// receipts (work-relative episodes), for merging into "next unit" picks.
 pub fn overlay_watched_receipts(
     overlay: &HashMap<i64, HashMap<u32, WatchProgress>>,
@@ -4454,7 +4485,7 @@ pub fn overlay_watched_receipts(
                 .iter()
                 .filter(|(_, row)| row.watched)
                 .map(|(&unit, row)| velvet_proto::works::WatchReceipt {
-                    viewer_id: velvet_proto::works::HOUSEHOLD_VIEWER.to_string(),
+                    viewer_id: viewer::current(),
                     work_id,
                     unit_kind: velvet_proto::works::UnitKind::Episode,
                     season: None,
@@ -4714,6 +4745,8 @@ async fn commit_or_rollback(conn: &Connection, context: &'static str) -> Result<
 // Older payloads can contain a whole Saved or Continue Watching card.
 // Only the history projection can supply these fields, including after undo.
 fn clear_catalog_progress(item: &mut MediaItem) {
+    item.saved = false;
+    item.print_ready = None;
     item.progress = None;
     item.watched = false;
     item.up_next = None;

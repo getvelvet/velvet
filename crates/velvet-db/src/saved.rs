@@ -1,4 +1,4 @@
-//! Household Saved ("save for later") titles: durable storage, in-memory
+//! Per-viewer Saved ("save for later") titles: durable storage, in-memory
 //! O(1) lookup cache, canonical key + work_id deduplication, and paginated
 //! feed materialization.
 
@@ -11,17 +11,19 @@ use velvet_proto::{ExternalIds, MediaItem, MediaKind, WatchProgress};
 
 use crate::{
     VelvetDb, canonical_history_key, item_is_anime, parse_tmdb_media_id, progress_recency_cmp,
-    read, write,
+    read, viewer, write,
 };
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS saved_items (
-    canonical_key TEXT PRIMARY KEY,
+    viewer_id     TEXT NOT NULL DEFAULT 'household',
+    canonical_key TEXT NOT NULL,
     media_id      TEXT NOT NULL,
     kind          TEXT NOT NULL,
     title         TEXT NOT NULL,
     work_id       INTEGER,
-    saved_at      TEXT NOT NULL
+    saved_at      TEXT NOT NULL,
+    PRIMARY KEY (viewer_id, canonical_key)
 );
 CREATE INDEX IF NOT EXISTS idx_saved_items_saved_at
     ON saved_items(saved_at DESC);
@@ -110,17 +112,17 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn load_cache(conn: &Connection) -> Result<SavedCache> {
+pub(crate) async fn load_cache(conn: &Connection) -> Result<viewer::ByViewer<SavedCache>> {
     let mut rows = conn
         .query(
-            "SELECT s.canonical_key, s.media_id, s.kind, s.title, s.work_id, s.saved_at, a.work_id
+            "SELECT s.canonical_key, s.media_id, s.kind, s.title, s.work_id, s.saved_at, a.work_id, s.viewer_id
              FROM saved_items s LEFT JOIN entity_aliases a ON a.namespace = 'legacy'
              AND a.entity_kind = 'work' AND a.external_id = s.canonical_key",
             (),
         )
         .await
         .context("failed to load saved_items")?;
-    let mut cache = SavedCache::default();
+    let mut caches = viewer::ByViewer::<SavedCache>::default();
     let mut links = Vec::new();
     while let Some(row) = rows.next().await? {
         let canonical_key: String = row.get(0)?;
@@ -141,9 +143,9 @@ pub(crate) async fn load_cache(conn: &Connection) -> Result<SavedCache> {
             }
         };
         if let Some(id) = row.get::<Option<i64>>(6)? {
-            links.push((canonical_key.clone(), id));
+            links.push((row.get::<String>(7)?, canonical_key.clone(), id));
         }
-        cache.insert(SavedEntry {
+        caches.for_id(row.get(7)?).insert(SavedEntry {
             canonical_key,
             media_id,
             kind,
@@ -152,10 +154,10 @@ pub(crate) async fn load_cache(conn: &Connection) -> Result<SavedCache> {
             saved_at,
         });
     }
-    for (key, id) in links {
-        cache.link_work(&key, id);
+    for (viewer, key, id) in links {
+        caches.for_id(viewer).link_work(&key, id);
     }
-    Ok(cache)
+    Ok(caches)
 }
 
 fn fallback_item_for_saved(entry: &SavedEntry, progress: Option<WatchProgress>) -> MediaItem {
@@ -225,6 +227,13 @@ impl VelvetDb {
         read(&self.cache.saved).contains(&key, eff_wid)
     }
 
+    /// Resolve an alias to the viewer’s actual Saved row without a second write.
+    pub fn saved_key(&self, media_id: &str, work_id: Option<i64>) -> Option<String> {
+        let key = canonical_history_key(media_id);
+        let eff_wid = self.effective_work_id(&key, work_id);
+        read(&self.cache.saved).find_key(&key, eff_wid)
+    }
+
     /// Stamp `item.saved` in-place from the in-memory Saved cache.
     pub fn stamp_saved_item(&self, item: &mut MediaItem) {
         item.saved = self.is_saved(&item.id, item.work_id);
@@ -258,7 +267,7 @@ impl VelvetDb {
         }
     }
 
-    /// Add or remove a title from the household Saved list.
+    /// Add or remove a title from the viewer's Saved list.
     ///
     /// Idempotent: re-saving an already-saved title preserves its original
     /// `saved_at` timestamp while filling in any richer metadata (`title` or
@@ -275,6 +284,8 @@ impl VelvetDb {
         let media_id = media_id.trim();
         let canonical_key = canonical_history_key(media_id);
         let conn = self.lock_write_conn().await?;
+        let viewer = viewer::current();
+        viewer::writable(&conn, &viewer).await?;
         let eff_wid = self.effective_work_id(&canonical_key, work_id);
 
         if saved {
@@ -321,13 +332,13 @@ impl VelvetDb {
             let write_res: Result<()> = async {
                 // Retire a duplicate alias left on disk by older builds.
                 if let Some(id) = entry.work_id {
-                    conn.execute("DELETE FROM saved_items WHERE work_id = ?1 AND canonical_key != ?2",
-                        (id, entry.canonical_key.as_str())).await?;
+                    conn.execute("DELETE FROM saved_items WHERE work_id = ?1 AND canonical_key != ?2 AND viewer_id = ?3",
+                        (id, entry.canonical_key.as_str(), viewer.as_str())).await?;
                 }
                 conn.prepare_cached(
-                    "INSERT INTO saved_items (canonical_key, media_id, kind, title, work_id, saved_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(canonical_key) DO UPDATE SET
+                    "INSERT INTO saved_items (canonical_key, media_id, kind, title, work_id, saved_at, viewer_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(viewer_id, canonical_key) DO UPDATE SET
                          media_id = excluded.media_id,
                          kind = excluded.kind,
                          title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE saved_items.title END,
@@ -341,7 +352,7 @@ impl VelvetDb {
                     entry.kind.as_str(),
                     entry.title.as_str(),
                     entry.work_id,
-                    saved_at_str
+                    saved_at_str, viewer.as_str()
                 ])
                 .await
                 .context("upsert saved_items")?;
@@ -368,21 +379,31 @@ impl VelvetDb {
             };
             conn.execute("BEGIN IMMEDIATE", ()).await?;
             let del_res = async {
-                conn.prepare_cached("DELETE FROM saved_items WHERE canonical_key = ?1")
-                    .await?
-                    .execute(params![canonical_key.as_str()])
-                    .await?;
+                crate::radar::stop(&conn, &viewer, &canonical_key).await?;
                 if let Some(ref alias) = alias_key {
-                    conn.prepare_cached("DELETE FROM saved_items WHERE canonical_key = ?1")
-                        .await?
-                        .execute(params![alias.as_str()])
-                        .await?;
+                    crate::radar::stop(&conn, &viewer, alias).await?;
+                }
+                conn.prepare_cached(
+                    "DELETE FROM saved_items WHERE canonical_key = ?1 AND viewer_id = ?2",
+                )
+                .await?
+                .execute(params![canonical_key.as_str(), viewer.as_str()])
+                .await?;
+                if let Some(ref alias) = alias_key {
+                    conn.prepare_cached(
+                        "DELETE FROM saved_items WHERE canonical_key = ?1 AND viewer_id = ?2",
+                    )
+                    .await?
+                    .execute(params![alias.as_str(), viewer.as_str()])
+                    .await?;
                 }
                 if let Some(wid) = eff_wid {
-                    conn.prepare_cached("DELETE FROM saved_items WHERE work_id = ?1")
-                        .await?
-                        .execute(params![wid])
-                        .await?;
+                    conn.prepare_cached(
+                        "DELETE FROM saved_items WHERE work_id = ?1 AND viewer_id = ?2",
+                    )
+                    .await?
+                    .execute(params![wid, viewer.as_str()])
+                    .await?;
                 }
                 Ok::<(), anyhow::Error>(())
             }
@@ -430,7 +451,7 @@ impl VelvetDb {
                     if row.kind == MediaKind::Anime || row.media_id.starts_with("anime:") {
                         any_anime = true;
                     }
-                    if row.watched || row.percent >= 1.0 {
+                    if row.watched || row.percent >= 1.0 || crate::position_only(row) {
                         let replace = winning
                             .as_ref()
                             .is_none_or(|cur| progress_recency_cmp(row, cur).is_gt());
@@ -798,7 +819,7 @@ mod tests {
         assert!(db.is_saved(&work, None));
         // A previous build could already have saved the work alias separately.
         db.lock_write_conn().await.unwrap().execute(
-            "INSERT INTO saved_items SELECT ?1, ?1, kind, title, ?2, saved_at FROM saved_items WHERE canonical_key = 'show:782'",
+            "INSERT INTO saved_items SELECT viewer_id, ?1, ?1, kind, title, ?2, saved_at FROM saved_items WHERE canonical_key = 'show:782'",
             (work.clone(), wid),
         ).await.unwrap();
         drop(db);

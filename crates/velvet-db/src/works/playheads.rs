@@ -19,7 +19,9 @@ use chrono::{DateTime, Duration, Utc};
 use turso::{Connection, Value as TursoValue};
 use velvet_proto::WatchProgress;
 
-use super::super::{VelvetDb, canonical_history_key, nullable_text, parse_timestamp, read, works};
+use super::super::{
+    VelvetDb, canonical_history_key, nullable_text, parse_timestamp, read, viewer, works,
+};
 
 /// The shared household audience.
 pub const HOUSEHOLD_VIEWER: &str = "household";
@@ -347,14 +349,17 @@ async fn select_by_playback(conn: &Connection, playback_id: &str) -> Result<Opti
     }
 }
 
-async fn is_retired(conn: &Connection, playback_id: &str) -> Result<bool> {
+async fn retired_viewer(conn: &Connection, playback_id: &str) -> Result<Option<String>> {
     let mut rows = conn
-        .prepare_cached("SELECT 1 FROM playhead_retired WHERE playback_id = ?1")
+        .prepare_cached("SELECT viewer_id FROM playhead_retired WHERE playback_id = ?1")
         .await?
         .query((playback_id.to_string(),))
         .await
         .context("failed to read retired playheads")?;
-    Ok(rows.next().await?.is_some())
+    match rows.next().await? {
+        Some(row) => Ok(Some(row.get(0)?)),
+        None => Ok(None),
+    }
 }
 
 async fn retire(conn: &Connection, old: &Playhead, now: DateTime<Utc>) -> Result<()> {
@@ -419,6 +424,7 @@ async fn acquire_conn(
     position_secs: Option<f64>,
     now: DateTime<Utc>,
 ) -> Result<Acquired> {
+    viewer::writable(conn, &key.viewer_id).await?;
     let previous = select_by_key(conn, key).await?;
     if let Some(old) = &previous
         && old.playback_id == playback_id
@@ -429,8 +435,21 @@ async fn acquire_conn(
             moved: false,
         });
     }
+    // Retrying an old play request can supply the same attempt id after
+    // a room switched profiles. Deletion leaves a blank owner here so no
+    // viewer can reclaim a just-deleted session.
+    if let Some(previous_viewer) = retired_viewer(conn, playback_id).await? {
+        anyhow::ensure!(
+            previous_viewer == key.viewer_id,
+            "playback belongs to another viewer"
+        );
+    }
     // An id is current for one unit only: a reused id moves, never duplicates.
     if let Some(elsewhere) = select_by_playback(conn, playback_id).await? {
+        anyhow::ensure!(
+            elsewhere.key.viewer_id == key.viewer_id,
+            "playback belongs to another viewer"
+        );
         conn.prepare_cached(
             "DELETE FROM playheads WHERE viewer_id = ?1 AND title_key = ?2 AND season_num = ?3 AND unit_num = ?4",
         )
@@ -647,7 +666,14 @@ impl VelvetDb {
     /// Fence one live progress write against the lease, and (when accepted) write the
     /// legacy row and its receipt projection in the same transaction.
     pub async fn apply_fenced_progress(&self, write: FencedProgress) -> Result<FenceOutcome> {
+        // A late receipt still belongs to the viewer who started playback.
+        // A switch on the room must never redirect progress or its cache.
+        viewer::scope(write.viewer_id.clone(), self.apply_viewer_progress(write)).await
+    }
+
+    async fn apply_viewer_progress(&self, write: FencedProgress) -> Result<FenceOutcome> {
         let conn = self.lock_write_conn().await?;
+        viewer::writable(&conn, &write.viewer_id).await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin fenced progress transaction")?;
@@ -714,7 +740,7 @@ impl VelvetDb {
                 Some(current)
             }
             (ProgressFence::Lease { playback_id, .. }, None) => {
-                if is_retired(conn, playback_id).await? {
+                if retired_viewer(conn, playback_id).await?.is_some() {
                     return Ok((FenceOutcome::Superseded { current: None }, None));
                 }
                 // An id that leads another unit (the same session moved on) may adopt this
@@ -762,20 +788,6 @@ impl VelvetDb {
             }
             (ProgressFence::Legacy, None) => None,
         };
-        // Only the household's history lives in `watch_progress` (and its receipts and
-        // cache). A named viewer's position stays on their own lease row.
-        let household = key.viewer_id == HOUSEHOLD_VIEWER;
-        if !household && lease.is_none() {
-            // A named viewer with no lease: nothing of theirs to write into.
-            return Ok((
-                FenceOutcome::Applied {
-                    changed: 0,
-                    playhead: None,
-                    progress: write.progress.clone(),
-                },
-                None,
-            ));
-        }
         let mut progress = write.progress.clone();
         let timed = write.timer_bookmark_secs.is_some();
         if timed {
@@ -784,17 +796,14 @@ impl VelvetDb {
         if let Some(lease) = lease.as_ref() {
             // Brain receive clock orders every leased write; strictly after the stored row
             // so an accepted receipt always lands even over a skewed future device clock.
-            let stored = if household {
-                read(&self.cache.progress)
-                    .get(&progress.media_id)
-                    .and_then(|rows| {
-                        rows.iter()
-                            .find(|r| r.season == progress.season && r.episode == progress.episode)
-                            .map(|r| r.last_played)
-                    })
-            } else {
-                lease.receipt_at
-            };
+            let stored = read(&self.cache.progress)
+                .get(&progress.media_id)
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|r| r.season == progress.season && r.episode == progress.episode)
+                        .map(|r| r.last_played)
+                })
+                .max(lease.receipt_at);
             let mut at = write.received_at;
             if let Some(stored) = stored
                 && stored >= at
@@ -809,7 +818,7 @@ impl VelvetDb {
             .is_some_and(|&cleared| progress.last_played <= cleared);
         let mut changed = 0;
         let mut stored = None;
-        if household && !tombstoned && (timed || works::predicts_change(&self.cache, &progress)) {
+        if !tombstoned && (timed || works::predicts_change(&self.cache, &progress)) {
             changed = super::super::upsert_watch_progress_conn(conn, &progress, timed).await?;
             if changed > 0 {
                 bridge.note_progress(&progress, timed);
@@ -844,7 +853,7 @@ impl VelvetDb {
     }
 }
 
-/// The household's fenced receipts, read inside the batch's own write transaction: a
+/// The selected viewer's fenced receipts, read inside the batch's own write transaction: a
 /// history import never overwrites a unit whose fenced receipt is newer than it.
 pub(crate) struct ReceiptFence {
     /// Keyed by the canonical history key, so the legacy `series:` / `anime:` / `tv:`
@@ -860,8 +869,8 @@ impl ReceiptFence {
         let mut rows = conn
             .query(
                 "SELECT title_key, season_num, unit_num, receipt_at FROM playheads \
-                 WHERE viewer_id = 'household' AND receipt_at IS NOT NULL",
-                (),
+                 WHERE viewer_id = ?1 AND receipt_at IS NOT NULL",
+                (viewer::current(),),
             )
             .await
             .context("failed to scan fenced receipts")?;
@@ -884,7 +893,7 @@ impl ReceiptFence {
     /// May this history row land? Only when it is newer than the fenced receipt for its
     /// unit (a future device clock counts as now).
     pub(crate) fn admits(&self, item: &WatchProgress) -> bool {
-        let key = PlayheadKey::of_progress(HOUSEHOLD_VIEWER, item);
+        let key = PlayheadKey::of_progress(&viewer::current(), item);
         let played = item.last_played.min(self.now);
         self.receipts
             .get(&(key.title_key, key.season_num, key.unit_num))
@@ -1540,7 +1549,7 @@ mod tests {
         assert_eq!(stored(&db).await, 650.0);
     }
 
-    /// Sam's evening lives on Sam's lease only: household history never moves, and the
+    /// Sam's evening belongs to Sam: household history never moves, and the
     /// id never slides onto the household once the TV's audience decays.
     #[tokio::test]
     async fn named_viewers_never_touch_household_history_or_adopt_onto_it() {
@@ -1563,10 +1572,14 @@ mod tests {
         sams.viewer_id = "viewer:sam".into();
         let outcome = db.apply_fenced_progress(sams).await.unwrap();
         assert!(
-            matches!(outcome, FenceOutcome::Applied { changed: 0, playhead: Some(ref p), .. } if p.position_secs == Some(2400.0)),
+            matches!(outcome, FenceOutcome::Applied { changed: 1, playhead: Some(ref p), .. } if p.position_secs == Some(2400.0)),
             "{outcome:?}"
         );
         assert_eq!(stored(&db).await, 600.0, "household history is untouched");
+        assert_eq!(
+            viewer::scope("viewer:sam".into(), stored(&db)).await,
+            2400.0
+        );
         assert_eq!(
             db.playhead(&sam).await.unwrap().unwrap().position_secs,
             Some(2400.0)

@@ -6,9 +6,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use turso::{Connection, Value as TursoValue};
 use velvet_proto::{
-    EdgeKind, EdgeNodeKind, EntityAlias, EntityEdge, EntityKind, HOUSEHOLD_VIEWER, MediaKind,
-    TitleKind, UnitKind, WatchCut, WatchProgress, WatchReceipt, WorkDomain, WorkRecord, WorkTag,
-    WorkTitle,
+    EdgeKind, EdgeNodeKind, EntityAlias, EntityEdge, EntityKind, MediaKind, TitleKind, UnitKind,
+    WatchCut, WatchProgress, WatchReceipt, WorkDomain, WorkRecord, WorkTag, WorkTitle,
 };
 
 use super::text::{self, title_tokens};
@@ -1424,14 +1423,19 @@ impl VelvetDb {
     // Watch receipts
     // -----------------------------------------------------------------------
 
-    /// Record a receipt (newer `last_played` wins). A household, default-cut,
+    /// Record a receipt (newer `last_played` wins). A managed viewer’s default-cut,
     /// single-unit receipt on a legacy-backed work is in the legacy
     /// projection space and is written through the legacy path (tombstones
     /// apply; `source_print` cannot be stored there and is dropped). Returns
     /// rows changed.
     pub async fn upsert_watch_receipt(&self, receipt: &WatchReceipt) -> Result<u64> {
         validate_receipt(receipt)?;
+        crate::viewer::scope(receipt.viewer_id.clone(), self.write_receipt(receipt)).await
+    }
+
+    async fn write_receipt(&self, receipt: &WatchReceipt) -> Result<u64> {
         let conn = self.lock_write_conn().await?;
+        crate::viewer::writable(&conn, &receipt.viewer_id).await?;
         let domain = work_domain(&conn, receipt.work_id)
             .await?
             .ok_or_else(|| anyhow!("work {} does not exist", receipt.work_id))?;
@@ -1439,7 +1443,7 @@ impl VelvetDb {
         let legacy_key = read(&self.cache.works)
             .key_of(receipt.work_id)
             .map(str::to_string);
-        if receipt.viewer_id == HOUSEHOLD_VIEWER
+        if crate::viewer::managed(&receipt.viewer_id)
             && receipt.cut == WatchCut::Default
             && let Some(key) = legacy_key
             && let Some((season, episode)) = coord.to_legacy()
@@ -1454,7 +1458,7 @@ impl VelvetDb {
                         | (UnitKind::Episode, Some(1..), Some(_))
                         | (UnitKind::Special, Some(0), Some(_))
                 ),
-                "household default-cut receipts on legacy-backed work {} must be a film, a seasonal episode, \
+                "default-cut receipts on legacy-backed work {} must be a film, a seasonal episode, \
                  or a season-0 special",
                 receipt.work_id
             );
@@ -1542,13 +1546,14 @@ impl VelvetDb {
         }
     }
 
-    /// Delete a viewer's native receipts of one work. The household's legacy
+    /// Delete a viewer's native receipts of one work. Each managed viewer's legacy
     /// projection is owned by watch history (use `remove_history`) and is
     /// left untouched. Returns rows deleted.
     pub async fn delete_watch_receipts(&self, viewer_id: &str, work_id: i64) -> Result<u64> {
         let conn = self.lock_write_conn().await?;
+        crate::viewer::writable(&conn, viewer_id).await?;
         let legacy = read(&self.cache.works).key_of(work_id).is_some();
-        let sql = if legacy && viewer_id == HOUSEHOLD_VIEWER {
+        let sql = if legacy && crate::viewer::managed(viewer_id) {
             format!(
                 "DELETE FROM watch_receipts WHERE viewer_id = ?1 AND work_id = ?2 AND NOT (cut = 'default' AND {PROJECTION_PREDICATE})"
             )

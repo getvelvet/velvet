@@ -10,7 +10,7 @@
 //! * One canonical work per legacy title key ([`canonical_history_key`], the
 //!   same key `history_tombstones` use), recorded as the reserved alias
 //!   `('legacy', 'work', '<title_key>')`.
-//! * The **projection space** is viewer `household`, cut `default`, on a
+//! * The **projection space** is per managed viewer, cut `default`, on a
 //!   legacy-backed work, at a coordinate a legacy row can express (see
 //!   [`UnitCoord::from_legacy`]). Inside it a receipt is always exactly the
 //!   *winning* legacy row for that coordinate: newest `last_played`, ties
@@ -563,7 +563,9 @@ impl PendingIndex {
             index.remove_work(work_id);
         }
         for (key, work) in self.upserts {
-            saved.link_work(&key, work.work_id);
+            for personal in saved.every_mut() {
+                personal.link_work(&key, work.work_id);
+            }
             index.insert(key, work);
         }
     }
@@ -830,12 +832,12 @@ impl LegacyBridge {
                 continue;
             };
             let sql = format!(
-                "DELETE FROM watch_receipts WHERE viewer_id = 'household' AND cut = 'default' \
+                "DELETE FROM watch_receipts WHERE viewer_id = ?2 AND cut = 'default' \
                  AND work_id = ?1 AND {PROJECTION_PREDICATE}"
             );
             conn.prepare_cached(&sql)
                 .await?
-                .execute((work.work_id,))
+                .execute((work.work_id, crate::viewer::current()))
                 .await
                 .context("failed to clear projected receipts")?;
             let survivors: Vec<Vec<TursoValue>> = {
@@ -1095,6 +1097,7 @@ fn spellings_of_key(key: &str) -> Vec<String> {
 
 fn projection_params(work_id: i64, coord: UnitCoord, p: &Projected) -> Vec<TursoValue> {
     vec![
+        text(crate::viewer::current()),
         int(work_id),
         text(coord.unit_kind.as_str()),
         int(coord.season_num),
@@ -1109,7 +1112,7 @@ fn projection_params(work_id: i64, coord: UnitCoord, p: &Projected) -> Vec<Turso
     ]
 }
 
-const PROJECTION_COLS: usize = 11;
+const PROJECTION_COLS: usize = 12;
 const PROJECTION_UPSERT_TAIL: &str = " ON CONFLICT (viewer_id, work_id, unit_kind, season_num, unit_start, unit_end, cut) \
     DO UPDATE SET position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, \
     percent = excluded.percent, watched = excluded.watched, timer_stopped = excluded.timer_stopped, source_print = NULL, last_played = excluded.last_played \
@@ -1129,7 +1132,7 @@ fn projection_values(rows: usize) -> String {
         }
         let b = r * PROJECTION_COLS;
         out.push_str(&format!(
-            "('household', ?{}, ?{}, ?{}, ?{}, ?{}, 'default', ?{}, ?{}, ?{}, ?{}, NULL, ?{}, ?{})",
+            "(?{}, ?{}, ?{}, ?{}, ?{}, ?{}, 'default', ?{}, ?{}, ?{}, ?{}, NULL, ?{}, ?{})",
             b + 1,
             b + 2,
             b + 3,
@@ -1140,7 +1143,8 @@ fn projection_values(rows: usize) -> String {
             b + 8,
             b + 9,
             b + 10,
-            b + 11
+            b + 11,
+            b + 12
         ));
     }
     out
@@ -1166,11 +1170,18 @@ async fn upsert_projected(conn: &Connection, rows: Vec<Vec<TursoValue>>) -> Resu
 
 async fn delete_projected(conn: &Connection, work_id: i64, coord: UnitCoord) -> Result<()> {
     conn.prepare_cached(
-        "DELETE FROM watch_receipts WHERE viewer_id = 'household' AND cut = 'default' AND work_id = ?1 \
+        "DELETE FROM watch_receipts WHERE viewer_id = ?6 AND cut = 'default' AND work_id = ?1 \
          AND unit_kind = ?2 AND season_num = ?3 AND unit_start = ?4 AND unit_end = ?5",
     )
     .await?
-    .execute((work_id, coord.unit_kind.as_str().to_string(), coord.season_num, coord.unit_start, coord.unit_end))
+    .execute((
+        work_id,
+        coord.unit_kind.as_str().to_string(),
+        coord.season_num,
+        coord.unit_start,
+        coord.unit_end,
+        crate::viewer::current(),
+    ))
     .await
     .context("failed to delete projected receipt")?;
     Ok(())
@@ -1669,14 +1680,14 @@ impl WorkIdAllocator {
     }
 }
 
-/// Does `work_id` hold household/default receipts at legacy-expressible
+/// Does `work_id` hold managed viewer/default receipts at legacy-expressible
 /// coordinates? Adopting such a work would hand those native receipts to
 /// the legacy projection (which would overwrite or delete them).
 async fn has_projection_receipts(conn: &Connection, work_id: i64) -> Result<bool> {
     static SQL: OnceLock<String> = OnceLock::new();
     let sql = cached_shape(&SQL, || {
         format!(
-            "SELECT 1 FROM watch_receipts WHERE viewer_id = 'household' AND cut = 'default' \
+            "SELECT 1 FROM watch_receipts WHERE (viewer_id = 'household' OR viewer_id LIKE 'profile:%' OR viewer_id LIKE 'viewer:%') AND cut = 'default' \
              AND work_id = ?1 AND {PROJECTION_PREDICATE} LIMIT 1"
         )
     });
@@ -1890,7 +1901,23 @@ impl VelvetDb {
         ensure_tokenizer_version(&conn).await?;
         let index = load_index(&conn).await?;
         *write(&self.cache.works) = index;
-        reconcile_conn(&conn, &self.cache).await
+        // Every profile shares the works index. Visit Everyone first, then
+        // stable ids in order so any newly discovered aliases are deterministic.
+        let mut viewers: Vec<_> = read(&self.cache.progress)
+            .viewers()
+            .filter(|id| id.as_str() != crate::HOUSEHOLD_VIEWER)
+            .cloned()
+            .collect();
+        viewers.sort_unstable();
+        let mut report = ReconcileReport::default();
+        for id in std::iter::once(crate::HOUSEHOLD_VIEWER.to_owned()).chain(viewers) {
+            let pass = crate::viewer::scope(id, reconcile_conn(&conn, &self.cache)).await?;
+            report.works_created += pass.works_created;
+            report.receipts_written += pass.receipts_written;
+            report.receipts_deleted += pass.receipts_deleted;
+            report.domains_promoted += pass.domains_promoted;
+        }
+        Ok(report)
     }
 }
 
@@ -2156,10 +2183,10 @@ async fn scan_projection(
     let mut rows = conn
         .prepare_cached(
             "SELECT work_id, unit_kind, season_num, unit_start, unit_end, position_secs, duration_secs, percent, \
-             watched, last_played, source_print, timer_stopped FROM watch_receipts WHERE viewer_id = 'household' AND cut = 'default'",
+             watched, last_played, source_print, timer_stopped FROM watch_receipts WHERE viewer_id = ?1 AND cut = 'default'",
         )
         .await?
-        .query(())
+        .query((crate::viewer::current(),))
         .await
         .context("failed to scan projected receipts")?;
     while let Some(row) = rows.next().await? {

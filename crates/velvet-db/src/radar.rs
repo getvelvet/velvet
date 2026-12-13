@@ -1,0 +1,338 @@
+//! Opt-in requests belong to a viewer. Their results and notification state
+//! are also keyed by the target screen. No playback credentials are persisted.
+use anyhow::Result;
+use turso::Connection;
+
+pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS radar_requests (
+            viewer_id TEXT NOT NULL, title_key TEXT NOT NULL, revision TEXT NOT NULL, request TEXT NOT NULL,
+            next_at INTEGER NOT NULL DEFAULT 0, misses INTEGER NOT NULL DEFAULT 0,
+            acknowledged INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(viewer_id, title_key)
+        );
+        CREATE TABLE IF NOT EXISTS radar_results (
+            viewer_id TEXT NOT NULL, title_key TEXT NOT NULL, device_id TEXT NOT NULL, revision TEXT NOT NULL,
+            result TEXT NOT NULL, policy TEXT NOT NULL,
+            PRIMARY KEY(viewer_id, title_key, device_id)
+        );"
+    ).await?;
+    Ok(())
+}
+
+use crate::{VelvetDb, viewer};
+use velvet_proto::radar::{Assessment, Entry, Request, State};
+
+pub const MAX_PER_VIEWER: u32 = 256;
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    pub viewer: String,
+    pub key: String,
+    pub revision: String,
+    pub request: Request,
+    pub misses: u32,
+    pub generation: i64,
+}
+
+pub(crate) async fn stop(conn: &Connection, id: &str, key: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM radar_requests WHERE viewer_id=?1 AND title_key=?2",
+        (id, key),
+    )
+    .await?;
+    conn.execute(
+        "DELETE FROM radar_results WHERE viewer_id=?1 AND title_key=?2",
+        (id, key),
+    )
+    .await?;
+    Ok(())
+}
+
+impl VelvetDb {
+    pub async fn has_monitors(&self) -> Result<bool> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM radar_requests WHERE viewer_id=?1 LIMIT 1",
+                [viewer::current()],
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
+    }
+
+    /// A matching request is idempotent, including when its arrival was
+    /// dismissed. Changing the target creates a new generation. An old job
+    /// cannot publish over it even if it outlives a stop followed by a restart.
+    pub async fn monitor_title(&self, key: &str, req: &Request) -> Result<bool> {
+        let id = viewer::current();
+        let conn = self.lock_write_conn().await?;
+        viewer::writable(&conn, &id).await?;
+        let changed=conn.execute(
+            "INSERT INTO radar_requests(viewer_id,title_key,revision,request)
+             SELECT ?1,?2,?3,?4 WHERE EXISTS (SELECT 1 FROM saved_items WHERE viewer_id=?1 AND canonical_key=?2)
+             AND (EXISTS (SELECT 1 FROM radar_requests WHERE viewer_id=?1 AND title_key=?2) OR
+                (SELECT count(*) FROM radar_requests WHERE viewer_id=?1) < ?5)
+             ON CONFLICT(viewer_id,title_key) DO UPDATE SET
+              request=excluded.request,revision=excluded.revision,next_at=0,misses=0,acknowledged=0
+              WHERE radar_requests.request != excluded.request",
+             (id.as_str(),key,uuid::Uuid::new_v4().to_string(),serde_json::to_string(req)?,i64::from(MAX_PER_VIEWER))).await?;
+        if changed != 0 {
+            return Ok(true);
+        }
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM radar_requests WHERE viewer_id=?1 AND title_key=?2",
+                (id, key),
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
+    }
+
+    pub async fn stop_monitor(&self, key: &str) -> Result<()> {
+        let conn = self.lock_write_conn().await?;
+        stop(&conn, &viewer::current(), key).await
+    }
+
+    pub async fn radar_entries(&self, screen: &str, policy: &str) -> Result<Vec<Entry>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT r.request,s.result,r.acknowledged FROM radar_requests r
+             LEFT JOIN radar_results s ON r.viewer_id=s.viewer_id AND r.title_key=s.title_key
+                AND r.revision=s.revision AND s.device_id=?2 AND s.policy=?3
+             WHERE r.viewer_id=?1 ORDER BY r.rowid DESC",
+                (viewer::current(), screen, policy),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let request: Request = serde_json::from_str(&row.get::<String>(0)?)?;
+            let assessment = match row.get::<Option<String>>(1)? {
+                None => Assessment {
+                    summary: if screen.is_empty() {
+                        "Choose a TV to check compatibility"
+                    } else {
+                        "Waiting for a source check"
+                    }
+                    .into(),
+                    ..Default::default()
+                },
+                Some(s) => serde_json::from_str(&s)?,
+            };
+            let newly_ready =
+                assessment.state == State::Ready && row.get::<Option<i64>>(2)? == Some(0);
+            out.push(Entry {
+                request,
+                assessment,
+                newly_ready,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn radar_due(&self, now: i64, limit: u32) -> Result<Vec<Monitor>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT viewer_id,title_key,revision,request,misses,generation FROM radar_requests
+            WHERE next_at<=?1 ORDER BY next_at,rowid LIMIT ?2",
+                (now, i64::from(limit)),
+            )
+            .await?;
+        let mut batch = Vec::new();
+        while let Some(row) = rows.next().await? {
+            batch.push(Monitor {
+                viewer: row.get(0)?,
+                key: row.get(1)?,
+                revision: row.get(2)?,
+                request: serde_json::from_str(&row.get::<String>(3)?)?,
+                misses: row.get::<i64>(4)? as u32,
+                generation: row.get(5)?,
+            });
+        }
+        Ok(batch)
+    }
+
+    pub async fn radar_schedule(&self, watch: &Monitor, next_at: i64, misses: u32) -> Result<()> {
+        let conn = self.lock_write_conn().await?;
+        conn.execute(
+            "UPDATE radar_requests SET next_at=?1,misses=?2 WHERE revision=?3 AND generation=?4",
+            (
+                next_at,
+                i64::from(misses),
+                watch.revision.as_str(),
+                watch.generation,
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Keep acknowledgements on refresh, even if a provider briefly goes away.
+    pub async fn radar_publish(
+        &self,
+        watch: &Monitor,
+        screen: &str,
+        policy: &str,
+        result: &Assessment,
+    ) -> Result<bool> {
+        let conn = self.lock_write_conn().await?;
+        let count = conn
+            .execute(
+                "INSERT INTO radar_results(viewer_id,title_key,revision,device_id,policy,result)
+            SELECT viewer_id,title_key,revision,?4,?5,?6 FROM radar_requests
+            WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND generation=?7
+            ON CONFLICT(viewer_id,title_key,device_id) DO UPDATE SET
+                revision=excluded.revision,policy=excluded.policy,result=excluded.result",
+                (
+                    watch.viewer.as_str(),
+                    watch.key.as_str(),
+                    watch.revision.as_str(),
+                    screen,
+                    policy,
+                    serde_json::to_string(result)?,
+                    watch.generation,
+                ),
+            )
+            .await?;
+        Ok(count == 1)
+    }
+
+    pub async fn radar_acknowledge(
+        &self,
+        id: &str,
+        key: &str,
+        season: Option<u16>,
+        episode: Option<u16>,
+        manual: bool,
+    ) -> Result<()> {
+        let conn = self.lock_write_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT revision,request FROM radar_requests WHERE viewer_id=?1 AND title_key=?2",
+                (id, key),
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(());
+        };
+        let req: Request = serde_json::from_str(&row.get::<String>(1)?)?;
+        if !manual
+            && (req.season.is_some_and(|s| Some(s) != season)
+                || req.episode.is_some_and(|e| Some(e) != episode))
+        {
+            return Ok(());
+        }
+        let revision = row.get::<String>(0)?;
+        drop(rows);
+        conn.execute("UPDATE radar_requests SET acknowledged=1 WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0 AND EXISTS (SELECT 1 FROM radar_results WHERE revision=?3 AND json_extract(result,'$.state')='ready')",(id,key,revision)).await?;
+        Ok(())
+    }
+
+    pub async fn wake_radar(&self, viewer: Option<&str>) -> Result<()> {
+        let conn = self.lock_write_conn().await?;
+        conn.execute("UPDATE radar_requests SET next_at=0,generation=generation+1 WHERE (?1 IS NULL OR viewer_id=?1)", (viewer.map(str::to_owned),)).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velvet_proto::{
+        MediaKind,
+        radar::{Confidence, Mode},
+    };
+    #[tokio::test]
+    async fn acknowledgement_is_durable_and_late_checks_cannot_revive_a_stop() {
+        let root = std::env::temp_dir().join(format!("velvet-radar-{}", uuid::Uuid::new_v4()));
+        let path = root.join("test.db");
+        let db = VelvetDb::open(&path).await.unwrap();
+        let request = Request {
+            media_id: "series:9".into(),
+            kind: MediaKind::Series,
+            title: "Example".into(),
+            mode: Mode::Copy,
+            work_id: None,
+            season: Some(2),
+            episode: Some(3),
+        };
+        let (key, _) = db
+            .set_saved(&request.media_id, request.kind, &request.title, None, true)
+            .await
+            .unwrap();
+        assert!(db.monitor_title(&key, &request).await.unwrap());
+        let job = db.radar_due(0, 1).await.unwrap().remove(0);
+        let result = Assessment {
+            state: State::Ready,
+            confidence: Confidence::Confirmed,
+            found: 1,
+            total: 1,
+            checked_at: 1,
+            summary: "Ready".into(),
+        };
+        assert!(
+            db.radar_publish(&job, "living", "en", &result)
+                .await
+                .unwrap()
+        );
+        assert!(!db.radar_entries("other", "en").await.unwrap()[0].newly_ready);
+        assert!(!db.radar_entries("living", "ja").await.unwrap()[0].newly_ready);
+        assert!(
+            viewer::scope("profile:2".into(), db.radar_entries("living", "en"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        db.radar_acknowledge(&job.viewer, &key, Some(2), Some(4), false)
+            .await
+            .unwrap();
+        assert!(db.radar_entries("living", "en").await.unwrap()[0].newly_ready);
+        db.radar_acknowledge(&job.viewer, &key, Some(2), Some(3), false)
+            .await
+            .unwrap();
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        assert!(db.monitor_title(&key, &request).await.unwrap());
+        assert!(
+            db.radar_publish(&job, "living", "en", &result)
+                .await
+                .unwrap()
+        );
+        assert!(!db.radar_entries("living", "en").await.unwrap()[0].newly_ready);
+        assert!(
+            db.radar_publish(&job, "bedroom", "en", &result)
+                .await
+                .unwrap()
+        );
+        assert!(!db.radar_entries("bedroom", "en").await.unwrap()[0].newly_ready);
+        db.wake_radar(None).await.unwrap();
+        assert!(
+            !db.radar_publish(&job, "bedroom", "en", &result)
+                .await
+                .unwrap()
+        );
+        db.radar_schedule(&job, 500, 2).await.unwrap();
+        assert_eq!(db.radar_due(0, 1).await.unwrap().len(), 1);
+        db.stop_monitor(&key).await.unwrap();
+        assert!(db.is_saved(&request.media_id, None));
+        assert!(db.monitor_title(&key, &request).await.unwrap());
+        assert!(
+            !db.radar_publish(&job, "living", "en", &result)
+                .await
+                .unwrap()
+        );
+        let fresh = db.radar_due(0, 1).await.unwrap().remove(0);
+        db.set_saved(&request.media_id, request.kind, &request.title, None, false)
+            .await
+            .unwrap();
+        assert!(
+            !db.radar_publish(&fresh, "living", "en", &result)
+                .await
+                .unwrap()
+        );
+        assert!(db.radar_entries("living", "en").await.unwrap().is_empty());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

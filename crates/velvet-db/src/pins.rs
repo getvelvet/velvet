@@ -1,7 +1,6 @@
 //! Durable print inventory, indexed range lookup and exact playback bindings.
 
 use std::collections::{BTreeMap, HashSet};
-use std::future::Future;
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -13,108 +12,19 @@ use velvet_proto::pins::{
 };
 use velvet_proto::{UnitKind, WatchCut};
 
-use crate::{VelvetDb, commit_or_rollback};
+use crate::{VelvetDb, viewer};
 
 mod choices;
+mod schema;
 pub use choices::{ChoiceEpoch, PrintChoice};
+pub(crate) use schema::migrate;
 
 pub const MAX_PIN_FILES: usize = 4096;
 pub const MAX_FILE_BYTES: u64 = (1 << 53) - 1;
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS print_pins (
-    pin_id INTEGER PRIMARY KEY,
-    work_id INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
-    cut TEXT NOT NULL DEFAULT 'default',
-    scope TEXT NOT NULL DEFAULT 'work',
-    info_hash TEXT NOT NULL,
-    provider_id TEXT NOT NULL,
-    release_group TEXT,
-    curation_tier TEXT NOT NULL DEFAULT 'none',
-    numbering_scheme TEXT NOT NULL DEFAULT 'season_ep',
-    pinned_at TEXT NOT NULL,
-    last_used_at TEXT NOT NULL,
-    revision INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(work_id, cut)
-);
-CREATE TABLE IF NOT EXISTS print_pin_files (
-    pin_id INTEGER NOT NULL REFERENCES print_pins(pin_id) ON DELETE CASCADE,
-    unit_kind TEXT NOT NULL,
-    season_num INTEGER,
-    unit_start INTEGER NOT NULL,
-    unit_end INTEGER NOT NULL,
-    file_idx INTEGER NOT NULL,
-    file_path TEXT NOT NULL,
-    byte_length INTEGER NOT NULL CHECK(byte_length BETWEEN 1 AND 9007199254740991),
-    provider_file_id TEXT,
-    confidence REAL NOT NULL DEFAULT 1.0 CHECK(confidence BETWEEN 0 AND 1),
-    state TEXT NOT NULL DEFAULT 'verified' CHECK(state IN ('verified', 'quarantined')),
-    PRIMARY KEY (pin_id, file_idx)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS print_pin_files_key ON print_pin_files(pin_id, file_idx);
-CREATE UNIQUE INDEX IF NOT EXISTS print_pin_files_path ON print_pin_files(pin_id, file_path);
-CREATE TABLE IF NOT EXISTS print_pin_units (
-    pin_id INTEGER NOT NULL REFERENCES print_pins(pin_id) ON DELETE CASCADE,
-    unit_kind TEXT NOT NULL,
-    season_key INTEGER NOT NULL,
-    unit_start INTEGER NOT NULL,
-    unit_end INTEGER NOT NULL,
-    file_idx INTEGER
-);
-CREATE UNIQUE INDEX IF NOT EXISTS print_pin_units_seek
-    ON print_pin_units(pin_id, unit_kind, season_key, unit_start);
-CREATE INDEX IF NOT EXISTS print_pin_units_file
-    ON print_pin_units(pin_id, file_idx);
-CREATE TABLE IF NOT EXISTS print_pin_sequence (
-    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-    next_id INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS print_pin_bindings (
-    playback_id TEXT PRIMARY KEY NOT NULL,
-    work_id INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
-    pin_id INTEGER NOT NULL,
-    revision INTEGER NOT NULL,
-    cut TEXT NOT NULL,
-    scope TEXT NOT NULL,
-    info_hash TEXT NOT NULL,
-    provider_id TEXT NOT NULL,
-    release_group TEXT,
-    curation_tier TEXT NOT NULL,
-    numbering_scheme TEXT NOT NULL,
-    pinned_at TEXT NOT NULL,
-    last_used_at TEXT NOT NULL,
-    file_idx INTEGER NOT NULL,
-    file_path TEXT NOT NULL,
-    byte_length INTEGER NOT NULL,
-    provider_file_id TEXT,
-    unit_kind TEXT NOT NULL,
-    season_num INTEGER,
-    unit_start INTEGER NOT NULL,
-    unit_end INTEGER NOT NULL,
-    confidence REAL NOT NULL,
-    requested_unit INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS print_pin_bindings_work ON print_pin_bindings(work_id, last_used_at);
-CREATE INDEX IF NOT EXISTS print_pin_bindings_generation ON print_pin_bindings(pin_id);
-INSERT OR IGNORE INTO print_pin_sequence
-SELECT 1, 1 + max(
-    COALESCE((SELECT pin_id FROM print_pins ORDER BY pin_id DESC LIMIT 1), 0),
-    COALESCE((SELECT pin_id FROM print_pin_bindings ORDER BY pin_id DESC LIMIT 1), 0)
-);
-CREATE TABLE IF NOT EXISTS print_pin_failures (
-    work_id INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
-    info_hash TEXT NOT NULL,
-    file_path TEXT NOT NULL,
-    byte_length INTEGER NOT NULL,
-    reason TEXT NOT NULL,
-    reported_at TEXT NOT NULL,
-    PRIMARY KEY (work_id, info_hash, file_path, byte_length)
-);
-";
-
 const ACTIVE: &str = "SELECT pin_id, revision, work_id, cut, scope, info_hash, provider_id,
     release_group, curation_tier, numbering_scheme, pinned_at, last_used_at
-    FROM print_pins WHERE work_id = ?1 AND cut = ?2";
+    FROM print_pins WHERE work_id = ?1 AND cut = ?2 AND viewer_id = ?3";
 const UNIT_RUN: &str =
     "SELECT unit_end, file_idx FROM print_pin_units INDEXED BY print_pin_units_seek
     WHERE pin_id = ?1 AND unit_kind = ?2 AND season_key = ?3 AND unit_start <= ?4
@@ -135,13 +45,13 @@ const BINDING: &str = "SELECT pin_id, revision, work_id, cut, scope, info_hash, 
     release_group, curation_tier, numbering_scheme, pinned_at, last_used_at,
     file_idx, file_path, byte_length, provider_file_id,
     unit_kind, season_num, unit_start, unit_end, confidence, 'verified', path_only, requested_unit
-    FROM print_pin_bindings WHERE playback_id = ?1";
+    FROM print_pin_bindings WHERE playback_id = ?1 AND viewer_id = ?2";
 const PRUNE_BINDINGS: &str = "DELETE FROM print_pin_bindings INDEXED BY print_pin_bindings_work
-    WHERE work_id = ?1 AND last_used_at < ?2";
+    WHERE work_id = ?1 AND last_used_at < ?2 AND viewer_id = ?3";
 const TOUCH_BINDING: &str = "UPDATE print_pin_bindings
-    SET last_used_at = ?2 WHERE playback_id = ?1 AND last_used_at < ?2";
+    SET last_used_at = ?2 WHERE playback_id = ?1 AND last_used_at < ?2 AND viewer_id = ?3";
 const BINDING_RETENTION_DAYS: i64 = 90;
-const DELETE_PIN: &str = "DELETE FROM print_pins WHERE pin_id = ?1";
+const DELETE_PIN: &str = "DELETE FROM print_pins WHERE pin_id = ?1 AND viewer_id = ?2";
 const DELETE_FAILURE: &str = "DELETE FROM print_pin_failures
     WHERE work_id = ?1 AND info_hash = ?2 AND file_path = ?3 AND byte_length = ?4";
 const ACTIVE_COPIES: &str = "SELECT pin_id FROM print_pins WHERE work_id = ?1 AND info_hash = ?2";
@@ -153,23 +63,7 @@ const SET_FILE_STATE: &str = "UPDATE print_pin_files INDEXED BY print_pin_files_
     SET state = ?3 WHERE pin_id = ?1 AND file_idx = ?2 AND state <> ?3";
 const BUMP_REVISION: &str = "UPDATE print_pins SET revision = revision + 1 WHERE pin_id = ?1";
 const TOUCH: &str = "UPDATE print_pins SET last_used_at = ?2
-    WHERE pin_id = ?1 AND last_used_at < ?2";
-
-pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(SCHEMA)
-        .await
-        .context("create print pin schema")?;
-    choices::migrate(conn).await?;
-    // The bounded timeline cache deliberately no longer reads these v1 rows.
-    // Delete only this key range using the existing brain_kv primary index.
-    conn.execute(
-        "DELETE FROM brain_kv
-        WHERE key >= 'segments:v1:introdb:' AND key < 'segments:v1:introdb;'",
-        (),
-    )
-    .await?;
-    Ok(())
-}
+    WHERE pin_id = ?1 AND last_used_at < ?2 AND viewer_id = ?3";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinFault {
@@ -223,25 +117,43 @@ mod serde_json_value {
     wire_enum!(CurationTier, FileDefect, NumberingScheme, PinScope);
 }
 
-async fn pin_tx<T>(
-    conn: &crate::WriteConn<'_>,
-    work: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    conn.execute("BEGIN IMMEDIATE", ()).await?;
-    match work.await {
-        Ok(value) => {
-            commit_or_rollback(conn, "commit print pin transaction").await?;
-            Ok(value)
-        }
-        Err(err) => {
-            if let Err(rollback) = conn.execute("ROLLBACK", ()).await
-                && !conn.is_autocommit().unwrap_or(false)
-            {
-                tracing::warn!(error = %rollback, "print pin rollback deferred to the next connection holder");
-            }
-            Err(err)
+fn pin_viewer() -> Result<String, PinFault> {
+    let id = viewer::current();
+    if id == viewer::GUEST {
+        return Err(PinFault::Missing);
+    }
+    Ok(id)
+}
+
+/// Called inside viewer retirement's transaction. Inventory rows follow
+/// their globally unique pin ID, including on deletion via the foreign keys.
+/// The file defect ledger belongs to the work, independent of its viewers.
+pub(crate) async fn retire(conn: &Connection, old: &str, new: Option<&str>) -> Result<()> {
+    pin_viewer()?;
+    for table in ["print_pins", "print_choices", "print_pin_bindings"] {
+        if let Some(new) = new {
+            let mut existing = conn
+                .query(
+                    format!("SELECT 1 FROM {table} WHERE viewer_id = ?1 LIMIT 1"),
+                    (new,),
+                )
+                .await?;
+            ensure!(
+                existing.next().await?.is_none(),
+                "profile already has print data"
+            );
+            drop(existing);
+            conn.execute(
+                format!("UPDATE {table} SET viewer_id = ?2 WHERE viewer_id = ?1"),
+                (old, new),
+            )
+            .await?;
+        } else {
+            conn.execute(format!("DELETE FROM {table} WHERE viewer_id = ?1"), (old,))
+                .await?;
         }
     }
+    Ok(())
 }
 
 fn read_pin(row: &Row) -> Result<PrintPin> {
@@ -292,11 +204,16 @@ fn read_file(row: &Row, offset: usize) -> Result<PinFile> {
     })
 }
 
-async fn active(conn: &Connection, work_id: i64, cut: WatchCut) -> Result<Option<PrintPin>> {
+async fn active(
+    conn: &Connection,
+    viewer: &str,
+    work_id: i64,
+    cut: WatchCut,
+) -> Result<Option<PrintPin>> {
     let mut rows = conn
         .prepare_cached(ACTIVE)
         .await?
-        .query(params![work_id, cut.as_str()])
+        .query(params![work_id, cut.as_str(), viewer])
         .await?;
     rows.next().await?.as_ref().map(read_pin).transpose()
 }
@@ -374,11 +291,11 @@ async fn file_failures(
     Ok(out)
 }
 
-async fn binding(conn: &Connection, playback_id: &str) -> Result<Option<PinHit>> {
+async fn binding(conn: &Connection, viewer: &str, playback_id: &str) -> Result<Option<PinHit>> {
     let mut rows = conn
         .prepare_cached(BINDING)
         .await?
-        .query(params![playback_id])
+        .query(params![playback_id, viewer])
         .await?;
     let Some(row) = rows.next().await? else {
         return Ok(None);
@@ -396,37 +313,47 @@ async fn binding(conn: &Connection, playback_id: &str) -> Result<Option<PinHit>>
     Ok(Some(PinHit { pin, file, unit }))
 }
 
-async fn save_binding(conn: &Connection, playback_id: &str, hit: &PinHit) -> Result<()> {
+async fn save_binding(
+    conn: &Connection,
+    viewer: &str,
+    playback_id: &str,
+    hit: &PinHit,
+) -> Result<()> {
     let cutoff = (Utc::now() - chrono::Duration::days(BINDING_RETENTION_DAYS))
         .to_rfc3339_opts(SecondsFormat::Nanos, true);
     conn.prepare_cached(PRUNE_BINDINGS)
         .await?
-        .execute(params![hit.pin.work_id, cutoff])
+        .execute(params![hit.pin.work_id, cutoff, viewer])
         .await?;
     // Persist the immutable selection in DB columns rather than the mutable
     // HTTP wire representation. This statement runs inside the binding tx.
-    conn.prepare_cached(
-        "INSERT INTO print_pin_bindings (
+    let inserted = conn
+        .prepare_cached(
+            "INSERT INTO print_pin_bindings (
         playback_id, work_id, pin_id, revision, cut, scope, info_hash, provider_id,
         release_group, curation_tier, numbering_scheme, pinned_at, last_used_at,
         file_idx, file_path, byte_length, provider_file_id, unit_kind, season_num,
-        unit_start, unit_end, confidence, path_only, requested_unit)
+        unit_start, unit_end, confidence, path_only, requested_unit, viewer_id)
         SELECT ?1, p.work_id, p.pin_id, p.revision, p.cut, p.scope, p.info_hash, p.provider_id,
             p.release_group, p.curation_tier, p.numbering_scheme, p.pinned_at, ?2,
             f.file_idx, f.file_path, f.byte_length, f.provider_file_id, f.unit_kind, f.season_num,
-            f.unit_start, f.unit_end, f.confidence, f.path_only, ?3
+            f.unit_start, f.unit_end, f.confidence, f.path_only, ?3, p.viewer_id
         FROM print_pins AS p CROSS JOIN print_pin_files AS f INDEXED BY print_pin_files_key
-        WHERE p.pin_id = ?4 AND f.pin_id = ?4 AND f.file_idx = ?5",
-    )
-    .await?
-    .execute(params![
-        playback_id,
-        timestamp(),
-        i64::from(hit.unit.unit),
-        hit.pin.revision.pin_id,
-        i64::from(hit.file.file_idx)
-    ])
-    .await?;
+        WHERE p.pin_id = ?4 AND f.pin_id = ?4 AND f.file_idx = ?5 AND p.viewer_id = ?6
+        ON CONFLICT (playback_id) DO NOTHING",
+        )
+        .await?
+        .execute(params![
+            playback_id,
+            timestamp(),
+            i64::from(hit.unit.unit),
+            hit.pin.revision.pin_id,
+            i64::from(hit.file.file_idx),
+            viewer
+        ])
+        .await?;
+    // A playback ID already owned by another viewer cannot be rebound.
+    ensure!(inserted == 1, PinFault::Conflict);
     Ok(())
 }
 
@@ -589,6 +516,20 @@ async fn write_inventory(
 }
 
 impl VelvetDb {
+    // Serialize the retirement check with every write, including an outcome
+    // that observed an empty slot before its viewer was deleted or imported.
+    async fn pin_tx<T>(
+        &self,
+        write: impl AsyncFnOnce(&Connection, &str) -> Result<T>,
+    ) -> Result<T> {
+        let id = pin_viewer()?;
+        self.write_tx("commit print pin transaction", async |conn| {
+            viewer::writable(conn, &id).await?;
+            write(conn, &id).await
+        })
+        .await
+    }
+
     pub async fn install_print_pin(
         &self,
         work_id: i64,
@@ -645,15 +586,14 @@ impl VelvetDb {
         }
         files.sort_unstable_by_key(|file| file.file_idx);
         let runs = build_runs(&mut files);
-        let conn = self.lock_write_conn().await?;
-        pin_tx(&conn, async {
-            let current = active(&conn, work_id, spec.cut).await?;
+        self.pin_tx(async |conn, viewer| {
+            let current = active(conn, viewer, work_id, spec.cut).await?;
             ensure!(
                 expected == current.as_ref().map(|p| p.revision),
                 PinFault::Conflict
             );
             if let Some(observed) = learned {
-                let epoch = choices::epoch(&conn, work_id, spec.cut, expected).await?;
+                let epoch = choices::epoch(conn, viewer, work_id, spec.cut, expected).await?;
                 ensure!(epoch == observed && !epoch.disabled, PinFault::Conflict);
             }
             let mut work = conn
@@ -685,15 +625,15 @@ impl VelvetDb {
             if let Some(current) = current {
                 conn.prepare_cached(DELETE_PIN)
                     .await?
-                    .execute(params![current.revision.pin_id])
+                    .execute(params![current.revision.pin_id, viewer])
                     .await?;
             }
             let now = timestamp();
             conn.prepare_cached(
                 "INSERT INTO print_pins
                 (pin_id, work_id, cut, scope, info_hash, provider_id, release_group, curation_tier,
-                 numbering_scheme, pinned_at, last_used_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                 numbering_scheme, pinned_at, last_used_at, viewer_id)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
             )
             .await?
             .execute(params![
@@ -706,10 +646,11 @@ impl VelvetDb {
                 spec.release_group.clone(),
                 wire(spec.curation_tier)?,
                 wire(spec.numbering_scheme)?,
-                now
+                now,
+                viewer
             ])
             .await?;
-            let failures = file_failures(&conn, work_id, &spec.info_hash).await?;
+            let failures = file_failures(conn, work_id, &spec.info_hash).await?;
             for file in &mut files {
                 if failures.contains(&(file.file_path.clone(), file.byte_length as i64)) {
                     file.state = PinFileState::Quarantined;
@@ -724,9 +665,9 @@ impl VelvetDb {
                     PinFault::Quarantined
                 );
             }
-            write_inventory(&conn, pin_id, &files, &runs).await?;
-            choices::advance(&conn, work_id, spec.cut, false, learned.is_some()).await?;
-            let pin = active(&conn, work_id, spec.cut)
+            write_inventory(conn, pin_id, &files, &runs).await?;
+            choices::advance(conn, viewer, work_id, spec.cut, false, learned.is_some()).await?;
+            let pin = active(conn, viewer, work_id, spec.cut)
                 .await?
                 .context("new print pin missing")?;
             Ok(PinInventory { pin, files })
@@ -735,8 +676,9 @@ impl VelvetDb {
     }
 
     pub async fn print_pin(&self, work_id: i64, cut: WatchCut) -> Result<PinInventory> {
+        let viewer = pin_viewer()?;
         let conn = self.lock_conn().await?;
-        let pin = active(&conn, work_id, cut)
+        let pin = active(&conn, &viewer, work_id, cut)
             .await?
             .ok_or(PinFault::Missing)?;
         let mut rows = conn
@@ -757,17 +699,16 @@ impl VelvetDb {
         cut: WatchCut,
         expected: PinRevision,
     ) -> Result<()> {
-        let conn = self.lock_write_conn().await?;
-        pin_tx(&conn, async {
-            let pin = active(&conn, work_id, cut)
+        self.pin_tx(async |conn, viewer| {
+            let pin = active(conn, viewer, work_id, cut)
                 .await?
                 .ok_or(PinFault::Missing)?;
             ensure!(pin.revision == expected, PinFault::Conflict);
             conn.prepare_cached(DELETE_PIN)
                 .await?
-                .execute(params![expected.pin_id])
+                .execute(params![expected.pin_id, viewer])
                 .await?;
-            choices::advance(&conn, work_id, cut, true, false).await
+            choices::advance(conn, viewer, work_id, cut, true, false).await
         })
         .await
     }
@@ -778,10 +719,11 @@ impl VelvetDb {
         cut: WatchCut,
         unit: PinUnit,
     ) -> Result<PinHit> {
+        let viewer = pin_viewer()?;
         let conn = self.lock_conn().await?;
         lookup(
             &conn,
-            active(&conn, work_id, cut)
+            active(&conn, &viewer, work_id, cut)
                 .await?
                 .ok_or(PinFault::Missing)?,
             unit,
@@ -795,8 +737,9 @@ impl VelvetDb {
         cut: WatchCut,
         from: PinNextFrom,
     ) -> Result<PinHit> {
+        let viewer = pin_viewer()?;
         let conn = self.lock_conn().await?;
-        let pin = active(&conn, work_id, cut)
+        let pin = active(&conn, &viewer, work_id, cut)
             .await?
             .ok_or(PinFault::Missing)?;
         let (current, end) = match from {
@@ -806,7 +749,7 @@ impl VelvetDb {
                 (current, end)
             }
             PinNextFrom::Binding { pin_playback_id } => {
-                let hit = binding(&conn, &pin_playback_id)
+                let hit = binding(&conn, &viewer, &pin_playback_id)
                     .await?
                     .ok_or(PinFault::Missing)?;
                 ensure!(hit.pin.work_id == work_id, PinFault::Missing);
@@ -831,9 +774,8 @@ impl VelvetDb {
         playback_id: &str,
         mode: PinBindMode<'_>,
     ) -> Result<PinHit> {
-        let conn = self.lock_write_conn().await?;
-        pin_tx(&conn, async {
-            if let Some(hit) = binding(&conn, playback_id).await? {
+        self.pin_tx(async |conn, viewer| {
+            if let Some(hit) = binding(conn, viewer, playback_id).await? {
                 ensure!(
                     hit.pin.work_id == work_id
                         && hit.pin.spec.cut == cut
@@ -842,18 +784,18 @@ impl VelvetDb {
                     PinFault::Conflict
                 );
                 mode.validate(&hit)?;
-                validate_hit(&conn, &hit).await?;
+                validate_hit(conn, &hit).await?;
                 return Ok(hit);
             }
-            let pin = active(&conn, work_id, cut)
+            let pin = active(conn, viewer, work_id, cut)
                 .await?
                 .ok_or(PinFault::Missing)?;
             ensure!(pin.revision == expected, PinFault::Conflict);
-            let hit = lookup(&conn, pin, unit).await?;
+            let hit = lookup(conn, pin, unit).await?;
             mode.validate(&hit)?;
-            save_binding(&conn, playback_id, &hit).await?;
+            save_binding(conn, viewer, playback_id, &hit).await?;
             // Return the bound timestamps so retries observe a stable snapshot.
-            let hit = binding(&conn, playback_id)
+            let hit = binding(conn, viewer, playback_id)
                 .await?
                 .context("binding write did not persist")?;
             Ok(hit)
@@ -862,8 +804,9 @@ impl VelvetDb {
     }
 
     pub async fn print_pin_binding(&self, work_id: i64, playback_id: &str) -> Result<PinHit> {
+        let viewer = pin_viewer()?;
         let conn = self.lock_conn().await?;
-        let hit = binding(&conn, playback_id)
+        let hit = binding(&conn, &viewer, playback_id)
             .await?
             .ok_or(PinFault::Missing)?;
         ensure!(hit.pin.work_id == work_id, PinFault::Missing);
@@ -872,21 +815,20 @@ impl VelvetDb {
     }
 
     pub async fn finish_print_pin_play(&self, work_id: i64, playback_id: &str) -> Result<()> {
-        let conn = self.lock_write_conn().await?;
-        pin_tx(&conn, async {
-            let hit = binding(&conn, playback_id)
+        self.pin_tx(async |conn, viewer| {
+            let hit = binding(conn, viewer, playback_id)
                 .await?
                 .ok_or(PinFault::Missing)?;
             ensure!(hit.pin.work_id == work_id, PinFault::Missing);
-            validate_hit(&conn, &hit).await?;
+            validate_hit(conn, &hit).await?;
             let now = timestamp();
             conn.prepare_cached(TOUCH_BINDING)
                 .await?
-                .execute(params![playback_id, now.as_str()])
+                .execute(params![playback_id, now.as_str(), viewer])
                 .await?;
             conn.prepare_cached(TOUCH)
                 .await?
-                .execute(params![hit.pin.revision.pin_id, now])
+                .execute(params![hit.pin.revision.pin_id, now, viewer])
                 .await?;
             Ok(())
         })
@@ -899,11 +841,10 @@ impl VelvetDb {
         report: PinFileReport<'_>,
         reason: FileDefect,
     ) -> Result<()> {
-        let conn = self.lock_write_conn().await?;
-        pin_tx(&conn, async {
+        self.pin_tx(async |conn, viewer| {
             let identity = match report {
                 PinFileReport::Binding(playback_id) => {
-                    let hit = binding(&conn, playback_id)
+                    let hit = binding(conn, viewer, playback_id)
                         .await?
                         .ok_or(PinFault::Missing)?;
                     ensure!(hit.pin.work_id == work_id, PinFault::Missing);
@@ -914,11 +855,11 @@ impl VelvetDb {
                     expected,
                     file_idx,
                 } => {
-                    let pin = active(&conn, work_id, cut)
+                    let pin = active(conn, viewer, work_id, cut)
                         .await?
                         .ok_or(PinFault::Missing)?;
                     ensure!(pin.revision == expected, PinFault::Conflict);
-                    let file = exact_file(&conn, expected.pin_id, file_idx).await?;
+                    let file = exact_file(conn, expected.pin_id, file_idx).await?;
                     FileIdentity {
                         info_hash: pin.spec.info_hash,
                         file_path: file.file_path,
@@ -944,7 +885,7 @@ impl VelvetDb {
                 ])
                 .await?;
             if inserted != 0 {
-                stamp_copies(&conn, work_id, &identity, false).await?;
+                stamp_copies(conn, work_id, &identity, false).await?;
             }
             Ok(())
         })
@@ -952,8 +893,7 @@ impl VelvetDb {
     }
 
     pub async fn forgive_print_file(&self, work_id: i64, identity: &FileIdentity) -> Result<()> {
-        let conn = self.lock_write_conn().await?;
-        pin_tx(&conn, async {
+        self.pin_tx(async |conn, _| {
             let deleted = conn
                 .prepare_cached(DELETE_FAILURE)
                 .await?
@@ -965,7 +905,7 @@ impl VelvetDb {
                 ])
                 .await?;
             if deleted != 0 {
-                stamp_copies(&conn, work_id, identity, true).await?;
+                stamp_copies(conn, work_id, identity, true).await?;
             }
             Ok(())
         })
@@ -1009,6 +949,8 @@ pub enum PinFileReport<'a> {
     },
 }
 
+// Only byte-level evidence crosses viewer and cut boundaries. Match the
+// same work, hash, full path and length before changing any active copy.
 async fn stamp_copies(
     conn: &Connection,
     work_id: i64,
@@ -1071,6 +1013,8 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
     use velvet_proto::{EntityKind, WorkDomain, WorkRecord};
+
+    mod profiles;
 
     const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1689,7 +1633,7 @@ mod tests {
         .await
         .unwrap();
         let conn = db.lock_conn().await.unwrap();
-        assert!(binding(&conn, "old").await.unwrap().is_none());
+        assert!(binding(&conn, "household", "old").await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1704,21 +1648,21 @@ mod tests {
         let pin_id = old.pin.revision.pin_id;
         let (started, interrupted) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            let conn = owner.lock_write_conn().await.unwrap();
-            pin_tx(&conn, async {
-                conn.prepare_cached(DELETE_PIN)
-                    .await?
-                    .execute(params![pin_id])
+            owner
+                .pin_tx(async |conn, viewer| {
+                    conn.prepare_cached(DELETE_PIN)
+                        .await?
+                        .execute(params![pin_id, viewer])
+                        .await?;
+                    conn.execute(
+                        "UPDATE print_pin_sequence SET next_id = 100 WHERE singleton = 1",
+                        (),
+                    )
                     .await?;
-                conn.execute(
-                    "UPDATE print_pin_sequence SET next_id = 100 WHERE singleton = 1",
-                    (),
-                )
-                .await?;
-                started.send(()).unwrap();
-                std::future::pending::<Result<()>>().await
-            })
-            .await
+                    started.send(()).unwrap();
+                    std::future::pending::<Result<()>>().await
+                })
+                .await
         });
         interrupted.await.unwrap();
         task.abort();
@@ -1751,12 +1695,20 @@ mod tests {
         let cases = [
             (
                 PRUNE_BINDINGS,
-                vec![SqlValue::Integer(1), SqlValue::Text("now".into())],
-                "(work_id=? AND last_used_at<?)",
+                vec![
+                    SqlValue::Integer(1),
+                    SqlValue::Text("now".into()),
+                    SqlValue::Text("household".into()),
+                ],
+                "(work_id=? AND viewer_id=? AND last_used_at<?)",
             ),
             (
                 TOUCH_BINDING,
-                vec![SqlValue::Text("id".into()), SqlValue::Text("now".into())],
+                vec![
+                    SqlValue::Text("id".into()),
+                    SqlValue::Text("now".into()),
+                    SqlValue::Text("household".into()),
+                ],
                 "(playback_id=?)",
             ),
             (
@@ -1776,11 +1728,27 @@ mod tests {
             ),
             (
                 ACTIVE,
-                params![1, "default"]
+                params![1, "default", "household"]
                     .into_iter()
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
-                "(work_id=? AND cut=?)",
+                "(work_id=? AND cut=? AND viewer_id=?)",
+            ),
+            (
+                choices::EPOCH,
+                params![1, "default", "household"]
+                    .into_iter()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap(),
+                "(viewer_id=? AND work_id=? AND cut=?)",
+            ),
+            (
+                choices::RECENT,
+                params!["household", "default"]
+                    .into_iter()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap(),
+                "(viewer_id=? AND cut=?)",
             ),
             (
                 UNIT_RUN,
@@ -1824,7 +1792,7 @@ mod tests {
             ),
             (
                 BINDING,
-                params!["test"]
+                params!["test", "household"]
                     .into_iter()
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
@@ -1832,7 +1800,7 @@ mod tests {
             ),
             (
                 DELETE_PIN,
-                params![1]
+                params![1, "household"]
                     .into_iter()
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
@@ -1888,7 +1856,7 @@ mod tests {
             ),
             (
                 TOUCH,
-                params![1, "now"]
+                params![1, "now", "household"]
                     .into_iter()
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),

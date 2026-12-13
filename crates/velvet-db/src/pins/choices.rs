@@ -1,7 +1,14 @@
-//! The household's explicit choice survives clearing the last inventory.
+//! Each viewer's explicit choice survives clearing the last inventory.
 //! All changes share the pin transaction, including the compare on learning.
 
 use super::*;
+use sha2::{Digest, Sha256};
+
+pub(super) const EPOCH: &str =
+    "SELECT generation, disabled, learned FROM print_choices INDEXED BY print_choices_viewer
+    WHERE work_id = ?1 AND cut = ?2 AND viewer_id = ?3";
+pub(super) const RECENT: &str = "SELECT work_id, pin_id, revision FROM print_pins
+    WHERE viewer_id = ?1 AND cut = ?2 ORDER BY pin_id DESC LIMIT 16";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChoiceEpoch {
@@ -9,6 +16,9 @@ pub struct ChoiceEpoch {
     pub active: Option<PinRevision>,
     pub disabled: bool,
     pub learned: bool,
+    // Empty slots otherwise have identical epochs on every profile. Keep a
+    // copyable owner tag so a delayed outcome cannot learn on another viewer.
+    pub(super) owner: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone)]
@@ -17,55 +27,30 @@ pub struct PrintChoice {
     pub pin: Option<PrintPin>,
 }
 
-pub(super) async fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS print_choices (
-            work_id INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
-            cut TEXT NOT NULL, generation INTEGER NOT NULL,
-            disabled INTEGER NOT NULL, learned INTEGER NOT NULL,
-            PRIMARY KEY (work_id, cut)
-        )",
-        (),
-    )
-    .await?;
-    for table in ["print_pin_files", "print_pin_bindings"] {
-        let mut columns = conn
-            .query(format!("PRAGMA table_info({table})"), ())
-            .await?;
-        let mut found = false;
-        while let Some(row) = columns.next().await? {
-            found |= row.get::<String>(1)? == "path_only";
-        }
-        drop(columns);
-        if !found {
-            conn.execute(
-                format!("ALTER TABLE {table} ADD COLUMN path_only INTEGER NOT NULL DEFAULT 0"),
-                (),
-            )
-            .await?;
-        }
-    }
-    Ok(())
-}
-
 pub(super) async fn epoch(
     conn: &Connection,
+    viewer: &str,
     work_id: i64,
     cut: WatchCut,
     active: Option<PinRevision>,
 ) -> Result<ChoiceEpoch> {
-    let mut rows = conn.prepare_cached(
-        "SELECT generation, disabled, learned FROM print_choices WHERE work_id = ?1 AND cut = ?2"
-    ).await?.query(params![work_id, cut.as_str()]).await?;
+    let owner = (viewer != crate::HOUSEHOLD_VIEWER).then(|| Sha256::digest(viewer).into());
+    let mut rows = conn
+        .prepare_cached(EPOCH)
+        .await?
+        .query(params![work_id, cut.as_str(), viewer])
+        .await?;
     Ok(match rows.next().await? {
         Some(row) => ChoiceEpoch {
             generation: row.get(0)?,
             disabled: row.get::<i64>(1)? != 0,
             learned: row.get::<i64>(2)? != 0,
             active,
+            owner,
         },
         None => ChoiceEpoch {
             active,
+            owner,
             ..Default::default()
         },
     })
@@ -73,15 +58,16 @@ pub(super) async fn epoch(
 
 pub(super) async fn advance(
     conn: &Connection,
+    viewer: &str,
     work_id: i64,
     cut: WatchCut,
     disabled: bool,
     learned: bool,
 ) -> Result<()> {
     conn.prepare_cached(
-        "INSERT INTO print_choices (work_id, cut, generation, disabled, learned)
-         VALUES (?1, ?2, 1, ?3, ?4)
-         ON CONFLICT (work_id, cut) DO UPDATE SET generation = generation + 1,
+        "INSERT INTO print_choices (work_id, cut, generation, disabled, learned, viewer_id)
+         VALUES (?1, ?2, 1, ?3, ?4, ?5)
+         ON CONFLICT (work_id, cut, viewer_id) DO UPDATE SET generation = generation + 1,
          disabled = excluded.disabled, learned = excluded.learned",
     )
     .await?
@@ -89,7 +75,8 @@ pub(super) async fn advance(
         work_id,
         cut.as_str(),
         i64::from(disabled),
-        i64::from(learned)
+        i64::from(learned),
+        viewer
     ])
     .await?;
     Ok(())
@@ -98,18 +85,32 @@ pub(super) async fn advance(
 impl VelvetDb {
     /// One consistent snapshot without materializing a potentially large pack.
     pub async fn print_choice(&self, work: i64, cut: WatchCut) -> Result<PrintChoice> {
+        let Ok(viewer) = pin_viewer() else {
+            return Ok(PrintChoice {
+                epoch: ChoiceEpoch {
+                    disabled: true,
+                    ..Default::default()
+                },
+                pin: None,
+            });
+        };
         let conn = self.lock_conn().await?;
-        let pin = active(&conn, work, cut).await?;
-        let epoch = epoch(&conn, work, cut, pin.as_ref().map(|p| p.revision)).await?;
+        let pin = active(&conn, &viewer, work, cut).await?;
+        let epoch = epoch(&conn, &viewer, work, cut, pin.as_ref().map(|p| p.revision)).await?;
         Ok(PrintChoice { epoch, pin })
     }
 
     /// Diagnostics needs only opaque revisions, never paths or supplier data.
     pub async fn recent_print_choices(&self, cut: WatchCut) -> Result<Vec<(i64, PinRevision)>> {
+        let Ok(viewer) = pin_viewer() else {
+            return Ok(Vec::new());
+        };
         let conn = self.lock_conn().await?;
-        let mut rows = conn.prepare_cached(
-            "SELECT work_id, pin_id, revision FROM print_pins WHERE cut = ?1 ORDER BY pin_id DESC LIMIT 16"
-        ).await?.query(params![cut.as_str()]).await?;
+        let mut rows = conn
+            .prepare_cached(RECENT)
+            .await?
+            .query(params![viewer, cut.as_str()])
+            .await?;
         let mut result = Vec::new();
         while let Some(row) = rows.next().await? {
             result.push((
