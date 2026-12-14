@@ -3521,3 +3521,39 @@ test("grid poster load error resets state and schedules retry instead of locking
   clearTimeout(rec.retryTimer);
   rec.retryTimer = 0;
 });
+
+test("syncRadar forwards episode, state, confidence, found, and total badge fields to Zig core", async () => {
+  const { start, server, actions } = shell();
+  server.route = req => req.path === "radar" && response({
+    items: [{
+      media_id: "series:9",
+      mode: "copy",
+      summary: "2 of 6",
+      season: 2,
+      episode: 4,
+      state: "found",
+      confidence: "likely",
+      found: 2,
+      total: 6,
+      newly_ready: false,
+      revision: "rev-9",
+      evidence: "hidden",
+    }],
+  });
+  await start();
+  const radarReply = actions().find(a => a.action === "radar" && a.ok);
+  assert.ok(radarReply);
+  assert.deepEqual(radarReply.items[0], {
+    media_id: "series:9",
+    mode: "copy",
+    summary: "2 of 6",
+    newly_ready: false,
+    season: 2,
+    episode: 4,
+    state: "found",
+    confidence: "likely",
+    found: 2,
+    total: 6,
+    revision: "rev-9",
+  });
+});

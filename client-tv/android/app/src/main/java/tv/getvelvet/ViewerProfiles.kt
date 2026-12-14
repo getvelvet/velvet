@@ -256,15 +256,30 @@ internal object ReleaseRadar {
             val mode = requireNotNull(item.opt("mode") as? String)
             val summary = item.opt("summary") as? String ?: ""
             val season = item.intOrNull("season")
+            val episode = item.intOrNull("episode")
+            val state = item.opt("state") as? String
+            val confidence = item.opt("confidence") as? String
+            val found = item.intOrNull("found")
+            val total = item.intOrNull("total")
             require(id.toByteArray().size in 1..256 && mode in modes && summary.toByteArray().size <= 320)
             require(season == null || season in 0..65535)
+            require(episode == null || episode in 0..65535)
+            require(state == null || state.toByteArray().size <= 16)
+            require(confidence == null || confidence.toByteArray().size <= 16)
+            require(found == null || found in 0..65535)
+            require(total == null || total in 0..65535)
             rows.put(
                 JSONObject().put("media_id", id)
                     .put("mode", mode)
                     .put("summary", summary)
                     .put("newly_ready", item.optBoolean("newly_ready", false))
                     .putOpt("revision", item.opt("revision") as? String)
-                    .put("season", season),
+                    .put("season", season)
+                    .putOpt("episode", episode)
+                    .putOpt("state", state)
+                    .putOpt("confidence", confidence)
+                    .putOpt("found", found)
+                    .putOpt("total", total),
             )
         }
         return result(mutation, rows)

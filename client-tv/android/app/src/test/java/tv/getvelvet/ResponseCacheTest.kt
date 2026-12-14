@@ -69,11 +69,15 @@ class ResponseCacheTest {
     }
 
     @Test
-    fun historyFeedsNeverReceiveACacheKey() {
+    fun livePersonalFeedsNeverReceiveACacheKey() {
         assertEquals("feed:popular_movies", ResponseCache.feedCacheKey("popular_movies", page = 1, append = false))
         assertNull(ResponseCache.feedCacheKey("popular_movies", page = 2, append = false))
         assertNull(ResponseCache.feedCacheKey("popular_movies", page = 1, append = true))
-        for (feed in listOf("history_movies", "history_tv", "history_anime")) {
+        for (feed in listOf(
+            "history_movies", "history_tv", "history_anime",
+            "saved_all", "saved_movies", "saved_tv", "saved_anime",
+            "radar_all", "radar_movies", "radar_tv", "radar_anime",
+        )) {
             assertNull(feed, ResponseCache.feedCacheKey(feed, page = 1, append = false))
         }
     }

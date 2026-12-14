@@ -5807,7 +5807,8 @@
   }
 
   function removeFromSavedFeed(matches) {
-    if (!browse.feed?.startsWith("saved_")) return;
+    const isRadar = browse.feed?.startsWith("radar_");
+    if (!browse.feed?.startsWith("saved_") && !isRadar) return;
     // The page being fetched may still contain this work, including under
     // another alias. Keep unrelated tiles and the current pagination intact.
     browse.savedRemovals?.push(matches);
@@ -5820,7 +5821,10 @@
       }
     }
     if (removed && !grid.children.length) {
-      setText($("browse-status"), "Nothing saved here yet. Tap Save on any title to keep it here.");
+      setText(
+        $("browse-status"),
+        isRadar ? "Nothing waiting on Release Radar." : "Nothing saved here yet. Tap Save on any title to keep it here.",
+      );
     }
   }
 
@@ -7474,7 +7478,7 @@
     const abort = new AbortController();
     browse.abort = abort;
     const gen = ++browse.gen;
-    const removed = feed.startsWith("saved_") ? [] : null;
+    const removed = (feed.startsWith("saved_") || feed.startsWith("radar_")) ? [] : null;
     browse.savedRemovals = removed;
     const page = append ? browse.page + 1 : 1;
     browse.feed = feed;

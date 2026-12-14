@@ -489,3 +489,69 @@ test "Newly Ready leaves movie resume, normal shelves and Continue Watching Up N
     try expectCommand(&app, null);
     try t.expectEqual(2, app.focusedEpisode().?.episode);
 }
+
+test "Continue Watching S1 card does not hijack or dismiss a graduated S2 arrival" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[{"id":"household","name":"Everyone"}]}
+    );
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"items":[{"media_id":"series:7","mode":"season","season":2,"revision":"rev-s2","newly_ready":true}]}
+    );
+    try app.setHomeJson(
+        \\{"rails":[{"id":"continue_tv","section":"tv","card_style":"landscape","items":[{"id":"series:7","kind":"series","title":"Night",
+        \\"up_next":{"season":1,"episode":2},"progress":{"season":1,"episode":2,"position_secs":450,"percent":45}}]}]}
+    );
+    // Open Series Detail from the Continue Watching S1E2 item while S2 has graduated.
+    app.openSeries(&app.home.?.rails[0].items[0], .browse);
+    while (app.popCommand()) |cmd| {
+        defer app.allocator.free(cmd);
+        // Must NEVER silently dismiss S2 when opening S1 from Continue Watching.
+        try t.expect(std.mem.find(u8, cmd, "\"mode\":\"dismiss\"") == null);
+    }
+    try t.expect(!app.series.item.?.newly_ready_episode);
+    try t.expect(app.household.arrivalFor("series:7") != null);
+}
+
+test "Unsaving splices from radar feeds and toggling Wrestling keeps Radar tab coherent" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[{"id":"household","name":"Everyone"}]}
+    );
+    // Open Saved -> Radar (index 4 without Wrestling).
+    press(&app, &.{ .left, .down, .down, .down, .select });
+    app.setTopTabIndex(4);
+    try t.expect(app.isSavedRadarTab());
+    try app.setFeedJson(
+        \\{"feed":"radar_all","title":"Radar","section":"saved","page":1,"has_more":false,
+        \\"items":[{"id":"movie:99","kind":"movie","title":"Waiting Film","saved":true}]}
+    , false);
+    try t.expectEqual(@as(usize, 1), app.feed.?.items.len);
+    // Unsaving removes the tile immediately from radar_all.
+    try app.setHistoryActionJson(
+        \\{"action":"external_saved","ok":true,"media_id":"movie:99","saved":false}
+    );
+    try t.expectEqual(@as(usize, 0), app.feed.?.items.len);
+
+    // Enabling Wrestling while on Radar shifts saved_tab_idx 4 -> 5 and stays on Radar.
+    app.setWrestlingEnabled(true, false);
+    try t.expectEqual(@as(usize, 5), app.saved_tab_idx);
+    try t.expect(app.isSavedRadarTab());
+
+    // Disabling Wrestling while on Radar shifts saved_tab_idx 5 -> 4 and stays on Radar.
+    app.setWrestlingEnabled(false, false);
+    try t.expectEqual(@as(usize, 4), app.saved_tab_idx);
+    try t.expect(app.isSavedRadarTab());
+
+    // Enabling Wrestling, moving to Wrestling (tab 4), then disabling Wrestling resets to All (tab 0).
+    app.setWrestlingEnabled(true, false);
+    app.setTopTabIndex(4);
+    try t.expect(!app.isSavedRadarTab());
+    while (app.popCommand()) |cmd| app.allocator.free(cmd);
+    app.setWrestlingEnabled(false, false);
+    try t.expectEqual(@as(usize, 0), app.saved_tab_idx);
+    try t.expect(!app.isSavedRadarTab());
+    try expectCommand(&app, "\"feed\":\"saved_all\"");
+}

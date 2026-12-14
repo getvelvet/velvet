@@ -4350,6 +4350,7 @@ test("Saved Radar shelf exposes media sub-filters and opening a graduated title 
   assert.equal(node("radar-summary").textContent, "Likely match");
   const savedCallsBeforeClose = sent("/feed/saved_all").length;
   node("title-sheet").close();
+  await new Promise((resolve) => setTimeout(resolve, 15));
   await settle();
   assert.equal(sent("/feed/saved_all").length, savedCallsBeforeClose + 1);
   // Selecting Radar reveals the secondary filter chips (All · Movies · Series · Anime) and dims waiting tiles.
@@ -10605,4 +10606,37 @@ test("Interface Lineage sweep: one-felt discipline, edge-to-edge pad, precision 
   toggle.dispatch("click");
   assert.equal(row.dataset.expanded, "false");
   assert.equal(toggle.getAttribute("aria-expanded"), "false");
+});
+
+test("unsaving a title while viewing a radar_* feed removes the tile immediately", async () => {
+  const { remote, connect, node } = profileFixture({
+    "GET /api/v1/radar": () => [200, {
+      items: [{
+        media_id: MATRIX.id,
+        kind: "movie",
+        title: MATRIX.title,
+        mode: "copy",
+        state: "waiting",
+        confidence: "none",
+        newly_ready: false,
+        revision: "rev-w1",
+        summary: "Waiting",
+      }],
+    }],
+    "GET /api/v1/feed/radar_all": () => [200, {
+      feed: "radar_all",
+      page: 1,
+      has_more: false,
+      items: [{ ...MATRIX, saved: true }],
+    }],
+  });
+  await connect(ALEX_AUDIENCE);
+  remote.api.setMode("browse");
+  await remote.api.loadFeed("radar_all");
+  await settle();
+  assert.deepEqual(node("browse-grid").children.map((li) => li.dataset.id), [MATRIX.id]);
+
+  remote.socket.receive({ type: "saved_changed", viewer_id: ALEX.id, media_id: MATRIX.id, saved: false });
+  assert.deepEqual(node("browse-grid").children.map((li) => li.dataset.id), []);
+  assert.equal(node("browse-status").textContent, "Nothing waiting on Release Radar.");
 });

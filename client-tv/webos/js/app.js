@@ -1000,6 +1000,11 @@
         reply.items = items.map(function (item) {
           var row = { media_id: item.media_id, mode: item.mode, summary: item.summary, newly_ready: !!item.newly_ready };
           if (item.season != null) row.season = item.season;
+          if (item.episode != null) row.episode = item.episode;
+          if (typeof item.state === "string") row.state = item.state;
+          if (typeof item.confidence === "string") row.confidence = item.confidence;
+          if (typeof item.found === "number") row.found = item.found;
+          if (typeof item.total === "number") row.total = item.total;
           if (typeof item.revision === "string") row.revision = item.revision;
           return row;
         });

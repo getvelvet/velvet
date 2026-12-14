@@ -2181,14 +2181,31 @@ pub const AppState = struct {
         self.snapGridScroll(); // dataset replaced: never animate from a deep scroll into a short grid
     }
 
+    fn matchesArrivalUpNext(arrival: *const personal.RadarItem, next: types.UpNextRef) bool {
+        if (arrival.season) |sn| {
+            if (next.season != sn) return false;
+        }
+        if (arrival.episode) |ep| {
+            if (next.episode != ep) return false;
+        }
+        return true;
+    }
+
     fn syncSavedArrivalFlags(self: *AppState) void {
         const feed = if (self.feed) |*f| f else return;
         if (!std.mem.startsWith(u8, feed.id, "saved_")) return;
         for (feed.items) |*item| {
-            const is_arrival = item.isEpisodic() and item.up_next != null and self.household.arrivalFor(item.id) != null;
+            if (!item.isEpisodic()) continue;
+            const arrival = self.household.arrivalFor(item.id) orelse {
+                item.newly_ready_episode = false;
+                continue;
+            };
+            const is_arrival = if (item.up_next) |next| matchesArrivalUpNext(arrival, next) else false;
             if (is_arrival) {
                 item.newly_ready_episode = true;
                 item.setProgress(item.progress);
+            } else {
+                item.newly_ready_episode = false;
             }
         }
     }
@@ -5501,16 +5518,22 @@ pub const AppState = struct {
         const before = self.drawerSections();
         const on_profiles = self.household.available() and self.drawer_idx == before.len;
         const highlighted = before[@min(self.drawer_idx, before.len - 1)];
+        const was_radar = self.isSavedRadarTab();
+        const was_wrestling = self.section == .saved and self.wrestling_enabled and self.saved_tab_idx == 4;
         self.wrestling_enabled = enabled;
         if (changed and !enabled and self.section == .wrestling) {
             self.changeSection(.movies);
             if (self.drawer.open) self.focus_zone = .drawer else self.focus_zone = self.sectionHomeZone();
         }
-        if (changed and !enabled and self.section == .saved and self.saved_tab_idx >= self.topTabCount()) {
-            self.saved_tab_idx = 0;
-        self.radar_filter_idx = 0;
-        self.acknowledged_arrival = null;
-            self.requestFeed(1, false);
+        if (changed and self.section == .saved) {
+            if (was_radar) {
+                self.saved_tab_idx = self.savedRadarTabIndex() orelse 0;
+            } else if ((!enabled and was_wrestling) or self.saved_tab_idx >= self.topTabCount()) {
+                self.saved_tab_idx = 0;
+                self.radar_filter_idx = 0;
+                self.acknowledged_arrival = null;
+                self.requestFeed(1, false);
+            }
         }
         if (self.drawer.open) {
             const keep: types.Section = if (!enabled and highlighted == .wrestling) .movies else highlighted;
@@ -6790,6 +6813,24 @@ pub const AppState = struct {
         return self.household.radarFor(item.id);
     }
 
+    fn resolveOpenedArrival(self: *AppState, copy: *types.MediaItem, return_mode: types.ScreenMode) void {
+        const arrival = self.household.arrivalFor(copy.id) orelse return;
+        if (copy.isEpisodic()) {
+            if (!copy.newly_ready_episode) {
+                if (copy.up_next) |next| {
+                    if (arrival.season != null and matchesArrivalUpNext(arrival, next)) {
+                        copy.newly_ready_episode = true;
+                    }
+                }
+            }
+            if (return_mode == .browse and copy.newly_ready_episode) {
+                self.acknowledgeArrivalOnOpen(copy);
+            }
+        } else if (return_mode == .browse) {
+            self.acknowledgeArrivalOnOpen(copy);
+        }
+    }
+
     fn openDetailEx(
         self: *AppState,
         item: *const types.MediaItem,
@@ -6798,10 +6839,7 @@ pub const AppState = struct {
     ) void {
         self.stopTrailerIfActive();
         var copy = item.clone(self.allocator) catch return;
-        if (copy.isEpisodic() and copy.up_next != null and self.household.arrivalFor(copy.id) != null) {
-            copy.newly_ready_episode = true;
-        }
-        if (return_mode == .browse) self.acknowledgeArrivalOnOpen(&copy);
+        self.resolveOpenedArrival(&copy, return_mode);
         if (self.detail_item) |*old| old.deinit(self.allocator);
         self.detail_item = copy;
         self.resetDetailHistory();
@@ -7836,7 +7874,9 @@ pub const AppState = struct {
     fn applyLocalSavedChange(self: *AppState, media_id: []const u8, saved: bool) void {
         self.mirrorTitleSaved(media_id, saved);
         if (self.feed) |*f| {
-            if (std.mem.startsWith(u8, f.id, "saved_")) {
+            const is_saved_feed = std.mem.startsWith(u8, f.id, "saved_");
+            const is_radar_feed = std.mem.startsWith(u8, f.id, "radar_");
+            if (is_saved_feed or is_radar_feed) {
                 if (!saved) {
                     const active_is_feed = self.activeRail() == @as(?*const types.HomeRail, f);
                     const old_count = self.gridCount();
@@ -7867,7 +7907,7 @@ pub const AppState = struct {
                             self.syncFocusTargets(false);
                         }
                     }
-                } else if (self.section == .saved) {
+                } else if (self.section == .saved and is_saved_feed) {
                     if (self.screen_mode == .detail or self.screen_mode == .series_detail) {
                         self.saved_needs_refresh_on_detail_close = true;
                     } else {
@@ -8207,10 +8247,7 @@ pub const AppState = struct {
     pub fn openSeries(self: *AppState, item: *const types.MediaItem, return_mode: types.ScreenMode) void {
         self.stopTrailerIfActive();
         var copy = item.clone(self.allocator) catch return;
-        if (copy.isEpisodic() and copy.up_next != null and self.household.arrivalFor(copy.id) != null) {
-            copy.newly_ready_episode = true;
-        }
-        if (return_mode == .browse) self.acknowledgeArrivalOnOpen(&copy);
+        self.resolveOpenedArrival(&copy, return_mode);
         self.series.clear(self.allocator);
         self.series.item = copy;
         const is_native_work = isNativeWorkId(item.id);

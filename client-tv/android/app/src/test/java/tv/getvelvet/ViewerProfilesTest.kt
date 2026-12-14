@@ -190,6 +190,16 @@ class ViewerProfilesTest {
         assertTrue(item.getBoolean("newly_ready"))
         assertEquals("Ready", item.getString("summary"))
         assertEquals(2, item.getInt("season"))
+
+        val detailed = JSONObject(ReleaseRadar.parse(
+            """{"items":[{"media_id":"series:9","mode":"copy","summary":"2 of 6","season":2,"episode":4,"state":"found","confidence":"likely","found":2,"total":6,"newly_ready":false,"evidence":"hidden"}]}""",
+        )).getJSONArray("items").getJSONObject(0)
+        assertFalse(detailed.has("evidence"))
+        assertEquals(4, detailed.getInt("episode"))
+        assertEquals("found", detailed.getString("state"))
+        assertEquals("likely", detailed.getString("confidence"))
+        assertEquals(2, detailed.getInt("found"))
+        assertEquals(6, detailed.getInt("total"))
     }
 
     @Test
