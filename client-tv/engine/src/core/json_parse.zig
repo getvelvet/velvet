@@ -220,7 +220,7 @@ pub fn parseHistoryAction(a: Allocator, bytes: []const u8) !types.HistoryActionP
     var action: ?types.HistoryActionKind = null;
     var obj = Object{};
     defer obj.deinit(a);
-    const Key = enum { action, ok, media_id, removal_id, removed_rows, restored_rows, latest_progress, watched, saved, scope, season, episode, profiles, items, active_id, mode, reset, confirm_stop };
+    const Key = enum { action, ok, media_id, removal_id, removed_rows, restored_rows, latest_progress, watched, saved, scope, season, episode, profiles, items, active_id, mode, reset, confirm_stop, parental_pin_configured, parental_pin_length, active_restricted, pin_error, retry_after, attempts_left, pin_length };
     while (try r.field(Key, &obj)) |key| switch (key) {
         .action => action = try optTag(&r, types.HistoryActionKind, types.HistoryActionKind.fromStr),
         .profiles => try out.household.readProfiles(&r),
@@ -229,6 +229,13 @@ pub fn parseHistoryAction(a: Allocator, bytes: []const u8) !types.HistoryActionP
         .mode => out.household.mode = try @import("household.zig").Mode.read(&r),
         .reset => out.household.reset = try r.boolean() orelse false,
         .confirm_stop => out.household.confirm_stop = try r.boolean() orelse false,
+        .parental_pin_configured => out.household.parental_pin_configured = try r.boolean() orelse false,
+        .parental_pin_length => out.household.parental_pin_length = @import("household.zig").pinLength(try r.uint(u8, 255) orelse 4),
+        .active_restricted => out.household.active_restricted = try r.boolean() orelse false,
+        .pin_error => out.household.pin_error = try @import("household.zig").PinError.read(&r),
+        .retry_after => out.household.retry_after = try r.uint(u32, std.math.maxInt(u32)),
+        .attempts_left => out.household.attempts_left = try r.uint(u8, 255),
+        .pin_length => out.household.pin_length = if (try r.uint(u8, 255)) |n| @import("household.zig").pinLength(n) else null,
         .ok => out.ok = (try r.boolean()) orelse false,
         .media_id => out.media_id = try r.string(),
         .removal_id => out.removal_id = try r.optString(),

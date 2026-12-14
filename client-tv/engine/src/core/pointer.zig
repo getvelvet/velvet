@@ -10,6 +10,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const state_mod = @import("state.zig");
 const AppState = state_mod.AppState;
+const keypad = @import("household.zig");
 
 pub const PointerKind = enum(u32) {
     hover = 0,
@@ -114,6 +115,15 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
     s.focus_from_pointer = true;
     switch (zone) {
         .household => {
+            if (s.household.menu == .pin) {
+                // The keypad is a fixed 13-key grid with no scrolling window.
+                // A lockout leaves only Cancel reachable.
+                const h = &s.household;
+                if (h.pending or index >= keypad.PIN_KEYS or (h.locked() and index != keypad.PIN_CANCEL)) return false;
+                s.focus_zone = .household;
+                h.index = index;
+                return true;
+            }
             if (s.household.pending or index < s.household.windowStart() or index >= s.household.windowEnd()) return false;
             s.focus_zone = .household;
             s.household.focus(index);

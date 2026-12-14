@@ -503,3 +503,60 @@ test "season run stays between the scroll viewport and the delayed Print with a 
     try expectEqual(first.y, last.y);
     try expectEqual(detail.y, (try pickerTextBounds(cpu, "720p · SDR")).y);
 }
+
+test "PIN keypad lays out 13 keys inside the modal, reports counts, and never labels a typed digit" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    app.setReducedMotion(true);
+    try app.setHomeJson(movie_home);
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[
+        \\{"id":"household","name":"Everyone"},
+        \\{"id":"profile:dad","name":"Dad","color":"rust","pin_required":true,"pin_length":4},
+        \\{"id":"profile:kid","name":"Robin","color":"teal","is_kids":true}]}
+    );
+    app.openDrawer();
+    for (0..app.drawerSections().len) |_| app.onDpad(.down);
+    app.onDpad(.select);
+    try settle(cpu);
+    try expectEqualStrings("PIN required", (try node(cpu, "household.profiles.1")).value);
+    try expectEqualStrings("Kids", (try node(cpu, "household.profiles.2")).value);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try settle(cpu);
+    try expectEqual(core.household.Menu.pin, app.household.menu);
+    const dialog = try node(cpu, "household.menu");
+    try expect(dialog.modal and dialog.visible);
+    try expectEqualStrings("Enter PIN for Dad", dialog.label);
+    try expectEqualStrings("0 of 4 digits entered", dialog.value);
+    try expectEqualStrings("household.pin.4", cpu.driver.semantics().publicFocusId() orelse return error.MissingFocus);
+    var buf: [32]u8 = undefined;
+    for (0..core.household.PIN_KEYS) |i| {
+        const key = try node(cpu, try std.fmt.bufPrint(&buf, "household.pin.{d}", .{i}));
+        try expect(key.visible and !key.clipped and !key.occluded);
+        try expectEqualStrings(core.household.pinKeyName(i), key.label);
+    }
+    try expect((try node(cpu, "household.pin.11")).disabled); // ✓ waits for four digits.
+    const cancel = try node(cpu, "household.pin.12");
+    const zero = try node(cpu, "household.pin.10");
+    try expect(cancel.bounds.y > zero.bounds.y and cancel.bounds.w > zero.bounds.w * 2);
+
+    app.onDpad(.digit_8);
+    app.onDpad(.digit_6);
+    try settle(cpu);
+    const dots = try node(cpu, "household.pin.dots");
+    try expectEqualStrings("2 of 4 digits entered", dots.value);
+    try expectEqualStrings("2 of 4 digits entered", (try node(cpu, "household.menu")).value);
+    for (cpu.driver.semantics().nodes.items) |n| {
+        try expect(std.mem.find(u8, n.label, "86") == null and std.mem.find(u8, n.value, "86") == null);
+    }
+    app.onDpad(.back);
+    app.onDpad(.back);
+    app.onDpad(.back);
+    try settle(cpu);
+    try expect(!app.household.open());
+    try expect(app.household.pin_len == 0 and std.mem.allEqual(u8, &app.household.pin, 0));
+}

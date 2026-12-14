@@ -883,6 +883,15 @@ pub const ICON_FRAG_SRC =
     \\        float box = sdBox(p, vec2(0.48, 0.70), 0.10);
     \\        float notch = dot(vec2(abs(p.x), p.y - 0.26), normalize(vec2(-0.92, 1.0)));
     \\        d = max(box, notch);
+    \\    } else if (uIcon == 27) {
+    \\        // Lock: solid rounded body with a keyhole, under an open-bottomed shackle
+    \\        float body = sdBox(p - vec2(0.0, 0.26), vec2(0.58, 0.44), 0.12);
+    \\        float hole = length(p - vec2(0.0, 0.18)) - 0.11;
+    \\        float slot = sdSeg(p, vec2(0.0, 0.18), vec2(0.0, 0.42)) - 0.05;
+    \\        body = max(body, -min(hole, slot));
+    \\        vec2 q = p - vec2(0.0, -0.28);
+    \\        float arc = (q.y <= 0.0) ? abs(length(q) - 0.36) : abs(abs(q.x) - 0.36) + max(q.y - 0.12, 0.0);
+    \\        d = min(body, arc - 0.085);
     \\    } else {
     \\        // Sources: 3 stacked horizontal layers
     \\        float l1 = sdBox(p - vec2(0.0, -0.46), vec2(0.68, 0.12), 0.06);

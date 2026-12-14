@@ -228,6 +228,9 @@ pub const WasmCore = struct {
         self.tick_accum += safe_dt;
         var mask = self.dirty_mask;
         if (self.tick_accum >= self.refresh_interval) mask = ALL_REGIONS;
+        // The lockout countdown and "Checking…" change without input. Overlay
+        // bytes are compared before a revision bump, so this stays cheap.
+        if (self.state.household.menu == .pin) mask |= fb.Region.overlays.bit();
         var rev_bumped = false;
         if (mask != 0) {
             if (mask == ALL_REGIONS) self.tick_accum = 0.0;
@@ -262,7 +265,10 @@ pub const WasmCore = struct {
         self.cmd_buf.clearRetainingCapacity();
         self.cmd_buf.appendNTimes(self.allocator, 0, 4) catch return &snap.EMPTY_HEADER;
         while (self.state.popCommand()) |cmd| {
-            defer self.allocator.free(cmd);
+            defer {
+                std.crypto.secureZero(u8, cmd);
+                self.allocator.free(cmd);
+            }
             self.cmd_buf.ensureUnusedCapacity(self.allocator, cmd.len + 1) catch break;
             self.cmd_buf.appendSliceAssumeCapacity(cmd);
             self.cmd_buf.appendAssumeCapacity(0);

@@ -135,3 +135,105 @@ for (const journey of recordings.journeys) {
     }
   });
 }
+
+// PIN keypad on the shipped Wasm core: physical digit codes, grid moves, Back,
+// auto-submit, and a snapshot that carries counts but never digits.
+test("D-pad oracle · PIN keypad (digits 12..21, grid, Back, auto-submit, lockout)", async () => {
+  const host = new coreHost.CoreHost(ABI, { nowUnix: () => 1700000000, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(wasm, 1);
+  const household = ABI.FocusZone.household;
+  const profiles = {
+    action: "profiles", ok: true, active_id: "household", parental_pin_configured: true, parental_pin_length: 6,
+    profiles: [
+      { id: "household", name: "Everyone" },
+      { id: "profile:dad", name: "Dad", color: "rust", pin_required: true, pin_length: 4 },
+      { id: "profile:robin", name: "Robin", color: "teal", is_kids: true, restricted: true },
+    ],
+  };
+  assert.equal(host.feed(ABI.FeedKind.history_action, JSON.stringify(profiles), 0), 0);
+  host.tick(1 / 60);
+  // Digits are inert while browsing.
+  for (let d = 0; d <= 9; d++) host.dpad(ABI.DpadAction["digit_" + d], false);
+  host.tick(1 / 60);
+  assert.deepEqual(host.drainCommands(), []);
+  assert.equal(host.readSnapshot(allRegions).overlays.pin, null);
+
+  // Open Watching from the drawer, then pick Dad.
+  host.dpad(ABI.DpadAction.up, false);
+  host.dpad(ABI.DpadAction.left, false);
+  host.tick(1 / 60);
+  const chrome = host.readSnapshot(allRegions).chrome;
+  assert.equal(chrome.drawer_open, true);
+  const watching = chrome.drawer_items.findIndex(item => /^Watching/.test(item.label));
+  assert.ok(watching >= 0);
+  assert.ok(host.pointer(1, ABI.FocusZone.drawer, watching));
+  host.tick(1 / 60);
+  const rows = host.readSnapshot(allRegions).overlays.choice.rows;
+  assert.equal(rows[1].locked, true);
+  assert.equal(rows[2].kids, true);
+  assert.equal(rows[0].locked, undefined);
+  host.dpad(ABI.DpadAction.down, false);
+  host.dpad(ABI.DpadAction.select, false);
+  host.tick(1 / 60);
+  assert.equal(host.u32("focus_zone"), household);
+  let { overlays } = host.readSnapshot(allRegions);
+  assert.equal(overlays.choice, null);
+  assert.deepEqual(
+    { title: overlays.pin.title, color: overlays.pin.color, need: overlays.pin.need, entered: overlays.pin.entered, focused: overlays.pin.focused },
+    { title: "Enter PIN for Dad", color: "rust", need: 4, entered: 0, focused: 4 },
+  );
+  assert.deepEqual(host.drainCommands(), []);
+
+  const steps = [
+    ["digit_2", 1, 4], ["up", 1, 1], ["left", 1, 0], ["select", 2, 0], ["back", 1, 0],
+    ["down", 1, 3], ["down", 1, 6], ["down", 1, 9], ["down", 1, 12], ["up", 1, 10], ["select", 2, 10], ["digit_6", 3, 10],
+  ];
+  for (const [key, entered, focused] of steps) {
+    host.dpad(ABI.DpadAction[key], false);
+    host.tick(1 / 60);
+    const pin = host.readSnapshot(allRegions).overlays.pin;
+    assert.deepEqual([key, pin.entered, pin.focused], [key, entered, focused]);
+  }
+  host.dpad(ABI.DpadAction.digit_9, true); // Repeats never type.
+  host.tick(1 / 60);
+  assert.equal(host.readSnapshot(allRegions).overlays.pin.entered, 3);
+  host.dpad(ABI.DpadAction.digit_9, false);
+  host.tick(1 / 60);
+  assert.deepEqual(host.drainCommands(), [{
+    cmd: "select_profile", profile_id: "profile:dad", expected_profile_id: "household", stop_playback: false, pin: "2069",
+  }]);
+  const checking = host.readSnapshot(allRegions);
+  assert.equal(checking.overlays.pin.pending, true);
+  assert.equal(checking.overlays.pin.entered, 4);
+  assert.ok(!JSON.stringify(checking).includes("2069"));
+
+  host.feed(ABI.FeedKind.history_action, JSON.stringify({ action: "profiles", ok: false, pin_error: "invalid", attempts_left: 1 }), 0);
+  host.tick(1 / 60);
+  overlays = host.readSnapshot(allRegions).overlays;
+  assert.equal(overlays.pin.error, "invalid");
+  assert.equal(overlays.pin.error_text, "That PIN didn’t match. 1 try left.");
+  assert.equal(overlays.pin.entered, 0);
+
+  for (const d of [1, 1, 1, 1]) host.dpad(ABI.DpadAction["digit_" + d], false);
+  host.tick(1 / 60);
+  assert.equal(host.drainCommands()[0].pin, "1111");
+  host.feed(ABI.FeedKind.history_action, JSON.stringify({ action: "profiles", ok: false, pin_error: "locked", retry_after: 2 }), 0);
+  host.tick(1 / 60);
+  overlays = host.readSnapshot(allRegions).overlays;
+  assert.equal(overlays.pin.error, "locked");
+  assert.equal(overlays.pin.cooldown_s, 2);
+  assert.equal(overlays.pin.focused, 12);
+  host.dpad(ABI.DpadAction.up, false);
+  host.dpad(ABI.DpadAction.digit_4, false);
+  assert.equal(host.pointer(0, household, 4), false);
+  host.tick(1 / 60);
+  assert.deepEqual([host.readSnapshot(allRegions).overlays.pin.focused, host.readSnapshot(allRegions).overlays.pin.entered], [12, 0]);
+  for (let i = 0; i < 9; i++) host.tick(0.25);
+  overlays = host.readSnapshot(allRegions).overlays;
+  assert.equal(overlays.pin.cooldown_s, 0);
+  assert.equal(overlays.pin.error, null);
+  host.dpad(ABI.DpadAction.back, false); // Nothing typed: Back closes.
+  host.tick(1 / 60);
+  assert.equal(host.readSnapshot(allRegions).overlays.pin, null);
+  assert.deepEqual(host.drainCommands(), []);
+});

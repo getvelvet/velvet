@@ -3362,6 +3362,7 @@ pub const VelvetUi = struct {
     // =========================================================================
     fn buildHouseholdMenu(self: *VelvetUi, app: *const core.AppState) void {
         const h = &app.household;
+        if (h.menu == .pin) return self.buildPinModal(app);
         const rows = h.windowEnd() - h.windowStart();
         // Keep room for qualifications at the end of a longer Radar summary.
         const summary = h.subtitle();
@@ -3408,7 +3409,13 @@ pub const VelvetUi = struct {
                     .id = self.fmt("household.{s}.{d}", .{ @tagName(h.menu), i }),
                     .role = .list_item,
                     .label = row.label,
-                    .value = if (row.selected) "Selected" else "",
+                    .value = if (row.locked and row.kids)
+                        (if (row.selected) "Selected · Kids · PIN required" else "Kids · PIN required")
+                    else if (row.locked)
+                        (if (row.selected) "Selected · PIN required" else "PIN required")
+                    else if (row.kids)
+                        (if (row.selected) "Selected · Kids" else "Kids")
+                    else if (row.selected) "Selected" else "",
                     .focused = focused,
                     .actions = activate,
                 }) else .{},
@@ -3432,7 +3439,9 @@ pub const VelvetUi = struct {
                 } } });
             }
             text(fit.s, font, fit.size, theme.COLOR_INK, 34);
+            if (row.kids) kidsPill(row.color);
             growX();
+            if (row.locked) self.icon(.lock, 20, theme.norm(theme.COLOR_STONE));
             if (row.selected) self.icon(.check, 22, theme.norm(theme.COLOR_LAMP));
             close();
             space(1, 10);
@@ -3446,6 +3455,155 @@ pub const VelvetUi = struct {
         }
         close();
         close();
+        close();
+    }
+
+    /// A quiet "Kids" plate tinted with the row's own dye.
+    fn kidsPill(dye: ?core.DyeId) void {
+        const tint = if (dye) |d| theme.rgbColor(core.DyeColors.fromId(d).with, 96) else theme.COLOR_PLATE;
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(32) },
+                .padding = .{ .left = 12, .right = 12 },
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .backgroundColor = tint,
+            .cornerRadius = clay_wrap.cornerRadius(16),
+        });
+        text("Kids", theme.FONT_REGULAR, theme.SIZE_HINT, theme.withAlpha(theme.COLOR_INK, 220), 30);
+        close();
+    }
+
+    // PIN keypad: masked dots, a 3×4 grid, and a full-width Cancel. The digits
+    // themselves never reach text, semantics, or snapshots.
+    fn buildPinModal(self: *VelvetUi, app: *const core.AppState) void {
+        const h = &app.household;
+        const target = h.pinTarget();
+        var title_buf: [200]u8 = undefined;
+        const title = self.fmt("{s}", .{h.pinTitle(&title_buf)});
+        var status_buf: [96]u8 = undefined;
+        const st = h.pinStatus(&status_buf);
+        const status = self.fmt("{s}", .{st.text});
+        const entered = h.pinEntered();
+        const progress = self.fmt("{d} of {d} digits entered", .{ entered, h.pin_need });
+        const key_w: f32 = 200;
+        const key_h: f32 = 80;
+        const gap: f32 = 16;
+        const grid_w = key_w * 3 + gap * 2;
+        open(.{
+            .id = if (self.observing()) self.semanticId(.{
+                .id = "household.menu",
+                .role = .dialog,
+                .label = title,
+                .value = progress,
+                .modal = true,
+            }) else .{},
+            .layout = .{
+                .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT),
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .backgroundColor = theme.rgba(10, 9, 8, 205),
+            .floating = rootFloat(0, 0, 85),
+        });
+        open(.{
+            .layout = .{
+                .sizing = fixed(840, 34 + 50 + 8 + 30 + 28 + 22 + 30 + key_h * 4 + gap * 3 + gap + 72 + 18 + 32 + 30),
+                .padding = .{ .left = 40, .right = 40, .top = 34, .bottom = 30 },
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .backgroundColor = theme.rgba(24, 19, 16, 252),
+            .cornerRadius = clay_wrap.cornerRadius(20),
+            .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 36), .width = clay_wrap.borderAll(1) },
+        });
+        open(.{ .layout = .{ .sizing = fixed(760, 50), .childGap = 16, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+        if (target) |p| {
+            const colors = core.DyeColors.fromId(p.color);
+            self.customBox(32, 32, .{ .kind = .brand_swatch, .payload = .{ .brand_swatch = .{
+                .with_col = theme.rgbNorm(colors.against, 1.0),
+                .sheen_col = theme.rgbNorm(colors.sheen, 1.0),
+                .alpha = 1.0,
+            } } });
+        }
+        const fit = self.fitText(title, theme.FONT_SERIF, theme.SIZE_SEASON, theme.SIZE_BUTTON, 700);
+        text(fit.s, theme.FONT_SERIF, fit.size, theme.COLOR_INK, 50);
+        close();
+        space(1, 8);
+        open(.{ .layout = .{ .sizing = fixed(760, 30) } });
+        const tone = switch (st.tone) {
+            .hint => theme.COLOR_STONE,
+            .err => theme.COLOR_ERROR,
+            .warn => theme.COLOR_WARN,
+        };
+        text(status, theme.FONT_REGULAR, theme.SIZE_BODY, tone, 30);
+        close();
+        space(1, 28);
+        // Masked dots: hairline rings, filled with ivory as digits arrive.
+        open(.{
+            .id = if (self.observing()) self.semanticId(.{
+                .id = "household.pin.dots",
+                .role = .input,
+                .label = "PIN",
+                .value = progress,
+            }) else .{},
+            .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(22) }, .childGap = 20, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT },
+        });
+        for (0..h.pin_need) |i| {
+            const filled = i < entered;
+            open(.{
+                .layout = .{ .sizing = fixed(22, 22) },
+                .backgroundColor = if (filled) theme.COLOR_INK else theme.COLOR_TRANSPARENT,
+                .cornerRadius = clay_wrap.cornerRadius(11),
+                .border = if (filled) .{} else .{ .color = theme.COLOR_DIVIDER, .width = clay_wrap.borderAll(1) },
+            });
+            close();
+        }
+        close();
+        space(1, 30);
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFixed(grid_w), .height = clay_wrap.sizingFit() }, .childGap = @intFromFloat(gap), .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
+        for (0..4) |r| {
+            open(.{ .layout = .{ .sizing = fixed(grid_w, key_h), .childGap = @intFromFloat(gap), .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+            for (0..3) |c| self.pinKey(h, r * 3 + c, key_w, key_h);
+            close();
+        }
+        close();
+        space(1, gap);
+        self.pinKey(h, core.household.PIN_CANCEL, grid_w, 72);
+        space(1, 18);
+        open(.{ .layout = .{ .sizing = fixed(760, 32), .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER } } });
+        text(if (h.pin_len > 0) "OK Select  ·  Back Delete" else "OK Select  ·  Back Close", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 32);
+        close();
+        close();
+        close();
+    }
+
+    fn pinKey(self: *VelvetUi, h: *const core.household.Household, i: usize, w: f32, ht: f32) void {
+        const focused = i == h.index;
+        const enabled = h.pinKeyEnabled(i);
+        const ink = if (enabled) theme.COLOR_INK else theme.withAlpha(theme.COLOR_INK, 82);
+        open(.{
+            .id = if (self.observing()) self.semanticId(.{
+                .id = self.fmt("household.pin.{d}", .{i}),
+                .role = .button,
+                .label = core.household.pinKeyName(i),
+                .focused = focused,
+                .disabled = !enabled,
+                .actions = activate,
+            }) else .{},
+            .layout = .{
+                .sizing = fixed(w, ht),
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else if (enabled) theme.COLOR_BASALT else theme.withAlpha(theme.COLOR_BASALT, 120),
+            .cornerRadius = clay_wrap.cornerRadius(14),
+            .custom = .{ .customData = if (focused) self.focusedButtonPill(14, 16, 1.0) else null },
+        });
+        switch (i) {
+            core.household.PIN_DELETE => self.icon(.arrow_left, 26, theme.norm(ink)),
+            core.household.PIN_SUBMIT => self.icon(.check, 26, theme.norm(ink)),
+            core.household.PIN_CANCEL => text("Cancel", if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, ink, 34),
+            else => text(core.household.pinKeyLabel(i), theme.FONT_BOLD, theme.SIZE_SEASON, ink, 44),
+        }
         close();
     }
 

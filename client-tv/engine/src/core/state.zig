@@ -1359,7 +1359,10 @@ pub const AppState = struct {
         self.pairing.deinit(self.allocator);
         self.playback.clearTracks(self.allocator);
         self.playback_info.deinit(self.allocator);
-        for (self.commands.items) |cmd| self.allocator.free(cmd);
+        for (self.commands.items) |cmd| {
+            std.crypto.secureZero(u8, cmd);
+            self.allocator.free(cmd);
+        }
         self.commands.deinit(self.allocator);
     }
 
@@ -2776,7 +2779,10 @@ pub const AppState = struct {
         // The shell has already ended the previous viewer's session. Discard
         // even teardown commands from goHome: a fast Play can already belong
         // to the new viewer when the shell drains this frame.
-        for (self.commands.items) |cmd| self.allocator.free(cmd);
+        for (self.commands.items) |cmd| {
+            std.crypto.secureZero(u8, cmd);
+            self.allocator.free(cmd);
+        }
         self.commands.clearRetainingCapacity();
         self.playback_stop_pending = false;
         self.playback_stop_pending_secs = 0;
@@ -2832,8 +2838,9 @@ pub const AppState = struct {
         const h = &self.household;
         if (!ok) {
             if (data.reset) return self.resetViewer();
-            if (h.pending and (h.menu == .profiles or h.menu == .confirm)) {
+            if (h.pending and (h.menu == .profiles or h.menu == .confirm or h.menu == .pin)) {
                 h.pending = false;
+                if (data.pin_error) |err| return applyPinError(h, data, err);
                 if (data.confirm_stop) h.confirmSwitch() else h.failed = true;
             }
             return;
@@ -2849,7 +2856,7 @@ pub const AppState = struct {
             }
             if (std.mem.eql(u8, p.id.get(), data.active_id.get())) selected = i;
             if (h.menu == .profiles and std.mem.eql(u8, p.id.get(), h.profiles[h.index].id.get())) keep = i;
-            if (h.menu == .confirm and std.mem.eql(u8, p.id.get(), h.target.get())) keep = i;
+            if ((h.menu == .confirm or h.menu == .pin) and std.mem.eql(u8, p.id.get(), h.target.get())) keep = i;
         }
         const active = selected orelse return error.InvalidHouseholdValue;
         if (data.reset or !std.mem.eql(u8, h.activeId(), data.active_id.get())) self.resetViewer();
@@ -2857,10 +2864,41 @@ pub const AppState = struct {
         h.profiles = profiles;
         data.profiles = null;
         h.active = active;
-        if (h.menu == .profiles or h.menu == .confirm) {
+        h.parental_pin_configured = data.parental_pin_configured;
+        h.parental_pin_length = personal.pinLength(data.parental_pin_length);
+        h.active_restricted = data.active_restricted;
+        if (h.menu == .profiles or h.menu == .confirm or h.menu == .pin) {
             if (keep == null) {
                 self.closeHousehold();
             } else if (h.menu == .profiles) h.focus(keep.?);
+        }
+    }
+
+    /// A refused switch opens (or stays on) the PIN keypad for the same target.
+    /// Every outcome clears the typed digits.
+    fn applyPinError(h: *personal.Household, data: *const personal.Payload, err: personal.PinError) void {
+        if (h.menu != .pin) {
+            const stop = h.menu == .confirm;
+            const guess = if (h.indexOf(h.target.get())) |i| h.pinNeedFor(i) else null;
+            h.openPin(data.pin_length orelse guess orelse personal.PIN_MIN, stop);
+        } else {
+            h.wipePin();
+            h.failed = false;
+            if (data.pin_length) |n| h.pin_need = n;
+        }
+        h.pin_sent = 0;
+        switch (err) {
+            .required => {},
+            .invalid => {
+                h.pin_error = .invalid;
+                h.attempts_left = data.attempts_left;
+            },
+            .locked => {
+                h.pin_error = .locked;
+                h.attempts_left = data.attempts_left;
+                h.cooldown = @floatFromInt(@max(1, data.retry_after orelse personal.PIN_DEFAULT_COOLDOWN));
+                h.index = personal.PIN_CANCEL;
+            },
         }
     }
 
@@ -4904,6 +4942,8 @@ pub const AppState = struct {
     }
 
     pub fn onDpadRepeat(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
+        // Number keys belong to the PIN keypad alone. Elsewhere they are not input.
+        if (action.digit() != null and self.household.menu != .pin) return;
         self.focus_from_pointer = false;
         if (is_repeat) {
             if (self.repeat_latch) |latched| {
@@ -4970,7 +5010,8 @@ pub const AppState = struct {
             return;
         }
         if (self.household.open()) {
-            if (!is_repeat or action != .select) self.handleHouseholdDpad(action);
+            // A held OK or number key must not repeat into a second choice or digit.
+            if (!is_repeat or (action != .select and action.digit() == null)) self.handleHouseholdDpad(action);
             return;
         }
         if (self.house_veil.on and self.playback.active) {
@@ -5198,6 +5239,7 @@ pub const AppState = struct {
     fn handleHouseholdDpad(self: *AppState, action: types.DpadAction) void {
         const h = &self.household;
         if (!h.open()) return;
+        if (h.menu == .pin) return self.handlePinDpad(action);
         if (action == .back) return self.closeHousehold();
         if (h.pending) return;
         switch (action) {
@@ -5209,18 +5251,66 @@ pub const AppState = struct {
                     h.target = h.profiles[h.index].id;
                     // A local player is authoritative even before the Brain has seen its first progress update.
                     if (self.playback.active) return h.confirmSwitch();
+                    if (h.pinNeedFor(h.index)) |need| return h.openPin(need, false);
+                } else if (h.menu == .confirm) {
+                    // "Stop and switch" keeps its intent through the keypad.
+                    if (h.indexOf(h.target.get())) |i| {
+                        if (h.pinNeedFor(i)) |need| return h.openPin(need, true);
+                    }
                 }
-                h.failed = false;
-                h.elapsed = 0;
-                var buf: [4096]u8 = undefined;
-                var w: std.Io.Writer = .fixed(&buf);
-                self.writeHouseholdCommand(&w) catch {
-                    h.failed = true;
-                    return;
-                };
-                h.pending = true;
-                h.pending_mode = if (h.menu == .radar) h.modes[h.index] else null;
-                self.pushCommand(w.buffered());
+                self.sendHouseholdCommand();
+            },
+            else => {},
+        }
+    }
+
+    fn sendHouseholdCommand(self: *AppState) void {
+        const h = &self.household;
+        h.failed = false;
+        h.elapsed = 0;
+        var buf: [4096]u8 = undefined;
+        // The command can carry PIN digits. Leave none on the stack.
+        defer std.crypto.secureZero(u8, &buf);
+        var w: std.Io.Writer = .fixed(&buf);
+        const written = self.writeHouseholdCommand(&w);
+        if (h.menu == .pin) {
+            h.pin_sent = h.pin_len;
+            h.wipePin();
+        }
+        written catch {
+            h.failed = true;
+            h.pin_sent = 0;
+            return;
+        };
+        h.pending = true;
+        h.pending_mode = if (h.menu == .radar) h.modes[h.index] else null;
+        self.pushCommand(w.buffered());
+    }
+
+    fn handlePinDpad(self: *AppState, action: types.DpadAction) void {
+        const h = &self.household;
+        if (action == .back) {
+            // Back edits first, then leaves.
+            if (h.pin_len > 0 and !h.pending) return h.popDigit();
+            return self.closeHousehold();
+        }
+        if (h.pending) return;
+        if (action.digit()) |d| {
+            if (h.pushDigit(d)) self.sendHouseholdCommand();
+            return;
+        }
+        switch (action) {
+            .up, .down, .left, .right => h.pinMove(action),
+            .select => {
+                if (!h.pinKeyEnabled(h.index)) return;
+                switch (h.index) {
+                    personal.PIN_CANCEL => self.closeHousehold(),
+                    personal.PIN_DELETE => h.popDigit(),
+                    personal.PIN_SUBMIT => self.sendHouseholdCommand(),
+                    else => if (personal.pinKeyDigit(h.index)) |d| {
+                        if (h.pushDigit(d)) self.sendHouseholdCommand();
+                    },
+                }
             },
             else => {},
         }
@@ -5255,7 +5345,15 @@ pub const AppState = struct {
             try std.json.Stringify.encodeJsonString(h.target.get(), .{}, w);
             try w.writeAll(",\"expected_profile_id\":");
             try std.json.Stringify.encodeJsonString(h.activeId(), .{}, w);
-            try w.print(",\"stop_playback\":{}}}", .{h.menu == .confirm});
+            const stop = h.menu == .confirm or (h.menu == .pin and h.pin_stop);
+            try w.print(",\"stop_playback\":{}", .{stop});
+            // Only a keypad submit carries digits; a plain switch keeps the original shape.
+            if (h.menu == .pin) {
+                try w.writeAll(",\"pin\":\"");
+                try w.writeAll(h.pinDigits());
+                try w.writeByte('"');
+            }
+            try w.writeByte('}');
         }
     }
 
@@ -9848,9 +9946,11 @@ pub const AppState = struct {
             self.household.elapsed += dt_wall;
             if (self.household.elapsed >= REQUEST_TIMEOUT_SECS) {
                 self.household.pending = false;
+                self.household.pin_sent = 0;
                 self.household.failed = true;
             }
         }
+        self.household.tickCooldown(dt_wall);
         self.elapsed_secs += dt_wall;
         self.clock.advance(dt_wall);
 
@@ -10260,7 +10360,7 @@ pub const AppState = struct {
         return self.house_veil.on or self.houseLightsEligible() or self.osdAutoHideRunning() or
             self.trailer_dwelling or self.focus_dwelling or
             (self.trailer_active and !self.trailer_surface_ready) or
-            self.household.pending or self.feed_loading or self.series.loading or self.pairing.loading or
+            self.household.pending or self.household.locked() or self.feed_loading or self.series.loading or self.pairing.loading or
             self.episode_tray.loading_season != null or (self.resume_prompt.open and self.resume_prompt.resolving);
     }
 

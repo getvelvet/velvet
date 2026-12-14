@@ -293,6 +293,20 @@
       </div>
     </div>
 
+    <!-- PIN keypad: masked dots, 3×4 grid, full-width Cancel. Digits never reach the DOM. -->
+    <div id="modal-pin" class="modal-scrim" role="dialog" aria-modal="true" aria-labelledby="pin-title" aria-describedby="pin-status" hidden>
+      <div class="modal-panel choice-panel pin-panel">
+        <div class="pin-head">
+          <span id="pin-swatch" class="profile-swatch" aria-hidden="true"></span>
+          <h2 id="pin-title" class="modal-title"></h2>
+        </div>
+        <div id="pin-status" class="pin-status" role="status"></div>
+        <div id="pin-dots" class="pin-dots" role="img"></div>
+        <div id="pin-keys" class="pin-keys"></div>
+        <div id="pin-hints" class="picker-hints"></div>
+      </div>
+    </div>
+
     <!-- Resume Cue Modal ("The Cue" — Left: From Beginning, Right: Resume) -->
     <div id="modal-resume" class="modal-scrim" hidden>
       <div class="modal-panel resume-panel">

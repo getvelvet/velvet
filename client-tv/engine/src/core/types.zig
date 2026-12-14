@@ -594,6 +594,18 @@ pub const DpadAction = enum(i32) {
     trailer = 9,
     media_next = 10,
     media_prev = 11,
+    // Physical number keys. Only the PIN keypad consumes them; every other
+    // screen ignores them without moving focus.
+    digit_0 = 12,
+    digit_1 = 13,
+    digit_2 = 14,
+    digit_3 = 15,
+    digit_4 = 16,
+    digit_5 = 17,
+    digit_6 = 18,
+    digit_7 = 19,
+    digit_8 = 20,
+    digit_9 = 21,
 
     pub fn fromCode(code: i32) ?DpadAction {
         return switch (code) {
@@ -609,8 +621,15 @@ pub const DpadAction = enum(i32) {
             9 => .trailer,
             10 => .media_next,
             11 => .media_prev,
+            12...21 => @fromBackingInt(code),
             else => null,
         };
+    }
+
+    /// The decimal value of a physical number key, or null for every other action.
+    pub fn digit(self: DpadAction) ?u8 {
+        const code = @backingInt(self);
+        return if (code >= 12 and code <= 21) @intCast(code - 12) else null;
     }
 };
 

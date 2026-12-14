@@ -592,3 +592,296 @@ test "a Radar refresh keeps the same arrival focused, then dismissal or unsave r
     );
     try t.expectEqual(.continue_watching, app.tab);
 }
+
+// ---------------------------------------------------------------------------
+// PIN lock (Issue #39 phases 2-3)
+// ---------------------------------------------------------------------------
+
+const household = @import("household.zig");
+
+const LOCKED_ROSTER =
+    \\{"action":"profiles","ok":true,"active_id":"household","parental_pin_configured":true,"parental_pin_length":6,"profiles":[
+    \\{"id":"household","name":"Everyone"},
+    \\{"id":"person:2","name":"Dad","color":"rust","pin_required":true,"pin_length":4},
+    \\{"id":"person:3","name":"Robin","color":"teal","is_kids":true,"restricted":true},
+    \\{"id":"guest","name":"Guest night"}]}
+;
+const KIDS_ACTIVE =
+    \\{"action":"profiles","ok":true,"active_id":"person:3","parental_pin_configured":true,"parental_pin_length":6,"active_restricted":true,"profiles":[
+    \\{"id":"household","name":"Everyone"},
+    \\{"id":"person:2","name":"Dad","color":"rust","pin_required":true,"pin_length":9},
+    \\{"id":"person:3","name":"Robin","color":"teal","is_kids":true,"restricted":true},
+    \\{"id":"guest","name":"Guest night"}]}
+;
+
+fn openPicker(app: *App) void {
+    app.openDrawer();
+    for (0..app.drawerSections().len) |_| app.onDpad(.down);
+    app.onDpad(.select);
+}
+
+fn pinWiped(app: *const App) bool {
+    return app.household.pin_len == 0 and std.mem.allEqual(u8, &app.household.pin, 0);
+}
+
+fn status(app: *const App) household.PinStatus {
+    const S = struct {
+        var buf: [96]u8 = undefined;
+    };
+    return app.household.pinStatus(&S.buf);
+}
+
+test "number keys decode to digit actions and stay inert outside the PIN keypad" {
+    try t.expectEqual(types.DpadAction.digit_0, types.DpadAction.fromCode(12).?);
+    try t.expectEqual(types.DpadAction.digit_9, types.DpadAction.fromCode(21).?);
+    try t.expectEqual(@as(?types.DpadAction, null), types.DpadAction.fromCode(22));
+    try t.expectEqual(@as(?u8, 7), types.DpadAction.digit_7.digit());
+    try t.expectEqual(@as(?u8, null), types.DpadAction.select.digit());
+
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJson(HOME);
+    try app.setHistoryActionJson(LOCKED_ROSTER);
+    const zone = app.focus_zone;
+    const idx = app.focused_item_idx;
+    for (0..10) |d| app.onDpad(types.DpadAction.fromCode(@intCast(12 + d)).?);
+    try t.expectEqual(zone, app.focus_zone);
+    try t.expectEqual(idx, app.focused_item_idx);
+    try expectCommand(&app, null);
+
+    // The profile list ignores them too.
+    openPicker(&app);
+    const row = app.household.index;
+    app.onDpad(.digit_2);
+    try t.expectEqual(household.Menu.profiles, app.household.menu);
+    try t.expectEqual(row, app.household.index);
+    try expectCommand(&app, null);
+}
+
+test "profile rows mark kids and PIN-locked targets; the active row never asks for a PIN" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJson(HOME);
+    try app.setHistoryActionJson(LOCKED_ROSTER);
+    openPicker(&app);
+    const h = &app.household;
+    try t.expect(!h.row(0).locked and h.row(0).selected); // Active Everyone.
+    try t.expect(h.row(1).locked and !h.row(1).kids); // Dad has his own PIN.
+    try t.expect(h.row(2).kids and !h.row(2).locked); // Entering a kids profile is free.
+    try t.expect(!h.row(3).locked); // Everyone is not restricted, so the guardian PIN is not needed.
+    try t.expectEqual(@as(?u8, 4), h.pinNeedFor(1));
+
+    try app.setHistoryActionJson(KIDS_ACTIVE);
+    try t.expect(h.activeRestricted());
+    // Leaving a kids profile needs the guardian PIN; Dad's own PIN length is clamped.
+    try t.expectEqual(@as(?u8, 6), h.pinNeedFor(0));
+    try t.expectEqual(@as(?u8, 6), h.pinNeedFor(1));
+    try t.expectEqual(@as(?u8, null), h.pinNeedFor(2));
+    try t.expectEqual(@as(?u8, 6), h.pinNeedFor(3));
+
+    // Without a guardian PIN on file, a kids profile can leave freely.
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"person:3","profiles":[
+        \\{"id":"household","name":"Everyone"},{"id":"person:3","name":"Robin","is_kids":true}]}
+    );
+    try t.expect(h.activeRestricted() and !h.requiresPin(0));
+}
+
+test "PIN keypad takes number keys, Back edits, auto-submits, and wipes the digits" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJson(HOME);
+    try app.setHistoryActionJson(LOCKED_ROSTER);
+    openPicker(&app);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    const h = &app.household;
+    try t.expectEqual(household.Menu.pin, h.menu);
+    try t.expectEqual(types.FocusZone.household, app.focus_zone);
+    try t.expectEqual(@as(usize, household.PIN_HOME), h.index);
+    try t.expectEqual(@as(u8, 4), h.pin_need);
+    try expectCommand(&app, null); // No request until digits arrive.
+    var title_buf: [64]u8 = undefined;
+    try t.expectEqualStrings("Enter PIN for Dad", h.pinTitle(&title_buf));
+
+    app.onDpad(.digit_1);
+    app.onDpad(.digit_2);
+    app.onDpad(.digit_9);
+    try t.expectEqual(@as(u8, 3), h.pin_len);
+    app.onDpad(.back); // Deletes, does not close.
+    try t.expectEqual(household.Menu.pin, h.menu);
+    try t.expectEqual(@as(u8, 2), h.pin_len);
+    app.onDpadRepeat(.digit_3, true); // A held key never types twice.
+    try t.expectEqual(@as(u8, 2), h.pin_len);
+    app.onDpad(.digit_3);
+    try expectCommand(&app, null);
+    app.onDpad(.digit_4);
+    try expectCommand(&app,
+        \\{"cmd":"select_profile","profile_id":"person:2","expected_profile_id":"household","stop_playback":false,"pin":"1234"}
+    );
+    try t.expect(pinWiped(&app));
+    try t.expect(h.pending);
+    try t.expectEqual(@as(u8, 4), h.pinEntered()); // Dots stay full while checking.
+    app.onDpad(.digit_5); // Ignored while the Brain checks.
+    try t.expect(pinWiped(&app));
+
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":false,"pin_error":"invalid","attempts_left":2}
+    );
+    try t.expectEqual(household.Menu.pin, h.menu);
+    try t.expect(!h.pending and pinWiped(&app));
+    try t.expectEqual(household.PinTone.err, status(&app).tone);
+    try t.expectEqualStrings("That PIN didn’t match. 2 tries left.", status(&app).text);
+    app.onDpad(.digit_8);
+    try t.expectEqual(household.PinTone.hint, status(&app).tone); // Typing clears the error.
+
+    // Grid navigation from 5: up 2, left 1, left holds, down to ⌫, then Cancel.
+    app.onDpad(.back);
+    app.onDpad(.up);
+    try t.expectEqual(@as(usize, 1), h.index);
+    app.onDpad(.left);
+    app.onDpad(.left);
+    try t.expectEqual(@as(usize, 0), h.index);
+    for (0..3) |_| app.onDpad(.down);
+    try t.expectEqual(@as(usize, household.PIN_DELETE), h.index);
+    app.onDpad(.down);
+    try t.expectEqual(@as(usize, household.PIN_CANCEL), h.index);
+    app.onDpad(.left);
+    app.onDpad(.down);
+    try t.expectEqual(@as(usize, household.PIN_CANCEL), h.index);
+    app.onDpad(.up);
+    try t.expectEqual(@as(usize, household.PIN_ZERO), h.index);
+    app.onDpad(.select);
+    try t.expectEqual(@as(u8, 1), h.pin_len);
+    app.onDpad(.left);
+    app.onDpad(.select); // ⌫
+    try t.expectEqual(@as(u8, 0), h.pin_len);
+    app.onDpad(.right);
+    app.onDpad(.right);
+    try t.expectEqual(@as(usize, household.PIN_SUBMIT), h.index);
+    try t.expect(!h.pinKeyEnabled(household.PIN_SUBMIT));
+    app.onDpad(.select); // ✓ needs at least four digits.
+    try expectCommand(&app, null);
+
+    // Cancel wipes partial input and returns to the drawer.
+    app.onDpad(.digit_6);
+    app.onDpad(.digit_6);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try t.expect(!h.open() and pinWiped(&app));
+    try t.expectEqual(types.FocusZone.drawer, app.focus_zone);
+    try expectCommand(&app, null);
+}
+
+test "a lockout dims the keypad to Cancel and counts down on the wall clock" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJson(HOME);
+    try app.setHistoryActionJson(LOCKED_ROSTER);
+    openPicker(&app);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    for ([_]types.DpadAction{ .digit_4, .digit_4, .digit_4, .digit_4 }) |d| app.onDpad(d);
+    try expectCommand(&app,
+        \\{"cmd":"select_profile","profile_id":"person:2","expected_profile_id":"household","stop_playback":false,"pin":"4444"}
+    );
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":false,"pin_error":"locked","retry_after":65,"attempts_left":0}
+    );
+    const h = &app.household;
+    try t.expect(h.locked() and pinWiped(&app));
+    try t.expectEqual(@as(usize, household.PIN_CANCEL), h.index);
+    try t.expectEqual(household.PinTone.warn, status(&app).tone);
+    try t.expectEqualStrings("Too many tries. Try again in 1:05", status(&app).text);
+    try t.expect(app.hasLowRateDeadlines());
+    for (0..household.PIN_CANCEL) |i| try t.expect(!h.pinKeyEnabled(i));
+    app.onDpad(.digit_1);
+    app.onDpad(.up);
+    try t.expect(pinWiped(&app));
+    try t.expectEqual(@as(usize, household.PIN_CANCEL), h.index);
+    try t.expect(!pointer.handle(&app, .hover, .household, 4));
+    try t.expect(pointer.handle(&app, .hover, .household, household.PIN_CANCEL));
+
+    app.update(1.0);
+    try t.expectEqualStrings("Too many tries. Try again in 1:04", status(&app).text);
+    for (0..70) |_| app.update(1.0);
+    try t.expect(!h.locked());
+    try t.expectEqual(household.PinTone.hint, status(&app).tone);
+    app.onDpad(.up);
+    try t.expectEqual(@as(usize, household.PIN_ZERO), h.index);
+    app.onDpad(.digit_1);
+    try t.expectEqual(@as(u8, 1), h.pin_len);
+    app.onDpad(.back);
+    app.onDpad(.back); // Empty: Back closes.
+    try t.expect(!h.open() and h.cooldown == 0);
+}
+
+test "Stop and switch keeps its intent through the guardian PIN, and the pointer reaches every key" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(KIDS_ACTIVE);
+    try app.setHomeJson(HOME);
+    app.setPlaybackState(true, false, 40, 1600, "Night", "HD");
+    app.onDpad(.down);
+    for (0..4) |_| app.onDpad(.right);
+    app.onDpad(.select);
+    const h = &app.household;
+    try t.expectEqual(household.Menu.profiles, h.menu);
+    try t.expect(pointer.handle(&app, .click, .household, 0)); // Everyone.
+    try t.expectEqual(household.Menu.confirm, h.menu);
+    try expectCommand(&app, null);
+    try t.expect(pointer.handle(&app, .click, .household, 1)); // Stop and switch.
+    try t.expectEqual(household.Menu.pin, h.menu);
+    try t.expect(h.pin_stop);
+    try t.expectEqual(@as(u8, 6), h.pin_need);
+    try t.expect(!pointer.handle(&app, .hover, .household, household.PIN_KEYS));
+    for ([_]usize{ 0, 1, 2, 3, 4 }) |i| try t.expect(pointer.handle(&app, .click, .household, i));
+    try t.expectEqual(@as(u8, 5), h.pin_len);
+    try t.expect(pointer.handle(&app, .click, .household, household.PIN_ZERO));
+    try expectCommand(&app,
+        \\{"cmd":"select_profile","profile_id":"household","expected_profile_id":"person:3","stop_playback":true,"pin":"123450"}
+    );
+    try t.expect(pinWiped(&app) and app.playback.active);
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[{"id":"household","name":"Everyone"}]}
+    );
+    try t.expect(!h.open() and !app.playback.active and pinWiped(&app));
+}
+
+test "a PIN-required reply opens the keypad for the pending target with the Brain's length" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJson(HOME);
+    try app.setHistoryActionJson(EVERYONE);
+    openPicker(&app);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCommand(&app,
+        \\{"cmd":"select_profile","profile_id":"person:1","expected_profile_id":"household","stop_playback":false}
+    );
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":false,"pin_error":"required","pin_length":5}
+    );
+    const h = &app.household;
+    try t.expectEqual(household.Menu.pin, h.menu);
+    try t.expectEqual(@as(u8, 5), h.pin_need);
+    try t.expect(!h.pin_stop and h.pin_error == null);
+    // A roster refresh keeps the keypad while the target still exists...
+    try app.setHistoryActionJson(EVERYONE);
+    try t.expectEqual(household.Menu.pin, h.menu);
+    app.onDpad(.digit_7);
+    // ...and closes it, wiping digits, once the target is gone.
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[{"id":"household","name":"Everyone"}]}
+    );
+    try t.expect(!h.open() and pinWiped(&app));
+    // Unknown codes degrade to an ordinary failure.
+    openPicker(&app);
+    try t.expectEqual(household.Menu.profiles, h.menu);
+    var payload = try @import("json_parse.zig").parseHistoryAction(t.allocator,
+        \\{"action":"profiles","ok":false,"pin_error":"a_future_reason_code","retry_after":9}
+    );
+    defer payload.deinit(t.allocator);
+    try t.expectEqual(@as(?household.PinError, null), payload.household.pin_error);
+    try t.expectEqual(@as(?u32, 9), payload.household.retry_after);
+}

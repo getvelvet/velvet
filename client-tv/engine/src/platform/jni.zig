@@ -411,7 +411,10 @@ pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativePollCommand(
     if (env == null) return null;
     const eng = engine.getGlobal() orelse return null;
     const cmd = eng.pollCommand() orelse return null;
-    defer eng.allocator.free(cmd);
+    defer {
+        std.crypto.secureZero(u8, cmd);
+        eng.allocator.free(cmd);
+    }
 
     // Commands are pure-ASCII JSON (non-ASCII escaped at enqueue), always valid Modified UTF-8.
     const new_str = env.*.*.NewStringUTF orelse return null;

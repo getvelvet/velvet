@@ -211,6 +211,70 @@ test "LG pointer switches viewers during paused playback only after explicit con
     try t.expect(core.state.household.guest() and !core.state.playback.active and !core.state.household.open());
 }
 
+test "webOS PIN overlay reports counts only, accepts digit codes 12..21, and ticks the lockout" {
+    const core = try abi.WasmCore.init(t.allocator, 3);
+    defer core.deinit();
+    const choice = @backingInt(types.FocusZone.household);
+    try feed(core, .history_action,
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[
+        \\{"id":"household","name":"Everyone"},
+        \\{"id":"person:2","name":"Dad","color":"rust","pin_required":true,"pin_length":4},
+        \\{"id":"person:3","name":"Robin","color":"teal","is_kids":true}]}
+    , 0);
+    try feed(core, .home, HOME, 0);
+    core.onDpad(@backingInt(types.DpadAction.digit_3), false); // Inert on Home.
+    try t.expect(std.mem.find(u8, payload(core.drainCommands()), "select_profile") == null);
+    core.onDpad(DPAD_UP, false);
+    core.onDpad(DPAD_LEFT, false);
+    try t.expectEqual(1, core.onPointer(1, @backingInt(types.FocusZone.drawer), @intCast(core.state.drawerSections().len)));
+    const rows = payload(core.snapshot(bit(.overlays)));
+    // Legacy row prefix is unchanged; badges are appended only when true.
+    try t.expect(std.mem.find(u8, rows, "\"index\":0,\"label\":\"Everyone\",\"color\":\"oxblood\",\"selected\":true,\"focused\":true}") != null);
+    try t.expect(std.mem.find(u8, rows, "\"index\":1,\"label\":\"Dad\",\"color\":\"rust\",\"selected\":false,\"focused\":false,\"locked\":true}") != null);
+    try t.expect(std.mem.find(u8, rows, "\"index\":2,\"label\":\"Robin\",\"color\":\"teal\",\"selected\":false,\"focused\":false,\"kids\":true}") != null);
+    try t.expect(std.mem.find(u8, rows, "\"pin\":null") != null);
+
+    try t.expectEqual(1, core.onPointer(1, choice, 1));
+    _ = core.tick(0.016);
+    try t.expect(core.frame.overlay_mask & fb.OVERLAY_HOUSEHOLD != 0);
+    try t.expectEqual(choice, core.frame.focus_zone);
+    var revs = Revs{};
+    _ = revs.dirty(core);
+    const open = payload(core.snapshot(bit(.overlays)));
+    try t.expect(std.mem.find(u8, open, "\"choice\":null,\"pin\":{\"title\":\"Enter PIN for Dad\",\"color\":\"rust\",\"need\":4,\"entered\":0,\"focused\":4,\"pending\":false,\"error\":null,\"error_text\":null") != null);
+
+    core.onDpad(@backingInt(types.DpadAction.digit_9), false);
+    core.onDpad(@backingInt(types.DpadAction.digit_8), false);
+    core.onDpad(@backingInt(types.DpadAction.digit_7), false);
+    const typed = payload(core.snapshot(bit(.overlays)));
+    try t.expect(std.mem.find(u8, typed, "\"entered\":3") != null);
+    try t.expect(std.mem.find(u8, typed, "987") == null);
+    try t.expectEqual(1, core.onPointer(1, choice, 10)); // "0" completes the PIN.
+    const cmds = payload(core.drainCommands());
+    try t.expect(std.mem.find(u8, cmds,
+        \\{"cmd":"select_profile","profile_id":"person:2","expected_profile_id":"household","stop_playback":false,"pin":"9870"}
+    ) != null);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.overlays))), "\"entered\":4,\"focused\":10,\"pending\":true") != null);
+
+    try feed(core, .history_action,
+        \\{"action":"profiles","ok":false,"pin_error":"locked","retry_after":3,"attempts_left":0}
+    , 0);
+    const locked = payload(core.snapshot(bit(.overlays)));
+    try t.expect(std.mem.find(u8, locked, "\"entered\":0,\"focused\":12,\"pending\":false,\"error\":\"locked\",\"error_text\":\"Too many tries. Try again in 0:03\"") != null);
+    try t.expect(std.mem.find(u8, locked, "\"cooldown_s\":3,\"attempts_left\":0}") != null);
+    try t.expect(std.mem.find(u8, locked, "9870") == null);
+    _ = revs.dirty(core);
+    _ = core.tick(0.25);
+    _ = core.tick(0.25);
+    _ = core.tick(0.25);
+    _ = core.tick(0.25);
+    try t.expectEqual(bit(.overlays), revs.dirty(core) & bit(.overlays)); // Countdown repaints itself.
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.overlays))), "\"cooldown_s\":2") != null);
+    try t.expectEqual(0, core.onPointer(0, choice, 4)); // Only Cancel during a lockout.
+    try t.expectEqual(1, core.onPointer(1, choice, 12));
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.overlays))), "\"pin\":null") != null);
+}
+
 test "a wall focus move dirties only hero and chrome, and the hero payload stays small" {
     const core = try wallCore(120, false);
     defer core.deinit();

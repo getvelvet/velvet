@@ -1290,7 +1290,29 @@
     var hint = cleanErrorText(parsed.hint);
     if (message) err.serverMessage = message;
     if (hint) err.hint = hint;
+    // PIN replies: counts only. A body value never overrides the Retry-After header.
+    var attempts = boundedInt(parsed.attempts_left, 0, 255);
+    if (attempts != null) err.attemptsLeft = attempts;
+    var pinLength = boundedInt(parsed.pin_length, 4, 6);
+    if (pinLength != null) err.pinLength = pinLength;
+    var retry = boundedInt(parsed.retry_after, 0, 86400);
+    if (retry != null && err.retryAfter == null) err.retryAfter = retry;
     return err;
+  }
+
+  function boundedInt(value, min, max) {
+    if (typeof value !== "number" || !isFinite(value) || Math.floor(value) !== value) return null;
+    return value < min || value > max ? null : value;
+  }
+
+  // Retry-After is delta-seconds or an HTTP date. Returns whole seconds, or null.
+  function parseRetryAfter(value, nowMs) {
+    if (typeof value !== "string" || !value.trim()) return null;
+    var text = value.trim();
+    if (/^\d{1,6}$/.test(text)) return Math.min(86400, parseInt(text, 10));
+    var at = Date.parse(text);
+    if (!isFinite(at)) return null;
+    return Math.max(0, Math.min(86400, Math.ceil((at - (nowMs == null ? Date.now() : nowMs)) / 1000)));
   }
 
   // Rejects with `err.timeout = true` after `timeoutMs`, aborting the fetch where the TV can.
@@ -1383,6 +1405,8 @@
       if (!r.ok) {
         var err = new Error("HTTP " + r.status);
         err.status = r.status;
+        var retryAfter = r.headers && typeof r.headers.get === "function" ? parseRetryAfter(r.headers.get("Retry-After")) : null;
+        if (retryAfter != null) err.retryAfter = retryAfter;
         return r.text().then(function (body) {
           readBrainError(err, body);
           if (r.status === 409 && err.serverMessage === "profile_changed" && viewer === self.viewer &&
@@ -1431,13 +1455,17 @@
       { timeoutMs: 10000, cache: "no-store" });
   };
 
+  // `cmd.pin` (4–6 digits) is sent only when the TV keypad supplied one.
+  // It is never logged or kept on the client.
   BrainClient.prototype.selectProfile = function (cmd) {
-    return this.postJson("/api/v1/profiles/select", {
+    var body = {
       device_id: this.deviceProfile.device_id,
       profile_id: cmd.profile_id,
       expected_profile_id: cmd.expected_profile_id,
       stop_playback: !!cmd.stop_playback
-    }, { timeoutMs: 10000 });
+    };
+    if (typeof cmd.pin === "string" && /^[0-9]{4,6}$/.test(cmd.pin)) body.pin = cmd.pin;
+    return this.postJson("/api/v1/profiles/select", body, { timeoutMs: 10000 });
   };
 
   BrainClient.prototype.getRadar = function () {
@@ -2067,7 +2095,8 @@
     hexToBytes: hexToBytes,
     bytesToHex: bytesToHex,
     derEcdsaToP1363: derEcdsaToP1363,
-    verifyIdentityProof: verifyIdentityProof
+    verifyIdentityProof: verifyIdentityProof,
+    parseRetryAfter: parseRetryAfter
   };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = exported;

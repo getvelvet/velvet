@@ -89,7 +89,7 @@
 }
 
 /* Profile swatches keep their own dye when the rest of the room changes. */
-:root, .profile-swatch {
+:root, .profile-swatch, .kids-pill {
   --dye-with: #5c1420;
   --dye-against: #3d0c15;
   --dye-sheen: #7a1e2e;
@@ -115,7 +115,7 @@
   --land-gap-y: 44px;
 }
 
-:root[data-dye="bottle"], .profile-swatch[data-dye="bottle"] {
+:root[data-dye="bottle"], .profile-swatch[data-dye="bottle"], .kids-pill[data-dye="bottle"] {
   --dye-with: #245940;
   --dye-against: #184332;
   --dye-sheen: #337958;
@@ -125,7 +125,7 @@
   --dye-line: #52a87e;
 }
 
-:root[data-dye="ochre"], .profile-swatch[data-dye="ochre"] {
+:root[data-dye="ochre"], .profile-swatch[data-dye="ochre"], .kids-pill[data-dye="ochre"] {
   --dye-with: #8f5614;
   --dye-against: #673c0d;
   --dye-sheen: #b36e1e;
@@ -135,7 +135,7 @@
   --dye-line: #cf8a36;
 }
 
-:root[data-dye="rust"], .profile-swatch[data-dye="rust"] {
+:root[data-dye="rust"], .profile-swatch[data-dye="rust"], .kids-pill[data-dye="rust"] {
   --dye-with: #8a321c;
   --dye-against: #602011;
   --dye-sheen: #ae4328;
@@ -145,7 +145,7 @@
   --dye-line: #d4694e;
 }
 
-:root[data-dye="teal"], .profile-swatch[data-dye="teal"] {
+:root[data-dye="teal"], .profile-swatch[data-dye="teal"], .kids-pill[data-dye="teal"] {
   --dye-with: #1a5263;
   --dye-against: #113946;
   --dye-sheen: #266e83;
@@ -2308,6 +2308,153 @@ body.playing .app {
 
 .choice-panel [aria-busy="true"] .option-item {
   cursor: default;
+}
+
+/* Profile badges: a quiet dye-tinted Kids plate and a stone lock glyph. */
+.kids-pill {
+  flex: 0 0 auto;
+  margin-left: 14px;
+  padding: 2px 12px;
+  border-radius: 16px;
+  font-size: 22px;
+  line-height: 28px;
+  color: rgba(242, 239, 234, 0.86);
+  background: var(--plate-strong);
+  background: color-mix(in srgb, var(--dye-with) 38%, transparent);
+}
+
+.lock-icon {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 22px;
+  margin-left: 16px;
+  background-color: var(--stone);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 22'%3E%3Cpath d='M5 9V6.5a5 5 0 0 1 10 0V9' fill='none' stroke='%23000' stroke-width='2.2'/%3E%3Cpath fill-rule='evenodd' d='M3.5 9h13A1.5 1.5 0 0 1 18 10.5v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 19.5v-9A1.5 1.5 0 0 1 3.5 9zM10 13a1.6 1.6 0 0 0-.8 3v2h1.6v-2a1.6 1.6 0 0 0-.8-3z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 22'%3E%3Cpath d='M5 9V6.5a5 5 0 0 1 10 0V9' fill='none' stroke='%23000' stroke-width='2.2'/%3E%3Cpath fill-rule='evenodd' d='M3.5 9h13A1.5 1.5 0 0 1 18 10.5v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 19.5v-9A1.5 1.5 0 0 1 3.5 9zM10 13a1.6 1.6 0 0 0-.8 3v2h1.6v-2a1.6 1.6 0 0 0-.8-3z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.choice-panel .option-item .lock-icon + .option-detail,
+.choice-panel .option-item .kids-pill + .option-detail {
+  padding-left: 16px;
+}
+
+/* PIN keypad (840px Espresso panel on the shared scrim). */
+.pin-panel {
+  width: 840px;
+  align-items: center;
+}
+
+.pin-head {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+}
+
+.pin-head .profile-swatch {
+  margin-right: 16px;
+}
+
+.pin-head .modal-title {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pin-status {
+  align-self: stretch;
+  min-height: 30px;
+  margin-top: 8px;
+  font-size: 22px;
+  line-height: 30px;
+  color: var(--stone);
+}
+
+.pin-status.error {
+  color: var(--error);
+}
+
+.pin-status.warn {
+  color: var(--warn);
+}
+
+.pin-dots {
+  display: flex;
+  margin: 28px 0 30px;
+}
+
+.pin-dot + .pin-dot {
+  margin-left: 20px;
+}
+
+.pin-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  box-sizing: border-box;
+  border: 1px solid var(--divider);
+}
+
+/* Filled dots are Ivory ink, never a champagne fill. */
+.pin-dot.filled {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+.pin-keys {
+  display: grid;
+  grid-template-columns: repeat(3, 200px);
+  gap: 16px;
+}
+
+.pin-key {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 80px;
+  border-radius: 14px;
+  background: var(--basalt);
+  border: 2px solid transparent;
+  font-size: 36px;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.pin-key.pin-cancel {
+  grid-column: 1 / -1;
+  height: 72px;
+  font-size: 24px;
+  font-weight: 400;
+}
+
+.pin-key.focused {
+  background-color: var(--dye-against);
+  background-image: var(--felt-bevel), var(--felt-wool-tile);
+  background-size: 100% 100%, 96px 96px;
+  background-repeat: no-repeat, repeat;
+  background-blend-mode: normal, soft-light;
+  border-color: var(--focus-ring);
+}
+
+.pin-key.pin-cancel.focused {
+  font-weight: 700;
+}
+
+.pin-key.dim {
+  color: rgba(242, 239, 234, 0.32);
+  background-color: rgba(28, 25, 23, 0.47);
+  cursor: default;
+}
+
+.pin-key.dim.focused {
+  background-color: var(--dye-against);
+}
+
+.pin-panel .picker-hints {
+  align-self: stretch;
+  margin-top: 18px;
+  text-align: center;
 }
 
 .pairing-panel {

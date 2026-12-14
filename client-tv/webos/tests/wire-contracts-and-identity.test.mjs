@@ -32,6 +32,7 @@ const {
   hexToBytes,
   bytesToHex,
   adaptWorkUnitsToSeason,
+  parseRetryAfter,
 } = require(path.join(webosDir, "js/brain.js"));
 const { StarfishPlayer } = require(path.join(webosDir, "js/player.js"));
 const {
@@ -840,4 +841,68 @@ test("webOS stream resolve fencing: out-of-order resolve never clobbers resolved
   const failureC = failStreamResolve(resolveState, tokenC, { cmd: "fetch_streams", media_id: "movie:303", request_id: 3 });
   assert.deepEqual(failureC, { candidates: [], request_id: 3, failed: true });
   assert.equal(resolveState.resolvedSources, null);
+});
+
+test("PIN wire: digit_0..9 are DpadAction 12..21, select carries a PIN only when typed, and refusals expose counts", async () => {
+  for (let d = 0; d <= 9; d++) assert.equal(ABI.DpadAction["digit_" + d], 12 + d);
+  assert.equal(Object.keys(ABI.DpadAction).length, 22);
+
+  assert.equal(parseRetryAfter("45"), 45);
+  assert.equal(parseRetryAfter(" 120 "), 120);
+  assert.equal(parseRetryAfter("Wed, 21 Oct 2026 07:28:30 GMT", Date.parse("Wed, 21 Oct 2026 07:28:00 GMT")), 30);
+  assert.equal(parseRetryAfter("soon"), null);
+  assert.equal(parseRetryAfter(""), null);
+  assert.equal(parseRetryAfter(null), null);
+
+  const calls = [];
+  const replies = [
+    { ok: true, status: 200, text: async () => "{}" },
+    { ok: true, status: 200, text: async () => "{}" },
+    {
+      ok: false, status: 429, headers: { get: name => (name === "Retry-After" ? "45" : null) },
+      text: async () => JSON.stringify({ code: "PIN_LOCKED", error: "Too many tries", attempts_left: 0, retry_after: 999 }),
+    },
+    {
+      ok: false, status: 403, headers: { get: () => null },
+      text: async () => JSON.stringify({ code: "PIN_INVALID", error: "Wrong PIN", attempts_left: 2, pin_length: 6 }),
+    },
+    {
+      ok: false, status: 403, headers: { get: () => null },
+      text: async () => JSON.stringify({ code: "PIN_REQUIRED", pin_length: 12, attempts_left: -1, retry_after: 30 }),
+    },
+  ];
+  await withMockEnv(async (url, opts) => {
+    calls.push({ url, body: JSON.parse(opts.body) });
+    return replies.shift();
+  }, async () => {
+    const client = new BrainClient();
+    client.baseUrl = "http://192.168.1.50:7420";
+    client.deviceProfile = { device_id: "webos-1" };
+    const base = { profile_id: "profile:dad", expected_profile_id: "household", stop_playback: false };
+    await client.selectProfile(base);
+    await client.selectProfile({ ...base, stop_playback: true, pin: "123456" });
+    assert.ok(calls.every(c => c.url.endsWith("/api/v1/profiles/select")));
+    assert.deepEqual(calls[0].body, { device_id: "webos-1", ...base });
+    assert.deepEqual(calls[1].body, { device_id: "webos-1", ...base, stop_playback: true, pin: "123456" });
+
+    const locked = await client.selectProfile({ ...base, pin: "1x34" }).catch(e => e);
+    assert.equal(calls[2].body.pin, undefined, "a malformed PIN is never sent");
+    assert.equal(locked.status, 429);
+    assert.equal(locked.code, "PIN_LOCKED");
+    assert.equal(locked.retryAfter, 45, "the header wins over the body");
+    assert.equal(locked.attemptsLeft, 0);
+
+    const invalid = await client.selectProfile({ ...base, pin: "0000" }).catch(e => e);
+    assert.equal(invalid.code, "PIN_INVALID");
+    assert.equal(invalid.attemptsLeft, 2);
+    assert.equal(invalid.pinLength, 6);
+    assert.equal(invalid.retryAfter, undefined);
+    assert.ok(!JSON.stringify(invalid).includes("0000") && !String(invalid.message).includes("0000"));
+
+    const required = await client.selectProfile(base).catch(e => e);
+    assert.equal(required.code, "PIN_REQUIRED");
+    assert.equal(required.pinLength, undefined, "out-of-range lengths are dropped");
+    assert.equal(required.attemptsLeft, undefined);
+    assert.equal(required.retryAfter, 30);
+  });
 });

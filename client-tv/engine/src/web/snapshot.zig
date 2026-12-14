@@ -739,10 +739,32 @@ fn writePicker(s: *const AppState, w: anytype) !void {
     try w.writeAll("]}");
 }
 
+/// PIN keypad state for the webOS shell. Counts only: the digits never leave the engine.
+fn writePin(h: *const @import("../core/household.zig").Household, w: anytype) !void {
+    var title_buf: [200]u8 = undefined;
+    try w.writeAll("{\"title\":");
+    try jstr(w, h.pinTitle(&title_buf));
+    try w.writeAll(",\"color\":");
+    try jopt(w, if (h.pinTarget()) |p| p.color.name() else null);
+    try w.print(",\"need\":{d},\"entered\":{d},\"focused\":{d},\"pending\":", .{ h.pin_need, h.pinEntered(), h.index });
+    try jbool(w, h.pending);
+    var status_buf: [96]u8 = undefined;
+    const st = h.pinStatus(&status_buf);
+    try w.writeAll(",\"error\":");
+    try jopt(w, if (h.locked()) "locked" else if (h.pin_error == .invalid) "invalid" else if (h.failed) "failed" else null);
+    try w.writeAll(",\"error_text\":");
+    try jopt(w, if (st.tone == .hint) null else st.text);
+    try w.writeAll(",\"hint\":");
+    try jstr(w, if (st.tone == .hint) st.text else "");
+    try w.print(",\"cooldown_s\":{d},\"attempts_left\":", .{h.cooldownSecs()});
+    if (h.attempts_left) |n| try w.print("{d}", .{n}) else try w.writeAll("null");
+    try w.writeByte('}');
+}
+
 fn writeOverlays(s: *const AppState, w: anytype) !void {
     const h = &s.household;
     try w.writeAll("{\"choice\":");
-    if (h.open()) {
+    if (h.open() and h.menu != .pin) {
         try w.writeAll("{\"title\":");
         try jstr(w, h.title());
         try w.writeAll(",\"subtitle\":");
@@ -763,10 +785,15 @@ fn writeOverlays(s: *const AppState, w: anytype) !void {
             try jbool(w, row.selected);
             try w.writeAll(",\"focused\":");
             try jbool(w, h.index == i);
+            // Additive badges: absent means false, so older shells read the same rows.
+            if (row.locked) try w.writeAll(",\"locked\":true");
+            if (row.kids) try w.writeAll(",\"kids\":true");
             try w.writeByte('}');
         }
         try w.writeAll("]}");
     } else try w.writeAll("null");
+    try w.writeAll(",\"pin\":");
+    if (h.menu == .pin) try writePin(h, w) else try w.writeAll("null");
     try w.writeAll(",\"pairing\":");
     if (s.pairing.open) {
         try w.writeAll("{\"loading\":");

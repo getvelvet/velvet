@@ -118,7 +118,7 @@ function shell(active = "household", language, WebSocket) {
   const actions = () => feeds.filter(f => f.kind === ABI.FeedKind.history_action).map(f => f.data);
   const start = async () => { await api.connectBrain(address); await flush(); };
   const requests = path => calls.filter(c => c.path === path);
-  return { ...api, el, server, brain, frame, player, storage, calls, feeds, pointers, intervals, timers, actions, requests, start };
+  return { ...api, el, document, server, brain, frame, player, storage, calls, feeds, pointers, intervals, timers, actions, requests, start };
 }
 
 test("resolve this TV's viewer before loading personal data, and project only the engine fields", async () => {
@@ -2546,4 +2546,171 @@ test("a delayed Up Next command can't replace a new session of the same show", a
   await flush();
   assert.equal(requests("streams/resolve").length, 1);
   assert.equal(requests("streams/resolve")[0].headers["X-Velvet-Profile"], sam);
+});
+
+// ---------------------------------------------------------------------------
+// PIN lock, kids badges and blocked content (Issue #39 phases 2-3)
+// ---------------------------------------------------------------------------
+
+const lockedRoster = active_id => ({
+  active_id, default_id: "household", parental_pin_configured: true, parental_pin_length: 6,
+  profiles: [
+    { id: "household", name: "Everyone", color: "oxblood", unrated_policy: "allow", source_policy: { allow_external_sources: true, allow_catalog_search: true } },
+    { id: sam, name: "Sam", color: "bottle", pin_required: true, pin_length: 5, policy_rev: 3 },
+    { id: "profile:kid", name: "Robin", color: "teal", is_kids: true, max_maturity: "tv_y7", unrated_policy: "block" },
+    { id: "profile:teen", name: "Jo", source_policy: { allow_external_sources: false, allow_catalog_search: true } },
+    { id: "guest", name: "Guest", pin_length: 5 },
+  ],
+});
+const failure = (status, body, retryAfter) => ({
+  ok: false, status, headers: { get: name => (name === "Retry-After" && retryAfter != null ? String(retryAfter) : null) },
+  text: async () => JSON.stringify(body),
+});
+
+test("profiles carry kids, lock and restriction flags additively to the engine", async () => {
+  const { start, server, actions } = shell("profile:kid");
+  server.route = req => req.path === "profiles" && response(lockedRoster("profile:kid"));
+  await start();
+  const [reply] = actions();
+  assert.equal(reply.parental_pin_configured, true);
+  assert.equal(reply.parental_pin_length, 6);
+  assert.equal(reply.active_restricted, true);
+  assert.deepEqual(reply.profiles, [
+    { id: "household", name: "Everyone", color: "oxblood" },
+    { id: sam, name: "Sam", color: "bottle", pin_required: true, pin_length: 5 },
+    { id: "profile:kid", name: "Robin", color: "teal", is_kids: true, restricted: true },
+    { id: "profile:teen", name: "Jo", restricted: true },
+    { id: "guest", name: "Guest" },
+  ]);
+});
+
+test("a PIN select posts the digits once, and Brain refusals map to engine PIN replies without switching", async () => {
+  const { start, server, requests, brain, actions, executeCommand } = shell();
+  await start();
+  const replies = [
+    failure(403, { code: "PIN_REQUIRED", error: "PIN required", pin_length: 6 }),
+    failure(403, { code: "PIN_INVALID", error: "Wrong PIN", attempts_left: 2 }),
+    failure(429, { code: "PIN_LOCKED", error: "Locked", attempts_left: 0 }, 90),
+    failure(423, { error: "Locked" }),
+  ];
+  server.route = req => req.path === "profiles/select" && replies.shift();
+  await executeCommand(select(sam));
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, pin_error: "required", pin_length: 6 });
+  await executeCommand({ ...select(sam), pin: "12345" });
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, pin_error: "invalid", attempts_left: 2 });
+  await executeCommand({ ...select(sam), pin: "54321" });
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, pin_error: "locked", retry_after: 90, attempts_left: 0 });
+  await executeCommand({ ...select(sam), pin: "99999" });
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, pin_error: "locked", retry_after: 30 });
+  assert.equal(brain.viewer.id, "household");
+  const bodies = requests("profiles/select").map(c => c.body);
+  assert.equal(bodies[0].pin, undefined);
+  assert.deepEqual(bodies.slice(1).map(b => b.pin), ["12345", "54321", "99999"]);
+  // Success switches as before, and a non-PIN 403 stays an ordinary failure.
+  server.route = req => req.path === "profiles/select" && req.body.pin !== "24680" && failure(403, { code: "FORBIDDEN" });
+  await executeCommand({ ...select(sam), pin: "11111" });
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false });
+  await executeCommand({ ...select(sam), pin: "24680" });
+  assert.equal(brain.viewer.id, sam);
+  assert.ok(!JSON.stringify(actions()).includes("24680"), "the PIN never reaches the engine feed");
+});
+
+test("blocked titles show a calm toast instead of a retry error", async () => {
+  const { start, server, el, executeCommand } = shell();
+  await start();
+  server.route = req => /^(series|works|streams)/.test(req.path) &&
+    failure(403, { code: "CONTENT_BLOCKED", error: req.path.startsWith("series") ? "" : "Not on Robin’s profile." });
+  await executeCommand({ cmd: "load_series", tmdb_id: 7 });
+  await flush();
+  assert.equal(el("toast").textContent, "Not available on this profile.");
+  assert.equal(el("toast").hidden, false);
+  await executeCommand({ cmd: "load_work", work_id: 9 });
+  await flush();
+  assert.equal(el("toast").textContent, "Not on Robin’s profile.");
+  el("toast").textContent = "";
+  await executeCommand({ cmd: "play_media", media_id: "movie:7", title: "Night" });
+  await flush();
+  await flush();
+  assert.equal(el("toast").textContent, "Not on Robin’s profile.");
+});
+
+test("profile rows show Kids and lock badges, and the PIN keypad renders counts only", () => {
+  const { el, bindInput, pointers, renderOverlays } = shell();
+  bindInput();
+  const click = target => el("stage").clickHandler({ target });
+  renderOverlays({ choice: { title: "Who’s watching?", rows: [
+    { index: 0, label: "Everyone", selected: true, focused: false },
+    { index: 1, label: "Sam", color: "bottle", locked: true, focused: true },
+    { index: 2, label: "Robin", color: "teal", kids: true },
+  ] }, pin: null });
+  const rows = el("choice-rows").children;
+  assert.equal(rows[1].querySelector(".lock-icon").attributes["aria-label"], "PIN required");
+  assert.equal(rows[1].querySelector(".kids-pill"), null);
+  assert.equal(rows[2].querySelector(".kids-pill").textContent, "Kids");
+  assert.equal(rows[2].querySelector(".kids-pill").attributes["data-dye"], "teal");
+  assert.equal(rows[0].querySelector(".lock-icon"), null);
+  assert.ok(el("modal-pin").hidden);
+
+  const pin = {
+    title: "Enter PIN for Sam", color: "bottle", need: 5, entered: 2, focused: 4, pending: false,
+    error: "invalid", error_text: "That PIN didn’t match. 2 tries left.", hint: "", cooldown_s: 0, attempts_left: 2,
+  };
+  renderOverlays({ choice: null, pin });
+  assert.ok(el("modal-choice").hidden);
+  assert.equal(el("modal-pin").hidden, false);
+  assert.equal(el("pin-title").textContent, "Enter PIN for Sam");
+  assert.equal(el("pin-swatch").attributes["data-dye"], "bottle");
+  const dots = el("pin-dots");
+  assert.deepEqual(dots.children.map(d => d.className), ["pin-dot filled", "pin-dot filled", "pin-dot", "pin-dot", "pin-dot"]);
+  assert.equal(dots.attributes["aria-label"], "2 of 5 digits entered");
+  assert.equal(el("pin-status").className, "pin-status error");
+  assert.equal(el("pin-status").textContent, "That PIN didn’t match. 2 tries left.");
+  const keys = el("pin-keys").children;
+  assert.deepEqual(keys.map(k => k.textContent), ["1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "✓", "Cancel"]);
+  assert.deepEqual(keys.map(k => +k.dataset.i), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  assert.ok(keys.every(k => +k.dataset.z === ABI.FocusZone.post_episode_actions + 1));
+  assert.match(keys[4].className, /focused/);
+  assert.match(keys[11].className, /dim/); // ✓ needs four digits.
+  assert.doesNotMatch(keys[9].className, /dim/);
+  assert.equal(keys[9].attributes["aria-label"], "Delete");
+  assert.match(keys[12].className, /pin-cancel/);
+  assert.equal(el("pin-hints").textContent, "OK Select · Back Delete");
+  click(keys[7]);
+  assert.deepEqual(pointers.pop(), [ABI.PointerKind.click, ABI.FocusZone.post_episode_actions + 1, 7]);
+
+  renderOverlays({ choice: null, pin: { ...pin, entered: 0, focused: 12, error: "locked", error_text: "Too many tries. Try again in 1:05", cooldown_s: 65 } });
+  assert.equal(el("pin-status").className, "pin-status warn");
+  assert.ok(keys.slice(0, 12).every(k => /dim/.test(k.className) && k.dataset.i === undefined));
+  assert.equal(keys[12].dataset.i, "12");
+  assert.equal(el("pin-hints").textContent, "OK Select · Back Close");
+  click(keys[4]);
+  assert.equal(pointers.length, 0);
+
+  renderOverlays({ choice: null, pin: { ...pin, error: null, error_text: null, entered: 5, pending: true, hint: "Checking…" } });
+  assert.equal(el("pin-status").textContent, "Checking…");
+  assert.ok(keys.every(k => k.dataset.i === undefined));
+  renderOverlays({ choice: null, pin: null });
+  assert.ok(el("modal-pin").hidden);
+  assert.equal(el("pin-keys").children.length, 0);
+});
+
+test("number keys 0-9 (top row and keypad) reach the engine as digit actions", () => {
+  const { state, bindInput, document } = shell();
+  const sent = [];
+  state.core.dpad = (code, repeat) => sent.push([code, repeat]);
+  document.body.getAttribute = name => document.body.attributes[name] ?? null;
+  bindInput();
+  const press = (keyCode, repeat = false) => {
+    let prevented = false;
+    document.keydownHandler({ keyCode, repeat, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  for (let d = 0; d <= 9; d++) assert.ok(press(48 + d));
+  assert.ok(press(96 + 7));
+  assert.ok(press(53, true));
+  assert.deepEqual(sent, [
+    ...Array.from({ length: 10 }, (_, d) => [ABI.DpadAction["digit_" + d], false]),
+    [ABI.DpadAction.digit_7, false],
+    [ABI.DpadAction.digit_5, true],
+  ]);
 });
