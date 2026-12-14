@@ -289,8 +289,7 @@
 
   /**
    * Cascades the first few freshly marked checks that are on screen, in list order.
-   * Reads layout only after every row is written, and stops at the fold. Returns
-   * how long until the last draw that actually started lands (0 if none did).
+   * Reads layout only after every row is written, and stops at the fold.
    */
   function drawVisibleChecks(checks) {
     const fold = window.innerHeight || Infinity;
@@ -302,7 +301,6 @@
       if (rect && rect.bottom <= 0) continue;
       if (drawWatchedCheck(check, shown * CHECK_STAGGER_MS)) shown += 1;
     }
-    return shown ? (shown - 1) * CHECK_STAGGER_MS + CHECK_DRAW_MS : 0;
   }
 
   let toastTimer = 0;
@@ -5480,7 +5478,6 @@
     const gen = detail.gen;
     const seasonGen = detail.seasonGen;
     haptic();
-    clearSeasonDraw();
     // Only rows that actually flip to watched can draw; drawVisibleChecks keeps it to a few on screen.
     const rows = episodeRowIndex();
     const fresh = [];
@@ -5491,8 +5488,7 @@
       if (changed && watched && check) fresh.push(check);
     }
     renderSeasonWatched();
-    const drawMs = drawVisibleChecks(fresh);
-    if (drawMs) seasonDraw = { gen, seasonGen, key: detail.seasonKey, until: performance.now() + drawMs };
+    drawVisibleChecks(fresh);
     try {
       await postWatched(body);
       toast(watched ? `${season.label} marked as watched` : `${season.label} marked unwatched`);
@@ -5500,7 +5496,6 @@
       refreshDetailNextUp(gen);
     } catch {
       if (gen === detail.gen && seasonGen === detail.seasonGen) {
-        clearSeasonDraw();
         const rows = episodeRowIndex();
         for (const [ep, snapshot] of before) {
           Object.assign(ep, snapshot);
@@ -5558,43 +5553,26 @@
       || (mediaId && activeSeason?.mediaId === mediaId)
       || (workId && detail.seasons.some((s) => s.workId === workId));
     if (!matchesTitle) return;
-    if (event.scope === "season" && detail.seasonKey) reloadSeasonAfterDraw(event);
+    if (event.scope === "season" && detail.seasonKey && seasonEventDiverges(event, activeSeason)) {
+      selectSeason(detail.seasonKey);
+    }
     refreshDetailNextUp(detail.gen);
   }
 
-  // This phone's season mark cascade still drawing ({ gen, seasonGen, key, until }),
-  // and a season reload held until it lands.
-  let seasonDraw = null;
-  let seasonReloadTimer = 0;
-
-  function clearSeasonDraw() {
-    seasonDraw = null;
-    clearTimeout(seasonReloadTimer);
-  }
-
   /**
-   * A season refresh replaces every row. Only a "watched" echo for the very season
-   * load whose cascade is still drawing here waits for it to land; anything else
-   * (an unmark, another season, a newer load, no draw at all) reloads at once.
+   * Whether a season watched_changed needs the open season's rows reloaded. A change to
+   * another season or cour leaves them alone, and so does one the loaded rows already
+   * show (this phone's own echo), which keeps the selection, loaded pages, focus and a
+   * cascade in flight. Anything the rows disagree with reloads from the brain, as before.
    */
-  function reloadSeasonAfterDraw(event) {
-    const draw = seasonDraw;
-    clearSeasonDraw();
-    const wait = draw ? draw.until - performance.now() : 0;
-    const ours = event.watched === true && draw
-      && draw.gen === detail.gen && draw.seasonGen === detail.seasonGen && draw.key === detail.seasonKey;
-    if (!ours || !(wait > 0)) {
-      selectSeason(detail.seasonKey);
-      return;
-    }
-    seasonDraw = draw;
-    seasonReloadTimer = setTimeout(() => {
-      seasonDraw = null;
-      // selectSeason bumps seasonGen, so a newer selection or switch voids this reload.
-      if (titleSheet.open && draw.gen === detail.gen && draw.seasonGen === detail.seasonGen && draw.key === detail.seasonKey) {
-        selectSeason(draw.key);
-      }
-    }, wait);
+  function seasonEventDiverges(event, season) {
+    if (!season) return true;
+    const workId = positiveInt(event.work_id);
+    if (detail.mode === "work" && workId && season.workId && workId !== season.workId) return false;
+    if (detail.mode === "series" && Number.isInteger(event.season) && Number.isInteger(season.season) && event.season !== season.season) return false;
+    if (typeof event.watched !== "boolean") return true;
+    const aired = airedEpisodes();
+    return !aired.length || aired.some((ep) => Boolean(ep.watched) !== event.watched);
   }
 
   /**

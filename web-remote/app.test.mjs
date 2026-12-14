@@ -5202,85 +5202,86 @@ test("a long season mark indexes rows once and draws only a few checks on screen
   await w3aSettle(10);
 });
 
-test("the phone's own season echo reloads the rows only after its cascade lands", async () => {
-  const { remote } = await watchedRemote({ "/api/v1/series/1399": GOT_DETAIL, "/api/v1/series/1399/season/1": { episodes: GOT_DETAIL.episodes } });
-  const { api } = remote;
-  api.openTitle(api.titleFromItem(GOT));
-  await w3aSettle(30);
-  const list = remote.elementById("episode-list");
-  recordCheckDraws(list.children);
-  const row = list.children[1];
+function seasonEchoRemote() {
+  const twoSeasons = { ...GOT_DETAIL, seasons: [{ season_number: 1, episode_count: 4 }, { season_number: 2, episode_count: 3 }] };
+  const unwatched = { position_secs: 0, duration_secs: 3600, percent: 0, watched: false };
+  const seasonOne = { episodes: GOT_DETAIL.episodes.map((ep) => ({ ...ep, progress: unwatched })) };
+  return watchedRemote({ "/api/v1/series/1399": twoSeasons, "/api/v1/series/1399/season/1": seasonOne });
+}
 
-  remote.elementById("season-watched").dispatch("click");
-  remote.socket.receive({ type: "watched_changed", media_id: "series:1399", scope: "season", watched: true });
-  await w3aSettle(20);
-  assert.equal(list.children[1], row, "the cascade keeps its rows while it draws");
-  await w3aSettle(400);
-  assert.notEqual(list.children[1], row, "the authoritative reload still lands");
+const echoSeason = (remote, extra) => remote.socket.receive({ type: "watched_changed", media_id: "series:1399", scope: "season", ...extra });
 
-  // With nothing drawing, a season change from elsewhere reloads at once.
-  const reloaded = list.children[1];
-  remote.socket.receive({ type: "watched_changed", media_id: "series:1399", scope: "season" });
-  await w3aSettle(20);
-  assert.notEqual(list.children[1], reloaded);
-});
-
-test("a season reload waits only for this phone's own drawing mark: not keyboard, no WAAPI, an unmark, or after a season switch", async () => {
-  const twoSeasons = { ...GOT_DETAIL, seasons: [{ season_number: 1, episode_count: 3 }, { season_number: 2, episode_count: 3 }] };
-  const seasonTwo = { episodes: GOT_DETAIL.episodes.map(({ progress, ...ep }) => ({ ...ep, season: 2 })) };
-  const { remote } = await watchedRemote({
-    "/api/v1/series/1399": twoSeasons,
-    "/api/v1/series/1399/season/1": { episodes: GOT_DETAIL.episodes },
-    "/api/v1/series/1399/season/2": seasonTwo,
-  });
+test("the phone's own season echo leaves settled rows alone: selection, loaded pages, keyboard focus and the cascade survive", async () => {
+  const { remote } = await seasonEchoRemote();
   const { api } = remote;
   api.openTitle(api.titleFromItem(GOT));
   await w3aSettle(30);
   const list = remote.elementById("episode-list");
   const seasonButton = remote.elementById("season-watched");
-  const pills = remote.elementById("season-pills").children;
-  const echo = (watched) => remote.socket.receive({ type: "watched_changed", media_id: "series:1399", scope: "season", watched });
-  const replacedWithin = async (ms) => {
-    const row = list.children[1];
-    await w3aSettle(ms);
-    return list.children[1] !== row;
-  };
+  // A later page of episodes, loaded on top of the first.
+  api.appendEpisodes([api.episodeFromSeries({ season: 1, episode: 4, title: "Cripples, Bastards, and Broken Things" }, "series:1399")]);
+  assert.equal(list.children.length, 4);
+  const rows = [...list.children];
+  const same = () => list.children.length === rows.length && rows.every((row, i) => list.children[i] === row);
+  rows[2].children[0].dispatch("click"); // selects E03 (and sends it to the TV)
+  assert.equal(rows[2].dataset.selected, "true");
+  await w3aSettle(10);
+  const { runs, icons } = recordCheckDraws(rows);
 
-  // Keyboard input draws nothing, so its echo reloads at once.
-  let { runs } = recordCheckDraws(list.children);
-  remote.sandbox.document.documentElement.dataset.input = "key";
+  // A keyboard user on E02's check marks the season; the brain echoes it back.
+  const root = remote.sandbox.document.documentElement;
+  root.dataset.input = "key";
+  rows[1].children[2].focus();
   seasonButton.dispatch("click");
-  assert.equal(runs.length, 0);
-  echo(true);
-  assert.ok(await replacedWithin(20), "keyboard: no draw, no hold");
-  delete remote.sandbox.document.documentElement.dataset.input;
-
-  // An engine without WAAPI draws nothing either (fresh rows carry no animate stub).
-  seasonButton.dispatch("click");
-  echo(true);
-  assert.ok(await replacedWithin(20), "no WAAPI: no draw, no hold");
-
-  // Marking then quickly unmarking drops the hold; the late mark echo reloads at once.
-  ({ runs } = recordCheckDraws(list.children));
-  seasonButton.dispatch("click");
-  assert.equal(runs.length, 2);
-  seasonButton.dispatch("click");
-  assert.equal(seasonButton.textContent, "Mark season watched");
-  echo(true);
-  assert.ok(await replacedWithin(20), "rapid unmark: no hold");
-  echo(false);
-  assert.ok(await replacedWithin(20), "an unwatched echo never waits");
-
-  // A held reload never replays after the season is switched away and back.
-  recordCheckDraws(list.children);
-  seasonButton.dispatch("click");
-  echo(true);
-  assert.equal(await replacedWithin(20), false, "held while its own cascade draws");
-  pills[1].dispatch("click");
+  delete root.dataset.input;
+  echoSeason(remote, { season: 1, watched: true, updated: 3 });
   await w3aSettle(20);
-  pills[0].dispatch("click");
+  assert.ok(same(), "no rebuild: the same rows, page two included");
+  assert.equal(rows[2].dataset.selected, "true", "the selection stays");
+  assert.equal(remote.sandbox.document.activeElement, rows[1].children[2], "keyboard focus stays on the check");
+  assert.deepEqual(rows.map((row) => row.children[2].dataset.watched), ["true", "true", "true", "true"]);
+
+  // Its unmark echo is settled too.
+  seasonButton.dispatch("click");
+  await w3aSettle(10);
+  echoSeason(remote, { season: 1, watched: false, updated: 4 });
+  await w3aSettle(10);
+  assert.ok(same(), "the unmark echo leaves the rows alone");
+
+  // A pointer mark's cascade is not cut short by its own echo.
+  runs.length = 0;
+  seasonButton.dispatch("click");
+  const cancels = icons.map((icon) => icon.cancels);
+  echoSeason(remote, { season: 1, watched: true, updated: 4 });
   await w3aSettle(20);
-  assert.ok(await replacedWithin(500) === false, "the stale held reload is void after a newer selection");
+  assert.equal(runs.length, 4);
+  assert.deepEqual(icons.map((icon) => icon.cancels), cancels, "the echo cancels no draw");
+  assert.ok(same());
+});
+
+test("a season watched_changed for another season leaves the open one alone; one the rows disagree with reloads", async () => {
+  const { remote } = await seasonEchoRemote();
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  const list = remote.elementById("episode-list");
+  const first = list.children[0];
+
+  echoSeason(remote, { season: 2, watched: true, updated: 3 });
+  await w3aSettle(20);
+  assert.equal(list.children[0], first, "season 2 changing elsewhere doesn't touch season 1's rows");
+
+  // Another phone unmarking season 1 disagrees with E01's check, so the rows reload from the brain.
+  echoSeason(remote, { season: 1, watched: false, updated: 3 });
+  await w3aSettle(20);
+  assert.notEqual(list.children[0], first, "a real outside change reloads");
+  assert.deepEqual(list.children.map((row) => row.children[2].dataset.watched), ["false", "false", "false"]);
+
+  // An event without a watched flag can't be compared, so it reloads as before.
+  const reloaded = list.children[0];
+  echoSeason(remote, {});
+  await w3aSettle(20);
+  assert.notEqual(list.children[0], reloaded);
 });
 
 test("Mark watched on an anime part posts the part's media id and work id, by episode and by season", async () => {
