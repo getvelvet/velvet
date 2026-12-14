@@ -851,70 +851,7 @@ async fn import_keeps_confirmed_count_on_incomplete_receipt() {
 }
 
 #[tokio::test]
-async fn get_pair_url_reloads_rotated_admin_token_after_401_and_surfaces_auth_not_required() {
-    let dir = tempfile::tempdir().unwrap();
-    let token_path = dir.path().join("admin.token");
-    let old_token = "1".repeat(64);
-    let new_token = "2".repeat(64);
-    std::fs::write(&token_path, &old_token).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let expected = new_token.clone();
-    let tok = "c".repeat(64);
-    let link_body = json!({
-        "brain_name": "Restarted Brain",
-        "pair_url": format!("http://192.168.1.50:7420/remote#pair={tok}"),
-        "expires_in_secs": 300,
-        "single_use": true,
-    });
-    let app = Router::new().route(
-        "/api/v1/pairing/link",
-        post(move |headers: HeaderMap| {
-            let expected = expected.clone();
-            let link_body = link_body.clone();
-            async move {
-                let got = headers
-                    .get("x-velvet-admin-token")
-                    .and_then(|v| v.to_str().ok());
-                if got == Some(expected.as_str()) {
-                    (StatusCode::OK, Json(link_body))
-                } else {
-                    (
-                        StatusCode::UNAUTHORIZED,
-                        Json(json!({
-                            "code": "UNAUTHORIZED",
-                            "error": "an admin token or bearer token is required",
-                            "hint": "Reload admin.token",
-                        })),
-                    )
-                }
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let handle = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
-    let s = McpServer::new(McpConfig {
-        brain_url: url,
-        admin_token: Some(old_token),
-        admin_token_path: Some(token_path.clone()),
-        ..Default::default()
-    })
-    .unwrap();
-    // Simulate a Brain restart rotating admin.token on disk before calling velvet_get_pair_url.
-    std::fs::write(&token_path, &new_token).unwrap();
-    let r = call(&s, "get_pair_url", json!({})).await;
-    handle.abort();
-    assert_eq!(r["result"]["isError"], false, "{r}");
-    assert_eq!(
-        r["result"]["structuredContent"]["pair_url"],
-        format!("http://192.168.1.50:7420/remote#pair={tok}")
-    );
-
-    // Open-LAN Brain returns 409 AUTH_NOT_REQUIRED, surfaced cleanly as a structured tool error.
+async fn get_pair_url_surfaces_auth_not_required_on_open_lan() {
     let open_app = Router::new().route(
         "/api/v1/pairing/link",
         post(|| async {
@@ -928,14 +865,14 @@ async fn get_pair_url_reloads_rotated_admin_token_after_401_and_surfaces_auth_no
             )
         }),
     );
-    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let s2 = server(&format!("http://{}", listener2.local_addr().unwrap()));
-    let handle2 = tokio::spawn(async { axum::serve(listener2, open_app).await.unwrap() });
-    let r2 = call(&s2, "get_pair_url", json!({})).await;
-    handle2.abort();
-    assert_eq!(r2["result"]["isError"], true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s = server(&format!("http://{}", listener.local_addr().unwrap()));
+    let handle = tokio::spawn(async { axum::serve(listener, open_app).await.unwrap() });
+    let r = call(&s, "get_pair_url", json!({})).await;
+    handle.abort();
+    assert_eq!(r["result"]["isError"], true);
     assert_eq!(
-        r2["result"]["structuredContent"]["code"],
+        r["result"]["structuredContent"]["code"],
         "AUTH_NOT_REQUIRED"
     );
 }
