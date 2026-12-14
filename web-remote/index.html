@@ -156,7 +156,11 @@
           </div>
         </div>
 
-        <input type="range" class="scrub" id="scrub" min="0" max="1" step="1" value="0" aria-label="Playback position">
+        <div class="seek-ruler seek-ruler-filament" id="scrub-ruler" data-gear="1">
+          <div class="seek-ruler-float" aria-hidden="true"><span class="seek-ruler-time"></span><span class="seek-ruler-meta"></span></div>
+          <span class="seek-ruler-origin" aria-hidden="true"></span>
+          <input type="range" class="scrub" id="scrub" min="0" max="1" step="1" value="0" aria-label="Playback position">
+        </div>
         <div class="times"><span id="time-position">0:00</span><span id="time-ends"></span><span id="time-duration">0:00</span></div>
 
         <div class="transport">
@@ -304,7 +308,16 @@
             </button>
           </div>
 
-          <input type="range" class="scrub" id="watch-scrub" min="0" max="1" step="1" value="0" aria-label="Playback position">
+          <div class="seek-ruler seek-ruler-band" id="watch-scrub-ruler" data-gear="1">
+            <div class="seek-ruler-float" aria-hidden="true"><span class="seek-ruler-time"></span><span class="seek-ruler-meta"></span></div>
+            <div class="seek-ruler-stage" aria-hidden="true">
+              <span class="seek-ruler-wash"></span>
+              <span class="seek-ruler-ticks"></span>
+              <span class="seek-ruler-origin"></span>
+              <span class="seek-ruler-caret"></span>
+            </div>
+            <input type="range" class="scrub" id="watch-scrub" min="0" max="1" step="1" value="0" aria-label="Playback position">
+          </div>
           <div class="times"><span id="watch-position">0:00</span><span id="watch-ends"></span><span id="watch-duration">0:00</span></div>
 
           <div class="transport watch-transport">
@@ -436,7 +449,10 @@
         <button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="saved">Saved</button>
       </div>
       <div class="chips shelf-groups" id="shelf-groups" role="radiogroup" aria-label="Shelf"></div>
-      <div class="chips shelf-chips" id="shelf-chips" role="radiogroup" aria-label="Shelf picks" hidden></div>
+      <div class="tuning-band-wrap" id="shelf-chips-wrap">
+        <span class="tuning-needle" aria-hidden="true"></span>
+        <div class="chips shelf-chips" id="shelf-chips" role="radiogroup" aria-label="Shelf picks" hidden></div>
+      </div>
       <p class="search-status browse-status" id="browse-status" role="status"></p>
       <button type="button" class="text-button" id="browse-retry" hidden>Try again</button>
       <button type="button" class="text-button" id="browse-alt" hidden>Show Under 95 Minutes</button>
@@ -1020,23 +1036,23 @@
                 <div class="felt-swatches" id="pref-felt-dye" role="radiogroup" aria-labelledby="pref-felt-label">
                   <button type="button" class="felt-swatch" role="radio" aria-checked="true" tabindex="0" data-felt="oxblood" aria-label="Velvet Oxblood">
                     <span class="felt-swatch-tile" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span>
-                    <span class="felt-swatch-label">Oxblood</span>
+                    <span class="felt-swatch-label">Velvet Oxblood</span>
                   </button>
                   <button type="button" class="felt-swatch" role="radio" aria-checked="false" tabindex="-1" data-felt="bottle" aria-label="Bottle Green">
                     <span class="felt-swatch-tile" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span>
-                    <span class="felt-swatch-label">Bottle</span>
+                    <span class="felt-swatch-label">Bottle Green</span>
                   </button>
                   <button type="button" class="felt-swatch" role="radio" aria-checked="false" tabindex="-1" data-felt="ochre" aria-label="Warm Ochre">
                     <span class="felt-swatch-tile" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span>
-                    <span class="felt-swatch-label">Ochre</span>
+                    <span class="felt-swatch-label">Warm Ochre</span>
                   </button>
                   <button type="button" class="felt-swatch" role="radio" aria-checked="false" tabindex="-1" data-felt="rust" aria-label="Terracotta Rust">
                     <span class="felt-swatch-tile" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span>
-                    <span class="felt-swatch-label">Rust</span>
+                    <span class="felt-swatch-label">Terracotta Rust</span>
                   </button>
                   <button type="button" class="felt-swatch" role="radio" aria-checked="false" tabindex="-1" data-felt="teal" aria-label="Deep Teal">
                     <span class="felt-swatch-tile" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span>
-                    <span class="felt-swatch-label">Teal</span>
+                    <span class="felt-swatch-label">Deep Teal</span>
                   </button>
                 </div>
               </div>
@@ -1088,10 +1104,11 @@
                 </div>
               </div>
 
-              <div class="pref-row" id="pref-sub-lang-row">
-                <div class="pref-copy">
+              <div class="pref-row pref-collapsible" id="pref-sub-lang-row" data-expanded="false">
+                <button type="button" class="pref-disclosure" id="pref-sub-lang-toggle" aria-expanded="false" aria-controls="pref-sub-lang">
                   <span class="pref-title" id="pref-sub-lang-label">Preferred language</span>
-                </div>
+                  <span class="pref-disclosure-val"><span id="pref-sub-lang-val">Auto</span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></span>
+                </button>
                 <div class="pref-chips" id="pref-sub-lang" role="radiogroup" aria-labelledby="pref-sub-lang-label">
                   <button type="button" class="chip quiet" role="radio" aria-checked="true" tabindex="0" data-pref="subtitle_lang" data-value="device_default">Auto</button>
                   <button type="button" class="chip quiet" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_lang" data-value="en">English</button>
@@ -1201,10 +1218,11 @@
               <h3 class="setup-section-title" id="prefs-playback-heading">Audio &amp; Playback</h3>
             </div>
             <div class="slot-card pref-card">
-              <div class="pref-row">
-                <div class="pref-copy">
+              <div class="pref-row pref-collapsible" id="pref-audio-lang-row" data-expanded="false">
+                <button type="button" class="pref-disclosure" id="pref-audio-lang-toggle" aria-expanded="false" aria-controls="pref-audio-lang">
                   <span class="pref-title" id="pref-audio-lang-label">Preferred audio language</span>
-                </div>
+                  <span class="pref-disclosure-val"><span id="pref-audio-lang-val">Original</span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></span>
+                </button>
                 <div class="pref-chips" id="pref-audio-lang" role="radiogroup" aria-labelledby="pref-audio-lang-label">
                   <button type="button" class="chip quiet" role="radio" aria-checked="true" tabindex="0" data-pref="audio_lang" data-value="original">Original</button>
                   <button type="button" class="chip quiet" role="radio" aria-checked="false" tabindex="-1" data-pref="audio_lang" data-value="device_default">Auto</button>
@@ -1314,11 +1332,14 @@
                 </div>
               </div>
 
-              <div class="pref-row" id="pref-ext-player-row">
-                <div class="pref-copy">
-                  <span class="pref-title" id="pref-ext-player-label">External player</span>
-                  <span class="pref-desc">App used for “Open in…” from Watch Here.</span>
-                </div>
+              <div class="pref-row pref-collapsible" id="pref-ext-player-row" data-expanded="false">
+                <button type="button" class="pref-disclosure" id="pref-ext-player-toggle" aria-expanded="false" aria-controls="pref-ext-player">
+                  <span class="pref-copy">
+                    <span class="pref-title" id="pref-ext-player-label">External player</span>
+                    <span class="pref-desc">App used for “Open in…” from Watch Here.</span>
+                  </span>
+                  <span class="pref-disclosure-val"><span id="pref-ext-player-val">Ask</span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></span>
+                </button>
                 <div class="pref-chips" id="pref-ext-player" role="radiogroup" aria-labelledby="pref-ext-player-label"></div>
               </div>
 

@@ -10526,3 +10526,28 @@ test("Preferences parity: Hide watched filters Browse walls but keeps History/Sa
   assert.equal(api.dyeView.defaultFelt, "oxblood");
   assert.equal(api.hideWatched, false);
 });
+
+test("Interface Lineage sweep: one-felt discipline, edge-to-edge pad, precision seek ruler, tuning band, and expanding swatch book", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+
+  // One-Felt Rule: Play/Pause and Modebar never wear dyed felt textures.
+  assert.doesNotMatch(css, /\.round-button\.primary\s*\{[^}]*--felt-wool-tile/s, "Play/Pause disc must stay Basalt + Champagne, never felt");
+  assert.doesNotMatch(css, /\.modebar::before\s*\{[^}]*--dye-against/s, "Modebar indicator must stay Quiet Champagne filament, never dyed felt");
+
+  // Two-Axis Precision Seek Ruler, Radio Tuning Band, and Expanding Fabric Swatch Book markup hooks exist.
+  assert.match(html, /class="seek-ruler seek-ruler-band"[^>]*id="watch-scrub-ruler"/);
+  assert.match(html, /id="shelf-chips-wrap"[\s\S]*class="tuning-needle"/);
+  assert.match(css, /\.felt-swatch\[aria-checked="true"\]\s*\{\s*flex:\s*2\.6/);
+
+  // Collapsible Preferred language disclosure toggles cleanly in JS.
+  const remote = loadRemoteHelpers({ dom: true });
+  const row = remote.elementById("pref-sub-lang-row");
+  const toggle = remote.elementById("pref-sub-lang-toggle");
+  toggle.dispatch("click");
+  assert.equal(row.dataset.expanded, "true");
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  toggle.dispatch("click");
+  assert.equal(row.dataset.expanded, "false");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+});

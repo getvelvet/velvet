@@ -207,7 +207,16 @@
   const reducedMotionQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
   const reducedMotion = () => reducedMotionQuery?.matches === true;
 
-  function haptic(ms = 8) {
+  let lastTickAt = 0;
+  function pulseIosHaptic(count = 1, gapMs = 65) {
+    const label = $("haptic-label");
+    if (!label) return;
+    label.click();
+    for (let i = 1; i < count; i += 1) {
+      setTimeout(() => { if (!reducedMotion()) label.click(); }, i * gapMs);
+    }
+  }
+  function haptic(ms = 8, iosPulses = 1, iosGapMs = 65) {
     if (reducedMotion()) return;
     if (typeof navigator.vibrate === "function") {
       try {
@@ -215,11 +224,19 @@
         return;
       } catch { /* fall through to iOS switch haptic */ }
     }
-    const label = $("haptic-label");
-    if (label) label.click();
+    pulseIosHaptic(iosPulses, iosGapMs);
   }
-  const hapticTick = () => haptic(5);
-  const hapticConfirm = () => haptic([10, 32, 12]);
+  /* Named 5-verb haptic vocabulary (Taptic Engine: Acknowledge before you finish). */
+  const hapticTick = () => {
+    const now = Date.now();
+    if (now - lastTickAt < 40) return;
+    lastTickAt = now;
+    haptic(4, 1);
+  };
+  const hapticDetent = () => haptic(9, 1);
+  const hapticThud = () => haptic(18, 2, 65);
+  const hapticConfirm = () => haptic([10, 40, 16], 2, 110);
+  const hapticRefuse = () => haptic([6, 34, 6], 3, 42);
 
   /** Crisp icon state swap (Play <-> Pause): subtle scale + blur-mask micro-transition when triggered interactively. */
   function swapIcon(useEl, href) {
@@ -242,24 +259,157 @@
     } catch { /* engines without WAAPI filter support */ }
   }
 
-  /** Subtle tactile detent ticks while dragging a timeline scrub slider (every ~5% step). */
+  /**
+   * Two-Axis Precision Seek Ruler (Timeline Scrubber + Two-Axis Control):
+   * Drag horizontally to seek; pull vertically away from the bar for Fine (1/4x) or Frame (1/16x) precision
+   * with zero-jump gear re-anchoring, snap-back origin notch, and story-time haptic ticks.
+   */
   function attachScrubDetents(inputEl) {
     if (!inputEl) return;
-    let lastBucket = -1;
-    inputEl.addEventListener("pointerdown", () => {
+    const ruler = inputEl.parentElement?.classList?.contains?.("seek-ruler") ? inputEl.parentElement : null;
+    const timeEl = ruler?.querySelector?.(".seek-ruler-time");
+    const metaEl = ruler?.querySelector?.(".seek-ruler-meta");
+    let activeId = null;
+    let startY = 0;
+    let anchorX = 0;
+    let anchorVal = 0;
+    let originVal = 0;
+    let gear = 1; // 1 = Coarse, 4 = Fine, 16 = Frame
+    let lastStoryStep = -1;
+    let atOrigin = true;
+    let hitEdge = false;
+
+    const storyUnitFor = (g, max) => {
+      if (g >= 16) return 1;
+      if (g >= 4) return 5;
+      return max >= 1800 ? 60 : 15;
+    };
+
+    const syncRuler = (val, max, g) => {
+      if (!ruler) return;
+      const pct = max > 0 ? Math.max(0, Math.min(100, (val / max) * 100)) : 0;
+      ruler.style?.setProperty?.("--fill", `${pct}%`);
+      ruler.style?.setProperty?.("--ruler-scale", g >= 16 ? "1.72" : g >= 4 ? "1.32" : "1");
+      if (ruler.dataset) ruler.dataset.gear = String(g);
+      if (timeEl) setText(timeEl, clock(val));
+      if (metaEl) {
+        const delta = Math.round(val - originVal);
+        const sign = delta === 0 ? "" : delta > 0 ? "+" : "−";
+        const absD = Math.abs(delta);
+        const dStr = delta === 0 ? "Origin" : `${sign}${absD >= 60 ? clock(absD) : `${absD}s`}`;
+        const gearName = g >= 16 ? "Frame" : g >= 4 ? "Fine" : "";
+        setText(metaEl, gearName ? `${dStr} · ${gearName}` : dStr);
+      }
+    };
+
+    const endPrecision = (commit) => {
+      if (activeId === null) return;
+      activeId = null;
+      if (ruler?.dataset) {
+        delete ruler.dataset.scrubbing;
+        ruler.dataset.gear = "1";
+      }
+      ruler?.style?.setProperty?.("--ruler-scale", "1");
+      if (commit && typeof Event === "function") {
+        inputEl.dispatchEvent?.(new Event("change", { bubbles: true }));
+      }
+    };
+
+    inputEl.addEventListener("pointerdown", (event) => {
       const max = Number(inputEl.max) || 0;
       const val = Number(inputEl.value) || 0;
-      lastBucket = max > 0 ? Math.floor((val / max) * 20) : -1;
+      lastStoryStep = Math.floor(val / storyUnitFor(1, max));
       hapticTick();
+      if (!ruler || inputEl.disabled || max <= 1 || typeof inputEl.getBoundingClientRect !== "function") return;
+      const rect = inputEl.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      if (event.button && event.button !== 0) return;
+      event.preventDefault?.();
+      activeId = event.pointerId ?? 1;
+      try { inputEl.setPointerCapture?.(activeId); } catch { /* synthetic */ }
+      originVal = val;
+      startY = Number(event.clientY) || 0;
+      const ratio = Math.max(0, Math.min(1, ((Number(event.clientX) || 0) - rect.left) / rect.width));
+      const jumped = Math.round(ratio * max);
+      anchorX = Number(event.clientX) || 0;
+      anchorVal = jumped;
+      gear = 1;
+      atOrigin = Math.abs(jumped - originVal) <= Math.max(1, max * 0.012);
+      hitEdge = false;
+      ruler.style?.setProperty?.("--origin", `${Math.max(0, Math.min(100, (originVal / max) * 100))}%`);
+      if (ruler.dataset) ruler.dataset.scrubbing = "true";
+      inputEl.value = String(jumped);
+      syncRuler(jumped, max, 1);
+      if (typeof Event === "function") inputEl.dispatchEvent?.(new Event("input", { bubbles: true }));
     });
-    inputEl.addEventListener("input", () => {
+
+    inputEl.addEventListener("pointermove", (event) => {
+      if (activeId === null || (event.pointerId !== undefined && event.pointerId !== activeId)) return;
       const max = Number(inputEl.max) || 0;
-      if (max <= 0) return;
-      const bucket = Math.floor(((Number(inputEl.value) || 0) / max) * 20);
-      if (bucket !== lastBucket) {
-        lastBucket = bucket;
+      const rect = inputEl.getBoundingClientRect?.();
+      if (!rect || rect.width <= 0 || max <= 1) return;
+      const cx = Number(event.clientX) || 0;
+      const cy = Number(event.clientY) || 0;
+      const dy = Math.abs(cy - startY);
+      const nextGear = dy >= 80 ? 16 : dy >= 34 ? 4 : 1;
+      if (nextGear !== gear) {
+        anchorVal = Number(inputEl.value) || anchorVal;
+        anchorX = cx;
+        gear = nextGear;
+        lastStoryStep = Math.floor(anchorVal / storyUnitFor(gear, max));
+        hapticDetent();
+      }
+      const deltaSecs = ((cx - anchorX) / rect.width) * (max / gear);
+      let nextVal = Math.round(anchorVal + deltaSecs);
+      if (nextVal <= 0 || nextVal >= max) {
+        nextVal = Math.max(0, Math.min(max, nextVal));
+        if (!hitEdge) {
+          hitEdge = true;
+          hapticRefuse();
+        }
+      } else {
+        hitEdge = false;
+      }
+      const snapBand = Math.max(1, Math.round((max / gear) * 0.014));
+      if (Math.abs(nextVal - originVal) <= snapBand) {
+        nextVal = originVal;
+        if (!atOrigin) {
+          atOrigin = true;
+          hapticThud();
+        }
+      } else {
+        atOrigin = false;
+      }
+      const unit = storyUnitFor(gear, max);
+      const step = Math.floor(nextVal / unit);
+      if (step !== lastStoryStep) {
+        lastStoryStep = step;
         hapticTick();
       }
+      inputEl.value = String(nextVal);
+      syncRuler(nextVal, max, gear);
+      if (typeof Event === "function") inputEl.dispatchEvent?.(new Event("input", { bubbles: true }));
+    });
+
+    inputEl.addEventListener("pointerup", (event) => {
+      if (activeId === null || (event.pointerId !== undefined && event.pointerId !== activeId)) return;
+      endPrecision(true);
+    });
+    inputEl.addEventListener("pointercancel", () => endPrecision(false));
+    inputEl.addEventListener("lostpointercapture", () => endPrecision(false));
+
+    // Keyboard / fallback native input path
+    inputEl.addEventListener("input", () => {
+      if (activeId !== null) return;
+      const max = Number(inputEl.max) || 0;
+      if (max <= 0) return;
+      const val = Number(inputEl.value) || 0;
+      const step = Math.floor(val / storyUnitFor(1, max));
+      if (step !== lastStoryStep) {
+        lastStoryStep = step;
+        hapticTick();
+      }
+      syncRuler(val, max, 1);
     });
   }
 
@@ -1761,9 +1911,37 @@
     preferredDeviceId = id;
     pending = null;
     writePreference("velvet.device", id);
-    haptic();
+    hapticThud();
     render();
   }
+
+  /* Horizontal swipe on the unified 44px address bar cycles between connected TVs with a firm thud. */
+  (() => {
+    const header = document.querySelector?.(".top");
+    if (!header) return;
+    let sx = 0, sy = 0, tracking = false;
+    header.addEventListener("pointerdown", (event) => {
+      if (event.button && event.button !== 0) return;
+      if (event.target?.closest?.(".top-actions")) return;
+      sx = Number(event.clientX) || 0;
+      sy = Number(event.clientY) || 0;
+      tracking = true;
+    });
+    header.addEventListener("pointerup", (event) => {
+      if (!tracking) return;
+      tracking = false;
+      const dx = (Number(event.clientX) || 0) - sx;
+      const dy = (Number(event.clientY) || 0) - sy;
+      if (Math.abs(dx) < 42 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+      const list = visibleDevices();
+      if (list.length < 2) return;
+      const idx = list.findIndex((d) => d.id === selectedId);
+      const step = dx < 0 ? 1 : -1;
+      const next = list[((idx < 0 ? 0 : idx) + step + list.length) % list.length];
+      if (next && next.id !== selectedId) selectDevice(next.id);
+    });
+    header.addEventListener("pointercancel", () => { tracking = false; });
+  })();
 
   /**
    * Arrow keys move within a radio group, as the ARIA pattern expects. With `select: false`
@@ -2011,6 +2189,7 @@
     const fill = duration > 0 ? `${Math.min(100, (second / Math.max(1, durationSecond)) * 100)}%` : "0%";
     if (timeDom.fill !== fill) {
       scrub.style.setProperty("--fill", fill);
+      $("scrub-ruler")?.style?.setProperty?.("--fill", fill);
       timeDom.fill = fill;
     }
     const aria = `${clock(second)} of ${clock(duration)}`;
@@ -2646,6 +2825,8 @@
     stopAllHolds();
     $("dpad").hidden = padMode !== "dpad";
     $("velvet-pad").hidden = padMode !== "velvet";
+    const panelRemote = $("panel-remote");
+    if (panelRemote?.dataset) panelRemote.dataset.padMode = padMode;
     setText($("ok-hint"), padMode === "velvet" ? "Swipe · tap OK · hold sources" : "Hold OK for sources");
     const switcher = $("pad-switch");
     for (const radio of switcher?.children || []) {
@@ -2686,19 +2867,37 @@
     let longTimer = 0;
     let dirTimer = 0;
 
+    let gestureCount = readPreference("velvet.padHintSeen") === "1" ? 3 : 0;
+    if (gestureCount >= 3 && pad.dataset) pad.dataset.hintSeen = "true";
+    const noteGesture = () => {
+      if (gestureCount >= 3) return;
+      gestureCount += 1;
+      if (gestureCount >= 3) {
+        writePreference("velvet.padHintSeen", "1");
+        if (pad.dataset) pad.dataset.hintSeen = "true";
+      }
+    };
+
     const flashDir = (nextDir) => {
       clearTimeout(dirTimer);
       pad.dataset.dir = nextDir;
       dirTimer = setTimeout(() => { delete pad.dataset.dir; }, 160);
     };
 
-    const setSheen = (event) => {
+    const setSheen = (event, dx = 0, dy = 0) => {
       const box = pad.getBoundingClientRect?.();
       if (!box || !box.width || !box.height) return;
       const x = Math.max(0, Math.min(box.width, event.clientX - box.left));
       const y = Math.max(0, Math.min(box.height, event.clientY - box.top));
       pad.style?.setProperty?.("--pad-x", `${x.toFixed(1)}px`);
       pad.style?.setProperty?.("--pad-y", `${y.toFixed(1)}px`);
+      if (Math.hypot(dx, dy) > 4) {
+        const deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+        pad.style?.setProperty?.("--pad-angle", `${deg.toFixed(1)}deg`);
+        const clamp = (n) => Math.max(-7, Math.min(7, n * 0.16));
+        pad.style?.setProperty?.("--pad-dx", `${clamp(dx).toFixed(1)}px`);
+        pad.style?.setProperty?.("--pad-dy", `${clamp(dy).toFixed(1)}px`);
+      }
     };
 
     const cancel = () => {
@@ -2708,6 +2907,8 @@
       moved = false;
       longFired = false;
       dir = "";
+      pad.style?.setProperty?.("--pad-dx", "0px");
+      pad.style?.setProperty?.("--pad-dy", "0px");
       pad.classList.remove("touching", "long-fired");
       holds.delete(cancel);
     };
@@ -2731,20 +2932,25 @@
         moved = true;
         longFired = true;
         pad.classList.add("long-fired");
-        haptic(20);
-        if (sendDpad("long_select")) toast("Opening sources on the TV");
-        else cancel();
+        hapticThud();
+        if (sendDpad("long_select")) {
+          noteGesture();
+          toast("Opening sources on the TV");
+        } else {
+          hapticRefuse();
+          cancel();
+        }
       }, LONG_PRESS_MS);
     });
 
     pad.addEventListener("pointermove", (event) => {
       if (activeId === null || (event.pointerId !== undefined && event.pointerId !== activeId)) return;
-      setSheen(event);
-      if (longFired) return;
       const cx = Number(event.clientX) || 0;
       const cy = Number(event.clientY) || 0;
       const dx = cx - lastX;
       const dy = cy - lastY;
+      setSheen(event, dx, dy);
+      if (longFired) return;
       const threshold = moved ? SWIPE_STEP_PX : SWIPE_FIRST_PX;
       if (Math.hypot(dx, dy) < threshold) return;
       clearTimeout(longTimer);
@@ -2755,11 +2961,13 @@
       dir = nextDir;
       lastX = cx;
       lastY = cy;
-      haptic();
+      hapticTick();
       if (!sendDpad(nextDir, repeat)) {
+        hapticRefuse();
         cancel();
         return;
       }
+      noteGesture();
       flashDir(nextDir);
     });
 
@@ -2768,8 +2976,8 @@
       const wasTap = !moved && !longFired && longTimer !== 0;
       cancel();
       if (wasTap) {
-        haptic();
-        sendDpad("select");
+        hapticThud();
+        if (sendDpad("select")) noteGesture();
       }
     });
 
@@ -6998,12 +7206,13 @@
       chip.setAttribute("aria-checked", String(checked));
       chip.tabIndex = checked ? 0 : -1;
       chip.addEventListener("click", () => {
-        haptic();
+        hapticDetent();
         for (const other of row.children) {
           const on = other === chip;
           other.setAttribute("aria-checked", String(on));
           other.tabIndex = on ? 0 : -1;
         }
+        try { chip.scrollIntoView?.({ inline: "center", block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" }); } catch { /* stub */ }
         browse.selection.set(browse.section, { groupKey: group.key, chipId: c.id });
         labelGrid(c.id);
         const mins = lightsOutFromChip(c.id);
@@ -14139,6 +14348,12 @@
     }
     const langRow = $("pref-sub-lang-row");
     if (langRow) langRow.hidden = playbackPrefs.subtitle_default === "off";
+    const syncDisclosureValue = (groupId, valId) => {
+      const checked = [...($(groupId)?.children || [])].find((c) => c.getAttribute?.("aria-checked") === "true");
+      if (checked) setText($(valId), checked.textContent || "");
+    };
+    syncDisclosureValue("pref-sub-lang", "pref-sub-lang-val");
+    syncDisclosureValue("pref-audio-lang", "pref-audio-lang-val");
     const opRow = $("pref-sub-opacity-row");
     if (opRow) opRow.hidden = playbackPrefs.subtitle_style !== "glass";
     const sfxRow = $("pref-sub-sfx");
@@ -14212,13 +14427,18 @@
           btn.setAttribute("aria-checked", String(checked));
           btn.tabIndex = checked ? 0 : -1;
           btn.addEventListener("click", () => {
-            haptic();
+            hapticDetent();
             writePreference("velvet.player", opt.id);
+            const r = $("pref-ext-player-row");
+            if (r?.dataset) r.dataset.expanded = "false";
+            $("pref-ext-player-toggle")?.setAttribute?.("aria-expanded", "false");
             renderPreferences();
             if (watchActive()) renderWatch();
           });
           return btn;
         }));
+        const activePlayer = opts.find((o) => o.id === saved) || opts[0];
+        setText($("pref-ext-player-val"), activePlayer?.label || "Ask");
       }
     }
 
@@ -14304,8 +14524,27 @@
     if (!panel) return;
     for (const btn of panel.querySelectorAll("[data-pref]")) {
       btn.addEventListener("click", () => {
-        haptic();
+        hapticDetent();
         patchPlaybackPrefs({ [btn.dataset.pref]: btn.dataset.value });
+        const row = btn.closest?.(".pref-collapsible");
+        if (row?.dataset) {
+          row.dataset.expanded = "false";
+          row.querySelector?.(".pref-disclosure")?.setAttribute?.("aria-expanded", "false");
+        }
+      });
+    }
+    for (const [toggleId, rowId] of [
+      ["pref-sub-lang-toggle", "pref-sub-lang-row"],
+      ["pref-audio-lang-toggle", "pref-audio-lang-row"],
+      ["pref-ext-player-toggle", "pref-ext-player-row"],
+    ]) {
+      $(toggleId)?.addEventListener("click", () => {
+        const row = $(rowId);
+        if (!row?.dataset) return;
+        const next = row.dataset.expanded !== "true";
+        row.dataset.expanded = String(next);
+        $(toggleId)?.setAttribute?.("aria-expanded", String(next));
+        hapticTick();
       });
     }
     for (const btn of panel.querySelectorAll("[data-pref-num]")) {
@@ -14334,10 +14573,46 @@
     }
     for (const radio of $("pref-felt-dye")?.children || []) {
       radio.addEventListener("click", () => {
-        haptic();
+        hapticThud();
         setDefaultFelt(radio.dataset?.felt, { persist: true });
       });
     }
+    /* Drag-scrub across the Expanding Fabric Swatch Book to feel each felt dye widen under the thumb. */
+    (() => {
+      const book = $("pref-felt-dye");
+      if (!book) return;
+      let scrubbingDye = false;
+      let lastDye = "";
+      const pickAt = (x) => {
+        const rect = book.getBoundingClientRect?.();
+        if (!rect || rect.width <= 0) return;
+        const kids = [...(book.children || [])];
+        if (!kids.length) return;
+        const idx = Math.max(0, Math.min(kids.length - 1, Math.floor(((x - rect.left) / rect.width) * kids.length)));
+        const felt = kids[idx]?.dataset?.felt;
+        if (felt && felt !== lastDye) {
+          lastDye = felt;
+          hapticTick();
+          setDefaultFelt(felt, { persist: true });
+        }
+      };
+      book.addEventListener("pointerdown", (event) => {
+        if (event.button && event.button !== 0) return;
+        scrubbingDye = true;
+        lastDye = defaultFelt;
+      });
+      book.addEventListener("pointermove", (event) => {
+        if (!scrubbingDye) return;
+        pickAt(Number(event.clientX) || 0);
+      });
+      const finish = () => {
+        if (!scrubbingDye) return;
+        scrubbingDye = false;
+        if (lastDye && lastDye !== defaultFelt) hapticThud();
+      };
+      book.addEventListener("pointerup", finish);
+      book.addEventListener("pointercancel", finish);
+    })();
     $("pref-adaptive-color")?.addEventListener("click", () => {
       haptic();
       setAdaptiveColor(!adaptiveColor, { persist: true });
@@ -18114,7 +18389,9 @@
       watchScrub.value = String(Math.round(position));
     }
     const shown = watch.scrubbing ? Number(watchScrub.value) || 0 : position;
-    watchScrub.style.setProperty("--fill", duration > 0 ? `${Math.min(100, (shown / duration) * 100)}%` : "0%");
+    const watchFill = duration > 0 ? `${Math.min(100, (shown / duration) * 100)}%` : "0%";
+    watchScrub.style.setProperty("--fill", watchFill);
+    $("watch-scrub-ruler")?.style?.setProperty?.("--fill", watchFill);
     setAttr(watchScrub, "aria-valuetext", `${clock(shown)} of ${clock(duration)}`);
     setText($("watch-position"), clock(watch.scrubbing ? Number(watchScrub.value) : position));
     setText($("watch-duration"), duration > 0 ? clock(duration) : "");
