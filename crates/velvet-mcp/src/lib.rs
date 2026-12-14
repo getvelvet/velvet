@@ -430,6 +430,67 @@ mod tests {
         assert!(server.admin_token_path.is_none());
     }
 
+    #[tokio::test]
+    async fn get_pair_url_reloads_the_admin_token_once_after_401() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let link = format!("http://127.0.0.1:7420/remote#pair={}", "c".repeat(64));
+        let response = json!({
+            "brain_name": "Restarted Brain",
+            "pair_url": link,
+            "expires_in_secs": 300,
+            "single_use": true,
+        });
+        let app = Router::new().route(
+            "/api/v1/pairing/link",
+            post(move |headers: HeaderMap| {
+                let attempt = seen.fetch_add(1, Ordering::Relaxed);
+                let response = response.clone();
+                async move {
+                    if attempt == 0 {
+                        assert_eq!(headers[ADMIN_HEADER], "before-restart");
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"code":"UNAUTHORIZED"})),
+                        );
+                    }
+                    assert_eq!(headers[ADMIN_HEADER], "after-restart");
+                    (StatusCode::OK, Json(response))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Windows supplies its own file reader. Exercise the shared retry path
+        // independently of the host's file permissions and platform.
+        let server = McpServer::with_admin_token_reader(
+            McpConfig {
+                brain_url: format!("http://{}", listener.local_addr().unwrap()),
+                admin_token: Some("before-restart".into()),
+                admin_token_path: Some("fixture".into()),
+                ..Default::default()
+            },
+            |_| Some("after-restart".into()),
+        )
+        .unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "velvet_get_pair_url", "arguments": {}}
+        });
+        let raw = server.handle_json_line(&request.to_string()).await.unwrap();
+        task.abort();
+        let reply: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(reply["result"]["isError"], false);
+        assert_eq!(reply["result"]["structuredContent"]["pair_url"], link);
+    }
+
     #[cfg(unix)]
     #[test]
     fn local_admin_reader_requires_a_private_64_hex_regular_file() {
