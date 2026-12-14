@@ -43,14 +43,12 @@ fn zoneAllowedInActiveLayer(s: *const AppState, zone: types.FocusZone) bool {
     if (s.pairing.open) return zone == .pairing_modal;
     if (s.resume_prompt.open) return zone == .resume_prompt;
     if (s.source_picker.open) return zone == .source_picker;
+    if (s.episode_tray.open) return zone == .playback_tray_seasons or zone == .playback_tray_episodes;
     if (s.post_episode.active) return zone == .post_episode_actions;
 
     if (s.playback.active) {
         if (s.playback_rail.open) {
             return (zone == .playback_rail_tabs and !s.playback_rail.chapters) or zone == .playback_rail_list;
-        }
-        if (s.episode_tray.open) {
-            return zone == .playback_tray_seasons or zone == .playback_tray_episodes;
         }
         return zone == .playback_osd or zone == .playback_up_next or zone == .playback_skip_segment;
     }
@@ -163,6 +161,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
                 if (s.settings_idx != index) s.settings_reset_armed = false;
                 s.focus_zone = .content_grid;
                 s.settings_idx = index;
+                s.updateSettingsScroll(false);
                 return true;
             }
             const count = s.gridCount();
@@ -180,11 +179,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             if (index >= types.SettingsTab.count) return false;
             s.focus_zone = .settings_tabs;
             const next_tab: types.SettingsTab = @fromBackingInt(@intCast(index));
-            if (s.settings_tab != next_tab) {
-                s.settings_tab = next_tab;
-                s.settings_idx = 0;
-                s.settings_reset_armed = false;
-            }
+            s.setSettingsTab(next_tab);
             return true;
         },
         .settings_options => {

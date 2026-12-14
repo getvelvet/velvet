@@ -264,6 +264,17 @@ pub struct BrainState {
     pub(crate) xwalk_forward_cooldown: Mutex<HashMap<u64, Instant>>,
     /// Trakt episode-rating backfill: API base and the shared failure cooldown.
     pub(crate) trakt_ratings: trakt_ratings::TraktRatings,
+    /// Cached public Trakt account info (`username`, `name`, `vip`, etc.) bound
+    /// to a non-secret SHA-256 fingerprint of `(client_id, access_token)`.
+    pub(crate) trakt_account: RwLock<Option<setup::CachedTraktAccount>>,
+    /// Serializes Trakt account cache writes/deletes against `brain_kv`.
+    pub(crate) trakt_account_write: tokio::sync::Mutex<()>,
+    /// Serializes Trakt OAuth refresh rotations so concurrent callers never
+    /// double-spend a rotating refresh token or undo a concurrent sign-out.
+    pub(crate) trakt_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Backoff timestamp for background Trakt account warming so repeated
+    /// status checks during upstream outages do not hammer Trakt.
+    pub(crate) trakt_warm_last_attempt: Mutex<Option<Instant>>,
     /// Stage 4B: the household's opt-in wrestling section, mirrored from its
     /// own `brain_kv` key ([`wrestling::WRESTLING_KV_KEY`]).
     pub(crate) wrestling_enabled: AtomicBool,
@@ -689,6 +700,17 @@ impl BrainState {
             adapters.relay_limits.clone(),
             addon_media.clone(),
         ));
+        let trakt_account =
+            if let Some(expected_fp) = setup::trakt_fingerprint_from_secrets(&secrets) {
+                db.kv_get(setup::TRAKT_ACCOUNT_KV_KEY)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<setup::CachedTraktAccount>(&raw).ok())
+                    .filter(|cached| cached.fingerprint == expected_fp)
+            } else {
+                None
+            };
         Ok(Self {
             wrestling_enabled: AtomicBool::new(wrestling_enabled),
             wrestling_write: tokio::sync::Mutex::new(()),
@@ -711,6 +733,10 @@ impl BrainState {
             household_write: tokio::sync::Mutex::new(()),
             xwalk_forward_cooldown: Mutex::new(HashMap::new()),
             trakt_ratings: trakt_ratings::TraktRatings::default(),
+            trakt_account: RwLock::new(trakt_account),
+            trakt_account_write: tokio::sync::Mutex::new(()),
+            trakt_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            trakt_warm_last_attempt: Mutex::new(None),
             setup_tokens: setup::SetupTokens::default(),
             device_auth: setup::DeviceAuth::default(),
             provider_http,
@@ -792,6 +818,21 @@ impl BrainState {
             loop {
                 state.refresh_tailscale_async().await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        })
+        .abort_handle()
+    }
+
+    /// Background best-effort refresher that keeps a signed-in Trakt OAuth
+    /// access token fresh ahead of expiry during normal Brain operation.
+    /// Checks expiry immediately on launch so a restarted Brain with an expired
+    /// token does not wait 30 minutes before rotating.
+    pub fn spawn_trakt_token_refresher(self: &Arc<Self>) -> tokio::task::AbortHandle {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let _ = state.refresh_trakt_token_if_needed(None).await;
+                tokio::time::sleep(Duration::from_secs(30 * 60)).await;
             }
         })
         .abort_handle()
@@ -1269,9 +1310,34 @@ impl BrainState {
         value: Option<String>,
         persist: bool,
     ) -> Result<()> {
-        self.change_secrets(persist, |secrets| {
-            config::set_secret_slot(secrets, slot, value.clone())
-        })
+        self.try_change_secrets(
+            persist,
+            false,
+            |_| true,
+            |secrets| config::set_secret_slot(secrets, slot, value.clone()),
+            || {
+                if slot == "trakt" {
+                    self.device_auth.clear_trakt_sessions();
+                }
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_trakt_session(&self, persist: bool) -> Result<()> {
+        self.try_change_secrets(
+            persist,
+            false,
+            |_| true,
+            |secrets| {
+                config::clear_trakt_session(secrets);
+                Ok(())
+            },
+            || {
+                self.device_auth.clear_trakt_sessions();
+            },
+        )?;
+        Ok(())
     }
 
     fn change_secrets(
@@ -1279,6 +1345,23 @@ impl BrainState {
         persist: bool,
         change: impl Fn(&mut SecretConfig) -> Result<()>,
     ) -> Result<()> {
+        self.try_change_secrets(persist, false, |_| true, change, || {})?;
+        Ok(())
+    }
+
+    /// Serialized conditional secret update. Returns `Ok(false)` without disk
+    /// writes or cache invalidation when `check` rejects a stale operation.
+    /// When `metadata_only` is true (e.g. OAuth-only Trakt token rotation),
+    /// active credentials and plugins update without flushing unrelated
+    /// playback memo, resolve, seasons, or Radar caches.
+    pub(crate) fn try_change_secrets(
+        &self,
+        persist: bool,
+        metadata_only: bool,
+        check: impl FnOnce(&SecretConfig) -> bool,
+        change: impl Fn(&mut SecretConfig) -> Result<()>,
+        on_commit: impl FnOnce(),
+    ) -> Result<bool> {
         let _update = self
             .secret_updates
             .lock()
@@ -1288,6 +1371,9 @@ impl BrainState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if !check(&effective) {
+            return Ok(false);
+        }
         change(&mut effective)?;
         if persist {
             // Keep unrelated volatile and environment credentials out of the file.
@@ -1296,8 +1382,32 @@ impl BrainState {
             change(&mut persisted)?;
             config::write_secrets_atomic(&self.config.secrets_path, &persisted)?;
         }
-        self.publish_secrets(effective);
-        Ok(())
+        if metadata_only {
+            self.publish_trakt_token_rotation(effective);
+        } else {
+            self.publish_secrets(effective);
+        }
+        on_commit();
+        Ok(true)
+    }
+
+    /// Publishes an OAuth-only Trakt access/refresh token rotation without
+    /// bumping plugin provider/account generations or flushing unrelated debrid
+    /// memo, resolve, seasons, or Radar caches.
+    fn publish_trakt_token_rotation(&self, secrets: SecretConfig) {
+        let mut current = self.secrets.write().unwrap_or_else(|e| e.into_inner());
+        self.plugins
+            .update_secrets_preserving_generation(secrets.clone());
+        if let Some(next_fp) = setup::trakt_fingerprint_from_secrets(&secrets) {
+            let mut cached = self
+                .trakt_account
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cached.as_mut() {
+                entry.fingerprint = next_fp;
+            }
+        }
+        *current = secrets;
     }
 
     /// The effective configuration of one custom addon (file + env).
@@ -1451,6 +1561,24 @@ impl BrainState {
         self.radar.configuration_changed();
         if current.tmdb_api_key != secrets.tmdb_api_key {
             self.local.clear_tmdb_cache();
+        }
+        let next_trakt_fp = setup::trakt_fingerprint_from_secrets(&secrets);
+        {
+            let mut cached = self
+                .trakt_account
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let still_matches = match (&*cached, &next_trakt_fp) {
+                (Some(entry), Some(fp)) => entry.fingerprint == *fp,
+                _ => false,
+            };
+            if !still_matches {
+                *cached = None;
+                *self
+                    .trakt_warm_last_attempt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
         }
         *current = secrets;
     }

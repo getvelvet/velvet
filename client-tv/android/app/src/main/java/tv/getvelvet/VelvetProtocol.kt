@@ -245,7 +245,9 @@ sealed interface EngineCommand {
         val chaptersEnabled: Boolean? = null,
         val defaultFelt: FeltDye? = null,
         val adaptiveColor: Boolean? = null,
+        val posterSize: PosterSize? = null,
         val hideWatched: Boolean? = null,
+        val blurUnwatchedEpisodes: Boolean? = null,
     ) : EngineCommand
     data class LoadPlaybackSeason(val mediaId: String, val season: Int) : EngineCommand
     data class PlayNextEpisode(
@@ -592,7 +594,9 @@ sealed interface EngineCommand {
                     chaptersEnabled = if (o.has("chapters_enabled")) o.optBoolean("chapters_enabled") else null,
                     defaultFelt = o.str("default_felt")?.let { FeltDye.fromWire(it) },
                     adaptiveColor = if (o.has("adaptive_color")) o.optBoolean("adaptive_color") else null,
+                    posterSize = o.str("poster_size")?.let { PosterSize.fromWire(it) },
                     hideWatched = if (o.has("hide_watched")) o.optBoolean("hide_watched") else null,
+                    blurUnwatchedEpisodes = if (o.has("blur_unwatched_episodes")) o.optBoolean("blur_unwatched_episodes") else null,
                 )
                 "load_playback_season" -> {
                     val id = o.str("media_id")?.takeIf { it.isNotEmpty() }
@@ -787,6 +791,8 @@ sealed interface RemoteCommand {
         val workId: Long?,
         override val viewerId: String? = null,
         val watched: Boolean? = null,
+        val season: Int? = null,
+        val episode: Int? = null,
     ) : Scoped
     data class SearchText(val query: String, override val viewerId: String? = null) : RemoteCommand
     data class HistoryRemoved(val mediaId: String, override val viewerId: String? = null) : Scoped
@@ -881,6 +887,8 @@ sealed interface RemoteCommand {
                     workId = o.longOrNull("work_id")?.takeIf { it > 0L },
                     viewerId = viewer,
                     watched = if (o.opt("watched") is Boolean) o.getBoolean("watched") else null,
+                    season = o.intOrNull("season"),
+                    episode = o.intOrNull("episode"),
                 )
             }
             if (o.str("target_device_id") != deviceId) return null

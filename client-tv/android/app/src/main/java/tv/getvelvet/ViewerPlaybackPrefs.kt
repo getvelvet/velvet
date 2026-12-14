@@ -13,10 +13,12 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
     private var queued = JSONObject()
     private var sending: JSONObject? = null
     private var confirmedAudio: AudioLanguagePref? = null
+    private val serverSupportedKeys = mutableSetOf<String>()
     val deviceAudioConfirmed get() = confirmedAudio == AudioLanguagePref.DEVICE_DEFAULT &&
         values.str("audio_lang") == AudioLanguagePref.DEVICE_DEFAULT.wire
     val effectiveLanguages get() = values.str("audio_lang") to values.str("subtitle_lang")
     val hasReply get() = revision >= 0
+    fun isServerSupported(key: String): Boolean = key in serverSupportedKeys
 
     fun playback(device: PlaybackSettings): PlaybackSettings = device.copy(
         audioLang = AudioLanguagePref.fromWire(values.str("audio_lang")) ?: AudioLanguagePref.ORIGINAL,
@@ -25,6 +27,7 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
         autoPlayNext = values.optBoolean("auto_play_next", true),
         skipSegments = SkipSegmentsMode.fromWire(values.str("skip_segments")),
         chaptersEnabled = values.optBoolean("chapters"),
+        blurUnwatchedEpisodes = values.optBoolean("blur_unwatched_episodes"),
     )
 
     fun captions(reducedMotion: Boolean): CaptionSettings = CaptionSettings(
@@ -49,6 +52,11 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
             val value = fields.get(key)
             if (value == values.opt(key)) continue
             values.put(key, value)
+            if (revision >= 0 && key !in serverSupportedKeys) {
+                // Older profile-aware Brains ignore newer fields in POST /playback/prefs.
+                // Keep the local confirmed copy aligned so reconcile() never snaps it back.
+                confirmed.put(key, value)
+            }
             queued.put(key, value)
         }
     }
@@ -65,7 +73,16 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
     fun finish(patch: JSONObject, reply: JSONObject?) {
         if (sending !== patch) return
         sending = null
-        if (reply != null) adopt(reply)
+        if (reply != null) {
+            adopt(reply)
+            if (revision >= 0) {
+                for (key in patch.keys()) {
+                    if (key !in serverSupportedKeys && confirmed.has(key)) {
+                        confirmed.put(key, patch.get(key))
+                    }
+                }
+            }
+        }
         reconcile()
     }
 
@@ -76,7 +93,10 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
         revision = rev
         if (!reply.isNull("audio_lang")) confirmedAudio = AudioLanguagePref.fromWire(reply.str("audio_lang"))
         for (key in confirmed.keys()) {
-            if (!reply.isNull(key)) confirmed.put(key, reply.get(key))
+            if (!reply.isNull(key)) {
+                serverSupportedKeys.add(key)
+                confirmed.put(key, reply.get(key))
+            }
         }
         reconcile()
     }
@@ -98,6 +118,7 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
         .put("auto_play_next", p.autoPlayNext)
         .put("skip_segments", p.skipSegments.wire)
         .put("chapters", p.chaptersEnabled)
+        .put("blur_unwatched_episodes", p.blurUnwatchedEpisodes)
 
     private fun captionFields(c: CaptionSettings) = JSONObject()
         .put("subtitle_default", c.defaultMode.wire)
@@ -110,4 +131,19 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
         .put("subtitle_position", c.position.wire)
         .put("subtitle_stream_styling", c.streamStyling.wire)
         .put("subtitle_speaker_sfx", c.speakerSfxStyling)
+
+    companion object {
+        const val BLUR_FIELD = "blur_unwatched_episodes"
+        private const val BLUR_FALLBACK_PREFIX = "blur_unwatched_episodes_fallback_"
+
+        /**
+         * Viewer-scoped local fallback key for older profile-aware Brains that omit
+         * `blur_unwatched_episodes`. Returns null for Guest, temporary `viewer:*`, or pre-profiles scopes.
+         */
+        fun blurFallbackPrefKey(scope: ViewerScope?): String? {
+            if (scope == null || !scope.hasStoredProfile) return null
+            val cacheKey = scope.cacheKey ?: return null
+            return "$BLUR_FALLBACK_PREFIX$cacheKey"
+        }
+    }
 }

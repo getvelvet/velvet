@@ -1580,6 +1580,15 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(app.adaptive_color);
     drainCmds(&app);
 
+    // APPEARANCE: Poster size defaults to Regular (6 per row) and cycles to Compact (8 per row).
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.poster_size, app.focusedSettingsRow());
+    try std.testing.expectEqual(types.PosterSize.regular, app.poster_size);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.PosterSize.compact, app.poster_size);
+    try expectCmd(&app, "\"poster_size\":\"compact\"");
+    drainCmds(&app);
+
     // LIBRARY: Hide watched is a per-TV playback setting (left on to verify reset clears it).
     app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.hide_watched, app.focusedSettingsRow());
@@ -1587,6 +1596,15 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.select);
     try std.testing.expect(app.hide_watched);
     try expectCmd(&app, "\"hide_watched\":true");
+    drainCmds(&app);
+
+    // LIBRARY: Blur unwatched episodes toggles spoiler blur (left on to verify reset clears it).
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.blur_unwatched, app.focusedSettingsRow());
+    try std.testing.expect(!app.blur_unwatched_episodes);
+    app.onDpad(.select);
+    try std.testing.expect(app.blur_unwatched_episodes);
+    try expectCmd(&app, "\"blur_unwatched_episodes\":true");
     drainCmds(&app);
 
     // LIBRARY: the household Wrestling opt-in toggles and asks the shell to store it.
@@ -1626,7 +1644,9 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(!app.reduced_motion);
     try std.testing.expectEqual(dye.DyeId.oxblood, app.default_felt_dye);
     try std.testing.expect(!app.adaptive_color);
+    try std.testing.expectEqual(types.PosterSize.regular, app.poster_size);
     try std.testing.expect(!app.hide_watched);
+    try std.testing.expect(!app.blur_unwatched_episodes);
     try std.testing.expect(!app.instant_trailer_enabled);
     try std.testing.expect(app.trailer_sound_enabled);
     try std.testing.expect(app.auto_play_next_enabled);
@@ -7684,4 +7704,59 @@ test "Marking a show's final season or episode updates poster check and syncs fr
     drainCmds(&app);
     app.onDpad(.select);
     try std.testing.expect(app.feed.?.items[0].watched);
+}
+
+test "poster size updates browse columns, row pitch, and wall navigation" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.section = .saved;
+    const feed = try feedJson(alloc, "saved_all", 1, false, 0, 24, "movie");
+    defer alloc.free(feed);
+    try app.setFeedJson(feed, false);
+    app.focus_zone = .content_grid;
+    app.focused_item_idx = 0;
+
+    // Default Regular = 6 columns
+    try std.testing.expectEqual(@as(usize, 6), app.gridColumns());
+    try std.testing.expectApproxEqAbs(@as(f32, 424.0), app.gridRowPitch(), 0.01);
+
+    // Hydrate Compact = 8 columns + blur_unwatched_episodes
+    try app.setSettingsJson("{\"poster_size\":\"compact\",\"blur_unwatched_episodes\":true}");
+    try std.testing.expectEqual(@as(usize, 8), app.gridColumns());
+    try std.testing.expectEqual(@as(usize, 8), app.wallColumns());
+    try std.testing.expectApproxEqAbs(@as(f32, 319.0), app.gridRowPitch(), 0.01);
+    try std.testing.expect(app.blur_unwatched_episodes);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 8), app.focused_item_idx);
+
+    // Back to Regular = 6 columns
+    try app.setSettingsJson("{\"poster_size\":\"regular\"}");
+    try std.testing.expectEqual(@as(usize, 6), app.gridColumns());
+    try std.testing.expectEqual(@as(usize, 6), app.wallColumns());
+    try std.testing.expectApproxEqAbs(@as(f32, 424.0), app.gridRowPitch(), 0.01);
+    app.focused_item_idx = 0;
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 6), app.focused_item_idx);
+}
+
+test "next_episode watched flag survives switching Episode Tray seasons" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Even when loaded_season is Season 2 (so S1E7 is not in q.episodes),
+    // next_episode.watched=true must remain authoritative.
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"ended":true,"series_id":"series:77001","show_title":"The Glass Coast",
+        \\"current_season":1,"current_episode":6,"episode_title":"Tide Line",
+        \\"backdrop_path":"/backdrop/show.jpg","current_still_path":"/still/6.jpg",
+        \\"seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":8},{"season_number":2,"name":"Season 2","overview":"","episode_count":8}],
+        \\"loaded_season":2,"episodes":[{"season":2,"episode":1,"title":"Return","overview":""}],
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"","still_path":"/still/7.jpg","watched":true,"runtime_mins":53}}
+    );
+    try std.testing.expect(app.post_episode.has_next);
+    try std.testing.expect(app.post_episode.still_is_next_episode);
+    try std.testing.expect(app.post_episode.next_watched);
 }

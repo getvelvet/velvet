@@ -41,8 +41,19 @@ impl HttpTransport for Offline {
     }
 }
 
-fn config(dir: &std::path::Path) -> BrainConfig {
-    BrainConfig {
+fn library_fixture() -> (tempfile::TempDir, BrainConfig) {
+    // The system temp directory can be inside a protected media root (Windows
+    // AppData or Linux /var/tmp). Keep the fixture under Cargo's test workspace
+    // there while preserving the native per-user temp dir on Darwin.
+    let scratch = if cfg!(target_os = "macos") {
+        tempfile::tempdir().unwrap()
+    } else {
+        let target = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        tempfile::tempdir_in(target).unwrap()
+    };
+    let dir = scratch.path();
+    let config = BrainConfig {
         data_dir: dir.join("data"),
         plugins_dir: dir.join("plugins"),
         secrets_path: dir.join("no-config"),
@@ -59,19 +70,16 @@ fn config(dir: &std::path::Path) -> BrainConfig {
             sentinel: None,
         }],
         ..Default::default()
-    }
+    };
+    (scratch, config)
 }
 
 pub(crate) async fn brain() -> (tempfile::TempDir, Arc<BrainState>) {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, cfg) = library_fixture();
     let b = Arc::new(
-        BrainState::new_with_plugin_transport(
-            config(dir.path()),
-            SecretConfig::default(),
-            Arc::new(Offline),
-        )
-        .await
-        .unwrap(),
+        BrainState::new_with_plugin_transport(cfg, SecretConfig::default(), Arc::new(Offline))
+            .await
+            .unwrap(),
     );
     b.db.register_device(&DeviceProfile::fire_tv_aftdct31("fire"))
         .await
@@ -311,8 +319,7 @@ async fn check(
 
 #[tokio::test]
 async fn profile_library_selection_precedes_the_copy_cap() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = config(dir.path());
+    let (dir, mut cfg) = library_fixture();
     let mut roots = Vec::new();
     let mut files = Vec::new();
     for n in 0..5 {
@@ -1303,8 +1310,7 @@ impl HttpTransport for RecordReads {
 async fn approved_sources() -> Option<(tempfile::TempDir, Arc<BrainState>, Arc<RecordReads>)> {
     let scraper = plugin_components::component("pack", "torrentio")?;
     let debrid = plugin_components::component("dist-test", "debrid-v2-fixture")?;
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = config(dir.path());
+    let (dir, cfg) = library_fixture();
     std::fs::create_dir(&cfg.plugins_dir).unwrap();
     std::fs::copy(scraper, cfg.plugins_dir.join("torrentio.component.wasm")).unwrap();
     std::fs::copy(

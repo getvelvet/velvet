@@ -35,12 +35,13 @@ function element() {
         if (on) set.add(key); else set.delete(key);
         this.className = [...set].join(" ");
       };
-      return { toggle, add: k => toggle(k, true), remove: k => toggle(k, false) };
+      return { toggle, add: k => toggle(k, true), remove: k => toggle(k, false), contains: k => set.has(k) };
     },
     querySelectorAll(cls) { return this.children.filter(child => child.className.split(" ").includes(cls.slice(1))); },
     querySelector(cls) { return this.querySelectorAll(cls)[0] ?? null; },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
     setAttribute(k, v) { this.attributes[k] = v; },
-    removeAttribute(k) { delete this.attributes[k]; },
+    removeAttribute(k) { delete this.attributes[k]; if (k === "src") delete this.src; },
     appendChild(child) { child.parentElement = this; this.children.push(child); },
     removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
     addEventListener(name, cb) { this[name + "Handler"] = cb; },
@@ -95,7 +96,7 @@ function shell(active = "household", language, WebSocket) {
   context.module = { exports: {} };
   vm.runInContext(read("../js/app.js").replace("module.exports = {", `
     module.exports = { state, connectBrain, handleWsEvent, executeCommand, bindInput, applyFrameBlock, applySnapshots, tryNextFallback,
-      renderChrome, renderOverlays, renderPlayback, renderDetail, renderSeries, renderBrowse, renderHero,
+      renderChrome, renderOverlays, renderPlayback, renderDetail, renderSeries, renderBrowse, renderHero, renderWall, applyPosterSize,
   `), context);
   const api = context.module.exports;
   const { state } = api;
@@ -1467,7 +1468,8 @@ test("playback and caption edits follow the viewer, coalesce repeats and retain 
   assert.equal(feeds.at(-1).data.translate_foreign, true);
   executeCommand({ cmd: "reset_settings" });
   await flush();
-  assert.equal(Object.keys(writes().at(-1).body).length, 16);
+  assert.equal(Object.keys(writes().at(-1).body).length, 17);
+  assert.equal(writes().at(-1).body.blur_unwatched_episodes, false);
   assert.equal(state.playbackPrefs.audio_lang, "original");
   assert.equal(player.preferredSubLang, "device_default");
 });
@@ -2987,4 +2989,514 @@ test("same-viewer policy_rev edits deliver retried series and search callbacks w
   assert.equal(switchSeriesHits, 1, "viewer switch must not retry old viewer's series request");
   assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.series).length, 0);
   assert.equal(state.brain.viewer.id, "household");
+});
+
+test("older profile-aware Brains that omit blur_unwatched_episodes do not revert the local toggle", async () => {
+  const { start, server, state, feeds, storage, executeCommand } = shell(sam);
+  server.route = req => {
+    if (req.path === "playback/prefs") {
+      // Simulate an older Brain that supports profiles & playback/prefs but ignores blur_unwatched_episodes.
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: req.method === "POST" ? 4 : 3 });
+    }
+  };
+  await start();
+  assert.equal(state.playbackPrefs.blur_unwatched_episodes, false);
+  executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(state.playbackPrefs.blur_unwatched_episodes, true);
+  assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.settings).at(-1).data.blur_unwatched_episodes, true);
+  const stored = JSON.parse(storage.get("velvet_tv_blur_fallback_v1"));
+  assert.equal(stored[`brain-one\u0000${sam}`], true);
+});
+
+test("post-episode slate hides and clears stale backdrop art when next slate has no artwork and restores on valid art", async () => {
+  const { start, el, renderPlayback } = shell(sam);
+  await start();
+  const backdrop = el("post-ep-backdrop");
+
+  // First slate shows blurred next-episode still (no show backdrop).
+  renderPlayback({
+    blur_unwatched: true,
+    post_episode: {
+      has_next: true,
+      still_is_next: true,
+      next_watched: false,
+      backdrop: "",
+      still: "/still/next-spoiler.jpg",
+      show_title: "Show A",
+      next_season: 1,
+      next_episode: 2,
+      next_title: "Spoiler Ep",
+      completed_season: 1,
+      completed_episode: 1,
+      action_idx: 0,
+    },
+  });
+  assert.equal(backdrop.hidden, false);
+  assert.match(backdrop.src, /next-spoiler\.jpg/);
+  assert.equal(backdrop.classList.contains("spoiler-blur"), true);
+
+  // Next slate has NO artwork: must clear stale src and hide backdrop rather than unblurring the old still.
+  renderPlayback({
+    blur_unwatched: true,
+    post_episode: {
+      has_next: false,
+      still_is_next: false,
+      next_watched: false,
+      backdrop: "",
+      still: "",
+      show_title: "Show B",
+      completed_season: 1,
+      completed_episode: 10,
+      action_idx: 1,
+    },
+  });
+  assert.equal(backdrop.hidden, true);
+  assert.equal(backdrop.getAttribute("src"), null);
+  assert.equal(backdrop.classList.contains("spoiler-blur"), false);
+
+  // Valid artwork on a subsequent slate restores visibility cleanly.
+  renderPlayback({
+    blur_unwatched: true,
+    post_episode: {
+      has_next: true,
+      still_is_next: true,
+      next_watched: true,
+      backdrop: "/backdrop/show-c.jpg",
+      still: "/still/watched.jpg",
+      show_title: "Show C",
+      next_season: 2,
+      next_episode: 1,
+      next_title: "Return",
+      completed_season: 1,
+      completed_episode: 8,
+      action_idx: 0,
+    },
+  });
+  assert.equal(backdrop.hidden, false);
+  assert.match(backdrop.src, /watched\.jpg/);
+  assert.equal(backdrop.classList.contains("spoiler-blur"), false);
+});
+
+test("reset_settings clears only the active viewer's older-Brain blur fallback so reconnect keeps defaults while preserving other profiles", async () => {
+  const { start, server, state, storage, executeCommand } = shell(sam);
+  server.route = req => {
+    if (req.path === "playback/prefs") {
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: req.method === "POST" ? 4 : 3 });
+    }
+  };
+  // Pre-seed another profile's fallback entry alongside Sam's (namespaced by Brain identity).
+  const samKey = `brain-one\u0000${sam}`;
+  const hhKey = "brain-one\u0000household";
+  storage.set("velvet_tv_blur_fallback_v1", JSON.stringify({ [samKey]: true, [hhKey]: true }));
+  await start();
+  assert.equal(state.playbackPrefs.blur_unwatched_episodes, true);
+
+  executeCommand({ cmd: "reset_settings" });
+  await flush();
+  assert.equal(state.playbackPrefs.blur_unwatched_episodes, false);
+  const storedAfterReset = JSON.parse(storage.get("velvet_tv_blur_fallback_v1"));
+  assert.equal(Object.prototype.hasOwnProperty.call(storedAfterReset, samKey), false);
+  assert.equal(storedAfterReset[hhKey], true);
+});
+
+test("older-Brain blur fallback handles early toggle before GET, failed GET, explicit server override, Guest late GET, ephemeral viewer, and Brain switch", async () => {
+  const samKey = `brain-one\u0000${sam}`;
+  // 1. Toggle before first GET finishes (older rev-only Brain): stays true and persists fallback.
+  const pendingGet = Promise.withResolvers();
+  const s1 = shell(sam);
+  s1.server.route = req => {
+    if (req.path === "playback/prefs" && req.method === "GET") return pendingGet.promise;
+    if (req.path === "playback/prefs" && req.method === "POST") {
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: 2 });
+    }
+  };
+  await s1.start();
+  s1.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(s1.state.playbackPrefs.blur_unwatched_episodes, true);
+  assert.equal(JSON.parse(s1.storage.get("velvet_tv_blur_fallback_v1"))[samKey], true);
+  // Late GET reply from older Brain (rev 1 < 2) cannot revert it.
+  pendingGet.resolve(response({ audio_lang: "original", subtitle_lang: "en", rev: 1 }));
+  await flush();
+  assert.equal(s1.state.playbackPrefs.blur_unwatched_episodes, true);
+
+  // 2. Toggle after failed GET (503) followed by older rev-only POST reply: sticks and persists fallback.
+  const s2 = shell(sam);
+  s2.server.route = req => {
+    if (req.path === "playback/prefs" && req.method === "GET") return response({}, 503);
+    if (req.path === "playback/prefs" && req.method === "POST") {
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: 3 });
+    }
+  };
+  await s2.start();
+  s2.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(s2.state.playbackPrefs.blur_unwatched_episodes, true);
+  assert.equal(JSON.parse(s2.storage.get("velvet_tv_blur_fallback_v1"))[samKey], true);
+
+  // 3. Explicit server value overrides any stale local fallback and clears it.
+  const s3 = shell(sam);
+  s3.storage.set("velvet_tv_blur_fallback_v1", JSON.stringify({ [samKey]: true }));
+  s3.server.route = req => {
+    if (req.path === "playback/prefs") {
+      return response({ audio_lang: "original", subtitle_lang: "en", blur_unwatched_episodes: false, rev: 5 });
+    }
+  };
+  await s3.start();
+  assert.equal(s3.state.playbackPrefs.blur_unwatched_episodes, false);
+  assert.equal(s3.storage.get("velvet_tv_blur_fallback_v1"), undefined);
+
+  // 4. Guest toggle before a late prefs update stays true in-memory only, never POSTs or persists, and clears on leave.
+  const s4 = shell("guest");
+  s4.server.route = req => {
+    if (req.path === "playback/prefs") {
+      return response({ audio_lang: "original", subtitle_lang: "en", blur_unwatched_episodes: false, rev: 2 });
+    }
+  };
+  await s4.start();
+  s4.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(s4.state.playbackPrefs.blur_unwatched_episodes, true);
+  // A late broadcast/GET saying blur_unwatched_episodes=false cannot overwrite Guest's in-memory toggle.
+  s4.handleWsEvent({ type: "playback_prefs", viewer_id: "guest", rev: 3, blur_unwatched_episodes: false });
+  assert.equal(s4.state.playbackPrefs.blur_unwatched_episodes, true);
+  assert.equal(s4.requests("playback/prefs").filter(r => r.method === "POST").length, 0);
+  assert.equal(s4.storage.get("velvet_tv_blur_fallback_v1"), undefined);
+  await s4.executeCommand(select("household", "guest"));
+  await flush();
+  assert.equal(s4.state.playbackPrefs.blur_unwatched_episodes, false);
+
+  // 5. Temporary viewer:* is ephemeral: never persists fallback or POSTs.
+  const s5 = shell("viewer:pat");
+  s5.server.route = req => {
+    if (req.path === "profiles") {
+      return response({
+        active_id: "viewer:pat",
+        default_id: "household",
+        profiles: [...profiles, { id: "viewer:pat", name: "Pat", avatar: "lamp", color: "blue", source_matching: {} }],
+      });
+    }
+    if (req.path === "playback/prefs") {
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: 1 });
+    }
+  };
+  await s5.start();
+  s5.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(s5.state.playbackPrefs.blur_unwatched_episodes, true);
+  assert.equal(s5.requests("playback/prefs").filter(r => r.method === "POST").length, 0);
+  assert.equal(s5.storage.get("velvet_tv_blur_fallback_v1"), undefined);
+
+  // 6. Two older Brains both using "household" keep separate fallback entries.
+  const s6 = shell("household");
+  s6.server.route = req => {
+    if (req.path === "playback/prefs") {
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: req.method === "POST" ? 2 : 1 });
+    }
+  };
+  await s6.start();
+  s6.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(JSON.parse(s6.storage.get("velvet_tv_blur_fallback_v1"))["brain-one\u0000household"], true);
+  s6.server.id = "brain-two";
+  await s6.connectBrain(address);
+  await flush();
+  assert.equal(s6.state.playbackPrefs.blur_unwatched_episodes, false);
+});
+
+test("renderWall shows watched badge and offsets origin dot beside it without overlap", async () => {
+  const { start, el, renderWall } = shell(sam);
+  await start();
+  renderWall({
+    has_data: true,
+    origin_id: "movie:1",
+    items: [
+      { id: "movie:1", title: "Watched Origin", poster: "/p1.jpg", poster_has_title: true, watched: true },
+      { id: "movie:2", title: "Watched Other", poster: "/p2.jpg", poster_has_title: true, watched: true },
+      { id: "movie:3", title: "Unwatched", poster: "/p3.jpg", poster_has_title: true, watched: false },
+    ],
+  });
+  const cards = el("wall-items").children;
+  assert.equal(cards.length, 3);
+  assert.ok(cards[0].querySelector(".card-watched"), "origin card renders watched badge");
+  const originDot = cards[0].querySelector(".wall-origin-dot");
+  assert.ok(originDot, "origin card renders origin dot");
+  assert.equal(originDot.classList.contains("beside-watched"), true, "origin dot shifts beside watched badge");
+  assert.ok(cards[1].querySelector(".card-watched"), "non-origin watched card renders watched badge");
+  assert.equal(cards[2].querySelector(".card-watched"), null, "unwatched card omits watched badge");
+});
+
+test("applyPosterSize keeps previous valid focus index when refreshing the artwork window", async () => {
+  const { start, state, applyPosterSize } = shell(sam);
+  await start();
+  // Populate 48 portrait grid cards and focus index 40 (row 5 in compact 8-col, far from row 0).
+  state.gridLandscape = false;
+  state.gridArt = Array.from({ length: 48 }, (_, i) => ({
+    img: element(),
+    url: `http://brain.local/art/${i}.jpg`,
+    state: 0,
+  }));
+  state.focusIdx = 40;
+  applyPosterSize("compact");
+  // Index 40's neighborhood loads immediately; row 0 (index 0) must NOT be eagerly fetched.
+  assert.equal(state.gridArt[40].state, 2);
+  assert.equal(state.gridArt[40].img.src, "http://brain.local/art/40.jpg");
+  assert.notEqual(state.gridArt[0].state, 2);
+  assert.equal(state.gridArt[0].img.src, undefined);
+});
+
+test("watched_changed during active playback updates playbackQueueCtx Up Next and loaded episode rows without reloading Home or restarting", async () => {
+  const { start, state, player, feeds, requests, el, handleWsEvent, renderPlayback } = shell(sam);
+  await start();
+  await player.start({ mediaId: "series:42", season: 1, episode: 1, playbackId: "pb-1", url: "https://video.test/1" });
+  state.playbackQueueCtx = {
+    active: true,
+    series_id: "series:42",
+    current_season: 1,
+    current_episode: 1,
+    loaded_season: 1,
+    seasons: [{ season_number: 1, name: "Season 1", episode_count: 3 }],
+    episodes: [
+      { season: 1, episode: 1, title: "Pilot", still_path: "/still/1.jpg", progress: { watched: true, percent: 100 } },
+      { season: 1, episode: 2, title: "Twist", still_path: "/still/2.jpg", progress: null },
+    ],
+    next_episode: { season: 1, episode: 2, title: "Twist", still_path: "/still/2.jpg", watched: false },
+  };
+  const homeCountBefore = requests("home").length;
+  const queueFeedsBefore = feeds.filter(f => f.kind === ABI.FeedKind.playback_queue).length;
+
+  // Different viewer, different show, same-numeric-ID movie, or title scope must be ignored.
+  handleWsEvent({ type: "watched_changed", viewer_id: "household", media_id: "series:42", scope: "episode", season: 1, episode: 2, watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "series:999", scope: "episode", season: 1, episode: 2, watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "movie:42", kind: "movie", scope: "title", watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "movie:42", scope: "episode", season: 1, episode: 2, watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "series:42", scope: "title", watched: true });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, false);
+  assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.playback_queue).length, queueFeedsBefore);
+
+  // Season scope marks aired episodes only, leaving future unaired episodes unwatched/blurred (including Up Next).
+  state.playbackQueueCtx.episodes.push({ season: 1, episode: 3, title: "Future", still_path: "/still/3.jpg", air_date: "2099-01-01", progress: null });
+  state.playbackQueueCtx.next_episode.air_date = "2099-01-01";
+  state.playbackQueueCtx.episodes[1].air_date = "2099-01-01";
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "series:42", scope: "season", season: 1, watched: true });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, false);
+  assert.equal(state.playbackQueueCtx.episodes[1].progress, null);
+  assert.equal(state.playbackQueueCtx.episodes[2].progress, null);
+  // Restore aired date for subsequent episode mark/unmark assertions.
+  state.playbackQueueCtx.next_episode.air_date = "2020-01-08";
+  state.playbackQueueCtx.episodes[1].air_date = "2020-01-08";
+
+  // Matching viewer + title + next episode MARK: updates both next_episode and loaded episode row, feeds queue once, no Home reload.
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "tv:42", scope: "episode", season: 1, episode: 2, watched: true });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, true);
+  assert.equal(state.playbackQueueCtx.episodes[1].progress.watched, true);
+  assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.playback_queue).length, queueFeedsBefore + 1);
+  assert.equal(requests("home").length, homeCountBefore);
+  assert.equal(player.active, true);
+
+  // Matching UNMARK: re-blurs both Up Next and already-loaded tray row.
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "series:42", scope: "episode", season: 1, episode: 2, watched: false });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, false);
+  assert.equal(state.playbackQueueCtx.episodes[1].progress, null);
+  assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.playback_queue).length, queueFeedsBefore + 2);
+  assert.equal(requests("home").length, homeCountBefore);
+
+  // Up Next still clears stale src when hidden so no stale frame flashes later.
+  renderPlayback({ blur_unwatched: true, up_next: { season: 1, episode: 2, title: "Twist", still: "/still/2.jpg", watched: false } });
+  assert.match(el("up-next-still").src, /still%2F2\.jpg/);
+  assert.equal(el("up-next-still").classList.contains("spoiler-blur"), true);
+  renderPlayback({ blur_unwatched: true, up_next: { season: 1, episode: 2, title: "Twist", still: "", watched: false } });
+  assert.equal(el("up-next-still").hidden, true);
+  assert.equal(el("up-next-still").getAttribute("src"), null);
+  assert.equal(el("up-next-still").src, undefined);
+
+  // Anime franchise spine: matched single-film part (`entity_kind === "movie"`) marks/unmarks ONLY unit 1 of its
+  // season (Up Next + loaded row), while unmatched films, non-film title scopes, and other cours stay untouched.
+  state.playbackQueueCtx = {
+    active: true,
+    series_id: "work:71",
+    current_season: 1,
+    current_episode: 2,
+    loaded_season: 2,
+    seasons: [
+      { season_number: 1, name: "Cour 1", work_id: 71, media_id: "work:71", entity_kind: "cour", episode_count: 2 },
+      { season_number: 2, name: "The Film", work_id: 73, media_id: "al:730", entity_kind: "movie", episode_count: 1 },
+      { season_number: 3, name: "Cour 2", work_id: 72, media_id: "work:72", entity_kind: "cour", episode_count: 2 },
+    ],
+    episodes: [
+      { season: 2, episode: 1, title: "The Film", air_date: "2024-06-01", progress: null },
+    ],
+    next_episode: { season: 2, episode: 1, title: "The Film", air_date: "2024-06-01", watched: false },
+  };
+  // Negative: unmatched film and non-film cour title scope are ignored.
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "al:999", work_id: 999, kind: "movie", scope: "title", watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "work:72", work_id: 72, kind: "anime", scope: "title", watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "work:72", work_id: 72, kind: "anime", scope: "season", season: 1, watched: true });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, false);
+  assert.equal(state.playbackQueueCtx.episodes[0].progress, null);
+  // Positive: matched film part marks and unmarks ONLY Season 2 unit 1.
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "al:730", work_id: 73, kind: "movie", scope: "title", watched: true });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, true);
+  assert.equal(state.playbackQueueCtx.episodes[0].progress.watched, true);
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "al:730", work_id: 73, kind: "movie", scope: "title", watched: false });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, false);
+  assert.equal(state.playbackQueueCtx.episodes[0].progress, null);
+
+  // Post-episode action buttons must NOT show .focused behind an active Episode Tray.
+  const origU32 = state.core.u32;
+  state.core.u32 = key => key === "focus_zone" ? ABI.FocusZone.playback_tray_episodes : origU32.call(state.core, key);
+  renderPlayback({
+    post_episode: { has_next: true, show_title: "Show", next_season: 1, next_episode: 2, next_title: "Ep 2", completed_season: 1, completed_episode: 1, action_idx: 0 },
+  });
+  assert.equal(el("post-ep-actions").children.some(b => b.classList.contains("focused")), false);
+  state.core.u32 = key => key === "focus_zone" ? ABI.FocusZone.post_episode_actions : origU32.call(state.core, key);
+  renderPlayback({
+    post_episode: { has_next: true, show_title: "Show", next_season: 1, next_episode: 2, next_title: "Ep 2", completed_season: 1, completed_episode: 1, action_idx: 0 },
+  });
+  assert.equal(el("post-ep-actions").children[0].classList.contains("focused"), true);
+  assert.equal(el("post-ep-actions").children[1].classList.contains("focused"), false);
+  state.core.u32 = origU32;
+});
+
+test("renderSeries and playback tray reuse episode row and image nodes across focus steps and unblur live in-place", async () => {
+  const { start, el, renderSeries, renderPlayback } = shell(sam);
+  await start();
+
+  // 1. Series episodes: focus movement across 3 episodes retains exact row & <img> identity;
+  // marking E2 watched unblurs E2's exact <img> in-place without dropping .focused.
+  const baseSeries = {
+    item: { id: "series:42", title: "Show", year: 2024 },
+    seasons: [{ number: 1, name: "Season 1", episode_count: 3, watched_count: 1 }],
+    season_idx: 0,
+    active_season_idx: 0,
+    episode_idx: 0,
+    blur_unwatched: true,
+    guest: false,
+    episodes: [
+      { episode: 1, title: "Pilot", still: "/s1e1.jpg", runtime_mins: 45, rating: 8.5, overview: "One.", watched: true, percent: 100 },
+      { episode: 2, title: "Twist", still: "/s1e2.jpg", runtime_mins: 48, rating: 9.1, overview: "Two.", watched: false, percent: 0 },
+      { episode: 3, title: "Finale", still: "/s1e3.jpg", runtime_mins: 52, rating: 9.4, overview: "Three.", watched: false, percent: 0 },
+    ],
+  };
+  renderSeries(baseSeries);
+  const rows = el("series-episodes").children;
+  const row1 = rows[1];
+  const img1 = row1.children[0].children[0];
+  row1.classList.add("focused");
+  assert.equal(img1.classList.contains("spoiler-blur"), true);
+
+  // Moving focus index re-renders with identical episode data: exact row & img nodes reused.
+  renderSeries({ ...baseSeries, episode_idx: 1 });
+  renderSeries({ ...baseSeries, episode_idx: 2 });
+  assert.equal(el("series-episodes").children[1], row1);
+  assert.equal(el("series-episodes").children[1].children[0].children[0], img1);
+  assert.equal(row1.classList.contains("focused"), true);
+
+  // Marking E2 watched clears spoiler-blur on the exact same <img> and preserves .focused on the row.
+  const markedEps = baseSeries.episodes.map((ep, i) => i === 1 ? { ...ep, watched: true, percent: 100 } : ep);
+  renderSeries({ ...baseSeries, episode_idx: 1, episodes: markedEps });
+  assert.equal(el("series-episodes").children[1], row1);
+  assert.equal(el("series-episodes").children[1].children[0].children[0], img1);
+  assert.equal(img1.classList.contains("spoiler-blur"), false);
+  assert.equal(row1.classList.contains("focused"), true);
+  assert.equal(row1.querySelector(".ep-mark-chip").textContent, "Watched");
+
+  // Changing still URL across season/title replaces the <img> node (preventing stale pixel flash)
+  // and keeps <img> placed before .ep-progress-bar inside .ep-still-wrap.
+  const season2Eps = baseSeries.episodes.map((ep, i) =>
+    i === 1 ? { ...ep, still: "/s2e2.jpg", watched: false, percent: 45 } : ep
+  );
+  renderSeries({ ...baseSeries, episode_idx: 1, episodes: season2Eps });
+  assert.equal(el("series-episodes").children[1], row1);
+  const img1New = row1.children[0].children[0];
+  assert.notEqual(img1New, img1, "changed still URL must replace <img> node");
+  assert.equal(img1New.classList.contains("ep-still"), true);
+  assert.equal(img1New.classList.contains("spoiler-blur"), true);
+  assert.equal(row1.children[0].children[1].classList.contains("ep-progress-bar"), true);
+
+  // Guest mode hides mark chip in-place without recreating row or <img>; empty list trims cleanly.
+  renderSeries({ ...baseSeries, guest: true, episodes: markedEps });
+  assert.equal(el("series-episodes").children[1], row1);
+  assert.equal(row1.querySelector(".ep-mark-chip"), null);
+  renderSeries({ ...baseSeries, episodes: [] });
+  assert.equal(el("series-episodes").children.length, 0);
+
+  // 2. Playback Episode Tray: focus movement across tray cards retains exact card & <img> identity;
+  // watched change unblurs live in-place, URL change replaces <img>, and renderPlayback(null) releases tray nodes.
+  const baseTray = {
+    blur_unwatched: true,
+    tray: {
+      loaded_season: 1,
+      season_idx: 0,
+      episode_idx: 0,
+      seasons: [{ number: 1, name: "Season 1" }],
+      episodes: [
+        { episode: 1, title: "Pilot", still: "/s1e1.jpg", watched: true },
+        { episode: 2, title: "Twist", still: "/s1e2.jpg", watched: false },
+      ],
+    },
+  };
+  renderPlayback(baseTray);
+  const trayCard1 = el("tray-episodes").children[1];
+  const trayImg1 = trayCard1.children[0].children[0];
+  trayCard1.classList.add("focused");
+  assert.equal(trayImg1.classList.contains("spoiler-blur"), true);
+
+  renderPlayback({ ...baseTray, tray: { ...baseTray.tray, episode_idx: 1 } });
+  assert.equal(el("tray-episodes").children[1], trayCard1);
+  assert.equal(el("tray-episodes").children[1].children[0].children[0], trayImg1);
+  assert.equal(trayCard1.classList.contains("focused"), true);
+
+  // Live unblur in tray keeps card, <img>, and .focused intact.
+  renderPlayback({
+    ...baseTray,
+    tray: {
+      ...baseTray.tray,
+      episode_idx: 1,
+      episodes: [
+        { episode: 1, title: "Pilot", still: "/s1e1.jpg", watched: true },
+        { episode: 2, title: "Twist", still: "/s1e2.jpg", watched: true },
+      ],
+    },
+  });
+  assert.equal(el("tray-episodes").children[1], trayCard1);
+  assert.equal(el("tray-episodes").children[1].children[0].children[0], trayImg1);
+  assert.equal(trayImg1.classList.contains("spoiler-blur"), false);
+  assert.equal(trayCard1.classList.contains("focused"), true);
+
+  // Switching to a different season's still URL replaces only the <img> node.
+  renderPlayback({
+    ...baseTray,
+    tray: {
+      ...baseTray.tray,
+      loaded_season: 2,
+      episode_idx: 1,
+      episodes: [
+        { episode: 1, title: "S2E1", still: "/s2e1.jpg", watched: true },
+        { episode: 2, title: "S2E2", still: "/s2e2.jpg", watched: true },
+      ],
+    },
+  });
+  assert.equal(el("tray-episodes").children[1], trayCard1);
+  assert.notEqual(trayCard1.children[0].children[0], trayImg1, "changed tray still URL must replace <img> node");
+
+  // renderPlayback(null) hides playback layer and releases retained tray DOM nodes.
+  renderPlayback(null);
+  assert.equal(el("playback-layer").hidden, true);
+  assert.equal(el("tray-episodes").children.length, 0);
+
+  // Reopening tray rebuilds cleanly, and closing tray (tray: null) clears again.
+  renderPlayback(baseTray);
+  assert.equal(el("episode-tray").hidden, false);
+  assert.equal(el("tray-episodes").children.length, 2);
+  renderPlayback({ blur_unwatched: true, tray: null });
+  assert.equal(el("episode-tray").hidden, true);
+  assert.equal(el("tray-episodes").children.length, 0);
+
+  // Stylesheet z-index order: .episode-tray sits above .post-episode-slate (46) and below .house-lights (48).
+  const css = read("../styles.css");
+  const zOf = sel => Number(css.match(new RegExp(`\\${sel}\\s*\\{[^}]*z-index:\\s*(\\d+)`))?.[1]);
+  assert.ok(zOf(".episode-tray") > zOf(".post-episode-slate"), "episode-tray must stack above post-episode-slate");
+  assert.ok(zOf(".episode-tray") < zOf(".house-lights"), "episode-tray must stack below house-lights");
 });

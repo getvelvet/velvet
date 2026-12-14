@@ -488,6 +488,7 @@ pub struct PlaybackPrefs {
     pub auto_play_next: bool,
     pub skip_segments: String,
     pub chapters: bool,
+    pub blur_unwatched_episodes: bool,
     pub rev: u64,
 }
 
@@ -510,6 +511,7 @@ impl Default for PlaybackPrefs {
             auto_play_next: true,
             skip_segments: "ask".into(),
             chapters: false,
+            blur_unwatched_episodes: false,
             rev: 0,
         }
     }
@@ -551,6 +553,8 @@ pub struct PlaybackPrefsPatch {
     pub skip_segments: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chapters: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blur_unwatched_episodes: Option<bool>,
 }
 
 const VALID_SUB_DEFAULT: &[&str] = &["on", "forced_only", "off"];

@@ -1418,6 +1418,29 @@ impl PluginHost {
             .retire_before(generation);
     }
 
+    /// Updates rotated OAuth credentials (e.g. same-account Trakt token refresh)
+    /// without bumping provider/account generations or retiring active debrid
+    /// playback refs, so unrelated concurrent resolves never fail with
+    /// `PROVIDER_CHANGED`.
+    pub fn update_secrets_preserving_generation(&self, secrets: SecretConfig) {
+        let redactions = policy::redaction_needles(&secrets);
+        let mut ctx = self.inner.ctx.write().unwrap();
+        let transport = ctx.transport.clone();
+        let generation = ctx.generation;
+        let account_generation = ctx.account_generation;
+        let secret_values = policy::secret_values(&secrets);
+        let secret_matcher = Arc::new(policy::SecretMatcher::new(&redactions, &secret_values));
+        *ctx = Arc::new(HostContext {
+            secrets,
+            transport,
+            redactions,
+            secret_values,
+            secret_matcher,
+            generation,
+            account_generation,
+        });
+    }
+
     /// Identifies the last account configuration. Replacing a component
     /// leaves credentials and pending cleanup for that same account intact.
     pub fn credential_generation(&self) -> u64 {

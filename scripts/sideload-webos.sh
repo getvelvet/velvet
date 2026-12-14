@@ -309,8 +309,23 @@ for p in sorted(app_dir.rglob("*")):
         continue
     if rel.as_posix() == "appinfo.json":
         data_files[f"{prefix}/appinfo.json"] = (json.dumps(appinfo, indent=2) + "\n").encode("utf-8")
+    elif rel.as_posix() == "js/app.js":
+        app_js = p.read_text(encoding="utf-8")
+        stamped_js, count = re.subn(
+            r'(?m)^([ \t]*var APP_VERSION = )"[^"]+";$',
+            rf'\g<1>"{version}";',
+            app_js,
+        )
+        if count != 1:
+            raise SystemExit(
+                f"Refusing to pack: expected exactly one APP_VERSION declaration in js/app.js, found {count}"
+            )
+        data_files[f"{prefix}/js/app.js"] = stamped_js.encode("utf-8")
     else:
         data_files[f"{prefix}/{rel.as_posix()}"] = p.read_bytes()
+
+if f"{prefix}/js/app.js" not in data_files:
+    raise SystemExit("Refusing to pack: missing js/app.js in webOS app directory")
 
 # Ship project licenses (AGPL-3.0-only + MIT protocol/WIT) and third-party notices
 # (including Kiln MIT notice compiled into Wasm) inside standalone IPKs.

@@ -844,11 +844,7 @@ async fn snapshot(state: &BrainState, device: Option<&str>) -> Result<Json<Profi
         let guard = state.content_profiles.read().unwrap();
         guard.values().cloned().collect()
     };
-    profiles.sort_by(|a, b| {
-        (a.id != EVERYONE)
-            .cmp(&(b.id != EVERYONE))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    profiles.sort_by_cached_key(|p| (p.id != EVERYONE, p.name.to_lowercase()));
     if profiles.first().is_none_or(|p| p.id != EVERYONE) {
         profiles.insert(0, everyone(state).await.map_err(unavailable)?.profile);
     }

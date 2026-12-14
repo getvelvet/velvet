@@ -772,6 +772,118 @@ pub const SettingsTab = enum(usize) {
     }
 };
 
+pub const PosterSize = enum {
+    regular,
+    compact,
+
+    pub const Spec = struct {
+        wire: []const u8,
+        label: []const u8,
+        short_detail: []const u8,
+        columns: usize,
+        card_w: f32,
+        card_h: f32,
+        gap_x: f32,
+        row_gap: f32,
+        fallback_px: u16,
+
+        pub fn rowPitch(self: Spec) f32 {
+            return self.card_h + self.row_gap;
+        }
+    };
+
+    pub const ALL = [_]PosterSize{ .regular, .compact };
+
+    pub fn spec(self: PosterSize) Spec {
+        return switch (self) {
+            .regular => .{
+                .wire = "regular",
+                .label = "Regular",
+                .short_detail = "6 posters per row · standard cinema wall",
+                .columns = 6,
+                .card_w = 256.0,
+                .card_h = 384.0,
+                .gap_x = 41.6,
+                .row_gap = 40.0,
+                .fallback_px = 30,
+            },
+            .compact => .{
+                .wire = "compact",
+                .label = "Compact",
+                .short_detail = "8 posters per row · more titles at once",
+                .columns = 8,
+                .card_w = 190.0,
+                .card_h = 285.0,
+                .gap_x = 32.0,
+                .row_gap = 34.0,
+                .fallback_px = 24,
+            },
+        };
+    }
+
+    pub fn fromWire(raw: []const u8) ?PosterSize {
+        inline for (ALL) |ps| {
+            if (std.mem.eql(u8, raw, ps.spec().wire)) return ps;
+        }
+        return null;
+    }
+
+    pub fn wire(self: PosterSize) []const u8 {
+        return self.spec().wire;
+    }
+
+    pub fn label(self: PosterSize) []const u8 {
+        return self.spec().label;
+    }
+
+    pub fn shortDetail(self: PosterSize) []const u8 {
+        return self.spec().short_detail;
+    }
+
+    pub fn index(self: PosterSize) usize {
+        for (ALL, 0..) |ps, i| {
+            if (ps == self) return i;
+        }
+        return 0;
+    }
+
+    pub fn fromIndex(idx: usize) PosterSize {
+        return ALL[@min(idx, ALL.len - 1)];
+    }
+
+    pub fn next(self: PosterSize) PosterSize {
+        return ALL[(self.index() + 1) % ALL.len];
+    }
+
+    pub fn columns(self: PosterSize) usize {
+        return self.spec().columns;
+    }
+
+    pub fn cardW(self: PosterSize) f32 {
+        return self.spec().card_w;
+    }
+
+    pub fn cardH(self: PosterSize) f32 {
+        return self.spec().card_h;
+    }
+
+    pub fn gapX(self: PosterSize) f32 {
+        return self.spec().gap_x;
+    }
+
+    pub fn rowGap(self: PosterSize) f32 {
+        return self.spec().row_gap;
+    }
+
+    pub fn rowPitch(self: PosterSize) f32 {
+        return self.spec().rowPitch();
+    }
+
+    pub fn fallbackPx(self: PosterSize) u16 {
+        return self.spec().fallback_px;
+    }
+};
+
 pub const SettingsRowId = enum {
     // Audio
     audio_output,
@@ -807,9 +919,11 @@ pub const SettingsRowId = enum {
     // System
     default_felt,
     adaptive_color,
+    poster_size,
     device_codecs,
     about_velvet,
     hide_watched,
+    blur_unwatched,
     wrestling_section,
     clear_cache,
     reset_settings,
@@ -844,7 +958,7 @@ pub const SettingsRowId = enum {
 
     pub fn isToggle(self: SettingsRowId) bool {
         return switch (self) {
-            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .wrestling_section => true,
+            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .blur_unwatched, .wrestling_section => true,
             else => false,
         };
     }
@@ -859,6 +973,7 @@ pub const SettingsRowId = enum {
             .audio_lang => 6,
             .nav_sound => 11,
             .default_felt => 5,
+            .poster_size => PosterSize.ALL.len,
             .seek_step => 3,
             .skip_segments => 4,
             .lights_out => LightsOut.LADDER_LEN,
@@ -2397,6 +2512,9 @@ pub const NextEpisodeInfo = struct {
     still_path: ?[]u8 = null,
     runtime_mins: ?u16 = null,
     pre_resolved: bool = false,
+    /// Watched status carried directly from the shell's queue so switching
+    /// Episode Tray seasons or crossing season boundaries never loses it.
+    watched: ?bool = null,
 
     pub fn deinit(self: *NextEpisodeInfo, allocator: std.mem.Allocator) void {
         allocator.free(self.title);

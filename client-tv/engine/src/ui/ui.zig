@@ -1301,14 +1301,20 @@ pub const VelvetUi = struct {
     fn buildPosterWall(self: *VelvetUi, app: *const core.AppState, items: []const core.MediaItem) void {
         const count = items.len;
         if (count == 0) return;
-        const cols: usize = 6;
+        const spec = app.poster_size.spec();
+        const cols = spec.columns;
+        const card_w = spec.card_w;
+        const card_h = spec.card_h;
+        const gap_x = spec.gap_x;
+        const row_gap = spec.row_gap;
+        const row_pitch = spec.rowPitch();
         const rows = (count + cols - 1) / cols;
         const top = gridTop(app);
-        const win = openGridClip(PAD_X, top, CONTENT_W, GRID_BOTTOM, app.grid_scroll_y.value, S.POSTER_ROW_PITCH, S.POSTER_ROW_PITCH - S.POSTER_H, rows);
+        const win = openGridClip(PAD_X, top, CONTENT_W, GRID_BOTTOM, app.grid_scroll_y.value, row_pitch, row_gap, rows);
         for (win.first..win.last) |r| {
             open(.{ .layout = .{
-                .sizing = fixed(CONTENT_W, S.POSTER_H),
-                .childGap = @intFromFloat(POSTER_GAP_X),
+                .sizing = fixed(CONTENT_W, card_h),
+                .childGap = @intFromFloat(gap_x),
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             } });
             for (0..cols) |c| {
@@ -1317,12 +1323,12 @@ pub const VelvetUi = struct {
                 const item = &items[idx];
                 const art = item.poster_path orelse item.landscape_path orelse item.id;
                 const prog: f32 = if (item.hasResume()) item.progress.?.percent / 100.0 else -1.0;
-                self.customBoxId(self.gridItemId(app, idx, item.title), S.POSTER_W, S.POSTER_H, posterCardElem(app, item, idx, cols, art, 30, prog));
+                self.customBoxId(self.gridItemId(app, idx, item.title), card_w, card_h, posterCardElem(app, item, idx, cols, art, spec.fallback_px, prog));
             }
             close();
         }
         close();
-        if (rows > 1) self.peekFade(top + S.POSTER_H, GRID_BOTTOM);
+        if (rows > 1) self.peekFade(@max(top + card_h, GRID_BOTTOM - 96.0), GRID_BOTTOM);
     }
 
     fn buildLandscapeWall(self: *VelvetUi, app: *const core.AppState, items: []const core.MediaItem) void {
@@ -1845,9 +1851,11 @@ pub const VelvetUi = struct {
             .reset_settings => "Reset settings",
             .default_felt => "Default felt",
             .adaptive_color => "Adaptive color",
+            .poster_size => "Poster size",
             .device_codecs => "Device & codecs",
             .about_velvet => "About Velvet",
             .hide_watched => "Hide watched",
+            .blur_unwatched => "Blur unwatched episodes",
             .wrestling_section => "Wrestling",
         };
     }
@@ -1864,6 +1872,7 @@ pub const VelvetUi = struct {
             .sub_speaker_sfx => app.speaker_sfx_styling,
             .adaptive_color => app.adaptive_color,
             .hide_watched => app.hide_watched,
+            .blur_unwatched => app.blur_unwatched_episodes,
             .wrestling_section => app.wrestling_enabled,
             else => null,
         };
@@ -1878,6 +1887,7 @@ pub const VelvetUi = struct {
             .audio_lang => app.audio_lang.label(),
             .nav_sound => app.nav_sound.label(),
             .default_felt => app.default_felt_dye.label(),
+            .poster_size => app.poster_size.label(),
             .seek_step => app.seek_step.label(),
             .lights_out => blk: {
                 var vbuf: [24]u8 = undefined;
@@ -1902,7 +1912,7 @@ pub const VelvetUi = struct {
             .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Restore",
             .device_codecs => app.runtime.deviceModel(),
             .about_velvet => if (app.brain_update.notice() != null) "Update available" else self.fmt("v{s}", .{app.runtime.appVersion()}),
-            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .wrestling_section => "",
+            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .blur_unwatched, .wrestling_section => "",
         };
     }
 
@@ -2107,8 +2117,19 @@ pub const VelvetUi = struct {
         }
         close();
 
-        if (total_h > S.SETTINGS_LIST_HEIGHT + 2.0) {
-            self.peekFade(SET_TOP + S.SETTINGS_LIST_HEIGHT - 84.0, SET_TOP + S.SETTINGS_LIST_HEIGHT);
+        if (max_scroll - scroll > 2.0) {
+            const fade_top = SET_TOP + S.SETTINGS_LIST_HEIGHT - 84.0 + 18.0;
+            const fade_bot = SET_TOP + SET_H + list_pad_top;
+            self.scrim(
+                SET_LIST_X - list_pad_x,
+                fade_top,
+                SET_LIST_W + list_pad_x * 2.0,
+                fade_bot - fade_top + 1.0,
+                .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 },
+                .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 },
+                false,
+                11,
+            );
         }
 
         // ---- Column 3: Open Contextual Inspector / Live Stage (no card, no jumping edges)
@@ -3279,6 +3300,30 @@ pub const VelvetUi = struct {
             close();
             return;
         }
+        if (focused_row == .poster_size) {
+            self.settingsInspectorHeader(
+                "APPEARANCE",
+                "Poster Size",
+                "Adjust how many posters fit across browse and connection walls. Smaller sizes show more titles at once.",
+                false,
+            );
+            for (core.types.PosterSize.ALL, 0..) |sz, oi| {
+                self.settingsOptionItem(
+                    focused_row,
+                    oi,
+                    sz.label(),
+                    sz.shortDetail(),
+                    app.poster_size == sz,
+                    opts_focused and app.settings_option_idx == oi,
+                    null,
+                    56.0,
+                );
+                if (oi + 1 < core.types.PosterSize.ALL.len) space(1, 6);
+            }
+            settingsInspectorFooter("Applies to browse walls and connection walls on this TV.");
+            close();
+            return;
+        }
         if (focused_row == .hide_watched) {
             self.settingsInspectorHeader(
                 "LIBRARY",
@@ -3290,6 +3335,20 @@ pub const VelvetUi = struct {
             self.settingsSpecRow("Watched titles", "Marked with a check", false, null);
             self.settingsSpecRow("History & Saved", "Always complete", false, null);
             settingsInspectorFooter("A show comes back the moment a new episode airs.");
+            close();
+            return;
+        }
+        if (focused_row == .blur_unwatched) {
+            self.settingsInspectorHeader(
+                "LIBRARY",
+                "Blur Unwatched Episodes",
+                "Softly blurs episode thumbnails until you finish watching them so key frames don't spoil plot turns.",
+                false,
+            );
+            self.settingsSpecRow("Episode lists & tray", if (app.blur_unwatched_episodes) "Unwatched blurred" else "Sharp thumbnails", app.blur_unwatched_episodes, null);
+            self.settingsSpecRow("Up Next card", if (app.blur_unwatched_episodes) "Blurred until watched" else "Sharp thumbnail", app.blur_unwatched_episodes, null);
+            self.settingsSpecRow("Watched episodes", "Always sharp", false, null);
+            settingsInspectorFooter("Synced to your profile across TV and Phone Remote.");
             close();
             return;
         }
@@ -4145,13 +4204,20 @@ pub const VelvetUi = struct {
         close();
 
         if (items.len > 0) {
-            const cols = core.state.WALL_COLS;
+            const spec = app.poster_size.spec();
+            const cols = app.wallColumns();
+            const card_w = spec.card_w;
+            const card_h = spec.card_h;
+            const gap_x = spec.gap_x;
+            const row_gap = spec.row_gap;
+            const row_pitch = spec.rowPitch();
+            const fallback_px = spec.fallback_px;
             const rows = (items.len + cols - 1) / cols;
-            const win = openGridClip(PAD_X, WALL_TOP, CONTENT_W, GRID_BOTTOM, app.wall.scroll_y.value, S.POSTER_ROW_PITCH, S.POSTER_ROW_PITCH - S.POSTER_H, rows);
+            const win = openGridClip(PAD_X, WALL_TOP, CONTENT_W, GRID_BOTTOM, app.wall.scroll_y.value, row_pitch, row_gap, rows);
             for (win.first..win.last) |r| {
                 open(.{ .layout = .{
-                    .sizing = fixed(CONTENT_W, S.POSTER_H),
-                    .childGap = @intFromFloat(POSTER_GAP_X),
+                    .sizing = fixed(CONTENT_W, card_h),
+                    .childGap = @intFromFloat(gap_x),
                     .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 } });
                 for (0..cols) |c| {
@@ -4160,7 +4226,7 @@ pub const VelvetUi = struct {
                     const item = &items[idx];
                     const art = item.poster_path orelse item.landscape_path orelse item.id;
                     const prog: f32 = if (item.hasResume()) item.progress.?.percent / 100.0 else -1.0;
-                    var card = posterCardElem(app, item, idx, cols, art, 30, prog);
+                    var card = posterCardElem(app, item, idx, cols, art, fallback_px, prog);
                     card.payload.media_card.luminance *= a;
                     open(.{
                         .id = if (self.observing()) self.semanticId(.{
@@ -4171,8 +4237,11 @@ pub const VelvetUi = struct {
                             .actions = activate,
                         }) else .{},
                         .layout = .{
-                            .sizing = fixed(S.POSTER_W, S.POSTER_H),
-                            .padding = .{ .top = 12, .right = 12 },
+                            .sizing = fixed(card_w, card_h),
+                            .padding = .{
+                                .top = if (item.watched) 19 else 12,
+                                .right = if (item.watched) 46 else 12,
+                            },
                             .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT },
                         },
                         .custom = .{ .customData = self.allocCustom(card) },
@@ -4201,7 +4270,13 @@ pub const VelvetUi = struct {
                 close();
             }
             close();
-            if (rows > 1) self.peekFade(WALL_TOP + S.POSTER_H, GRID_BOTTOM);
+            if (rows > 1) {
+                const wall_fade_y = if (app.poster_size == .regular)
+                    WALL_TOP + card_h
+                else
+                    @max(WALL_TOP + card_h, GRID_BOTTOM - 96.0);
+                self.peekFade(wall_fade_y, GRID_BOTTOM);
+            }
         } else if (has_data and !app.wall.swapping) {
             openAbs(PAD_X, WALL_TOP + 20, CONTENT_W, 120, 10, clay.CLAY_TOP_TO_BOTTOM, 12);
             text("Nothing on this wall yet", theme.FONT_SERIF, 44, theme.COLOR_INK, 54);
@@ -4729,6 +4804,7 @@ pub const VelvetUi = struct {
             .progress = prog,
             .hairline = true,
             .slate = is_slate,
+            .blur = app.blur_unwatched_episodes and !watched and !is_slate,
         } } });
 
         if (e > 0.5) {
@@ -5876,6 +5952,7 @@ pub const VelvetUi = struct {
                 .hairline = true,
                 .anchor = .center,
                 .alpha = a,
+                .blur = app.blur_unwatched_episodes and nxt.still_path != null and !(nxt.watched orelse app.isQueueEpisodeWatched(nxt.season, nxt.episode)),
             } } }) },
         });
         close();
@@ -6247,7 +6324,7 @@ pub const VelvetUi = struct {
         for (q.episodes[first..last], first..) |*ep, ei| {
             const focused = ep_zone_focused and ei == app.episode_tray.episode_idx;
             const is_playing_ep = q.loaded_season == q.current_season and ep.episode == q.current_episode;
-            const is_watched = if (ep.progress) |pr| pr.watched else false;
+            const is_watched = ep.isWatched();
             const prog_frac: f32 = if (ep.progress) |pr|
                 (if (!pr.watched and pr.percent > 0.5) std.math.clamp(pr.percent / 100.0, 0.0, 1.0) else -1.0)
             else
@@ -6298,6 +6375,7 @@ pub const VelvetUi = struct {
                     .anchor = anchor,
                     .bar_inset = 16.0,
                     .alpha = a,
+                    .blur = app.blur_unwatched_episodes and ep.still_path != null and !is_watched,
                 } } }) },
             });
             close();
@@ -6386,12 +6464,14 @@ pub const VelvetUi = struct {
             .floating = rootFloat(0, 0, 18),
         });
         const art_key = pe.stillPath() orelse pe.backdropPath() orelse "";
+        const blur_next_still = app.blur_unwatched_episodes and pe.has_next and pe.still_is_next_episode and !pe.next_watched;
+        const bg_key = if (blur_next_still) (pe.backdropPath() orelse "") else art_key;
         open(.{
             .layout = .{ .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT) },
             .floating = rootFloat(0, 0, 19),
             .custom = .{ .customData = self.allocCustom(.{ .kind = .ambient_backdrop, .payload = .{ .ambient_backdrop = .{
-                .prev_key = art_key,
-                .curr_key = art_key,
+                .prev_key = bg_key,
+                .curr_key = bg_key,
                 .prev_seed = core.state.hashSeed(pe.seriesId()),
                 .curr_seed = core.state.hashSeed(pe.seriesId()),
                 .crossfade = 1.0,
@@ -6520,6 +6600,7 @@ pub const VelvetUi = struct {
                 .hairline = true,
                 .anchor = .center,
                 .alpha = content_a,
+                .blur = blur_next_still,
             } } }) },
         });
         close();
@@ -7666,4 +7747,250 @@ test "fractional Clay width preserves the last fitting kerned glyph and the UTF-
     const limit = ui.measure(truncated, font, 30);
     const cut = ui.fitText(title, font, 30, 30, limit);
     try std.testing.expectEqualStrings(truncated, cut.s);
+}
+
+test "post-episode slate blurs unwatched next-episode preview still and uses show backdrop for ambient layer" {
+    const alloc = std.testing.allocator;
+    const atlas = try @import("../render/text.zig").initAtlas(alloc, false, true);
+    defer atlas.deinit();
+    const ui = try VelvetUi.init(alloc, atlas);
+    defer ui.deinit();
+
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    app.playback.active = false;
+    app.blur_unwatched_episodes = true;
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"ended":true,"series_id":"series:77001","show_title":"The Glass Coast",
+        \\"current_season":1,"current_episode":6,"episode_title":"Tide Line",
+        \\"backdrop_path":"/backdrop/show.jpg","current_still_path":"/still/6.jpg",
+        \\"seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":8}],
+        \\"loaded_season":1,"episodes":[],
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"A mystery.","still_path":"/still/7.jpg","watched":false,"runtime_mins":53}}
+    );
+    app.post_episode.tween.snap(true);
+
+    const cmds = ui.layout(&app);
+    var saw_blurred_preview = false;
+    var saw_show_backdrop = false;
+    for (0..@intCast(cmds.length)) |i| {
+        const cmd = cmds.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            switch (elem.kind) {
+                .media_card => {
+                    if (std.mem.eql(u8, elem.payload.media_card.art_key, "/still/7.jpg")) {
+                        try std.testing.expect(elem.payload.media_card.blur);
+                        saw_blurred_preview = true;
+                    }
+                },
+                .ambient_backdrop => {
+                    if (std.mem.eql(u8, elem.payload.ambient_backdrop.curr_key, "/backdrop/show.jpg")) {
+                        saw_show_backdrop = true;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    try std.testing.expect(saw_blurred_preview);
+    try std.testing.expect(saw_show_backdrop);
+
+    // When next episode is already watched, feeding an updated playback_queue while
+    // post_episode is already open (even with the Episode Tray open and next.watched omitted)
+    // resolves watched state from the incoming episode rows without closing the tray,
+    // stealing focus, or resetting action/countdown.
+    app.post_episode.action = .episodes;
+    app.post_episode.countdown_secs = 4.25;
+    app.episode_tray.open = true;
+    app.episode_tray.tween.snap(true);
+    app.episode_tray.episode_idx = 1;
+    app.focus_zone = .playback_tray_episodes;
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"ended":true,"series_id":"series:77001","show_title":"The Glass Coast",
+        \\"current_season":1,"current_episode":6,"episode_title":"Tide Line",
+        \\"backdrop_path":"/backdrop/show.jpg","current_still_path":"/still/6.jpg",
+        \\"seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":8}],
+        \\"loaded_season":1,"episodes":[
+        \\  {"season":1,"episode":6,"title":"Tide Line","still_path":"/still/6.jpg","progress":{"watched":true,"percent":100}},
+        \\  {"season":1,"episode":7,"title":"Lamp Room","still_path":"/still/7.jpg","progress":{"watched":true,"percent":100}}
+        \\],
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"A mystery.","still_path":"/still/7.jpg","runtime_mins":53}}
+    );
+    try std.testing.expect(app.episode_tray.open);
+    try std.testing.expect(app.focus_zone == .playback_tray_episodes);
+    try std.testing.expectEqual(@as(usize, 1), app.episode_tray.episode_idx);
+    try std.testing.expect(app.post_episode.action == .episodes);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.25), app.post_episode.countdown_secs, 0.001);
+    try std.testing.expect(app.post_episode.next_watched);
+    // With both post_episode active and episode_tray open, pointer hover reaches tray episodes.
+    const pointer_mod = @import("../core/pointer.zig");
+    try std.testing.expect(pointer_mod.handle(&app, .hover, .playback_tray_episodes, 0));
+    try std.testing.expectEqual(@as(usize, 0), app.episode_tray.episode_idx);
+    try std.testing.expect(pointer_mod.handle(&app, .hover, .playback_tray_episodes, 1));
+    try std.testing.expectEqual(@as(usize, 1), app.episode_tray.episode_idx);
+    try std.testing.expect(!pointer_mod.handle(&app, .hover, .post_episode_actions, 0));
+    // Close tray so layout renders the Post-Episode preview and verify it is now sharp.
+    app.episode_tray.open = false;
+    app.episode_tray.tween.snap(false);
+    const cmds2 = ui.layout(&app);
+    var saw_sharp_preview = false;
+    for (0..@intCast(cmds2.length)) |i| {
+        const cmd = cmds2.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            if (elem.kind == .media_card and std.mem.eql(u8, elem.payload.media_card.art_key, "/still/7.jpg")) {
+                try std.testing.expect(!elem.payload.media_card.blur);
+                saw_sharp_preview = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_sharp_preview);
+
+    // Selecting an episode from the Post-Episode tray clears post_episode before closing the tray
+    // so if playback fails to start, focus is restored to a valid screen zone (never stranded on post_episode_actions).
+    app.episode_tray.open = true;
+    app.episode_tray.tween.snap(true);
+    app.episode_tray.episode_idx = 0;
+    app.focus_zone = .playback_tray_episodes;
+    app.onDpad(.select);
+    try std.testing.expect(!app.post_episode.active);
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expect(app.focus_zone != .post_episode_actions);
+    try std.testing.expect(app.focus_zone != .playback_tray_episodes);
+}
+
+test "sharp card shader stays single-tap while blur shader stays isolated" {
+    const shaders = @import("../render/shaders.zig");
+    const render_mod = @import("../render/render.zig");
+
+    // Normal sharp path keeps the original single-tap shader with zero blur branch or vBlur varying.
+    try std.testing.expect(std.mem.indexOf(u8, shaders.MEDIA_CARD_VERT_SRC, "vBlur") == null);
+    try std.testing.expect(std.mem.indexOf(u8, shaders.MEDIA_CARD_FRAG_SRC, "vBlur") == null);
+    var sharp_taps: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, shaders.MEDIA_CARD_FRAG_SRC, pos, "sampleCard(")) |idx| {
+        sharp_taps += 1;
+        pos = idx + 1;
+    }
+    // 1 function definition + 1 single-tap call site in main()
+    try std.testing.expectEqual(@as(usize, 2), sharp_taps);
+
+    // Dedicated spoiler blur shader contains the 13-tap Gaussian veil.
+    try std.testing.expect(std.mem.indexOf(u8, shaders.MEDIA_CARD_BLUR_FRAG_SRC, "13-tap") != null);
+    try std.testing.expectEqual([2]f32, @FieldType(render_mod.CardInstance, "texture"));
+}
+
+test "native settings peekFade hides at max scroll so Reset Settings stays unobstructed" {
+    const alloc = std.testing.allocator;
+    const atlas = try @import("../render/text.zig").initAtlas(alloc, false, true);
+    defer atlas.deinit();
+    const ui = try VelvetUi.init(alloc, atlas);
+    defer ui.deinit();
+
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    app.section = .settings;
+    app.settings_tab = .system;
+    app.focus_zone = .content_grid;
+    app.settings_idx = 0;
+    app.settings_scroll_y.snap(0.0);
+
+    // At top of scrollable System tab, list-scoped bottom fade is rendered without covering the inspector.
+    try std.testing.expect(app.settingsContentHeight() > S.SETTINGS_LIST_HEIGHT + 2.0);
+    const cmds_top = ui.layout(&app);
+    var top_fades: usize = 0;
+    for (0..@intCast(cmds_top.length)) |i| {
+        const cmd = cmds_top.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            if (elem.kind == .scrim_gradient and !elem.payload.scrim_gradient.horizontal and
+                elem.payload.scrim_gradient.color_top[3] == 0.0 and elem.payload.scrim_gradient.color_bottom[3] == 1.0)
+            {
+                // Scoped to the settings list column (never full-width 1920 over inspector/footer)
+                // and extends through list_pad_top (12px) to the clip bottom.
+                try std.testing.expect(cmd.boundingBox.width < 700.0);
+                try std.testing.expect(cmd.boundingBox.y + cmd.boundingBox.height >= 148.0 + S.SETTINGS_LIST_HEIGHT + 12.0);
+                top_fades += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), top_fades);
+
+    // At max scroll (Reset Settings row), bottom fade is hidden.
+    const max_scroll = @max(0.0, app.settingsContentHeight() - S.SETTINGS_LIST_HEIGHT);
+    app.settings_scroll_y.snap(max_scroll);
+    const cmds_bot = ui.layout(&app);
+    var bot_fades: usize = 0;
+    for (0..@intCast(cmds_bot.length)) |i| {
+        const cmd = cmds_bot.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            if (elem.kind == .scrim_gradient and !elem.payload.scrim_gradient.horizontal and
+                elem.payload.scrim_gradient.color_top[3] == 0.0 and elem.payload.scrim_gradient.color_bottom[3] == 1.0)
+            {
+                bot_fades += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bot_fades);
+}
+
+test "marking an unwatched episode watched unblurs its still in the series episode list" {
+    const alloc = std.testing.allocator;
+    const atlas = try @import("../render/text.zig").initAtlas(alloc, false, true);
+    defer atlas.deinit();
+    const ui = try VelvetUi.init(alloc, atlas);
+    defer ui.deinit();
+
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    app.blur_unwatched_episodes = true;
+    app.screen_mode = .series_detail;
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:42","kind":"series","title":"Glass Coast","year":2025,"backdrop_path":"/backdrop/show.jpg"},
+        \\"seasons":[{"season_number":1,"name":"Season 1","episode_count":2}],
+        \\"episodes":[
+        \\  {"season":1,"episode":1,"title":"Pilot","still_path":"/still/e1.jpg","progress":{"watched":true,"percent":100}},
+        \\  {"season":1,"episode":2,"title":"Twist","still_path":"/still/e2.jpg","progress":{"watched":false,"percent":0}}
+        \\]}
+    );
+
+    // Before marking watched, E1 is sharp and E2 is blurred.
+    const cmds_before = ui.layout(&app);
+    var e1_blur_before: ?bool = null;
+    var e2_blur_before: ?bool = null;
+    for (0..@intCast(cmds_before.length)) |i| {
+        const cmd = cmds_before.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            if (elem.kind == .media_card) {
+                if (std.mem.eql(u8, elem.payload.media_card.art_key, "/still/e1.jpg")) e1_blur_before = elem.payload.media_card.blur;
+                if (std.mem.eql(u8, elem.payload.media_card.art_key, "/still/e2.jpg")) e2_blur_before = elem.payload.media_card.blur;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(?bool, false), e1_blur_before);
+    try std.testing.expectEqual(@as(?bool, true), e2_blur_before);
+
+    // Mark E2 watched and verify E2 immediately unblurs.
+    app.series.episodes[1].progress = .{ .watched = true, .percent = 100.0 };
+    const cmds_after = ui.layout(&app);
+    var e2_blur_after: ?bool = null;
+    for (0..@intCast(cmds_after.length)) |i| {
+        const cmd = cmds_after.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            if (elem.kind == .media_card and std.mem.eql(u8, elem.payload.media_card.art_key, "/still/e2.jpg")) {
+                e2_blur_after = elem.payload.media_card.blur;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(?bool, false), e2_blur_after);
 }

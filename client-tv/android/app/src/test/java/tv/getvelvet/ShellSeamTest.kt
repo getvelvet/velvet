@@ -1886,7 +1886,7 @@ class ShellSeamTest {
 
         // Changing audio_output updates profile, re-registers with Brain, and persists all playback toggles.
         command(
-            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"device_default","seek_step_secs":30,"instant_trailer":true,"trailer_sound":false,"auto_play_next":false,"reduced_motion":true,"default_felt":"bottle","adaptive_color":true,"hide_watched":true}""",
+            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"device_default","seek_step_secs":30,"instant_trailer":true,"trailer_sound":false,"auto_play_next":false,"reduced_motion":true,"default_felt":"bottle","adaptive_color":true,"poster_size":"compact","hide_watched":true,"blur_unwatched_episodes":true}""",
         )
         assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
         assertEquals(true, activity.currentPlaybackSettings.volumeLeveling)
@@ -1898,7 +1898,9 @@ class ShellSeamTest {
         assertEquals(true, activity.currentPlaybackSettings.reducedMotion)
         assertEquals(FeltDye.BOTTLE, activity.currentPlaybackSettings.defaultFelt)
         assertEquals(true, activity.currentPlaybackSettings.adaptiveColor)
+        assertEquals(PosterSize.COMPACT, activity.currentPlaybackSettings.posterSize)
         assertEquals(true, activity.currentPlaybackSettings.hideWatched)
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
         assertEquals(true, activity.subtitleView.currentSettings.reducedMotion)
 
         await("device re-register") {
@@ -1918,7 +1920,9 @@ class ShellSeamTest {
         assertEquals(false, hydrated.getBoolean("chapters_enabled"))
         assertEquals("bottle", hydrated.getString("default_felt"))
         assertEquals(true, hydrated.getBoolean("adaptive_color"))
+        assertEquals("compact", hydrated.getString("poster_size"))
         assertEquals(true, hydrated.getBoolean("hide_watched"))
+        assertEquals(true, hydrated.getBoolean("blur_unwatched_episodes"))
 
         // EGL recreate replays full settings JSON including volume_leveling, reduced_motion & instant_trailer.
         engine.settingsJsons.clear()
@@ -1949,7 +1953,9 @@ class ShellSeamTest {
             assertEquals(true, prefs.reducedMotion)
             assertEquals(FeltDye.BOTTLE, prefs.defaultFelt)
             assertEquals(true, prefs.adaptiveColor)
+            assertEquals(PosterSize.COMPACT, prefs.posterSize)
             assertEquals(true, prefs.hideWatched)
+            assertEquals(true, prefs.blurUnwatchedEpisodes)
         } finally {
             runCatching { rebooted.pause().stop().destroy() }
         }
@@ -1960,7 +1966,9 @@ class ShellSeamTest {
         assertEquals(false, activity.currentPlaybackSettings.volumeLeveling)
         assertEquals(FeltDye.OXBLOOD, activity.currentPlaybackSettings.defaultFelt)
         assertEquals(false, activity.currentPlaybackSettings.adaptiveColor)
+        assertEquals(PosterSize.REGULAR, activity.currentPlaybackSettings.posterSize)
         assertEquals(false, activity.currentPlaybackSettings.hideWatched)
+        assertEquals(false, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
         assertEquals(AudioLanguagePref.ORIGINAL, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S15, activity.currentPlaybackSettings.seekStep)
         assertEquals(false, activity.currentPlaybackSettings.instantTrailer)
@@ -4490,6 +4498,129 @@ class ShellSeamTest {
         assertNull(playback.session)
         assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
         assertTrue(engine.playbackStates.none { it.playing })
+    }
+
+    @Test
+    fun olderBrainBlurFallbackScopesPerViewerAcrossHouseholdAndGuestWithoutLeakingOrLosing() {
+        val room = withProfiles(active = "profile:a")
+        // Simulate an older profile-aware Brain whose GET/POST replies omit blur_unwatched_episodes.
+        room.intercept = { call ->
+            when (call.route) {
+                "GET /api/v1/playback/prefs" -> {
+                    val lang = if (call.viewer == "profile:a") "ja" else "fr"
+                    json("""{"rev":1,"audio_lang":"$lang","subtitle_lang":"es"}""")
+                }
+                "POST /api/v1/playback/prefs" -> {
+                    val lang = if (call.viewer == "profile:a") "ja" else "fr"
+                    json("""{"rev":2,"audio_lang":"$lang","subtitle_lang":"es"}""")
+                }
+                else -> null
+            }
+        }
+        val prefsStore = RuntimeEnvironment.getApplication()
+            .getSharedPreferences(MainActivity.PREFS, android.content.Context.MODE_PRIVATE)
+
+        // Enable blur on profile:a and verify it sticks despite the rev-only reply.
+        command("""{"cmd":"set_playback_settings","blur_unwatched_episodes":true}""")
+        await("profile:a blur post") {
+            room.log.any { it.viewer == "profile:a" && it.route == "POST /api/v1/playback/prefs" }
+        }
+        settle()
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+
+        // Switch profile:a -> household: household must NOT inherit profile:a's blur toggle.
+        selectProfile(from = "profile:a", to = "household")
+        awaitViewer("household")
+        assertEquals(false, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+
+        // Switch household -> profile:a: profile:a must restore its own blur toggle.
+        selectProfile(from = "household", to = "profile:a")
+        awaitViewer("profile:a")
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+
+        // Guest toggle stays in-memory only and never persists to SharedPreferences.
+        val keysBeforeGuest = prefsStore.all.keys.filter { it.startsWith("blur_unwatched_episodes_fallback_") }.toSet()
+        selectProfile(from = "profile:a", to = "guest")
+        awaitViewer("guest")
+        assertEquals(false, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+        command("""{"cmd":"set_playback_settings","blur_unwatched_episodes":true}""")
+        settle()
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+        val keysAfterGuest = prefsStore.all.keys.filter { it.startsWith("blur_unwatched_episodes_fallback_") }.toSet()
+        assertEquals(keysBeforeGuest, keysAfterGuest)
+
+        // Enable blur on household too, then reset profile:a: only profile:a's fallback clears.
+        selectProfile(from = "guest", to = "household")
+        awaitViewer("household")
+        assertEquals(false, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+        command("""{"cmd":"set_playback_settings","blur_unwatched_episodes":true}""")
+        await("household blur post") {
+            room.log.any { it.viewer == "household" && it.route == "POST /api/v1/playback/prefs" }
+        }
+        settle()
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+
+        selectProfile(from = "household", to = "profile:a")
+        awaitViewer("profile:a")
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+        command("""{"cmd":"reset_settings"}""")
+        settle()
+        assertEquals(false, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+
+        selectProfile(from = "profile:a", to = "household")
+        awaitViewer("household")
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+    }
+
+    @Test
+    fun watchedChangedDuringActivePlaybackUpdatesQueueNextAndEpisodeRowsWithoutReloadOrRestart() {
+        val room = withProfiles(active = "profile:a")
+        series7Reply = {
+            json(
+                """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"Show"},
+                "seasons":[{"season_number":1,"episode_count":2}],"active_season":1,
+                "episodes":[
+                  {"season":1,"episode":1,"title":"Pilot","still_path":"/s1e1.jpg","air_date":"2020-01-01"},
+                  {"season":1,"episode":2,"title":"Twist","still_path":"/s1e2.jpg","air_date":"2020-01-08"}
+                ]}""",
+            )
+        }
+        resolveReply = ::playableResolve
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+        await("active playback with populated queue") {
+            playback.mode == VelvetPlaybackController.Mode.MEDIA &&
+                engine.playbackQueues.lastOrNull()?.optJSONObject("next_episode")?.optInt("episode") == 2
+        }
+        assertEquals(false, engine.playbackQueues.last().getJSONObject("next_episode").getBoolean("watched"))
+        val sessionBefore = playback.session
+        val homeCountBefore = room.log.count { it.route == "GET /api/v1/home" }
+        val queueCountBefore = engine.playbackQueues.size
+
+        // Mismatched viewer must be ignored.
+        remoteWire("""{"type":"watched_changed","viewer_id":"household","media_id":"series:7","kind":"series","scope":"episode","season":1,"episode":2,"watched":true}""")
+        settle()
+        assertEquals(queueCountBefore, engine.playbackQueues.size)
+        assertEquals(false, engine.playbackQueues.last().getJSONObject("next_episode").getBoolean("watched"))
+
+        // Matching viewer marks next episode watched: updates both next_episode and loaded episode row live.
+        remoteWire("""{"type":"watched_changed","viewer_id":"profile:a","media_id":"series:7","kind":"series","scope":"episode","season":1,"episode":2,"watched":true}""")
+        await("next episode marked watched in queue") {
+            engine.playbackQueues.lastOrNull()?.optJSONObject("next_episode")?.optBoolean("watched") == true
+        }
+        val marked = engine.playbackQueues.last()
+        assertEquals(true, marked.getJSONArray("episodes").getJSONObject(1).getJSONObject("progress").getBoolean("watched"))
+        assertEquals(homeCountBefore, room.log.count { it.route == "GET /api/v1/home" })
+        assertTrue(sessionBefore === playback.session)
+
+        // Matching viewer unmarks next episode: flips next_episode.watched back to false and clears episode progress.
+        remoteWire("""{"type":"watched_changed","viewer_id":"profile:a","media_id":"series:7","kind":"series","scope":"episode","season":1,"episode":2,"watched":false}""")
+        await("next episode unmarked in queue") {
+            engine.playbackQueues.lastOrNull()?.optJSONObject("next_episode")?.optBoolean("watched") == false
+        }
+        val unmarked = engine.playbackQueues.last()
+        assertTrue(unmarked.getJSONArray("episodes").getJSONObject(1).isNull("progress"))
+        assertEquals(homeCountBefore, room.log.count { it.route == "GET /api/v1/home" })
+        assertTrue(sessionBefore === playback.session)
     }
 
     @Test

@@ -246,6 +246,64 @@
     } catch { /* older engines without WAAPI filter support */ }
   }
 
+  // The i-check path ("m5 12.5 4.5 4.5L19 7.5") is ~19.8 user units long. One dash
+  // covers it; offsetting by the dash plus a gap wider than the round cap hides it
+  // whole, with no stray cap dot at the start, before the stroke draws in.
+  const CHECK_DASH = "22 24";
+  const CHECK_HIDDEN = 24;
+
+  const CHECK_DRAW_MS = 280;
+  const CHECK_STAGGER_MS = 30;
+  // A season mark draws at most this many checks, and only rows on screen.
+  const CHECK_DRAW_LIMIT = 8;
+
+  /** Stops any check draw on this button so its current state shows at once. */
+  function settleWatchedCheck(button) {
+    button?.querySelector?.(".icon")?.getAnimations?.().forEach((a) => a.cancel());
+  }
+
+  /**
+   * Confirms a fresh "watched": the check strokes in short-to-long while its icon
+   * settles from a slight shrink. Callers draw only on the user's own mark; unmarks,
+   * rollbacks and authoritative refreshes settle instead.
+   */
+  /** Returns whether a draw actually started. */
+  function drawWatchedCheck(button, delay = 0) {
+    const icon = button?.querySelector?.(".icon");
+    if (!icon || typeof icon.animate !== "function") return false;
+    settleWatchedCheck(button);
+    if (button.dataset.watched !== "true" || document.documentElement?.dataset?.input === "key") return false;
+    try {
+      // Reduced motion keeps the confirmation but drops the movement: a plain fade-up.
+      const frames = reducedMotion()
+        ? [{ opacity: 0.35 }, { opacity: 1 }]
+        : [
+          { strokeDasharray: CHECK_DASH, strokeDashoffset: CHECK_HIDDEN, transform: "scale(0.86)" },
+          { strokeDasharray: CHECK_DASH, strokeDashoffset: 0, transform: "scale(1)" },
+        ];
+      icon.animate(frames, { duration: CHECK_DRAW_MS, delay, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" });
+      return true;
+    } catch {
+      return false; // engines without SVG stroke animation keep the static check
+    }
+  }
+
+  /**
+   * Cascades the first few freshly marked checks that are on screen, in list order.
+   * Reads layout only after every row is written, and stops at the fold.
+   */
+  function drawVisibleChecks(checks) {
+    const fold = window.innerHeight || Infinity;
+    let shown = 0;
+    for (const check of checks) {
+      if (shown >= CHECK_DRAW_LIMIT) break;
+      const rect = check.getBoundingClientRect?.();
+      if (rect && rect.top >= fold) break;
+      if (rect && rect.bottom <= 0) continue;
+      if (drawWatchedCheck(check, shown * CHECK_STAGGER_MS)) shown += 1;
+    }
+  }
+
   let toastTimer = 0;
   let toastActionHandler = null;
   let toastDeadline = 0;
@@ -1922,6 +1980,15 @@
 
   const FELT_PREF_KEY = "velvet.felt";
   const ADAPTIVE_COLOR_KEY = "velvet.adaptiveColor";
+  const POSTER_SIZE_PREF_KEY = "velvet.posterSize";
+  const POSTER_SIZE_SPECS = Object.freeze({
+    regular: Object.freeze({ label: "Regular", detail: "Standard browsing grid on this phone" }),
+    compact: Object.freeze({ label: "Compact", detail: "Smaller posters on this phone · more titles at once" }),
+  });
+
+  function normalizePosterSize(size) {
+    return Object.prototype.hasOwnProperty.call(POSTER_SIZE_SPECS, size) ? size : "regular";
+  }
 
   function normalizeDye(dye) {
     return Object.prototype.hasOwnProperty.call(SWATCH_BOOK, dye) ? dye : "oxblood";
@@ -1973,9 +2040,22 @@
 
   let defaultFelt = normalizeDye(readPreference(FELT_PREF_KEY));
   let adaptiveColor = readPreference(ADAPTIVE_COLOR_KEY) === "true";
+  let posterSize = normalizePosterSize(readPreference(POSTER_SIZE_PREF_KEY));
   let currentArtworkRgb = null;
   let activeDye = defaultFelt;
   let dyeFallbackTimer = 0;
+
+  function applyPosterSize(size, { persist = false, render = false } = {}) {
+    posterSize = normalizePosterSize(size);
+    if (persist) writePreference(POSTER_SIZE_PREF_KEY, posterSize);
+    const root = document.documentElement;
+    if (root?.dataset) {
+      if (posterSize === "regular") delete root.dataset.posterSize;
+      else root.dataset.posterSize = posterSize;
+    }
+    if (render && typeof renderPreferences === "function") renderPreferences();
+  }
+  applyPosterSize(posterSize);
 
   function applyDye(dye) {
     const next = normalizeDye(dye);
@@ -4880,6 +4960,7 @@
   const episodeParts = new WeakMap();
 
   function syncEpisodeCheck(check, ep) {
+    if (!ep.watched) settleWatchedCheck(check);
     check.dataset.watched = String(Boolean(ep.watched));
     check.setAttribute("aria-label", `Mark ${ep.tag} ${ep.watched ? "unwatched" : "watched"}`);
   }
@@ -4941,14 +5022,20 @@
     return [...$("episode-list").children].find((row) => row.dataset.key === ep.key) || null;
   }
 
-  function refreshEpisodeRow(ep) {
-    const row = episodeRowFor(ep);
+  /** Rows by episode key, built once for a bulk update instead of a scan per episode. */
+  function episodeRowIndex() {
+    return new Map([...$("episode-list").children].map((row) => [row.dataset.key, row]));
+  }
+
+  /** Updates the row in place and returns its watched check, if it has one. */
+  function refreshEpisodeRow(ep, row = episodeRowFor(ep)) {
     const parts = row && episodeParts.get(row);
-    if (!parts) return;
+    if (!parts) return null;
     if (ep.watched) row.dataset.watched = "true";
     else delete row.dataset.watched;
     parts.text.replaceChildren(...episodeTextNodes(ep));
     if (parts.check) syncEpisodeCheck(parts.check, ep);
+    return parts.check;
   }
 
   /* ---------- Mark watched: a film, an episode or a whole season, from the phone ---------- */
@@ -4969,10 +5056,17 @@
   }
 
   /** Films get a Mark watched button beside Choose Source; series mark by episode or season. */
+  // The film whose check is drawing, so an echo for it leaves the draw alone.
+  let titleDrawMediaId = null;
+
   function renderTitleWatched() {
     const button = $("title-watched");
     const title = detail.title;
     const shown = Boolean(title) && detail.mode === "movie" && profiles.id !== "guest";
+    if (!shown || title.watched !== true || title.mediaId !== titleDrawMediaId) {
+      settleWatchedCheck(button);
+      titleDrawMediaId = null;
+    }
     button.hidden = !shown;
     if (!shown) return;
     const watched = title.watched === true;
@@ -4990,6 +5084,10 @@
     haptic();
     setWatchedState(title, watched);
     renderTitleHeader(title);
+    if (watched) {
+      titleDrawMediaId = title.mediaId;
+      drawWatchedCheck($("title-watched"));
+    }
     try {
       await postWatched({
         media_id: title.mediaId,
@@ -5005,6 +5103,7 @@
       // Only put it back if this film is still the one on screen and nobody changed it since.
       if (detail.title === title && title.watched === watched) {
         Object.assign(title, before);
+        titleDrawMediaId = null;
         renderTitleHeader(title);
       }
       if (epoch === profiles.epoch) toast("Couldn’t update watched");
@@ -5470,7 +5569,8 @@
     const gen = detail.gen;
     haptic();
     setWatchedState(ep, watched);
-    refreshEpisodeRow(ep);
+    const check = refreshEpisodeRow(ep);
+    if (watched) drawWatchedCheck(check);
     renderSeasonWatched();
     try {
       await postWatched(episodeWatchedBody(ep, watched));
@@ -5480,7 +5580,7 @@
     } catch {
       if (gen === detail.gen && ep.watched === watched) {
         Object.assign(ep, before);
-        refreshEpisodeRow(ep);
+        settleWatchedCheck(refreshEpisodeRow(ep));
         renderSeasonWatched();
       }
       if (gen === detail.gen) toast("Couldn’t update watched");
@@ -5510,11 +5610,17 @@
     const gen = detail.gen;
     const seasonGen = detail.seasonGen;
     haptic();
+    // Only rows that actually flip to watched can draw; drawVisibleChecks keeps it to a few on screen.
+    const rows = episodeRowIndex();
+    const fresh = [];
     for (const ep of aired) {
+      const changed = ep.watched !== watched;
       setWatchedState(ep, watched);
-      refreshEpisodeRow(ep);
+      const check = refreshEpisodeRow(ep, rows.get(ep.key) || null);
+      if (changed && watched && check) fresh.push(check);
     }
     renderSeasonWatched();
+    drawVisibleChecks(fresh);
     try {
       await postWatched(body);
       toast(watched ? `${season.label} marked as watched` : `${season.label} marked unwatched`);
@@ -5522,9 +5628,10 @@
       refreshDetailNextUp(gen);
     } catch {
       if (gen === detail.gen && seasonGen === detail.seasonGen) {
+        const rows = episodeRowIndex();
         for (const [ep, snapshot] of before) {
           Object.assign(ep, snapshot);
-          refreshEpisodeRow(ep);
+          settleWatchedCheck(refreshEpisodeRow(ep, rows.get(ep.key) || null));
         }
         renderSeasonWatched();
       }
@@ -5578,10 +5685,26 @@
       || (mediaId && activeSeason?.mediaId === mediaId)
       || (workId && detail.seasons.some((s) => s.workId === workId));
     if (!matchesTitle) return;
-    if (event.scope === "season" && detail.seasonKey) {
+    if (event.scope === "season" && detail.seasonKey && seasonEventDiverges(event, activeSeason)) {
       selectSeason(detail.seasonKey);
     }
     refreshDetailNextUp(detail.gen);
+  }
+
+  /**
+   * Whether a season watched_changed needs the open season's rows reloaded. A change to
+   * another season or cour leaves them alone, and so does one the loaded rows already
+   * show (this phone's own echo), which keeps the selection, loaded pages, focus and a
+   * cascade in flight. Anything the rows disagree with reloads from the brain, as before.
+   */
+  function seasonEventDiverges(event, season) {
+    if (!season) return true;
+    const workId = positiveInt(event.work_id);
+    if (detail.mode === "work" && workId && season.workId && workId !== season.workId) return false;
+    if (detail.mode === "series" && Number.isInteger(event.season) && Number.isInteger(season.season) && event.season !== season.season) return false;
+    if (typeof event.watched !== "boolean") return true;
+    const aired = airedEpisodes();
+    return !aired.length || aired.some((ep) => Boolean(ep.watched) !== event.watched);
   }
 
   /**
@@ -7875,8 +7998,8 @@
       linkLabel: "Get API key",
     },
     trakt: {
-      desc: "Sync watch history, lists, and progress.",
-      placeholder: "Paste Trakt access token",
+      desc: "Catalog feeds, episode ratings, and Trakt account connection.",
+      placeholder: "Paste Trakt Client ID",
       linkLabel: "Trakt applications",
     },
     mdblist: {
@@ -8353,9 +8476,16 @@
             ui.expanded = false;
             ui.verified = true;
             slot.configured = true;
-            ui.feedback = { state: "ok", message: result?.message || `Connected to ${slot.label}` };
+            slot.signed_in = true;
+            slot.account = result?.account && typeof result.account === "object"
+              ? result.account
+              : null;
+            const connectedLabel = slot.account?.username
+              ? `Connected to ${slot.label} as @${slot.account.username}`
+              : (result?.message || `Connected to ${slot.label}`);
+            ui.feedback = { state: "ok", message: connectedLabel };
             haptic(14);
-            toast(result?.message || `Connected to ${slot.label}`);
+            toast(connectedLabel);
             rerenderSingleSlot(slot.slot);
             loadSetupStatus({ silent: true });
             return;
@@ -8477,6 +8607,11 @@
       if (liveInput) liveInput.value = "";
 
       slot.configured = res?.configured !== false;
+      if (slot.slot === "trakt") {
+        slot.signed_in = false;
+        slot.account = null;
+        slot.app_credentials_configured = false;
+      }
       ui.verified = res?.validated === true;
       ui.editing = false;
       ui.expanded = false;
@@ -8531,7 +8666,14 @@
       ui.busy = null;
       if (res?.valid === true) {
         ui.verified = true;
-        ui.feedback = { state: "ok", message: res.message || `Connected to ${slot.label}` };
+        if (res.account && typeof res.account === "object") {
+          slot.account = res.account;
+          slot.signed_in = true;
+        }
+        const okMsg = res.account?.username
+          ? `Connected to ${slot.label} as @${res.account.username}`
+          : (res.message || `Connected to ${slot.label}`);
+        ui.feedback = { state: "ok", message: okMsg };
         haptic(12);
         toast(ui.feedback.message);
       } else {
@@ -8560,7 +8702,7 @@
     }
   }
 
-  async function clearSlotSecret(slot) {
+  async function clearSlotSecret(slot, { sessionOnly = false } = {}) {
     const ui = getSlotUi(slot.slot);
     cancelOAuth(slot.slot, { rerender: false });
     ui.busy = "removing";
@@ -8569,20 +8711,29 @@
     rerenderSingleSlot(slot.slot);
 
     try {
+      const body = sessionOnly
+        ? { slot: slot.slot, clear: true, session_only: true }
+        : { slot: slot.slot, clear: true };
       const res = await apiJson("/api/v1/setup/secrets", {
         method: "POST",
-        body: { slot: slot.slot, clear: true },
+        body,
         timeoutMs: 15000,
       });
-      slot.configured = false;
+      slot.configured = sessionOnly ? (res?.configured !== false) : false;
+      slot.signed_in = false;
+      slot.account = null;
+      if (slot.slot === "trakt" && !sessionOnly) slot.app_credentials_configured = false;
       ui.verified = false;
       ui.editing = false;
       ui.expanded = false;
       ui.manualMode = false;
       ui.busy = null;
-      ui.feedback = { state: "info", message: res?.message || `${slot.label} removed.` };
+      const doneMsg = sessionOnly
+        ? `Signed out of ${slot.label}.`
+        : (res?.message || `${slot.label} removed.`);
+      ui.feedback = { state: "info", message: doneMsg };
       haptic(10);
-      toast(`${slot.label} removed`);
+      toast(sessionOnly ? `Signed out of ${slot.label}` : `${slot.label} removed`);
       rerenderSingleSlot(slot.slot);
       loadSetupStatus({ silent: true });
     } catch (err) {
@@ -8754,10 +8905,52 @@
     return box;
   }
 
+  function buildAccountBadge(account) {
+    if (!account || !account.username) return null;
+    const wrap = element("div", "slot-account");
+    const avatar = element("div", "slot-account-avatar");
+    const safeAvatar = safeExternalUrl(account.avatar_url);
+    if (safeAvatar && safeAvatar.href.startsWith("https://")) {
+      const img = element("img", "");
+      img.src = safeAvatar.href;
+      img.alt = "";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => {
+        avatar.replaceChildren(document.createTextNode(account.username.slice(0, 1).toUpperCase()));
+      });
+      avatar.append(img);
+    } else {
+      avatar.textContent = account.username.slice(0, 1).toUpperCase();
+    }
+
+    const copy = element("div", "slot-account-copy");
+    const head = element("div", "slot-account-head");
+    head.append(element("span", "slot-account-name", account.name || `@${account.username}`));
+    if (account.vip === true) head.append(element("span", "slot-account-badge", "VIP"));
+    if (account.private === true) head.append(element("span", "slot-account-badge", "Private"));
+    copy.append(head);
+
+    const metaParts = [];
+    if (account.name) metaParts.push(`@${account.username}`);
+    if (account.joined_at) {
+      const yr = String(account.joined_at).slice(0, 4);
+      if (/^\d{4}$/.test(yr)) metaParts.push(`Member since ${yr}`);
+    }
+    if (metaParts.length === 0) metaParts.push("Signed in with Trakt");
+    copy.append(element("span", "slot-account-meta", metaParts.join(" · ")));
+
+    wrap.append(avatar, copy);
+    return wrap;
+  }
+
   function populateSlotCard(card, slot, { isPrimary }) {
     const ui = getSlotUi(slot.slot);
     const meta = SLOT_META[slot.slot] || {};
     const isOauth = slot.auth_mode === "oauth_device";
+    const isTrakt = slot.slot === "trakt";
+    const traktSignedIn = isTrakt && (slot.signed_in === true || Boolean(slot.account?.username));
+    const traktClientOnly = isTrakt && slot.configured && !traktSignedIn;
 
     card.dataset.slot = slot.slot;
     card.dataset.primary = String(Boolean(isPrimary));
@@ -8806,7 +8999,32 @@
 
     // Body: Configured actions vs OAuth flow vs API key form vs collapsed secondary CTA
     if (slot.configured && !ui.editing && !ui.oauth) {
+      if (isTrakt && slot.account?.username) {
+        const acctNode = buildAccountBadge(slot.account);
+        if (acctNode) card.append(acctNode);
+      } else if (traktSignedIn) {
+        card.append(element("p", "slot-account-note", "Signed in with Trakt · Tap Test to load account details."));
+      } else if (traktClientOnly) {
+        card.append(element("p", "slot-account-note", "Client ID saved · Sign in to link your Trakt account."));
+      }
+
       const actions = element("div", "action-row");
+
+      if (traktClientOnly) {
+        const signInBtn = element("button", "btn-primary btn-compact", "Sign in with Trakt");
+        signInBtn.type = "button";
+        signInBtn.disabled = Boolean(ui.busy);
+        signInBtn.addEventListener("click", () => {
+          haptic();
+          ui.editing = true;
+          ui.manualMode = false;
+          ui.confirmRemove = false;
+          ui.feedback = null;
+          if (slot.app_credentials_configured === false) ui.traktCustomApp = true;
+          rerenderSingleSlot(slot.slot);
+        });
+        actions.append(signInBtn);
+      }
 
       const testBtn = element("button", "btn-secondary btn-compact");
       testBtn.type = "button";
@@ -8822,12 +9040,13 @@
         validateSlot(slot);
       });
 
-      const replaceBtn = element("button", "btn-ghost btn-compact", isOauth ? "Reconnect" : "Replace");
+      const replaceBtn = element("button", "btn-ghost btn-compact", isOauth ? (traktSignedIn ? "Reconnect" : "Replace") : "Replace");
       replaceBtn.type = "button";
       replaceBtn.disabled = Boolean(ui.busy);
       replaceBtn.addEventListener("click", () => {
         haptic(6);
         ui.editing = true;
+        ui.manualMode = traktClientOnly;
         ui.confirmRemove = false;
         ui.feedback = null;
         rerenderSingleSlot(slot.slot);
@@ -8842,7 +9061,7 @@
         removeBtn.setAttribute("aria-busy", "true");
         removeBtn.append(element("span", "spinner"), element("span", "", "Removing…"));
       } else {
-        removeBtn.textContent = "Remove";
+        removeBtn.textContent = traktSignedIn ? "Sign out" : "Remove";
       }
       removeBtn.addEventListener("click", () => {
         haptic(6);
@@ -8855,7 +9074,13 @@
 
       if (ui.confirmRemove) {
         const confirmBar = element("div", "confirm-bar");
-        confirmBar.append(element("span", "confirm-text", `Remove ${slot.label} credentials?`));
+        confirmBar.append(element(
+          "span",
+          "confirm-text",
+          traktSignedIn
+            ? "Sign out of Trakt? Your Client ID stays saved for catalog feeds."
+            : `Remove ${slot.label} credentials?`,
+        ));
         const confirmActions = element("div", "confirm-actions");
         const keepBtn = element("button", "btn-ghost btn-compact", "Keep");
         keepBtn.type = "button";
@@ -8864,11 +9089,15 @@
           ui.confirmRemove = false;
           rerenderSingleSlot(slot.slot);
         });
-        const yesBtn = element("button", "btn-ghost danger btn-compact", "Confirm remove");
+        const yesBtn = element(
+          "button",
+          "btn-ghost danger btn-compact",
+          traktSignedIn ? "Confirm sign out" : "Confirm remove",
+        );
         yesBtn.type = "button";
         yesBtn.addEventListener("click", () => {
           haptic(12);
-          clearSlotSecret(slot);
+          clearSlotSecret(slot, { sessionOnly: traktSignedIn });
         });
         confirmActions.append(keepBtn, yesBtn);
         confirmBar.append(confirmActions);
@@ -8884,9 +9113,14 @@
       if (!ui.manualMode) {
         const oauthForm = element("form", "secret-form");
         oauthForm.noValidate = true;
-        if (slot.slot === "trakt" && ui.traktCustomApp) {
+        const traktNeedsAppCreds = isTrakt && slot.app_credentials_configured === false;
+        const showTraktCreds = isTrakt && (ui.traktCustomApp || traktNeedsAppCreds);
+        if (showTraktCreds) {
           const idGroup = element("div", "secret-field-group");
-          const idLabel = element("label", "field-label", "Trakt Client ID (optional)");
+          const idLabelText = traktNeedsAppCreds
+            ? (slot.configured ? "Trakt Client ID (saved — leave blank to keep)" : "Trakt Client ID")
+            : "Trakt Client ID (optional)";
+          const idLabel = element("label", "field-label", idLabelText);
           idLabel.htmlFor = "trakt-client-id";
           clientIdInput = element("input", "secret-input");
           clientIdInput.id = "trakt-client-id";
@@ -8897,7 +9131,7 @@
           idGroup.append(idLabel, clientIdInput);
 
           const secGroup = element("div", "secret-field-group");
-          const secLabel = element("label", "field-label", "Trakt Client Secret (optional)");
+          const secLabel = element("label", "field-label", traktNeedsAppCreds ? "Trakt Client Secret" : "Trakt Client Secret (optional)");
           secLabel.htmlFor = "trakt-client-secret";
           clientSecretInput = element("input", "secret-input");
           clientSecretInput.id = "trakt-client-secret";
@@ -8948,7 +9182,7 @@
         });
         card.append(oauthForm);
 
-        if (slot.slot === "trakt") {
+        if (isTrakt && slot.app_credentials_configured !== false) {
           const appToggle = element(
             "button",
             "subtle-toggle",
@@ -8963,7 +9197,11 @@
           card.append(appToggle);
         }
 
-        const manualToggle = element("button", "subtle-toggle", "Or paste API token manually");
+        const manualToggle = element(
+          "button",
+          "subtle-toggle",
+          isTrakt ? "Or use a Trakt Client ID only" : "Or paste API token manually",
+        );
         manualToggle.type = "button";
         manualToggle.addEventListener("click", () => {
           haptic(6);
@@ -13213,7 +13451,8 @@
         const top = element("div", "diag-row-top");
         const nameWrap = element("span");
         nameWrap.append(element("span", "diag-row-name", p.label || p.slot));
-        if (p.role) nameWrap.append(element("span", "diag-row-role", p.role));
+        const roleParts = [p.role, p.account?.username ? `@${p.account.username}` : null].filter(Boolean);
+        if (roleParts.length) nameWrap.append(element("span", "diag-row-role", roleParts.join(" · ")));
         const info = formatStatusPill(p.status, p.configured);
         const pill = element("span", "status-pill", info.label);
         pill.dataset.tone = info.tone;
@@ -13594,6 +13833,7 @@
     auto_play_next: true,
     skip_segments: "ask",
     chapters: false,
+    blur_unwatched_episodes: false,
     rev: 0,
   };
 
@@ -13765,6 +14005,17 @@
       adaptiveSwitch.setAttribute("aria-checked", String(adaptiveColor));
     }
 
+    // Appearance: Poster size sync
+    for (const radio of $("pref-poster-size")?.children || []) {
+      const checked = radio.dataset?.posterSize === posterSize;
+      radio.setAttribute?.("aria-checked", String(checked));
+      radio.tabIndex = checked ? 0 : -1;
+    }
+    const posterSpec = POSTER_SIZE_SPECS[posterSize];
+    if (posterSpec) {
+      setText($("pref-poster-size-desc"), `${posterSpec.label} · ${posterSpec.detail}`);
+    }
+
     // External player preference
     const extRow = $("pref-ext-player-row");
     const extList = $("pref-ext-player");
@@ -13912,6 +14163,12 @@
       haptic();
       setAdaptiveColor(!adaptiveColor, { persist: true });
     });
+    for (const radio of $("pref-poster-size")?.children || []) {
+      radio.addEventListener("click", () => {
+        haptic();
+        applyPosterSize(radio.dataset?.posterSize, { persist: true, render: true });
+      });
+    }
     applySkipStepUi();
     applySubtitleAppearanceToStage();
     renderPreferences();
@@ -19048,6 +19305,8 @@
       setAdaptiveColor,
       setSleep,
       applyPadMode,
+      applyPosterSize,
+      get posterSizeView() { return posterSize; },
       extractSetupTokenInput,
       computeEssentials,
       openSetupSheet,

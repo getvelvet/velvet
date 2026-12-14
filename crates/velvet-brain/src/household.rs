@@ -238,6 +238,9 @@ pub async fn apply_playback_prefs_patch(
     if let Some(v) = patch.chapters {
         next.chapters = v;
     }
+    if let Some(v) = patch.blur_unwatched_episodes {
+        next.blur_unwatched_episodes = v;
+    }
     if next == current {
         return Ok(Ok(current));
     }
@@ -328,5 +331,42 @@ async fn post_prefs(
         Ok(Ok(outcome)) => private(outcome.prefs()),
         Ok(Err(invalid)) => api_error(StatusCode::BAD_REQUEST, invalid).into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BrainConfig;
+    use velvet_plugins::SecretConfig;
+
+    #[tokio::test]
+    async fn blur_unwatched_episodes_defaults_false_and_persists_via_playback_prefs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BrainConfig {
+            data_dir: dir.path().join("data"),
+            plugins_dir: dir.path().join("plugins"),
+            secrets_path: dir.path().join("secrets.toml"),
+            ..Default::default()
+        };
+        let state = BrainState::new(cfg, SecretConfig::default()).await.unwrap();
+        let initial = load_playback_prefs(&state).await.unwrap();
+        assert!(!initial.blur_unwatched_episodes);
+
+        let updated = apply_playback_prefs_patch(
+            &state,
+            PlaybackPrefsPatch {
+                blur_unwatched_episodes: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(updated.blur_unwatched_episodes);
+        assert!(updated.rev > initial.rev);
+
+        let reloaded = load_playback_prefs(&state).await.unwrap();
+        assert!(reloaded.blur_unwatched_episodes);
     }
 }

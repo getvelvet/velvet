@@ -25,6 +25,7 @@ class PlaybackSeriesQueue(
         val stillPath: String?,
         val runtimeMins: Int?,
         val preResolved: Boolean = false,
+        val watched: Boolean = false,
     )
 
     data class PreResolvedTarget(
@@ -517,6 +518,7 @@ class PlaybackSeriesQueue(
                 stillPath = inSeason.str("still_path"),
                 runtimeMins = inSeason.intOrNull("runtime_mins"),
                 preResolved = isPreResolved(seriesId, s, e),
+                watched = isEpisodeWatched(inSeason),
             )
         }
 
@@ -539,6 +541,7 @@ class PlaybackSeriesQueue(
                         stillPath = firstEp.str("still_path"),
                         runtimeMins = firstEp.intOrNull("runtime_mins"),
                         preResolved = isPreResolved(seriesId, sNum, e),
+                        watched = isEpisodeWatched(firstEp),
                     )
                 }
                 // Next season is loaded and has zero aired episodes yet -> finale for now.
@@ -746,6 +749,7 @@ class PlaybackSeriesQueue(
                 .put("still_path", next.stillPath ?: JSONObject.NULL)
                 .put("runtime_mins", next.runtimeMins ?: JSONObject.NULL)
                 .put("pre_resolved", next.preResolved)
+                .put("watched", next.watched)
         } else {
             JSONObject.NULL
         }
@@ -800,6 +804,95 @@ class PlaybackSeriesQueue(
 
     private fun isPreResolved(mediaId: String, season: Int, episode: Int): Boolean =
         getPreResolved(mediaId, season, episode) != null
+
+    /**
+     * Applies an external `watched_changed` broadcast directly to loaded queue episodes so
+     * Up Next, Post-Episode, and already-loaded Episode Tray rows reflect mark/unmark changes
+     * live during playback without reloading the catalog or restarting playback.
+     */
+    fun applyWatchedChanged(
+        mediaId: String,
+        scope: String?,
+        watched: Boolean,
+        season: Int?,
+        episode: Int?,
+        workId: Long? = null,
+        kind: String? = null,
+        todayIso: String = LocalDate.now().toString(),
+    ): Boolean {
+        val normIncoming = MediaIds.normalize(mediaId)
+        val normSeries = MediaIds.normalize(seriesId)
+        val isMovieOrTitle = scope == "title" || kind.equals("movie", ignoreCase = true) ||
+            mediaId.startsWith("movie:", ignoreCase = true)
+
+        var workSeason: Int? = null
+        var mediaSeason: Int? = null
+        var filmSeason: Int? = null
+        if (isNativeWorkSeries || !isMovieOrTitle) {
+            val checkFilm = isNativeWorkSeries && (scope == "title" || scope == null || kind.equals("movie", ignoreCase = true))
+            val validWorkId = workId?.takeIf { it > 0L }
+            for (s in seasons) {
+                val sNum = s.intOrNull("season_number") ?: continue
+                val matchesWork = validWorkId != null && s.longOrNull("work_id") == validWorkId
+                val matchesMedia = s.str("media_id")?.let { MediaIds.normalize(it) == normIncoming } == true
+                if (matchesWork && workSeason == null) workSeason = sNum
+                if (matchesMedia && mediaSeason == null) mediaSeason = sNum
+                if (checkFilm && filmSeason == null && s.str("entity_kind") == "movie" && (matchesWork || matchesMedia)) {
+                    filmSeason = sNum
+                }
+            }
+        }
+
+        val targetSeason: Int
+        val effectiveScope: String
+        val targetEpisode: Int?
+        if (filmSeason != null) {
+            // Single-film part inside an anime franchise spine: map strictly to unit 1 of its season.
+            targetSeason = filmSeason
+            effectiveScope = "episode"
+            targetEpisode = 1
+        } else {
+            if (isMovieOrTitle) return false
+            val parsed = MediaRef.parse(mediaId)
+            val sameTmdb = !isNativeWorkSeries && tmdbId > 0L && parsed.kind != "movie" && parsed.tmdbId == tmdbId
+            val matchesShow = normIncoming == normSeries ||
+                sameTmdb ||
+                workSeason != null ||
+                mediaSeason != null ||
+                (isNativeWorkSeries && workId != null && workId == initialWorkId)
+            if (!matchesShow) return false
+            targetSeason = (if (isNativeWorkSeries) (workSeason ?: mediaSeason ?: season) else season) ?: return false
+            effectiveScope = scope ?: if (episode != null) "episode" else "season"
+            if (effectiveScope != "episode" && effectiveScope != "season") return false
+            targetEpisode = episode
+        }
+
+        val eps = episodesBySeason[targetSeason] ?: return false
+        var changed = false
+        for (ep in eps) {
+            if (effectiveScope == "episode" && (targetEpisode == null || ep.optInt("episode", -1) != targetEpisode)) continue
+            if (effectiveScope == "season" && watched && !isAired(ep, todayIso)) continue
+            val wasWatched = isEpisodeWatched(ep)
+            if (watched) {
+                if (!wasWatched) {
+                    val existing = ep.optJSONObject("progress")
+                    val updated = if (existing != null) JSONObject(existing.toString()) else JSONObject()
+                    updated.put("watched", true).put("percent", 100.0)
+                    ep.put("progress", updated)
+                    changed = true
+                }
+            } else if (wasWatched) {
+                ep.remove("progress")
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    private fun isEpisodeWatched(ep: JSONObject): Boolean {
+        val pr = ep.optJSONObject("progress") ?: return false
+        return pr.optBoolean("watched", false) || pr.optDouble("percent", 0.0) >= 98.0
+    }
 
     companion object {
         const val INACTIVE_JSON = """{"active":false}"""

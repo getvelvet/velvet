@@ -572,4 +572,32 @@ class ViewerProfilesTest {
         assertNotEquals(rev1.policy, tightened.policy)
         assertEquals(2L, tightened.policy?.policyRev)
     }
+
+    @Test
+    fun blurFallbackKeyScopesPerProfileAndExcludesGuestAndLegacyScopes() {
+        val a = ViewerScope("http://brain.local:8080", "fp-1", "tv-1", "profile:a")
+        val household1 = ViewerScope("http://brain.local:8080", "fp-1", "tv-1", ViewerScope.HOUSEHOLD)
+        val household2 = ViewerScope("http://other.local:8080", "fp-2", "tv-1", ViewerScope.HOUSEHOLD)
+        val guest = ViewerScope("http://brain.local:8080", "fp-1", "tv-1", "guest")
+        val tempViewer = ViewerScope("http://brain.local:8080", "fp-1", "tv-1", "viewer:pat")
+        val legacy = ViewerScope("http://brain.local:8080", "fp-1", "tv-1", null)
+
+        val keyA = requireNotNull(ViewerPlaybackPrefs.blurFallbackPrefKey(a))
+        val keyHousehold1 = requireNotNull(ViewerPlaybackPrefs.blurFallbackPrefKey(household1))
+        val keyHousehold2 = requireNotNull(ViewerPlaybackPrefs.blurFallbackPrefKey(household2))
+        assertNotEquals(keyA, keyHousehold1)
+        assertNotEquals(keyHousehold1, keyHousehold2)
+        assertNull(ViewerPlaybackPrefs.blurFallbackPrefKey(guest))
+        assertNull(ViewerPlaybackPrefs.blurFallbackPrefKey(tempViewer))
+        assertNull(ViewerPlaybackPrefs.blurFallbackPrefKey(legacy))
+
+        // Rev-only older-Brain reply preserves patched blur_unwatched_episodes even if edited before initial GET.
+        val prefs = ViewerPlaybackPrefs(PlaybackSettings(), CaptionSettings(), guest = false)
+        prefs.change(PlaybackSettings(blurUnwatchedEpisodes = true))
+        val patch = requireNotNull(prefs.nextPatch())
+        assertTrue(patch.getBoolean(ViewerPlaybackPrefs.BLUR_FIELD))
+        prefs.finish(patch, JSONObject("""{"rev":2,"audio_lang":"original"}"""))
+        assertTrue(prefs.playback(PlaybackSettings()).blurUnwatchedEpisodes)
+        assertFalse(prefs.isServerSupported(ViewerPlaybackPrefs.BLUR_FIELD))
+    }
 }

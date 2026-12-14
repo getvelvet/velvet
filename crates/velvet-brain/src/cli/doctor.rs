@@ -882,10 +882,12 @@ async fn offline(
         let trakt = secret_for_slot("trakt_access_token", &secrets);
         let http = &http;
         async move {
-            let status = match secret {
-                None => ProviderStatus::Missing,
-                Some(key) if probe => providers::validate(http, spec.name, key, trakt, None).await,
-                Some(_) => ProviderStatus::Unchecked,
+            let (status, account) = match secret {
+                None => (ProviderStatus::Missing, None),
+                Some(key) if probe => {
+                    providers::validate_with_account(http, spec.name, key, trakt, None).await
+                }
+                Some(_) => (ProviderStatus::Unchecked, None),
             };
             ProviderSlotStatus {
                 slot: spec.name.into(),
@@ -893,6 +895,7 @@ async fn offline(
                 label: spec.label.into(),
                 role: spec.role.into(),
                 status,
+                account,
             }
         }
     }));

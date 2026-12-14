@@ -132,29 +132,36 @@ pub(super) async fn run(
         .filter(|&ms| ms > 0 && ms <= 1000)
         .unwrap_or(1000);
     let mut delay = interval_secs;
-    let status = loop {
+    let (status, account) = loop {
         let wait = Duration::from_millis(delay.clamp(1, 900).saturating_mul(poll_scale_ms));
         let next = Instant::now() + wait;
         if next >= deadline {
             tokio::time::sleep_until(deadline).await;
-            break DeviceAuthStatus::Expired;
+            break (DeviceAuthStatus::Expired, None);
         }
         tokio::time::sleep_until(next).await;
         let poll =
             match tokio::time::timeout_at(deadline, session.poll(&provider, &session_id)).await {
                 Ok(poll) => poll?,
-                Err(_) => break DeviceAuthStatus::Expired,
+                Err(_) => break (DeviceAuthStatus::Expired, None),
             };
         if poll.status != DeviceAuthStatus::Pending {
-            break poll.status;
+            break (poll.status, poll.account);
         }
         delay = poll.retry_after_secs.unwrap_or(interval_secs);
     };
     let configured = status == DeviceAuthStatus::Authorized;
-    Ok(
-        Output::new(json!({ "provider": provider, "status": status, "configured": configured }))?
-            .failed(!configured),
-    )
+    let mut body = json!({ "provider": provider, "status": status, "configured": configured });
+    if let Some(acct) = account {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("account".into(), serde_json::to_value(&acct)?);
+        }
+        let safe_username = sanitize_terminal_text(&acct.username);
+        if !safe_username.is_empty() {
+            eprintln!("Signed in to Trakt as @{safe_username}.");
+        }
+    }
+    Ok(Output::new(body)?.failed(!configured))
 }
 
 pub(super) async fn poll(
@@ -172,13 +179,18 @@ pub(super) async fn poll(
         reply.status,
         DeviceAuthStatus::Expired | DeviceAuthStatus::Denied
     );
-    Ok(Output::new(json!({
+    let mut body = json!({
         "provider": provider,
         "status": reply.status,
         "configured": configured,
         "retry_after_secs": reply.retry_after_secs,
-    }))?
-    .failed(failed))
+    });
+    if let Some(acct) = reply.account
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("account".into(), serde_json::to_value(&acct)?);
+    }
+    Ok(Output::new(body)?.failed(failed))
 }
 
 impl Session {
@@ -214,6 +226,7 @@ impl Session {
                     return Ok(DeviceAuthPollResponse {
                         status: DeviceAuthStatus::Pending,
                         retry_after_secs: retry,
+                        account: None,
                     });
                 }
                 response_json(response, "device authorization poll").await
@@ -273,6 +286,44 @@ pub(super) async fn setup_url(cli: &CliOptions, brain: Option<Url>) -> Result<Ou
     }
     let text = url.to_string();
     Ok(Output::new(setup)?.human(text))
+}
+
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        // Strip ANSI/OSC escape sequences if present.
+        if ch == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            } else if matches!(chars.peek(), Some(']')) {
+                chars.next();
+                let mut prev_esc = false;
+                for c in chars.by_ref() {
+                    if c == '\x07' || (prev_esc && c == '\\') {
+                        break;
+                    }
+                    prev_esc = c == '\x1b';
+                }
+            }
+            continue;
+        }
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
 }
 
 fn validate_pair_link_url(raw: &str, label: &str) -> Result<String> {

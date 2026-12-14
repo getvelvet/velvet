@@ -782,7 +782,9 @@ class MainActivity :
             chaptersEnabled = prefs.getBoolean(PREF_CHAPTERS_ENABLED, false),
             defaultFelt = FeltDye.fromWire(prefs.getString(PREF_DEFAULT_FELT, null)),
             adaptiveColor = adaptiveColor,
+            posterSize = PosterSize.fromWire(prefs.getString(PREF_POSTER_SIZE, null)),
             hideWatched = prefs.getBoolean(PREF_HIDE_WATCHED, false),
+            blurUnwatchedEpisodes = prefs.getBoolean(PREF_BLUR_UNWATCHED_EPISODES, false),
         )
         return viewerPlaybackPrefs?.playback(device) ?: device
     }
@@ -797,7 +799,9 @@ class MainActivity :
             .putString(PREF_DEFAULT_FELT, settings.defaultFelt.wire)
             .putBoolean(PREF_ADAPTIVE_COLOR, settings.adaptiveColor)
             .putBoolean(PREF_ADAPTIVE_COLOR_DEFAULT_V2, true)
+            .putString(PREF_POSTER_SIZE, settings.posterSize.wire)
             .putBoolean(PREF_HIDE_WATCHED, settings.hideWatched)
+        brain.feedColumns = settings.posterSize.columns
         val personal = viewerPlaybackPrefs
         if (personal == null) {
             editor.putBoolean(PREF_VOLUME_LEVELING, settings.volumeLeveling)
@@ -807,8 +811,14 @@ class MainActivity :
                 .putBoolean(PREF_AUTO_PLAY_NEXT, settings.autoPlayNext)
                 .putString(PREF_SKIP_SEGMENTS, settings.skipSegments.wire)
                 .putBoolean(PREF_CHAPTERS_ENABLED, settings.chaptersEnabled)
+                .putBoolean(PREF_BLUR_UNWATCHED_EPISODES, settings.blurUnwatchedEpisodes)
         } else {
             personal.change(settings)
+            if (personal.hasReply && !personal.isServerSupported(ViewerPlaybackPrefs.BLUR_FIELD)) {
+                ViewerPlaybackPrefs.blurFallbackPrefKey(brain.viewer)?.let { key ->
+                    editor.putBoolean(key, settings.blurUnwatchedEpisodes)
+                }
+            }
             sendViewerPreferences(personal)
         }
         val audioOverride = settings.audioOutput.toOverrideWire()
@@ -827,8 +837,18 @@ class MainActivity :
             // onViewerLeaving clears the old viewer. A same-room reconnect may keep using
             // its settings while we reconcile any write whose acknowledgement was lost.
             val keep = viewerPlaybackPrefs != null || household
+            var initialPlayback = if (keep) loadPlaybackSettings() else PlaybackSettings()
+            if (viewerPlaybackPrefs == null) {
+                val blurFallbackKey = ViewerPlaybackPrefs.blurFallbackPrefKey(scope)
+                val fallbackBlur = if (blurFallbackKey != null && preferences().contains(blurFallbackKey)) {
+                    preferences().getBoolean(blurFallbackKey, false)
+                } else {
+                    false
+                }
+                initialPlayback = initialPlayback.copy(blurUnwatchedEpisodes = fallbackBlur)
+            }
             viewerPlaybackPrefs = ViewerPlaybackPrefs(
-                if (keep) loadPlaybackSettings() else PlaybackSettings(),
+                initialPlayback,
                 if (keep) loadCaptionSettings() else CaptionSettings(),
                 scope.guest,
             )
@@ -845,7 +865,17 @@ class MainActivity :
             if (prefs !== viewerPlaybackPrefs) return@postPlaybackPrefs
             val before = prefs.effectiveLanguages
             val usedLocale = prefs.deviceAudioConfirmed
-            prefs.finish(patch, result.getOrNull())
+            val reply = result.getOrNull()
+            prefs.finish(patch, reply)
+            if (reply != null && prefs.hasReply && patch.has(ViewerPlaybackPrefs.BLUR_FIELD)) {
+                ViewerPlaybackPrefs.blurFallbackPrefKey(brain.viewer)?.let { key ->
+                    if (prefs.isServerSupported(ViewerPlaybackPrefs.BLUR_FIELD)) {
+                        preferences().edit().remove(key).apply()
+                    } else {
+                        preferences().edit().putBoolean(key, patch.optBoolean(ViewerPlaybackPrefs.BLUR_FIELD)).apply()
+                    }
+                }
+            }
             if (before != prefs.effectiveLanguages || usedLocale != prefs.deviceAudioConfirmed) onPlaybackPolicyChanged()
             applyViewerPreferences()
             sendViewerPreferences(prefs)
@@ -856,6 +886,13 @@ class MainActivity :
         val prefs = viewerPlaybackPrefs ?: return
         val before = prefs.effectiveLanguages.takeIf { prefs.hasReply }
         prefs.adopt(reply)
+        if (prefs.isServerSupported(ViewerPlaybackPrefs.BLUR_FIELD)) {
+            ViewerPlaybackPrefs.blurFallbackPrefKey(brain.viewer)?.let { key ->
+                if (preferences().contains(key)) {
+                    preferences().edit().remove(key).apply()
+                }
+            }
+        }
         if (before != null && before != prefs.effectiveLanguages) onPlaybackPolicyChanged()
         applyViewerPreferences()
     }
@@ -982,6 +1019,7 @@ class MainActivity :
             profile.maxHeight >= 2160 -> "4K"
             else -> "${profile.maxHeight}p"
         }
+        brain.feedColumns = pb.posterSize.columns
         return JSONObject()
             .put("audio_output", pb.audioOutput.wire)
             .put("resolved_audio_output", profile.audioOutput.wire)
@@ -997,7 +1035,9 @@ class MainActivity :
             .put("chapters_enabled", pb.chaptersEnabled)
             .put("default_felt", pb.defaultFelt.wire)
             .put("adaptive_color", pb.adaptiveColor)
+            .put("poster_size", pb.posterSize.wire)
             .put("hide_watched", pb.hideWatched)
+            .put("blur_unwatched_episodes", pb.blurUnwatchedEpisodes)
             .put("reduced_motion", pb.reducedMotion)
             .put("tray_hint_uses", loadTrayHintUses())
             .put("wrestling_enabled", wrestlingEnabled)
@@ -2271,7 +2311,9 @@ class MainActivity :
                         chaptersEnabled = command.chaptersEnabled ?: existing.chaptersEnabled,
                         defaultFelt = command.defaultFelt ?: existing.defaultFelt,
                         adaptiveColor = command.adaptiveColor ?: existing.adaptiveColor,
+                        posterSize = command.posterSize ?: existing.posterSize,
                         hideWatched = command.hideWatched ?: existing.hideWatched,
+                        blurUnwatchedEpisodes = command.blurUnwatchedEpisodes ?: existing.blurUnwatchedEpisodes,
                     ),
                 )
             }
@@ -2411,6 +2453,11 @@ class MainActivity :
         playback.setForcedOverlayEnabled(defaultCaptions.translateForeign)
         // The Brain address is not a preference: a reset keeps a manual address and its source.
         applyPlaybackSettings(defaultPlayback)
+        ViewerPlaybackPrefs.blurFallbackPrefKey(brain.viewer)?.let { key ->
+            if (preferences().contains(key)) {
+                preferences().edit().remove(key).apply()
+            }
+        }
         showNotice("Settings restored to defaults")
     }
 
@@ -2990,6 +3037,23 @@ class MainActivity :
             }
         }
         val snapshot = playback.snapshot()
+        if (event.watched != null) {
+            playbackQueue?.let { queue ->
+                if (queue.applyWatchedChanged(
+                        mediaId = event.mediaId,
+                        scope = event.scope,
+                        watched = event.watched,
+                        season = event.season,
+                        episode = event.episode,
+                        workId = event.workId,
+                        kind = event.kind,
+                        todayIso = todayProvider(),
+                    )
+                ) {
+                    pushPlaybackQueueJson(queue, snapshot.durationSecs)
+                }
+            }
+        }
         if (snapshot.mode == VelvetPlaybackController.Mode.MEDIA) return
         brain.refreshHome()
         val shown = shownSeries ?: return
@@ -3233,7 +3297,7 @@ class MainActivity :
                 key = ResponseCache.feedCacheKey(command.feed, command.page, command.append),
                 fetch = { brain.fetchFeed(command.feed, command.page, it) },
                 titles = { payload -> payload.titleTags },
-                artPlanForHit = ArtworkPlan::forFeedPage,
+                artPlanForHit = { ArtworkPlan.forFeedPage(it, loadPlaybackSettings().posterSize.columns) },
                 isCurrent = {
                     replaceGeneration == feedGeneration &&
                         (!command.append || appendGeneration == feedAppendGeneration)
@@ -6628,7 +6692,9 @@ class MainActivity :
         private const val PREF_CHAPTERS_ENABLED = "chapters_enabled"
         private const val PREF_DEFAULT_FELT = "default_felt"
         private const val PREF_ADAPTIVE_COLOR = "adaptive_color"
+        private const val PREF_POSTER_SIZE = "poster_size"
         private const val PREF_HIDE_WATCHED = "hide_watched"
+        private const val PREF_BLUR_UNWATCHED_EPISODES = "blur_unwatched_episodes"
         internal const val PREF_ADAPTIVE_COLOR_DEFAULT_V2 = "adaptive_color_default_v2"
         private const val PREF_NAV_SOUND = "nav_sound"
         private const val PREF_LIGHTS_OUT = "lights_out_mins"

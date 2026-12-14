@@ -6,17 +6,47 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use reqwest::{Client, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use velvet_plugins::{KNOWN_SLOTS, secret_for_slot};
 use velvet_proto::{
     DeviceAuthPollResponse, DeviceAuthStartRequest, DeviceAuthStartResponse, DeviceAuthStatus,
-    SetupSlotInfo, SetupStatusResponse, SetupTokenResponse,
+    ProviderAccountInfo, ProviderStatus, SetupSlotInfo, SetupStatusResponse, SetupTokenResponse,
 };
 
 use crate::{BrainState, config, providers};
+
+pub(crate) const TRAKT_ACCOUNT_KV_KEY: &str = "trakt:account:v1";
+const TRAKT_WARM_BACKOFF: Duration = Duration::from_secs(5 * 60);
+const TRAKT_REFRESH_REDIRECT_URI: &str = "urn:ietf:wg:oauth:2.0:oob";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CachedTraktAccount {
+    pub fingerprint: String,
+    pub account: ProviderAccountInfo,
+}
+
+/// Non-secret SHA-256 fingerprint binding cached Trakt account metadata to the
+/// active `(client_id, access_token)` pair without storing any credential.
+pub(crate) fn trakt_session_fingerprint(client_id: &str, access_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"velvet:trakt-session:v1:");
+    hasher.update(client_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(access_token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn trakt_fingerprint_from_secrets(
+    secrets: &velvet_plugins::SecretConfig,
+) -> Option<String> {
+    let client_id = secret_for_slot("trakt", secrets)?;
+    let access_token = secret_for_slot("trakt_access_token", secrets)?;
+    Some(trakt_session_fingerprint(client_id, access_token))
+}
 
 const TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
 const FIRST_RUN_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
@@ -99,16 +129,329 @@ impl BrainState {
             lan_url: Some(self.pairing_info().lan_url),
             slots: KNOWN_SLOTS
                 .iter()
-                .map(|spec| SetupSlotInfo {
-                    slot: spec.name.into(),
-                    label: spec.label.into(),
-                    role: spec.role.into(),
-                    auth_mode: spec.auth_mode.into(),
-                    docs_url: spec.docs_url.into(),
-                    configured: secret_for_slot(spec.name, &secrets).is_some(),
+                .map(|spec| {
+                    let configured = secret_for_slot(spec.name, &secrets).is_some();
+                    let (signed_in, app_credentials_configured, account) = match spec.name {
+                        "trakt" => {
+                            let has_token =
+                                secret_for_slot("trakt_access_token", &secrets).is_some();
+                            let has_app = configured
+                                && secret_for_slot("trakt_client_secret", &secrets).is_some();
+                            let account = if has_token {
+                                self.cached_trakt_account_for_secrets(&secrets)
+                            } else {
+                                None
+                            };
+                            (has_token, Some(has_app), account)
+                        }
+                        "realdebrid" => (configured, None, None),
+                        _ => (false, None, None),
+                    };
+                    SetupSlotInfo {
+                        slot: spec.name.into(),
+                        label: spec.label.into(),
+                        role: spec.role.into(),
+                        auth_mode: spec.auth_mode.into(),
+                        docs_url: spec.docs_url.into(),
+                        configured,
+                        signed_in,
+                        app_credentials_configured,
+                        account,
+                    }
                 })
                 .collect(),
         }
+    }
+
+    pub(crate) fn cached_trakt_account_for_secrets(
+        &self,
+        secrets: &velvet_plugins::SecretConfig,
+    ) -> Option<ProviderAccountInfo> {
+        let current_fp = trakt_fingerprint_from_secrets(secrets)?;
+        let guard = self.trakt_account.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|entry| entry.fingerprint == current_fp)
+            .map(|entry| entry.account.clone())
+    }
+
+    pub(crate) fn cached_trakt_account(&self) -> Option<ProviderAccountInfo> {
+        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+        self.cached_trakt_account_for_secrets(&secrets)
+    }
+
+    pub(crate) async fn set_trakt_account_for_session(
+        &self,
+        expected_fp: Option<&str>,
+        account: Option<ProviderAccountInfo>,
+    ) {
+        let _write_guard = self.trakt_account_write.lock().await;
+        let current_fp = {
+            let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+            trakt_fingerprint_from_secrets(&secrets)
+        };
+        match (account, expected_fp) {
+            (Some(info), Some(fp)) => {
+                // Reject late results if the user signed out or switched accounts in the meantime.
+                if current_fp.as_deref() != Some(fp) {
+                    return;
+                }
+                let entry = CachedTraktAccount {
+                    fingerprint: fp.to_owned(),
+                    account: info,
+                };
+                *self
+                    .trakt_account
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(entry.clone());
+                if let Ok(encoded) = serde_json::to_string(&entry) {
+                    let _ = self.db.kv_set(TRAKT_ACCOUNT_KV_KEY, &encoded).await;
+                }
+            }
+            (Some(_), None) => {}
+            (None, Some(fp)) => {
+                if current_fp.as_deref() == Some(fp) || current_fp.is_none() {
+                    *self
+                        .trakt_account
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    let _ = self.db.kv_delete(TRAKT_ACCOUNT_KV_KEY).await;
+                }
+            }
+            (None, None) => {
+                *self
+                    .trakt_account
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                let _ = self.db.kv_delete(TRAKT_ACCOUNT_KV_KEY).await;
+            }
+        }
+    }
+
+    pub(crate) async fn set_trakt_account(&self, account: Option<ProviderAccountInfo>) {
+        let fp = {
+            let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+            trakt_fingerprint_from_secrets(&secrets)
+        };
+        self.set_trakt_account_for_session(fp.as_deref(), account)
+            .await;
+    }
+
+    pub(crate) fn trakt_api_base(&self) -> String {
+        self.device_auth.trakt_api_base()
+    }
+
+    /// Returns `(client_id, access_token)` for Trakt, serially refreshing via
+    /// the stored `trakt_refresh_token` if `force_if_token` matches the active
+    /// access token or the token is expired, malformed, or expiring within two hours.
+    pub(crate) async fn refresh_trakt_token_if_needed(
+        self: &Arc<Self>,
+        force_if_token: Option<&str>,
+    ) -> Option<(String, String)> {
+        let refresh_guard = self.trakt_refresh_lock.clone().lock_owned().await;
+        let (client_id, access_token, refresh_token, client_secret, expires_at) = {
+            let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+            let client_id = secret_for_slot("trakt", &secrets)?.to_owned();
+            let access_token = secret_for_slot("trakt_access_token", &secrets)?.to_owned();
+            let refresh_token = secret_for_slot("trakt_refresh_token", &secrets).map(str::to_owned);
+            let client_secret = secret_for_slot("trakt_client_secret", &secrets).map(str::to_owned);
+            let expires_at = secret_for_slot("trakt_expires_at", &secrets).map(str::to_owned);
+            (
+                client_id,
+                access_token,
+                refresh_token,
+                client_secret,
+                expires_at,
+            )
+        };
+        // Only honor a forced 401 refresh if the active token is still the one
+        // that failed; avoids double-rotation or rotating a newly switched account.
+        let force = force_if_token.is_some_and(|failed| failed == access_token);
+        let needs_refresh = force
+            || match expires_at.as_deref() {
+                Some(ts) => match chrono::DateTime::parse_from_rfc3339(ts) {
+                    Ok(exp) => exp <= chrono::Utc::now() + chrono::Duration::hours(2),
+                    Err(_) => true,
+                },
+                None => false,
+            };
+        if !needs_refresh {
+            return Some((client_id, access_token));
+        }
+        let (Some(refresh_token), Some(client_secret)) = (refresh_token, client_secret) else {
+            return Some((client_id, access_token));
+        };
+        let prev_account = self.cached_trakt_account();
+        let state = self.clone();
+        // Run the actual OAuth rotation + commit in a detached task that owns
+        // `refresh_guard` through persistence: dropping the waiter (e.g. doctor's
+        // 7s budget or a cancelled HTTP validate request) never discards a rotated
+        // refresh token mid-flight or releases the lock early for a duplicate POST.
+        let handle = tokio::spawn(async move {
+            let _refresh_guard = refresh_guard;
+            let request = state
+                .provider_http
+                .post(format!("{}/token", state.device_auth.trakt))
+                .json(&json!({
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "redirect_uri": TRAKT_REFRESH_REDIRECT_URI,
+                    "grant_type": "refresh_token",
+                }));
+            let Ok((status, data)) = request_json::<AccessToken>(request).await else {
+                return Some((client_id, access_token));
+            };
+            if !status.is_success() {
+                return Some((client_id, access_token));
+            }
+            let Ok(token) = authorized_token(data, None, None) else {
+                return Some((client_id, access_token));
+            };
+            let new_access = token.access_token.clone();
+            let new_refresh = token.refresh_token.clone();
+            let new_expires = token
+                .expires_at
+                .clone()
+                .unwrap_or_else(|| (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339());
+            let expected_cid = client_id.clone();
+            let expected_access = access_token.clone();
+            let new_access_for_write = new_access.clone();
+            let state_for_write = state.clone();
+            // Atomic metadata-only rotation: skips disk write and cache flush on
+            // concurrent sign-out/account change, and avoids flushing unrelated
+            // playback/resolve/seasons/Radar caches on routine token refresh.
+            let rotate_result = tokio::task::spawn_blocking(move || {
+                state_for_write.try_change_secrets(
+                    true,
+                    true,
+                    |secrets| {
+                        secret_for_slot("trakt", secrets) == Some(expected_cid.as_str())
+                            && secret_for_slot("trakt_access_token", secrets)
+                                == Some(expected_access.as_str())
+                    },
+                    |secrets| {
+                        secrets
+                            .extra_slots
+                            .insert("trakt_access_token".into(), new_access_for_write.clone());
+                        if let Some(ref next_refresh) = new_refresh {
+                            secrets
+                                .extra_slots
+                                .insert("trakt_refresh_token".into(), next_refresh.clone());
+                        }
+                        secrets
+                            .extra_slots
+                            .insert("trakt_expires_at".into(), new_expires.clone());
+                        Ok(())
+                    },
+                    || {},
+                )
+            })
+            .await;
+            match rotate_result {
+                Ok(Ok(true)) => {
+                    // Persist cached account metadata under the rotated session fingerprint.
+                    if let Some(acct) = prev_account {
+                        let new_fp = trakt_session_fingerprint(&client_id, &new_access);
+                        state
+                            .set_trakt_account_for_session(Some(&new_fp), Some(acct))
+                            .await;
+                    }
+                    Some((client_id, new_access))
+                }
+                Ok(Ok(false)) => {
+                    // Account changed or signed out concurrently; return whatever is currently active.
+                    let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
+                    let cur_cid = secret_for_slot("trakt", &secrets)?.to_owned();
+                    let cur_tok = secret_for_slot("trakt_access_token", &secrets)?.to_owned();
+                    Some((cur_cid, cur_tok))
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "could not persist rotated Trakt token");
+                    Some((client_id, access_token))
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Trakt token rotation task failed");
+                    Some((client_id, access_token))
+                }
+            }
+        });
+        match handle.await {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::warn!(error = %err, "Trakt token rotation join failed");
+                let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+                let cur_cid = secret_for_slot("trakt", &secrets)?.to_owned();
+                let cur_tok = secret_for_slot("trakt_access_token", &secrets)?.to_owned();
+                Some((cur_cid, cur_tok))
+            }
+        }
+    }
+
+    /// Best-effort single-flight background warm when a Trakt OAuth token is
+    /// already configured (e.g. upgraded brain) but account info isn't cached yet.
+    /// Callers must only invoke this for authenticated/unlocked requests.
+    pub(crate) fn warm_trakt_account_if_missing(self: &Arc<Self>) {
+        let has_token = {
+            let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+            trakt_fingerprint_from_secrets(&secrets).is_some()
+        };
+        if !has_token || self.cached_trakt_account().is_some() {
+            return;
+        }
+        {
+            let mut last = self
+                .trakt_warm_last_attempt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|at| at.elapsed() < TRAKT_WARM_BACKOFF) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let Some(guard) = self.try_begin_job("trakt-account-warm") else {
+            return;
+        };
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let Some((client_id, access_token)) = state.refresh_trakt_token_if_needed(None).await
+            else {
+                return;
+            };
+            let base = state.trakt_api_base();
+            let (status, account) = providers::validate_with_account(
+                &state.provider_http,
+                "trakt",
+                &client_id,
+                Some(&access_token),
+                Some(&base),
+            )
+            .await;
+            if status == ProviderStatus::Ok
+                && let Some(acct) = account
+            {
+                let fp = trakt_session_fingerprint(&client_id, &access_token);
+                state
+                    .set_trakt_account_for_session(Some(&fp), Some(acct))
+                    .await;
+                return;
+            }
+            if status == ProviderStatus::Invalid
+                && let Some((cid2, tok2)) = state
+                    .refresh_trakt_token_if_needed(Some(&access_token))
+                    .await
+                && tok2 != access_token
+                && let Some(acct) =
+                    providers::fetch_trakt_account(&state.provider_http, &cid2, &tok2, Some(&base))
+                        .await
+            {
+                let fp = trakt_session_fingerprint(&cid2, &tok2);
+                state
+                    .set_trakt_account_for_session(Some(&fp), Some(acct))
+                    .await;
+            }
+        });
     }
 
     pub fn mint_setup_token(&self) -> Result<SetupTokenResponse> {
@@ -160,26 +503,108 @@ impl BrainState {
         session_id: &str,
     ) -> Result<DeviceAuthPollResponse, DeviceAuthError> {
         let state = self.clone();
-        self.device_auth
+        let parsed_id = uuid::Uuid::parse_str(session_id).ok();
+        let mut response = self
+            .device_auth
             .poll_async(
                 &self.provider_http,
                 provider,
                 session_id,
-                move |provider, token| async move {
+                move |provider, token, session_gen, expires| async move {
+                    let is_trakt = matches!(provider, Provider::Trakt { .. });
+                    let slot_name = provider.slot();
+                    let state_detached = state.clone();
+                    // Persist in a detached task so a dropped HTTP poll cannot
+                    // cancel the disk write or lose the terminal receipt.
                     tokio::spawn(async move {
-                        let state_for_write = state.clone();
-                        tokio::task::spawn_blocking(move || {
-                            state_for_write
-                                .change_secrets(true, |secrets| provider.save(secrets, &token))
+                        let state_for_write = state_detached.clone();
+                        let committed = tokio::task::spawn_blocking(move || {
+                            state_for_write.try_change_secrets(
+                                true,
+                                false,
+                                |_| {
+                                    !is_trakt
+                                        || state_for_write.device_auth.trakt_generation()
+                                            == session_gen
+                                },
+                                |secrets| provider.save(secrets, &token),
+                                || {
+                                    // Record the Authorized receipt atomically under
+                                    // `secret_updates` so any dropped poll / retry
+                                    // returns Authorized without duplicate save.
+                                    if let Some(id) = parsed_id {
+                                        state_for_write.device_auth.record_authorized_receipt(
+                                            id,
+                                            slot_name,
+                                            expires,
+                                            is_trakt,
+                                            session_gen,
+                                        );
+                                    }
+                                },
+                            )
                         })
                         .await??;
-                        state.persist_setup_completed_if_ready().await;
-                        Ok(())
+                        if !committed {
+                            return Ok(SaveOutcome::Outdated);
+                        }
+                        state_detached.persist_setup_completed_if_ready().await;
+                        Ok(SaveOutcome::Saved(None))
                     })
                     .await?
                 },
             )
-            .await
+            .await?;
+
+        // Fetch optional Trakt /users/settings AFTER persistence and receipt are
+        // already finalized, inside a detached task with a short wait budget so a
+        // stalled profile fetch or dropped poll never blocks or loses approval.
+        if provider == "trakt"
+            && response.status == DeviceAuthStatus::Authorized
+            && response.account.is_none()
+        {
+            let creds = {
+                let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+                secret_for_slot("trakt", &secrets).and_then(|cid| {
+                    secret_for_slot("trakt_access_token", &secrets)
+                        .map(|tok| (cid.to_owned(), tok.to_owned()))
+                })
+            };
+            if let Some((client_id, access_token)) = creds {
+                let fp = trakt_session_fingerprint(&client_id, &access_token);
+                let expected_gen = self.device_auth.trakt_generation();
+                let state_bg = self.clone();
+                let mut handle = tokio::spawn(async move {
+                    let base = state_bg.trakt_api_base();
+                    let acct = providers::fetch_trakt_account(
+                        &state_bg.provider_http,
+                        &client_id,
+                        &access_token,
+                        Some(&base),
+                    )
+                    .await;
+                    if let Some(ref info) = acct {
+                        state_bg
+                            .set_trakt_account_for_session(Some(&fp), Some(info.clone()))
+                            .await;
+                        if let Some(id) = parsed_id {
+                            state_bg.device_auth.attach_receipt_account(
+                                id,
+                                expected_gen,
+                                info.clone(),
+                            );
+                        }
+                    }
+                    acct
+                });
+                if let Ok(Ok(Some(acct))) =
+                    tokio::time::timeout(Duration::from_millis(1500), &mut handle).await
+                {
+                    response.account = Some(acct);
+                }
+            }
+        }
+        Ok(response)
     }
 }
 
@@ -304,25 +729,120 @@ impl Provider {
     }
 }
 
-type ActiveSession = (Instant, Arc<AsyncMutex<Session>>);
+struct ActiveSession {
+    expires: Instant,
+    provider_slot: &'static str,
+    session: Arc<AsyncMutex<Session>>,
+}
+
+pub(crate) enum SaveOutcome {
+    Saved(Option<ProviderAccountInfo>),
+    Outdated,
+}
 
 #[derive(Default)]
 struct Sessions {
     active: HashMap<uuid::Uuid, ActiveSession>,
-    receipts: VecDeque<(uuid::Uuid, &'static str, Instant, DeviceAuthStatus)>,
+    receipts: VecDeque<(
+        uuid::Uuid,
+        &'static str,
+        Instant,
+        DeviceAuthStatus,
+        Option<ProviderAccountInfo>,
+    )>,
 }
 
 pub(crate) struct DeviceAuth {
     sessions: Mutex<Sessions>,
+    trakt_generation: std::sync::atomic::AtomicU64,
     capacity: Arc<Semaphore>,
     realdebrid: String,
     trakt: String,
+}
+
+impl DeviceAuth {
+    pub(crate) fn trakt_api_base(&self) -> String {
+        let trimmed = self.trakt.trim_end_matches('/');
+        trimmed.strip_suffix("/oauth").unwrap_or(trimmed).to_owned()
+    }
+
+    pub(crate) fn trakt_generation(&self) -> u64 {
+        self.trakt_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn clear_trakt_sessions(&self) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        self.trakt_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sessions
+            .active
+            .retain(|_, entry| entry.provider_slot != "trakt");
+        sessions
+            .receipts
+            .retain(|(_, provider, _, _, _)| *provider != "trakt");
+    }
+
+    pub(crate) fn record_authorized_receipt(
+        &self,
+        id: uuid::Uuid,
+        provider_slot: &'static str,
+        expires: Instant,
+        is_trakt: bool,
+        session_gen: u64,
+    ) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if is_trakt && self.trakt_generation() != session_gen {
+            return;
+        }
+        sessions.active.remove(&id);
+        sessions
+            .receipts
+            .retain(|(_, _, exp, _, _)| *exp > Instant::now());
+        if sessions
+            .receipts
+            .iter()
+            .any(|(key, slot, _, _, _)| *key == id && *slot == provider_slot)
+        {
+            return;
+        }
+        if sessions.receipts.len() == SESSION_CAPACITY {
+            sessions.receipts.pop_front();
+        }
+        sessions.receipts.push_back((
+            id,
+            provider_slot,
+            expires,
+            DeviceAuthStatus::Authorized,
+            None,
+        ));
+    }
+
+    pub(crate) fn attach_receipt_account(
+        &self,
+        id: uuid::Uuid,
+        expected_gen: u64,
+        account: ProviderAccountInfo,
+    ) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if self.trakt_generation() != expected_gen {
+            return;
+        }
+        if let Some(entry) = sessions
+            .receipts
+            .iter_mut()
+            .find(|(key, slot, _, _, _)| *key == id && *slot == "trakt")
+        {
+            entry.4 = Some(account);
+        }
+    }
 }
 
 impl Default for DeviceAuth {
     fn default() -> Self {
         Self {
             sessions: Mutex::default(),
+            trakt_generation: std::sync::atomic::AtomicU64::new(0),
             capacity: Arc::new(Semaphore::new(SESSION_CAPACITY)),
             realdebrid: "https://api.real-debrid.com/oauth/v2".into(),
             trakt: "https://api.trakt.tv/oauth".into(),
@@ -333,6 +853,7 @@ impl Default for DeviceAuth {
 struct Session {
     _permit: OwnedSemaphorePermit,
     provider: Provider,
+    trakt_generation: u64,
     expires: Instant,
     next_poll: Instant,
     interval: Duration,
@@ -349,7 +870,7 @@ enum Stage {
         client_secret: String,
     },
     Save(AuthorizedToken),
-    Finished(DeviceAuthStatus),
+    Finished(DeviceAuthStatus, Option<ProviderAccountInfo>),
 }
 
 #[derive(Deserialize)]
@@ -382,11 +903,12 @@ impl DeviceAuth {
         http: &Client,
         provider: Provider,
     ) -> Result<DeviceAuthStartResponse, DeviceAuthError> {
+        let start_gen = self.trakt_generation();
         self.sessions
             .lock()
             .unwrap()
             .active
-            .retain(|_, (expires, _)| *expires > Instant::now());
+            .retain(|_, entry| entry.expires > Instant::now());
         let permit = self
             .capacity
             .clone()
@@ -423,17 +945,20 @@ impl DeviceAuth {
         let interval = Duration::from_secs(code.interval.clamp(1, SESSION_TTL.as_secs()));
         let id = uuid::Uuid::new_v4();
         let expires = now + ttl;
+        let provider_slot = provider.slot();
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .active
             .insert(
                 id,
-                (
+                ActiveSession {
                     expires,
-                    Arc::new(AsyncMutex::new(Session {
+                    provider_slot,
+                    session: Arc::new(AsyncMutex::new(Session {
                         _permit: permit,
                         provider,
+                        trakt_generation: start_gen,
                         expires,
                         next_poll: now + interval,
                         interval,
@@ -441,7 +966,7 @@ impl DeviceAuth {
                             device_code: code.device_code,
                         },
                     })),
-                ),
+                },
             );
         Ok(DeviceAuthStartResponse {
             session_id: id.to_string(),
@@ -459,9 +984,28 @@ impl DeviceAuth {
         session_id: &str,
         save: impl FnOnce(&Provider, &AuthorizedToken) -> Result<()>,
     ) -> Result<DeviceAuthPollResponse, DeviceAuthError> {
-        self.poll_async(http, provider, session_id, |provider, token| async move {
-            save(&provider, &token)
-        })
+        self.poll_async(
+            http,
+            provider,
+            session_id,
+            |provider, token, _, _| async move {
+                save(&provider, &token)?;
+                let account = match &provider {
+                    Provider::Trakt { client_id, .. } => {
+                        let base = self.trakt_api_base();
+                        providers::fetch_trakt_account(
+                            http,
+                            client_id,
+                            &token.access_token,
+                            Some(&base),
+                        )
+                        .await
+                    }
+                    Provider::RealDebrid => None,
+                };
+                Ok(SaveOutcome::Saved(account))
+            },
+        )
         .await
     }
 
@@ -473,43 +1017,48 @@ impl DeviceAuth {
         save: F,
     ) -> Result<DeviceAuthPollResponse, DeviceAuthError>
     where
-        F: FnOnce(Provider, AuthorizedToken) -> Fut,
-        Fut: std::future::Future<Output = Result<()>>,
+        F: FnOnce(Provider, AuthorizedToken, u64, Instant) -> Fut,
+        Fut: std::future::Future<Output = Result<SaveOutcome>>,
     {
         if !matches!(provider, "realdebrid" | "trakt") {
             return Err(DeviceAuthError::InvalidProvider);
         }
         let Ok(id) = uuid::Uuid::parse_str(session_id) else {
-            return Ok(poll_response(DeviceAuthStatus::Expired, None));
+            return Ok(poll_response(DeviceAuthStatus::Expired, None, None));
         };
         let session = {
             let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, _, _, status)) =
-                sessions.receipts.iter().find(|(key, slot, expires, _)| {
+            if let Some((_, _, _, status, account)) =
+                sessions.receipts.iter().find(|(key, slot, expires, _, _)| {
                     *key == id && *slot == provider && *expires > Instant::now()
                 })
             {
-                return Ok(poll_response(*status, None));
+                return Ok(poll_response(*status, None, account.clone()));
             }
-            sessions.active.get(&id).map(|(_, entry)| entry.clone())
+            sessions.active.get(&id).map(|entry| entry.session.clone())
         };
         let Some(session) = session else {
-            return Ok(poll_response(DeviceAuthStatus::Expired, None));
+            return Ok(poll_response(DeviceAuthStatus::Expired, None, None));
         };
         let Ok(mut session) = session.try_lock() else {
-            return Ok(poll_response(DeviceAuthStatus::Pending, Some(1)));
+            return Ok(poll_response(DeviceAuthStatus::Pending, Some(1), None));
         };
-        if session.provider.slot() != provider || Instant::now() >= session.expires {
-            return Ok(poll_response(DeviceAuthStatus::Expired, None));
+        let is_trakt = matches!(session.provider, Provider::Trakt { .. });
+        if session.provider.slot() != provider
+            || Instant::now() >= session.expires
+            || (is_trakt && self.trakt_generation() != session.trakt_generation)
+        {
+            return Ok(poll_response(DeviceAuthStatus::Expired, None, None));
         }
-        if let Stage::Finished(status) = session.stage {
-            return Ok(poll_response(status, None));
+        if let Stage::Finished(status, ref account) = session.stage {
+            return Ok(poll_response(status, None, account.clone()));
         }
         let now = Instant::now();
         if !matches!(session.stage, Stage::Save(_)) && now < session.next_poll {
             return Ok(poll_response(
                 DeviceAuthStatus::Pending,
                 Some((session.next_poll - now).as_secs().max(1)),
+                None,
             ));
         }
         session.next_poll = now + session.interval;
@@ -519,33 +1068,65 @@ impl DeviceAuth {
                 Ok(result) => result?,
                 Err(_) => DeviceAuthStatus::Expired,
             };
-        let status = if let Stage::Save(token) = &session.stage {
-            save(session.provider.clone(), token.clone())
+        let (mut status, mut account) = if let Stage::Save(token) = &session.stage {
+            if is_trakt && self.trakt_generation() != session.trakt_generation {
+                (DeviceAuthStatus::Expired, None)
+            } else {
+                match save(
+                    session.provider.clone(),
+                    token.clone(),
+                    session.trakt_generation,
+                    session.expires,
+                )
                 .await
-                .map_err(|_| DeviceAuthError::Storage)?;
-            DeviceAuthStatus::Authorized
+                .map_err(|_| DeviceAuthError::Storage)?
+                {
+                    SaveOutcome::Saved(account) => (DeviceAuthStatus::Authorized, account),
+                    SaveOutcome::Outdated => (DeviceAuthStatus::Expired, None),
+                }
+            }
         } else {
-            status
+            (status, None)
         };
         if status != DeviceAuthStatus::Pending {
-            session.stage = Stage::Finished(status);
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if is_trakt && self.trakt_generation() != session.trakt_generation {
+                status = DeviceAuthStatus::Expired;
+                account = None;
+            }
+            session.stage = Stage::Finished(status, account.clone());
             sessions.active.remove(&id);
             if status != DeviceAuthStatus::Expired {
                 sessions
                     .receipts
-                    .retain(|(_, _, expires, _)| *expires > Instant::now());
-                if sessions.receipts.len() == SESSION_CAPACITY {
-                    sessions.receipts.pop_front();
-                }
-                sessions
+                    .retain(|(_, _, expires, _, _)| *expires > Instant::now());
+                if let Some(existing) = sessions
                     .receipts
-                    .push_back((id, session.provider.slot(), session.expires, status));
+                    .iter_mut()
+                    .find(|(key, slot, _, _, _)| *key == id && *slot == session.provider.slot())
+                {
+                    existing.3 = status;
+                    if account.is_some() {
+                        existing.4 = account.clone();
+                    }
+                } else {
+                    if sessions.receipts.len() == SESSION_CAPACITY {
+                        sessions.receipts.pop_front();
+                    }
+                    sessions.receipts.push_back((
+                        id,
+                        session.provider.slot(),
+                        session.expires,
+                        status,
+                        account.clone(),
+                    ));
+                }
             }
         }
         Ok(poll_response(
             status,
             (status == DeviceAuthStatus::Pending).then(|| session.interval.as_secs()),
+            account,
         ))
     }
 
@@ -645,10 +1226,12 @@ fn authorized_token(
 fn poll_response(
     status: DeviceAuthStatus,
     retry_after_secs: Option<u64>,
+    account: Option<ProviderAccountInfo>,
 ) -> DeviceAuthPollResponse {
     DeviceAuthPollResponse {
         status,
         retry_after_secs,
+        account,
     }
 }
 
@@ -726,7 +1309,7 @@ mod tests {
             .active
             .get(&id)
             .unwrap()
-            .1
+            .session
             .clone();
         session.lock().await.next_poll = Instant::now();
     }
@@ -927,5 +1510,815 @@ mod tests {
         );
         assert_eq!(count.load(Ordering::Relaxed), 3);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn trakt_oauth_fetches_and_caches_account_info_refreshes_and_clears() {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refreshes_srv = refreshes.clone();
+        let (base, server) = mock_server(
+            Router::new()
+                .route(
+                    "/oauth/device/code",
+                    post(|Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(body, json!({"client_id": "trakt-app-id"}));
+                        Json(device_code())
+                    }),
+                )
+                .route(
+                    "/oauth/device/token",
+                    post(|Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(
+                            body,
+                            json!({
+                                "client_id": "trakt-app-id",
+                                "client_secret": "trakt-app-secret",
+                                "code": "private-device-code"
+                            })
+                        );
+                        Json(json!({
+                            "access_token": "trakt-access-1",
+                            "refresh_token": "trakt-refresh-1",
+                            "expires_in": 60
+                        }))
+                    }),
+                )
+                .route(
+                    "/oauth/token",
+                    post(move |Json(body): Json<serde_json::Value>| {
+                        let refreshes_srv = refreshes_srv.clone();
+                        async move {
+                            refreshes_srv.fetch_add(1, Ordering::Relaxed);
+                            assert_eq!(body["grant_type"], "refresh_token");
+                            assert_eq!(body["refresh_token"], "trakt-refresh-1");
+                            assert_eq!(body["client_id"], "trakt-app-id");
+                            assert_eq!(body["client_secret"], "trakt-app-secret");
+                            assert_eq!(body["redirect_uri"], TRAKT_REFRESH_REDIRECT_URI);
+                            // Omit refresh_token on purpose to verify the previous one is preserved.
+                            Json(json!({
+                                "access_token": "trakt-access-2",
+                                "expires_in": 86400
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/users/settings",
+                    get(|headers: axum::http::HeaderMap| async move {
+                        assert_eq!(headers["trakt-api-key"], "trakt-app-id");
+                        assert_eq!(headers["trakt-api-version"], "2");
+                        assert_eq!(headers["authorization"], "Bearer trakt-access-1");
+                        Json(json!({
+                            "user": {
+                                "username": "velvetfan",
+                                "name": "Velvet Fan",
+                                "vip": true,
+                                "private": false,
+                                "joined_at": "2020-01-15T00:00:00.000Z",
+                                "ids": { "slug": "velvetfan" },
+                                "images": { "avatar": { "full": "https://walter.trakt.tv/av.jpg" } }
+                            }
+                        }))
+                    }),
+                ),
+        )
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("velvet-trakt-acct-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let mut brain = BrainState::new(cfg, SecretConfig::default()).await.unwrap();
+        brain.device_auth.trakt = format!("{base}/oauth");
+        let brain = Arc::new(brain);
+
+        let started = brain
+            .start_device_auth(
+                "trakt",
+                DeviceAuthStartRequest {
+                    client_id: Some("trakt-app-id".into()),
+                    client_secret: Some("trakt-app-secret".into()),
+                },
+            )
+            .await
+            .unwrap();
+        allow_poll(&brain.device_auth, &started.session_id).await;
+        let poll = brain
+            .poll_device_auth("trakt", &started.session_id)
+            .await
+            .unwrap();
+        assert_eq!(poll.status, DeviceAuthStatus::Authorized);
+        let acct = poll.account.expect("trakt account info returned on poll");
+        assert_eq!(acct.username, "velvetfan");
+        assert_eq!(acct.name.as_deref(), Some("Velvet Fan"));
+        assert_eq!(acct.vip, Some(true));
+
+        let status = brain.setup_status();
+        let slot = status.slots.iter().find(|s| s.slot == "trakt").unwrap();
+        assert!(slot.configured);
+        assert!(slot.signed_in);
+        assert_eq!(slot.app_credentials_configured, Some(true));
+        assert_eq!(
+            slot.account.as_ref().map(|a| a.username.as_str()),
+            Some("velvetfan")
+        );
+
+        // Expiring token (expires_in=60s < 2h window) refreshes automatically,
+        // preserves refresh_token when omitted, and keeps cached account metadata.
+        let (cid, tok) = brain.refresh_trakt_token_if_needed(None).await.unwrap();
+        assert_eq!(cid, "trakt-app-id");
+        assert_eq!(tok, "trakt-access-2");
+        assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+        {
+            let secrets = brain.secrets.read().unwrap();
+            assert_eq!(
+                secret_for_slot("trakt_refresh_token", &secrets),
+                Some("trakt-refresh-1")
+            );
+        }
+        assert_eq!(
+            brain
+                .cached_trakt_account()
+                .as_ref()
+                .map(|a| a.username.as_str()),
+            Some("velvetfan")
+        );
+
+        // Late account publication for a stale fingerprint is ignored.
+        let old_fp = trakt_session_fingerprint("trakt-app-id", "trakt-access-1");
+        brain
+            .set_trakt_account_for_session(
+                Some(&old_fp),
+                Some(ProviderAccountInfo {
+                    username: "wronguser".into(),
+                    name: None,
+                    slug: None,
+                    vip: None,
+                    private: None,
+                    joined_at: None,
+                    avatar_url: None,
+                }),
+            )
+            .await;
+        assert_eq!(
+            brain
+                .cached_trakt_account()
+                .as_ref()
+                .map(|a| a.username.as_str()),
+            Some("velvetfan")
+        );
+
+        // Signing out (session_only) removes tokens & account while preserving app credentials.
+        brain.clear_trakt_session(true).unwrap();
+        brain.set_trakt_account(None).await;
+        let signed_out = brain.setup_status();
+        let signed_out_slot = signed_out.slots.iter().find(|s| s.slot == "trakt").unwrap();
+        assert!(signed_out_slot.configured);
+        assert!(!signed_out_slot.signed_in);
+        assert_eq!(signed_out_slot.app_credentials_configured, Some(true));
+        assert!(signed_out_slot.account.is_none());
+
+        // Replacing Client ID clears the old Client Secret so mismatched pairs cannot occur.
+        brain
+            .update_secret_slot("trakt", Some("trakt-app-id-2".into()), true)
+            .unwrap();
+        let replaced = brain.setup_status();
+        let replaced_slot = replaced.slots.iter().find(|s| s.slot == "trakt").unwrap();
+        assert!(replaced_slot.configured);
+        assert!(!replaced_slot.signed_in);
+        assert_eq!(replaced_slot.app_credentials_configured, Some(false));
+
+        // Clearing the Trakt slot removes everything.
+        brain.update_secret_slot("trakt", None, true).unwrap();
+        brain.set_trakt_account(None).await;
+        let cleared = brain.setup_status();
+        let cleared_slot = cleared.slots.iter().find(|s| s.slot == "trakt").unwrap();
+        assert!(!cleared_slot.configured);
+        assert!(!cleared_slot.signed_in);
+        assert_eq!(cleared_slot.app_credentials_configured, Some(false));
+        assert!(cleared_slot.account.is_none());
+
+        server.abort();
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trakt_refresh_does_not_resurrect_signed_out_session() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_srv = entered.clone();
+        let release_srv = release.clone();
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/token",
+            post(move |Json(_body): Json<serde_json::Value>| {
+                let entered_srv = entered_srv.clone();
+                let release_srv = release_srv.clone();
+                async move {
+                    entered_srv.notify_one();
+                    release_srv.notified().await;
+                    Json(json!({
+                        "access_token": "trakt-resurrected",
+                        "refresh_token": "trakt-refresh-resurrected",
+                        "expires_in": 86400
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("velvet-trakt-race-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let mut secrets = SecretConfig {
+            trakt_client_id: Some("trakt-app-id".into()),
+            ..Default::default()
+        };
+        secrets
+            .extra_slots
+            .insert("trakt_client_secret".into(), "trakt-app-secret".into());
+        secrets
+            .extra_slots
+            .insert("trakt_access_token".into(), "trakt-access-old".into());
+        secrets
+            .extra_slots
+            .insert("trakt_refresh_token".into(), "trakt-refresh-old".into());
+        secrets.extra_slots.insert(
+            "trakt_expires_at".into(),
+            (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339(),
+        );
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain.device_auth.trakt = format!("{base}/oauth");
+        let brain = Arc::new(brain);
+
+        let refresh_brain = brain.clone();
+        let refresh_task =
+            tokio::spawn(async move { refresh_brain.refresh_trakt_token_if_needed(None).await });
+
+        entered.notified().await;
+        // Sign out while the refresh HTTP request is in flight.
+        brain.clear_trakt_session(true).unwrap();
+        release.notify_one();
+
+        let result = refresh_task.await.unwrap();
+        assert!(
+            result.is_none(),
+            "in-flight refresh must return None after concurrent sign-out"
+        );
+        let secrets = brain.secrets.read().unwrap();
+        assert!(secret_for_slot("trakt_access_token", &secrets).is_none());
+        assert!(secret_for_slot("trakt_refresh_token", &secrets).is_none());
+        assert_eq!(secret_for_slot("trakt", &secrets), Some("trakt-app-id"));
+
+        server.abort();
+        drop(secrets);
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn setup_status_does_not_deadlock_with_concurrent_secret_updates() {
+        let dir = std::env::temp_dir().join(format!("velvet-rwlock-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let brain = Arc::new(BrainState::new(cfg, SecretConfig::default()).await.unwrap());
+        let writer_brain = brain.clone();
+        let reader_brain = brain.clone();
+
+        tokio::time::timeout(Duration::from_secs(5), async move {
+            let writer = tokio::task::spawn_blocking(move || {
+                for i in 0..80 {
+                    let val = if i % 2 == 0 {
+                        Some(format!("trakt-id-{i}"))
+                    } else {
+                        None
+                    };
+                    writer_brain
+                        .update_secret_slot("trakt", val, false)
+                        .unwrap();
+                }
+            });
+            let reader = tokio::task::spawn_blocking(move || {
+                for _ in 0..160 {
+                    let _ = reader_brain.setup_status();
+                }
+            });
+            writer.await.unwrap();
+            reader.await.unwrap();
+        })
+        .await
+        .expect("setup_status must not deadlock against concurrent secret writes");
+
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trakt_clear_withholds_in_flight_poll_without_evicting_busy_realdebrid_poll() {
+        let trakt_entered = Arc::new(tokio::sync::Notify::new());
+        let trakt_release = Arc::new(tokio::sync::Notify::new());
+        let rd_entered = Arc::new(tokio::sync::Notify::new());
+        let rd_release = Arc::new(tokio::sync::Notify::new());
+
+        let te = trakt_entered.clone();
+        let tr = trakt_release.clone();
+        let re = rd_entered.clone();
+        let rr = rd_release.clone();
+
+        let (base, server) = mock_server(
+            Router::new()
+                .route("/trakt/device/code", post(|| async { Json(device_code()) }))
+                .route(
+                    "/trakt/device/token",
+                    post(move || {
+                        let te = te.clone();
+                        let tr = tr.clone();
+                        async move {
+                            te.notify_one();
+                            tr.notified().await;
+                            Json(json!({
+                                "access_token": "stale-trakt-access",
+                                "refresh_token": "stale-trakt-refresh",
+                                "expires_in": 3600
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/rd/device/code",
+                    get(|| async {
+                        Json(json!({
+                            "device_code": "rd-private-code",
+                            "user_code": "RD-CODE",
+                            "verification_url": "https://real-debrid.com/device",
+                            "expires_in": 600,
+                            "interval": 5
+                        }))
+                    }),
+                )
+                .route(
+                    "/rd/device/credentials",
+                    get(move || {
+                        let re = re.clone();
+                        let rr = rr.clone();
+                        async move {
+                            re.notify_one();
+                            rr.notified().await;
+                            Json(json!({
+                                "client_id": "rd-client-id",
+                                "client_secret": "rd-client-secret"
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/rd/token",
+                    post(|| async {
+                        Json(json!({
+                            "access_token": "rd-access-token"
+                        }))
+                    }),
+                ),
+        )
+        .await;
+
+        let dir =
+            std::env::temp_dir().join(format!("velvet-trakt-rd-race-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let mut brain = BrainState::new(cfg, SecretConfig::default()).await.unwrap();
+        brain.device_auth.trakt = format!("{base}/trakt");
+        brain.device_auth.realdebrid = format!("{base}/rd");
+        let brain = Arc::new(brain);
+
+        let trakt_started = brain
+            .start_device_auth(
+                "trakt",
+                DeviceAuthStartRequest {
+                    client_id: Some("trakt-app-id".into()),
+                    client_secret: Some("trakt-app-secret".into()),
+                },
+            )
+            .await
+            .unwrap();
+        let rd_started = brain
+            .start_device_auth("realdebrid", DeviceAuthStartRequest::default())
+            .await
+            .unwrap();
+        allow_poll(&brain.device_auth, &trakt_started.session_id).await;
+        allow_poll(&brain.device_auth, &rd_started.session_id).await;
+
+        let b1 = brain.clone();
+        let ts_id = trakt_started.session_id.clone();
+        let trakt_poll = tokio::spawn(async move { b1.poll_device_auth("trakt", &ts_id).await });
+
+        let b2 = brain.clone();
+        let rs_id = rd_started.session_id.clone();
+        let rd_poll = tokio::spawn(async move { b2.poll_device_auth("realdebrid", &rs_id).await });
+
+        trakt_entered.notified().await;
+        rd_entered.notified().await;
+
+        // While BOTH polls hold their session locks, sign out / clear Trakt.
+        brain.clear_trakt_session(true).unwrap();
+
+        trakt_release.notify_one();
+        rd_release.notify_one();
+
+        let trakt_res = trakt_poll.await.unwrap().unwrap();
+        assert_eq!(
+            trakt_res.status,
+            DeviceAuthStatus::Expired,
+            "cleared Trakt poll must not return Authorized"
+        );
+        // Re-polling must also not return a stale Authorized receipt.
+        let trakt_repoll = brain
+            .poll_device_auth("trakt", &trakt_started.session_id)
+            .await
+            .unwrap();
+        assert_eq!(trakt_repoll.status, DeviceAuthStatus::Expired);
+
+        let rd_res = rd_poll.await.unwrap().unwrap();
+        assert_eq!(
+            rd_res.status,
+            DeviceAuthStatus::Authorized,
+            "busy Real-Debrid session must survive Trakt clear"
+        );
+        {
+            let secrets = brain.secrets.read().unwrap();
+            assert!(secret_for_slot("trakt_access_token", &secrets).is_none());
+            assert_eq!(
+                secret_for_slot("realdebrid", &secrets),
+                Some("rd-access-token")
+            );
+        }
+
+        server.abort();
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trakt_approval_persists_and_records_receipt_when_account_lookup_stalls_and_poll_drops()
+    {
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_srv = token_hits.clone();
+        let settings_entered = Arc::new(tokio::sync::Notify::new());
+        let settings_entered_srv = settings_entered.clone();
+        let settings_release = Arc::new(tokio::sync::Notify::new());
+        let settings_release_srv = settings_release.clone();
+
+        let (base, server) = mock_server(
+            Router::new()
+                .route("/oauth/device/code", post(|| async { Json(device_code()) }))
+                .route(
+                    "/oauth/device/token",
+                    post(move || {
+                        let hits = token_hits_srv.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                            Json(json!({
+                                "access_token": "trakt-approved-once",
+                                "refresh_token": "trakt-refresh-once",
+                                "expires_in": 7200
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/users/settings",
+                    get(move || {
+                        let entered = settings_entered_srv.clone();
+                        let release = settings_release_srv.clone();
+                        async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            Json(json!({
+                                "user": { "username": "delayeduser" }
+                            }))
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("velvet-trakt-stall-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let mut brain = BrainState::new(cfg, SecretConfig::default()).await.unwrap();
+        brain.device_auth.trakt = format!("{base}/oauth");
+        let brain = Arc::new(brain);
+
+        let started = brain
+            .start_device_auth(
+                "trakt",
+                DeviceAuthStartRequest {
+                    client_id: Some("trakt-app-id".into()),
+                    client_secret: Some("trakt-app-secret".into()),
+                },
+            )
+            .await
+            .unwrap();
+        allow_poll(&brain.device_auth, &started.session_id).await;
+
+        let b1 = brain.clone();
+        let sid = started.session_id.clone();
+        let poll_handle = tokio::spawn(async move { b1.poll_device_auth("trakt", &sid).await });
+
+        // Wait until optional /users/settings begins (which runs AFTER persistence + receipt).
+        settings_entered.notified().await;
+        // Simulate a client disconnecting / dropping the in-flight poll request.
+        poll_handle.abort();
+        let _ = poll_handle.await;
+
+        // Re-polling must return Authorized immediately from the receipt without re-hitting /oauth/device/token.
+        let repoll = brain
+            .poll_device_auth("trakt", &started.session_id)
+            .await
+            .unwrap();
+        assert_eq!(repoll.status, DeviceAuthStatus::Authorized);
+        assert_eq!(token_hits.load(Ordering::Relaxed), 1);
+        {
+            let secrets = brain.secrets.read().unwrap();
+            assert_eq!(
+                secret_for_slot("trakt_access_token", &secrets),
+                Some("trakt-approved-once")
+            );
+        }
+
+        settings_release.notify_one();
+        server.abort();
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trakt_oauth_refresh_preserves_plugin_generations_caches_and_dedups_forced_refresh() {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refreshes_srv = refreshes.clone();
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/token",
+            post(move || {
+                let refreshes_srv = refreshes_srv.clone();
+                async move {
+                    let n = refreshes_srv.fetch_add(1, Ordering::Relaxed) + 1;
+                    Json(json!({
+                        "access_token": format!("trakt-access-{n}"),
+                        "refresh_token": format!("trakt-refresh-{n}"),
+                        "expires_in": 86400
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("velvet-trakt-gen-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let mut secrets = SecretConfig {
+            trakt_client_id: Some("trakt-app-id".into()),
+            ..Default::default()
+        };
+        secrets
+            .extra_slots
+            .insert("trakt_client_secret".into(), "trakt-app-secret".into());
+        secrets
+            .extra_slots
+            .insert("trakt_access_token".into(), "trakt-access-0".into());
+        secrets
+            .extra_slots
+            .insert("trakt_refresh_token".into(), "trakt-refresh-0".into());
+        secrets.extra_slots.insert(
+            "trakt_expires_at".into(),
+            (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339(),
+        );
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain.device_auth.trakt = format!("{base}/oauth");
+        let brain = Arc::new(brain);
+
+        let prov_gen_before = brain.plugins.provider_generation();
+        let cred_gen_before = brain.plugins.credential_generation();
+
+        // Proactive refresh rotates token without bumping plugin generations (so concurrent debrid resolves stay live).
+        let (cid, tok) = brain.refresh_trakt_token_if_needed(None).await.unwrap();
+        assert_eq!(cid, "trakt-app-id");
+        assert_eq!(tok, "trakt-access-1");
+        assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+        assert_eq!(brain.plugins.provider_generation(), prov_gen_before);
+        assert_eq!(brain.plugins.credential_generation(), cred_gen_before);
+
+        // Forced refresh for the already-rotated old token returns the new token without rotating a second time.
+        let (cid2, tok2) = brain
+            .refresh_trakt_token_if_needed(Some("trakt-access-0"))
+            .await
+            .unwrap();
+        assert_eq!(cid2, "trakt-app-id");
+        assert_eq!(tok2, "trakt-access-1");
+        assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+
+        server.abort();
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trakt_startup_refresher_refreshes_expired_token_immediately() {
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/token",
+            post(|| async {
+                Json(json!({
+                    "access_token": "trakt-startup-refreshed",
+                    "refresh_token": "trakt-startup-refresh-2",
+                    "expires_in": 86400
+                }))
+            }),
+        ))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("velvet-trakt-boot-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let mut secrets = SecretConfig {
+            trakt_client_id: Some("trakt-app-id".into()),
+            ..Default::default()
+        };
+        secrets
+            .extra_slots
+            .insert("trakt_client_secret".into(), "trakt-app-secret".into());
+        secrets
+            .extra_slots
+            .insert("trakt_access_token".into(), "trakt-expired-on-boot".into());
+        secrets
+            .extra_slots
+            .insert("trakt_refresh_token".into(), "trakt-refresh-boot".into());
+        secrets.extra_slots.insert(
+            "trakt_expires_at".into(),
+            (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339(),
+        );
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain.device_auth.trakt = format!("{base}/oauth");
+        let brain = Arc::new(brain);
+
+        let handle = brain.spawn_trakt_token_refresher();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let current = {
+                    let s = brain.secrets.read().unwrap();
+                    secret_for_slot("trakt_access_token", &s).map(str::to_string)
+                };
+                if current.as_deref() == Some("trakt-startup-refreshed") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("startup refresher should rotate an already-expired Trakt token before sleeping");
+
+        handle.abort();
+        server.abort();
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trakt_refresh_commits_once_even_when_waiter_drops_after_request_starts() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let entered_srv = entered.clone();
+        let release_srv = release.clone();
+        let hits_srv = hits.clone();
+
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/token",
+            post(move || {
+                let entered_srv = entered_srv.clone();
+                let release_srv = release_srv.clone();
+                let hits_srv = hits_srv.clone();
+                async move {
+                    hits_srv.fetch_add(1, Ordering::Relaxed);
+                    entered_srv.notify_one();
+                    release_srv.notified().await;
+                    Json(json!({
+                        "access_token": "trakt-rotated-detached",
+                        "refresh_token": "trakt-refresh-detached",
+                        "expires_in": 86400
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let dir =
+            std::env::temp_dir().join(format!("velvet-trakt-detach-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let mut secrets = SecretConfig {
+            trakt_client_id: Some("trakt-app-id".into()),
+            ..Default::default()
+        };
+        secrets
+            .extra_slots
+            .insert("trakt_client_secret".into(), "trakt-app-secret".into());
+        secrets
+            .extra_slots
+            .insert("trakt_access_token".into(), "trakt-access-initial".into());
+        secrets
+            .extra_slots
+            .insert("trakt_refresh_token".into(), "trakt-refresh-initial".into());
+        secrets.extra_slots.insert(
+            "trakt_expires_at".into(),
+            (chrono::Utc::now() + chrono::Duration::hours(12)).to_rfc3339(),
+        );
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain.device_auth.trakt = format!("{base}/oauth");
+        let brain = Arc::new(brain);
+
+        let prov_gen_before = brain.plugins.provider_generation();
+        let cred_gen_before = brain.plugins.credential_generation();
+
+        // Waiter 1 triggers a forced 401 rotation, then is cancelled/dropped mid-POST
+        // (matching doctor's 7s timeout or a dropped validate HTTP request).
+        let b1 = brain.clone();
+        let waiter1 = tokio::spawn(async move {
+            b1.refresh_trakt_token_if_needed(Some("trakt-access-initial"))
+                .await
+        });
+        entered.notified().await;
+        waiter1.abort();
+        let _ = waiter1.await;
+
+        // Waiter 2 arrives while the detached rotation still owns the lock; it must wait
+        // for the in-flight commit and return the committed token without a second POST.
+        let b2 = brain.clone();
+        let waiter2 = tokio::spawn(async move {
+            b2.refresh_trakt_token_if_needed(Some("trakt-access-initial"))
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "second waiter must not start a duplicate rotation while lock is owned"
+        );
+
+        release.notify_one();
+        let (cid, tok) = tokio::time::timeout(Duration::from_secs(3), waiter2)
+            .await
+            .expect("detached rotation should finish and release lock")
+            .unwrap()
+            .expect("rotated credentials should be returned");
+        assert_eq!(cid, "trakt-app-id");
+        assert_eq!(tok, "trakt-rotated-detached");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(brain.plugins.provider_generation(), prov_gen_before);
+        assert_eq!(brain.plugins.credential_generation(), cred_gen_before);
+        {
+            let secrets = brain.secrets.read().unwrap();
+            assert_eq!(
+                secret_for_slot("trakt_access_token", &secrets),
+                Some("trakt-rotated-detached")
+            );
+            assert_eq!(
+                secret_for_slot("trakt_refresh_token", &secrets),
+                Some("trakt-refresh-detached")
+            );
+        }
+
+        server.abort();
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

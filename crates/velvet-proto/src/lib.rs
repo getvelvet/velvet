@@ -1140,6 +1140,23 @@ pub struct ApiErrorBody {
     pub hint: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAccountInfo {
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vip: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderSlotStatus {
     pub slot: String,
@@ -1147,6 +1164,8 @@ pub struct ProviderSlotStatus {
     pub label: String,
     pub role: String,
     pub status: ProviderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<ProviderAccountInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1592,6 +1611,12 @@ pub struct SetupSlotInfo {
     pub auth_mode: String,
     pub docs_url: String,
     pub configured: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_credentials_configured: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<ProviderAccountInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1634,6 +1659,8 @@ pub struct SetupSecretUpdateRequest {
     #[serde(default)]
     pub clear: bool,
     #[serde(default)]
+    pub session_only: bool,
+    #[serde(default)]
     pub validate: bool,
     #[serde(default = "default_persist")]
     pub persist: bool,
@@ -1668,6 +1695,8 @@ pub struct SetupValidateResponse {
     pub slot: String,
     pub valid: bool,
     pub status: ProviderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<ProviderAccountInfo>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -1703,6 +1732,8 @@ pub enum DeviceAuthStatus {
 pub struct DeviceAuthPollResponse {
     pub status: DeviceAuthStatus,
     pub retry_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<ProviderAccountInfo>,
 }
 
 #[derive(Serialize, Deserialize)]

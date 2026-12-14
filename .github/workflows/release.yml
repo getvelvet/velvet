@@ -35,6 +35,8 @@
 #                      WINDOWS_TIMESTAMP_URL (RFC 3161 TSA override)
 #   Homebrew tap auto-bump (stable published tags only):
 #     Secret: HOMEBREW_TAP_TOKEN (fine-grained PAT for getvelvet/homebrew-tap)
+#   Scoop bucket auto-bump (stable published tags only):
+#     Secret: SCOOP_BUCKET_TOKEN (fine-grained PAT for getvelvet/scoop-bucket)
 #
 # Android signing (repository secrets + optional cert pin variable):
 #   ANDROID_KEYSTORE_BASE64    base64 of a PKCS12 (.p12) or JKS (.jks) keystore
@@ -1571,10 +1573,10 @@ jobs:
           ipk="client-tv/webos/dist/tv.getvelvet_${WEBOS_VERSION}_all.ipk"
           test -s "$ipk" || { echo "::error::missing packed LG webOS .ipk: $ipk"; exit 1; }
           cp "$ipk" dist/release/velvet-webos.ipk
-          # Gate all three license files and non-inspectable production manifest inside the webOS IPK.
-          python3 -I - dist/release/velvet-webos.ipk <<'PY'
-          import io, json, subprocess, sys, tarfile
-          ipk = sys.argv[1]
+          # Gate all three license files, non-inspectable production manifest, and version parity inside the webOS IPK.
+          python3 -I - dist/release/velvet-webos.ipk "$WEBOS_VERSION" <<'PY'
+          import io, json, re, subprocess, sys, tarfile
+          ipk, expected_version = sys.argv[1], sys.argv[2]
           data_tgz = subprocess.check_output(["ar", "p", ipk, "data.tar.gz"])
           base = "usr/palm/applications/tv.getvelvet"
           with tarfile.open(fileobj=io.BytesIO(data_tgz), mode="r:gz") as tf:
@@ -1589,6 +1591,15 @@ jobs:
               appinfo = json.loads(tf.extractfile(members[appinfo_key]).read().decode("utf-8"))
               if appinfo.get("inspectable") is not False:
                   raise SystemExit(f"::error::expected inspectable=false in {ipk}, got {appinfo.get('inspectable')!r}")
+              if appinfo.get("version") != expected_version:
+                  raise SystemExit(f"::error::expected appinfo.json version={expected_version!r} in {ipk}, got {appinfo.get('version')!r}")
+              app_js_key = f"{base}/js/app.js"
+              if app_js_key not in members:
+                  raise SystemExit(f"::error::missing js/app.js in {ipk}")
+              app_js = tf.extractfile(members[app_js_key]).read().decode("utf-8")
+              app_versions = re.findall(r'(?m)^[ \t]*var APP_VERSION = "([^"]+)";$', app_js)
+              if app_versions != [expected_version]:
+                  raise SystemExit(f"::error::expected js/app.js APP_VERSION={[expected_version]!r} in {ipk}, got {app_versions!r}")
           PY
           ls -lh dist/release/velvet-webos.ipk
 
@@ -2261,11 +2272,13 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Checkout the running workflow SHA so manual re-publication of older tags always
+      # runs the helper script matching this workflow's CLI flags and downgrade semantics.
       - name: Checkout velvet source
         if: steps.gate.outputs.enabled == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.meta.outputs.ref }}
+          ref: ${{ github.sha }}
           path: src
           persist-credentials: false
 
@@ -2326,10 +2339,11 @@ jobs:
             --out out \
             --repo "$GITHUB_REPOSITORY" \
             --targets homebrew \
-            --verify-no-downgrade tap/Formula/velvet.rb
+            --verify-no-downgrade tap/Formula/velvet.rb \
+            --downgrade-exit-code 10
           gen_rc=$?
           set -e
-          if [[ "$gen_rc" -eq 2 ]]; then
+          if [[ "$gen_rc" -eq 10 ]]; then
             echo "::notice::Skipping Homebrew tap bump: $TAG is older than existing tap/Formula/velvet.rb."
             exit 0
           elif [[ "$gen_rc" -ne 0 ]]; then
@@ -2348,5 +2362,125 @@ jobs:
           git config user.name "velvet-release-bot[bot]"
           git config user.email "velvet-release-bot[bot]@users.noreply.github.com"
           git add Formula/velvet.rb
+          git commit -m "velvet $VERSION"
+          git push
+
+  # Optional Scoop bucket auto-bump for stable published releases only.
+  # Stays cleanly dormant until secrets.SCOOP_BUCKET_TOKEN is configured (and both
+  # velvet + scoop-bucket are public so Scoop can fetch the Windows release zip).
+  scoop-bucket:
+    name: Bump Scoop bucket
+    needs: [meta, release]
+    if: >-
+      always()
+      && needs.meta.result == 'success'
+      && needs.release.result == 'success'
+      && needs.meta.outputs.publish == 'true'
+      && needs.meta.outputs.prerelease == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    concurrency:
+      group: scoop-bucket
+      cancel-in-progress: false
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Check SCOOP_BUCKET_TOKEN
+        id: gate
+        shell: bash
+        env:
+          BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        run: |
+          if [[ -n "$BUCKET_TOKEN" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::SCOOP_BUCKET_TOKEN is not configured; skipping Scoop bucket bump."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Checkout the running workflow SHA so manual re-publication of older tags always
+      # runs the helper script matching this workflow's CLI flags and downgrade semantics.
+      - name: Checkout velvet source
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          path: src
+          persist-credentials: false
+
+      - name: Checkout Scoop bucket
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: getvelvet/scoop-bucket
+          token: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          path: bucket
+
+      - name: Download Windows zip, verify SHA-256, and update bucket/velvet.json
+        if: steps.gate.outputs.enabled == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dl out
+          win_zip="velvet-brain-x86_64-pc-windows-msvc.zip"
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir dl \
+            --pattern 'SHA256SUMS.txt' \
+            --pattern "$win_zip"
+          test -s "dl/$win_zip" || { echo "::error::missing downloaded zip dl/$win_zip"; exit 1; }
+          python3 -I - dl/SHA256SUMS.txt dl/SCOOP_SUMS.txt "$win_zip" <<'PY'
+          import pathlib, sys
+          src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+          want = sys.argv[3]
+          rows = []
+          for line in src:
+              parts = line.split()
+              if len(parts) == 2 and parts[1].lstrip("*") == want:
+                  rows.append(f"{parts[0]}  {want}")
+          if len(rows) != 1:
+              raise SystemExit(f"::error::SHA256SUMS.txt missing or duplicate Windows zip: {want}")
+          pathlib.Path(sys.argv[2]).write_text(rows[0] + "\n", encoding="utf-8")
+          PY
+          (cd dl && sha256sum --check --strict SCOOP_SUMS.txt)
+          set +e
+          python3 -I src/packaging/generate-manifests.py \
+            --tag "$TAG" \
+            --checksums dl/SHA256SUMS.txt \
+            --out out \
+            --repo "$GITHUB_REPOSITORY" \
+            --targets scoop \
+            --verify-no-downgrade bucket/bucket/velvet.json \
+            --downgrade-exit-code 10
+          gen_rc=$?
+          set -e
+          if [[ "$gen_rc" -eq 10 ]]; then
+            echo "::notice::Skipping Scoop bucket bump: $TAG is older than existing bucket/bucket/velvet.json."
+            exit 0
+          elif [[ "$gen_rc" -ne 0 ]]; then
+            exit "$gen_rc"
+          fi
+          python3 -I - out/scoop/bucket/velvet.json "$VERSION" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert data["version"] == sys.argv[2], data
+          h = data["architecture"]["64bit"]["hash"]
+          assert len(h) == 64 and all(c in "0123456789abcdef" for c in h), h
+          PY
+          mkdir -p bucket/bucket
+          cp out/scoop/bucket/velvet.json bucket/bucket/velvet.json
+          cd bucket
+          if git diff --quiet -- bucket/velvet.json && [[ -n "$(git ls-files -- bucket/velvet.json)" ]]; then
+            echo "bucket/velvet.json already up to date for $TAG."
+            exit 0
+          fi
+          git config user.name "velvet-release-bot[bot]"
+          git config user.email "velvet-release-bot[bot]@users.noreply.github.com"
+          git add bucket/velvet.json
           git commit -m "velvet $VERSION"
           git push
