@@ -17,17 +17,17 @@ pub struct TitleParentalEvidence {
 
 // Provider placeholders must not hide an actual certification in another
 // source. Other unknown labels are left to the brain's rating policy.
-fn certification(raw: Option<String>) -> Option<String> {
-    raw.filter(|s| {
-        !matches!(
-            s.trim().to_ascii_uppercase().as_str(),
-            "" | "NR" | "NOT RATED" | "UNRATED" | "N/A" | "APPROVED" | "PASSED"
-        )
-    })
+pub fn is_placeholder_certification(raw: &str) -> bool {
+    let upper = raw.trim().to_ascii_uppercase();
+    let label = upper.rsplit(':').next().unwrap_or_default().trim();
+    matches!(
+        label.strip_prefix("RATED ").unwrap_or(label).trim(),
+        "" | "NR" | "NOT RATED" | "UNRATED" | "N/A" | "APPROVED" | "PASSED"
+    )
 }
 
 fn record_certification(out: &mut TitleParentalEvidence, raw: Option<String>) {
-    if let Some(cert) = certification(raw) {
+    if let Some(cert) = raw.filter(|s| !is_placeholder_certification(s)) {
         if out.certification.is_none() {
             out.certification = Some(cert.clone());
         }
@@ -43,7 +43,10 @@ fn record_certification(out: &mut TitleParentalEvidence, raw: Option<String>) {
 
 fn title_and_unit(id: &str) -> (&str, Option<i64>, Option<i64>) {
     if let Some((prefix, rest)) = id.split_once(':')
-        && matches!(prefix, "series" | "anime" | "tv" | "show")
+        && matches!(
+            prefix,
+            "series" | "anime" | "tv" | "show" | "work" | "al" | "anilist" | "imdb"
+        )
         && let Some((raw, unit)) = rest.split_once(':')
         && let Some((s, e)) = unit.split_once(':')
         && let (Ok(season), Ok(episode)) = (s.parse::<u16>(), e.parse::<u32>())
@@ -287,9 +290,30 @@ impl VelvetDb {
         // Separate branches preserve the index probe on each identity.
         let mut sql = format!(
             "WITH q(n,wid,tmdb,movie,imdb,file,uid,item,s,e) AS (VALUES {})
-            SELECT q.n,0,NULL,NULL,w.certification FROM q JOIN works w ON w.work_id=q.wid",
+            SELECT q.n,0,NULL,NULL,w.certification,NULL FROM q JOIN works w ON w.work_id=q.wid",
             values_clause(output.len(), 10)
         );
+        if only.is_none() {
+            // A newly mapped work need not have a rating of its own. Probe
+            // the catalog primary key for each confirmed whole-title alias.
+            sql.push_str(
+                " UNION ALL
+                SELECT q.n,0,NULL,NULL,json_extract(c.payload,'$.certification'),NULL
+                FROM q JOIN entity_aliases a ON a.work_id=q.wid
+                JOIN (SELECT 'tmdb' AS ns,'movie' AS kind,'movie:' AS prefix
+                      UNION ALL SELECT 'tmdb','tv','series:'
+                      UNION ALL SELECT 'tmdb','tv','anime:'
+                      UNION ALL SELECT 'tmdb','tv','tv:'
+                      UNION ALL SELECT 'tmdb','tv','show:'
+                      UNION ALL SELECT 'anilist','anime','al:'
+                      UNION ALL SELECT 'anilist','anime','anilist:'
+                      UNION ALL SELECT 'imdb','movie','imdb:'
+                      UNION ALL SELECT 'imdb','tv','imdb:') p
+                  ON p.ns=a.namespace AND p.kind=a.entity_kind
+                JOIN catalog_items c ON c.id=p.prefix || a.external_id
+                WHERE a.state='confirmed' AND a.span_json IS NULL",
+            );
+        }
         for (table, units, fk, source, columns, matches) in [
             (
                 "local_files",
@@ -310,7 +334,9 @@ impl VelvetDb {
                 "adapter_item_units",
                 "item_uid",
                 "JOIN adapter_scopes a ON a.adapter_id=i.adapter_id AND a.status='ok'",
-                "2,i.adapter_id,i.library_keys_json",
+                "CASE WHEN q.s IS NOT NULL AND i.parent_upstream_id IS NULL AND NOT EXISTS
+                    (SELECT 1 FROM adapter_item_units u WHERE u.item_uid=i.item_uid)
+                    THEN 3 ELSE 2 END,i.adapter_id,i.library_keys_json",
                 &[
                     "i.item_uid=q.item",
                     "i.work_id=q.wid",
@@ -322,13 +348,21 @@ impl VelvetDb {
             if only.is_some_and(|filter| filter != table) {
                 continue;
             }
+            // Series metadata contributes a rating, never evidence that this
+            // particular episode is available in the series' library.
+            let series = if table == "adapter_items" {
+                " OR (i.media_kind IN ('series','anime') AND i.parent_upstream_id IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM adapter_item_units u WHERE u.item_uid=i.item_uid))"
+            } else {
+                ""
+            };
             for condition in matches {
                 sql.push_str(&format!(" UNION ALL
-                    SELECT q.n,{columns},COALESCE(NULLIF(TRIM(i.certification),''),w.certification)
+                    SELECT q.n,{columns},i.certification,w.certification
                     FROM q JOIN {table} i ON {condition} {source}
                     LEFT JOIN works w ON w.work_id=i.work_id
                     WHERE i.missing_since IS NULL AND (q.s IS NULL OR EXISTS (
-                        SELECT 1 FROM {units} u WHERE u.{fk}=i.{fk} AND u.season=q.s AND u.episode=q.e))"));
+                        SELECT 1 FROM {units} u WHERE u.{fk}=i.{fk} AND u.season=q.s AND u.episode=q.e){series})"));
             }
         }
         sql.push_str(" ORDER BY 1,2,3,5 DESC");
@@ -337,6 +371,7 @@ impl VelvetDb {
             let out = &mut output[row.get::<i64>(0)? as usize];
             if only.is_none() || row.get::<i64>(1)? != 0 {
                 record_certification(out, row.get(4)?);
+                record_certification(out, row.get(5)?);
             }
             match row.get::<i64>(1)? {
                 1 => out.local_libraries.push(row.get(2)?),

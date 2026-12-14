@@ -39,7 +39,7 @@ pub use works::{
     ConnectionMembers, EpisodeHint, FranchiseSpine, IdentityMatch, IdentityQuery, LEGACY_NAMESPACE,
     MAX_RECALL_HOPS, MAX_SPINE_WORKS, MatchTier, NextUnit, NextUnitPolicy, RecallHits, RecallVia,
     RecallWork, ReconcileReport, Resolution, ResolvedWork, ResumePoint, SpineEntry,
-    TitleParentalEvidence, WorkSearchHit, choose_alias,
+    TitleParentalEvidence, WorkSearchHit, choose_alias, is_placeholder_certification,
 };
 
 const CONTINUE_RAIL_LIMIT: usize = 24;
@@ -3402,10 +3402,37 @@ impl VelvetDb {
         page: u32,
         page_size: usize,
     ) -> Result<(Vec<MediaItem>, bool)> {
-        if page_size == 0 || !matches!(section, "movies" | "tv" | "anime") {
+        self.history_page(section, page, page_size, false, |batch| {
+            std::future::ready(Ok(batch))
+        })
+        .await
+    }
+
+    /// Keep one stable history snapshot while applying viewer eligibility
+    /// to bounded batches. The mixed section is used by Wrestling.
+    pub async fn history_items_by_batch<Fut: Future<Output = Result<Vec<MediaItem>>>>(
+        &self,
+        section: &str,
+        page: u32,
+        page_size: usize,
+        filter: impl FnMut(Vec<MediaItem>) -> Fut,
+    ) -> Result<(Vec<MediaItem>, bool)> {
+        self.history_page(section, page, page_size, true, filter)
+            .await
+    }
+
+    async fn history_page<Fut: Future<Output = Result<Vec<MediaItem>>>>(
+        &self,
+        section: &str,
+        page: u32,
+        page_size: usize,
+        filtered: bool,
+        mut filter: impl FnMut(Vec<MediaItem>) -> Fut,
+    ) -> Result<(Vec<MediaItem>, bool)> {
+        if page_size == 0 || !matches!(section, "movies" | "tv" | "anime" | "mixed") {
             return Ok((Vec::new(), false));
         }
-        let filter_movies = Some(section == "movies");
+        let filter_movies = (section != "mixed").then_some(section == "movies");
         let groups = self
             .snapshot_qualifying_history_groups(filter_movies)
             .await?;
@@ -3417,7 +3444,7 @@ impl VelvetDb {
 
         // Fast path for movies: section membership is already exact in memory,
         // so we only fetch catalog rows for the single requested page (+1 tie window).
-        if section == "movies" {
+        if section == "movies" && !filtered {
             if offset >= groups.len() {
                 return Ok((Vec::new(), false));
             }
@@ -3456,35 +3483,37 @@ impl VelvetDb {
             return Ok((page_items, has_more));
         }
 
-        // TV / Anime: walk sorted show groups in bounded batches and stop once we
+        // Walk sorted groups in bounded batches and stop once we
         // have collected `offset + page_size + 1` matching entries (plus any ties
         // at the boundary timestamp).
         const BATCH: usize = 64;
         let mut matched: Vec<MediaItem> = Vec::with_capacity(needed.min(groups.len()));
         let mut idx = 0;
         while idx < groups.len() {
-            let mut end = (idx + BATCH).min(groups.len());
-            // Keep equal-timestamp groups together in one batch for exact tie-breaking.
-            let boundary_ts = groups[end - 1].1.last_played;
-            while end < groups.len() && groups[end].1.last_played == boundary_ts {
-                end += 1;
-            }
+            let end = (idx + BATCH).min(groups.len());
             let chunk = &groups[idx..end];
             let keys: Vec<&str> = chunk.iter().map(|(k, _, _)| k.as_str()).collect();
             let payloads = self.fetch_catalog_payloads_for_keys(&keys).await?;
+            let mut batch = Vec::with_capacity(chunk.len());
             for (k, row, any_anime) in chunk {
                 let item = self.materialize_history_entry(k, row.clone(), *any_anime, &payloads);
                 let keep = match section {
+                    "movies" | "mixed" => true,
                     "anime" => item.kind != MediaKind::Movie && item_is_anime(&item),
                     "tv" => item.kind != MediaKind::Movie && !item_is_anime(&item),
                     _ => false,
                 };
                 if keep {
-                    matched.push(item);
+                    batch.push(item);
                 }
             }
+            matched.extend(filter(batch).await?);
             idx = end;
-            if matched.len() >= needed {
+            // Finish ties at the page boundary without unbounded SQL batches.
+            if matched.len() >= needed
+                && (idx == groups.len()
+                    || groups[idx].1.last_played != groups[idx - 1].1.last_played)
+            {
                 break;
             }
         }

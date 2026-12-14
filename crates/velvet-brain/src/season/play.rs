@@ -546,6 +546,10 @@ impl Seasons {
     }
 
     pub(crate) fn forget_exact(&self, viewer: &str) {
+        self.recent
+            .lock()
+            .unwrap()
+            .retain(|report| report.ctx.viewer != viewer);
         self.plays.prune_checks(|check, _| check.viewer != viewer);
         self.plays
             .exact

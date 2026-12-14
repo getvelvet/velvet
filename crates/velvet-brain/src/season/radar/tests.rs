@@ -310,6 +310,51 @@ async fn check(
 }
 
 #[tokio::test]
+async fn profile_library_selection_precedes_the_copy_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let mut roots = Vec::new();
+    let mut files = Vec::new();
+    for n in 0..5 {
+        let mut root = cfg.local_libraries[0].clone();
+        root.id = format!("library{n}");
+        root.path = dir.path().join(&root.id);
+        roots.push(LocalLibrary {
+            library_id: root.id.clone(),
+            root_path: root.path.to_string_lossy().into_owned(),
+            kind: "mixed".into(),
+            root: Some((1, n + 1)),
+            status: "online".into(),
+            sentinel_stamp: None,
+            last_scan_at: None,
+            scan_ms: None,
+        });
+        let mut file = disk(0);
+        file.file.library_id = root.id.clone();
+        file.file.file_id = format!("{:032x}", n + 1);
+        file.file.uid = format!("loc:{:016x}", n + 1);
+        file.file.revision.ino = n + 1;
+        file.facts = None;
+        files.push(file);
+        cfg.local_libraries.push(root);
+    }
+    let b = Arc::new(
+        BrainState::new_with_plugin_transport(cfg, SecretConfig::default(), Arc::new(Offline))
+            .await
+            .unwrap(),
+    );
+    b.db.apply_local_scan(&roots, &files, &[]).await.unwrap();
+    let mut p = velvet_proto::profiles::Profile::everyone();
+    p.source_policy.allowed_local_libraries = Some(vec!["library4".into()]);
+    let obs = observe_for_profile(&b, &request(0), &[0], Mode::Copy, false, &p)
+        .await
+        .unwrap();
+    assert_eq!(obs.file_count(), 1);
+    assert_eq!(obs.files[0].hint.hash, files[4].file.uid);
+    assert!(!obs.unknown);
+}
+
+#[tokio::test]
 async fn local_only_evidence_can_plan_a_play_but_never_settles_discovery() {
     let (_dir, b) = brain().await;
     let r = request(0);

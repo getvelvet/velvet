@@ -510,6 +510,7 @@ impl Seasons {
         state: &Arc<BrainState>,
         request: &StreamResolveRequest,
         context: Arc<Context>,
+        query: ResolveKey,
         detailed: bool,
         response: &mut StreamResolveResponse,
     ) -> Vec<InspectedFile> {
@@ -523,7 +524,7 @@ impl Seasons {
         };
         let result = timeout(
             wait + Duration::from_millis(45),
-            self.decide(state, request, context, wait, &response.candidates),
+            self.decide(state, request, context, query, wait, &response.candidates),
         )
         .await;
         // On contention the original ranked response is left intact.
@@ -540,6 +541,7 @@ impl Seasons {
         state: &Arc<BrainState>,
         request: &StreamResolveRequest,
         ctx: Arc<Context>,
+        query: ResolveKey,
         wait: Duration,
         candidates: &[StreamCandidate],
     ) -> Option<Decision> {
@@ -645,7 +647,7 @@ impl Seasons {
         }
         let mut decision = Decision {
             plan,
-            query: ResolveKey::from_request(request, None),
+            query,
             ctx: ctx.clone(),
             epoch,
             rows: Vec::new(),
@@ -730,6 +732,56 @@ impl Seasons {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn season_reports_follow_viewer_policy_revisions_and_invalidation() {
+        use radar::tests::{brain, request, torrent};
+        use velvet_db::viewer;
+        let (_dir, state) = brain().await;
+        let req = request(2);
+        let mut profile = velvet_proto::profiles::Profile::everyone();
+        profile.id = "profile:junior".into();
+        profile.policy_rev = 7;
+        viewer::scope(profile.id.clone(), async {
+            state
+                .content_profiles
+                .write()
+                .unwrap()
+                .insert(profile.id.clone(), profile.clone());
+            let (mut response, ctx) = crate::radar::play::tests::rank(
+                &state,
+                &req,
+                vec![torrent(2, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")],
+            )
+            .await;
+            let mut key = ResolveKey::from_request(&req, Some(40));
+            key.policy_rev = profile.policy_rev;
+            Decision {
+                query: key.season_query(),
+                ctx: ctx.unwrap(),
+                plan: Target::load(&state, &req).await.unwrap().summary(),
+                epoch: ChoiceEpoch::default(),
+                generation: state.plugins.provider_generation(),
+                rows: vec![],
+                sources: vec![],
+            }
+            .publish(&state.seasons, &mut response);
+            assert!(state.cached_season_plan(&req).await.is_some());
+            state.seasons.forget_exact("profile:other");
+            assert_eq!(state.recent_season_plans().await.len(), 1);
+            profile.policy_rev += 1;
+            state
+                .content_profiles
+                .write()
+                .unwrap()
+                .insert(profile.id.clone(), profile.clone());
+            assert!(state.cached_season_plan(&req).await.is_none());
+            assert!(state.recent_season_plans().await.is_empty());
+            state.seasons.forget_exact(&profile.id);
+            assert!(state.seasons.recent.lock().unwrap().is_empty());
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn exact_run_requires_consistent_measurements_and_an_accepted_file_selector() {

@@ -88,6 +88,15 @@ impl ResolveKey {
         }
     }
 
+    /// Season reports omit the bitrate cap but retain the policy that ranked
+    /// the sources, even if the viewer is edited during inspection.
+    pub(crate) fn season_query(&self) -> Self {
+        Self {
+            screen_bitrate_mbps: None,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn affected_by(
         &self,
         changes: &velvet_db::radar::InventoryChanges,

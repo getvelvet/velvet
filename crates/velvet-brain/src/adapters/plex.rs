@@ -698,12 +698,12 @@ pub(super) async fn crawl(
                                 .library_keys
                                 .push(section_key.clone());
                         }
-                        if raw_items[existing_idx].certification.is_none() {
-                            raw_items[existing_idx].certification = item
-                                .content_rating
+                        super::merge_certification(
+                            &mut raw_items[existing_idx].certification,
+                            item.content_rating
                                 .as_deref()
-                                .and_then(sanitize_certification);
-                        }
+                                .and_then(sanitize_certification),
+                        );
                         continue;
                     }
                     if let Some(raw) =
@@ -743,13 +743,13 @@ pub(super) async fn crawl(
                                 .library_keys
                                 .push(section_key.clone());
                         }
-                        if raw_items[existing_idx].certification.is_none() {
-                            raw_items[existing_idx].certification = ep
-                                .content_rating
+                        super::merge_certification(
+                            &mut raw_items[existing_idx].certification,
+                            ep.content_rating
                                 .as_deref()
                                 .and_then(sanitize_certification)
-                                .or_else(|| parent.and_then(|s| s.content_rating.clone()));
-                        }
+                                .or_else(|| parent.and_then(|s| s.content_rating.clone())),
+                        );
                         continue;
                     }
                     if let Some(raw) =

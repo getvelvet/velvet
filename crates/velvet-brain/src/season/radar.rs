@@ -372,7 +372,7 @@ pub(crate) async fn observe(
     units: &[u16],
     mode: Mode,
 ) -> Result<Observation> {
-    collect(state, request, units, mode, true).await
+    collect(state, request, units, mode, true, None).await
 }
 
 /// Read the local and media-server indexes only. The next full pass must
@@ -383,7 +383,29 @@ pub(crate) async fn observe_local(
     units: &[u16],
     mode: Mode,
 ) -> Result<Observation> {
-    collect(state, request, units, mode, false).await
+    collect(state, request, units, mode, false, None).await
+}
+
+/// A restricted observation is never inserted into the shared cache.
+pub(crate) async fn observe_for_profile(
+    state: &Arc<BrainState>,
+    request: &StreamResolveRequest,
+    units: &[u16],
+    mode: Mode,
+    include_providers: bool,
+    profile: &velvet_proto::profiles::Profile,
+) -> Result<Observation> {
+    let mut observation = collect(
+        state,
+        request,
+        units,
+        mode,
+        include_providers,
+        Some(profile),
+    )
+    .await?;
+    observation.restrict_to(state, profile).await?;
+    Ok(observation)
 }
 
 async fn collect(
@@ -392,6 +414,7 @@ async fn collect(
     units: &[u16],
     mode: Mode,
     include_providers: bool,
+    profile: Option<&velvet_proto::profiles::Profile>,
 ) -> Result<Observation> {
     ensure!(
         !units.is_empty()
@@ -473,7 +496,7 @@ async fn collect(
         deferred: !include_providers,
         lost: Default::default(),
     };
-    library::gather(state, &mut observation, target.as_ref()).await?;
+    library::gather(state, &mut observation, target.as_ref(), profile).await?;
     if include_providers {
         providers::gather(state, &mut observation, target.as_ref()).await?;
     }

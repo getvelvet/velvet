@@ -1897,6 +1897,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parental_episode_includes_series_metadata_but_only_its_own_backing() -> Result<()> {
+        let (db, _dir) = test_db("adapter-parental-series").await;
+        let mut show = update(1, "Show", None, &[], &[]);
+        show.item.certification = Some("TV-PG".into());
+        show.item.library_keys = vec!["series".into()];
+        let mut first = update(2, "First", None, &[(1, 1)], &[]);
+        first.item.tmdb_id = show.item.tmdb_id;
+        first.item.certification = Some("G".into());
+        first.item.library_keys = vec!["children".into()];
+        let mut sibling = update(3, "Sibling", None, &[(1, 2)], &[]);
+        sibling.item.tmdb_id = show.item.tmdb_id;
+        sibling.item.certification = Some("TV-14".into());
+        sibling.item.library_keys = vec!["adults".into()];
+        publish(&db, &[show, first, sibling], true).await?;
+        let episode = db
+            .resolve_title_parental_evidence("series:1001:1:1", None)
+            .await?;
+        assert_eq!(episode.certifications, ["G", "TV-PG"]);
+        assert_eq!(episode.adapter_libraries, ["jf", "jf/children"]);
+        let missing = db
+            .resolve_title_parental_evidence("series:1001:2:1", None)
+            .await?;
+        assert_eq!(missing.certifications, ["TV-PG"]);
+        assert!(missing.adapter_libraries.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn parental_evidence_tracks_membership_and_certification_only_changes() -> Result<()> {
         let (db, _dir) = test_db("adapter-parental").await;
         let mut item = update(4, "Show", None, &[(1, 2)], &[]);

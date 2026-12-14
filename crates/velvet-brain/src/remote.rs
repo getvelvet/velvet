@@ -1211,15 +1211,23 @@ impl crate::BrainState {
         let RemoteEvent::PlayMedia {
             target_device_id,
             media_id,
+            season,
+            episode,
             stream_id,
             ..
         } = event
         else {
             return false;
         };
-        self.check_playback(Some(target_device_id), media_id, stream_id.as_deref())
-            .await
-            .is_ok()
+        self.check_playback(
+            Some(target_device_id),
+            media_id,
+            *season,
+            *episode,
+            stream_id.as_deref(),
+        )
+        .await
+        .is_ok()
     }
 }
 

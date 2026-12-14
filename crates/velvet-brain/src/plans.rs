@@ -696,13 +696,15 @@ async fn allowed_plan(
     let stream = source
         .as_deref()
         .or_else(|| record.request.media.as_ref()?.stream_id.as_deref());
-    for id in record
-        .media_id
-        .as_deref()
-        .into_iter()
-        .chain(record.wire_unit.as_ref().map(|u| u.media_id.as_str()))
-    {
-        state.check_playback(device, id, stream).await?;
+    if let Some(id) = &record.media_id {
+        state
+            .check_playback(device, id, record.season, record.episode, stream)
+            .await?;
+    }
+    if let Some(unit) = &record.wire_unit {
+        state
+            .check_playback(device, &unit.media_id, unit.season, unit.episode, stream)
+            .await?;
     }
     Ok(())
 }
@@ -869,7 +871,7 @@ async fn build_plan(
             };
             let stream = source.as_ref().map(catch_stream);
             state
-                .check_playback(Some(from), &media_id, stream.as_deref())
+                .check_playback(Some(from), &media_id, season, episode, stream.as_deref())
                 .await
                 .map_err(IntoResponse::into_response)?;
             // A source whose upstream fails the host checks (a loopback or private address,
@@ -1004,15 +1006,22 @@ async fn build_plan(
             {
                 return Err(bad_request("unknown session"));
             }
-            if let Some(id) = session
+            if let Some((id, season, episode)) = session
                 .as_ref()
-                .map(|s| s.meta.media_id.as_str())
-                .or_else(|| request.media.as_ref().map(|m| m.media_id.as_str()))
+                .map(|s| (s.meta.media_id.as_str(), s.meta.season, s.meta.episode))
+                .or_else(|| {
+                    request
+                        .media
+                        .as_ref()
+                        .map(|m| (m.media_id.as_str(), m.season, m.episode))
+                })
             {
                 state
                     .check_playback(
                         Some(to),
                         id,
+                        season,
+                        episode,
                         request.media.as_ref().and_then(|m| m.stream_id.as_deref()),
                     )
                     .await

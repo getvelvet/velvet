@@ -1284,7 +1284,7 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
                                     "Id": "series1",
                                     "Name": "Bluey",
                                     "Type": "Series",
-                                    "OfficialRating": "TV-Y",
+                                    "OfficialRating": "TV-MA",
                                     "ProviderIds": { "Tmdb": "82728" }
                                 }],
                                 "TotalRecordCount": 1
@@ -1292,7 +1292,7 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
                         }
                         return Json(json!({ "Items": [], "TotalRecordCount": 0 }));
                     }
-                    let m1_rating = if phase == 0 { "PG" } else { "PG-13" };
+                    let m1_rating = if phase != 0 { "PG-13" } else if parent=="view_movies" {"R"} else {"PG"};
                     let m1 = json!({
                         "Id": "movie1",
                         "Name": "Shared Adventure",
@@ -1313,7 +1313,7 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
                                     "Type": "Episode",
                                     "ParentIndexNumber": 1,
                                     "IndexNumber": 1,
-                                    "OfficialRating": "   ",
+                                    "OfficialRating": "US:NR",
                                     "MediaSources": [{ "Id": "ms_e1", "Path": "/s/e1.mkv", "Size": 500, "Container": "mkv" }]
                                 }),
                                 json!({
@@ -1381,15 +1381,15 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
     let ep2_uid = state.adapters.mint_item_uid(ADAPTER, "ep2");
 
     let m1 = state.db.adapter_item(&m1_uid).await.unwrap().unwrap();
-    assert_eq!(m1.certification.as_deref(), Some("PG"));
+    assert_eq!(m1.certification.as_deref(), Some("R"));
     assert_eq!(m1.library_keys, vec!["view_kids", "view_movies"]);
 
     // MediaItem projection carries persisted certification.
     let card = crate::adapters::media_item_from_adapter(&m1, Default::default());
-    assert_eq!(card.certification.as_deref(), Some("PG"));
+    assert_eq!(card.certification.as_deref(), Some("R"));
 
     let ep1 = state.db.adapter_item(&ep1_uid).await.unwrap().unwrap();
-    assert_eq!(ep1.certification.as_deref(), Some("TV-Y"));
+    assert_eq!(ep1.certification.as_deref(), Some("TV-MA"));
     assert_eq!(ep1.library_keys, vec!["view_kids"]);
 
     let ep2 = state.db.adapter_item(&ep2_uid).await.unwrap().unwrap();
@@ -1452,7 +1452,7 @@ async fn plex_sync_persists_json_and_xml_content_rating_section_keys_and_multi_s
                             "type": "movie",
                             "title": "Shared Kids Film",
                             "year": 2023,
-                            "contentRating": "G",
+                            "contentRating": "PG",
                             "Guid": [{ "id": "tmdb://55501" }],
                             "Media": [{ "id": 1, "Part": [{ "id": 10, "key": "/library/parts/10/file.mkv", "file": "/k/film.mkv", "size": 1000 }] }]
                         }]
@@ -1471,7 +1471,7 @@ async fn plex_sync_persists_json_and_xml_content_rating_section_keys_and_multi_s
                             "type": "movie",
                             "title": "Shared Kids Film",
                             "year": 2023,
-                            "contentRating": "G",
+                            "contentRating": "R",
                             "Guid": [{ "id": "tmdb://55501" }],
                             "Media": [{ "id": 1, "Part": [{ "id": 10, "key": "/library/parts/10/file.mkv", "file": "/k/film.mkv", "size": 1000 }] }]
                         }]
@@ -1484,7 +1484,7 @@ async fn plex_sync_persists_json_and_xml_content_rating_section_keys_and_multi_s
             get(|| async {
                 let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MediaContainer totalSize="1">
-  <Directory ratingKey="200" key="/library/metadata/200/children" type="show" title="Animated Series" contentRating="TV-Y7">
+  <Directory ratingKey="200" key="/library/metadata/200/children" type="show" title="Animated Series" contentRating="TV-MA">
     <Guid id="tmdb://55502" />
   </Directory>
 </MediaContainer>"#;
@@ -1496,7 +1496,7 @@ async fn plex_sync_persists_json_and_xml_content_rating_section_keys_and_multi_s
             get(|| async {
                 let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MediaContainer totalSize="2">
-  <Video ratingKey="201" grandparentRatingKey="200" grandparentTitle="Animated Series" type="episode" title="Episode One" parentIndex="1" index="1">
+  <Video ratingKey="201" grandparentRatingKey="200" grandparentTitle="Animated Series" type="episode" title="Episode One" contentRating="NR" parentIndex="1" index="1">
     <Media id="21"><Part id="210" key="/library/parts/210/file.mkv" file="/s/e1.mkv" size="500" /></Media>
   </Video>
   <Video ratingKey="202" grandparentRatingKey="200" grandparentTitle="Animated Series" type="episode" title="Episode Two" parentIndex="1" index="2" contentRating="TV-PG">
@@ -1555,11 +1555,11 @@ async fn plex_sync_persists_json_and_xml_content_rating_section_keys_and_multi_s
     let e2_uid = state.adapters.mint_item_uid(ADAPTER, "202");
 
     let movie = state.db.adapter_item(&m_uid).await.unwrap().unwrap();
-    assert_eq!(movie.certification.as_deref(), Some("G"));
+    assert_eq!(movie.certification.as_deref(), Some("R"));
     assert_eq!(movie.library_keys, vec!["1", "2"]);
 
     let ep1 = state.db.adapter_item(&e1_uid).await.unwrap().unwrap();
-    assert_eq!(ep1.certification.as_deref(), Some("TV-Y7"));
+    assert_eq!(ep1.certification.as_deref(), Some("TV-MA"));
     assert_eq!(ep1.library_keys, vec!["3"]);
 
     let ep2 = state.db.adapter_item(&e2_uid).await.unwrap().unwrap();

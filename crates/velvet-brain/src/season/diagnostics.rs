@@ -13,7 +13,8 @@ impl BrainState {
     /// Return only the observation made for these coordinates, this screen
     /// and its requested languages. No scraping, probing or provider I/O.
     pub async fn cached_season_plan(&self, request: &StreamResolveRequest) -> Option<SeasonPlan> {
-        let query = ResolveKey::from_request(request, None);
+        let mut query = ResolveKey::from_request(request, None);
+        query.policy_rev = self.content_profile().await.ok()?.policy_rev;
         let snapshot = self
             .seasons
             .recent
@@ -22,11 +23,12 @@ impl BrainState {
             .iter()
             .find(|s| s.query == query)
             .cloned()?;
-        self.current_plan(snapshot).await
+        self.current_plan(snapshot, query.policy_rev).await
     }
 
-    async fn current_plan(&self, s: Recent) -> Option<SeasonPlan> {
-        if s.until <= Instant::now()
+    async fn current_plan(&self, s: Recent, policy_rev: u64) -> Option<SeasonPlan> {
+        if s.query.policy_rev != policy_rev
+            || s.until <= Instant::now()
             || s.generation != self.plugins.provider_generation()
             || !s.ctx.current(self).await
         {
@@ -49,12 +51,15 @@ impl BrainState {
     /// Reusable for other read-only surfaces. Expired observations and
     /// superseded pin revisions cannot be reported as current decisions.
     pub async fn recent_season_plans(&self) -> Vec<SeasonPlan> {
+        let Ok(profile) = self.content_profile().await else {
+            return Vec::new();
+        };
         let snapshots = self.seasons.recent.lock().unwrap().clone();
         let mut plans: Vec<SeasonPlan> = Vec::new();
         for s in snapshots {
             // The public diagnostics card has no device identifiers. Show
             // only the most recent decision for each work and season.
-            if let Some(plan) = self.current_plan(s).await
+            if let Some(plan) = self.current_plan(s, profile.policy_rev).await
                 && !plans
                     .iter()
                     .any(|p| (p.work_id, p.season) == (plan.work_id, plan.season))

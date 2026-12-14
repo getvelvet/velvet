@@ -2836,11 +2836,13 @@ impl BrainState {
         let mut key = prefetch::ResolveKey::from_request(&request, screen_bitrate_mbps);
         let policy = profile.as_ref().filter(|p| p.is_restricted());
         key.policy_rev = profile.as_ref().map_or(0, |p| p.policy_rev);
+        let req_episode = parental::episode_number(request.episode, request.unit);
+        let policy_id = parental::playback_id(&request.media_id, request.season, req_episode);
         let mut external = true;
         if let Some(p) = policy {
             let evidence = self
                 .db
-                .resolve_title_parental_evidence(&request.media_id, None)
+                .resolve_title_parental_evidence(&policy_id, None)
                 .await?;
             anyhow::ensure!(
                 parental::evaluate_title(p, &(&evidence).into()).is_ok(),
@@ -2861,12 +2863,6 @@ impl BrainState {
         let started = Instant::now();
         let media_id: String = request.media_id.chars().take(256).collect();
         let title: String = request.title.chars().take(512).collect();
-        let req_episode = request.episode.or_else(|| {
-            request
-                .unit
-                .filter(|&u| u > 0)
-                .and_then(|u| u16::try_from(u).ok())
-        });
         // A follower or cache hit may never gather. Start its marker before
         // reading, then retry once if numbering changes during planning.
         for _ in 0..2 {
@@ -2916,6 +2912,7 @@ impl BrainState {
                         self,
                         &request,
                         context.clone(),
+                        key.season_query(),
                         planning == season::Mode::Picker
                             || priority == preflight::budget::Priority::Background,
                         &mut response,
@@ -2953,8 +2950,7 @@ impl BrainState {
             {
                 let mut retained = self.retained_adapter_candidates(&lookup).await?;
                 if let Some(p) = policy {
-                    self.filter_owned(p, &request.media_id, &mut retained)
-                        .await?;
+                    self.filter_owned(p, &policy_id, &mut retained).await?;
                 }
                 if !retained.is_empty() {
                     response.candidates = retained;
@@ -3458,7 +3454,16 @@ impl BrainState {
             }
         }
         if let Some(p) = policy {
-            self.filter_owned(p, &request.media_id, &mut owned).await?;
+            self.filter_owned(
+                p,
+                &parental::playback_id(
+                    &request.media_id,
+                    request.season,
+                    parental::episode_number(request.episode, request.unit),
+                ),
+                &mut owned,
+            )
+            .await?;
         }
         if !owned.is_empty() {
             owned.extend(candidates);

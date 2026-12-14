@@ -448,8 +448,7 @@ impl BrainState {
     pub(crate) async fn check_media(&self, id: &str) -> Result<(), ApiError> {
         self.require_title(&self.content_profile().await?, id).await
     }
-    pub(crate) async fn check_card(&self, card: &MediaItem) -> Result<(), ApiError> {
-        let p = self.content_profile().await?;
+    pub(crate) async fn check_catalog_card(&self, card: &MediaItem) -> Result<(), ApiError> {
         if let Some(cert) = card
             .certification
             .as_deref()
@@ -470,6 +469,13 @@ impl BrainState {
                     .map_err(unavailable)?;
             }
         }
+        self.authorize_card(card).await
+    }
+
+    // Inventory ratings belong to individual copies or episodes. Never
+    // promote one to a work-wide rating merely by opening its detail card.
+    pub(crate) async fn authorize_card(&self, card: &MediaItem) -> Result<(), ApiError> {
+        let p = self.content_profile().await?;
         if !p.is_restricted() {
             return Ok(());
         }
@@ -491,8 +497,12 @@ impl BrainState {
         &self,
         device: Option<&str>,
         id: &str,
+        season: Option<u16>,
+        episode: Option<u16>,
         stream: Option<&str>,
     ) -> Result<(), ApiError> {
+        let media = parental::playback_id(id, season, episode);
+        let id = media.as_ref();
         let viewer = self.content_profile().await?;
         let mut profiles = vec![viewer];
         if let Some(d) = device
@@ -625,7 +635,7 @@ pub(crate) fn required(id: &str, len: u8) -> ApiError {
     )
     .with_fields(serde_json::json!({"pin_target":id,"pin_length":len}))
 }
-fn failure(f: crate::pin_auth::PinCheckFailure) -> ApiError {
+fn failure(f: crate::pin_auth::PinCheckFailure, pin_length: u8) -> ApiError {
     use crate::pin_auth::PinCheckFailure::*;
     match f {
         Invalid { attempts_left } => crate::http::coded_error(
@@ -634,7 +644,7 @@ fn failure(f: crate::pin_auth::PinCheckFailure) -> ApiError {
             "That PIN didn’t match.",
             None,
         )
-        .with_fields(serde_json::json!({"attempts_left":attempts_left})),
+        .with_fields(serde_json::json!({"attempts_left":attempts_left,"pin_length":pin_length})),
         Locked { retry_after_secs } => crate::http::coded_error(
             StatusCode::TOO_MANY_REQUESTS,
             "PIN_LOCKED",
@@ -652,12 +662,13 @@ async fn check(state: &Arc<BrainState>, id: &str, pin: String) -> Result<(), Api
         .await
         .map_err(unavailable)?
         .ok_or_else(|| bad("PIN not configured"))?;
+    let pin_length = stored.pin_len;
     let client = PIN_CLIENT.try_with(Clone::clone).unwrap_or_default();
     let state = state.clone();
     tokio::task::spawn_blocking(move || state.pin_auth.check_pin(&stored, &client, &pin))
         .await
         .map_err(|_| bad("PIN check unavailable"))?
-        .map_err(failure)
+        .map_err(|err| failure(err, pin_length))
 }
 
 async fn guardian(
@@ -721,16 +732,17 @@ async fn set_pin(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _guard = state.household_write.lock().await;
     let id = change.profile_id;
-    if id != EVERYONE
-        && (!id.starts_with("profile:")
-            || state
-                .db
-                .stored_profile(&id)
-                .await
-                .map_err(unavailable)?
-                .is_none())
-    {
-        return Err(bad("choose Everyone or a saved profile"));
+    if id != EVERYONE {
+        let profile = state
+            .db
+            .stored_profile(&id)
+            .await
+            .map_err(unavailable)?
+            .filter(|_| id.starts_with("profile:"))
+            .ok_or_else(|| bad("choose Everyone or a saved profile"))?;
+        if profile.profile.is_kids && change.new_pin.is_some() {
+            return Err(bad("Kids profiles cannot set a profile PIN"));
+        }
     }
     let restricted_tv = matches!(
         access,
@@ -746,6 +758,9 @@ async fn set_pin(
     if !granted(&state, &headers, EVERYONE) {
         if restricted_tv {
             let len = guardian.ok_or_else(|| required(EVERYONE, 4))?;
+            if id != EVERYONE && own.is_some() {
+                return Err(required(EVERYONE, len));
+            }
             check(
                 &state,
                 EVERYONE,
@@ -758,18 +773,9 @@ async fn set_pin(
         {
             let scope = if own.is_some() { id.as_str() } else { EVERYONE };
             let pin = change.current_pin.ok_or_else(|| required(scope, length))?;
-            if let Err(err) = check(&state, scope, pin.clone()).await {
-                if scope == EVERYONE || guardian.is_none() {
-                    return Err(err);
-                }
-                if let Err(guardian_error) = check(&state, EVERYONE, pin).await {
-                    return Err(if err.status() == StatusCode::TOO_MANY_REQUESTS {
-                        err
-                    } else {
-                        guardian_error
-                    });
-                }
-            }
+            // A named PIN typo must never count against the Guardian.
+            // Guardian overrides use the explicit household grant above.
+            check(&state, scope, pin).await?;
         }
     }
     if let Some(pin) = change.new_pin {
@@ -968,6 +974,10 @@ async fn save(
         return Err(bad("Everyone must stay unrestricted"));
     }
     let policy_changed = *p != before;
+    if p.is_kids {
+        p.pin_required = false;
+        p.pin_length = None;
+    }
     if policy_changed {
         p.policy_rev = p.policy_rev.saturating_add(1);
     }
@@ -1058,6 +1068,10 @@ async fn save(
             return Err(bad("choose a viewer to import"));
         }
         state.db.store_profile(&stored).await.map_err(unavailable)?;
+    }
+    if p.is_kids {
+        // The profile transaction has removed the verifier.
+        state.pin_auth.revoke_for_profile(&p.id);
     }
     state
         .content_profiles
@@ -1305,6 +1319,29 @@ mod tests {
                 .await
                 .unwrap()
         }
+        async fn select_kids(&self, library_only: bool) -> String {
+            let profile = self.ok("profiles",json!({
+                "name":"Junior","is_kids":true,"max_maturity":"pg","unrated_policy":"block",
+                "source_policy":{"allow_catalog_search":!library_only,"allow_external_sources":!library_only,"allowed_local_libraries":["library"]}
+            })).await;
+            self.ok(
+                "profiles/select",
+                json!({"device_id":"fire","profile_id":profile["id"]}),
+            )
+            .await;
+            profile["id"].as_str().unwrap().to_owned()
+        }
+        async fn read(&self, path: &str) -> Value {
+            self.get(path)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        }
         async fn kids(&self) -> Value {
             self.ok(
                 "profiles",
@@ -1460,16 +1497,77 @@ mod tests {
                 .status(),
             200
         );
-        h.ok(
+        let guardian = h.ok("profiles/unlock", json!({"pin":"8472"})).await;
+        h.post(
             "profiles/pin",
-            json!({"profile_id":adult["id"],"current_pin":"8472","new_pin":null}),
+            json!({"profile_id":adult["id"],"new_pin":null}),
         )
-        .await;
+        .header(parental, guardian["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
         assert!(
             !h.state
                 .pin_auth
                 .validate_unlock_token(token, adult["id"].as_str().unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn converting_to_kids_clears_the_pin_and_grants() {
+        let h = Household::new().await;
+        let adult = h.ok("profiles", json!({"name":"Parent"})).await;
+        let id = adult["id"].as_str().unwrap();
+        let pin = json!({"profile_id":id,"new_pin":"12345"});
+        h.ok("profiles/pin", pin.clone()).await;
+        let grant = h
+            .ok("profiles/unlock", json!({"profile_id":id,"pin":"12345"}))
+            .await;
+        let token = grant["token"].as_str().unwrap();
+        assert!(h.state.pin_auth.validate_unlock_token(token, id));
+        h.ok("profiles", json!({"id":id,"name":"Junior","is_kids":true}))
+            .await;
+        assert!(h.state.db.profile_pin(id).await.unwrap().is_none());
+        assert!(!h.state.pin_auth.validate_unlock_token(token, id));
+        let reply = h.post("profiles/pin", pin).send().await.unwrap();
+        assert_eq!(reply.status(), 400);
+        assert_eq!(
+            reply.json::<Value>().await.unwrap()["error"],
+            "Kids profiles cannot set a profile PIN"
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_pin_typos_do_not_spend_guardian_attempts() {
+        let h = Household::new().await;
+        let adult = h.ok("profiles", json!({"name":"Parent"})).await;
+        let id = &adult["id"];
+        h.ok("profiles/pin", json!({"profile_id":id,"new_pin":"12345"}))
+            .await;
+        h.ok(
+            "profiles/pin",
+            json!({"profile_id":EVERYONE,"new_pin":"84721"}),
+        )
+        .await;
+        for attempt in 1..=5 {
+            let reply = h
+                .post(
+                    "profiles/pin",
+                    json!({"profile_id":id,"current_pin":"11111","new_pin":null}),
+                )
+                .send()
+                .await
+                .unwrap();
+            if attempt == 5 {
+                assert_eq!(reply.status(), 429);
+            } else {
+                assert_eq!(reply.status(), 403);
+                assert_eq!(reply.json::<Value>().await.unwrap()["pin_length"], 5);
+            }
+        }
+        h.ok("profiles/unlock", json!({"pin":"84721"})).await;
     }
 
     #[tokio::test]
@@ -1515,7 +1613,7 @@ mod tests {
                 assert_eq!(reply.status(), 403);
                 assert_eq!(
                     reply.json::<Value>().await.unwrap(),
-                    json!({"code":"PIN_INVALID","error":"That PIN didn’t match.","attempts_left":left})
+                    json!({"code":"PIN_INVALID","error":"That PIN didn’t match.","attempts_left":left,"pin_length":4})
                 );
             }
         }
@@ -1705,6 +1803,275 @@ mod tests {
                 .unwrap(),
             json!([])
         );
+    }
+
+    fn movie(id: u64, cert: &str) -> MediaItem {
+        serde_json::from_value(json!({
+            "id": format!("movie:{id}"),"kind":"movie","ids":{"tmdb":id},
+            "title":format!("Film {id}"),"overview":"","genres":[],"certification":cert,
+            "poster_path":"/poster.jpg","palette":velvet_proto::AdaptivePalette::default()
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn parental_linked_work_rating_survives_file_placeholders_and_milder_ratings() {
+        use crate::season::radar::tests::{disk, publish};
+        use velvet_proto::{EntityKind, WorkDomain, WorkRecord};
+        let h = Household::new().await;
+        let db = &h.state.db;
+        let wid = db
+            .create_work(&WorkRecord::new(
+                EntityKind::Movie,
+                WorkDomain::Movie,
+                "Story",
+            ))
+            .await
+            .unwrap();
+        db.set_work_certification(wid, Some("R")).await.unwrap();
+        let mut copy = disk(0);
+        copy.file.work_id = Some(wid);
+        copy.file.certification = Some("PG".into());
+        publish(&h.state, &[copy]).await;
+        assert_eq!(h.read("media/movie:4321").await["certification"], "PG");
+        assert_eq!(
+            db.work_certification(wid).await.unwrap().as_deref(),
+            Some("R")
+        );
+        h.select_kids(true).await;
+        for rating in ["NR", "PG"] {
+            let mut item = disk(0);
+            item.file.work_id = Some(wid);
+            item.file.certification = Some(rating.into());
+            publish(&h.state, &[item]).await;
+            let evidence = db
+                .resolve_title_parental_evidence("movie:4321", None)
+                .await
+                .unwrap();
+            assert_eq!(evidence.local_libraries, ["library"]);
+            assert!(evidence.certifications.iter().any(|v| v == "R"));
+            expect_blocked(h.get("media/movie:4321")).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn parental_work_detail_uses_confirmed_alias_before_work_rating_exists() {
+        use velvet_proto::{EntityAlias, EntityKind, WorkDomain, WorkRecord};
+        let h = Household::new().await;
+        let db = &h.state.db;
+        db.upsert_catalog_item(&movie(4321, "PG")).await.unwrap();
+        let wid = db
+            .create_work(&WorkRecord::new(
+                EntityKind::Movie,
+                WorkDomain::Movie,
+                "Story",
+            ))
+            .await
+            .unwrap();
+        db.upsert_alias(&EntityAlias::new("tmdb", "movie", "4321", wid))
+            .await
+            .unwrap();
+        h.select_kids(false).await;
+        assert_eq!(db.work_certification(wid).await.unwrap(), None);
+        assert_eq!(
+            db.resolve_title_parental_evidence(&format!("work:{wid}"), None)
+                .await
+                .unwrap()
+                .certifications,
+            ["PG"]
+        );
+        h.read("works/by-media/movie:4321").await;
+        h.read(&format!("works/{wid}")).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn parental_library_only_nfo_cards_open_without_a_catalog() {
+        use std::fs;
+        let h = Household::new().await;
+        let root = &h.state.config.local_libraries[0].path;
+        fs::create_dir_all(root).unwrap();
+        fs::write(
+            root.join("Fixture (2025).mp4"),
+            crate::preflight::mp4::local_fixture(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("Fixture (2025).nfo"),
+            "<movie><tmdbid>4321</tmdbid><imdbid>tt1004321</imdbid><mpaa>PG</mpaa></movie>",
+        )
+        .unwrap();
+        h.state.scan_local_libraries().await.unwrap();
+        h.select_kids(true).await;
+        let cards = h.read("search?q=Fixture").await;
+        assert_eq!(cards[0]["id"], "movie:4321");
+        assert!(
+            h.state
+                .db
+                .get_catalog_item("movie:4321")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for id in ["movie:4321", "imdb:tt1004321"] {
+            let detail = h.read(&format!("media/{id}")).await;
+            assert_eq!(detail["id"], id);
+            assert_eq!(detail["title"], cards[0]["title"]);
+            assert_eq!(detail["certification"], "PG");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn parental_episode_coordinates_select_only_the_requested_rating() {
+        use std::fs;
+        let h = Household::new().await;
+        let root = h.state.config.local_libraries[0].path.join("Story");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("tvshow.nfo"),
+            "<tvshow><tmdbid>4321</tmdbid></tvshow>",
+        )
+        .unwrap();
+        for (n, rating) in [(1, "TV-PG"), (2, "TV-14")] {
+            let stem = format!("Story S01E0{n}");
+            fs::write(
+                root.join(format!("{stem}.mp4")),
+                crate::preflight::mp4::local_fixture(),
+            )
+            .unwrap();
+            fs::write(
+                root.join(format!("{stem}.nfo")),
+                format!("<episodedetails><mpaa>{rating}</mpaa></episodedetails>"),
+            )
+            .unwrap();
+        }
+        h.state.scan_local_libraries().await.unwrap();
+        h.select_kids(true).await;
+        let media = |n| json!({"media_id":"series:4321","kind":"series","title":"Story","ids":{"tmdb":4321},"season":1,"episode":n,"device_id":"fire"});
+        let plan = |n| json!({"intent":"play","to":"fire","media":media(n)});
+        h.ok("plans", plan(1)).await;
+        expect_blocked(h.post("plans", plan(2))).await;
+        let resolved = h.ok("streams/resolve", media(1)).await;
+        let stream = resolved["candidates"][0]["id"].as_str().unwrap();
+        assert!(stream.starts_with("local:"));
+        let mut play = media(1);
+        play["stream_id"] = json!(stream);
+        assert!(h.ok("streams/play", play).await["direct_url"].is_string());
+        for path in ["streams/resolve", "streams/play"] {
+            expect_blocked(h.post(path, media(2))).await;
+        }
+        expect_blocked(h.post(
+            "watch",
+            json!({"media":media(2),"screen":{},"device_id":"fire"}),
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn parental_local_search_counts_titles_instead_of_episodes() {
+        use crate::season::radar::tests::{disk, publish};
+        let h = Household::new().await;
+        let mut files: Vec<_> = (1..=33).map(disk).collect();
+        let last = &mut files[32].file;
+        last.tmdb_id = Some(7777);
+        last.imdb_id = None;
+        last.title = "Another Story".into();
+        for row in &mut files {
+            row.file.certification = Some("PG".into());
+        }
+        publish(&h.state, &files).await;
+        h.select_kids(true).await;
+        let cards = h.read("search?q=Story").await;
+        assert_eq!(cards.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn parental_saved_and_history_paginate_eligible_titles_without_gaps() {
+        use velvet_proto::WatchProgress;
+        let h = Household::new().await;
+        let viewer = h.select_kids(false).await;
+        let db = &h.state.db;
+        let now = chrono::Utc::now();
+        let mut progress = Vec::new();
+        let mut expected = std::collections::BTreeSet::new();
+        viewer::scope(viewer, async {
+            for n in 0..72 {
+                let card = movie(80000 + n, if n < 33 { "PG" } else { "R" });
+                db.upsert_catalog_item(&card).await.unwrap();
+                db.set_saved(&card.id, card.kind, &card.title, None, true)
+                    .await
+                    .unwrap();
+                if n < 33 {
+                    expected.insert(card.id.clone());
+                }
+                progress.push(WatchProgress {
+                    media_id: card.id,
+                    title: card.title,
+                    kind: card.kind,
+                    season: None,
+                    episode: None,
+                    position_secs: 3600.,
+                    duration_secs: Some(3600.),
+                    percent: 100.,
+                    watched: true,
+                    last_played: now + chrono::Duration::seconds(n as i64),
+                });
+            }
+            db.upsert_watch_progress_batch(&progress).await.unwrap();
+        })
+        .await;
+        for route in ["saved", "feed/saved_movies", "feed/history_movies"] {
+            let mut seen = std::collections::BTreeSet::new();
+            for (page, count, more) in [(1, 30, true), (2, 3, false), (3, 0, false)] {
+                let response = h.read(&format!("{route}?page={page}")).await;
+                let items = response["items"].as_array().unwrap();
+                assert_eq!(
+                    (items.len(), response["has_more"].as_bool().unwrap()),
+                    (count, more),
+                    "{route} page {page}"
+                );
+                for card in items {
+                    assert!(
+                        seen.insert(card["id"].as_str().unwrap().to_owned()),
+                        "duplicate in {route}"
+                    );
+                }
+            }
+            assert_eq!(seen, expected, "{route}");
+        }
+
+        // Only the oldest card is still eligible behind two batches of blocked saves.
+        let mut titles: Vec<_> = (0..72)
+            .map(|n| movie(80000 + n, if n == 0 { "PG" } else { "R" }))
+            .collect();
+        db.upsert_catalog_items(&titles).await.unwrap();
+        for route in ["saved", "feed/saved_movies"] {
+            let page = h.read(route).await;
+            assert_eq!(page["items"].as_array().unwrap().len(), 1);
+            assert_eq!(page["items"][0]["id"], "movie:80000");
+            assert_eq!(page["has_more"], false);
+        }
+
+        h.state
+            .wrestling_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+        for title in &mut titles {
+            crate::wrestling::tag_genre(title);
+        }
+        db.upsert_catalog_items(&titles).await.unwrap();
+        for route in [
+            "saved?section=wrestling",
+            "feed/saved_wrestling",
+            "wrestling/feed/saved_wrestling",
+            "feed/history_wrestling",
+            "wrestling/feed/history_wrestling",
+        ] {
+            let page = h.read(route).await;
+            assert_eq!(page["items"].as_array().unwrap().len(), 1, "{route}");
+            assert_eq!(page["items"][0]["id"], "movie:80000");
+            assert_eq!(page["has_more"], false);
+        }
     }
 
     #[tokio::test]

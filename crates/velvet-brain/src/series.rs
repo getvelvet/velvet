@@ -434,19 +434,48 @@ const HISTORY_SYNC_HYDRATE_LIMIT: usize = 12;
 
 /// Live per-user Watch History feed page. Never written to `brain_kv` or
 /// `remember_feed_page` so removes, restores, and plays reflect immediately.
+pub(crate) async fn history_page(
+    state: &BrainState,
+    section: &str,
+    page: u32,
+) -> Result<(Vec<MediaItem>, bool)> {
+    let profile = state
+        .content_profile()
+        .await
+        .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
+    let wrestling = section == "mixed";
+    if !wrestling && !profile.is_restricted() {
+        // Keep the indexed single-page movie lookup for unrestricted viewers.
+        let (mut items, more) = state
+            .db
+            .history_items(section, page, HISTORY_PAGE_SIZE)
+            .await?;
+        items.retain(|item| !crate::wrestling::is_wrestling_item(item));
+        return Ok((items, more));
+    }
+    let profile = &profile;
+    state
+        .db
+        .history_items_by_batch(section, page, HISTORY_PAGE_SIZE, |mut items| {
+            items.retain(|item| crate::wrestling::is_wrestling_item(item) == wrestling);
+            async move {
+                state
+                    .filter_cards(profile, vec![&mut items])
+                    .await
+                    .map_err(|_| anyhow::anyhow!("history eligibility unavailable"))?;
+                Ok(items)
+            }
+        })
+        .await
+}
+
 async fn fetch_history_feed_page(
     state: &Arc<BrainState>,
     feed: &str,
     section: &str,
     page: u32,
 ) -> Result<FeedPageResponse> {
-    let (mut items, has_more) = state
-        .db
-        .history_items(section, page, HISTORY_PAGE_SIZE)
-        .await?;
-    // Wrestling history lives only in `history_wrestling`, never in TV,
-    // movie or anime history (on or off; disabling never deletes it).
-    items.retain(|item| !crate::wrestling::is_wrestling_item(item));
+    let (mut items, has_more) = history_page(state, section, page).await?;
 
     // TMDb titles hydrate from TMDb; native `al:` / `work:` titles from AniList.
     let unhydrated: Vec<(usize, String, MediaKind, Option<u64>)> = items

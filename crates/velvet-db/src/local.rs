@@ -323,6 +323,23 @@ impl VelvetDb {
             .next())
     }
 
+    /// Live inventory for title details, including shows without a selected episode.
+    pub async fn local_title_files(&self, media_id: &str) -> Result<Vec<LocalFile>> {
+        if let Some(id) = crate::parse_tmdb_media_id(media_id).and_then(|id| i64::try_from(id).ok())
+        {
+            self.query_local(&format!("SELECT {COLS} {LIVE} AND f.tmdb_id=?1 AND (f.media_kind='movie')=?2 ORDER BY f.file_id"),
+                (id,media_id.starts_with("movie:"))).await
+        } else if let Some(id) = media_id.strip_prefix("imdb:").filter(|id| !id.is_empty()) {
+            self.query_local(
+                &format!("SELECT {COLS} {LIVE} AND f.imdb_id=?1 ORDER BY f.file_id"),
+                [id],
+            )
+            .await
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     pub async fn local_lookup(&self, lookup: LocalLookup<'_>) -> Result<Vec<LocalFile>> {
         self.query_local(&format!(
             "SELECT {COLS} {LIVE}

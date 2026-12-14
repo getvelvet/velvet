@@ -728,9 +728,10 @@ pub(super) async fn crawl(
                         if existing.genres.is_empty() {
                             existing.genres.clone_from(&s.genres);
                         }
-                        if existing.official_rating.is_none() {
-                            existing.official_rating.clone_from(&official_rating);
-                        }
+                        super::merge_certification(
+                            &mut existing.official_rating,
+                            official_rating.clone(),
+                        );
                     })
                     .or_insert(SeriesMeta {
                         tmdb,
@@ -847,9 +848,9 @@ pub(super) async fn crawl(
                     {
                         raw_items[existing_idx].library_keys.push(pid.to_owned());
                     }
-                    if raw_items[existing_idx].certification.is_none() {
-                        raw_items[existing_idx].certification = item
-                            .official_rating
+                    super::merge_certification(
+                        &mut raw_items[existing_idx].certification,
+                        item.official_rating
                             .as_deref()
                             .and_then(sanitize_certification)
                             .or_else(|| {
@@ -857,8 +858,8 @@ pub(super) async fn crawl(
                                     .as_deref()
                                     .and_then(|sid| series_providers.get(sid))
                                     .and_then(|s| s.official_rating.clone())
-                            });
-                    }
+                            }),
+                    );
                     continue;
                 }
                 if let Some(converted) = convert_item(

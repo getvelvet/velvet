@@ -57,6 +57,7 @@ pub(super) async fn gather(
     state: &BrainState,
     obs: &mut Observation,
     target: Option<&Target>,
+    profile: Option<&velvet_proto::profiles::Profile>,
 ) -> Result<()> {
     let local_roots: HashSet<_> = if state.has_local_libraries() {
         state
@@ -66,6 +67,8 @@ pub(super) async fn gather(
             .into_iter()
             .filter(|lib| {
                 lib.status == "online"
+                    && profile
+                        .is_none_or(|p| crate::parental::local_library_allowed(p, &lib.library_id))
                     && state
                         .local_config(&lib.library_id)
                         .is_some_and(|cfg| cfg.path == std::path::Path::new(&lib.root_path))
@@ -102,7 +105,7 @@ pub(super) async fn gather(
             .filter(|t| t.season.is_none() && t.spans.is_empty())
             .map(|_| i64::from(unit));
         if !local_roots.is_empty() && direct_adapter.is_none() {
-            let files = if let Some(id) = direct_local {
+            let mut files = if let Some(id) = direct_local {
                 state.db.local_file(id).await?.into_iter().collect()
             } else {
                 state
@@ -118,12 +121,12 @@ pub(super) async fn gather(
                     })
                     .await?
             };
+            files.retain(|f| local_roots.contains(&f.library_id));
             obs.unknown |= files.len() > PER_ORIGIN;
             for f in files.iter().take(PER_ORIGIN) {
                 let name = local::filename(f);
                 let bytes = u64::try_from(f.revision.size_bytes).unwrap_or_default();
-                if !local_roots.contains(&f.library_id)
-                    || !local::valid_id(&f.file_id)
+                if !local::valid_id(&f.file_id)
                     || local::local_uid(&f.uid).is_none()
                     || ((unit == 0) != (f.media_kind == "movie"))
                     || !agrees(obs.work, f.work_id)
@@ -189,7 +192,16 @@ pub(super) async fn gather(
             };
             // Rows kept for recovery must not crowd out a different,
             // available server before the per-origin cap is applied.
-            rows.retain(|row| active.contains_key(&row.item.adapter_id));
+            rows.retain(|row| {
+                active.contains_key(&row.item.adapter_id)
+                    && profile.is_none_or(|p| {
+                        crate::parental::adapter_library_allowed(
+                            p,
+                            &row.item.adapter_id,
+                            &row.item.library_keys,
+                        )
+                    })
+            });
             obs.unknown |= rows.len() > PER_ORIGIN;
             for row in rows.iter().take(PER_ORIGIN) {
                 let (item, v) = (&row.item, &row.variant);

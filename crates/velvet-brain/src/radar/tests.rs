@@ -13,6 +13,30 @@ use velvet_proto::{
     season::{SeasonPlan, SeasonSource},
 };
 
+#[tokio::test]
+async fn radar_keeps_legacy_approvals_until_the_policy_changes() {
+    let (_dir, state) = brain().await;
+    let mut p = Profile::everyone();
+    let legacy = crate::sha256_hex(
+        json!([
+            p.source_matching,
+            p.audio_mode,
+            p.audio_language,
+            p.subtitle_language,
+            null,
+            state.plugins.provider_generation()
+        ])
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(policy(&state, &p, "offline"), legacy);
+    p.is_kids = true;
+    assert_ne!(policy(&state, &p, "offline"), legacy);
+    p.is_kids = false;
+    p.policy_rev = 2;
+    assert_ne!(policy(&state, &p, "offline"), legacy);
+}
+
 async fn follow(state: &BrainState, media_id: &str, saved_work: Option<i64>) -> String {
     let series = media_id.starts_with("series:");
     let request = Request {

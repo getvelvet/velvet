@@ -42,7 +42,11 @@ impl Hint {
             deferred: false,
             lost: Default::default(),
         };
-        super::library::gather(state, &mut obs, None).await?;
+        let profile = state
+            .content_profile()
+            .await
+            .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
+        super::library::gather(state, &mut obs, None, Some(&profile)).await?;
         Ok(obs.files.into_iter().map(|f| f.hint).collect())
     }
 

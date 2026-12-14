@@ -143,6 +143,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
                 .to_str()
                 .is_ok_and(|o| is_trusted_origin(o, &extra_origins))
         }))
+        .expose_headers([header::RETRY_AFTER])
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -1298,7 +1299,7 @@ async fn checked_work_detail(
     state.check_media(&format!("work:{work_id}")).await?;
     match Box::pin(crate::anime::fetch_work_detail(state, work_id)).await {
         Ok(mut body) => {
-            state.check_card(&body.item).await?;
+            state.check_catalog_card(&body.item).await?;
             let p = state.content_profile().await?;
             if p.is_restricted() {
                 state
@@ -1489,7 +1490,7 @@ async fn series_detail(
     state.check_media(&format!("series:{tmdb_id}")).await?;
     match crate::series::fetch_series_detail(&state, tmdb_id).await {
         Ok(body) => {
-            state.check_card(&body.item).await?;
+            state.check_catalog_card(&body.item).await?;
             Ok(Json(body).into_response())
         }
         Err(_) if prefetch => {
@@ -1623,7 +1624,8 @@ async fn merge_local_matches(
             "local inventory unavailable",
         )
     })?;
-    for card in files
+    let mut seen = std::collections::HashSet::new();
+    let mut cards = files
         .into_iter()
         .filter(|f| {
             f.missing_since.is_none()
@@ -1632,9 +1634,22 @@ async fn merge_local_matches(
         })
         .filter_map(local_card)
         .filter(|c| kind.is_none_or(|k| k == c.kind))
-        .take(32)
-    {
-        crate::adapters::merge_search_card(items, card);
+        .filter(|c| seen.insert(c.id.clone()));
+    // The evidence query considers every copy of each title. Stop only
+    // after merging 32 distinct, permitted additions to the catalog hits.
+    let limit = items.len() + 32;
+    loop {
+        let mut batch: Vec<_> = cards.by_ref().take(32).collect();
+        if batch.is_empty() {
+            break;
+        }
+        state.filter_cards(profile, vec![&mut batch]).await?;
+        for card in batch {
+            crate::adapters::merge_search_card(items, card);
+            if items.len() == limit {
+                return Ok(());
+            }
+        }
     }
     Ok(())
 }
@@ -1708,6 +1723,27 @@ async fn search(
     Ok(Json(local))
 }
 
+async fn inventory_detail(state: &BrainState, id: &str) -> anyhow::Result<Option<MediaItem>> {
+    if state.has_local_libraries() {
+        let profile = state
+            .content_profile()
+            .await
+            .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
+        if let Some(mut card) = state
+            .db
+            .local_title_files(id)
+            .await?
+            .into_iter()
+            .filter(|file| crate::parental::local_library_allowed(&profile, &file.library_id))
+            .find_map(local_card)
+        {
+            card.id = id.to_owned();
+            return Ok(Some(card));
+        }
+    }
+    state.adapter_media_detail(id).await
+}
+
 async fn media_detail(
     State(state): State<Arc<BrainState>>,
     headers: HeaderMap,
@@ -1737,7 +1773,7 @@ async fn media_detail(
         Some(kind) => Box::pin(state.hydrate_media_item(&id, kind, None)).await,
         None => None,
     };
-    let mut item = if let Some(file) = crate::local::file_id(&id) {
+    let (mut item, from_catalog) = if let Some(file) = crate::local::file_id(&id) {
         let mut item = state
             .db
             .local_file(file)
@@ -1751,10 +1787,10 @@ async fn media_detail(
             .and_then(local_card)
             .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "local title not found"))?;
         item.id = id.clone();
-        item
+        (item, false)
     } else if id.starts_with("adapter:") {
         match state.adapter_media_detail(&id).await {
-            Ok(Some(item)) => item,
+            Ok(Some(item)) => (item, false),
             Ok(None) if prefetch => return Ok(StatusCode::NO_CONTENT.into_response()),
             Ok(None) => {
                 return Err(api_error(
@@ -1770,11 +1806,11 @@ async fn media_detail(
         }
     } else {
         match hydrated {
-            Some(item) => item,
+            Some(item) => (item, true),
             None => match state.db.get_catalog_item(&id).await {
-                Ok(Some(item)) => item,
-                Ok(None) => match state.adapter_media_detail(&id).await {
-                    Ok(Some(item)) => item,
+                Ok(Some(item)) => (item, true),
+                Ok(None) => match inventory_detail(&state, &id).await {
+                    Ok(Some(item)) => (item, false),
                     Ok(None) if prefetch => return Ok(StatusCode::NO_CONTENT.into_response()),
                     Ok(None) => {
                         return Err(api_error(
@@ -1806,7 +1842,11 @@ async fn media_detail(
         item.progress = Some(progress);
     }
     crate::series::stamp_title_watched(&state, std::slice::from_mut(&mut item));
-    state.check_card(&item).await?;
+    if from_catalog {
+        state.check_catalog_card(&item).await?;
+    } else {
+        state.authorize_card(&item).await?;
+    }
     state.db.stamp_saved_item(&mut item);
     crate::connections::attach_known_connections(&state, &mut item).await;
     Ok(Json(item).into_response())
@@ -1866,7 +1906,13 @@ async fn resolve_stream(
         crate::profiles::profile_header(&headers)?,
         async {
             state
-                .check_playback(request.device_id.as_deref(), &request.media_id, None)
+                .check_playback(
+                    request.device_id.as_deref(),
+                    &request.media_id,
+                    request.season,
+                    crate::parental::episode_number(request.episode, request.unit),
+                    None,
+                )
                 .await?;
             match state
                 .resolve_streams_with_priority(
@@ -2889,7 +2935,13 @@ async fn play_stream_inner(
         stream.unwrap_or_default()
     };
     state
-        .check_playback(device_id.as_deref(), media, Some(selected))
+        .check_playback(
+            device_id.as_deref(),
+            media,
+            request.season,
+            crate::parental::episode_number(request.episode, request.unit),
+            Some(selected),
+        )
         .await?;
     request.season_intent = season_play::begin(&state, &request, device_id.as_deref()).await?;
     if let Some(confirm) = &request.confirm_pre_resolved {
@@ -3649,7 +3701,9 @@ pub(crate) async fn resolve_candidate_for_watch(
     let id = stream_id
         .or_else(|| candidate.map(|c| c.id.as_str()))
         .unwrap_or_default();
-    state.check_playback(None, media_id, Some(id)).await?;
+    state
+        .check_playback(None, media_id, season, episode, Some(id))
+        .await?;
     let request = crate::season::Selection {
         manual: matches!(choice, WatchChoice::Manual),
         candidate,
@@ -10644,6 +10698,10 @@ mod tests {
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
             Some(webos_origin)
+        );
+        assert_eq!(
+            ok_cors.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "retry-after"
         );
         for bad in ["file://other.app", "null", "https://evil.example"] {
             let denied = client

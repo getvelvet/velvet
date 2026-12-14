@@ -157,13 +157,34 @@ const MAX_CERTIFICATION_CHARS: usize = 32;
 /// Normalize a raw upstream content rating / certification string.
 pub(crate) fn sanitize_certification(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
+    if velvet_db::is_placeholder_certification(trimmed)
         || trimmed.chars().count() > MAX_CERTIFICATION_CHARS
         || trimmed.chars().any(char::is_control)
     {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+/// Views can disagree about the same upstream item. A known rating wins
+/// over an unknown label, and a stricter rating wins in either order.
+fn merge_certification(current: &mut Option<String>, incoming: Option<String>) {
+    use crate::parental::normalize_certification;
+    if current.is_none()
+        || incoming.as_deref().and_then(normalize_certification)
+            > current.as_deref().and_then(normalize_certification)
+    {
+        *current = incoming;
+    }
+}
+
+#[test]
+fn duplicate_view_ratings_keep_the_strictest_in_either_order() {
+    for (first, second) in [("R", "PG"), ("PG", "R"), ("R", "US:NR"), ("Unknown", "R")] {
+        let mut stored = sanitize_certification(first);
+        merge_certification(&mut stored, sanitize_certification(second));
+        assert_eq!(stored.as_deref(), Some("R"));
+    }
 }
 
 /// Normalized server probe metadata returned by Jellyfin, Plex, and WebDAV probes.
@@ -1158,9 +1179,7 @@ pub(crate) fn merge_search_card(target: &mut Vec<MediaItem>, adp: MediaItem) {
         if existing.clearlogo_path.is_none() {
             existing.clearlogo_path = adp.clearlogo_path;
         }
-        if existing.certification.is_none() {
-            existing.certification = adp.certification;
-        }
+        merge_certification(&mut existing.certification, adp.certification);
     } else {
         target.push(adp);
     }

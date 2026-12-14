@@ -122,7 +122,15 @@ impl Admission {
                 OwnedFile::Adapter(adapter) => format!("adapter:{}", adapter.variant_uid),
             };
             if !state
-                .source_allowed(&profile, &id, request.media.unwrap_or(&id))
+                .source_allowed(
+                    &profile,
+                    &id,
+                    &crate::parental::playback_id(
+                        request.media.unwrap_or(&id),
+                        request.season,
+                        request.episode,
+                    ),
+                )
                 .await
                 .unwrap_or(false)
             {

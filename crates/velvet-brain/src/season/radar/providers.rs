@@ -466,10 +466,15 @@ impl Observation {
         p: &velvet_proto::profiles::Profile,
     ) -> Result<()> {
         let mut allowed = Vec::new();
-        let external = state.source_allowed(p, "", &self.request.media).await?;
+        let media = crate::parental::playback_id(
+            &self.request.media,
+            self.request.season,
+            crate::parental::episode_number(self.request.episode, self.request.unit),
+        );
+        let external = state.source_allowed(p, "", &media).await?;
         for file in self.files.drain(..) {
             let keep = match &file.hint.origin {
-                Origin::Owned { id } => state.source_allowed(p, id, &self.request.media).await?,
+                Origin::Owned { id } => state.source_allowed(p, id, &media).await?,
                 Origin::Torrent { .. } => external,
             };
             if keep {

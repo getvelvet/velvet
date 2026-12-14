@@ -489,6 +489,22 @@ impl VelvetDb {
     where
         F: FnMut(&MediaItem) -> bool,
     {
+        self.saved_items_by_batch(section, page, page_size, |mut batch| {
+            batch.retain(&mut keep_item);
+            std::future::ready(Ok(batch))
+        })
+        .await
+    }
+
+    /// Run the caller's eligibility check on each catalog batch, before
+    /// counting either the page offset or the lookahead item.
+    pub async fn saved_items_by_batch<Fut: Future<Output = Result<Vec<MediaItem>>>>(
+        &self,
+        section: &str,
+        page: u32,
+        page_size: usize,
+        mut filter: impl FnMut(Vec<MediaItem>) -> Fut,
+    ) -> Result<(Vec<MediaItem>, bool)> {
         if page_size == 0 || !matches!(section, "all" | "movies" | "tv" | "anime") {
             return Ok((Vec::new(), false));
         }
@@ -537,6 +553,7 @@ impl VelvetDb {
             let chunk = &entries[idx..end];
             let keys: Vec<&str> = chunk.iter().map(|e| e.canonical_key.as_str()).collect();
             let payloads = self.fetch_catalog_payloads_for_keys(&keys).await?;
+            let mut batch = Vec::with_capacity(chunk.len());
             for entry in chunk {
                 let prefer_anime = entry.kind == MediaKind::Anime;
                 let catalog_item = Self::catalog_item_for_history_key(
@@ -583,10 +600,11 @@ impl VelvetDb {
                     }
                     _ => false,
                 };
-                if keep && keep_item(&item) {
-                    matched.push(item);
+                if keep {
+                    batch.push(item);
                 }
             }
+            matched.extend(filter(batch).await?);
             idx = end;
             if matched.len() >= needed {
                 break;

@@ -235,19 +235,19 @@ async fn audio_mode(
 /// and current provider generation. Never reuse another TV's judgement.
 fn policy(state: &BrainState, p: &Profile, device: &str) -> String {
     let caps = state.hub.device(device).and_then(|d| d.profile);
-    crate::sha256_hex(
-        serde_json::json!([
-            p.policy_rev,
-            p.source_matching,
-            p.audio_mode,
-            p.audio_language,
-            p.subtitle_language,
-            caps,
-            state.plugins.provider_generation()
-        ])
-        .to_string()
-        .as_bytes(),
-    )
+    let mut inputs = serde_json::json!([
+        p.source_matching,
+        p.audio_mode,
+        p.audio_language,
+        p.subtitle_language,
+        caps,
+        state.plugins.provider_generation()
+    ]);
+    // Preserve v0.3.0 approvals for viewers with no policy history.
+    if p.is_restricted() || p.policy_rev != 0 {
+        inputs.as_array_mut().unwrap().push(p.policy_rev.into());
+    }
+    crate::sha256_hex(inputs.to_string().as_bytes())
 }
 
 async fn read(state: &BrainState, filter_titles: bool) -> anyhow::Result<Radar> {

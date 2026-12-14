@@ -3,6 +3,30 @@
 use velvet_db::TitleParentalEvidence;
 use velvet_proto::profiles::{MaturityCeiling, Profile, UnratedPolicy};
 
+/// Qualify only title identities for policy lookups. Keep the original
+/// media ID for playback, provider requests and history.
+pub(crate) fn playback_id(
+    id: &str,
+    season: Option<u16>,
+    episode: Option<u16>,
+) -> std::borrow::Cow<'_, str> {
+    let id = id.trim();
+    if let (Some(s), Some(e), Some((kind, raw))) = (season, episode, id.split_once(':'))
+        && matches!(
+            kind,
+            "series" | "anime" | "show" | "tv" | "work" | "al" | "anilist" | "imdb"
+        )
+        && !raw.contains(':')
+    {
+        return format!("{id}:{s}:{e}").into();
+    }
+    id.into()
+}
+
+pub(crate) fn episode_number(episode: Option<u16>, unit: Option<u32>) -> Option<u16> {
+    episode.or_else(|| u16::try_from(unit?).ok().filter(|&n| n != 0))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RatingLevel {
     G = 0,

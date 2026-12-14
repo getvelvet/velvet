@@ -94,6 +94,32 @@ pub(crate) async fn set_saved(
     })
 }
 
+async fn eligible_page(
+    state: &BrainState,
+    section: &str,
+    page: u32,
+    keep: impl Fn(&MediaItem) -> bool,
+) -> Result<(Vec<MediaItem>, bool)> {
+    let profile = state
+        .content_profile()
+        .await
+        .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
+    let profile = &profile;
+    state
+        .db
+        .saved_items_by_batch(section, page, SAVED_PAGE_SIZE, |mut items| {
+            items.retain(&keep);
+            async move {
+                state
+                    .filter_cards(profile, vec![&mut items])
+                    .await
+                    .map_err(|_| anyhow::anyhow!("saved eligibility unavailable"))?;
+                Ok(items)
+            }
+        })
+        .await
+}
+
 /// Live household Saved feed page. Never written to `brain_kv` or
 /// `remember_feed_page` so saves and unsaves reflect immediately.
 pub(crate) async fn fetch_saved_feed_page(
@@ -107,12 +133,10 @@ pub(crate) async fn fetch_saved_feed_page(
     // Filter before slicing the page window so hidden/other-shelf rows never leave a short
     // or empty page while `has_more` is true.
     let include_wrestling = section == "all" && state.wrestling_enabled();
-    let (mut items, has_more) = state
-        .db
-        .saved_items_filtered(section, page, SAVED_PAGE_SIZE, |item| {
-            include_wrestling || !crate::wrestling::is_wrestling_item(item)
-        })
-        .await?;
+    let (mut items, has_more) = eligible_page(state, section, page, |item| {
+        include_wrestling || !crate::wrestling::is_wrestling_item(item)
+    })
+    .await?;
 
     hydrate_saved_items(state, &mut items).await;
 
@@ -165,15 +189,8 @@ pub(crate) async fn fetch_saved_wrestling_feed_page(
     page: u32,
 ) -> Result<FeedPageResponse> {
     let page = page.max(1);
-    let (mut items, has_more) = state
-        .db
-        .saved_items_filtered(
-            "all",
-            page,
-            SAVED_PAGE_SIZE,
-            crate::wrestling::is_wrestling_item,
-        )
-        .await?;
+    let (mut items, has_more) =
+        eligible_page(state, "all", page, crate::wrestling::is_wrestling_item).await?;
     for item in &mut items {
         item.overview = String::new();
         crate::wrestling::tag_genre(item);

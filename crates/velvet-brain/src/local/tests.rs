@@ -2146,7 +2146,12 @@ async fn nfo_certification_persistence_tvshow_inheritance_and_edit_refresh() {
     fs::create_dir_all(&s1).unwrap();
     fs::write(
         show.join("tvshow.nfo"),
-        "<tvshow><tmdbid>42001</tmdbid><mpaa>TV-PG</mpaa></tvshow>",
+        "<tvshow><tmdbid>42001</tmdbid><mpaa>TV-MA</mpaa></tvshow>",
+    )
+    .unwrap();
+    fs::write(
+        s1.join("Galaxy Quest S01E01.nfo"),
+        "<episodedetails><mpaa>NR</mpaa></episodedetails>",
     )
     .unwrap();
     fs::write(s1.join("Galaxy Quest S01E01.mp4"), mp4::local_fixture()).unwrap();
@@ -2193,7 +2198,7 @@ async fn nfo_certification_persistence_tvshow_inheritance_and_edit_refresh() {
 
     let ep1 = load(&inv, "Galaxy Quest/Season 01/Galaxy Quest S01E01.mp4");
     assert_eq!(ep1.tmdb_id, Some(42001));
-    assert_eq!(ep1.certification.as_deref(), Some("TV-PG"));
+    assert_eq!(ep1.certification.as_deref(), Some("TV-MA"));
 
     let ep2 = load(&inv, "Galaxy Quest/Season 01/Galaxy Quest S01E02.mp4");
     assert_eq!(

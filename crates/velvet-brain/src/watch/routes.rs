@@ -1152,6 +1152,8 @@ async fn start_watch(
             .check_playback(
                 target,
                 &request.media.media_id,
+                request.media.season,
+                crate::parental::episode_number(request.media.episode, request.media.unit),
                 request.media.stream_id.as_deref(),
             )
             .await?;
@@ -1316,7 +1318,15 @@ async fn start_for_viewer(
         ),
     };
 
-    if rewritten_part && let Err(err) = state.check_media(&wire_media_id).await {
+    if rewritten_part
+        && let Err(err) = state
+            .check_media(&crate::parental::playback_id(
+                &wire_media_id,
+                wire_season,
+                wire_episode,
+            ))
+            .await
+    {
         return err.into_response();
     }
     let audience = request.audience.clone().unwrap_or_default();

@@ -213,15 +213,24 @@ impl VelvetDb {
     }
 
     pub async fn store_profile(&self, data: &StoredProfile) -> Result<()> {
-        let conn = self.lock_write_conn().await?;
-        viewer::writable(&conn, &data.profile.id).await?;
-        conn.execute(
-            "INSERT INTO household_profiles (id,name_key,data) VALUES (?1,?2,?3)
+        self.write_tx("saving profile", async |conn| {
+            viewer::writable(conn, &data.profile.id).await?;
+            conn.execute(
+                "INSERT INTO household_profiles (id,name_key,data) VALUES (?1,?2,?3)
             ON CONFLICT(id) DO UPDATE SET name_key=excluded.name_key,data=excluded.data",
-            data.values()?,
-        )
-        .await?;
-        Ok(())
+                data.values()?,
+            )
+            .await?;
+            if data.profile.is_kids {
+                conn.execute(
+                    "DELETE FROM profile_pins WHERE profile_id=?1",
+                    [data.profile.id.as_str()],
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub async fn profile_defaults(&self) -> Result<Vec<(String, String)>> {

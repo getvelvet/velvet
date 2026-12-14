@@ -510,7 +510,7 @@ fn record_capture(
 
 fn parse_certification(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
+    if velvet_db::is_placeholder_certification(trimmed)
         || trimmed.chars().count() > MAX_CERTIFICATION_CHARS
         || trimmed
             .chars()
@@ -848,6 +848,23 @@ mod tests {
             assert_eq!(parsed.certification.as_deref(), Some(raw.trim()));
         }
 
+        for placeholder in [
+            "Not Rated",
+            "NR",
+            "US:NR",
+            "Unrated",
+            "N/A",
+            "Approved",
+            "Passed",
+        ] {
+            let xml = format!(
+                "<movie><mpaa>{placeholder}</mpaa><certification>US:R</certification></movie>"
+            );
+            assert_eq!(
+                parse_nfo_str(&xml).unwrap().certification.as_deref(),
+                Some("US:R")
+            );
+        }
         // <mpaa> takes precedence over <certification>.
         let both = "<movie><mpaa>Rated PG-13</mpaa><certification>US:R</certification></movie>";
         assert_eq!(

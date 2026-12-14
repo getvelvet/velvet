@@ -904,13 +904,15 @@ async fn check_group(
     };
     let observation = match (&target, profile) {
         (Ok(target), Some(profile)) => {
-            let mut observation = if libraries_only {
-                evidence::observe_local(state, &target.stream, &target.units, first.request.mode)
-                    .await?
-            } else {
-                evidence::observe(state, &target.stream, &target.units, first.request.mode).await?
-            };
-            observation.restrict_to(state, profile).await?;
+            let observation = evidence::observe_for_profile(
+                state,
+                &target.stream,
+                &target.units,
+                first.request.mode,
+                !libraries_only,
+                profile,
+            )
+            .await?;
             Some(Arc::new(observation))
         }
         (Ok(target), None) => Some(
