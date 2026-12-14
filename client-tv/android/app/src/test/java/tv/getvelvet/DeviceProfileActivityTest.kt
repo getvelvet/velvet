@@ -1,23 +1,82 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package tv.getvelvet
 
 import android.content.Context
+import android.content.Intent
 import android.hardware.display.DisplayManager
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioProfile
 import android.os.Build
+import android.os.Looper
+import android.provider.Settings
 import android.view.Display
+import com.google.common.collect.ImmutableList
+import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.AudioDeviceInfoBuilder
+import org.robolectric.shadows.AudioProfileBuilder
 import org.robolectric.shadows.ShadowDisplayManager
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28, 34, 35], qualifiers = "w960dp-h540dp-land-xhdpi")
 class DeviceProfileActivityTest {
+    private lateinit var savedAudioRouteProbe: (Context) -> AudioRouteCapabilities?
+    private lateinit var savedDefaultBrainUrl: () -> String
+
+    @Before
+    fun captureHooks() {
+        savedAudioRouteProbe = MainActivity.audioRouteProbe
+        savedDefaultBrainUrl = MainActivity.defaultBrainUrl
+    }
+
+    @After
+    fun restoreHooks() {
+        MainActivity.audioRouteProbe = savedAudioRouteProbe
+        MainActivity.defaultBrainUrl = savedDefaultBrainUrl
+    }
+
+    private fun recordingEngine(recordedSettings: MutableList<String>): EngineLink = object : EngineLink {
+        override fun sendDpad(action: DpadAction) = Unit
+        override fun setHomeJson(json: String) = Unit
+        override fun setStreamsJson(json: String) = Unit
+        override fun setFeedJson(json: String, append: Boolean) = Unit
+        override fun setDiscoveryJson(json: String) = Unit
+        override fun setSeriesJson(json: String) = Unit
+        override fun setPairingJson(json: String) = Unit
+        override fun setPlaybackState(state: VelvetEngineView.PlaybackState) = Unit
+        override fun setSettingsJson(json: String) {
+            recordedSettings += json
+        }
+        override fun notifyTrailerStopped() = Unit
+        override fun uploadTexture(key: String, art: DecodedArt, priority: Boolean): List<String> = emptyList()
+    }
+
+    private fun earcTrueHdCapabilities() = AudioRouteCapabilities(
+        routedSinks = listOf(
+            AudioSinkCapabilities(AudioSinkKind.HDMI_EARC, setOf(AudioPassthroughEncoding.DOLBY_TRUEHD)),
+        ),
+        directEncodings = setOf(AudioPassthroughEncoding.DOLBY_TRUEHD),
+        hasDirectPlaybackProbe = true,
+        directPlaybackLosslessConfirmed = true,
+    )
+
     @Test
     fun startupProfileReportsSupported4kWhileTheDisplayRunsAt1080p() {
         val displayManager = RuntimeEnvironment.getApplication().getSystemService(DisplayManager::class.java)
@@ -67,6 +126,436 @@ class DeviceProfileActivityTest {
             assertFalse("hdr10 must be probed live instead of served stale from fingerprint cache", profile.supportsHdr10)
         } finally {
             controller.destroy()
+        }
+    }
+
+    @Test
+    fun audioRouteProbeDetectsLosslessHdmiEarcAndRejectsLossyIec61937AndBluetooth() {
+        val app = RuntimeEnvironment.getApplication()
+        val audioManager = app.getSystemService(AudioManager::class.java)!!
+        val shadowAudio = shadowOf(audioManager)
+        val movieAttrs = VelvetPlaybackController.movieAudio.audioAttributesV21.audioAttributes
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val trueHdProfile = AudioProfileBuilder.newBuilder()
+                .setFormat(AudioFormat.ENCODING_DOLBY_TRUEHD)
+                .setEncapsulationType(AudioProfile.AUDIO_ENCAPSULATION_TYPE_NONE)
+                .build()
+            val earcDevice = AudioDeviceInfoBuilder.newBuilder()
+                .setType(AudioDeviceInfo.TYPE_HDMI_EARC)
+                .setProfiles(listOf(trueHdProfile))
+                .build()
+
+            // Contradictory EDID vs direct profiles: routed eARC advertises TrueHD on device profiles,
+            // but getDirectProfilesForAttributes() has NO lossless profile -> must stay STEREO_PCM.
+            shadowAudio.setAudioDevicesForAttributes(movieAttrs, ImmutableList.of(earcDevice))
+            assertEquals(
+                AudioOutput.STEREO_PCM,
+                DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
+            )
+
+            // Once direct profiles also confirm TrueHD, promotes to HDMI_EARC.
+            shadowAudio.addOutputDeviceWithDirectProfiles(earcDevice)
+            assertEquals(
+                AudioOutput.HDMI_EARC,
+                DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
+            )
+
+            // DTS-HD (encoding 8) over routed TYPE_HDMI also promotes when direct profiles confirm it.
+            val dtsHdProfile = AudioProfileBuilder.newBuilder()
+                .setFormat(AudioFormat.ENCODING_DTS_HD)
+                .setEncapsulationType(AudioProfile.AUDIO_ENCAPSULATION_TYPE_NONE)
+                .build()
+            val hdmiDtsHd = AudioDeviceInfoBuilder.newBuilder()
+                .setType(AudioDeviceInfo.TYPE_HDMI)
+                .setProfiles(listOf(dtsHdProfile))
+                .build()
+            shadowAudio.removeOutputDeviceWithDirectProfiles(earcDevice)
+            shadowAudio.setAudioDevicesForAttributes(movieAttrs, ImmutableList.of(hdmiDtsHd))
+            shadowAudio.addOutputDeviceWithDirectProfiles(hdmiDtsHd)
+            assertEquals(
+                AudioOutput.HDMI_EARC,
+                DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
+            )
+
+            // ENCODING_DTS_HD_MA (29) alone is not supported by Media3 1.6.1 and stays STEREO_PCM.
+            val dtsHdMaProfile = AudioProfileBuilder.newBuilder()
+                .setFormat(AudioFormat.ENCODING_DTS_HD_MA)
+                .setEncapsulationType(AudioProfile.AUDIO_ENCAPSULATION_TYPE_NONE)
+                .build()
+            val hdmiDtsMa = AudioDeviceInfoBuilder.newBuilder()
+                .setType(AudioDeviceInfo.TYPE_HDMI)
+                .setProfiles(listOf(dtsHdMaProfile))
+                .build()
+            shadowAudio.removeOutputDeviceWithDirectProfiles(hdmiDtsHd)
+            shadowAudio.setAudioDevicesForAttributes(movieAttrs, ImmutableList.of(hdmiDtsMa))
+            shadowAudio.addOutputDeviceWithDirectProfiles(hdmiDtsMa)
+            assertEquals(
+                AudioOutput.STEREO_PCM,
+                DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
+            )
+
+            // App-side IEC61937-only TrueHD profile is skipped by Media3 1.6.1 and must stay STEREO_PCM.
+            val iecProfile = AudioProfileBuilder.newBuilder()
+                .setFormat(AudioFormat.ENCODING_DOLBY_TRUEHD)
+                .setEncapsulationType(AudioProfile.AUDIO_ENCAPSULATION_TYPE_IEC61937)
+                .build()
+            val iecOnlyHdmi = AudioDeviceInfoBuilder.newBuilder()
+                .setType(AudioDeviceInfo.TYPE_HDMI)
+                .setProfiles(listOf(iecProfile))
+                .build()
+            shadowAudio.removeOutputDeviceWithDirectProfiles(hdmiDtsMa)
+            shadowAudio.setAudioDevicesForAttributes(movieAttrs, ImmutableList.of(iecOnlyHdmi))
+            shadowAudio.addOutputDeviceWithDirectProfiles(iecOnlyHdmi)
+            assertEquals(
+                AudioOutput.STEREO_PCM,
+                DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
+            )
+
+            // Lossy DD+ Atmos (E_AC3_JOC) + AC3 over TYPE_HDMI stays STEREO_PCM.
+            val lossyHdmi = AudioDeviceInfoBuilder.newBuilder()
+                .setType(AudioDeviceInfo.TYPE_HDMI)
+                .setProfiles(
+                    listOf(
+                        AudioProfileBuilder.newBuilder()
+                            .setFormat(AudioFormat.ENCODING_E_AC3_JOC)
+                            .setEncapsulationType(AudioProfile.AUDIO_ENCAPSULATION_TYPE_NONE)
+                            .build(),
+                        AudioProfileBuilder.newBuilder()
+                            .setFormat(AudioFormat.ENCODING_AC3)
+                            .setEncapsulationType(AudioProfile.AUDIO_ENCAPSULATION_TYPE_NONE)
+                            .build(),
+                    ),
+                )
+                .build()
+            shadowAudio.removeOutputDeviceWithDirectProfiles(iecOnlyHdmi)
+            shadowAudio.setAudioDevicesForAttributes(movieAttrs, ImmutableList.of(lossyHdmi))
+            shadowAudio.addOutputDeviceWithDirectProfiles(lossyHdmi)
+            assertEquals(
+                AudioOutput.STEREO_PCM,
+                DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
+            )
+
+            // Routed Bluetooth overrides even when HDMI eARC is still connected.
+            val btDevice = AudioDeviceInfoBuilder.newBuilder()
+                .setType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
+                .build()
+            shadowAudio.setOutputDevices(listOf(earcDevice, btDevice))
+            shadowAudio.setAudioDevicesForAttributes(movieAttrs, ImmutableList.of(btDevice))
+            shadowAudio.addOutputDeviceWithDirectProfiles(earcDevice)
+            assertEquals(
+                AudioOutput.STEREO_PCM,
+                DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
+            )
+
+            // Android TV Surround Sound != Auto (1=Never, 2=Always, 3=Manual) blocks auto-promotion.
+            shadowAudio.setAudioDevicesForAttributes(movieAttrs, ImmutableList.of(earcDevice))
+            try {
+                for (mode in listOf(1, 2, 3)) {
+                    Settings.Global.putInt(app.contentResolver, "encoded_surround_output", mode)
+                    assertEquals(
+                        "encoded_surround_output=$mode must fail closed",
+                        AudioOutput.STEREO_PCM,
+                        DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
+                    )
+                }
+            } finally {
+                Settings.Global.putInt(app.contentResolver, "encoded_surround_output", 0)
+            }
+        } else {
+            // API 28 path: HDMI dongle + sticky ACTION_HDMI_AUDIO_PLUG with TrueHD promotes via Media3.
+            val hdmi = AudioDeviceInfoBuilder.newBuilder()
+                .setType(AudioDeviceInfo.TYPE_HDMI)
+                .build()
+            shadowAudio.setOutputDevices(listOf(hdmi))
+            @Suppress("DEPRECATION")
+            app.sendStickyBroadcast(
+                Intent(AudioManager.ACTION_HDMI_AUDIO_PLUG)
+                    .putExtra(AudioManager.EXTRA_AUDIO_PLUG_STATE, 1)
+                    .putExtra(AudioManager.EXTRA_ENCODINGS, intArrayOf(AudioFormat.ENCODING_DOLBY_TRUEHD)),
+            )
+            assertEquals(
+                AudioOutput.HDMI_EARC,
+                DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
+            )
+
+            // Adding Bluetooth A2DP, Bluetooth SCO, built-in speaker, or HDMI ARC on API 28 blocks promotion.
+            for (competingType in listOf(
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                AudioDeviceInfo.TYPE_HDMI_ARC,
+            )) {
+                val competing = AudioDeviceInfoBuilder.newBuilder()
+                    .setType(competingType)
+                    .build()
+                shadowAudio.setOutputDevices(listOf(hdmi, competing))
+                assertEquals(
+                    "API 28 competing type $competingType must stay STEREO_PCM",
+                    AudioOutput.STEREO_PCM,
+                    DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
+                )
+            }
+
+            // Sticky HDMI plug with only E-AC-3 JOC / AC-3 stays STEREO_PCM.
+            shadowAudio.setOutputDevices(listOf(hdmi))
+            @Suppress("DEPRECATION")
+            app.sendStickyBroadcast(
+                Intent(AudioManager.ACTION_HDMI_AUDIO_PLUG)
+                    .putExtra(AudioManager.EXTRA_AUDIO_PLUG_STATE, 1)
+                    .putExtra(
+                        AudioManager.EXTRA_ENCODINGS,
+                        intArrayOf(AudioFormat.ENCODING_AC3, AudioFormat.ENCODING_E_AC3_JOC),
+                    ),
+            )
+            assertEquals(
+                AudioOutput.STEREO_PCM,
+                DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
+            )
+        }
+    }
+
+    @Test
+    fun mainActivityHotplugUpdatesProfileWithoutRecreatingAndOnNewIntentDoesNotRecreate() {
+        val app = RuntimeEnvironment.getApplication()
+        val audioManager = app.getSystemService(AudioManager::class.java)!!
+        val shadowAudio = shadowOf(audioManager)
+        val earcCaps = earcTrueHdCapabilities()
+        var currentCaps: AudioRouteCapabilities? = AudioRouteCapabilities()
+        var probeCalls = 0
+        MainActivity.audioRouteProbe = {
+            probeCalls++
+            currentCaps
+        }
+        MainActivity.defaultBrainUrl = { "http://127.0.0.1:1" }
+
+        val recordedSettings = mutableListOf<String>()
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+        try {
+            val activity = controller.get()
+            assertEquals(AudioOutput.STEREO_PCM, activity.currentProfile.audioOutput)
+            // Cold start probes once in onCreate, not a second time synchronously in first onStart.
+            assertEquals(1, probeCalls)
+            activity.engine = recordingEngine(recordedSettings)
+
+            // Flip probe to eARC; bare onNewIntent with unchanged override must NOT recreate the activity.
+            currentCaps = earcCaps
+            controller.newIntent(Intent(app, MainActivity::class.java))
+            assertSame("onNewIntent must not recreate on incidental audio route drift", activity, controller.get())
+
+            // Simulate HDMI hotplug event; debounce window must elapse before applying.
+            val hdmiDevice = AudioDeviceInfoBuilder.newBuilder()
+                .setType(AudioDeviceInfo.TYPE_HDMI)
+                .build()
+            shadowAudio.addOutputDevice(hdmiDevice, /* notifyListeners = */ true)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MainActivity.AUDIO_ROUTE_DEBOUNCE_MS - 200))
+            assertEquals(AudioOutput.STEREO_PCM, activity.currentProfile.audioOutput)
+
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(400))
+            assertSame("hotplug must update live without recreating", activity, controller.get())
+            assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
+            val latestSettings = JSONObject(recordedSettings.last())
+            assertEquals("auto", latestSettings.getString("audio_output"))
+            assertEquals("hdmi_earc", latestSettings.getString("resolved_audio_output"))
+
+            // ACTION_HDMI_AUDIO_PLUG broadcast also triggers a debounced refresh.
+            currentCaps = AudioRouteCapabilities()
+            app.sendBroadcast(Intent(AudioManager.ACTION_HDMI_AUDIO_PLUG).putExtra(AudioManager.EXTRA_AUDIO_PLUG_STATE, 0))
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MainActivity.AUDIO_ROUTE_DEBOUNCE_MS + 200))
+            assertEquals(AudioOutput.STEREO_PCM, activity.currentProfile.audioOutput)
+
+            // Promote back via ACTION_HDMI_AUDIO_PLUG plug-in, then verify transient drop + restore emits zero churn.
+            currentCaps = earcCaps
+            app.sendBroadcast(Intent(AudioManager.ACTION_HDMI_AUDIO_PLUG).putExtra(AudioManager.EXTRA_AUDIO_PLUG_STATE, 1))
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MainActivity.AUDIO_ROUTE_DEBOUNCE_MS + 200))
+            assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
+
+            val settingsCountBeforeFlap = recordedSettings.size
+            val probesBeforeFlap = probeCalls
+            currentCaps = AudioRouteCapabilities()
+            shadowAudio.removeOutputDevice(hdmiDevice, /* notifyListeners = */ true)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+            currentCaps = earcCaps
+            shadowAudio.addOutputDevice(hdmiDevice, /* notifyListeners = */ true)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MainActivity.AUDIO_ROUTE_DEBOUNCE_MS + 300))
+            assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
+            assertEquals("transient HDMI flap must collapse into a single debounced probe", probesBeforeFlap + 1, probeCalls)
+            assertTrue(
+                "transient HDMI flap must never emit a stereo_pcm dip",
+                recordedSettings.drop(settingsCountBeforeFlap)
+                    .all { JSONObject(it).getString("resolved_audio_output") == "hdmi_earc" },
+            )
+
+            // Route change while stopped is picked up on next onStart().
+            controller.pause().stop()
+            currentCaps = AudioRouteCapabilities()
+            controller.start().resume()
+            assertSame(activity, controller.get())
+            assertEquals(AudioOutput.STEREO_PCM, activity.currentProfile.audioOutput)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun mainActivityExplicitOverrideIgnoresAutoHotplugAndSettingsSwitchReconcilesProbing() {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
+        prefs.edit().putString(MainActivity.PREF_AUDIO_OUTPUT, "stereo_pcm").commit()
+
+        val audioManager = app.getSystemService(AudioManager::class.java)!!
+        val shadowAudio = shadowOf(audioManager)
+        var probeCalls = 0
+        var currentCaps: AudioRouteCapabilities? = earcTrueHdCapabilities()
+        MainActivity.audioRouteProbe = {
+            probeCalls++
+            currentCaps
+        }
+        MainActivity.defaultBrainUrl = { "http://127.0.0.1:1" }
+
+        val recordedSettings = mutableListOf<String>()
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+        try {
+            val activity = controller.get()
+            activity.engine = recordingEngine(recordedSettings)
+            assertEquals(AudioOutput.STEREO_PCM, activity.currentProfile.audioOutput)
+            val hdmiDevice = AudioDeviceInfoBuilder.newBuilder()
+                .setType(AudioDeviceInfo.TYPE_HDMI)
+                .build()
+            shadowAudio.addOutputDevice(hdmiDevice, /* notifyListeners = */ true)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MainActivity.AUDIO_ROUTE_DEBOUNCE_MS + 500))
+            assertEquals(AudioOutput.STEREO_PCM, activity.currentProfile.audioOutput)
+            assertEquals("explicit override must skip audio route probing", 0, probeCalls)
+
+            // Switching to AUTO via Settings probes live immediately and enables hotplug tracking.
+            activity.onEngineCommand("""{"cmd":"set_playback_settings","audio_output":"auto"}""")
+            assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
+            assertEquals(1, probeCalls)
+
+            // Hotplug drop now updates live under AUTO.
+            currentCaps = AudioRouteCapabilities()
+            shadowAudio.removeOutputDevice(hdmiDevice, /* notifyListeners = */ true)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MainActivity.AUDIO_ROUTE_DEBOUNCE_MS + 300))
+            assertEquals(AudioOutput.STEREO_PCM, activity.currentProfile.audioOutput)
+
+            // Switching back to explicit optical_spdif stops hotplug probing.
+            val probesBeforeOverride = probeCalls
+            activity.onEngineCommand("""{"cmd":"set_playback_settings","audio_output":"optical_spdif"}""")
+            assertEquals(AudioOutput.OPTICAL_SPDIF, activity.currentProfile.audioOutput)
+            currentCaps = earcTrueHdCapabilities()
+            shadowAudio.addOutputDevice(hdmiDevice, /* notifyListeners = */ true)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MainActivity.AUDIO_ROUTE_DEBOUNCE_MS + 300))
+            assertEquals(AudioOutput.OPTICAL_SPDIF, activity.currentProfile.audioOutput)
+            assertEquals(probesBeforeOverride, probeCalls)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun mainActivityProvisioningStereoToAutoProbesAndReconcilesListeners() {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
+        prefs.edit().putString(MainActivity.PREF_AUDIO_OUTPUT, "stereo_pcm").commit()
+
+        val audioManager = app.getSystemService(AudioManager::class.java)!!
+        val shadowAudio = shadowOf(audioManager)
+        var currentCaps: AudioRouteCapabilities? = AudioRouteCapabilities()
+        MainActivity.audioRouteProbe = { currentCaps }
+        MainActivity.defaultBrainUrl = { "http://127.0.0.1:1" }
+
+        val recordedSettings = mutableListOf<String>()
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+        try {
+            val firstActivity = controller.get()
+            firstActivity.engine = recordingEngine(recordedSettings)
+            assertEquals(AudioOutput.STEREO_PCM, firstActivity.currentProfile.audioOutput)
+
+            // Case 1: provision stereo_pcm -> auto on stereo hardware (same resolved output).
+            // Must NOT recreate, MUST update Settings UI to "auto", and MUST register hotplug listener.
+            val seq1 = prefs.getLong(MainActivity.PREF_PROVISION_SEQ, 0L) + 1L
+            prefs.edit()
+                .remove(MainActivity.PREF_AUDIO_OUTPUT)
+                .putLong(MainActivity.PREF_PROVISION_SEQ, seq1)
+                .commit()
+            assertSame("equal resolved output should not recreate", firstActivity, controller.get())
+            assertEquals("auto", JSONObject(recordedSettings.last()).getString("audio_output"))
+
+            // Because hotplug listener was registered, plugging in eARC now promotes live!
+            currentCaps = earcTrueHdCapabilities()
+            val hdmi = AudioDeviceInfoBuilder.newBuilder().setType(AudioDeviceInfo.TYPE_HDMI).build()
+            shadowAudio.addOutputDevice(hdmi, /* notifyListeners = */ true)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MainActivity.AUDIO_ROUTE_DEBOUNCE_MS + 300))
+            assertEquals(AudioOutput.HDMI_EARC, firstActivity.currentProfile.audioOutput)
+
+            // Case 2: provision stereo_pcm, then provision auto while eARC hardware is attached ->
+            // must probe live and recreate to HDMI_EARC!
+            val seq2 = seq1 + 1L
+            prefs.edit()
+                .putString(MainActivity.PREF_AUDIO_OUTPUT, "stereo_pcm")
+                .putLong(MainActivity.PREF_PROVISION_SEQ, seq2)
+                .commit()
+            shadowOf(Looper.getMainLooper()).idle()
+            val stereoActivity = controller.get()
+            assertNotSame(firstActivity, stereoActivity)
+            assertEquals(AudioOutput.STEREO_PCM, stereoActivity.currentProfile.audioOutput)
+
+            val seq3 = seq2 + 1L
+            prefs.edit()
+                .remove(MainActivity.PREF_AUDIO_OUTPUT)
+                .putLong(MainActivity.PREF_PROVISION_SEQ, seq3)
+                .commit()
+            shadowOf(Looper.getMainLooper()).idle()
+            val earcActivity = controller.get()
+            assertNotSame("stereo_pcm -> auto on eARC hardware must probe and rebuild to HDMI_EARC", stereoActivity, earcActivity)
+            assertEquals(AudioOutput.HDMI_EARC, earcActivity.currentProfile.audioOutput)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun mainActivityHotplugDefersDuringActivePlaybackAndFlushesAfterIdleDebounce() {
+        val app = RuntimeEnvironment.getApplication()
+        val audioManager = app.getSystemService(AudioManager::class.java)!!
+        val shadowAudio = shadowOf(audioManager)
+        var currentCaps: AudioRouteCapabilities? = AudioRouteCapabilities()
+        MainActivity.audioRouteProbe = { currentCaps }
+        MainActivity.defaultBrainUrl = { "http://127.0.0.1:1" }
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+        try {
+            val activity = controller.get()
+            assertEquals(AudioOutput.STEREO_PCM, activity.currentProfile.audioOutput)
+
+            // Enter active MEDIA mode via real engine play_stream command (URL will stay in MEDIA until stop).
+            activity.onEngineCommand(
+                """{"cmd":"play_stream","url":"http://127.0.0.1:1/video.mkv","title":"Test","badge":"4K"}""",
+            )
+            assertEquals(VelvetPlaybackController.Mode.MEDIA, activity.playbackMode)
+
+            // Trigger eARC hotplug during playback and elapse past the debounce window.
+            currentCaps = earcTrueHdCapabilities()
+            val hdmi = AudioDeviceInfoBuilder.newBuilder().setType(AudioDeviceInfo.TYPE_HDMI).build()
+            shadowAudio.addOutputDevice(hdmi, /* notifyListeners = */ true)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MainActivity.AUDIO_ROUTE_DEBOUNCE_MS + 500))
+            assertEquals(
+                "hotplug must stay deferred while playback is active",
+                AudioOutput.STEREO_PCM,
+                activity.currentProfile.audioOutput,
+            )
+
+            // Stop playback: deferred refresh schedules debounced re-probe and promotes once settled.
+            activity.onEngineCommand("""{"cmd":"stop"}""")
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(VelvetPlaybackController.Mode.IDLE, activity.playbackMode)
+            // Not synchronous on the stop tick (gives restoreDisplayMode() resync time to settle).
+            assertEquals(AudioOutput.STEREO_PCM, activity.currentProfile.audioOutput)
+
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MainActivity.AUDIO_ROUTE_DEBOUNCE_MS + 300))
+            assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
+        } finally {
+            controller.pause().stop().destroy()
         }
     }
 }

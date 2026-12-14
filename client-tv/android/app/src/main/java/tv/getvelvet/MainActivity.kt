@@ -160,6 +160,18 @@ class MainActivity :
     private var recreating = false
 
     /**
+     * Last probed audio routing snapshot used by [buildProfile]. Kept cached so [syncSavedSettings]
+     * only triggers [recreate] when the saved [PREF_AUDIO_OUTPUT] override actually changes, never
+     * on incidental HDMI/Bluetooth hotplug transitions.
+     */
+    private var cachedAudioRoute: AudioRouteCapabilities? = null
+    private var appliedAudioOverride: String? = null
+    private var probeAudioOnNextStart = false
+    private var audioHotplugHandle: AudioRouteProbe.HotplugHandle? = null
+    private var pendingAudioRouteRefresh = false
+    private val debouncedAudioRouteRefresh = Runnable { handleDebouncedAudioRouteRefresh() }
+
+    /**
      * Hears [ProvisioningReceiver] commit while the activity is started. It's a field because
      * SharedPreferences only holds its listeners weakly.
      */
@@ -554,7 +566,10 @@ class MainActivity :
         // applied the first time, and re-applying them would undo anything provisioned since.
         if (savedInstanceState == null) applyIntentExtras(intent)
         seenProvisionSeq = provisionSeq()
+        appliedAudioOverride = AudioOutput.fromWire(savedAudioOverride())?.wire
+        cachedAudioRoute = probeAudioRouteIfAuto()
         profile = buildProfile()
+        emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
         val choice = readBrainChoice()
         brainUrl = choice.url
         brainSource = choice.source
@@ -614,6 +629,15 @@ class MainActivity :
         // Provisioned while stopped. Before `started`, so a brain switch here doesn't connect
         // twice: connect() below picks up the new brain.
         catchUpWithProvisioning()
+        if (!recreating) {
+            if (probeAudioOnNextStart) {
+                probeAudioOnNextStart = false
+                // Re-probe live before connect() so HDMI/eARC changes made while stopped are reflected
+                // on the very first Brain registration, without recreating the activity.
+                refreshAudioRouteLive()
+            }
+            updateAudioHotplugRegistration()
+        }
         started = true
         rescanDelayMs = RESCAN_MIN_MS
         connect()
@@ -645,6 +669,8 @@ class MainActivity :
         enrollmentDialog?.dismiss()
         brainUrlDialog?.dismiss()
         preferences().unregisterOnSharedPreferenceChangeListener(provisionListener)
+        probeAudioOnNextStart = true
+        stopAudioHotplugMonitoring()
         stopBrainDiscovery() // never scan, or hold the multicast lock, from the background
         // The renderer may have opened the Cue before its overlay state reached the main thread.
         closeResumePromptOverlay(evenIfUntracked = true)
@@ -662,6 +688,7 @@ class MainActivity :
 
     override fun onDestroy() {
         restoreDisplayMode()
+        stopAudioHotplugMonitoring()
         stopBrainDiscovery()
         brainDiscovery?.shutdown()
         brainDiscovery = null
@@ -1126,10 +1153,24 @@ class MainActivity :
      */
     private fun syncSavedSettings() {
         if (recreating) return
-        if (buildProfile().audioOutput != profile.audioOutput) {
-            recreating = true
-            recreate()
-            return
+        val nextOverride = AudioOutput.fromWire(savedAudioOverride())?.wire
+        if (nextOverride != appliedAudioOverride) {
+            appliedAudioOverride = nextOverride
+            cachedAudioRoute = if (DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), nextOverride)) {
+                probeAudioRouteIfAuto()
+            } else {
+                null
+            }
+            if (buildProfile().audioOutput != profile.audioOutput) {
+                recreating = true
+                recreate()
+                return
+            }
+            // Same resolved output (e.g. stereo_pcm -> auto on stereo TV, or auto(earc) -> hdmi_earc):
+            // reconcile hotplug listeners, state log, and Settings UI without recreating.
+            if (started) updateAudioHotplugRegistration()
+            emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
+            syncSettingsToEngine()
         }
         val choice = readBrainChoice()
         brainSource = choice.source
@@ -1175,8 +1216,108 @@ class MainActivity :
         return DeviceProfiles.resolve(
             Build.MODEL.orEmpty(), Build.DEVICE.orEmpty(), deviceId, ::probeCodecs,
             prefs.getString(PREF_AUDIO_OUTPUT, null),
+            audioCapabilities = { cachedAudioRoute },
             displayModes = ::probeDisplayModes,
         )
+    }
+
+    private fun savedAudioOverride(): String? = preferences().getString(PREF_AUDIO_OUTPUT, null)
+
+    private fun probeAudioRouteIfAuto(): AudioRouteCapabilities? {
+        if (!DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), savedAudioOverride())) {
+            return null
+        }
+        val startedAt = SystemClock.elapsedRealtime()
+        val probed = runCatching { audioRouteProbe(this) }.getOrNull()
+        Log.i(BOOT_TAG, "audio route probe +${SystemClock.elapsedRealtime() - startedAt}ms")
+        return probed
+    }
+
+    private fun emitAudioRouteResolved(resolved: AudioOutput, caps: AudioRouteCapabilities?) {
+        val model = Build.MODEL.orEmpty()
+        val override = AudioOutput.fromWire(savedAudioOverride())
+        val source = when {
+            override != null -> "override"
+            model.equals("AFTDCT31", ignoreCase = true) -> "preset"
+            caps != null -> "probed"
+            else -> "default"
+        }
+        VelvetStateLog.emit(
+            "audio_route_resolved",
+            "resolved" to resolved.wire,
+            "source" to source,
+            "routed" to caps?.routedSinks?.let { sinks -> JSONArray(sinks.map { it.kind.name.lowercase() }) },
+            "connected" to caps?.connectedSinks?.let { sinks -> JSONArray(sinks.map { it.kind.name.lowercase() }) },
+            "surround_untrusted" to (caps?.surroundSettingUntrusted ?: false),
+            "sdk" to Build.VERSION.SDK_INT,
+        )
+    }
+
+    private fun updateAudioHotplugRegistration() {
+        val shouldListen = DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), savedAudioOverride())
+        if (!shouldListen) {
+            stopAudioHotplugMonitoring()
+            return
+        }
+        if (audioHotplugHandle == null) {
+            audioHotplugHandle = AudioRouteProbe.registerHotplugListener(this, main) {
+                scheduleAudioRouteRefresh()
+            }
+        }
+    }
+
+    private fun stopAudioHotplugMonitoring() {
+        main.removeCallbacks(debouncedAudioRouteRefresh)
+        pendingAudioRouteRefresh = false
+        audioHotplugHandle?.unregister()
+        audioHotplugHandle = null
+    }
+
+    private fun isAudioRefreshDeferred(): Boolean =
+        playback.mode != VelvetPlaybackController.Mode.IDLE || playPending || pendingPreparedAttach != null
+
+    private fun scheduleAudioRouteRefresh() {
+        if (recreating || isDestroyed) return
+        if (!DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), savedAudioOverride())) return
+        if (isAudioRefreshDeferred()) {
+            // Remember dirty state even if playback stops before the debounce timer fires.
+            pendingAudioRouteRefresh = true
+        }
+        main.removeCallbacks(debouncedAudioRouteRefresh)
+        main.postDelayed(debouncedAudioRouteRefresh, AUDIO_ROUTE_DEBOUNCE_MS)
+    }
+
+    private fun handleDebouncedAudioRouteRefresh() {
+        if (!started || recreating || isDestroyed) return
+        if (!DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), savedAudioOverride())) return
+        if (isAudioRefreshDeferred()) {
+            // Defer hotplug flips during active playback or an adopted Play request so HDMI mode
+            // switches (e.g. matchFrameRate) never wipe manual audio tracks, trigger a mid-stream
+            // ExoPlayer rebind, or strand an in-flight play resolution.
+            pendingAudioRouteRefresh = true
+            return
+        }
+        pendingAudioRouteRefresh = false
+        refreshAudioRouteLive()
+    }
+
+    private fun refreshAudioRouteLive() {
+        if (recreating || isDestroyed) return
+        if (!DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), savedAudioOverride())) return
+        val previousProfile = profile
+        cachedAudioRoute = probeAudioRouteIfAuto()
+        val nextAudio = DeviceProfiles.detectAutoAudioOutput(cachedAudioRoute)
+        if (nextAudio == previousProfile.audioOutput) return
+        profile = previousProfile.copy(audioOutput = nextAudio)
+        brain.updateProfile(profile)
+        updateFallback {
+            it.copy(deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}")
+        }
+        if (pendingPreparedAttach == null) clearPreparedPlay()
+        playbackQueue?.forgetPreResolved()
+        playback.updateTrackPreferences(audioOutput = profile.audioOutput)
+        emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
+        syncSettingsToEngine()
     }
 
     private fun profileDisplay(): Display? =
@@ -2393,19 +2534,30 @@ class MainActivity :
 
     private fun applyPlaybackSettings(updated: PlaybackSettings) {
         val previousProfile = profile
+        val previousAudioSetting = loadPlaybackSettings().audioOutput
         savePlaybackSettings(updated)
         matchFrameRate = updated.matchFrameRate
         syncDisplayCadence(playback.snapshot())
         seekStepSecs = updated.seekStep.secs.toDouble()
         val skipModeChanged = skipSegmentsMode != updated.skipSegments
         skipSegmentsMode = updated.skipSegments
+        appliedAudioOverride = updated.audioOutput.toOverrideWire()
+        if (updated.audioOutput != AudioOutputSetting.AUTO) {
+            cachedAudioRoute = null
+        } else if (previousAudioSetting != AudioOutputSetting.AUTO || cachedAudioRoute == null) {
+            cachedAudioRoute = probeAudioRouteIfAuto()
+        }
         profile = buildProfile()
         if (profile != previousProfile) brain.updateProfile(profile)
         if (profile.audioOutput != previousProfile.audioOutput) {
             updateFallback {
                 it.copy(deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}")
             }
+            if (pendingPreparedAttach == null) clearPreparedPlay()
+            playbackQueue?.forgetPreResolved()
+            emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
         }
+        if (started) updateAudioHotplugRegistration()
         playback.updateTrackPreferences(
             audioOutput = profile.audioOutput,
             volumeLeveling = updated.volumeLeveling,
@@ -6525,6 +6677,18 @@ class MainActivity :
                 if (started && brainFailed && !brainReachable) adoptBrain(it)
             }
         }
+        if (snapshot.mode == VelvetPlaybackController.Mode.IDLE &&
+            !playPending &&
+            pendingPreparedAttach == null &&
+            pendingAudioRouteRefresh &&
+            started &&
+            !recreating
+        ) {
+            pendingAudioRouteRefresh = false
+            // Debounce rather than probing immediately on the same tick as restoreDisplayMode()
+            // so a 24p -> 60p HDMI resync settles first.
+            scheduleAudioRouteRefresh()
+        }
 
         if (media && !snapshot.paused) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -6666,6 +6830,12 @@ class MainActivity :
 
         /** Resolves a typed Brain hostname, at connect time via [ManualBrainDns]. Tests swap in a fake. */
         internal var brainHostResolver: (String) -> List<InetAddress> = ManualBrainDns.SYSTEM_RESOLVER
+
+        /** Probes live HDMI eARC / lossless audio capabilities. Tests swap in a fake. */
+        internal var audioRouteProbe: (Context) -> AudioRouteCapabilities? = AudioRouteProbe::probe
+
+        /** Debounce window for audio device / HDMI plug callbacks to absorb boot bursts and HDMI mode resyncs. */
+        internal const val AUDIO_ROUTE_DEBOUNCE_MS = 1500L
 
         /** The address field's hint: a bare LAN address, which gets `http://` and `:7420`. */
         internal const val BRAIN_URL_HINT = "192.168.1.10:7420"

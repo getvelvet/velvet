@@ -28,11 +28,11 @@ The standalone boot test runs the real activity under Robolectric at API 28 agai
 
 ## Device profiles
 
-The Insignia Fire TV (`AFTDCT31`) preset reports 4K at 65 Mbps and defaults to optical SPDIF. Chromecast with Google TV (`sabrina`) is HDMI-only, defaults to stereo PCM, and probes the attached display's supported modes (falling back to 4K at 65 Mbps if none are reported). At launch on other devices, Velvet probes the available decoders and uses the highest valid physical resolution Android reports for the attached display. That includes supported modes, so a box with a 1080p interface can still report 4K to the Brain for stream ranking.
+The Insignia Fire TV (`AFTDCT31`) preset reports 4K at 65 Mbps and defaults to optical SPDIF. Chromecast with Google TV (`sabrina`) is HDMI-only and probes the attached display's supported modes (falling back to 4K at 65 Mbps if none are reported). At launch on other devices, Velvet probes the available decoders and uses the highest valid physical resolution Android reports for the attached display. That includes supported modes, so a box with a 1080p interface can still report 4K to the Brain for stream ranking.
 
 The ranking bitrate cap is 65 Mbps at 2160p and above, 25 Mbps below 1080p, and 40 Mbps in between. If Android reports no usable mode, Velvet falls back to 1920×1080 at 40 Mbps. The result depends on the modes exposed by the TV or HDMI connection.
 
-Unknown hardware defaults to stereo PCM. Change audio output in Settings or pass `audio_output` when provisioning.
+When `audio_output` is `auto` on `sabrina` or other non-`AFTDCT31` devices, Velvet probes `AudioManager` (and Media3 `AudioCapabilities` on API 28) and promotes to `hdmi_earc` only when the HDMI / HDMI eARC output confirms Media3-usable lossless passthrough (Dolby TrueHD or DTS-HD via `getDirectProfilesForAttributes` on API 33+, `AudioTrack.isDirectPlaybackSupported` on API 29–32, or Media3 `AudioCapabilities` on API 28). Plain HDMI, HDMI ARC, DD+/AC-3-only eARC chains, Bluetooth/USB/wired/optical outputs, built-in TV speakers without API 33+ routing confirmation, and non-Auto Android TV Surround Sound overrides (`Never`/`Always`/`Manual`) stay conservatively on `stereo_pcm`. Explicit `audio_output` settings in Settings or provisioning always take precedence.
 
 ## Point it at a brain
 
@@ -112,7 +112,7 @@ adb logcat -s VelvetState:I
 # I VelvetState: {"event":"brain_discovered","at":"…","name":"Den","url":"http://192.168.1.50:7420",…}
 ```
 
-Events: `discovery_started`, `brain_discovered`, `brain_probe` (`healthy`, `brain_id`, and `reason`: `unhealthy` or `brain_id_mismatch`), `brain_adopted`, `brain_connected`, `discovery_finished` (`outcome`, `brains_found`), `provisioned` (`applied`, `brain_url`, `brain_source`, `audio_output`), `provision_rejected` (`error`), `launch_extras_ignored` (`extras`), `playback_started` and `playback_error` (`error_code`, codecs, size). Stream URLs never get logged.
+Events: `discovery_started`, `brain_discovered`, `brain_probe` (`healthy`, `brain_id`, and `reason`: `unhealthy` or `brain_id_mismatch`), `brain_adopted`, `brain_connected`, `discovery_finished` (`outcome`, `brains_found`), `provisioned` (`applied`, `brain_url`, `brain_source`, `audio_output`), `provision_rejected` (`error`), `launch_extras_ignored` (`extras`), `audio_route_resolved` (`resolved`, `source`, `routed`, `connected`, `surround_untrusted`, `sdk`), `playback_started` and `playback_error` (`error_code`, codecs, size). Stream URLs never get logged.
 
 ## Brain identity and enrollment
 
