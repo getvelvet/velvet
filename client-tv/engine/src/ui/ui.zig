@@ -7683,6 +7683,18 @@ test "post-episode slate blurs unwatched next-episode preview still and uses sho
         }
     }
     try std.testing.expect(saw_sharp_preview);
+
+    // Selecting an episode from the Post-Episode tray clears post_episode before closing the tray
+    // so if playback fails to start, focus is restored to a valid screen zone (never stranded on post_episode_actions).
+    app.episode_tray.open = true;
+    app.episode_tray.tween.snap(true);
+    app.episode_tray.episode_idx = 0;
+    app.focus_zone = .playback_tray_episodes;
+    app.onDpad(.select);
+    try std.testing.expect(!app.post_episode.active);
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expect(app.focus_zone != .post_episode_actions);
+    try std.testing.expect(app.focus_zone != .playback_tray_episodes);
 }
 
 test "sharp card shader stays single-tap while blur shader stays isolated" {

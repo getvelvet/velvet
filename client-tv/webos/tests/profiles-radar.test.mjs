@@ -2870,26 +2870,152 @@ test("watched_changed during active playback updates playbackQueueCtx Up Next an
   assert.equal(el("up-next-still").getAttribute("src"), null);
   assert.equal(el("up-next-still").src, undefined);
 
-  // Anime franchise spine: title-only film part never touches cours, and cour 2 mark leaves cour 1 untouched.
+  // Anime franchise spine: matched single-film part (`entity_kind === "movie"`) marks/unmarks ONLY unit 1 of its
+  // season (Up Next + loaded row), while unmatched films, non-film title scopes, and other cours stay untouched.
   state.playbackQueueCtx = {
     active: true,
     series_id: "work:71",
     current_season: 1,
-    current_episode: 1,
-    loaded_season: 1,
+    current_episode: 2,
+    loaded_season: 2,
     seasons: [
-      { season_number: 1, name: "Cour 1", work_id: 71, media_id: "work:71", episode_count: 2 },
-      { season_number: 2, name: "Cour 2", work_id: 72, media_id: "work:72", episode_count: 2 },
-      { season_number: 3, name: "The Film", work_id: 73, media_id: "al:730", episode_count: 1 },
+      { season_number: 1, name: "Cour 1", work_id: 71, media_id: "work:71", entity_kind: "cour", episode_count: 2 },
+      { season_number: 2, name: "The Film", work_id: 73, media_id: "al:730", entity_kind: "movie", episode_count: 1 },
+      { season_number: 3, name: "Cour 2", work_id: 72, media_id: "work:72", entity_kind: "cour", episode_count: 2 },
     ],
     episodes: [
-      { season: 1, episode: 1, title: "C1E1", air_date: "2024-01-01", progress: null },
-      { season: 1, episode: 2, title: "C1E2", air_date: "2024-01-08", progress: null },
+      { season: 2, episode: 1, title: "The Film", air_date: "2024-06-01", progress: null },
     ],
-    next_episode: { season: 1, episode: 2, title: "C1E2", air_date: "2024-01-08", watched: false },
+    next_episode: { season: 2, episode: 1, title: "The Film", air_date: "2024-06-01", watched: false },
   };
-  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "al:730", work_id: 73, kind: "movie", scope: "title", watched: true });
+  // Negative: unmatched film and non-film cour title scope are ignored.
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "al:999", work_id: 999, kind: "movie", scope: "title", watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "work:72", work_id: 72, kind: "anime", scope: "title", watched: true });
   handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "work:72", work_id: 72, kind: "anime", scope: "season", season: 1, watched: true });
   assert.equal(state.playbackQueueCtx.next_episode.watched, false);
-  assert.equal(state.playbackQueueCtx.episodes[1].progress, null);
+  assert.equal(state.playbackQueueCtx.episodes[0].progress, null);
+  // Positive: matched film part marks and unmarks ONLY Season 2 unit 1.
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "al:730", work_id: 73, kind: "movie", scope: "title", watched: true });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, true);
+  assert.equal(state.playbackQueueCtx.episodes[0].progress.watched, true);
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "al:730", work_id: 73, kind: "movie", scope: "title", watched: false });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, false);
+  assert.equal(state.playbackQueueCtx.episodes[0].progress, null);
+
+  // Post-episode action buttons must NOT show .focused behind an active Episode Tray.
+  const origU32 = state.core.u32;
+  state.core.u32 = key => key === "focus_zone" ? ABI.FocusZone.playback_tray_episodes : origU32.call(state.core, key);
+  renderPlayback({
+    post_episode: { has_next: true, show_title: "Show", next_season: 1, next_episode: 2, next_title: "Ep 2", completed_season: 1, completed_episode: 1, action_idx: 0 },
+  });
+  assert.equal(el("post-ep-actions").children.some(b => b.classList.contains("focused")), false);
+  state.core.u32 = key => key === "focus_zone" ? ABI.FocusZone.post_episode_actions : origU32.call(state.core, key);
+  renderPlayback({
+    post_episode: { has_next: true, show_title: "Show", next_season: 1, next_episode: 2, next_title: "Ep 2", completed_season: 1, completed_episode: 1, action_idx: 0 },
+  });
+  assert.equal(el("post-ep-actions").children[0].classList.contains("focused"), true);
+  assert.equal(el("post-ep-actions").children[1].classList.contains("focused"), false);
+  state.core.u32 = origU32;
+});
+
+test("renderSeries and playback tray reuse episode row and image nodes across focus steps and unblur live in-place", async () => {
+  const { start, el, renderSeries, renderPlayback } = shell(sam);
+  await start();
+
+  // 1. Series episodes: focus movement across 3 episodes retains exact row & <img> identity;
+  // marking E2 watched unblurs E2's exact <img> in-place without dropping .focused.
+  const baseSeries = {
+    item: { id: "series:42", title: "Show", year: 2024 },
+    seasons: [{ number: 1, name: "Season 1", episode_count: 3, watched_count: 1 }],
+    season_idx: 0,
+    active_season_idx: 0,
+    episode_idx: 0,
+    blur_unwatched: true,
+    guest: false,
+    episodes: [
+      { episode: 1, title: "Pilot", still: "/s1e1.jpg", runtime_mins: 45, rating: 8.5, overview: "One.", watched: true, percent: 100 },
+      { episode: 2, title: "Twist", still: "/s1e2.jpg", runtime_mins: 48, rating: 9.1, overview: "Two.", watched: false, percent: 0 },
+      { episode: 3, title: "Finale", still: "/s1e3.jpg", runtime_mins: 52, rating: 9.4, overview: "Three.", watched: false, percent: 0 },
+    ],
+  };
+  renderSeries(baseSeries);
+  const rows = el("series-episodes").children;
+  const row1 = rows[1];
+  const img1 = row1.children[0].children[0];
+  row1.classList.add("focused");
+  assert.equal(img1.classList.contains("spoiler-blur"), true);
+
+  // Moving focus index re-renders with identical episode data: exact row & img nodes reused.
+  renderSeries({ ...baseSeries, episode_idx: 1 });
+  renderSeries({ ...baseSeries, episode_idx: 2 });
+  assert.equal(el("series-episodes").children[1], row1);
+  assert.equal(el("series-episodes").children[1].children[0].children[0], img1);
+  assert.equal(row1.classList.contains("focused"), true);
+
+  // Marking E2 watched clears spoiler-blur on the exact same <img> and preserves .focused on the row.
+  const markedEps = baseSeries.episodes.map((ep, i) => i === 1 ? { ...ep, watched: true, percent: 100 } : ep);
+  renderSeries({ ...baseSeries, episode_idx: 1, episodes: markedEps });
+  assert.equal(el("series-episodes").children[1], row1);
+  assert.equal(el("series-episodes").children[1].children[0].children[0], img1);
+  assert.equal(img1.classList.contains("spoiler-blur"), false);
+  assert.equal(row1.classList.contains("focused"), true);
+  assert.equal(row1.querySelector(".ep-mark-chip").textContent, "Watched");
+
+  // Guest mode hides mark chip in-place without recreating row or <img>; empty list trims cleanly.
+  renderSeries({ ...baseSeries, guest: true, episodes: markedEps });
+  assert.equal(el("series-episodes").children[1], row1);
+  assert.equal(row1.querySelector(".ep-mark-chip"), null);
+  renderSeries({ ...baseSeries, episodes: [] });
+  assert.equal(el("series-episodes").children.length, 0);
+
+  // 2. Playback Episode Tray: focus movement across tray cards retains exact card & <img> identity;
+  // watched change unblurs live in-place, and closing/reopening tray resets cleanly.
+  const baseTray = {
+    blur_unwatched: true,
+    tray: {
+      loaded_season: 1,
+      season_idx: 0,
+      episode_idx: 0,
+      seasons: [{ number: 1, name: "Season 1" }],
+      episodes: [
+        { episode: 1, title: "Pilot", still: "/s1e1.jpg", watched: true },
+        { episode: 2, title: "Twist", still: "/s1e2.jpg", watched: false },
+      ],
+    },
+  };
+  renderPlayback(baseTray);
+  const trayCard1 = el("tray-episodes").children[1];
+  const trayImg1 = trayCard1.children[0].children[0];
+  trayCard1.classList.add("focused");
+  assert.equal(trayImg1.classList.contains("spoiler-blur"), true);
+
+  renderPlayback({ ...baseTray, tray: { ...baseTray.tray, episode_idx: 1 } });
+  assert.equal(el("tray-episodes").children[1], trayCard1);
+  assert.equal(el("tray-episodes").children[1].children[0].children[0], trayImg1);
+  assert.equal(trayCard1.classList.contains("focused"), true);
+
+  // Live unblur in tray keeps card, <img>, and .focused intact.
+  renderPlayback({
+    ...baseTray,
+    tray: {
+      ...baseTray.tray,
+      episode_idx: 1,
+      episodes: [
+        { episode: 1, title: "Pilot", still: "/s1e1.jpg", watched: true },
+        { episode: 2, title: "Twist", still: "/s1e2.jpg", watched: true },
+      ],
+    },
+  });
+  assert.equal(el("tray-episodes").children[1], trayCard1);
+  assert.equal(el("tray-episodes").children[1].children[0].children[0], trayImg1);
+  assert.equal(trayImg1.classList.contains("spoiler-blur"), false);
+  assert.equal(trayCard1.classList.contains("focused"), true);
+
+  // Closing tray clears DOM and retained cache; reopening rebuilds cleanly.
+  renderPlayback({ blur_unwatched: true, tray: null });
+  assert.equal(el("episode-tray").hidden, true);
+  assert.equal(el("tray-episodes").children.length, 0);
+  renderPlayback(baseTray);
+  assert.equal(el("episode-tray").hidden, false);
+  assert.equal(el("tray-episodes").children.length, 2);
 });

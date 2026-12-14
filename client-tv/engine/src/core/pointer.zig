@@ -153,6 +153,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
                 if (s.settings_idx != index) s.settings_reset_armed = false;
                 s.focus_zone = .content_grid;
                 s.settings_idx = index;
+                s.updateSettingsScroll(false);
                 return true;
             }
             const count = s.gridCount();
@@ -170,11 +171,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             if (index >= types.SettingsTab.count) return false;
             s.focus_zone = .settings_tabs;
             const next_tab: types.SettingsTab = @fromBackingInt(@intCast(index));
-            if (s.settings_tab != next_tab) {
-                s.settings_tab = next_tab;
-                s.settings_idx = 0;
-                s.settings_reset_armed = false;
-            }
+            s.setSettingsTab(next_tab);
             return true;
         },
         .settings_options => {

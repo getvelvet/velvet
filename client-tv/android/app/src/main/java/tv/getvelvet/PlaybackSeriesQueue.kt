@@ -820,13 +820,47 @@ class PlaybackSeriesQueue(
         kind: String? = null,
         todayIso: String = LocalDate.now().toString(),
     ): Boolean {
+        val normIncoming = MediaIds.normalize(mediaId)
+        val normSeries = MediaIds.normalize(seriesId)
+
+        // Native-work anime franchise spines can include a single-film part (`entity_kind == "movie"`).
+        // Match it strictly by exact work_id or typed media_id first and map it to unit 1 of that
+        // exact season only, never touching unrelated cours or ordinary movie:<tmdb> collisions.
+        if (isNativeWorkSeries) {
+            val matchedFilmSeason = seasons.firstOrNull { s ->
+                s.str("entity_kind") == "movie" && (
+                    (workId != null && workId > 0L && s.longOrNull("work_id") == workId) ||
+                        s.str("media_id")?.let { MediaIds.normalize(it) == normIncoming } == true
+                    )
+            }?.intOrNull("season_number")
+            if (matchedFilmSeason != null && (scope == "title" || scope == null || kind.equals("movie", ignoreCase = true))) {
+                val eps = episodesBySeason[matchedFilmSeason].orEmpty()
+                var changed = false
+                for (ep in eps) {
+                    if (ep.optInt("episode", -1) != 1) continue
+                    val wasWatched = isEpisodeWatched(ep)
+                    if (watched) {
+                        if (!wasWatched) {
+                            val existing = ep.optJSONObject("progress")
+                            val updated = if (existing != null) JSONObject(existing.toString()) else JSONObject()
+                            updated.put("watched", true).put("percent", 100.0)
+                            ep.put("progress", updated)
+                            changed = true
+                        }
+                    } else if (wasWatched) {
+                        ep.remove("progress")
+                        changed = true
+                    }
+                }
+                return changed
+            }
+        }
+
         if (scope == "title" || kind.equals("movie", ignoreCase = true) ||
             mediaId.startsWith("movie:", ignoreCase = true)
         ) {
             return false
         }
-        val normIncoming = MediaIds.normalize(mediaId)
-        val normSeries = MediaIds.normalize(seriesId)
         val workSeason = workId?.takeIf { it > 0L }?.let { wid ->
             seasons.firstOrNull { it.longOrNull("work_id") == wid }?.intOrNull("season_number")
         }

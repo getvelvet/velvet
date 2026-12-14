@@ -6064,7 +6064,7 @@ pub const AppState = struct {
         return h;
     }
 
-    fn updateSettingsScroll(self: *AppState, snap: bool) void {
+    pub fn updateSettingsScroll(self: *AppState, snap: bool) void {
         var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
         const rows = self.settingsRows(&buf);
         const total_h = self.settingsContentHeight();
@@ -6079,7 +6079,9 @@ pub const AppState = struct {
         const row_bot = row_top + geom.height;
         var target = self.settings_scroll_y.target;
         const margin: f32 = 24.0;
-        if (row_top < target + margin) {
+        if (idx == 0) {
+            target = 0.0;
+        } else if (row_top < target + margin) {
             target = @max(0.0, row_top - margin);
         } else if (row_bot > target + SETTINGS_LIST_HEIGHT - margin) {
             target = row_bot - (SETTINGS_LIST_HEIGHT - margin);
@@ -6088,7 +6090,7 @@ pub const AppState = struct {
         if (snap or self.reduced_motion) self.settings_scroll_y.snap(target) else self.settings_scroll_y.setTarget(target, false);
     }
 
-    fn setSettingsTab(self: *AppState, next: types.SettingsTab) void {
+    pub fn setSettingsTab(self: *AppState, next: types.SettingsTab) void {
         if (next == self.settings_tab) return;
         self.settings_tab = next;
         self.settings_idx = 0;
@@ -8848,11 +8850,11 @@ pub const AppState = struct {
                     const s_num = q.loaded_season;
                     const e_num = ep.episode;
                     self.emitPlayNextEpisode(sid, s_num, e_num, false, true, false, false);
-                    self.closeEpisodeTrayEx(false);
                     self.post_episode.active = false;
                     self.post_episode.countdown_active = false;
                     self.post_episode.countdown_emitted = false;
                     self.post_episode.tween.snap(false);
+                    self.closeEpisodeTrayEx(false);
                     self.syncCaptionSafeRect();
                     self.syncPlaybackOverlayState();
                 }
@@ -10636,11 +10638,15 @@ pub const AppState = struct {
                 if (season != null and episode != null) {
                     self.emitPlayNextEpisode(media_id, season.?, episode.?, false, start_fresh, resume_confirmed, false);
                 }
-                if (close_tray and self.episode_tray.open) self.closeEpisodeTrayEx(false);
                 self.post_episode.active = false;
                 self.post_episode.countdown_active = false;
                 self.post_episode.countdown_emitted = false;
                 self.post_episode.tween.snap(false);
+                if (close_tray and self.episode_tray.open) {
+                    self.closeEpisodeTrayEx(false);
+                } else if (!self.playback.active and self.focus_zone == .post_episode_actions) {
+                    self.restoreScreenFocus(self.playback_return_zone);
+                }
                 self.syncCaptionSafeRect();
                 self.syncPlaybackOverlayState();
             },
