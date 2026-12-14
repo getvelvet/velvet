@@ -31,6 +31,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], qualifiers = "w960dp-h540dp-land-xhdpi")
@@ -420,9 +421,9 @@ class EngineRenderPolicyTest {
         val contentPolicyChanges = AtomicInteger(0)
         val viewerLeaves = AtomicInteger(0)
         val kidRev = AtomicInteger(1)
-        @Volatile var kidName = "Robin"
-        @Volatile var kidCeiling: String? = "pg"
-        @Volatile var homeTag = "pg-home"
+        val kidName = AtomicReference("Robin")
+        val kidCeiling = AtomicReference<String?>("pg")
+        val homeTag = AtomicReference("pg-home")
 
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
@@ -441,16 +442,17 @@ class EngineRenderPolicyTest {
                 requests += "${request.method} $path"
                 return when (path) {
                     "/api/v1/profiles" -> {
-                        val ceilingJson = kidCeiling?.let { "\"$it\"" } ?: "null"
+                        val ceiling = kidCeiling.get()
+                        val ceilingJson = ceiling?.let { "\"$it\"" } ?: "null"
                         MockResponse().setBody(
-                            """{"active_id":"profile:kid","default_id":"profile:kid","active_restricted":${kidCeiling != null},"profiles":[
+                            """{"active_id":"profile:kid","default_id":"profile:kid","active_restricted":${ceiling != null},"profiles":[
                                 {"id":"household","name":"Everyone","policy_rev":0},
-                                {"id":"profile:kid","name":"$kidName","is_kids":${kidCeiling != null},"max_maturity":$ceilingJson,"policy_rev":${kidRev.get()}},
+                                {"id":"profile:kid","name":"${kidName.get()}","is_kids":${ceiling != null},"max_maturity":$ceilingJson,"policy_rev":${kidRev.get()}},
                                 {"id":"guest","name":"Guest"}
                             ]}""",
                         )
                     }
-                    "/api/v1/home" -> MockResponse().setBody("""{"brain_name":"$homeTag","rails":[]}""")
+                    "/api/v1/home" -> MockResponse().setBody("""{"brain_name":"${homeTag.get()}","rails":[]}""")
                     "/api/v1/pairing" -> MockResponse().setBody("""{"pair_code":"123456","remote_url":"http://x"}""")
                     else -> MockResponse().setBody("{}")
                 }
@@ -459,16 +461,14 @@ class EngineRenderPolicyTest {
         server.start()
         val app = RuntimeEnvironment.getApplication()
         val profile = DeviceProfiles.resolve("AFTDCT31", "mantis", "tv-policy", { CodecSupport(true, true, true, true) })
-        val responses = ResponseCache(maxEntries = 16, ttlMs = 60_000L)
-        responses.put("feed:movies_trending:0", """{"items":[{"id":"movie:1"}]}""")
-        var latestHome = ""
+        val latestHome = AtomicReference("")
         val client = VelvetBrainClient(
             app.cacheDir,
             app.filesDir,
             profile,
             object : VelvetBrainClient.Listener {
                 override fun onHome(json: String, home: JSONObject, cached: Boolean) {
-                    if (!cached) latestHome = home.optString("brain_name")
+                    if (!cached) latestHome.set(home.optString("brain_name"))
                 }
                 override fun onStatus(status: VelvetBrainClient.Status) = Unit
                 override fun onPairing(info: JSONObject) = Unit
@@ -477,7 +477,6 @@ class EngineRenderPolicyTest {
                 }
                 override fun onContentPolicyChanged() {
                     contentPolicyChanges.incrementAndGet()
-                    responses.clear()
                 }
                 override fun onRemoteCommand(command: RemoteCommand) = Unit
                 override fun onRemoteConnected() {
@@ -490,7 +489,7 @@ class EngineRenderPolicyTest {
             val deadline = System.currentTimeMillis() + 15_000
             while (!condition()) {
                 check(System.currentTimeMillis() < deadline) {
-                    "Timed out; requests=$requests changes=${contentPolicyChanges.get()} home=$latestHome"
+                    "Timed out; requests=$requests changes=${contentPolicyChanges.get()} home=${latestHome.get()}"
                 }
                 shadowOf(Looper.getMainLooper()).idle()
                 Thread.sleep(20)
@@ -498,14 +497,21 @@ class EngineRenderPolicyTest {
             shadowOf(Looper.getMainLooper()).idle()
         }
 
+        fun cachedHomeText(): String? {
+            val key = client.viewer?.cacheKey ?: return null
+            val file = java.io.File(app.filesDir, "home-$key.json")
+            return if (file.isFile) file.readText() else null
+        }
+
         try {
             client.start(server.url("/").toString().trimEnd('/'))
-            await { openCount.get() == 1 && latestHome == "pg-home" }
+            await { openCount.get() == 1 && latestHome.get() == "pg-home" && cachedHomeText()?.contains("pg-home") == true }
             val homeCountInitial = requests.count { it == "GET /api/v1/home" }
             val profilesCountInitial = requests.count { it == "GET /api/v1/profiles" }
+            val savedRevInitial = client.savedRevision
 
-            // Unrelated name/avatar edit keeps policy_rev=1: no cache clear or Home reload.
-            kidName = "Robyn"
+            // Unrelated name/avatar edit keeps policy_rev=1: no invalidation or Home reload.
+            kidName.set("Robyn")
             client.onProfilesChanged()
             await { requests.count { it == "GET /api/v1/profiles" } > profilesCountInitial }
             repeat(5) {
@@ -514,25 +520,27 @@ class EngineRenderPolicyTest {
             }
             assertEquals(0, contentPolicyChanges.get())
             assertEquals(homeCountInitial, requests.count { it == "GET /api/v1/home" })
-            assertEquals("""{"items":[{"id":"movie:1"}]}""", responses.get("feed:movies_trending:0"))
+            assertEquals(savedRevInitial, client.savedRevision)
+            assertTrue(cachedHomeText()?.contains("pg-home") == true)
 
-            // Restricted -> restricted policy_rev bump (1 -> 2): clears cache and reloads Home without leaving viewer.
-            kidCeiling = "g"
-            homeTag = "g-home"
+            // Restricted -> restricted policy_rev bump (1 -> 2): invalidates warm cache and reloads Home without leaving viewer.
+            kidCeiling.set("g")
+            homeTag.set("g-home")
             kidRev.set(2)
             client.onProfilesChanged()
-            await { contentPolicyChanges.get() == 1 && latestHome == "g-home" }
-            assertNull(responses.get("feed:movies_trending:0"))
+            await { contentPolicyChanges.get() == 1 && latestHome.get() == "g-home" && cachedHomeText()?.contains("g-home") == true }
+            assertEquals(homeCountInitial + 1, requests.count { it == "GET /api/v1/home" })
+            assertEquals(savedRevInitial + 1, client.savedRevision)
             assertEquals(0, viewerLeaves.get())
 
-            // Loosening policy_rev bump (2 -> 3): clears cache and reloads Home again.
-            responses.put("feed:movies_trending:0", """{"items":[{"id":"movie:2"}]}""")
-            kidCeiling = null
-            homeTag = "open-home"
+            // Loosening policy_rev bump (2 -> 3): invalidates warm cache and reloads Home again.
+            kidCeiling.set(null)
+            homeTag.set("open-home")
             kidRev.set(3)
             client.onProfilesChanged()
-            await { contentPolicyChanges.get() == 2 && latestHome == "open-home" }
-            assertNull(responses.get("feed:movies_trending:0"))
+            await { contentPolicyChanges.get() == 2 && latestHome.get() == "open-home" && cachedHomeText()?.contains("open-home") == true }
+            assertEquals(homeCountInitial + 2, requests.count { it == "GET /api/v1/home" })
+            assertEquals(savedRevInitial + 2, client.savedRevision)
             assertEquals(0, viewerLeaves.get())
         } finally {
             client.stop()
