@@ -117,6 +117,7 @@ async fn update(
             }
         }
         Action::Copy | Action::Season => {
+            state.check_media(id).await?;
             let kind = change
                 .kind
                 .ok_or_else(|| bad("choose a title to monitor"))?;
@@ -236,6 +237,7 @@ fn policy(state: &BrainState, p: &Profile, device: &str) -> String {
     let caps = state.hub.device(device).and_then(|d| d.profile);
     crate::sha256_hex(
         serde_json::json!([
+            p.policy_rev,
             p.source_matching,
             p.audio_mode,
             p.audio_language,
@@ -248,7 +250,7 @@ fn policy(state: &BrainState, p: &Profile, device: &str) -> String {
     )
 }
 
-async fn read(state: &BrainState) -> anyhow::Result<Radar> {
+async fn read(state: &BrainState, filter_titles: bool) -> anyhow::Result<Radar> {
     let viewer = viewer::current();
     if viewer == GUEST || viewer.starts_with("viewer:") {
         return Ok(Radar::default());
@@ -259,6 +261,14 @@ async fn read(state: &BrainState) -> anyhow::Result<Radar> {
         .db
         .radar_entries(&screen, &policy(state, &prefs, &screen))
         .await?;
+    if filter_titles && prefs.is_restricted() {
+        let ids: Vec<_> = items
+            .iter()
+            .map(|row| (row.request.media_id.as_str(), row.request.work_id))
+            .collect();
+        let mut mask = state.title_mask(&prefs, &ids).await?.into_iter();
+        items.retain(|_| mask.next() == Some(true));
+    }
     for row in &mut items {
         if row.assessment.state == Readiness::Ready
             && !(0..=worker::FRESH).contains(
@@ -282,14 +292,15 @@ async fn read(state: &BrainState) -> anyhow::Result<Radar> {
 }
 
 async fn list(State(state): State<Arc<BrainState>>) -> Result<Json<Radar>, ApiError> {
-    read(&state).await.map(Json).map_err(storage)
+    read(&state, true).await.map(Json).map_err(storage)
 }
 
 pub(crate) async fn add_rails(state: &BrainState, rails: &mut Vec<HomeRail>) -> anyhow::Result<()> {
     if current_device().is_none() || !state.db.has_monitors().await? {
         return Ok(());
     }
-    let entries = read(state).await?;
+    // Home batches all rails, including Newly Ready, together.
+    let entries = read(state, false).await?;
     let mut wanted: std::collections::HashMap<_, _> = entries
         .items
         .iter()

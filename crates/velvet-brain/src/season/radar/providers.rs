@@ -459,6 +459,28 @@ pub(super) fn add_inventory(
     }
 }
 
+impl Observation {
+    pub(crate) async fn restrict_to(
+        &mut self,
+        state: &BrainState,
+        p: &velvet_proto::profiles::Profile,
+    ) -> Result<()> {
+        let mut allowed = Vec::new();
+        let external = state.source_allowed(p, "", &self.request.media).await?;
+        for file in self.files.drain(..) {
+            let keep = match &file.hint.origin {
+                Origin::Owned { id } => state.source_allowed(p, id, &self.request.media).await?,
+                Origin::Torrent { .. } => external,
+            };
+            if keep {
+                allowed.push(file);
+            }
+        }
+        self.files = allowed;
+        Ok(())
+    }
+}
+
 pub(super) async fn gather(
     state: &Arc<BrainState>,
     obs: &mut Observation,

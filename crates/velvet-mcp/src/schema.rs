@@ -156,7 +156,7 @@ pub fn catalog() -> &'static [Value] {
                 "velvet_search",
                 "Find titles in the brain's catalogs.",
                 object(
-                    json!({"query":string("Title search text"),"kind":kind}),
+                    json!({"query":string("Title search text"),"kind":kind,"device_id":device}),
                     &["query"],
                 ),
                 &external,

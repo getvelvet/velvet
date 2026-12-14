@@ -1,4 +1,4 @@
-mod admin;
+pub(crate) mod admin;
 mod drain;
 #[cfg(test)]
 mod handoff_tests;
@@ -51,9 +51,13 @@ use crate::anime::{SingleFlight, enter_single_flight};
 use crate::{BrainState, ClientAccess, DeviceRegistration};
 use payload::Payload;
 
-pub(crate) struct ApiError(StatusCode, ApiErrorBody);
+pub(crate) struct ApiError(StatusCode, ApiErrorBody, Option<Box<serde_json::Value>>);
 
 impl ApiError {
+    pub(crate) fn with_fields(mut self, fields: serde_json::Value) -> Self {
+        self.2 = Some(Box::new(fields));
+        self
+    }
     pub(crate) fn status(&self) -> StatusCode {
         self.0
     }
@@ -61,7 +65,18 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(self.1)).into_response()
+        let Some(extra) = self.2 else {
+            return (self.0, Json(self.1)).into_response();
+        };
+        let mut body = json!(self.1);
+        let mut headers = HeaderMap::new();
+        if let Some(seconds) = extra["retry_after"].as_u64() {
+            headers.insert(header::RETRY_AFTER, seconds.into());
+        }
+        if let Some(fields) = extra.as_object() {
+            body.as_object_mut().unwrap().extend(fields.clone());
+        }
+        (self.0, headers, Json(body)).into_response()
     }
 }
 
@@ -92,6 +107,7 @@ pub(crate) fn coded_error(
             error: err.to_string(),
             hint: hint.map(str::to_owned),
         },
+        None,
     )
 }
 
@@ -139,6 +155,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             admin::SETUP_HEADER,
+            header::HeaderName::from_static("x-velvet-parental-token"),
             header::HeaderName::from_static("x-velvet-device"),
             header::HeaderName::from_static("x-velvet-profile"),
         ]);
@@ -160,7 +177,13 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/identity/challenge", post(identity_challenge))
         .route("/api/v1/ws/ticket", post(ws_ticket))
         .route("/api/v1/home", get(home))
-        .route("/api/v1/discovery", crate::lenses::discovery_route())
+        .route(
+            "/api/v1/discovery",
+            crate::lenses::discovery_route().layer(middleware::from_fn_with_state(
+                state.clone(),
+                filter_discovery,
+            )),
+        )
         .route("/api/v1/discovery/lenses", get(crate::lenses::lens_presets))
         .route("/api/v1/anime/discovery", get(anime_discovery))
         .route("/api/v1/works/by-media/{media_id}", get(work_by_media))
@@ -504,7 +527,10 @@ async fn require_auth(
     if request.method() == Method::OPTIONS || auth_exempt(path) {
         return next.run(request).await;
     }
+    let profile_admin =
+        path.starts_with("/api/v1/profiles") && admin::privileged(&state, request.headers());
     let access = match bearer_role(&state, request.headers()).await {
+        None if profile_admin => ClientAccess::OpenLan,
         Some(role) => ClientAccess::Enrolled(role),
         None if !state.config.require_auth
             && !request.headers().contains_key(header::AUTHORIZATION) =>
@@ -854,6 +880,7 @@ async fn pairing_exchange(
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct HomeCacheKey {
+    policy_rev: u64,
     radar_epoch: u64,
     provider_generation: u64,
     viewer: String,
@@ -864,6 +891,63 @@ pub(crate) struct HomeCacheKey {
     name: String,
     /// The opt-in wrestling section adds / hides `continue-wrestling`.
     wrestling_enabled: bool,
+}
+
+// Lens pages have their own shared, compressed response cache. Filter a
+// private copy of the page, leaving the shared payload and cursor intact.
+async fn filter_discovery(
+    State(state): State<Arc<BrainState>>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if request.method() != Method::POST && request.uri().query().is_none_or(str::is_empty) {
+        return Ok(next.run(request).await);
+    }
+    let p = state.content_profile().await?;
+    if !p.is_restricted() {
+        return Ok(next.run(request).await);
+    }
+    request.headers_mut().remove(header::ACCEPT_ENCODING);
+    let response = next.run(request).await;
+    if !response.status().is_success() {
+        return Ok(response);
+    }
+    let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .map_err(|_| crate::profiles::blocked())?;
+    let mut page: velvet_proto::lenses::DiscoveryPage =
+        serde_json::from_slice(&bytes).map_err(|_| crate::profiles::blocked())?;
+    let ids: Vec<_> = page
+        .items
+        .iter()
+        .map(|i| (i.media_id.as_deref().unwrap_or(""), Some(i.work_id)))
+        .collect();
+    let mut mask = state
+        .title_mask(&p, &ids)
+        .await
+        .map_err(|_| crate::profiles::blocked())?
+        .into_iter();
+    page.items.retain(|_| mask.next() == Some(true));
+    page.total_estimate = None;
+    Ok(Json(page).into_response())
+}
+
+impl BrainState {
+    pub(super) async fn filter_home(
+        &self,
+        profile: &velvet_proto::profiles::Profile,
+        snapshot: &mut velvet_proto::HomeSnapshot,
+    ) -> Result<(), ApiError> {
+        if profile.is_restricted() {
+            self.filter_cards(
+                profile,
+                snapshot.rails.iter_mut().map(|r| &mut r.items).collect(),
+            )
+            .await?;
+            snapshot.rails.retain(|r| !r.items.is_empty());
+        }
+        Ok(())
+    }
 }
 
 async fn home(
@@ -878,6 +962,7 @@ async fn home(
             .air_ledger_revision
             .load(std::sync::atomic::Ordering::Acquire)
     };
+    let profile = state.content_profile().await?;
     let key = state
         .db
         .committed_revision()
@@ -886,6 +971,7 @@ async fn home(
         .flatten()
         .zip(state.radar.home_epoch(chrono::Utc::now().timestamp()))
         .map(|(revision, radar_epoch)| HomeCacheKey {
+            policy_rev: profile.policy_rev,
             radar_epoch,
             provider_generation: state.plugins.provider_generation(),
             viewer: velvet_db::viewer::current(),
@@ -905,7 +991,8 @@ async fn home(
     {
         return Ok(payload.json_response(&headers));
     }
-    let (snapshot, cacheable) = state.build_home_snapshot(date).await.map_err(error)?;
+    let (mut snapshot, cacheable) = state.build_home_snapshot(date).await.map_err(error)?;
+    state.filter_home(&profile, &mut snapshot).await?;
     let Some(key) = key.filter(|_| cacheable) else {
         return Ok(Json(snapshot).into_response());
     };
@@ -947,6 +1034,9 @@ async fn feed_page(
     let mut page = crate::series::fetch_feed_page(&state, &feed, params.page.unwrap_or(1))
         .await
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+    state
+        .filter_cards(&state.content_profile().await?, vec![&mut page.items])
+        .await?;
     crate::series::stamp_title_watched(&state, &mut page.items);
     // "4K ready" is per TV and never cached with the page.
     if crate::tonight::is_tonight_feed(&feed) {
@@ -976,7 +1066,28 @@ async fn recall(
         return api_error(StatusCode::BAD_REQUEST, "query too long").into_response();
     }
     let device = requesting_device(access.as_deref(), params.device.as_deref());
-    let body = crate::connections::recall(&state, &params.q, device.as_deref()).await;
+    let mut body = crate::connections::recall(&state, &params.q, device.as_deref()).await;
+    let mut profile = match state.content_profile().await {
+        Ok(p) => p,
+        Err(err) => return err.into_response(),
+    };
+    if profile.is_restricted() {
+        body.entities.clear();
+    }
+    if !crate::parental::catalog_search_allowed(&profile) {
+        profile.source_policy.allow_external_sources = false;
+        if let Err(err) =
+            merge_local_matches(&state, &profile, &mut body.works, &params.q, None).await
+        {
+            return err.into_response();
+        }
+        for card in state.search_adapter_items(&params.q, None, 24).await {
+            crate::adapters::merge_search_card(&mut body.works, card);
+        }
+    }
+    if let Err(err) = state.filter_cards(&profile, vec![&mut body.works]).await {
+        return err.into_response();
+    }
     ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
 }
 
@@ -1042,7 +1153,18 @@ async fn connection_wall(
     let device = requesting_device(access.as_deref(), params.device.as_deref());
     let local = params.local == Some(1);
     let id = crate::connections::canonical_wall_node_id(&id);
-    let key = if local && device.as_ref().is_none_or(|d| d.len() <= 256) {
+    let profile = state.content_profile().await?;
+    if kind == velvet_proto::EdgeNodeKind::Work {
+        let media = id
+            .strip_prefix("tmdb:")
+            .map(str::to_owned)
+            .or_else(|| id.strip_prefix("anilist:media:").map(|a| format!("al:{a}")));
+        state
+            .require_title(&profile, media.as_deref().unwrap_or(&id))
+            .await?;
+    }
+    let key = if !profile.is_restricted() && local && device.as_ref().is_none_or(|d| d.len() <= 256)
+    {
         state
             .db
             .committed_revision()
@@ -1064,11 +1186,17 @@ async fn connection_wall(
     if let Some(payload) = key.as_ref().and_then(|k| state.wall_payloads.get(k)) {
         return Ok((GRAPH_CACHE_CONTROL, payload.json_response(&headers)).into_response());
     }
-    let wall =
+    let mut wall =
         crate::connections::connection_wall(&state, kind, &id, role, local, device.as_deref())
             .await
             .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
             .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "connection not found"))?;
+    if profile.is_restricted() {
+        state.filter_cards(&profile, vec![&mut wall.items]).await?;
+        wall.total = wall.items.len() as u32;
+        wall.watched = wall.items.iter().filter(|i| i.watched).count() as u32;
+        wall.summary = velvet_proto::connections::wall_summary(&wall.items);
+    }
     let Some(key) = key else {
         return Ok((GRAPH_CACHE_CONTROL, Json(wall)).into_response());
     };
@@ -1093,6 +1221,7 @@ async fn media_connections(
     if id.trim().is_empty() || id.len() > 256 {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid media id"));
     }
+    state.check_media(&id).await?;
     Ok(Json(
         crate::connections::media_connections(&state, &id).await,
     ))
@@ -1132,14 +1261,7 @@ async fn work_detail(
     } else {
         None
     };
-    match crate::anime::fetch_work_detail(&state, work_id).await {
-        Ok(body) => Ok(Json(body).into_response()),
-        Err(_) if prefetch => {
-            state.prefetch.record_prefetch_failure();
-            Ok(StatusCode::NO_CONTENT.into_response())
-        }
-        Err(err) => Err(api_error(StatusCode::NOT_FOUND, err)),
-    }
+    checked_work_detail(&state, work_id, prefetch).await
 }
 
 async fn work_by_media(
@@ -1156,6 +1278,7 @@ async fn work_by_media(
     } else {
         None
     };
+    state.check_media(&media_id).await?;
     let work_id = match crate::anime::resolve_media_to_work_id(&state, &media_id).await {
         Ok(id) => id,
         Err(_) if prefetch => {
@@ -1164,8 +1287,45 @@ async fn work_by_media(
         }
         Err(err) => return Err(api_error(StatusCode::NOT_FOUND, err)),
     };
-    match crate::anime::fetch_work_detail(&state, work_id).await {
-        Ok(body) => Ok(Json(body).into_response()),
+    checked_work_detail(&state, work_id, prefetch).await
+}
+
+async fn checked_work_detail(
+    state: &Arc<BrainState>,
+    work_id: i64,
+    prefetch: bool,
+) -> Result<Response, ApiError> {
+    state.check_media(&format!("work:{work_id}")).await?;
+    match Box::pin(crate::anime::fetch_work_detail(state, work_id)).await {
+        Ok(mut body) => {
+            state.check_card(&body.item).await?;
+            let p = state.content_profile().await?;
+            if p.is_restricted() {
+                state
+                    .require_title(&p, &format!("work:{}", body.active_work_id))
+                    .await?;
+                let ids: Vec<_> = body
+                    .spine
+                    .iter()
+                    .map(|i| (i.media_id.as_deref().unwrap_or(""), Some(i.work_id)))
+                    .collect();
+                let mut mask = state
+                    .title_mask(&p, &ids)
+                    .await
+                    .map_err(|_| crate::profiles::blocked())?
+                    .into_iter();
+                body.spine.retain(|_| mask.next() == Some(true));
+                if let Some(next) = &body.next_up
+                    && state
+                        .require_title(&p, &format!("work:{}", next.work_id))
+                        .await
+                        .is_err()
+                {
+                    body.next_up = None;
+                }
+            }
+            Ok(Json(body).into_response())
+        }
         Err(_) if prefetch => {
             state.prefetch.record_prefetch_failure();
             Ok(StatusCode::NO_CONTENT.into_response())
@@ -1188,6 +1348,7 @@ async fn work_units(
     if work_id <= 0 {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
     }
+    state.check_media(&format!("work:{work_id}")).await?;
     crate::anime::fetch_work_units(&state, work_id, q.from.unwrap_or(1), q.limit.unwrap_or(24))
         .await
         .map(Json)
@@ -1325,8 +1486,12 @@ async fn series_detail(
     } else {
         None
     };
+    state.check_media(&format!("series:{tmdb_id}")).await?;
     match crate::series::fetch_series_detail(&state, tmdb_id).await {
-        Ok(body) => Ok(Json(body).into_response()),
+        Ok(body) => {
+            state.check_card(&body.item).await?;
+            Ok(Json(body).into_response())
+        }
         Err(_) if prefetch => {
             state.prefetch.record_prefetch_failure();
             Ok(StatusCode::NO_CONTENT.into_response())
@@ -1339,6 +1504,7 @@ async fn season_episodes(
     State(state): State<Arc<BrainState>>,
     AxumPath((tmdb_id, season)): AxumPath<(u64, u16)>,
 ) -> Result<Json<velvet_proto::SeasonEpisodesResponse>, ApiError> {
+    state.check_media(&format!("series:{tmdb_id}")).await?;
     crate::series::fetch_season_episodes(&state, tmdb_id, season)
         .await
         .map(Json)
@@ -1392,12 +1558,109 @@ struct SearchParams {
     kind: Option<String>,
 }
 
+// The catalog can have no row yet for a newly indexed file. Return only
+// display metadata, using the file id for unmatched titles.
+fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem> {
+    let kind = MediaKind::parse(&file.media_kind)?;
+    let tmdb = file.tmdb_id.and_then(|id| u64::try_from(id).ok());
+    let id = tmdb
+        .map(|id| format!("{}:{id}", kind.as_str()))
+        .unwrap_or_else(|| format!("local:{}", file.file_id));
+    Some(MediaItem {
+        id,
+        kind,
+        ids: velvet_proto::ExternalIds {
+            tmdb,
+            imdb: file.imdb_id,
+            trakt: None,
+        },
+        title: file.title,
+        year: file.year.and_then(|y| u16::try_from(y).ok()),
+        work_id: file.work_id,
+        certification: file.certification,
+        overview: String::new(),
+        genres: vec![],
+        palette: Default::default(),
+        premiered: None,
+        rating: None,
+        rating_source: None,
+        mdblist_score: None,
+        runtime_mins: None,
+        director: None,
+        poster_path: None,
+        landscape_path: None,
+        backdrop_path: None,
+        clearlogo_path: None,
+        trailer_youtube_key: None,
+        original_language: None,
+        progress: None,
+        up_next: None,
+        airing: None,
+        poster_has_title: true,
+        backdrop_is_composed: false,
+        connections: vec![],
+        run: None,
+        print_ready: None,
+        saved: false,
+        watched: false,
+    })
+}
+
+async fn merge_local_matches(
+    state: &BrainState,
+    profile: &velvet_proto::profiles::Profile,
+    items: &mut Vec<MediaItem>,
+    q: &str,
+    kind: Option<MediaKind>,
+) -> Result<(), ApiError> {
+    if !state.has_local_libraries() {
+        return Ok(());
+    }
+    let needle = q.trim().to_lowercase();
+    let files = state.db.local_inventory().await.map_err(|_| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "local inventory unavailable",
+        )
+    })?;
+    for card in files
+        .into_iter()
+        .filter(|f| {
+            f.missing_since.is_none()
+                && crate::parental::local_library_allowed(profile, &f.library_id)
+                && f.title.to_lowercase().contains(&needle)
+        })
+        .filter_map(local_card)
+        .filter(|c| kind.is_none_or(|k| k == c.kind))
+        .take(32)
+    {
+        crate::adapters::merge_search_card(items, card);
+    }
+    Ok(())
+}
+
 async fn search(
     State(state): State<Arc<BrainState>>,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<Vec<MediaItem>>, ApiError> {
     let kind = params.kind.as_deref().and_then(MediaKind::parse);
+    let mut profile = state.content_profile().await?;
     let adapter_results = state.search_adapter_items(&params.q, kind, 24).await;
+    if !crate::parental::catalog_search_allowed(&profile) {
+        profile.source_policy.allow_external_sources = false;
+        let mut items = state
+            .db
+            .search_catalog(&params.q, kind, 32)
+            .await
+            .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+        merge_local_matches(&state, &profile, &mut items, &params.q, kind).await?;
+        for card in adapter_results {
+            crate::adapters::merge_search_card(&mut items, card);
+        }
+        state.filter_cards(&profile, vec![&mut items]).await?;
+        crate::series::stamp_title_watched(&state, &mut items);
+        return Ok(Json(items));
+    }
     let plugin_results = state
         .plugins
         .search(&params.q, kind)
@@ -1418,6 +1681,9 @@ async fn search(
         crate::anime_enrich::unify_anime_cards(&state, &mut plugin_results, Some(&state)).await;
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
         crate::series::stamp_title_watched(&state, &mut plugin_results);
+        state
+            .filter_cards(&profile, vec![&mut plugin_results])
+            .await?;
         return Ok(Json(plugin_results));
     }
     state
@@ -1438,6 +1704,7 @@ async fn search(
         tracing::debug!(error = %err, "batched progress lookup failed");
     }
     crate::series::stamp_title_watched(&state, &mut local);
+    state.filter_cards(&profile, vec![&mut local]).await?;
     Ok(Json(local))
 }
 
@@ -1455,6 +1722,7 @@ async fn media_detail(
     } else {
         None
     };
+    state.check_media(&id).await?;
     if let Err(err) = state.ensure_warm_catalog().await {
         if prefetch {
             state.prefetch.record_prefetch_failure();
@@ -1466,10 +1734,25 @@ async fn media_detail(
         .split_once(':')
         .and_then(|(prefix, _)| MediaKind::parse(prefix));
     let hydrated = match kind {
-        Some(kind) => state.hydrate_media_item(&id, kind, None).await,
+        Some(kind) => Box::pin(state.hydrate_media_item(&id, kind, None)).await,
         None => None,
     };
-    let mut item = if id.starts_with("adapter:") {
+    let mut item = if let Some(file) = crate::local::file_id(&id) {
+        let mut item = state
+            .db
+            .local_file(file)
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "local inventory unavailable",
+                )
+            })?
+            .and_then(local_card)
+            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "local title not found"))?;
+        item.id = id.clone();
+        item
+    } else if id.starts_with("adapter:") {
         match state.adapter_media_detail(&id).await {
             Ok(Some(item)) => item,
             Ok(None) if prefetch => return Ok(StatusCode::NO_CONTENT.into_response()),
@@ -1523,6 +1806,7 @@ async fn media_detail(
         item.progress = Some(progress);
     }
     crate::series::stamp_title_watched(&state, std::slice::from_mut(&mut item));
+    state.check_card(&item).await?;
     state.db.stamp_saved_item(&mut item);
     crate::connections::attach_known_connections(&state, &mut item).await;
     Ok(Json(item).into_response())
@@ -1581,6 +1865,9 @@ async fn resolve_stream(
         room.as_deref(),
         crate::profiles::profile_header(&headers)?,
         async {
+            state
+                .check_playback(request.device_id.as_deref(), &request.media_id, None)
+                .await?;
             match state
                 .resolve_streams_with_priority(
                     request,
@@ -2591,6 +2878,19 @@ async fn play_stream_inner(
         access.as_ref().map(|Extension(a)| a),
         request.device_id.as_deref(),
     );
+    let media = request.media_id.as_deref().unwrap_or_default();
+    let stream = request
+        .stream_id
+        .as_deref()
+        .or_else(|| request.candidate.as_ref().map(|c| c.id.as_str()));
+    let selected = if request.confirm_pre_resolved.is_some() || request.direct_url.is_some() {
+        ""
+    } else {
+        stream.unwrap_or_default()
+    };
+    state
+        .check_playback(device_id.as_deref(), media, Some(selected))
+        .await?;
     request.season_intent = season_play::begin(&state, &request, device_id.as_deref()).await?;
     if let Some(confirm) = &request.confirm_pre_resolved {
         use crate::pins::{StageCaller, conflict, normalize_hash};
@@ -3346,6 +3646,10 @@ pub(crate) async fn resolve_candidate_for_watch(
     episode: Option<u16>,
     choice: WatchChoice,
 ) -> Result<WatchResolvedSource, WatchResolveError> {
+    let id = stream_id
+        .or_else(|| candidate.map(|c| c.id.as_str()))
+        .unwrap_or_default();
+    state.check_playback(None, media_id, Some(id)).await?;
     let request = crate::season::Selection {
         manual: matches!(choice, WatchChoice::Manual),
         candidate,
@@ -4072,6 +4376,9 @@ async fn trailer(
             format!("unknown media kind {kind}"),
         )
     })?;
+    state
+        .check_media(&format!("{}:{tmdb_id}", media_kind.as_str()))
+        .await?;
     crate::trailer::resolve_trailer(&state, media_kind, tmdb_id)
         .await
         .map(Json)
@@ -4198,10 +4505,7 @@ async fn list_saved(
                     "wrestling section is disabled",
                 ));
             }
-            return crate::saved::fetch_saved_wrestling_feed_page(&state, page)
-                .await
-                .map(Json)
-                .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
+            "saved_wrestling"
         }
         _ => {
             return Err(api_error(
@@ -4210,10 +4514,16 @@ async fn list_saved(
             ));
         }
     };
-    crate::saved::fetch_saved_feed_page(&state, feed, section, page)
-        .await
-        .map(Json)
-        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+    let mut result = if feed == "saved_wrestling" {
+        crate::saved::fetch_saved_wrestling_feed_page(&state, page).await
+    } else {
+        crate::saved::fetch_saved_feed_page(&state, feed, section, page).await
+    }
+    .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    state
+        .filter_cards(&state.content_profile().await?, vec![&mut result.items])
+        .await?;
+    Ok(Json(result))
 }
 
 async fn set_saved(
@@ -4221,6 +4531,7 @@ async fn set_saved(
     Json(request): Json<velvet_proto::SetSavedRequest>,
 ) -> Result<Json<velvet_proto::SetSavedResponse>, ApiError> {
     use crate::saved::SavedError;
+    state.check_media(&request.media_id).await?;
     crate::saved::set_saved(&state, request)
         .await
         .map(Json)
@@ -5067,6 +5378,12 @@ pub async fn shutdown_signal() {
     }
 }
 
+#[derive(Deserialize)]
+struct LegacyAudience {
+    audience: velvet_proto::Audience,
+    pin: Option<String>,
+}
+
 /// `POST /api/v1/devices/{id}/audience`: Tonight's audience for a TV (decays when the TV
 /// sleeps or at 4 AM).
 async fn set_audience(
@@ -5074,7 +5391,7 @@ async fn set_audience(
     access: Option<Extension<ClientAccess>>,
     AxumPath(device_id): AxumPath<String>,
     headers: HeaderMap,
-    Json(request): Json<velvet_proto::AudienceRequest>,
+    Json(request): Json<LegacyAudience>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // A device-bound TV credential sets only its own room's audience.
     if let Some(Extension(ClientAccess::Enrolled(EnrolledRole::Tv(own)))) = access.as_ref()
@@ -5114,6 +5431,14 @@ async fn set_audience(
     {
         return Err(api_error(StatusCode::CONFLICT, "profile_changed"));
     }
+    crate::profiles::transition(
+        &state,
+        &before,
+        &crate::profiles::viewer_for(&audience),
+        &headers,
+        request.pin,
+    )
+    .await?;
     // Pre-profile clients used this operation to change the audience of an
     // active session. Once a household saves a profile, even an old phone
     // must wait for idle. Only profiles/select can confirm a stop.
@@ -6603,7 +6928,7 @@ mod tests {
             ),
         ];
         for (err, status, code, message) in rows {
-            let ApiError(got_status, body) = playback_error(*err);
+            let ApiError(got_status, body, _) = playback_error(*err);
             assert_eq!(
                 (got_status.as_u16(), body.code.as_str()),
                 (*status, *code),
@@ -6658,7 +6983,7 @@ mod tests {
             E::Addon(AddonError::Status(500)),
             E::Addon(AddonError::Network),
         ] {
-            let ApiError(_, body) = playback_error(err);
+            let ApiError(_, body, _) = playback_error(err);
             assert_eq!(playback_fallback(err), policy(&body.code), "{err:?}");
             seen.insert(body.code);
         }

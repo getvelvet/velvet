@@ -137,6 +137,10 @@ pub struct BrainState {
     provider_http: reqwest::Client,
     device_updates: tokio::sync::Mutex<()>,
     pub db: VelvetDb,
+    pub pin_auth: pin_auth::PinAuthManager,
+    // Only for content policy. Public roster, PIN state and playback
+    // preferences are always loaded independently from durable storage.
+    content_profiles: RwLock<HashMap<String, velvet_proto::profiles::Profile>>,
     pub(crate) local: local::LocalMedia,
     pub adapters: Arc<adapters::AdaptersService>,
     /// Grants and plays of streams relayed for an addon.
@@ -694,6 +698,14 @@ impl BrainState {
             secret_updates: Mutex::new(()),
             resolve_traces: Mutex::new(VecDeque::with_capacity(32)),
             prints: connections::PrintLedger::default(),
+            pin_auth: pin_auth::PinAuthManager::new(),
+            content_profiles: RwLock::new(
+                db.stored_profiles()
+                    .await?
+                    .into_iter()
+                    .map(|s| (s.profile.id.clone(), s.profile))
+                    .collect(),
+            ),
             household_write: tokio::sync::Mutex::new(()),
             xwalk_forward_cooldown: Mutex::new(HashMap::new()),
             trakt_ratings: trakt_ratings::TraktRatings::default(),
@@ -1560,6 +1572,19 @@ impl BrainState {
         event: RemoteEvent,
         lan_peer: Option<std::net::IpAddr>,
     ) {
+        if let RemoteEvent::PlayMedia {
+            ref target_device_id,
+            ..
+        } = event
+        {
+            let lock = self.hub.commit_lock(target_device_id);
+            let _commit = lock.lock().await;
+            let _profile = self.household_write.lock().await;
+            if self.remote_play_allowed(&event).await {
+                self.hub.handle_event(connection, event);
+            }
+            return;
+        }
         // Serialize device state with registration so a route cannot change
         // while its profile is being saved.
         let _update = if matches!(event, RemoteEvent::DeviceState { .. }) {
@@ -1927,9 +1952,15 @@ impl BrainState {
 
     pub async fn home_snapshot(&self) -> Result<HomeSnapshot> {
         self.ensure_warm_catalog().await?;
-        self.build_home_snapshot(Utc::now().date_naive())
+        let (mut snapshot, _) = self.build_home_snapshot(Utc::now().date_naive()).await?;
+        let profile = self
+            .content_profile()
             .await
-            .map(|(snapshot, _)| snapshot)
+            .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
+        self.filter_home(&profile, &mut snapshot)
+            .await
+            .map_err(|_| anyhow::anyhow!("home unavailable"))?;
+        Ok(snapshot)
     }
 
     /// Returns whether this snapshot was computed without provider lookups.
@@ -2802,7 +2833,30 @@ impl BrainState {
                 )
             })
             .unwrap_or_default();
-        let key = prefetch::ResolveKey::from_request(&request, screen_bitrate_mbps);
+        let mut key = prefetch::ResolveKey::from_request(&request, screen_bitrate_mbps);
+        let policy = profile.as_ref().filter(|p| p.is_restricted());
+        key.policy_rev = profile.as_ref().map_or(0, |p| p.policy_rev);
+        let mut external = true;
+        if let Some(p) = policy {
+            let evidence = self
+                .db
+                .resolve_title_parental_evidence(&request.media_id, None)
+                .await?;
+            anyhow::ensure!(
+                parental::evaluate_title(p, &(&evidence).into()).is_ok(),
+                "content blocked"
+            );
+            // A library exception for an unrated item never admits a torrent.
+            external = parental::external_sources_allowed(p)
+                && parental::evaluate_title(
+                    p,
+                    &parental::TitleEvidence {
+                        certification: evidence.certification.as_deref(),
+                        ..Default::default()
+                    },
+                )
+                .is_ok();
+        }
         let started = Instant::now();
         let media_id: String = request.media_id.chars().take(256).collect();
         let title: String = request.title.chars().take(512).collect();
@@ -2834,6 +2888,8 @@ impl BrainState {
                             screen_bitrate_mbps,
                             priority,
                             &key,
+                            policy,
+                            external,
                         )
                     },
                     |gathered| {
@@ -2894,7 +2950,11 @@ impl BrainState {
             if response.candidates.is_empty()
                 && let Some(lookup) = retry_request
             {
-                let retained = self.retained_adapter_candidates(&lookup).await?;
+                let mut retained = self.retained_adapter_candidates(&lookup).await?;
+                if let Some(p) = policy {
+                    self.filter_owned(p, &request.media_id, &mut retained)
+                        .await?;
+                }
                 if !retained.is_empty() {
                     response.candidates = retained;
                     response.auto_play = None;
@@ -2918,6 +2978,23 @@ impl BrainState {
         anyhow::bail!("episode numbering changed during resolution")
     }
 
+    async fn filter_owned(
+        &self,
+        profile: &velvet_proto::profiles::Profile,
+        media: &str,
+        candidates: &mut Vec<StreamCandidate>,
+    ) -> Result<()> {
+        let mut allowed = Vec::new();
+        for candidate in candidates.drain(..) {
+            if self.source_allowed(profile, &candidate.id, media).await? {
+                allowed.push(candidate);
+            }
+        }
+        *candidates = allowed;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn gather_streams(
         self: &Arc<Self>,
         mut request: StreamResolveRequest,
@@ -2925,6 +3002,8 @@ impl BrainState {
         screen_bitrate_mbps: Option<u16>,
         priority: preflight::budget::Priority,
         resolve_key: &prefetch::ResolveKey,
+        policy: Option<&velvet_proto::profiles::Profile>,
+        external: bool,
     ) -> Result<GatheredResolve> {
         // Prefer authoritative hydrated/catalog original_language over any
         // client-supplied hint (e.g. a sparse History card) so a guessed
@@ -2981,12 +3060,14 @@ impl BrainState {
         let has_scrapers = (self.plugins.builtin_scrapers_enabled()
             && self.plugins.builtin_scraper_count() > 0)
             || self.plugins.active_addon_count() > 0;
-        let scrape_enabled = has_scrapers && local::file_id(&request.media_id).is_none();
+        let scrape_enabled =
+            external && has_scrapers && local::file_id(&request.media_id).is_none();
         let tmdb_for_hydrate = request
             .ids
             .tmdb
             .or_else(|| parse_tmdb_id(&request.media_id));
-        if (scrape_enabled || !self.has_local_libraries())
+        if external
+            && (scrape_enabled || !self.has_local_libraries())
             && request
                 .ids
                 .imdb
@@ -3347,7 +3428,11 @@ impl BrainState {
             .collect();
         // Fresh `debrid_cache_state` rows answer first; only the rest reach the
         // debrid plugins, through the calling request's budget class.
-        let cache = preflight::oracle::check_cached_for(self, &hashes, priority).await?;
+        let cache = if external {
+            preflight::oracle::check_cached_for(self, &hashes, priority).await?
+        } else {
+            Default::default()
+        };
         for candidate in &mut candidates {
             if let Some(hash) = &candidate.info_hash
                 && let Some(provider) = cache.get(hash)
@@ -3370,6 +3455,9 @@ impl BrainState {
             Err(error) => {
                 tracing::warn!(%error, "adapter inventory lookup failed during stream resolve")
             }
+        }
+        if let Some(p) = policy {
+            self.filter_owned(p, &request.media_id, &mut owned).await?;
         }
         if !owned.is_empty() {
             owned.extend(candidates);

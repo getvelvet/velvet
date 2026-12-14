@@ -50,6 +50,32 @@ fn api_error(body: &[u8], status: u16) -> Value {
     }
 }
 
+fn redact_pin_material(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|key, _| {
+                !matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "pin"
+                        | "current_pin"
+                        | "new_pin"
+                        | "hash"
+                        | "salt"
+                        | "parental_token"
+                        | "profile_pins"
+                        | "pin_hash"
+                        | "pin_salt"
+                )
+            });
+            for item in fields.values_mut() {
+                redact_pin_material(item);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_pin_material),
+        _ => {}
+    }
+}
+
 impl McpServer {
     pub(crate) fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.client
@@ -142,6 +168,7 @@ impl McpServer {
                     req = req.query(&[("probe", "1")])
                 }
                 let mut report = self.send(req).await?;
+                redact_pin_material(&mut report);
                 let steps = next_steps(&report)?;
                 report["next_steps"] = json!(steps);
                 Ok(report)
@@ -221,6 +248,9 @@ impl McpServer {
                 let mut req = self
                     .request(Method::GET, "api/v1/search")
                     .query(&[("q", string("query"))]);
+                if let Some(id) = args["device_id"].as_str() {
+                    req = req.header("x-velvet-device", id);
+                }
                 if let Some(kind) = args["kind"].as_str() {
                     req = req.query(&[("kind", kind)])
                 }

@@ -1458,7 +1458,17 @@ pub(crate) async fn serve_feed(state: &Arc<BrainState>, feed: &str, page: u32) -
     if !state.wrestling_enabled() {
         return hidden();
     }
-    match fetch_feed(state, feed, page.max(1)).await {
+    let mut result = fetch_feed(state, feed, page.max(1)).await;
+    if let Ok(page) = &mut result {
+        let p = match state.content_profile().await {
+            Ok(p) => p,
+            Err(err) => return err.into_response(),
+        };
+        if let Err(err) = state.filter_cards(&p, vec![&mut page.items]).await {
+            return err.into_response();
+        }
+    }
+    match result {
         Ok(page) if feed == "saved_wrestling" => (
             [(axum::http::header::CACHE_CONTROL, "private, no-store")],
             Json(page),

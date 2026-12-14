@@ -394,6 +394,32 @@ pub(super) async fn authorize(
     if !scoped_origin_allowed(state, headers, host) {
         return Err(api_error(StatusCode::FORBIDDEN, "untrusted origin"));
     }
+    let path = request.uri().path();
+    let mutation = !matches!(*request.method(), Method::GET | Method::HEAD);
+    let protected =
+        mutation || path.starts_with("/api/v1/setup/") || path.starts_with("/api/v1/admin/");
+    if (protected || headers.contains_key(header::AUTHORIZATION))
+        && let Some(length) = crate::profiles::guardian_length(state).await?
+    {
+        if let Some(EnrolledRole::Tv(id)) = bearer_role(state, headers).await
+            && state.profile_for_device(&id).await.is_restricted()
+        {
+            return Err(crate::profiles::required("household", length));
+        }
+        if protected
+            && !privileged(state, headers)
+            && !crate::profiles::granted(state, headers, "household")
+        {
+            return Err(crate::profiles::required("household", length));
+        }
+        // A parental grant does not replace pairing or authorize minting admin credentials.
+        if protected
+            && !matches!(access, Access::Token)
+            && (!state.config.require_auth || bearer_token_matches(state, headers).await)
+        {
+            return Ok(());
+        }
+    }
     if admin_token_matches(state, headers) {
         return Ok(());
     }
@@ -456,6 +482,10 @@ fn host_from_parts<'a>(headers: &'a HeaderMap, uri: &'a axum::http::Uri) -> Opti
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .or_else(|| uri.authority().map(axum::http::uri::Authority::as_str))
+}
+
+pub(crate) fn privileged(state: &BrainState, headers: &HeaderMap) -> bool {
+    admin_token_matches(state, headers) || setup_token_header_matches(state, headers)
 }
 
 pub(super) fn admin_token_matches(state: &BrainState, headers: &HeaderMap) -> bool {
@@ -777,6 +807,16 @@ async fn setup_status(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let mut status = state.setup_status();
+    let guardian = match crate::profiles::guardian_length(&state).await {
+        Ok(value) => value,
+        Err(err) => return err.into_response(),
+    };
+    if let Some(length) = guardian
+        && let Some(EnrolledRole::Tv(id)) = bearer_role(&state, &headers).await
+        && state.profile_for_device(&id).await.is_restricted()
+    {
+        return crate::profiles::required("household", length).into_response();
+    }
     let host = host_from_parts(&headers, &uri);
     let peer = connect.map(|axum::extract::Extension(ConnectInfo(addr))| addr);
     let first_run_open = first_run_lan_allowed(&state, &headers, host, peer);
@@ -786,7 +826,15 @@ async fn setup_status(
             || setup_token_header_matches(&state, &headers)
             || bearer_token_matches(&state, &headers).await
             || first_run_open);
-    ([(header::CACHE_CONTROL, "no-store")], Json(status))
+    if guardian.is_some() {
+        status.setup_token_required = true;
+        status.setup_unlocked = scoped_origin_allowed(&state, &headers, host)
+            && (privileged(&state, &headers)
+                || crate::profiles::granted(&state, &headers, "household")
+                    && (!state.config.require_auth
+                        || bearer_token_matches(&state, &headers).await));
+    }
+    ([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response()
 }
 
 async fn mint_token(

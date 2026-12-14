@@ -93,9 +93,21 @@ async fn http(
     log.lock()
         .unwrap()
         .push(json!({"method":method.as_str(),"uri":uri.to_string(),"body":payload}));
+    if headers
+        .get("x-velvet-device")
+        .is_some_and(|id| id == "children")
+        || payload["device_id"] == "children"
+        || payload["to"] == "children"
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"code":"CONTENT_BLOCKED","error":"Not available on this profile."})),
+        )
+            .into_response();
+    }
     let res = match (method.as_str(), uri.path()) {
         ("GET", "/api/v1/diagnostics") => {
-            json!({"slots":[{"slot":"tmdb","status":"ok","role":"catalog","configured":true},{"slot":"realdebrid","status":"missing","role":"debrid","configured":false}],"needs_setup":true,"devices":[],"plugins":[{"id":"realdebrid","roles":["debrid"]}]})
+            json!({"profile_pins":[{"pin":"PRIVATE","salt":"PRIVATE","hash":"PRIVATE"}],"slots":[{"slot":"tmdb","status":"ok","role":"catalog","configured":true},{"slot":"realdebrid","status":"missing","role":"debrid","configured":false}],"needs_setup":true,"devices":[],"plugins":[{"id":"realdebrid","roles":["debrid"]}]})
         }
         ("POST", "/api/v1/setup/auth/trakt/start") => {
             json!({"session_id":"session","verification_url":"https://example.invalid","user_code":"code","expires_in_secs":200,"interval_secs":2,"access_token":"PRIVATE"})
@@ -221,6 +233,30 @@ async fn call(s: &McpServer, name: &str, args: Value) -> Value {
         json!({"name":format!("velvet_{name}"),"arguments":args}),
     )
     .await
+}
+#[tokio::test]
+async fn parental_http_decisions_are_preserved_by_mcp_tools() {
+    let (url, _log) = brain().await;
+    let server = server(&url);
+    for (tool, args) in [
+        ("search", json!({"device_id":"children","query":"Story"})),
+        (
+            "test_resolve",
+            json!({"device_id":"children","media_id":"movie:1","kind":"movie","title":"Story"}),
+        ),
+        (
+            "play_on_tv",
+            json!({"device_id":"children","media_id":"movie:1"}),
+        ),
+        (
+            "plan",
+            json!({"intent":"play","device_id":"children","media_id":"movie:1"}),
+        ),
+    ] {
+        let reply = call(&server, tool, args).await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(reply.to_string().contains("CONTENT_BLOCKED"), "{reply}");
+    }
 }
 fn cases() -> Vec<(&'static str, Value)> {
     vec![

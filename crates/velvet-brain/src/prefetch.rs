@@ -33,6 +33,7 @@ const MAX_RANK_RETRIES: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolveKey {
+    pub(crate) policy_rev: u64,
     viewer: String,
     media_id: String,
     kind: MediaKind,
@@ -58,6 +59,7 @@ impl ResolveKey {
             .as_ref()
             .and_then(|s| serde_json::to_string(s).ok());
         Self {
+            policy_rev: 0,
             viewer: velvet_db::viewer::current(),
             media_id: req.media_id.trim().to_ascii_lowercase(),
             kind: req.kind,

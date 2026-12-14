@@ -404,6 +404,75 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
     .map(|output| output.failed(!healthy))
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn parental_pin_stays_private_in_profiles_diagnostics_and_doctor() {
+    let (tmp, state) = crate::season::radar::tests::brain().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(crate::http::serve(listener, state.clone()));
+    let client = reqwest::Client::new();
+    client
+        .post(format!("{base}/api/v1/profiles/pin"))
+        .json(&serde_json::json!({"profile_id":"household","new_pin":"8472"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let stored = state.db.profile_pin("household").await.unwrap().unwrap();
+    let profiles = client
+        .get(format!("{base}/api/v1/profiles"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let diagnostics = client
+        .get(format!("{base}/api/v1/diagnostics"))
+        .header(
+            "x-velvet-setup-token",
+            state.mint_setup_token().unwrap().token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let config = tmp.path().join("velvet.toml");
+    std::fs::write(
+        &config,
+        "[brain]\ndata_dir = 'data'\nplugins_dir = 'plugins'\n",
+    )
+    .unwrap();
+    let opts = CliOptions {
+        config_path: Some(config),
+        data_dir: Some(state.config.data_dir.clone()),
+        ..Default::default()
+    };
+    let report = run(&opts, Some(base.parse().unwrap()), false)
+        .await
+        .unwrap();
+    assert_eq!(report.value["brain_reachable"], true);
+    for output in [
+        profiles,
+        diagnostics,
+        report.value.to_string(),
+        format!("{stored:?}"),
+    ] {
+        assert!(!output.contains("\"8472\""));
+        assert!(!output.contains(&stored.salt));
+        assert!(!output.contains(&stored.hash));
+    }
+    server.abort();
+}
+
 async fn inspect_tailscale(
     config: &BrainConfig,
     external_brain: bool,

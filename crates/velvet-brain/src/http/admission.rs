@@ -115,6 +115,20 @@ impl Admission {
         source: OwnedFile,
         work: Option<i64>,
     ) -> Result<Self, ApiError> {
+        let profile = state.content_profile().await?;
+        if profile.is_restricted() {
+            let id = match &source {
+                OwnedFile::Local(local) => format!("local:{}", local.file.file_id),
+                OwnedFile::Adapter(adapter) => format!("adapter:{}", adapter.variant_uid),
+            };
+            if !state
+                .source_allowed(&profile, &id, request.media.unwrap_or(&id))
+                .await
+                .unwrap_or(false)
+            {
+                return Err(crate::profiles::blocked());
+            }
+        }
         if request.manual {
             return Ok(Self::default());
         }

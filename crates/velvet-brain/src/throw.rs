@@ -452,14 +452,28 @@ fn semaphore() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_RESOLVES))
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct ThrowInput {
+    #[serde(flatten)]
+    request: ThrowResolveRequest,
+    device_id: Option<String>,
+}
+
 /// Every response, errors included, is `no-store`: it describes a link the
 /// viewer pasted.
 pub(crate) async fn resolve_route(
     State(state): State<Arc<BrainState>>,
-    payload: Result<Json<ThrowResolveRequest>, JsonRejection>,
+    payload: Result<Json<ThrowInput>, JsonRejection>,
 ) -> Response {
     let mut response = match payload {
-        Ok(Json(request)) => resolve_request(&state, request).await.into_response(),
+        Ok(Json(input)) => crate::profiles::with_room(
+            &state,
+            input.device_id.as_deref(),
+            None,
+            Box::pin(resolve_request(&state, input.request)),
+        )
+        .await
+        .into_response(),
         Err(rejection) => rejection_error(&rejection).into_response(),
     };
     response
@@ -498,16 +512,51 @@ async fn resolve_request(
         ));
     };
     let target = parse_throw_input(&request.input);
-    let response =
-        match tokio::time::timeout(RESOLVE_BUDGET, resolve_target(state, target.clone())).await {
-            Ok(response) => response,
-            Err(_) => ThrowResolveResponse {
-                recognized: true,
-                source: source_of(&target),
-                note: Some(NOTE_SLOW.into()),
-                ..Default::default()
-            },
+    let profile = state.content_profile().await?;
+    if !crate::parental::catalog_search_allowed(&profile) {
+        return Err(crate::profiles::blocked());
+    }
+    if profile.is_restricted() {
+        let media = match &target {
+            ThrowTarget::TmdbMovie { tmdb_id } => Some(format!("movie:{tmdb_id}")),
+            ThrowTarget::TmdbTv { tmdb_id, .. } => Some(format!("series:{tmdb_id}")),
+            ThrowTarget::Anilist { anilist_id } => Some(format!("al:{anilist_id}")),
+            _ => None,
         };
+        if let Some(id) = media {
+            state.require_title(&profile, &id).await?;
+        }
+    }
+    let mut response = match tokio::time::timeout(
+        RESOLVE_BUDGET,
+        Box::pin(resolve_target(state, target.clone())),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => ThrowResolveResponse {
+            recognized: true,
+            source: source_of(&target),
+            note: Some(NOTE_SLOW.into()),
+            ..Default::default()
+        },
+    };
+    if let Some(item) = response.primary.as_ref() {
+        state.require_title(&profile, &item.media_id).await?;
+    }
+    if profile.is_restricted() {
+        let ids: Vec<_> = response
+            .candidates
+            .iter()
+            .map(|i| (i.media_id.as_str(), i.work_id))
+            .collect();
+        let mut mask = state
+            .title_mask(&profile, &ids)
+            .await
+            .map_err(|_| crate::profiles::blocked())?
+            .into_iter();
+        response.candidates.retain(|_| mask.next() == Some(true));
+    }
     Ok(Json(response))
 }
 

@@ -856,21 +856,70 @@ async fn check(
     screens: &[String],
     local_only: bool,
 ) -> Result<()> {
+    // Only unrestricted requests share the observation cache. A restricted
+    // viewer must never inherit another viewer's provider or library files.
+    let mut shared = Vec::new();
+    let mut restricted = Vec::new();
+    for job in jobs {
+        let p = preferences(state, &job.viewer).await?;
+        if !p.is_restricted() {
+            shared.push(job.clone());
+            continue;
+        }
+        if state.require_title(&p, &job.request.media_id).await.is_ok() {
+            restricted.push((job, p));
+        }
+    }
+    if !shared.is_empty() {
+        check_group(state, &shared, screens, local_only, None).await?;
+    }
+    for (job, p) in restricted {
+        check_group(
+            state,
+            std::slice::from_ref(job),
+            screens,
+            local_only,
+            Some(&p),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn check_group(
+    state: &Arc<BrainState>,
+    jobs: &[Monitor],
+    screens: &[String],
+    local_only: bool,
+    profile: Option<&velvet_proto::profiles::Profile>,
+) -> Result<()> {
     let first = &jobs[0];
     let _scan = state.radar.begin_scan()?;
-    let target = if local_only {
+    let libraries_only =
+        local_only || profile.is_some_and(|p| !crate::parental::external_sources_allowed(p));
+    let target = if libraries_only {
         schedule::cached_target(state, &first.request).await
     } else {
         schedule::target(state, &first.request).await
     };
-    let observation = match &target {
-        Ok(target) => Some(
+    let observation = match (&target, profile) {
+        (Ok(target), Some(profile)) => {
+            let mut observation = if libraries_only {
+                evidence::observe_local(state, &target.stream, &target.units, first.request.mode)
+                    .await?
+            } else {
+                evidence::observe(state, &target.stream, &target.units, first.request.mode).await?
+            };
+            observation.restrict_to(state, profile).await?;
+            Some(Arc::new(observation))
+        }
+        (Ok(target), None) => Some(
             state
                 .radar
                 .observe(state, target, first.request.mode, local_only)
                 .await?,
         ),
-        Err(_) => None,
+        (Err(_), _) => None,
     };
     // A schedule that could not be resolved (including a metadata outage)
     // is not a completed source search and must not advance miss backoff.
@@ -879,6 +928,9 @@ async fn check(
     for job in jobs {
         viewer::scope(job.viewer.clone(), async {
             let prefs = preferences(state, &job.viewer).await?;
+            if profile.map(|p| p.policy_rev) != prefs.is_restricted().then_some(prefs.policy_rev) {
+                return Ok::<(), anyhow::Error>(());
+            }
             let mut ready = false;
             let mut published = false;
             let checked = if local_only {

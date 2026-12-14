@@ -1122,12 +1122,19 @@ pub(crate) async fn admit_session(
 /// (Issue #76). Resolves server-owned sources only, pins the current playhead lease
 /// without acquiring it (claiming waits for the browser's first frame), and never spawns
 /// ffmpeg until media is actually requested.
+#[derive(serde::Deserialize)]
+struct WatchInput {
+    #[serde(flatten)]
+    request: WatchStartRequest,
+    device_id: Option<String>,
+}
+
 async fn start_watch(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    Json(mut request): Json<WatchStartRequest>,
+    Json(input): Json<WatchInput>,
 ) -> Response {
     let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
     if principal.tv.is_some() {
@@ -1137,29 +1144,39 @@ async fn start_watch(
         )
         .into_response();
     }
-    let audience = match start_audience(
-        &state,
-        request.audience.take(),
-        headers.contains_key("x-velvet-profile"),
-    )
+    let mut request = input.request;
+    let target = input.device_id.as_deref();
+    let brain = state.clone();
+    crate::profiles::with_room(&brain, target, None, async move {
+        state
+            .check_playback(
+                target,
+                &request.media.media_id,
+                request.media.stream_id.as_deref(),
+            )
+            .await?;
+        let audience = start_audience(
+            &state,
+            request.audience.take(),
+            headers.contains_key("x-velvet-profile"),
+        )
+        .await?;
+        let id = crate::profiles::viewer_for(&audience);
+        // Resolve ownership before the idempotency lookup. A retry under a
+        // different viewer must never replay the first viewer's session.
+        request.audience = Some(audience);
+        Ok(viewer::scope(
+            id,
+            // Keep the large player/resolver future off the task-local wrapper's
+            // stack. The database parser also needs headroom during local lookup.
+            Box::pin(start_for_viewer(
+                state, principal, connect, headers, request,
+            )),
+        )
+        .await)
+    })
     .await
-    {
-        Ok(audience) => audience,
-        Err(err) => return err.into_response(),
-    };
-    let id = crate::profiles::viewer_for(&audience);
-    // Resolve ownership before the idempotency lookup. A retry under a
-    // different viewer must never replay the first viewer's session.
-    request.audience = Some(audience);
-    viewer::scope(
-        id,
-        // Keep the large player/resolver future off the task-local wrapper's
-        // stack. The database parser also needs headroom during local lookup.
-        Box::pin(start_for_viewer(
-            state, principal, connect, headers, request,
-        )),
-    )
-    .await
+    .into_response()
 }
 
 async fn start_for_viewer(
@@ -1299,6 +1316,9 @@ async fn start_for_viewer(
         ),
     };
 
+    if rewritten_part && let Err(err) = state.check_media(&wire_media_id).await {
+        return err.into_response();
+    }
     let audience = request.audience.clone().unwrap_or_default();
     let viewer_id = audience.viewer_id();
 
@@ -3337,7 +3357,10 @@ mod tests {
                 None,
                 None,
                 HeaderMap::new(),
-                Json(request),
+                Json(WatchInput {
+                    request,
+                    device_id: None,
+                }),
             ))
         };
         let ranked = state.resolve_streams(r.clone()).await.unwrap();
