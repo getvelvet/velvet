@@ -328,6 +328,89 @@ async fn parental_evidence_collects_conflicting_certifications_independent_of_li
 }
 
 #[tokio::test]
+async fn parental_alias_queries_bind_full_lookup_and_work_indexes_and_guard_imdb_ambiguity()
+-> Result<()> {
+    let (db, path) = open("parental-alias-plan").await;
+    {
+        let conn = db.lock_conn().await?;
+        let page_sql = super::parental::parental_page_sql(2);
+        let page_params: Vec<turso::Value> = (0..14).map(|_| turso::Value::Null).collect();
+        let mut rows = conn
+            .query(format!("EXPLAIN QUERY PLAN {page_sql}"), page_params)
+            .await?;
+        let mut page_plan = String::new();
+        while let Some(row) = rows.next().await? {
+            if let turso::Value::Text(detail) = row.get_value(3)? {
+                page_plan.push_str(&detail);
+                page_plan.push('\n');
+            }
+        }
+        assert!(
+            page_plan.contains("idx_entity_aliases_lookup (namespace=? AND entity_kind=? AND external_id=? AND state=?)"),
+            "parental_page_sql should bind full lookup index prefix, got:\n{page_plan}"
+        );
+
+        let backing_sql = super::parental::read_backing_sql(2, None);
+        let backing_params: Vec<turso::Value> = (0..20).map(|_| turso::Value::Null).collect();
+        let mut rows = conn
+            .query(format!("EXPLAIN QUERY PLAN {backing_sql}"), backing_params)
+            .await?;
+        let mut backing_plan = String::new();
+        while let Some(row) = rows.next().await? {
+            if let turso::Value::Text(detail) = row.get_value(3)? {
+                backing_plan.push_str(&detail);
+                backing_plan.push('\n');
+            }
+        }
+        assert!(
+            backing_plan.contains("idx_entity_aliases_work (work_id=?)"),
+            "read_backing_sql should probe idx_entity_aliases_work by work_id, got:\n{backing_plan}"
+        );
+        assert!(
+            !backing_plan.contains("idx_entity_aliases_identity"),
+            "read_backing_sql must not scan idx_entity_aliases_identity, got:\n{backing_plan}"
+        );
+    }
+
+    // Ambiguous IMDb ID confirmed on both a movie work and a TV work must not
+    // collapse onto either work; an unambiguous IMDb TV alias resolves cleanly.
+    let movie_work = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "Shared Film",
+        None,
+    )
+    .await;
+    let tv_work = new_work(&db, EntityKind::Series, WorkDomain::Tv, "Shared Show", None).await;
+    let solo_tv = new_work(&db, EntityKind::Series, WorkDomain::Tv, "Solo Show", None).await;
+    db.set_work_certification(movie_work, Some("G")).await?;
+    db.set_work_certification(tv_work, Some("R")).await?;
+    db.set_work_certification(solo_tv, Some("TV-14")).await?;
+    db.upsert_alias(&EntityAlias::new("imdb", "movie", "tt900", movie_work))
+        .await?;
+    db.upsert_alias(&EntityAlias::new("imdb", "tv", "tt900", tv_work))
+        .await?;
+    db.upsert_alias(&EntityAlias::new("imdb", "tv", "tt901", solo_tv))
+        .await?;
+
+    let ambiguous = db
+        .resolve_title_parental_evidence("imdb:tt900", None)
+        .await?;
+    assert_eq!(ambiguous, TitleParentalEvidence::default());
+
+    let unique_tv = db
+        .resolve_title_parental_evidence("imdb:tt901", None)
+        .await?;
+    assert_eq!(unique_tv.certification.as_deref(), Some("TV-14"));
+    assert_eq!(unique_tv.certifications, vec!["TV-14".to_string()]);
+
+    drop(db);
+    cleanup(&path);
+    Ok(())
+}
+
+#[tokio::test]
 async fn turso_lacks_fts5_so_titles_use_a_token_index_and_foreign_keys_are_enforced() {
     let (db, path) = open("engine").await;
     {

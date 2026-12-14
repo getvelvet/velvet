@@ -94,6 +94,111 @@ fn inventory_params(
     ]
 }
 
+// Turso's planner only binds `namespace` for an `IN (q.kind, ...)` predicate.
+// Driving from a tiny 3-row kind list into `idx_entity_aliases_lookup` binds
+// `(namespace, entity_kind, external_id, state)` directly for each probe.
+pub(super) fn parental_page_sql(row_count: usize) -> String {
+    format!(
+        "WITH q(n,id,wid,ns,kind,ext,priority) AS (VALUES {})
+        SELECT q.n, COALESCE(q.wid,json_extract(c.payload,'$.work_id'),
+             (SELECT CASE WHEN MIN(a.work_id)=MAX(a.work_id) THEN MIN(a.work_id) END
+              FROM (SELECT 'movie' AS kind UNION ALL SELECT 'tv' UNION ALL SELECT 'anime') k
+              CROSS JOIN entity_aliases a INDEXED BY idx_entity_aliases_lookup
+              WHERE (k.kind=q.kind OR (q.ns='imdb' AND k.kind='tv')) AND a.namespace=q.ns
+                AND a.entity_kind=k.kind AND a.external_id=q.ext AND a.state='confirmed'
+                AND a.span_json IS NULL)),
+               json_extract(c.payload,'$.certification'), json_extract(c.payload,'$.ids.imdb')
+        FROM q LEFT JOIN catalog_items c ON c.id=q.id
+        ORDER BY q.n, q.priority",
+        values_clause(row_count, 7)
+    )
+}
+
+// Separate branches preserve the index probe on each identity. Driving `q` into
+// `idx_entity_aliases_work` via `CROSS JOIN ... INDEXED BY` avoids Turso
+// scanning `idx_entity_aliases_identity` and visiting `q` last.
+pub(super) fn read_backing_sql(row_count: usize, only: Option<&str>) -> String {
+    let mut sql = format!(
+        "WITH q(n,wid,tmdb,movie,imdb,file,uid,item,s,e) AS (VALUES {})
+        SELECT q.n,0,NULL,NULL,w.certification,NULL FROM q JOIN works w ON w.work_id=q.wid",
+        values_clause(row_count, 10)
+    );
+    if only.is_none() {
+        // A newly mapped work need not have a rating of its own. Probe
+        // the catalog primary key for each confirmed whole-title alias.
+        sql.push_str(
+            " UNION ALL
+            SELECT q.n,0,NULL,NULL,json_extract(c.payload,'$.certification'),NULL
+            FROM q CROSS JOIN entity_aliases a INDEXED BY idx_entity_aliases_work ON a.work_id=q.wid
+            JOIN (SELECT 'tmdb' AS ns,'movie' AS kind,'movie:' AS prefix
+                  UNION ALL SELECT 'tmdb','tv','series:'
+                  UNION ALL SELECT 'tmdb','tv','anime:'
+                  UNION ALL SELECT 'tmdb','tv','tv:'
+                  UNION ALL SELECT 'tmdb','tv','show:'
+                  UNION ALL SELECT 'anilist','anime','al:'
+                  UNION ALL SELECT 'anilist','anime','anilist:'
+                  UNION ALL SELECT 'imdb','movie','imdb:'
+                  UNION ALL SELECT 'imdb','tv','imdb:') p
+              ON p.ns=a.namespace AND p.kind=a.entity_kind
+            JOIN catalog_items c ON c.id=p.prefix || a.external_id
+            WHERE a.state='confirmed' AND a.span_json IS NULL",
+        );
+    }
+    for (table, units, fk, source, columns, matches) in [
+        (
+            "local_files",
+            "local_file_units",
+            "file_id",
+            "JOIN local_libraries l ON l.library_id=i.library_id AND l.status='online'",
+            "1,i.library_id,NULL",
+            &[
+                "i.file_id=q.file",
+                "i.uid=q.uid",
+                "i.work_id=q.wid",
+                "i.imdb_id=q.imdb",
+                "i.tmdb_id=q.tmdb AND (i.media_kind='movie')=q.movie",
+            ][..],
+        ),
+        (
+            "adapter_items",
+            "adapter_item_units",
+            "item_uid",
+            "JOIN adapter_scopes a ON a.adapter_id=i.adapter_id AND a.status='ok'",
+            "CASE WHEN q.s IS NOT NULL AND i.parent_upstream_id IS NULL AND NOT EXISTS
+                (SELECT 1 FROM adapter_item_units u WHERE u.item_uid=i.item_uid)
+                THEN 3 ELSE 2 END,i.adapter_id,i.library_keys_json",
+            &[
+                "i.item_uid=q.item",
+                "i.work_id=q.wid",
+                "i.imdb_id=q.imdb",
+                "i.tmdb_id=q.tmdb AND (i.media_kind='movie')=q.movie",
+            ][..],
+        ),
+    ] {
+        if only.is_some_and(|filter| filter != table) {
+            continue;
+        }
+        // Series metadata contributes a rating, never evidence that this
+        // particular episode is available in the series' library.
+        let series = if table == "adapter_items" {
+            " OR (i.media_kind IN ('series','anime') AND i.parent_upstream_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM adapter_item_units u WHERE u.item_uid=i.item_uid))"
+        } else {
+            ""
+        };
+        for condition in matches {
+            sql.push_str(&format!(" UNION ALL
+                SELECT q.n,{columns},i.certification,w.certification
+                FROM q JOIN {table} i ON {condition} {source}
+                LEFT JOIN works w ON w.work_id=i.work_id
+                WHERE i.missing_since IS NULL AND (q.s IS NULL OR EXISTS (
+                    SELECT 1 FROM {units} u WHERE u.{fk}=i.{fk} AND u.season=q.s AND u.episode=q.e){series})"));
+        }
+    }
+    sql.push_str(" ORDER BY 1,2,3,5 DESC");
+    sql
+}
+
 impl VelvetDb {
     pub async fn work_certification(&self, work_id: i64) -> Result<Option<String>> {
         let conn = self.lock_conn().await?;
@@ -209,18 +314,7 @@ impl VelvetDb {
                 }
             }
         }
-        let sql = format!(
-            "WITH q(n,id,wid,ns,kind,ext,priority) AS (VALUES {})
-            SELECT q.n, COALESCE(q.wid,json_extract(c.payload,'$.work_id'),
-                 (SELECT CASE WHEN MIN(work_id)=MAX(work_id) THEN MIN(work_id) END
-                  FROM entity_aliases WHERE namespace=q.ns AND entity_kind IN
-                   (q.kind,CASE WHEN q.ns='imdb' THEN 'tv' ELSE q.kind END)
-                   AND external_id=q.ext AND state='confirmed' AND span_json IS NULL)),
-                   json_extract(c.payload,'$.certification'), json_extract(c.payload,'$.ids.imdb')
-            FROM q LEFT JOIN catalog_items c ON c.id=q.id
-            ORDER BY q.n, q.priority",
-            values_clause(params.len() / 7, 7)
-        );
+        let sql = parental_page_sql(params.len() / 7);
         let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
         let mut metadata = vec![(None::<i64>, None::<String>); page.len()];
         while let Some(row) = rows.next().await? {
@@ -287,85 +381,7 @@ impl VelvetDb {
         output: &mut [TitleParentalEvidence],
         only: Option<&str>,
     ) -> Result<()> {
-        // Separate branches preserve the index probe on each identity.
-        let mut sql = format!(
-            "WITH q(n,wid,tmdb,movie,imdb,file,uid,item,s,e) AS (VALUES {})
-            SELECT q.n,0,NULL,NULL,w.certification,NULL FROM q JOIN works w ON w.work_id=q.wid",
-            values_clause(output.len(), 10)
-        );
-        if only.is_none() {
-            // A newly mapped work need not have a rating of its own. Probe
-            // the catalog primary key for each confirmed whole-title alias.
-            sql.push_str(
-                " UNION ALL
-                SELECT q.n,0,NULL,NULL,json_extract(c.payload,'$.certification'),NULL
-                FROM q JOIN entity_aliases a ON a.work_id=q.wid
-                JOIN (SELECT 'tmdb' AS ns,'movie' AS kind,'movie:' AS prefix
-                      UNION ALL SELECT 'tmdb','tv','series:'
-                      UNION ALL SELECT 'tmdb','tv','anime:'
-                      UNION ALL SELECT 'tmdb','tv','tv:'
-                      UNION ALL SELECT 'tmdb','tv','show:'
-                      UNION ALL SELECT 'anilist','anime','al:'
-                      UNION ALL SELECT 'anilist','anime','anilist:'
-                      UNION ALL SELECT 'imdb','movie','imdb:'
-                      UNION ALL SELECT 'imdb','tv','imdb:') p
-                  ON p.ns=a.namespace AND p.kind=a.entity_kind
-                JOIN catalog_items c ON c.id=p.prefix || a.external_id
-                WHERE a.state='confirmed' AND a.span_json IS NULL",
-            );
-        }
-        for (table, units, fk, source, columns, matches) in [
-            (
-                "local_files",
-                "local_file_units",
-                "file_id",
-                "JOIN local_libraries l ON l.library_id=i.library_id AND l.status='online'",
-                "1,i.library_id,NULL",
-                &[
-                    "i.file_id=q.file",
-                    "i.uid=q.uid",
-                    "i.work_id=q.wid",
-                    "i.imdb_id=q.imdb",
-                    "i.tmdb_id=q.tmdb AND (i.media_kind='movie')=q.movie",
-                ][..],
-            ),
-            (
-                "adapter_items",
-                "adapter_item_units",
-                "item_uid",
-                "JOIN adapter_scopes a ON a.adapter_id=i.adapter_id AND a.status='ok'",
-                "CASE WHEN q.s IS NOT NULL AND i.parent_upstream_id IS NULL AND NOT EXISTS
-                    (SELECT 1 FROM adapter_item_units u WHERE u.item_uid=i.item_uid)
-                    THEN 3 ELSE 2 END,i.adapter_id,i.library_keys_json",
-                &[
-                    "i.item_uid=q.item",
-                    "i.work_id=q.wid",
-                    "i.imdb_id=q.imdb",
-                    "i.tmdb_id=q.tmdb AND (i.media_kind='movie')=q.movie",
-                ][..],
-            ),
-        ] {
-            if only.is_some_and(|filter| filter != table) {
-                continue;
-            }
-            // Series metadata contributes a rating, never evidence that this
-            // particular episode is available in the series' library.
-            let series = if table == "adapter_items" {
-                " OR (i.media_kind IN ('series','anime') AND i.parent_upstream_id IS NULL
-                     AND NOT EXISTS (SELECT 1 FROM adapter_item_units u WHERE u.item_uid=i.item_uid))"
-            } else {
-                ""
-            };
-            for condition in matches {
-                sql.push_str(&format!(" UNION ALL
-                    SELECT q.n,{columns},i.certification,w.certification
-                    FROM q JOIN {table} i ON {condition} {source}
-                    LEFT JOIN works w ON w.work_id=i.work_id
-                    WHERE i.missing_since IS NULL AND (q.s IS NULL OR EXISTS (
-                        SELECT 1 FROM {units} u WHERE u.{fk}=i.{fk} AND u.season=q.s AND u.episode=q.e){series})"));
-            }
-        }
-        sql.push_str(" ORDER BY 1,2,3,5 DESC");
+        let sql = read_backing_sql(output.len(), only);
         let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
         while let Some(row) = rows.next().await? {
             let out = &mut output[row.get::<i64>(0)? as usize];
