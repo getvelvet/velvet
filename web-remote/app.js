@@ -218,6 +218,50 @@
     const label = $("haptic-label");
     if (label) label.click();
   }
+  const hapticTick = () => haptic(5);
+  const hapticConfirm = () => haptic([10, 32, 12]);
+
+  /** Crisp icon state swap (Play <-> Pause): subtle scale + blur-mask micro-transition when triggered interactively. */
+  function swapIcon(useEl, href) {
+    if (!useEl) return;
+    const prev = useEl.getAttribute?.("href");
+    if (prev === href) return;
+    setAttr(useEl, "href", href);
+    if (!prev || reducedMotion() || document.documentElement?.dataset?.input === "key") return;
+    const svg = useEl.parentElement;
+    if (!svg || typeof svg.animate !== "function") return;
+    svg.getAnimations?.().forEach((a) => a.cancel());
+    try {
+      svg.animate(
+        [
+          { opacity: 0.35, transform: "scale(0.84)", filter: "blur(1.5px)" },
+          { opacity: 1, transform: "scale(1)", filter: "blur(0px)" },
+        ],
+        { duration: 170, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+      );
+    } catch { /* engines without WAAPI filter support */ }
+  }
+
+  /** Subtle tactile detent ticks while dragging a timeline scrub slider (every ~5% step). */
+  function attachScrubDetents(inputEl) {
+    if (!inputEl) return;
+    let lastBucket = -1;
+    inputEl.addEventListener("pointerdown", () => {
+      const max = Number(inputEl.max) || 0;
+      const val = Number(inputEl.value) || 0;
+      lastBucket = max > 0 ? Math.floor((val / max) * 20) : -1;
+      hapticTick();
+    });
+    inputEl.addEventListener("input", () => {
+      const max = Number(inputEl.max) || 0;
+      if (max <= 0) return;
+      const bucket = Math.floor(((Number(inputEl.value) || 0) / max) * 20);
+      if (bucket !== lastBucket) {
+        lastBucket = bucket;
+        hapticTick();
+      }
+    });
+  }
 
   // iOS Safari only triggers CSS :active reliably when an ancestor has a touch listener.
   document.addEventListener("touchstart", () => {}, { passive: true });
@@ -2044,6 +2088,7 @@
   const FELT_PREF_KEY = "velvet.felt";
   const ADAPTIVE_COLOR_KEY = "velvet.adaptiveColor";
   const POSTER_SIZE_PREF_KEY = "velvet.posterSize";
+  const HIDE_WATCHED_PREF_KEY = "velvet.hideWatched";
   const POSTER_SIZE_SPECS = Object.freeze({
     regular: Object.freeze({ label: "Regular", detail: "Standard browsing grid on this phone" }),
     compact: Object.freeze({ label: "Compact", detail: "Smaller posters on this phone · more titles at once" }),
@@ -2104,9 +2149,34 @@
   let defaultFelt = normalizeDye(readPreference(FELT_PREF_KEY));
   let adaptiveColor = readPreference(ADAPTIVE_COLOR_KEY) === "true";
   let posterSize = normalizePosterSize(readPreference(POSTER_SIZE_PREF_KEY));
+  let hideWatched = readPreference(HIDE_WATCHED_PREF_KEY) === "true";
+  let resetLocalArmed = false;
+  let resetLocalTimer = 0;
   let currentArtworkRgb = null;
   let activeDye = defaultFelt;
   let dyeFallbackTimer = 0;
+
+  function applyHideWatched(enabled, { persist = false, render = false, reload = false } = {}) {
+    hideWatched = Boolean(enabled);
+    if (persist) writePreference(HIDE_WATCHED_PREF_KEY, String(hideWatched));
+    if (render && typeof renderPreferences === "function") renderPreferences();
+    if (reload && browse?.feed && !browse.feed.startsWith("history_") && !browse.feed.startsWith("saved_")) {
+      loadFeed(browse.feed);
+    }
+  }
+
+  function resetLocalPreferences() {
+    setDefaultFelt("oxblood", { persist: true });
+    setAdaptiveColor(false, { persist: true });
+    applyPosterSize("regular", { persist: true, render: false });
+    applyHideWatched(false, { persist: true, render: false, reload: true });
+    if (typeof applyPadMode === "function") applyPadMode("dpad", { persist: true });
+    writePreference("velvet.player", "");
+    resetLocalArmed = false;
+    clearTimeout(resetLocalTimer);
+    if (typeof renderPreferences === "function") renderPreferences();
+    if (typeof watchActive === "function" && watchActive() && typeof renderWatch === "function") renderWatch();
+  }
 
   function applyPosterSize(size, { persist = false, render = false } = {}) {
     posterSize = normalizePosterSize(size);
@@ -2318,7 +2388,7 @@
       subValue.hidden = !label;
     }
     showArtwork(playing.media_id || null);
-    setAttr(playPauseIcon, "href", playing.paused ? "#i-play" : "#i-pause");
+    swapIcon(playPauseIcon, playing.paused ? "#i-play" : "#i-pause");
     setAttr(playPauseButton, "aria-label", playing.paused ? "Play" : "Pause");
     renderWatchReady(device, playing);
     renderTimes();
@@ -2386,6 +2456,7 @@
 
   const isPrimaryPress = (event) => event.isPrimary && event.button === 0;
 
+  attachScrubDetents(scrub);
   scrub.addEventListener("input", () => {
     clearSkipState(false);
     scrubbing = true;
@@ -5526,10 +5597,21 @@
     // even when the POST finishes before the new room list arrives.
     const write = { title, observed: null, channel: rejoiningRoom ? null : socket };
     savedWrite = write;
-    haptic();
+    if (saved) hapticConfirm();
+    else haptic();
     detail.savedOverride = saved;
     title.saved = saved;
     renderTitleSaved();
+    if (saved && !reducedMotion() && document.documentElement?.dataset?.input !== "key") {
+      const icon = $("title-saved")?.querySelector?.(".icon");
+      if (icon && typeof icon.animate === "function") {
+        icon.getAnimations?.().forEach((a) => a.cancel());
+        icon.animate(
+          [{ transform: "scale(0.86)" }, { transform: "scale(1.14)" }, { transform: "scale(1)" }],
+          { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        );
+      }
+    }
     if (!saved) removeFromSavedFeed(savedMatcher({ media_id: title.mediaId, work_id: title.workId }));
     try {
       const result = await postSaved({
@@ -7151,10 +7233,13 @@
       if (gen !== browse.gen) return;
       const seen = new Set(append ? [...grid.children].map((li) => li.dataset.id) : []);
       const nowMins = minutesOfDay(new Date());
-      const tiles = (Array.isArray(res?.items) ? res.items : [])
+      const filterWatched = hideWatched && !feed.startsWith("history_") && !feed.startsWith("saved_");
+      const rawItems = (Array.isArray(res?.items) ? res.items : [])
         .map((item) => ({ item, title: titleFromItem(item) }))
         .filter(({ title }) => title && !removed?.some((matches) => matches(title.mediaId, title.workId))
           && !seen.has(title.mediaId) && seen.add(title.mediaId));
+      const tiles = filterWatched ? rawItems.filter(({ title }) => title.watched !== true) : rawItems;
+      const hiddenByWatched = filterWatched && rawItems.length > 0 && tiles.length === 0;
       if (reconnect && removed && tiles.length && (detail.title || savedWrite)) {
         confirmSavedMembership((t) => {
           const matches = savedMatcher({ media_id: t.mediaId, work_id: t.workId });
@@ -7170,6 +7255,7 @@
       if (grid.children.length) setText($("browse-status"), "");
       // A tight Ends Before budget (30–55 minutes) can honestly fit nothing: that is the
       // calm Tonight answer, not a shelf still waiting on picks.
+      else if (hiddenByWatched) setText($("browse-status"), "Everything on this shelf is watched. Turn off Hide watched in Settings to show them.");
       else if (feed.startsWith("tonight:fits:")) showTonightEmpty(savedLightsOut());
       else if (feed.startsWith("history_")) setText($("browse-status"), "Nothing watched here yet.");
       else if (feed.startsWith("saved_")) setText($("browse-status"), "Nothing saved here yet. Tap Save on any title to keep it here.");
@@ -8073,7 +8159,7 @@
   };
 
   const AUDIO_PROFILES = [
-    { value: "optical_spdif", label: "Optical SPDIF" },
+    { value: "optical_spdif", label: "Optical S/PDIF" },
     { value: "hdmi_earc", label: "HDMI eARC" },
     { value: "stereo_pcm", label: "Stereo PCM" },
   ];
@@ -8219,11 +8305,36 @@
     return true;
   }
 
+  function renderAboutPreferences() {
+    const brainEl = $("pref-about-brain");
+    if (brainEl) {
+      const name = diagnosticsData?.brain_name || setupStatus?.brain_name || "";
+      const rawVer = diagnosticsData?.version || diagnosticsData?.update?.current_version || setupStatus?.version || "";
+      const ver = typeof rawVer === "string" && rawVer.trim()
+        ? (rawVer.trim().startsWith("v") ? rawVer.trim() : `v${rawVer.trim()}`)
+        : "";
+      const label = [name, ver].filter(Boolean).join(" · ");
+      setText(brainEl, label || "Connected");
+    }
+    const updateEl = $("pref-about-update");
+    if (updateEl) {
+      const notice = brainUpdateNotice(diagnosticsData?.update);
+      updateEl.hidden = !notice;
+      if (notice) setText($("pref-about-latest"), `v${notice.latest}`);
+    }
+    const resetBtn = $("pref-reset-local");
+    if (resetBtn) {
+      resetBtn.dataset.armed = String(resetLocalArmed);
+      setText(resetBtn, resetLocalArmed ? "Confirm reset" : "Restore");
+    }
+  }
+
   function updateBrainSubtitle(info) {
     const node = $("setup-brain-meta");
     if (!info) return;
     const parts = [info.brain_name, info.lan_url].filter(Boolean);
     setText(node, parts.join(" · "));
+    renderAboutPreferences();
   }
 
   function updateSetupCue() {
@@ -14078,6 +14189,11 @@
     if (posterSpec) {
       setText($("pref-poster-size-desc"), `${posterSpec.label} · ${posterSpec.detail}`);
     }
+    const hideWatchedSwitch = $("pref-hide-watched");
+    if (hideWatchedSwitch) {
+      hideWatchedSwitch.setAttribute("aria-checked", String(hideWatched));
+    }
+    renderAboutPreferences();
 
     // External player preference
     const extRow = $("pref-ext-player-row");
@@ -14228,10 +14344,30 @@
     });
     for (const radio of $("pref-poster-size")?.children || []) {
       radio.addEventListener("click", () => {
-        haptic();
+        hapticTick();
         applyPosterSize(radio.dataset?.posterSize, { persist: true, render: true });
       });
     }
+    $("pref-hide-watched")?.addEventListener("click", () => {
+      haptic();
+      applyHideWatched(!hideWatched, { persist: true, render: true, reload: true });
+    });
+    $("pref-reset-local")?.addEventListener("click", () => {
+      if (!resetLocalArmed) {
+        haptic();
+        resetLocalArmed = true;
+        clearTimeout(resetLocalTimer);
+        resetLocalTimer = setTimeout(() => {
+          resetLocalArmed = false;
+          renderAboutPreferences();
+        }, 5000);
+        renderAboutPreferences();
+        return;
+      }
+      hapticConfirm();
+      resetLocalPreferences();
+      toast("Phone preferences restored");
+    });
     applySkipStepUi();
     applySubtitleAppearanceToStage();
     renderPreferences();
@@ -18023,7 +18159,7 @@
 
     const playLabel = paused ? "Play" : "Pause";
     for (const [button, icon] of [[$("watch-play"), $("watch-play-icon")], [$("watch-disc"), $("watch-disc-icon")]]) {
-      setAttr(icon, "href", paused ? "#i-play" : "#i-pause");
+      swapIcon(icon, paused ? "#i-play" : "#i-pause");
       setAttr(button, "aria-label", playLabel);
       button.disabled = !session || handoff;
     }
@@ -19568,6 +19704,7 @@
     if (stageFullscreen()) setTimeout(() => scheduleHudHide(), 0);
   });
   const fsScrub = $("watch-fs-scrub");
+  attachScrubDetents(fsScrub);
   const cancelFsScrub = () => {
     if (!watch.fsScrubbing) return;
     watch.fsScrubbing = false;
@@ -19581,6 +19718,7 @@
   });
   fsScrub.addEventListener("change", () => {
     watch.fsScrubbing = false;
+    haptic();
     seekTitle(Number(fsScrub.value) || 0);
     scheduleHudHide();
   });
@@ -19604,6 +19742,7 @@
   $("watch-open").addEventListener("click", openElsewhere);
   $("watch-open-more").addEventListener("click", openPlayerSheet);
   const watchScrub = $("watch-scrub");
+  attachScrubDetents(watchScrub);
   const cancelWatchScrub = () => {
     if (!watch.scrubbing) return;
     watch.scrubbing = false;
@@ -19615,6 +19754,7 @@
   });
   watchScrub.addEventListener("change", () => {
     watch.scrubbing = false;
+    haptic();
     seekTitle(Number(watchScrub.value) || 0);
   });
   watchScrub.addEventListener("pointercancel", cancelWatchScrub);
@@ -19940,6 +20080,9 @@
       visibleDevices,
       get playbackPrefsView() { return { ...playbackPrefs }; },
       get setupView() { return { activeTab: activeSetupTab, status: setupStatus, unlocked: setupSessionUnlocked() }; },
+      applyHideWatched,
+      resetLocalPreferences,
+      get hideWatched() { return hideWatched; },
       get dyeView() { return { dye: activeDye, defaultFelt, adaptiveColor, swatch: SWATCH_BOOK[activeDye], herePreview, hereTabExpanded, padMode }; },
       get wallView() { return { name: wall.conn?.name ?? null, ids: wall.items.map((i) => i.id), strip: wall.strip.map((c) => c.name), active: wall.active, origin: wall.origin.title, originKeys: [...wall.origin.keys] }; },
     });

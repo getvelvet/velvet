@@ -1059,6 +1059,14 @@
                   <button type="button" role="radio" aria-checked="false" tabindex="-1" data-poster-size="compact">Compact</button>
                 </div>
               </div>
+
+              <button type="button" class="watch-night pref-switch" id="pref-hide-watched" role="switch" aria-checked="false">
+                <span class="watch-night-copy">
+                  <span class="watch-night-title">Hide watched</span>
+                  <span class="watch-night-detail">Hide watched titles on Browse walls on this phone. History and Saved stay untouched.</span>
+                </span>
+                <span class="watch-switch" aria-hidden="true"></span>
+              </button>
             </div>
           </section>
 
@@ -1327,6 +1335,35 @@
                   <span class="pref-desc">Names shown in Tonight’s audience on this phone.</span>
                 </div>
                 <div class="viewer-tags" id="pref-viewers-list"></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="setup-section" id="prefs-about-section" aria-labelledby="prefs-about-heading">
+            <div class="setup-section-head">
+              <h3 class="setup-section-title" id="prefs-about-heading">About &amp; Maintenance</h3>
+              <span class="setup-section-sub">This phone</span>
+            </div>
+            <div class="slot-card pref-card">
+              <div class="pref-spec-row">
+                <span class="pref-spec-label">Velvet Brain</span>
+                <span class="pref-spec-value" id="pref-about-brain">—</span>
+              </div>
+              <div class="pref-about-update" id="pref-about-update" role="note" hidden>
+                <span class="pref-about-update-head">
+                  <span class="diag-update-dot" aria-hidden="true"></span>
+                  <span class="pref-about-update-label">Update available</span>
+                  <span class="version-tag" id="pref-about-latest"></span>
+                </span>
+                <span class="pref-about-update-hint">On the Brain host, run <code>velvet-brain update</code></span>
+              </div>
+              <div class="pref-divider"></div>
+              <div class="pref-action-row">
+                <div class="pref-copy">
+                  <span class="pref-title">Reset phone preferences</span>
+                  <span class="pref-desc" id="pref-reset-desc">Restore felt color, poster size, hide watched, pad mode, and player choice on this phone.</span>
+                </div>
+                <button type="button" class="btn-secondary btn-compact" id="pref-reset-local" data-armed="false">Restore</button>
               </div>
             </div>
           </section>

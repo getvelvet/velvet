@@ -2090,11 +2090,13 @@ test("polish: the copy and players follow the platform, the sleep chip knows fil
   assert.equal(row.disabled, false);
 });
 
-test("the watch-here styles: quiet dyed hairline, no card glow, the turned stage's insets, and dimming that never reaches Search or the player", () => {
+test("the watch-here styles: quiet champagne lamplight chrome, no card glow, the turned stage's insets, and dimming that never reaches Search or the player", () => {
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
-  assert.ok(css.includes('.app[data-here="true"] { --media-accent: color-mix(in srgb, var(--dye-line) 68%, transparent) !important; }'));
+  assert.ok(css.includes('.app[data-here="true"] { --media-accent: rgb(233 218 187 / 0.82) !important; }'));
   assert.match(css, /\.app\[data-here="true"\] \.now,\s*\.app\[data-here="true"\] \.now\[data-active="true"\] \{ border-color: transparent; box-shadow: none; \}/);
-  assert.match(css, /\.app\[data-here="true"\] #watch-scrub::-webkit-slider-thumb \{ box-shadow: 0 0 0 3px color-mix\(in srgb, var\(--dye-line\) 22%, transparent\); \}/);
+  assert.match(css, /\.app\[data-here="true"\] #watch-scrub::-webkit-slider-thumb \{ box-shadow: 0 0 0 3px rgb\(233 218 187 \/ 0\.22\); \}/);
+  assert.doesNotMatch(css, /\.watch-disc\s*\{[^}]*var\(--accent\)/s, "play reticle over video must stay Quiet Champagne, never red --accent");
+  assert.doesNotMatch(css, /\.watch-fs-play\s*\{[^}]*var\(--accent\)/s, "fullscreen play reticle must stay Quiet Champagne, never red --accent");
   assert.ok(css.includes("html.watch-rotated, body.watch-rotated { overflow: hidden; }"));
   assert.match(css, /\.watch\[data-rotate="90"\] \.watch-upright \{\s*top: calc\(env\(safe-area-inset-right, 0px\) \+ 10px\);\s*right: calc\(env\(safe-area-inset-bottom, 0px\) \+ 10px\);/);
   assert.match(css, /\.watch\[data-rotate="270"\] \.watch-upright \{\s*top: calc\(env\(safe-area-inset-left, 0px\) \+ 10px\);\s*right: calc\(env\(safe-area-inset-top, 0px\) \+ 10px\);/);
@@ -10466,4 +10468,61 @@ test("Issue #39: Diagnostics sends Guardian token when unlocked and clears cache
   assert.equal(diagHeaders.at(-1), null, "locked Diagnostics reload must not attach Guardian token");
   assert.doesNotMatch(textOf(node("diag-content")), /@privateuser/, "locked Diagnostics UI must omit Trakt account");
   assert.equal(node("setup-parental-gate").hidden, false, "locked Diagnostics load must keep Setup Guardian gate visible");
+});
+
+test("Preferences parity: Hide watched filters Browse walls but keeps History/Saved, and Reset phone preferences uses two-tap confirmation", async () => {
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const p = String(url);
+      if (p.includes("/api/v1/feed/trending_movies")) {
+        return jsonReply(200, {
+          items: [
+            { id: "movie:10", title: "Watched Film", year: 2020, kind: "movie", progress: { watched: true } },
+            { id: "movie:20", title: "Fresh Film", year: 2024, kind: "movie", progress: { watched: false } },
+          ],
+          has_more: false,
+        });
+      }
+      if (p.includes("/api/v1/feed/history_movies")) {
+        return jsonReply(200, {
+          items: [{ id: "movie:10", title: "Watched Film", year: 2020, kind: "movie", progress: { watched: true } }],
+          has_more: false,
+        });
+      }
+      return jsonReply(200, {});
+    },
+  });
+  const { api } = remote;
+  await api.loadFeed("trending_movies");
+
+  const grid = remote.elementById("browse-grid");
+  assert.deepEqual(grid.children.map((li) => li.dataset.id), ["movie:10", "movie:20"]);
+
+  // Enable Hide watched -> watched film disappears on Trending, but History still shows it.
+  remote.elementById("pref-hide-watched").dispatch("click");
+  await settle(25);
+  assert.equal(api.hideWatched, true);
+  assert.equal(remote.elementById("pref-hide-watched").getAttribute("aria-checked"), "true");
+  assert.deepEqual(grid.children.map((li) => li.dataset.id), ["movie:20"]);
+
+  await api.loadFeed("history_movies");
+  assert.deepEqual(grid.children.map((li) => li.dataset.id), ["movie:10"]);
+
+  // Change local prefs, then two-tap Reset phone preferences -> restores defaults.
+  api.setDefaultFelt("bottle", { persist: true });
+  api.applyPosterSize("compact", { persist: true, render: true });
+  assert.equal(api.dyeView.defaultFelt, "bottle");
+
+  const resetBtn = remote.elementById("pref-reset-local");
+  resetBtn.dispatch("click");
+  assert.equal(resetBtn.dataset.armed, "true");
+  assert.equal(resetBtn.textContent, "Confirm reset");
+  assert.equal(api.dyeView.defaultFelt, "bottle", "first tap only arms confirmation");
+
+  resetBtn.dispatch("click");
+  await settle(20);
+  assert.equal(resetBtn.dataset.armed, "false");
+  assert.equal(api.dyeView.defaultFelt, "oxblood");
+  assert.equal(api.hideWatched, false);
 });
