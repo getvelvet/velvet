@@ -4,14 +4,24 @@ Typing a movie title with a TV D-pad is miserable. Velvet ships with a **self-ho
 
 ## On-TV Settings & Pure-Zig QR Pairing
 
-Open **Settings → Remote & Brain → Phone Remote & Pairing** on any TV to bring up the pairing modal:
+Open **Settings → Remote & Brain → Phone Remote & pairing** on the TV and scan
+the QR code with your phone. With Brain’s default settings, the remote opens
+right away.
+
+If you see **Pairing needed**, Brain requires authentication. The TV hides
+the six-digit phone code in this mode. On the computer running Brain, run
+`velvet-brain pair-url` (Docker Compose users can run
+`docker compose exec velvet velvet pair-url`). Open the link on your phone
+within five minutes. It works once. If you already paired another phone,
+open **Phone Pairing → Pair another device** on that phone to get a six-digit
+code instead.
 
 | Settings → Remote & Brain | Phone Pairing modal (QR + 6-digit code) |
 | :---: | :---: |
 | ![Velvet TV Settings Remote and Brain tab](images/settings-remote.webp) | ![Phone pairing modal with pure-Zig QR code and 6-digit code](images/pairing-modal.webp) |
 
 - **Zero-dependency QR rendering:** [`client-tv/engine/src/core/qr.zig`](../client-tv/engine/src/core/qr.zig) implements an ISO/IEC 18004 QR encoder directly in Zig (Versions 1–8, Error Correction Level M, up to 152-byte payloads) with GF(256) Reed–Solomon error correction — no external C library or server-generated QR image required.
-- **Direct link + Tailscale fallback:** The modal displays the scannable QR code, the spaced 6-digit pair code (`GET /api/v1/pairing`), the LAN `/remote` URL, and the Tailscale URL when configured.
+- **Direct link and Tailscale fallback.** The TV shows the LAN `/remote` URL and the Tailscale URL when configured. The screenshot shows the default setup with authentication off.
 - **Reload anytime:** Pressing **Reload** emits `fetch_pairing` to refresh pairing details from the brain without leaving Settings.
 
 ## Self-Hosted Web Remote PWA (`web-remote/`)

@@ -32,29 +32,30 @@ Optional watch-state sync with Jellyfin or Plex applies to Everyone only.
 
 ### Kids profiles, maturity ceilings and PINs
 
-Any named profile can carry parental controls from **Edit** on the phone remote:
+On the phone remote, open **Who’s watching?** and tap **Edit** next to a name.
 
-- **Kids profile & maturity ceiling.** Turning on **Kids profile** starts with a
-  **PG / TV-PG** ceiling and keeps unrated titles inside allowed libraries. You
-  can adjust any named profile’s ceiling across Unrestricted, **G / TV-Y / TV-G**,
-  **TV-Y7 (7+)**, **PG / TV-PG**, **PG-13 / TV-14**, and **R / TV-MA**.
-- **Unrated titles & library ratings.** Choose whether unrated titles are
-  allowed everywhere, allowed only inside the profile’s permitted libraries, or
-  hidden altogether. Brain imports maturity ratings from Jellyfin, Plex, and
-  local `.nfo` sidecars alongside catalog metadata so home-hosted titles follow
-  the same ceiling.
-- **Sources & libraries.** Turn off external streaming and catalog search for a
-  viewer, or limit them to selected local folders and media-server libraries.
+- **Kids profile & maturity ceiling.** A new **Kids profile** starts at
+  **PG / TV-PG**. You can set any named profile’s ceiling to Unrestricted,
+  **G / TV-Y / TV-G**, **TV-Y7 (7+)**, **PG / TV-PG**, **PG-13 / TV-14**, or
+  **R / TV-MA**. Brain uses ratings from the catalog, Jellyfin, Plex, and local
+  `.nfo` files.
+- **Unrated titles.** Kids profiles default to **Only in allowed libraries**.
+  With **All libraries**, unrated titles stay hidden. To show unrated videos
+  from a family library, choose **Libraries → Only selected libraries** and
+  select that library. You can also set **Unrated titles** to **Allow** or
+  **Hide all**.
+- **Sources & libraries.** To keep a viewer inside the libraries you picked,
+  turn off **Allow external streaming & search**.
   Velvet still syncs Jellyfin libraries hidden from **My Media**. To hide one
   from a viewer, leave it off that profile’s list of allowed libraries.
-- **Guardian PIN & optional profile PINs.** Edit **Everyone** to set a 4–6 digit
-  **Parental PIN (Guardian lock)**. Once set, Brain requires it before leaving a
-  kids or restricted profile into **Everyone**, **Guest night**, or another
-  unprotected profile, creating, editing, or deleting profiles, changing a TV’s
-  default viewer, or viewing and changing Brain setup settings. Non-kids named
-  profiles can also set an optional 4–6 digit **Profile PIN** required before
-  switching into them — switching from a kids or restricted profile directly
-  into a PIN-protected named profile uses that profile’s own PIN.
+- **Guardian PIN.** Edit **Everyone** and set a 4–6 digit **Parental PIN
+  (Guardian lock)**. Brain asks for it before switching from a restricted
+  profile to **Everyone**, **Guest night**, or another unprotected profile.
+  It also protects profile edits, TV defaults, and Brain setup.
+- **Profile PIN.** Save a non-kids profile first, then reopen **Edit** on the
+  phone to set its own 4–6 digit PIN. Switching into that profile uses its PIN
+  even when leaving a kids profile. Turning on **Kids profile** removes the
+  profile’s own PIN when you save.
 
 Brain enforces maturity ceilings, unrated rules, library allow-lists, and PIN
 checks server-side across TV and `/remote` on every shelf, search, title detail,
@@ -88,22 +89,26 @@ new profile name during import.
 <details>
 <summary>Upgrading from v0.3.0 profiles</summary>
 
-When upgrading a v0.3.0 database (schema `0x5608` to `0x5609`), Brain saves a
-pre-upgrade snapshot of `velvet.db` (and any matching `-wal` file) as
-`<db>.pre-5608` before adding the private PIN table and rating/library columns.
+Before upgrading a v0.3.0 database (schema `0x5608` to `0x5609`), Brain saves
+`velvet.db.pre-5608` in the data directory. If there’s a write-ahead log,
+Brain saves it alongside the snapshot as `velvet.db.pre-5608-wal`.
 Existing profiles, watch history, Saved titles, Radar requests, and room
 defaults carry over unchanged with unrestricted defaults and no PINs until you
 turn them on.
 
-After upgrade, local libraries and connected media servers (Jellyfin, Plex, and
-WebDAV) perform a one-time automatic rescan and resync to backfill maturity
-ratings and library-section tags; library-level rating and allow-list rules take
-full effect once that first sync completes.
+Let the first automatic scan of local libraries and connected servers
+(Jellyfin, Plex, and WebDAV) finish before relying on rating or library
+limits. Brain collects ratings and library membership during that pass.
 
-Older TV apps that predate the on-screen PIN pad still respect server-side
-maturity ceilings and source rules. If a profile or exit requires a PIN, Brain
-rejects the switch; older TV apps report a generic failure until updated, while
-`/remote` can verify the PIN and switch that TV immediately.
+Update the TV apps before setting PINs. Older versions still respect maturity
+ceilings and source rules, but a switch that needs a PIN will fail on a TV
+without the PIN pad. You can still switch that TV from the phone remote.
+
+To return to v0.3.0, stop Brain. Move `velvet.db` and any `velvet.db-wal` and
+`velvet.db-shm` files out of the data directory together. Copy
+`velvet.db.pre-5608` to `velvet.db` and, if present, `velvet.db.pre-5608-wal`
+to `velvet.db-wal`. Then start v0.3.0. The snapshot only includes changes
+made before the upgrade.
 
 </details>
 
