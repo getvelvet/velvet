@@ -333,10 +333,7 @@ jobs:
           cargo nextest run --workspace --locked --no-fail-fast
       - name: Release performance benchmarks
         if: (inputs.tier || 'tier1') == 'perf'
-        env:
-          VELVET_SKIP_PLUGINS: "1"
-          VELVET_PERF_GATES: "1"
-        run: cargo test --release --locked --lib -p velvet-db -p velvet-ranker -p velvet-artwork -p velvet-brain -- --nocapture
+        run: ./scripts/verify.sh --perf
 
   windows:
     name: Windows MSVC (${{ inputs.tier || 'tier1' }})

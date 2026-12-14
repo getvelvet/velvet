@@ -324,7 +324,9 @@ run_provider_pack() (
 
 run_perf() {
   echo "==> [perf] Release-mode latency gates"
-  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 VELVET_PERF_GATES=1 cargo test --release --locked --lib -p velvet-db -p velvet-ranker -p velvet-artwork -p velvet-brain -- --nocapture)
+  # Keep unrelated test fixtures off the CPU while a latency gate is timing.
+  (cd "$ROOT" && RUST_TEST_THREADS="${RUST_TEST_THREADS:-1}" VELVET_SKIP_PLUGINS=1 VELVET_PERF_GATES=1 \
+    cargo test --release --locked --lib -p velvet-db -p velvet-ranker -p velvet-artwork -p velvet-brain -- --nocapture)
 }
 
 run_lane() {
