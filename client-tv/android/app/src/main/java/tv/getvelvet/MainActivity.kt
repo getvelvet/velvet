@@ -2568,6 +2568,32 @@ class MainActivity :
         if (pending) closeResumePromptOverlay()
     }
 
+    override fun onContentPolicyChanged() {
+        // Active viewer's maturity/source policy_rev changed: invalidate stale
+        // cached feeds, series, walls, and discovery while keeping playback and
+        // viewer playback preferences intact.
+        responses.clear()
+        workDetailCache.clear()
+        workSeasonEpisodesCache.clear()
+        recentFocusPrefetchAtMs.clear()
+        cancelFocusPrefetch()
+        inFlightFeedKey = null
+        searchResults = null
+        searchEntities = null
+        discoveryLoaded = false
+        baseDiscoveryRaw = null
+        animeDiscoveryPending = false
+        animeDiscoveryInterrupted = false
+        lastDiscoveryJson = null
+        feedGeneration++
+        feedAppendGeneration++
+        seriesGeneration++
+        seasonGeneration++
+        wallGeneration++
+        loadDiscovery()
+        brain.refreshRadar()
+    }
+
     override fun onRadar(json: String) {
         engine?.setHistoryActionJson(json)
     }

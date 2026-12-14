@@ -9711,3 +9711,91 @@ test("Issue #39 Review 3 (HIGH #6, MEDIUM #7, MEDIUM #8, LOW #13, LOW #14): PIN 
   assert.equal(node("pin-error").textContent, "Too many tries. Try again in 0:45");
   node("pin-sheet").close();
 });
+
+test("Issue #39: same-viewer policy_rev change invalidates phone caches without disrupting unrelated edits or playback prefs", async () => {
+  const KID_ID = "profile:maya-rev";
+  let kidRev = 1;
+  let kidName = "Maya";
+  let kidCeiling = "pg";
+  let browseHits = 0;
+  let continueHits = 0;
+  let prefsHits = 0;
+
+  const currentRoster = () => ({
+    active_id: KID_ID,
+    default_id: KID_ID,
+    room_rev: 1,
+    active_restricted: kidCeiling !== null,
+    profiles: [
+      { id: "household", name: "Everyone", avatar: "initials", color: "oxblood", source_matching: "balanced", audio_mode: "sub", policy_rev: 0 },
+      {
+        id: KID_ID,
+        name: kidName,
+        avatar: "star",
+        color: "ochre",
+        source_matching: "balanced",
+        audio_mode: "sub",
+        is_kids: kidCeiling !== null,
+        max_maturity: kidCeiling,
+        unrated_policy: kidCeiling !== null ? "allow_in_allowed_libraries" : "allow",
+        policy_rev: kidRev,
+      },
+      { id: "guest", name: "Guest night", avatar: "moon", color: "teal", source_matching: "balanced", audio_mode: "sub", policy_rev: 0 },
+    ],
+  });
+
+  const { connect, remote, node } = profileFixture({
+    "GET /api/v1/profiles": () => [200, currentRoster()],
+    "GET /api/v1/playback/prefs": () => {
+      prefsHits++;
+      return [200, { rev: 2, audio_lang: "ja", subtitle_lang: "en" }];
+    },
+    "GET /api/v1/discovery": () => {
+      browseHits++;
+      return [200, { categories: [{ id: "movies", label: "Movies", feeds: [{ id: "movies_trending", label: "Trending" }] }] }];
+    },
+    "GET /api/v1/feed/movies_trending": () => [
+      200,
+      { items: [{ id: `movie:${kidRev}`, title: `Movie ${kidRev}` }], has_more: false },
+    ],
+    "GET /api/v1/home": () => {
+      continueHits++;
+      return [200, { rails: [] }];
+    },
+  }, {
+    roster: currentRoster(),
+    devices: [{ ...TV, audience: { kind: "viewer", name: kidName, profile_id: KID_ID }, now_playing: null }],
+  });
+
+  await connect();
+  node("mode-browse").dispatch("click");
+  await settle();
+  const browseBefore = browseHits;
+  const continueBefore = continueHits;
+  const prefsBefore = prefsHits;
+  assert.ok(browseBefore >= 1);
+
+  // Unrelated name edit with identical policy_rev: does not invalidate/reload Browse or Continue.
+  kidName = "Maya B";
+  remote.socket.receive({ type: "profiles_changed" });
+  await settle();
+  assert.equal(browseHits, browseBefore, "name edit without policy_rev change must not reload Browse");
+  assert.equal(continueHits, continueBefore, "name edit without policy_rev change must not reload Continue");
+
+  // Tightening same viewer (policy_rev 1 -> 2): reloads Browse & Continue without resetting playback prefs.
+  kidCeiling = "g";
+  kidRev = 2;
+  remote.socket.receive({ type: "profiles_changed" });
+  await settle();
+  assert.equal(browseHits, browseBefore + 1, "policy_rev bump must reload Browse");
+  assert.equal(continueHits, continueBefore + 1, "policy_rev bump must reload Continue");
+  assert.equal(prefsHits, prefsBefore, "policy_rev bump must preserve playbackPrefs");
+
+  // Loosening same viewer (policy_rev 2 -> 3): reloads Browse & Continue again.
+  kidCeiling = null;
+  kidRev = 3;
+  remote.socket.receive({ type: "profiles_changed" });
+  await settle();
+  assert.equal(browseHits, browseBefore + 2, "loosening policy_rev must reload Browse");
+  assert.equal(continueHits, continueBefore + 2, "loosening policy_rev must reload Continue");
+});

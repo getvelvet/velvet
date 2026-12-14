@@ -2745,7 +2745,7 @@ test("profile rows show Kids and lock badges, and the PIN keypad renders counts 
   assert.equal(el("pin-keys").children.length, 0);
 });
 
-test("number keys 0-9 (top row and keypad) reach the engine as digit actions", () => {
+test("number keys 0-9 (top row and keypad) reach the engine on first press only", () => {
   const { state, bindInput, document } = shell();
   const sent = [];
   state.core.dpad = (code, repeat) => sent.push([code, repeat]);
@@ -2759,9 +2759,84 @@ test("number keys 0-9 (top row and keypad) reach the engine as digit actions", (
   for (let d = 0; d <= 9; d++) assert.ok(press(48 + d));
   assert.ok(press(96 + 7));
   assert.ok(press(53, true));
+  assert.ok(press(96 + 7, true));
   assert.deepEqual(sent, [
     ...Array.from({ length: 10 }, (_, d) => [ABI.DpadAction["digit_" + d], false]),
     [ABI.DpadAction.digit_7, false],
-    [ABI.DpadAction.digit_5, true],
   ]);
+});
+
+test("same-viewer policy_rev changes clear warm Home and response caches while preserving playback and prefs", async () => {
+  const { start, server, state, brain, handleWsEvent, requests } = shell();
+  let kidRev = 1;
+  let kidName = "Robin";
+  let kidCeiling = "pg";
+  let samName = "Sam";
+  const roster = () => response({
+    active_id: "profile:kid",
+    default_id: "profile:kid",
+    active_restricted: kidCeiling !== null,
+    profiles: [
+      { id: "household", name: "Everyone" },
+      { id: sam, name: samName, policy_rev: 0 },
+      { id: "profile:kid", name: kidName, is_kids: kidCeiling !== null, max_maturity: kidCeiling, policy_rev: kidRev },
+      { id: "guest", name: "Guest" },
+    ],
+  });
+  server.route = req => {
+    if (req.path === "profiles") return roster();
+    if (req.path === "playback/prefs") return response({ rev: 2, audio_lang: "ja", subtitle_lang: "en" });
+    if (req.path === "feed/movies_trending") return response({ items: [{ id: "movie:1", title: "Alpha" }], has_more: false });
+    if (req.path === "feed/series_trending") return response({ items: [{ id: "series:42", title: "Show" }], has_more: false });
+  };
+  await start();
+  // Warm response cache and playback/prefs state for the active viewer.
+  await brain.getFeedRaw("movies_trending", 0);
+  await brain.getFeedRaw("series_trending", 0);
+  assert.ok(brain.getCachedHome(), "initial Home should be cached");
+  assert.equal(requests("feed/movies_trending").length, 1);
+  assert.equal(requests("feed/series_trending").length, 1);
+  assert.equal(state.playbackPrefs.audio_lang, "ja");
+  assert.equal(state.playbackPrefs.sub_lang, "en");
+  let stopped = 0;
+  state.player = { active: true, stop() { stopped++; } };
+
+  // Name/avatar or unrelated profile edit keeps policy_rev unchanged: caches stay warm and Home is not reloaded.
+  const homesBeforeUnrelated = requests("home").length;
+  kidName = "Robyn";
+  samName = "Samuel";
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  assert.equal(requests("home").length, homesBeforeUnrelated, "name/unrelated edit must not reload Home");
+  await brain.getFeedRaw("movies_trending", 0);
+  await brain.getFeedRaw("series_trending", 0);
+  assert.equal(requests("feed/movies_trending").length, 1, "warm movie feed cache survives unrelated profile edit");
+  assert.equal(requests("feed/series_trending").length, 1, "warm series feed cache survives unrelated profile edit");
+
+  // Restricted -> restricted policy edit bumps policy_rev (1 -> 2): caches clear and Home reloads without stopping playback.
+  kidCeiling = "g";
+  kidRev = 2;
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  assert.equal(requests("home").length, homesBeforeUnrelated + 1, "policy_rev bump must reload Home");
+  assert.equal(stopped, 0, "policy edit must preserve active playback");
+  assert.equal(state.playbackPrefs.audio_lang, "ja");
+  assert.equal(state.playbackPrefs.sub_lang, "en");
+  await brain.getFeedRaw("movies_trending", 0);
+  await brain.getFeedRaw("series_trending", 0);
+  assert.equal(requests("feed/movies_trending").length, 2, "movie feed cache must be invalidated on policy_rev change");
+  assert.equal(requests("feed/series_trending").length, 2, "series feed cache must be invalidated on policy_rev change");
+
+  // Loosening (restricted -> unrestricted) bumps policy_rev (2 -> 3): clears caches and reloads Home again.
+  kidCeiling = null;
+  kidRev = 3;
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  assert.equal(requests("home").length, homesBeforeUnrelated + 2, "loosening policy_rev must reload Home");
+  await brain.getFeedRaw("movies_trending", 0);
+  assert.equal(requests("feed/movies_trending").length, 3);
+  assert.equal(stopped, 0);
 });

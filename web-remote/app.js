@@ -123,7 +123,7 @@
   watch.audience = readStoredAudience();
   let audienceRendered = ""; // the audience sheet's last render key
   const profiles = {
-    device: "", id: "household", epoch: 0,
+    device: "", id: "household", epoch: 0, policyRev: null,
     list: null, load: 0, pending: null, supported: null, failed: false,
     editing: null, confirm: null, busy: false, dirty: false,
     sources: null, sourcesPending: null, pinMode: null,
@@ -17352,15 +17352,71 @@
     if (app.dataset.mode === "browse") loadBrowse();
   }
 
+  function profilePolicyRev(profile) {
+    return typeof profile?.policy_rev === "number" && Number.isFinite(profile.policy_rev) && profile.policy_rev >= 0
+      ? Math.floor(profile.policy_rev) : 0;
+  }
+
+  // Same-viewer parental/source policy edit: drop cached catalog/detail/wall
+  // state and reload visible lists without disturbing playbackPrefs or Watch Here.
+  function invalidatePolicyViews() {
+    invalidateSearch();
+    Object.assign(searchView, { query: "", items: [], hops: [], painted: false });
+    wall.abort?.abort();
+    wall.gen++;
+    wall.items = [];
+    wall.tiles.clear();
+    wall.conn = null;
+    wall.strip = [];
+    wall.origin = { title: null, keys: new Set() };
+    detail.abort?.abort();
+    detail.seasonAbort?.abort();
+    detail.gen++;
+    detail.seasonGen++;
+    Object.assign(detail, { title: null, item: null, episodes: [], seasons: [], primaryTarget: null, pinnedPack: null, workAudioMode: null, activeWorkId: null });
+    invalidatePrints();
+    for (const id of ["prints-sheet", "resume-sheet", "title-sheet", "connection-sheet"]) {
+      if ($(id).open) $(id).close();
+    }
+    mediaCache.clear();
+    continueAbort?.abort();
+    continueGen++;
+    for (const type of ["continue", "ready"]) {
+      $(`${type}-rail`).hidden = true;
+      $(`${type}-track`).replaceChildren();
+    }
+    radar.items = [];
+    radar.home = [];
+    radar.reading++;
+    browse.abort?.abort();
+    browse.gen++;
+    browse.savedRemovals = null;
+    browse.loaded = false;
+    browse.categories = [];
+    browse.feed = null;
+    browse.groupKey = null;
+    browse.selection.clear();
+    browse.scrollY = 0;
+    $("browse-grid").replaceChildren();
+    $("browse-more").hidden = true;
+    $("browse-retry").hidden = true;
+    $("browse-alt").hidden = true;
+    setText($("browse-status"), "");
+    seasonData = null;
+    if (app.dataset.mode === "browse") loadBrowse();
+    else if (profiles.id !== "guest") loadContinue({ refreshRadar: true });
+  }
+
   function syncViewer(roster = null) {
     const device = activeDevice();
     const id = viewerIdFor(device?.audience);
     const room = device?.id || "";
-    if (profiles.id === id && profiles.device === room) return;
+    if (profiles.id === id && profiles.device === room) return false;
     profiles.epoch++;
     profiles.load++;
     profiles.pending = null;
     profiles.failed = false;
+    profiles.policyRev = null;
     if (profiles.device !== room) profiles.list = null;
     profiles.device = room;
     profiles.id = id;
@@ -17368,12 +17424,14 @@
       && (initialRoom === "devices" || (initialRoom === "profiles" && Boolean(roster)));
     clearPersonalViews(keepShare);
     if (!roster && profiles.supported !== false) refreshProfiles();
+    return true;
   }
 
   // The HTTP response may arrive before or after the WS room update.
   // Never replay an old selection over a more recent room event.
   function acceptProfiles(data) {
     if (!Array.isArray(data?.profiles) || !data.profiles.some((p) => p?.id === "household")) return false;
+    const prevPolicyRev = profiles.policyRev;
     profiles.list = data;
     profiles.failed = false;
     profiles.supported = true;
@@ -17383,7 +17441,13 @@
       device.audience = profileAudience(selected);
       if (data.room_rev != null) device.roomRev = data.room_rev;
     }
-    syncViewer(data);
+    const viewerChanged = syncViewer(data);
+    const active = profileById(profiles.id);
+    const nextPolicyRev = active ? profilePolicyRev(active) : 0;
+    if (!viewerChanged && prevPolicyRev !== null && nextPolicyRev !== prevPolicyRev) {
+      invalidatePolicyViews();
+    }
+    profiles.policyRev = nextPolicyRev;
     renderRoomBar();
     renderProfilePreferences();
     if ($("setup-token-gate")) updateTokenGate();

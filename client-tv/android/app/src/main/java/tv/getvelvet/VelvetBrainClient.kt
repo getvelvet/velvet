@@ -167,6 +167,9 @@ class VelvetBrainClient(
 
         fun onPlaybackPolicyChanged() {}
 
+        /** Active viewer's parental/source policy_rev changed without switching viewers. */
+        fun onContentPolicyChanged() {}
+
         fun onRadarSaved(mediaId: String) {}
 
         fun onRadar(json: String) {}
@@ -721,8 +724,14 @@ class VelvetBrainClient(
         }
         verified = true
         resetProfiles = false
-        if (!changed && policy != profiles?.policy) listener.onPlaybackPolicyChanged()
-        policy = profiles?.policy
+        val previousPolicy = policy
+        val nextPolicy = profiles?.policy
+        val contentPolicyChanged = !changed &&
+            previousPolicy != null &&
+            nextPolicy != null &&
+            previousPolicy.policyRev != nextPolicy.policyRev
+        if (!changed && previousPolicy != nextPolicy) listener.onPlaybackPolicyChanged()
+        policy = nextPolicy
         if (profiles != null) {
             listener.onProfiles(profiles.engineJson(reset), changed)
         } else if (reset) {
@@ -731,6 +740,14 @@ class VelvetBrainClient(
         if (connecting || changed) {
             listener.onBrainVerified()
             loadCachedHome()
+            refreshHome()
+        } else if (contentPolicyChanged) {
+            savedRevision++
+            liveHomeShown = false
+            viewer?.let { scope ->
+                homeCacheFile(scope)?.let { file -> disk.execute { file.delete() } }
+            }
+            listener.onContentPolicyChanged()
             refreshHome()
         }
         if (connecting) {

@@ -4950,8 +4950,8 @@ pub const AppState = struct {
     }
 
     pub fn onDpadRepeat(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
-        // Number keys belong to the PIN keypad alone. Elsewhere they are not input.
-        if (action.digit() != null and self.household.menu != .pin) return;
+        // Number keys belong to the PIN keypad alone, and holding a digit never repeats.
+        if (action.digit() != null and (is_repeat or self.household.menu != .pin)) return;
         self.focus_from_pointer = false;
         if (is_repeat) {
             if (self.repeat_latch) |latched| {

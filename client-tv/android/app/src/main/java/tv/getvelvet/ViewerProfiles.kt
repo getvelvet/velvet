@@ -117,6 +117,7 @@ internal data class ViewerPolicy(
     val audioMode: String,
     val audioLanguage: String?,
     val subtitleLanguage: String?,
+    val policyRev: Long = 0L,
 )
 
 /** Keep avatar, policy and provider details out of the engine's compact history-action payloads. */
@@ -180,6 +181,7 @@ internal class ViewerProfiles private constructor(
                 if (id == active) policy = ViewerPolicy(
                     row.str("source_matching") ?: "balanced", row.str("audio_mode") ?: "sub",
                     row.str("audio_language"), row.str("subtitle_language"),
+                    row.optLong("policy_rev", 0L).coerceAtLeast(0L),
                 )
                 val name = requireNotNull(row.opt("name") as? String)
                 require(ids.add(id) && name.isNotBlank() && name.toByteArray().size <= 160)

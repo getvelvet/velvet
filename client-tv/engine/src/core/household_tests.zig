@@ -947,3 +947,22 @@ test "✓ submits only a full-length PIN, and the keypad follows a changed PIN l
     try t.expectEqual(@as(u8, 5), h.pin_need);
     try t.expect(pinWiped(&app) and h.pin_error == null);
 }
+
+test "holding a numeric key never repeats a PIN digit" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJson(HOME);
+    try app.setHistoryActionJson(KIDS_ACTIVE);
+    openPicker(&app);
+    const h = &app.household;
+    try t.expect(pointer.handle(&app, .click, .household, 0));
+    try t.expectEqual(household.Menu.pin, h.menu);
+    app.onDpadRepeat(.digit_5, false);
+    app.onDpadRepeat(.digit_5, true);
+    app.onDpadRepeat(.digit_5, true);
+    try t.expectEqual(@as(u8, 1), h.pin_len);
+    app.onDpadRepeat(.digit_9, true);
+    try t.expectEqual(@as(u8, 1), h.pin_len);
+    app.onDpadRepeat(.digit_9, false);
+    try t.expectEqual(@as(u8, 2), h.pin_len);
+}

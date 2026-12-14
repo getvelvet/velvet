@@ -538,4 +538,38 @@ class ViewerProfilesTest {
         assertEquals(0, failed.getInt("attempts_left"))
         assertEquals(4, failed.getInt("pin_length"))
     }
+
+    @Test
+    fun viewerPolicyTracksPolicyRevAndDefaultsAbsentToZero() {
+        val older = ViewerProfiles.parse(
+            """{"active_id":"profile:kid","default_id":"household","profiles":[
+                {"id":"household","name":"Everyone"},
+                {"id":"profile:kid","name":"Robin","is_kids":true}
+            ]}""",
+        )
+        assertEquals(0L, older.policy?.policyRev)
+
+        val rev1 = ViewerProfiles.parse(
+            """{"active_id":"profile:kid","default_id":"household","profiles":[
+                {"id":"household","name":"Everyone","policy_rev":0},
+                {"id":"profile:kid","name":"Robin","is_kids":true,"max_maturity":"pg","policy_rev":1}
+            ]}""",
+        )
+        val renamed = ViewerProfiles.parse(
+            """{"active_id":"profile:kid","default_id":"household","profiles":[
+                {"id":"household","name":"Everyone","policy_rev":9},
+                {"id":"profile:kid","name":"Robyn","color":"teal","is_kids":true,"max_maturity":"pg","policy_rev":1}
+            ]}""",
+        )
+        val tightened = ViewerProfiles.parse(
+            """{"active_id":"profile:kid","default_id":"household","profiles":[
+                {"id":"household","name":"Everyone","policy_rev":9},
+                {"id":"profile:kid","name":"Robyn","is_kids":true,"max_maturity":"g","policy_rev":2}
+            ]}""",
+        )
+        assertEquals(1L, rev1.policy?.policyRev)
+        assertEquals(rev1.policy, renamed.policy)
+        assertNotEquals(rev1.policy, tightened.policy)
+        assertEquals(2L, tightened.policy?.policyRev)
+    }
 }

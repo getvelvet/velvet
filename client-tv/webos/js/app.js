@@ -199,6 +199,7 @@
     profileFailures: 0,
     profileConflictMs: 0,
     policyChanged: false,
+    policyRev: null,
     radarSeq: 0,
     radarWriting: false,
     radarQueued: false,
@@ -989,6 +990,7 @@
     state.workSpines = Object.create(null);
     state.lastHomeRaw = "";
     state.radarHomeStale = false;
+    state.policyRev = null;
     state.playbackPrefs = null;
     state.confirmedPrefs = state.prefsWriting = null;
     state.prefsRev = -1;
@@ -4249,12 +4251,14 @@
         return;
       }
 
-      // Number keys ('0'..'9' and the numeric keypad). Only the PIN keypad reads them.
+      // Number keys ('0'..'9' and the numeric keypad). Only first press enters a PIN digit.
       var digit = kc >= 48 && kc <= 57 ? kc - 48 : (kc >= 96 && kc <= 105 ? kc - 96 : -1);
       if (digit >= 0 && DA["digit_" + digit] !== undefined) {
         ev.preventDefault();
-        state.core.dpad(DA["digit_" + digit], rep);
-        requestFrame();
+        if (!rep) {
+          state.core.dpad(DA["digit_" + digit], false);
+          requestFrame();
+        }
         return;
       }
 
@@ -4698,6 +4702,9 @@
     }
     var activeRow = data.profiles.filter(function (p) { return p && p.id === active; })[0];
     if (data.active_restricted === true || (activeRow && restrictedProfile(activeRow))) out.active_restricted = true;
+    out._policy_rev = activeRow && typeof activeRow.policy_rev === "number" &&
+      isFinite(activeRow.policy_rev) && activeRow.policy_rev >= 0
+      ? Math.floor(activeRow.policy_rev) : 0;
     return out;
   }
 
@@ -4787,6 +4794,9 @@
       state.profileBusy = false;
       state.selectingViewer = null;
       var changed = false;
+      var contentPolicyChanged = false;
+      var nextPolicyRev = typeof reply._policy_rev === "number" ? reply._policy_rev : 0;
+      delete reply._policy_rev;
       var resolved = reply.ok || reply.reset;
       if (resolved) {
         var id = reply.ok ? reply.active_id : "";
@@ -4799,7 +4809,10 @@
           clearViewer();
           brain.setViewer(id);
           if (cmd) state.audienceKey = null;
+        } else if (reply.ok && !initial && state.policyRev != null && nextPolicyRev !== state.policyRev) {
+          contentPolicyChanged = true;
         }
+        state.policyRev = reply.ok ? nextPolicyRev : null;
       }
       if (reset) reply.reset = true;
       historyAction(reply);
@@ -4821,7 +4834,27 @@
       }
       var loading;
       if (changed || initial) loading = loadViewer();
-      else if (state.policyChanged && persistentViewer(brain.viewer.id)) {
+      else if (contentPolicyChanged) {
+        // Active viewer's parental/source policy changed: drop cached Home,
+        // feeds, series, and walls while keeping playback and prefs intact.
+        brain.clearCachedHome();
+        cancelSearch();
+        state.lastHomeRaw = "";
+        state.seriesGen += 1;
+        state.workSpines = Object.create(null);
+        state.radarHomeStale = false;
+        if (persistentViewer(brain.viewer.id)) {
+          if (state.policyChanged) {
+            brain.getPlaybackPrefs().then(brain.forViewer(applyPlaybackPrefs)).catch(function () {});
+          }
+          syncRadar();
+        }
+        brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (raw) {
+          state.core.feed(ABI.FeedKind.discovery, raw, 0);
+          requestFrame();
+        })).catch(function () {});
+        loading = loadHome().catch(function () {});
+      } else if (state.policyChanged && persistentViewer(brain.viewer.id)) {
         brain.getPlaybackPrefs().then(brain.forViewer(applyPlaybackPrefs)).catch(function () {});
         syncRadar();
         state.radarHomeStale = true;
@@ -4884,6 +4917,7 @@
     if (state.profileRetry) clearTimeout(state.profileRetry);
     state.profileRetry = state.profileFailures = state.profileConflictMs = 0;
     state.policyChanged = false;
+    state.policyRev = null;
     brain.onProfileChanged = profileConflict;
     if (targetChanged && previousBrain) clearViewer();
     return brain.connect(url, state.deviceProfile)

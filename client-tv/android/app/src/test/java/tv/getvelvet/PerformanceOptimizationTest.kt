@@ -410,4 +410,133 @@ class EngineRenderPolicyTest {
             assertEquals(sample, DeviceProfiles.decodeCodecSupport(DeviceProfiles.encodeCodecSupport(sample)))
         }
     }
+
+    @Test
+    fun sameViewerPolicyRevChangeInvalidatesWarmHomeCacheAndReloadsWithoutLeavingViewer() {
+        val identity = TestBrainIdentity()
+        val requests = CopyOnWriteArrayList<String>()
+        val sockets = CopyOnWriteArrayList<WebSocket>()
+        val openCount = AtomicInteger(0)
+        val contentPolicyChanges = AtomicInteger(0)
+        val viewerLeaves = AtomicInteger(0)
+        val kidRev = AtomicInteger(1)
+        @Volatile var kidName = "Robin"
+        @Volatile var kidCeiling: String? = "pg"
+        @Volatile var homeTag = "pg-home"
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path?.substringBefore('?') ?: ""
+                if (path == "/api/v1/identity/challenge") {
+                    return identity.challenge(request.body.readUtf8(), requireAuth = false)
+                }
+                if (path == "/ws/remote") {
+                    return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            sockets += webSocket
+                        }
+                    })
+                }
+                requests += "${request.method} $path"
+                return when (path) {
+                    "/api/v1/profiles" -> {
+                        val ceilingJson = kidCeiling?.let { "\"$it\"" } ?: "null"
+                        MockResponse().setBody(
+                            """{"active_id":"profile:kid","default_id":"profile:kid","active_restricted":${kidCeiling != null},"profiles":[
+                                {"id":"household","name":"Everyone","policy_rev":0},
+                                {"id":"profile:kid","name":"$kidName","is_kids":${kidCeiling != null},"max_maturity":$ceilingJson,"policy_rev":${kidRev.get()}},
+                                {"id":"guest","name":"Guest"}
+                            ]}""",
+                        )
+                    }
+                    "/api/v1/home" -> MockResponse().setBody("""{"brain_name":"$homeTag","rails":[]}""")
+                    "/api/v1/pairing" -> MockResponse().setBody("""{"pair_code":"123456","remote_url":"http://x"}""")
+                    else -> MockResponse().setBody("{}")
+                }
+            }
+        }
+        server.start()
+        val app = RuntimeEnvironment.getApplication()
+        val profile = DeviceProfiles.resolve("AFTDCT31", "mantis", "tv-policy", { CodecSupport(true, true, true, true) })
+        val responses = ResponseCache(maxEntries = 16, ttlMs = 60_000L)
+        responses.put("feed:movies_trending:0", """{"items":[{"id":"movie:1"}]}""")
+        var latestHome = ""
+        val client = VelvetBrainClient(
+            app.cacheDir,
+            app.filesDir,
+            profile,
+            object : VelvetBrainClient.Listener {
+                override fun onHome(json: String, home: JSONObject, cached: Boolean) {
+                    if (!cached) latestHome = home.optString("brain_name")
+                }
+                override fun onStatus(status: VelvetBrainClient.Status) = Unit
+                override fun onPairing(info: JSONObject) = Unit
+                override fun onViewerLeaving() {
+                    viewerLeaves.incrementAndGet()
+                }
+                override fun onContentPolicyChanged() {
+                    contentPolicyChanges.incrementAndGet()
+                    responses.clear()
+                }
+                override fun onRemoteCommand(command: RemoteCommand) = Unit
+                override fun onRemoteConnected() {
+                    openCount.incrementAndGet()
+                }
+            },
+        )
+
+        fun await(condition: () -> Boolean) {
+            val deadline = System.currentTimeMillis() + 15_000
+            while (!condition()) {
+                check(System.currentTimeMillis() < deadline) {
+                    "Timed out; requests=$requests changes=${contentPolicyChanges.get()} home=$latestHome"
+                }
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(20)
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+
+        try {
+            client.start(server.url("/").toString().trimEnd('/'))
+            await { openCount.get() == 1 && latestHome == "pg-home" }
+            val homeCountInitial = requests.count { it == "GET /api/v1/home" }
+            val profilesCountInitial = requests.count { it == "GET /api/v1/profiles" }
+
+            // Unrelated name/avatar edit keeps policy_rev=1: no cache clear or Home reload.
+            kidName = "Robyn"
+            client.onProfilesChanged()
+            await { requests.count { it == "GET /api/v1/profiles" } > profilesCountInitial }
+            repeat(5) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(15)
+            }
+            assertEquals(0, contentPolicyChanges.get())
+            assertEquals(homeCountInitial, requests.count { it == "GET /api/v1/home" })
+            assertEquals("""{"items":[{"id":"movie:1"}]}""", responses.get("feed:movies_trending:0"))
+
+            // Restricted -> restricted policy_rev bump (1 -> 2): clears cache and reloads Home without leaving viewer.
+            kidCeiling = "g"
+            homeTag = "g-home"
+            kidRev.set(2)
+            client.onProfilesChanged()
+            await { contentPolicyChanges.get() == 1 && latestHome == "g-home" }
+            assertNull(responses.get("feed:movies_trending:0"))
+            assertEquals(0, viewerLeaves.get())
+
+            // Loosening policy_rev bump (2 -> 3): clears cache and reloads Home again.
+            responses.put("feed:movies_trending:0", """{"items":[{"id":"movie:2"}]}""")
+            kidCeiling = null
+            homeTag = "open-home"
+            kidRev.set(3)
+            client.onProfilesChanged()
+            await { contentPolicyChanges.get() == 2 && latestHome == "open-home" }
+            assertNull(responses.get("feed:movies_trending:0"))
+            assertEquals(0, viewerLeaves.get())
+        } finally {
+            client.stop()
+            server.shutdown()
+        }
+    }
 }
