@@ -4,7 +4,7 @@
 Reads a canonical release tag and release-level SHA256SUMS.txt and writes:
   - Homebrew formula:       <out>/homebrew/Formula/velvet.rb
   - Scoop manifest:         <out>/scoop/bucket/velvet.json
-  - WinGet v1.6 manifests:  <out>/winget/manifests/<first>/<owner>/<pkg>/<ver>/
+  - WinGet v1.28 manifests: <out>/winget/manifests/<first>/<owner>/<pkg>/<ver>/
 
 Design invariants:
   - Zero third-party Python dependencies (stdlib only; Python 3.10+ compatible).
@@ -12,7 +12,8 @@ Design invariants:
   - Strict SHA256SUMS.txt validation (rejects malformed lines, duplicates,
     case collisions, path separators, NULs, and missing required assets).
   - Proper SemVer 2.0.0 parsing and optional downgrade protection for tap bumps
-    (exits with code 2 when --verify-no-downgrade detects a downgrade/prerelease).
+    (exits with code 2 by default, or --downgrade-exit-code 3..125 such as 10 to
+    separate downgrade skips from argparse usage exit code 2).
 """
 
 from __future__ import annotations
@@ -29,9 +30,10 @@ DEFAULT_REPO = "getvelvet/velvet"
 HOMEPAGE = "https://getvelvet.tv"
 DESCRIPTION = "Headless media streaming brain with Wasm providers and optical-aware ranking"
 LICENSE_SPDX = "AGPL-3.0-only"
-WINGET_MANIFEST_VERSION = "1.6.0"
+WINGET_MANIFEST_VERSION = "1.28.0"
 
 EXIT_DOWNGRADE = 2
+EXIT_DOWNGRADE_DISTINCT = 10
 
 MAX_CHECKSUMS_BYTES = 64 * 1024
 MAX_CHECKSUMS_LINES = 256
@@ -64,7 +66,7 @@ _FORMULA_VERSION_RE = re.compile(r'^\s*version\s+"([^"]+)"\s*$', re.M)
 
 
 class DowngradeError(ValueError):
-    """Raised when a target tag would downgrade or prerelease-replace an existing formula."""
+    """Raised when a target tag would downgrade or prerelease-replace an existing manifest."""
 
 
 @dataclass(frozen=True)
@@ -455,23 +457,33 @@ def render_winget_manifests(
     }
 
 
-def verify_no_downgrade(existing_formula: pathlib.Path, target_sv: SemVer) -> None:
-    """Refuse to downgrade an existing Homebrew formula or replace stable with prerelease."""
-    if not existing_formula.exists():
+def verify_no_downgrade(existing_manifest: pathlib.Path, target_sv: SemVer) -> None:
+    """Refuse to downgrade an existing Homebrew formula or Scoop manifest, or replace stable with prerelease."""
+    if not existing_manifest.exists():
         return
-    text = existing_formula.read_text(encoding="utf-8")
-    m = _FORMULA_VERSION_RE.search(text)
-    if not m:
-        raise ValueError(f"could not parse existing version from {existing_formula}")
-    current_sv = parse_tag(f"v{m.group(1)}")
+    text = existing_manifest.read_text(encoding="utf-8")
+    if existing_manifest.suffix.lower() == ".json":
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"could not parse existing JSON manifest {existing_manifest}: {exc}") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("version"), str):
+            raise ValueError(f"could not parse existing version from {existing_manifest}")
+        raw_version = payload["version"]
+    else:
+        m = _FORMULA_VERSION_RE.search(text)
+        if not m:
+            raise ValueError(f"could not parse existing version from {existing_manifest}")
+        raw_version = m.group(1)
+    current_sv = parse_tag(f"v{raw_version}")
     if not current_sv.is_prerelease and target_sv.is_prerelease:
         raise DowngradeError(
-            f"refusing to replace stable formula version {current_sv.version} "
+            f"refusing to replace stable manifest version {current_sv.version} "
             f"with prerelease {target_sv.version}"
         )
     if compare_semver(target_sv, current_sv) < 0:
         raise DowngradeError(
-            f"refusing to downgrade formula version from {current_sv.version} to {target_sv.version}"
+            f"refusing to downgrade manifest version from {current_sv.version} to {target_sv.version}"
         )
 
 
@@ -526,6 +538,18 @@ def generate(
     return written
 
 
+def _parse_downgrade_exit_code(raw: str) -> int:
+    try:
+        code = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer exit code: {raw!r}") from exc
+    if not (3 <= code <= 125):
+        raise argparse.ArgumentTypeError(
+            "downgrade exit code must be between 3 and 125 (avoiding 0, 1, and argparse exit 2)"
+        )
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Generate deterministic Homebrew, Scoop, and WinGet manifests from SHA256SUMS.txt."
@@ -549,7 +573,19 @@ def main(argv: list[str] | None = None) -> int:
         "--verify-no-downgrade",
         type=pathlib.Path,
         default=None,
-        help="Existing Homebrew Formula/velvet.rb path; exit 2 if --tag would downgrade it",
+        help=(
+            "Existing Homebrew Formula/velvet.rb or Scoop bucket/velvet.json path; "
+            "exit with --downgrade-exit-code (default: 2) if --tag would downgrade it"
+        ),
+    )
+    ap.add_argument(
+        "--downgrade-exit-code",
+        type=_parse_downgrade_exit_code,
+        default=EXIT_DOWNGRADE,
+        help=(
+            "Exit code for --verify-no-downgrade skips "
+            "(default: 2 for legacy callers; pass 3..125 such as 10 to separate from argparse exit 2)"
+        ),
     )
     args = ap.parse_args(argv)
     if args.validate_tag:
@@ -577,7 +613,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     except DowngradeError as exc:
         print(f"downgrade: {exc}", file=sys.stderr)
-        return EXIT_DOWNGRADE
+        return args.downgrade_exit_code
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -65,8 +65,7 @@ fn account(name: &str) -> SecretConfig {
 
 async fn fixture() -> Option<(tempfile::TempDir, Arc<BrainState>, Arc<Replies>)> {
     let wasm = plugin_components::component("dist-test", "debrid-v2-fixture")?;
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = config(dir.path());
+    let (dir, cfg) = library_fixture();
     std::fs::create_dir(&cfg.plugins_dir).unwrap();
     std::fs::copy(wasm, cfg.plugins_dir.join("torbox.component.wasm")).unwrap();
     let replies = Arc::new(Replies::default());

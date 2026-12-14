@@ -245,6 +245,64 @@
     } catch { /* older engines without WAAPI filter support */ }
   }
 
+  // The i-check path ("m5 12.5 4.5 4.5L19 7.5") is ~19.8 user units long. One dash
+  // covers it; offsetting by the dash plus a gap wider than the round cap hides it
+  // whole, with no stray cap dot at the start, before the stroke draws in.
+  const CHECK_DASH = "22 24";
+  const CHECK_HIDDEN = 24;
+
+  const CHECK_DRAW_MS = 280;
+  const CHECK_STAGGER_MS = 30;
+  // A season mark draws at most this many checks, and only rows on screen.
+  const CHECK_DRAW_LIMIT = 8;
+
+  /** Stops any check draw on this button so its current state shows at once. */
+  function settleWatchedCheck(button) {
+    button?.querySelector?.(".icon")?.getAnimations?.().forEach((a) => a.cancel());
+  }
+
+  /**
+   * Confirms a fresh "watched": the check strokes in short-to-long while its icon
+   * settles from a slight shrink. Callers draw only on the user's own mark; unmarks,
+   * rollbacks and authoritative refreshes settle instead.
+   */
+  /** Returns whether a draw actually started. */
+  function drawWatchedCheck(button, delay = 0) {
+    const icon = button?.querySelector?.(".icon");
+    if (!icon || typeof icon.animate !== "function") return false;
+    settleWatchedCheck(button);
+    if (button.dataset.watched !== "true" || document.documentElement?.dataset?.input === "key") return false;
+    try {
+      // Reduced motion keeps the confirmation but drops the movement: a plain fade-up.
+      const frames = reducedMotion()
+        ? [{ opacity: 0.35 }, { opacity: 1 }]
+        : [
+          { strokeDasharray: CHECK_DASH, strokeDashoffset: CHECK_HIDDEN, transform: "scale(0.86)" },
+          { strokeDasharray: CHECK_DASH, strokeDashoffset: 0, transform: "scale(1)" },
+        ];
+      icon.animate(frames, { duration: CHECK_DRAW_MS, delay, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" });
+      return true;
+    } catch {
+      return false; // engines without SVG stroke animation keep the static check
+    }
+  }
+
+  /**
+   * Cascades the first few freshly marked checks that are on screen, in list order.
+   * Reads layout only after every row is written, and stops at the fold.
+   */
+  function drawVisibleChecks(checks) {
+    const fold = window.innerHeight || Infinity;
+    let shown = 0;
+    for (const check of checks) {
+      if (shown >= CHECK_DRAW_LIMIT) break;
+      const rect = check.getBoundingClientRect?.();
+      if (rect && rect.top >= fold) break;
+      if (rect && rect.bottom <= 0) continue;
+      if (drawWatchedCheck(check, shown * CHECK_STAGGER_MS)) shown += 1;
+    }
+  }
+
   let toastTimer = 0;
   let toastActionHandler = null;
   let toastDeadline = 0;
@@ -4792,6 +4850,7 @@
   const episodeParts = new WeakMap();
 
   function syncEpisodeCheck(check, ep) {
+    if (!ep.watched) settleWatchedCheck(check);
     check.dataset.watched = String(Boolean(ep.watched));
     check.setAttribute("aria-label", `Mark ${ep.tag} ${ep.watched ? "unwatched" : "watched"}`);
   }
@@ -4853,14 +4912,20 @@
     return [...$("episode-list").children].find((row) => row.dataset.key === ep.key) || null;
   }
 
-  function refreshEpisodeRow(ep) {
-    const row = episodeRowFor(ep);
+  /** Rows by episode key, built once for a bulk update instead of a scan per episode. */
+  function episodeRowIndex() {
+    return new Map([...$("episode-list").children].map((row) => [row.dataset.key, row]));
+  }
+
+  /** Updates the row in place and returns its watched check, if it has one. */
+  function refreshEpisodeRow(ep, row = episodeRowFor(ep)) {
     const parts = row && episodeParts.get(row);
-    if (!parts) return;
+    if (!parts) return null;
     if (ep.watched) row.dataset.watched = "true";
     else delete row.dataset.watched;
     parts.text.replaceChildren(...episodeTextNodes(ep));
     if (parts.check) syncEpisodeCheck(parts.check, ep);
+    return parts.check;
   }
 
   /* ---------- Mark watched: a film, an episode or a whole season, from the phone ---------- */
@@ -4881,10 +4946,17 @@
   }
 
   /** Films get a Mark watched button beside Choose Source; series mark by episode or season. */
+  // The film whose check is drawing, so an echo for it leaves the draw alone.
+  let titleDrawMediaId = null;
+
   function renderTitleWatched() {
     const button = $("title-watched");
     const title = detail.title;
     const shown = Boolean(title) && detail.mode === "movie" && profiles.id !== "guest";
+    if (!shown || title.watched !== true || title.mediaId !== titleDrawMediaId) {
+      settleWatchedCheck(button);
+      titleDrawMediaId = null;
+    }
     button.hidden = !shown;
     if (!shown) return;
     const watched = title.watched === true;
@@ -4902,6 +4974,10 @@
     haptic();
     setWatchedState(title, watched);
     renderTitleHeader(title);
+    if (watched) {
+      titleDrawMediaId = title.mediaId;
+      drawWatchedCheck($("title-watched"));
+    }
     try {
       await postWatched({
         media_id: title.mediaId,
@@ -4917,6 +4993,7 @@
       // Only put it back if this film is still the one on screen and nobody changed it since.
       if (detail.title === title && title.watched === watched) {
         Object.assign(title, before);
+        titleDrawMediaId = null;
         renderTitleHeader(title);
       }
       if (epoch === profiles.epoch) toast("Couldn’t update watched");
@@ -5382,7 +5459,8 @@
     const gen = detail.gen;
     haptic();
     setWatchedState(ep, watched);
-    refreshEpisodeRow(ep);
+    const check = refreshEpisodeRow(ep);
+    if (watched) drawWatchedCheck(check);
     renderSeasonWatched();
     try {
       await postWatched(episodeWatchedBody(ep, watched));
@@ -5392,7 +5470,7 @@
     } catch {
       if (gen === detail.gen && ep.watched === watched) {
         Object.assign(ep, before);
-        refreshEpisodeRow(ep);
+        settleWatchedCheck(refreshEpisodeRow(ep));
         renderSeasonWatched();
       }
       if (gen === detail.gen) toast("Couldn’t update watched");
@@ -5422,11 +5500,17 @@
     const gen = detail.gen;
     const seasonGen = detail.seasonGen;
     haptic();
+    // Only rows that actually flip to watched can draw; drawVisibleChecks keeps it to a few on screen.
+    const rows = episodeRowIndex();
+    const fresh = [];
     for (const ep of aired) {
+      const changed = ep.watched !== watched;
       setWatchedState(ep, watched);
-      refreshEpisodeRow(ep);
+      const check = refreshEpisodeRow(ep, rows.get(ep.key) || null);
+      if (changed && watched && check) fresh.push(check);
     }
     renderSeasonWatched();
+    drawVisibleChecks(fresh);
     try {
       await postWatched(body);
       toast(watched ? `${season.label} marked as watched` : `${season.label} marked unwatched`);
@@ -5434,9 +5518,10 @@
       refreshDetailNextUp(gen);
     } catch {
       if (gen === detail.gen && seasonGen === detail.seasonGen) {
+        const rows = episodeRowIndex();
         for (const [ep, snapshot] of before) {
           Object.assign(ep, snapshot);
-          refreshEpisodeRow(ep);
+          settleWatchedCheck(refreshEpisodeRow(ep, rows.get(ep.key) || null));
         }
         renderSeasonWatched();
       }
@@ -5490,10 +5575,26 @@
       || (mediaId && activeSeason?.mediaId === mediaId)
       || (workId && detail.seasons.some((s) => s.workId === workId));
     if (!matchesTitle) return;
-    if (event.scope === "season" && detail.seasonKey) {
+    if (event.scope === "season" && detail.seasonKey && seasonEventDiverges(event, activeSeason)) {
       selectSeason(detail.seasonKey);
     }
     refreshDetailNextUp(detail.gen);
+  }
+
+  /**
+   * Whether a season watched_changed needs the open season's rows reloaded. A change to
+   * another season or cour leaves them alone, and so does one the loaded rows already
+   * show (this phone's own echo), which keeps the selection, loaded pages, focus and a
+   * cascade in flight. Anything the rows disagree with reloads from the brain, as before.
+   */
+  function seasonEventDiverges(event, season) {
+    if (!season) return true;
+    const workId = positiveInt(event.work_id);
+    if (detail.mode === "work" && workId && season.workId && workId !== season.workId) return false;
+    if (detail.mode === "series" && Number.isInteger(event.season) && Number.isInteger(season.season) && event.season !== season.season) return false;
+    if (typeof event.watched !== "boolean") return true;
+    const aired = airedEpisodes();
+    return !aired.length || aired.some((ep) => Boolean(ep.watched) !== event.watched);
   }
 
   /**
