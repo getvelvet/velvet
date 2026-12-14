@@ -912,3 +912,17 @@ async fn get_pair_url_surfaces_auth_not_required_on_open_lan() {
         "AUTH_NOT_REQUIRED"
     );
 }
+
+#[tokio::test]
+async fn stdio_retains_large_batches_within_frame_limit() {
+    let s = server("http://127.0.0.1:7420");
+    let batch: Vec<Value> = (1..=101)
+        .map(|id| json!({"jsonrpc":"2.0","id":id,"method":"ping"}))
+        .collect();
+    let raw = s
+        .handle_json_line(&Value::Array(batch).to_string())
+        .await
+        .unwrap();
+    let replies: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(replies.as_array().unwrap().len(), 101);
+}

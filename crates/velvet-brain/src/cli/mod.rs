@@ -51,7 +51,7 @@ Commands:
   uninstall                 Stop/remove service & binary (keeps data unless --purge-data)
   tv discover|sideload|profile  Find TVs, install the Velvet APK, or update a TV profile
   import redlight|json      Import watch history
-  mcp                       Run the stdio MCP server for AI agents
+  mcp                       Run the MCP server for AI agents (stdio or --http ADDR)
 
 Options:
   --config PATH             Config file (credentialed clients default to the user config or Docker's /config)
@@ -140,6 +140,8 @@ pub enum Command {
     Import(import::Options),
     Mcp {
         brain: Option<Url>,
+        http: Option<String>,
+        allow_non_loopback: bool,
     },
     Help(&'static str),
     Version,
@@ -312,9 +314,9 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "mcp",
-        usage: "mcp [--brain URL]\n       Credentials can come from VELVET_BEARER_TOKEN, VELVET_TOKEN, VELVET_SETUP_TOKEN, or VELVET_ADMIN_TOKEN.\n       For a remote Brain, set VELVET_BRAIN_URL to its origin alongside your token.",
-        options: &["--brain"],
-        flags: &[],
+        usage: "mcp [--brain URL] [--http ADDR] [--allow-non-loopback]\n       Default transport is stdio. Pass --http 127.0.0.1:<port> for opt-in Streamable HTTP on /mcp.\n       Inbound HTTP auth (required with --http): VELVET_MCP_TOKEN or <data_dir>/mcp.token (0600 / private ACL).\n       Outbound credentials can come from VELVET_BEARER_TOKEN, VELVET_TOKEN, VELVET_SETUP_TOKEN, or VELVET_ADMIN_TOKEN.\n       For a remote Brain, set VELVET_BRAIN_URL to its origin alongside your token.",
+        options: &["--brain", "--http"],
+        flags: &["--allow-non-loopback"],
     },
 ];
 
@@ -797,9 +799,18 @@ impl Invocation {
                         dump_json,
                     })
                 }
-                ("mcp", []) => Command::Mcp {
-                    brain: take_url(&mut options, "--brain")?,
-                },
+                ("mcp", []) => {
+                    let http = options.remove("--http");
+                    let allow_non_loopback = options.contains_key("--allow-non-loopback");
+                    if allow_non_loopback && http.is_none() {
+                        bail!("--allow-non-loopback can only be used with --http");
+                    }
+                    Command::Mcp {
+                        brain: take_url(&mut options, "--brain")?,
+                        http,
+                        allow_non_loopback,
+                    }
+                }
                 _ => bail!(
                     "usage: velvet-brain {} [--config PATH] [--json]",
                     spec.usage
@@ -906,14 +917,65 @@ impl Invocation {
                 brain,
             } => tv::profile(&cli, device_id, patch, brain).await?,
             Command::Import(options) => import::run(&cli, options).await?,
-            Command::Mcp { brain } => {
+            Command::Mcp {
+                brain,
+                http,
+                allow_non_loopback,
+            } => {
                 let (base, loaded) = brain_target(&cli, brain)?;
                 let mut config = velvet_mcp::McpConfig::from_env_for_brain(Some(base.as_str()));
                 if config.admin_token.is_none() {
                     config.admin_token_path = local_admin_token_path(&base, loaded.as_ref());
                 }
-                velvet_mcp::run_stdio_with_admin_token_reader(config, read_local_admin_token)
+                if let Some(bind_raw) = http {
+                    let bind_addr =
+                        velvet_mcp::parse_http_bind_addr(&bind_raw, allow_non_loopback)?;
+                    let token_path = loaded
+                        .as_ref()
+                        .map(|cfg| cfg.data_dir.join(crate::config::MCP_TOKEN_FILE));
+                    let token = velvet_mcp::resolve_mcp_http_token(
+                        std::env::var_os("VELVET_MCP_TOKEN"),
+                        token_path.as_deref(),
+                        read_local_mcp_token_file,
+                    )?;
+                    let outbound_snapshot =
+                        velvet_mcp::McpConfig::from_env_for_brain(Some(base.as_str()));
+                    let server = velvet_mcp::McpServer::new_http_with_admin_token_reader(
+                        config,
+                        read_local_admin_token,
+                    )?;
+                    server.ensure_distinct_from_inbound(&token, &outbound_snapshot)?;
+                    let listener = tokio::net::TcpListener::bind(bind_addr)
+                        .await
+                        .with_context(|| {
+                            format!("could not bind MCP HTTP listener on {bind_addr}")
+                        })?;
+                    let local_addr = listener.local_addr()?;
+                    if !allow_non_loopback && !velvet_mcp::is_socket_loopback(local_addr) {
+                        bail!(
+                            "refusing non-loopback MCP HTTP listener on {local_addr} without --allow-non-loopback"
+                        );
+                    }
+                    if !velvet_mcp::is_socket_loopback(local_addr) {
+                        eprintln!(
+                            "WARNING: velvet-brain mcp HTTP listener bound to non-loopback address {local_addr} without TLS; place a TLS-terminating proxy or encrypted tunnel in front so bearer tokens and setup/pair links never travel in plaintext"
+                        );
+                    }
+                    eprintln!(
+                        "velvet-brain mcp listening on http://{local_addr}{}",
+                        velvet_mcp::MCP_ENDPOINT_PATH
+                    );
+                    velvet_mcp::serve_http_with_shutdown(
+                        listener,
+                        std::sync::Arc::new(server),
+                        token,
+                        crate::http::shutdown_signal(),
+                    )
                     .await?;
+                } else {
+                    velvet_mcp::run_stdio_with_admin_token_reader(config, read_local_admin_token)
+                        .await?;
+                }
                 return Ok(0);
             }
             Command::Help(usage) => {
@@ -1275,6 +1337,71 @@ fn read_local_admin_token(path: &Path) -> Option<String> {
     let mut token = String::new();
     file.take(65).read_to_string(&mut token).ok()?;
     (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(token)
+}
+
+#[cfg(unix)]
+fn read_local_mcp_token_file(path: &Path) -> Result<Option<String>> {
+    velvet_mcp::read_mcp_token_file(path)
+}
+
+#[cfg(windows)]
+fn read_local_mcp_token_file(path: &Path) -> Result<Option<String>> {
+    use std::io::{ErrorKind, Read};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("could not open MCP token file {}", path.display()));
+        }
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("could not inspect MCP token file {}", path.display()))?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        bail!(
+            "MCP token file {} must be a regular file, not a symlink or reparse point",
+            path.display()
+        );
+    }
+    if !crate::fs_acl::is_private_handle(&file)
+        .with_context(|| format!("could not verify private ACL on {}", path.display()))?
+    {
+        bail!(
+            "MCP token file {} must have a private NTFS ACL (current user, SYSTEM, and Administrators only; fix with: icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:F\" \"*S-1-5-18:F\" \"*S-1-5-32-544:F\" or set VELVET_MCP_TOKEN)",
+            path.display(),
+            path.display()
+        );
+    }
+    let max_bytes = velvet_mcp::MAX_MCP_TOKEN_FILE_BYTES;
+    if meta.len() > max_bytes {
+        bail!(
+            "MCP token file {} exceeds {} bytes",
+            path.display(),
+            max_bytes
+        );
+    }
+    let mut raw = String::new();
+    file.take(max_bytes + 1)
+        .read_to_string(&mut raw)
+        .map_err(|_| anyhow!("MCP token file {} must contain valid UTF-8", path.display()))?;
+    if raw.len() as u64 > max_bytes {
+        bail!(
+            "MCP token file {} exceeds {} bytes",
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok(Some(raw))
 }
 
 struct BrainClient {
@@ -1682,6 +1809,41 @@ mod tests {
             }
         ));
         assert!(parse(&["uninstall", "--systemd", "--launchd"]).is_err());
+    }
+
+    #[test]
+    fn parses_mcp_stdio_and_http_options() {
+        assert!(matches!(
+            parse(&["mcp"]).unwrap().command,
+            Command::Mcp {
+                brain: None,
+                http: None,
+                allow_non_loopback: false,
+            }
+        ));
+        assert!(matches!(
+            parse(&["mcp", "--http", "127.0.0.1:7421", "--brain", "http://127.0.0.1:7420"])
+                .unwrap()
+                .command,
+            Command::Mcp {
+                brain: Some(ref url),
+                http: Some(ref addr),
+                allow_non_loopback: false,
+            } if url.as_str() == "http://127.0.0.1:7420/" && addr == "127.0.0.1:7421"
+        ));
+        assert!(matches!(
+            parse(&["mcp", "--http=0.0.0.0:7421", "--allow-non-loopback"])
+                .unwrap()
+                .command,
+            Command::Mcp {
+                brain: None,
+                http: Some(ref addr),
+                allow_non_loopback: true,
+            } if addr == "0.0.0.0:7421"
+        ));
+        assert!(parse(&["mcp", "--allow-non-loopback"]).is_err());
+        assert!(parse(&["mcp", "--http"]).is_err());
+        assert!(parse(&["doctor", "--http", "127.0.0.1:7421"]).is_err());
     }
 
     #[test]

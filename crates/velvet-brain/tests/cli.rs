@@ -1861,3 +1861,224 @@ async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
     assert_eq!(fs::read(unrelated).unwrap(), b"keep this");
     assert!(plugin_dir.join("tmdb.component.wasm").is_file());
 }
+
+#[tokio::test]
+async fn mcp_http_subcommand_enforces_token_file_and_serves_round_trip() {
+    let dir = Scratch::new();
+    let data_dir = dir.path("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // Start a lightweight mock Brain on loopback
+    let expected_bearer = "d".repeat(48);
+    let expected_bearer_check = expected_bearer.clone();
+    let expected_admin = "b".repeat(64);
+    let expected_admin_check = expected_admin.clone();
+    let brain_app = axum::Router::new().route(
+        "/api/v1/diagnostics",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let expected_admin = expected_admin_check.clone();
+            let expected_bearer = expected_bearer_check.clone();
+            async move {
+                let admin_ok = headers
+                    .get("x-velvet-admin-token")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(expected_admin.as_str());
+                let bearer_ok = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(format!("Bearer {expected_bearer}").as_str());
+                assert!(
+                    admin_ok || bearer_ok,
+                    "expected outbound admin or bearer credential"
+                );
+                axum::Json(json!({
+                    "slots": [{"slot": "tmdb", "status": "ok", "role": "catalog", "configured": true}],
+                    "needs_setup": false,
+                    "devices": [{"device_id": "tv-1"}],
+                    "plugins": [{"id": "tmdb", "roles": ["catalog"]}],
+                }))
+            }
+        }),
+    );
+    let brain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let brain_addr = brain_listener.local_addr().unwrap();
+    let brain_task =
+        tokio::spawn(async move { axum::serve(brain_listener, brain_app).await.unwrap() });
+
+    let config_path = dir.path("velvet.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "[brain]\nbind_addr = \"{brain_addr}\"\ndata_dir = \"{}\"\n",
+            data_dir.display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    let config_arg = config_path.to_str().unwrap();
+
+    // 1. Missing token refuses startup with clear message mentioning VELVET_MCP_TOKEN and mcp.token
+    let missing = dir
+        .command(&["mcp", "--http", "127.0.0.1:0", "--config", config_arg])
+        .output()
+        .await
+        .unwrap();
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("VELVET_MCP_TOKEN"), "{stderr}");
+    assert!(stderr.contains("mcp.token"), "{stderr}");
+    assert!(missing.stdout.is_empty());
+
+    // 2. Non-loopback bind without --allow-non-loopback refuses startup
+    let mcp_token = "f".repeat(64);
+    let non_loopback = dir
+        .command(&["mcp", "--http", "0.0.0.0:0", "--config", config_arg])
+        .env("VELVET_MCP_TOKEN", &mcp_token)
+        .output()
+        .await
+        .unwrap();
+    assert!(!non_loopback.status.success());
+    let stderr = String::from_utf8_lossy(&non_loopback.stderr);
+    assert!(stderr.contains("--allow-non-loopback"), "{stderr}");
+    assert!(!stderr.contains(&mcp_token));
+
+    // 3. Cross-platform (Linux/macOS/Windows) VELVET_MCP_TOKEN live round trip
+    {
+        let mut child = dir
+            .command(&["mcp", "--http", "127.0.0.1:0", "--config", config_arg])
+            .env("VELVET_MCP_TOKEN", &mcp_token)
+            .env("VELVET_BEARER_TOKEN", &expected_bearer)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut stderr_lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let listen_url = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(Some(line)) = stderr_lines.next_line().await {
+                assert!(!line.contains(&mcp_token), "token leaked to stderr: {line}");
+                assert!(
+                    !line.contains(&expected_bearer),
+                    "bearer token leaked to stderr: {line}"
+                );
+                if let Some(url) = line.split("listening on ").nth(1) {
+                    return url.trim().to_owned();
+                }
+            }
+            panic!("velvet-brain mcp did not log listening URL");
+        })
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let unauth = client
+            .post(&listen_url)
+            .header("content-type", "application/json")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let res = client
+            .post(&listen_url)
+            .header("authorization", format!("Bearer {mcp_token}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "velvet_doctor", "arguments": {}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["result"]["isError"], false, "{body}");
+
+        let _ = child.kill().await;
+        let out = child.wait_with_output().await.unwrap();
+        assert!(
+            out.stdout.is_empty(),
+            "HTTP mode must write nothing to stdout"
+        );
+    }
+
+    // 4. Unix-specific private <data_dir>/mcp.token + local admin.token file tests
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let admin_file = data_dir.join("admin.token");
+        fs::write(&admin_file, &expected_admin).unwrap();
+        fs::set_permissions(&admin_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mcp_file = data_dir.join("mcp.token");
+        fs::write(&mcp_file, format!("{mcp_token}\n")).unwrap();
+        fs::set_permissions(&mcp_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let bad_perms = dir
+            .command(&["mcp", "--http", "127.0.0.1:0", "--config", config_arg])
+            .output()
+            .await
+            .unwrap();
+        assert!(!bad_perms.status.success());
+        let stderr = String::from_utf8_lossy(&bad_perms.stderr);
+        assert!(stderr.contains("0600"), "{stderr}");
+        assert!(!stderr.contains(&mcp_token));
+
+        fs::set_permissions(&mcp_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut child = dir
+            .command(&["mcp", "--http", "127.0.0.1:0", "--config", config_arg])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut stderr_lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let listen_url = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(Some(line)) = stderr_lines.next_line().await {
+                assert!(!line.contains(&mcp_token), "token leaked to stderr: {line}");
+                assert!(
+                    !line.contains(&expected_admin),
+                    "admin token leaked to stderr: {line}"
+                );
+                if let Some(url) = line.split("listening on ").nth(1) {
+                    return url.trim().to_owned();
+                }
+            }
+            panic!("velvet-brain mcp did not log listening URL");
+        })
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let res = client
+            .post(&listen_url)
+            .header("authorization", format!("Bearer {mcp_token}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "velvet_doctor", "arguments": {}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["result"]["isError"], false, "{body}");
+
+        let _ = child.kill().await;
+        let out = child.wait_with_output().await.unwrap();
+        assert!(
+            out.stdout.is_empty(),
+            "HTTP mode must write nothing to stdout"
+        );
+    }
+
+    brain_task.abort();
+}

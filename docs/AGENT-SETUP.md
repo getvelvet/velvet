@@ -25,6 +25,7 @@ error format.
 | Secrets | `~/.config/velvet/secrets.toml` (`0600`) | `./config/secrets.toml` → `/config/secrets.toml` (`0600`) |
 | Data (Turso DB, artwork cache) | `~/.local/share/velvet/data` | `./data` → `/data` |
 | Local admin token | `<data_dir>/admin.token` (`0600`, new on every start) | `/data/admin.token` (`0600`) |
+| MCP HTTP token | `<data_dir>/mcp.token` (`0600`, optional, for `mcp --http`) | `/data/mcp.token` (`0600`) |
 | First-run setup link | `<data_dir>/first-run-setup.url` (`0600`, until setup completes) | `/data/first-run-setup.url` |
 | Plugins (`*.component.wasm`) | `~/.local/share/velvet/plugins` | `./data/plugins` → `/data/plugins` (core files refreshed from `/usr/share/velvet/plugins`) |
 | Run a command | `velvet-brain <cmd> … --config ~/.config/velvet/velvet.toml` | `docker compose exec velvet velvet <cmd> …` |
@@ -86,6 +87,7 @@ config. Set `VELVET_BRAIN_URL` to that brain’s URL. Ambient admin, setup and b
 | `VELVET_ADMIN_TOKEN` | CLI, `mcp` | Admin scope on a remote brain: the contents of that brain's `admin.token`. It changes whenever the brain restarts. |
 | `VELVET_BEARER_TOKEN` (or `VELVET_TOKEN`) | CLI, `mcp` | Durable paired bearer token. It's honored only when the brain has `brain.require_auth = true`. |
 | `VELVET_SETUP_TOKEN` | CLI, `mcp` | Setup token from `setup-url`: diagnostics, devices, device profiles, custom addons, adapters, local libraries, plugins, reload. It can't mint new setup tokens. |
+| `VELVET_MCP_TOKEN` | `mcp --http` | Dedicated inbound bearer token required by Streamable HTTP mode (at least 32 visible ASCII chars, distinct from outbound Brain credentials). Overrides `<data_dir>/mcp.token`. |
 | `VELVET_TRAKT_CLIENT_SECRET` | brain, `auth trakt` (loopback only) | Secret for the user's own Trakt app (with `VELVET_TRAKT_CLIENT_ID`), when it isn't in `secrets.toml`. Never forwarded to remote `--brain` URLs. |
 | `VELVET_BUILTIN_SCRAPERS` | brain | `true` / `false`. Overrides `[scrapers] builtin`; `false` runs only custom Stremio addons |
 | `VELVET_ADDON_<ID>_URL` | brain | A [custom Stremio addon](PLUGINS.md#custom-stremio-addons)'s URL (a secret). `<ID>` is the addon id upper-cased with `_` for `-`: `home-comet` → `VELVET_ADDON_HOME_COMET_URL` |
@@ -485,14 +487,22 @@ safe. On a `require_auth` brain, the bearer token comes from `VELVET_BEARER_TOKE
 ### `mcp`
 
 ```text
-velvet-brain mcp [--brain URL] [--config PATH]
+velvet-brain mcp [--brain URL] [--http ADDR] [--allow-non-loopback] [--config PATH]
 ```
 
-Runs a Model Context Protocol server on stdio exposing the [tools below](#mcp-tools). It's a thin
-client of the brain's HTTP API, so the brain must be running. Logs go to stderr; stdout carries only
-MCP frames. Pass `--config /absolute/path/to/velvet.toml` for a nonstandard install. Without that flag MCP ignores an untrusted `./velvet.toml` in its launch directory. Against the configured loopback brain it reads `<data_dir>/admin.token` automatically and reloads the local token after a `401` (for example, when the brain restarts). For remote access it takes
-origin-bound credentials from `VELVET_ADMIN_TOKEN`, `VELVET_BEARER_TOKEN` / `VELVET_TOKEN`, or
+Runs a Model Context Protocol server exposing the [tools below](#mcp-tools). It's a thin
+client of the brain's HTTP API, so the brain must be running. By default it speaks newline-delimited
+JSON-RPC on **stdio** (logs go to stderr; stdout carries only MCP frames). Pass `--http ADDR` (for
+example `--http 127.0.0.1:7421`) to run the opt-in **Streamable HTTP** listener on `/mcp` instead.
+
+Pass `--config /absolute/path/to/velvet.toml` for a nonstandard install. Without that flag MCP ignores an untrusted `./velvet.toml` in its launch directory. Against the configured loopback brain it reads `<data_dir>/admin.token` automatically and reloads the local token after a `401` (for example, when the brain restarts). For remote access it takes
+origin-bound outbound credentials from `VELVET_ADMIN_TOKEN`, `VELVET_BEARER_TOKEN` / `VELVET_TOKEN`, or
 `VELVET_SETUP_TOKEN` ([details](#credentials-local-admin-token-and-environment-variables)), never from flags.
+
+In `--http` mode, inbound bearer auth is mandatory via `VELVET_MCP_TOKEN` or `<data_dir>/mcp.token`
+(`0600` on Unix, private NTFS ACL on Windows) and must be distinct from outbound Brain credentials.
+Binding is restricted to loopback (`127.0.0.1`, `[::1]`, `localhost`) unless `--allow-non-loopback`
+is passed explicitly.
 
 ---
 
@@ -566,6 +576,86 @@ arguments `["mcp"]`, using the client's own config format.
 
 If the client can't find the binary (GUI apps often have a minimal `PATH`), use the absolute path, for
 example `/home/me/.local/bin/velvet-brain`.
+
+### Streamable HTTP (`--http`)
+
+When a remote MCP client or multi-server gateway (such as a self-hosted Executor) cannot spawn local
+stdio processes on the brain host, run `velvet-brain mcp --http` as an opt-in Streamable HTTP
+server on `/mcp`. It serves the exact same tool catalog and schemas as stdio (protocol versions
+`2025-11-25`, `2025-06-18`, and `2025-03-26`), in stateless mode (`POST /mcp` returns JSON-RPC
+responses or `202 Accepted` for notifications; `GET /mcp` and `DELETE /mcp` return `405 Method Not
+Allowed` — no legacy SSE endpoint).
+
+**1. Create a dedicated inbound MCP token** (at least 32 visible ASCII characters, separate from
+any outbound Brain credential):
+
+```bash
+# Option A: private token file next to velvet.db (recommended on the brain host; umask avoids any permission race)
+(umask 077; openssl rand -hex 32 > ~/.local/share/velvet/data/mcp.token)
+
+# Option B: environment variable (useful in Docker or systemd EnvironmentFile)
+export VELVET_MCP_TOKEN="$(openssl rand -hex 32)"
+```
+
+On Windows, `<data_dir>/mcp.token` must have a private NTFS ACL (granting access only to the
+current user, `SYSTEM`, and `Administrators`), or pass `VELVET_MCP_TOKEN` in the environment.
+`velvet-brain mcp --http` refuses to start if no MCP token is configured, if `mcp.token` has weak
+permissions or is a symlink, or if the MCP token matches an outbound Brain credential. On the brain
+host, the MCP server uses local `admin.token` (or your configured outbound credential), so treat the
+MCP HTTP token as admin-equivalent for every exposed MCP tool.
+
+**2. Start the loopback listener** and expose it through your own TLS-terminating reverse proxy or
+encrypted tunnel (Caddy, Nginx, Tailscale Serve, etc.):
+
+```bash
+# On the brain host (uses local admin.token automatically, or VELVET_BEARER_TOKEN on a require_auth brain)
+velvet-brain mcp --http 127.0.0.1:7421
+
+# Long-running listener against a require_auth brain (durable paired bearer survives brain restarts)
+VELVET_BRAIN_URL="http://127.0.0.1:7420" \
+VELVET_BEARER_TOKEN="<paired-brain-token>" \
+velvet-brain mcp --http 127.0.0.1:7421
+```
+
+Binding defaults strictly to loopback (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`).
+If you run inside a container or behind a proxy on another interface, pass `--allow-non-loopback`
+explicitly and terminate TLS before traffic crosses any untrusted network — bearer tokens and
+setup/pair links travel in plaintext on the listener socket itself. Set your reverse proxy's read
+timeout to at least 120 seconds (calls such as `velvet_sync_adapter` can hold a buffered response
+that long). Configure `brain.lan_url` so setup links from `velvet_get_setup_url` (and LAN pairing
+links) point at a reachable address, and configure `brain.tailscale_url` if you want
+`velvet_get_pair_url` to also return a `tailscale_pair_url`.
+
+**Security behavior on `/mcp`:**
+- Every request must carry `Authorization: Bearer <VELVET_MCP_TOKEN>` (verified in constant time
+  before any body is read or Brain call runs; missing or wrong tokens get `401 Unauthorized`).
+- Designed for non-browser MCP clients and gateways: `Origin` is validated on every request
+  (non-loopback browser `Origin` or duplicate `Origin` headers get `403 Forbidden`; non-browser
+  clients and gateways without an `Origin` header are allowed, and external `Host` headers
+  forwarded by reverse proxies are preserved).
+- Responses set `Cache-Control: no-store` and no CORS headers.
+- `velvet_import_history` over HTTP requires inline `entries` (reading local host files via `path`
+  is disabled over HTTP).
+
+**3. Register with an HTTP MCP client or gateway:**
+
+**Claude Code**
+
+```bash
+claude mcp add --transport http velvet https://mcp.example.com/mcp \
+  --header "Authorization: Bearer <VELVET_MCP_TOKEN>"
+```
+
+**Gateways (Executor and other Streamable HTTP clients):** configure the endpoint URL
+(`http://127.0.0.1:7421/mcp` or your TLS proxy URL) with header
+`Authorization: Bearer <VELVET_MCP_TOKEN>`. Every tool in `tools/list` includes MCP `annotations`
+(`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so gateways can auto-allow
+read-only tools (`velvet_search`, `velvet_doctor`, `velvet_list_devices`, `velvet_plan_status`,
+`velvet_test_resolve`, list/check tools) while requiring approval for tools that act on a TV, mint
+setup/pairing credentials, or mutate Brain state (`velvet_play_on_tv`, `velvet_commit`,
+`velvet_plan`, `velvet_set_device_audio_profile`, `velvet_import_history`, `velvet_get_setup_url`,
+`velvet_get_pair_url`, `velvet_rescan_local_library`, `velvet_sync_adapter`, device auth, plugin
+install/remove).
 
 ### MCP tools
 

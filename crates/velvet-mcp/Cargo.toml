@@ -1,6 +1,6 @@
 [package]
 name = "velvet-mcp"
-description = "Stdio Model Context Protocol (MCP) server for Velvet Brain setup, diagnostics, and playback control"
+description = "Model Context Protocol (MCP) server (stdio and Streamable HTTP) for Velvet Brain setup, diagnostics, and playback control"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,9 +11,12 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+subtle = "2"
 tokio.workspace = true
 url.workspace = true
 velvet-proto = { path = "../velvet-proto" }
@@ -22,5 +25,4 @@ velvet-proto = { path = "../velvet-proto" }
 libc = "0.2"
 
 [dev-dependencies]
-axum.workspace = true
 tempfile = "3"

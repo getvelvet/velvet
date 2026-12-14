@@ -1,7 +1,16 @@
-//! Velvet's newline-delimited MCP transport. The brain owns all provider credentials.
+//! Velvet's stdio and Streamable HTTP MCP transports. The brain owns all provider credentials.
 mod history;
+pub mod http;
 mod schema;
 mod tools;
+
+pub use http::{
+    HttpServerOptions, MAX_HTTP_BODY_BYTES, MAX_MCP_TOKEN_FILE_BYTES, MAX_MCP_TOKEN_LEN,
+    MCP_ENDPOINT_PATH, MIN_MCP_TOKEN_LEN, McpHttpToken, McpTokenFileReader, is_socket_loopback,
+    parse_http_bind_addr, read_mcp_token_file, resolve_mcp_http_token, router as http_router,
+    router_with_options as http_router_with_options, serve_http_with_options,
+    serve_http_with_shutdown, shutdown_signal,
+};
 
 use anyhow::{Context, Result, ensure};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
@@ -118,6 +127,46 @@ fn read_admin_token(_: &Path) -> Option<String> {
 
 type AdminTokenReader = fn(&Path) -> Option<String>;
 const ADMIN_HEADER: &str = "x-velvet-admin-token";
+const MAX_HTTP_BATCH_ITEMS: usize = 25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportMode {
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpProtocolVersion {
+    V2025_03_26,
+    V2025_06_18,
+    V2025_11_25,
+}
+
+impl HttpProtocolVersion {
+    pub fn allows_batch(self) -> bool {
+        matches!(self, Self::V2025_03_26)
+    }
+
+    fn allows_idless_error_response(self) -> bool {
+        matches!(self, Self::V2025_11_25)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcOutcome {
+    /// Notifications and/or accepted client JSON-RPC responses that require no reply.
+    NoReply,
+    /// Protocol-level parse or invalid-envelope error (HTTP 400).
+    ProtocolError(Value),
+    /// Normal JSON-RPC reply, method/param error with an id, or batch response (HTTP 200).
+    Reply(Value),
+}
+
+enum ItemOutcome {
+    NoReply,
+    ProtocolError(Value),
+    Reply(Value),
+}
 
 pub struct McpServer {
     base: Url,
@@ -126,6 +175,7 @@ pub struct McpServer {
     admin_token: RwLock<Option<HeaderValue>>,
     admin_token_path: Option<PathBuf>,
     admin_token_reader: AdminTokenReader,
+    transport: TransportMode,
 }
 
 fn sensitive_header(value: &str) -> Result<HeaderValue> {
@@ -138,14 +188,61 @@ fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+fn is_valid_client_response(message: &Value, version: HttpProtocolVersion) -> bool {
+    if !message.is_object() || message["jsonrpc"] != "2.0" || message.get("method").is_some() {
+        return false;
+    }
+    let has_result = message.get("result").is_some();
+    let has_error = message.get("error").is_some();
+    if !(has_result ^ has_error) {
+        return false;
+    }
+    let id = message.get("id");
+    let valid_present_id = |v: &Value| v.is_string() || v.is_i64() || v.is_u64();
+    if has_result {
+        message["result"].is_object() && id.is_some_and(valid_present_id)
+    } else {
+        let valid_err = message["error"].as_object().is_some_and(|err| {
+            err.get("code").is_some_and(|c| c.is_i64() || c.is_u64())
+                && err.get("message").is_some_and(Value::is_string)
+        });
+        if !valid_err {
+            return false;
+        }
+        match id {
+            Some(v) => valid_present_id(v),
+            None => version.allows_idless_error_response(),
+        }
+    }
+}
+
 impl McpServer {
     pub fn new(config: McpConfig) -> Result<Self> {
         Self::with_admin_token_reader(config, read_admin_token)
     }
 
+    pub fn new_http(config: McpConfig) -> Result<Self> {
+        Self::new_http_with_admin_token_reader(config, read_admin_token)
+    }
+
+    pub fn new_http_with_admin_token_reader(
+        config: McpConfig,
+        admin_token_reader: AdminTokenReader,
+    ) -> Result<Self> {
+        Self::build(config, admin_token_reader, TransportMode::Http)
+    }
+
     fn with_admin_token_reader(
         config: McpConfig,
         admin_token_reader: AdminTokenReader,
+    ) -> Result<Self> {
+        Self::build(config, admin_token_reader, TransportMode::Stdio)
+    }
+
+    fn build(
+        config: McpConfig,
+        admin_token_reader: AdminTokenReader,
+        transport: TransportMode,
     ) -> Result<Self> {
         let base = Url::parse(&config.brain_url).context("invalid brain URL")?;
         ensure!(
@@ -188,15 +285,42 @@ impl McpServer {
             admin_token: RwLock::new(admin_token),
             admin_token_path,
             admin_token_reader,
+            transport,
         })
     }
 
+    /// Ensure the inbound MCP HTTP bearer token does not reuse any configured
+    /// or locally loaded outbound Brain credential.
+    pub fn ensure_distinct_from_inbound(
+        &self,
+        inbound: &McpHttpToken,
+        config: &McpConfig,
+    ) -> Result<()> {
+        let cached_admin = self
+            .admin_token
+            .read()
+            .expect("admin token lock")
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        inbound.ensure_distinct_from_outbound(config, cached_admin.as_deref())
+    }
+
     pub async fn handle_json_line(&self, line: &str) -> Option<String> {
-        let message: Value = match serde_json::from_str(line) {
+        match self.handle_stdio_json(line).await {
+            RpcOutcome::NoReply => None,
+            RpcOutcome::ProtocolError(v) | RpcOutcome::Reply(v) => Some(v.to_string()),
+        }
+    }
+
+    async fn handle_stdio_json(&self, raw: &str) -> RpcOutcome {
+        let message: Value = match serde_json::from_str(raw) {
             Ok(v) => v,
-            Err(_) => return Some(rpc_error(&Value::Null, -32700, "Parse error").to_string()),
+            Err(_) => {
+                return RpcOutcome::ProtocolError(rpc_error(&Value::Null, -32700, "Parse error"));
+            }
         };
-        let response = if let Some(batch) = message.as_array().filter(|b| !b.is_empty()) {
+        if let Some(batch) = message.as_array().filter(|b| !b.is_empty()) {
             let mut replies = Vec::new();
             for item in batch {
                 if item["method"] == "initialize" && item.get("id").is_some() {
@@ -207,36 +331,127 @@ impl McpServer {
                     ));
                     continue;
                 }
-                if let Some(v) = self.handle(item).await {
-                    replies.push(v);
+                match self.handle_request_or_notification(item).await {
+                    ItemOutcome::NoReply => {}
+                    ItemOutcome::ProtocolError(v) | ItemOutcome::Reply(v) => replies.push(v),
                 }
             }
             if replies.is_empty() {
-                return None;
+                RpcOutcome::NoReply
+            } else {
+                RpcOutcome::Reply(Value::Array(replies))
             }
-            Value::Array(replies)
         } else {
-            self.handle(&message).await?
-        };
-        Some(response.to_string())
+            match self.handle_request_or_notification(&message).await {
+                ItemOutcome::NoReply => RpcOutcome::NoReply,
+                ItemOutcome::ProtocolError(v) => RpcOutcome::ProtocolError(v),
+                ItemOutcome::Reply(v) => RpcOutcome::Reply(v),
+            }
+        }
     }
 
-    async fn handle(&self, message: &Value) -> Option<Value> {
+    pub async fn handle_http_json(&self, raw: &str, version: HttpProtocolVersion) -> RpcOutcome {
+        let message: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(_) => {
+                return RpcOutcome::ProtocolError(rpc_error(&Value::Null, -32700, "Parse error"));
+            }
+        };
+        if let Some(batch) = message.as_array() {
+            if batch.is_empty() {
+                return RpcOutcome::ProtocolError(rpc_error(
+                    &Value::Null,
+                    -32600,
+                    "Invalid Request",
+                ));
+            }
+            if !version.allows_batch() {
+                return RpcOutcome::ProtocolError(rpc_error(
+                    &Value::Null,
+                    -32600,
+                    "JSON-RPC batching is not supported for this MCP protocol version",
+                ));
+            }
+            if batch.len() > MAX_HTTP_BATCH_ITEMS {
+                return RpcOutcome::ProtocolError(rpc_error(
+                    &Value::Null,
+                    -32600,
+                    "Batch exceeds 25 items",
+                ));
+            }
+            // Per MCP 2025-03-26 Streamable HTTP: classify batch before executing any tool.
+            // A batch must contain either only client responses, or only requests/notifications.
+            let mut saw_response = false;
+            let mut saw_non_response = false;
+            for item in batch {
+                if is_valid_client_response(item, version) {
+                    saw_response = true;
+                } else {
+                    saw_non_response = true;
+                }
+            }
+            if saw_response && saw_non_response {
+                return RpcOutcome::ProtocolError(rpc_error(
+                    &Value::Null,
+                    -32600,
+                    "Invalid Request: cannot mix JSON-RPC responses with requests or notifications in one batch",
+                ));
+            }
+            if saw_response {
+                return RpcOutcome::NoReply;
+            }
+            let mut replies = Vec::new();
+            for item in batch {
+                if item["method"] == "initialize" && item.get("id").is_some() {
+                    replies.push(rpc_error(
+                        &item["id"],
+                        -32600,
+                        "initialize must be a standalone request",
+                    ));
+                    continue;
+                }
+                match self.handle_request_or_notification(item).await {
+                    ItemOutcome::NoReply => {}
+                    ItemOutcome::ProtocolError(v) | ItemOutcome::Reply(v) => replies.push(v),
+                }
+            }
+            if replies.is_empty() {
+                RpcOutcome::NoReply
+            } else {
+                RpcOutcome::Reply(Value::Array(replies))
+            }
+        } else if is_valid_client_response(&message, version) {
+            RpcOutcome::NoReply
+        } else {
+            match self.handle_request_or_notification(&message).await {
+                ItemOutcome::NoReply => RpcOutcome::NoReply,
+                ItemOutcome::ProtocolError(v) => RpcOutcome::ProtocolError(v),
+                ItemOutcome::Reply(v) => RpcOutcome::Reply(v),
+            }
+        }
+    }
+
+    async fn handle_request_or_notification(&self, message: &Value) -> ItemOutcome {
+        if !message.is_object() || message["jsonrpc"] != "2.0" {
+            return ItemOutcome::ProtocolError(rpc_error(&Value::Null, -32600, "Invalid Request"));
+        }
         let id = &message["id"];
         let method = message["method"].as_str();
-        if message["jsonrpc"] != "2.0"
-            || method.is_none()
+        if method.is_none()
             || (message.get("id").is_some() && !(id.is_string() || id.is_i64() || id.is_u64()))
         {
-            return Some(rpc_error(&Value::Null, -32600, "Invalid Request"));
+            return ItemOutcome::ProtocolError(rpc_error(&Value::Null, -32600, "Invalid Request"));
         }
-        message.get("id")?; // Notifications never execute request-only operations.
+        if message.get("id").is_none() {
+            // Notifications never execute request-only operations.
+            return ItemOutcome::NoReply;
+        }
         let params = &message["params"];
-        let invalid = || Some(rpc_error(id, -32602, "Invalid params"));
+        let invalid = || ItemOutcome::Reply(rpc_error(id, -32602, "Invalid params"));
         if message.get("params").is_some() && !params.is_object() {
             return invalid();
         }
-        let result = match method? {
+        let result = match method.expect("checked Some above") {
             "initialize" => {
                 let Some(version) = params["protocolVersion"].as_str() else {
                     return invalid();
@@ -248,12 +463,15 @@ impl McpServer {
                     return invalid();
                 }
                 const LATEST: &str = "2025-11-25";
-                let version =
-                    if matches!(version, LATEST | "2025-06-18" | "2025-03-26" | "2024-11-05") {
-                        version
-                    } else {
-                        LATEST
-                    };
+                let supported = match self.transport {
+                    TransportMode::Stdio => {
+                        matches!(version, LATEST | "2025-06-18" | "2025-03-26" | "2024-11-05")
+                    }
+                    TransportMode::Http => {
+                        matches!(version, LATEST | "2025-06-18" | "2025-03-26")
+                    }
+                };
+                let version = if supported { version } else { LATEST };
                 json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"velvet-mcp","version":env!("CARGO_PKG_VERSION")},"instructions":"Never ask for raw API keys in chat. Use velvet_start_device_auth or give the user the browser handoff from velvet_get_setup_url."})
             }
             "ping" => json!({}),
@@ -271,16 +489,23 @@ impl McpServer {
                     Some(value) => value,
                 };
                 if let Err(reason) = schema::validate(&tool["inputSchema"], args) {
-                    return Some(rpc_error(id, -32602, &reason));
+                    return ItemOutcome::Reply(rpc_error(id, -32602, &reason));
                 }
-                if name == "velvet_import_history"
-                    && (args.get("entries").is_some() == args.get("path").is_some())
-                {
-                    return Some(rpc_error(
-                        id,
-                        -32602,
-                        "Invalid params: supply exactly one of entries or path",
-                    ));
+                if name == "velvet_import_history" {
+                    if args.get("entries").is_some() == args.get("path").is_some() {
+                        return ItemOutcome::Reply(rpc_error(
+                            id,
+                            -32602,
+                            "Invalid params: supply exactly one of entries or path",
+                        ));
+                    }
+                    if self.transport == TransportMode::Http && args.get("path").is_some() {
+                        return ItemOutcome::Reply(rpc_error(
+                            id,
+                            -32602,
+                            "Invalid params: reading local history files by path is disabled over HTTP; supply entries inline",
+                        ));
+                    }
                 }
                 let result = self.call(name, args).await;
                 let is_error = result.is_err();
@@ -293,9 +518,9 @@ impl McpServer {
                 };
                 json!({"content":[{"type":"text","text":serde_json::to_string_pretty(&value).expect("JSON value")}],"structuredContent":structured,"isError":is_error})
             }
-            _ => return Some(rpc_error(id, -32601, "Method not found")),
+            _ => return ItemOutcome::Reply(rpc_error(id, -32601, "Method not found")),
         };
-        Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+        ItemOutcome::Reply(json!({"jsonrpc":"2.0","id":id,"result":result}))
     }
 }
 

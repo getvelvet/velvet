@@ -68,11 +68,12 @@ fn main() -> std::process::ExitCode {
             .init();
     }
 
-    let mut runtime = if serving {
-        tokio::runtime::Builder::new_multi_thread()
-    } else {
-        tokio::runtime::Builder::new_current_thread()
-    };
+    let mut runtime =
+        if serving || matches!(invocation.command, cli::Command::Mcp { http: Some(_), .. }) {
+            tokio::runtime::Builder::new_multi_thread()
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+        };
     let result = runtime
         .enable_all()
         .build()

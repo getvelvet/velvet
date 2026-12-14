@@ -84,7 +84,7 @@ pub fn catalog() -> &'static [Value] {
             ],
         );
         let import = object(
-            json!({"path":string("Relative path to a canonical JSON file inside the server working directory (50 MiB maximum)"),"entries":{"type":"array","items":progress,"description":"Canonical watch progress records"},"dry_run":{"type":"boolean","default":false,"description":"Validate and count without importing"}}),
+            json!({"path":string("Relative path to a canonical JSON file inside the server working directory (50 MiB maximum; stdio transport only — use entries over HTTP)"),"entries":{"type":"array","items":progress,"description":"Canonical watch progress records"},"dry_run":{"type":"boolean","default":false,"description":"Validate and count without importing"}}),
             &[],
         );
         let id = |description| object(json!({"id":string(description)}), &["id"]);
@@ -116,6 +116,9 @@ pub fn catalog() -> &'static [Value] {
                 ),
                 &oauth,
             ),
+            // Mints a 15-minute setup credential (capable of editing secrets/addons/plugins
+            // and evicting older setup tokens), so keep readOnlyHint: false so gateways
+            // require approval before minting it.
             tool(
                 "velvet_get_setup_url",
                 "Mint a short-lived browser link for the user to enter provider keys privately.",
@@ -365,9 +368,21 @@ mod tests {
     }
 
     #[test]
-    fn annotations_describe_plan_import_and_setup_effects() {
-        for (name, read, destructive, idempotent, external) in [
+    fn annotations_cover_every_tool_in_catalog() {
+        let expected = [
+            ("doctor", true, false, true, true),
+            ("start_device_auth", false, false, false, true),
+            ("poll_device_auth", false, false, false, true),
+            ("get_setup_url", false, false, false, false),
+            ("get_pair_url", false, false, false, false),
+            ("list_devices", true, false, true, false),
+            ("set_device_audio_profile", false, true, true, false),
+            ("test_resolve", true, false, true, true),
+            ("search", true, false, true, true),
+            ("play_on_tv", false, true, false, false),
             ("plan", false, false, false, false),
+            ("commit", false, true, true, false),
+            ("plan_status", true, false, true, false),
             ("import_history", false, false, true, false),
             ("list_local_libraries", true, false, true, false),
             ("test_local_library", true, false, true, false),
@@ -378,11 +393,17 @@ mod tests {
             ("install_plugin", false, false, false, true),
             ("remove_plugin", false, true, true, false),
             ("update_status", true, false, true, false),
-        ] {
+        ];
+        assert_eq!(
+            expected.len(),
+            catalog().len(),
+            "update this annotation table whenever adding or removing MCP tools"
+        );
+        for (name, read, destructive, idempotent, external) in expected {
             let tool = catalog()
                 .iter()
                 .find(|tool| tool["name"] == format!("velvet_{name}"))
-                .unwrap();
+                .unwrap_or_else(|| panic!("missing tool velvet_{name}"));
             assert_eq!(
                 tool["annotations"],
                 json!({
