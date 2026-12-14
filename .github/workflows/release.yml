@@ -1573,10 +1573,10 @@ jobs:
           ipk="client-tv/webos/dist/tv.getvelvet_${WEBOS_VERSION}_all.ipk"
           test -s "$ipk" || { echo "::error::missing packed LG webOS .ipk: $ipk"; exit 1; }
           cp "$ipk" dist/release/velvet-webos.ipk
-          # Gate all three license files and non-inspectable production manifest inside the webOS IPK.
-          python3 -I - dist/release/velvet-webos.ipk <<'PY'
-          import io, json, subprocess, sys, tarfile
-          ipk = sys.argv[1]
+          # Gate all three license files, non-inspectable production manifest, and version parity inside the webOS IPK.
+          python3 -I - dist/release/velvet-webos.ipk "$WEBOS_VERSION" <<'PY'
+          import io, json, re, subprocess, sys, tarfile
+          ipk, expected_version = sys.argv[1], sys.argv[2]
           data_tgz = subprocess.check_output(["ar", "p", ipk, "data.tar.gz"])
           base = "usr/palm/applications/tv.getvelvet"
           with tarfile.open(fileobj=io.BytesIO(data_tgz), mode="r:gz") as tf:
@@ -1591,6 +1591,15 @@ jobs:
               appinfo = json.loads(tf.extractfile(members[appinfo_key]).read().decode("utf-8"))
               if appinfo.get("inspectable") is not False:
                   raise SystemExit(f"::error::expected inspectable=false in {ipk}, got {appinfo.get('inspectable')!r}")
+              if appinfo.get("version") != expected_version:
+                  raise SystemExit(f"::error::expected appinfo.json version={expected_version!r} in {ipk}, got {appinfo.get('version')!r}")
+              app_js_key = f"{base}/js/app.js"
+              if app_js_key not in members:
+                  raise SystemExit(f"::error::missing js/app.js in {ipk}")
+              app_js = tf.extractfile(members[app_js_key]).read().decode("utf-8")
+              app_versions = re.findall(r'(?m)^[ \t]*var APP_VERSION = "([^"]+)";$', app_js)
+              if app_versions != [expected_version]:
+                  raise SystemExit(f"::error::expected js/app.js APP_VERSION={[expected_version]!r} in {ipk}, got {app_versions!r}")
           PY
           ls -lh dist/release/velvet-webos.ipk
 
