@@ -42,14 +42,12 @@ fn zoneAllowedInActiveLayer(s: *const AppState, zone: types.FocusZone) bool {
     if (s.pairing.open) return zone == .pairing_modal;
     if (s.resume_prompt.open) return zone == .resume_prompt;
     if (s.source_picker.open) return zone == .source_picker;
+    if (s.episode_tray.open) return zone == .playback_tray_seasons or zone == .playback_tray_episodes;
     if (s.post_episode.active) return zone == .post_episode_actions;
 
     if (s.playback.active) {
         if (s.playback_rail.open) {
             return (zone == .playback_rail_tabs and !s.playback_rail.chapters) or zone == .playback_rail_list;
-        }
-        if (s.episode_tray.open) {
-            return zone == .playback_tray_seasons or zone == .playback_tray_episodes;
         }
         return zone == .playback_osd or zone == .playback_up_next or zone == .playback_skip_segment;
     }

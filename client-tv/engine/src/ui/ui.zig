@@ -7666,6 +7666,13 @@ test "post-episode slate blurs unwatched next-episode preview still and uses sho
     try std.testing.expect(app.post_episode.action == .episodes);
     try std.testing.expectApproxEqAbs(@as(f32, 4.25), app.post_episode.countdown_secs, 0.001);
     try std.testing.expect(app.post_episode.next_watched);
+    // With both post_episode active and episode_tray open, pointer hover reaches tray episodes.
+    const pointer_mod = @import("../core/pointer.zig");
+    try std.testing.expect(pointer_mod.handle(&app, .hover, .playback_tray_episodes, 0));
+    try std.testing.expectEqual(@as(usize, 0), app.episode_tray.episode_idx);
+    try std.testing.expect(pointer_mod.handle(&app, .hover, .playback_tray_episodes, 1));
+    try std.testing.expectEqual(@as(usize, 1), app.episode_tray.episode_idx);
+    try std.testing.expect(!pointer_mod.handle(&app, .hover, .post_episode_actions, 0));
     // Close tray so layout renders the Post-Episode preview and verify it is now sharp.
     app.episode_tray.open = false;
     app.episode_tray.tween.snap(false);

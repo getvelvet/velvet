@@ -1093,11 +1093,9 @@
     setHidden("wall-focus-lamp", true);
     clearEl($("search-grid"));
     clearEl($("series-episodes"));
-    clearEl($("tray-episodes"));
     state.seriesEpRows = [];
-    state.trayEpRows = [];
     setZoneFocus("series-episodes", null);
-    setZoneFocus("tray-episodes", null);
+    clearTrayRows();
     state._searchResKey = state._hintsKey = "";
     state.radarSeq += 1;
     state.radarWriting = state.radarQueued = false;
@@ -3036,22 +3034,28 @@
       }
 
       if (rec.stillRaw !== stillRaw || rec.artBase !== artBase) {
-        var stillUrl = stillRaw ? state.brain.resolveArtUrl(stillRaw, "backdrop") : "";
-        if (stillUrl) {
-          if (!rec.stillEl) {
-            rec.stillEl = makeEl("img", "ep-still" + (blur ? " spoiler-blur" : ""));
-            rec.stillEl.alt = "";
-            rec.stWrap.appendChild(rec.stillEl);
-          }
-          rec.stillEl.src = stillUrl;
-        } else if (rec.stillEl) {
+        if (rec.stillEl) {
           rec.stWrap.removeChild(rec.stillEl);
           rec.stillEl = null;
         }
+        var stillUrl = stillRaw ? state.brain.resolveArtUrl(stillRaw, "backdrop") : "";
+        if (stillUrl) {
+          // Replace the <img> node on URL change so stale decoded pixels never flash unblurred.
+          rec.stillEl = makeEl("img", "ep-still" + (blur ? " spoiler-blur" : ""));
+          rec.stillEl.alt = "";
+          rec.stillEl.src = stillUrl;
+          if (rec.progBar) {
+            rec.stWrap.removeChild(rec.progBar);
+            rec.stWrap.appendChild(rec.stillEl);
+            rec.stWrap.appendChild(rec.progBar);
+          } else {
+            rec.stWrap.appendChild(rec.stillEl);
+          }
+        }
         rec.stillRaw = stillRaw;
         rec.artBase = artBase;
-      }
-      if (rec.blur !== blur) {
+        rec.blur = blur;
+      } else if (rec.blur !== blur) {
         if (rec.stillEl) rec.stillEl.classList.toggle("spoiler-blur", blur);
         rec.blur = blur;
       }
@@ -3307,10 +3311,21 @@
     }
   }
 
+  function clearTrayRows() {
+    if (!state.trayEpRows.length) return;
+    clearEl($("tray-episodes"));
+    state.trayEpRows = [];
+    setZoneFocus("tray-episodes", null);
+  }
+
   // ---------------- Playback OSD, Projectionist Rail, Episode Tray & Post-Episode Slate ----------------
   function renderPlayback(pb) {
     var layer = $("playback-layer");
-    if (!pb) { layer.hidden = true; return; }
+    if (!pb) {
+      layer.hidden = true;
+      clearTrayRows();
+      return;
+    }
     layer.hidden = false;
     var FZ = ABI.FocusZone;
 
@@ -3499,16 +3514,19 @@
         if (trec.stillRaw !== tStillRaw || trec.artBase !== trayArtBase) {
           var tStillUrl = tStillRaw ? state.brain.resolveArtUrl(tStillRaw, "backdrop") : "";
           if (tStillUrl) {
-            if (!trec.stillEl) {
+            if (!trec.wrapEl) {
               trec.wrapEl = makeEl("div", "tray-ep-still-wrap");
-              trec.stillEl = makeEl("img", "tray-ep-still" + (tBlur ? " spoiler-blur" : ""));
-              trec.stillEl.alt = "";
-              trec.wrapEl.appendChild(trec.stillEl);
               trec.el.removeChild(trec.metaEl);
               trec.el.appendChild(trec.wrapEl);
               trec.el.appendChild(trec.metaEl);
+            } else if (trec.stillEl) {
+              trec.wrapEl.removeChild(trec.stillEl);
             }
+            // Replace the <img> node on URL change so stale decoded art never flashes unblurred.
+            trec.stillEl = makeEl("img", "tray-ep-still" + (tBlur ? " spoiler-blur" : ""));
+            trec.stillEl.alt = "";
             trec.stillEl.src = tStillUrl;
+            trec.wrapEl.appendChild(trec.stillEl);
           } else if (trec.wrapEl) {
             trec.el.removeChild(trec.wrapEl);
             trec.wrapEl = null;
@@ -3516,8 +3534,8 @@
           }
           trec.stillRaw = tStillRaw;
           trec.artBase = trayArtBase;
-        }
-        if (trec.blur !== tBlur) {
+          trec.blur = tBlur;
+        } else if (trec.blur !== tBlur) {
           if (trec.stillEl) trec.stillEl.classList.toggle("spoiler-blur", tBlur);
           trec.blur = tBlur;
         }
@@ -3534,11 +3552,7 @@
       }
     } else {
       trayEl.hidden = true;
-      if (state.trayEpRows.length) {
-        clearEl($("tray-episodes"));
-        state.trayEpRows = [];
-        setZoneFocus("tray-episodes", null);
-      }
+      clearTrayRows();
     }
 
     // Post-Episode Slate

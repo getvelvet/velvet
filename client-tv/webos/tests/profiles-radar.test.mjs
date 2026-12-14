@@ -2961,6 +2961,19 @@ test("renderSeries and playback tray reuse episode row and image nodes across fo
   assert.equal(row1.classList.contains("focused"), true);
   assert.equal(row1.querySelector(".ep-mark-chip").textContent, "Watched");
 
+  // Changing still URL across season/title replaces the <img> node (preventing stale pixel flash)
+  // and keeps <img> placed before .ep-progress-bar inside .ep-still-wrap.
+  const season2Eps = baseSeries.episodes.map((ep, i) =>
+    i === 1 ? { ...ep, still: "/s2e2.jpg", watched: false, percent: 45 } : ep
+  );
+  renderSeries({ ...baseSeries, episode_idx: 1, episodes: season2Eps });
+  assert.equal(el("series-episodes").children[1], row1);
+  const img1New = row1.children[0].children[0];
+  assert.notEqual(img1New, img1, "changed still URL must replace <img> node");
+  assert.equal(img1New.classList.contains("ep-still"), true);
+  assert.equal(img1New.classList.contains("spoiler-blur"), true);
+  assert.equal(row1.children[0].children[1].classList.contains("ep-progress-bar"), true);
+
   // Guest mode hides mark chip in-place without recreating row or <img>; empty list trims cleanly.
   renderSeries({ ...baseSeries, guest: true, episodes: markedEps });
   assert.equal(el("series-episodes").children[1], row1);
@@ -2969,7 +2982,7 @@ test("renderSeries and playback tray reuse episode row and image nodes across fo
   assert.equal(el("series-episodes").children.length, 0);
 
   // 2. Playback Episode Tray: focus movement across tray cards retains exact card & <img> identity;
-  // watched change unblurs live in-place, and closing/reopening tray resets cleanly.
+  // watched change unblurs live in-place, URL change replaces <img>, and renderPlayback(null) releases tray nodes.
   const baseTray = {
     blur_unwatched: true,
     tray: {
@@ -3011,11 +3024,38 @@ test("renderSeries and playback tray reuse episode row and image nodes across fo
   assert.equal(trayImg1.classList.contains("spoiler-blur"), false);
   assert.equal(trayCard1.classList.contains("focused"), true);
 
-  // Closing tray clears DOM and retained cache; reopening rebuilds cleanly.
-  renderPlayback({ blur_unwatched: true, tray: null });
-  assert.equal(el("episode-tray").hidden, true);
+  // Switching to a different season's still URL replaces only the <img> node.
+  renderPlayback({
+    ...baseTray,
+    tray: {
+      ...baseTray.tray,
+      loaded_season: 2,
+      episode_idx: 1,
+      episodes: [
+        { episode: 1, title: "S2E1", still: "/s2e1.jpg", watched: true },
+        { episode: 2, title: "S2E2", still: "/s2e2.jpg", watched: true },
+      ],
+    },
+  });
+  assert.equal(el("tray-episodes").children[1], trayCard1);
+  assert.notEqual(trayCard1.children[0].children[0], trayImg1, "changed tray still URL must replace <img> node");
+
+  // renderPlayback(null) hides playback layer and releases retained tray DOM nodes.
+  renderPlayback(null);
+  assert.equal(el("playback-layer").hidden, true);
   assert.equal(el("tray-episodes").children.length, 0);
+
+  // Reopening tray rebuilds cleanly, and closing tray (tray: null) clears again.
   renderPlayback(baseTray);
   assert.equal(el("episode-tray").hidden, false);
   assert.equal(el("tray-episodes").children.length, 2);
+  renderPlayback({ blur_unwatched: true, tray: null });
+  assert.equal(el("episode-tray").hidden, true);
+  assert.equal(el("tray-episodes").children.length, 0);
+
+  // Stylesheet z-index order: .episode-tray sits above .post-episode-slate (46) and below .house-lights (48).
+  const css = read("../styles.css");
+  const zOf = sel => Number(css.match(new RegExp(`\\${sel}\\s*\\{[^}]*z-index:\\s*(\\d+)`))?.[1]);
+  assert.ok(zOf(".episode-tray") > zOf(".post-episode-slate"), "episode-tray must stack above post-episode-slate");
+  assert.ok(zOf(".episode-tray") < zOf(".house-lights"), "episode-tray must stack below house-lights");
 });

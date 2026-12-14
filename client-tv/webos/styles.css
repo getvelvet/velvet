@@ -3140,7 +3140,7 @@ body.playing .app {
   padding: 26px var(--pad-x);
   background: var(--drawer-bg);
   border-top: 1px solid var(--divider);
-  z-index: 44;
+  z-index: 47;
 }
 
 .tray-seasons {
