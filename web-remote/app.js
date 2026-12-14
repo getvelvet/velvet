@@ -17269,99 +17269,16 @@
     return profiles.list?.profiles.find((p) => p.id === id);
   }
 
-  function clearPersonalViews(keepShare) {
-    cancelReturnToRemote();
-    hideToast();
+  function resetPersonalCatalogViews(clearSearchUi) {
     resumeAsk = null;
     invalidateSearch();
-    hideThrow();
     Object.assign(searchView, { query: "", items: [], hops: [], painted: false });
-    if (!keepShare) {
+    if (clearSearchUi) {
       sharedInput = null;
       searchInput.value = "";
       clearResults(SEARCH_HINT);
       if ($("search-sheet").open) $("search-sheet").close();
     }
-    wall.abort?.abort();
-    wall.gen++;
-    wall.items = [];
-    wall.tiles.clear();
-    wall.conn = null;
-    wall.strip = [];
-    wall.origin = { title: null, keys: new Set() };
-    detail.abort?.abort();
-    detail.seasonAbort?.abort();
-    detail.gen++;
-    detail.seasonGen++;
-    Object.assign(detail, { title: null, item: null, episodes: [], seasons: [], primaryTarget: null, pinnedPack: null, workAudioMode: null, activeWorkId: null });
-    invalidatePrints();
-    profiles.editing = null;
-    profiles.confirm = null;
-    for (const id of ["profile-confirm", "profile-editor", "prints-sheet", "resume-sheet", "title-sheet", "connection-sheet"]) {
-      if ($(id).open) $(id).close();
-    }
-    watch.catchPlan = null;
-    watch.planning = null;
-    if (watch.opening && !watch.session) {
-      watch.startGen++;
-      watch.busy = false;
-      watch.opening = null;
-      setHold("");
-    }
-    mediaCache.clear();
-    artworkFor = null;
-    continueAbort?.abort();
-    continueGen++;
-    for (const type of ["continue", "ready"]) {
-      $(`${type}-rail`).hidden = true;
-      $(`${type}-track`).replaceChildren();
-    }
-    radar.items = [];
-    radar.home = [];
-    radar.pending = null;
-    savedWrite = null;
-    $("title-saved").disabled = false;
-    radar.error = false;
-    radar.reading++;
-    radar.writing = null;
-    radar.dirty = false;
-    browse.abort?.abort();
-    browse.gen++;
-    browse.savedRemovals = null;
-    browse.loaded = false;
-    browse.categories = [];
-    browse.feed = null;
-    browse.groupKey = null;
-    browse.selection.clear();
-    browse.scrollY = 0;
-    $("browse-grid").replaceChildren();
-    $("browse-more").hidden = true;
-    $("browse-retry").hidden = true;
-    $("browse-alt").hidden = true;
-    setText($("browse-status"), "");
-    seasonData = null;
-    if (setupSheet.open && activeSetupTab === "diagnostics") {
-      renderDiagnostics();
-      loadDiagnostics();
-    }
-    playbackPrefs = profiles.id === "household" ? readCachedPlaybackPrefs() : { ...DEFAULT_PLAYBACK_PREFS };
-    applySkipStepUi();
-    applySubtitleAppearanceToStage();
-    renderPreferences();
-    if (profiles.id !== "guest") loadPlaybackPrefs();
-    if (app.dataset.mode === "browse") loadBrowse();
-  }
-
-  function profilePolicyRev(profile) {
-    return typeof profile?.policy_rev === "number" && Number.isFinite(profile.policy_rev) && profile.policy_rev >= 0
-      ? Math.floor(profile.policy_rev) : 0;
-  }
-
-  // Same-viewer parental/source policy edit: drop cached catalog/detail/wall
-  // state and reload visible lists without disturbing playbackPrefs or Watch Here.
-  function invalidatePolicyViews() {
-    invalidateSearch();
-    Object.assign(searchView, { query: "", items: [], hops: [], painted: false });
     wall.abort?.abort();
     wall.gen++;
     wall.items = [];
@@ -17403,6 +17320,55 @@
     $("browse-alt").hidden = true;
     setText($("browse-status"), "");
     seasonData = null;
+  }
+
+  function clearPersonalViews(keepShare) {
+    cancelReturnToRemote();
+    hideToast();
+    hideThrow();
+    resetPersonalCatalogViews(!keepShare);
+    profiles.editing = null;
+    profiles.confirm = null;
+    for (const id of ["profile-confirm", "profile-editor"]) {
+      if ($(id).open) $(id).close();
+    }
+    watch.catchPlan = null;
+    watch.planning = null;
+    if (watch.opening && !watch.session) {
+      watch.startGen++;
+      watch.busy = false;
+      watch.opening = null;
+      setHold("");
+    }
+    artworkFor = null;
+    radar.pending = null;
+    savedWrite = null;
+    $("title-saved").disabled = false;
+    radar.error = false;
+    radar.writing = null;
+    radar.dirty = false;
+    if (setupSheet.open && activeSetupTab === "diagnostics") {
+      renderDiagnostics();
+      loadDiagnostics();
+    }
+    playbackPrefs = profiles.id === "household" ? readCachedPlaybackPrefs() : { ...DEFAULT_PLAYBACK_PREFS };
+    applySkipStepUi();
+    applySubtitleAppearanceToStage();
+    renderPreferences();
+    if (profiles.id !== "guest") loadPlaybackPrefs();
+    if (app.dataset.mode === "browse") loadBrowse();
+  }
+
+  function profilePolicyRev(profile) {
+    return typeof profile?.policy_rev === "number" && Number.isFinite(profile.policy_rev) && profile.policy_rev >= 0
+      ? Math.floor(profile.policy_rev) : 0;
+  }
+
+  // Same-viewer parental/source policy edit: drop cached catalog/search/detail/wall
+  // state and reload visible lists while keeping profile editor, pending writes,
+  // Watch Here, and playbackPrefs intact.
+  function invalidatePolicyViews() {
+    resetPersonalCatalogViews(true);
     if (app.dataset.mode === "browse") loadBrowse();
     else if (profiles.id !== "guest") loadContinue({ refreshRadar: true });
   }

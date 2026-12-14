@@ -4835,9 +4835,10 @@
       var loading;
       if (changed || initial) loading = loadViewer();
       else if (contentPolicyChanged) {
-        // Active viewer's parental/source policy changed: drop cached Home,
-        // feeds, series, and walls while keeping playback and prefs intact.
-        brain.clearCachedHome();
+        // Active viewer's parental/source policy changed: advance savedRevision
+        // and drop cached Home/feeds so delayed pre-edit GETs retry instead of
+        // repopulating stale data, while keeping playback and prefs intact.
+        brain.invalidateSaved();
         cancelSearch();
         state.lastHomeRaw = "";
         state.seriesGen += 1;

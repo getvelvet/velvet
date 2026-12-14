@@ -2830,13 +2830,31 @@ test("same-viewer policy_rev changes clear warm Home and response caches while p
   assert.equal(requests("feed/series_trending").length, 2, "series feed cache must be invalidated on policy_rev change");
 
   // Loosening (restricted -> unrestricted) bumps policy_rev (2 -> 3): clears caches and reloads Home again.
+  // A delayed pre-edit feed GET must retry via savedRevision instead of repopulating stale data.
+  let holdFeed = Promise.withResolvers();
+  let feedDeliveries = 0;
+  server.route = req => {
+    if (req.path === "profiles") return roster();
+    if (req.path === "playback/prefs") return response({ rev: 2, audio_lang: "ja", subtitle_lang: "en" });
+    if (req.path === "feed/movies_trending") {
+      feedDeliveries++;
+      if (feedDeliveries === 1) return holdFeed.promise;
+      return response({ items: [{ id: "movie:fresh", title: "Fresh" }], has_more: false });
+    }
+    if (req.path === "feed/series_trending") return response({ items: [{ id: "series:42", title: "Show" }], has_more: false });
+  };
+  brain.clearResponseCache();
+  const inFlightFeed = brain.getFeedRaw("movies_trending", 0);
   kidCeiling = null;
   kidRev = 3;
   handleWsEvent({ type: "profiles_changed" });
   await flush();
   await flush();
+  holdFeed.resolve(response({ items: [{ id: "movie:stale", title: "Stale" }], has_more: false }));
+  const finalFeed = JSON.parse(await inFlightFeed);
+  assert.deepEqual(finalFeed.items.map(i => i.id), ["movie:fresh"], "delayed pre-edit feed GET must retry via savedRevision");
   assert.equal(requests("home").length, homesBeforeUnrelated + 2, "loosening policy_rev must reload Home");
-  await brain.getFeedRaw("movies_trending", 0);
-  assert.equal(requests("feed/movies_trending").length, 3);
+  const cachedAfter = JSON.parse(await brain.getFeedRaw("movies_trending", 0));
+  assert.deepEqual(cachedAfter.items.map(i => i.id), ["movie:fresh"], "cached feed holds only post-edit data");
   assert.equal(stopped, 0);
 });

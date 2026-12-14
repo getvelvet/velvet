@@ -9782,7 +9782,13 @@ test("Issue #39: same-viewer policy_rev change invalidates phone caches without 
   assert.equal(browseHits, browseBefore, "name edit without policy_rev change must not reload Browse");
   assert.equal(continueHits, continueBefore, "name edit without policy_rev change must not reload Continue");
 
-  // Tightening same viewer (policy_rev 1 -> 2): reloads Browse & Continue without resetting playback prefs.
+  // Tightening same viewer (policy_rev 1 -> 2): clears stale search/resume UI and reloads Browse & Continue
+  // while keeping profile-editor open and preserving playbackPrefs.
+  node("search-sheet").showModal();
+  node("search-input").value = "Matrix";
+  node("results").textContent = "Stale Search Result";
+  node("resume-sheet").showModal();
+  node("profile-editor").showModal();
   kidCeiling = "g";
   kidRev = 2;
   remote.socket.receive({ type: "profiles_changed" });
@@ -9790,6 +9796,11 @@ test("Issue #39: same-viewer policy_rev change invalidates phone caches without 
   assert.equal(browseHits, browseBefore + 1, "policy_rev bump must reload Browse");
   assert.equal(continueHits, continueBefore + 1, "policy_rev bump must reload Continue");
   assert.equal(prefsHits, prefsBefore, "policy_rev bump must preserve playbackPrefs");
+  assert.equal(node("search-sheet").open, false, "policy_rev bump must close stale search sheet");
+  assert.equal(node("search-input").value, "", "policy_rev bump must clear stale search query");
+  assert.equal(node("resume-sheet").open, false, "policy_rev bump must close stale resume sheet");
+  assert.equal(node("profile-editor").open, true, "same-viewer policy edit must keep profile-editor intact");
+  node("profile-editor").close();
 
   // Loosening same viewer (policy_rev 2 -> 3): reloads Browse & Continue again.
   kidCeiling = null;
