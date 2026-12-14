@@ -34,6 +34,7 @@ import org.robolectric.annotation.Config
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * What the shell tells the engine when things fail, get cancelled or end: the real activity
@@ -4489,6 +4490,167 @@ class ShellSeamTest {
         assertNull(playback.session)
         assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
         assertTrue(engine.playbackStates.none { it.playing })
+    }
+
+    @Test
+    fun sameViewerPolicyRevEditRetriesInFlightFeedWorkSeasonAndWallWhileViewerSwitchRetiresOldJobs() {
+        val room = withProfiles("profile:a")
+        val policyRev = AtomicInteger(1)
+        val profileReads = AtomicInteger(0)
+        val feedHits = AtomicInteger(0)
+        val workSeasonHits = AtomicInteger(0)
+        val wallLocalHits = AtomicInteger(0)
+        val wallFullHits = AtomicInteger(0)
+        val switchSeriesHits = AtomicInteger(0)
+        val feedGate = CountDownLatch(1)
+        val workSeasonGate = CountDownLatch(1)
+        val wallGate = CountDownLatch(1)
+        val switchGate = CountDownLatch(1)
+
+        room.intercept = { call ->
+            when {
+                call.route == "GET /api/v1/profiles" -> {
+                    profileReads.incrementAndGet()
+                    val rows = room.roster.joinToString(",") { (id, name) ->
+                        val rev = if (id == "profile:a") policyRev.get() else 0
+                        """{"id":"$id","name":"$name","avatar":"moon","policy_rev":$rev}"""
+                    }
+                    json("""{"profiles":[$rows],"active_id":"${room.active}","default_id":"household"}""")
+                }
+                call.route == "GET /api/v1/feed/movies_trending" -> {
+                    val hit = feedHits.incrementAndGet()
+                    if (hit == 1) {
+                        check(feedGate.await(15, TimeUnit.SECONDS))
+                        json("""{"items":[{"id":"movie:stale","kind":"movie","title":"Stale Movie"}],"has_more":false}""")
+                    } else {
+                        json("""{"items":[{"id":"movie:fresh","kind":"movie","title":"Fresh Movie"}],"has_more":false}""")
+                    }
+                }
+                call.route == "GET /api/v1/works/72/units" -> {
+                    val hit = workSeasonHits.incrementAndGet()
+                    if (hit == 1) {
+                        check(workSeasonGate.await(15, TimeUnit.SECONDS))
+                        json("""{"units":[{"unit":1,"title":"Stale Part"}]}""")
+                    } else {
+                        MockResponse().setResponseCode(403)
+                            .setHeader("Content-Type", "application/json")
+                            .setBody("""{"code":"CONTENT_BLOCKED","error":"Not on this profile."}""")
+                    }
+                }
+                call.route == "GET /api/v1/connections/person/tmdb:person:947" -> null
+                call.route == "GET /api/v1/series/7" -> {
+                    val hit = switchSeriesHits.incrementAndGet()
+                    if (hit == 1) {
+                        check(switchGate.await(15, TimeUnit.SECONDS))
+                    }
+                    json(SERIES)
+                }
+                else -> null
+            }
+        }
+        // Intercept connection wall via the main dispatcher by capturing local vs full query params.
+        // First prime policy_rev=1 on the client and populate work:71 spine for load_work_season.
+        val initProfiles = profileReads.get()
+        remoteWire("""{"type":"profiles_changed"}""")
+        await("initial policy_rev=1 sync") { profileReads.get() > initProfiles }
+        settle()
+
+        command("""{"cmd":"load_work","media_id":"work:71","work_id":71}""")
+        await("work spine loaded") { engine.series.isNotEmpty() }
+        engine.series.clear()
+        engine.feeds.clear()
+        engine.walls.clear()
+
+        try {
+            // 1. In-flight cachedFetch feed retries on same-viewer policy_rev edit and delivers fresh data.
+            command("""{"cmd":"load_feed","feed":"movies_trending","page":1,"append":false}""")
+            await("feed request in flight") { feedHits.get() == 1 }
+            val readsBeforeFeedBump = profileReads.get()
+            policyRev.set(2)
+            remoteWire("""{"type":"profiles_changed"}""")
+            await("policy_rev=2 synced") { profileReads.get() > readsBeforeFeedBump }
+            settle()
+            feedGate.countDown()
+            await("fresh feed delivered to engine") {
+                engine.feeds.any { it.first.contains("movie:fresh") }
+            }
+            assertTrue(engine.feeds.none { it.first.contains("movie:stale") })
+            assertEquals(2, feedHits.get())
+
+            // 2. Non-cached load_work_season retries on same-viewer policy_rev edit and settles 403 immediately.
+            command("""{"cmd":"load_work_season","media_id":"work:71","season":2}""")
+            await("work season in flight") { workSeasonHits.get() == 1 }
+            val readsBeforeWorkBump = profileReads.get()
+            policyRev.set(3)
+            remoteWire("""{"type":"profiles_changed"}""")
+            await("policy_rev=3 synced") { profileReads.get() > readsBeforeWorkBump }
+            settle()
+            workSeasonGate.countDown()
+            await("work season failure delivered immediately") {
+                engine.series.contains(EnginePayloads.REQUEST_FAILED)
+            }
+            assertTrue(engine.series.none { it.contains("Stale Part") })
+            assertEquals(2, workSeasonHits.get())
+
+            // 3. Non-cached open_connection retries on same-viewer policy_rev edit and delivers fresh wall.
+            room.intercept = { call ->
+                when (call.route) {
+                    "GET /api/v1/profiles" -> {
+                        profileReads.incrementAndGet()
+                        val rows = room.roster.joinToString(",") { (id, name) ->
+                            val rev = if (id == "profile:a") policyRev.get() else 0
+                            """{"id":"$id","name":"$name","avatar":"moon","policy_rev":$rev}"""
+                        }
+                        json("""{"profiles":[$rows],"active_id":"${room.active}","default_id":"household"}""")
+                    }
+                    "GET /api/v1/connections/person/tmdb:person:947" -> {
+                        val hit = wallLocalHits.incrementAndGet()
+                        if (hit == 1) {
+                            check(wallGate.await(15, TimeUnit.SECONDS))
+                            json("""{"role":"scored_by","kind":"person","id":"tmdb:person:947","name":"Hans Zimmer","enriched":false,"total":1,"watched":0,"items":[{"id":"movie:old","kind":"movie","title":"Stale Wall Film"}]}""")
+                        } else {
+                            wallFullHits.incrementAndGet()
+                            json("""{"role":"scored_by","kind":"person","id":"tmdb:person:947","name":"Hans Zimmer","enriched":true,"total":1,"watched":0,"items":[{"id":"movie:new","kind":"movie","title":"Fresh Wall Film"}]}""")
+                        }
+                    }
+                    "GET /api/v1/series/7" -> {
+                        val hit = switchSeriesHits.incrementAndGet()
+                        if (hit == 1) check(switchGate.await(15, TimeUnit.SECONDS))
+                        json(SERIES)
+                    }
+                    else -> null
+                }
+            }
+            command("""{"cmd":"open_connection","kind":"person","id":"tmdb:person:947","role":"scored_by","name":"Hans Zimmer"}""")
+            await("wall local in flight") { wallLocalHits.get() == 1 }
+            val readsBeforeWallBump = profileReads.get()
+            policyRev.set(4)
+            remoteWire("""{"type":"profiles_changed"}""")
+            await("policy_rev=4 synced") { profileReads.get() > readsBeforeWallBump }
+            settle()
+            wallGate.countDown()
+            await("fresh wall delivered to engine") {
+                engine.walls.any { it.toString().contains("Fresh Wall Film") }
+            }
+            assertTrue(engine.walls.none { it.toString().contains("Stale Wall Film") })
+
+            // 4. Switching viewers still retires an in-flight series job without retry or delivery.
+            engine.series.clear()
+            command("""{"cmd":"load_series","tmdb_id":7,"media_id":"series:7"}""")
+            await("series in flight before switch") { switchSeriesHits.get() == 1 }
+            selectProfile("profile:a", "profile:b")
+            awaitViewer("profile:b")
+            engine.series.clear()
+            switchGate.countDown()
+            settle()
+            assertEquals(1, switchSeriesHits.get())
+            assertTrue(engine.series.isEmpty())
+        } finally {
+            feedGate.countDown()
+            workSeasonGate.countDown()
+            wallGate.countDown()
+            switchGate.countDown()
+        }
     }
 
     private companion object {

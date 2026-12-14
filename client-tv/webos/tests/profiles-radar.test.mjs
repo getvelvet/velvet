@@ -2858,3 +2858,133 @@ test("same-viewer policy_rev changes clear warm Home and response caches while p
   assert.deepEqual(cachedAfter.items.map(i => i.id), ["movie:fresh"], "cached feed holds only post-edit data");
   assert.equal(stopped, 0);
 });
+
+test("same-viewer policy_rev edits deliver retried series and search callbacks while viewer switches retire them", async () => {
+  const { start, server, state, el, handleWsEvent, executeCommand, feeds } = shell("profile:kid");
+  let kidRev = 1;
+  let activeId = "profile:kid";
+  const roster = () => response({
+    active_id: activeId,
+    default_id: "profile:kid",
+    active_restricted: activeId === "profile:kid",
+    profiles: [
+      { id: "household", name: "Everyone", policy_rev: 0 },
+      { id: "profile:kid", name: "Robin", is_kids: true, max_maturity: "pg", policy_rev: kidRev },
+    ],
+  });
+
+  const holdSeries7 = Promise.withResolvers();
+  const holdSeries8 = Promise.withResolvers();
+  const holdSearch = Promise.withResolvers();
+  const holdRecall = Promise.withResolvers();
+  const holdSwitchSeries = Promise.withResolvers();
+  let series7Hits = 0;
+  let series8Hits = 0;
+  let searchHits = 0;
+  let recallHits = 0;
+  let switchSeriesHits = 0;
+
+  server.route = req => {
+    if (req.path === "profiles") return roster();
+    if (req.path === "profiles/select") {
+      activeId = req.body.profile_id;
+      return roster();
+    }
+    if (req.path === "series/7") {
+      series7Hits++;
+      if (series7Hits === 1) return holdSeries7.promise;
+      return response({ item: { id: "series:7", title: "Fresh Series 7" }, episodes: [] });
+    }
+    if (req.path === "series/8") {
+      series8Hits++;
+      if (series8Hits === 1) return holdSeries8.promise;
+      return failure(403, { code: "CONTENT_BLOCKED", error: "Not on Robin’s profile." });
+    }
+    if (req.path === "search") {
+      searchHits++;
+      if (searchHits === 1) return holdSearch.promise;
+      return response([{ id: "movie:fresh-search", kind: "movie", title: "Fresh Search Hit" }]);
+    }
+    if (req.path === "recall") {
+      recallHits++;
+      if (recallHits === 1) return holdRecall.promise;
+      return response({ works: [{ id: "movie:fresh-recall", kind: "movie", title: "Fresh Recall Hit" }], entities: [] });
+    }
+    if (req.path === "series/9") {
+      switchSeriesHits++;
+      if (switchSeriesHits === 1) return holdSwitchSeries.promise;
+      return response({ item: { id: "series:9", title: "Should Not Retry" }, episodes: [] });
+    }
+  };
+
+  await start();
+  feeds.length = 0;
+
+  // 1. In-flight load_series during policy_rev bump retries and reaches core.feed(FK.series).
+  executeCommand({ cmd: "load_series", tmdb_id: 7 });
+  await flush();
+  assert.equal(series7Hits, 1);
+  kidRev = 2;
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  holdSeries7.resolve(response({ item: { id: "series:7", title: "Stale Series 7" }, episodes: [] }));
+  await flush();
+  await flush();
+  const series7Feeds = feeds.filter(f => f.kind === ABI.FeedKind.series);
+  assert.equal(series7Hits, 2);
+  assert.ok(series7Feeds.some(f => f.data?.item?.title === "Fresh Series 7"), "retried series must reach Zig core");
+  assert.ok(series7Feeds.every(f => f.data?.item?.title !== "Stale Series 7"), "stale series must never reach Zig core");
+  assert.ok(series7Feeds.every(f => !f.failed));
+
+  // 2. In-flight load_series tightened to 403 CONTENT_BLOCKED settles feedFailed + toast immediately.
+  feeds.length = 0;
+  executeCommand({ cmd: "load_series", tmdb_id: 8 });
+  await flush();
+  assert.equal(series8Hits, 1);
+  kidRev = 3;
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  holdSeries8.resolve(response({ item: { id: "series:8", title: "Stale Series 8" }, episodes: [] }));
+  await flush();
+  await flush();
+  assert.equal(series8Hits, 2);
+  assert.ok(feeds.some(f => f.kind === ABI.FeedKind.series && f.failed === true), "tightened series 403 must call feedFailed immediately");
+  assert.equal(el("toast").textContent, "Not on Robin’s profile.");
+
+  // 3. In-flight search + recall during policy_rev bump retries both and delivers fresh search results.
+  feeds.length = 0;
+  executeCommand({ cmd: "search", query: "dune" });
+  await flush();
+  assert.equal(searchHits, 1);
+  assert.equal(recallHits, 1);
+  kidRev = 4;
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  holdSearch.resolve(response([{ id: "movie:stale-search", kind: "movie", title: "Stale Search Hit" }]));
+  holdRecall.resolve(response({ works: [{ id: "movie:stale-recall", kind: "movie", title: "Stale Recall Hit" }], entities: [] }));
+  await flush();
+  await flush();
+  const homeFeeds = feeds.filter(f => f.kind === ABI.FeedKind.home).map(f => JSON.stringify(f.data));
+  assert.equal(searchHits, 2);
+  assert.equal(recallHits, 2);
+  assert.ok(homeFeeds.some(raw => raw.includes("Fresh Search Hit")), "retried search must reach Zig core");
+  assert.ok(homeFeeds.every(raw => !raw.includes("Stale Search Hit") && !raw.includes("Stale Recall Hit")));
+
+  // 4. Real viewer switch still retires in-flight series without retrying or delivering stale data.
+  feeds.length = 0;
+  executeCommand({ cmd: "load_series", tmdb_id: 9 });
+  await flush();
+  assert.equal(switchSeriesHits, 1);
+  await executeCommand({ cmd: "select_profile", expected_profile_id: "profile:kid", profile_id: "household" });
+  await flush();
+  feeds.length = 0;
+  holdSwitchSeries.resolve(response({ item: { id: "series:9", title: "Stale Pre-Switch" }, episodes: [] }));
+  await flush();
+  await flush();
+  assert.equal(switchSeriesHits, 1, "viewer switch must not retry old viewer's series request");
+  assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.series).length, 0);
+  assert.equal(state.brain.viewer.id, "household");
+});

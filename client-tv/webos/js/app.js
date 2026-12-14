@@ -1059,7 +1059,8 @@
             core.feed(FK.feed, raw, cmd.append ? 1 : 0);
             requestFrame();
           }))
-          .catch(brain.forViewer(function () {
+          .catch(brain.forViewer(function (err) {
+            notifyBlocked(err);
             core.feedFailed(FK.feed);
             requestFrame();
           }));
@@ -4836,13 +4837,10 @@
       if (changed || initial) loading = loadViewer();
       else if (contentPolicyChanged) {
         // Active viewer's parental/source policy changed: advance savedRevision
-        // and drop cached Home/feeds so delayed pre-edit GETs retry instead of
-        // repopulating stale data, while keeping playback and prefs intact.
+        // and drop cached Home/feeds so delayed pre-edit GETs retry and deliver
+        // fresh data instead of stranding in-flight series/search callbacks.
         brain.invalidateSaved();
-        cancelSearch();
         state.lastHomeRaw = "";
-        state.seriesGen += 1;
-        state.workSpines = Object.create(null);
         state.radarHomeStale = false;
         if (persistentViewer(brain.viewer.id)) {
           if (state.policyChanged) {

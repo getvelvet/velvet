@@ -1397,12 +1397,17 @@
     var ctrl = timeoutMs && !o.signal && typeof AbortController !== "undefined" ? new AbortController() : null;
     if (ctrl) fetchOpts.signal = ctrl.signal;
     var savedRevision = this.savedRevision;
+    var isPolicyRead = sameOrigin && fetchOpts.method === "GET" &&
+      /^\/api\/v1\/(home|feed|media|search|recall|series|works|connections)(\/|$)/.test(resolved.pathname);
     var pending = fetch(resolved.href, fetchOpts).then(function (r) {
       if (r.status === 401 && sameOrigin && viewer === self.viewer) {
         self.requireAuth = true;
         self._emitStatus();
       }
       if (!r.ok) {
+        if (r.status === 403 && savedRevision !== self.savedRevision && viewer === self.viewer && isPolicyRead) {
+          return self.requestRaw(path, opts);
+        }
         var err = new Error("HTTP " + r.status);
         err.status = r.status;
         var retryAfter = r.headers && typeof r.headers.get === "function" ? parseRetryAfter(r.headers.get("Retry-After")) : null;
@@ -1418,10 +1423,9 @@
         });
       }
       return r.text().then(function (raw) {
-        // The response can outlive a Saved mutation. Do not let it overwrite
-        // the new state or refill the raw cache with the previous value.
-        if (savedRevision !== self.savedRevision && viewer === self.viewer && sameOrigin &&
-            fetchOpts.method === "GET" && /^\/api\/v1\/(home|feed|media|search|series|works|connections)(\/|$)/.test(resolved.pathname)) {
+        // The response can outlive a Saved mutation or same-viewer policy edit.
+        // Do not let it overwrite the new state or refill the raw cache with the previous value.
+        if (savedRevision !== self.savedRevision && viewer === self.viewer && isPolicyRead) {
           return self.requestRaw(path, opts);
         }
         return raw;
@@ -1664,11 +1668,14 @@
   };
 
   BrainClient.prototype.getWorkSeasonRaw = function (workId, seasonNumber, rootMediaId, partName) {
+    var self = this;
     var index = this._progressRead("detail", workId);
     var wid = Number(workId || 0);
     if (wid <= 0) return Promise.reject(new Error("Invalid work_id"));
     var sn = Number(seasonNumber) > 0 ? Number(seasonNumber) : 1;
+    var revision = this.savedRevision;
     return this._fetchAllWorkUnits(wid, 0).then(this.forViewer(function (allUnits) {
+      if (revision !== self.savedRevision) return self.getWorkSeasonRaw(workId, seasonNumber, rootMediaId, partName);
       var adapted = adaptWorkUnitsToSeason(allUnits, sn, rootMediaId || ("work:" + wid), partName);
       return index(adapted);
     }));
