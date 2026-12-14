@@ -3,8 +3,11 @@ package tv.getvelvet
 import okhttp3.ResponseBody
 import org.json.JSONObject
 import java.io.IOException
+import java.time.Instant
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
-/** Playback errors use the Brain's bounded, human-readable response. */
+/** Playback, parental PIN, and blocked-content errors use the Brain's bounded, human-readable response. */
 internal class BrainHttpFailure private constructor(
     val status: Int,
     val code: String?,
@@ -12,13 +15,29 @@ internal class BrainHttpFailure private constructor(
     val serverMessage: String?,
     fallback: String,
     val profileConflict: String? = null,
+    val attemptsLeft: Int? = null,
+    val retryAfterSecs: Int? = null,
+    val pinLength: Int? = null,
+    val pinError: String? = null,
 ) : IOException(serverMessage ?: fallback) {
+    val isContentBlocked: Boolean
+        get() = status == 403 && code == "CONTENT_BLOCKED"
+
+    fun contentBlockedMessage(): String = serverMessage ?: "Not available on this profile."
+
     companion object {
         private const val MAX_ERROR_BYTES = 4096L
+        private const val MAX_RETRY_AFTER_SECS = 86_400
 
-        fun read(status: Int, path: String, body: ResponseBody?): BrainHttpFailure {
+        fun read(
+            status: Int,
+            path: String,
+            body: ResponseBody?,
+            retryAfterHeader: String? = null,
+        ): BrainHttpFailure {
             val playback = path == "/api/v1/streams/play" || path.startsWith("/api/v1/pins/")
-            val error = if ((playback || status == 409) && body != null) {
+            val structuredStatus = status == 403 || status == 423 || status == 429
+            val error = if ((playback || status == 409 || structuredStatus) && body != null) {
                 runCatching { JSONObject(BoundedBody.text(body, MAX_ERROR_BYTES)) }.getOrNull()
             } else {
                 null
@@ -26,15 +45,48 @@ internal class BrainHttpFailure private constructor(
             val conflict = (error?.opt("error") as? String)?.takeIf {
                 status == 409 && (it == "profile_changed" || it == "playback_active")
             }
-            val detail = error.takeIf { playback && conflict == null }
+            val detail = error.takeIf { (playback || structuredStatus) && conflict == null }
             val code = (detail?.opt("code") as? String)?.takeIf {
                 it.length in 1..64 && it.all { ch -> ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' }
             }
+            val pinError = when (code) {
+                "PIN_REQUIRED" -> "required"
+                "PIN_INVALID" -> "invalid"
+                "PIN_LOCKED" -> "locked"
+                else -> null
+            }
+            val attemptsLeft = detail?.intOrNull("attempts_left")?.takeIf { it >= 0 }
+            val pinLength = detail?.intOrNull("pin_length")?.takeIf { it in 1..12 }
+            val retryAfterSecs = (
+                detail?.intOrNull("retry_after")?.takeIf { it >= 0 }
+                    ?: detail?.intOrNull("retry_after_secs")?.takeIf { it >= 0 }
+                    ?: parseRetryAfter(retryAfterHeader)
+                )?.coerceAtMost(MAX_RETRY_AFTER_SECS)
             return BrainHttpFailure(
-                status, code, cleanText(detail?.opt("hint")), cleanText(detail?.opt("error")),
-                if (playback) "HTTP $status" else "HTTP $status $path",
+                status = status,
+                code = code,
+                hint = cleanText(detail?.opt("hint")),
+                serverMessage = cleanText(detail?.opt("error")),
+                fallback = if (playback) "HTTP $status" else "HTTP $status $path",
                 profileConflict = conflict,
+                attemptsLeft = attemptsLeft,
+                retryAfterSecs = retryAfterSecs,
+                pinLength = pinLength,
+                pinError = pinError,
             )
+        }
+
+        private fun parseRetryAfter(header: String?): Int? {
+            val trimmed = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            trimmed.toLongOrNull()?.let { secs ->
+                if (secs < 0L) return null
+                return secs.coerceAtMost(MAX_RETRY_AFTER_SECS.toLong()).toInt()
+            }
+            return runCatching {
+                val target = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()
+                val delta = target.epochSecond - Instant.now().epochSecond
+                delta.coerceIn(0L, MAX_RETRY_AFTER_SECS.toLong()).toInt()
+            }.getOrNull()
         }
 
         private fun cleanText(value: Any?): String? {

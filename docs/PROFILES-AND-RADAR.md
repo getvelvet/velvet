@@ -28,9 +28,39 @@ history after a restart. If older TVs share an address and send progress
 without any IDs, Brain may skip those updates for up to 12 hours. Updating
 the TV apps lets Brain tell the sessions apart.
 
-Profiles have no PIN, parental controls or access restrictions. Anyone with
-access to the remote can switch viewers. Libraries and provider accounts are
-shared. Optional watch-state sync with Jellyfin or Plex applies to Everyone only.
+Optional watch-state sync with Jellyfin or Plex applies to Everyone only.
+
+### Kids profiles, maturity ceilings and PINs
+
+Any named profile can carry parental controls from **Edit** on the phone remote:
+
+- **Kids profile & maturity ceiling.** Turning on **Kids profile** starts with a
+  **PG / TV-PG** ceiling and keeps unrated titles inside allowed libraries. You
+  can adjust any named profile’s ceiling across Unrestricted, **G / TV-Y / TV-G**,
+  **TV-Y7 (7+)**, **PG / TV-PG**, **PG-13 / TV-14**, and **R / TV-MA**.
+- **Unrated titles & library ratings.** Choose whether unrated titles are
+  allowed everywhere, allowed only inside the profile’s permitted libraries, or
+  hidden altogether. Brain imports maturity ratings from Jellyfin, Plex, and
+  local `.nfo` sidecars alongside catalog metadata so home-hosted titles follow
+  the same ceiling.
+- **Sources & libraries.** Turn off external streaming and catalog search for a
+  viewer, or limit them to selected local folders and media-server libraries.
+- **Guardian PIN & optional profile PINs.** Edit **Everyone** to set a 4–6 digit
+  **Parental PIN (Guardian lock)**. Once set, Brain requires it before leaving a
+  kids or restricted profile, creating, editing, or deleting profiles, changing
+  a TV’s default viewer, or changing Brain settings. Non-kids named profiles can
+  also set an optional 4–6 digit **Profile PIN** required before switching into
+  them.
+
+Brain enforces maturity ceilings, unrated rules, library allow-lists, and PIN
+checks server-side across TV and `/remote` on every shelf, search, title detail,
+source lookup, playback, and Watch Here request. Blocked titles stay out of
+browsing and show a calm notice if opened directly. Repeated wrong PINs trigger
+a timed lockout with a countdown. On the phone remote, unlocking parental
+controls keeps a short-lived session token in memory and `sessionStorage` only
+(never `localStorage`), and **Lock parental controls** revokes it immediately.
+On TV, the on-screen PIN pad accepts both D-pad navigation and numeric remote
+keys without exposing PIN digits in logs or responses.
 
 <details>
 <summary>Upgrading from Tonight’s audience</summary>
@@ -48,6 +78,23 @@ new profile name during import.
 | Earlier remote | Who’s watching? |
 | --- | --- |
 | ![Temporary names saved on the phone](images/viewer-legacy.png) | ![Two profiles and the option to import Robin](images/viewer-import.png) |
+
+</details>
+
+<details>
+<summary>Upgrading from v0.3.0 profiles</summary>
+
+When upgrading a v0.3.0 database (schema `0x5608` to `0x5609`), Brain saves a
+pre-upgrade snapshot of `velvet.db` (and any matching `-wal` file) as
+`<db>.pre-5608` before adding the private PIN table and rating/library columns.
+Existing profiles, watch history, Saved titles, Radar requests, and room
+defaults carry over unchanged with unrestricted defaults and no PINs until you
+turn them on.
+
+Older TV apps that predate the on-screen PIN pad still respect server-side
+maturity ceilings and source rules. If a profile or exit requires a PIN, Brain
+rejects the switch; older TV apps report a generic failure until updated, while
+`/remote` can verify the PIN and switch that TV immediately.
 
 </details>
 

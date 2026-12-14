@@ -678,9 +678,24 @@ class VelvetBrainClient(
                 activateViewer(current.fingerprint, it, connecting = false)
             }.onFailure { error ->
                 pendingRoomPlay.clear()
-                val conflict = (error as? BrainHttpFailure)?.profileConflict
+                val httpError = error as? BrainHttpFailure
+                val conflict = httpError?.profileConflict
                 if (conflict == "profile_changed") return@executeRequest refreshProfiles()
-                listener.onProfiles(ViewerProfiles.failure(confirmStop = conflict == "playback_active"), false)
+                val pinFailure = httpError?.takeIf { it.status == 403 || it.status == 423 || it.status == 429 }
+                val pinError = pinFailure?.pinError ?: when (pinFailure?.status) {
+                    423, 429 -> "locked"
+                    else -> null
+                }
+                listener.onProfiles(
+                    ViewerProfiles.failure(
+                        confirmStop = conflict == "playback_active",
+                        pinError = pinError,
+                        retryAfterSecs = if (pinError != null) pinFailure?.retryAfterSecs else null,
+                        attemptsLeft = if (pinError != null) pinFailure?.attemptsLeft else null,
+                        pinLength = if (pinError != null) pinFailure?.pinLength else null,
+                    ),
+                    false,
+                )
                 // A lost response can still mean the selection took effect. Reconcile, never retry a POST.
                 if (error !is BrainHttpFailure) return@executeRequest refreshProfiles()
             }
@@ -1122,7 +1137,7 @@ class VelvetBrainClient(
             }.build()
             val pageJson = slow.newCall(scope.bind(req)).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    throw BrainHttpFailure.read(resp.code, url.encodedPath, resp.body)
+                    throw BrainHttpFailure.read(resp.code, url.encodedPath, resp.body, resp.header("Retry-After"))
                 }
                 val body = resp.body ?: throw IOException("Empty units response")
                 JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
@@ -1239,7 +1254,7 @@ class VelvetBrainClient(
                     }.build()
                     val nextPage = slow.newCall(scope.bind(nextReq)).execute().use { resp ->
                         if (!resp.isSuccessful) {
-                            throw BrainHttpFailure.read(resp.code, nextUrl.encodedPath, resp.body)
+                            throw BrainHttpFailure.read(resp.code, nextUrl.encodedPath, resp.body, resp.header("Retry-After"))
                         }
                         val body = resp.body ?: throw IOException("Empty units page response")
                         JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
@@ -1703,7 +1718,7 @@ class VelvetBrainClient(
                             if (body == null) "" else BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES)
                         } else {
                             return finish(
-                                Result.failure(BrainHttpFailure.read(it.code, request.url.encodedPath, it.body)),
+                                Result.failure(BrainHttpFailure.read(it.code, request.url.encodedPath, it.body, it.header("Retry-After"))),
                                 networkError = null,
                             )
                         }

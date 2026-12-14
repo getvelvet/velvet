@@ -1874,6 +1874,9 @@ class MainActivity :
                 fallbackSeek.clearHoldAnchor()
             }
             RemoteKey.NEXT, RemoteKey.PREVIOUS -> Unit // routed above
+            RemoteKey.DIGIT_0, RemoteKey.DIGIT_1, RemoteKey.DIGIT_2, RemoteKey.DIGIT_3, RemoteKey.DIGIT_4,
+            RemoteKey.DIGIT_5, RemoteKey.DIGIT_6, RemoteKey.DIGIT_7, RemoteKey.DIGIT_8, RemoteKey.DIGIT_9,
+            -> if (firstDown) key.toDigitAction()?.let { onInput(it) }
         }
         return true
     }
@@ -3052,7 +3055,7 @@ class MainActivity :
                 requestSearchArt(results)
                 if (engine == null) showNotice("${searchResults?.second?.length() ?: 0} results for “$q”")
             }.onFailure {
-                if (paint.shouldNoticeFailure()) showNotice("Search failed: ${it.message}")
+                if (paint.shouldNoticeFailure()) showNotice(contentBlockedNotice(it) ?: "Search failed: ${it.message}")
             }
         }
     }
@@ -3083,7 +3086,7 @@ class MainActivity :
             brain.fetchConnectionWall(command.kind, command.id, command.role, localOnly = false) { full ->
                 if (generation != wallGeneration) return@fetchConnectionWall
                 full.onSuccess(::deliver).onFailure {
-                    if (local.isFailure) showNotice("Could not load ${command.name.ifEmpty { "this wall" }}: ${it.message}")
+                    if (local.isFailure) showNotice(contentBlockedNotice(it) ?: "Could not load ${command.name.ifEmpty { "this wall" }}: ${it.message}")
                 }
             }
         }
@@ -3181,7 +3184,7 @@ class MainActivity :
                     }
                 }.onFailure {
                     engine?.setFeedJson(EnginePayloads.REQUEST_FAILED, command.append)
-                    showNotice("Could not load titles: ${it.message}")
+                    showNotice(contentBlockedNotice(it) ?: "Could not load titles: ${it.message}")
                 }
             }
         }
@@ -3215,7 +3218,7 @@ class MainActivity :
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
             }.onFailure {
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
-                showNotice("Could not load episodes: ${it.message}")
+                showNotice(contentBlockedNotice(it) ?: "Could not load episodes: ${it.message}")
             }
         }
     }
@@ -3240,7 +3243,7 @@ class MainActivity :
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
             }.onFailure {
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
-                showNotice("Could not load season ${command.season}: ${it.message}")
+                showNotice(contentBlockedNotice(it) ?: "Could not load season ${command.season}: ${it.message}")
             }
         }
     }
@@ -3453,7 +3456,7 @@ class MainActivity :
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
                 // Viewer copy stays plain (no HTTP codes or paths); the cause goes to the log.
                 Log.w(TAG, "work detail ${command.mediaId} failed", it)
-                showNotice("Couldn’t load this anime right now")
+                showNotice(contentBlockedNotice(it) ?: "Couldn’t load this anime right now")
             }
         }
     }
@@ -3478,7 +3481,7 @@ class MainActivity :
             }.onFailure {
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
                 Log.w(TAG, "work part ${command.season} of ${command.mediaId} failed", it)
-                showNotice("Couldn’t load this part right now")
+                showNotice(contentBlockedNotice(it) ?: "Couldn’t load this part right now")
             }
         }
     }
@@ -3867,17 +3870,26 @@ class MainActivity :
 
     // ---- Resolve and play -----------------------------------------------------------------
 
+    private fun contentBlockedNotice(error: Throwable): String? =
+        (error as? BrainHttpFailure)?.takeIf { it.isContentBlocked }?.contentBlockedMessage()
+
     private fun withMedia(
         mediaId: String,
         isCurrent: () -> Boolean,
         prefetch: Boolean = false,
         onCall: ((Call?) -> Unit)? = null,
+        onBlocked: ((BrainHttpFailure) -> Unit)? = null,
         then: (JSONObject?) -> Unit,
     ) {
         if (!isCurrent()) return
         MediaIds.lookup(mediaIndex, mediaId)?.let { return then(it) }
         val call = brain.fetchMedia(mediaId, prefetch = prefetch) { result ->
             if (!isCurrent()) return@fetchMedia
+            val blocked = (result.exceptionOrNull() as? BrainHttpFailure)?.takeIf { it.isContentBlocked }
+            if (blocked != null && onBlocked != null) {
+                onBlocked(blocked)
+                return@fetchMedia
+            }
             val body = result.getOrNull()
             // Tolerate a detail response that wraps the MediaItem.
             val item = when {
@@ -3900,12 +3912,12 @@ class MainActivity :
         overVideo: Boolean,
         isCurrent: () -> Boolean,
         done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
-        failed: (String) -> Unit,
+        failed: (Throwable) -> Unit,
         seasonIsSpine: Boolean = false,
         prefetch: Boolean = false,
         onCall: ((Call?) -> Unit)? = null,
     ) {
-        withMedia(mediaId, isCurrent, prefetch = prefetch, onCall = onCall) { item ->
+        withMedia(mediaId, isCurrent, prefetch = prefetch, onCall = onCall, onBlocked = failed) { item ->
             val context = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine)
             resolveContext(
                 context,
@@ -3943,7 +3955,7 @@ class MainActivity :
         overVideo: Boolean,
         isCurrent: () -> Boolean,
         done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
-        failed: (String) -> Unit,
+        failed: (Throwable) -> Unit,
         prefetch: Boolean = false,
         onCall: ((Call?) -> Unit)? = null,
     ) {
@@ -3980,7 +3992,7 @@ class MainActivity :
                     val enriched = context.withResolveResponse(resolved.json)
                     done(resolveId, enriched, resolved)
                 }
-                .onFailure { failed(it.message ?: "unknown error") }
+                .onFailure { failed(it) }
         }
         onCall?.invoke(call)
     }
@@ -4116,11 +4128,11 @@ class MainActivity :
             launchFromResolved(resolveId, freshCtx, resolved, generation, initialStart, streamId, startFromBeginning)
         }
 
-        fun failResolved(reason: String) {
+        fun failResolved(error: Throwable) {
             if (!isCurrent()) return
             finishPendingPlay()
             closeResumePromptOverlay()
-            showNotice("Could not resolve streams: $reason")
+            showNotice(contentBlockedNotice(error) ?: "Could not resolve streams: ${error.message ?: "unknown error"}")
         }
 
         val pre = if (markPreviousEpisodeWatched != null && season != null && episode != null) {
@@ -4145,7 +4157,7 @@ class MainActivity :
         }
 
         fun resolveNormally() {
-            withMedia(mediaId, isCurrent) { item ->
+            withMedia(mediaId, isCurrent, onBlocked = ::failResolved) { item ->
                 if (!resumed) {
                     cancelPending()
                     return@withMedia
@@ -4292,7 +4304,7 @@ class MainActivity :
                 answered(resolved.engineJson)
             }
         }
-        val failed = { reason: String ->
+        val failed = { error: Throwable ->
             sources = null
             val targetMediaId = if (targetingDifferentEpisode) command.mediaId else playing?.mediaId ?: command.mediaId
             val targetTitle = if (targetingDifferentEpisode) null else playing?.pickerTitle
@@ -4307,7 +4319,7 @@ class MainActivity :
                     requestId = command.requestId,
                 ),
             )
-            showNotice("Could not load sources: $reason")
+            showNotice(contentBlockedNotice(error) ?: "Could not load sources: ${error.message ?: "unknown error"}")
         }
 
         if (playing != null && !targetingDifferentEpisode) {
@@ -4373,7 +4385,9 @@ class MainActivity :
                     }.toString())
                 }
             },
-            failed = { unavailable() },
+            failed = { error ->
+                contentBlockedNotice(error)?.let(::showNotice) ?: unavailable()
+            },
         )
     }
 

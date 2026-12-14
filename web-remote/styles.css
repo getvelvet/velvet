@@ -3549,6 +3549,112 @@ button {
 #profile-default, #profile-confirm-heading, #radar-season { overflow-wrap: anywhere; }
 #profile-confirm-message { color: var(--body); line-height: 1.5; overflow-wrap: anywhere; }
 
+/* Parental controls, profile badges, and PIN entry (Nap × Oxblood). */
+.audience-option-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.profile-badge {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--plate);
+  color: var(--accent-text);
+  font: 600 11px/1.3 var(--font-body);
+  letter-spacing: 0.04em;
+}
+.profile-lock-icon { width: 16px; height: 16px; flex: none; color: var(--muted); }
+.parental-lock-btn { min-height: 44px; margin-top: 8px; color: var(--accent-text); text-align: left; }
+.profile-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-top: 1px solid var(--divider);
+  padding-top: 14px;
+}
+.profile-section .rail-heading { margin: 0; }
+.profile-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: var(--control);
+  cursor: pointer;
+}
+.profile-toggle-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; font: 500 14px/1.35 var(--font-body); color: var(--text); }
+.profile-toggle input[type="checkbox"] {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  accent-color: var(--dye-with);
+}
+.profile-library-picker { display: flex; flex-direction: column; gap: 8px; }
+.profile-library-list { display: flex; flex-direction: column; gap: 6px; }
+.profile-library-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--canvas);
+  color: var(--text);
+  font: 400 14px/1.35 var(--font-body);
+  cursor: pointer;
+}
+.profile-library-item input[type="checkbox"] {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  accent-color: var(--dye-with);
+}
+.profile-library-meta { margin-left: auto; color: var(--muted); font: 400 12px/1.2 var(--font-mono); }
+.profile-pin-status { margin: 0; color: var(--body); font: 500 13px/1.4 var(--font-mono); }
+.profile-pin-bar { margin-top: 0; }
+.profile-pin-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--divider);
+  background: var(--control);
+}
+.profile-pin-fields input { font-family: var(--font-mono); letter-spacing: 0.16em; }
+.pin-form { display: flex; flex-direction: column; gap: 14px; }
+.pin-input {
+  width: 100%;
+  min-height: 52px;
+  padding: 0 16px;
+  border-radius: 14px;
+  border: 1px solid var(--divider);
+  background: var(--canvas);
+  color: var(--text);
+  font: 600 22px/1 var(--font-mono);
+  letter-spacing: 0.28em;
+  text-align: center;
+}
+.pin-input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-color: var(--lamp); }
+.pin-keypad { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.pin-key {
+  min-height: 48px;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: var(--control);
+  color: var(--text);
+  font: 500 18px/1 var(--font-mono);
+  transition: transform var(--press) var(--ease-out), background var(--press);
+}
+.pin-key:active { transform: scale(var(--press-sm)); background: var(--dye-against); }
+.pin-key-action { font: 500 14px/1 var(--font-body); color: var(--muted); }
+.pin-error { margin: 0; font-size: 13px; line-height: 1.45; }
+.pin-error[data-tone="warn"] { color: var(--warn); font-family: var(--font-mono); }
+
 .title-radar { border-block: 1px solid var(--divider); }
 .title-radar summary {
   display: flex;

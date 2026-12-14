@@ -60,7 +60,19 @@ enum class DpadAction(val code: Int, val wire: String) {
     MEDIA_NEXT(10, "media_next"),
 
     /** Remote Previous / Skip Backward during playback: chapter restart or previous chapter. */
-    MEDIA_PREV(11, "media_prev");
+    MEDIA_PREV(11, "media_prev"),
+
+    /** Numeric keypad digits for TV PIN entry (match Zig DpadAction.digit_0..digit_9). */
+    DIGIT_0(12, "digit_0"),
+    DIGIT_1(13, "digit_1"),
+    DIGIT_2(14, "digit_2"),
+    DIGIT_3(15, "digit_3"),
+    DIGIT_4(16, "digit_4"),
+    DIGIT_5(17, "digit_5"),
+    DIGIT_6(18, "digit_6"),
+    DIGIT_7(19, "digit_7"),
+    DIGIT_8(20, "digit_8"),
+    DIGIT_9(21, "digit_9");
 
     companion object {
         fun fromWire(value: String?): DpadAction? = entries.firstOrNull { it.wire == value }
@@ -334,12 +346,19 @@ sealed interface EngineCommand {
         val profileId: String,
         val expectedProfileId: String,
         val stopPlayback: Boolean,
+        val pin: String? = null,
     ) : EngineCommand {
         fun requestBody(deviceId: String): JSONObject = JSONObject()
             .put("device_id", deviceId)
             .put("profile_id", profileId)
             .put("expected_profile_id", expectedProfileId)
             .put("stop_playback", stopPlayback)
+            .apply {
+                pin?.takeIf { it.isNotEmpty() }?.let { put("pin", it) }
+            }
+
+        override fun toString(): String =
+            "SelectProfile(profileId=$profileId, expectedProfileId=$expectedProfileId, stopPlayback=$stopPlayback, pin=${if (pin.isNullOrEmpty()) "null" else "<redacted>"})"
     }
 
     data class SetRadar(
@@ -629,11 +648,17 @@ sealed interface EngineCommand {
                 "remove_history" -> o.str("media_id")?.let { RemoveHistory(it) }
                 "mark_watched" -> parseMarkWatched(o)
                 "set_saved" -> parseSetSaved(o)
-                "select_profile" -> SelectProfile(
-                    ViewerScope.id(o.opt("profile_id")) ?: return null,
-                    ViewerScope.id(o.opt("expected_profile_id")) ?: return null,
-                    o.opt("stop_playback") as? Boolean ?: return null,
-                )
+                "select_profile" -> {
+                    val rawPin = if (o.isNull("pin")) null else o.opt("pin")
+                    if (rawPin != null && rawPin !is String) return null
+                    val pin = (rawPin as? String)?.takeIf { it.isNotEmpty() }
+                    SelectProfile(
+                        ViewerScope.id(o.opt("profile_id")) ?: return null,
+                        ViewerScope.id(o.opt("expected_profile_id")) ?: return null,
+                        o.opt("stop_playback") as? Boolean ?: return null,
+                        pin = pin,
+                    )
+                }
                 "set_radar" -> SetRadar(
                     mediaId = o.str("media_id") ?: return null,
                     kind = o.str("kind") ?: return null,
@@ -2694,7 +2719,7 @@ object AutoFallbackPolicy {
         "ADDON_NOT_READY", "ADDON_SOURCE_GONE", "ADDON_STREAM_UNSUPPORTED", "ADDON_P2P_REFUSED",
         "ADDON_PLAYBACK_FAILED",
         -> Effect.ONE_MORE_FROM_PROVIDER
-        "ADDON_PLAYBACK_BUSY", "PIN_CONFLICT" -> Effect.STOP
+        "ADDON_PLAYBACK_BUSY", "PIN_CONFLICT", "CONTENT_BLOCKED" -> Effect.STOP
         else -> Effect.UNCHANGED
     }
 
@@ -2743,6 +2768,7 @@ object AutoFallbackPolicy {
 
     /** The notice shown when a play fails and nothing is left to try. */
     fun failureNotice(code: String?, serverMessage: String?, hint: String?, fallbackMessage: String?): String = when {
+        code == "CONTENT_BLOCKED" -> serverMessage ?: "Not available on this profile."
         code == "TORBOX_MONTHLY_LIMIT" && serverMessage != null -> listOfNotNull(serverMessage, hint).joinToString(" ")
         serverMessage != null -> listOfNotNull("Could not open that source: $serverMessage", hint).joinToString(" ")
         else -> "Could not open that source: ${fallbackMessage ?: "no playable URL"}"

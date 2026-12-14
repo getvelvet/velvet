@@ -125,14 +125,31 @@ internal class ViewerProfiles private constructor(
     private val defaultId: String,
     private val rows: JSONArray,
     val policy: ViewerPolicy?,
+    val parentalPinConfigured: Boolean,
+    val parentalPinLength: Int?,
+    val activeRestricted: Boolean,
 ) {
     fun engineJson(reset: Boolean): String = JSONObject()
         .put("action", "profiles").put("ok", true)
         .put("profiles", rows).put("active_id", activeId).put("default_id", defaultId)
-        .apply { if (reset) put("reset", true) }.toString()
+        .put("parental_pin_configured", parentalPinConfigured)
+        .put("active_restricted", activeRestricted)
+        .apply {
+            if (parentalPinLength != null) put("parental_pin_length", parentalPinLength)
+            if (reset) put("reset", true)
+        }.toString()
 
     companion object {
         private const val MAX_ROWS = 18 // Everyone, 16 saved viewers, Guest
+
+        private fun isSourcePolicyUnrestricted(policy: JSONObject?): Boolean {
+            if (policy == null) return true
+            if (!policy.optBoolean("allow_external_sources", true)) return false
+            if (!policy.optBoolean("allow_catalog_search", true)) return false
+            if (!policy.isNull("allowed_local_libraries")) return false
+            if (!policy.isNull("allowed_adapter_libraries")) return false
+            return true
+        }
 
         fun parse(raw: String): ViewerProfiles {
             val body = JSONObject(raw)
@@ -140,6 +157,13 @@ internal class ViewerProfiles private constructor(
             val active = requireNotNull(ViewerScope.id(body.opt("active_id")))
             val default = requireNotNull(ViewerScope.id(body.opt("default_id")))
             val profiles = body.getJSONArray("profiles")
+            val parentalPinConfigured = body.optBoolean("parental_pin_configured", false)
+            val parentalPinLength = body.intOrNull("parental_pin_length")?.takeIf { it in 1..12 }
+            val explicitActiveRestricted = if (body.has("active_restricted") && !body.isNull("active_restricted")) {
+                body.optBoolean("active_restricted", false)
+            } else {
+                null
+            }
             // Validate the engine's wire limits before admitting a new scope. The shell and
             // renderer must agree on the same active row, even on a malformed response.
             val temporary = active.startsWith("viewer:")
@@ -149,6 +173,7 @@ internal class ViewerProfiles private constructor(
             val ids = mutableSetOf<String>()
             val rows = JSONArray()
             var policy: ViewerPolicy? = null
+            var activeRowRestricted = false
             for (i in 0 until profiles.length()) {
                 val row = profiles.getJSONObject(i)
                 val id = requireNotNull(ViewerScope.id(row.opt("id")))
@@ -161,6 +186,22 @@ internal class ViewerProfiles private constructor(
                 val projected = JSONObject().put("id", id).put("name", name)
                 val color = row.opt("color") as? String
                 if (FeltDye.entries.any { it.wire == color }) projected.put("color", color)
+                val isKids = row.optBoolean("is_kids", false)
+                val pinRequired = row.optBoolean("pin_required", false)
+                val pinLength = row.intOrNull("pin_length")?.takeIf { it in 1..12 }
+                val maxMaturity = row.str("max_maturity")
+                val unratedPolicy = row.str("unrated_policy") ?: "allow"
+                val sourcePolicyUnrestricted = isSourcePolicyUnrestricted(row.optJSONObject("source_policy"))
+                val restricted = row.optBoolean("restricted", false) ||
+                    isKids ||
+                    maxMaturity != null ||
+                    unratedPolicy != "allow" ||
+                    !sourcePolicyUnrestricted
+                if (isKids) projected.put("is_kids", true)
+                if (pinRequired) projected.put("pin_required", true)
+                if (pinLength != null) projected.put("pin_length", pinLength)
+                if (restricted) projected.put("restricted", true)
+                if (id == active) activeRowRestricted = restricted
                 rows.put(projected)
             }
             // A temporary Tonight viewer has no stored profile. Keep its exact id pickable as
@@ -169,14 +210,32 @@ internal class ViewerProfiles private constructor(
                 require(temporary && rows.length() < limit)
                 rows.put(JSONObject().put("id", active).put("name", active.removePrefix("viewer:")))
             }
-            return ViewerProfiles(active, default, rows, policy)
+            return ViewerProfiles(
+                activeId = active,
+                defaultId = default,
+                rows = rows,
+                policy = policy,
+                parentalPinConfigured = parentalPinConfigured,
+                parentalPinLength = parentalPinLength,
+                activeRestricted = explicitActiveRestricted ?: activeRowRestricted,
+            )
         }
 
-        fun failure(confirmStop: Boolean = false, reset: Boolean = false): String =
-            JSONObject().put("action", "profiles").put("ok", false).apply {
-                if (confirmStop) put("confirm_stop", true)
-                if (reset) put("reset", true)
-            }.toString()
+        fun failure(
+            confirmStop: Boolean = false,
+            reset: Boolean = false,
+            pinError: String? = null,
+            retryAfterSecs: Int? = null,
+            attemptsLeft: Int? = null,
+            pinLength: Int? = null,
+        ): String = JSONObject().put("action", "profiles").put("ok", false).apply {
+            if (confirmStop) put("confirm_stop", true)
+            if (reset) put("reset", true)
+            if (!pinError.isNullOrEmpty()) put("pin_error", pinError)
+            if (retryAfterSecs != null && retryAfterSecs >= 0) put("retry_after", retryAfterSecs)
+            if (attemptsLeft != null && attemptsLeft >= 0) put("attempts_left", attemptsLeft)
+            if (pinLength != null && pinLength in 1..12) put("pin_length", pinLength)
+        }.toString()
     }
 }
 

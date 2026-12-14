@@ -79,14 +79,30 @@ class ProtocolTest {
 
     @Test
     fun dpadCodesMatchTheJniContract() {
-        assertEquals((0..11).toList(), DpadAction.entries.map { it.code })
+        assertEquals((0..21).toList(), DpadAction.entries.map { it.code })
         assertEquals(
             listOf(
                 "up", "down", "left", "right", "select", "long_select", "back", "home", "play_pause", "trailer",
                 "media_next", "media_prev",
+                "digit_0", "digit_1", "digit_2", "digit_3", "digit_4",
+                "digit_5", "digit_6", "digit_7", "digit_8", "digit_9",
             ),
             DpadAction.entries.map { it.wire },
         )
+    }
+
+    @Test
+    fun contentBlockedStopsAutoFallbackAndShowsCalmNotice() {
+        assertEquals(
+            "Not available on this profile.",
+            AutoFallbackPolicy.failureNotice("CONTENT_BLOCKED", null, null, "HTTP 403"),
+        )
+        assertEquals(
+            "Blocked by maturity rating.",
+            AutoFallbackPolicy.failureNotice("CONTENT_BLOCKED", "Blocked by maturity rating.", null, "HTTP 403"),
+        )
+        val queue = listOf(JSONObject().put("provider", "local"), JSONObject().put("provider", "rd"))
+        assertEquals(emptyList<JSONObject>(), AutoFallbackPolicy.prune("CONTENT_BLOCKED", queue[0], queue, mutableSetOf()))
     }
 
     @Test

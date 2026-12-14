@@ -5,7 +5,22 @@ import android.view.KeyEvent
 /** Physical Fire TV / Chromecast remote keys, before playback context is applied. */
 enum class RemoteKey {
     UP, DOWN, LEFT, RIGHT, SELECT, MENU, BACK, TRAILER,
-    PLAY_PAUSE, PLAY, PAUSE, STOP, FAST_FORWARD, REWIND, NEXT, PREVIOUS;
+    PLAY_PAUSE, PLAY, PAUSE, STOP, FAST_FORWARD, REWIND, NEXT, PREVIOUS,
+    DIGIT_0, DIGIT_1, DIGIT_2, DIGIT_3, DIGIT_4, DIGIT_5, DIGIT_6, DIGIT_7, DIGIT_8, DIGIT_9;
+
+    fun toDigitAction(): DpadAction? = when (this) {
+        DIGIT_0 -> DpadAction.DIGIT_0
+        DIGIT_1 -> DpadAction.DIGIT_1
+        DIGIT_2 -> DpadAction.DIGIT_2
+        DIGIT_3 -> DpadAction.DIGIT_3
+        DIGIT_4 -> DpadAction.DIGIT_4
+        DIGIT_5 -> DpadAction.DIGIT_5
+        DIGIT_6 -> DpadAction.DIGIT_6
+        DIGIT_7 -> DpadAction.DIGIT_7
+        DIGIT_8 -> DpadAction.DIGIT_8
+        DIGIT_9 -> DpadAction.DIGIT_9
+        else -> null
+    }
 
     companion object {
         fun fromKeyCode(keyCode: Int): RemoteKey? = when (keyCode) {
@@ -41,6 +56,16 @@ enum class RemoteKey {
             KeyEvent.KEYCODE_MEDIA_PREVIOUS,
             KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD,
             -> PREVIOUS
+            KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_NUMPAD_0 -> DIGIT_0
+            KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_NUMPAD_1 -> DIGIT_1
+            KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_NUMPAD_2 -> DIGIT_2
+            KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_NUMPAD_3 -> DIGIT_3
+            KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_NUMPAD_4 -> DIGIT_4
+            KeyEvent.KEYCODE_5, KeyEvent.KEYCODE_NUMPAD_5 -> DIGIT_5
+            KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_NUMPAD_6 -> DIGIT_6
+            KeyEvent.KEYCODE_7, KeyEvent.KEYCODE_NUMPAD_7 -> DIGIT_7
+            KeyEvent.KEYCODE_8, KeyEvent.KEYCODE_NUMPAD_8 -> DIGIT_8
+            KeyEvent.KEYCODE_9, KeyEvent.KEYCODE_NUMPAD_9 -> DIGIT_9
             else -> null
         }
     }

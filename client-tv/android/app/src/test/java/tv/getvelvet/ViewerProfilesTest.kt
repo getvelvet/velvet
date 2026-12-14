@@ -1,6 +1,8 @@
 package tv.getvelvet
 
+import android.view.KeyEvent
 import okhttp3.Request
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -365,5 +367,163 @@ class ViewerProfilesTest {
         guest.adopt(JSONObject("""{"rev":1,"audio_lang":"original"}"""))
         assertEquals(AudioLanguagePref.JA, guest.playback(device).audioLang)
         assertNull(guest.nextPatch())
+    }
+
+    @Test
+    fun digitKeysMapToDigitActionsForTvPinEntry() {
+        val pairs = listOf(
+            Triple(KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_NUMPAD_0, DpadAction.DIGIT_0),
+            Triple(KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_NUMPAD_1, DpadAction.DIGIT_1),
+            Triple(KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_NUMPAD_2, DpadAction.DIGIT_2),
+            Triple(KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_NUMPAD_3, DpadAction.DIGIT_3),
+            Triple(KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_NUMPAD_4, DpadAction.DIGIT_4),
+            Triple(KeyEvent.KEYCODE_5, KeyEvent.KEYCODE_NUMPAD_5, DpadAction.DIGIT_5),
+            Triple(KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_NUMPAD_6, DpadAction.DIGIT_6),
+            Triple(KeyEvent.KEYCODE_7, KeyEvent.KEYCODE_NUMPAD_7, DpadAction.DIGIT_7),
+            Triple(KeyEvent.KEYCODE_8, KeyEvent.KEYCODE_NUMPAD_8, DpadAction.DIGIT_8),
+            Triple(KeyEvent.KEYCODE_9, KeyEvent.KEYCODE_NUMPAD_9, DpadAction.DIGIT_9),
+        )
+        for ((index, triple) in pairs.withIndex()) {
+            val (keyCode, numpadCode, action) = triple
+            assertEquals(12 + index, action.code)
+            assertEquals("digit_$index", action.wire)
+            assertEquals(action, DpadAction.fromWire("digit_$index"))
+            assertEquals(action, RemoteKey.fromKeyCode(keyCode)?.toDigitAction())
+            assertEquals(action, RemoteKey.fromKeyCode(numpadCode)?.toDigitAction())
+        }
+        assertNull(RemoteKey.SELECT.toDigitAction())
+    }
+
+    @Test
+    fun selectProfileHandlesOptionalPinAndRedactsItFromToString() {
+        val withPin = JSONObject("""{"cmd":"select_profile","profile_id":"household","expected_profile_id":"profile:kids","stop_playback":false,"pin":"4829"}""")
+        val parsed = EngineCommand.parse(withPin.toString()) as EngineCommand.SelectProfile
+        assertEquals("4829", parsed.pin)
+        assertEquals("4829", parsed.requestBody("tv-1").getString("pin"))
+        assertFalse("PIN must never leak into toString()", parsed.toString().contains("4829"))
+        assertTrue(parsed.toString().contains("<redacted>"))
+
+        val emptyPin = JSONObject("""{"cmd":"select_profile","profile_id":"household","expected_profile_id":"profile:kids","stop_playback":false,"pin":""}""")
+        val parsedEmpty = EngineCommand.parse(emptyPin.toString()) as EngineCommand.SelectProfile
+        assertNull(parsedEmpty.pin)
+        assertFalse(parsedEmpty.requestBody("tv-1").has("pin"))
+
+        val withoutPin = JSONObject("""{"cmd":"select_profile","profile_id":"household","expected_profile_id":"profile:kids","stop_playback":true}""")
+        val parsedNone = EngineCommand.parse(withoutPin.toString()) as EngineCommand.SelectProfile
+        assertNull(parsedNone.pin)
+        assertFalse(parsedNone.requestBody("tv-1").has("pin"))
+
+        assertNull(EngineCommand.parse(withPin.put("pin", 4829).toString()))
+    }
+
+    @Test
+    fun brainHttpFailureParsesPinErrorsRetryAfterAndContentBlocked() {
+        val required = BrainHttpFailure.read(
+            403,
+            "/api/v1/profiles/select",
+            """{"code":"PIN_REQUIRED","error":"PIN required","pin_length":4,"pin_target":"household"}""".toResponseBody(),
+        )
+        assertEquals("PIN_REQUIRED", required.code)
+        assertEquals("required", required.pinError)
+        assertEquals(4, required.pinLength)
+        assertFalse(required.isContentBlocked)
+
+        val invalid = BrainHttpFailure.read(
+            403,
+            "/api/v1/profiles/select",
+            """{"code":"PIN_INVALID","error":"Incorrect PIN","attempts_left":2}""".toResponseBody(),
+        )
+        assertEquals("PIN_INVALID", invalid.code)
+        assertEquals("invalid", invalid.pinError)
+        assertEquals(2, invalid.attemptsLeft)
+
+        val lockedJson = BrainHttpFailure.read(
+            429,
+            "/api/v1/profiles/select",
+            """{"code":"PIN_LOCKED","error":"Too many attempts","retry_after":45,"attempts_left":0}""".toResponseBody(),
+            retryAfterHeader = "60",
+        )
+        assertEquals("PIN_LOCKED", lockedJson.code)
+        assertEquals("locked", lockedJson.pinError)
+        assertEquals(45, lockedJson.retryAfterSecs)
+        assertEquals(0, lockedJson.attemptsLeft)
+
+        val lockedHeader = BrainHttpFailure.read(
+            423,
+            "/api/v1/profiles/select",
+            """{"code":"PIN_LOCKED","error":"Locked"}""".toResponseBody(),
+            retryAfterHeader = "120",
+        )
+        assertEquals("locked", lockedHeader.pinError)
+        assertEquals(120, lockedHeader.retryAfterSecs)
+
+        val blocked = BrainHttpFailure.read(
+            403,
+            "/api/v1/media/movie:99",
+            """{"code":"CONTENT_BLOCKED","error":"This title is outside this profile’s rating."}""".toResponseBody(),
+        )
+        assertTrue(blocked.isContentBlocked)
+        assertEquals("This title is outside this profile’s rating.", blocked.contentBlockedMessage())
+
+        val blockedDefault = BrainHttpFailure.read(
+            403,
+            "/api/v1/streams/resolve",
+            """{"code":"CONTENT_BLOCKED"}""".toResponseBody(),
+        )
+        assertTrue(blockedDefault.isContentBlocked)
+        assertEquals("Not available on this profile.", blockedDefault.contentBlockedMessage())
+    }
+
+    @Test
+    fun viewerProfilesForwardsParentalMetadataAndPinFailurePayloads() {
+        val raw = JSONObject(
+            """{
+                "active_id":"profile:kids",
+                "default_id":"household",
+                "parental_pin_configured":true,
+                "parental_pin_length":4,
+                "active_restricted":true,
+                "profiles":[
+                    {"id":"household","name":"Everyone","pin_required":true,"pin_length":4},
+                    {"id":"profile:kids","name":"Kids","color":"ochre","is_kids":true,"max_maturity":"pg","unrated_policy":"allow_in_allowed_libraries","source_policy":{"allow_external_sources":false,"allow_catalog_search":false,"allowed_local_libraries":["kids-local"]}},
+                    {"id":"profile:scoped","name":"Scoped","source_policy":{"allow_external_sources":true,"allow_catalog_search":true,"allowed_local_libraries":[]}},
+                    {"id":"guest","name":"Guest"}
+                ]
+            }""",
+        )
+        val parsed = ViewerProfiles.parse(raw.toString())
+        assertTrue(parsed.parentalPinConfigured)
+        assertEquals(4, parsed.parentalPinLength)
+        assertTrue(parsed.activeRestricted)
+        val engine = JSONObject(parsed.engineJson(reset = false))
+        assertTrue(engine.getBoolean("parental_pin_configured"))
+        assertEquals(4, engine.getInt("parental_pin_length"))
+        assertTrue(engine.getBoolean("active_restricted"))
+        val rows = engine.getJSONArray("profiles")
+        val everyone = rows.getJSONObject(0)
+        assertTrue(everyone.getBoolean("pin_required"))
+        assertEquals(4, everyone.getInt("pin_length"))
+        assertFalse(everyone.optBoolean("restricted", false))
+        val kids = rows.getJSONObject(1)
+        assertTrue(kids.getBoolean("is_kids"))
+        assertTrue(kids.getBoolean("restricted"))
+        val scoped = rows.getJSONObject(2)
+        assertFalse(scoped.optBoolean("is_kids", false))
+        assertTrue(scoped.getBoolean("restricted"))
+
+        val failed = JSONObject(
+            ViewerProfiles.failure(
+                pinError = "locked",
+                retryAfterSecs = 90,
+                attemptsLeft = 0,
+                pinLength = 4,
+            ),
+        )
+        assertEquals("profiles", failed.getString("action"))
+        assertFalse(failed.getBoolean("ok"))
+        assertEquals("locked", failed.getString("pin_error"))
+        assertEquals(90, failed.getInt("retry_after"))
+        assertEquals(0, failed.getInt("attempts_left"))
+        assertEquals(4, failed.getInt("pin_length"))
     }
 }
