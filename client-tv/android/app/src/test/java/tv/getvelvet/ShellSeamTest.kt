@@ -4571,6 +4571,57 @@ class ShellSeamTest {
         assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
     }
 
+    @Test
+    fun watchedChangedDuringActivePlaybackUpdatesQueueNextAndEpisodeRowsWithoutReloadOrRestart() {
+        val room = withProfiles(active = "profile:a")
+        series7Reply = {
+            json(
+                """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"Show"},
+                "seasons":[{"season_number":1,"episode_count":2}],"active_season":1,
+                "episodes":[
+                  {"season":1,"episode":1,"title":"Pilot","still_path":"/s1e1.jpg","air_date":"2020-01-01"},
+                  {"season":1,"episode":2,"title":"Twist","still_path":"/s1e2.jpg","air_date":"2020-01-08"}
+                ]}""",
+            )
+        }
+        resolveReply = ::playableResolve
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+        await("active playback with populated queue") {
+            playback.mode == VelvetPlaybackController.Mode.MEDIA &&
+                engine.playbackQueues.lastOrNull()?.optJSONObject("next_episode")?.optInt("episode") == 2
+        }
+        assertEquals(false, engine.playbackQueues.last().getJSONObject("next_episode").getBoolean("watched"))
+        val sessionBefore = playback.session
+        val homeCountBefore = room.log.count { it.route == "GET /api/v1/home" }
+        val queueCountBefore = engine.playbackQueues.size
+
+        // Mismatched viewer must be ignored.
+        remoteWire("""{"type":"watched_changed","viewer_id":"household","media_id":"series:7","kind":"series","scope":"episode","season":1,"episode":2,"watched":true}""")
+        settle()
+        assertEquals(queueCountBefore, engine.playbackQueues.size)
+        assertEquals(false, engine.playbackQueues.last().getJSONObject("next_episode").getBoolean("watched"))
+
+        // Matching viewer marks next episode watched: updates both next_episode and loaded episode row live.
+        remoteWire("""{"type":"watched_changed","viewer_id":"profile:a","media_id":"series:7","kind":"series","scope":"episode","season":1,"episode":2,"watched":true}""")
+        await("next episode marked watched in queue") {
+            engine.playbackQueues.lastOrNull()?.optJSONObject("next_episode")?.optBoolean("watched") == true
+        }
+        val marked = engine.playbackQueues.last()
+        assertEquals(true, marked.getJSONArray("episodes").getJSONObject(1).getJSONObject("progress").getBoolean("watched"))
+        assertEquals(homeCountBefore, room.log.count { it.route == "GET /api/v1/home" })
+        assertTrue(sessionBefore === playback.session)
+
+        // Matching viewer unmarks next episode: flips next_episode.watched back to false and clears episode progress.
+        remoteWire("""{"type":"watched_changed","viewer_id":"profile:a","media_id":"series:7","kind":"series","scope":"episode","season":1,"episode":2,"watched":false}""")
+        await("next episode unmarked in queue") {
+            engine.playbackQueues.lastOrNull()?.optJSONObject("next_episode")?.optBoolean("watched") == false
+        }
+        val unmarked = engine.playbackQueues.last()
+        assertTrue(unmarked.getJSONArray("episodes").getJSONObject(1).isNull("progress"))
+        assertEquals(homeCountBefore, room.log.count { it.route == "GET /api/v1/home" })
+        assertTrue(sessionBefore === playback.session)
+    }
+
     private companion object {
         const val HOME = """{"brain_name":"b","rails":[{"id":"popular","section":"movies","title":"Popular","items":[]}]}"""
         const val SERIES = """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show"},

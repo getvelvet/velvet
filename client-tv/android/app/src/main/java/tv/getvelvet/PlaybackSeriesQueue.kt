@@ -805,6 +805,60 @@ class PlaybackSeriesQueue(
     private fun isPreResolved(mediaId: String, season: Int, episode: Int): Boolean =
         getPreResolved(mediaId, season, episode) != null
 
+    /**
+     * Applies an external `watched_changed` broadcast directly to loaded queue episodes so
+     * Up Next, Post-Episode, and already-loaded Episode Tray rows reflect mark/unmark changes
+     * live during playback without reloading the catalog or restarting playback.
+     */
+    fun applyWatchedChanged(
+        mediaId: String,
+        scope: String?,
+        watched: Boolean,
+        season: Int?,
+        episode: Int?,
+        workId: Long? = null,
+    ): Boolean {
+        val normIncoming = MediaIds.normalize(mediaId)
+        val normSeries = MediaIds.normalize(seriesId)
+        val workSeason = workId?.takeIf { it > 0L }?.let { wid ->
+            seasons.firstOrNull { it.longOrNull("work_id") == wid }?.intOrNull("season_number")
+        }
+        val mediaSeason = seasons.firstOrNull { s ->
+            s.str("media_id")?.let { MediaIds.normalize(it) == normIncoming } == true
+        }?.intOrNull("season_number")
+        val sameTmdb = !isNativeWorkSeries && tmdbId > 0L && MediaRef.parse(mediaId).tmdbId == tmdbId
+        val matchesShow = normIncoming == normSeries ||
+            sameTmdb ||
+            workSeason != null ||
+            mediaSeason != null ||
+            (isNativeWorkSeries && workId != null && workId == initialWorkId)
+        if (!matchesShow) return false
+
+        val targetSeason = if (isNativeWorkSeries) (workSeason ?: mediaSeason ?: season) else season
+        val effectiveScope = scope ?: if (episode != null) "episode" else if (targetSeason != null) "season" else "title"
+        var changed = false
+        for ((sNum, eps) in episodesBySeason) {
+            if (effectiveScope != "title" && (targetSeason == null || sNum != targetSeason)) continue
+            for (ep in eps) {
+                if (effectiveScope == "episode" && (episode == null || ep.optInt("episode", -1) != episode)) continue
+                val wasWatched = isEpisodeWatched(ep)
+                if (watched) {
+                    if (!wasWatched) {
+                        val existing = ep.optJSONObject("progress")
+                        val updated = if (existing != null) JSONObject(existing.toString()) else JSONObject()
+                        updated.put("watched", true).put("percent", 100.0)
+                        ep.put("progress", updated)
+                        changed = true
+                    }
+                } else if (wasWatched) {
+                    ep.remove("progress")
+                    changed = true
+                }
+            }
+        }
+        return changed
+    }
+
     private fun isEpisodeWatched(ep: JSONObject): Boolean {
         val pr = ep.optJSONObject("progress") ?: return false
         return pr.optBoolean("watched", false) || pr.optDouble("percent", 0.0) >= 98.0

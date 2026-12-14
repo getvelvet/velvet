@@ -138,10 +138,10 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
 
         /**
          * Viewer-scoped local fallback key for older profile-aware Brains that omit
-         * `blur_unwatched_episodes`. Returns null for Guest or pre-profiles scopes.
+         * `blur_unwatched_episodes`. Returns null for Guest, temporary `viewer:*`, or pre-profiles scopes.
          */
         fun blurFallbackPrefKey(scope: ViewerScope?): String? {
-            if (scope == null || scope.profileId == null) return null
+            if (scope == null || !scope.hasStoredProfile) return null
             val cacheKey = scope.cacheKey ?: return null
             return "$BLUR_FALLBACK_PREFIX$cacheKey"
         }

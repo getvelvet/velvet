@@ -4002,7 +4002,18 @@ pub const AppState = struct {
                 self.episode_tray.episode_idx = next.episodes.len - 1;
             }
             if (next.ended) {
-                self.preparePostEpisodeFromQueue(&next);
+                const same_post = self.post_episode.active and
+                    self.post_episode.completed_season == next.current_season and
+                    self.post_episode.completed_episode == next.current_episode and
+                    std.mem.eql(u8, self.post_episode.seriesId(), next.series_id);
+                if (same_post) {
+                    self.post_episode.next_watched = if (next.next_episode) |*nxt|
+                        (nxt.watched orelse self.isQueueEpisodeWatched(nxt.season, nxt.episode))
+                    else
+                        false;
+                } else {
+                    self.preparePostEpisodeFromQueue(&next);
+                }
             }
         }
 

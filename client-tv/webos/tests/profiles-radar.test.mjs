@@ -2565,7 +2565,7 @@ test("older profile-aware Brains that omit blur_unwatched_episodes do not revert
   assert.equal(state.playbackPrefs.blur_unwatched_episodes, true);
   assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.settings).at(-1).data.blur_unwatched_episodes, true);
   const stored = JSON.parse(storage.get("velvet_tv_blur_fallback_v1"));
-  assert.equal(stored[sam], true);
+  assert.equal(stored[`brain-one\u0000${sam}`], true);
 });
 
 test("post-episode slate hides and clears stale backdrop art when next slate has no artwork and restores on valid art", async () => {
@@ -2644,8 +2644,10 @@ test("reset_settings clears only the active viewer's older-Brain blur fallback s
       return response({ audio_lang: "original", subtitle_lang: "en", rev: req.method === "POST" ? 4 : 3 });
     }
   };
-  // Pre-seed another profile's fallback entry alongside Sam's.
-  storage.set("velvet_tv_blur_fallback_v1", JSON.stringify({ [sam]: true, household: true }));
+  // Pre-seed another profile's fallback entry alongside Sam's (namespaced by Brain identity).
+  const samKey = `brain-one\u0000${sam}`;
+  const hhKey = "brain-one\u0000household";
+  storage.set("velvet_tv_blur_fallback_v1", JSON.stringify({ [samKey]: true, [hhKey]: true }));
   await start();
   assert.equal(state.playbackPrefs.blur_unwatched_episodes, true);
 
@@ -2653,11 +2655,12 @@ test("reset_settings clears only the active viewer's older-Brain blur fallback s
   await flush();
   assert.equal(state.playbackPrefs.blur_unwatched_episodes, false);
   const storedAfterReset = JSON.parse(storage.get("velvet_tv_blur_fallback_v1"));
-  assert.equal(Object.prototype.hasOwnProperty.call(storedAfterReset, sam), false);
-  assert.equal(storedAfterReset.household, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(storedAfterReset, samKey), false);
+  assert.equal(storedAfterReset[hhKey], true);
 });
 
-test("older-Brain blur fallback handles early toggle before GET, failed GET, explicit server override, and Guest leave", async () => {
+test("older-Brain blur fallback handles early toggle before GET, failed GET, explicit server override, Guest late GET, ephemeral viewer, and Brain switch", async () => {
+  const samKey = `brain-one\u0000${sam}`;
   // 1. Toggle before first GET finishes (older rev-only Brain): stays true and persists fallback.
   const pendingGet = Promise.withResolvers();
   const s1 = shell(sam);
@@ -2671,7 +2674,7 @@ test("older-Brain blur fallback handles early toggle before GET, failed GET, exp
   s1.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
   await flush();
   assert.equal(s1.state.playbackPrefs.blur_unwatched_episodes, true);
-  assert.equal(JSON.parse(s1.storage.get("velvet_tv_blur_fallback_v1"))[sam], true);
+  assert.equal(JSON.parse(s1.storage.get("velvet_tv_blur_fallback_v1"))[samKey], true);
   // Late GET reply from older Brain (rev 1 < 2) cannot revert it.
   pendingGet.resolve(response({ audio_lang: "original", subtitle_lang: "en", rev: 1 }));
   await flush();
@@ -2689,11 +2692,11 @@ test("older-Brain blur fallback handles early toggle before GET, failed GET, exp
   s2.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
   await flush();
   assert.equal(s2.state.playbackPrefs.blur_unwatched_episodes, true);
-  assert.equal(JSON.parse(s2.storage.get("velvet_tv_blur_fallback_v1"))[sam], true);
+  assert.equal(JSON.parse(s2.storage.get("velvet_tv_blur_fallback_v1"))[samKey], true);
 
   // 3. Explicit server value overrides any stale local fallback and clears it.
   const s3 = shell(sam);
-  s3.storage.set("velvet_tv_blur_fallback_v1", JSON.stringify({ [sam]: true }));
+  s3.storage.set("velvet_tv_blur_fallback_v1", JSON.stringify({ [samKey]: true }));
   s3.server.route = req => {
     if (req.path === "playback/prefs") {
       return response({ audio_lang: "original", subtitle_lang: "en", blur_unwatched_episodes: false, rev: 5 });
@@ -2703,21 +2706,62 @@ test("older-Brain blur fallback handles early toggle before GET, failed GET, exp
   assert.equal(s3.state.playbackPrefs.blur_unwatched_episodes, false);
   assert.equal(s3.storage.get("velvet_tv_blur_fallback_v1"), undefined);
 
-  // 4. Guest toggle stays in-memory only and does not leak when leaving Guest.
+  // 4. Guest toggle before a late prefs update stays true in-memory only, never POSTs or persists, and clears on leave.
   const s4 = shell("guest");
   s4.server.route = req => {
     if (req.path === "playback/prefs") {
-      return response({ audio_lang: "original", subtitle_lang: "en", rev: 1 });
+      return response({ audio_lang: "original", subtitle_lang: "en", blur_unwatched_episodes: false, rev: 2 });
     }
   };
   await s4.start();
   s4.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
   await flush();
   assert.equal(s4.state.playbackPrefs.blur_unwatched_episodes, true);
+  // A late broadcast/GET saying blur_unwatched_episodes=false cannot overwrite Guest's in-memory toggle.
+  s4.handleWsEvent({ type: "playback_prefs", viewer_id: "guest", rev: 3, blur_unwatched_episodes: false });
+  assert.equal(s4.state.playbackPrefs.blur_unwatched_episodes, true);
+  assert.equal(s4.requests("playback/prefs").filter(r => r.method === "POST").length, 0);
   assert.equal(s4.storage.get("velvet_tv_blur_fallback_v1"), undefined);
   await s4.executeCommand(select("household", "guest"));
   await flush();
   assert.equal(s4.state.playbackPrefs.blur_unwatched_episodes, false);
+
+  // 5. Temporary viewer:* is ephemeral: never persists fallback or POSTs.
+  const s5 = shell("viewer:pat");
+  s5.server.route = req => {
+    if (req.path === "profiles") {
+      return response({
+        active_id: "viewer:pat",
+        default_id: "household",
+        profiles: [...profiles, { id: "viewer:pat", name: "Pat", avatar: "lamp", color: "blue", source_matching: {} }],
+      });
+    }
+    if (req.path === "playback/prefs") {
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: 1 });
+    }
+  };
+  await s5.start();
+  s5.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(s5.state.playbackPrefs.blur_unwatched_episodes, true);
+  assert.equal(s5.requests("playback/prefs").filter(r => r.method === "POST").length, 0);
+  assert.equal(s5.storage.get("velvet_tv_blur_fallback_v1"), undefined);
+
+  // 6. Two older Brains both using "household" keep separate fallback entries.
+  const s6 = shell("household");
+  s6.server.route = req => {
+    if (req.path === "playback/prefs") {
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: req.method === "POST" ? 2 : 1 });
+    }
+  };
+  await s6.start();
+  s6.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(JSON.parse(s6.storage.get("velvet_tv_blur_fallback_v1"))["brain-one\u0000household"], true);
+  s6.server.id = "brain-two";
+  await s6.connectBrain(address);
+  await flush();
+  assert.equal(s6.state.playbackPrefs.blur_unwatched_episodes, false);
 });
 
 test("renderWall shows watched badge and offsets origin dot beside it without overlap", async () => {
@@ -2759,4 +2803,55 @@ test("applyPosterSize keeps previous valid focus index when refreshing the artwo
   assert.equal(state.gridArt[40].img.src, "http://brain.local/art/40.jpg");
   assert.notEqual(state.gridArt[0].state, 2);
   assert.equal(state.gridArt[0].img.src, undefined);
+});
+
+test("watched_changed during active playback updates playbackQueueCtx Up Next and loaded episode rows without reloading Home or restarting", async () => {
+  const { start, state, player, feeds, requests, el, handleWsEvent, renderPlayback } = shell(sam);
+  await start();
+  await player.start({ mediaId: "series:42", season: 1, episode: 1, playbackId: "pb-1", url: "https://video.test/1" });
+  state.playbackQueueCtx = {
+    active: true,
+    series_id: "series:42",
+    current_season: 1,
+    current_episode: 1,
+    loaded_season: 1,
+    seasons: [{ season_number: 1, name: "Season 1", episode_count: 3 }],
+    episodes: [
+      { season: 1, episode: 1, title: "Pilot", still_path: "/still/1.jpg", progress: { watched: true, percent: 100 } },
+      { season: 1, episode: 2, title: "Twist", still_path: "/still/2.jpg", progress: null },
+    ],
+    next_episode: { season: 1, episode: 2, title: "Twist", still_path: "/still/2.jpg", watched: false },
+  };
+  const homeCountBefore = requests("home").length;
+  const queueFeedsBefore = feeds.filter(f => f.kind === ABI.FeedKind.playback_queue).length;
+
+  // Different viewer or different show must be ignored.
+  handleWsEvent({ type: "watched_changed", viewer_id: "household", media_id: "series:42", scope: "episode", season: 1, episode: 2, watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "series:999", scope: "episode", season: 1, episode: 2, watched: true });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, false);
+  assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.playback_queue).length, queueFeedsBefore);
+
+  // Matching viewer + title + next episode MARK: updates both next_episode and loaded episode row, feeds queue once, no Home reload.
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "tv:42", scope: "episode", season: 1, episode: 2, watched: true });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, true);
+  assert.equal(state.playbackQueueCtx.episodes[1].progress.watched, true);
+  assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.playback_queue).length, queueFeedsBefore + 1);
+  assert.equal(requests("home").length, homeCountBefore);
+  assert.equal(player.active, true);
+
+  // Matching UNMARK: re-blurs both Up Next and already-loaded tray row.
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "series:42", scope: "episode", season: 1, episode: 2, watched: false });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, false);
+  assert.equal(state.playbackQueueCtx.episodes[1].progress, null);
+  assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.playback_queue).length, queueFeedsBefore + 2);
+  assert.equal(requests("home").length, homeCountBefore);
+
+  // Up Next still clears stale src when hidden so no stale frame flashes later.
+  renderPlayback({ blur_unwatched: true, up_next: { season: 1, episode: 2, title: "Twist", still: "/still/2.jpg", watched: false } });
+  assert.match(el("up-next-still").src, /still%2F2\.jpg/);
+  assert.equal(el("up-next-still").classList.contains("spoiler-blur"), true);
+  renderPlayback({ blur_unwatched: true, up_next: { season: 1, episode: 2, title: "Twist", still: "", watched: false } });
+  assert.equal(el("up-next-still").hidden, true);
+  assert.equal(el("up-next-still").getAttribute("src"), null);
+  assert.equal(el("up-next-still").src, undefined);
 });

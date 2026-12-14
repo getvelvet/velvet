@@ -2119,7 +2119,7 @@ pub const VelvetUi = struct {
 
         if (max_scroll - scroll > 2.0) {
             const fade_top = SET_TOP + S.SETTINGS_LIST_HEIGHT - 84.0 + 18.0;
-            const fade_bot = SET_TOP + S.SETTINGS_LIST_HEIGHT;
+            const fade_bot = SET_TOP + SET_H + list_pad_top;
             self.scrim(
                 SET_LIST_X - list_pad_x,
                 fade_top,
@@ -7639,8 +7639,20 @@ test "post-episode slate blurs unwatched next-episode preview still and uses sho
     try std.testing.expect(saw_blurred_preview);
     try std.testing.expect(saw_show_backdrop);
 
-    // When next episode is already watched, preview stays sharp.
-    app.post_episode.next_watched = true;
+    // When next episode is already watched, feeding an updated playback_queue while
+    // post_episode is already open flips next_watched & preview blur live without resetting action/countdown.
+    app.post_episode.action = .episodes;
+    app.post_episode.countdown_secs = 4.25;
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"ended":true,"series_id":"series:77001","show_title":"The Glass Coast",
+        \\"current_season":1,"current_episode":6,"episode_title":"Tide Line",
+        \\"backdrop_path":"/backdrop/show.jpg","current_still_path":"/still/6.jpg",
+        \\"seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":8}],
+        \\"loaded_season":1,"episodes":[],
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"A mystery.","still_path":"/still/7.jpg","watched":true,"runtime_mins":53}}
+    );
+    try std.testing.expect(app.post_episode.action == .episodes);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.25), app.post_episode.countdown_secs, 0.001);
     const cmds2 = ui.layout(&app);
     var saw_sharp_preview = false;
     for (0..@intCast(cmds2.length)) |i| {
@@ -7705,8 +7717,10 @@ test "native settings peekFade hides at max scroll so Reset Settings stays unobs
             if (elem.kind == .scrim_gradient and !elem.payload.scrim_gradient.horizontal and
                 elem.payload.scrim_gradient.color_top[3] == 0.0 and elem.payload.scrim_gradient.color_bottom[3] == 1.0)
             {
-                // Scoped to the settings list column (never full-width 1920 over inspector/footer).
+                // Scoped to the settings list column (never full-width 1920 over inspector/footer)
+                // and extends through list_pad_top (12px) to the clip bottom.
                 try std.testing.expect(cmd.boundingBox.width < 700.0);
+                try std.testing.expect(cmd.boundingBox.y + cmd.boundingBox.height >= 148.0 + S.SETTINGS_LIST_HEIGHT + 12.0);
                 top_fades += 1;
             }
         }

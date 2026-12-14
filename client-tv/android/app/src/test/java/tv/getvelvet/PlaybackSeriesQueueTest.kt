@@ -462,4 +462,33 @@ class PlaybackSeriesQueueTest {
         assertFalse(q.externalSettled)
         assertFalse(q.hasSegmentPrefetch(1, 9))
     }
+
+    @Test
+    fun applyWatchedChangedUpdatesNextEpisodeAndLoadedRowsLiveAcrossMarkAndUnmark() {
+        val q = PlaybackSeriesQueue(showContext(season = 1, episode = 6), tmdbId = 77001L)
+        q.mergeSeries(sampleSeries())
+        assertFalse(q.nextEpisode("2026-11-29")!!.watched)
+
+        // Unrelated show is ignored.
+        assertFalse(q.applyWatchedChanged("series:999", "episode", watched = true, season = 1, episode = 7))
+        assertFalse(q.nextEpisode("2026-11-29")!!.watched)
+
+        // Matching alias (tv:77001) marks next episode watched in both next_episode and loaded episodes array.
+        assertTrue(q.applyWatchedChanged("tv:77001", "episode", watched = true, season = 1, episode = 7))
+        assertTrue(q.nextEpisode("2026-11-29")!!.watched)
+        val markedJson = JSONObject(q.toEngineJson(2800.0, "2026-11-29"))
+        assertTrue(markedJson.getJSONObject("next_episode").getBoolean("watched"))
+        assertTrue(markedJson.getJSONArray("episodes").getJSONObject(1).getJSONObject("progress").getBoolean("watched"))
+
+        // Unmarking flips next_episode.watched back to false and clears episode progress so blur re-applies.
+        assertTrue(q.applyWatchedChanged("series:77001", "episode", watched = false, season = 1, episode = 7))
+        assertFalse(q.nextEpisode("2026-11-29")!!.watched)
+        val unmarkedJson = JSONObject(q.toEngineJson(2800.0, "2026-11-29"))
+        assertFalse(unmarkedJson.getJSONObject("next_episode").getBoolean("watched"))
+        assertTrue(unmarkedJson.getJSONArray("episodes").getJSONObject(1).isNull("progress"))
+
+        // Season scope marks all episodes in season 1.
+        assertTrue(q.applyWatchedChanged("series:77001", "season", watched = true, season = 1, episode = null))
+        assertTrue(q.nextEpisode("2026-11-29")!!.watched)
+    }
 }

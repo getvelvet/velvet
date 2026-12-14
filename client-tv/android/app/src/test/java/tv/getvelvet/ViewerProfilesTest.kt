@@ -370,14 +370,19 @@ class ViewerProfilesTest {
     @Test
     fun blurFallbackKeyScopesPerProfileAndExcludesGuestAndLegacyScopes() {
         val a = ViewerScope("http://brain.local:8080", "fp-1", "tv-1", "profile:a")
-        val household = ViewerScope("http://brain.local:8080", "fp-1", "tv-1", ViewerScope.HOUSEHOLD)
+        val household1 = ViewerScope("http://brain.local:8080", "fp-1", "tv-1", ViewerScope.HOUSEHOLD)
+        val household2 = ViewerScope("http://other.local:8080", "fp-2", "tv-1", ViewerScope.HOUSEHOLD)
         val guest = ViewerScope("http://brain.local:8080", "fp-1", "tv-1", "guest")
+        val tempViewer = ViewerScope("http://brain.local:8080", "fp-1", "tv-1", "viewer:pat")
         val legacy = ViewerScope("http://brain.local:8080", "fp-1", "tv-1", null)
 
         val keyA = requireNotNull(ViewerPlaybackPrefs.blurFallbackPrefKey(a))
-        val keyHousehold = requireNotNull(ViewerPlaybackPrefs.blurFallbackPrefKey(household))
-        assertNotEquals(keyA, keyHousehold)
+        val keyHousehold1 = requireNotNull(ViewerPlaybackPrefs.blurFallbackPrefKey(household1))
+        val keyHousehold2 = requireNotNull(ViewerPlaybackPrefs.blurFallbackPrefKey(household2))
+        assertNotEquals(keyA, keyHousehold1)
+        assertNotEquals(keyHousehold1, keyHousehold2)
         assertNull(ViewerPlaybackPrefs.blurFallbackPrefKey(guest))
+        assertNull(ViewerPlaybackPrefs.blurFallbackPrefKey(tempViewer))
         assertNull(ViewerPlaybackPrefs.blurFallbackPrefKey(legacy))
 
         // Rev-only older-Brain reply preserves patched blur_unwatched_episodes even if edited before initial GET.

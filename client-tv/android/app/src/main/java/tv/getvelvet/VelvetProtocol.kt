@@ -766,6 +766,8 @@ sealed interface RemoteCommand {
         val workId: Long?,
         override val viewerId: String? = null,
         val watched: Boolean? = null,
+        val season: Int? = null,
+        val episode: Int? = null,
     ) : Scoped
     data class SearchText(val query: String, override val viewerId: String? = null) : RemoteCommand
     data class HistoryRemoved(val mediaId: String, override val viewerId: String? = null) : Scoped
@@ -860,6 +862,8 @@ sealed interface RemoteCommand {
                     workId = o.longOrNull("work_id")?.takeIf { it > 0L },
                     viewerId = viewer,
                     watched = if (o.opt("watched") is Boolean) o.getBoolean("watched") else null,
+                    season = o.intOrNull("season"),
+                    episode = o.intOrNull("episode"),
                 )
             }
             if (o.str("target_device_id") != deviceId) return null

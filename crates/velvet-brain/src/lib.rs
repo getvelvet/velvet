@@ -263,7 +263,7 @@ pub struct BrainState {
     pub(crate) trakt_account_write: tokio::sync::Mutex<()>,
     /// Serializes Trakt OAuth refresh rotations so concurrent callers never
     /// double-spend a rotating refresh token or undo a concurrent sign-out.
-    pub(crate) trakt_refresh_lock: tokio::sync::Mutex<()>,
+    pub(crate) trakt_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     /// Backoff timestamp for background Trakt account warming so repeated
     /// status checks during upstream outages do not hammer Trakt.
     pub(crate) trakt_warm_last_attempt: Mutex<Option<Instant>>,
@@ -719,7 +719,7 @@ impl BrainState {
             trakt_ratings: trakt_ratings::TraktRatings::default(),
             trakt_account: RwLock::new(trakt_account),
             trakt_account_write: tokio::sync::Mutex::new(()),
-            trakt_refresh_lock: tokio::sync::Mutex::new(()),
+            trakt_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             trakt_warm_last_attempt: Mutex::new(None),
             setup_tokens: setup::SetupTokens::default(),
             device_auth: setup::DeviceAuth::default(),

@@ -248,7 +248,7 @@ impl BrainState {
         self: &Arc<Self>,
         force_if_token: Option<&str>,
     ) -> Option<(String, String)> {
-        let _refresh_guard = self.trakt_refresh_lock.lock().await;
+        let refresh_guard = self.trakt_refresh_lock.clone().lock_owned().await;
         let (client_id, access_token, refresh_token, client_secret, expires_at) = {
             let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
             let client_id = secret_for_slot("trakt", &secrets)?.to_owned();
@@ -282,89 +282,108 @@ impl BrainState {
             return Some((client_id, access_token));
         };
         let prev_account = self.cached_trakt_account();
-        let request = self
-            .provider_http
-            .post(format!("{}/token", self.device_auth.trakt))
-            .json(&json!({
-                "refresh_token": refresh_token,
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "redirect_uri": TRAKT_REFRESH_REDIRECT_URI,
-                "grant_type": "refresh_token",
-            }));
-        let Ok((status, data)) = request_json::<AccessToken>(request).await else {
-            return Some((client_id, access_token));
-        };
-        if !status.is_success() {
-            return Some((client_id, access_token));
-        }
-        let Ok(token) = authorized_token(data, None, None) else {
-            return Some((client_id, access_token));
-        };
-        let new_access = token.access_token.clone();
-        let new_refresh = token.refresh_token.clone();
-        let new_expires = token
-            .expires_at
-            .clone()
-            .unwrap_or_else(|| (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339());
-        let expected_cid = client_id.clone();
-        let expected_access = access_token.clone();
-        let new_access_for_write = new_access.clone();
-        let state_for_write = self.clone();
-        // Atomic metadata-only rotation: skips disk write and cache flush on
-        // concurrent sign-out/account change, and avoids flushing unrelated
-        // playback/resolve/seasons/Radar caches on routine token refresh.
-        let rotate_result = tokio::task::spawn_blocking(move || {
-            state_for_write.try_change_secrets(
-                true,
-                true,
-                |secrets| {
-                    secret_for_slot("trakt", secrets) == Some(expected_cid.as_str())
-                        && secret_for_slot("trakt_access_token", secrets)
-                            == Some(expected_access.as_str())
-                },
-                |secrets| {
-                    secrets
-                        .extra_slots
-                        .insert("trakt_access_token".into(), new_access_for_write.clone());
-                    if let Some(ref next_refresh) = new_refresh {
+        let state = self.clone();
+        // Run the actual OAuth rotation + commit in a detached task that owns
+        // `refresh_guard` through persistence: dropping the waiter (e.g. doctor's
+        // 7s budget or a cancelled HTTP validate request) never discards a rotated
+        // refresh token mid-flight or releases the lock early for a duplicate POST.
+        let handle = tokio::spawn(async move {
+            let _refresh_guard = refresh_guard;
+            let request = state
+                .provider_http
+                .post(format!("{}/token", state.device_auth.trakt))
+                .json(&json!({
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "redirect_uri": TRAKT_REFRESH_REDIRECT_URI,
+                    "grant_type": "refresh_token",
+                }));
+            let Ok((status, data)) = request_json::<AccessToken>(request).await else {
+                return Some((client_id, access_token));
+            };
+            if !status.is_success() {
+                return Some((client_id, access_token));
+            }
+            let Ok(token) = authorized_token(data, None, None) else {
+                return Some((client_id, access_token));
+            };
+            let new_access = token.access_token.clone();
+            let new_refresh = token.refresh_token.clone();
+            let new_expires = token
+                .expires_at
+                .clone()
+                .unwrap_or_else(|| (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339());
+            let expected_cid = client_id.clone();
+            let expected_access = access_token.clone();
+            let new_access_for_write = new_access.clone();
+            let state_for_write = state.clone();
+            // Atomic metadata-only rotation: skips disk write and cache flush on
+            // concurrent sign-out/account change, and avoids flushing unrelated
+            // playback/resolve/seasons/Radar caches on routine token refresh.
+            let rotate_result = tokio::task::spawn_blocking(move || {
+                state_for_write.try_change_secrets(
+                    true,
+                    true,
+                    |secrets| {
+                        secret_for_slot("trakt", secrets) == Some(expected_cid.as_str())
+                            && secret_for_slot("trakt_access_token", secrets)
+                                == Some(expected_access.as_str())
+                    },
+                    |secrets| {
                         secrets
                             .extra_slots
-                            .insert("trakt_refresh_token".into(), next_refresh.clone());
+                            .insert("trakt_access_token".into(), new_access_for_write.clone());
+                        if let Some(ref next_refresh) = new_refresh {
+                            secrets
+                                .extra_slots
+                                .insert("trakt_refresh_token".into(), next_refresh.clone());
+                        }
+                        secrets
+                            .extra_slots
+                            .insert("trakt_expires_at".into(), new_expires.clone());
+                        Ok(())
+                    },
+                    || {},
+                )
+            })
+            .await;
+            match rotate_result {
+                Ok(Ok(true)) => {
+                    // Persist cached account metadata under the rotated session fingerprint.
+                    if let Some(acct) = prev_account {
+                        let new_fp = trakt_session_fingerprint(&client_id, &new_access);
+                        state
+                            .set_trakt_account_for_session(Some(&new_fp), Some(acct))
+                            .await;
                     }
-                    secrets
-                        .extra_slots
-                        .insert("trakt_expires_at".into(), new_expires.clone());
-                    Ok(())
-                },
-                || {},
-            )
-        })
-        .await;
-        match rotate_result {
-            Ok(Ok(true)) => {
-                // Persist cached account metadata under the rotated session fingerprint.
-                if let Some(acct) = prev_account {
-                    let new_fp = trakt_session_fingerprint(&client_id, &new_access);
-                    self.set_trakt_account_for_session(Some(&new_fp), Some(acct))
-                        .await;
+                    Some((client_id, new_access))
                 }
-                Some((client_id, new_access))
+                Ok(Ok(false)) => {
+                    // Account changed or signed out concurrently; return whatever is currently active.
+                    let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
+                    let cur_cid = secret_for_slot("trakt", &secrets)?.to_owned();
+                    let cur_tok = secret_for_slot("trakt_access_token", &secrets)?.to_owned();
+                    Some((cur_cid, cur_tok))
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "could not persist rotated Trakt token");
+                    Some((client_id, access_token))
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Trakt token rotation task failed");
+                    Some((client_id, access_token))
+                }
             }
-            Ok(Ok(false)) => {
-                // Account changed or signed out concurrently; return whatever is currently active.
+        });
+        match handle.await {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::warn!(error = %err, "Trakt token rotation join failed");
                 let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
                 let cur_cid = secret_for_slot("trakt", &secrets)?.to_owned();
                 let cur_tok = secret_for_slot("trakt_access_token", &secrets)?.to_owned();
                 Some((cur_cid, cur_tok))
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "could not persist rotated Trakt token");
-                Some((client_id, access_token))
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "Trakt token rotation task failed");
-                Some((client_id, access_token))
             }
         }
     }
@@ -2184,6 +2203,120 @@ mod tests {
         .expect("startup refresher should rotate an already-expired Trakt token before sleeping");
 
         handle.abort();
+        server.abort();
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trakt_refresh_commits_once_even_when_waiter_drops_after_request_starts() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let entered_srv = entered.clone();
+        let release_srv = release.clone();
+        let hits_srv = hits.clone();
+
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/token",
+            post(move || {
+                let entered_srv = entered_srv.clone();
+                let release_srv = release_srv.clone();
+                let hits_srv = hits_srv.clone();
+                async move {
+                    hits_srv.fetch_add(1, Ordering::Relaxed);
+                    entered_srv.notify_one();
+                    release_srv.notified().await;
+                    Json(json!({
+                        "access_token": "trakt-rotated-detached",
+                        "refresh_token": "trakt-refresh-detached",
+                        "expires_in": 86400
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let dir =
+            std::env::temp_dir().join(format!("velvet-trakt-detach-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let mut secrets = SecretConfig {
+            trakt_client_id: Some("trakt-app-id".into()),
+            ..Default::default()
+        };
+        secrets
+            .extra_slots
+            .insert("trakt_client_secret".into(), "trakt-app-secret".into());
+        secrets
+            .extra_slots
+            .insert("trakt_access_token".into(), "trakt-access-initial".into());
+        secrets
+            .extra_slots
+            .insert("trakt_refresh_token".into(), "trakt-refresh-initial".into());
+        secrets.extra_slots.insert(
+            "trakt_expires_at".into(),
+            (chrono::Utc::now() + chrono::Duration::hours(12)).to_rfc3339(),
+        );
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain.device_auth.trakt = format!("{base}/oauth");
+        let brain = Arc::new(brain);
+
+        let prov_gen_before = brain.plugins.provider_generation();
+        let cred_gen_before = brain.plugins.credential_generation();
+
+        // Waiter 1 triggers a forced 401 rotation, then is cancelled/dropped mid-POST
+        // (matching doctor's 7s timeout or a dropped validate HTTP request).
+        let b1 = brain.clone();
+        let waiter1 = tokio::spawn(async move {
+            b1.refresh_trakt_token_if_needed(Some("trakt-access-initial"))
+                .await
+        });
+        entered.notified().await;
+        waiter1.abort();
+        let _ = waiter1.await;
+
+        // Waiter 2 arrives while the detached rotation still owns the lock; it must wait
+        // for the in-flight commit and return the committed token without a second POST.
+        let b2 = brain.clone();
+        let waiter2 = tokio::spawn(async move {
+            b2.refresh_trakt_token_if_needed(Some("trakt-access-initial"))
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "second waiter must not start a duplicate rotation while lock is owned"
+        );
+
+        release.notify_one();
+        let (cid, tok) = tokio::time::timeout(Duration::from_secs(3), waiter2)
+            .await
+            .expect("detached rotation should finish and release lock")
+            .unwrap()
+            .expect("rotated credentials should be returned");
+        assert_eq!(cid, "trakt-app-id");
+        assert_eq!(tok, "trakt-rotated-detached");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(brain.plugins.provider_generation(), prov_gen_before);
+        assert_eq!(brain.plugins.credential_generation(), cred_gen_before);
+        {
+            let secrets = brain.secrets.read().unwrap();
+            assert_eq!(
+                secret_for_slot("trakt_access_token", &secrets),
+                Some("trakt-rotated-detached")
+            );
+            assert_eq!(
+                secret_for_slot("trakt_refresh_token", &secrets),
+                Some("trakt-refresh-detached")
+            );
+        }
+
         server.abort();
         drop(brain);
         std::fs::remove_dir_all(dir).unwrap();

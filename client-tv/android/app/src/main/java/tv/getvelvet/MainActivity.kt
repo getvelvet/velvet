@@ -3012,6 +3012,21 @@ class MainActivity :
             }
         }
         val snapshot = playback.snapshot()
+        if (event.watched != null) {
+            playbackQueue?.let { queue ->
+                if (queue.applyWatchedChanged(
+                        mediaId = event.mediaId,
+                        scope = event.scope,
+                        watched = event.watched,
+                        season = event.season,
+                        episode = event.episode,
+                        workId = event.workId,
+                    )
+                ) {
+                    pushPlaybackQueueJson(queue, snapshot.durationSecs)
+                }
+            }
+        }
         if (snapshot.mode == VelvetPlaybackController.Mode.MEDIA) return
         brain.refreshHome()
         val shown = shownSeries ?: return
