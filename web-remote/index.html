@@ -1326,25 +1326,31 @@
         <div class="token-gate-head">
           <h3 id="token-gate-heading">Unlock Brain settings</h3>
         </div>
-        <p class="token-gate-explain">Your Velvet Brain locks account keys, stream sources, and library folders so anyone else on Wi-Fi can’t change them. Everyday subtitle and playback preferences stay unlocked.</p>
-        <p class="field-error" id="setup-token-error" role="alert" hidden></p>
-        <p class="pair-hint" id="setup-token-hint">On your Brain computer, run <code class="mono-inline">velvet-brain setup-url</code> and open the link on this phone — or paste the full link or 64-character token below. Tokens stay valid for 15 minutes and lock when you close this tab.</p>
-        <form class="secret-form" id="setup-token-form" novalidate>
-          <label class="sr-only" for="setup-token-input">Setup link or token</label>
-          <input
-            id="setup-token-input"
-            name="setup_token"
-            class="secret-input"
-            type="password"
-            autocomplete="off"
-            autocapitalize="off"
-            autocorrect="off"
-            spellcheck="false"
-            placeholder="Paste setup link or token"
-            aria-describedby="setup-token-hint setup-token-error"
-          >
-          <button type="submit" class="btn-primary" id="setup-token-submit">Unlock</button>
-        </form>
+        <div class="token-gate-parental" id="setup-parental-gate" hidden>
+          <p class="pair-hint" id="setup-parental-hint">Enter the Guardian PIN to view and change Brain settings.</p>
+          <button type="button" class="btn-primary" id="setup-parental-unlock">Unlock with Guardian PIN</button>
+        </div>
+        <div class="token-gate-setup" id="setup-token-section">
+          <p class="token-gate-explain">Your Velvet Brain locks account keys, stream sources, and library folders so anyone else on Wi-Fi can’t change them. Everyday subtitle and playback preferences stay unlocked.</p>
+          <p class="field-error" id="setup-token-error" role="alert" hidden></p>
+          <p class="pair-hint" id="setup-token-hint">On your Brain computer, run <code class="mono-inline">velvet-brain setup-url</code> and open the link on this phone — or paste the full link or 64-character token below. Tokens stay valid for 15 minutes and lock when you close this tab.</p>
+          <form class="secret-form" id="setup-token-form" novalidate>
+            <label class="sr-only" for="setup-token-input">Setup link or token</label>
+            <input
+              id="setup-token-input"
+              name="setup_token"
+              class="secret-input"
+              type="password"
+              autocomplete="off"
+              autocapitalize="off"
+              autocorrect="off"
+              spellcheck="false"
+              placeholder="Paste setup link or token"
+              aria-describedby="setup-token-hint setup-token-error"
+            >
+            <button type="submit" class="btn-primary" id="setup-token-submit">Unlock</button>
+          </form>
+        </div>
         <p class="token-gate-foot" id="setup-token-gate-foot">Pairing this browser instead? <button type="button" class="text-button compact-link" id="setup-open-pairing">Use 6-digit Phone Pairing</button></p>
       </section>
 

@@ -684,6 +684,7 @@
 
   /** Parental unlock token is kept strictly in memory + sessionStorage, never localStorage. */
   let parentalToken = readSession("velvet.parental_token");
+  let setupParentalLocked = null;
 
   function renderParentalLockControls() {
     const unlocked = Boolean(parentalToken);
@@ -697,12 +698,14 @@
     const clean = typeof token === "string" ? token.trim() : "";
     if (clean) {
       parentalToken = clean;
+      setupParentalLocked = null;
       writeSession("velvet.parental_token", clean);
     } else {
       parentalToken = null;
       clearSession("velvet.parental_token");
     }
     renderParentalLockControls();
+    if ($("setup-token-gate")) updateTokenGate();
     if ($("audience-sheet")?.open && profiles.list) {
       audienceRendered = "";
       renderProfileList(activeDevice());
@@ -904,8 +907,8 @@
   // Only attach a viewer to personal Brain routes. Setup, artwork, provider URLs
   // and an already-issued Watch Here lease must never inherit a new room.
   const PERSONAL_PATH = /^\/api\/v1\/(?:home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
-  const PARENTAL_TOKEN_PATH = /^\/api\/v1\/(?:profiles|setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/]+\/audience(?:\/|\?|$)/;
-  const SETUP_PIN_RETRY_PATH = /^\/api\/v1\/(?:setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)/;
+  const PARENTAL_TOKEN_PATH = /^\/api\/v1\/(?:profiles|setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/(?:audience|profile))?(?:\?|$)/;
+  const SETUP_PIN_RETRY_PATH = /^\/api\/v1\/(?:setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/profile)?(?:\?|$)/;
 
   function parseRetryAfterSecs(data, headers) {
     if (Number.isInteger(data?.retry_after) && data.retry_after >= 0) return data.retry_after;
@@ -927,7 +930,7 @@
     }
   }
 
-  async function apiJson(path, { method = "GET", body, signal, timeoutMs = 15000, includeSetupToken = true, picker = false, planViewer, _pinRetried = false } = {}) {
+  async function apiJson(path, { method = "GET", body, signal, timeoutMs = 15000, includeSetupToken = true, picker = false, planViewer, parentalTokenOverride = null, _pinRetried = false } = {}) {
     const timeout = AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : null;
     const signals = [signal, timeout].filter(Boolean);
     const combined = signals.length > 1 && AbortSignal.any ? AbortSignal.any(signals) : signals[0];
@@ -939,7 +942,8 @@
     const plan = /^\/api\/v1\/plans(?:\/[^/]+\/commit)?$/.test(path);
     if (plan) addViewerHeaders(extra, planViewer);
     if (scoped || (managing && method !== "GET") || path === "/api/v1/watch") addViewerHeaders(extra);
-    if (parentalToken && PARENTAL_TOKEN_PATH.test(path)) extra["X-Velvet-Parental-Token"] = parentalToken;
+    const effectiveParentalToken = parentalTokenOverride || parentalToken;
+    if (effectiveParentalToken && PARENTAL_TOKEN_PATH.test(path)) extra["X-Velvet-Parental-Token"] = effectiveParentalToken;
     const headers = includeSetupToken ? setupHeaders(extra) : authHeaders({ Accept: "application/json", ...extra });
     const sentToken = headers.Authorization ? authToken : null;
     const sentParentalToken = headers["X-Velvet-Parental-Token"] || null;
@@ -980,11 +984,23 @@
       err.pinLength = Number.isInteger(data?.pin_length) ? data.pin_length : null;
       err.pinTarget = typeof data?.pin_target === "string" ? data.pin_target : null;
       if (response.status === 403 && err.code === "PIN_REQUIRED") {
-        if (sentParentalToken && sentParentalToken === parentalToken) setParentalToken(null);
+        if (sentParentalToken && sentParentalToken === parentalToken && (!err.pinTarget || err.pinTarget === "household")) {
+          setParentalToken(null);
+        }
         if (!_pinRetried && method !== "GET" && SETUP_PIN_RETRY_PATH.test(path)) {
           const unlocked = await requestParentalUnlock(err, "Enter the Guardian PIN to change Brain settings.");
           if (unlocked) {
-            return apiJson(path, { method, body, signal, timeoutMs, includeSetupToken, picker, planViewer, _pinRetried: true });
+            return apiJson(path, {
+              method,
+              body,
+              signal,
+              timeoutMs,
+              includeSetupToken,
+              picker,
+              planViewer,
+              parentalTokenOverride: unlocked.scope === "household" ? null : unlocked.token,
+              _pinRetried: true,
+            });
           }
         }
       }
@@ -7936,6 +7952,14 @@
     return err.code === "SETUP_TOKEN_REQUIRED" || err.code === "SETUP_TOKEN_INVALID";
   }
 
+  function isParentalPinRequiredError(err) {
+    return Boolean(err && err.status === 403 && err.code === "PIN_REQUIRED");
+  }
+
+  function setupNeedsParentalPin() {
+    return !parentalToken && Boolean(setupParentalLocked || profiles.list?.parental_pin_configured);
+  }
+
   function isUnsupportedError(err) {
     return Boolean(err && (err.status === 404 || err.status === 405 || err.status === 501));
   }
@@ -8050,8 +8074,15 @@
     const unlocked = setupSessionUnlocked();
     const locked = Boolean(setupStatus?.setup_token_required && !unlocked);
     const needsToken = activeSetupTab !== "prefs" && Boolean(setupTokenPromptReason || locked);
-    gate.hidden = !needsToken;
+    const needsParental = activeSetupTab !== "prefs" && setupNeedsParentalPin();
+    gate.hidden = !(needsToken || needsParental);
+    const parentalGate = $("setup-parental-gate");
+    if (parentalGate) parentalGate.hidden = !needsParental;
+    const tokenSection = $("setup-token-section");
+    if (tokenSection) tokenSection.hidden = !needsToken;
     updateSetupPairingNotice();
+    const gateFoot = $("setup-token-gate-foot");
+    if (gateFoot && !needsToken) gateFoot.hidden = true;
     const errNode = $("setup-token-error");
     const hintNode = $("setup-token-hint");
     const clearBtn = $("setup-token-clear");
@@ -8103,8 +8134,34 @@
   function scrollSetupGateIntoView() {
     const body = $("setup-sheet-body");
     if (body) body.scrollTop = 0;
-    const input = $("setup-token-input");
-    input?.focus?.({ preventScroll: false });
+    const target = !$("setup-token-section")?.hidden ? $("setup-token-input") : $("setup-parental-unlock");
+    target?.focus?.({ preventScroll: false });
+  }
+
+  async function unlockSetupWithParentalPin(err = null) {
+    const btn = $("setup-parental-unlock");
+    if (btn) btn.disabled = true;
+    try {
+      const pinErr = err || setupParentalLocked || {
+        pinLength: profiles.list?.parental_pin_length || null,
+        pinTarget: "household",
+      };
+      const unlocked = await requestParentalUnlock(pinErr, "Enter the Guardian PIN to view and change Brain settings.");
+      if (unlocked) {
+        setupParentalLocked = null;
+        updateTokenGate();
+        toast("Brain settings unlocked");
+        if (activeSetupTab === "diagnostics") {
+          loadDiagnostics({ probe: false });
+          loadSetupStatus({ silent: true });
+        } else {
+          loadSetupStatus({ silent: false });
+        }
+      }
+      return Boolean(unlocked);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function setActiveSetupTab(tab, { load = true, focus = false } = {}) {
@@ -8160,7 +8217,8 @@
       if (!setupStatus && !setupUnsupported) loadSetupStatus({ silent: true });
     }
     if (!$("setup-token-gate").hidden) {
-      $("setup-token-input")?.focus({ preventScroll: true });
+      const target = !$("setup-token-section")?.hidden ? $("setup-token-input") : $("setup-parental-unlock");
+      target?.focus({ preventScroll: true });
     }
   }
 
@@ -9172,6 +9230,7 @@
       const data = await apiJson("/api/v1/setup/status", { timeoutMs: 12000 });
       if (reqId !== setupStatusReqId) return;
       setupUnsupported = false;
+      setupParentalLocked = null;
       // Completing first-run setup revokes its links. Refresh the public
       // status before asking for a protected addon list with that token.
       if (setupStatus?.needs_setup === true && data.needs_setup === false
@@ -9221,6 +9280,15 @@
         return;
       }
       if (handleSetupAuthFailure(err)) {
+        if (setupSheet.open) renderSetupTab();
+        return;
+      }
+      if (isParentalPinRequiredError(err)) {
+        setupParentalLocked = err;
+        setupStatus = null;
+        renderInlineAlert($("setup-error"), null);
+        updateSetupCue();
+        updateTokenGate();
         if (setupSheet.open) renderSetupTab();
         return;
       }
@@ -9474,6 +9542,12 @@
         } else {
           addonsLocked = err;
         }
+      } else if (isParentalPinRequiredError(err)) {
+        setupParentalLocked = err;
+        addonsData = null;
+        addonsLocked = err;
+        addonsError = null;
+        updateTokenGate();
       } else {
         addonsError = {
           message: err.detail || "Couldn’t load stream sources.",
@@ -9934,16 +10008,20 @@
   }
 
   function populateLockedCard(card) {
-    const unlock = element("button", "btn-secondary btn-compact", "Unlock");
+    const pinLocked = isParentalPinRequiredError(addonsLocked);
+    const unlock = element("button", "btn-secondary btn-compact", pinLocked ? "Unlock with Guardian PIN" : "Unlock");
     unlock.type = "button";
     unlock.addEventListener("click", () => {
       haptic(6);
-      if (addonsLocked) requestSetupUnlock(addonsLocked);
+      if (pinLocked) unlockSetupWithParentalPin(addonsLocked);
+      else if (addonsLocked) requestSetupUnlock(addonsLocked);
     });
     const row = element("div", "action-row");
     row.append(unlock);
     card.replaceChildren(
-      element("p", "slot-desc", "Stream sources need a setup token to view or change."),
+      element("p", "slot-desc", pinLocked
+        ? "Stream sources need the Guardian PIN to view or change."
+        : "Stream sources need a setup token to view or change."),
       row,
     );
   }
@@ -10729,6 +10807,12 @@
         } else {
           src.locked = err;
         }
+      } else if (isParentalPinRequiredError(err)) {
+        setupParentalLocked = err;
+        src.data = null;
+        src.locked = err;
+        src.error = null;
+        updateTokenGate();
       } else {
         src.error = { message: err.detail || "Couldn’t load this section.", hint: err.hint || null };
       }
@@ -11825,16 +11909,20 @@
   /* --- Sections --- */
 
   function populateSourceLocked(card, key) {
-    const unlock = element("button", "btn-secondary btn-compact", "Unlock");
+    const pinLocked = isParentalPinRequiredError(sources[key].locked);
+    const unlock = element("button", "btn-secondary btn-compact", pinLocked ? "Unlock with Guardian PIN" : "Unlock");
     unlock.type = "button";
     unlock.addEventListener("click", () => {
       haptic(6);
-      if (sources[key].locked) requestSetupUnlock(sources[key].locked);
+      if (pinLocked) unlockSetupWithParentalPin(sources[key].locked);
+      else if (sources[key].locked) requestSetupUnlock(sources[key].locked);
     });
     const row = element("div", "action-row");
     row.append(unlock);
     const what = key === "libraries" ? "Local folders" : key === "servers" ? "Media servers" : "Plugins";
-    card.replaceChildren(element("p", "slot-desc", `${what} need a setup token to view or change.`), row);
+    card.replaceChildren(element("p", "slot-desc", pinLocked
+      ? `${what} need the Guardian PIN to view or change.`
+      : `${what} need a setup token to view or change.`), row);
   }
 
   function ensureSourceSection(key) {
@@ -13454,6 +13542,14 @@
       if (reqId !== diagnosticsReqId) return;
       $("diag-loading").hidden = true;
       if (handleSetupAuthFailure(err)) return;
+      if (isParentalPinRequiredError(err)) {
+        setupParentalLocked = err;
+        diagnosticsData = null;
+        renderInlineAlert($("diag-error"), null);
+        $("diag-content").replaceChildren();
+        updateTokenGate();
+        return;
+      }
       if (isUnsupportedError(err)) {
         renderInlineAlert(
           $("diag-error"),
@@ -13938,6 +14034,15 @@
         loadSourceSections();
       }
     } catch (err) {
+      if (isParentalPinRequiredError(err)) {
+        setupParentalLocked = err;
+        input.value = "";
+        input.removeAttribute("aria-invalid");
+        setupTokenPromptReason = null;
+        updateTokenGate();
+        toast("Enter the Guardian PIN to finish unlocking Brain settings");
+        return;
+      }
       setSetupToken(null);
       input.setAttribute("aria-invalid", "true");
       errNode.hidden = false;
@@ -13959,6 +14064,11 @@
     updateTokenGate();
     renderSetupProgress();
     toast("Brain settings locked");
+  });
+
+  $("setup-parental-unlock")?.addEventListener("click", () => {
+    haptic();
+    unlockSetupWithParentalPin();
   });
 
   $("diag-probe").addEventListener("click", () => {
@@ -17276,6 +17386,7 @@
     syncViewer(data);
     renderRoomBar();
     renderProfilePreferences();
+    if ($("setup-token-gate")) updateTokenGate();
     return true;
   }
 
@@ -17430,7 +17541,7 @@
 
   async function submitPinPrompt() {
     const prompt = pinPrompt;
-    if (!prompt || prompt.busy) return;
+    if (!prompt || prompt.busy || prompt.timer) return;
     const input = $("pin-input");
     const submitBtn = $("pin-submit");
     const pin = String(input?.value || "").replace(/\D+/g, "");
@@ -17447,6 +17558,7 @@
       if (pinPrompt === prompt) {
         prompt.resolved = true;
         clearPinTimer();
+        if (submitBtn) submitBtn.disabled = false;
         if (input) input.value = "";
         $("pin-sheet").close?.();
       }
@@ -17470,25 +17582,33 @@
   }
 
   function requestParentalUnlock(err, subtitle = "Enter the Guardian PIN to continue.") {
+    const target = cleanString(err?.pinTarget) || "household";
+    const isHousehold = target === "household";
+    const targetProfile = isHousehold ? null : profileById(target);
+    const targetName = targetProfile?.name || "this profile";
+    const heading = isHousehold ? "Enter Guardian PIN" : `Enter PIN for ${targetName}`;
+    const promptSubtitle = isHousehold ? subtitle : `Enter ${targetName}’s PIN to continue.`;
+    const pinLength = err?.pinLength || (isHousehold ? profiles.list?.parental_pin_length : targetProfile?.pin_length) || null;
     return new Promise((resolve) => {
       openPinPrompt({
-        heading: "Enter Guardian PIN",
-        subtitle,
-        pinLength: err?.pinLength || profiles.list?.parental_pin_length || null,
+        heading,
+        subtitle: promptSubtitle,
+        pinLength,
         retryAfter: err?.code === "PIN_LOCKED" ? err.retryAfter : null,
         submitLabel: "Unlock",
         onSubmit: async (pin) => {
           const data = await apiJson("/api/v1/profiles/unlock", {
             method: "POST",
-            body: { pin, profile_id: err?.pinTarget || "household" },
+            body: { pin, profile_id: target },
             includeSetupToken: false,
             timeoutMs: 10000,
           });
           if (typeof data?.token !== "string" || !data.token) throw new Error("Could not unlock parental controls.");
-          setParentalToken(data.token);
-          resolve(true);
+          const scope = cleanString(data.scope_profile_id) || target;
+          if (scope === "household") setParentalToken(data.token);
+          resolve({ token: data.token, scope });
         },
-        onCancel: () => resolve(false),
+        onCancel: () => resolve(null),
       });
     });
   }
@@ -17499,6 +17619,37 @@
       await apiJson("/api/v1/profiles/lock", { method: "POST", body: {}, includeSetupToken: false, timeoutMs: 8000 });
     } catch { /* clear local token even if Brain already expired it */ }
     setParentalToken(null);
+    addonsReqId += 1;
+    addonsData = null;
+    addonsLocked = null;
+    addonsError = null;
+    resetAddonForm();
+    for (const key of SOURCE_KEYS) {
+      const src = sources[key];
+      src.reqId += 1;
+      src.data = null;
+      src.locked = null;
+      src.error = null;
+    }
+    resetSourceForms();
+    setupStatus = null;
+    diagnosticsData = null;
+    if (setupSheet?.open) {
+      renderInlineAlert($("setup-error"), null);
+      renderInlineAlert($("diag-error"), null);
+      $("diag-content")?.replaceChildren();
+      renderSetupTab();
+      updateTokenGate();
+      if (activeSetupTab === "diagnostics") {
+        loadDiagnostics({ probe: false });
+        loadSetupStatus({ silent: true });
+      } else {
+        loadSetupStatus({ silent: false });
+      }
+    } else {
+      updateTokenGate();
+      loadSetupStatus({ silent: true });
+    }
     toast("Parental controls locked");
   }
 
@@ -17541,7 +17692,7 @@
       if (note) copy.append(element("span", "audience-option-detail", note));
       if (locked) {
         const lockIcon = svgIcon("i-lock", "profile-lock-icon");
-        button.append(profileAvatar(profile), copy, lockIcon, svgIcon("i-check", "audience-check"));
+        button.append(profileAvatar(profile), copy, lockIcon, element("span", "sr-only", ", PIN required"), svgIcon("i-check", "audience-check"));
       } else {
         button.append(profileAvatar(profile), copy, svgIcon("i-check", "audience-check"));
       }
@@ -17576,8 +17727,11 @@
     $("profile-cancel").focus();
   }
 
-  async function profileWrite(path, body, done, failed, { allowPinUnlock = true, unlockSubtitle = "Enter the Guardian PIN to manage profiles." } = {}) {
-    if (profiles.busy) return;
+  async function profileWrite(path, body, done, failed, { allowPinUnlock = true, unlockSubtitle = "Enter the Guardian PIN to manage profiles.", includeSetupToken = false, parentalTokenOverride = null, onStale = null } = {}) {
+    if (profiles.busy) {
+      onStale?.();
+      return;
+    }
     const epoch = profiles.epoch;
     profiles.busy = true;
     profiles.load++;
@@ -17585,7 +17739,7 @@
     for (const id of ["profile-save", "profile-default", "profile-delete", "profile-proceed"]) $(id).disabled = true;
     let pinUnlockErr = null;
     try {
-      const data = await apiJson(`/api/v1/profiles${path}`, { method: "POST", body, includeSetupToken: false, timeoutMs: 10000 });
+      const data = await apiJson(`/api/v1/profiles${path}`, { method: "POST", body, includeSetupToken, parentalTokenOverride, timeoutMs: 10000 });
       // A completed import retires a phone-local name even if its editor's
       // room has since changed. Keep the UI callback scoped to that room.
       if (body.import_legacy && data?.id) removeViewer(body.legacy_name || body.name);
@@ -17594,7 +17748,11 @@
       const selected = path === "/select" && profiles.device === body.device_id
         && profiles.id === body.profile_id && data?.active_id === body.profile_id;
       const imported = body.import_legacy && profiles.id === data?.id;
-      if (epoch === profiles.epoch || (profiles.epoch === epoch + 1 && (selected || imported))) await done(data);
+      if (epoch === profiles.epoch || (profiles.epoch === epoch + 1 && (selected || imported))) {
+        await done(data);
+      } else {
+        onStale?.();
+      }
     } catch (err) {
       if (epoch === profiles.epoch) {
         if (path !== "/select" && allowPinUnlock && err?.status === 403 && err?.code === "PIN_REQUIRED") {
@@ -17602,6 +17760,8 @@
         } else {
           await failed(err);
         }
+      } else {
+        onStale?.(err);
       }
     } finally {
       profiles.busy = false;
@@ -17611,14 +17771,23 @@
     if (pinUnlockErr) {
       const unlocked = await requestParentalUnlock(pinUnlockErr, unlockSubtitle);
       if (unlocked && epoch === profiles.epoch) {
-        return profileWrite(path, body, done, failed, { allowPinUnlock: false, unlockSubtitle });
+        return profileWrite(path, body, done, failed, {
+          allowPinUnlock: false,
+          unlockSubtitle,
+          includeSetupToken,
+          parentalTokenOverride: unlocked.scope === "household" ? null : unlocked.token,
+          onStale,
+        });
       }
       if (epoch === profiles.epoch) failed(pinUnlockErr);
+      else onStale?.(pinUnlockErr);
     }
   }
 
   function promptSwitchPin(profile, { stopTv = false, stopPhoneGen = null, err = null } = {}) {
-    const exitingRestricted = isActiveProfileRestricted() && Boolean(profiles.list?.parental_pin_configured) && !profile.pin_required;
+    const exitingRestricted = err?.pinTarget
+      ? err.pinTarget === "household"
+      : isActiveProfileRestricted() && Boolean(profiles.list?.parental_pin_configured) && !profile.pin_required;
     const heading = exitingRestricted ? "Enter Guardian PIN" : `Enter PIN for ${profile.name}`;
     const subtitle = exitingRestricted
       ? `Enter the Guardian PIN to switch to ${profile.name}.`
@@ -17631,20 +17800,35 @@
       retryAfter: err?.code === "PIN_LOCKED" || err?.status === 429 || err?.status === 423 ? err.retryAfter : null,
       submitLabel: "Switch",
       onSubmit: (pin) => new Promise((resolve, reject) => {
-        selectProfile(profile, {
+        let settled = false;
+        const done = (value) => { if (!settled) { settled = true; resolve(value); } };
+        const fail = (error) => { if (!settled) { settled = true; reject(error); } };
+        Promise.resolve(selectProfile(profile, {
           stopTv,
           stopPhoneGen,
           pin,
-          onDone: resolve,
-          onPinError: reject,
-        });
+          onDone: done,
+          onPinError: fail,
+        })).then(() => {
+          if (!settled) done();
+        }, fail);
       }),
     });
   }
 
   function selectProfile(profile, { stopTv = false, stopPhoneGen = null, pin = null, onDone = null, onPinError = null } = {}) {
     const device = activeDevice();
-    if (!device?.online || profiles.busy || profiles.failed) return;
+    if (!device?.online || profiles.busy || profiles.failed) {
+      if (onPinError) {
+        const msg = !device?.online
+          ? (device ? `${device.name} is asleep.` : "No TV connected.")
+          : profiles.failed
+            ? "Couldn’t refresh profiles. Try again before switching."
+            : "Another profile change is still in progress. Try again.";
+        onPinError(Object.assign(new Error(msg), { detail: msg }));
+      }
+      return;
+    }
     const id = profile.id;
     if (id === profiles.id) {
       $("audience-sheet").close();
@@ -17657,13 +17841,17 @@
     // The start generation survives opening, first frame and session updates.
     // Consent follows that one play, never a replacement started while waiting.
     const interruptGen = phone && viewerIdFor(phone.audience) !== id ? watch.startGen : null;
-    const ask = (tv) => confirmProfileChange(
-      `Switch to ${profile.name}?`,
-      `Playback will stop on ${[interruptGen !== null && "this phone", tv && device.name].filter(Boolean).join(" and ")}. Progress stays with the current viewer.`,
-      "Stop and switch", () => selectProfile(profile, { stopTv: tv, stopPhoneGen: interruptGen }),
-    );
+    const ask = (tv) => {
+      onDone?.();
+      return confirmProfileChange(
+        `Switch to ${profile.name}?`,
+        `Playback will stop on ${[interruptGen !== null && "this phone", tv && device.name].filter(Boolean).join(" and ")}. Progress stays with the current viewer.`,
+        "Stop and switch", () => selectProfile(profile, { stopTv: tv, stopPhoneGen: interruptGen, pin }),
+      );
+    };
     if ((device.nowPlaying && !stopTv) || (interruptGen !== null && interruptGen !== stopPhoneGen)) return ask(stopTv || Boolean(device.nowPlaying));
     if (!pin && profileRequiresPin(profile)) {
+      onDone?.();
       return promptSwitchPin(profile, { stopTv, stopPhoneGen });
     }
     haptic();
@@ -17682,7 +17870,6 @@
       onDone?.();
     }, (err) => {
       if (err.status === 409 && err.body?.error === "playback_active" && !stopTv) {
-        onDone?.();
         return ask(true);
       }
       if ((err.status === 403 && (err.code === "PIN_REQUIRED" || err.code === "PIN_INVALID"))
@@ -17693,6 +17880,8 @@
       if (onPinError) return onPinError(err);
       if (err.body?.error === "stop_unconfirmed") return toast(`${device.name} hasn’t confirmed the stop. Try again.`);
       toast(err.body?.error === "profile_changed" ? "The viewer changed. Choose again." : `Couldn’t switch on ${device.name}`);
+    }, {
+      onStale: () => onDone?.(),
     });
   }
 
@@ -17777,20 +17966,23 @@
     for (const lib of profiles.sources?.local_libraries || []) {
       if (!lib?.id) continue;
       seenLocal.add(lib.id);
+      const disabled = lib.enabled === false;
+      const baseMeta = lib.kind || "local";
       items.push({
         kind: "local",
         key: lib.id,
         label: lib.name || lib.id,
-        meta: lib.kind || "local",
+        meta: disabled ? `${baseMeta} · disabled` : baseMeta,
+        disabled,
         checked: selectedLocal.includes(lib.id),
       });
     }
     for (const adapter of profiles.sources?.adapters || []) {
       if (!adapter?.id) continue;
-      const subs = Array.isArray(adapter.libraries) ? adapter.libraries : [];
+      const subs = (Array.isArray(adapter.libraries) ? adapter.libraries : []).filter((sub) => sub?.key);
       if (subs.length) {
+        seenAdapter.add(adapter.id);
         for (const sub of subs) {
-          if (!sub?.key) continue;
           const composite = `${adapter.id}/${sub.key}`;
           seenAdapter.add(composite);
           items.push({
@@ -17819,7 +18011,7 @@
       if (!seenAdapter.has(key)) items.push({ kind: "adapter", key, label: key, meta: "server", checked: true });
     }
     list.replaceChildren(...items.map((item) => {
-      const row = element("label", "profile-library-item");
+      const row = element("label", item.disabled ? "profile-library-item is-disabled" : "profile-library-item");
       const box = element("input");
       box.type = "checkbox";
       box.value = item.key;
@@ -17833,7 +18025,11 @@
     if (empty) {
       empty.hidden = items.length > 0;
       if (!items.length) {
-        setText(empty, profiles.sources ? "No household libraries configured yet." : "Library list unavailable.");
+        setText(empty, profiles.sources
+          ? "No household libraries configured yet."
+          : profiles.sourcesPending
+            ? "Loading libraries…"
+            : "Library list unavailable.");
       }
     }
   }
@@ -17859,6 +18055,13 @@
       .catch(() => { /* graceful fallback on older Brains */ })
       .finally(() => {
         profiles.sourcesPending = null;
+        if (!profiles.sources && $("profile-editor")?.open && profiles.editing && profiles.editing.id !== "household") {
+          const cur = selectedLibraryPolicy();
+          renderProfileLibraryList(
+            cur.allowed_local_libraries ?? profiles.editing.initialLocal ?? [],
+            cur.allowed_adapter_libraries ?? profiles.editing.initialAdapter ?? [],
+          );
+        }
       });
     return profiles.sourcesPending;
   }
@@ -17971,10 +18174,10 @@
     };
     await profileWrite("/pin", body, async () => {
       closeProfilePinFields();
+      if (shared) setParentalToken(null);
       await refreshProfiles({ force: true });
       const fresh = profileById(profile.id);
       if (fresh && profiles.editing?.id === profile.id) renderProfilePinSection(fresh);
-      if (shared && removing) setParentalToken(null);
       toast(shared
         ? (removing ? "Guardian PIN removed" : "Guardian PIN saved")
         : (removing ? "Profile PIN removed" : "Profile PIN saved"));
@@ -17986,7 +18189,10 @@
       } else {
         showErr(cleanString(err?.detail) || "Couldn’t update the PIN. Try again.");
       }
-    }, { unlockSubtitle: shared ? "Enter the current Guardian PIN to change it." : "Enter the Guardian PIN to manage profile PINs." });
+    }, {
+      includeSetupToken: Boolean(setupToken),
+      unlockSubtitle: shared ? "Enter the current Guardian PIN to change it." : "Enter the Guardian PIN to manage profile PINs.",
+    });
   }
 
   function profileChoices(shared = false) {
@@ -18031,8 +18237,8 @@
       $("profile-unrated-policy").value = profile?.unrated_policy || "allow";
       $("profile-allow-external").checked = sp.allow_external_sources && sp.allow_catalog_search;
       $("profile-library-scope").value = scopedLibs ? "selected" : "all";
-      renderProfileLibraryList(sp.allowed_local_libraries || [], sp.allowed_adapter_libraries || []);
       loadProfileSources();
+      renderProfileLibraryList(sp.allowed_local_libraries || [], sp.allowed_adapter_libraries || []);
     }
     closeProfilePinFields();
     renderProfilePinSection(profile);
@@ -18349,6 +18555,7 @@
     }
   });
   $("pin-keypad")?.addEventListener("click", (event) => {
+    if (pinPrompt?.timer || pinPrompt?.busy) return;
     const btn = event.target?.closest?.("button") || event.target;
     const input = $("pin-input");
     if (!btn || !input) return;

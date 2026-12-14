@@ -9257,3 +9257,457 @@ test("Issue #39: CONTENT_BLOCKED (403) renders calm projectionist feedback on Br
   assert.equal(ok, false);
   assert.equal(node("toast-text").textContent, "Not available on this profile.");
 });
+
+test("Issue #39 Review 3 (HIGH #2, LOW #16): whole-adapter expansion drops phantom adapter checkbox, shows Loading libraries…, and tags disabled local libraries", async () => {
+  let resolveSources;
+  const sourcesPromise = new Promise((resolve) => { resolveSources = resolve; });
+  const KIDS = {
+    id: "profile:kids",
+    name: "Kids",
+    avatar: "star",
+    color: "ochre",
+    is_kids: true,
+    max_maturity: "pg",
+    unrated_policy: "allow_in_allowed_libraries",
+    source_policy: {
+      allow_external_sources: false,
+      allow_catalog_search: false,
+      allowed_local_libraries: [],
+      allowed_adapter_libraries: ["home-jf"],
+    },
+  };
+  const { connect, node, roster, sent } = profileFixture({
+    "GET /api/v1/profiles/sources": () => sourcesPromise,
+  });
+  roster.profiles = [EVERYONE, ALEX, KIDS, GUEST];
+  await connect();
+
+  node("room-bar").dispatch("click");
+  await settle();
+
+  // While /api/v1/profiles/sources is still in flight, new profile picker shows "Loading libraries…" instead of "Library list unavailable.".
+  node("profile-add").dispatch("click");
+  node("profile-library-scope").value = "selected";
+  node("profile-library-scope").dispatch("change");
+  assert.equal(node("profile-library-empty").hidden, false);
+  assert.equal(node("profile-library-empty").textContent, "Loading libraries…");
+  node("profile-editor").close();
+
+  // Edit Kids whose allow-list currently holds whole-adapter "home-jf", then resolve sources with sub-libraries + a disabled local library.
+  node("audience-list").children[2].children[1].dispatch("click");
+  resolveSources([200, {
+    local_libraries: [
+      { id: "loc-archive", name: "Archive", kind: "movies", enabled: false },
+    ],
+    adapters: [
+      {
+        id: "home-jf",
+        name: "Home Jellyfin",
+        kind: "jellyfin",
+        libraries: [
+          { key: "kids", name: "Kids" },
+          { key: "movies", name: "Movies" },
+        ],
+      },
+    ],
+  }]);
+  await settle();
+
+  const rows = node("profile-library-list").children;
+  // Exactly 3 items: loc-archive (disabled), home-jf/kids, home-jf/movies — NO phantom "home-jf" checkbox.
+  assert.equal(rows.length, 3);
+  assert.ok(rows[0].className.split(/\s+/).includes("is-disabled"), "disabled local library must be visually tagged");
+  assert.match(rows[0].children[2].textContent, /disabled/);
+  assert.equal(rows[1].children[0].value, "home-jf/kids");
+  assert.equal(rows[1].children[0].checked, true);
+  assert.equal(rows[2].children[0].value, "home-jf/movies");
+  assert.equal(rows[2].children[0].checked, true);
+  assert.equal(rows.some((r) => r.children[0].value === "home-jf"), false, "whole-adapter id must not remain as a phantom checkbox");
+
+  // Uncheck "movies" and save -> must submit ONLY ["home-jf/kids"], NEVER "home-jf".
+  rows[2].children[0].checked = false;
+  node("profile-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+
+  const saved = sent("/profiles").filter((c) => c.method === "POST" && c.path === "/api/v1/profiles").at(-1).body;
+  assert.deepEqual(saved.source_policy.allowed_adapter_libraries, ["home-jf/kids"]);
+});
+
+test("Issue #39 Review 3 (HIGH #3): device profile POST and offline TV DELETE send X-Velvet-Parental-Token and retry after Guardian PIN unlock", async () => {
+  const sessionMap = new Map();
+  const sessionMock = {
+    getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+    setItem: (k, v) => sessionMap.set(k, String(v)),
+    removeItem: (k) => sessionMap.delete(k),
+  };
+  const unlockedToken = "ptok_device_mgmt_1234";
+  const profileHeaders = [];
+  const deleteHeaders = [];
+  const offlineTv = {
+    device_id: "tv-old",
+    name: "Bedroom TV",
+    online: false,
+    profile: { audio_output: "stereo_pcm" },
+  };
+  const { connect, remote, node, roster } = profileFixture({
+    "GET /api/v1/setup/status": () => [200, { needs_setup: false, slots: [], setup_token_required: false, setup_unlocked: true }],
+    "GET /api/v1/diagnostics": () => [200, {
+      brain_name: "Living Room Brain",
+      needs_setup: false,
+      slots: [],
+      devices: [
+        { device_id: TV.device_id, name: TV.name, online: true, profile: { audio_output: "stereo_pcm" } },
+        offlineTv,
+      ],
+    }],
+    "POST /api/v1/profiles/unlock": (body) => {
+      if (body.pin !== "4829") return [403, { code: "PIN_INVALID", error: "Incorrect PIN", attempts_left: 2 }];
+      return [200, { token: unlockedToken, expires_in_secs: 900, scope_profile_id: "household" }];
+    },
+    "POST /api/v1/profiles/lock": () => [200, { ok: true }],
+    "POST /api/v1/devices/tv-1/profile": (_body, _calls, init) => {
+      profileHeaders.push(init.headers["X-Velvet-Parental-Token"] || null);
+      if (init.headers["X-Velvet-Parental-Token"] !== unlockedToken) {
+        return [403, { code: "PIN_REQUIRED", error: "Guardian PIN required", pin_length: 4, pin_target: "household" }];
+      }
+      return [200, { audio_output: "hdmi_earc" }];
+    },
+    "DELETE /api/v1/devices/tv-old": (_body, _calls, init) => {
+      deleteHeaders.push(init.headers["X-Velvet-Parental-Token"] || null);
+      if (init.headers["X-Velvet-Parental-Token"] !== unlockedToken) {
+        return [403, { code: "PIN_REQUIRED", error: "Guardian PIN required", pin_length: 4, pin_target: "household" }];
+      }
+      return [204, null];
+    },
+  }, { globals: { sessionStorage: sessionMock } });
+
+  roster.parental_pin_configured = true;
+  roster.parental_pin_length = 4;
+  await connect();
+
+  remote.api.openSetupSheet("diagnostics");
+  await settle();
+
+  // 1) POST /api/v1/devices/{id}/profile hits 403 PIN_REQUIRED -> prompts Guardian PIN -> retries with token.
+  const earcBtn = findAll(node("diag-content"), (el) => el.textContent === "HDMI eARC")[0];
+  assert.ok(earcBtn, "Diagnostics must render TV audio profile buttons");
+  earcBtn.dispatch("click");
+  await settle();
+  assert.equal(node("pin-sheet").open, true);
+  assert.equal(node("pin-heading").textContent, "Enter Guardian PIN");
+  node("pin-input").value = "4829";
+  node("pin-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(node("pin-sheet").open, false);
+  assert.deepEqual(profileHeaders, [null, unlockedToken]);
+
+  // Lock parental controls again, then test DELETE /api/v1/devices/{id} hitting 403 PIN_REQUIRED -> prompts -> retries.
+  remote.api.setParentalToken(null);
+  const removeBtn = findAll(node("diag-content"), (el) => el.textContent === "Remove offline TV")[0];
+  assert.ok(removeBtn, "Diagnostics must render Remove offline TV button");
+  removeBtn.dispatch("click");
+  await settle();
+  assert.equal(node("pin-sheet").open, true);
+  node("pin-input").value = "4829";
+  node("pin-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(node("pin-sheet").open, false);
+  assert.deepEqual(deleteHeaders, [null, unlockedToken]);
+});
+
+test("Issue #39 Review 3 (HIGH #4, MEDIUM #12): Setup sheet unlocks via Guardian PIN gate and re-locks immediately via #setup-parental-lock", async () => {
+  const sessionMap = new Map();
+  const sessionMock = {
+    getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+    setItem: (k, v) => sessionMap.set(k, String(v)),
+    removeItem: (k) => sessionMap.delete(k),
+  };
+  const unlockedToken = "ptok_setup_gate_5678";
+  let statusCalls = 0;
+  const requirePin = (_body, _calls, init) => {
+    if (init.headers["X-Velvet-Parental-Token"] !== unlockedToken) {
+      return [403, { code: "PIN_REQUIRED", error: "Guardian PIN required", pin_length: 4, pin_target: "household" }];
+    }
+    return null;
+  };
+  const { connect, remote, node, roster } = profileFixture({
+    "GET /api/v1/setup/status": (body, calls, init) => {
+      statusCalls += 1;
+      return requirePin(body, calls, init) || [200, {
+        brain_name: "Home Brain",
+        needs_setup: false,
+        setup_token_required: false,
+        setup_unlocked: true,
+        slots: [{ slot: "tmdb", role: "catalog", label: "TMDb", configured: true, status: "ok" }],
+      }];
+    },
+    "GET /api/v1/setup/addons": (body, calls, init) => requirePin(body, calls, init) || [200, { addons: [], builtin_scrapers: true }],
+    "GET /api/v1/libraries": (body, calls, init) => requirePin(body, calls, init) || [200, { libraries: [] }],
+    "GET /api/v1/adapters": (body, calls, init) => requirePin(body, calls, init) || [200, { adapters: [] }],
+    "GET /api/v1/plugins": (body, calls, init) => requirePin(body, calls, init) || [200, { plugins: [] }],
+    "POST /api/v1/profiles/unlock": (body) => {
+      if (body.pin !== "4829") return [403, { code: "PIN_INVALID", error: "Incorrect PIN", attempts_left: 3 }];
+      return [200, { token: unlockedToken, expires_in_secs: 900, scope_profile_id: "household" }];
+    },
+    "POST /api/v1/profiles/lock": () => [200, { ok: true }],
+  }, { globals: { sessionStorage: sessionMock } });
+
+  roster.parental_pin_configured = true;
+  roster.parental_pin_length = 4;
+  await connect();
+
+  // Open Setup while locked: shows Guardian PIN unlock button in #setup-token-gate, NO raw error banner, NO protected groups.
+  remote.api.openSetupSheet("setup");
+  await settle();
+  assert.equal(node("setup-token-gate").hidden, false);
+  assert.equal(node("setup-parental-gate").hidden, false);
+  assert.equal(node("setup-token-section").hidden, true);
+  assert.equal(node("setup-error").hidden, true, "403 PIN_REQUIRED must not render a raw #setup-error banner");
+  assert.equal(node("setup-groups").children.length, 0);
+
+  // Unlock via Guardian PIN button inside #setup-token-gate.
+  node("setup-parental-unlock").dispatch("click");
+  await settle();
+  assert.equal(node("pin-sheet").open, true);
+  assert.equal(node("pin-heading").textContent, "Enter Guardian PIN");
+  node("pin-input").value = "4829";
+  node("pin-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+
+  assert.equal(node("pin-sheet").open, false);
+  assert.equal(node("setup-token-gate").hidden, true);
+  assert.equal(node("setup-parental-lock").hidden, false);
+  assert.ok(node("setup-groups").children.length > 0, "Setup sections must populate after Guardian PIN unlock");
+
+  // Re-lock via #setup-parental-lock while #setup-sheet is open -> immediately clears sections, refreshes setup status, and re-shows gate.
+  const callsBeforeLock = statusCalls;
+  node("setup-parental-lock").dispatch("click");
+  await settle();
+  assert.equal(remote.api.parentalToken, null);
+  assert.equal(node("setup-parental-lock").hidden, true);
+  assert.equal(node("setup-groups").children.length, 0, "Protected setup sections must clear immediately on lock");
+  assert.equal(node("setup-progress").hidden, true);
+  assert.equal(node("setup-token-gate").hidden, false);
+  assert.equal(node("setup-parental-gate").hidden, false);
+  assert.equal(node("setup-error").hidden, true);
+  assert.ok(statusCalls > callsBeforeLock, "lockParentalControls must refresh loadSetupStatus()");
+
+  // MEDIUM #12: #setup-parental-lock meets 44px touch target floor.
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(css, /#setup-parental-lock\s*\{[^}]*min-height:\s*44px/);
+});
+
+test("Issue #39 Review 3 (HIGH #5, LOW #15): selectProfile early-returns, epoch races, and 409 playback_active settle PIN modal cleanly and preserve entered PIN", async () => {
+  const LOCKED_ADULT = { ...ALEX, pin_required: true, pin_length: 4 };
+  let resolveSelect = null;
+  let mode = "playback_active";
+  const selectBodies = [];
+  const { connect, remote, node, roster } = profileFixture({
+    "POST /api/v1/profiles/select": (body) => {
+      selectBodies.push(body);
+      if (mode === "playback_active" && !body.stop_playback) {
+        return [409, { error: "playback_active" }];
+      }
+      if (mode === "hang") {
+        return new Promise((resolve) => { resolveSelect = resolve; });
+      }
+      roster.active_id = body.profile_id;
+      return [200, structuredClone(roster)];
+    },
+  });
+  roster.profiles = [EVERYONE, LOCKED_ADULT, GUEST];
+  await connect();
+
+  // 1) 409 playback_active -> closes PIN sheet, opens confirm, and "Stop and switch" reuses the entered PIN without re-prompting.
+  node("room-bar").dispatch("click");
+  await settle();
+  node("audience-list").children[1].children[0].dispatch("click");
+  await settle();
+  assert.equal(node("pin-sheet").open, true);
+  node("pin-input").value = "7391";
+  node("pin-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(node("pin-sheet").open, false, "PIN sheet must close cleanly on 409 playback_active");
+  assert.equal(node("pin-submit").disabled, false);
+  assert.equal(node("profile-confirm").open, true);
+
+  node("profile-proceed").dispatch("click");
+  await settle();
+  assert.equal(node("pin-sheet").open, false, "Stop and switch must NOT prompt for the PIN a second time");
+  assert.equal(selectBodies.length, 2);
+  assert.equal(selectBodies[1].stop_playback, true);
+  assert.equal(selectBodies[1].pin, "7391");
+  assert.equal(roster.active_id, LOCKED_ADULT.id);
+
+  // Switch back to Everyone, then test TV going offline while PIN sheet is open -> Promise settles, #pin-submit re-enables.
+  mode = "normal";
+  roster.active_id = "household";
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, audience: { kind: "household" }, now_playing: null }] });
+  await settle();
+  node("room-bar").dispatch("click");
+  await settle();
+  node("audience-list").children[1].children[0].dispatch("click");
+  await settle();
+  assert.equal(node("pin-sheet").open, true);
+
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, online: false, audience: { kind: "household" }, now_playing: null }] });
+  node("pin-input").value = "7391";
+  node("pin-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(node("pin-submit").disabled, false, "early-return offline TV must settle Promise and re-enable #pin-submit");
+  assert.match(node("pin-error").textContent, /asleep/);
+  node("pin-sheet").close();
+
+  // 3) Mid-flight profiles.epoch change settles PIN modal Promise cleanly instead of hanging #pin-submit.
+  mode = "hang";
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, online: true, audience: { kind: "household" }, now_playing: null }] });
+  await settle();
+  node("room-bar").dispatch("click");
+  await settle();
+  node("audience-list").children[1].children[0].dispatch("click");
+  await settle();
+  node("pin-input").value = "7391";
+  node("pin-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(node("pin-submit").disabled, true);
+
+  // Room switches to another TV mid-flight (advancing profiles.epoch), then old /select finishes.
+  remote.socket.receive({
+    type: "device_list",
+    devices: [
+      { id: "tv-2", name: "Den", online: true, audience: { kind: "household" }, now_playing: null },
+    ],
+  });
+  resolveSelect([200, structuredClone(roster)]);
+  await settle();
+  assert.equal(node("pin-sheet").open, false, "mid-flight epoch change must still settle and close PIN sheet");
+  assert.equal(node("pin-submit").disabled, false);
+});
+
+test("Issue #39 Review 3 (HIGH #6, MEDIUM #7, MEDIUM #8, LOW #13, LOW #14): PIN token scoping, setupToken PIN reset, lockout submit guard, sr-only label, and pinTarget preference", async () => {
+  const sessionMap = new Map();
+  const sessionMock = {
+    getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+    setItem: (k, v) => sessionMap.set(k, String(v)),
+    removeItem: (k) => sessionMap.delete(k),
+  };
+  const householdToken = "ptok_household_valid";
+  const alexOneShotToken = "ptok_alex_oneshot";
+  const pinRequestHeaders = [];
+  const unlockBodies = [];
+  const adminRetryHeaders = [];
+  const LOCKED_ADULT = { ...ALEX, pin_required: true, pin_length: 4 };
+  let selectCalls = 0;
+
+  sessionMap.set("velvet.setup_token", "a".repeat(64));
+  sessionMap.set("velvet.parental_token", householdToken);
+
+  const { connect, remote, node, roster } = profileFixture({
+    "POST /api/v1/profiles/pin": (body, _calls, init) => {
+      pinRequestHeaders.push({
+        body,
+        setup: init.headers["X-Velvet-Setup-Token"] || null,
+        parental: init.headers["X-Velvet-Parental-Token"] || null,
+      });
+      if (body.profile_id === "household") {
+        roster.parental_pin_configured = body.new_pin !== null;
+        roster.parental_pin_length = body.new_pin ? body.new_pin.length : null;
+      }
+      return [200, { ok: true }];
+    },
+    "POST /api/v1/profiles/unlock": (body) => {
+      unlockBodies.push(body);
+      if (body.profile_id === ALEX.id && body.pin === "7391") {
+        return [200, { token: alexOneShotToken, expires_in_secs: 300, scope_profile_id: ALEX.id }];
+      }
+      return [403, { code: "PIN_INVALID", error: "Incorrect PIN", attempts_left: 2 }];
+    },
+    "POST /api/v1/admin/reload": (_body, _calls, init) => {
+      adminRetryHeaders.push(init.headers["X-Velvet-Parental-Token"] || null);
+      if (init.headers["X-Velvet-Parental-Token"] !== alexOneShotToken) {
+        return [403, { code: "PIN_REQUIRED", error: "Profile PIN required", pin_length: 4, pin_target: ALEX.id }];
+      }
+      return [200, { needs_setup: false, slots: [] }];
+    },
+    "POST /api/v1/profiles/select": (body) => {
+      selectCalls += 1;
+      if (body.pin === "9999") {
+        return [429, { code: "PIN_LOCKED", error: "Locked", attempts_left: 0 }, { "Retry-After": "45" }];
+      }
+      if (!body.pin) {
+        return [403, { code: "PIN_REQUIRED", error: "PIN required", pin_length: 4, pin_target: "household" }];
+      }
+      roster.active_id = body.profile_id;
+      return [200, structuredClone(roster)];
+    },
+  }, { globals: { sessionStorage: sessionMock } });
+
+  roster.profiles = [EVERYONE, LOCKED_ADULT, GUEST];
+  roster.parental_pin_configured = true;
+  roster.parental_pin_length = 4;
+  await connect();
+
+  // LOW #13: locked profile button includes <span class="sr-only">, PIN required</span>.
+  node("room-bar").dispatch("click");
+  await settle();
+  const alexBtn = node("audience-list").children[1].children[0];
+  const srLock = findTreeNode(alexBtn, (n) => n.className === "sr-only" && n.textContent === ", PIN required");
+  assert.ok(srLock, "locked profile button must expose screen-reader ', PIN required' text");
+
+  // HIGH #6 + MEDIUM #7: 403 PIN_REQUIRED with pin_target=profile:alex must NOT wipe household parentalToken,
+  // must label prompt "Enter PIN for Alex", and must NOT overwrite global parentalToken with alexOneShotToken.
+  node("diag-reload").dispatch("click");
+  await settle();
+  assert.equal(remote.api.parentalToken, householdToken, "non-household PIN_REQUIRED must not wipe household parentalToken");
+  assert.equal(node("pin-sheet").open, true);
+  assert.equal(node("pin-heading").textContent, "Enter PIN for Alex");
+  node("pin-input").value = "7391";
+  node("pin-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(node("pin-sheet").open, false);
+  assert.equal(remote.api.parentalToken, householdToken, "profile-scoped unlock token must not overwrite global parentalToken");
+  assert.equal(sessionMap.get("velvet.parental_token"), householdToken);
+  assert.deepEqual(unlockBodies.at(-1), { pin: "7391", profile_id: ALEX.id });
+  assert.deepEqual(adminRetryHeaders, [householdToken, alexOneShotToken]);
+
+  // HIGH #6: Changing (not just removing) the Guardian PIN clears parentalToken AND passes X-Velvet-Setup-Token when setupToken is held.
+  node("audience-list").children[0].children[1].dispatch("click");
+  await settle();
+  node("profile-pin-toggle").dispatch("click");
+  assert.equal(node("profile-pin-current-wrap").hidden, true);
+  node("profile-pin-new").value = "5511";
+  node("profile-pin-confirm").value = "5511";
+  node("profile-pin-save").dispatch("click");
+  await settle();
+  assert.equal(pinRequestHeaders.at(-1).setup, "a".repeat(64), "/api/v1/profiles/pin must send X-Velvet-Setup-Token when setupToken is held");
+  assert.equal(remote.api.parentalToken, null, "changing Guardian PIN must immediately clear parentalToken");
+  assert.equal(sessionMap.has("velvet.parental_token"), false);
+  node("profile-editor").close();
+
+  // LOW #14 + MEDIUM #8: promptSwitchPin prefers err.pinTarget === "household", and lockout timer ignores Enter/keypad submits.
+  // Clear local pin_required so click reaches POST /select and receives server pin_target: "household".
+  LOCKED_ADULT.pin_required = false;
+  node("room-bar").dispatch("click");
+  await settle();
+  node("audience-list").children[1].children[0].dispatch("click");
+  await settle();
+  assert.equal(node("pin-sheet").open, true);
+  assert.equal(node("pin-heading").textContent, "Enter Guardian PIN", "promptSwitchPin must prefer server err.pinTarget === 'household'");
+
+  node("pin-input").value = "9999";
+  node("pin-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(node("pin-submit").disabled, true);
+  assert.equal(node("pin-error").textContent, "Too many tries. Try again in 0:45");
+  const callsAtLockout = selectCalls;
+
+  // Enter submit and keypad clicks during active lockout timer must be ignored completely.
+  node("pin-input").value = "5511";
+  node("pin-form").dispatch("submit", { preventDefault() {} });
+  const key1 = findAll(node("pin-keypad"), (el) => el.dataset?.pinDigit === "1")[0];
+  key1?.dispatch("click");
+  await settle();
+  assert.equal(selectCalls, callsAtLockout, "submit during lockout must be ignored");
+  assert.equal(node("pin-error").textContent, "Too many tries. Try again in 0:45");
+  node("pin-sheet").close();
+});

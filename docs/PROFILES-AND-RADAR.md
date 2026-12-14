@@ -47,10 +47,12 @@ Any named profile can carry parental controls from **Edit** on the phone remote:
   viewer, or limit them to selected local folders and media-server libraries.
 - **Guardian PIN & optional profile PINs.** Edit **Everyone** to set a 4–6 digit
   **Parental PIN (Guardian lock)**. Once set, Brain requires it before leaving a
-  kids or restricted profile, creating, editing, or deleting profiles, changing
-  a TV’s default viewer, or changing Brain settings. Non-kids named profiles can
-  also set an optional 4–6 digit **Profile PIN** required before switching into
-  them.
+  kids or restricted profile into **Everyone**, **Guest night**, or another
+  unprotected profile, creating, editing, or deleting profiles, changing a TV’s
+  default viewer, or viewing and changing Brain setup settings. Non-kids named
+  profiles can also set an optional 4–6 digit **Profile PIN** required before
+  switching into them — switching from a kids or restricted profile directly
+  into a PIN-protected named profile uses that profile’s own PIN.
 
 Brain enforces maturity ceilings, unrated rules, library allow-lists, and PIN
 checks server-side across TV and `/remote` on every shelf, search, title detail,
@@ -90,6 +92,11 @@ pre-upgrade snapshot of `velvet.db` (and any matching `-wal` file) as
 Existing profiles, watch history, Saved titles, Radar requests, and room
 defaults carry over unchanged with unrestricted defaults and no PINs until you
 turn them on.
+
+After upgrade, local libraries and connected media servers (Jellyfin, Plex, and
+WebDAV) perform a one-time automatic rescan and resync to backfill maturity
+ratings and library-section tags; library-level rating and allow-list rules take
+full effect once that first sync completes.
 
 Older TV apps that predate the on-screen PIN pad still respect server-side
 maturity ceilings and source rules. If a profile or exit requires a PIN, Brain

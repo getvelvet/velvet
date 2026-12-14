@@ -1678,6 +1678,20 @@ button {
   background: var(--canvas);
 }
 .token-gate-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.token-gate-parental {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 8px;
+}
+.token-gate-parental .pair-hint { margin: 0; }
+#setup-parental-unlock { min-height: 44px; }
+.token-gate-parental:not([hidden]) + .token-gate-setup:not([hidden]) {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--divider);
+}
 .token-gate-explain {
   margin-top: 6px;
   color: var(--text);
@@ -1730,6 +1744,7 @@ button {
   margin-top: 4px;
 }
 .progress-foot:not(:has(:not([hidden]))) { display: none; }
+#setup-parental-lock { min-height: 44px; }
 
 /* First-run readiness strip: 1. Catalog · 2. Playback · 3. TV */
 .readiness {
@@ -3613,6 +3628,7 @@ button {
   margin: 0;
   accent-color: var(--dye-with);
 }
+.profile-library-item.is-disabled { opacity: 0.65; }
 .profile-library-meta { margin-left: auto; color: var(--muted); font: 400 12px/1.2 var(--font-mono); }
 .profile-pin-status { margin: 0; color: var(--body); font: 500 13px/1.4 var(--font-mono); }
 .profile-pin-bar { margin-top: 0; }
