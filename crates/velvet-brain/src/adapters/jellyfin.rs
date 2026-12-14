@@ -498,7 +498,10 @@ async fn fetch_views(
     headers: &[(String, String)],
     timeout: Duration,
 ) -> Result<Vec<(String, String)>, AdapterError> {
-    let views_url = base.join_segments(&["Users", user_id, "Views"], &[])?;
+    // Hiding a library from My Media is a display preference. Keep its
+    // membership when replacing the root inventory with per-view crawls.
+    let views_url =
+        base.join_segments(&["Users", user_id, "Views"], &[("IncludeHidden", "true")])?;
     let views_resp = http
         .execute_capped(
             secret.scope(),

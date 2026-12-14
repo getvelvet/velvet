@@ -1252,6 +1252,7 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
 
     let phase = Arc::new(AtomicUsize::new(0));
     let phase_srv = Arc::clone(&phase);
+    let view_phase = Arc::clone(&phase);
     let app = axum::Router::new()
         .route(
             "/System/Info",
@@ -1260,14 +1261,17 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
         .route("/Users/Me", get(|| async { Json(json!({ "Id": "u1" })) }))
         .route(
             "/{root}/{uid}/Views",
-            get(|| async {
-                Json(json!({
-                    "Items": [
-                        { "Id": "view_kids", "Name": "Kids", "Type": "CollectionFolder" },
-                        { "Id": "view_movies", "Name": "Movies", "Type": "CollectionFolder" }
-                    ],
-                    "TotalRecordCount": 2
-                }))
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                // The user hides Movies from My Media between syncs. Jellyfin
+                // still makes the library available to this account.
+                let visible = view_phase.load(Ordering::Acquire) == 0;
+                async move {
+                    let mut views = vec![json!({ "Id": "view_kids", "Name": "Kids", "Type": "CollectionFolder" })];
+                    if visible || q.get("IncludeHidden").is_some_and(|v| v == "true") {
+                        views.push(json!({ "Id": "view_movies", "Name": "Movies", "Type": "CollectionFolder" }));
+                    }
+                    Json(json!({ "TotalRecordCount": views.len(), "Items": views }))
+                }
             }),
         )
         .route(
@@ -1355,7 +1359,7 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
     };
     state
         .adapters
-        .replace_configs(&[(ADAPTER.into(), secret)].into());
+        .replace_configs(&[(ADAPTER.into(), secret.clone())].into());
 
     let receipt = sync_adapter(&state, ADAPTER).await.unwrap();
     assert_eq!(receipt.scanned, 3);
@@ -1396,14 +1400,27 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
     assert_eq!(ep2.certification.as_deref(), Some("TV-PG"));
     assert_eq!(ep2.library_keys, vec!["view_kids"]);
 
-    // Phase 2: rating and library membership change on the same item without
-    // touching file revision -> sync_digest must still persist both updates!
+    // The film now belongs only to the hidden library. Its changed rating
+    // and membership must be saved even though the file revision is unchanged.
     phase.store(1, Ordering::Release);
-    sync_adapter(&state, ADAPTER).await.unwrap();
+    let updated = sync_adapter(&state, ADAPTER).await.unwrap();
+    assert_eq!(updated.scanned, 3);
+    let updated_scope = state.db.adapter_scope(ADAPTER).await.unwrap().unwrap();
+    assert_eq!(updated_scope.library_entries, scope.library_entries);
 
     let m1_updated = state.db.adapter_item(&m1_uid).await.unwrap().unwrap();
     assert_eq!(m1_updated.certification.as_deref(), Some("PG-13"));
     assert_eq!(m1_updated.library_keys, vec!["view_movies"]);
+
+    // The hidden library can still be selected by name without importing Kids.
+    let movies = AdapterSecret {
+        libraries: vec!["Movies".into()],
+        ..secret
+    };
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), movies)].into());
+    assert_eq!(sync_adapter(&state, ADAPTER).await.unwrap().scanned, 1);
 
     server.abort();
 }
