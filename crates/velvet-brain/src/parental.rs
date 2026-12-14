@@ -80,6 +80,9 @@ pub enum BlockReason {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TitleEvidence<'a> {
     pub certification: Option<&'a str>,
+    /// Additional certifications observed across catalog, works, local folders,
+    /// and media-server adapters. Evaluation picks the strictest recognized level.
+    pub certifications: &'a [String],
     pub local_libraries: &'a [String],
     /// Whole adapter ids and fully qualified adapter_id/library_key strings.
     pub adapter_libraries: &'a [String],
@@ -89,6 +92,7 @@ impl<'a> From<&'a TitleParentalEvidence> for TitleEvidence<'a> {
     fn from(value: &'a TitleParentalEvidence) -> Self {
         Self {
             certification: value.certification.as_deref(),
+            certifications: &value.certifications,
             local_libraries: &value.local_libraries,
             adapter_libraries: &value.adapter_libraries,
         }
@@ -137,7 +141,12 @@ pub fn evaluate_title(profile: &Profile, evidence: &TitleEvidence<'_>) -> Result
     if !profile.is_restricted() {
         return Ok(());
     }
-    let rating = evidence.certification.and_then(normalize_certification);
+    let rating = evidence
+        .certification
+        .into_iter()
+        .chain(evidence.certifications.iter().map(String::as_str))
+        .filter_map(normalize_certification)
+        .max();
     if let (Some(level), Some(max)) = (rating, profile.max_maturity)
         && level > RatingLevel::from(max)
     {
@@ -245,6 +254,7 @@ mod tests {
             local_libraries: &local,
             adapter_libraries: &adapter,
             certification: Some("NR"),
+            ..Default::default()
         };
         assert_eq!(
             evaluate_title(&profile, &evidence),
@@ -324,6 +334,43 @@ mod tests {
         p.max_maturity = Some(MaturityCeiling::R);
         assert_eq!(
             evaluate_title(&p, &adult),
+            Err(BlockReason::ExceedsMaturityCeiling)
+        );
+    }
+
+    #[test]
+    fn conflicting_certifications_always_pick_strictest_regardless_of_order() {
+        let kids = Profile {
+            is_kids: true,
+            max_maturity: Some(MaturityCeiling::Pg),
+            unrated_policy: UnratedPolicy::AllowInAllowedLibraries,
+            ..Profile::everyone()
+        };
+        let g_then_r = ["G".to_string(), "R".to_string()];
+        let r_then_g = ["R".to_string(), "G".to_string()];
+        for certs in [&g_then_r, &r_then_g] {
+            assert_eq!(
+                evaluate_title(
+                    &kids,
+                    &TitleEvidence {
+                        certification: Some("G"),
+                        certifications: certs,
+                        ..Default::default()
+                    }
+                ),
+                Err(BlockReason::ExceedsMaturityCeiling)
+            );
+        }
+        let only_g = ["G".to_string()];
+        assert_eq!(
+            evaluate_title(
+                &kids,
+                &TitleEvidence {
+                    certification: Some("R"),
+                    certifications: &only_g,
+                    ..Default::default()
+                }
+            ),
             Err(BlockReason::ExceedsMaturityCeiling)
         );
     }

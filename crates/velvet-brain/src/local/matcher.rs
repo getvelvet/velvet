@@ -35,6 +35,7 @@ pub struct Parsed {
     pub year: Option<i64>,
     pub tmdb: Option<i64>,
     pub imdb: Option<String>,
+    pub certification: Option<String>,
     pub units: Vec<LocalUnit>,
 }
 
@@ -172,6 +173,7 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
         year,
         tmdb: parse_id(&TMDB).as_deref().and_then(positive),
         imdb: parse_id(&IMDB),
+        certification: None,
         units,
     }
 }
@@ -181,42 +183,83 @@ pub(crate) fn is_season_folder(name: &str) -> bool {
     SEASON.is_match(&normalized)
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct AppliedNfo<'a> {
+    pub ids: Option<&'a nfo::NfoIds>,
+    pub certification: Option<&'a str>,
+}
+
 /// Apply NFO sidecar provider IDs only when the filename/folder itself did not
 /// supply explicit TMDb/IMDb tags. Explicit filename/folder tags always win.
+/// Sidecar `<mpaa>` / `<certification>` ratings are imported independently, with
+/// episode-level `.nfo` ratings taking precedence over inherited `tvshow.nfo`.
 pub(crate) fn apply_nfo<'a>(
     parsed: &mut Parsed,
     candidates: &'a nfo::FileNfoCandidates,
-) -> Option<&'a nfo::NfoIds> {
-    if parsed.tmdb.is_some() || parsed.imdb.is_some() {
-        return None;
-    }
-    let chosen = match parsed.kind {
+) -> AppliedNfo<'a> {
+    let ids = if parsed.tmdb.is_none() && parsed.imdb.is_none() {
+        let chosen = match parsed.kind {
+            MediaKind::Movie => candidates
+                .stem
+                .as_ref()
+                .filter(|n| n.valid_for_movie() && n.has_ids())
+                .or_else(|| {
+                    candidates
+                        .movie_folder
+                        .as_ref()
+                        .filter(|n| n.valid_for_movie() && n.has_ids())
+                }),
+            MediaKind::Series | MediaKind::Anime => candidates
+                .tvshow
+                .as_ref()
+                .filter(|n| n.valid_for_series() && n.has_ids())
+                .or_else(|| {
+                    candidates
+                        .stem
+                        .as_ref()
+                        .filter(|n| n.kind == nfo::NfoKind::TvShow && n.has_ids())
+                }),
+        };
+        if let Some(found) = chosen {
+            parsed.tmdb = found.tmdb;
+            parsed.imdb.clone_from(&found.imdb);
+        }
+        chosen
+    } else {
+        None
+    };
+
+    let certification = match parsed.kind {
         MediaKind::Movie => candidates
             .stem
             .as_ref()
             .filter(|n| n.valid_for_movie())
+            .and_then(|n| n.certification.as_deref())
             .or_else(|| {
                 candidates
                     .movie_folder
                     .as_ref()
                     .filter(|n| n.valid_for_movie())
+                    .and_then(|n| n.certification.as_deref())
             }),
         MediaKind::Series | MediaKind::Anime => candidates
-            .tvshow
+            .stem
             .as_ref()
-            .filter(|n| n.valid_for_series())
+            .filter(|n| n.valid_for_episode_certification())
+            .and_then(|n| n.certification.as_deref())
             .or_else(|| {
                 candidates
-                    .stem
+                    .tvshow
                     .as_ref()
-                    .filter(|n| n.kind == nfo::NfoKind::TvShow && n.valid_for_series())
+                    .filter(|n| n.valid_for_series())
+                    .and_then(|n| n.certification.as_deref())
             }),
     };
-    if let Some(ids) = chosen {
-        parsed.tmdb = ids.tmdb;
-        parsed.imdb.clone_from(&ids.imdb);
+    if let Some(cert) = certification {
+        parsed.certification = Some(cert.to_owned());
     }
-    chosen
+
+    AppliedNfo { ids, certification }
 }
 
 /// The canonical-identity lookup for one parsed local file.

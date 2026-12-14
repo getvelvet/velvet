@@ -20,10 +20,14 @@ pub(crate) const MAX_NFO_BYTES: i64 = 256 * 1024;
 /// Maximum XML element nesting depth tracked by the linear tag scanner.
 const MAX_XML_DEPTH: usize = 64;
 
+/// Maximum character length accepted for `<mpaa>` / `<certification>` tags.
+const MAX_CERTIFICATION_CHARS: usize = 32;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum NfoKind {
     Movie,
     TvShow,
+    Episode,
     #[default]
     Unknown,
 }
@@ -33,11 +37,16 @@ pub(crate) struct NfoIds {
     pub kind: NfoKind,
     pub tmdb: Option<i64>,
     pub imdb: Option<String>,
+    pub certification: Option<String>,
 }
 
 impl NfoIds {
+    pub(crate) fn has_ids(&self) -> bool {
+        self.tmdb.is_some() || self.imdb.is_some()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.tmdb.is_none() && self.imdb.is_none()
+        !self.has_ids() && self.certification.is_none()
     }
 
     pub(crate) fn valid_for_movie(&self) -> bool {
@@ -46,6 +55,14 @@ impl NfoIds {
 
     pub(crate) fn valid_for_series(&self) -> bool {
         !self.is_empty() && matches!(self.kind, NfoKind::TvShow | NfoKind::Unknown)
+    }
+
+    pub(crate) fn valid_for_episode_certification(&self) -> bool {
+        self.certification.is_some()
+            && matches!(
+                self.kind,
+                NfoKind::Episode | NfoKind::TvShow | NfoKind::Unknown
+            )
     }
 }
 
@@ -175,6 +192,8 @@ enum CaptureTarget {
     Tmdb,
     Imdb,
     GenericId,
+    Mpaa,
+    Certification,
 }
 
 struct ActiveCapture {
@@ -214,6 +233,8 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
     let mut capture: Option<ActiveCapture> = None;
     let mut tmdb = FieldState::<i64>::Unset;
     let mut imdb = FieldState::<String>::Unset;
+    let mut mpaa = FieldState::<String>::Unset;
+    let mut certification = FieldState::<String>::Unset;
     let mut top_level_text = String::new();
 
     while i < len {
@@ -300,7 +321,13 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
                     && cap.depth > pos
                 {
                     let finished = capture.take().unwrap();
-                    record_capture(finished, &mut tmdb, &mut imdb);
+                    record_capture(
+                        finished,
+                        &mut tmdb,
+                        &mut imdb,
+                        &mut mpaa,
+                        &mut certification,
+                    );
                 }
                 stack.truncate(pos);
             }
@@ -360,8 +387,8 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
             match tag_name.as_str() {
                 "movie" => root_kind = Some(NfoKind::Movie),
                 "tvshow" => root_kind = Some(NfoKind::TvShow),
-                "episodedetails" => return None,
-                "tmdbid" | "imdbid" | "uniqueid" | "id" => {
+                "episodedetails" => root_kind = Some(NfoKind::Episode),
+                "tmdbid" | "imdbid" | "uniqueid" | "id" | "mpaa" | "certification" => {
                     root_kind = Some(NfoKind::Unknown);
                     bare_snippet = true;
                 }
@@ -370,8 +397,11 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
         }
 
         let target_depth = if bare_snippet { 0 } else { 1 };
-        let eligible_parent =
-            bare_snippet || matches!(root_kind, Some(NfoKind::Movie | NfoKind::TvShow));
+        let eligible_parent = bare_snippet
+            || matches!(
+                root_kind,
+                Some(NfoKind::Movie | NfoKind::TvShow | NfoKind::Episode)
+            );
 
         if !self_closing {
             if stack.len() >= MAX_XML_DEPTH {
@@ -382,7 +412,7 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
                     && stack.len() == target_depth
                     && capture.is_none()
                 {
-                    classify_tag(&tag_name, attrs).map(|target| ActiveCapture {
+                    classify_tag(&tag_name, attrs, root_kind).map(|target| ActiveCapture {
                         depth: stack.len() + 1,
                         target,
                         value: String::new(),
@@ -401,23 +431,39 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
     let mut kind = root_kind.unwrap_or(NfoKind::Unknown);
 
     // Kodi URL-NFO / combination-NFO fallback: scan only top-level text outside XML tags.
-    if !top_level_text.is_empty() {
+    if !top_level_text.is_empty() && kind != NfoKind::Episode {
         extract_urls(&top_level_text, &mut kind, &mut tmdb, &mut imdb);
     }
+
+    let cert = match mpaa {
+        FieldState::Set(v) => Some(v),
+        FieldState::Conflict => None,
+        FieldState::Unset => certification.into_option(),
+    };
 
     let ids = NfoIds {
         kind,
         tmdb: tmdb.into_option(),
         imdb: imdb.into_option(),
+        certification: cert,
     };
     (!ids.is_empty()).then_some(ids)
 }
 
-fn classify_tag(tag_name: &str, attrs: &str) -> Option<CaptureTarget> {
+fn classify_tag(tag_name: &str, attrs: &str, root_kind: Option<NfoKind>) -> Option<CaptureTarget> {
+    if root_kind == Some(NfoKind::Episode) {
+        return match tag_name {
+            "mpaa" => Some(CaptureTarget::Mpaa),
+            "certification" => Some(CaptureTarget::Certification),
+            _ => None,
+        };
+    }
     match tag_name {
         "tmdbid" => Some(CaptureTarget::Tmdb),
         "imdbid" => Some(CaptureTarget::Imdb),
         "id" => Some(CaptureTarget::GenericId),
+        "mpaa" => Some(CaptureTarget::Mpaa),
+        "certification" => Some(CaptureTarget::Certification),
         "uniqueid" => match attr_value(attrs, "type")?.to_ascii_lowercase().as_str() {
             "tmdb" | "themoviedb" => Some(CaptureTarget::Tmdb),
             "imdb" => Some(CaptureTarget::Imdb),
@@ -427,7 +473,13 @@ fn classify_tag(tag_name: &str, attrs: &str) -> Option<CaptureTarget> {
     }
 }
 
-fn record_capture(cap: ActiveCapture, tmdb: &mut FieldState<i64>, imdb: &mut FieldState<String>) {
+fn record_capture(
+    cap: ActiveCapture,
+    tmdb: &mut FieldState<i64>,
+    imdb: &mut FieldState<String>,
+    mpaa: &mut FieldState<String>,
+    certification: &mut FieldState<String>,
+) {
     let trimmed = cap.value.trim();
     if trimmed.is_empty() {
         return;
@@ -443,7 +495,30 @@ fn record_capture(cap: ActiveCapture, tmdb: &mut FieldState<i64>, imdb: &mut Fie
                 imdb.record(id);
             }
         }
+        CaptureTarget::Mpaa => {
+            if let Some(rating) = parse_certification(trimmed) {
+                mpaa.record(rating);
+            }
+        }
+        CaptureTarget::Certification => {
+            if let Some(rating) = parse_certification(trimmed) {
+                certification.record(rating);
+            }
+        }
     }
+}
+
+fn parse_certification(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_CERTIFICATION_CHARS
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '&' | '<' | '>'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 fn parse_positive_id(raw: &str) -> Option<i64> {
@@ -763,5 +838,69 @@ mod tests {
         // Overlong IMDb ID is rejected.
         let long_imdb = format!("<movie><imdbid>tt{}</imdbid></movie>", "9".repeat(50));
         assert_eq!(parse_nfo_str(&long_imdb), None);
+    }
+
+    #[test]
+    fn parses_mpaa_and_certification_fallback_and_ignores_nested_ratings() {
+        for raw in ["Rated PG-13", "US:PG", "TV-PG", "FSK 12", "  TV-Y7-FV  "] {
+            let xml = format!("<movie><tmdbid>101</tmdbid><mpaa>{raw}</mpaa></movie>");
+            let parsed = parse_nfo_str(&xml).unwrap();
+            assert_eq!(parsed.certification.as_deref(), Some(raw.trim()));
+        }
+
+        // <mpaa> takes precedence over <certification>.
+        let both = "<movie><mpaa>Rated PG-13</mpaa><certification>US:R</certification></movie>";
+        assert_eq!(
+            parse_nfo_str(both).unwrap().certification.as_deref(),
+            Some("Rated PG-13")
+        );
+
+        // Fallback to <certification> when <mpaa> is absent or blank.
+        let blank_mpaa =
+            "<movie><mpaa>   \n\t </mpaa><certification> US:PG </certification></movie>";
+        assert_eq!(
+            parse_nfo_str(blank_mpaa).unwrap().certification.as_deref(),
+            Some("US:PG")
+        );
+
+        // Nested <actor><mpaa> is ignored.
+        let nested =
+            "<movie><tmdbid>55</tmdbid><actor><name>A</name><mpaa>R</mpaa></actor></movie>";
+        assert_eq!(parse_nfo_str(nested).unwrap().certification, None);
+
+        // <episodedetails> extracts rating ONLY and never leaks episode IDs.
+        let ep = "<episodedetails><tmdbid>99999</tmdbid><imdbid>tt1234567</imdbid><mpaa>TV-MA</mpaa></episodedetails>";
+        let parsed_ep = parse_nfo_str(ep).unwrap();
+        assert_eq!(parsed_ep.kind, NfoKind::Episode);
+        assert_eq!(parsed_ep.tmdb, None);
+        assert_eq!(parsed_ep.imdb, None);
+        assert_eq!(parsed_ep.certification.as_deref(), Some("TV-MA"));
+        assert!(!parsed_ep.valid_for_movie());
+        assert!(!parsed_ep.valid_for_series());
+        assert!(parsed_ep.valid_for_episode_certification());
+    }
+
+    #[test]
+    fn rejects_malformed_conflicting_entity_and_oversized_certifications() {
+        // Oversized (> 32 chars) rejected.
+        let huge = format!("<movie><mpaa>{}</mpaa></movie>", "A".repeat(33));
+        assert_eq!(parse_nfo_str(&huge), None);
+
+        // Internal control characters rejected.
+        let ctrl = "<movie><mpaa>PG\n13</mpaa></movie>";
+        assert_eq!(parse_nfo_str(ctrl), None);
+
+        // Unexpanded entity rejected.
+        let ent = r#"<!DOCTYPE movie [<!ENTITY r "G">]><movie><mpaa>&r;</mpaa></movie>"#;
+        assert_eq!(parse_nfo_str(ent), None);
+
+        // Unclosed tag rejected.
+        assert_eq!(parse_nfo_str("<movie><mpaa>PG-13"), None);
+
+        // Conflicting <mpaa> values drop certification to None (safe for parental controls).
+        let conflict = "<movie><tmdbid>7</tmdbid><mpaa>PG</mpaa><mpaa>R</mpaa><certification>G</certification></movie>";
+        let parsed = parse_nfo_str(conflict).unwrap();
+        assert_eq!(parsed.tmdb, Some(7));
+        assert_eq!(parsed.certification, None);
     }
 }

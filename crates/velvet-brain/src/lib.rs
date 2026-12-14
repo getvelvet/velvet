@@ -2852,6 +2852,7 @@ impl BrainState {
                     p,
                     &parental::TitleEvidence {
                         certification: evidence.certification.as_deref(),
+                        certifications: &evidence.certifications,
                         ..Default::default()
                     },
                 )

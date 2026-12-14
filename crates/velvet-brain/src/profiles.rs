@@ -557,6 +557,7 @@ impl BrainState {
         let title = self.db.resolve_title_parental_evidence(media, None).await?;
         let evidence = TitleEvidence {
             certification: strictest(cert.as_deref(), title.certification.as_deref()),
+            certifications: &title.certifications,
             local_libraries: &local,
             adapter_libraries: &adapter,
         };

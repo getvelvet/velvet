@@ -268,6 +268,66 @@ async fn parental_evidence_matches_catalog_show_spellings_and_unambiguous_aliase
 }
 
 #[tokio::test]
+async fn parental_evidence_collects_conflicting_certifications_independent_of_library_order()
+-> Result<()> {
+    for (kids_lib, adult_lib) in [("a-kids", "z-adult"), ("z-kids", "a-adult")] {
+        let (db, path) = open(&format!("parental-conflict-{kids_lib}")).await;
+        let mut catalog = catalog_item("movie:501", MediaKind::Movie, &[]);
+        catalog.certification = Some("G".into());
+        db.upsert_catalog_item(&catalog).await?;
+
+        {
+            let conn = db.lock_write_conn().await?;
+            for (idx, (id, cert, rel)) in [
+                (kids_lib, "G", "kids/Movie.mkv"),
+                (adult_lib, "R", "adult/Movie.mkv"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO local_libraries (library_id, root_path, kind, status)
+                     VALUES (?1, ?2, 'movies', 'online')",
+                    (id, format!("/media/{id}")),
+                )
+                .await?;
+                conn.execute(
+                    "INSERT INTO local_files (
+                        file_id, uid, library_id, rel_path, dev, ino, size_bytes, mtime_ns,
+                        probed_fp, media_kind, title, year, tmdb_id, match_state, indexed_at,
+                        certification
+                     ) VALUES (?1, ?2, ?3, ?4, 1, ?5, 1000, 1, 1, 'movie', 'Conflict Film', 2025, 501, 1, '2026-01-01T00:00:00Z', ?6)",
+                    (
+                        format!("file-{id}"),
+                        format!("loc:{id}"),
+                        id,
+                        rel,
+                        (idx + 1) as i64,
+                        cert,
+                    ),
+                )
+                .await?;
+            }
+        }
+
+        let evidence = db
+            .resolve_title_parental_evidence("movie:501", None)
+            .await?;
+        assert!(
+            evidence.certifications.iter().any(|c| c == "G")
+                && evidence.certifications.iter().any(|c| c == "R"),
+            "expected both G and R for ({kids_lib}, {adult_lib}), got {:?}",
+            evidence.certifications
+        );
+        assert!(evidence.local_libraries.iter().any(|l| l == kids_lib));
+        assert!(evidence.local_libraries.iter().any(|l| l == adult_lib));
+        drop(db);
+        cleanup(&path);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn turso_lacks_fts5_so_titles_use_a_token_index_and_foreign_keys_are_enforced() {
     let (db, path) = open("engine").await;
     {

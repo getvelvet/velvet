@@ -19,14 +19,14 @@ use serde::Deserialize;
 use velvet_artwork::ArtworkVariant;
 use velvet_db::ReleaseFactsRow;
 use velvet_plugins::{AdapterSecret, adapter_timeout_ms, sanitize_label};
-use velvet_proto::{AdapterKind, MediaKind};
+use velvet_proto::{AdapterKind, MediaKind, profiles::AdapterLibraryEntry};
 
 use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl};
 use super::xml::{XmlNode, parse_xml};
 use super::{
     AdapterProbeResult, AdaptivePageSizer, MAX_PAGE_REQUESTS, RawAdapterItem, RawAdapterVariant,
     RawWatchObservation, clamp_str, normalize_audio_codec, normalize_container,
-    normalize_sub_codec, normalize_video_codec, parse_positive_i64,
+    normalize_sub_codec, normalize_video_codec, parse_positive_i64, sanitize_certification,
 };
 use crate::preflight::{AudioTrackJson, EVIDENCE_HDR, EVIDENCE_TRACKS_COMPLETE, SubTrackJson};
 
@@ -189,6 +189,8 @@ struct PlexMetadata {
     year: Option<i64>,
     #[serde(default)]
     summary: Option<String>,
+    #[serde(default)]
+    content_rating: Option<String>,
     #[serde(default, deserialize_with = "de_opt_i64_or_str")]
     duration: Option<i64>,
     #[serde(default, deserialize_with = "de_opt_i64_or_str")]
@@ -385,6 +387,7 @@ fn metadata_from_xml(node: &XmlNode) -> PlexMetadata {
         title: node.attr("title").unwrap_or("").to_owned(),
         year: node.attr("year").and_then(|s| s.parse().ok()),
         summary: node.attr("summary").map(str::to_owned),
+        content_rating: node.attr("contentRating").map(str::to_owned),
         duration: node.attr("duration").and_then(|s| s.parse().ok()),
         parent_index: node.attr("parentIndex").and_then(|s| s.parse().ok()),
         index: node.attr("index").and_then(|s| s.parse().ok()),
@@ -543,16 +546,11 @@ pub(super) async fn probe_observed(
         return Err(AdapterError::Unauthorized);
     }
     let mut libraries = Vec::new();
+    let mut library_entries = Vec::new();
     if (200..300).contains(&sec_resp.status)
         && let Ok(sec) = parse_plex_container(&sec_resp.body)
     {
-        for dir in sec.directory {
-            if matches!(dir.section_type.as_str(), "movie" | "show")
-                && let Some(label) = sanitize_label(&dir.title)
-            {
-                libraries.push(label);
-            }
-        }
+        (libraries, library_entries) = build_section_entries(&sec.directory);
     }
 
     Ok(AdapterProbeResult {
@@ -561,11 +559,38 @@ pub(super) async fn probe_observed(
         server_version: root.version.as_deref().and_then(sanitize_label),
         resolved_user_id: None,
         libraries,
+        library_entries,
         lan: base.is_lan_host(),
     })
 }
 
-type ShowMeta = (Option<i64>, Option<String>, Option<i64>, Vec<String>);
+fn build_section_entries(dirs: &[PlexDirectory]) -> (Vec<String>, Vec<AdapterLibraryEntry>) {
+    let mut libraries = Vec::new();
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        if matches!(dir.section_type.as_str(), "movie" | "show")
+            && let Some(label) = sanitize_label(&dir.title)
+        {
+            libraries.push(label.clone());
+            if valid_plex_key(&dir.key) && seen.insert(dir.key.clone()) {
+                entries.push(AdapterLibraryEntry {
+                    key: dir.key.clone(),
+                    name: label,
+                });
+            }
+        }
+    }
+    (libraries, entries)
+}
+
+struct ShowMeta {
+    tmdb: Option<i64>,
+    imdb: Option<String>,
+    tvdb: Option<i64>,
+    genres: Vec<String>,
+    content_rating: Option<String>,
+}
 
 pub async fn sync_inventory(
     http: &AdapterHttp,
@@ -582,7 +607,7 @@ pub(super) async fn crawl(
     secret: &AdapterSecret,
     device_id: &str,
     slots: &tokio::sync::Semaphore,
-    probe_res: AdapterProbeResult,
+    mut probe_res: AdapterProbeResult,
 ) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
     let base = AdapterUrl::parse(&secret.url, secret.scope())?;
     let timeout = Duration::from_millis(adapter_timeout_ms(secret.timeout_ms));
@@ -611,6 +636,9 @@ pub(super) async fn crawl(
         return Err(AdapterError::Status(sec_resp.status));
     }
     let sections = parse_plex_container(&sec_resp.body)?.directory;
+    let (libraries, library_entries) = build_section_entries(&sections);
+    probe_res.libraries = libraries;
+    probe_res.library_entries = library_entries;
 
     let filter: HashSet<String> = secret
         .libraries
@@ -644,51 +672,94 @@ pub(super) async fn crawl(
         .map(|section| async move { fetch_section(ctx, section).await })
         .buffered(SECTION_CONCURRENCY);
 
-    let mut raw_items = Vec::new();
-    let mut seen_keys = HashSet::new();
+    let mut raw_items: Vec<RawAdapterItem> = Vec::new();
+    let mut seen_indices: HashMap<String, usize> = HashMap::new();
     let mut complete = true;
 
     while let Some(section) = fetched.next().await {
         match section? {
             SectionFetch::Movies {
+                section_key,
                 movies,
                 complete: sec_complete,
             } => {
                 complete &= sec_complete;
                 for item in movies {
-                    if !valid_plex_key(&item.rating_key)
-                        || !seen_keys.insert(item.rating_key.clone())
-                    {
+                    if !valid_plex_key(&item.rating_key) {
                         continue;
                     }
-                    if let Some(raw) = convert_plex_item(item, None, secret.import_watch_state) {
+                    if let Some(&existing_idx) = seen_indices.get(&item.rating_key) {
+                        if !raw_items[existing_idx]
+                            .library_keys
+                            .iter()
+                            .any(|existing| existing == &section_key)
+                        {
+                            raw_items[existing_idx]
+                                .library_keys
+                                .push(section_key.clone());
+                        }
+                        if raw_items[existing_idx].certification.is_none() {
+                            raw_items[existing_idx].certification = item
+                                .content_rating
+                                .as_deref()
+                                .and_then(sanitize_certification);
+                        }
+                        continue;
+                    }
+                    if let Some(raw) =
+                        convert_plex_item(item, None, &section_key, secret.import_watch_state)
+                    {
                         if raw_items.len() >= MAX_ITEMS {
                             complete = false;
                             break;
                         }
+                        seen_indices.insert(raw.upstream_id.clone(), raw_items.len());
                         raw_items.push(raw);
                     }
                 }
             }
             SectionFetch::Shows {
+                section_key,
                 show_map,
                 episodes,
                 complete: sec_complete,
             } => {
                 complete &= sec_complete;
                 for ep in episodes {
-                    if !valid_plex_key(&ep.rating_key) || !seen_keys.insert(ep.rating_key.clone()) {
+                    if !valid_plex_key(&ep.rating_key) {
                         continue;
                     }
                     let parent = ep
                         .grandparent_rating_key
                         .as_deref()
                         .and_then(|k| show_map.get(k));
-                    if let Some(raw) = convert_plex_item(ep, parent, secret.import_watch_state) {
+                    if let Some(&existing_idx) = seen_indices.get(&ep.rating_key) {
+                        if !raw_items[existing_idx]
+                            .library_keys
+                            .iter()
+                            .any(|existing| existing == &section_key)
+                        {
+                            raw_items[existing_idx]
+                                .library_keys
+                                .push(section_key.clone());
+                        }
+                        if raw_items[existing_idx].certification.is_none() {
+                            raw_items[existing_idx].certification = ep
+                                .content_rating
+                                .as_deref()
+                                .and_then(sanitize_certification)
+                                .or_else(|| parent.and_then(|s| s.content_rating.clone()));
+                        }
+                        continue;
+                    }
+                    if let Some(raw) =
+                        convert_plex_item(ep, parent, &section_key, secret.import_watch_state)
+                    {
                         if raw_items.len() >= MAX_ITEMS {
                             complete = false;
                             break;
                         }
+                        seen_indices.insert(raw.upstream_id.clone(), raw_items.len());
                         raw_items.push(raw);
                     }
                 }
@@ -733,10 +804,12 @@ impl SectionCtx<'_> {
 
 enum SectionFetch {
     Movies {
+        section_key: String,
         movies: Vec<PlexMetadata>,
         complete: bool,
     },
     Shows {
+        section_key: String,
         show_map: HashMap<String, ShowMeta>,
         episodes: Vec<PlexMetadata>,
         complete: bool,
@@ -751,9 +824,13 @@ async fn fetch_section(
         let (movies, complete) = ctx
             .paged(&["library", "sections", &section.key, "all"])
             .await?;
-        return Ok(SectionFetch::Movies { movies, complete });
+        return Ok(SectionFetch::Movies {
+            section_key: section.key,
+            movies,
+            complete,
+        });
     }
-    // Show section: show metadata (show-level GUIDs + genres) and the
+    // Show section: show metadata (show-level GUIDs + genres + contentRating) and the
     // section-level allLeaves listing (1 round trip instead of N per-show
     // calls) are independent requests.
     let all = ["library", "sections", section.key.as_str(), "all"];
@@ -773,8 +850,21 @@ async fn fetch_section(
             .into_iter()
             .filter_map(|g| sanitize_label(&g.tag))
             .collect();
+        let content_rating = show
+            .content_rating
+            .as_deref()
+            .and_then(sanitize_certification);
         show_keys.push(show.rating_key.clone());
-        show_map.insert(show.rating_key, (ids.0, ids.1, ids.2, genres));
+        show_map.insert(
+            show.rating_key,
+            ShowMeta {
+                tmdb: ids.0,
+                imdb: ids.1,
+                tvdb: ids.2,
+                genres,
+                content_rating,
+            },
+        );
     }
 
     let (episodes, ep_complete) = match leaves {
@@ -813,6 +903,7 @@ async fn fetch_section(
         }
     };
     Ok(SectionFetch::Shows {
+        section_key: section.key,
         show_map,
         episodes,
         complete: shows_complete && ep_complete,
@@ -995,6 +1086,7 @@ pub(crate) fn parse_plex_guids(
 fn convert_plex_item(
     item: PlexMetadata,
     parent_show: Option<&ShowMeta>,
+    section_key: &str,
     import_watch: bool,
 ) -> Option<RawAdapterItem> {
     let is_episode = item.item_type.eq_ignore_ascii_case("episode");
@@ -1016,6 +1108,10 @@ fn convert_plex_item(
         .take(8)
         .collect();
     let mut display_title = item.title.clone();
+    let mut certification = item
+        .content_rating
+        .as_deref()
+        .and_then(sanitize_certification);
 
     if is_episode {
         if let Some(gp) = item
@@ -1025,12 +1121,15 @@ fn convert_plex_item(
         {
             display_title = gp.to_owned();
         }
-        if let Some((stmdb, simdb, stvdb, sgenres)) = parent_show {
-            tmdb_id = *stmdb;
-            imdb_id = simdb.clone();
-            tvdb_id = *stvdb;
+        if let Some(show) = parent_show {
+            tmdb_id = show.tmdb;
+            imdb_id.clone_from(&show.imdb);
+            tvdb_id = show.tvdb;
             if genres.is_empty() {
-                genres = sgenres.clone();
+                genres.clone_from(&show.genres);
+            }
+            if certification.is_none() {
+                certification.clone_from(&show.content_rating);
             }
         }
     }
@@ -1172,6 +1271,8 @@ fn convert_plex_item(
         art_tag,
         date_added,
         watch,
+        certification,
+        library_keys: vec![section_key.to_owned()],
     })
 }
 
@@ -1482,4 +1583,110 @@ pub async fn set_watched(
         return Err(AdapterError::Status(resp.status));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_content_rating_from_json_and_xml_and_inherits_show_rating() {
+        let json_body = br#"{
+            "MediaContainer": {
+                "Metadata": [
+                    {
+                        "ratingKey": "10",
+                        "type": "movie",
+                        "title": "Sample Movie",
+                        "contentRating": " PG-13 ",
+                        "Media": [{"id": 1, "Part": [{"id": 2, "key": "/library/parts/2/file.mkv", "file": "/m/sample.mkv", "size": 100}]}]
+                    },
+                    {
+                        "ratingKey": "20",
+                        "type": "show",
+                        "title": "Sample Show",
+                        "contentRating": "TV-14"
+                    },
+                    {
+                        "ratingKey": "21",
+                        "grandparentRatingKey": "20",
+                        "grandparentTitle": "Sample Show",
+                        "type": "episode",
+                        "title": "Ep 1",
+                        "parentIndex": 1,
+                        "index": 1,
+                        "contentRating": "   ",
+                        "Media": [{"id": 3, "Part": [{"id": 4, "key": "/library/parts/4/file.mkv", "file": "/s/e1.mkv", "size": 100}]}]
+                    },
+                    {
+                        "ratingKey": "22",
+                        "grandparentRatingKey": "20",
+                        "grandparentTitle": "Sample Show",
+                        "type": "episode",
+                        "title": "Ep 2",
+                        "parentIndex": 1,
+                        "index": 2,
+                        "contentRating": "TV-MA",
+                        "Media": [{"id": 5, "Part": [{"id": 6, "key": "/library/parts/6/file.mkv", "file": "/s/e2.mkv", "size": 100}]}]
+                    }
+                ]
+            }
+        }"#;
+        let container = parse_plex_container(json_body).unwrap();
+        let mut items = container.metadata.into_iter();
+        let movie = convert_plex_item(items.next().unwrap(), None, "1", false).unwrap();
+        assert_eq!(movie.certification.as_deref(), Some("PG-13"));
+        assert_eq!(movie.library_keys, vec!["1"]);
+
+        let show = items.next().unwrap();
+        let show_meta = ShowMeta {
+            tmdb: None,
+            imdb: None,
+            tvdb: None,
+            genres: vec![],
+            content_rating: show
+                .content_rating
+                .as_deref()
+                .and_then(sanitize_certification),
+        };
+        assert_eq!(show_meta.content_rating.as_deref(), Some("TV-14"));
+
+        let ep1 = convert_plex_item(items.next().unwrap(), Some(&show_meta), "2", false).unwrap();
+        assert_eq!(ep1.certification.as_deref(), Some("TV-14"));
+        assert_eq!(ep1.library_keys, vec!["2"]);
+
+        let ep2 = convert_plex_item(items.next().unwrap(), Some(&show_meta), "2", false).unwrap();
+        assert_eq!(ep2.certification.as_deref(), Some("TV-MA"));
+
+        // XML response parsing for show Directory and movie/episode Video elements.
+        let xml_body = br#"<?xml version="1.0" encoding="UTF-8"?>
+<MediaContainer size="3">
+  <Directory ratingKey="30" key="/library/metadata/30/children" type="show" title="XML Show" contentRating="TV-Y7" />
+  <Video ratingKey="31" grandparentRatingKey="30" grandparentTitle="XML Show" type="episode" title="Pilot" parentIndex="1" index="1">
+    <Media id="7"><Part id="8" key="/library/parts/8/file.mkv" file="/x/e1.mkv" size="100" /></Media>
+  </Video>
+  <Video ratingKey="32" type="movie" title="XML Movie" contentRating="G">
+    <Media id="9"><Part id="10" key="/library/parts/10/file.mkv" file="/x/m.mkv" size="100" /></Media>
+  </Video>
+</MediaContainer>"#;
+        let xml_container = parse_plex_container(xml_body).unwrap();
+        assert_eq!(xml_container.metadata.len(), 3);
+        let mut xml_items = xml_container.metadata.into_iter();
+        let xml_show = xml_items.next().unwrap();
+        assert_eq!(xml_show.content_rating.as_deref(), Some("TV-Y7"));
+        let xml_show_meta = ShowMeta {
+            tmdb: None,
+            imdb: None,
+            tvdb: None,
+            genres: vec![],
+            content_rating: xml_show
+                .content_rating
+                .as_deref()
+                .and_then(sanitize_certification),
+        };
+        let xml_ep = convert_plex_item(xml_items.next().unwrap(), Some(&xml_show_meta), "3", false);
+        assert_eq!(xml_ep.unwrap().certification.as_deref(), Some("TV-Y7"));
+        let xml_movie = convert_plex_item(xml_items.next().unwrap(), None, "4", false);
+        assert_eq!(xml_movie.unwrap().certification.as_deref(), Some("G"));
+    }
 }

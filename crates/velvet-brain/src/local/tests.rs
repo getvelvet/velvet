@@ -2110,3 +2110,143 @@ async fn first_enabled_library_starts_periodic_refresh_after_targeted_scan() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn nfo_certification_persistence_tvshow_inheritance_and_edit_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+
+    // 1. Stem .nfo with <mpaa> + filename-tagged movie with <certification> fallback.
+    fs::write(
+        cfg.path.join("Family Film (2024).mp4"),
+        mp4::local_fixture(),
+    )
+    .unwrap();
+    fs::write(
+        cfg.path.join("Family Film (2024).nfo"),
+        "<movie><tmdbid>41001</tmdbid><mpaa>Rated PG</mpaa></movie>",
+    )
+    .unwrap();
+    fs::write(
+        cfg.path.join("Tagged Film (2024) {tmdb-41002}.mp4"),
+        mp4::local_fixture(),
+    )
+    .unwrap();
+    fs::write(
+        cfg.path.join("Tagged Film (2024) {tmdb-41002}.nfo"),
+        "<movie><tmdbid>99999</tmdbid><certification>US:PG-13</certification></movie>",
+    )
+    .unwrap();
+
+    // 2. Series with tvshow.nfo rating inherited by ep1 and overridden by ep2's <episodedetails>.
+    let show = cfg.path.join("Galaxy Quest");
+    let s1 = show.join("Season 01");
+    fs::create_dir_all(&s1).unwrap();
+    fs::write(
+        show.join("tvshow.nfo"),
+        "<tvshow><tmdbid>42001</tmdbid><mpaa>TV-PG</mpaa></tvshow>",
+    )
+    .unwrap();
+    fs::write(s1.join("Galaxy Quest S01E01.mp4"), mp4::local_fixture()).unwrap();
+    fs::write(s1.join("Galaxy Quest S01E02.mp4"), mp4::local_fixture()).unwrap();
+    fs::write(
+        s1.join("Galaxy Quest S01E02.nfo"),
+        "<episodedetails><tmdbid>777777</tmdbid><mpaa>TV-14</mpaa></episodedetails>",
+    )
+    .unwrap();
+
+    // 3. Oversized/malformed <mpaa> stays None.
+    fs::write(cfg.path.join("Bad Rating (2024).mp4"), mp4::local_fixture()).unwrap();
+    fs::write(
+        cfg.path.join("Bad Rating (2024).nfo"),
+        format!(
+            "<movie><tmdbid>41003</tmdbid><mpaa>{}</mpaa></movie>",
+            "X".repeat(40)
+        ),
+    )
+    .unwrap();
+
+    let brain = state(&dir, cfg.clone(), false).await;
+    let load = |inv: &[LocalFile], path: &str| {
+        inv.iter()
+            .find(|f| f.rel_path == path)
+            .unwrap_or_else(|| panic!("missing {path}"))
+            .clone()
+    };
+
+    let inv = brain.db.local_inventory().await.unwrap();
+    assert_eq!(
+        load(&inv, "Family Film (2024).mp4")
+            .certification
+            .as_deref(),
+        Some("Rated PG")
+    );
+    let tagged = load(&inv, "Tagged Film (2024) {tmdb-41002}.mp4");
+    assert_eq!(
+        tagged.tmdb_id,
+        Some(41002),
+        "filename tag still wins for IDs"
+    );
+    assert_eq!(tagged.certification.as_deref(), Some("US:PG-13"));
+
+    let ep1 = load(&inv, "Galaxy Quest/Season 01/Galaxy Quest S01E01.mp4");
+    assert_eq!(ep1.tmdb_id, Some(42001));
+    assert_eq!(ep1.certification.as_deref(), Some("TV-PG"));
+
+    let ep2 = load(&inv, "Galaxy Quest/Season 01/Galaxy Quest S01E02.mp4");
+    assert_eq!(
+        ep2.tmdb_id,
+        Some(42001),
+        "episode NFO must not leak episode tmdbid"
+    );
+    assert_eq!(ep2.certification.as_deref(), Some("TV-14"));
+
+    assert_eq!(load(&inv, "Bad Rating (2024).mp4").certification, None);
+
+    // Edit .nfo ratings (changing size so FileRevision updates even on coarse-mtime FS)
+    // and rescan without touching video files.
+    fs::write(
+        cfg.path.join("Family Film (2024).nfo"),
+        "<movie><tmdbid>41001</tmdbid><mpaa>Rated PG-13</mpaa></movie>",
+    )
+    .unwrap();
+    fs::write(
+        show.join("tvshow.nfo"),
+        "<tvshow><tmdbid>42001</tmdbid><mpaa>TV-MA (extended)</mpaa></tvshow>",
+    )
+    .unwrap();
+    fs::write(
+        cfg.path.join("Tagged Film (2024) {tmdb-41002}.nfo"),
+        "<movie><tmdbid>99999</tmdbid></movie>",
+    )
+    .unwrap();
+
+    brain.scan_local_libraries().await.unwrap();
+    let inv2 = brain.db.local_inventory().await.unwrap();
+    assert_eq!(
+        load(&inv2, "Family Film (2024).mp4")
+            .certification
+            .as_deref(),
+        Some("Rated PG-13")
+    );
+    assert_eq!(
+        load(&inv2, "Galaxy Quest/Season 01/Galaxy Quest S01E01.mp4")
+            .certification
+            .as_deref(),
+        Some("TV-MA (extended)")
+    );
+    assert_eq!(
+        load(&inv2, "Galaxy Quest/Season 01/Galaxy Quest S01E02.mp4")
+            .certification
+            .as_deref(),
+        Some("TV-14"),
+        "episode-level rating continues to override tvshow.nfo"
+    );
+    assert_eq!(
+        load(&inv2, "Tagged Film (2024) {tmdb-41002}.mp4").certification,
+        None,
+        "removing certification from NFO clears persisted DB column"
+    );
+}

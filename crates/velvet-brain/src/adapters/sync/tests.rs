@@ -1242,3 +1242,416 @@ async fn retained_files_leave_cached_and_in_flight_resolves_until_the_server_rec
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_digest_updates() {
+    use axum::{Json, extract::Query, routing::get};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use velvet_proto::profiles::AdapterLibraryEntry;
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_srv = Arc::clone(&phase);
+    let app = axum::Router::new()
+        .route(
+            "/System/Info",
+            get(|| async { Json(json!({ "Id": "jf-srv", "ServerName": "Home JF", "Version": "10.10" })) }),
+        )
+        .route("/Users/Me", get(|| async { Json(json!({ "Id": "u1" })) }))
+        .route(
+            "/{root}/{uid}/Views",
+            get(|| async {
+                Json(json!({
+                    "Items": [
+                        { "Id": "view_kids", "Name": "Kids", "Type": "CollectionFolder" },
+                        { "Id": "view_movies", "Name": "Movies", "Type": "CollectionFolder" }
+                    ],
+                    "TotalRecordCount": 2
+                }))
+            }),
+        )
+        .route(
+            "/{root}/{uid}/Items",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let phase = phase_srv.load(Ordering::Acquire);
+                async move {
+                    let parent = q.get("ParentId").map(String::as_str).unwrap_or("");
+                    let types = q.get("IncludeItemTypes").map(String::as_str).unwrap_or("");
+                    if types == "Series" {
+                        if parent == "view_kids" {
+                            return Json(json!({
+                                "Items": [{
+                                    "Id": "series1",
+                                    "Name": "Bluey",
+                                    "Type": "Series",
+                                    "OfficialRating": "TV-Y",
+                                    "ProviderIds": { "Tmdb": "82728" }
+                                }],
+                                "TotalRecordCount": 1
+                            }));
+                        }
+                        return Json(json!({ "Items": [], "TotalRecordCount": 0 }));
+                    }
+                    let m1_rating = if phase == 0 { "PG" } else { "PG-13" };
+                    let m1 = json!({
+                        "Id": "movie1",
+                        "Name": "Shared Adventure",
+                        "Type": "Movie",
+                        "ProductionYear": 2024,
+                        "OfficialRating": m1_rating,
+                        "ProviderIds": { "Tmdb": "10101" },
+                        "MediaSources": [{ "Id": "ms1", "Path": "/m/shared.mkv", "Size": 1000, "Container": "mkv" }]
+                    });
+                    match parent {
+                        "view_kids" => {
+                            let mut items = vec![
+                                json!({
+                                    "Id": "ep1",
+                                    "Name": "Magic Xylophone",
+                                    "SeriesId": "series1",
+                                    "SeriesName": "Bluey",
+                                    "Type": "Episode",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": 1,
+                                    "OfficialRating": "   ",
+                                    "MediaSources": [{ "Id": "ms_e1", "Path": "/s/e1.mkv", "Size": 500, "Container": "mkv" }]
+                                }),
+                                json!({
+                                    "Id": "ep2",
+                                    "Name": "Special Episode",
+                                    "SeriesId": "series1",
+                                    "SeriesName": "Bluey",
+                                    "Type": "Episode",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": 2,
+                                    "OfficialRating": "TV-PG",
+                                    "MediaSources": [{ "Id": "ms_e2", "Path": "/s/e2.mkv", "Size": 500, "Container": "mkv" }]
+                                }),
+                            ];
+                            if phase == 0 {
+                                items.insert(0, m1);
+                            }
+                            Json(json!({ "TotalRecordCount": items.len(), "Items": items }))
+                        }
+                        "view_movies" => Json(json!({ "Items": [m1], "TotalRecordCount": 1 })),
+                        _ => Json(json!({ "Items": [], "TotalRecordCount": 0 })),
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_dir, state) = brain().await;
+    let secret = AdapterSecret {
+        kind: AdapterKind::Jellyfin,
+        url: format!("http://{addr}"),
+        token: Some("tok".into()),
+        allow_private_network: true,
+        enabled: true,
+        ..Default::default()
+    };
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), secret)].into());
+
+    let receipt = sync_adapter(&state, ADAPTER).await.unwrap();
+    assert_eq!(receipt.scanned, 3);
+
+    let scope = state.db.adapter_scope(ADAPTER).await.unwrap().unwrap();
+    assert_eq!(scope.libraries, vec!["Kids", "Movies"]);
+    assert_eq!(
+        scope.library_entries,
+        vec![
+            AdapterLibraryEntry {
+                key: "view_kids".into(),
+                name: "Kids".into()
+            },
+            AdapterLibraryEntry {
+                key: "view_movies".into(),
+                name: "Movies".into()
+            },
+        ]
+    );
+
+    let m1_uid = state.adapters.mint_item_uid(ADAPTER, "movie1");
+    let ep1_uid = state.adapters.mint_item_uid(ADAPTER, "ep1");
+    let ep2_uid = state.adapters.mint_item_uid(ADAPTER, "ep2");
+
+    let m1 = state.db.adapter_item(&m1_uid).await.unwrap().unwrap();
+    assert_eq!(m1.certification.as_deref(), Some("PG"));
+    assert_eq!(m1.library_keys, vec!["view_kids", "view_movies"]);
+
+    // MediaItem projection carries persisted certification.
+    let card = crate::adapters::media_item_from_adapter(&m1, Default::default());
+    assert_eq!(card.certification.as_deref(), Some("PG"));
+
+    let ep1 = state.db.adapter_item(&ep1_uid).await.unwrap().unwrap();
+    assert_eq!(ep1.certification.as_deref(), Some("TV-Y"));
+    assert_eq!(ep1.library_keys, vec!["view_kids"]);
+
+    let ep2 = state.db.adapter_item(&ep2_uid).await.unwrap().unwrap();
+    assert_eq!(ep2.certification.as_deref(), Some("TV-PG"));
+    assert_eq!(ep2.library_keys, vec!["view_kids"]);
+
+    // Phase 2: rating and library membership change on the same item without
+    // touching file revision -> sync_digest must still persist both updates!
+    phase.store(1, Ordering::Release);
+    sync_adapter(&state, ADAPTER).await.unwrap();
+
+    let m1_updated = state.db.adapter_item(&m1_uid).await.unwrap().unwrap();
+    assert_eq!(m1_updated.certification.as_deref(), Some("PG-13"));
+    assert_eq!(m1_updated.library_keys, vec!["view_movies"]);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn plex_sync_persists_json_and_xml_content_rating_section_keys_and_multi_section_dedup() {
+    use axum::{Json, http::header, response::IntoResponse, routing::get};
+    use serde_json::json;
+    use velvet_proto::profiles::AdapterLibraryEntry;
+
+    let app = axum::Router::new()
+        .route(
+            "/",
+            get(|| async {
+                Json(json!({
+                    "MediaContainer": {
+                        "machineIdentifier": "px-srv",
+                        "friendlyName": "Home Plex",
+                        "version": "1.40"
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/library/sections",
+            get(|| async {
+                Json(json!({
+                    "MediaContainer": {
+                        "Directory": [
+                            { "key": "1", "title": "Kids Movies", "type": "movie" },
+                            { "key": "2", "title": "All Movies", "type": "movie" },
+                            { "key": "3", "title": "Kids Shows", "type": "show" }
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/library/sections/1/all",
+            get(|| async {
+                Json(json!({
+                    "MediaContainer": {
+                        "totalSize": 1,
+                        "Metadata": [{
+                            "ratingKey": "101",
+                            "type": "movie",
+                            "title": "Shared Kids Film",
+                            "year": 2023,
+                            "contentRating": "G",
+                            "Guid": [{ "id": "tmdb://55501" }],
+                            "Media": [{ "id": 1, "Part": [{ "id": 10, "key": "/library/parts/10/file.mkv", "file": "/k/film.mkv", "size": 1000 }] }]
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/library/sections/2/all",
+            get(|| async {
+                Json(json!({
+                    "MediaContainer": {
+                        "totalSize": 1,
+                        "Metadata": [{
+                            "ratingKey": "101",
+                            "type": "movie",
+                            "title": "Shared Kids Film",
+                            "year": 2023,
+                            "contentRating": "G",
+                            "Guid": [{ "id": "tmdb://55501" }],
+                            "Media": [{ "id": 1, "Part": [{ "id": 10, "key": "/library/parts/10/file.mkv", "file": "/k/film.mkv", "size": 1000 }] }]
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/library/sections/3/all",
+            get(|| async {
+                let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MediaContainer totalSize="1">
+  <Directory ratingKey="200" key="/library/metadata/200/children" type="show" title="Animated Series" contentRating="TV-Y7">
+    <Guid id="tmdb://55502" />
+  </Directory>
+</MediaContainer>"#;
+                ([(header::CONTENT_TYPE, "application/xml")], xml).into_response()
+            }),
+        )
+        .route(
+            "/library/sections/3/allLeaves",
+            get(|| async {
+                let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MediaContainer totalSize="2">
+  <Video ratingKey="201" grandparentRatingKey="200" grandparentTitle="Animated Series" type="episode" title="Episode One" parentIndex="1" index="1">
+    <Media id="21"><Part id="210" key="/library/parts/210/file.mkv" file="/s/e1.mkv" size="500" /></Media>
+  </Video>
+  <Video ratingKey="202" grandparentRatingKey="200" grandparentTitle="Animated Series" type="episode" title="Episode Two" parentIndex="1" index="2" contentRating="TV-PG">
+    <Media id="22"><Part id="220" key="/library/parts/220/file.mkv" file="/s/e2.mkv" size="500" /></Media>
+  </Video>
+</MediaContainer>"#;
+                ([(header::CONTENT_TYPE, "application/xml")], xml).into_response()
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_dir, state) = brain().await;
+    let secret = AdapterSecret {
+        kind: AdapterKind::Plex,
+        url: format!("http://{addr}"),
+        token: Some("tok".into()),
+        allow_private_network: true,
+        enabled: true,
+        ..Default::default()
+    };
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), secret)].into());
+
+    let receipt = sync_adapter(&state, ADAPTER).await.unwrap();
+    assert_eq!(receipt.scanned, 3);
+
+    let scope = state.db.adapter_scope(ADAPTER).await.unwrap().unwrap();
+    assert_eq!(
+        scope.libraries,
+        vec!["Kids Movies", "All Movies", "Kids Shows"]
+    );
+    assert_eq!(
+        scope.library_entries,
+        vec![
+            AdapterLibraryEntry {
+                key: "1".into(),
+                name: "Kids Movies".into()
+            },
+            AdapterLibraryEntry {
+                key: "2".into(),
+                name: "All Movies".into()
+            },
+            AdapterLibraryEntry {
+                key: "3".into(),
+                name: "Kids Shows".into()
+            },
+        ]
+    );
+
+    let m_uid = state.adapters.mint_item_uid(ADAPTER, "101");
+    let e1_uid = state.adapters.mint_item_uid(ADAPTER, "201");
+    let e2_uid = state.adapters.mint_item_uid(ADAPTER, "202");
+
+    let movie = state.db.adapter_item(&m_uid).await.unwrap().unwrap();
+    assert_eq!(movie.certification.as_deref(), Some("G"));
+    assert_eq!(movie.library_keys, vec!["1", "2"]);
+
+    let ep1 = state.db.adapter_item(&e1_uid).await.unwrap().unwrap();
+    assert_eq!(ep1.certification.as_deref(), Some("TV-Y7"));
+    assert_eq!(ep1.library_keys, vec!["3"]);
+
+    let ep2 = state.db.adapter_item(&e2_uid).await.unwrap().unwrap();
+    assert_eq!(ep2.certification.as_deref(), Some("TV-PG"));
+    assert_eq!(ep2.library_keys, vec!["3"]);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn webdav_sync_persists_top_level_folder_entries_and_item_library_keys() {
+    use axum::{http::StatusCode, response::IntoResponse};
+    use velvet_proto::profiles::AdapterLibraryEntry;
+
+    let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+        let body = match uri.path() {
+            "/dav/" => r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/Kids/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/Movies/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/Loose%20(2024).mkv</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1000</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#,
+            "/dav/Kids/" => r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/dav/Kids/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/Kids/Toy%20Story%20(1995).mkv</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>2000</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#,
+            "/dav/Movies/" => r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/dav/Movies/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/Movies/Dune%20(2021).mkv</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>3000</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#,
+            other => panic!("unexpected webdav path {other}"),
+        };
+        (StatusCode::MULTI_STATUS, body).into_response()
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_dir, state) = brain().await;
+    let secret = AdapterSecret {
+        kind: AdapterKind::Webdav,
+        url: format!("http://{addr}/dav/"),
+        allow_private_network: true,
+        enabled: true,
+        ..Default::default()
+    };
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), secret)].into());
+
+    let receipt = sync_adapter(&state, ADAPTER).await.unwrap();
+    assert_eq!(receipt.scanned, 3);
+
+    let scope = state.db.adapter_scope(ADAPTER).await.unwrap().unwrap();
+    assert_eq!(scope.libraries, vec!["Kids", "Movies"]);
+    assert_eq!(
+        scope.library_entries,
+        vec![
+            AdapterLibraryEntry {
+                key: "Kids".into(),
+                name: "Kids".into()
+            },
+            AdapterLibraryEntry {
+                key: "Movies".into(),
+                name: "Movies".into()
+            },
+        ]
+    );
+
+    let kids_uid = state
+        .adapters
+        .mint_item_uid(ADAPTER, "Kids/Toy Story (1995).mkv");
+    let movies_uid = state
+        .adapters
+        .mint_item_uid(ADAPTER, "Movies/Dune (2021).mkv");
+    let loose_uid = state.adapters.mint_item_uid(ADAPTER, "Loose (2024).mkv");
+
+    let kids = state.db.adapter_item(&kids_uid).await.unwrap().unwrap();
+    assert_eq!(kids.library_keys, vec!["Kids"]);
+    assert_eq!(kids.certification, None);
+
+    let movies = state.db.adapter_item(&movies_uid).await.unwrap().unwrap();
+    assert_eq!(movies.library_keys, vec!["Movies"]);
+    assert_eq!(movies.certification, None);
+
+    let loose = state.db.adapter_item(&loose_uid).await.unwrap().unwrap();
+    assert!(loose.library_keys.is_empty());
+    assert_eq!(loose.certification, None);
+
+    server.abort();
+}

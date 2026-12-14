@@ -645,9 +645,13 @@ pub(crate) async fn sync_adapter_timed(
             });
         }
 
+        let mut library_keys = raw.library_keys;
+        library_keys.sort();
+        library_keys.dedup();
+
         let db_item = AdapterItem {
-            certification: None,
-            library_keys: vec![],
+            certification: raw.certification,
+            library_keys,
             item_uid: item_uid.clone(),
             adapter_id: adapter_id.to_owned(),
             upstream_id: raw.upstream_id,
@@ -721,7 +725,7 @@ pub(crate) async fn sync_adapter_timed(
     let scanned = updates.len() as u64;
     let scope_key = super::compute_scope_key(&secret);
     let scope = AdapterScope {
-        library_entries: vec![],
+        library_entries: probe_res.library_entries,
         adapter_id: adapter_id.to_owned(),
         kind: secret.kind.as_str().to_owned(),
         server_id: probe_res.server_id,

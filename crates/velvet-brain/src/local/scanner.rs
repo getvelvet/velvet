@@ -486,7 +486,7 @@ impl Walk<'_> {
 // Keep the original fingerprint for videos without effective NFO tags.
 // Persist inputs separately from the resolved IDs, which may include aliases,
 // title matches or a manual override. Removal survives a cold scanner cache.
-fn inventory_fingerprint(revision: FileRevision, ids: Option<&nfo::NfoIds>) -> i64 {
+fn inventory_fingerprint(revision: FileRevision, applied: &matcher::AppliedNfo<'_>) -> i64 {
     use sha2::{Digest, Sha256};
 
     let mut digest = Sha256::new();
@@ -499,10 +499,14 @@ fn inventory_fingerprint(revision: FileRevision, ids: Option<&nfo::NfoIds>) -> i
     ] {
         digest.update(field.to_le_bytes());
     }
-    if let Some(ids) = ids {
+    if let Some(ids) = applied.ids {
         digest.update(b"nfo");
         digest.update(ids.tmdb.unwrap_or_default().to_le_bytes());
         digest.update(ids.imdb.as_deref().unwrap_or_default().as_bytes());
+    }
+    if let Some(cert) = applied.certification {
+        digest.update(b"cert");
+        digest.update(cert.as_bytes());
     }
     i64::from_le_bytes(digest.finalize()[..8].try_into().expect("sha256 prefix"))
 }
@@ -915,10 +919,11 @@ pub async fn prepare_scoped_scan(
                 .filter(|f| claimed.insert(f.file_id.clone()));
             let parse = || matcher::parse(Path::new(&seen.path), cfg.kind);
             let mut parsed = (seen.nfo != nfo::FileNfoCandidates::default()).then(parse);
-            let effective = parsed
+            let applied = parsed
                 .as_mut()
-                .and_then(|p| matcher::apply_nfo(p, &seen.nfo));
-            let fingerprint = inventory_fingerprint(seen.revision, effective);
+                .map(|p| matcher::apply_nfo(p, &seen.nfo))
+                .unwrap_or_default();
+            let fingerprint = inventory_fingerprint(seen.revision, &applied);
             let same_file = old.filter(|f| {
                 f.library_id == cfg.id
                     && f.rel_path == seen.path
@@ -929,8 +934,11 @@ pub async fn prepare_scoped_scan(
                     && (cfg.kind == super::LocalLibraryKind::Mixed
                         || cfg.kind.media_kind() == f.media_kind)
             });
-            let unchanged =
-                same_file.is_some_and(|f| f.probed_fp == fingerprint && f.match_state != 0);
+            let unchanged = same_file.is_some_and(|f| {
+                f.probed_fp == fingerprint
+                    && f.certification.as_deref() == applied.certification
+                    && f.match_state != 0
+            });
             if unchanged && !force {
                 continue;
             }
@@ -948,7 +956,7 @@ pub async fn prepare_scoped_scan(
             };
             let parsed = parsed.unwrap_or_else(parse);
             let mut file = LocalFile {
-                certification: None,
+                certification: parsed.certification.clone(),
                 file_id,
                 uid,
                 library_id: cfg.id.clone(),
@@ -970,7 +978,7 @@ pub async fn prepare_scoped_scan(
             });
             let preserve_remount = exact.filter(|old| {
                 scan.remounted
-                    && old.probed_fp == inventory_fingerprint(old.revision, effective)
+                    && old.probed_fp == inventory_fingerprint(old.revision, &applied)
                     && same_hash(old, seen)
                     && old.match_state != 0
                     && old.media_kind == parsed.kind.as_str()
@@ -1097,8 +1105,10 @@ pub async fn prepare_scoped_scan(
                     && units_same;
                 // A new NFO fingerprint still needs to be persisted, even
                 // when a manual match kept the same file on the same title.
-                let rewrite =
-                    f.probed_fp != old.probed_fp || f.title != old.title || f.year != old.year;
+                let rewrite = f.probed_fp != old.probed_fp
+                    || f.title != old.title
+                    || f.year != old.year
+                    || f.certification != old.certification;
                 if same_evidence && rewrite {
                     metadata_only.insert(f.file_id.clone());
                 }

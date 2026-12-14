@@ -20,8 +20,8 @@ use futures::StreamExt;
 use futures::stream::FuturesOrdered;
 use tokio::sync::Semaphore;
 use velvet_db::adapters::{AdapterSidecar, AdapterUnit};
-use velvet_plugins::{AdapterSecret, adapter_timeout_ms};
-use velvet_proto::AdapterKind;
+use velvet_plugins::{AdapterSecret, adapter_timeout_ms, sanitize_label};
+use velvet_proto::{AdapterKind, profiles::AdapterLibraryEntry};
 
 use super::proxy::{
     AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl, path_within_root,
@@ -369,9 +369,16 @@ pub async fn probe(
     let timeout = Duration::from_millis(adapter_timeout_ms(secret.timeout_ms));
     let (entries, _) = propfind(http, &base, secret, &[], "1", timeout).await?;
     let mut libraries = Vec::new();
+    let mut library_entries = Vec::new();
+    let mut seen_keys = HashSet::new();
     for entry in entries {
         if entry.is_collection && entry.rel_segments.len() == 1 {
-            libraries.push(entry.rel_segments[0].clone());
+            let folder = entry.rel_segments[0].clone();
+            libraries.push(folder.clone());
+            if seen_keys.insert(folder.clone()) {
+                let name = sanitize_label(&folder).unwrap_or_else(|| folder.clone());
+                library_entries.push(AdapterLibraryEntry { key: folder, name });
+            }
         }
     }
     Ok(AdapterProbeResult {
@@ -380,6 +387,7 @@ pub async fn probe(
         server_version: None,
         resolved_user_id: None,
         libraries,
+        library_entries,
         lan: base.is_lan_host(),
     })
 }
@@ -406,6 +414,8 @@ pub(super) async fn crawl(
     let mut queue: VecDeque<(Vec<String>, usize)> = VecDeque::new();
     let mut visited_dirs: HashSet<String> = HashSet::new();
     let mut top_libraries = Vec::new();
+    let mut top_library_entries = Vec::new();
+    let mut seen_top_keys = HashSet::new();
     let mut raw_items = Vec::new();
     let mut complete = true;
 
@@ -470,7 +480,12 @@ pub(super) async fn crawl(
                 continue;
             }
             if depth == 0 && entry.is_collection {
-                top_libraries.push(entry.rel_segments[0].clone());
+                let folder = entry.rel_segments[0].clone();
+                top_libraries.push(folder.clone());
+                if seen_top_keys.insert(folder.clone()) {
+                    let name = sanitize_label(&folder).unwrap_or_else(|| folder.clone());
+                    top_library_entries.push(AdapterLibraryEntry { key: folder, name });
+                }
                 if !filter.is_empty()
                     && !filter.contains(&entry.rel_segments[0].to_ascii_lowercase())
                 {
@@ -538,6 +553,12 @@ pub(super) async fn crawl(
                 })
                 .collect();
 
+            let library_keys = if video.rel_segments.len() > 1 {
+                vec![video.rel_segments[0].clone()]
+            } else {
+                Vec::new()
+            };
+
             raw_items.push(RawAdapterItem {
                 upstream_id: rel_path.clone(),
                 parent_upstream_id: None,
@@ -570,6 +591,8 @@ pub(super) async fn crawl(
                 art_tag: None,
                 date_added: video.last_modified,
                 watch: None,
+                certification: None,
+                library_keys,
             });
         }
         if !complete {
@@ -583,6 +606,7 @@ pub(super) async fn crawl(
         server_version: None,
         resolved_user_id: None,
         libraries: top_libraries,
+        library_entries: top_library_entries,
         lan: base.is_lan_host(),
     };
     Ok((probe_res, raw_items, complete))

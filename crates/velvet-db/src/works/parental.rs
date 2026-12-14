@@ -6,6 +6,10 @@ use crate::{canonical_history_key, parse_tmdb_media_id, read};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TitleParentalEvidence {
     pub certification: Option<String>,
+    /// Every distinct non-placeholder certification observed across catalog,
+    /// works, local libraries, and media-server adapters so policy evaluation
+    /// can always pick the strictest recognized rating independent of order.
+    pub certifications: Vec<String>,
     pub local_libraries: Vec<String>,
     /// Both the whole adapter id and each qualified adapter_id/library_key.
     pub adapter_libraries: Vec<String>,
@@ -20,6 +24,21 @@ fn certification(raw: Option<String>) -> Option<String> {
             "" | "NR" | "NOT RATED" | "UNRATED" | "N/A" | "APPROVED" | "PASSED"
         )
     })
+}
+
+fn record_certification(out: &mut TitleParentalEvidence, raw: Option<String>) {
+    if let Some(cert) = certification(raw) {
+        if out.certification.is_none() {
+            out.certification = Some(cert.clone());
+        }
+        if !out
+            .certifications
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&cert))
+        {
+            out.certifications.push(cert);
+        }
+    }
 }
 
 fn title_and_unit(id: &str) -> (&str, Option<i64>, Option<i64>) {
@@ -207,9 +226,7 @@ impl VelvetDb {
             if metadata[n].1.is_none() {
                 metadata[n].1 = row.get(3)?;
             }
-            if output[n].certification.is_none() {
-                output[n].certification = certification(row.get(2)?);
-            }
+            record_certification(&mut output[n], row.get(2)?);
         }
         drop(rows);
         let mut params = Vec::new();
@@ -318,8 +335,8 @@ impl VelvetDb {
         let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
         while let Some(row) = rows.next().await? {
             let out = &mut output[row.get::<i64>(0)? as usize];
-            if out.certification.is_none() && (only.is_none() || row.get::<i64>(1)? != 0) {
-                out.certification = certification(row.get(4)?);
+            if only.is_none() || row.get::<i64>(1)? != 0 {
+                record_certification(out, row.get(4)?);
             }
             match row.get::<i64>(1)? {
                 1 => out.local_libraries.push(row.get(2)?),
@@ -335,6 +352,8 @@ impl VelvetDb {
             }
         }
         for out in output {
+            out.certifications.sort_unstable();
+            out.certifications.dedup();
             out.local_libraries.dedup();
             out.adapter_libraries.sort_unstable();
             out.adapter_libraries.dedup();

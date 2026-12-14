@@ -20,13 +20,13 @@ use serde_json::json;
 use velvet_artwork::ArtworkVariant;
 use velvet_db::ReleaseFactsRow;
 use velvet_plugins::{AdapterSecret, adapter_timeout_ms, sanitize_label};
-use velvet_proto::{AdapterKind, MediaKind};
+use velvet_proto::{AdapterKind, MediaKind, profiles::AdapterLibraryEntry};
 
 use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl};
 use super::{
     AdapterProbeResult, AdaptivePageSizer, MAX_PAGE_REQUESTS, RawAdapterItem, RawAdapterVariant,
     RawWatchObservation, clamp_str, normalize_audio_codec, normalize_container,
-    normalize_sub_codec, normalize_video_codec, parse_positive_i64,
+    normalize_sub_codec, normalize_video_codec, parse_positive_i64, sanitize_certification,
 };
 use crate::preflight::{AudioTrackJson, EVIDENCE_HDR, EVIDENCE_TRACKS_COMPLETE, SubTrackJson};
 
@@ -132,6 +132,8 @@ struct JfItem {
     overview: Option<String>,
     #[serde(default)]
     genres: Vec<String>,
+    #[serde(default)]
+    official_rating: Option<String>,
     #[serde(default)]
     run_time_ticks: Option<i64>,
     #[serde(default)]
@@ -457,10 +459,7 @@ pub(super) async fn probe_observed(
     let views = fetch_views(http, &base, secret, &user_id, &headers, timeout)
         .await
         .unwrap_or_default();
-    let libraries = views
-        .into_iter()
-        .filter_map(|(_, name)| sanitize_label(&name))
-        .collect();
+    let (libraries, library_entries) = build_view_entries(&views);
 
     Ok(AdapterProbeResult {
         server_id: info.id,
@@ -468,8 +467,27 @@ pub(super) async fn probe_observed(
         server_version: info.version.as_deref().and_then(sanitize_label),
         resolved_user_id: Some(user_id),
         libraries,
+        library_entries,
         lan: base.is_lan_host(),
     })
+}
+
+fn build_view_entries(views: &[(String, String)]) -> (Vec<String>, Vec<AdapterLibraryEntry>) {
+    let mut libraries = Vec::new();
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for (id, name) in views {
+        if let Some(label) = sanitize_label(name) {
+            libraries.push(label.clone());
+            if seen.insert(id.clone()) {
+                entries.push(AdapterLibraryEntry {
+                    key: id.clone(),
+                    name: label,
+                });
+            }
+        }
+    }
+    (libraries, entries)
 }
 
 async fn fetch_views(
@@ -512,7 +530,15 @@ async fn fetch_views(
         .collect())
 }
 
-type SeriesProviderMap = HashMap<String, (Option<i64>, Option<String>, Option<i64>, Vec<String>)>;
+struct SeriesMeta {
+    tmdb: Option<i64>,
+    imdb: Option<String>,
+    tvdb: Option<i64>,
+    genres: Vec<String>,
+    official_rating: Option<String>,
+}
+
+type SeriesProviderMap = HashMap<String, SeriesMeta>;
 
 pub async fn sync_inventory(
     http: &AdapterHttp,
@@ -529,7 +555,7 @@ pub(super) async fn crawl(
     secret: &AdapterSecret,
     device_id: &str,
     slots: &tokio::sync::Semaphore,
-    probe_res: AdapterProbeResult,
+    mut probe_res: AdapterProbeResult,
 ) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
     let base = AdapterUrl::parse(&secret.url, secret.scope())?;
     let timeout = Duration::from_millis(adapter_timeout_ms(secret.timeout_ms));
@@ -539,12 +565,27 @@ pub(super) async fn crawl(
         .as_deref()
         .ok_or(AdapterError::Unauthorized)?;
 
-    // Resolve optional library allowlist to view ParentIds so unselected libraries
-    // are never crawled or indexed.
+    // Resolve view ParentIds so every crawled item carries its view membership key
+    // and unselected libraries (when configured) are never crawled or indexed.
     let parent_scopes: Vec<Option<String>> = if secret.libraries.is_empty() {
-        vec![None]
+        if probe_res.library_entries.is_empty() {
+            vec![None]
+        } else {
+            probe_res
+                .library_entries
+                .iter()
+                .map(|entry| Some(entry.key.clone()))
+                .collect()
+        }
     } else {
         let views = fetch_views(http, &base, secret, user_id, &headers, timeout).await?;
+        let (libraries, library_entries) = build_view_entries(&views);
+        if !libraries.is_empty() {
+            probe_res.libraries = libraries;
+        }
+        if !library_entries.is_empty() {
+            probe_res.library_entries = library_entries;
+        }
         let mut selected = Vec::new();
         for want in &secret.libraries {
             let trimmed = want.trim();
@@ -668,7 +709,36 @@ pub(super) async fn crawl(
                     break;
                 }
                 let (tmdb, imdb, tvdb) = extract_provider_ids(&s.provider_ids);
-                series_providers.insert(s.id, (tmdb, imdb, tvdb, s.genres));
+                let official_rating = s
+                    .official_rating
+                    .as_deref()
+                    .and_then(sanitize_certification);
+                series_providers
+                    .entry(s.id)
+                    .and_modify(|existing| {
+                        if existing.tmdb.is_none() {
+                            existing.tmdb = tmdb;
+                        }
+                        if existing.imdb.is_none() {
+                            existing.imdb.clone_from(&imdb);
+                        }
+                        if existing.tvdb.is_none() {
+                            existing.tvdb = tvdb;
+                        }
+                        if existing.genres.is_empty() {
+                            existing.genres.clone_from(&s.genres);
+                        }
+                        if existing.official_rating.is_none() {
+                            existing.official_rating.clone_from(&official_rating);
+                        }
+                    })
+                    .or_insert(SeriesMeta {
+                        tmdb,
+                        imdb,
+                        tvdb,
+                        genres: s.genres,
+                        official_rating,
+                    });
             }
             if !complete || start + got == page.total_record_count {
                 break;
@@ -679,8 +749,8 @@ pub(super) async fn crawl(
     }
 
     // 2. Fetch Movies and Episodes with MediaSources & MediaStreams.
-    let mut raw_items = Vec::new();
-    let mut seen_ids = HashSet::new();
+    let mut raw_items: Vec<RawAdapterItem> = Vec::new();
+    let mut seen_indices: HashMap<String, usize> = HashMap::new();
 
     for parent_id in &parent_scopes {
         if !complete {
@@ -768,16 +838,40 @@ pub(super) async fn crawl(
                     complete = false;
                     break;
                 }
-                if !seen_ids.insert(item.id.clone()) {
+                if let Some(&existing_idx) = seen_indices.get(&item.id) {
+                    if let Some(pid) = parent_id.as_deref()
+                        && !raw_items[existing_idx]
+                            .library_keys
+                            .iter()
+                            .any(|existing| existing == pid)
+                    {
+                        raw_items[existing_idx].library_keys.push(pid.to_owned());
+                    }
+                    if raw_items[existing_idx].certification.is_none() {
+                        raw_items[existing_idx].certification = item
+                            .official_rating
+                            .as_deref()
+                            .and_then(sanitize_certification)
+                            .or_else(|| {
+                                item.series_id
+                                    .as_deref()
+                                    .and_then(|sid| series_providers.get(sid))
+                                    .and_then(|s| s.official_rating.clone())
+                            });
+                    }
                     continue;
                 }
-                if let Some(converted) =
-                    convert_item(item, &series_providers, secret.import_watch_state)
-                {
+                if let Some(converted) = convert_item(
+                    item,
+                    &series_providers,
+                    parent_id.as_deref(),
+                    secret.import_watch_state,
+                ) {
                     if raw_items.len() >= MAX_ITEMS {
                         complete = false;
                         break;
                     }
+                    seen_indices.insert(converted.upstream_id.clone(), raw_items.len());
                     raw_items.push(converted);
                 }
             }
@@ -908,6 +1002,7 @@ fn extract_provider_ids(
 fn convert_item(
     item: JfItem,
     series_providers: &SeriesProviderMap,
+    view_id: Option<&str>,
     import_watch: bool,
 ) -> Option<RawAdapterItem> {
     let is_episode = item.item_type.eq_ignore_ascii_case("Episode");
@@ -925,19 +1020,26 @@ fn convert_item(
     };
     let mut genres = item.genres;
     let mut display_title = item.name.clone();
+    let mut certification = item
+        .official_rating
+        .as_deref()
+        .and_then(sanitize_certification);
 
     if is_episode {
         if let Some(series_name) = item.series_name.as_deref().filter(|s| !s.trim().is_empty()) {
             display_title = series_name.to_owned();
         }
         if let Some(sid) = item.series_id.as_deref()
-            && let Some((stmdb, simdb, stvdb, sgenres)) = series_providers.get(sid)
+            && let Some(series) = series_providers.get(sid)
         {
-            tmdb_id = *stmdb;
-            imdb_id = simdb.clone();
-            tvdb_id = *stvdb;
+            tmdb_id = series.tmdb;
+            imdb_id.clone_from(&series.imdb);
+            tvdb_id = series.tvdb;
             if genres.is_empty() {
-                genres = sgenres.clone();
+                genres.clone_from(&series.genres);
+            }
+            if certification.is_none() {
+                certification.clone_from(&series.official_rating);
             }
         }
     }
@@ -1099,6 +1201,8 @@ fn convert_item(
         art_tag,
         date_added: item.date_created,
         watch,
+        certification,
+        library_keys: view_id.map(|id| vec![id.to_owned()]).unwrap_or_default(),
     })
 }
 
