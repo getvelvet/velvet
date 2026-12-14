@@ -244,10 +244,13 @@ pub async fn apply_playback_prefs_patch(
     next.rev = current.rev.saturating_add(1);
     let id = velvet_db::viewer::current();
     if let Some(stored) = state.db.stored_profile(&id).await? {
+        let updated = stored.with_playback(next.clone());
+        state.db.store_profile(&updated).await?;
         state
-            .db
-            .store_profile(&stored.with_playback(next.clone()))
-            .await?;
+            .content_profiles
+            .write()
+            .unwrap()
+            .insert(updated.profile.id.clone(), updated.profile);
     } else if id == velvet_db::HOUSEHOLD_VIEWER {
         state
             .db

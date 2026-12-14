@@ -138,8 +138,10 @@ pub struct BrainState {
     device_updates: tokio::sync::Mutex<()>,
     pub db: VelvetDb,
     pub pin_auth: pin_auth::PinAuthManager,
-    // Only for content policy. Public roster, PIN state and playback
-    // preferences are always loaded independently from durable storage.
+    // Durable stored `Profile` records kept in sync under `household_write` on
+    // profile save, delete, and playback-prefs updates (used by content policy
+    // and public roster snapshots). PIN state is always read live from durable
+    // storage, and profile edits/imports read full `StoredProfile` rows from DB.
     content_profiles: RwLock<HashMap<String, velvet_proto::profiles::Profile>>,
     pub(crate) local: local::LocalMedia,
     pub adapters: Arc<adapters::AdaptersService>,

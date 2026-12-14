@@ -823,7 +823,8 @@ async fn lock(State(state): State<Arc<BrainState>>, headers: HeaderMap) -> Statu
 async fn all(state: &BrainState) -> Result<Vec<StoredProfile>, ApiError> {
     let mut profiles = state.db.stored_profiles().await.map_err(unavailable)?;
     if let Some(idx) = profiles.iter().position(|p| p.profile.id == EVERYONE) {
-        profiles.swap(0, idx);
+        let everyone = profiles.remove(idx);
+        profiles.insert(0, everyone);
     } else {
         profiles.insert(0, everyone(state).await.map_err(unavailable)?);
     }
@@ -839,7 +840,26 @@ async fn all(state: &BrainState) -> Result<Vec<StoredProfile>, ApiError> {
 }
 
 async fn snapshot(state: &BrainState, device: Option<&str>) -> Result<Json<Profiles>, ApiError> {
-    let mut profiles: Vec<_> = all(state).await?.into_iter().map(|s| s.profile).collect();
+    let mut profiles: Vec<_> = {
+        let guard = state.content_profiles.read().unwrap();
+        guard.values().cloned().collect()
+    };
+    profiles.sort_by(|a, b| {
+        (a.id != EVERYONE)
+            .cmp(&(b.id != EVERYONE))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    if profiles.first().is_none_or(|p| p.id != EVERYONE) {
+        profiles.insert(0, everyone(state).await.map_err(unavailable)?.profile);
+    }
+    let pins = state
+        .db
+        .profile_pin_summaries()
+        .await
+        .map_err(unavailable)?;
+    for p in &mut profiles {
+        hydrate_pin(p, &pins);
+    }
     profiles.push(Profile::guest());
     let default_id = device
         .map(|d| viewer_for(&state.hub.default_audience(d)))
@@ -2928,5 +2948,138 @@ mod tests {
         assert!(state.db.viewer_retired(id).await.unwrap());
         assert!(!viewer::scope(id.clone(), async { state.db.is_saved("movie:33", None) }).await);
         serve.abort();
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_alphabetical_order_and_live_languages_and_pins() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let headers = HeaderMap::new();
+
+        // Legacy Everyone (not yet stored in household_profiles) reflects playback prefs.
+        let legacy_patch = velvet_proto::PlaybackPrefsPatch {
+            audio_lang: Some("ja".into()),
+            subtitle_lang: Some("en".into()),
+            ..Default::default()
+        };
+        crate::household::apply_playback_prefs_patch(&state, legacy_patch)
+            .await
+            .unwrap()
+            .unwrap();
+        let Json(snap) = snapshot(&state, None)
+            .await
+            .map_err(|e| e.status())
+            .unwrap();
+        assert_eq!(snap.profiles[0].id, EVERYONE);
+        assert_eq!(snap.profiles[0].audio_language.as_deref(), Some("ja"));
+        assert_eq!(snap.profiles[0].subtitle_language.as_deref(), Some("en"));
+
+        // Create Alice, Cat, Dino (plus legacy import for Bob) and verify stable order.
+        let mut alice_id = String::new();
+        for name in ["Dino", "Alice", "Cat"] {
+            let Json(created) = save(
+                State(state.clone()),
+                headers.clone(),
+                Json(serde_json::from_value(json!({ "name": name })).unwrap()),
+            )
+            .await
+            .map_err(|e| e.status())
+            .unwrap();
+            if name == "Alice" {
+                alice_id = created.id;
+            }
+        }
+        let Json(bob) = save(
+            State(state.clone()),
+            headers.clone(),
+            Json(
+                serde_json::from_value(json!({
+                    "name": "Bob",
+                    "import_legacy": true,
+                    "legacy_name": "Bob"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        assert_eq!(bob.name, "Bob");
+
+        // Edit Everyone (now stored in household_profiles) — Alice must stay right after Everyone!
+        let _ = save(
+            State(state.clone()),
+            headers.clone(),
+            Json(
+                serde_json::from_value(json!({
+                    "id": EVERYONE,
+                    "name": "Everyone",
+                    "audio_mode": "dub"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+
+        // Update playback prefs for both stored Everyone and named Alice.
+        crate::household::apply_playback_prefs_patch(
+            &state,
+            velvet_proto::PlaybackPrefsPatch {
+                audio_lang: Some("es".into()),
+                subtitle_lang: Some("fr".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        viewer::scope(alice_id.clone(), async {
+            crate::household::apply_playback_prefs_patch(
+                &state,
+                velvet_proto::PlaybackPrefsPatch {
+                    audio_lang: Some("fr".into()),
+                    subtitle_lang: Some("es".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        })
+        .await;
+
+        // Set a PIN on Alice and verify snapshot hydrates PIN live without mutating order.
+        let _ = set_pin(
+            State(state.clone()),
+            None,
+            headers.clone(),
+            Json(PinChange {
+                profile_id: alice_id.clone(),
+                current_pin: None,
+                new_pin: Some("4242".into()),
+            }),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+
+        let Json(snap) = snapshot(&state, None)
+            .await
+            .map_err(|e| e.status())
+            .unwrap();
+        let names: Vec<_> = snap.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Everyone", "Alice", "Bob", "Cat", "Dino", "Guest night"]
+        );
+        assert_eq!(snap.profiles[0].audio_language.as_deref(), Some("es"));
+        assert_eq!(snap.profiles[0].subtitle_language.as_deref(), Some("fr"));
+        let alice = snap.profiles.iter().find(|p| p.id == alice_id).unwrap();
+        assert_eq!(alice.audio_language.as_deref(), Some("fr"));
+        assert_eq!(alice.subtitle_language.as_deref(), Some("es"));
+        assert!(alice.pin_required);
+        assert_eq!(alice.pin_length, Some(4));
+        assert!(!snap.parental_pin_configured);
     }
 }
