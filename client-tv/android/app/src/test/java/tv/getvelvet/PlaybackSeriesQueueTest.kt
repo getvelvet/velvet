@@ -469,8 +469,11 @@ class PlaybackSeriesQueueTest {
         q.mergeSeries(sampleSeries())
         assertFalse(q.nextEpisode("2026-11-29")!!.watched)
 
-        // Unrelated show is ignored.
+        // Unrelated show and same-numeric-ID movie/title scopes must never touch episodic queues.
         assertFalse(q.applyWatchedChanged("series:999", "episode", watched = true, season = 1, episode = 7))
+        assertFalse(q.applyWatchedChanged("movie:77001", "title", watched = true, season = null, episode = null))
+        assertFalse(q.applyWatchedChanged("movie:77001", "episode", watched = true, season = 1, episode = 7))
+        assertFalse(q.applyWatchedChanged("series:77001", "title", watched = true, season = null, episode = null))
         assertFalse(q.nextEpisode("2026-11-29")!!.watched)
 
         // Matching alias (tv:77001) marks next episode watched in both next_episode and loaded episodes array.
@@ -487,8 +490,65 @@ class PlaybackSeriesQueueTest {
         assertFalse(unmarkedJson.getJSONObject("next_episode").getBoolean("watched"))
         assertTrue(unmarkedJson.getJSONArray("episodes").getJSONObject(1).isNull("progress"))
 
-        // Season scope marks all episodes in season 1.
-        assertTrue(q.applyWatchedChanged("series:77001", "season", watched = true, season = 1, episode = null))
+        // Season scope marks aired episodes only: future unaired episodes stay unwatched/blurred (including Up Next).
+        assertTrue(q.applyWatchedChanged("series:77001", "season", watched = true, season = 1, episode = null, todayIso = "2024-04-06"))
+        val partialSeasonJson = JSONObject(q.toEngineJson(2800.0, "2024-04-06"))
+        assertTrue(partialSeasonJson.getJSONArray("episodes").getJSONObject(0).getJSONObject("progress").getBoolean("watched"))
+        assertTrue(partialSeasonJson.getJSONArray("episodes").getJSONObject(1).isNull("progress"))
+        assertFalse(q.nextEpisode("2026-11-29")!!.watched)
+
+        // Once E7 & E8 have aired, season scope marks them watched while keeping unaired E9 (2027-01-15) unwatched.
+        assertTrue(q.applyWatchedChanged("series:77001", "season", watched = true, season = 1, episode = null, todayIso = "2026-11-29"))
         assertTrue(q.nextEpisode("2026-11-29")!!.watched)
+        val seasonJson = JSONObject(q.toEngineJson(2800.0, "2026-11-29"))
+        assertTrue(seasonJson.getJSONArray("episodes").getJSONObject(2).getJSONObject("progress").getBoolean("watched"))
+        assertTrue(seasonJson.getJSONArray("episodes").getJSONObject(3).isNull("progress"))
+
+        // Anime franchise spine: a title-only film part leaves all cours untouched,
+        // and a cour-scoped season mark updates only its matched cour, never another cour.
+        val franchiseCtx = PlayContext(
+            mediaId = "work:71",
+            kind = "anime",
+            title = "Star Saga",
+            season = 1,
+            episode = 1,
+            wireWorkId = 71L,
+            item = JSONObject().put("id", "work:71").put("kind", "anime").put("title", "Star Saga").put("work_id", 71L),
+        )
+        val fq = PlaybackSeriesQueue(franchiseCtx, tmdbId = 0L)
+        fq.mergeSeries(
+            JSONObject(
+                """{
+                  "item":{"id":"work:71","kind":"anime","title":"Star Saga","work_id":71},
+                  "seasons":[
+                    {"season_number":1,"name":"Cour 1","work_id":71,"media_id":"work:71","episode_count":2,"air_date":"2024-01-01"},
+                    {"season_number":2,"name":"Cour 2","work_id":72,"media_id":"work:72","episode_count":2,"air_date":"2024-07-01"},
+                    {"season_number":3,"name":"The Film","work_id":73,"media_id":"al:730","episode_count":1,"air_date":"2025-01-01"}
+                  ],
+                  "active_season":1,
+                  "episodes":[
+                    {"season":1,"episode":1,"title":"C1E1","air_date":"2024-01-01"},
+                    {"season":1,"episode":2,"title":"C1E2","air_date":"2024-01-08"}
+                  ]
+                }""",
+            ),
+        )
+        fq.mergeSeason(
+            2,
+            JSONObject(
+                """{"episodes":[
+                    {"season":2,"episode":1,"title":"C2E1","air_date":"2024-07-01"},
+                    {"season":2,"episode":2,"title":"C2E2","air_date":"2024-07-08"}
+                ]}""",
+            ),
+        )
+        // Title-only anime film part inside spine must never touch Cour 1 or Cour 2.
+        assertFalse(fq.applyWatchedChanged("al:730", "title", watched = true, season = null, episode = null, workId = 73L, kind = "movie", todayIso = "2026-11-29"))
+        assertFalse(fq.nextEpisode("2026-11-29")!!.watched)
+        // Cour 2 season mark touches only Cour 2, leaving Cour 1 (active Up Next) untouched.
+        assertTrue(fq.applyWatchedChanged("work:72", "season", watched = true, season = 1, episode = null, workId = 72L, kind = "anime", todayIso = "2026-11-29"))
+        assertFalse(fq.nextEpisode("2026-11-29")!!.watched)
+        assertTrue(fq.episodesFor(2)[0].getJSONObject("progress").getBoolean("watched"))
+        assertTrue(fq.episodesFor(1)[1].isNull("progress"))
     }
 }

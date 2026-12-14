@@ -817,7 +817,14 @@ class PlaybackSeriesQueue(
         season: Int?,
         episode: Int?,
         workId: Long? = null,
+        kind: String? = null,
+        todayIso: String = LocalDate.now().toString(),
     ): Boolean {
+        if (scope == "title" || kind.equals("movie", ignoreCase = true) ||
+            mediaId.startsWith("movie:", ignoreCase = true)
+        ) {
+            return false
+        }
         val normIncoming = MediaIds.normalize(mediaId)
         val normSeries = MediaIds.normalize(seriesId)
         val workSeason = workId?.takeIf { it > 0L }?.let { wid ->
@@ -826,7 +833,8 @@ class PlaybackSeriesQueue(
         val mediaSeason = seasons.firstOrNull { s ->
             s.str("media_id")?.let { MediaIds.normalize(it) == normIncoming } == true
         }?.intOrNull("season_number")
-        val sameTmdb = !isNativeWorkSeries && tmdbId > 0L && MediaRef.parse(mediaId).tmdbId == tmdbId
+        val parsed = MediaRef.parse(mediaId)
+        val sameTmdb = !isNativeWorkSeries && tmdbId > 0L && parsed.kind != "movie" && parsed.tmdbId == tmdbId
         val matchesShow = normIncoming == normSeries ||
             sameTmdb ||
             workSeason != null ||
@@ -835,12 +843,14 @@ class PlaybackSeriesQueue(
         if (!matchesShow) return false
 
         val targetSeason = if (isNativeWorkSeries) (workSeason ?: mediaSeason ?: season) else season
-        val effectiveScope = scope ?: if (episode != null) "episode" else if (targetSeason != null) "season" else "title"
+        val effectiveScope = scope ?: if (episode != null) "episode" else if (targetSeason != null) "season" else return false
+        if (effectiveScope != "episode" && effectiveScope != "season") return false
         var changed = false
         for ((sNum, eps) in episodesBySeason) {
-            if (effectiveScope != "title" && (targetSeason == null || sNum != targetSeason)) continue
+            if (targetSeason == null || sNum != targetSeason) continue
             for (ep in eps) {
                 if (effectiveScope == "episode" && (episode == null || ep.optInt("episode", -1) != episode)) continue
+                if (effectiveScope == "season" && watched && !isAired(ep, todayIso)) continue
                 val wasWatched = isEpisodeWatched(ep)
                 if (watched) {
                     if (!wasWatched) {

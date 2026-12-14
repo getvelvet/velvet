@@ -7640,19 +7640,35 @@ test "post-episode slate blurs unwatched next-episode preview still and uses sho
     try std.testing.expect(saw_show_backdrop);
 
     // When next episode is already watched, feeding an updated playback_queue while
-    // post_episode is already open flips next_watched & preview blur live without resetting action/countdown.
+    // post_episode is already open (even with the Episode Tray open and next.watched omitted)
+    // resolves watched state from the incoming episode rows without closing the tray,
+    // stealing focus, or resetting action/countdown.
     app.post_episode.action = .episodes;
     app.post_episode.countdown_secs = 4.25;
+    app.episode_tray.open = true;
+    app.episode_tray.tween.snap(true);
+    app.episode_tray.episode_idx = 1;
+    app.focus_zone = .playback_tray_episodes;
     try app.setPlaybackQueueJson(
         \\{"active":true,"ended":true,"series_id":"series:77001","show_title":"The Glass Coast",
         \\"current_season":1,"current_episode":6,"episode_title":"Tide Line",
         \\"backdrop_path":"/backdrop/show.jpg","current_still_path":"/still/6.jpg",
         \\"seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":8}],
-        \\"loaded_season":1,"episodes":[],
-        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"A mystery.","still_path":"/still/7.jpg","watched":true,"runtime_mins":53}}
+        \\"loaded_season":1,"episodes":[
+        \\  {"season":1,"episode":6,"title":"Tide Line","still_path":"/still/6.jpg","progress":{"watched":true,"percent":100}},
+        \\  {"season":1,"episode":7,"title":"Lamp Room","still_path":"/still/7.jpg","progress":{"watched":true,"percent":100}}
+        \\],
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"A mystery.","still_path":"/still/7.jpg","runtime_mins":53}}
     );
+    try std.testing.expect(app.episode_tray.open);
+    try std.testing.expect(app.focus_zone == .playback_tray_episodes);
+    try std.testing.expectEqual(@as(usize, 1), app.episode_tray.episode_idx);
     try std.testing.expect(app.post_episode.action == .episodes);
     try std.testing.expectApproxEqAbs(@as(f32, 4.25), app.post_episode.countdown_secs, 0.001);
+    try std.testing.expect(app.post_episode.next_watched);
+    // Close tray so layout renders the Post-Episode preview and verify it is now sharp.
+    app.episode_tray.open = false;
+    app.episode_tray.tween.snap(false);
     const cmds2 = ui.layout(&app);
     var saw_sharp_preview = false;
     for (0..@intCast(cmds2.length)) |i| {

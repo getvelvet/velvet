@@ -740,6 +740,7 @@
           overview: nextEp.overview || "",
           still_path: nextEp.still_path || null,
           runtime_mins: nextEp.runtime_mins || null,
+          air_date: nextEp.air_date || null,
           watched: !!(nextEp.progress && (nextEp.progress.watched || nextEp.progress.percent >= 98))
         } : null
       };
@@ -760,9 +761,17 @@
     requestFrame();
   }
 
-  function applyWatchedChangedToPlaybackQueue(ev) {
+  function isEpisodeAired(ep, todayIso) {
+    var raw = ep && typeof ep.air_date === "string" ? ep.air_date.trim() : "";
+    if (!raw) return true;
+    var today = todayIso || new Date().toISOString().slice(0, 10);
+    return raw.slice(0, 10) <= today;
+  }
+
+  function applyWatchedChangedToPlaybackQueue(ev, todayIso) {
     var q = state.playbackQueueCtx;
     if (!q || !state.core || !ev || typeof ev.watched !== "boolean" || !ev.media_id) return false;
+    if (ev.scope === "title" || ev.kind === "movie" || /^movie:/i.test(String(ev.media_id))) return false;
     var brain = state.brain;
     var incomingTitle = brain._progressTitle(ev.media_id);
     var queueTitle = brain._progressTitle(q.series_id);
@@ -778,22 +787,27 @@
     }
     if (incomingTitle !== queueTitle && workSeason == null && mediaSeason == null) return false;
     var targetSeason = workSeason != null ? workSeason : (mediaSeason != null ? mediaSeason : ev.season);
-    var scope = ev.scope || (ev.episode != null ? "episode" : (targetSeason != null ? "season" : "title"));
+    var scope = ev.scope || (ev.episode != null ? "episode" : (targetSeason != null ? "season" : null));
+    if (scope !== "episode" && scope !== "season") return false;
     var changed = false;
 
     function matchesUnit(seasonNum, epNum) {
-      if (scope === "title") return true;
       if (targetSeason == null || seasonNum !== targetSeason) return false;
       if (scope === "season") return true;
       return ev.episode != null && epNum === ev.episode;
     }
 
+    var nextEpRow = null;
     if (Array.isArray(q.episodes)) {
       for (var ei = 0; ei < q.episodes.length; ei++) {
         var ep = q.episodes[ei];
         if (!ep) continue;
         var epSeason = ep.season != null ? ep.season : q.loaded_season;
+        if (q.next_episode && epSeason === q.next_episode.season && ep.episode === q.next_episode.episode) {
+          nextEpRow = ep;
+        }
         if (!matchesUnit(epSeason, ep.episode)) continue;
+        if (scope === "season" && ev.watched && !isEpisodeAired(ep, todayIso)) continue;
         var wasWatched = !!(ep.progress && (ep.progress.watched || ep.progress.percent >= 98));
         if (ev.watched) {
           if (!wasWatched) {
@@ -807,7 +821,9 @@
       }
     }
     if (q.next_episode && matchesUnit(q.next_episode.season, q.next_episode.episode)) {
-      if (!!q.next_episode.watched !== ev.watched) {
+      var nextAired = scope !== "season" || !ev.watched ||
+        (isEpisodeAired(q.next_episode, todayIso) && (!nextEpRow || isEpisodeAired(nextEpRow, todayIso)));
+      if (nextAired && !!q.next_episode.watched !== ev.watched) {
         q.next_episode.watched = ev.watched;
         changed = true;
       }

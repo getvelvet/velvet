@@ -2825,11 +2825,26 @@ test("watched_changed during active playback updates playbackQueueCtx Up Next an
   const homeCountBefore = requests("home").length;
   const queueFeedsBefore = feeds.filter(f => f.kind === ABI.FeedKind.playback_queue).length;
 
-  // Different viewer or different show must be ignored.
+  // Different viewer, different show, same-numeric-ID movie, or title scope must be ignored.
   handleWsEvent({ type: "watched_changed", viewer_id: "household", media_id: "series:42", scope: "episode", season: 1, episode: 2, watched: true });
   handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "series:999", scope: "episode", season: 1, episode: 2, watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "movie:42", kind: "movie", scope: "title", watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "movie:42", scope: "episode", season: 1, episode: 2, watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "series:42", scope: "title", watched: true });
   assert.equal(state.playbackQueueCtx.next_episode.watched, false);
   assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.playback_queue).length, queueFeedsBefore);
+
+  // Season scope marks aired episodes only, leaving future unaired episodes unwatched/blurred (including Up Next).
+  state.playbackQueueCtx.episodes.push({ season: 1, episode: 3, title: "Future", still_path: "/still/3.jpg", air_date: "2099-01-01", progress: null });
+  state.playbackQueueCtx.next_episode.air_date = "2099-01-01";
+  state.playbackQueueCtx.episodes[1].air_date = "2099-01-01";
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "series:42", scope: "season", season: 1, watched: true });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, false);
+  assert.equal(state.playbackQueueCtx.episodes[1].progress, null);
+  assert.equal(state.playbackQueueCtx.episodes[2].progress, null);
+  // Restore aired date for subsequent episode mark/unmark assertions.
+  state.playbackQueueCtx.next_episode.air_date = "2020-01-08";
+  state.playbackQueueCtx.episodes[1].air_date = "2020-01-08";
 
   // Matching viewer + title + next episode MARK: updates both next_episode and loaded episode row, feeds queue once, no Home reload.
   handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "tv:42", scope: "episode", season: 1, episode: 2, watched: true });
@@ -2854,4 +2869,27 @@ test("watched_changed during active playback updates playbackQueueCtx Up Next an
   assert.equal(el("up-next-still").hidden, true);
   assert.equal(el("up-next-still").getAttribute("src"), null);
   assert.equal(el("up-next-still").src, undefined);
+
+  // Anime franchise spine: title-only film part never touches cours, and cour 2 mark leaves cour 1 untouched.
+  state.playbackQueueCtx = {
+    active: true,
+    series_id: "work:71",
+    current_season: 1,
+    current_episode: 1,
+    loaded_season: 1,
+    seasons: [
+      { season_number: 1, name: "Cour 1", work_id: 71, media_id: "work:71", episode_count: 2 },
+      { season_number: 2, name: "Cour 2", work_id: 72, media_id: "work:72", episode_count: 2 },
+      { season_number: 3, name: "The Film", work_id: 73, media_id: "al:730", episode_count: 1 },
+    ],
+    episodes: [
+      { season: 1, episode: 1, title: "C1E1", air_date: "2024-01-01", progress: null },
+      { season: 1, episode: 2, title: "C1E2", air_date: "2024-01-08", progress: null },
+    ],
+    next_episode: { season: 1, episode: 2, title: "C1E2", air_date: "2024-01-08", watched: false },
+  };
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "al:730", work_id: 73, kind: "movie", scope: "title", watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "work:72", work_id: 72, kind: "anime", scope: "season", season: 1, watched: true });
+  assert.equal(state.playbackQueueCtx.next_episode.watched, false);
+  assert.equal(state.playbackQueueCtx.episodes[1].progress, null);
 });

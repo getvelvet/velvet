@@ -3021,6 +3021,8 @@ class MainActivity :
                         season = event.season,
                         episode = event.episode,
                         workId = event.workId,
+                        kind = event.kind,
+                        todayIso = todayProvider(),
                     )
                 ) {
                     pushPlaybackQueueJson(queue, snapshot.durationSecs)

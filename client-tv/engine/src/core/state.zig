@@ -4001,24 +4001,28 @@ pub const AppState = struct {
             } else if (self.episode_tray.episode_idx >= next.episodes.len) {
                 self.episode_tray.episode_idx = next.episodes.len - 1;
             }
-            if (next.ended) {
-                const same_post = self.post_episode.active and
-                    self.post_episode.completed_season == next.current_season and
-                    self.post_episode.completed_episode == next.current_episode and
-                    std.mem.eql(u8, self.post_episode.seriesId(), next.series_id);
-                if (same_post) {
-                    self.post_episode.next_watched = if (next.next_episode) |*nxt|
-                        (nxt.watched orelse self.isQueueEpisodeWatched(nxt.season, nxt.episode))
-                    else
-                        false;
-                } else {
-                    self.preparePostEpisodeFromQueue(&next);
-                }
-            }
         }
+
+        const same_post = next.active and next.ended and
+            self.post_episode.active and
+            self.post_episode.completed_season == next.current_season and
+            self.post_episode.completed_episode == next.current_episode and
+            std.mem.eql(u8, self.post_episode.seriesId(), next.series_id);
 
         self.playback_queue.deinit(self.allocator);
         self.playback_queue.payload = next;
+
+        if (next.active and next.ended) {
+            const cur = &self.playback_queue.payload.?;
+            if (same_post) {
+                self.post_episode.next_watched = if (cur.next_episode) |*nxt|
+                    (nxt.watched orelse self.isQueueEpisodeWatched(nxt.season, nxt.episode))
+                else
+                    false;
+            } else {
+                self.preparePostEpisodeFromQueue(cur);
+            }
+        }
 
         if (next.active and (!self.episode_tray.open or switched_season or new_playback)) {
             self.syncTrayScroll(true);
@@ -4028,7 +4032,7 @@ pub const AppState = struct {
         } else if (self.episode_tray.open) {
             self.syncTrayCardAnims(false);
         }
-        if (next.active and next.ended and !self.playback.active) {
+        if (next.active and next.ended and !self.playback.active and !same_post) {
             self.episode_tray.open = false;
             self.episode_tray.tween.snap(false);
             self.up_next_tween.open = false;
