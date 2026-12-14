@@ -69,18 +69,37 @@ pub fn seek_for(segments: &[Segment], n: usize) -> Option<f64> {
 
 /// Full VOD media playlist. `query` (`?c=…`) is appended to every URI.
 pub fn vod_playlist(segments: &[Segment], query: &str) -> String {
+    vod_playlist_from(segments, query, 0.0)
+}
+
+/// Full VOD media playlist with an optional `#EXT-X-START` offset so native HLS
+/// players (iOS Safari / AVPlayer) jump directly to `start_secs` without fetching
+/// segment 0 and triggering a double-respawn thrash on mid-movie catches or resumes.
+pub fn vod_playlist_from(segments: &[Segment], query: &str, start_secs: f64) -> String {
     let target = segments
         .iter()
         .map(|s| s.duration)
         .fold(1.0f64, f64::max)
         .ceil() as u64;
-    let mut out = String::with_capacity(64 + segments.len() * 40);
+    let mut out = String::with_capacity(96 + segments.len() * 40);
     out.push_str(
         "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n",
     );
     out.push_str(&format!(
         "#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:0\n"
     ));
+    if start_secs.is_finite() && start_secs > 0.0 && !segments.is_empty() {
+        let total = segments.last().map(|s| s.start + s.duration).unwrap_or(0.0);
+        let idx = segment_at(segments, start_secs);
+        if idx > 0 || start_secs >= 0.5 {
+            let offset = start_secs.min((total - 0.25).max(0.0));
+            if offset > 0.0 {
+                out.push_str(&format!(
+                    "#EXT-X-START:TIME-OFFSET={offset:.3},PRECISE=YES\n"
+                ));
+            }
+        }
+    }
     out.push_str(&format!("#EXT-X-MAP:URI=\"init.mp4{query}\"\n"));
     for (i, s) in segments.iter().enumerate() {
         out.push_str(&format!("#EXTINF:{:.6},\nseg/{i}.m4s{query}\n", s.duration));
@@ -353,6 +372,12 @@ mod tests {
         assert!(playlist.contains("#EXTINF:1.500000,\nseg/2.m4s?c=cap\n"));
         assert!(playlist.trim_end().ends_with("#EXT-X-ENDLIST"));
         assert!(playlist.contains("#EXT-X-TARGETDURATION:2"));
+        assert!(!playlist.contains("#EXT-X-START:"));
+
+        let mid = vod_playlist_from(&segs, "?c=cap", 3.5);
+        assert!(mid.contains("#EXT-X-START:TIME-OFFSET=3.500,PRECISE=YES\n"));
+        let clamped = vod_playlist_from(&segs, "?c=cap", 99.0);
+        assert!(clamped.contains("#EXT-X-START:TIME-OFFSET=5.250,PRECISE=YES\n"));
     }
 
     #[test]

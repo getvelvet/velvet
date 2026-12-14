@@ -439,6 +439,9 @@ pub struct WatchSession {
     /// Brain-relative media URL: an HLS playlist (`remux`) or ranged file (`direct`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Brain-relative sub-GOP streaming fMP4 URL for MSE clients (`remux` lanes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_url: Option<String>,
     /// `vod` (full timeline) or `event` (grows as it is made) for HLS lanes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playlist: Option<String>,

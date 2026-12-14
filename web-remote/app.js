@@ -14792,7 +14792,7 @@
     if (session.lane === "direct") return { kind: "direct", src: session.url };
     if (session.lane === "remux") {
       if (!(caps.native_hls && caps.prefer_native_hls) && caps.mse && session.mime && supports(session.mime)) {
-        return { kind: "mse", src: session.url, mime: session.mime };
+        return { kind: "mse", src: session.url, streamUrl: session.stream_url || null, mime: session.mime };
       }
       if (caps.native_hls) return { kind: "native", src: session.url };
     }
@@ -14872,7 +14872,7 @@
     let initUrl = null;
     let busy = false;
     let stopped = false;
-    let controller = null;
+    const controllers = new Set();
     let queuedSeek = null;
     let seekVersion = 0;
     let timer = 0;
@@ -14884,6 +14884,14 @@
     let forwardSecs = WATCH_FORWARD_SECS;
     let pending = null; // { index, bytes }: keep refused segment bytes across QuotaExceededError
     let quotaStalledAt = null;
+    let earlyPlaylist = null;
+
+    function abortFetches() {
+      for (const c of controllers) {
+        try { c.abort(); } catch { /* already aborted */ }
+      }
+      controllers.clear();
+    }
 
     const ranges = () => (buffer ? buffer.buffered : video.buffered);
     function cursor() {
@@ -15012,18 +15020,21 @@
       }
     }
     async function fetchMedia(url, read) {
-      const request = controller = new AbortController();
+      const request = new AbortController();
+      controllers.add(request);
       try {
         const response = await fetch(url, { signal: request.signal, credentials: "same-origin", cache: "no-store" });
         if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
         return await response[read]();
       } finally {
-        if (controller === request) controller = null;
+        controllers.delete(request);
       }
     }
     async function refresh(current) {
       const prevCount = playlist ? playlist.segments.length : -1;
-      const raw = await fetchMedia(playlistUrl, "text");
+      const inFlight = earlyPlaylist;
+      earlyPlaylist = null;
+      const raw = inFlight ? await inFlight : await fetchMedia(playlistUrl, "text");
       if (!current()) return;
       playlist = parseMediaPlaylist(raw, playlistUrl);
       pollAt = performance.now() + (playlist.segments.length === 0 ? 400 : 2000);
@@ -15070,8 +15081,19 @@
             } catch { /* retry on next tick once SourceBuffer settles */ }
           }
         };
+        let parallelSeg = null;
         if (playlist.init && playlist.init !== initUrl) {
-          const bytes = await fetchMedia(playlist.init, "arrayBuffer");
+          // Kick off the first needed media segment in parallel with init.mp4 so startup
+          // pays one network round-trip instead of two while still appending init first.
+          const initPromise = fetchMedia(playlist.init, "arrayBuffer");
+          if (next >= 0 && next < playlist.segments.length && !(pending && pending.index === next)) {
+            const segIdx = next;
+            const segPromise = fetchMedia(playlist.segments[segIdx].url, "arrayBuffer");
+            // Prevent unhandled rejection if init fails or a seek aborts before segPromise is awaited.
+            segPromise.catch(() => {});
+            parallelSeg = { index: segIdx, promise: segPromise };
+          }
+          const bytes = await initPromise;
           if (!current()) return;
           await append(bytes, () => !stopped);
           initUrl = playlist.init;
@@ -15112,7 +15134,9 @@
           } else {
             const bytes = pending && pending.index === next
               ? pending.bytes
-              : await fetchMedia(segments[next].url, "arrayBuffer");
+              : (parallelSeg && parallelSeg.index === next
+                ? await parallelSeg.promise
+                : await fetchMedia(segments[next].url, "arrayBuffer"));
             if (!current()) return;
             const appended = await append(bytes, current, { allowDefer: true });
             if (!current()) return;
@@ -15183,13 +15207,17 @@
       pending = null;
       quotaStalledAt = null;
       clearTimeout(timer);
-      controller?.abort();
+      earlyPlaylist = null;
+      abortFetches();
       abortUpdate?.();
       try {
         if (mediaSource.readyState === "open") mediaSource.endOfStream();
       } catch { /* closing anyway */ }
       URL.revokeObjectURL(objectUrl);
     }
+    // Start fetching the playlist immediately so it overlaps MediaSource sourceopen.
+    earlyPlaylist = fetchMedia(playlistUrl, "text");
+    earlyPlaylist.catch(() => {});
     mediaSource.addEventListener("sourceopen", () => {
       if (stopped) return;
       try {
@@ -15211,11 +15239,346 @@
         quotaStalledAt = null;
         seekVersion += 1;
         failures = 0;
-        controller?.abort();
+        abortFetches();
         if (!busy) queue(0);
       },
       poke() {
         if (!busy) queue(0);
+      },
+      destroy: cleanup,
+    };
+  }
+
+  /**
+   * Zero-disk, sub-GOP streaming fMP4 feeder for MSE: reads `ftyp+moov` and ~200 ms
+   * `moof+mdat` fragments directly from `/stream.mp4` via `ReadableStream`, painting
+   * Frame 0 without waiting for an entire 2–10 s GOP to finish muxing. Falls back to
+   * `createFeeder` (HLS) if streaming fetch is unavailable or unsupported.
+   */
+  function createStreamFeeder(video, opts) {
+    const { streamUrl, src, mime, startAt, eventDuration = null, wantsPlay, pendingSeek, onBuffered, onReady, onActivity, onFatal } = opts;
+    if (!streamUrl || typeof globalThis.ReadableStream !== "function") {
+      return createFeeder(video, opts);
+    }
+    const mediaSource = new globalThis.MediaSource();
+    const objectUrl = URL.createObjectURL(mediaSource);
+    const baseStreamUrl = new URL(streamUrl, location.href).href;
+    let buffer = null;
+    let stopped = false;
+    let cleaned = false;
+    let fallback = null;
+    let controller = null;
+    let seekVersion = 0;
+    let readyFired = false;
+    let durationSet = false;
+    let abortUpdate = null;
+    let wakeResolve = null;
+    let forwardSecs = WATCH_FORWARD_SECS;
+
+    const ranges = () => (buffer ? buffer.buffered : video.buffered);
+    function cursor() {
+      const current = Number(video.currentTime) || 0;
+      const target = pendingSeek();
+      if (target === null) return current;
+      return video.readyState === 0 ? Math.max(current, target) : target;
+    }
+    function bufferedAhead() {
+      const t = cursor();
+      const r = ranges();
+      const gap = pendingSeek() === null ? 0.3 : 2;
+      for (let i = 0; i < r.length; i++) {
+        if (r.start(i) < t + gap && r.end(i) > t) return r.end(i) - Math.max(t, r.start(i));
+      }
+      return 0;
+    }
+    function streamUrlFor(fromSecs) {
+      const sep = baseStreamUrl.includes("?") ? "&" : "?";
+      return `${baseStreamUrl}${sep}from=${Math.max(0, Number(fromSecs) || 0).toFixed(3)}`;
+    }
+    function wake() {
+      if (wakeResolve) {
+        const fn = wakeResolve;
+        wakeResolve = null;
+        fn();
+      }
+    }
+    function waitWake(ms) {
+      return new Promise((resolve) => {
+        const id = setTimeout(() => {
+          if (wakeResolve === done) wakeResolve = null;
+          resolve();
+        }, ms);
+        const done = () => {
+          clearTimeout(id);
+          resolve();
+        };
+        wakeResolve = done;
+      });
+    }
+    function update(run) {
+      return new Promise((resolve, reject) => {
+        if (stopped || !buffer) {
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          return;
+        }
+        let settled = false;
+        let failed = false;
+        const cleanupListeners = () => {
+          buffer?.removeEventListener("updateend", onEnd);
+          buffer?.removeEventListener("error", onError);
+          buffer?.removeEventListener("abort", onAbort);
+          if (abortUpdate === onAbort) abortUpdate = null;
+        };
+        const finish = (err) => {
+          if (settled) return;
+          settled = true;
+          cleanupListeners();
+          if (err) reject(err);
+          else resolve();
+        };
+        const onEnd = () => finish(failed ? new Error("SourceBuffer update failed") : null);
+        const onError = () => { failed = true; };
+        const onAbort = () => finish(Object.assign(new Error("SourceBuffer aborted"), { name: "AbortError" }));
+        abortUpdate = onAbort;
+        buffer.addEventListener("updateend", onEnd);
+        buffer.addEventListener("error", onError);
+        buffer.addEventListener("abort", onAbort);
+        try {
+          run();
+        } catch (err) {
+          finish(err);
+        }
+      });
+    }
+    function applyDuration() {
+      if (durationSet || mediaSource.readyState !== "open") return;
+      if (Number.isFinite(eventDuration) && eventDuration > 5) {
+        try {
+          mediaSource.duration = eventDuration;
+          durationSet = true;
+        } catch { /* retry after next append */ }
+      }
+    }
+    async function evict(keep = WATCH_BEHIND_SECS) {
+      const r = ranges();
+      if (!r.length) return false;
+      const end = cursor() - keep;
+      if (end <= r.start(0) + 0.5) return false;
+      await update(() => buffer.remove(0, end));
+      return true;
+    }
+    async function appendBytes(bytes, current) {
+      try {
+        await update(() => buffer.appendBuffer(bytes));
+        return true;
+      } catch (err) {
+        if (err?.name !== "QuotaExceededError") throw err;
+        if (!current()) return false;
+        const ahead = bufferedAhead();
+        if (ahead > 0) forwardSecs = Math.max(8, Math.min(forwardSecs, Math.floor(ahead * 0.7)));
+        const freed = await evict(0);
+        if (!current()) return false;
+        if (freed) {
+          await update(() => buffer.appendBuffer(bytes));
+          return true;
+        }
+        return false;
+      }
+    }
+    function peekBox(buf) {
+      if (buf.byteLength < 8) return null;
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      let len = view.getUint32(0, false);
+      const type = String.fromCharCode(buf[4], buf[5], buf[6], buf[7]);
+      if (len === 1) {
+        if (buf.byteLength < 16) return null;
+        len = Number(view.getBigUint64(8, false));
+      }
+      if (!Number.isFinite(len) || len < 8) return null;
+      return { len, type };
+    }
+    function concatBytes(a, b) {
+      if (!a.byteLength) return b;
+      const out = new Uint8Array(a.byteLength + b.byteLength);
+      out.set(a, 0);
+      out.set(b, a.byteLength);
+      return out;
+    }
+    function cleanup() {
+      if (cleaned) return;
+      cleaned = true;
+      stopped = true;
+      wake();
+      controller?.abort();
+      controller = null;
+      abortUpdate?.();
+      fallback?.destroy();
+      fallback = null;
+      try {
+        if (mediaSource.readyState === "open") mediaSource.endOfStream();
+      } catch { /* closing anyway */ }
+      URL.revokeObjectURL(objectUrl);
+    }
+    function fallbackToHls() {
+      if (stopped || fallback) return;
+      stopped = true;
+      wake();
+      controller?.abort();
+      controller = null;
+      abortUpdate?.();
+      try {
+        if (mediaSource.readyState === "open") mediaSource.endOfStream();
+      } catch { /* ignore */ }
+      URL.revokeObjectURL(objectUrl);
+      fallback = createFeeder(video, opts);
+    }
+
+    let sourceOpenResolve;
+    const sourceOpenPromise = new Promise((resolve) => { sourceOpenResolve = resolve; });
+
+    async function pumpFrom(fromSecs, version) {
+      const current = () => !stopped && version === seekVersion;
+      const req = controller = new AbortController();
+      try {
+        const resp = await fetch(streamUrlFor(fromSecs), {
+          signal: req.signal,
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (!current()) return;
+        if (resp.status === 404 || resp.status === 501 || typeof resp.body?.getReader !== "function") {
+          fallbackToHls();
+          return;
+        }
+        if (!resp.ok) throw Object.assign(new Error(`HTTP ${resp.status}`), { status: resp.status });
+        await sourceOpenPromise;
+        if (!current() || !buffer) return;
+
+        const reader = resp.body.getReader();
+        let acc = new Uint8Array(0);
+        let initDone = false;
+        let pendingInit = new Uint8Array(0);
+        let pendingFrag = new Uint8Array(0);
+        let sawMoof = false;
+
+        while (current()) {
+          while (current() && readyFired && (!wantsPlay() || bufferedAhead() >= forwardSecs)) {
+            await waitWake(250);
+          }
+          if (!current()) break;
+          const { done, value } = await reader.read();
+          if (!current()) break;
+          if (done) {
+            if (sawMoof && pendingFrag.byteLength > 0) {
+              await appendBytes(pendingFrag, current);
+              pendingFrag = new Uint8Array(0);
+              onBuffered?.(ranges());
+              if (!readyFired && bufferedAhead() > 0) {
+                readyFired = true;
+                onReady?.();
+              }
+            }
+            if (mediaSource.readyState === "open" && !buffer.updating) {
+              try { mediaSource.endOfStream(); } catch { /* ignore */ }
+            }
+            break;
+          }
+          if (!value || !value.byteLength) continue;
+          acc = concatBytes(acc, value);
+
+          let offset = 0;
+          while (current()) {
+            const box = peekBox(acc.subarray(offset));
+            if (!box || offset + box.len > acc.byteLength) break;
+            const slice = acc.subarray(offset, offset + box.len);
+            offset += box.len;
+
+            if (!initDone) {
+              pendingInit = concatBytes(pendingInit, slice);
+              if (box.type === "moov") {
+                await appendBytes(pendingInit, current);
+                pendingInit = new Uint8Array(0);
+                initDone = true;
+                applyDuration();
+                onBuffered?.(ranges());
+              }
+            } else if (box.type === "moof") {
+              if (sawMoof && pendingFrag.byteLength > 0) {
+                await appendBytes(pendingFrag, current);
+                pendingFrag = new Uint8Array(0);
+              }
+              pendingFrag = concatBytes(pendingFrag, slice);
+              sawMoof = true;
+            } else if (box.type === "mdat") {
+              pendingFrag = concatBytes(pendingFrag, slice);
+              if (sawMoof) {
+                const appended = await appendBytes(pendingFrag, current);
+                pendingFrag = new Uint8Array(0);
+                sawMoof = false;
+                if (!current()) break;
+                if (appended) {
+                  applyDuration();
+                  onBuffered?.(ranges());
+                  onActivity?.();
+                  if (!readyFired && bufferedAhead() > 0) {
+                    readyFired = true;
+                    onReady?.();
+                  }
+                  await evict();
+                }
+              }
+            } else if (box.type !== "mfra") {
+              pendingFrag = concatBytes(pendingFrag, slice);
+            }
+          }
+          if (offset > 0) acc = acc.slice(offset);
+        }
+      } catch (err) {
+        if (!current() || err?.name === "AbortError") return;
+        if (!readyFired && src) {
+          fallbackToHls();
+        } else {
+          onFatal?.(err);
+        }
+      } finally {
+        if (controller === req) controller = null;
+      }
+    }
+
+    mediaSource.addEventListener("sourceopen", () => {
+      if (stopped) return;
+      try {
+        buffer = mediaSource.addSourceBuffer(mime);
+        buffer.mode = "segments";
+      } catch (err) {
+        stopped = true;
+        onFatal?.(err);
+        return;
+      }
+      sourceOpenResolve();
+    }, { once: true });
+    mediaSource.addEventListener("sourceclose", cleanup, { once: true });
+    video.src = objectUrl;
+    // Start streaming fetch immediately, overlapping MediaSource sourceopen.
+    pumpFrom(startAt, seekVersion);
+
+    return {
+      seeking(target) {
+        if (fallback) {
+          fallback.seeking(target);
+          return;
+        }
+        seekVersion += 1;
+        controller?.abort();
+        wake();
+        pumpFrom(target, seekVersion);
+      },
+      poke() {
+        if (fallback) {
+          fallback.poke();
+          return;
+        }
+        wake();
       },
       destroy: cleanup,
     };
@@ -15523,8 +15886,9 @@
       ? Math.max(0, Number(session.duration_secs) - (Number(session.offset_secs) || 0))
       : null;
     if (lane.kind === "mse") {
-      watch.feeder = createFeeder(watchVideo, {
+      const feederOpts = {
         src,
+        streamUrl: lane.streamUrl ? new URL(lane.streamUrl, location.href).href : null,
         mime: lane.mime,
         vod: session.playlist === "vod",
         startAt: mediaStart,
@@ -15539,7 +15903,10 @@
         onActivity: () => touchStallTimer(media),
         onFatal: () => recoverWatch(media),
         onOutside: (target) => resumeHere(target + watchOffset()),
-      });
+      };
+      watch.feeder = feederOpts.streamUrl
+        ? createStreamFeeder(watchVideo, feederOpts)
+        : createFeeder(watchVideo, feederOpts);
     } else {
       watchVideo.src = src;
     }
@@ -16248,22 +16615,55 @@
     render();
     try {
       const key = idempotencyKey();
-      const plan = await apiJson("/api/v1/plans", {
-        method: "POST",
-        body: { intent: "catch", from: device.id, screen: screenCaps(), idempotency_key: key },
-        includeSetupToken: false,
-        timeoutMs: CATCH_PLAN_TIMEOUT_MS,
-      });
-      if (watch.startGen !== startGen) return;
-      if (plan?.preview?.lane === "unavailable") {
-        throw Object.assign(new Error("unavailable"), { friendly: plan.preview.truth || "This one only plays on the TV" });
+      const cKey = catchKey(device, playing);
+      const cached = watch.catchPlan;
+      const canReuse = Boolean(
+        cached &&
+        cached.key === cKey &&
+        !cached.failed &&
+        !cached.committed &&
+        cached.plan_id &&
+        cached.preview?.lane !== "unavailable" &&
+        Date.now() - cached.at < 10000
+      );
+      const makeFreshPlan = async () => {
+        const fresh = await apiJson("/api/v1/plans", {
+          method: "POST",
+          body: { intent: "catch", from: device.id, screen: screenCaps(), idempotency_key: key },
+          includeSetupToken: false,
+          timeoutMs: CATCH_PLAN_TIMEOUT_MS,
+        });
+        if (watch.startGen !== startGen) return null;
+        if (fresh?.preview?.lane === "unavailable") {
+          throw Object.assign(new Error("unavailable"), { friendly: fresh.preview.truth || "This one only plays on the TV" });
+        }
+        return fresh;
+      };
+      let plan = canReuse ? cached : await makeFreshPlan();
+      if (!plan || watch.startGen !== startGen) return;
+      if (canReuse) cached.committed = true;
+      let commit;
+      try {
+        commit = await apiJson(`/api/v1/plans/${encodeURIComponent(plan.plan_id)}/commit`, {
+          method: "POST",
+          body: canReuse ? {} : { idempotency_key: key },
+          includeSetupToken: false,
+          timeoutMs: CATCH_COMMIT_TIMEOUT_MS,
+        });
+      } catch (err) {
+        if (canReuse && (err?.status === 404 || err?.status === 409 || err?.status === 410) && err?.code !== "STALE") {
+          plan = await makeFreshPlan();
+          if (!plan || watch.startGen !== startGen) return;
+          commit = await apiJson(`/api/v1/plans/${encodeURIComponent(plan.plan_id)}/commit`, {
+            method: "POST",
+            body: { idempotency_key: key },
+            includeSetupToken: false,
+            timeoutMs: CATCH_COMMIT_TIMEOUT_MS,
+          });
+        } else {
+          throw err;
+        }
       }
-      const commit = await apiJson(`/api/v1/plans/${encodeURIComponent(plan.plan_id)}/commit`, {
-        method: "POST",
-        body: { idempotency_key: key },
-        includeSetupToken: false,
-        timeoutMs: CATCH_COMMIT_TIMEOUT_MS,
-      });
       if (watch.startGen !== startGen) {
         releaseOrphanSession(commit?.watch);
         return;

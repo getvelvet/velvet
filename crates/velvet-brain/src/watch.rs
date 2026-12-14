@@ -34,6 +34,7 @@ pub mod hls;
 pub mod lanes;
 pub mod proxy;
 pub(crate) mod routes;
+pub(crate) mod stream;
 pub mod subtitle_text;
 pub mod supervisor;
 #[cfg(test)]
@@ -57,7 +58,7 @@ use crate::preflight::mkv::subblocks::{
     DEFAULT_WINDOW_BYTE_BUDGET, ExtractedSubEvent, HttpRangeSource, LocalRangeSource, RangeSource,
     extract_window,
 };
-use crate::preflight::model::Container;
+use crate::preflight::model::{Container, SparseBytes};
 
 use lanes::{AudioPlan, Lane, LanePlan, PlaylistKind};
 use supervisor::{FfmpegInfo, RemuxArgs, Supervised};
@@ -346,6 +347,7 @@ pub struct SessionMeta {
 struct GenSlot {
     generation: u32,
     child: Option<Supervised>,
+    stream: Option<Arc<stream::StreamPipe>>,
     dir: Option<PathBuf>,
     start_segment: usize,
     /// Last VOD segment the viewer requested from this generation (drives closed-loop lead pacing).
@@ -917,6 +919,10 @@ pub struct Session {
     /// addon: it keeps the relay for as long as the session plays, and is
     /// given back at teardown by being dropped.
     addon_hold: Mutex<Option<velvet_plugins::RelayHold>>,
+    /// Per-session startup RAM cache (probed header/Cues + cut-through prefetch spans).
+    pub(crate) read_cache: Arc<proxy::WatchReadCache>,
+    /// Ensures deferred embedded subtitle prewarm fires at most once after first media delivery.
+    pub(crate) sub_prewarmed: AtomicBool,
 }
 
 impl std::fmt::Debug for Session {
@@ -1026,6 +1032,7 @@ impl Session {
 
     pub(crate) fn cancel_relays(&self) {
         self.cancelled.send_replace(true);
+        self.read_cache.clear();
     }
 
     pub(crate) fn cancel_rx(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -1153,7 +1160,7 @@ impl Session {
         let revision = self.revision();
         let q = self.media_query_for(revision);
         let base = format!("/api/v1/watch/{}", self.sid);
-        let (url, playlist) = match plan.lane {
+        let (url, stream_url, playlist) = match plan.lane {
             Lane::Direct { via } => {
                 let url = match self.source.origin() {
                     SourceOrigin::Http { url, .. } if via == lanes::DirectVia::Cdn => url.clone(),
@@ -1167,16 +1174,17 @@ impl Session {
                         format!("{base}/file{q}")
                     }
                 };
-                (Some(url), None)
+                (Some(url), None, None)
             }
             Lane::Remux { playlist, .. } => (
                 Some(format!("{base}/index.m3u8{q}")),
+                Some(format!("{base}/stream.mp4{q}")),
                 Some(match playlist {
                     PlaylistKind::Vod => "vod".to_string(),
                     PlaylistKind::Event => "event".to_string(),
                 }),
             ),
-            _ => (None, None),
+            _ => (None, None, None),
         };
         let night = matches!(
             plan.lane,
@@ -1221,6 +1229,7 @@ impl Session {
                 .then_some(plan.handoff_reason)
                 .flatten(),
             url,
+            stream_url,
             playlist,
             mime: plan.mime.clone(),
             start_secs: self.start_secs(),
@@ -1456,6 +1465,7 @@ pub struct WatchService {
     sources: Mutex<HashMap<String, SourceRecord>>,
     recent_plays: Mutex<HashMap<String, RecentPlay>>,
     probed: Mutex<HashMap<String, Arc<ProbedSource>>>,
+    probed_bytes: Mutex<HashMap<String, Arc<SparseBytes>>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     candidates: Mutex<CandidateCache>,
     start_keys: StartKeysMap,
@@ -1488,6 +1498,7 @@ impl WatchService {
             sources: Mutex::new(HashMap::new()),
             recent_plays: Mutex::new(HashMap::new()),
             probed: Mutex::new(HashMap::new()),
+            probed_bytes: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             candidates: Mutex::default(),
             start_keys: Arc::new(Mutex::new(HashMap::new())),
@@ -1614,6 +1625,16 @@ impl WatchService {
     }
 
     /// Best-effort background pre-warm of the first 60 s window for the auto-selected embedded
+    /// subtitle track, fired once after the first media bytes are served so it never contends
+    /// with video startup or floods the CDN with range requests before Frame 0.
+    pub(crate) fn maybe_prewarm_auto_embedded_subtitle(self: &Arc<Self>, session: &Arc<Session>) {
+        if session.sub_prewarmed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.prewarm_auto_embedded_subtitle(session);
+    }
+
+    /// Best-effort background pre-warm of the first 60 s window for the auto-selected embedded
     /// subtitle track so initial cues are already cached when the browser attaches.
     pub(crate) fn prewarm_auto_embedded_subtitle(self: &Arc<Self>, session: &Arc<Session>) {
         let wire = session.wire();
@@ -1634,12 +1655,23 @@ impl WatchService {
             return;
         };
         let start_window = ((session.start_secs().max(0.0) as u64) / SUB_WINDOW_SECS) as u32;
-        self.prewarm_embedded_source_window(
-            session.source.clone(),
-            cue_index,
-            track_slot,
-            start_window,
-        );
+        let svc = self.clone();
+        let source = session.source.clone();
+        let mut cancel = session.cancel_rx();
+        tokio::spawn(async move {
+            if *cancel.borrow() {
+                return;
+            }
+            let sub_src = SubSource {
+                source: &source,
+                cue_index: &cue_index,
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|c| *c) => {}
+                _ = svc.extract_embedded_window(sub_src, track_slot, start_window) => {}
+            }
+        });
     }
 
     pub(crate) fn prewarm_embedded_source_window(
@@ -1850,6 +1882,23 @@ impl WatchService {
         }
         probed.insert(source_id.to_string(), probe.clone());
         probe
+    }
+
+    pub(crate) fn remember_probed_bytes(&self, source_id: &str, sparse: SparseBytes) {
+        if sparse.buffered_bytes() == 0 {
+            return;
+        }
+        let mut map = self.probed_bytes.lock().unwrap();
+        if map.len() >= MAX_SOURCES {
+            let live: std::collections::HashSet<String> =
+                self.sources.lock().unwrap().keys().cloned().collect();
+            map.retain(|k, _| live.contains(k));
+        }
+        map.insert(source_id.to_string(), Arc::new(sparse));
+    }
+
+    pub(crate) fn probed_bytes(&self, source_id: &str) -> Option<Arc<SparseBytes>> {
+        self.probed_bytes.lock().unwrap().get(source_id).cloned()
     }
 
     pub fn source(&self, source_id: &str) -> Option<SourceRecord> {
@@ -2206,6 +2255,7 @@ impl WatchService {
             0.0
         };
         let seeded_subs = seed_embedded_subtitles(new.cue_index.as_deref());
+        let probed_bytes = self.probed_bytes(&new.source.source_id);
         let session = Arc::new(Session {
             sid: sid.clone(),
             cap: random_token(),
@@ -2243,6 +2293,8 @@ impl WatchService {
             paced: tokio::sync::watch::channel(false).0,
             debrid_lease: Mutex::new(new.debrid_lease.map(Arc::new)),
             addon_hold: Mutex::new(new.addon_hold),
+            read_cache: Arc::new(proxy::WatchReadCache::new(probed_bytes)),
+            sub_prewarmed: AtomicBool::new(false),
         });
         if session.meta.audience.viewer_id().is_none() {
             self.remember_play(&session.playback_id, true, None);
@@ -2376,10 +2428,12 @@ impl WatchService {
         {
             *mime = format!("{video},mp4a.40.2\"");
         }
-        if playlist == PlaylistKind::Event
-            && let Some(at) = valid_position(position_secs)
-        {
-            session.set_event_position(at);
+        if let Some(at) = valid_position(position_secs) {
+            if playlist == PlaylistKind::Event {
+                session.set_event_position(at);
+            } else {
+                *session.start_secs.lock().unwrap() = at;
+            }
         }
         *session.last_playlist.lock().unwrap() = None;
         session.rev.fetch_add(1, Ordering::Relaxed);
@@ -2489,6 +2543,9 @@ impl WatchService {
             // changed, the file turned out to be another one, its six hours
             // are up) can play nothing more: its streams stopped with the
             // relay, and the session goes too, child and hold with it.
+            if session.read_cache.is_expired() {
+                session.read_cache.clear();
+            }
             if session.last_seen.lock().unwrap().elapsed() > SESSION_TTL
                 || session.addon_relay_over()
             {
@@ -2546,8 +2603,10 @@ impl WatchService {
         let mut n = 0;
         for session in sessions {
             let mut slot = session.slot.lock().await;
-            if let Some(child) = slot.child.as_mut()
-                && !child.exited()
+            if slot.child.as_mut().is_some_and(|c| !c.exited()) {
+                n += 1;
+            } else if let Some(pipe) = slot.stream.as_ref()
+                && pipe.is_alive().await
             {
                 n += 1;
             }
@@ -2608,6 +2667,7 @@ impl WatchService {
         };
         let deadline = Instant::now() + self.startup_deadline(session);
         let mut spawned_gen: Option<u32> = None;
+        let mut poll_step: u32 = 0;
         loop {
             {
                 let mut slot = lock_slot_until(&session.slot, deadline).await?;
@@ -2721,7 +2781,8 @@ impl WatchService {
                 }
             }
             let nap =
-                Duration::from_millis(80).min(deadline.saturating_duration_since(Instant::now()));
+                poll_interval(poll_step).min(deadline.saturating_duration_since(Instant::now()));
+            poll_step = poll_step.saturating_add(1);
             if !nap.is_zero() {
                 tokio::time::sleep(nap).await;
             }
@@ -2776,6 +2837,7 @@ impl WatchService {
     ) -> Result<Option<(u32, PathBuf, String)>, WatchError> {
         let deadline = Instant::now() + self.startup_deadline(session);
         let mut spawned_gen: Option<u32> = None;
+        let mut poll_step: u32 = 0;
         loop {
             {
                 let mut slot = lock_slot_until(&session.slot, deadline).await?;
@@ -2794,20 +2856,27 @@ impl WatchService {
                 if let Some(dir) = slot.dir.clone()
                     && regular_file(&dir.join("index.m3u8"))
                 {
-                    if !alive {
-                        // A finished generation keeps its files but frees the FFmpeg slot.
-                        slot.child.take();
-                        session.set_paced(false);
-                    }
                     let raw = read_event_playlist(&dir).await?;
-                    if !alive && !event_ended(&raw) {
-                        return Err(WatchError::Failed);
+                    if !raw.trim().is_empty() {
+                        if !alive {
+                            // A finished generation keeps its files but frees the FFmpeg slot.
+                            slot.child.take();
+                            session.set_paced(false);
+                        }
+                        if !alive && !event_ended(&raw) {
+                            return Err(WatchError::Failed);
+                        }
+                        if alive {
+                            pace_generation(
+                                hls::event_segments(&raw).as_deref(),
+                                session,
+                                &mut slot,
+                            );
+                        }
+                        *session.last_playlist.lock().unwrap() =
+                            Some((slot.generation, raw.clone()));
+                        return Ok(Some((slot.generation, dir, raw)));
                     }
-                    if alive {
-                        pace_generation(hls::event_segments(&raw).as_deref(), session, &mut slot);
-                    }
-                    *session.last_playlist.lock().unwrap() = Some((slot.generation, raw.clone()));
-                    return Ok(Some((slot.generation, dir, raw)));
                 }
                 if Instant::now() >= deadline {
                     if spawned_gen == Some(slot.generation) || self.stalled(&slot, Output::Playlist)
@@ -2842,7 +2911,8 @@ impl WatchService {
                 }
             }
             let nap =
-                Duration::from_millis(80).min(deadline.saturating_duration_since(Instant::now()));
+                poll_interval(poll_step).min(deadline.saturating_duration_since(Instant::now()));
+            poll_step = poll_step.saturating_add(1);
             if !nap.is_zero() {
                 tokio::time::sleep(nap).await;
             }
@@ -2857,6 +2927,7 @@ impl WatchService {
         segment: Option<u32>,
     ) -> Result<PathBuf, WatchError> {
         let deadline = Instant::now() + self.startup_deadline(session);
+        let mut poll_step: u32 = 0;
         loop {
             {
                 let mut slot = lock_slot_until(&session.slot, deadline).await?;
@@ -2900,8 +2971,275 @@ impl WatchService {
             if Instant::now() >= deadline {
                 return Err(WatchError::Timeout);
             }
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            let nap =
+                poll_interval(poll_step).min(deadline.saturating_duration_since(Instant::now()));
+            poll_step = poll_step.saturating_add(1);
+            if !nap.is_zero() {
+                tokio::time::sleep(nap).await;
+            }
         }
+    }
+
+    /// Eagerly kick off cut-through upstream byte prefetch and (for Remux sessions) the
+    /// initial `ffmpeg` generation right when a session is published over HTTP, overlapping
+    /// upstream download and process startup with the JSON response RTT and client setup.
+    ///
+    /// When `prefer_stream` is true (MSE clients), pre-ignites the zero-disk streaming fMP4
+    /// pipe (`/stream.mp4`); otherwise (iOS Safari native HLS) pre-ignites the HLS generation.
+    pub(crate) fn preignite(self: &Arc<Self>, session: &Arc<Session>, prefer_stream: bool) {
+        if *self.stopping.borrow() || session.is_closed() || session.parked() {
+            return;
+        }
+        let lane = session.lane();
+        self.prefetch_for_position(session, session.start_secs());
+        // Non-blocking background `ffmpeg` pre-spawn for Remux lanes.
+        let Lane::Remux { playlist, .. } = lane else {
+            return;
+        };
+        if self.permits.available_permits() == 0 {
+            return;
+        }
+        let svc = self.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            let Ok(mut slot) = session.slot.try_lock() else {
+                return;
+            };
+            if session.is_closed()
+                || session.parked()
+                || slot.child.is_some()
+                || slot.stream.is_some()
+                || slot.dir.is_some()
+                || svc.permits.available_permits() == 0
+            {
+                return;
+            }
+            let due = Instant::now() + svc.startup_deadline(&session);
+            if prefer_stream {
+                let _ = svc
+                    .spawn_stream(&session, &mut slot, session.start_secs(), due)
+                    .await;
+            } else {
+                let start_seg = match (playlist, session.segments()) {
+                    (PlaylistKind::Vod, Some(segments)) => {
+                        hls::segment_at(segments, session.start_secs())
+                    }
+                    _ => 0,
+                };
+                let _ = svc.respawn(&session, &mut slot, start_seg, due).await;
+            }
+        });
+    }
+
+    /// Launch a cut-through upstream prefetch span for `position_secs` (head for cold start,
+    /// or exact MKV Cluster byte offset from `CueIndex` for mid-movie catches/seeks).
+    pub(crate) fn prefetch_for_position(&self, session: &Arc<Session>, position_secs: f64) {
+        let Some(http) = session.source.http() else {
+            return;
+        };
+        let lane = session.lane();
+        let probed = self.probed_bytes(&session.source.source_id);
+        let total = probed
+            .as_ref()
+            .and_then(|s| s.total_size)
+            .or(session.source.size_bytes);
+        let head_cached = probed
+            .as_ref()
+            .map(|s| s.available_from(0).len() as u64)
+            .unwrap_or(0);
+        let prefetch_range = match lane {
+            Lane::Direct { .. } if position_secs <= 0.5 => {
+                Some((head_cached, proxy::WATCH_DIRECT_PREFETCH_LEN))
+            }
+            Lane::Remux { playlist, .. } => {
+                if position_secs > 0.5 && playlist == PlaylistKind::Vod {
+                    session
+                        .segments()
+                        .and_then(|segs| {
+                            let idx = hls::segment_at(segs, position_secs);
+                            let seg_start = segs.get(idx)?.start;
+                            session
+                                .cue_index
+                                .as_deref()?
+                                .cluster_offset_for_secs(seg_start)
+                        })
+                        .map(|cluster_off| (cluster_off, proxy::WATCH_REMUX_PREFETCH_LEN))
+                } else if position_secs <= 0.5 {
+                    Some((head_cached, proxy::WATCH_REMUX_PREFETCH_LEN))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((start, len)) = prefetch_range {
+            session.read_cache.spawn_prefetch(
+                self.client().clone(),
+                self.allows_private(),
+                http.url.to_string(),
+                http.headers.to_vec(),
+                total,
+                start,
+                len,
+                self.shutdown_rx(),
+                session.cancel_rx(),
+                session.debrid_lease_handle(),
+            );
+        }
+    }
+
+    /// Open (or reuse a pre-ignited) zero-disk sub-GOP streaming fMP4 pipe for MSE clients
+    /// starting at `from_secs`, waiting up to `startup_deadline` for the `ftyp+moov` init boxes.
+    pub(crate) async fn open_stream(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        from_secs: Option<f64>,
+        revision: u32,
+    ) -> Result<Arc<stream::StreamPipe>, WatchError> {
+        let target_secs = valid_position(from_secs).unwrap_or_else(|| session.start_secs());
+        let start_key = match session.segments() {
+            Some(segments) => hls::segment_at(segments, target_secs) as u64,
+            None => target_secs.round().max(0.0) as u64,
+        };
+        let deadline = Instant::now() + self.startup_deadline(session);
+        let pipe = {
+            let mut slot = lock_slot_until(&session.slot, deadline).await?;
+            if session.revision() != revision || session.is_closed() {
+                return Err(WatchError::NotFound);
+            }
+            session.parked.store(false, Ordering::SeqCst);
+            if let Some(existing) = slot.stream.as_ref()
+                && existing.can_serve_from_start(start_key)
+            {
+                existing.claim_reader();
+                existing.clone()
+            } else {
+                self.prefetch_for_position(session, target_secs);
+                let pipe = self
+                    .spawn_stream(session, &mut slot, target_secs, deadline)
+                    .await?;
+                pipe.claim_reader();
+                pipe
+            }
+        };
+        match pipe.wait_init(deadline).await {
+            Ok(()) => {
+                if session.revision() != revision || session.is_closed() {
+                    return Err(WatchError::NotFound);
+                }
+                Ok(pipe)
+            }
+            Err(timed_out) => {
+                let mut slot = session.slot.lock().await;
+                if slot
+                    .stream
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &pipe))
+                {
+                    discard_generation(&mut slot).await;
+                    session.set_paced(false);
+                }
+                Err(if timed_out {
+                    WatchError::Timeout
+                } else {
+                    WatchError::Failed
+                })
+            }
+        }
+    }
+
+    async fn spawn_stream(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        slot: &mut GenSlot,
+        target_secs: f64,
+        due: Instant,
+    ) -> Result<Arc<stream::StreamPipe>, WatchError> {
+        let info = self.ffmpeg().await.cloned().ok_or(WatchError::Failed)?;
+        let (lane, audio_index, audio_channels) = {
+            let plan = session.plan.lock().unwrap();
+            (plan.lane.lane, plan.audio_index, plan.audio_channels)
+        };
+        let Lane::Remux {
+            video,
+            audio,
+            playlist,
+        } = lane
+        else {
+            return Err(WatchError::NotFound);
+        };
+        if *self.stopping.borrow() || session.addon_relay_over() {
+            return Err(WatchError::Failed);
+        }
+        if due
+            .checked_duration_since(Instant::now())
+            .is_none_or(|left| left.is_zero())
+        {
+            return Err(WatchError::Timeout);
+        }
+        discard_generation(slot).await;
+        session.set_paced(false);
+        slot.generation += 1;
+        let addr = self.loopback().await.map_err(|_| WatchError::Failed)?;
+        let (seek_secs, start_key) = match (playlist, session.segments()) {
+            (PlaylistKind::Vod, Some(segments)) => {
+                let idx = hls::segment_at(segments, target_secs);
+                (hls::seek_for(segments, idx), idx as u64)
+            }
+            _ => {
+                let offset = target_secs.max(0.0);
+                *session.offset_secs.lock().unwrap() = offset;
+                (Some(offset).filter(|o| *o > 0.0), offset.round() as u64)
+            }
+        };
+        let args = RemuxArgs {
+            input_url: format!("http://{addr}/src/{}?k={}", session.sid, session.loop_token),
+            container: session.source.container(),
+            seek_secs,
+            start_number: 0,
+            video,
+            audio,
+            audio_index: audio_index.unwrap_or_default(),
+            audio_channels,
+            playlist,
+            out_dir: PathBuf::from("."),
+            pace_readrate: info.supports_readrate_initial_burst,
+            rw_timeout: match session.source.origin() {
+                SourceOrigin::Addon { .. } => supervisor::ADDON_RW_TIMEOUT,
+                SourceOrigin::Http { .. }
+                | SourceOrigin::Local(_)
+                | SourceOrigin::Adapter { .. } => supervisor::RW_TIMEOUT,
+            },
+        };
+        let argv = supervisor::remux_stream_argv(&args);
+        let Some(left) = due
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
+            return Err(WatchError::Timeout);
+        };
+        let wait = left.min(Duration::from_secs(2));
+        let (child, stdout) = supervisor::spawn_piped(&info, &argv, &self.permits, wait)
+            .await
+            .map_err(|err| {
+                if err.busy {
+                    WatchError::Busy
+                } else {
+                    WatchError::Failed
+                }
+            })?;
+        let pace_session = session.clone();
+        let pipe = stream::StreamPipe::start(
+            start_key,
+            child,
+            stdout,
+            move |paced| pace_session.set_paced(paced),
+            self.shutdown_rx(),
+            session.cancel_rx(),
+        );
+        slot.stream = Some(pipe.clone());
+        slot.due = Some(due);
+        Ok(pipe)
     }
 
     /// The generation's deadline passed and it still has not written its first output.
@@ -3021,6 +3359,18 @@ impl WatchService {
         slot.last_progress = Some((None, Instant::now()));
         slot.due = Some(due);
         Ok(())
+    }
+}
+
+/// Fast adaptive polling interval while waiting for `ffmpeg` to publish its init/segment
+/// file: 5 ms initially for sub-frame reaction time, ramping smoothly to 40 ms so stalls
+/// never burn CPU.
+fn poll_interval(step: u32) -> Duration {
+    match step {
+        0..=9 => Duration::from_millis(5),
+        10..=29 => Duration::from_millis(10),
+        30..=54 => Duration::from_millis(20),
+        _ => Duration::from_millis(40),
     }
 }
 
@@ -3188,11 +3538,14 @@ async fn stop_generation(session: &Arc<Session>) -> bool {
 
 /// Terminate and reap the slot's child, remove its directory and clear the slot.
 async fn discard_generation(slot: &mut GenSlot) -> bool {
-    let had = slot.child.is_some() || slot.dir.is_some();
+    let had = slot.child.is_some() || slot.stream.is_some() || slot.dir.is_some();
     let mut scratch = ScratchGuard(slot.dir.take());
     slot.due = None;
     slot.last_requested_segment = None;
     slot.last_progress = None;
+    if let Some(pipe) = slot.stream.take() {
+        pipe.terminate().await;
+    }
     if let Some(child) = slot.child.take() {
         child.terminate().await;
     }

@@ -46,6 +46,7 @@ pub(crate) fn media_routes() -> Router<Arc<BrainState>> {
     Router::new()
         .route("/api/v1/watch/{sid}/index.m3u8", get(index_playlist))
         .route("/api/v1/watch/{sid}/master.m3u8", get(master_playlist))
+        .route("/api/v1/watch/{sid}/stream.mp4", get(remux_stream))
         .route("/api/v1/watch/{sid}/init.mp4", get(vod_init))
         .route("/api/v1/watch/{sid}/seg/{file}", get(vod_segment))
         .route(
@@ -237,7 +238,9 @@ async fn index_playlist(
             playlist: PlaylistKind::Vod,
             ..
         } => match session.segments() {
-            Some(segments) => playlist_reply(hls::vod_playlist(segments, &q)),
+            Some(segments) => {
+                playlist_reply(hls::vod_playlist_from(segments, &q, session.start_secs()))
+            }
             None => not_found(),
         },
         // A parked session (idle teardown) answers its last snapshot: polling a paused
@@ -363,7 +366,11 @@ async fn vod_segment(
         .vod_file_at_revision(&session, Some(n), revision)
         .await
     {
-        Ok(path) => serve_scratch(&session, path, "video/iso.segment", revision).await,
+        Ok(path) => {
+            let reply = serve_scratch(&session, path, "video/iso.segment", revision).await;
+            state.watch.maybe_prewarm_auto_embedded_subtitle(&session);
+            reply
+        }
         Err(err) => error_reply(err),
     }
 }
@@ -400,10 +407,126 @@ async fn event_segment(
             } else {
                 "video/mp4"
             };
-            serve_scratch(&session, path, kind, revision).await
+            let reply = serve_scratch(&session, path, kind, revision).await;
+            if segment.is_some() {
+                state.watch.maybe_prewarm_auto_embedded_subtitle(&session);
+            }
+            reply
         }
         Err(err) => error_reply(err),
     }
+}
+
+/// True when this screen will play a Remux lane via the browser MSE streaming feeder
+/// (Android Chrome, desktop Chrome/Firefox/Edge) rather than native HLS (iOS/macOS Safari).
+pub(crate) fn screen_prefers_mse_stream(screen: &ScreenCaps) -> bool {
+    !(screen.native_hls && screen.prefer_native_hls) && screen.mse
+}
+
+/// Zero-disk sub-GOP streaming fMP4 route for MSE clients (`/api/v1/watch/{sid}/stream.mp4`).
+async fn remux_stream(
+    State(state): State<Arc<BrainState>>,
+    Path(sid): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
+        Ok(found) => found,
+        Err(reply) => return reply,
+    };
+    if !matches!(session.lane(), Lane::Remux { .. }) {
+        return not_found();
+    }
+    let from_secs = query_param(query.as_deref(), "from")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let pipe = match state.watch.open_stream(&session, from_secs, revision).await {
+        Ok(pipe) => pipe,
+        Err(err) => return error_reply(err),
+    };
+    let rx = pipe.subscribe();
+    let shutdown = state.watch.shutdown_rx();
+    let cancel = session.cancel_rx();
+    let watch_svc = state.watch.clone();
+    let sess = session.clone();
+
+    struct StreamBodyState {
+        pipe: Arc<super::stream::StreamPipe>,
+        rx: tokio::sync::watch::Receiver<super::stream::StreamProgress>,
+        seq: usize,
+        watch_svc: Arc<WatchService>,
+        session: Arc<Session>,
+        revision: u32,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        prewarmed_subs: bool,
+    }
+
+    let body_state = StreamBodyState {
+        pipe,
+        rx,
+        seq: 0,
+        watch_svc,
+        session: sess,
+        revision,
+        shutdown,
+        cancel,
+        prewarmed_subs: false,
+    };
+
+    let body_stream = futures::stream::unfold(body_state, |mut st| async move {
+        loop {
+            if *st.shutdown.borrow()
+                || *st.cancel.borrow()
+                || st.session.is_closed()
+                || st.session.revision() != st.revision
+            {
+                return None;
+            }
+            let pace_sess = st.session.clone();
+            if let Some(chunk) = st
+                .pipe
+                .get_chunk(st.seq, &move |paced| pace_sess.set_paced(paced))
+            {
+                let cur_seq = st.seq;
+                st.seq += 1;
+                st.session.touch_media(chunk.len() as u64);
+                if cur_seq >= 1 && !st.prewarmed_subs {
+                    st.prewarmed_subs = true;
+                    st.watch_svc
+                        .maybe_prewarm_auto_embedded_subtitle(&st.session);
+                }
+                return Some((Ok::<_, std::io::Error>(chunk), st));
+            }
+            let prog = *st.rx.borrow_and_update();
+            if prog.next_seq > st.seq {
+                continue;
+            }
+            if prog.failed {
+                return Some((Err(std::io::Error::other("remux stream failed")), st));
+            }
+            if prog.done {
+                return None;
+            }
+            let changed = tokio::select! {
+                biased;
+                _ = st.shutdown.wait_for(|s| *s) => return None,
+                _ = st.cancel.wait_for(|s| *s) => return None,
+                res = tokio::time::timeout(proxy::RELAY_IDLE, st.rx.changed()) => res,
+            };
+            match changed {
+                Ok(Ok(())) => continue,
+                _ => return None,
+            }
+        }
+    });
+
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "video/mp4")],
+        axum::body::Body::from_stream(body_stream),
+    )
+        .into_response()
 }
 
 /// The original bytes, ranged (Direct lane, and external players with a ticket).
@@ -428,15 +551,21 @@ async fn original_file(
         session.touch_seen();
     }
     let tracker = session.clone();
-    proxy::relay(
+    let reply = proxy::relay_cached(
         state.watch.relay_ctx_for(&session),
         &session.source,
+        &session.read_cache,
         range,
         head,
         content_type,
+        false,
         move |n| tracker.touch_media(n),
     )
-    .await
+    .await;
+    if !head {
+        state.watch.maybe_prewarm_auto_embedded_subtitle(&session);
+    }
+    reply
 }
 
 fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
@@ -1929,7 +2058,9 @@ async fn start_for_viewer(
     };
     session.set_sync_peer(sync_peer);
     state.watch.spawn_reaper();
-    state.watch.prewarm_auto_embedded_subtitle(&session);
+    state
+        .watch
+        .preignite(&session, screen_prefers_mse_stream(&request.screen));
     if let Some(guard) = idem_guard {
         guard.finish(session.sid.clone());
     }
@@ -2127,15 +2258,18 @@ pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
                     };
                     // ffmpeg's reads are not viewer consumption: no idle renewal here.
                     let head = method == Method::HEAD;
-                    let response = proxy::relay(
+                    let grace_after_probed = session.start_secs() > 0.5;
+                    let response = proxy::relay_cached(
                         proxy::RelayCtx {
                             supervised_reader: true,
                             ..service.relay_ctx_for(&session)
                         },
                         &session.source,
+                        &session.read_cache,
                         range,
                         head,
                         "application/octet-stream",
+                        grace_after_probed,
                         |_| {},
                     )
                     .await;

@@ -227,18 +227,34 @@ impl Prober {
     /// Probe one stream URL. Errors are expected (unsupported containers,
     /// slow CDNs, servers that ignore `Range`) and never reach the viewer.
     pub async fn probe(&self, url: &str, headers: &[(String, String)]) -> Result<ProbeReport> {
-        self.probe_inner(url, headers, self.budget, false, false)
+        self.probe_inner(url, headers, self.budget, false, false, true)
             .await
-            .map(|(report, _)| report)
+            .map(|(report, _, _)| report)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn probe_with_cues(
         &self,
         url: &str,
         headers: &[(String, String)],
         budget: Duration,
     ) -> Result<(ProbeReport, Option<CueRead>)> {
-        self.probe_inner(url, headers, budget, true, false).await
+        self.probe_inner(url, headers, budget, true, false, true)
+            .await
+            .map(|(report, cues, _)| (report, cues))
+    }
+
+    /// Watch Here probe: skips the unused OpenSubtitles tail hash fetch, widens standalone
+    /// Matroska `Cues` header reads into a single RTT, and retains the fetched `SparseBytes`
+    /// (head + `Cues`) so the Watch Here loopback/direct relay can serve them from RAM.
+    pub(crate) async fn probe_for_watch(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        budget: Duration,
+    ) -> Result<(ProbeReport, Option<CueRead>, SparseBytes)> {
+        self.probe_inner(url, headers, budget, true, false, false)
+            .await
     }
 
     async fn probe_inner(
@@ -248,7 +264,8 @@ impl Prober {
         budget: Duration,
         include_cues: bool,
         background: bool,
-    ) -> Result<(ProbeReport, Option<CueRead>)> {
+        include_os_hash: bool,
+    ) -> Result<(ProbeReport, Option<CueRead>, SparseBytes)> {
         let started = Instant::now();
         let deadline = started + budget;
         if !self.allow_private {
@@ -293,13 +310,18 @@ impl Prober {
                         elapsed: started.elapsed(),
                     },
                     None,
+                    sparse,
                 ));
             }
         };
 
-        let mut tail = total
-            .filter(|&size| partial_ok && size >= OS_HASH_MIN_SIZE)
-            .map(|size| size - HEAD_WINDOW);
+        let mut tail = if include_os_hash {
+            total
+                .filter(|&size| partial_ok && size >= OS_HASH_MIN_SIZE)
+                .map(|size| size - HEAD_WINDOW)
+        } else {
+            None
+        };
         let mut saved_tail: Option<(u64, Vec<u8>)> = None;
         let mut failed_offsets: Vec<u64> = Vec::new();
         let settle =
@@ -418,9 +440,17 @@ impl Prober {
         });
         facts.size_bytes = facts.size_bytes.or(total);
         let cue_read = if include_cues && partial_ok && facts.cues == CuesState::Present {
-            self.read_cues_from_sparse(url, headers, deadline, sparse, validator, windows)
-                .await
-                .ok()
+            self.read_cues_from_sparse(
+                url,
+                headers,
+                deadline,
+                &mut sparse,
+                validator,
+                windows,
+                !include_os_hash,
+            )
+            .await
+            .ok()
         } else {
             None
         };
@@ -432,6 +462,7 @@ impl Prober {
                 elapsed: started.elapsed(),
             },
             cue_read,
+            sparse,
         ))
     }
 
@@ -460,25 +491,35 @@ impl Prober {
         }
         let mut sparse = SparseBytes::new(head.total);
         sparse.insert(0, head.bytes);
-        self.read_cues_from_sparse(url, headers, deadline, sparse, head.validator, 1)
-            .await
+        self.read_cues_from_sparse(
+            url,
+            headers,
+            deadline,
+            &mut sparse,
+            head.validator,
+            1,
+            false,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_cues_from_sparse(
         &self,
         url: &str,
         headers: &[(String, String)],
         deadline: Instant,
-        mut sparse: SparseBytes,
+        sparse: &mut SparseBytes,
         mut validator: Option<String>,
         mut windows: usize,
+        single_rtt_lookahead: bool,
     ) -> Result<CueRead> {
         if sniff(sparse.available_from(0)) != Container::Mkv {
             bail!("not matroska");
         }
         let total = sparse.total_size;
         loop {
-            let needs = match cues::read_cues(&sparse) {
+            let needs = match cues::read_cues(sparse) {
                 cues::CueStep::Done(index) => {
                     return Ok(CueRead {
                         index,
@@ -492,8 +533,15 @@ impl Prober {
                 cues::CueStep::Need { offset, len } => vec![(offset, len)],
                 cues::CueStep::NeedMany(needs) => needs,
             };
-            let mut batch = RangeBatch::new(&sparse, windows);
+            let mut batch = RangeBatch::new(sparse, windows);
             for (offset, len) in needs {
+                // On Watch Here probes where the OS-hash tail was skipped, widen a standalone
+                // 12-byte Cues header probe into a bounded lookahead so Cues lands in one RTT.
+                let len = if single_rtt_lookahead && len == 12 {
+                    256 * 1024
+                } else {
+                    len
+                };
                 let len = match total {
                     Some(size) if offset >= size => bail!("cues read past the end of the file"),
                     Some(size) => len.min(size - offset),
@@ -2190,9 +2238,9 @@ impl PreflightService {
             let report = tokio::select! {
                 biased;
                 _ = signal.wait_for(|v| *v == ProbeSignal::Cancelled) => return,
-                result = prober.probe_inner(&job.url, &job.headers, prober.budget, false, true) => result,
+                result = prober.probe_inner(&job.url, &job.headers, prober.budget, false, true, true) => result,
             };
-            let (report, _) = match report {
+            let (report, _, _) = match report {
                 Ok(result) => result,
                 Err(error) => {
                     tracing::debug!(%error, "preflight probe skipped");

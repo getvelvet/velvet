@@ -988,10 +988,10 @@ test("Watch here: the row tells the truth, buffers at pos−5s and pauses the TV
 
   row.dispatch("click");
   await settle();
-  const [, planned] = sent("/api/v1/plans");
+  // Reuses the fresh preview plan from maybePlanCatch without a second POST /api/v1/plans RTT.
+  assert.equal(sent("/api/v1/plans").length, 1);
   const [commit] = sent("/commit");
-  assert.ok(planned.body.idempotency_key);
-  assert.equal(commit.body.idempotency_key, planned.body.idempotency_key);
+  assert.ok(commit);
   assert.equal(remote.elementById("watch").hidden, false, "the now card becomes the player");
   assert.equal(remote.elementById("now-live").hidden, true);
   assert.equal(video.src, "http://127.0.0.1:7420/api/v1/watch/s1/file?c=cap&v=0");
@@ -3733,7 +3733,8 @@ test("Watch Here keeps its lease after an external profile switch and ignores un
   assert.equal(headers.at(-1)["X-Velvet-Device"], undefined);
   node("watch-send").dispatch("click");
   await settle();
-  assert.deepEqual(plans, Array.from({ length: 5 }, () => [TV.device_id, ALEX.id]));
+  // preview plan + catch commit + throw plan + throw commit (no redundant catch plan).
+  assert.deepEqual(plans, Array.from({ length: 4 }, () => [TV.device_id, ALEX.id]));
   assert.equal(sent("/release").length, 0);
   assert.equal(remote.api.watchState.claimed, true);
   assert.match(node("toast-text").textContent, /Choose Alex on Living Room/);

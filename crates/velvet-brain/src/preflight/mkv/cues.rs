@@ -97,12 +97,34 @@ pub struct CueIndex {
     pub tracks: Vec<CueTrack>,
     /// Cued keyframes of the main (first enabled) video track, ascending ms, deduplicated.
     pub keyframes_ms: Vec<i64>,
+    /// `(timestamp_ms, absolute_cluster_byte_offset)` for cued video keyframes, ascending by ms.
+    pub keyframe_positions: Vec<(i64, u64)>,
     /// Size of the `Cues` element that was read (header included).
     pub cues_bytes: u64,
     /// Byte offset where the Matroska `Segment` payload begins (`CueClusterPosition` is relative to this).
     pub seg_data: u64,
     /// `TimestampScale` from `Info` in nanoseconds (defaults to `1_000_000` = 1 ms).
     pub timestamp_scale_ns: u64,
+}
+
+impl CueIndex {
+    /// Absolute file byte offset of the Matroska Cluster containing `secs` (or the nearest
+    /// cued video keyframe at or before `secs`).
+    pub fn cluster_offset_for_secs(&self, secs: f64) -> Option<u64> {
+        if self.keyframe_positions.is_empty() || !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
+        let target_ms = (secs * 1000.0).round() as i64;
+        let idx = match self
+            .keyframe_positions
+            .binary_search_by_key(&target_ms, |(ms, _)| *ms)
+        {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        self.keyframe_positions.get(idx).map(|&(_, pos)| pos)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -231,10 +253,11 @@ pub fn read_cues(bytes: &SparseBytes) -> CueStep {
     let payload = &in_hand[cues.len..total_len as usize];
     let scale_ns = timestamp_scale(info);
     let (subs, video) = cue_tracks(tracks);
-    match cue_times(payload, scale_ns, &subs, video) {
-        Some((tracks, keyframes_ms)) => CueStep::Done(CueIndex {
+    match cue_times(payload, scale_ns, seg_data, &subs, video) {
+        Some((tracks, keyframes_ms, keyframe_positions)) => CueStep::Done(CueIndex {
             tracks,
             keyframes_ms,
+            keyframe_positions,
             cues_bytes: total_len,
             seg_data,
             timestamp_scale_ns: scale_ns,
@@ -291,7 +314,7 @@ fn cue_tracks(payload: &[u8]) -> (Vec<ParsedSubTrack>, Option<u64>) {
     (subs, video)
 }
 
-type CueTimes = (Vec<CueTrack>, Vec<i64>);
+type CueTimes = (Vec<CueTrack>, Vec<i64>, Vec<(i64, u64)>);
 
 /// Per-subtitle-track cue times/addresses and the main video track's keyframes. `None` when the
 /// index is structurally broken (a torn `CuePoint` or no clean end); a few unusable
@@ -299,10 +322,12 @@ type CueTimes = (Vec<CueTrack>, Vec<i64>);
 fn cue_times(
     payload: &[u8],
     scale_ns: u64,
+    seg_data: u64,
     subs: &[ParsedSubTrack],
     video: Option<u64>,
 ) -> Option<CueTimes> {
     let mut keyframes = Vec::new();
+    let mut keyframe_positions = Vec::new();
     let mut per_track: Vec<Vec<CueEvent>> = vec![Vec::new(); subs.len()];
     // Track number -> slot, built once (a position lookup must not rescan the track list).
     let mut slots: std::collections::HashMap<u64, usize> =
@@ -353,6 +378,11 @@ fn cue_times(
                     return None;
                 }
                 keyframes.push(start);
+                if let Some(rel_cluster) = cluster_pos
+                    && let Some(abs_cluster) = seg_data.checked_add(rel_cluster)
+                {
+                    keyframe_positions.push((start, abs_cluster));
+                }
                 continue;
             }
             let Some(slot) = track.and_then(|n| slots.get(&n).copied()) else {
@@ -375,6 +405,8 @@ fn cue_times(
     }
     keyframes.sort_unstable();
     keyframes.dedup();
+    keyframe_positions.sort_unstable_by_key(|&(ms, pos)| (ms, pos));
+    keyframe_positions.dedup_by_key(|(ms, _)| *ms);
     let tracks = subs
         .iter()
         .zip(per_track)
@@ -407,7 +439,7 @@ fn cue_times(
             }
         })
         .collect();
-    Some((tracks, keyframes))
+    Some((tracks, keyframes, keyframe_positions))
 }
 
 fn to_ms(ticks: u64, scale_ns: u64) -> Option<i64> {

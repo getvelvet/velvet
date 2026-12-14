@@ -506,12 +506,13 @@ pub(crate) async fn probe_source_by(
             if let Some(cached) = state.watch.probed(&source.source_id) {
                 return Some(cached);
             }
-            let (report, cues) = state
+            let (report, cues, sparse) = state
                 .preflight
                 .prober()
-                .probe_with_cues(url, headers, PROBE_BUDGET)
+                .probe_for_watch(url, headers, PROBE_BUDGET)
                 .await
                 .ok()?;
+            state.watch.remember_probed_bytes(&source.source_id, sparse);
             let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
             let cue_index = cues.map(|read| Arc::new(read.index));
             let cache =
@@ -1643,6 +1644,19 @@ async fn start_catch(
         Some(facts) => source.with_facts(facts),
         None => source,
     };
+    let live_start_secs = record
+        .device
+        .as_deref()
+        .and_then(|d| state.hub.reported_device(d))
+        .and_then(|d| d.now_playing)
+        .filter(|np| {
+            record
+                .source_playback_id
+                .as_deref()
+                .is_none_or(|pb| np.playback_id.as_deref() == Some(pb))
+                && record.media_id.as_deref().is_none_or(|m| np.media_id == m)
+        })
+        .map(|np| (np.position_secs - 5.0).max(0.0));
     let session = crate::watch::routes::admit_session(
         state,
         NewSession {
@@ -1650,7 +1664,8 @@ async fn start_catch(
             plan,
             keyframes_ms: probed.as_ref().and_then(|p| p.keyframes_ms.clone()),
             cue_index: probed.as_ref().and_then(|p| p.cue_index.clone()),
-            start_secs: record.response.preview.start_secs.unwrap_or(0.0),
+            start_secs: live_start_secs
+                .unwrap_or_else(|| record.response.preview.start_secs.unwrap_or(0.0)),
             meta: SessionMeta {
                 title: record.title.clone().unwrap_or_default(),
                 subtitle: record.subtitle.clone(),
@@ -1689,7 +1704,10 @@ async fn start_catch(
     .ok()?;
     session.set_sync_peer(sync_peer);
     state.watch.spawn_reaper();
-    state.watch.prewarm_auto_embedded_subtitle(&session);
+    state.watch.preignite(
+        &session,
+        crate::watch::routes::screen_prefers_mse_stream(&screen),
+    );
     Some(session)
 }
 
