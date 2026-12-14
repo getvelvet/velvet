@@ -9,7 +9,9 @@
 //! mock servers with a fixed 5 ms LAN RTT per request:
 //!
 //! * Jellyfin: 200 series + 2,000 movies + 8,000 episodes (`PAGE_SIZE=500`),
-//!   `ImageTags.Primary` posters drawn from 200 unique 16x24 PNGs.
+//!   `ImageTags.Primary` posters drawn from 200 unique 16x24 PNGs. By default
+//!   the two views fully overlap. Add `--split-jellyfin` for separate movie
+//!   and show libraries with the same number of unique titles.
 //! * Plex: 3 sections — 2,000 movies; 80 shows / 4,000 episodes via section
 //!   `allLeaves`; 200 shows / 4,000 episodes whose section `allLeaves` 404s
 //!   (per-show fallback) — plus thumbs.
@@ -199,8 +201,11 @@ fn jf_media_source(id: &str, path: &str, etag: &str) -> Value {
     })
 }
 
-fn jf_items(m: &Mock, types: &str, start: usize, limit: usize) -> Value {
+fn jf_items(m: &Mock, types: &str, start: usize, limit: usize, parent: Option<&str>) -> Value {
     if types == "Series" {
+        if parent == Some("lib1") {
+            return json!({"Items": [], "TotalRecordCount": 0});
+        }
         let items: Vec<Value> = (start..JF_SERIES.min(start + limit))
             .map(|i| {
                 json!({
@@ -213,9 +218,15 @@ fn jf_items(m: &Mock, types: &str, start: usize, limit: usize) -> Value {
             .collect();
         return json!({"Items": items, "TotalRecordCount": JF_SERIES});
     }
-    let total = JF_MOVIES + JF_EPISODES;
+    let (offset, total) = match parent {
+        Some("lib1") => (0, JF_MOVIES),
+        Some("lib2") => (JF_MOVIES, JF_EPISODES),
+        None => (0, JF_MOVIES + JF_EPISODES),
+        Some(_) => panic!("unexpected Jellyfin view"),
+    };
     let items: Vec<Value> = (start..total.min(start + limit))
-        .map(|i| {
+        .map(|position| {
+            let i = offset + position;
             let etag = m.etag(i);
             if i < JF_MOVIES {
                 let id = format!("m{i:05}");
@@ -251,7 +262,7 @@ fn jf_items(m: &Mock, types: &str, start: usize, limit: usize) -> Value {
     json!({"Items": items, "TotalRecordCount": total})
 }
 
-async fn spawn_jellyfin(m: Mock) -> SocketAddr {
+async fn spawn_jellyfin(m: Mock, split: bool) -> SocketAddr {
     let app = Router::new()
         .route(
             "/System/Info",
@@ -279,10 +290,10 @@ async fn spawn_jellyfin(m: Mock) -> SocketAddr {
         )
         .route(
             "/Users/user/Items",
-            get(|State(m): State<Mock>, Query(q): Query<HashMap<String, String>>| async move {
+            get(move |State(m): State<Mock>, Query(q): Query<HashMap<String, String>>| async move {
                 tokio::time::sleep(RTT).await;
-                let types = q.get("IncludeItemTypes").cloned().unwrap_or_default();
-                json_response(&jf_items(&m, &types, qnum(&q, "StartIndex"), qnum(&q, "Limit").max(1)))
+                let parent = split.then(|| q["ParentId"].as_str());
+                json_response(&jf_items(&m, &q["IncludeItemTypes"], qnum(&q, "StartIndex"), qnum(&q, "Limit").max(1), parent))
             }),
         )
         .route(
@@ -1231,7 +1242,8 @@ async fn main() {
     eprintln!("rollback gate: ok (adapter + local, fail after 32/64 rows)");
 
     let mock = Mock::new();
-    let jf = spawn_jellyfin(mock.clone()).await;
+    let split = std::env::args().any(|a| a == "--split-jellyfin");
+    let jf = spawn_jellyfin(mock.clone(), split).await;
     let plex = spawn_plex(mock.clone()).await;
     let dav = spawn_webdav(mock.clone()).await;
 
@@ -1398,7 +1410,9 @@ async fn main() {
 
     // Warm adapter resync: 1% of items changed upstream (not in composite).
     mock.version.store(1, Ordering::Relaxed);
-    let (warm_jf, _, _) = sync(&state, "bench-jf").await;
+    let (warm_jf, _, warm_scanned) = sync(&state, "bench-jf").await;
+    assert_eq!(warm_scanned, jf_scanned, "warm Jellyfin inventory");
+    eprintln!("Jellyfin split={split} warm={warm_jf:.1}ms");
     let (warm_plex, _, _) = sync(&state, "bench-plex").await;
     let warm_adapter_sync_ms = warm_jf + warm_plex;
 

@@ -45,6 +45,8 @@ Any named profile can carry parental controls from **Edit** on the phone remote:
   the same ceiling.
 - **Sources & libraries.** Turn off external streaming and catalog search for a
   viewer, or limit them to selected local folders and media-server libraries.
+  Velvet still syncs Jellyfin libraries hidden from **My Media**. To hide one
+  from a viewer, leave it off that profile’s list of allowed libraries.
 - **Guardian PIN & optional profile PINs.** Edit **Everyone** to set a 4–6 digit
   **Parental PIN (Guardian lock)**. Once set, Brain requires it before leaving a
   kids or restricted profile into **Everyone**, **Guest night**, or another

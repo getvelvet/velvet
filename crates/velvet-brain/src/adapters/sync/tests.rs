@@ -1248,11 +1248,12 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
     use axum::{Json, extract::Query, routing::get};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use velvet_proto::profiles::AdapterLibraryEntry;
+    use velvet_proto::profiles::{AdapterLibraryEntry, MaturityCeiling, Profile};
 
     let phase = Arc::new(AtomicUsize::new(0));
     let phase_srv = Arc::clone(&phase);
     let view_phase = Arc::clone(&phase);
+    let movies_ready = Arc::new(tokio::sync::Notify::new());
     let app = axum::Router::new()
         .route(
             "/System/Info",
@@ -1266,10 +1267,14 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
                 // still makes the library available to this account.
                 let visible = view_phase.load(Ordering::Acquire) == 0;
                 async move {
-                    let mut views = vec![json!({ "Id": "view_kids", "Name": "Kids", "Type": "CollectionFolder" })];
+                    let mut views = vec![json!({ "Id": "view_kids", "Name": "Kids", "CollectionType": "mixed" })];
                     if visible || q.get("IncludeHidden").is_some_and(|v| v == "true") {
-                        views.push(json!({ "Id": "view_movies", "Name": "Movies", "Type": "CollectionFolder" }));
+                        views.push(json!({ "Id": "view_movies", "Name": "Movies", "CollectionType": "movies" }));
+                        for kind in ["Playlists", "boxsets", "folders", "music", "books", "photos", "livetv"] {
+                            views.push(json!({ "Id": kind, "Name": kind, "CollectionType": kind }));
+                        }
                     }
+                    views.push(json!({ "Id": "view_empty", "Name": "Empty", "Type": "CollectionFolder" }));
                     Json(json!({ "TotalRecordCount": views.len(), "Items": views }))
                 }
             }),
@@ -1277,18 +1282,33 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
         .route(
             "/{root}/{uid}/Items",
             get(move |Query(q): Query<HashMap<String, String>>| {
+                let phase_srv = Arc::clone(&phase_srv);
                 let phase = phase_srv.load(Ordering::Acquire);
+                let movies_ready = Arc::clone(&movies_ready);
                 async move {
                     let parent = q.get("ParentId").map(String::as_str).unwrap_or("");
                     let types = q.get("IncludeItemTypes").map(String::as_str).unwrap_or("");
                     if types == "Series" {
+                        // Force the second view to finish first. Both list the
+                        // same series with different metadata.
+                        if phase == 0 && parent == "view_movies" {
+                            movies_ready.notify_one();
+                            return Json(json!({
+                                "Items": [{"Id":"series1", "Type":"Series", "OfficialRating":"TV-MA",
+                                    "ProviderIds":{"Tmdb":"112233"}}],
+                                "TotalRecordCount": 1
+                            }));
+                        }
                         if parent == "view_kids" {
+                            if phase == 0 {
+                                movies_ready.notified().await;
+                            }
                             return Json(json!({
                                 "Items": [{
                                     "Id": "series1",
                                     "Name": "Bluey",
                                     "Type": "Series",
-                                    "OfficialRating": "TV-MA",
+                                    "OfficialRating": "TV-PG",
                                     "ProviderIds": { "Tmdb": "82728" }
                                 }],
                                 "TotalRecordCount": 1
@@ -1297,9 +1317,9 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
                         return Json(json!({ "Items": [], "TotalRecordCount": 0 }));
                     }
                     let m1_rating = if phase != 0 { "PG-13" } else if parent=="view_movies" {"R"} else {"PG"};
-                    let m1 = json!({
+                    let mut m1 = json!({
                         "Id": "movie1",
-                        "Name": "Shared Adventure",
+                        "Name": if parent == "view_kids" { "Shared Adventure" } else { "Alternate Title" },
                         "Type": "Movie",
                         "ProductionYear": 2024,
                         "OfficialRating": m1_rating,
@@ -1334,11 +1354,26 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
                             ];
                             if phase == 0 {
                                 items.insert(0, m1);
+                            } else {
+                                let start = q["StartIndex"].parse::<usize>().unwrap();
+                                if phase == 2 && start == 1 {
+                                    // A same-size change to Movies while paging Kids.
+                                    phase_srv.store(3, Ordering::Release);
+                                }
+                                return Json(json!({ "TotalRecordCount": items.len(), "Items": [items[start]] }));
                             }
                             Json(json!({ "TotalRecordCount": items.len(), "Items": items }))
                         }
+                        "view_movies" if phase >= 2 => {
+                            assert_eq!(phase, 3, "started a second video view before finishing Kids");
+                            if q["StartIndex"] == "1" {
+                                m1["Id"] = json!("movie2");
+                            }
+                            Json(json!({ "Items": [m1], "TotalRecordCount": 2 }))
+                        }
                         "view_movies" => Json(json!({ "Items": [m1], "TotalRecordCount": 1 })),
-                        _ => Json(json!({ "Items": [], "TotalRecordCount": 0 })),
+                        "view_empty" => Json(json!({ "Items": [], "TotalRecordCount": 0 })),
+                        _ => panic!("unexpected video request for {parent}"),
                     }
                 }
             }),
@@ -1365,7 +1400,7 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
     assert_eq!(receipt.scanned, 3);
 
     let scope = state.db.adapter_scope(ADAPTER).await.unwrap().unwrap();
-    assert_eq!(scope.libraries, vec!["Kids", "Movies"]);
+    assert_eq!(scope.libraries, vec!["Kids", "Movies", "Empty"]);
     assert_eq!(
         scope.library_entries,
         vec![
@@ -1377,6 +1412,10 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
                 key: "view_movies".into(),
                 name: "Movies".into()
             },
+            AdapterLibraryEntry {
+                key: "view_empty".into(),
+                name: "Empty".into()
+            },
         ]
     );
 
@@ -1385,14 +1424,32 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
     let ep2_uid = state.adapters.mint_item_uid(ADAPTER, "ep2");
 
     let m1 = state.db.adapter_item(&m1_uid).await.unwrap().unwrap();
+    assert_eq!(m1.title, "Shared Adventure");
     assert_eq!(m1.certification.as_deref(), Some("R"));
     assert_eq!(m1.library_keys, vec!["view_kids", "view_movies"]);
+    let variant = state
+        .adapters
+        .mint_variant_uid(ADAPTER, "jellyfin_source", "movie1:ms1");
+    let source = format!("adapter:{variant}");
+    let allowed = async |profile: &Profile| {
+        state
+            .source_allowed(profile, &source, "movie:10101")
+            .await
+            .unwrap()
+    };
+    let mut viewer = Profile::everyone();
+    viewer.source_policy.allowed_adapter_libraries = Some(vec![format!("{ADAPTER}/view_kids")]);
+    viewer.max_maturity = Some(MaturityCeiling::Pg13);
+    assert!(!allowed(&viewer).await);
+    viewer.max_maturity = Some(MaturityCeiling::R);
+    assert!(allowed(&viewer).await);
 
     // MediaItem projection carries persisted certification.
     let card = crate::adapters::media_item_from_adapter(&m1, Default::default());
     assert_eq!(card.certification.as_deref(), Some("R"));
 
     let ep1 = state.db.adapter_item(&ep1_uid).await.unwrap().unwrap();
+    assert_eq!(ep1.tmdb_id, Some(82728));
     assert_eq!(ep1.certification.as_deref(), Some("TV-MA"));
     assert_eq!(ep1.library_keys, vec!["view_kids"]);
 
@@ -1411,8 +1468,34 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
     let m1_updated = state.db.adapter_item(&m1_uid).await.unwrap().unwrap();
     assert_eq!(m1_updated.certification.as_deref(), Some("PG-13"));
     assert_eq!(m1_updated.library_keys, vec!["view_movies"]);
+    viewer.max_maturity = Some(MaturityCeiling::Pg13);
+    assert!(!allowed(&viewer).await);
+    viewer.source_policy.allowed_adapter_libraries = Some(vec![format!("{ADAPTER}/view_movies")]);
+    assert!(allowed(&viewer).await);
+
+    // With one HTTP slot, both views must finish. Movies must use a
+    // consistent pair of pages even when its total stays the same.
+    phase.store(2, Ordering::Release);
+    let slots = tokio::sync::Semaphore::new(1);
+    let (_, items, complete) = tokio::time::timeout(
+        Duration::from_secs(5),
+        jellyfin::sync_inventory(&state.adapters.http, &secret, "fixture", &slots),
+    )
+    .await
+    .expect("single-slot crawl stalled")
+    .unwrap();
+    assert!(complete);
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| i.upstream_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ep1", "ep2", "movie1", "movie2"]
+    );
+    assert_eq!(slots.available_permits(), 1);
 
     // The hidden library can still be selected by name without importing Kids.
+    phase.store(1, Ordering::Release);
     let movies = AdapterSecret {
         libraries: vec!["Movies".into()],
         ..secret

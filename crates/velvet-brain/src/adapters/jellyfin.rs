@@ -477,14 +477,13 @@ fn build_view_entries(views: &[(String, String)]) -> (Vec<String>, Vec<AdapterLi
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for (id, name) in views {
-        if let Some(label) = sanitize_label(name) {
+        if seen.insert(id.clone()) {
+            let label = sanitize_label(name).unwrap_or_else(|| id.clone());
             libraries.push(label.clone());
-            if seen.insert(id.clone()) {
-                entries.push(AdapterLibraryEntry {
-                    key: id.clone(),
-                    name: label,
-                });
-            }
+            entries.push(AdapterLibraryEntry {
+                key: id.clone(),
+                name: label,
+            });
         }
     }
     (libraries, entries)
@@ -523,14 +522,54 @@ async fn fetch_views(
     if !(200..300).contains(&views_resp.status) {
         return Err(AdapterError::Status(views_resp.status));
     }
-    let parsed: ItemsResponse =
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Views {
+        #[serde(default)]
+        items: Vec<View>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct View {
+        id: String,
+        #[serde(default)]
+        name: String,
+        collection_type: Option<String>,
+    }
+    let parsed: Views =
         serde_json::from_slice(&views_resp.body).map_err(|_| AdapterError::InvalidResponse)?;
     Ok(parsed
         .items
         .into_iter()
         .filter(|v| valid_jellyfin_id(&v.id))
+        .filter(|v| {
+            // Virtual aggregations can repeat the entire video library. Keep
+            // explicit choices, mixed libraries and older servers without a type.
+            let Some(kind) = &v.collection_type else {
+                return true;
+            };
+            !matches!(
+                kind.to_ascii_lowercase().as_str(),
+                "playlists"
+                    | "boxsets"
+                    | "folders"
+                    | "livetv"
+                    | "music"
+                    | "books"
+                    | "photos"
+                    | "trailers"
+            ) || secret
+                .libraries
+                .iter()
+                .any(|name| matches_view(&v.id, &v.name, name))
+        })
         .map(|v| (v.id, v.name))
         .collect())
+}
+
+fn matches_view(id: &str, name: &str, wanted: &str) -> bool {
+    let wanted = wanted.trim();
+    id == wanted || name.eq_ignore_ascii_case(wanted)
 }
 
 struct SeriesMeta {
@@ -591,10 +630,7 @@ pub(super) async fn crawl(
         }
         let mut selected = Vec::new();
         for want in &secret.libraries {
-            let trimmed = want.trim();
-            let matched = views
-                .iter()
-                .find(|(id, name)| id == trimmed || name.eq_ignore_ascii_case(trimmed));
+            let matched = views.iter().find(|(id, name)| matches_view(id, name, want));
             let Some((id, _)) = matched else {
                 return Err(AdapterError::InvalidConfig(
                     "configured Jellyfin library was not found on server",
@@ -615,167 +651,79 @@ pub(super) async fn crawl(
         selected
     };
 
-    // 1. Fetch Series metadata first so episodes inherit show-level ProviderIds (Tmdb/Imdb/Tvdb).
-    let mut series_providers: SeriesProviderMap = HashMap::new();
-    let mut complete = true;
-    for parent_id in &parent_scopes {
-        if !complete {
-            break;
-        }
-        let mut sizer = AdaptivePageSizer::new(PAGE_SIZE, MAX_API_BYTES);
-        let mut start = 0usize;
-        let mut requests_sent = 0usize;
-        let mut scope_seen_series = HashSet::new();
-        let mut expected_total = None;
-        loop {
-            let (page, body_bytes) = loop {
-                if requests_sent >= MAX_PAGE_REQUESTS {
-                    complete = false;
-                    break (
-                        ItemsResponse {
-                            items: Vec::new(),
-                            total_record_count: 0,
-                        },
-                        0,
-                    );
-                }
-                requests_sent += 1;
-                let limit = sizer.limit();
-                let start_s = start.to_string();
-                let limit_s = limit.to_string();
-                let mut query = vec![
-                    ("Recursive", "true"),
-                    ("IncludeItemTypes", "Series"),
-                    ("Fields", "ProviderIds,Genres"),
-                    ("StartIndex", start_s.as_str()),
-                    ("Limit", limit_s.as_str()),
-                ];
-                if let Some(pid) = parent_id.as_deref() {
-                    query.push(("ParentId", pid));
-                }
-                let url = base.join_segments(&["Users", user_id, "Items"], &query)?;
-                let _slot = slots.acquire().await;
-                let resp = match http
-                    .execute_capped(
-                        secret.scope(),
-                        AdapterRequest {
-                            method: Method::GET,
-                            url,
-                            headers: headers.clone(),
-                            body: None,
-                            timeout,
-                            allow_public_media_redirect: false,
-                            webdav_root_prefix: None,
-                        },
-                        MAX_API_BYTES,
-                    )
-                    .await
-                {
-                    Ok(resp) => resp,
-                    Err(AdapterError::TooLarge) => {
-                        if sizer.on_too_large().is_none() {
-                            return Err(AdapterError::TooLarge);
-                        }
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-                if resp.status == 401 || resp.status == 403 {
-                    return Err(AdapterError::Unauthorized);
-                }
-                if !(200..300).contains(&resp.status) {
-                    return Err(AdapterError::Status(resp.status));
-                }
-                let body_bytes = resp.body.len();
-                let page: ItemsResponse = serde_json::from_slice(&resp.body)
-                    .map_err(|_| AdapterError::InvalidResponse)?;
-                break (page, body_bytes);
-            };
-            if !complete {
-                break;
-            }
-            let got = page.items.len();
-            if !page.matches_window(start, &mut expected_total) {
-                complete = false;
-                break;
-            }
-            if got == 0 {
-                break;
-            }
-            for s in page.items {
-                if !series_providers.contains_key(&s.id) && series_providers.len() >= MAX_ITEMS {
-                    complete = false;
-                    break;
-                }
-                if !scope_seen_series.insert(s.id.clone()) {
-                    complete = false;
-                    break;
-                }
-                let (tmdb, imdb, tvdb) = extract_provider_ids(&s.provider_ids);
-                let official_rating = s
-                    .official_rating
-                    .as_deref()
-                    .and_then(sanitize_certification);
-                series_providers
-                    .entry(s.id)
-                    .and_modify(|existing| {
-                        if existing.tmdb.is_none() {
-                            existing.tmdb = tmdb;
-                        }
-                        if existing.imdb.is_none() {
-                            existing.imdb.clone_from(&imdb);
-                        }
-                        if existing.tvdb.is_none() {
-                            existing.tvdb = tvdb;
-                        }
-                        if existing.genres.is_empty() {
-                            existing.genres.clone_from(&s.genres);
-                        }
-                        super::merge_certification(
-                            &mut existing.official_rating,
-                            official_rating.clone(),
-                        );
-                    })
-                    .or_insert(SeriesMeta {
-                        tmdb,
-                        imdb,
-                        tvdb,
-                        genres: s.genres,
-                        official_rating,
-                    });
-            }
-            if !complete || start + got == page.total_record_count {
-                break;
-            }
-            start += got;
-            sizer.on_success(got, body_bytes);
-        }
-    }
-
-    // 2. Fetch Movies and Episodes with MediaSources & MediaStreams.
-    let mut raw_items: Vec<RawAdapterItem> = Vec::new();
-    let mut seen_indices: HashMap<String, usize> = HashMap::new();
-
-    for parent_id in &parent_scopes {
-        if !complete {
-            break;
-        }
-        let query = ItemsQuery {
-            http,
-            base: &base,
-            secret,
-            user_id,
-            headers: &headers,
-            timeout,
-            parent_id: parent_id.as_deref(),
-            slots,
-            enable_user_data: if secret.import_watch_state {
-                "true"
-            } else {
-                "false"
-            },
+    let mut inventory = Inventory::default();
+    // The first video request can share a round trip with series lookups.
+    // Always consume every series before converting the first episode.
+    let views = parent_scopes.len();
+    let mut offset = 0;
+    while offset < 2 * views {
+        // Never start two heavy video views together. Each already uses the
+        // full prefetch window to read its remaining pages.
+        let end = if offset < views {
+            (offset + PAGE_PREFETCH).min(views + 1)
+        } else {
+            offset + 1
         };
-        let query = &query;
+        let starts = (offset..end).map(|index| {
+            let query = ItemsQuery {
+                http,
+                base: &base,
+                secret,
+                user_id,
+                headers: &headers,
+                timeout,
+                slots,
+                parent_id: parent_scopes[index % views].as_deref(),
+                series: index < views,
+            };
+            async move {
+                let first = query.page(0, PAGE_SIZE).await;
+                (query, Some(first))
+            }
+        });
+        // Finish the batch before paging so no suspended request holds
+        // a shared HTTP permit. join_all preserves the server's view order.
+        let mut batch = futures::future::join_all(starts).await;
+        // Never splice a first page from before a long crawl onto a later
+        // window. Release any such page now and restart it at offset zero.
+        let mut paged = false;
+        for (_, first) in &mut batch {
+            match first {
+                Some(Ok((page, _)))
+                    if !page.items.is_empty() && page.items.len() < page.total_record_count =>
+                {
+                    if paged {
+                        *first = None;
+                    }
+                    paged = true;
+                }
+                Some(Err(AdapterError::TooLarge)) => paged = true,
+                _ => {}
+            }
+        }
+        for (query, first) in batch {
+            if !inventory.read_view(&query, first).await? {
+                return Ok((probe_res, inventory.items, false));
+            }
+        }
+        offset = end;
+    }
+    Ok((probe_res, inventory.items, true))
+}
+
+#[derive(Default)]
+struct Inventory {
+    series: SeriesProviderMap,
+    items: Vec<RawAdapterItem>,
+    indices: HashMap<String, usize>,
+}
+
+impl Inventory {
+    async fn read_view(
+        &mut self,
+        query: &ItemsQuery<'_>,
+        mut first_page: Option<Result<(ItemsResponse, usize), AdapterError>>,
+    ) -> Result<bool, AdapterError> {
         // Pages are requested ahead (tagged with their StartIndex and Limit)
         // and consumed strictly in order. Any cursor mismatch (short page) or
         // adaptive page-size change drops in-flight speculation and recalculates
@@ -785,14 +733,17 @@ pub(super) async fn crawl(
         let mut ahead_starts = VecDeque::new();
         let mut spec_next = 0usize;
         let mut start = 0usize;
-        let mut requests_sent = 0usize;
+        let mut requests_sent = 1usize;
         let mut scope_seen = HashSet::new();
         let mut expected_total = None;
 
-        'crawl: loop {
+        loop {
             let (page, body_bytes) = loop {
                 let current_limit = sizer.limit();
                 let res = loop {
+                    if let Some(result) = first_page.take() {
+                        break result;
+                    }
                     match ahead.next().await {
                         Some((s, lim, res)) => {
                             ahead_starts.pop_front();
@@ -804,8 +755,7 @@ pub(super) async fn crawl(
                         }
                         None => {
                             if requests_sent >= MAX_PAGE_REQUESTS {
-                                complete = false;
-                                break 'crawl;
+                                return Ok(false);
                             }
                             requests_sent += 1;
                             break query.page(start, current_limit).await;
@@ -828,38 +778,43 @@ pub(super) async fn crawl(
 
             let got = page.items.len();
             if !page.matches_window(start, &mut expected_total) {
-                complete = false;
-                break;
-            }
-            if got == 0 {
-                break;
+                return Ok(false);
             }
 
             for item in page.items {
                 // A duplicate within this view can hide a row at the next offset.
                 // The same item in two different views is still valid.
-                if !valid_jellyfin_id(&item.id) || !scope_seen.insert(item.id.clone()) {
-                    complete = false;
-                    break;
+                if !scope_seen.insert(item.id.clone()) {
+                    return Ok(false);
                 }
-                if let Some(&existing_idx) = seen_indices.get(&item.id) {
-                    if let Some(pid) = parent_id.as_deref()
-                        && !raw_items[existing_idx]
+                if query.series {
+                    if self.series.len() >= MAX_ITEMS && !self.series.contains_key(&item.id) {
+                        return Ok(false);
+                    }
+                    record_series(&mut self.series, item);
+                    continue;
+                }
+                if !valid_jellyfin_id(&item.id) {
+                    return Ok(false);
+                }
+                if let Some(&existing_idx) = self.indices.get(&item.id) {
+                    if let Some(pid) = query.parent_id
+                        && !self.items[existing_idx]
                             .library_keys
                             .iter()
                             .any(|existing| existing == pid)
                     {
-                        raw_items[existing_idx].library_keys.push(pid.to_owned());
+                        self.items[existing_idx].library_keys.push(pid.to_owned());
                     }
                     super::merge_certification(
-                        &mut raw_items[existing_idx].certification,
+                        &mut self.items[existing_idx].certification,
                         item.official_rating
                             .as_deref()
                             .and_then(sanitize_certification)
                             .or_else(|| {
                                 item.series_id
                                     .as_deref()
-                                    .and_then(|sid| series_providers.get(sid))
+                                    .and_then(|sid| self.series.get(sid))
                                     .and_then(|s| s.official_rating.clone())
                             }),
                     );
@@ -867,19 +822,19 @@ pub(super) async fn crawl(
                 }
                 if let Some(converted) = convert_item(
                     item,
-                    &series_providers,
-                    parent_id.as_deref(),
-                    secret.import_watch_state,
+                    &self.series,
+                    query.parent_id,
+                    query.secret.import_watch_state,
                 ) {
-                    if raw_items.len() >= MAX_ITEMS {
-                        complete = false;
-                        break;
+                    if self.items.len() >= MAX_ITEMS {
+                        return Ok(false);
                     }
-                    seen_indices.insert(converted.upstream_id.clone(), raw_items.len());
-                    raw_items.push(converted);
+                    self.indices
+                        .insert(converted.upstream_id.clone(), self.items.len());
+                    self.items.push(converted);
                 }
             }
-            if !complete || start + got == page.total_record_count {
+            if start + got == page.total_record_count {
                 break;
             }
             start += got;
@@ -896,7 +851,11 @@ pub(super) async fn crawl(
             } else {
                 got.min(next_limit).max(1)
             };
-            let target_prefetch = if limit_grew { 1 } else { PAGE_PREFETCH };
+            let target_prefetch = if query.series || limit_grew {
+                1
+            } else {
+                PAGE_PREFETCH
+            };
             while ahead.len() < target_prefetch
                 && spec_next < page.total_record_count
                 && requests_sent < MAX_PAGE_REQUESTS
@@ -909,12 +868,43 @@ pub(super) async fn crawl(
                 spec_next = spec_next.saturating_add(step);
             }
         }
+        Ok(true)
     }
-
-    Ok((probe_res, raw_items, complete))
 }
 
-/// Movie/Episode pages requested ahead of the in-order consumer.
+fn record_series(series_providers: &mut SeriesProviderMap, s: JfItem) {
+    let (tmdb, imdb, tvdb) = extract_provider_ids(&s.provider_ids);
+    let official_rating = s
+        .official_rating
+        .as_deref()
+        .and_then(sanitize_certification);
+    series_providers
+        .entry(s.id)
+        .and_modify(|existing| {
+            if existing.tmdb.is_none() {
+                existing.tmdb = tmdb;
+            }
+            if existing.imdb.is_none() {
+                existing.imdb.clone_from(&imdb);
+            }
+            if existing.tvdb.is_none() {
+                existing.tvdb = tvdb;
+            }
+            if existing.genres.is_empty() {
+                existing.genres.clone_from(&s.genres);
+            }
+            super::merge_certification(&mut existing.official_rating, official_rating.clone());
+        })
+        .or_insert(SeriesMeta {
+            tmdb,
+            imdb,
+            tvdb,
+            genres: s.genres,
+            official_rating,
+        });
+}
+
+/// Bounded lookahead for view starts and media pages.
 const PAGE_PREFETCH: usize = 3;
 
 struct ItemsQuery<'a> {
@@ -926,11 +916,10 @@ struct ItemsQuery<'a> {
     timeout: Duration,
     parent_id: Option<&'a str>,
     slots: &'a tokio::sync::Semaphore,
-    enable_user_data: &'static str,
+    series: bool,
 }
 
 impl ItemsQuery<'_> {
-    /// One `Movie,Episode` page starting at `start` with up to `limit` items.
     async fn page(
         &self,
         start: usize,
@@ -938,17 +927,31 @@ impl ItemsQuery<'_> {
     ) -> Result<(ItemsResponse, usize), AdapterError> {
         let start_s = start.to_string();
         let limit_s = limit.to_string();
+        let (types, fields) = if self.series {
+            ("Series", "ProviderIds,Genres")
+        } else {
+            (
+                "Movie,Episode",
+                "ProviderIds,MediaSources,Path,Overview,Genres,DateCreated",
+            )
+        };
         let mut query = vec![
             ("Recursive", "true"),
-            ("IncludeItemTypes", "Movie,Episode"),
-            (
-                "Fields",
-                "ProviderIds,MediaSources,Path,Overview,Genres,DateCreated",
-            ),
-            ("EnableUserData", self.enable_user_data),
+            ("IncludeItemTypes", types),
+            ("Fields", fields),
             ("StartIndex", start_s.as_str()),
             ("Limit", limit_s.as_str()),
         ];
+        if !self.series {
+            query.push((
+                "EnableUserData",
+                if self.secret.import_watch_state {
+                    "true"
+                } else {
+                    "false"
+                },
+            ));
+        }
         if let Some(pid) = self.parent_id {
             query.push(("ParentId", pid));
         }
@@ -1023,7 +1026,7 @@ fn convert_item(
         (None, None, None)
     };
     let mut genres = item.genres;
-    let mut display_title = item.name.clone();
+    let mut display_title = item.name.as_str();
     let mut certification = item
         .official_rating
         .as_deref()
@@ -1031,7 +1034,7 @@ fn convert_item(
 
     if is_episode {
         if let Some(series_name) = item.series_name.as_deref().filter(|s| !s.trim().is_empty()) {
-            display_title = series_name.to_owned();
+            display_title = series_name;
         }
         if let Some(sid) = item.series_id.as_deref()
             && let Some(series) = series_providers.get(sid)
@@ -1057,7 +1060,6 @@ fn convert_item(
         MediaKind::Series
     };
 
-    let mut variants = Vec::new();
     let sources = if item.media_sources.is_empty() {
         vec![JfMediaSource {
             id: Some(item.id.clone()),
@@ -1076,6 +1078,8 @@ fn convert_item(
         item.media_sources
     };
 
+    // Most items have a single playable edition.
+    let mut variants = Vec::with_capacity(1);
     for src in sources {
         if src.is_infinite_stream == Some(true) || src.supports_direct_stream == Some(false) {
             continue;
@@ -1127,14 +1131,10 @@ fn convert_item(
         return None;
     }
 
-    let primary_tag = item.image_tags.get("Primary").cloned();
-    let backdrop_tag = item.backdrop_image_tags.first().cloned();
-    let logo_tag = item.image_tags.get("Logo").cloned();
-    let art_tag = primary_tag
-        .as_deref()
-        .or(backdrop_tag.as_deref())
-        .or(logo_tag.as_deref())
-        .map(str::to_owned);
+    let primary_tag = item.image_tags.get("Primary");
+    let backdrop_tag = item.backdrop_image_tags.first();
+    let logo_tag = item.image_tags.get("Logo");
+    let art_tag = primary_tag.or(backdrop_tag).or(logo_tag).cloned();
 
     let units = if is_episode {
         match (item.parent_index_number, item.index_number) {
@@ -1184,7 +1184,7 @@ fn convert_item(
         upstream_id: item.id,
         parent_upstream_id: item.series_id,
         media_kind,
-        title: clamp_str(&display_title, 512),
+        title: clamp_str(display_title, 512),
         year: item.production_year.filter(|&y| (1880..=2100).contains(&y)),
         overview: clamp_str(item.overview.as_deref().unwrap_or(""), 8192),
         genres: genres

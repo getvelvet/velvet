@@ -610,8 +610,6 @@ pub(crate) async fn sync_adapter_timed(
             backdrop: backdrop_path,
             clearlogo: clearlogo_path,
         } = art.remove(&idx).unwrap_or_default();
-        let landscape_path = backdrop_path.clone();
-
         let mut variant_updates = Vec::with_capacity(raw.variants.len());
         for rv in raw.variants {
             let variant_uid =
@@ -657,21 +655,21 @@ pub(crate) async fn sync_adapter_timed(
             upstream_id: raw.upstream_id,
             parent_upstream_id: raw.parent_upstream_id,
             media_kind: raw.media_kind.as_str().to_owned(),
-            title: raw.title.clone(),
             norm_title: velvet_db::adapters::normalize_title(&raw.title),
+            title: raw.title,
             year: raw.year,
-            overview: raw.overview.clone(),
-            genres: raw.genres.clone(),
+            overview: raw.overview,
+            genres: raw.genres,
             runtime_mins: raw.runtime_mins,
             tmdb_id,
-            imdb_id: imdb_id.clone(),
+            imdb_id,
             tvdb_id: raw.tvdb_id,
             work_id,
             match_state,
-            poster_path: poster_path.clone(),
-            backdrop_path: backdrop_path.clone(),
-            landscape_path: landscape_path.clone(),
-            clearlogo_path: clearlogo_path.clone(),
+            poster_path,
+            landscape_path: backdrop_path.clone(),
+            backdrop_path,
+            clearlogo_path,
             poster_has_title: raw.poster_has_title,
             art_tag: raw.art_tag,
             date_added: raw.date_added,

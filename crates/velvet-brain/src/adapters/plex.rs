@@ -1107,7 +1107,7 @@ fn convert_plex_item(
         .filter_map(|g| sanitize_label(&g.tag))
         .take(8)
         .collect();
-    let mut display_title = item.title.clone();
+    let mut display_title = item.title.as_str();
     let mut certification = item
         .content_rating
         .as_deref()
@@ -1119,7 +1119,7 @@ fn convert_plex_item(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            display_title = gp.to_owned();
+            display_title = gp;
         }
         if let Some(show) = parent_show {
             tmdb_id = show.tmdb;
@@ -1143,7 +1143,8 @@ fn convert_plex_item(
         MediaKind::Series
     };
 
-    let mut variants = Vec::new();
+    // Most items have a single playable edition.
+    let mut variants = Vec::with_capacity(1);
     for media in item.media {
         // Expose independent single-part editions cleanly; skip multi-part stacked files.
         if media.parts.len() != 1 {
@@ -1254,7 +1255,7 @@ fn convert_plex_item(
         upstream_id: item.rating_key,
         parent_upstream_id: item.grandparent_rating_key,
         media_kind,
-        title: clamp_str(&display_title, 512),
+        title: clamp_str(display_title, 512),
         year: item.year.filter(|&y| (1880..=2100).contains(&y)),
         overview: clamp_str(item.summary.as_deref().unwrap_or(""), 8192),
         genres,
