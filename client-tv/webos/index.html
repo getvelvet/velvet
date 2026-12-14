@@ -300,7 +300,9 @@
           <span id="pin-swatch" class="profile-swatch" aria-hidden="true"></span>
           <h2 id="pin-title" class="modal-title"></h2>
         </div>
-        <div id="pin-status" class="pin-status" role="status"></div>
+        <!-- Visible status (a lockout ticks every second) stays silent; #pin-announce speaks transitions only. -->
+        <div id="pin-status" class="pin-status" aria-live="off"></div>
+        <div id="pin-announce" class="sr-only" role="status"></div>
         <div id="pin-dots" class="pin-dots" role="img"></div>
         <div id="pin-keys" class="pin-keys"></div>
         <div id="pin-hints" class="picker-hints"></div>

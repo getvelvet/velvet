@@ -2320,7 +2320,27 @@ body.playing .app {
   line-height: 28px;
   color: rgba(242, 239, 234, 0.86);
   background: var(--plate-strong);
-  background: color-mix(in srgb, var(--dye-with) 38%, transparent);
+}
+
+/* Chromium 68 (webOS 5-6) has no color-mix(); with var() inside, the
+   declaration would compute to transparent instead of the plate fallback. */
+@supports (background: color-mix(in srgb, red 50%, transparent)) {
+  .kids-pill {
+    background: color-mix(in srgb, var(--dye-with) 38%, transparent);
+  }
+}
+
+/* Spoken but not shown: accessible text for icon-only badges and status. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .lock-icon {

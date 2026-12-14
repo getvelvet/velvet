@@ -681,11 +681,8 @@ class VelvetBrainClient(
                 val httpError = error as? BrainHttpFailure
                 val conflict = httpError?.profileConflict
                 if (conflict == "profile_changed") return@executeRequest refreshProfiles()
-                val pinFailure = httpError?.takeIf { it.status == 403 || it.status == 423 || it.status == 429 }
-                val pinError = pinFailure?.pinError ?: when (pinFailure?.status) {
-                    423, 429 -> "locked"
-                    else -> null
-                }
+                val pinFailure = httpError?.takeIf { it.pinError != null }
+                val pinError = pinFailure?.pinError
                 listener.onProfiles(
                     ViewerProfiles.failure(
                         confirmStop = conflict == "playback_active",

@@ -49,10 +49,12 @@ internal class BrainHttpFailure private constructor(
             val code = (detail?.opt("code") as? String)?.takeIf {
                 it.length in 1..64 && it.all { ch -> ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' }
             }
-            val pinError = when (code) {
-                "PIN_REQUIRED" -> "required"
-                "PIN_INVALID" -> "invalid"
-                "PIN_LOCKED" -> "locked"
+            // Each PIN state needs its Brain code and status together, so an
+            // untagged 423/429 (a proxy or rate limiter) never locks the keypad.
+            val pinError = when {
+                status == 403 && code == "PIN_REQUIRED" -> "required"
+                status == 403 && code == "PIN_INVALID" -> "invalid"
+                status == 429 && code == "PIN_LOCKED" -> "locked"
                 else -> null
             }
             val attemptsLeft = detail?.intOrNull("attempts_left")?.takeIf { it >= 0 }

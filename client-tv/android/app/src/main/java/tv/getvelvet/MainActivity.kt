@@ -1876,7 +1876,8 @@ class MainActivity :
             RemoteKey.NEXT, RemoteKey.PREVIOUS -> Unit // routed above
             RemoteKey.DIGIT_0, RemoteKey.DIGIT_1, RemoteKey.DIGIT_2, RemoteKey.DIGIT_3, RemoteKey.DIGIT_4,
             RemoteKey.DIGIT_5, RemoteKey.DIGIT_6, RemoteKey.DIGIT_7, RemoteKey.DIGIT_8, RemoteKey.DIGIT_9,
-            -> if (firstDown) key.toDigitAction()?.let { onInput(it) }
+            // Digits only drive the engine's PIN keypad: never wake the OSD or resync playback.
+            -> if (firstDown) key.toDigitAction()?.let { engine?.sendDpad(it) }
         }
         return true
     }

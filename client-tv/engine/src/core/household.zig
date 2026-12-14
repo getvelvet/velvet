@@ -383,6 +383,15 @@ pub const Household = struct {
         self.first_visible = 0;
     }
 
+    /// Adopts a new PIN length from the Brain or a roster refresh. Digits typed
+    /// toward the old length are wiped, never truncated or padded.
+    pub fn setPinNeed(self: *Household, need: u8) void {
+        const n = pinLength(need);
+        if (n == self.pin_need) return;
+        self.pin_need = n;
+        self.wipePin();
+    }
+
     pub fn locked(self: *const Household) bool {
         return self.cooldown > 0;
     }
@@ -417,7 +426,8 @@ pub const Household = struct {
         if (self.locked() or self.pending) return false;
         return switch (i) {
             PIN_DELETE => self.pin_len > 0,
-            PIN_SUBMIT => self.pin_len >= PIN_MIN,
+            // Only a full-length PIN: a short submit would burn a lockout attempt.
+            PIN_SUBMIT => self.pin_len == self.pin_need,
             else => i < PIN_KEYS,
         };
     }

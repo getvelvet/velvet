@@ -2591,7 +2591,7 @@ test("a PIN select posts the digits once, and Brain refusals map to engine PIN r
     failure(403, { code: "PIN_REQUIRED", error: "PIN required", pin_length: 6 }),
     failure(403, { code: "PIN_INVALID", error: "Wrong PIN", attempts_left: 2 }),
     failure(429, { code: "PIN_LOCKED", error: "Locked", attempts_left: 0 }, 90),
-    failure(423, { error: "Locked" }),
+    failure(429, { code: "PIN_LOCKED", error: "Locked" }),
   ];
   server.route = req => req.path === "profiles/select" && replies.shift();
   await executeCommand(select(sam));
@@ -2606,6 +2606,13 @@ test("a PIN select posts the digits once, and Brain refusals map to engine PIN r
   const bodies = requests("profiles/select").map(c => c.body);
   assert.equal(bodies[0].pin, undefined);
   assert.deepEqual(bodies.slice(1).map(b => b.pin), ["12345", "54321", "99999"]);
+  // Only Brain's tagged 429 locks the keypad, as on Android: an untagged 423/429 or a mismatched code is ordinary.
+  for (const reply of [failure(423, { code: "PIN_LOCKED" }), failure(423, { error: "Locked" }, 30),
+    failure(429, { error: "Too many requests" }, 30), failure(403, { code: "PIN_LOCKED" })]) {
+    server.route = req => req.path === "profiles/select" && reply;
+    await executeCommand({ ...select(sam), pin: "13579" });
+    assert.deepEqual(actions().at(-1), { action: "profiles", ok: false });
+  }
   // Success switches as before, and a non-PIN 403 stays an ordinary failure.
   server.route = req => req.path === "profiles/select" && req.body.pin !== "24680" && failure(403, { code: "FORBIDDEN" });
   await executeCommand({ ...select(sam), pin: "11111" });
@@ -2614,6 +2621,36 @@ test("a PIN select posts the digits once, and Brain refusals map to engine PIN r
   assert.equal(brain.viewer.id, sam);
   assert.ok(!JSON.stringify(actions()).includes("24680"), "the PIN never reaches the engine feed");
 });
+
+for (const [label, reply, expected] of [
+  ["PIN_INVALID", () => failure(403, { code: "PIN_INVALID", error: "Wrong PIN", attempts_left: 2, pin_length: 5 }),
+    { action: "profiles", ok: false, pin_error: "invalid", attempts_left: 2, pin_length: 5 }],
+  ["PIN_LOCKED", () => failure(429, { code: "PIN_LOCKED", error: "Locked", attempts_left: 0 }, 90),
+    { action: "profiles", ok: false, pin_error: "locked", retry_after: 90, attempts_left: 0 }],
+]) {
+  test(`a roster refresh queued during a failing PIN select still settles the keypad (${label})`, async () => {
+    const { start, server, handleWsEvent, brain, executeCommand, actions, requests } = shell();
+    await start();
+    const pending = Promise.withResolvers();
+    server.route = req => req.path === "profiles/select" && pending.promise;
+    const before = requests("profiles").length;
+    const selecting = executeCommand({ ...select(sam), pin: "12345" });
+    handleWsEvent({ type: "profiles_changed" });
+    pending.resolve(reply());
+    await selecting;
+    await flush();
+    const replies = actions().filter(a => a.action === "profiles");
+    const failed = replies.findIndex(a => a.pin_error);
+    assert.ok(failed >= 0, "the PIN failure reaches the engine instead of leaving Checking… up");
+    assert.deepEqual(replies[failed], expected);
+    assert.equal(replies.filter(a => a.pin_error).length, 1);
+    // The queued roster read still runs, after the keypad has its answer.
+    assert.equal(requests("profiles").length, before + 1);
+    assert.ok(replies.slice(failed + 1).some(a => a.ok), "the queued roster lands after the PIN reply");
+    assert.equal(brain.viewer.id, "household");
+    assert.ok(!JSON.stringify(actions()).includes("12345"));
+  });
+}
 
 test("blocked titles show a calm toast instead of a retry error", async () => {
   const { start, server, el, executeCommand } = shell();
@@ -2644,7 +2681,9 @@ test("profile rows show Kids and lock badges, and the PIN keypad renders counts 
     { index: 2, label: "Robin", color: "teal", kids: true },
   ] }, pin: null });
   const rows = el("choice-rows").children;
-  assert.equal(rows[1].querySelector(".lock-icon").attributes["aria-label"], "PIN required");
+  assert.equal(rows[1].querySelector(".lock-icon").attributes["aria-hidden"], "true");
+  assert.equal(rows[1].querySelector(".sr-only").textContent, "PIN required");
+  assert.equal(rows[0].querySelector(".sr-only"), null);
   assert.equal(rows[1].querySelector(".kids-pill"), null);
   assert.equal(rows[2].querySelector(".kids-pill").textContent, "Kids");
   assert.equal(rows[2].querySelector(".kids-pill").attributes["data-dye"], "teal");
@@ -2665,12 +2704,13 @@ test("profile rows show Kids and lock badges, and the PIN keypad renders counts 
   assert.equal(dots.attributes["aria-label"], "2 of 5 digits entered");
   assert.equal(el("pin-status").className, "pin-status error");
   assert.equal(el("pin-status").textContent, "That PIN didn’t match. 2 tries left.");
+  assert.equal(el("pin-announce").textContent, "That PIN didn’t match. 2 tries left.");
   const keys = el("pin-keys").children;
   assert.deepEqual(keys.map(k => k.textContent), ["1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "✓", "Cancel"]);
   assert.deepEqual(keys.map(k => +k.dataset.i), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
   assert.ok(keys.every(k => +k.dataset.z === ABI.FocusZone.post_episode_actions + 1));
   assert.match(keys[4].className, /focused/);
-  assert.match(keys[11].className, /dim/); // ✓ needs four digits.
+  assert.match(keys[11].className, /dim/); // ✓ needs every digit of this profile's PIN.
   assert.doesNotMatch(keys[9].className, /dim/);
   assert.equal(keys[9].attributes["aria-label"], "Delete");
   assert.match(keys[12].className, /pin-cancel/);
@@ -2678,8 +2718,19 @@ test("profile rows show Kids and lock badges, and the PIN keypad renders counts 
   click(keys[7]);
   assert.deepEqual(pointers.pop(), [ABI.PointerKind.click, ABI.FocusZone.post_episode_actions + 1, 7]);
 
+  renderOverlays({ choice: null, pin: { ...pin, entered: 4 } });
+  assert.match(el("pin-keys").children[11].className, /dim/, "four of five digits cannot submit");
+  renderOverlays({ choice: null, pin: { ...pin, entered: 5 } });
+  assert.doesNotMatch(el("pin-keys").children[11].className, /dim/);
+  renderOverlays({ choice: null, pin });
+
   renderOverlays({ choice: null, pin: { ...pin, entered: 0, focused: 12, error: "locked", error_text: "Too many tries. Try again in 1:05", cooldown_s: 65 } });
   assert.equal(el("pin-status").className, "pin-status warn");
+  assert.equal(el("pin-announce").textContent, "Too many tries. Try again in 1:05");
+  // The countdown ticks on screen without re-announcing the live region each second.
+  renderOverlays({ choice: null, pin: { ...pin, entered: 0, focused: 12, error: "locked", error_text: "Too many tries. Try again in 1:04", cooldown_s: 64 } });
+  assert.equal(el("pin-status").textContent, "Too many tries. Try again in 1:04");
+  assert.equal(el("pin-announce").textContent, "Too many tries. Try again in 1:05");
   assert.ok(keys.slice(0, 12).every(k => /dim/.test(k.className) && k.dataset.i === undefined));
   assert.equal(keys[12].dataset.i, "12");
   assert.equal(el("pin-hints").textContent, "OK Select · Back Close");

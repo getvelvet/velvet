@@ -2870,7 +2870,13 @@ pub const AppState = struct {
         if (h.menu == .profiles or h.menu == .confirm or h.menu == .pin) {
             if (keep == null) {
                 self.closeHousehold();
-            } else if (h.menu == .profiles) h.focus(keep.?);
+            } else if (h.menu == .profiles) {
+                h.focus(keep.?);
+            } else if (h.menu == .pin) {
+                // The target's PIN length changed (or the guardian PIN now applies):
+                // follow it, dropping digits typed toward the old length.
+                if (h.pinNeedFor(keep.?)) |need| h.setPinNeed(need);
+            }
         }
     }
 
@@ -2884,7 +2890,7 @@ pub const AppState = struct {
         } else {
             h.wipePin();
             h.failed = false;
-            if (data.pin_length) |n| h.pin_need = n;
+            if (data.pin_length) |n| h.setPinNeed(n);
         }
         h.pin_sent = 0;
         switch (err) {
@@ -4839,6 +4845,8 @@ pub const AppState = struct {
     pub fn pushCommand(self: *AppState, json_str: []const u8) void {
         const copy = escapeJsonNonAscii(self.allocator, json_str) catch return;
         self.commands.append(self.allocator, copy) catch {
+            // The command can carry PIN digits.
+            std.crypto.secureZero(u8, copy);
             self.allocator.free(copy);
         };
     }

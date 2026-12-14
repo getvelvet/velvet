@@ -449,13 +449,25 @@ class ViewerProfilesTest {
         assertEquals(0, lockedJson.attemptsLeft)
 
         val lockedHeader = BrainHttpFailure.read(
-            423,
+            429,
             "/api/v1/profiles/select",
             """{"code":"PIN_LOCKED","error":"Locked"}""".toResponseBody(),
             retryAfterHeader = "120",
         )
         assertEquals("locked", lockedHeader.pinError)
         assertEquals(120, lockedHeader.retryAfterSecs)
+
+        // Only a tagged 429 locks the keypad; untagged or mismatched statuses stay ordinary failures.
+        for ((status, body) in listOf(
+            423 to """{"code":"PIN_LOCKED","error":"Locked"}""",
+            423 to """{"error":"Locked"}""",
+            429 to """{"error":"Too many requests"}""",
+            403 to """{"code":"PIN_LOCKED"}""",
+            429 to """{"code":"PIN_INVALID"}""",
+        )) {
+            val untagged = BrainHttpFailure.read(status, "/api/v1/profiles/select", body.toResponseBody(), "30")
+            assertNull("$status $body", untagged.pinError)
+        }
 
         val blocked = BrainHttpFailure.read(
             403,

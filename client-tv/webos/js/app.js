@@ -3019,8 +3019,9 @@
       }
       if (row.locked) {
         var lock = makeEl("span", "lock-icon");
-        lock.setAttribute("aria-label", "PIN required");
+        lock.setAttribute("aria-hidden", "true");
         el.appendChild(lock);
+        el.appendChild(makeEl("span", "sr-only", "PIN required"));
       }
       if (row.selected) el.appendChild(makeEl("span", "option-detail", "Selected"));
       if (!choice.pending) {
@@ -3037,6 +3038,10 @@
   var PIN_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "✓", "Cancel"];
   var PIN_KEY_NAMES = { 9: "Delete", 11: "Done" };
 
+  // The last status announced by #pin-announce. A lockout counts down every
+  // second on screen, but only its start is spoken.
+  var pinAnnounced = null;
+
   // Masked PIN keypad. The snapshot carries counts only, never digits.
   function renderPin(pin) {
     setHidden("modal-pin", !pin);
@@ -3044,7 +3049,11 @@
     var dots = $("pin-dots");
     clearEl(keys);
     clearEl(dots);
-    if (!pin) return;
+    if (!pin) {
+      pinAnnounced = null;
+      setText("pin-announce", "");
+      return;
+    }
     setText("pin-title", pin.title || "Enter PIN");
     var swatch = $("pin-swatch");
     if (swatch) {
@@ -3058,11 +3067,17 @@
     var status = $("pin-status");
     var tone = pin.error === "locked" ? "warn" : (pin.error_text ? "error" : "");
     status.className = "pin-status" + (tone ? " " + tone : "");
-    setText("pin-status", pin.error_text || pin.hint || (pin.pending ? "Checking…" : ""));
+    var message = pin.error_text || pin.hint || (pin.pending ? "Checking…" : "");
+    setText("pin-status", message);
     var locked = pin.error === "locked";
+    var announce = locked ? "locked" : message;
+    if (announce !== pinAnnounced) {
+      pinAnnounced = announce;
+      setText("pin-announce", message);
+    }
     var busy = !!pin.pending;
     for (var i = 0; i < PIN_KEYS.length; i++) {
-      var disabled = i !== 12 && (locked || busy || (i === 9 && entered === 0) || (i === 11 && entered < 4));
+      var disabled = i !== 12 && (locked || busy || (i === 9 && entered === 0) || (i === 11 && entered < need));
       var key = makeEl("div", "pin-key" + (i === 12 ? " pin-cancel" : "") + (pin.focused === i ? " focused" : "") +
         (disabled ? " dim" : ""), PIN_KEYS[i]);
       key.setAttribute("role", "button");
@@ -4708,7 +4723,9 @@
     var reply = null;
     if (err.status === 403 && code === "PIN_REQUIRED") reply = { pin_error: "required" };
     else if (err.status === 403 && code === "PIN_INVALID") reply = { pin_error: "invalid" };
-    else if ((err.status === 423 || err.status === 429) && (code === "PIN_LOCKED" || err.status === 423)) {
+    // Only Brain's tagged 429 locks the keypad; an untagged 423/429 (a proxy or
+    // rate limiter) stays an ordinary failure, matching the Android shell.
+    else if (err.status === 429 && code === "PIN_LOCKED") {
       reply = { pin_error: "locked", retry_after: err.retryAfter != null ? err.retryAfter : 30 };
     }
     if (!reply) return null;
@@ -4819,9 +4836,15 @@
     return request.then(projectProfiles).then(finish, function (err) {
       if (seq !== state.profileSeq) return;
       var confirm = cmd && err.status === 409 && err.serverMessage === "playback_active";
+      var pin = cmd ? pinFailure(err) : null;
       if (state.profileQueued) {
-        if (confirm && brain.viewer.id === cmd.expected_profile_id) {
-          historyAction({ action: "profiles", ok: false, confirm_stop: true });
+        // Settle the keypad (wrong PIN, lockout countdown) before the queued
+        // roster read: that read never answers a pending PIN check.
+        var settled = { action: "profiles", ok: false };
+        if (confirm && brain.viewer.id === cmd.expected_profile_id) settled.confirm_stop = true;
+        if (pin) for (var qk in pin) settled[qk] = pin[qk];
+        if (settled.confirm_stop || pin) {
+          historyAction(settled);
           state.pendingPlay = null;
         }
         return syncProfiles(null, reset, initial);
@@ -4836,7 +4859,6 @@
       }
       var failed = { action: "profiles", ok: false };
       if (confirm) failed.confirm_stop = true;
-      var pin = cmd ? pinFailure(err) : null;
       if (pin) {
         for (var pk in pin) failed[pk] = pin[pk];
         finish(failed);

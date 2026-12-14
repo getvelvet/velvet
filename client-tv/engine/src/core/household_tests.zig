@@ -760,7 +760,7 @@ test "PIN keypad takes number keys, Back edits, auto-submits, and wipes the digi
     app.onDpad(.right);
     try t.expectEqual(@as(usize, household.PIN_SUBMIT), h.index);
     try t.expect(!h.pinKeyEnabled(household.PIN_SUBMIT));
-    app.onDpad(.select); // ✓ needs at least four digits.
+    app.onDpad(.select); // ✓ needs every digit.
     try expectCommand(&app, null);
 
     // Cancel wipes partial input and returns to the drawer.
@@ -884,4 +884,66 @@ test "a PIN-required reply opens the keypad for the pending target with the Brai
     defer payload.deinit(t.allocator);
     try t.expectEqual(@as(?household.PinError, null), payload.household.pin_error);
     try t.expectEqual(@as(?u32, 9), payload.household.retry_after);
+}
+
+test "✓ submits only a full-length PIN, and the keypad follows a changed PIN length" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJson(HOME);
+    try app.setHistoryActionJson(KIDS_ACTIVE);
+    openPicker(&app);
+    const h = &app.household;
+    try t.expectEqual(household.Menu.profiles, h.menu);
+    try t.expect(pointer.handle(&app, .click, .household, 0)); // Everyone, behind the six-digit guardian PIN.
+    try t.expectEqual(household.Menu.pin, h.menu);
+    try t.expectEqual(@as(u8, 6), h.pin_need);
+    for ([_]types.DpadAction{ .digit_1, .digit_2, .digit_3, .digit_4 }) |d| app.onDpad(d);
+    // Four of six digits: ✓ stays disabled, so a short PIN never spends an attempt.
+    try t.expect(!h.pinKeyEnabled(household.PIN_SUBMIT));
+    h.index = household.PIN_SUBMIT;
+    app.onDpad(.select);
+    try expectCommand(&app, null);
+    try t.expectEqual(@as(u8, 4), h.pin_len);
+    try t.expect(!h.pending);
+
+    // A roster refresh that changes the guardian PIN length wipes the partial PIN.
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"person:3","parental_pin_configured":true,"parental_pin_length":4,"active_restricted":true,"profiles":[
+        \\{"id":"household","name":"Everyone"},{"id":"person:3","name":"Robin","is_kids":true,"restricted":true}]}
+    );
+    try t.expectEqual(household.Menu.pin, h.menu);
+    try t.expectEqual(@as(u8, 4), h.pin_need);
+    try t.expect(pinWiped(&app));
+    // An unchanged length keeps typed digits.
+    app.onDpad(.digit_5);
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"person:3","parental_pin_configured":true,"parental_pin_length":4,"active_restricted":true,"profiles":[
+        \\{"id":"household","name":"Everyone"},{"id":"person:3","name":"Robin","is_kids":true,"restricted":true}]}
+    );
+    try t.expectEqual(@as(u8, 1), h.pin_len);
+    for ([_]types.DpadAction{ .digit_6, .digit_7, .digit_8 }) |d| app.onDpad(d);
+    try expectCommand(&app,
+        \\{"cmd":"select_profile","profile_id":"household","expected_profile_id":"person:3","stop_playback":false,"pin":"5678"}
+    );
+
+    // The Brain's PIN_INVALID length wins and resizes the keypad.
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":false,"pin_error":"invalid","attempts_left":2,"pin_length":6}
+    );
+    try t.expectEqual(household.Menu.pin, h.menu);
+    try t.expectEqual(@as(u8, 6), h.pin_need);
+    try t.expect(pinWiped(&app) and !h.pending);
+    try t.expectEqual(household.PinError.invalid, h.pin_error.?);
+    for ([_]types.DpadAction{ .digit_1, .digit_2, .digit_3, .digit_4, .digit_5 }) |d| app.onDpad(d);
+    try expectCommand(&app, null);
+    app.onDpad(.digit_6);
+    try expectCommand(&app,
+        \\{"cmd":"select_profile","profile_id":"household","expected_profile_id":"person:3","stop_playback":false,"pin":"123456"}
+    );
+    // So does PIN_REQUIRED's.
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":false,"pin_error":"required","pin_length":5}
+    );
+    try t.expectEqual(@as(u8, 5), h.pin_need);
+    try t.expect(pinWiped(&app) and h.pin_error == null);
 }
