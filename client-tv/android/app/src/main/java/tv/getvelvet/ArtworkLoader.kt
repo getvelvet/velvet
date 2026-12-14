@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.util.Log
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
@@ -49,41 +50,112 @@ class DecodedArt(
 }
 
 /**
- * Remembers artwork that keeps failing, so a broken image is not downloaded again every time
- * something asks for it. Bounded, least recently touched out first. Thread-safe.
+ * Remembers artwork that failed so broken images are not hammered continuously while transient
+ * misses (cold 404s, 503 warming, network blips) recover cleanly after an expiring backoff.
+ * Bounded, least recently touched out first. Thread-safe.
  */
 class ArtworkFailures(
     private val maxAttempts: Int = DEFAULT_ATTEMPTS,
     private val capacity: Int = 512,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    private val counts = object : LinkedHashMap<String, Int>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: Map.Entry<String, Int>) = size > capacity
+    private data class Entry(
+        var permanentCount: Int = 0,
+        var transientStrikes: Int = 0,
+        var blockedUntilMs: Long = 0L,
+    )
+
+    private val entries = object : LinkedHashMap<String, Entry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<String, Entry>) = size > capacity
     }
 
+    /** Records a permanent-class failure (undecodable image, OOM); blocks after [maxAttempts]. */
     @Synchronized
     fun record(key: String) {
-        counts[key] = (counts[key] ?: 0) + 1
+        val e = entries.getOrPut(key) { Entry() }
+        e.permanentCount += 1
     }
 
-    /** For art that can never work, such as a format Android cannot decode. */
+    /**
+     * Records a transient HTTP failure (404, 5xx, 429/503) with an expiring backoff. Never
+     * permanently blocks a key. When [retryAfterMs] is supplied (e.g. `503 Retry-After`), uses
+     * that cooldown without advancing strikes; speculative prefetches pass [advanceBackoff] = false
+     * so they cannot exhaust backoff before the viewer lands on the row.
+     */
+    @Synchronized
+    fun recordTransient(
+        key: String,
+        retryAfterMs: Long? = null,
+        advanceBackoff: Boolean = true,
+    ) {
+        val now = clockMs()
+        val e = entries.getOrPut(key) { Entry() }
+        val delayMs = when {
+            retryAfterMs != null -> retryAfterMs.coerceIn(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS)
+            advanceBackoff -> {
+                val idx = e.transientStrikes.coerceAtMost(BACKOFF_MS.lastIndex)
+                e.transientStrikes += 1
+                BACKOFF_MS[idx]
+            }
+            else -> BACKOFF_MS[0]
+        }
+        e.blockedUntilMs = maxOf(e.blockedUntilMs, now + delayMs)
+    }
+
+    /** For art that can never work, such as SVG or an oversized response. */
     @Synchronized
     fun block(key: String) {
-        counts[key] = maxAttempts
+        val e = entries.getOrPut(key) { Entry() }
+        e.permanentCount = maxAttempts
     }
 
     @Synchronized
-    fun isBlocked(key: String): Boolean = (counts[key] ?: 0) >= maxAttempts
+    fun isBlocked(key: String): Boolean {
+        val e = entries[key] ?: return false
+        if (e.permanentCount >= maxAttempts) return true
+        return e.blockedUntilMs > clockMs()
+    }
 
     @Synchronized
     fun succeeded(key: String) {
-        counts.remove(key)
+        entries.remove(key)
+    }
+
+    /** Clears expiring HTTP backoffs (all keys when [keys] is null) while keeping permanent blocks. */
+    @Synchronized
+    fun clearTransient(keys: Iterable<String>? = null) {
+        if (keys == null) {
+            val it = entries.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next().value
+                if (e.permanentCount < maxAttempts) {
+                    it.remove()
+                } else {
+                    e.transientStrikes = 0
+                    e.blockedUntilMs = 0L
+                }
+            }
+            return
+        }
+        for (key in keys) {
+            val e = entries[key] ?: continue
+            if (e.permanentCount < maxAttempts) {
+                entries.remove(key)
+            } else {
+                e.transientStrikes = 0
+                e.blockedUntilMs = 0L
+            }
+        }
     }
 
     @Synchronized
-    fun clear() = counts.clear()
+    fun clear() = entries.clear()
 
     companion object {
         const val DEFAULT_ATTEMPTS = 3
+        private const val MIN_RETRY_AFTER_MS = 500L
+        private const val MAX_RETRY_AFTER_MS = 30_000L
+        val BACKOFF_MS = longArrayOf(2_000L, 10_000L, 60_000L, 300_000L)
     }
 }
 
@@ -95,6 +167,7 @@ class ArtworkLoader(
     private val http: OkHttpClient,
     decoder: ((encoded: ByteArray, maxWidth: Int) -> DecodedArt?)? = null,
     private val bufferPool: DirectBufferPool = DirectBufferPool(),
+    clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val sink: (key: String, art: DecodedArt, priority: Boolean) -> Unit,
 ) {
     private val decodeFn: (ByteArray, ArtVariant) -> DecodedArt? = if (decoder != null) {
@@ -137,8 +210,9 @@ class ArtworkLoader(
     }
     private val claimed: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val queued = ConcurrentHashMap<String, Ticket>()
+    private val activeCalls = ConcurrentHashMap<Ticket, Call>()
     private val prefetchedBytes = AtomicLong()
-    private val failures = ArtworkFailures()
+    private val failures = ArtworkFailures(clockMs = clockMs)
 
     /** `load_art` carries only a path, so remember what the plans said each one was. */
     private val variants = ConcurrentHashMap<String, ArtVariant>()
@@ -183,13 +257,16 @@ class ArtworkLoader(
 
     /** Forget everything delivered so far (new brain, or the GL context was lost). */
     fun reset(brainBase: String) {
-        // A lost context says nothing new about which images are broken; a new brain might.
+        // A lost context keeps permanent blocks (broken images); transient HTTP backoffs clear.
         if (brainBase != base) {
             failures.clear()
             variants.clear()
+        } else {
+            failures.clearTransient()
         }
         base = brainBase
         generation++
+        cancelActiveCalls { true }
         queue.clear()
         synchronized(lanes) {
             demanded.clear()
@@ -198,6 +275,22 @@ class ArtworkLoader(
         queued.clear()
         claimed.clear()
         prefetchedBytes.set(0)
+    }
+
+    /** Clears expiring HTTP failure backoffs (e.g. on resume or when fresh feed/home payloads land). */
+    fun clearTransientFailures(keys: Iterable<String>? = null) {
+        failures.clearTransient(keys)
+    }
+
+    private fun cancelActiveCalls(predicate: (Ticket) -> Boolean) {
+        val it = activeCalls.entries.iterator()
+        while (it.hasNext()) {
+            val (ticket, call) = it.next()
+            if (predicate(ticket)) {
+                it.remove()
+                call.cancel()
+            }
+        }
     }
 
     /** The engine never received this one, so it may be asked for again. */
@@ -225,7 +318,11 @@ class ArtworkLoader(
      */
     fun prefetchNext(plan: List<ArtRequest>, newScreen: Boolean = true) {
         val current = generation
-        if (newScreen) screenGeneration++
+        if (newScreen) {
+            screenGeneration++
+            val activeScreen = screenGeneration
+            cancelActiveCalls { it.screen != null && it.screen != activeScreen }
+        }
         val screen = screenGeneration
         val batch = mutableListOf<Ticket>()
         plan.forEachIndexed { index, request ->
@@ -256,6 +353,7 @@ class ArtworkLoader(
 
     fun shutdown() {
         generation++
+        cancelActiveCalls { true }
         workers.shutdownNow()
         bufferPool.clear()
     }
@@ -307,13 +405,24 @@ class ArtworkLoader(
                 '?' !in key &&
                 BrainUrls.isLanUrl(base)
             val requestUrl = if (requestEtc2) "$url?fmt=etc2" else url
-            val encoded = http.newCall(Request.Builder().url(requestUrl).build()).execute().use { response ->
-                if (!response.isSuccessful) {
-                    // "Busy, come back later" says nothing about the image.
-                    if (response.code != 429 && response.code != 503) failures.record(key)
-                    throw IOException("HTTP ${response.code}")
+            val call = http.newCall(Request.Builder().url(requestUrl).build())
+            activeCalls[ticket] = call
+            val encoded = try {
+                call.execute().use { response ->
+                    if (!response.isSuccessful) {
+                        if (response.code == 429 || response.code == 503) {
+                            val retryAfterSec = response.header("Retry-After")?.trim()?.toLongOrNull()
+                            val retryMs = retryAfterSec?.times(1_000L) ?: DEFAULT_BUSY_RETRY_MS
+                            failures.recordTransient(key, retryAfterMs = retryMs, advanceBackoff = false)
+                        } else {
+                            failures.recordTransient(key, advanceBackoff = ticket.demanded)
+                        }
+                        throw IOException("HTTP ${response.code}")
+                    }
+                    BoundedBody.bytes(response.body ?: throw IOException("empty body"), BoundedBody.MAX_ARTWORK_BYTES)
                 }
-                BoundedBody.bytes(response.body ?: throw IOException("empty body"), BoundedBody.MAX_ARTWORK_BYTES)
+            } finally {
+                activeCalls.remove(ticket, call)
             }
             val art = if (Etc2Art.isVet2(encoded)) {
                 if (requestEtc2) Etc2Art.parseInto(encoded, ticket.request.variant, bufferPool) else null
@@ -366,6 +475,9 @@ class ArtworkLoader(
 
         /** Plans list the most visible art first. */
         const val PRIORITY_PLAN_ENTRIES = 8
+
+        /** Default cooldown when the Brain answers 503/429 without a numeric `Retry-After`. */
+        const val DEFAULT_BUSY_RETRY_MS = 2_000L
     }
 }
 

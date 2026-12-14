@@ -826,12 +826,8 @@ impl SubtitleService {
             };
 
             let (format, mime_type) = detect_subtitle_format(upstream);
-            let meta_lower = format!("{} {}", entry.id.as_deref().unwrap_or_default(), upstream)
-                .to_ascii_lowercase();
-            let hearing_impaired = meta_lower.contains("sdh")
-                || meta_lower.contains(".hi.")
-                || meta_lower.contains("_hi_")
-                || meta_lower.contains("hearing");
+            let meta_lower = entry.metadata_text().to_ascii_lowercase();
+            let hearing_impaired = is_hearing_impaired_meta(&meta_lower);
             let forced = meta_lower.contains("forced");
 
             let mut score = 1000 - (lang_idx as i32 * 200);
@@ -855,11 +851,28 @@ impl SubtitleService {
                 score += fps_adjustment(video, sub);
             }
             if !file_tokens.is_empty() {
-                let overlap = meta_lower
+                let mut matched_tokens: HashSet<&str> = HashSet::new();
+                for token in meta_lower
                     .split(|c: char| !c.is_alphanumeric())
-                    .filter(|t| t.len() >= 2 && file_tokens.contains(*t))
-                    .count();
-                score += (overlap.min(8) as i32) * 15;
+                    .filter(|t| t.len() >= 2 && !is_generic_subtitle_token(t))
+                {
+                    if file_tokens.contains(token) {
+                        matched_tokens.insert(token);
+                    }
+                }
+                score += (matched_tokens.len().min(8) as i32) * 15;
+                if let Some(group) = entry.release_group.as_deref() {
+                    let group_lower = group.to_ascii_lowercase();
+                    if group_lower
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|t| t.len() >= 2 && file_tokens.contains(t))
+                    {
+                        score += 45;
+                    }
+                }
+                if matched_tokens.iter().any(|t| is_release_source_token(t)) {
+                    score += 25;
+                }
             }
 
             let lang_name = language_display_name(&lang).to_string();
@@ -966,6 +979,10 @@ impl SubtitleService {
             }
 
             let mut label = format!("OpenSubtitles #{num}");
+            if let Some(tag) = item.entry.display_release_tag() {
+                label.push_str(" · ");
+                label.push_str(&tag);
+            }
             if item.forced {
                 label.push_str(" · Forced");
             } else if item.hearing_impaired {
@@ -1133,6 +1150,18 @@ struct StremioSubtitleEntry {
     /// Frame rate the subtitle was timed for, in thousandths (0 = unknown).
     #[serde(default, rename = "fpsMilli")]
     fps_milli: Option<serde_json::Value>,
+    /// Original uploaded subtitle filename (e.g. `Wildwood.2026.2160p.IT.WEB-DL...-BYNDR.en.srt`).
+    #[serde(default, rename = "subtitleFileName")]
+    subtitle_file_name: Option<String>,
+    /// Matched release name reported by OpenSubtitles v3.
+    #[serde(default, rename = "movieReleaseName")]
+    movie_release_name: Option<String>,
+    /// Release group tag (e.g. `BYNDR`, `cinepth`).
+    #[serde(default, rename = "releaseGroup")]
+    release_group: Option<String>,
+    /// Extra release flags (e.g. `SDH`, `Forced`, `Dolby Vision, HDR10`).
+    #[serde(default, rename = "releaseOther")]
+    release_other: Option<String>,
 }
 
 impl StremioSubtitleEntry {
@@ -1144,18 +1173,137 @@ impl StremioSubtitleEntry {
         };
         u32::try_from(raw).ok().filter(|&v| v > 0)
     }
+
+    fn metadata_text(&self) -> String {
+        let mut out = String::new();
+        for part in [
+            self.id.as_deref(),
+            Some(self.url.as_str()),
+            self.subtitle_file_name.as_deref(),
+            self.movie_release_name.as_deref(),
+            self.release_group.as_deref(),
+            self.release_other.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !part.trim().is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(part);
+            }
+        }
+        out
+    }
+
+    /// Short, clean release group or source hint for picker disambiguation.
+    fn display_release_tag(&self) -> Option<String> {
+        if let Some(group) = self.release_group.as_deref() {
+            let cleaned = group
+                .trim()
+                .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '-' | ' '));
+            if !cleaned.is_empty() && cleaned.len() <= 24 {
+                return Some(cleaned.to_string());
+            }
+        }
+        let name = self
+            .subtitle_file_name
+            .as_deref()
+            .or(self.movie_release_name.as_deref())?;
+        for tok in name.split(|c: char| !c.is_alphanumeric()) {
+            let lower = tok.to_ascii_lowercase();
+            if is_release_source_token(&lower) {
+                return Some(tok.to_ascii_uppercase());
+            }
+        }
+        None
+    }
+}
+
+fn is_hearing_impaired_meta(meta_lower: &str) -> bool {
+    if meta_lower.contains("sdh")
+        || meta_lower.contains("hearing")
+        || meta_lower.contains(".hi.")
+        || meta_lower.contains("_hi_")
+        || meta_lower.contains("-hi.")
+        || meta_lower.contains("_hi.")
+        || meta_lower.contains("(hi)")
+    {
+        return true;
+    }
+    meta_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok == "cc")
+}
+
+fn is_generic_subtitle_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "srt"
+            | "vtt"
+            | "ass"
+            | "ssa"
+            | "sub"
+            | "mkv"
+            | "mp4"
+            | "en"
+            | "eng"
+            | "english"
+            | "http"
+            | "https"
+            | "com"
+            | "io"
+            | "strem"
+            | "subs"
+            | "download"
+            | "file"
+            | "src"
+            | "api"
+            | "utf8"
+            | "subencoding"
+    )
+}
+
+fn is_release_source_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "amzn"
+            | "it"
+            | "itunes"
+            | "atvp"
+            | "nf"
+            | "dsnp"
+            | "hmax"
+            | "max"
+            | "pcok"
+            | "pmtp"
+            | "bluray"
+            | "bdrip"
+            | "remux"
+            | "webrip"
+            | "webdl"
+            | "hdtv"
+            | "ma"
+    )
 }
 
 /// Below one language-preference step (200), so a hash match never outranks
 /// a subtitle in a language the viewer prefers more.
 const HASH_MATCH_BONUS: i32 = 180;
 
-/// A subtitle timed for another frame rate drifts (25 fps PAL speed-up runs 4%
-/// fast against 23.976). Within 0.1% counts as the same rate.
+/// A subtitle timed for another frame rate drifts:
+/// - Within 0.02% (`23.976` vs `23.98`) counts as the exact same rate (`+40`).
+/// - Around 0.1% (`23.976` vs `24.000`, ~7.8 s drift over 2 h) gets a clear penalty (`-40`)
+///   so exact-FPS subtitles outrank it.
+/// - Larger mismatches (e.g. `25 fps` PAL speed-up, 4% drift) get `-150`.
 fn fps_adjustment(video_milli: u32, sub_milli: u32) -> i32 {
     let (video, sub) = (i64::from(video_milli), i64::from(sub_milli));
-    if (video - sub).abs() * 1000 <= video {
+    let diff = (video - sub).abs();
+    if diff * 5_000 <= video {
         40
+    } else if diff * 500 <= video {
+        -40
     } else {
         -150
     }
@@ -2288,5 +2436,77 @@ mod tests {
         assert!(text.contains("Bring me the Baron."));
         assert!(!text.contains("[speaks Harkonnen]"));
         assert!(text.contains("English line 0."));
+    }
+
+    #[test]
+    fn opensubtitles_v3_release_metadata_ranks_matching_cut_and_detects_sdh() {
+        let svc = SubtitleService::new().unwrap();
+        let raw: StremioSubtitlesEnvelope = serde_json::from_str(
+            r#"{
+                "subtitles": [
+                    {
+                        "id": "14233818",
+                        "url": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/1001",
+                        "lang": "eng",
+                        "m": "i",
+                        "fpsMilli": 23976,
+                        "subtitleFileName": "Wildwood.2026.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264.srt"
+                    },
+                    {
+                        "id": "14233819",
+                        "url": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/1002",
+                        "lang": "eng",
+                        "m": "i",
+                        "fpsMilli": 23976,
+                        "releaseOther": "SDH",
+                        "subtitleFileName": "Wildwood.2026.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264 (SDH).srt"
+                    },
+                    {
+                        "id": "14243741",
+                        "url": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/1003",
+                        "lang": "eng",
+                        "m": "i",
+                        "fpsMilli": 24000,
+                        "releaseGroup": "BYNDR",
+                        "releaseOther": "Dolby Vision, HDR10",
+                        "subtitleFileName": "Wildwood.2026.2160p.IT.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-BYNDR.en.srt"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let hint = VideoHint {
+            os_hash: None,
+            size_bytes: None,
+            fps_milli: Some(24_000),
+        };
+        let (ranked, _, _) = svc.rank_and_register(
+            raw.subtitles.unwrap(),
+            &["en".to_string()],
+            Some("Wildwood.2026.2160p.IT.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-BYNDR.mkv"),
+            &hint,
+        );
+        assert_eq!(ranked.len(), 3);
+        assert!(
+            ranked[0].label.contains("BYNDR"),
+            "matching BYNDR 24.000 fps track must rank first, got {:?}",
+            ranked.iter().map(|s| &s.label).collect::<Vec<_>>()
+        );
+        assert!(!ranked[0].hearing_impaired);
+        let sdh = ranked
+            .iter()
+            .find(|s| s.hearing_impaired)
+            .expect("SDH flag detected from releaseOther/filename");
+        assert!(sdh.label.contains("SDH"));
+    }
+
+    #[test]
+    fn fps_adjustment_distinguishes_24000_from_23976() {
+        assert_eq!(fps_adjustment(23_976, 23_976), 40);
+        assert_eq!(fps_adjustment(24_000, 24_000), 40);
+        assert_eq!(fps_adjustment(24_000, 23_976), -40);
+        assert_eq!(fps_adjustment(23_976, 24_000), -40);
+        assert_eq!(fps_adjustment(23_976, 25_000), -150);
     }
 }

@@ -2072,3 +2072,65 @@ fn optical_spdif_gates_lpcm_native_on_stereo_channels() {
         );
     }
 }
+
+#[test]
+fn mkv_native_tv_prefers_mkv_over_equal_tier_mp4_repack() {
+    let tv = velvet_proto::DeviceProfile {
+        device_id: "fire-tv".into(),
+        name: "Fire TV".into(),
+        model: "AFTDCT31".into(),
+        max_width: 3840,
+        max_height: 2160,
+        supports_hevc: true,
+        supports_av1: true,
+        supports_dolby_vision: true,
+        supports_dv_fel: false,
+        supports_hdr10: true,
+        audio_output: AudioOutputProfile::HdmiEarc,
+        max_bitrate_mbps: 100,
+        has_hi10p_hw: false,
+        supports_ordered_chapters: false,
+        device_class: velvet_proto::DeviceClass::Tv,
+        audio_decode: vec![],
+        hdr_display: true,
+        containers: vec!["mkv".into(), "mp4".into()],
+    };
+    let mut browser = tv.clone();
+    browser.device_class = velvet_proto::DeviceClass::Browser;
+    browser.containers = vec!["mp4".into(), "hls_fmp4".into()];
+
+    let make_pool = || {
+        let mut mp4 = candidate(
+            0,
+            "Wildwood.2026.2160p.IT.WEB-DL.DV.HDR10+.DDP5.1.Atmos.H265.MP4-BTM",
+            24 * GB,
+        );
+        mp4.filename = Some("Wildwood.2026.2160p.IT.WEB-DL.DV.HDR10+[Ben The Men].mp4".into());
+        mp4.seeders = 20;
+
+        let mut mkv = candidate(
+            1,
+            "Wildwood 2026 2160p iT WEB-DL DDP5.1 Atmos DV HDR H265-BYNDR",
+            24 * GB,
+        );
+        mkv.filename =
+            Some("Wildwood.2026.2160p.IT.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-BYNDR.mkv".into());
+        mkv.seeders = 5;
+        vec![mp4, mkv]
+    };
+
+    let sigs = vec![plain(), plain()];
+    let mut tv_pool = make_pool();
+    rank_candidates_v2_for_profile(&mut tv_pool, &tv, &movie(), &sigs);
+    assert_eq!(
+        tv_pool[0].id, "1",
+        "MKV-native TV must prefer equal-tier MKV over MP4 repack despite fewer seeders"
+    );
+
+    let mut browser_pool = make_pool();
+    rank_candidates_v2_for_profile(&mut browser_pool, &browser, &movie(), &sigs);
+    assert_eq!(
+        browser_pool[0].id, "0",
+        "Browser profile without native MKV must not penalize MP4"
+    );
+}

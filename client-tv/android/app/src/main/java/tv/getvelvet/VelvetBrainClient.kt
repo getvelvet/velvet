@@ -1062,13 +1062,19 @@ class VelvetBrainClient(
     }
 
     /** `FeedPageResponse`. The brain fans out to plugins, so these get the patient client. */
-    fun fetchFeed(feed: String, page: Int, onResult: (Result<ParsedPayload>) -> Unit) {
+    fun fetchFeed(feed: String, page: Int, onResult: (Result<ParsedPayload>) -> Unit): Call? {
         // A dot segment would climb out of /feed/.
-        if (feed == "." || feed == "..") return onResult(Result.failure(IOException("Bad feed id")))
+        if (feed == "." || feed == "..") {
+            onResult(Result.failure(IOException("Bad feed id")))
+            return null
+        }
         // Path-segment encoding leaves the ":" in "genre:movie:53" alone.
         val url = apiUrl("feed", feed)?.newBuilder()?.addQueryParameter("page", page.toString())?.build()
-            ?: return onResult(Result.failure(IOException("Bad brain URL")))
-        execute(
+        if (url == null) {
+            onResult(Result.failure(IOException("Bad brain URL")))
+            return null
+        }
+        return execute(
             slow,
             Request.Builder().url(url).build(),
             parse = { raw ->

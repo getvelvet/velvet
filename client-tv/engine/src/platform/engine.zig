@@ -135,7 +135,7 @@ pub const VelvetEngine = struct {
         const max_motion_dt: f32 = if (self.pacer.was_low_rate) 1.0 / 60.0 else 0.1;
         self.state.updateWithMotionCap(dt_seconds, max_motion_dt);
         const moving = self.state.needsNextFrame();
-        const ticking = !moving and self.state.wantsLowRateFrames();
+        const ticking = !moving and (self.state.wantsLowRateFrames() or (!self.state.transparentPlayback() and self.renderer.textures.has_unloaded_art));
         const stable_key: ?u64 = if (StableFrame.capture(&self.state, moving, ticking)) |sf| sf.hash() else null;
         const update_ns = if (timer) |*t| t.lap() else 0;
         var replayed = false;
@@ -146,9 +146,9 @@ pub const VelvetEngine = struct {
             // stale triple-buffered overlay frames (tray / Up Next / OSD) will reappear.
             self.renderer.clear(true);
         } else {
-            // When a settled screen has permanently missing art (e.g. a 404 clearlogo),
-            // still replay retained frames between periodic retry windows (~6 s at 4 Hz).
-            const retry_due = self.renderer.textures.has_unloaded_art and self.pacer.retained_replays >= 24;
+            // When a settled screen has still-missing art, replay retained frames between
+            // periodic monotonic retry windows (even under low-rate 4 Hz or reduced_motion).
+            const retry_due = self.renderer.textures.retryDue(self.state.elapsed_secs);
             // The pacer key covers state; the renderer covers GPU resources (texture churn,
             // dynamic content, no frame yet) so a stale retained frame can never be replayed.
             replayed = self.pacer.canReplay(stable_key, retry_due or !self.renderer.canReplayRetained());

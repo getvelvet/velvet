@@ -786,10 +786,47 @@ pub fn sweep_legacy_artwork(
     stats.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Default on-disk artwork cache budget (512 MiB).
-pub const DEFAULT_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+/// Default on-disk artwork cache budget (1 GiB).
+pub const DEFAULT_CACHE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Outcome of [`evict_cache_to_budget`].
+/// Controls which cached `.webp` files may be evicted when shrinking the on-disk
+/// artwork cache. `.etc2` siblings are always evicted first in Tier 1 because
+/// they can be rebuilt locally from their `.webp` source with zero network I/O.
+#[derive(Debug, Default)]
+pub struct EvictionPolicy {
+    /// Relative keys (`"{variant}/{sha256}"`) that have a durable upstream
+    /// source mapping and can be reconstructed on demand. When `Some`, `.webp`
+    /// files not present in this set are skipped in Tier 2 so legacy/unmapped
+    /// artwork is never permanently deleted before self-heal backfills it.
+    pub reconstructable: Option<std::collections::HashSet<String>>,
+    /// Relative keys (`"{variant}/{sha256}"`) actively pinned (e.g. Continue
+    /// Watching, Saved items) — never evicted in Tier 2.
+    pub protected: std::collections::HashSet<String>,
+}
+
+/// Refresh a cached artwork file's mtime if it is older than `stale_after`,
+/// turning mtime-based eviction into true LRU with at most one metadata write
+/// per file per `stale_after` window. Best-effort: errors are ignored.
+pub fn touch_if_stale(path: &Path, stale_after: std::time::Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let now = std::time::SystemTime::now();
+    let stale = meta
+        .modified()
+        .ok()
+        .and_then(|m| now.duration_since(m).ok())
+        .is_none_or(|age| age >= stale_after);
+    if !stale {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return false;
+    };
+    file.set_modified(now).is_ok()
+}
+
+/// Outcome of [`evict_cache_to_budget`] / [`evict_cache_to_budget_with_policy`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CacheEvictionStats {
     pub files_scanned: u64,
@@ -798,14 +835,34 @@ pub struct CacheEvictionStats {
     pub bytes_after: u64,
 }
 
-/// Evict the oldest cached artwork files (`.webp` and `.etc2`, oldest mtime
-/// first) under `cache_dir` (and its immediate variant subdirectories) until
-/// total disk usage is at or below `max_bytes`.
+fn cache_rel_key(cache_dir: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(cache_dir).ok()?;
+    let stem = rel.file_stem()?.to_str()?;
+    let variant = rel.parent()?.file_name()?.to_str()?;
+    Some(format!("{variant}/{stem}"))
+}
+
+/// Evict cached artwork files under `cache_dir` until total disk usage is at or
+/// below `max_bytes`, evicting regenerable `.etc2` siblings first (Tier 1) and
+/// then oldest `.webp` files (Tier 2).
 ///
 /// Ignores hidden temp files (`.`-prefixed), symlinks, and non-artwork files,
 /// and removes evicted `.webp` paths from the in-memory verified memo via
 /// [`forget_cached`].
 pub fn evict_cache_to_budget(cache_dir: &Path, max_bytes: u64) -> CacheEvictionStats {
+    evict_cache_to_budget_with_policy(cache_dir, max_bytes, &EvictionPolicy::default())
+}
+
+/// Policy-aware two-tier LRU eviction:
+/// - **Tier 1:** `.etc2` siblings (oldest mtime first), because they can always
+///   be re-encoded locally from their `.webp` source.
+/// - **Tier 2:** `.webp` files (oldest mtime first) that are neither pinned in
+///   `policy.protected` nor unmapped when `policy.reconstructable` is `Some`.
+pub fn evict_cache_to_budget_with_policy(
+    cache_dir: &Path,
+    max_bytes: u64,
+    policy: &EvictionPolicy,
+) -> CacheEvictionStats {
     let mut dirs = vec![cache_dir.to_path_buf()];
     if let Ok(entries) = std::fs::read_dir(cache_dir) {
         for entry in entries.flatten() {
@@ -814,7 +871,8 @@ pub fn evict_cache_to_budget(cache_dir: &Path, max_bytes: u64) -> CacheEvictionS
             }
         }
     }
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut etc2_files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut webp_files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
     let mut sizes: HashMap<PathBuf, u64> = HashMap::new();
     let mut total_bytes: u64 = 0;
     for dir in dirs {
@@ -830,7 +888,12 @@ pub fn evict_cache_to_budget(cache_dir: &Path, max_bytes: u64) -> CacheEvictionS
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
-            if name.starts_with('.') || (!name.ends_with(".webp") && !name.ends_with(".etc2")) {
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_etc2 = name.ends_with(".etc2");
+            let is_webp = name.ends_with(".webp");
+            if !is_etc2 && !is_webp {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };
@@ -838,11 +901,15 @@ pub fn evict_cache_to_budget(cache_dir: &Path, max_bytes: u64) -> CacheEvictionS
             let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
             total_bytes = total_bytes.saturating_add(len);
             sizes.insert(path.clone(), len);
-            files.push((mtime, len, path));
+            if is_etc2 {
+                etc2_files.push((mtime, len, path));
+            } else {
+                webp_files.push((mtime, len, path));
+            }
         }
     }
     let mut stats = CacheEvictionStats {
-        files_scanned: files.len() as u64,
+        files_scanned: (etc2_files.len() + webp_files.len()) as u64,
         files_evicted: 0,
         bytes_before: total_bytes,
         bytes_after: total_bytes,
@@ -850,8 +917,10 @@ pub fn evict_cache_to_budget(cache_dir: &Path, max_bytes: u64) -> CacheEvictionS
     if total_bytes <= max_bytes {
         return stats;
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-    for (_, len, path) in files {
+
+    // Tier 1: evict regenerable .etc2 siblings first, oldest mtime first.
+    etc2_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    for (_, len, path) in etc2_files {
         if stats.bytes_after <= max_bytes {
             break;
         }
@@ -861,17 +930,44 @@ pub fn evict_cache_to_budget(cache_dir: &Path, max_bytes: u64) -> CacheEvictionS
         if std::fs::remove_file(&path).is_ok() {
             stats.files_evicted += 1;
             stats.bytes_after = stats.bytes_after.saturating_sub(len);
-            if path.extension().and_then(|e| e.to_str()) == Some("webp") {
-                forget_cached(&path);
-                let sibling = path.with_extension("etc2");
-                if let Some(sib_len) = sizes.remove(&sibling) {
-                    if std::fs::remove_file(&sibling).is_ok() {
-                        stats.files_evicted += 1;
-                        stats.bytes_after = stats.bytes_after.saturating_sub(sib_len);
-                    }
-                } else {
-                    let _ = std::fs::remove_file(&sibling);
+        }
+    }
+
+    if stats.bytes_after <= max_bytes {
+        return stats;
+    }
+
+    // Tier 2: evict oldest eligible .webp files.
+    webp_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    for (_, len, path) in webp_files {
+        if stats.bytes_after <= max_bytes {
+            break;
+        }
+        if let Some(rel_key) = cache_rel_key(cache_dir, &path) {
+            if policy.protected.contains(&rel_key) {
+                continue;
+            }
+            if let Some(reconstructable) = &policy.reconstructable
+                && !reconstructable.contains(&rel_key)
+            {
+                continue;
+            }
+        }
+        if sizes.remove(&path).is_none() {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            stats.files_evicted += 1;
+            stats.bytes_after = stats.bytes_after.saturating_sub(len);
+            forget_cached(&path);
+            let sibling = path.with_extension("etc2");
+            if let Some(sib_len) = sizes.remove(&sibling) {
+                if std::fs::remove_file(&sibling).is_ok() {
+                    stats.files_evicted += 1;
+                    stats.bytes_after = stats.bytes_after.saturating_sub(sib_len);
                 }
+            } else {
+                let _ = std::fs::remove_file(&sibling);
             }
         }
     }
@@ -2662,6 +2758,76 @@ mod tests {
             "evicted webp must be dropped from verified memo"
         );
         assert_eq!(known_cached(&p_new), Some((1280, 720)));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn evict_policy_prefers_etc2_and_protects_unmapped_and_pinned_webp() {
+        let dir = temp_dir("cache-evict-policy");
+        let cache_dir = dir.join("artwork");
+        let poster_dir = cache_dir.join("poster");
+        std::fs::create_dir_all(&poster_dir).unwrap();
+
+        let write_with_age = |path: &Path, len: usize, age_secs: u64| {
+            let file = std::fs::File::create(path).unwrap();
+            use std::io::Write;
+            (&file).write_all(&vec![b'x'; len]).unwrap();
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            file.set_modified(t).unwrap();
+        };
+
+        let unmapped = poster_dir.join("unmapped.webp");
+        let pinned = poster_dir.join("pinned.webp");
+        let mapped_old = poster_dir.join("mapped_old.webp");
+        let mapped_new = poster_dir.join("mapped_new.webp");
+        let sibling_etc2 = poster_dir.join("mapped_new.etc2");
+
+        // Unmapped and pinned are oldest; sibling_etc2 is newest.
+        write_with_age(&unmapped, 1000, 500);
+        write_with_age(&pinned, 1000, 400);
+        write_with_age(&mapped_old, 1000, 300);
+        write_with_age(&mapped_new, 1000, 100);
+        write_with_age(&sibling_etc2, 1000, 5);
+
+        let policy = EvictionPolicy {
+            reconstructable: Some(
+                [
+                    "poster/pinned".to_string(),
+                    "poster/mapped_old".to_string(),
+                    "poster/mapped_new".to_string(),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            protected: ["poster/pinned".to_string()].into_iter().collect(),
+        };
+
+        // Budget 4000 (need to free 1000): Tier 1 removes sibling_etc2 even though
+        // it is newest, sparing every .webp file.
+        let tier1 = evict_cache_to_budget_with_policy(&cache_dir, 4000, &policy);
+        assert_eq!(tier1.files_evicted, 1);
+        assert!(!sibling_etc2.exists());
+        assert!(unmapped.exists() && pinned.exists() && mapped_old.exists() && mapped_new.exists());
+
+        // Refresh mtime on mapped_old via touch_if_stale -> mapped_new is now oldest eligible.
+        assert!(touch_if_stale(
+            &mapped_old,
+            std::time::Duration::from_secs(60)
+        ));
+        assert!(!touch_if_stale(
+            &mapped_old,
+            std::time::Duration::from_secs(60)
+        ));
+
+        // Budget 3000 (need to free 1000): unmapped and pinned are skipped,
+        // mapped_old was just touched, so mapped_new is evicted.
+        let tier2 = evict_cache_to_budget_with_policy(&cache_dir, 3000, &policy);
+        assert_eq!(tier2.files_evicted, 1);
+        assert!(unmapped.exists(), "unmapped legacy webp must be protected");
+        assert!(pinned.exists(), "pinned webp must be protected");
+        assert!(mapped_old.exists(), "recently touched webp must be spared");
+        assert!(!mapped_new.exists());
 
         let _ = std::fs::remove_dir_all(dir);
     }

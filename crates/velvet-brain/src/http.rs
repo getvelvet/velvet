@@ -4671,6 +4671,8 @@ async fn artwork(
         && let Ok(etc2_bytes) = tokio::fs::read(etc2_path).await
         && parse_container_header(&etc2_bytes).is_some()
     {
+        touch_artwork_lru(etc2_path.clone());
+        touch_artwork_lru(path.clone());
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, ETC2_CONTENT_TYPE)
@@ -4681,15 +4683,35 @@ async fn artwork(
 
     // Read first (one async open), sniff in memory: no blocking stat/probe.
     let mut bytes = match tokio::fs::read(&path).await {
-        Ok(bytes) => bytes,
+        Ok(bytes) => {
+            touch_artwork_lru(path.clone());
+            bytes
+        }
         Err(_) => {
             // Not on disk: never trust a stale verified-memo entry again, and
-            // fetch deferred artwork (episode stills, search) through now.
+            // fetch deferred/evicted artwork through via detached single-flight.
             velvet_artwork::forget_cached(&path);
-            state.fetch_pending_artwork(variant, hash).await;
-            tokio::fs::read(&path)
-                .await
-                .map_err(|_| api_error(StatusCode::NOT_FOUND, "artwork not found"))?
+            let outcome = state.fetch_pending_artwork(variant, hash).await;
+            match tokio::fs::read(&path).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return match outcome {
+                        crate::ArtworkFetchOutcome::Transient => Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .header(header::RETRY_AFTER, "3")
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(Body::from("artwork warming; retry shortly"))
+                            .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err)),
+                        crate::ArtworkFetchOutcome::Missing | crate::ArtworkFetchOutcome::Ready => {
+                            Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .header(header::CACHE_CONTROL, "no-store")
+                                .body(Body::from("artwork not found"))
+                                .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+                        }
+                    };
+                }
+            }
         }
     };
     if is_legacy_bytes(&bytes, variant) {
@@ -4737,6 +4759,14 @@ async fn artwork(
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(Body::from(bytes))
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+}
+
+/// Fire-and-forget LRU mtime refresh for a served artwork file (only writes
+/// metadata when the file's mtime is older than 24 h).
+fn touch_artwork_lru(path: std::path::PathBuf) {
+    tokio::task::spawn_blocking(move || {
+        velvet_artwork::touch_if_stale(&path, crate::ARTWORK_TOUCH_STALE_AFTER);
+    });
 }
 
 /// Lazily transcode cached artwork (`source`, the bytes at `path`) to a `VET2`
@@ -5962,10 +5992,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mismatch_resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(mismatch_resp.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
 
-        server_handle.abort();
+        // 7. A valid mapped source whose upstream transiently fails returns 503 + Retry-After.
+        let transient_url = "https://image.tmdb.org/t/p/w500/transient-503.jpg";
+        let transient_hash =
+            velvet_artwork::artwork_cache_key(ArtworkVariant::Poster, transient_url);
+        state2
+            .db
+            .kv_set(
+                &crate::artwork_source_kv_key(ArtworkVariant::Poster, &transient_hash),
+                transient_url,
+            )
+            .await
+            .unwrap();
         mock_handle.abort();
+        let transient_resp = client
+            .get(format!(
+                "http://{addr}/api/v1/artwork/poster/{transient_hash}.webp"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(transient_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(transient_resp.headers()[header::RETRY_AFTER], "3");
+        assert_eq!(transient_resp.headers()[header::CACHE_CONTROL], "no-store");
+
+        server_handle.abort();
         drop(state2);
         let _ = std::fs::remove_dir_all(dir);
     }

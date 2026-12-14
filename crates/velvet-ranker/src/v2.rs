@@ -842,6 +842,33 @@ pub fn score_prepared_v2(
 /// the lexicographic key, with ties keeping their input order. `signals[i]`
 /// describes `candidates[i]`; missing entries use [`CandidateSignals::default`].
 ///
+/// Rank candidates in place using Goose v2, also preferring MKV over MP4 at
+/// equal quality on MKV-native TV devices (preserving native SRT/ASS/PGS
+/// subtitles, Fast-Start Ignition, chapters, and Cue-Clock without degrading
+/// higher quality tiers or browser MP4 preferences).
+pub fn rank_candidates_v2_for_profile(
+    candidates: &mut [StreamCandidate],
+    device: &DeviceProfile,
+    room: &RoomPrefs,
+    signals: &[CandidateSignals],
+) {
+    let prefer_mkv = device.device_class.is_tv()
+        && (device.containers.is_empty()
+            || device
+                .containers
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("mkv")));
+    rank_candidates_v2_inner(
+        candidates,
+        &DeviceCaps::from(device),
+        room,
+        signals,
+        prefer_mkv,
+    );
+}
+
+/// Rank candidates in place using Goose v2.
+///
 /// Each candidate gets its compatible `score`, `optical_badge`, `veto`, `why`,
 /// `provenance` and `print`, and its `parsed` fields reflect container truth.
 pub fn rank_candidates_v2(
@@ -849,6 +876,51 @@ pub fn rank_candidates_v2(
     caps: &DeviceCaps,
     room: &RoomPrefs,
     signals: &[CandidateSignals],
+) {
+    rank_candidates_v2_inner(candidates, caps, room, signals, false);
+}
+
+/// Container tie-break rank for MKV-native TVs at equal quality:
+/// MKV (2) > unknown (1) > MP4 (0).
+fn mkv_container_tie(candidate: &StreamCandidate, truth: Option<&ContainerTruth>) -> u8 {
+    if let Some(t) = truth {
+        match t.container {
+            TruthContainer::Mkv => return 2,
+            TruthContainer::Mp4 => return 0,
+            _ => {}
+        }
+    }
+    let has_ext = |text: &str, ext: &str| {
+        let lower = text.trim().to_ascii_lowercase();
+        lower.ends_with(ext)
+            || lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|tok| tok == ext.trim_start_matches('.'))
+    };
+    if let Some(filename) = candidate.filename.as_deref() {
+        let lower = filename.trim().to_ascii_lowercase();
+        if lower.ends_with(".mkv") {
+            return 2;
+        }
+        if lower.ends_with(".mp4") || lower.ends_with(".m4v") {
+            return 0;
+        }
+    }
+    if has_ext(&candidate.raw_title, ".mkv") {
+        return 2;
+    }
+    if has_ext(&candidate.raw_title, ".mp4") || has_ext(&candidate.raw_title, ".m4v") {
+        return 0;
+    }
+    1
+}
+
+fn rank_candidates_v2_inner(
+    candidates: &mut [StreamCandidate],
+    caps: &DeviceCaps,
+    room: &RoomPrefs,
+    signals: &[CandidateSignals],
+    prefer_mkv: bool,
 ) {
     let kcaps = KernelCaps::from(caps);
     let mut kroom = KernelRoom::from(room);
@@ -883,7 +955,7 @@ pub fn rank_candidates_v2(
     } else {
         false
     };
-    let mut order: Vec<(bool, u64, bool, u64, usize)> = Vec::with_capacity(candidates.len());
+    let mut order: Vec<(bool, u64, bool, u8, u64, usize)> = Vec::with_capacity(candidates.len());
     for (idx, (candidate, parsed)) in candidates.iter_mut().zip(parsed_all.iter_mut()).enumerate() {
         let signal = signals.get(idx).unwrap_or(&fallback);
         let mut ksignals = kernel_signals(signal, candidate.cached, duration_trusted);
@@ -938,25 +1010,35 @@ pub fn rank_candidates_v2(
         // Bottom 7 bits of `sort_key` are the seeder tie-breaker (`ranker.goose`);
         // upper bits encode feasibility and all quality/compatibility tiers.
         // At equal quality, feasible owned LAN/local media (`prefer_tie`) wins
-        // before raw seeder count without mutating `score_kernel_v2` inputs.
+        // first, then MKV over MP4 on MKV-native TVs (`prefer_mkv`), before raw
+        // seeder count — without mutating `score_kernel_v2` inputs.
+        let container_tie = if prefer_mkv && result.feasible() {
+            mkv_container_tie(candidate, signal.truth.as_ref())
+        } else {
+            0
+        };
         order.push((
             result.feasible(),
             sort_key >> 7,
             signal.prefer_tie && result.feasible(),
+            container_tie,
             sort_key & 0x7f,
             idx,
         ));
     }
-    order.sort_unstable_by_key(|&(feasible, quality, prefer_tie, seeders, idx)| {
-        (
-            Reverse(feasible),
-            Reverse(quality),
-            Reverse(prefer_tie),
-            Reverse(seeders),
-            idx,
-        )
-    });
-    let mut perm: Vec<(u64, usize)> = order.into_iter().map(|(_, q, _, _, i)| (q, i)).collect();
+    order.sort_unstable_by_key(
+        |&(feasible, quality, prefer_tie, container_tie, seeders, idx)| {
+            (
+                Reverse(feasible),
+                Reverse(quality),
+                Reverse(prefer_tie),
+                Reverse(container_tie),
+                Reverse(seeders),
+                idx,
+            )
+        },
+    );
+    let mut perm: Vec<(u64, usize)> = order.into_iter().map(|(_, q, _, _, _, i)| (q, i)).collect();
     apply_order(candidates, &mut perm);
 }
 

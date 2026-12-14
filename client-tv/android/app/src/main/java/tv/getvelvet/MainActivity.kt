@@ -243,6 +243,7 @@ class MainActivity :
     private var autoPlayFallbackGen = -1
     /** Feed key of the latest in-flight `load_feed` request (used to drop stale History pages on removal). */
     private var inFlightFeedKey: String? = null
+    private var inFlightFeedCall: okhttp3.Call? = null
 
     private data class PrepareKey(val mediaId: String, val season: Int?, val episode: Int?) {
         fun canShareResolveWith(target: PrepareKey): Boolean =
@@ -622,6 +623,7 @@ class MainActivity :
     override fun onResume() {
         super.onResume()
         resumed = true
+        artwork.clearTransientFailures()
         engineView?.onResume()
         hideSystemBars()
     }
@@ -2073,6 +2075,8 @@ class MainActivity :
 
     /** [cancelPending] for when whatever is playing is about to be stopped too. */
     private fun cancelForStop() {
+        inFlightFeedCall?.cancel()
+        inFlightFeedCall = null
         // The engine closes a picker over video itself when playback stops under it.
         if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
             forgetSources()
@@ -2539,6 +2543,7 @@ class MainActivity :
         if (!cached && !discoveryLoaded) loadDiscovery()
         publishHome()
         if (engine != null) {
+            if (!cached) artwork.clearTransientFailures(artPlan.map { it.key })
             if (engineGlReady || engineView == null) {
                 artwork.prefetch(artPlan)
             } else {
@@ -3286,7 +3291,11 @@ class MainActivity :
 
     private fun loadFeed(command: EngineCommand.LoadFeed) {
         if (!command.append && command.feed.startsWith("saved_")) brain.refreshRadar()
-        if (!command.append) detailNavGeneration++
+        if (!command.append) {
+            detailNavGeneration++
+            inFlightFeedCall?.cancel()
+            inFlightFeedCall = null
+        }
         // A new feed also orphans the old one's next page. An append never orphans a first page.
         val appendGeneration = ++feedAppendGeneration
         val replaceGeneration = if (command.append) feedGeneration else ++feedGeneration
@@ -3296,7 +3305,10 @@ class MainActivity :
             if (command.append && appendGeneration != feedAppendGeneration) return
             cachedFetch(
                 key = ResponseCache.feedCacheKey(command.feed, command.page, command.append),
-                fetch = { brain.fetchFeed(command.feed, command.page, it) },
+                fetch = { cb ->
+                    val call = brain.fetchFeed(command.feed, command.page, cb)
+                    if (!command.append) inFlightFeedCall = call
+                },
                 titles = { payload -> payload.titleTags },
                 artPlanForHit = { ArtworkPlan.forFeedPage(it, loadPlaybackSettings().posterSize.columns) },
                 isCurrent = {
@@ -3307,10 +3319,12 @@ class MainActivity :
                 if (replaceGeneration != feedGeneration) return@cachedFetch
                 if (command.append && appendGeneration != feedAppendGeneration) return@cachedFetch
                 if (inFlightFeedKey == command.feed) inFlightFeedKey = null
+                if (!command.append) inFlightFeedCall = null
                 result.onSuccess { payload ->
                     payload.json.optJSONArray("items")?.objects()?.forEach(::indexBrowsed)
                     engine?.setFeedJson(payload.raw, command.append)
                     if (engine != null) {
+                        artwork.clearTransientFailures(payload.artPlan.map { it.key })
                         artwork.prefetchNext(payload.artPlan, newScreen = !command.append)
                     }
                 }.onFailure {

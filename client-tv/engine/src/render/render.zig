@@ -508,6 +508,7 @@ pub const GlesRenderer = struct {
     /// Translate Velvet custom Clay commands onto Kiln primitives / CustomPasses / GpuViewport
     /// and execute the unified Kiln render pipeline.
     pub fn render(self: *GlesRenderer, cmds: clay.Clay_RenderCommandArray, transparent_clear: bool, elapsed_secs: f32) void {
+        self.textures.setClock(elapsed_secs);
         self.textures.resetFrameFlags();
         self.animated_halo = false;
         self.current_elapsed_secs = elapsed_secs;
@@ -582,6 +583,7 @@ pub const GlesRenderer = struct {
         std.debug.assert(self.has_retained_frame);
         const halo = self.animated_halo;
         self.current_elapsed_secs = elapsed_secs;
+        self.textures.setClock(elapsed_secs);
         self.card_draw_cursor = 0;
         self.logo_draw_cursor = 0;
         // Kiln rc.1 `replay()` drops `transparent_clear` (kiln#38, fixed upstream in #48): a

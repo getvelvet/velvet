@@ -300,6 +300,71 @@ class HardeningTest {
     }
 
     @Test
+    fun transientHttp404And503RecoverAfterBackoffOrClearWhilePermanentBlocksStick() {
+        var nowMs = 1_000L
+        val sink = Sink()
+        val serverBase = base()
+        val loader = ArtworkLoader(
+            http = OkHttpClient(),
+            decoder = { _, _ -> DecodedArt(1, 1, ByteArray(4)) },
+            clockMs = { nowMs },
+        ) { key, _, _ -> sink.keys += key }.apply { reset(serverBase) }
+
+        val cold = ArtRequest("/api/v1/artwork/poster/cold.webp", ArtVariant.POSTER)
+
+        // 1. Cold 404 backs off for 2s instead of permanently blocking after 3 strikes.
+        reply = { MockResponse().setResponseCode(404) }
+        loader.request(cold)
+        loader.drain()
+        assertEquals(1, paths.size)
+
+        // Inside backoff window: skipped.
+        loader.request(cold)
+        loader.drain()
+        assertEquals(1, paths.size)
+
+        // Advance past 2s backoff -> retries, still 404 -> next backoff 10s.
+        nowMs += 2_500L
+        loader.request(cold)
+        loader.drain()
+        assertEquals(2, paths.size)
+
+        // Advance past 10s backoff -> 3rd 404 (previously permanently blocked!).
+        nowMs += 10_500L
+        loader.request(cold)
+        loader.drain()
+        assertEquals(3, paths.size)
+
+        // Now Brain warms up: after clearTransientFailures, recovers immediately!
+        reply = { MockResponse().setBody("ok") }
+        loader.clearTransientFailures(listOf(cold.key))
+        loader.request(cold)
+        loader.drain()
+        assertEquals(4, paths.size)
+        assertEquals(listOf(cold.key), sink.keys)
+
+        // 2. HTTP 503 with Retry-After honors cooldown without advancing strikes.
+        val busy = ArtRequest("/api/v1/artwork/poster/busy.webp", ArtVariant.POSTER)
+        reply = { MockResponse().setResponseCode(503).addHeader("Retry-After", "3") }
+        loader.request(busy)
+        loader.drain()
+        val countAfter503 = paths.size
+        nowMs += 1_000L
+        loader.request(busy)
+        loader.drain()
+        assertEquals(countAfter503, paths.size)
+
+        reply = { MockResponse().setBody("ok") }
+        nowMs += 2_500L
+        loader.request(busy)
+        loader.drain()
+        assertEquals(countAfter503 + 1, paths.size)
+        assertTrue(busy.key in sink.keys)
+
+        loader.shutdown()
+    }
+
+    @Test
     fun aNewScreenCancelsQueuedArtButKeepsWhatItShares() {
         val started = CountDownLatch(4)
         val release = CountDownLatch(1)

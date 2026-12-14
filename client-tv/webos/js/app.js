@@ -2316,11 +2316,14 @@
     }
   }
 
+  var ART_RETRY_BACKOFF_MS = [2000, 8000, 30000];
+
   function requestBackdrop(path) {
     var url = path ? state.brain.resolveArtUrl(path, "backdrop") : "";
     if (url === art.bdWant) return;
     art.bdWant = url;
     art.bdGen += 1;
+    art.bdRetries = 0;
     if (art.bdTimer) {
       clearTimeout(art.bdTimer);
       art.bdTimer = 0;
@@ -2349,7 +2352,22 @@
     holdPrefetch();
     decodeArt(slot, url, function (ok) {
       releasePrefetch();
-      if (gen !== art.bdGen || !ok) return;
+      if (gen !== art.bdGen) return;
+      if (!ok) {
+        var attempt = art.bdRetries || 0;
+        if (attempt < ART_RETRY_BACKOFF_MS.length) {
+          art.bdRetries = attempt + 1;
+          art.bdTimer = setTimeout(function () {
+            art.bdTimer = 0;
+            commitBackdrop(url, gen);
+          }, ART_RETRY_BACKOFF_MS[attempt]);
+        } else {
+          // Allow refocusing this item later to retry cleanly.
+          art.bdWant = "";
+        }
+        return;
+      }
+      art.bdRetries = 0;
       var prev = art.bdLive;
       if (prev >= 0) {
         var out = slots[prev].el;
@@ -2372,6 +2390,7 @@
     artSlots();
     art.logoWant = url;
     art.logoGen += 1;
+    art.logoRetries = 0;
     if (art.logoTimer) {
       clearTimeout(art.logoTimer);
       art.logoTimer = 0;
@@ -2385,38 +2404,75 @@
     setHidden("hero-title", false);
     if (!url) return;
     var gen = art.logoGen;
-    art.logoTimer = setTimeout(function () {
+    function loadLogo() {
       art.logoTimer = 0;
       if (gen !== art.logoGen) return;
       art.logoLoaded = "";
       holdPrefetch();
       decodeArt(art.logoSlot, url, function (ok) {
         releasePrefetch();
-        if (gen !== art.logoGen || !ok) return;
+        if (gen !== art.logoGen) return;
+        if (!ok) {
+          var attempt = art.logoRetries || 0;
+          if (attempt < ART_RETRY_BACKOFF_MS.length) {
+            art.logoRetries = attempt + 1;
+            art.logoTimer = setTimeout(loadLogo, ART_RETRY_BACKOFF_MS[attempt]);
+          } else {
+            art.logoWant = "";
+          }
+          return;
+        }
+        art.logoRetries = 0;
         art.logoLoaded = url;
         markSeen(url);
         setHidden("hero-logo-wrap", false);
         setHidden("hero-title", true);
       });
-    }, art.seen[url] ? 0 : TUNE.backdropDebounceMs);
+    }
+    art.logoTimer = setTimeout(loadLogo, art.seen[url] ? 0 : TUNE.backdropDebounceMs);
   }
 
   function startPoster(rec, counted) {
     var img = rec.img;
+    if (!img) return;
+    if (rec.retryTimer) {
+      clearTimeout(rec.retryTimer);
+      rec.retryTimer = 0;
+    }
     rec.state = 2;
-    if (counted) {
-      var open = true;
-      var release = function () {
-        if (!open) return;
-        open = false;
-        clearTimeout(watchdog);
-        img.onload = img.onerror = null;
+    var open = true;
+    var finish = function (ok) {
+      if (!open) return;
+      open = false;
+      if (watchdog) clearTimeout(watchdog);
+      img.onload = img.onerror = null;
+      if (counted) {
         art.inflight -= 1;
         pumpArtQueue();
-      };
-      var watchdog = setTimeout(release, 8000);
-      art.inflight += 1;
-      img.onload = img.onerror = release;
+      }
+      if (ok) {
+        rec.retries = 0;
+        return;
+      }
+      rec.state = 0;
+      var attempt = rec.retries || 0;
+      if (attempt < ART_RETRY_BACKOFF_MS.length && rec.img === img) {
+        rec.retries = attempt + 1;
+        var gridSnapshot = state.gridArt;
+        rec.retryTimer = setTimeout(function () {
+          rec.retryTimer = 0;
+          if (state.gridArt !== gridSnapshot || rec.state !== 0 || rec.img !== img) return;
+          startPoster(rec, false);
+        }, ART_RETRY_BACKOFF_MS[attempt]);
+      }
+    };
+    var watchdog = counted ? setTimeout(function () { finish(false); }, 8000) : 0;
+    if (counted) art.inflight += 1;
+    img.onload = function () { finish(true); };
+    img.onerror = function () { finish(false); };
+    // Clear src before retrying the same URL so WebKit/Blink fires a fresh request.
+    if ((rec.retries || 0) > 0 && img.getAttribute("src") === rec.url) {
+      img.removeAttribute("src");
     }
     img.src = rec.url;
   }

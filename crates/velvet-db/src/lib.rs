@@ -2377,6 +2377,163 @@ impl VelvetDb {
         Ok(entries)
     }
 
+    pub async fn kv_keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = if let Some(upper) = prefix_upper_bound(prefix) {
+            conn.query(
+                "SELECT key FROM brain_kv WHERE key >= ?1 AND key < ?2",
+                (prefix.to_string(), upper),
+            )
+            .await?
+        } else {
+            conn.query(
+                "SELECT key FROM brain_kv WHERE substr(key, 1, length(?1)) = ?1",
+                (prefix.to_string(),),
+            )
+            .await?
+        };
+        let mut keys = Vec::new();
+        while let Some(row) = rows.next().await? {
+            keys.push(row.get(0)?);
+        }
+        Ok(keys)
+    }
+
+    pub async fn kv_delete_prefix(&self, prefix: &str) -> Result<u64> {
+        let conn = self.lock_write_conn().await?;
+        let deleted = if let Some(upper) = prefix_upper_bound(prefix) {
+            conn.execute(
+                "DELETE FROM brain_kv WHERE key >= ?1 AND key < ?2",
+                (prefix.to_string(), upper),
+            )
+            .await
+            .context("failed to delete brain key/value prefix")?
+        } else {
+            conn.execute(
+                "DELETE FROM brain_kv WHERE substr(key, 1, length(?1)) = ?1",
+                (prefix.to_string(),),
+            )
+            .await
+            .context("failed to delete brain key/value prefix")?
+        };
+        Ok(deleted)
+    }
+
+    /// Paginated scan of stored `catalog_items` ordered by `id`, for bounded
+    /// background maintenance passes without loading the full table at once.
+    pub async fn catalog_items_batch(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MediaItem>> {
+        let limit = limit.clamp(1, 500) as i64;
+        let conn = self.lock_conn().await?;
+        let mut rows = match after_id {
+            Some(cursor) => {
+                conn.query(
+                    "SELECT payload FROM catalog_items WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+                    (cursor.to_string(), limit),
+                )
+                .await?
+            }
+            None => {
+                conn.query(
+                    "SELECT payload FROM catalog_items ORDER BY id ASC LIMIT ?1",
+                    (limit,),
+                )
+                .await?
+            }
+        };
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().await? {
+            if let Some(payload) = nullable_text(row.get_value(0)?)
+                && let Ok(item) = serde_json::from_str::<MediaItem>(&payload)
+            {
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }
+
+    /// Collect local `/api/v1/artwork/...` paths referenced by active household
+    /// items (Continue Watching / watch progress, Saved items, and live Adapter
+    /// inventory) so on-disk LRU eviction keeps them pinned.
+    pub async fn active_artwork_paths(&self) -> Result<Vec<String>> {
+        let conn = self.lock_conn().await?;
+        let mut paths = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_local = |p: Option<String>| {
+            if let Some(s) = p
+                && is_local_artwork_path(&s)
+                && seen.insert(s.clone())
+            {
+                paths.push(s);
+            }
+        };
+
+        let mut rows = conn
+            .query(
+                "SELECT c.payload FROM catalog_items c \
+                 WHERE c.id IN ( \
+                     SELECT DISTINCT media_id FROM watch_progress \
+                     UNION \
+                     SELECT DISTINCT media_id FROM saved_items \
+                 )",
+                (),
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            if let Some(payload) = nullable_text(row.get_value(0)?)
+                && let Ok(item) = serde_json::from_str::<MediaItem>(&payload)
+            {
+                push_local(item.poster_path);
+                push_local(item.landscape_path);
+                push_local(item.backdrop_path);
+                push_local(item.clearlogo_path);
+            }
+        }
+
+        let mut adapter_rows = conn
+            .query(
+                "SELECT poster_path, landscape_path, backdrop_path, clearlogo_path \
+                 FROM adapter_items WHERE missing_since IS NULL",
+                (),
+            )
+            .await?;
+        while let Some(row) = adapter_rows.next().await? {
+            for col in 0..4 {
+                push_local(nullable_text(row.get_value(col)?));
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Priority catalog items for artwork self-heal: every distinct catalog row
+    /// referenced by `watch_progress` or `saved_items` across all viewers.
+    pub async fn active_catalog_items(&self) -> Result<Vec<MediaItem>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT c.payload FROM catalog_items c \
+                 WHERE c.id IN ( \
+                     SELECT DISTINCT media_id FROM watch_progress \
+                     UNION \
+                     SELECT DISTINCT media_id FROM saved_items \
+                 )",
+                (),
+            )
+            .await?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().await? {
+            if let Some(payload) = nullable_text(row.get_value(0)?)
+                && let Ok(item) = serde_json::from_str::<MediaItem>(&payload)
+            {
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }
+
     /// Self-heal for native catalog rows carrying a TMDb id nothing vouches
     /// for. A fallback once parsed `al:206814` as TMDb #206814 and cached that
     /// unrelated TMDb show ("Love Me, Don't Go") under `catalog_items.id =

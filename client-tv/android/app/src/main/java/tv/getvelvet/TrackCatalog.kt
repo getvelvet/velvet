@@ -652,8 +652,15 @@ object TrackCatalog {
             val detailParts = ArrayList<String>(3)
             if (inp.external) {
                 detailParts += (inp.provider?.takeIf { it.isNotBlank() } ?: "OpenSubtitles")
-                if (cleanTitle != null && !cleanTitle.startsWith("OpenSubtitles", ignoreCase = true)) {
-                    detailParts += cleanTitle
+                val extra = cleanTitle?.let { title ->
+                    if (title.startsWith("OpenSubtitles", ignoreCase = true)) {
+                        title.substringAfter(" · ", "").takeIf { it.isNotBlank() }
+                    } else {
+                        title
+                    }
+                }
+                if (extra != null) {
+                    detailParts += extra
                 }
             } else {
                 if (cleanTitle != null) {

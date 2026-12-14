@@ -396,13 +396,24 @@ pub async fn fetch_feed_page(
         };
     let (has_more, mut items) = match cached {
         Some((page_data, updated_at)) => {
-            if !velvet_db::is_fresh(updated_at, chrono::Utc::now(), feed_page_ttl_secs(feed)) {
+            let mut needs_refresh =
+                !velvet_db::is_fresh(updated_at, chrono::Utc::now(), feed_page_ttl_secs(feed));
+            if !needs_refresh {
+                for item in page_data.items.iter().take(8) {
+                    if state.item_has_dead_artwork(item).await {
+                        needs_refresh = true;
+                        break;
+                    }
+                }
+            }
+            if needs_refresh {
                 spawn_feed_refresh(state, feed.to_string(), page, cache_key);
             }
             (page_data.has_more, page_data.items.clone())
         }
         None => {
-            let page_data = build_feed_page(state, feed, page, is_boxoffice, &cache_key).await?;
+            let page_data =
+                build_feed_page(state, feed, page, is_boxoffice, &cache_key, true).await?;
             (page_data.has_more, page_data.items.clone())
         }
     };
@@ -548,21 +559,135 @@ async fn fetch_history_feed_page(
     })
 }
 
+/// Maximum time a cold interactive feed page spends synchronously downloading
+/// artwork before deferring the remaining items to background materialization.
+const COLD_FEED_ART_BUDGET: std::time::Duration = std::time::Duration::from_millis(1200);
+/// Leading items materialized inline on a cold feed page (hero + top visible row).
+const COLD_FEED_INLINE_ITEMS: usize = 6;
+
 /// Live feed page: plugin fetch, artwork materialization, catalog upsert,
 /// then store the progress-free page in `brain_kv` for warm reads.
+///
+/// When `progressive` is true (interactive cold open), only the top items are
+/// materialized synchronously under [`COLD_FEED_ART_BUDGET`]; remaining remote
+/// artwork URLs become durable deferred brain paths (fetched through on demand
+/// via `/api/v1/artwork/...`) while a background task finishes downloading,
+/// extracts palettes, and updates the cached page.
 async fn build_feed_page(
     state: &Arc<BrainState>,
     feed: &str,
     page: u32,
     is_boxoffice: bool,
     cache_key: &str,
+    progressive: bool,
 ) -> Result<Arc<CachedFeedPage>> {
     let raw_items = state.plugins.fetch_feed(feed, page).await?;
     let observed_at = chrono::Utc::now();
     let has_more = raw_items.len() >= 15 && !is_boxoffice;
     let raw_items = dedupe_by_id(raw_items);
     let raw_items = fill_missing_art(state, raw_items).await;
-    let mut items = state.materialize_catalog_items(raw_items).await;
+
+    let (mut items, deferred_remainder) = if progressive
+        && state.config.prewarm_artwork
+        && raw_items.len() > COLD_FEED_INLINE_ITEMS
+    {
+        let mut head = raw_items;
+        let tail = head.split_off(COLD_FEED_INLINE_ITEMS);
+        let head_done = match tokio::time::timeout(
+            COLD_FEED_ART_BUDGET,
+            state.materialize_catalog_items(head.clone()),
+        )
+        .await
+        {
+            Ok(mat) => mat,
+            Err(_) => {
+                // Budget exceeded on head: defer head too so the TV renders immediately.
+                let mut combined = head;
+                combined.extend(tail);
+                let deferred = state.defer_catalog_items(combined).await;
+                let page_data = finish_feed_page(
+                    state,
+                    feed,
+                    is_boxoffice,
+                    cache_key,
+                    has_more,
+                    deferred,
+                    observed_at,
+                )
+                .await?;
+                spawn_warm_feed_materialization(state, feed, page, is_boxoffice, cache_key);
+                return Ok(page_data);
+            }
+        };
+        let tail_deferred = state.defer_catalog_items(tail).await;
+        let mut combined = head_done;
+        combined.extend(tail_deferred);
+        (combined, true)
+    } else {
+        (state.materialize_catalog_items(raw_items).await, false)
+    };
+
+    for item in &mut items {
+        item.up_next = None;
+        item.progress = None;
+        item.watched = false;
+        item.print_ready = None;
+        item.saved = false;
+    }
+    let page_data = finish_feed_page(
+        state,
+        feed,
+        is_boxoffice,
+        cache_key,
+        has_more,
+        items,
+        observed_at,
+    )
+    .await?;
+    if deferred_remainder {
+        spawn_warm_feed_materialization(state, feed, page, is_boxoffice, cache_key);
+    }
+    Ok(page_data)
+}
+
+fn spawn_warm_feed_materialization(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+    is_boxoffice: bool,
+    cache_key: &str,
+) {
+    let refresh_job_key = format!("warm:{cache_key}");
+    let Some(job_guard) = state.try_begin_job(&refresh_job_key) else {
+        return;
+    };
+    let bg_state = state.clone();
+    let bg_feed = feed.to_string();
+    let bg_key = cache_key.to_string();
+    tokio::spawn(async move {
+        let _job_guard = job_guard;
+        let _ = Box::pin(build_feed_page(
+            &bg_state,
+            &bg_feed,
+            page,
+            is_boxoffice,
+            &bg_key,
+            false,
+        ))
+        .await;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_feed_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    _is_boxoffice: bool,
+    cache_key: &str,
+    has_more: bool,
+    mut items: Vec<MediaItem>,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Arc<CachedFeedPage>> {
     for item in &mut items {
         item.up_next = None;
         item.progress = None;
@@ -614,7 +739,9 @@ fn spawn_feed_refresh(state: &Arc<BrainState>, feed: String, page: u32, cache_ke
     tokio::spawn(async move {
         let _job_guard = job_guard;
         let is_boxoffice = feed.eq_ignore_ascii_case("boxoffice_movies");
-        if let Err(err) = build_feed_page(&state, &feed, page, is_boxoffice, &cache_key).await {
+        if let Err(err) =
+            build_feed_page(&state, &feed, page, is_boxoffice, &cache_key, false).await
+        {
             tracing::debug!(feed, page, error = %err, "background feed refresh failed");
         }
     });
@@ -640,8 +767,15 @@ async fn fill_missing_art(state: &Arc<BrainState>, items: Vec<MediaItem>) -> Vec
             return item;
         }
         let source = match state.db.get_catalog_item(&item.id).await {
-            Ok(Some(cached)) if cached.poster_path.is_some() && cached.backdrop_path.is_some() => {
-                Some(cached)
+            Ok(Some(mut cached)) => {
+                state.strip_dead_artwork_paths(&mut cached).await;
+                if cached.poster_path.is_some() && cached.backdrop_path.is_some() {
+                    Some(cached)
+                } else {
+                    state
+                        .hydrate_media_item(&item.id, item.kind, item.ids.tmdb)
+                        .await
+                }
             }
             _ => {
                 state

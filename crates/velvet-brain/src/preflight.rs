@@ -1787,6 +1787,7 @@ pub struct PreflightService {
 struct PendingProbes {
     keys: HashSet<(String, i64)>,
     signals: HashMap<String, watch::Sender<ProbeSignal>>,
+    by_key: HashMap<(String, i64), (watch::Sender<ProbeSignal>, Arc<tokio::sync::Notify>)>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -1815,14 +1816,20 @@ struct PendingProbe {
 
 impl Drop for PendingProbe {
     fn drop(&mut self) {
-        let mut probing = self
-            .service
-            .probing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        probing.keys.remove(&self.key);
-        if let Some(attempt) = &self.attempt_id {
-            probing.signals.remove(attempt);
+        let notify = {
+            let mut probing = self
+                .service
+                .probing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            probing.keys.remove(&self.key);
+            if let Some(attempt) = &self.attempt_id {
+                probing.signals.remove(attempt);
+            }
+            probing.by_key.remove(&self.key).map(|(_, notify)| notify)
+        };
+        if let Some(notify) = notify {
+            notify.notify_waiters();
         }
     }
 }
@@ -2147,6 +2154,32 @@ impl PreflightService {
         }
     }
 
+    /// If a background probe for any of `keys` is already in flight, signal it to
+    /// start immediately (the viewer is actively playing and asking for subtitles)
+    /// and wait up to `max_wait` for it to finish persisting `release_facts`.
+    pub(crate) async fn wait_for_probe(&self, keys: &[(String, i64)], max_wait: Duration) -> bool {
+        let notify = {
+            let probing = self.probing.lock().unwrap_or_else(|e| e.into_inner());
+            keys.iter().find_map(|key| {
+                let (sender, notify) = probing.by_key.get(key)?;
+                sender.send_if_modified(|signal| {
+                    if *signal == ProbeSignal::Pending {
+                        *signal = ProbeSignal::Started;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                Some(notify.clone())
+            })
+        };
+        let Some(notify) = notify else {
+            return false;
+        };
+        let _ = tokio::time::timeout(max_wait, notify.notified()).await;
+        true
+    }
+
     /// Check deduplication and settled facts before allocating a deferred task.
     /// Network reads stay off the playback request and use background permits.
     pub(crate) async fn spawn_probe(self: &Arc<Self>, db: velvet_db::VelvetDb, job: ProbeJob) {
@@ -2160,6 +2193,10 @@ impl PreflightService {
             if let Some(attempt) = &job.attempt_id {
                 probes.signals.insert(attempt.clone(), sender.clone());
             }
+            probes.by_key.insert(
+                key.clone(),
+                (sender.clone(), Arc::new(tokio::sync::Notify::new())),
+            );
             PendingProbe {
                 service: self.clone(),
                 key,

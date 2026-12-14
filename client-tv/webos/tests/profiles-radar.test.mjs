@@ -3500,3 +3500,24 @@ test("renderSeries and playback tray reuse episode row and image nodes across fo
   assert.ok(zOf(".episode-tray") > zOf(".post-episode-slate"), "episode-tray must stack above post-episode-slate");
   assert.ok(zOf(".episode-tray") < zOf(".house-lights"), "episode-tray must stack below house-lights");
 });
+
+test("grid poster load error resets state and schedules retry instead of locking permanently", async () => {
+  const { start, state, applyPosterSize } = shell(sam);
+  await start();
+  state.gridLandscape = false;
+  state.gridArt = [{ img: element(), url: "http://brain.local/api/v1/artwork/poster/cold.webp", state: 0 }];
+  state.focusIdx = 0;
+  applyPosterSize("default");
+
+  const rec = state.gridArt[0];
+  assert.equal(rec.state, 2);
+  assert.equal(typeof rec.img.onerror, "function");
+
+  // Trigger transient error: state must reset to 0 and schedule a retry timer.
+  rec.img.onerror();
+  assert.equal(rec.state, 0);
+  assert.equal(rec.retries, 1);
+  assert.ok(rec.retryTimer, "failed poster must schedule a backoff retry timer");
+  clearTimeout(rec.retryTimer);
+  rec.retryTimer = 0;
+});

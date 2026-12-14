@@ -20,8 +20,8 @@ pub const ETC2_CONTAINER_VERSION: u8 = 1;
 pub const ETC2_HEADER_BYTES: usize = 16;
 pub const GL_COMPRESSED_RGB8_ETC2: i32 = 0x9274;
 pub const COMPRESSED_FORMAT_BIT_ETC2_RGB8: i32 = 1;
-/// A visible art miss that has not been satisfied re-requests after this many frames (~6 s at 60 fps).
-pub const RETRY_FRAMES: u64 = 360;
+/// A visible art miss that has not been satisfied re-requests after this many seconds of wall time.
+pub const RETRY_SECS: f32 = 4.0;
 const PENDING_QUEUE_CAP: usize = 32;
 const MAX_MISSING_LOGOS: usize = 160;
 
@@ -39,7 +39,8 @@ pub const TexRef = struct { tex_id: gl.GLuint, revision: u32, is_uploaded: bool 
 const VelvetMeta = struct {
     key: []u8,
     is_uploaded: bool = false,
-    request_frame: u64 = 0,
+    /// Monotonic engine `elapsed_secs` when this key was last requested (`< 0` = never requested).
+    last_request_secs: f32 = -1.0,
     last_used_frame: u64 = 0,
     invert_luma: bool = false,
     luma_lo: f32 = 0.0,
@@ -167,6 +168,10 @@ pub const TextureCache = struct {
     pending_loads: std.ArrayList([]u8),
     /// True when the latest render frame drew at least one still-missing artwork key.
     has_unloaded_art: bool = false,
+    /// Monotonic wall-clock seconds (`AppState.elapsed_secs`) observed by render/replay.
+    current_secs: f32 = 0.0,
+    /// Monotonic wall-clock seconds of the last full render that evaluated unloaded-art retries.
+    last_retry_check_secs: f32 = 0.0,
 
     /// Wraps `kiln.gfx.Renderer.textures` so Velvet and Kiln share a single VRAM budget and LRU.
     pub fn initBorrowed(allocator: std.mem.Allocator, inner: *kiln_tex.TextureCache) TextureCache {
@@ -192,8 +197,17 @@ pub const TextureCache = struct {
         return self.pending_loads.orderedRemove(0);
     }
 
+    pub fn setClock(self: *TextureCache, elapsed_secs: f32) void {
+        self.current_secs = elapsed_secs;
+    }
+
     pub fn resetFrameFlags(self: *TextureCache) void {
         self.has_unloaded_art = false;
+        self.last_retry_check_secs = self.current_secs;
+    }
+
+    pub fn retryDue(self: *const TextureCache, elapsed_secs: f32) bool {
+        return self.has_unloaded_art and (elapsed_secs - self.last_retry_check_secs) >= RETRY_SECS;
     }
 
     pub fn revisionCounter(self: *const TextureCache) u32 {
@@ -268,7 +282,7 @@ pub const TextureCache = struct {
         });
         const m = try self.upsertMeta(key);
         m.is_uploaded = true;
-        m.request_frame = 0;
+        m.last_request_secs = -1.0;
         if (logo) |l| {
             m.invert_luma = l.invert;
             m.luma_lo = l.luma_lo;
@@ -295,7 +309,7 @@ pub const TextureCache = struct {
         _ = try self.inner.uploadCompressedEtc2(key, width, height, levels, data, isBackdropKey(key));
         const m = try self.upsertMeta(key);
         m.is_uploaded = true;
-        m.request_frame = 0;
+        m.last_request_secs = -1.0;
     }
 
     fn alreadyQueued(self: *const TextureCache, key: []const u8) bool {
@@ -320,8 +334,8 @@ pub const TextureCache = struct {
     fn maybeRetry(self: *TextureCache, m: *VelvetMeta) void {
         if (m.is_uploaded) return;
         self.has_unloaded_art = true;
-        if (m.request_frame != 0 and self.inner.frame_counter -% m.request_frame < RETRY_FRAMES) return;
-        if (self.requestLoad(m.key)) m.request_frame = self.inner.frame_counter;
+        if (m.last_request_secs >= 0.0 and (self.current_secs - m.last_request_secs) < RETRY_SECS) return;
+        if (self.requestLoad(m.key)) m.last_request_secs = self.current_secs;
     }
 
     /// Returns real uploaded artwork only (e.g. Clearlogos). On a miss it requests the art from the host
@@ -452,4 +466,34 @@ test "etc2ByteCount matches VET2 container sizes and rejects invalid bounds" {
     try std.testing.expectEqual(@as(?usize, null), etc2ByteCount(300, 450, 0));
     try std.testing.expectEqual(@as(?usize, null), etc2ByteCount(300, 450, 10));
     try std.testing.expectEqual(@as(?usize, null), etc2ByteCount(MAX_TEXTURE_EDGE + 1, 64, 1));
+}
+
+test "unloaded artwork retries on monotonic wall clock without full renders advancing frame_counter" {
+    var dummy_inner: kiln_tex.TextureCache = undefined;
+    var cache = TextureCache.initBorrowed(std.testing.allocator, &dummy_inner);
+    defer cache.deinit();
+
+    var key_buf = "/api/v1/artwork/poster/dead.webp".*;
+    var meta = VelvetMeta{ .key = &key_buf, .is_uploaded = false };
+
+    // First miss at t = 1.0s queues immediately.
+    cache.setClock(1.0);
+    cache.resetFrameFlags();
+    cache.maybeRetry(&meta);
+    try std.testing.expect(cache.has_unloaded_art);
+    try std.testing.expect(!cache.retryDue(1.0 + RETRY_SECS - 0.1));
+    if (cache.popPendingLoad()) |k| std.testing.allocator.free(k) else return error.TestUnexpectedResult;
+
+    // Inside retry window: suppressed even if redrawn.
+    cache.setClock(1.0 + RETRY_SECS - 0.5);
+    cache.maybeRetry(&meta);
+    try std.testing.expect(cache.popPendingLoad() == null);
+
+    // Once RETRY_SECS of monotonic time elapses (e.g. during 4 Hz replayStable), retryDue fires and re-queues.
+    const next_t = 1.0 + RETRY_SECS + 0.1;
+    try std.testing.expect(cache.retryDue(next_t));
+    cache.setClock(next_t);
+    cache.resetFrameFlags();
+    cache.maybeRetry(&meta);
+    if (cache.popPendingLoad()) |k| std.testing.allocator.free(k) else return error.TestUnexpectedResult;
 }
