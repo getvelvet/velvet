@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use turso::{Connection, Row, params};
 
 use crate::{
-    ReleaseFactsRow, VelvetDb, check_failpoint,
-    releases::{prepare_facts, write_facts},
+    InventoryWrite, ReleaseFactsRow, VelvetDb, check_failpoint,
+    releases::{facts_upsert, write_facts},
 };
 
 /// Exact normalized title recall on a held connection (at most two ids).
@@ -880,17 +880,14 @@ async fn write_scan(
         values.extend(chunk.iter().map(|id| turso::Value::Text(id.clone())));
         conn.prepare_cached(&sql).await?.execute(values).await?;
     }
-    if updates.is_empty() {
-        return Ok(());
-    }
 
-    let mut vacate_path = conn.prepare_cached(VACATE_PATH).await?;
-    let mut upsert_file = conn.prepare_cached(UPSERT_FILE).await?;
-    let mut delete_file_units = conn.prepare_cached(DELETE_FILE_UNITS).await?;
-    let mut insert_file_unit = conn.prepare_cached(INSERT_FILE_UNIT).await?;
-    let mut delete_file_sidecars = conn.prepare_cached(DELETE_FILE_SIDECARS).await?;
-    let mut insert_file_sidecar = conn.prepare_cached(INSERT_FILE_SIDECAR).await?;
-    let mut facts_stmt = prepare_facts(conn).await?;
+    let mut vacate_path = InventoryWrite::new(conn, VACATE_PATH);
+    let mut upsert_file = InventoryWrite::new(conn, UPSERT_FILE);
+    let mut delete_file_units = InventoryWrite::new(conn, DELETE_FILE_UNITS);
+    let mut insert_file_unit = InventoryWrite::new(conn, INSERT_FILE_UNIT);
+    let mut delete_file_sidecars = InventoryWrite::new(conn, DELETE_FILE_SIDECARS);
+    let mut insert_file_sidecar = InventoryWrite::new(conn, INSERT_FILE_SIDECAR);
+    let mut facts_stmt = facts_upsert(conn);
 
     // Vacate paths before filling them, including both sides of filename swaps.
     for update in updates {

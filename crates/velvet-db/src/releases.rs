@@ -426,7 +426,7 @@ impl VelvetDb {
     /// `probed_at` than the stored one is ignored.
     pub async fn upsert_release_facts(&self, row: &ReleaseFactsRow) -> Result<()> {
         let conn = self.lock_write_conn().await?;
-        let mut stmt = prepare_facts(&conn).await?;
+        let mut stmt = facts_upsert(&conn);
         write_facts(&mut stmt, row).await.map(|_| ())
     }
 
@@ -791,13 +791,13 @@ impl VelvetDb {
 }
 
 /// Reuse the upsert within each bulk inventory transaction.
-pub(crate) async fn prepare_facts(conn: &Connection) -> Result<turso::Statement> {
-    Ok(conn.prepare_cached(UPSERT_FACTS_SQL.as_str()).await?)
+pub(crate) fn facts_upsert(conn: &Connection) -> crate::InventoryWrite<'_> {
+    crate::InventoryWrite::new(conn, UPSERT_FACTS_SQL.as_str())
 }
 
 /// Returns `true` when the row was inserted or updated (i.e. `probed_at` won).
 pub(crate) async fn write_facts(
-    stmt: &mut turso::Statement,
+    stmt: &mut crate::InventoryWrite<'_>,
     row: &ReleaseFactsRow,
 ) -> Result<bool> {
     let changed = stmt

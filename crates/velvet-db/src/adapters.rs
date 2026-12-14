@@ -12,8 +12,8 @@ use turso::{Connection, Row, params};
 use velvet_proto::profiles::AdapterLibraryEntry;
 
 use crate::{
-    ReleaseFactsRow, VelvetDb, check_failpoint,
-    releases::{prepare_facts, write_facts},
+    InventoryWrite, ReleaseFactsRow, VelvetDb, check_failpoint,
+    releases::{facts_upsert, write_facts},
 };
 
 pub fn normalize_title(title: &str) -> String {
@@ -1386,13 +1386,13 @@ async fn write_adapter_sync(
     let mut stolen_from_items: HashSet<String> = HashSet::new();
     let mut skipped_items: Vec<&str> = Vec::new();
 
-    let mut upsert_item = conn.prepare_cached(UPSERT_ITEM).await?;
-    let mut delete_units = conn.prepare_cached(DELETE_UNITS).await?;
-    let mut insert_unit = conn.prepare_cached(INSERT_UNIT).await?;
-    let mut upsert_variant = conn.prepare_cached(UPSERT_VARIANT).await?;
-    let mut delete_sidecars = conn.prepare_cached(DELETE_SIDECARS).await?;
-    let mut insert_sidecar = conn.prepare_cached(INSERT_SIDECAR).await?;
-    let mut facts_stmt = prepare_facts(conn).await?;
+    let mut upsert_item = InventoryWrite::new(conn, UPSERT_ITEM);
+    let mut delete_units = InventoryWrite::new(conn, DELETE_UNITS);
+    let mut insert_unit = InventoryWrite::new(conn, INSERT_UNIT);
+    let mut upsert_variant = InventoryWrite::new(conn, UPSERT_VARIANT);
+    let mut delete_sidecars = InventoryWrite::new(conn, DELETE_SIDECARS);
+    let mut insert_sidecar = InventoryWrite::new(conn, INSERT_SIDECAR);
+    let mut facts_stmt = facts_upsert(conn);
 
     for (written, update) in updates.iter().enumerate() {
         check_failpoint(fail_after, written)?;

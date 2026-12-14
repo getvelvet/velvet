@@ -4764,6 +4764,35 @@ const BULK_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 /// first-scan publish on the bulk connection.
 const FOREGROUND_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Prepare only on the first changed row. Even a cached Turso query allocates
+/// a fresh statement and registers its cursors if prepared for every item.
+struct InventoryWrite<'a> {
+    conn: &'a Connection,
+    sql: &'static str,
+    stmt: Option<turso::Statement>,
+}
+
+impl<'a> InventoryWrite<'a> {
+    fn new(conn: &'a Connection, sql: &'static str) -> Self {
+        Self {
+            conn,
+            sql,
+            stmt: None,
+        }
+    }
+
+    async fn execute(&mut self, params: impl turso::IntoParams) -> turso::Result<u64> {
+        let stmt = match &mut self.stmt {
+            Some(stmt) => stmt,
+            None => self.stmt.insert(self.conn.prepare_cached(self.sql).await?),
+        };
+        let changed = stmt.execute(params).await?;
+        // Release cursors before another statement touches the same table.
+        stmt.reset()?;
+        Ok(changed)
+    }
+}
+
 async fn run_write_tx<T>(
     conn: &Connection,
     context: &'static str,
