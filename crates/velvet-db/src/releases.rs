@@ -426,7 +426,8 @@ impl VelvetDb {
     /// `probed_at` than the stored one is ignored.
     pub async fn upsert_release_facts(&self, row: &ReleaseFactsRow) -> Result<()> {
         let conn = self.lock_write_conn().await?;
-        write_facts(&conn, row).await.map(|_| ())
+        let mut stmt = prepare_facts(&conn).await?;
+        write_facts(&mut stmt, row).await.map(|_| ())
     }
 
     /// Facts for every requested `(info_hash, file_idx)` that has them, keyed by the
@@ -789,10 +790,16 @@ impl VelvetDb {
     }
 }
 
-/// Bound parameters for [`UPSERT_FACTS_SQL`], normalized and validated.
+/// Reuse the upsert within each bulk inventory transaction.
+pub(crate) async fn prepare_facts(conn: &Connection) -> Result<turso::Statement> {
+    Ok(conn.prepare_cached(UPSERT_FACTS_SQL.as_str()).await?)
+}
+
 /// Returns `true` when the row was inserted or updated (i.e. `probed_at` won).
-pub(crate) async fn write_facts(conn: &Connection, row: &ReleaseFactsRow) -> Result<bool> {
-    let mut stmt = conn.prepare_cached(UPSERT_FACTS_SQL.as_str()).await?;
+pub(crate) async fn write_facts(
+    stmt: &mut turso::Statement,
+    row: &ReleaseFactsRow,
+) -> Result<bool> {
     let changed = stmt
         .execute(facts_params(row)?)
         .await

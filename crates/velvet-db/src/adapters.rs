@@ -11,7 +11,10 @@ use serde::Serialize;
 use turso::{Connection, Row, params};
 use velvet_proto::profiles::AdapterLibraryEntry;
 
-use crate::{ReleaseFactsRow, VelvetDb, check_failpoint, releases::write_facts};
+use crate::{
+    ReleaseFactsRow, VelvetDb, check_failpoint,
+    releases::{prepare_facts, write_facts},
+};
 
 pub fn normalize_title(title: &str) -> String {
     crate::works::normalize_title(title)
@@ -1379,10 +1382,17 @@ async fn write_adapter_sync(
         }
     }
 
-    let mut written_items: HashSet<String> = HashSet::new();
-    let mut written_variants: HashSet<String> = HashSet::new();
+    let mut written_items: HashSet<&str> = HashSet::new();
     let mut stolen_from_items: HashSet<String> = HashSet::new();
     let mut skipped_items: Vec<&str> = Vec::new();
+
+    let mut upsert_item = conn.prepare_cached(UPSERT_ITEM).await?;
+    let mut delete_units = conn.prepare_cached(DELETE_UNITS).await?;
+    let mut insert_unit = conn.prepare_cached(INSERT_UNIT).await?;
+    let mut upsert_variant = conn.prepare_cached(UPSERT_VARIANT).await?;
+    let mut delete_sidecars = conn.prepare_cached(DELETE_SIDECARS).await?;
+    let mut insert_sidecar = conn.prepare_cached(INSERT_SIDECAR).await?;
+    let mut facts_stmt = prepare_facts(conn).await?;
 
     for (written, update) in updates.iter().enumerate() {
         check_failpoint(fail_after, written)?;
@@ -1401,8 +1411,7 @@ async fn write_adapter_sync(
             continue;
         }
         let genres_json = serde_json::to_string(&i.genres).unwrap_or_else(|_| "[]".into());
-        conn.prepare_cached(UPSERT_ITEM)
-            .await?
+        upsert_item
             .execute(params![
                 i.item_uid.as_str(),
                 i.adapter_id.as_str(),
@@ -1434,18 +1443,11 @@ async fn write_adapter_sync(
             ])
             .await?;
 
-        if live_items.contains_key(&i.item_uid)
-            || missing_items.contains(&i.item_uid)
-            || written_items.contains(&i.item_uid)
-        {
-            conn.prepare_cached(DELETE_UNITS)
-                .await?
-                .execute((i.item_uid.as_str(),))
-                .await?;
+        if live_items.contains_key(&i.item_uid) || missing_items.contains(&i.item_uid) {
+            delete_units.execute((i.item_uid.as_str(),)).await?;
         }
         for u in &update.units {
-            conn.prepare_cached(INSERT_UNIT)
-                .await?
+            insert_unit
                 .execute(params![
                     i.item_uid.as_str(),
                     u.season,
@@ -1454,7 +1456,7 @@ async fn write_adapter_sync(
                 ])
                 .await?;
         }
-        written_items.insert(i.item_uid.clone());
+        written_items.insert(&i.item_uid);
 
         let mut facts_stale = false;
         for vu in &update.variants {
@@ -1464,8 +1466,7 @@ async fn write_adapter_sync(
             {
                 stolen_from_items.insert(prev_owner.clone());
             }
-            conn.prepare_cached(UPSERT_VARIANT)
-                .await?
+            upsert_variant
                 .execute(params![
                     v.variant_uid.as_str(),
                     v.item_uid.as_str(),
@@ -1485,16 +1486,11 @@ async fn write_adapter_sync(
 
             if live_variants.contains_key(&v.variant_uid)
                 || missing_variants.contains(&v.variant_uid)
-                || written_variants.contains(&v.variant_uid)
             {
-                conn.prepare_cached(DELETE_SIDECARS)
-                    .await?
-                    .execute((v.variant_uid.as_str(),))
-                    .await?;
+                delete_sidecars.execute((v.variant_uid.as_str(),)).await?;
             }
             for s in &vu.sidecars {
-                conn.prepare_cached(INSERT_SIDECAR)
-                    .await?
+                insert_sidecar
                     .execute(params![
                         v.variant_uid.as_str(),
                         s.idx,
@@ -1508,12 +1504,11 @@ async fn write_adapter_sync(
                     ])
                     .await?;
             }
-            written_variants.insert(v.variant_uid.clone());
             live_variants.insert(v.variant_uid.clone(), v.item_uid.clone());
             missing_variants.remove(&v.variant_uid);
 
             if let Some(facts) = &vu.facts
-                && !write_facts(conn, facts).await?
+                && !write_facts(&mut facts_stmt, facts).await?
             {
                 facts_stale = true;
             }
@@ -1537,7 +1532,7 @@ async fn write_adapter_sync(
     // Invalidate digests for any prior owner whose variant moved to another
     // item in this transaction and was not itself rewritten.
     for prev_owner in &stolen_from_items {
-        if !written_items.contains(prev_owner) {
+        if !written_items.contains(prev_owner.as_str()) {
             conn.prepare_cached(CLEAR_ITEM_DIGEST)
                 .await?
                 .execute((prev_owner.as_str(),))
@@ -2309,12 +2304,13 @@ mod tests {
             .await
             .unwrap();
 
-        // Publish with identical payload (hevc) at older t_old: facts upsert loses.
+        // Reuse the same statement for a successful write and then a stale
+        // probe of the same file. Only the stale item's digest must be cleared.
+        let mut current = update(2, "Current", None, &[], &[]);
+        current.variants[0].facts = Some(make_facts("h264", t_mid));
         let mut u_old = update(1, "Facts Item", None, &[(1, 1)], &[]);
         u_old.variants[0].facts = Some(make_facts("hevc", t_old));
-        publish(&db, std::slice::from_ref(&u_old), true)
-            .await
-            .unwrap();
+        publish(&db, &[current, u_old.clone()], true).await.unwrap();
         let got = db.release_facts(&[("a".repeat(40), 0)]).await.unwrap();
         assert_eq!(got[&("a".repeat(40), 0)].vcodec.as_deref(), Some("h264"));
 
