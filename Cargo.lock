@@ -3633,7 +3633,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "velvet-artwork"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "image",
@@ -3646,7 +3646,7 @@ dependencies = [
 
 [[package]]
 name = "velvet-brain"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "velvet-db"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3712,7 +3712,7 @@ dependencies = [
 
 [[package]]
 name = "velvet-mcp"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3728,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "velvet-plugins"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3752,7 +3752,7 @@ dependencies = [
 
 [[package]]
 name = "velvet-proto"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3761,7 +3761,7 @@ dependencies = [
 
 [[package]]
 name = "velvet-ranker"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "cc",
  "velvet-proto",

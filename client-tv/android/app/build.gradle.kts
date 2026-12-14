@@ -9,7 +9,7 @@ plugins {
 val defaultBrainUrl: String =
     (project.findProperty("velvetBrainUrl") as String?) ?: "http://127.0.0.1:7420"
 val appVersionName: String =
-    (project.findProperty("velvetVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.1.0"
+    (project.findProperty("velvetVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.4.0"
 val appVersionCode: Int =
     (project.findProperty("velvetVersionCode") as String?)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
 

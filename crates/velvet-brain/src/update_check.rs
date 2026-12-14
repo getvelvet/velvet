@@ -532,6 +532,15 @@ mod tests {
         assert!(compare_precedence(&v020, &v010).is_gt());
         assert!(compare_precedence(&v020, &v020_rc).is_gt());
         assert!(compare_precedence(&v010, &v020).is_lt());
+
+        // Git-derived dev builds ahead of a release tag (`0.4.0+dev.2.gb949ce0`) share
+        // SemVer precedence with their base tag so `v0.4.0` is never flagged as an update,
+        // while a newer `v0.5.0` release still is.
+        let dev_after_040 = parse_comparable_version("0.4.0+dev.2.gb949ce0").unwrap();
+        let v040 = parse_stable_release_tag("v0.4.0").unwrap();
+        let v050 = parse_stable_release_tag("v0.5.0").unwrap();
+        assert!(!compare_precedence(&v040, &dev_after_040).is_gt());
+        assert!(compare_precedence(&v050, &dev_after_040).is_gt());
     }
 
     #[test]

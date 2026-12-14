@@ -75,7 +75,22 @@ python3 "$ROOT/scripts/check-contracts.py" --so-only \
   --so "$ROOT/client-tv/android/app/src/main/jniLibs/arm64-v8a/libvelvet_engine.so"
 
 echo "==> [4/4] Building multi-ABI zero-GMS Android TV / Fire TV release APK (R8 + resource shrink)..."
-(cd "$ROOT/client-tv/android" && ./gradlew assembleRelease)
+APP_VERSION_NAME="${VELVET_BUILD_VERSION:-}"
+if [ -z "$APP_VERSION_NAME" ] && command -v git >/dev/null 2>&1; then
+  git_desc="$(git -C "$ROOT" describe --tags --match 'v[0-9]*' --long --abbrev=7 2>/dev/null || true)"
+  if [[ "$git_desc" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?)-([0-9]+)-g([0-9a-f]+)$ ]]; then
+    if [ "${BASH_REMATCH[3]}" = "0" ]; then
+      APP_VERSION_NAME="${BASH_REMATCH[1]}"
+    else
+      APP_VERSION_NAME="${BASH_REMATCH[1]}+dev.${BASH_REMATCH[3]}.g${BASH_REMATCH[4]}"
+    fi
+  fi
+fi
+GRADLE_ARGS=(assembleRelease)
+if [ -n "$APP_VERSION_NAME" ]; then
+  GRADLE_ARGS+=("-PvelvetVersionName=$APP_VERSION_NAME")
+fi
+(cd "$ROOT/client-tv/android" && ./gradlew "${GRADLE_ARGS[@]}")
 
 echo "==> Build complete:"
 ls -lh "$ROOT/target/release/velvet-brain" \

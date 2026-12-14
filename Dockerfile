@@ -178,6 +178,7 @@ EOF
 # -----------------------------------------------------------------------------
 FROM rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS brain-build
 ARG TARGETARCH
+ARG VELVET_BUILD_VERSION=""
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
@@ -186,7 +187,8 @@ COPY web-remote/ web-remote/
 COPY wit/ wit/
 COPY assets/ assets/
 ENV CARGO_TERM_COLOR=always \
-    CARGO_PROFILE_RELEASE_STRIP=symbols
+    CARGO_PROFILE_RELEASE_STRIP=symbols \
+    VELVET_BUILD_VERSION="${VELVET_BUILD_VERSION}"
 RUN --mount=type=cache,id=velvet-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=velvet-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=velvet-target-${TARGETARCH},target=/src/target,sharing=locked \
