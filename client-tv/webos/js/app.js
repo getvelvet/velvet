@@ -2995,163 +2995,128 @@
     var retained = state.seriesEpRows;
     var guest = !!s.guest;
     var blurSetting = !!s.blur_unwatched;
+    var artBase = (state.brain && state.brain.baseUrl) || "";
     for (var j = 0; j < eps.length; j++) {
       var ep = eps[j];
-      var stillUrl = ep.still ? state.brain.resolveArtUrl(ep.still, "backdrop") : "";
+      var stillRaw = ep.still || "";
       var watched = !!ep.watched;
       var blur = !!(blurSetting && !watched);
-      var pctStr = (!watched && ep.percent > 1 && ep.percent < 98)
-        ? Math.min(1, Math.max(0, ep.percent / 100)).toFixed(3)
-        : "";
+      var pct = (!watched && ep.percent > 1 && ep.percent < 98) ? ep.percent : -1;
       var epNum = ep.episode;
       var runtime = ep.runtime_mins || 0;
       var rating = ep.rating || 0;
-      var title = ep.title || ("Episode " + epNum);
+      var titleRaw = ep.title || "";
       var overview = ep.overview || "";
       var rec = retained[j];
-      if (rec) {
-        if (rec.stillUrl === stillUrl && rec.blur === blur && rec.watched === watched &&
-            rec.pctStr === pctStr && rec.epNum === epNum && rec.runtime === runtime &&
-            rec.rating === rating && rec.title === title && rec.overview === overview &&
-            rec.guest === guest) {
-          continue;
-        }
-        if (rec.stillUrl !== stillUrl) {
-          if (stillUrl) {
-            if (!rec.stillEl) {
-              rec.stillEl = makeEl("img", "ep-still" + (blur ? " spoiler-blur" : ""));
-              rec.stillEl.alt = "";
-              rec.stWrap.appendChild(rec.stillEl);
-            }
-            rec.stillEl.src = stillUrl;
-          } else if (rec.stillEl) {
-            rec.stWrap.removeChild(rec.stillEl);
-            rec.stillEl = null;
-          }
-          rec.stillUrl = stillUrl;
-        }
-        if (rec.blur !== blur) {
-          if (rec.stillEl) rec.stillEl.classList.toggle("spoiler-blur", blur);
-          rec.blur = blur;
-        }
-        if (rec.pctStr !== pctStr) {
-          if (pctStr) {
-            if (!rec.progBar) {
-              rec.progBar = makeEl("div", "ep-progress-bar");
-              rec.progFill = makeEl("div", "ep-progress-fill");
-              rec.progBar.appendChild(rec.progFill);
-              rec.stWrap.appendChild(rec.progBar);
-            }
-            rec.progFill.style.transform = "scaleX(" + pctStr + ")";
-          } else if (rec.progBar) {
-            rec.stWrap.removeChild(rec.progBar);
-            rec.progBar = null;
-            rec.progFill = null;
-          }
-          rec.pctStr = pctStr;
-        }
-        if (rec.epNum !== epNum || rec.runtime !== runtime || rec.rating !== rating || rec.watched !== watched) {
-          var updParts = ["E" + epNum];
-          if (runtime) updParts.push(runtime + "m");
-          if (rating) updParts.push("★ " + rating.toFixed(1));
-          if (watched) updParts.push("Watched");
-          rec.numEl.textContent = updParts.join(" · ");
-          rec.epNum = epNum;
-          rec.runtime = runtime;
-          rec.rating = rating;
-        }
-        if (rec.title !== title) {
-          rec.titleEl.textContent = title;
-          rec.title = title;
-        }
-        if (rec.overview !== overview) {
-          if (overview) {
-            if (!rec.ovEl) {
-              rec.ovEl = makeEl("div", "ep-overview", overview);
-              rec.infoEl.appendChild(rec.ovEl);
-            } else {
-              rec.ovEl.textContent = overview;
-            }
-          } else if (rec.ovEl) {
-            rec.infoEl.removeChild(rec.ovEl);
-            rec.ovEl = null;
-          }
-          rec.overview = overview;
-        }
-        if (rec.guest !== guest || rec.watched !== watched) {
-          if (!guest) {
-            if (!rec.markChip) {
-              rec.markChip = makeEl("div", "ep-mark-chip", watched ? "Watched" : "Mark watched");
-              rec.markChip.dataset.z = rec.el.dataset.z;
-              rec.markChip.dataset.i = rec.el.dataset.i;
-              rec.markChip.dataset.markEpisode = "1";
-              rec.el.appendChild(rec.markChip);
-            } else {
-              rec.markChip.textContent = watched ? "Watched" : "Mark watched";
-            }
-          } else if (rec.markChip) {
-            rec.el.removeChild(rec.markChip);
-            rec.markChip = null;
-          }
-          rec.guest = guest;
-        }
-        rec.watched = watched;
+      if (!rec) {
+        var er = makeEl("div", "episode-row");
+        er.dataset.z = String(FZ.series_episodes);
+        er.dataset.i = String(j);
+        var stWrap = makeEl("div", "ep-still-wrap");
+        var info = makeEl("div", "ep-info");
+        var numEl = makeEl("div", "ep-num");
+        var titleEl = makeEl("div", "ep-title");
+        info.appendChild(numEl);
+        info.appendChild(titleEl);
+        er.appendChild(stWrap);
+        er.appendChild(info);
+        epsEl.appendChild(er);
+        rec = {
+          el: er, stWrap: stWrap, stillEl: null, progBar: null, progFill: null,
+          infoEl: info, numEl: numEl, titleEl: titleEl, ovEl: null, markChip: null,
+          stillRaw: null, artBase: null, blur: null, watched: null, pct: null,
+          epNum: null, runtime: null, rating: null, titleRaw: null, overview: "", guest: true
+        };
+        retained.push(rec);
+      } else if (rec.stillRaw === stillRaw && rec.artBase === artBase && rec.blur === blur &&
+          rec.watched === watched && rec.pct === pct && rec.epNum === epNum &&
+          rec.runtime === runtime && rec.rating === rating && rec.titleRaw === titleRaw &&
+          rec.overview === overview && rec.guest === guest) {
         continue;
       }
 
-      var er = makeEl("div", "episode-row");
-      er.dataset.z = String(FZ.series_episodes);
-      er.dataset.i = String(j);
-      var stWrap = makeEl("div", "ep-still-wrap");
-      var st = null;
-      if (stillUrl) {
-        st = makeEl("img", "ep-still" + (blur ? " spoiler-blur" : ""));
-        st.alt = "";
-        st.src = stillUrl;
-        stWrap.appendChild(st);
+      if (rec.stillRaw !== stillRaw || rec.artBase !== artBase) {
+        var stillUrl = stillRaw ? state.brain.resolveArtUrl(stillRaw, "backdrop") : "";
+        if (stillUrl) {
+          if (!rec.stillEl) {
+            rec.stillEl = makeEl("img", "ep-still" + (blur ? " spoiler-blur" : ""));
+            rec.stillEl.alt = "";
+            rec.stWrap.appendChild(rec.stillEl);
+          }
+          rec.stillEl.src = stillUrl;
+        } else if (rec.stillEl) {
+          rec.stWrap.removeChild(rec.stillEl);
+          rec.stillEl = null;
+        }
+        rec.stillRaw = stillRaw;
+        rec.artBase = artBase;
       }
-      var pbar = null;
-      var pfill = null;
-      if (pctStr) {
-        pbar = makeEl("div", "ep-progress-bar");
-        pfill = makeEl("div", "ep-progress-fill");
-        pfill.style.transform = "scaleX(" + pctStr + ")";
-        pbar.appendChild(pfill);
-        stWrap.appendChild(pbar);
+      if (rec.blur !== blur) {
+        if (rec.stillEl) rec.stillEl.classList.toggle("spoiler-blur", blur);
+        rec.blur = blur;
       }
-      er.appendChild(stWrap);
-
-      var info = makeEl("div", "ep-info");
-      var numParts = ["E" + epNum];
-      if (runtime) numParts.push(runtime + "m");
-      if (rating) numParts.push("★ " + rating.toFixed(1));
-      if (watched) numParts.push("Watched");
-      var numEl = makeEl("div", "ep-num", numParts.join(" · "));
-      var titleEl = makeEl("div", "ep-title", title);
-      info.appendChild(numEl);
-      info.appendChild(titleEl);
-      var ovEl = null;
-      if (overview) {
-        ovEl = makeEl("div", "ep-overview", overview);
-        info.appendChild(ovEl);
+      if (rec.pct !== pct) {
+        if (pct > 0) {
+          if (!rec.progBar) {
+            rec.progBar = makeEl("div", "ep-progress-bar");
+            rec.progFill = makeEl("div", "ep-progress-fill");
+            rec.progBar.appendChild(rec.progFill);
+            rec.stWrap.appendChild(rec.progBar);
+          }
+          rec.progFill.style.transform = "scaleX(" + Math.min(1, Math.max(0, pct / 100)).toFixed(3) + ")";
+        } else if (rec.progBar) {
+          rec.stWrap.removeChild(rec.progBar);
+          rec.progBar = null;
+          rec.progFill = null;
+        }
+        rec.pct = pct;
       }
-      er.appendChild(info);
-
-      var markChip = null;
-      if (!guest) {
-        markChip = makeEl("div", "ep-mark-chip", watched ? "Watched" : "Mark watched");
-        markChip.dataset.z = er.dataset.z;
-        markChip.dataset.i = er.dataset.i;
-        markChip.dataset.markEpisode = "1";
-        er.appendChild(markChip);
+      if (rec.epNum !== epNum || rec.runtime !== runtime || rec.rating !== rating || rec.watched !== watched) {
+        var numParts = ["E" + epNum];
+        if (runtime) numParts.push(runtime + "m");
+        if (rating) numParts.push("★ " + rating.toFixed(1));
+        if (watched) numParts.push("Watched");
+        rec.numEl.textContent = numParts.join(" · ");
       }
-      epsEl.appendChild(er);
-      retained.push({
-        el: er, stWrap: stWrap, stillEl: st, progBar: pbar, progFill: pfill,
-        infoEl: info, numEl: numEl, titleEl: titleEl, ovEl: ovEl, markChip: markChip,
-        stillUrl: stillUrl, blur: blur, watched: watched, pctStr: pctStr,
-        epNum: epNum, runtime: runtime, rating: rating, title: title, overview: overview, guest: guest
-      });
+      if (rec.titleRaw !== titleRaw || rec.epNum !== epNum) {
+        rec.titleEl.textContent = titleRaw || ("Episode " + epNum);
+        rec.titleRaw = titleRaw;
+      }
+      rec.epNum = epNum;
+      rec.runtime = runtime;
+      rec.rating = rating;
+      if (rec.overview !== overview) {
+        if (overview) {
+          if (!rec.ovEl) {
+            rec.ovEl = makeEl("div", "ep-overview", overview);
+            rec.infoEl.appendChild(rec.ovEl);
+          } else {
+            rec.ovEl.textContent = overview;
+          }
+        } else if (rec.ovEl) {
+          rec.infoEl.removeChild(rec.ovEl);
+          rec.ovEl = null;
+        }
+        rec.overview = overview;
+      }
+      if (rec.guest !== guest || rec.watched !== watched) {
+        if (!guest) {
+          if (!rec.markChip) {
+            rec.markChip = makeEl("div", "ep-mark-chip", watched ? "Watched" : "Mark watched");
+            rec.markChip.dataset.z = rec.el.dataset.z;
+            rec.markChip.dataset.i = rec.el.dataset.i;
+            rec.markChip.dataset.markEpisode = "1";
+            rec.el.appendChild(rec.markChip);
+          } else {
+            rec.markChip.textContent = watched ? "Watched" : "Mark watched";
+          }
+        } else if (rec.markChip) {
+          rec.el.removeChild(rec.markChip);
+          rec.markChip = null;
+        }
+        rec.guest = guest;
+      }
+      rec.watched = watched;
     }
     while (retained.length > eps.length) {
       var staleEp = retained.pop();
@@ -3507,63 +3472,60 @@
       var epList = pb.tray.episodes || [];
       var trayRetained = state.trayEpRows;
       var trayBlur = !!pb.blur_unwatched;
+      var trayArtBase = (state.brain && state.brain.baseUrl) || "";
       for (var ei = 0; ei < epList.length; ei++) {
         var tep = epList[ei];
-        var tStillUrl = tep.still ? state.brain.resolveArtUrl(tep.still, "backdrop") : "";
+        var tStillRaw = tep.still || "";
         var tBlur = !!(trayBlur && !tep.watched);
-        var tMeta = "E" + tep.episode + " · " + (tep.title || ("Episode " + tep.episode));
+        var tEpNum = tep.episode;
+        var tTitleRaw = tep.title || "";
         var trec = trayRetained[ei];
-        if (trec) {
-          if (trec.stillUrl === tStillUrl && trec.blur === tBlur && trec.meta === tMeta) continue;
-          if (trec.stillUrl !== tStillUrl) {
-            if (tStillUrl) {
-              if (!trec.stillEl) {
-                trec.wrapEl = makeEl("div", "tray-ep-still-wrap");
-                trec.stillEl = makeEl("img", "tray-ep-still" + (tBlur ? " spoiler-blur" : ""));
-                trec.stillEl.alt = "";
-                trec.wrapEl.appendChild(trec.stillEl);
-                trec.el.removeChild(trec.metaEl);
-                trec.el.appendChild(trec.wrapEl);
-                trec.el.appendChild(trec.metaEl);
-              }
-              trec.stillEl.src = tStillUrl;
-            } else if (trec.wrapEl) {
-              trec.el.removeChild(trec.wrapEl);
-              trec.wrapEl = null;
-              trec.stillEl = null;
-            }
-            trec.stillUrl = tStillUrl;
-          }
-          if (trec.blur !== tBlur) {
-            if (trec.stillEl) trec.stillEl.classList.toggle("spoiler-blur", tBlur);
-            trec.blur = tBlur;
-          }
-          if (trec.meta !== tMeta) {
-            trec.metaEl.textContent = tMeta;
-            trec.meta = tMeta;
-          }
+        if (!trec) {
+          var card = makeEl("div", "tray-ep-card");
+          card.dataset.z = String(FZ.playback_tray_episodes);
+          card.dataset.i = String(ei);
+          var metaEl = makeEl("div", "tray-ep-meta");
+          card.appendChild(metaEl);
+          tEps.appendChild(card);
+          trec = {
+            el: card, wrapEl: null, stillEl: null, metaEl: metaEl,
+            stillRaw: null, artBase: null, blur: null, epNum: null, titleRaw: null
+          };
+          trayRetained.push(trec);
+        } else if (trec.stillRaw === tStillRaw && trec.artBase === trayArtBase &&
+            trec.blur === tBlur && trec.epNum === tEpNum && trec.titleRaw === tTitleRaw) {
           continue;
         }
-        var card = makeEl("div", "tray-ep-card");
-        card.dataset.z = String(FZ.playback_tray_episodes);
-        card.dataset.i = String(ei);
-        var wrap = null;
-        var im = null;
-        if (tStillUrl) {
-          wrap = makeEl("div", "tray-ep-still-wrap");
-          im = makeEl("img", "tray-ep-still" + (tBlur ? " spoiler-blur" : ""));
-          im.alt = "";
-          im.src = tStillUrl;
-          wrap.appendChild(im);
-          card.appendChild(wrap);
+        if (trec.stillRaw !== tStillRaw || trec.artBase !== trayArtBase) {
+          var tStillUrl = tStillRaw ? state.brain.resolveArtUrl(tStillRaw, "backdrop") : "";
+          if (tStillUrl) {
+            if (!trec.stillEl) {
+              trec.wrapEl = makeEl("div", "tray-ep-still-wrap");
+              trec.stillEl = makeEl("img", "tray-ep-still" + (tBlur ? " spoiler-blur" : ""));
+              trec.stillEl.alt = "";
+              trec.wrapEl.appendChild(trec.stillEl);
+              trec.el.removeChild(trec.metaEl);
+              trec.el.appendChild(trec.wrapEl);
+              trec.el.appendChild(trec.metaEl);
+            }
+            trec.stillEl.src = tStillUrl;
+          } else if (trec.wrapEl) {
+            trec.el.removeChild(trec.wrapEl);
+            trec.wrapEl = null;
+            trec.stillEl = null;
+          }
+          trec.stillRaw = tStillRaw;
+          trec.artBase = trayArtBase;
         }
-        var metaEl = makeEl("div", "tray-ep-meta", tMeta);
-        card.appendChild(metaEl);
-        tEps.appendChild(card);
-        trayRetained.push({
-          el: card, wrapEl: wrap, stillEl: im, metaEl: metaEl,
-          stillUrl: tStillUrl, blur: tBlur, meta: tMeta
-        });
+        if (trec.blur !== tBlur) {
+          if (trec.stillEl) trec.stillEl.classList.toggle("spoiler-blur", tBlur);
+          trec.blur = tBlur;
+        }
+        if (trec.epNum !== tEpNum || trec.titleRaw !== tTitleRaw) {
+          trec.metaEl.textContent = "E" + tEpNum + " · " + (tTitleRaw || ("Episode " + tEpNum));
+          trec.epNum = tEpNum;
+          trec.titleRaw = tTitleRaw;
+        }
       }
       while (trayRetained.length > epList.length) {
         var staleTray = trayRetained.pop();
